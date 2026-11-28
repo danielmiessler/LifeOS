@@ -41,6 +41,23 @@ describe("profile", () => {
     expect(issues).toContain("install.automode must be false");
   });
 
+  test("vault.prefix is optional and validated", () => {
+    const p = example();
+    expect(issuesOf(p)).toEqual([]);
+    for (const ok of ["VAULT", "My Vault"]) {
+      p.vault = { prefix: ok };
+      expect(issuesOf(p)).toEqual([]);
+    }
+    for (const bad of ["", "  ", "a/b", "a\\b"]) {
+      p.vault = { prefix: bad };
+      expect(issuesOf(p).some((i) => i.startsWith("vault.prefix"))).toBe(true);
+    }
+    p.vault = {};
+    expect(issuesOf(p)).toContain("vault.prefix must be a string");
+    p.vault = "x";
+    expect(issuesOf(p)).toContain("vault must be an object");
+  });
+
   test("rejects non-objects and wrong schema", () => {
     expect(issuesOf(null)).toContain("profile must be an object");
     const p = example();

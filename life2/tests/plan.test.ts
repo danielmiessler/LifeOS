@@ -59,6 +59,8 @@ describe("buildPlan", () => {
       "generated:CUSTOMIZATIONS/LIFE2/zones.json",
       "generated:CUSTOMIZATIONS/LIFE2/ADDENDUM.md",
       "generated:CUSTOMIZATIONS/LIFE2/SYSTEM_PROMPT.merged.md",
+      "generated:PRINCIPAL/PRINCIPAL_IDENTITY.md",
+      "generated:CONFIG/OPERATIONAL_PREFERENCES.md",
       "rendered-manifest",
       "hook-files",
       "settings:zoneguard",
@@ -252,6 +254,8 @@ describe("generated files", () => {
       "generated:CUSTOMIZATIONS/LIFE2/zones.json",
       "generated:CUSTOMIZATIONS/LIFE2/ADDENDUM.md",
       "generated:CUSTOMIZATIONS/LIFE2/SYSTEM_PROMPT.merged.md",
+      "generated:PRINCIPAL/PRINCIPAL_IDENTITY.md",
+      "generated:CONFIG/OPERATIONAL_PREFERENCES.md",
       "rendered-manifest",
     ]);
     expect(steps.find((s) => s.id === "generated:CUSTOMIZATIONS/LIFE2/zones.json")).toMatchObject({ kind: "render" });

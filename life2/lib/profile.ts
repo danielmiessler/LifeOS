@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { posix } from "node:path";
 
 export const FILL_IN = "[FILL-IN]";
+export const DEFAULT_VAULT_PREFIX = "VAULT";
 
 export interface Machine {
   os: "darwin" | "win32" | "linux";
@@ -37,6 +38,8 @@ export interface Profile {
   };
   skills: { disable: Record<string, string> };
   zones: { secret_basenames: string[]; secret_suffixes: string[]; allow_basenames: string[] };
+  /** Name of the vault folder the addendum and identity pointers refer to. Defaults to DEFAULT_VAULT_PREFIX. */
+  vault?: { prefix: string };
   machines: Record<string, Machine>;
 }
 
@@ -168,6 +171,16 @@ export function validateProfile(raw: unknown, skillNames?: string[]): Profile {
   const zones = section(raw, "zones", "zones");
   for (const k of ["secret_basenames", "secret_suffixes", "allow_basenames"])
     strList(zones, k, `zones.${k}`);
+
+  if (raw.vault !== undefined) {
+    if (!isObj(raw.vault)) issues.push("vault must be an object");
+    else {
+      const prefix = raw.vault.prefix;
+      if (typeof prefix !== "string") issues.push("vault.prefix must be a string");
+      else if (prefix.trim() === "") issues.push("vault.prefix must not be empty");
+      else if (/[\\/]/.test(prefix)) issues.push("vault.prefix must not contain slashes");
+    }
+  }
 
   const machines = section(raw, "machines", "machines");
   for (const [id, m] of Object.entries(machines)) {

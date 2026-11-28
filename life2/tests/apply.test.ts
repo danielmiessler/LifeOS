@@ -148,7 +148,7 @@ describe("apply", () => {
     for (const f of ["zones.json", "ADDENDUM.md", "SYSTEM_PROMPT.merged.md"])
       expect(existsSync(`${cfg}/LIFEOS/USER/CUSTOMIZATIONS/LIFE2/${f}`)).toBe(true);
     const manifest = JSON.parse(readFileSync(`${cfg}/LIFEOS/USER/CONFIG/LIFE2/RENDERED.json`, "utf8"));
-    expect(Object.keys(manifest.files)).toHaveLength(3);
+    expect(Object.keys(manifest.files)).toHaveLength(5);
 
     expect(existsSync(`${home}/.claude`)).toBe(false);
     expect(existsSync(`${home}/.config/LIFEOS`)).toBe(false);
