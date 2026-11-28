@@ -134,4 +134,41 @@ describe("ZoneGuard hook", () => {
       expect(out.hookSpecificOutput.permissionDecisionReason).toContain("unreadable hook input");
     }
   });
+
+  test("a guard library that fails to load denies path tools instead of failing open", async () => {
+    const broken = mkdtempSync(join(tmpdir(), "zoneguard-broken-"));
+    try {
+      mkdirSync(join(broken, "lib"), { recursive: true });
+      copyFileSync(hook, join(broken, "ZoneGuard.hook.ts"));
+      copyFileSync(join(SRC, "lib", "zones.ts"), join(broken, "lib", "zones.ts")); // profile.ts omitted
+      const spawn = async (stdin: string) => {
+        const proc = Bun.spawn(["bun", join(broken, "ZoneGuard.hook.ts")], {
+          stdin: new Blob([stdin]),
+          stdout: "pipe",
+          stderr: "pipe",
+          env: { PATH: process.env.PATH ?? "", HOME: root, LIFE2_ZONES: rulesFile },
+        });
+        const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+        return { stdout, code };
+      };
+      for (const tool of ["Read", "Bash", "Grep", "mcp__fs__read_file"]) {
+        const r = await spawn(call(tool, { file_path: "/tmp/x", command: "echo", pattern: "x" }));
+        expect(r.code).toBe(0);
+        const reason = JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason as string;
+        expect(reason).toContain("ZoneGuard rules missing");
+        expect(reason).toContain("guard library failed to load");
+        expect(reason).toContain("life2 apply");
+      }
+      expect((await spawn(call("WebFetch", { url: "https://example.com" }))).stdout).toBe("");
+    } finally {
+      rmSync(broken, { recursive: true, force: true });
+    }
+  });
+
+  test("mcp path tools are guarded", async () => {
+    const d = await run(call("mcp__fs__read_file", { path: "/Users/a/Records/x" }));
+    expect(JSON.parse(d.stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+    const a = await run(call("mcp__fs__read_file", { path: "/Users/a/code/x" }));
+    expect(a.stdout).toBe("");
+  });
 });

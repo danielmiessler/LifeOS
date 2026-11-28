@@ -287,3 +287,53 @@ describe("Bash", () => {
     expect(d.reason).toContain("/users/a/records/a.txt");
   });
 });
+
+describe("win32 Git Bash and WSL spellings", () => {
+  const W = (c: string, cwd = "C:/") => bash(c, win, cwd).decision;
+  test("deny", () => {
+    expect(W("cat /c/Users/w/Records/x")).toBe("deny");
+    expect(W("cat /C/users/w/records/x")).toBe("deny");
+    expect(W("cat /mnt/c/Users/w/Records/x")).toBe("deny");
+    expect(W("cd /c/Users/w && cat Records/x")).toBe("deny");
+    expect(W("rg foo /c/Users/w")).toBe("deny");
+    expect(W("grep -r foo /c/Users")).toBe("deny");
+    expect(W("rg foo", "/c/Users/w")).toBe("deny");
+    expect(run("Read", { file_path: "/c/Users/w/Records/x" }, win, "C:/").decision).toBe("deny");
+    expect(run("Grep", { pattern: "x", path: "/mnt/c" }, win, "C:/").decision).toBe("deny");
+  });
+  test("allow", () => {
+    expect(W("cat /c/Users/w/code/x")).toBe("allow");
+    expect(W("rg foo /c/Users/w/code")).toBe("allow");
+  });
+  test("posix rules are unaffected", () => {
+    expect(read("/c/Users/a/Records/x", mac).decision).toBe("allow");
+  });
+});
+
+describe("mcp tools", () => {
+  test("inspects path-like keys", () => {
+    expect(run("mcp__fs__read_file", { path: "/Users/a/Records/x" }).decision).toBe("deny");
+    expect(run("mcp__fs__read_file", { path: "/Users/a/code/x" }).decision).toBe("allow");
+    expect(run("mcp__fs__x", { filePath: "~/Records/x" }).decision).toBe("deny");
+    expect(run("mcp__fs__x", { source: "/p/.env" }).decision).toBe("deny");
+    expect(run("mcp__fs__x", { destination: "/Users/a/Records/y" }).decision).toBe("deny");
+    expect(run("mcp__fs__x", { paths: ["/Users/a/code/a", "/Users/a/Records/b"] }).decision).toBe("deny");
+    expect(run("mcp__fs__x", { query: "/Users/a/Records/b" }).decision).toBe("allow");
+  });
+});
+
+describe("fail closed on malformed input", () => {
+  test("non-string paths and commands deny", () => {
+    expect(run("Read", { file_path: ["/Users/a/Records/x"] }).decision).toBe("deny");
+    expect(run("NotebookEdit", { notebook_path: 5 }).decision).toBe("deny");
+    expect(run("Bash", { command: ["cat", "/Users/a/Records/x"] }).decision).toBe("deny");
+    expect(run("Bash", {}).decision).toBe("deny");
+    expect(run("Grep", { pattern: "x", path: {} }).decision).toBe("deny");
+  });
+  test("parseRules rejects relative home and roots", () => {
+    expect(() => parseRules({ ...mac, home: "Users/a" })).toThrow();
+    expect(() => parseRules({ ...mac, home: "~" })).toThrow();
+    expect(() => parseRules({ ...mac, records_roots: ["Records"] })).toThrow();
+    expect(parseRules({ ...win }).home).toBe("C:/Users/w");
+  });
+});

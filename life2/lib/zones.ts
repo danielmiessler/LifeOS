@@ -56,12 +56,17 @@ export function parseRules(raw: unknown): ZoneRules {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("zones rules must be an object");
   const o = raw as Record<string, unknown>;
   const issues: string[] = [];
+  const absolute = (v: unknown) => typeof v === "string" && /^(\/|[A-Za-z]:[\\/])/.test(v);
   if (typeof o.home !== "string" || o.home === "") issues.push("home must be a non-empty string");
+  else if (!absolute(o.home)) issues.push("home must be an absolute path");
   for (const k of ["records_roots", "secret_basenames", "secret_suffixes", "allow_basenames"]) {
     const v = o[k];
     if (!Array.isArray(v) || v.some((x) => typeof x !== "string" || x === ""))
       issues.push(`${k} must be an array of non-empty strings`);
-    else if (k === "records_roots" && v.length === 0) issues.push("records_roots must not be empty");
+    else if (k === "records_roots") {
+      if (v.length === 0) issues.push("records_roots must not be empty");
+      else if (v.some((x) => !absolute(x))) issues.push("records_roots must be absolute paths");
+    }
   }
   if (typeof o.case_insensitive !== "boolean") issues.push("case_insensitive must be a boolean");
   if (issues.length) throw new Error(`invalid zone rules: ${issues.join("; ")}`);
@@ -82,12 +87,20 @@ const HOME_VARS =
 
 const flat = (s: string) => s.replace(/\\/g, "/");
 
+const isDrive = (s: string) => /^[a-z]:/i.test(flat(s));
+/** Windows rules also see Git Bash (/c/Users) and WSL (/mnt/c/Users) spellings of drive paths. */
+function unixDrive(s: string, rules: ZoneRules): string {
+  if (!isDrive(rules.home) && !rules.records_roots.some(isDrive)) return s;
+  return s.replace(/^\/(?:mnt\/)?([a-zA-Z])(?=\/|$)/, (_m, l: string) => `${l}:`);
+}
+
 export function normalizePath(p: string, rules: ZoneRules, cwd: string): string {
   let s = p.replace(HOME_VARS, () => rules.home);
   if (s === "~" || s.startsWith("~/") || s.startsWith("~\\")) s = rules.home + s.slice(1);
   s = flat(s).replace(/^\/\/[?.]\//, "");
+  s = unixDrive(s, rules);
   const drive = /^[a-z]:(\/|$)/i.test(s);
-  const abs = drive || s.startsWith("/") ? s : `${flat(cwd)}/${s}`;
+  const abs = drive || s.startsWith("/") ? s : `${unixDrive(flat(cwd), rules)}/${s}`;
   const m = /^([a-z]:)(\/.*)?$/i.exec(abs);
   let out: string;
   if (m) {
@@ -247,6 +260,10 @@ function checkSearchRoot(p: string, rules: ZoneRules, cwd: string): Decision | n
   return null;
 }
 
+function malformed(tool: string, key: string): Decision {
+  return { decision: "deny", reason: `ZoneGuard: ${tool} input "${key}" is not a string; blocked to be safe.` };
+}
+
 const FILE_TOOLS = new Set(["Read", "Write", "Edit", "MultiEdit", "NotebookEdit"]);
 
 export function decide(
@@ -260,6 +277,7 @@ export function decide(
   if (FILE_TOOLS.has(tool)) {
     for (const k of ["file_path", "notebook_path", "path"]) {
       const v = ti[k];
+      if (v !== undefined && typeof v !== "string") return malformed(tool, k);
       if (typeof v === "string" && v !== "") {
         const r = checkFilePath(v, rules, cwd);
         if (r) return r;
@@ -269,6 +287,8 @@ export function decide(
   }
 
   if (tool === "Grep") {
+    if (ti.path !== undefined && typeof ti.path !== "string") return malformed(tool, "path");
+    if (ti.glob !== undefined && typeof ti.glob !== "string") return malformed(tool, "glob");
     const path = typeof ti.path === "string" && ti.path !== "" ? ti.path : cwd;
     const r = checkSearchRoot(path, rules, cwd);
     if (r) return r;
@@ -284,8 +304,23 @@ export function decide(
 
   if (tool === "Bash") {
     const cmd = ti.command;
-    if (typeof cmd !== "string") return ALLOW;
+    if (typeof cmd !== "string") return malformed(tool, "command");
     return analyzeBash(cmd, rules, cwd, 0) ?? ALLOW;
+  }
+
+  if (tool.startsWith("mcp__")) {
+    // Connector tools carry paths under various keys: inspect the common ones.
+    const vals: string[] = [];
+    for (const k of ["path", "file_path", "filePath", "notebook_path", "source", "destination"]) {
+      if (typeof ti[k] === "string") vals.push(ti[k] as string);
+    }
+    if (Array.isArray(ti.paths)) for (const v of ti.paths) if (typeof v === "string") vals.push(v);
+    for (const v of vals) {
+      if (v === "") continue;
+      const r = checkFilePath(v, rules, cwd);
+      if (r) return r;
+    }
+    return ALLOW;
   }
 
   return ALLOW; // Glob lists names only, which Zone 3 permits; other tools carry no paths.
@@ -303,13 +338,11 @@ function tokenize(cmd: string): Shell {
   const segs: string[][] = [[]];
   const regions: string[] = [];
   let cur = "";
-  let had = false;
   let quote: string | null = null;
   let region = "";
   const flush = () => {
     if (cur !== "") segs[segs.length - 1].push(cur);
     cur = "";
-    had = false;
   };
   const brk = () => {
     flush();
@@ -333,7 +366,6 @@ function tokenize(cmd: string): Shell {
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
-      had = true;
     } else if (ch === "\\" && cmd[i + 1] === " ") {
       cur += " ";
       i++;
@@ -343,7 +375,6 @@ function tokenize(cmd: string): Shell {
   }
   if (quote) closeRegion();
   flush();
-  void had;
   return { segs: segs.filter((s) => s.length), regions };
 }
 
@@ -420,7 +451,7 @@ function isRecursiveGrep(args: string[]): boolean {
   );
 }
 
-function checkTool(name: string, args: string[], seg: string[], rules: ZoneRules, cwd: string, hasXargs: boolean): Decision | null {
+function checkTool(name: string, args: string[], rules: ZoneRules, cwd: string, hasXargs: boolean): Decision | null {
   const ancestors = (paths: string[]) => {
     for (const p of paths) {
       if (GLOB_CHARS.test(p)) continue; // glob arguments are handled token by token
@@ -451,7 +482,6 @@ function checkTool(name: string, args: string[], seg: string[], rules: ZoneRules
   if (ARCHIVERS.has(name) || (name === "cp" && args.some((a) => /^-[A-Za-z]*[rRa][A-Za-z]*$/.test(a) || a === "--recursive"))) {
     return ancestors(positional(args).pos);
   }
-  void seg;
   return null;
 }
 
@@ -469,7 +499,7 @@ function analyzeBash(cmd: string, rules: ZoneRules, cwd: string, depth: number):
     let start = 0;
     while (start < seg.length && (/^\w+=/.test(seg[start]) || WRAPPERS.has(cmdName(seg[start])))) start++;
     for (let i = 0; i < seg.length; i++) {
-      const r = checkTool(cmdName(seg[i]), seg.slice(i + 1), seg, rules, cur, hasXargs);
+      const r = checkTool(cmdName(seg[i]), seg.slice(i + 1), rules, cur, hasXargs);
       if (r) return r;
     }
     if (start < seg.length && CD.has(cmdName(seg[start]))) {
