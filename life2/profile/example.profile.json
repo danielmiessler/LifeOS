@@ -32,7 +32,7 @@
   },
   "skills": { "disable": {} },
   "zones": {
-    "secret_basenames": [".env", "credentials.json", "id_rsa", "id_ed25519", ".netrc"],
+    "secret_basenames": [".env", "credentials.json", "credentials", "id_rsa", "id_ed25519", ".netrc"],
     "secret_suffixes": ["_key", ".pem"],
     "allow_basenames": [".env.example"]
   },

@@ -37,7 +37,8 @@ export interface RecentSession {
 
 export interface ProjectEvidence {
   slug: string;
-  sessions: number;
+  /** null when this computer is not tracked: "not tracked", never 0. */
+  sessions: number | null;
   last_activity: string | null;
   last_tool: string | null;
   milestones_seen: string[];
@@ -55,8 +56,9 @@ export interface Evidence {
   source_reason?: string;
   since?: string;
   per_project: ProjectEvidence[];
-  unassigned: number;
-  system: number;
+  /** null when the source is not tracked. */
+  unassigned: number | null;
+  system: number | null;
 }
 
 /** The tracked metric for one project. */
@@ -70,7 +72,7 @@ export interface ProjectProgress {
   next_step: Milestone | null;
   last_moved: { date: string; agent: string; machine: string | null } | null;
   flags: Flag[];
-  evidence_by_machine: Record<string, { sessions: number; last_activity: string | null; source: string }>;
+  evidence_by_machine: Record<string, { sessions: number | null; last_activity: string | null; source: string }>;
   cost_microdollars: number | null;
   cost_partial: boolean;
 }
@@ -80,8 +82,9 @@ export interface Ledger {
   /** `reporting` is false for a profile machine with no evidence file; its generated_at is then null. */
   machines: Array<{ machine: string; source: string; generated_at: string | null; stale: boolean; reporting: boolean }>;
   projects: ProjectProgress[];
-  unassigned: number;
-  system: number;
+  /** null when no computer is tracked. */
+  unassigned: number | null;
+  system: number | null;
 }
 
 export const MACHINE_RE = /^[A-Za-z0-9_-]+$/;
@@ -123,8 +126,8 @@ function duration(s: SessionRow): number | null {
   return Math.round((end - start) / 1000);
 }
 
-const emptyProject = (slug: string): ProjectEvidence => ({
-  slug, sessions: 0, last_activity: null, last_tool: null, milestones_seen: [], cost_microdollars: null, cost_partial: false, recent: [],
+const emptyProject = (slug: string, sessions: number | null = 0): ProjectEvidence => ({
+  slug, sessions, last_activity: null, last_tool: null, milestones_seen: [], cost_microdollars: null, cost_partial: false, recent: [],
 });
 
 /**
@@ -139,9 +142,9 @@ export function buildEvidence(machine: string, rows: SourceResult, projects: Pro
       source: rows.status,
       source_reason: reasonOf(rows),
       ...(rows.status === "not tracked" ? { since: rows.since } : {}),
-      per_project: projects.map((p) => emptyProject(p.slug)),
-      unassigned: 0,
-      system: 0,
+      per_project: projects.map((p) => emptyProject(p.slug, null)),
+      unassigned: null,
+      system: null,
     };
   }
   const by = new Map(projects.map((p) => [p.slug, { e: emptyProject(p.slug), costed: 0, lastId: "", seen: new Set<string>() }]));
@@ -159,7 +162,7 @@ export function buildEvidence(machine: string, rows: SourceResult, projects: Pro
       continue;
     }
     const e = slot.e;
-    e.sessions++;
+    e.sessions = (e.sessions ?? 0) + 1;
     for (const id of m.milestones_confirmed) slot.seen.add(id);
     const day = sessionDay(r);
     if (day && (e.last_activity === null || day > e.last_activity || (day === e.last_activity && r.id > slot.lastId))) {
@@ -184,7 +187,7 @@ export function buildEvidence(machine: string, rows: SourceResult, projects: Pro
     }
   }
   const per_project = [...by.values()].map(({ e, costed, seen }) => {
-    e.cost_partial = costed > 0 && costed < e.sessions;
+    e.cost_partial = costed > 0 && costed < (e.sessions ?? 0);
     e.milestones_seen = [...seen].sort();
     e.recent.sort((a, b) => cmp(b.started_at ?? "", a.started_at ?? "") || cmp(a.id, b.id));
     return e;
@@ -211,9 +214,9 @@ export function parseEvidence(text: string): Evidence | null {
   if (typeof v.generated_at !== "string" || !SOURCES.includes(v.source as string)) return null;
   if (v.source_reason !== undefined && (typeof v.source_reason !== "string" || !REASON_RE.test(v.source_reason))) return null;
   if (v.since !== undefined && typeof v.since !== "string") return null;
-  if (!isNum(v.unassigned) || !isNum(v.system) || !Array.isArray(v.per_project)) return null;
+  if (!isNumOrNull(v.unassigned) || !isNumOrNull(v.system) || !Array.isArray(v.per_project)) return null;
   for (const p of v.per_project) {
-    if (!isObj(p) || typeof p.slug !== "string" || !isNum(p.sessions) || !isStrOrNull(p.last_activity) || !isStrOrNull(p.last_tool)) return null;
+    if (!isObj(p) || typeof p.slug !== "string" || !isNumOrNull(p.sessions) || !isStrOrNull(p.last_activity) || !isStrOrNull(p.last_tool)) return null;
     if (!isStrList(p.milestones_seen) || !Array.isArray(p.recent) || typeof p.cost_partial !== "boolean") return null;
     if (!isNumOrNull(p.cost_microdollars)) return null;
     for (const r of p.recent) {
@@ -326,13 +329,13 @@ export function buildLedger(evidence: Evidence[], projects: Project[], today: st
     const evidence_by_machine: ProjectProgress["evidence_by_machine"] = {};
     for (const m of machines) {
       const pe = per.get(m.machine);
-      evidence_by_machine[m.machine] = { sessions: pe?.sessions ?? 0, last_activity: pe?.last_activity ?? null, source: m.source };
+      evidence_by_machine[m.machine] = { sessions: m.source === "agentsview" ? (pe?.sessions ?? 0) : null, last_activity: pe?.last_activity ?? null, source: m.source };
     }
     const known = [...per.values()].filter((pe) => pe.cost_microdollars !== null);
     const cost = known.length ? known.reduce((a, pe) => a + pe.cost_microdollars!, 0) : null;
     const partial =
       cost !== null &&
-      (known.some((pe) => pe.cost_partial) || [...per.values()].some((pe) => pe.sessions > 0 && pe.cost_microdollars === null) || untracked > 0);
+      (known.some((pe) => pe.cost_partial) || [...per.values()].some((pe) => (pe.sessions ?? 0) > 0 && pe.cost_microdollars === null) || untracked > 0);
 
     const rows = [...per].flatMap(([m, pe]) => evidenceRows(m, pe));
     const own = computeFlags(p, rows, today, cfg);
@@ -357,7 +360,7 @@ export function buildLedger(evidence: Evidence[], projects: Project[], today: st
     generated_at: cfg.now,
     machines,
     projects: out,
-    unassigned: tracked.reduce((a, e) => a + e.unassigned, 0),
-    system: tracked.reduce((a, e) => a + e.system, 0),
+    unassigned: tracked.length ? tracked.reduce((a, e) => a + (e.unassigned ?? 0), 0) : null,
+    system: tracked.length ? tracked.reduce((a, e) => a + (e.system ?? 0), 0) : null,
   };
 }

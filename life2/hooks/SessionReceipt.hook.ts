@@ -14,8 +14,22 @@ import { join } from "node:path";
 const home = process.env.HOME || process.env.USERPROFILE || homedir();
 const userRoot = process.env.LIFE2_USER || join(process.env.CLAUDE_CONFIG_DIR || join(home, ".claude"), "LIFEOS", "USER");
 
+// The protected-root check lives in lib/profile.ts, which sits at ./lib when installed and ../lib in the repository.
+// It is loaded at run time so this file has no static import of either layout; if it cannot be loaded, nothing is logged.
+let protectedRoot: ((path: string) => boolean) | null = null;
+try {
+  const lib = [join(import.meta.dir, "lib", "profile.ts"), join(import.meta.dir, "..", "lib", "profile.ts")].find((p) => existsSync(p));
+  if (lib) {
+    const m = (await import(lib)) as { isProtectedReal: (path: string, home?: string) => boolean };
+    protectedRoot = (path) => m.isProtectedReal(path, home);
+  }
+} catch {
+  // fail closed: no log
+}
+
 function log(message: string): void {
   try {
+    if (!protectedRoot || protectedRoot(userRoot)) return; // never write under ~/.claude or ~/.config/LIFEOS
     const dir = join(userRoot, "STATE");
     mkdirSync(dir, { recursive: true });
     const line = `${new Date().toISOString()} ${message.replace(/\s+/g, " ").slice(0, 300)}\n`;

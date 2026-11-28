@@ -31,7 +31,10 @@ proves it.
   path-prefix project rules in step with each project's `work_paths`.
 - **Selective vault migration.** `CopyMoveList` copies only the files an
   approved allow-list marks `MOVE`, and checks their hashes. `VerifyMigration`
-  then checks the copy.
+  then checks the copy against the same list (`--move-list` and `--zones` are
+  required; there is no whole-tree mode). `CopyMoveList` refuses a user root
+  inside `~/.claude` or `~/.config/LIFEOS`. `VerifyMigration` writes nothing
+  itself, but runs the validator commands you give it, and those may write.
 
 ## Before you start
 
@@ -156,6 +159,21 @@ there.
   sometimes denies a harmless command (over-denial).
 - `/cygdrive/` paths are not mapped to drive letters.
 - Windows has not been run yet, and NTFS junctions are not handled.
+- Windows UNC and admin-share paths (`\\host\share`, `C:\...` through `\\localhost\C$`)
+  and drive-relative paths (`C:Records`) are not resolved.
+- `~user` paths and paths a command builds at run time (a variable set earlier
+  in the command, command substitution, a glob that expands later) are not
+  evaluated.
+- `git grep`, `env` and `printenv` are not special-cased. Only their
+  command-line tokens are checked, not what they search in a repository or
+  print from the environment.
+- MCP tools are inspected through a fixed list of argument names. A path in
+  another argument (for example `directory` or `uri`) or in a nested object is
+  not checked, and a path argument that is not a string is skipped.
+- `Glob` is not guarded, because it returns file names and never contents.
+- Extensionless secret files are denied only when listed in
+  `zones.secret_basenames`. The example profile lists `credentials` (for
+  `~/.aws/credentials`); add any others you use.
 
 **Paths and slugs**
 

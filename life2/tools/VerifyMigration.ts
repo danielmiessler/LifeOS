@@ -3,10 +3,12 @@ import { parseMoveList, parseValidators, loadJson, verifyMigration } from "../li
 import { parseRules } from "../lib/zones.ts";
 
 /**
- * VerifyMigration --src <clone> --dest <repo> --prefix <dir> [--zones <zones.json>]
- *                 [--validators <validators.json>] [--move-list <json>] [--json]
- * With --move-list only the MOVE entries are compared (by sha256); --dest is then the USER root.
- * Read-only. Prints the report as JSON; exits 0 only when it passes.
+ * VerifyMigration --src <dir> --dest <user root> --prefix <dir> --zones <zones.json> --move-list <json>
+ *                 [--validators <validators.json>] [--json]
+ * Compares only the MOVE entries of the approved list (by sha256); --dest is the USER root. Both --zones and
+ * --move-list are required: nothing is read without them.
+ * Writes nothing itself, but runs the validator commands you give it in both trees; those commands may write.
+ * Prints the report as JSON; exits 0 only when it passes.
  */
 function main(argv: string[]): number {
   const opt: Record<string, string> = {};
@@ -19,9 +21,9 @@ function main(argv: string[]): number {
       return 2;
     }
   }
-  for (const k of ["src", "dest", "prefix"])
+  for (const k of ["src", "dest", "prefix", "move-list"])
     if (!opt[k]) {
-      console.error("usage: VerifyMigration --src <dir> --dest <dir> --prefix <dir> [--zones f] [--validators f] [--move-list f] [--json]");
+      console.error("usage: VerifyMigration --src <dir> --dest <dir> --prefix <dir> --move-list <f> --zones <f> [--validators f] [--json]");
       return 2;
     }
   try {
@@ -29,9 +31,9 @@ function main(argv: string[]): number {
       src: opt.src,
       dest: opt.dest,
       prefix: opt.prefix,
-      zones: opt.zones ? parseRules(loadJson(opt.zones)) : undefined,
+      zones: opt.zones ? parseRules(loadJson(opt.zones)) : undefined, // verifyMigration refuses to read without it
       validators: opt.validators ? parseValidators(loadJson(opt.validators)) : undefined,
-      moveList: opt["move-list"] ? parseMoveList(loadJson(opt["move-list"])) : undefined,
+      moveList: parseMoveList(loadJson(opt["move-list"])),
     });
     console.log(JSON.stringify(report, null, 2));
     return report.pass ? 0 : 1;

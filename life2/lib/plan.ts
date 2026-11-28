@@ -1,5 +1,4 @@
-import { posix } from "node:path";
-import { FILL_IN, ProfileError, expandHome } from "./profile.ts";
+import { FILL_IN, ProfileError, expandHome, isProtectedPath, isUnder, normPath } from "./profile.ts";
 import type { Machine, Profile } from "./profile.ts";
 import { RENDERED_REL, planWrite, renderGenerated, sha256, type RenderedFile, type WriteAction } from "./render.ts";
 
@@ -112,33 +111,11 @@ export function rewriteTemplatesDir(text: string, dir: string): string {
 /** Beside the installed hooks: which computer this install is, for SessionReceipt (relative to the config root). */
 export const MACHINE_FILE_REL = "hooks/life2/machine.json";
 
-export const ZONEGUARD_MATCHER = "Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Bash";
+/** Includes every MCP tool: Claude Code only calls a PreToolUse hook for tools the matcher names. */
+export const ZONEGUARD_MATCHER = "Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Bash|mcp__.*";
 export const GENERATED_PREFIX = "LIFEOS/USER/";
 
-const PROTECTED = ["~/.claude", "~/.config/LIFEOS"];
-
-export function normPath(path: string): string {
-  return posix.normalize(path.trim().replace(/\\/g, "/")).replace(/(.)\/+$/, "$1");
-}
-
-const CASE_INSENSITIVE_HOST = process.platform === "darwin" || process.platform === "win32";
-
-/** Case-insensitive by default on darwin and win32, like the protected-root check. */
-export function isUnder(path: string, root: string, ci: boolean = CASE_INSENSITIVE_HOST): boolean {
-  let p = normPath(path);
-  let r = normPath(root);
-  if (ci) {
-    p = p.toLowerCase();
-    r = r.toLowerCase();
-  }
-  return p === r || p.startsWith(r + "/");
-}
-
-/** True when `path` is inside ~/.claude or ~/.config/LIFEOS of `home` (case-insensitive, either separator). */
-export function isProtectedPath(path: string, home: string): boolean {
-  const lower = normPath(path).toLowerCase();
-  return PROTECTED.some((p) => isUnder(lower, normPath(expandHome(p, home)).toLowerCase()));
-}
+export { isProtectedPath, isUnder, normPath };
 
 function isAbsolute(path: string): boolean {
   return path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path);
@@ -148,6 +125,8 @@ function resolveRoot(raw: string, key: string, home: string, issues: string[]): 
   const abs = normPath(expandHome(raw.trim().replace(/\\/g, "/"), home.replace(/\\/g, "/")));
   if (!isAbsolute(abs)) issues.push(`install.${key} must be an absolute path or start with ~ (got ${raw})`);
   else if (isProtectedPath(abs, home)) issues.push(`install.${key} must not be inside ~/.claude or ~/.config/LIFEOS`);
+  // The hook commands written into settings.json are unquoted absolute paths; a space would split them.
+  if (key === "config_root" && /\s/.test(abs)) issues.push(`install.${key} must not contain whitespace (got ${raw})`);
   return abs;
 }
 
@@ -391,10 +370,20 @@ export function mergeZoneGuard(
   if (out.hooks.PreToolUse === undefined) out.hooks.PreToolUse = [];
   if (!Array.isArray(out.hooks.PreToolUse)) throw new Error("settings.hooks.PreToolUse must be an array");
   const pre = out.hooks.PreToolUse as unknown[];
-  const present = pre.some(
+  const mine = pre.filter(
     (e) => isObj(e) && Array.isArray(e.hooks) && e.hooks.some((h) => isObj(h) && h.command === command),
-  );
-  if (present) return { settings: out, changed: false };
+  ) as Record<string, unknown>[];
+  if (mine.length > 0) {
+    // Already registered: bring a drifted matcher up to date so a matcher change reaches an existing install.
+    let changed = false;
+    for (const e of mine) {
+      if (e.matcher !== ZONEGUARD_MATCHER) {
+        e.matcher = ZONEGUARD_MATCHER;
+        changed = true;
+      }
+    }
+    return { settings: out, changed };
+  }
   pre.push({ matcher: ZONEGUARD_MATCHER, hooks: [{ type: "command", command, timeout: 5 }] });
   return { settings: out, changed: true };
 }

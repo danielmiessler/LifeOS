@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { HOOK_FILES, SERVICE_COMPONENTS, SKILL_CONFIG_REL, rewriteTemplatesDir, PULSE_NOTE, PULSE_TOML_REL, parseTomlModuleKeys, MODULES_SRC_REL as MODULES_REL, PIN_REL, parseModuleKeys, renderPulseModules, isUnder, buildPlan, buildPlanDetailed, mergeSessionEnd, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
+import { HOOK_FILES, ZONEGUARD_MATCHER, SERVICE_COMPONENTS, SKILL_CONFIG_REL, rewriteTemplatesDir, PULSE_NOTE, PULSE_TOML_REL, parseTomlModuleKeys, MODULES_SRC_REL as MODULES_REL, PIN_REL, parseModuleKeys, renderPulseModules, isUnder, buildPlan, buildPlanDetailed, mergeSessionEnd, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
 import { ProfileError, type Machine, type Profile } from "../lib/profile.ts";
 import { planWrite, renderGenerated, sha256 } from "../lib/render.ts";
 
@@ -336,6 +336,13 @@ describe("buildPlan refusals", () => {
     expect(() => buildPlan(p, p.machines.mac, ENV, installed())).toThrow("data_home");
   });
 
+  test("a config root with whitespace throws, because the hook commands are not quoted", () => {
+    for (const root of ["~/my life", "/Users/a/Life 2", "~/tab\there"]) {
+      const p = profile({ config_root: root });
+      expect(() => buildPlan(p, p.machines.mac, ENV, installed())).toThrow("whitespace");
+    }
+  });
+
   test("automode in components throws", () => {
     const p = profile({ components: ["automode"] });
     expect(() => buildPlan(p, p.machines.mac, ENV, installed())).toThrow("automode");
@@ -480,7 +487,7 @@ describe("mergeZoneGuard", () => {
     expect(pre[0]).toEqual(upstream);
     expect(pre).toHaveLength(2);
     expect(pre[1]).toEqual({
-      matcher: "Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Bash",
+      matcher: "Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Bash|mcp__.*",
       hooks: [{ type: "command", command: `${CFG}/hooks/life2/ZoneGuard.hook.ts`, timeout: 5 }],
     });
     expect((r.settings.hooks as any).Stop).toEqual(base.hooks.Stop);
@@ -491,6 +498,25 @@ describe("mergeZoneGuard", () => {
     const twice = mergeZoneGuard(once, CFG);
     expect(twice.changed).toBe(false);
     expect((twice.settings.hooks as any).PreToolUse).toHaveLength(2);
+  });
+
+  test("the registered matcher covers MCP tools, so ZoneGuard sees them", () => {
+    const re = new RegExp("^(" + ZONEGUARD_MATCHER + ")$");
+    for (const t of ["Read", "Grep", "Bash", "mcp__fs__read_file", "mcp__x__y"]) expect(re.test(t)).toBe(true);
+    expect(re.test("Glob")).toBe(false);
+  });
+
+  test("a drifted matcher on an existing entry is corrected, and the entry is otherwise untouched", () => {
+    const command = `${CFG}/hooks/life2/ZoneGuard.hook.ts`;
+    const old = { matcher: "Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Bash", hooks: [{ type: "command", command, timeout: 5 }] };
+    const r = mergeZoneGuard({ hooks: { PreToolUse: [upstream, old] } }, CFG);
+    expect(r.changed).toBe(true);
+    const pre = (r.settings.hooks as any).PreToolUse;
+    expect(pre).toHaveLength(2);
+    expect(pre[0]).toEqual(upstream);
+    expect(pre[1].matcher).toBe(ZONEGUARD_MATCHER);
+    expect(pre[1].hooks).toEqual(old.hooks);
+    expect(mergeZoneGuard(r.settings, CFG).changed).toBe(false);
   });
 
   test("works on empty settings", () => {

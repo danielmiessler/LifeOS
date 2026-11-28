@@ -86,7 +86,13 @@ describe("buildEvidence", () => {
       expect(p.cost_microdollars).toBeNull();
       expect(p.cost_partial).toBe(false);
       expect(p.recent).toEqual([]);
+      expect(p.sessions).toBeNull(); // not tracked, never 0
     }
+    expect([e.unassigned, e.system]).toEqual([null, null]);
+  });
+  test("an error source is also null, never 0", () => {
+    const e = buildEvidence("mac", { status: "error", code: "export-failed", reason: "x" } as SourceResult, PROJECTS, TODAY, CFG);
+    expect([e.unassigned, e.system, e.per_project[0]!.sessions]).toEqual([null, null, null]);
   });
   test("an error source is recorded as error", () => {
     const e = buildEvidence("mac", { status: "error", code: "bad-export", reason: "bad export" }, PROJECTS, TODAY, CFG);
@@ -196,6 +202,12 @@ describe("buildLedger: two computers", () => {
     expect(onStep).toHaveLength(1);
     expect(onStep[0]!.detail.startsWith("Computers ")).toBe(false);
   });
+  test("with no tracked computer the unassigned and system totals are null, not 0", () => {
+    const l = buildLedger([buildEvidence("pc", notTracked, PROJECTS, TODAY, CFG)], PROJECTS, TODAY, CFG);
+    expect([l.unassigned, l.system]).toEqual([null, null]);
+    const none = buildLedger([], PROJECTS, TODAY, CFG);
+    expect([none.unassigned, none.system]).toEqual([null, null]);
+  });
   test("a profile computer with no evidence is listed as not tracked and not reporting", () => {
     const l = buildLedger([mac], PROJECTS, TODAY, { ...CFG, machines: ["mac", "pc"] });
     expect(l.machines).toEqual([
@@ -203,7 +215,7 @@ describe("buildLedger: two computers", () => {
       { machine: "pc", source: "not tracked", generated_at: null, stale: false, reporting: false },
     ]);
     const a = l.projects.find((p) => p.slug === "alpha")!;
-    expect(a.evidence_by_machine.pc).toEqual({ sessions: 0, last_activity: null, source: "not tracked" });
+    expect(a.evidence_by_machine.pc).toEqual({ sessions: null, last_activity: null, source: "not tracked" });
     expect(a.cost_partial).toBe(true);
   });
   test("a computer whose evidence is older than drift_days is stale", () => {
@@ -234,7 +246,7 @@ describe("buildLedger: two computers", () => {
   test("a not tracked computer contributes no counts", () => {
     const l = buildLedger([mac, buildEvidence("pc", notTracked, PROJECTS, TODAY, CFG)], PROJECTS, TODAY, CFG);
     const a = l.projects.find((p) => p.slug === "alpha")!;
-    expect(a.evidence_by_machine.pc).toEqual({ sessions: 0, last_activity: null, source: "not tracked" });
+    expect(a.evidence_by_machine.pc).toEqual({ sessions: null, last_activity: null, source: "not tracked" });
   });
 });
 

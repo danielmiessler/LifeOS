@@ -41,6 +41,21 @@ describe("profile", () => {
     expect(issues).toContain("install.automode must be false");
   });
 
+  test("machine ids are limited to letters, digits, underscore and hyphen", () => {
+    for (const id of ["my mac", "a/b", "mac.local", "é", ""]) {
+      const p = example();
+      p.machines[id] = { os: "darwin", records_roots: [] };
+      expect(issuesOf(p).join("\n")).toContain("machines." + id);
+    }
+    const p = example();
+    p.machines["mac-2_x"] = { os: "linux", records_roots: [] };
+    expect(issuesOf(p)).toEqual([]);
+  });
+
+  test("the example profile treats extensionless credential files as secrets", () => {
+    expect(example().zones.secret_basenames).toContain("credentials");
+  });
+
   test("vault.prefix is optional and validated", () => {
     const p = example();
     expect(issuesOf(p)).toEqual([]);
@@ -157,7 +172,7 @@ describe("profile", () => {
       "statusline", "agents", "commands", "workflows",
       "com.lifeos.pulse-menubar", "com.lifeos.conduit", "com.lifeos.conduit.insight", "com.lifeos.people", "com.lifeos.modelsync",
       "projects", "telos", "today", "detect",
-      ".env", "credentials.json", "id_rsa", "id_ed25519", ".netrc", "_key", ".pem", ".env.example",
+      ".env", "credentials.json", "credentials", "id_rsa", "id_ed25519", ".netrc", "_key", ".pem", ".env.example",
       ...skillNames,
     ]);
     const keys = new Set<string>(["example"]);

@@ -11,8 +11,7 @@
 //   create  POST /api/v1/settings/worktree-mappings         body { machine, path_prefix, layout, project, enabled }
 //   update  PUT  /api/v1/settings/worktree-mappings/{id}    body { path_prefix, layout, project, enabled } (the rule keeps its machine)
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { loadProfile, selectMachine } from "../lib/profile.ts";
+import { homeDir, loadProfile, selectMachine } from "../lib/profile.ts";
 import { normalizeName } from "../sessions/projects.ts";
 import { rulesFromProjects } from "../sessions/rules.ts";
 import { defaultProfile, defaultUser } from "./SessionLedger.ts";
@@ -104,7 +103,7 @@ export async function main(argv: string[], io: IO = { out: (s) => console.log(s)
     const profile = loadProfile(profilePath);
     selectMachine(profile, machine);
     const projects = readProjects(values["--projects"]!);
-    const home = deps.home ?? (process.env.HOME || process.env.USERPROFILE || homedir());
+    const home = deps.home ?? homeDir();
     const asked = values["--agentsview-machine"] ?? machine;
     const { rules, overlaps } = rulesFromProjects(projects, asked, home);
     const known = new Set(projects.map((p) => normalizeName(p.slug)));

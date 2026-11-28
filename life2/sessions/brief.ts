@@ -67,7 +67,7 @@ function recentLines(slug: string, evidence: Evidence[], ledger: Ledger): string
   const silent = ledger.machines.filter((m) => !m.reporting && !evidence.some((e) => e.machine === m.machine));
   const all: Evidence[] = [
     ...evidence,
-    ...silent.map((m): Evidence => ({ machine: m.machine, generated_at: "", source: "not tracked", per_project: [], unassigned: 0, system: 0 })),
+    ...silent.map((m): Evidence => ({ machine: m.machine, generated_at: "", source: "not tracked", per_project: [], unassigned: null, system: null })),
   ];
   if (!all.length) return ["  not tracked"];
   const sorted = all.sort((a, b) => (a.machine < b.machine ? -1 : a.machine > b.machine ? 1 : 0));

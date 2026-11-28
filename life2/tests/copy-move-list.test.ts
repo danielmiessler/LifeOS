@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { applyMoveCopy, parseMoveList, planMoveCopy } from "../lib/migrate.ts";
 import { parseRules } from "../lib/zones.ts";
 
@@ -147,6 +147,58 @@ describe("fail-closed and hardening", () => {
     expect(r.copy_failures.length).toBe(2);
     expect(existsSync(join(s.user, "VAULT/notes/a.md"))).toBe(true);
     expect(existsSync(join(s.user, "VAULT/.provenance.json"))).toBe(false);
+  });
+});
+
+describe("protected roots and relative paths", () => {
+  const withHome = (fn: (home: string) => void) => {
+    const prev = process.env.HOME;
+    const home = mkdir();
+    process.env.HOME = home;
+    try {
+      fn(home);
+    } finally {
+      if (prev === undefined) delete process.env.HOME;
+      else process.env.HOME = prev;
+    }
+  };
+  test("a user root inside ~/.claude or ~/.config/LIFEOS is refused, plan and apply, with nothing written", () => {
+    withHome((home) => {
+      const s = setup();
+      for (const rel of [".claude/LIFEOS/USER", ".config/LIFEOS/USER", ".CLAUDE/x"]) {
+        const user = join(home, rel);
+        mkdirSync(user, { recursive: true });
+        const o = { src: s.src, user, prefix: "VAULT", list: mkList(base), zones: s.zones };
+        expect(() => planMoveCopy(o)).toThrow("protected");
+        expect(() => applyMoveCopy(o)).toThrow("protected");
+        expect(existsSync(join(user, "VAULT"))).toBe(false);
+      }
+    });
+  });
+  test("a user root that is a symlink into a protected root is refused", () => {
+    withHome((home) => {
+      const s = setup();
+      const real = join(home, ".config/LIFEOS/USER");
+      mkdirSync(real, { recursive: true });
+      const link = join(mkdir(), "user");
+      symlinkSync(real, link);
+      expect(() => applyMoveCopy({ src: s.src, user: link, prefix: "VAULT", list: mkList(base), zones: s.zones })).toThrow("protected");
+      expect(existsSync(join(real, "VAULT"))).toBe(false);
+    });
+  });
+  test("a relative --src into a records root is still refused without reading", () => {
+    const s = setup();
+    const list = mkList([{ source: "Records/r.txt", label: "MOVE", content: "secret\n" }]);
+    const p = planMoveCopy({ src: relative(process.cwd(), s.src), user: s.user, prefix: "VAULT", list, zones: s.zones });
+    expect(p.ok).toBe(false);
+    expect(p.refusals[0]).toContain("Zone 3");
+    expect(p.entries[0].sha256_actual).toBeNull();
+  });
+  test("a relative --user works and writes under it", () => {
+    const s = setup();
+    const r = applyMoveCopy({ src: s.src, user: relative(process.cwd(), s.user), prefix: "VAULT", list: mkList(base), zones: s.zones });
+    expect(r.ok).toBe(true);
+    expect(existsSync(join(s.user, "VAULT/notes/a.md"))).toBe(true);
   });
 });
 

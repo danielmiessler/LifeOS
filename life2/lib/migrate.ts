@@ -1,12 +1,13 @@
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import type { Dirent } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { isProtectedReal } from "./profile.ts";
 import { sha256 } from "./render.ts";
 import { classifyPath, type ZoneRules } from "./zones.ts";
 
 /**
- * Migration verification. The move itself is a git operation; these helpers only compare the two
- * trees and read them. Nothing here writes.
+ * Migration verification. Only the entries an approved move list marks MOVE are compared; nothing outside the list
+ * is read before its path has passed the zone check. These helpers read trees and run the validator commands.
  */
 
 export interface FileCheck {
@@ -34,8 +35,6 @@ export interface MigrationReport {
   secret_findings: string[];
   zone3_findings: string[];
   validators: ValidatorResult[];
-  /** null in move-list mode: no history is imported. */
-  history_preserved: boolean | null;
   /** Move-list mode: files under the prefix that are not MOVE entries. */
   unexpected: string[];
   /** Move-list mode: destination matches the list but the source file has since changed. */
@@ -63,13 +62,6 @@ export function compareTrees(src: Map<string, string>, dest: Map<string, string>
 }
 
 export const AUTHORITY_NAMES = ["SOUL.md", "AGENTS.md", "PICK_UP_HERE.md"] as const;
-/** Where each authority file lives inside the vault prefix. */
-export const AUTHORITY_LOCATIONS: Record<string, string> = {
-  "SOUL.md": "SOUL.md",
-  "AGENTS.md": "AGENTS.md",
-  "PICK_UP_HERE.md": "00_HOME/PICK_UP_HERE.md",
-};
-
 /**
  * Every live copy of an authority file, per name, for each name that has more than one. Copies
  * under `90_ARCHIVE/` do not count. An empty result means at most one live copy of each.
@@ -175,14 +167,6 @@ function run(cmd: string[], cwd?: string): { code: number; out: string } {
   }
 }
 
-const git = (repo: string, args: string[]) => run(["git", "-C", repo, "-c", "core.quotepath=off", ...args]);
-
-export function trackedFiles(repo: string): string[] {
-  const r = git(repo, ["ls-files", "-z"]);
-  if (r.code !== 0) throw new Error(`git ls-files failed in ${repo}`);
-  return r.out.split("\0").filter(Boolean);
-}
-
 function hashFile(root: string, rel: string): string {
   try {
     const h = new Bun.CryptoHasher("sha256");
@@ -191,27 +175,6 @@ function hashFile(root: string, rel: string): string {
   } catch {
     return "unreadable";
   }
-}
-
-export function hashTree(root: string, files: string[]): Map<string, string> {
-  return new Map(files.map((f) => [f, hashFile(root, f)]));
-}
-
-/**
- * The source's SOUL.md history must be in the destination. `git log --follow` does not cross the
- * merge that `git subtree add` creates (it returns nothing for the prefixed path), so a path-follow
- * hit is accepted first and otherwise every source commit that touched SOUL.md must be an ancestor
- * of the destination HEAD. Subtree keeps the original commit hashes; a plain copy has none of them.
- */
-export function historyPreserved(src: string, dest: string, prefix: string): boolean {
-  const s = git(src, ["log", "--follow", "--format=%H", "--", "SOUL.md"]);
-  if (s.code !== 0) return false;
-  const commits = s.out.split(/\r?\n/).filter(Boolean);
-  const root = commits[commits.length - 1];
-  if (!root) return false;
-  const d = git(dest, ["log", "--follow", "--format=%H", "--", `${prefix}/SOUL.md`]);
-  if (d.code === 0 && d.out.split(/\r?\n/).includes(root)) return true;
-  return commits.every((c) => git(dest, ["merge-base", "--is-ancestor", c, "HEAD"]).code === 0);
 }
 
 function looksBinary(b: Uint8Array): boolean {
@@ -224,89 +187,13 @@ export interface VerifyOptions {
   prefix: string;
   zones?: ZoneRules;
   validators?: ValidatorSpec[];
-  /** When given, verify only the MOVE entries of this list. `dest` is then the USER root (a plain directory). */
-  moveList?: MoveList;
+  /** Verify only the MOVE entries of this list. `dest` is the USER root (a plain directory). */
+  moveList: MoveList;
 }
 
 export function verifyMigration(o: VerifyOptions): MigrationReport {
-  if (o.moveList) return verifyMoveList(o, o.moveList);
-  const prefix = o.prefix.replace(/\\/g, "/").replace(/\/+$/, "");
-  const reasons: string[] = [];
-  const head = git(o.src, ["rev-parse", "HEAD"]);
-  const srcPaths = trackedFiles(o.src);
-  const destAll = trackedFiles(o.dest);
-  const destPaths = destAll.filter((p) => p.startsWith(`${prefix}/`));
-  const strip = (p: string) => p.slice(prefix.length + 1);
-
-  const rows = compareTrees(hashTree(o.src, srcPaths), new Map([...hashTree(o.dest, destPaths)].map(([p, h]) => [strip(p), h])));
-  const missing = rows.filter((r) => r.status === "missing").map((r) => r.path);
-  const changed = rows.filter((r) => r.status === "changed").map((r) => r.path);
-  const extra = rows.filter((r) => r.status === "extra").map((r) => r.path);
-  if (missing.length) reasons.push(`${missing.length} file(s) missing`);
-  if (changed.length) reasons.push(`${changed.length} file(s) changed`);
-
-  const authority_copies = findAuthorityCopies(destAll);
-  for (const name of Object.keys(authority_copies)) reasons.push(`more than one live ${name}`);
-  for (const [name, loc] of Object.entries(AUTHORITY_LOCATIONS))
-    if (!destAll.includes(`${prefix}/${loc}`)) reasons.push(`${name} missing at ${prefix}/${loc}`);
-
-  const secret_findings: string[] = [];
-  for (const p of destAll) {
-    let b: Uint8Array;
-    try {
-      b = readFileSync(join(o.dest, p));
-    } catch {
-      continue;
-    }
-    if (looksBinary(b)) continue;
-    const ids = scanSecrets(Buffer.from(b).toString("utf8"));
-    if (ids.length) secret_findings.push(`${p} [${ids.join(",")}]`);
-  }
-  if (secret_findings.length) reasons.push(`${secret_findings.length} file(s) with secret-pattern findings`);
-
-  const zone3_findings: string[] = [];
-  if (!o.zones) reasons.push("zones not provided");
-  else for (const p of destAll) if (classifyPath(join(o.dest, p), o.zones, o.dest) === "zone3") zone3_findings.push(p);
-  if (zone3_findings.length) reasons.push(`${zone3_findings.length} tracked path(s) in Zone 3`);
-
-  const history_preserved = historyPreserved(o.src, o.dest, prefix);
-  if (!history_preserved) reasons.push("history not preserved");
-
-  const validators: ValidatorResult[] = [];
-  if (!o.validators) reasons.push("validators not provided");
-  else {
-    const srcRoot = o.src;
-    const destRoot = join(o.dest, prefix);
-    for (const v of o.validators) {
-      const at = (root: string) => (v.cwd_rel ? join(root, v.cwd_rel) : root);
-      const b = run(v.cmd, at(srcRoot));
-      const a = run(v.cmd, at(destRoot));
-      const new_failures = diffValidatorOutput(b.out, a.out, srcRoot, destRoot);
-      const cmd = v.cmd.join(" ");
-      validators.push({ cmd, exit: a.code, new_failures });
-      if (new_failures.length) reasons.push(`validator "${cmd}" has new failures`);
-      else if (a.code !== 0 && b.code === 0) reasons.push(`validator "${cmd}" exits ${a.code} in dest but 0 in source`);
-    }
-  }
-
-  return {
-    source_commit: head.code === 0 ? head.out.trim() : "",
-    dest_prefix: prefix,
-    files: rows.filter((r) => r.status !== "extra").length,
-    ok: rows.filter((r) => r.status === "ok").length,
-    missing,
-    changed,
-    extra,
-    authority_copies,
-    secret_findings,
-    zone3_findings,
-    validators,
-    history_preserved,
-    unexpected: [],
-    source_changed: [],
-    pass: reasons.length === 0,
-    reasons,
-  };
+  if (!o.moveList) throw new Error("a move list is required: there is no full-tree mode");
+  return verifyMoveList({ ...o, src: resolve(o.src), dest: resolve(o.dest) }, o.moveList);
 }
 
 export function loadJson(path: string): unknown {
@@ -526,7 +413,6 @@ function verifyMoveList(o: VerifyOptions, list: MoveList): MigrationReport {
     secret_findings,
     zone3_findings,
     validators,
-    history_preserved: null,
     unexpected,
     source_changed,
     pass: reasons.length === 0,
@@ -570,7 +456,10 @@ export interface CopyPlan {
 }
 
 /** Dry-run plan. Reads source files only after the path passes the Zone and symlink checks. Writes nothing. */
-export function planMoveCopy(o: CopyOptions): CopyPlan {
+export function planMoveCopy(opts: CopyOptions): CopyPlan {
+  // Absolute paths first: a relative src would make the Zone 3 check compare against the wrong root.
+  const o: CopyOptions = { ...opts, src: resolve(opts.src), user: resolve(opts.user) };
+  if (isProtectedReal(o.user)) throw new Error(`refusing a protected root as the user root: ${o.user}`);
   const prefix = checkPrefix(o.prefix);
   // Fail closed: without zone rules nothing may be read.
   const zones = o.zones;
@@ -656,7 +545,8 @@ export function planMoveCopy(o: CopyOptions): CopyPlan {
  * refusal. Known limit: symlinks are detected with lstat per path component; Windows junctions are
  * not specially handled.
  */
-export function applyMoveCopy(o: CopyOptions): CopyPlan {
+export function applyMoveCopy(opts: CopyOptions): CopyPlan {
+  const o: CopyOptions = { ...opts, src: resolve(opts.src), user: resolve(opts.user) };
   if (!o.zones) throw new Error("zones are required: nothing is read without them");
   const plan = planMoveCopy(o);
   if (!plan.ok) throw new Error(`refusing to copy: ${plan.refusals.join("; ")}`);

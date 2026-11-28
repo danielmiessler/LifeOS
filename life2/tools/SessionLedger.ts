@@ -29,9 +29,8 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { loadProfile, type Profile } from "../lib/profile.ts";
+import { homeDir, isProtectedReal, loadProfile, type Profile } from "../lib/profile.ts";
 import { RENDERED_REL, planWrite, sha256, vaultPrefix, type WriteAction } from "../lib/render.ts";
 import { nextPrompt, renderBrief } from "../sessions/brief.ts";
 import { MACHINE_RE, buildEvidence, buildLedger, parseEvidence, type Evidence, type Ledger, type LedgerConfig } from "../sessions/ledger.ts";
@@ -60,7 +59,6 @@ export interface IO {
 
 class Usage extends Error {}
 
-const homeDir = (): string => process.env.HOME || process.env.USERPROFILE || homedir();
 
 export function defaultUser(): string {
   if (process.env.LIFE2_USER) return process.env.LIFE2_USER;
@@ -72,30 +70,9 @@ export function defaultProfile(userRoot: string): string {
   return process.env.LIFE2_PROFILE || join(userRoot, "CONFIG", "LIFE2", "profile.json");
 }
 
-/** The real path of the nearest existing ancestor plus the not-yet-existing tail. */
-function realish(path: string): string {
-  let cur = resolve(path);
-  const tail: string[] = [];
-  while (!existsSync(cur)) {
-    const up = dirname(cur);
-    if (up === cur) break;
-    tail.unshift(cur.slice(up.length + 1));
-    cur = up;
-  }
-  return join(realpathSync(cur), ...tail);
-}
-
 /** Refuse a user root inside ~/.claude or ~/.config/LIFEOS, which these tools never write to. */
 function assertWritable(userRoot: string): void {
-  const home = homeDir();
-  const forbidden = [join(home, ".claude"), join(home, ".config", "LIFEOS")].flatMap((p) => [p, realish(p)]);
-  for (const candidate of [resolve(userRoot), realish(userRoot)]) {
-    const low = candidate.replaceAll("\\", "/").toLowerCase();
-    for (const f of forbidden) {
-      const root = f.replaceAll("\\", "/").toLowerCase();
-      if (low === root || low.startsWith(root + "/")) throw new Error(`refusing to write under a protected root: ${userRoot}`);
-    }
-  }
+  if (isProtectedReal(userRoot, homeDir())) throw new Error(`refusing to write under a protected root: ${userRoot}`);
 }
 
 /** Atomic write of a generated file under the user root. Refuses links that lead outside it. */

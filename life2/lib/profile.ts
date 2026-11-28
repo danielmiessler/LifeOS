@@ -1,6 +1,6 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { posix } from "node:path";
+import { dirname, posix, resolve } from "node:path";
 
 export const FILL_IN = "[FILL-IN]";
 export const DEFAULT_VAULT_PREFIX = "VAULT";
@@ -73,11 +73,72 @@ function canon(path: string, home: string): string {
   return posix.normalize(flat).replace(/\/+$/, "").toLowerCase();
 }
 
-function isUnder(path: string, root: string): boolean {
-  return path === root || path.startsWith(root + "/");
+/** The home directory the tools treat as the user's: HOME, else USERPROFILE, else the OS answer. */
+export function homeDir(): string {
+  return process.env.HOME || process.env.USERPROFILE || homedir();
+}
+
+export function normPath(path: string): string {
+  return posix.normalize(path.trim().replace(/\\/g, "/")).replace(/(.)\/+$/, "$1");
+}
+
+const CASE_INSENSITIVE_HOST = process.platform === "darwin" || process.platform === "win32";
+
+/** Case-insensitive by default on darwin and win32, like the protected-root check. */
+export function isUnder(path: string, root: string, ci: boolean = CASE_INSENSITIVE_HOST): boolean {
+  let p = normPath(path);
+  let r = normPath(root);
+  if (ci) {
+    p = p.toLowerCase();
+    r = r.toLowerCase();
+  }
+  return p === r || p.startsWith(r + "/");
 }
 
 const PROTECTED_ROOTS = ["~/.claude", "~/.config/LIFEOS"];
+
+/** True when `path` is inside ~/.claude or ~/.config/LIFEOS of `home` (lexical; case-insensitive, either separator). */
+export function isProtectedPath(path: string, home: string): boolean {
+  const lower = normPath(path).toLowerCase();
+  return PROTECTED_ROOTS.some((p) => isUnder(lower, normPath(expandHome(p, home)).toLowerCase(), true));
+}
+
+/** The real path of the nearest existing ancestor plus the not-yet-existing tail. */
+function realish(path: string): string {
+  let cur = resolve(path);
+  const tail: string[] = [];
+  while (!existsSync(cur)) {
+    const up = dirname(cur);
+    if (up === cur) break;
+    tail.unshift(cur.slice(up.length + 1));
+    cur = up;
+  }
+  return [realpathSync(cur).replace(/\\/g, "/").replace(/\/$/, ""), ...tail].join("/");
+}
+
+/**
+ * The one protected-root check for every writing tool: true when `path`, as given (made absolute) or after symlinks
+ * are resolved, is inside ~/.claude or ~/.config/LIFEOS, or when either protected root's real location holds it.
+ */
+export function isProtectedReal(path: string, home: string = homeDir()): boolean {
+  const abs = resolve(path).replace(/\\/g, "/");
+  if (isProtectedPath(abs, home)) return true;
+  let real: string;
+  try {
+    real = realish(abs);
+  } catch {
+    return true; // cannot resolve it: fail closed
+  }
+  if (isProtectedPath(real, home)) return true;
+  return PROTECTED_ROOTS.some((p) => {
+    const root = expandHome(p, home);
+    try {
+      return isUnder(real, realish(root), true);
+    } catch {
+      return false;
+    }
+  });
+}
 
 export function validateProfile(raw: unknown, skillNames?: string[]): Profile {
   const issues: string[] = [];
@@ -145,7 +206,7 @@ export function validateProfile(raw: unknown, skillNames?: string[]): Profile {
     if (typeof v !== "string" || v === "") continue;
     const c = canon(v, home);
     for (const p of PROTECTED_ROOTS) {
-      if (isUnder(c, canon(p, home))) {
+      if (isUnder(c, canon(p, home), true)) {
         issues.push(`install.${k} must not be ${p}`);
         break;
       }
@@ -193,6 +254,7 @@ export function validateProfile(raw: unknown, skillNames?: string[]): Profile {
   const machines = section(raw, "machines", "machines");
   for (const [id, m] of Object.entries(machines)) {
     const path = `machines.${id}`;
+    if (!/^[A-Za-z0-9_-]+$/.test(id)) issues.push(`${path}: machine ids may use only letters, digits, "_" and "-"`);
     if (!isObj(m)) {
       issues.push(`${path} must be an object`);
       continue;

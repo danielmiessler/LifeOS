@@ -4,7 +4,6 @@
 // Dry run by default and always JSON. With --apply it executes the plan in order and stops at the first failing run step.
 // It never edits a shell rc file; the PATH line to add yourself is printed as `alias_hint`.
 import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 import {
   aliasHint,
@@ -20,7 +19,7 @@ import {
   type ServicePlan,
   type Step,
 } from "../lib/plan.ts";
-import { ProfileError, expandHome, loadProfile, selectMachine, type Machine, type Profile } from "../lib/profile.ts";
+import { ProfileError, expandHome, homeDir, isProtectedReal, loadProfile, selectMachine, type Machine, type Profile } from "../lib/profile.ts";
 
 export interface RunResult {
   exit: number;
@@ -196,7 +195,6 @@ export function applyProfile(opts: {
     return [realpathSync(cur).replace(/\\/g, "/").replace(/\/$/, ""), ...tail].join("/");
   };
   const realRoots = [real(configRoot), real(dataHome)];
-  const realProtected = ["~/.claude", "~/.config/LIFEOS"].map((x) => real(expandHome(x, env.home)));
 
   /**
    * Every concrete write, copy and move target must resolve (through symlinks) to a place under the real config
@@ -209,7 +207,7 @@ export function applyProfile(opts: {
     if (!lexical) throw new Error(`refusing to write outside the config root and data home: ${abs}`);
     const r = real(abs, followLast);
     const inside = realRoots.some((root) => isUnder(r, root, ci));
-    const protectedHit = realProtected.some((root) => isUnder(r, root, ci)) || isProtectedPath(r, env.home);
+    const protectedHit = isProtectedReal(r, env.home);
     if (!inside || protectedHit) throw new Error(`refusing ${abs}: it resolves to ${r}, outside the config root and data home or inside a protected root`);
     return abs;
   };
@@ -440,7 +438,7 @@ function main(argv: string[]): number {
     return 2;
   }
   const repoRoot = resolve(import.meta.dir, "..", "..");
-  const home = process.env.HOME || process.env.USERPROFILE || homedir();
+  const home = homeDir();
   const skillsDir = `${repoRoot}/LifeOS/install/skills`;
   try {
     const profile = loadProfile(profilePath, existsSync(skillsDir) ? readdirSync(skillsDir) : undefined);

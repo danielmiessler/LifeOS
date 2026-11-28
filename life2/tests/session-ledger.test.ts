@@ -411,6 +411,14 @@ describe("installed layout and the SessionEnd hook", () => {
     expect(hook(join(root, "SessionReceipt.hook.ts")).exitCode).toBe(0);
     expect(readFileSync(join(user, "STATE", "life2-sessions.log"), "utf8")).toContain("SessionLedger.ts not found");
   });
+  test("with no config root set the hook never writes its log under ~/.claude", () => {
+    const root = install(null);
+    const e = env();
+    delete e.LIFE2_USER;
+    delete e.CLAUDE_CONFIG_DIR;
+    expect(hook(join(root, "SessionReceipt.hook.ts"), e).exitCode).toBe(0);
+    expect(existsSync(join(home, ".claude"))).toBe(false);
+  });
   test("a hook that does not know its machine logs and exits 0", () => {
     const root = install(null);
     expect(hook(join(root, "SessionReceipt.hook.ts")).exitCode).toBe(0);
