@@ -1,0 +1,130 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync, readdirSync, existsSync } from "node:fs";
+import { join } from "node:path";
+import {
+  FILL_IN,
+  ProfileError,
+  expandHome,
+  loadProfile,
+  selectMachine,
+  validateProfile,
+} from "../lib/profile";
+
+const root = join(import.meta.dir, "..", "..");
+const examplePath = join(root, "life2/profile/example.profile.json");
+const skillsDir = join(root, "LifeOS/install/skills");
+const skillNames = readdirSync(skillsDir).filter((n) => existsSync(join(skillsDir, n, "SKILL.md")));
+const example = () => JSON.parse(readFileSync(examplePath, "utf8"));
+
+function issuesOf(raw: unknown, names?: string[]): string[] {
+  try {
+    validateProfile(raw, names);
+  } catch (e) {
+    if (e instanceof ProfileError) return e.issues;
+    throw e;
+  }
+  return [];
+}
+
+describe("profile", () => {
+  test("accepts the example profile", () => {
+    expect(validateProfile(example(), skillNames).schema).toBe(1);
+    expect(loadProfile(examplePath, skillNames).principal.name).toBe("Principal");
+  });
+
+  test("reports every issue at once", () => {
+    const p = example();
+    delete p.principal.timezone;
+    p.install.automode = true;
+    const issues = issuesOf(p);
+    expect(issues).toContain("principal.timezone is required");
+    expect(issues).toContain("install.automode must be false");
+  });
+
+  test("rejects non-objects and wrong schema", () => {
+    expect(issuesOf(null)).toContain("profile must be an object");
+    const p = example();
+    p.schema = 2;
+    expect(issuesOf(p)).toContain("schema must be 1");
+  });
+
+  test("rejects unknown skill names", () => {
+    const p = example();
+    p.skills.disable.NoSuchSkill = "why";
+    expect(issuesOf(p, skillNames)).toContain("skills.disable.NoSuchSkill is not a shipped skill");
+    expect(issuesOf(p)).toEqual([]);
+  });
+
+  test("refuses to disable core skills", () => {
+    for (const core of ["LifeOS", "LifeOSHooks"]) {
+      const p = example();
+      p.skills.disable[core] = "why";
+      expect(issuesOf(p, skillNames)).toContain(
+        `skills.disable.${core} is required and cannot be disabled`,
+      );
+      expect(issuesOf(p)).toContain(`skills.disable.${core} is required and cannot be disabled`);
+    }
+  });
+
+  test("selectMachine names the unfinished field", () => {
+    const p = example();
+    p.machines.mac = { os: "darwin", records_roots: [FILL_IN] };
+    const prof = validateProfile(p);
+    expect(() => selectMachine(prof, "mac")).toThrow("machines.mac.records_roots[0] is [FILL-IN]");
+    expect(() => selectMachine(prof, "nope")).toThrow("unknown machine");
+    expect(selectMachine(prof, "example").os).toBe("darwin");
+  });
+
+  test("refuses protected roots", () => {
+    const p = example();
+    p.install.config_root = "~/.claude";
+    p.install.data_home = "~/.config/LIFEOS";
+    const issues = issuesOf(p);
+    expect(issues).toContain("install.config_root must not be ~/.claude");
+    expect(issues).toContain("install.data_home must not be ~/.config/LIFEOS");
+  });
+
+  test("refuses protected roots in every spelling", () => {
+    for (const v of ["~/.claude/", "$HOME/.claude", "${HOME}/.claude", "~/./.claude", "~/x/../.claude", "~/.claude/hooks"]) {
+      const p = example();
+      p.install.config_root = v;
+      expect(issuesOf(p)).toContain("install.config_root must not be ~/.claude");
+    }
+    const ok = example();
+    ok.install.config_root = "~/.claude-other";
+    expect(issuesOf(ok)).toEqual([]);
+  });
+
+  test("expandHome", () => {
+    expect(expandHome("~/x", "/h")).toBe("/h/x");
+    expect(expandHome("$HOME/x", "/h")).toBe("/h/x");
+    expect(expandHome("/abs", "/h")).toBe("/abs");
+  });
+
+  test("example profile holds only placeholders", () => {
+    const allowed = new Set<string>([
+      "Principal", "Assistant", "UTC", "USD", "94bd8f2", "8.761.0", "main", "life2",
+      "agentsview", "http://127.0.0.1:8080", "darwin",
+      "statusline", "agents", "commands", "workflows",
+      "com.lifeos.conduit", "com.lifeos.modelsync",
+      ".env", "credentials.json", "id_rsa", "id_ed25519", ".netrc", "_key", ".pem", ".env.example",
+      ...skillNames,
+    ]);
+    const keys = new Set<string>(["example"]);
+    const pat = /^\[FILL-IN\]$|^~\/|^\/path\/to\/|^https:\/\/github\.com\/OWNER\//;
+    const bad: string[] = [];
+    const walk = (v: unknown, path: string) => {
+      if (typeof v === "string") {
+        if (!allowed.has(v) && !pat.test(v)) bad.push(`${path}=${v}`);
+      } else if (Array.isArray(v)) v.forEach((x, i) => walk(x, `${path}[${i}]`));
+      else if (v && typeof v === "object")
+        for (const [k, x] of Object.entries(v)) {
+          if (path === "machines" && !keys.has(k)) bad.push(`${path}.${k}`);
+          if (path === "skills.disable" && !allowed.has(k)) bad.push(`${path}.${k}`);
+          walk(x, path ? `${path}.${k}` : k);
+        }
+    };
+    walk(example(), "");
+    expect(bad).toEqual([]);
+  });
+});
