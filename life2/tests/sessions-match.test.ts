@@ -86,7 +86,7 @@ describe("VM mount prefixes", () => {
   const o = { lifeRoots: [ROOT], mountNames: ["userroot"], systemDirs: ["notes"] };
   const w = mk("proj-w", [ROOT + "/PROJECTS/proj-w"]);
   test("$HOME/mnt/<name> and /sessions/<id>/mnt/<name> map to the tree root", () => {
-    for (const cwd of ["$HOME/mnt/UserRoot/PROJECTS/proj-w/sub", "/sessions/abc-def/mnt/userroot/PROJECTS/proj-w", "~/mnt/userroot/PROJECTS/proj-w", "/home/someone/mnt/userroot/PROJECTS/proj-w"])
+    for (const cwd of ["$HOME/mnt/UserRoot/PROJECTS/proj-w/sub", "/sessions/abc-def/mnt/userroot/PROJECTS/proj-w", "~/mnt/userroot/PROJECTS/proj-w", "/root/mnt/userroot/PROJECTS/proj-w"])
       expect(matchSession(row({ cwd }), [w], o)).toMatchObject({ project: "proj-w", rule: "cwd" });
     expect(matchSession(row({ cwd: "$HOME/mnt/userroot" }), [w], o).project).toBe("System");
     expect(matchSession(row({ cwd: "$HOME/mnt/userroot/notes/x" }), [w], o).project).toBe("System");

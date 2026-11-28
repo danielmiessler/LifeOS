@@ -277,7 +277,7 @@
       "id": "m22",
       "agent": "claude",
       "title": "",
-      "cwd": "/home/someone/mnt/userroot/notes/x",
+      "cwd": "/root/mnt/userroot/notes/x",
       "touched_paths": [],
       "written_paths": [],
       "milestone_ids_seen": [],
