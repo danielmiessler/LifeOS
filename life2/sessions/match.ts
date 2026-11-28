@@ -1,6 +1,6 @@
 /**
  * Session to project matching. Deterministic, no model.
- * Precedence, first rule wins: cwd, touched paths, written paths, keyword, then
+ * Precedence, first rule wins: agentsview-rule (the session's project is a known slug), cwd, touched paths, written paths, keyword, then
  * System or Unassigned. Port of the reference implementation's matcher.
  *
  * Known differences from the reference (accepted, the session source is content-free):
@@ -9,10 +9,10 @@
  *    project's ladder, are confirmed.
  */
 import type { Project } from "./projects.ts";
-import { SYSTEM, UNASSIGNED } from "./projects.ts";
+import { normalizeName, SYSTEM, UNASSIGNED } from "./projects.ts";
 import type { SessionRow } from "./source.ts";
 
-export type MatchRule = "cwd" | "touched" | "written" | "keyword" | "system" | "none";
+export type MatchRule = "agentsview-rule" | "cwd" | "touched" | "written" | "keyword" | "system" | "none";
 
 export interface MatchResult {
   project: string;
@@ -117,6 +117,18 @@ function writtenRule(s: SessionRow, slugs: string[], lifeRoots: string[], mount:
   return leaders.length === 1 ? leaders[0]! : null;
 }
 
+export interface SlugCollision {
+  normalised: string;
+  slugs: string[];
+}
+
+/** Slugs that agentsview's name normalisation makes identical (`a-b`, `a_b`). Such a project value is ambiguous. */
+export function slugCollisions(projects: Project[]): SlugCollision[] {
+  const by = new Map<string, string[]>();
+  for (const p of projects) by.set(normalizeName(p.slug), [...(by.get(normalizeName(p.slug)) ?? []), p.slug]);
+  return [...by].filter(([, slugs]) => slugs.length > 1).map(([normalised, slugs]) => ({ normalised, slugs }));
+}
+
 export function matchSession(s: SessionRow, projects: Project[], opts: MatchOptions): MatchResult {
   const mount: Mount = { names: opts.mountNames ?? [], root: normPath(opts.lifeRoots[0] ?? "") };
   const done = (project: string, rule: MatchRule): MatchResult => {
@@ -128,6 +140,11 @@ export function matchSession(s: SessionRow, projects: Project[], opts: MatchOpti
       milestones_confirmed: found ? (s.milestone_ids_seen ?? []).filter((i) => own.has(i)) : [],
     };
   };
+  const ruled = normalizeName(s.project ?? "");
+  if (ruled !== "") {
+    const hits = projects.filter((p) => normalizeName(p.slug) === ruled);
+    if (hits.length === 1) return done(hits[0]!.slug, "agentsview-rule");
+  }
   const index: Index = projects.flatMap((p) => p.work_paths.map((wp): [string, string] => [p.slug, normPath(wp, mount)]));
 
   const cwd = s.cwd ? normPath(s.cwd, mount) : "";

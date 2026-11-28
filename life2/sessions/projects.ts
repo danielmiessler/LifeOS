@@ -10,6 +10,12 @@ import { join } from "node:path";
 
 export const STATUSES = ["todo", "doing", "done", "blocked", "dropped"] as const;
 export const KNOWN_AGENTS = ["Claude Code", "Claude.ai", "ChatGPT", "Codex", "Antigravity", "Hermes", "Operator"] as const;
+/**
+ * agentsview stores a project name as parser.NormalizeName(project): every "-" becomes "_"
+ * (internal/parser/project.go). Slugs and exported project values are compared in that form.
+ */
+export const normalizeName = (s: string): string => s.replaceAll("-", "_");
+
 export const SYSTEM = "System";
 export const UNASSIGNED = "Unassigned";
 

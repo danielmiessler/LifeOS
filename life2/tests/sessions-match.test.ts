@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { matchSession } from "../sessions/match.ts";
+import { matchSession, slugCollisions } from "../sessions/match.ts";
 import { parseProject, type Project } from "../sessions/projects.ts";
 import type { SessionRow } from "../sessions/source.ts";
 
@@ -146,5 +146,43 @@ describe("milestones", () => {
   test("a project with no table links no milestone", () => {
     const f = mk("proj-f", ["c:/work/f"], [], "[FILL-IN: milestone ladder]\n");
     expect(matchSession(row({ cwd: "c:/work/f", milestone_ids_seen: ["M-AA-01"] }), [f], opts).milestones_confirmed).toEqual([]);
+  });
+});
+
+describe("agentsview-rule is the first rule", () => {
+  const alpha = mk("alpha", ["C:/Work/Alpha"]);
+  const beta = mk("beta", ["C:/Work/Beta"]);
+  const hyph = mk("my-proj", ["C:/Work/Hyph"], ["zeta"]);
+
+  test("wins over a conflicting cwd match", () => {
+    const r = matchSession(row({ project: "beta", cwd: "C:/Work/Alpha/src" }), [alpha, beta], opts);
+    expect(r).toEqual({ project: "beta", rule: "agentsview-rule", milestones_confirmed: [] });
+  });
+  test("a hyphenated slug is matched from the underscored export value and returns the real slug", () => {
+    const r = matchSession(row({ project: "my_proj", cwd: "C:/Work/Alpha" }), [alpha, hyph], opts);
+    expect(r.project).toBe("my-proj");
+    expect(r.rule).toBe("agentsview-rule");
+  });
+  test("confirms milestones from the matched project's ladder", () => {
+    const r = matchSession(row({ project: "alpha", milestone_ids_seen: ["M-AA-01", "M-ZZ-09"] }), [alpha], opts);
+    expect(r.milestones_confirmed).toEqual(["M-AA-01"]);
+  });
+  test("colliding slugs are ambiguous and fall through", () => {
+    const ab = mk("a-b", ["C:/Work/AB"]);
+    const a_b = mk("a_b", ["C:/Work/A_B"]);
+    const r = matchSession(row({ project: "a_b", cwd: "C:/Work/AB/x" }), [ab, a_b], opts);
+    expect(r).toEqual({ project: "a-b", rule: "cwd", milestones_confirmed: [] });
+  });
+  test("slugCollisions lists the normalised value and its slugs", () => {
+    expect(slugCollisions([mk("a-b"), mk("a_b"), mk("c")])).toEqual([{ normalised: "a_b", slugs: ["a-b", "a_b"] }]);
+    expect(slugCollisions([mk("alpha"), mk("beta")])).toEqual([]);
+  });
+  test("an unknown project falls through to the existing rules", () => {
+    const r = matchSession(row({ project: "inferred_dir", cwd: "C:/Work/Alpha/src" }), [alpha, beta], opts);
+    expect(r.rule).toBe("cwd");
+    expect(r.project).toBe("alpha");
+  });
+  test("an empty project falls through to Unassigned", () => {
+    expect(matchSession(row({ project: "" }), [alpha], opts).rule).toBe("none");
   });
 });

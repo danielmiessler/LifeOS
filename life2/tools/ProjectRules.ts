@@ -13,6 +13,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { loadProfile, selectMachine } from "../lib/profile.ts";
+import { normalizeName } from "../sessions/projects.ts";
 import { rulesFromProjects } from "../sessions/rules.ts";
 import { defaultProfile, defaultUser } from "./SessionLedger.ts";
 
@@ -38,12 +39,6 @@ const LIST_PATH = "/api/v1/data/project-rules";
 const MAPPINGS_PATH = "/api/v1/settings/worktree-mappings";
 const LAYOUT = "explicit";
 
-/**
- * agentsview stores a rule's project as parser.NormalizeName(project): every "-" becomes "_"
- * (internal/db/worktree_mappings.go normalizeWorktreeMapping, internal/parser/project.go:185). Slugs are compared in
- * that form, so a hyphenated slug is recognised as Life2's own rule and the export's `project` is its underscored form.
- */
-const normalizeName = (s: string): string => s.replaceAll("-", "_");
 
 type Json = Record<string, unknown>;
 const isObj = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
