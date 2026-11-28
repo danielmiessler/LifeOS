@@ -33,7 +33,7 @@ export type Step = { id: string; describe: string } & (
   /** Without `files`, copies one file (or, for a directory, the whole tree). With `files`, copies each listed pair. */
   | { kind: "copy"; from: string; to: string; files?: CopyFile[] }
   | { kind: "move"; from: string; to: string; optional?: boolean }
-  | { kind: "settings"; patch: "zoneguard" | "statusline-weather-off" }
+  | { kind: "settings"; patch: "zoneguard" | "session-end" | "statusline-weather-off" }
   /** Resolved during execution, once the upstream prompt exists. `target` is a generated file or the manifest. */
   | { kind: "render"; target: "generated" | "manifest"; relPath: string }
 );
@@ -46,11 +46,23 @@ export interface PlanResult {
   dataHome: string;
 }
 
-/** Files the hook layer needs on disk. Extend this list when the hook gains modules (sessions/, tools/). */
+/**
+ * Files the hook layer needs on disk, as `<repo>/life2/<from>` to `<configRoot>/hooks/life2/<to>`. Modules under
+ * sessions/ and tools/ import ../lib and ../sessions, and the hooks locate tools/ at run time, so the same
+ * relative imports resolve in the repository and in the installed layout.
+ */
 export const HOOK_FILES: CopyFile[] = [
   { from: "hooks/ZoneGuard.hook.ts", to: "ZoneGuard.hook.ts", mode: 0o755 },
+  { from: "hooks/SessionReceipt.hook.ts", to: "SessionReceipt.hook.ts", mode: 0o755 },
   { from: "lib/zones.ts", to: "lib/zones.ts" },
   { from: "lib/profile.ts", to: "lib/profile.ts" },
+  { from: "sessions/flags.ts", to: "sessions/flags.ts" },
+  { from: "sessions/match.ts", to: "sessions/match.ts" },
+  { from: "sessions/page.ts", to: "sessions/page.ts" },
+  { from: "sessions/projects.ts", to: "sessions/projects.ts" },
+  { from: "sessions/receipts.ts", to: "sessions/receipts.ts" },
+  { from: "sessions/source.ts", to: "sessions/source.ts" },
+  { from: "tools/SessionLedger.ts", to: "tools/SessionLedger.ts", mode: 0o755 },
 ];
 
 export const ZONEGUARD_MATCHER = "Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Bash";
@@ -228,6 +240,30 @@ export function mergeZoneGuard(
   return { settings: out, changed: true };
 }
 
+/**
+ * Adds the SessionReceipt SessionEnd entry once. Upstream registers its own SessionEnd hooks as entries without a
+ * matcher, and marks background hooks `"async": true`; this entry has the same shape. Existing entries are kept in
+ * order; the input is not modified.
+ */
+export function mergeSessionEnd(
+  settings: Record<string, unknown>,
+  configRoot: string,
+): { settings: Record<string, unknown>; changed: boolean } {
+  const out = structuredClone(settings);
+  const command = `${configRoot}/hooks/life2/SessionReceipt.hook.ts`;
+  if (out.hooks === undefined) out.hooks = {};
+  if (!isObj(out.hooks)) throw new Error("settings.hooks must be an object");
+  if (out.hooks.SessionEnd === undefined) out.hooks.SessionEnd = [];
+  if (!Array.isArray(out.hooks.SessionEnd)) throw new Error("settings.hooks.SessionEnd must be an array");
+  const end = out.hooks.SessionEnd as unknown[];
+  const present = end.some(
+    (e) => isObj(e) && Array.isArray(e.hooks) && e.hooks.some((h) => isObj(h) && h.command === command),
+  );
+  if (present) return { settings: out, changed: false };
+  end.push({ hooks: [{ type: "command", command, timeout: 30, async: true }] });
+  return { settings: out, changed: true };
+}
+
 /** Sets preferences.statusline.weather = false. Idempotent; the input is not modified. */
 export function mergeWeatherOff(settings: Record<string, unknown>): { settings: Record<string, unknown>; changed: boolean } {
   const out = structuredClone(settings);
@@ -342,7 +378,7 @@ export function buildPlanDetailed(
 
   steps.push({
     id: "hook-files",
-    describe: "copy ZoneGuard and the zone library into hooks/life2 of the config root",
+    describe: "copy ZoneGuard, the session receipt hook, the session modules and the ledger tool into hooks/life2 of the config root",
     kind: "copy",
     from: `${env.repoRoot}/life2`,
     to: `${configRoot}/hooks/life2`,
@@ -350,6 +386,12 @@ export function buildPlanDetailed(
   });
 
   steps.push({ id: "settings:zoneguard", describe: "register the ZoneGuard PreToolUse hook in settings.json", kind: "settings", patch: "zoneguard" });
+  steps.push({
+    id: "settings:session-end",
+    describe: "register the SessionReceipt SessionEnd hook (async, 30 second timeout) in settings.json",
+    kind: "settings",
+    patch: "session-end",
+  });
   if (!p.install.statusline_weather) {
     steps.push({
       id: "settings:statusline-weather-off",

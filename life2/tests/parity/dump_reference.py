@@ -4,15 +4,18 @@
 Usage: dump_reference.py --reference <dir> --fixtures <dir> --out <dir>
 
 Imports the reference modules from --reference, runs project parsing, session
-matching and overlap flags over the synthetic fixtures in --fixtures, and writes
+matching, overlap flags and receipts over the synthetic fixtures in --fixtures, and writes
 JSON shaped like the TypeScript interfaces into --out. Reads nothing outside
 --reference and --fixtures. Never writes into --reference.
 """
 import argparse
+import base64
 import inspect
 import json
 import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -23,9 +26,9 @@ TOOL_OF_AGENT = {"claude": "claude_code", "codex": "codex", "antigravity": "anti
 
 def load_reference(ref):
     sys.path.insert(0, str(ref))
-    import config, matching, overlap, projects  # noqa: E401
+    import config, matching, overlap, projects, receipts  # noqa: E401
     from model import Session
-    return config, matching, overlap, projects, Session
+    return config, matching, overlap, projects, Session, receipts
 
 
 def project_json(p, fm):
@@ -88,7 +91,7 @@ def main():
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     ref, fx, out = Path(a.reference).resolve(), Path(a.fixtures).resolve(), Path(a.out)
-    config, matching, overlap, projects, Session = load_reference(ref)
+    config, matching, overlap, projects, Session, receipts = load_reference(ref)
     out.mkdir(parents=True, exist_ok=True)
 
     def write(name, data):
@@ -161,6 +164,77 @@ def main():
         flags[slug] = [{"project": f["project"], "kind": f["type"], "detail": f["message"]}
                        for f in overlap.project_flags(p, sessions)]
     write("flags.json", {"today": fspec["today"], "cfg": cfg, "flags": flags})
+
+    # Receipts: every fixture receipt runs parse, validate, preview and apply against a fresh temp copy of
+    # the fixture projects. The reference keeps projects in another folder name, so names are translated back.
+    write("receipts.json", dump_receipts(receipts, fx))
+
+
+def receipt_project_dir(receipts):
+    """Name of the folder the reference receipts keep project folders in, read from its locator."""
+    m = re.search(r'os\.path\.join\(str\(vault_root\), "([^"/]+)"\)', inspect.getsource(receipts._locate))
+    if not m:
+        sys.exit("cannot find the reference receipts project folder name")
+    return m.group(1)
+
+
+def dump_receipts(receipts, fx):
+    theirs = receipt_project_dir(receipts)
+    cases = json.loads((fx / "receipts.json").read_text(encoding="utf-8"))
+    pristine = Path(tempfile.mkdtemp(prefix="life2-receipts-"))
+    try:
+        for path in sorted(fx.glob("*.md")):
+            dest = pristine / theirs / path.stem
+            dest.mkdir(parents=True)
+            shutil.copyfile(path, dest / "PROJECT.md")
+
+        def tr(x):
+            return x.replace(theirs, "PROJECTS") if isinstance(x, str) else x
+
+        out = []
+        for case in cases:
+            vault = Path(tempfile.mkdtemp(prefix="life2-receipt-vault-"))
+            try:
+                shutil.copytree(pristine / theirs, vault / theirs)
+                text, today = case["text"], case["today"]
+                parsed = receipts.parse(text)
+                v = receipts.validate(vault, parsed, today)
+                prev = receipts.preview(vault, text, today)
+                rec = dict(v["receipt"]) if v["receipt"] else None
+                if rec is not None and rec["status"] is None:
+                    rec["status"] = ""
+                row = {
+                    "name": case["name"],
+                    "fields": parsed["fields"],
+                    "parse_errors": parsed["errors"],
+                    "errors": [tr(e) for e in v["errors"]],
+                    "warnings": [tr(w) for w in v["warnings"]],
+                    "receipt": rec,
+                    "preview_ok": prev["ok"],
+                    "base_sha256": prev["base_sha256"],
+                    "already_applied": prev["already_applied"],
+                }
+                slug = parsed["fields"].get("project", "")
+                target = vault / theirs / slug / "PROJECT.md" if re.fullmatch(r"[A-Za-z0-9_-]+", slug) else None
+                row["bytes_b64"] = None
+                if prev["base_sha256"]:
+                    res = receipts.apply(vault, text, prev["base_sha256"], today)
+                    row["apply"] = {"ok": res["ok"], "applied": res["applied"], "errors": [tr(e) for e in res["errors"]]}
+                    row["bytes_b64"] = base64.b64encode(target.read_bytes()).decode("ascii")
+                    row["new_sha256"] = res["new_sha256"]
+                    if case.get("twice"):
+                        again = receipts.apply(vault, text, row["new_sha256"], today)
+                        row["again"] = {"ok": again["ok"], "applied": again["applied"], "errors": [tr(e) for e in again["errors"]]}
+                        row["again_bytes_b64"] = base64.b64encode(target.read_bytes()).decode("ascii")
+                else:
+                    res = receipts.apply(vault, text, "0" * 64, today)
+                    row["apply"] = {"ok": res["ok"], "applied": res["applied"], "errors": [tr(e) for e in res["errors"]]}
+                out.append(row)
+            finally:
+                shutil.rmtree(vault, ignore_errors=True)
+        return out
+    finally:
+        shutil.rmtree(pristine, ignore_errors=True)
 
 
 if __name__ == "__main__":

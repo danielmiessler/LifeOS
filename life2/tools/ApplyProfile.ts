@@ -12,6 +12,7 @@ import {
   generatedSteps,
   isProtectedPath,
   isUnder,
+  mergeSessionEnd,
   mergeWeatherOff,
   mergeZoneGuard,
   type Env,
@@ -147,8 +148,12 @@ export function applyProfile(opts: {
 
   const settingsPath = `${configRoot}/settings.json`;
   const settingsSteps = plan.steps.filter((s) => s.kind === "settings");
-  const patch = (settings: Record<string, unknown>, which: "zoneguard" | "statusline-weather-off") =>
-    which === "zoneguard" ? mergeZoneGuard(settings, configRoot) : mergeWeatherOff(settings);
+  const patch = (settings: Record<string, unknown>, which: "zoneguard" | "session-end" | "statusline-weather-off") =>
+    which === "zoneguard"
+      ? mergeZoneGuard(settings, configRoot)
+      : which === "session-end"
+        ? mergeSessionEnd(settings, configRoot)
+        : mergeWeatherOff(settings);
   const loadSettings = (): Record<string, unknown> => {
     const text = readOrNull(settingsPath);
     if (text === null) return {};

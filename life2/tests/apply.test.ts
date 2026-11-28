@@ -119,6 +119,9 @@ describe("apply", () => {
     expect(pre[0].hooks[0].command).toBe("/u/up.ts");
     expect(pre.filter((e: any) => e.hooks[0].command === `${cfg}/hooks/life2/ZoneGuard.hook.ts`)).toHaveLength(1);
     expect(settings.preferences.statusline.weather).toBe(false);
+    const end = settings.hooks.SessionEnd;
+    expect(end.filter((e: any) => e.hooks[0].command === `${cfg}/hooks/life2/SessionReceipt.hook.ts`)).toHaveLength(1);
+    expect(end.at(-1).hooks[0]).toEqual({ type: "command", command: `${cfg}/hooks/life2/SessionReceipt.hook.ts`, timeout: 30, async: true });
 
     const retired = `${cfg}/.retired-life2-20260101-120000/skills`;
     expect(existsSync(`${retired}/Alpha/SKILL.md`)).toBe(true);
@@ -130,7 +133,15 @@ describe("apply", () => {
     expect(statSync(launcher).mode & 0o111).toBeGreaterThan(0);
     expect(readFileSync(launcher, "utf8").startsWith("#!/bin/sh\n")).toBe(true);
 
-    for (const f of ["hooks/life2/ZoneGuard.hook.ts", "hooks/life2/lib/zones.ts", "hooks/life2/lib/profile.ts"])
+    for (const f of [
+      "hooks/life2/ZoneGuard.hook.ts",
+      "hooks/life2/SessionReceipt.hook.ts",
+      "hooks/life2/lib/zones.ts",
+      "hooks/life2/lib/profile.ts",
+      "hooks/life2/sessions/receipts.ts",
+      "hooks/life2/sessions/page.ts",
+      "hooks/life2/tools/SessionLedger.ts",
+    ])
       expect(existsSync(`${cfg}/${f}`)).toBe(true);
     expect(statSync(`${cfg}/hooks/life2/ZoneGuard.hook.ts`).mode & 0o111).toBeGreaterThan(0);
 
@@ -163,6 +174,9 @@ describe("apply", () => {
     expect(listing(home)).toEqual(before);
     expect(readFileSync(`${cfg}/settings.json`, "utf8")).toBe(bytes);
     expect(r.steps.find((s) => s.id === "settings:zoneguard")?.status).toBe("unchanged");
+    expect(r.steps.find((s) => s.id === "settings:session-end")?.status).toBe("unchanged");
+    const end = JSON.parse(readFileSync(`${cfg}/settings.json`, "utf8")).hooks.SessionEnd;
+    expect(end.filter((e: any) => e.hooks.some((h: any) => h.command.endsWith("SessionReceipt.hook.ts")))).toHaveLength(1);
     expect(r.steps.find((s) => s.id === "retire:Alpha")?.status).toBe("skipped");
   });
 

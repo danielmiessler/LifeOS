@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { isUnder, buildPlan, buildPlanDetailed, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { HOOK_FILES, isUnder, buildPlan, buildPlanDetailed, mergeSessionEnd, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
 import { ProfileError, type Machine, type Profile } from "../lib/profile.ts";
 import { planWrite, renderGenerated, sha256 } from "../lib/render.ts";
 
@@ -60,6 +62,7 @@ describe("buildPlan", () => {
       "rendered-manifest",
       "hook-files",
       "settings:zoneguard",
+      "settings:session-end",
       "settings:statusline-weather-off",
       "retire:Alpha",
       "retire:Beta",
@@ -123,15 +126,43 @@ describe("buildPlan", () => {
     });
   });
 
-  test("hook-files copies ZoneGuard, zones.ts and profile.ts", () => {
+  test("hook-files copies the hooks, the libraries, the session modules and the ledger tool", () => {
     const s = steps.find((x) => x.id === "hook-files")!;
     expect(s).toMatchObject({ kind: "copy", from: "/src/repo/life2", to: `${CFG}/hooks/life2` });
     if (s.kind !== "copy") throw new Error();
     expect(s.files!.map((f) => `${f.from}>${f.to}`)).toEqual([
       "hooks/ZoneGuard.hook.ts>ZoneGuard.hook.ts",
+      "hooks/SessionReceipt.hook.ts>SessionReceipt.hook.ts",
       "lib/zones.ts>lib/zones.ts",
       "lib/profile.ts>lib/profile.ts",
+      "sessions/flags.ts>sessions/flags.ts",
+      "sessions/match.ts>sessions/match.ts",
+      "sessions/page.ts>sessions/page.ts",
+      "sessions/projects.ts>sessions/projects.ts",
+      "sessions/receipts.ts>sessions/receipts.ts",
+      "sessions/source.ts>sessions/source.ts",
+      "tools/SessionLedger.ts>tools/SessionLedger.ts",
     ]);
+    for (const name of ["ZoneGuard.hook.ts", "SessionReceipt.hook.ts", "tools/SessionLedger.ts"])
+      expect(s.files!.find((f) => f.to === name)!.mode).toBe(0o755);
+  });
+
+  test("every relative import of an installed module resolves inside the installed layout", () => {
+    const installed = new Set(HOOK_FILES.map((f) => f.to));
+    const REPO = join(import.meta.dir, "..");
+    for (const f of HOOK_FILES) {
+      const src = readFileSync(join(REPO, f.from), "utf8");
+      for (const m of src.matchAll(/(?:from\s+|import\()\s*["'](\.{1,2}\/[^"']+)["']/g)) {
+        const target = join(dirname(f.to), m[1]!).replaceAll("\\", "/");
+        expect(installed.has(target)).toBe(true);
+      }
+    }
+  });
+
+  test("SessionReceipt.hook.ts has no static import of ./lib or ../lib", () => {
+    const src = readFileSync(join(import.meta.dir, "..", "hooks", "SessionReceipt.hook.ts"), "utf8");
+    expect(src).not.toMatch(/from\s+["']\.{1,2}\/lib/);
+    expect(src).not.toMatch(/from\s+["']\.{1,2}\/(sessions|tools)/);
   });
 
   test("launcher mirrors upstream's launch path with absolute quoted paths", () => {
@@ -264,6 +295,40 @@ describe("mergeZoneGuard", () => {
     const a = mergeWeatherOff({ preferences: { temperatureUnit: "celsius" } });
     expect(a).toEqual({ settings: { preferences: { temperatureUnit: "celsius", statusline: { weather: false } } }, changed: true });
     expect(mergeWeatherOff(a.settings).changed).toBe(false);
+  });
+});
+
+describe("mergeSessionEnd", () => {
+  const upstream = { hooks: [{ type: "command", command: "/x/a.ts" }, { type: "command", command: "/x/b.ts" }] };
+  const base = { theme: "dark", hooks: { SessionEnd: [upstream], Stop: [{ hooks: [] }] } };
+  const entry = { hooks: [{ type: "command", command: `${CFG}/hooks/life2/SessionReceipt.hook.ts`, timeout: 30, async: true }] };
+
+  test("adds one async entry with a 30 second timeout and no matcher, keeping upstream order", () => {
+    const snapshot = JSON.stringify(base);
+    const r = mergeSessionEnd(base, CFG);
+    expect(r.changed).toBe(true);
+    expect(JSON.stringify(base)).toBe(snapshot);
+    const end = (r.settings.hooks as any).SessionEnd;
+    expect(end).toHaveLength(2);
+    expect(end[0]).toEqual(upstream);
+    expect(end[1]).toEqual(entry);
+    expect(end[1]).not.toHaveProperty("matcher");
+    expect((r.settings.hooks as any).Stop).toEqual(base.hooks.Stop);
+  });
+
+  test("twice gives changed:false and one entry", () => {
+    const once = mergeSessionEnd(base, CFG).settings;
+    const twice = mergeSessionEnd(once, CFG);
+    expect(twice.changed).toBe(false);
+    expect((twice.settings.hooks as any).SessionEnd).toHaveLength(2);
+  });
+
+  test("works on empty settings and leaves ZoneGuard's PreToolUse alone", () => {
+    const withGuard = mergeZoneGuard({}, CFG).settings;
+    const r = mergeSessionEnd(withGuard, CFG);
+    expect(r.changed).toBe(true);
+    expect((r.settings.hooks as any).SessionEnd).toEqual([entry]);
+    expect((r.settings.hooks as any).PreToolUse).toEqual((withGuard.hooks as any).PreToolUse);
   });
 });
 
