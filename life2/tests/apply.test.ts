@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, symlinkSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { applyProfile, type Runner } from "../tools/ApplyProfile.ts";
+import { applyProfile, childEnv, type Runner } from "../tools/ApplyProfile.ts";
 import { pinFileFor, resolvePin } from "../sessions/source.ts";
 import type { Env } from "../lib/plan.ts";
 import type { Profile } from "../lib/profile.ts";
@@ -55,11 +55,24 @@ const CORE_ROWS = [
   { label: "com.lifeos.conduit", optIn: false },
   { label: "com.lifeos.atlas", optIn: true },
 ];
+/** InstallAll's --json report when every core service was declined. */
+const INSTALL_ALL_OK = JSON.stringify({
+  ok: true,
+  steps: [{ name: "CoreServices", status: "skipped", reason: "every core service was declined" }],
+  services: { targets: [] },
+});
 const CONFIG_MD_REL = "LIFEOS/USER/CUSTOMIZATIONS/SKILLS/LifeOS/Config.md";
 const CONFIG_MD = "---\nprovenance: template\n---\n\n| Key | Value | Meaning |\n|-----|-------|---------|\n| `pulse_templates_dir` | `~/.claude/skills/LifeOS/install/USER` | where templates live |\n";
 
 function fakeRunner(
-  opts: { restoreSkills?: boolean; failInstallAll?: boolean; agentsview?: "up" | "down"; services?: "ok" | "fail"; configMd?: boolean } = {},
+  opts: {
+    restoreSkills?: boolean;
+    failInstallAll?: boolean;
+    agentsview?: "up" | "down";
+    services?: "ok" | "fail";
+    configMd?: boolean;
+    serviceTargets?: boolean;
+  } = {},
 ): Runner {
   return (argv, stepEnv) => {
     calls.push(argv);
@@ -81,10 +94,13 @@ function fakeRunner(
         put(`${cfg}/settings.json`, JSON.stringify({ theme: "dark", hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "/u/up.ts" }] }] } }, null, 2) + "\n");
     } else if (text.includes("InstallAll.ts")) {
       if (opts.failInstallAll) return { exit: 3, stdout: "", stderr: "boom" };
+      if (opts.serviceTargets)
+        return { exit: 0, stdout: JSON.stringify({ ok: true, steps: [{ name: "CoreServices", status: "ok" }], services: { targets: ["com.lifeos.people"] } }), stderr: "" };
       mkdirSync(`${cfg}/LIFEOS/USER`, { recursive: true });
       if (!existsSync(`${cfg}/LIFEOS/LIFEOS_SYSTEM_PROMPT.md`)) put(`${cfg}/LIFEOS/LIFEOS_SYSTEM_PROMPT.md`, "# Upstream\n");
       // Like ScaffoldUser: copies the template only when it is missing.
       if (opts.configMd && !existsSync(`${cfg}/${CONFIG_MD_REL}`)) put(`${cfg}/${CONFIG_MD_REL}`, CONFIG_MD);
+      return { exit: 0, stdout: INSTALL_ALL_OK, stderr: "" };
     }
     return { exit: 0, stdout: "ok", stderr: "" };
   };
@@ -246,6 +262,7 @@ describe("apply", () => {
     const noPrompt: Runner = (argv) => {
       calls.push(argv);
       if (argv.join(" ").includes("Services.ts status --json")) return { exit: 0, stdout: JSON.stringify(CORE_ROWS), stderr: "" };
+      if (argv.join(" ").includes("InstallAll.ts")) return { exit: 0, stdout: INSTALL_ALL_OK, stderr: "" };
       return { exit: 0, stdout: "", stderr: "" };
     };
     const r = run("20260101-120000", true, noPrompt);
@@ -259,6 +276,7 @@ describe("apply", () => {
     for (const e of envs) {
       expect(e.CLAUDE_CONFIG_DIR).toBe(cfg);
       expect(e.LIFEOS_CONFIG_DIR).toBe(`${home}/life2-data`);
+      expect(e.LIFEOS_DIR).toBe(`${cfg}/LIFEOS`);
     }
     expect(envs[0]).toMatchObject({ LIFEOS_SKIP_ALIAS: "1", LIFEOS_NO_LAUNCH: "1", LIFEOS_SRC: REPO });
     expect(envs[1].LIFEOS_SKIP_ALIAS).toBeUndefined();
@@ -320,6 +338,30 @@ describe("core services and the skill template tree", () => {
     const detail = r.steps.find((s) => s.id === "install-all")?.detail ?? "";
     expect(detail).toContain("not-offered: svc.a");
     expect(detail).toContain("deferred-to-cutover: com.lifeos.pulse, com.lifeos.deriver, com.lifeos.conduit");
+  });
+
+  test("side by side, an InstallAll report that set up a service fails install-all", () => {
+    const r = run("20260101-120000", true, fakeRunner({ serviceTargets: true }));
+    expect(r.ok).toBe(false);
+    const ia = r.steps.find((s) => s.id === "install-all")!;
+    expect(ia.status).toBe("failed");
+    expect(ia.detail).toContain("set up core services side by side: com.lifeos.people");
+    expect(r.steps.find((s) => s.id === "hook-files")?.status).toBe("not-run");
+  });
+
+  test("side by side, an InstallAll report that cannot be read fails install-all", () => {
+    const base = fakeRunner();
+    const r = run("20260101-120000", true, (argv, e) => (argv.join(" ").includes("InstallAll.ts") ? (base(argv, e), { exit: 0, stdout: "not json", stderr: "" }) : base(argv, e)));
+    expect(r.steps.find((s) => s.id === "install-all")).toMatchObject({ status: "failed", detail: expect.stringContaining("cannot confirm") });
+  });
+
+  test("the runner's child env drops inherited LifeOS paths, then applies the step's own", () => {
+    const env = childEnv(
+      { PATH: "/bin", HOME: "/real", LIFEOS_DIR: "/real/.claude/LIFEOS", LIFEOS_CONFIG_DIR: "/real/.config/LIFEOS", PROJECTS_DIR: "/real/p", LIFEOS_X: "1", OTHER: "kept" },
+      { CLAUDE_CONFIG_DIR: "/t/cfg", LIFEOS_DIR: "/t/cfg/LIFEOS" },
+      "/t",
+    );
+    expect(env).toEqual({ PATH: "/bin", OTHER: "kept", HOME: "/t", CLAUDE_CONFIG_DIR: "/t/cfg", LIFEOS_DIR: "/t/cfg/LIFEOS" });
   });
 
   test("a short name in the profile matches its core label", () => {

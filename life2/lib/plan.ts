@@ -257,11 +257,12 @@ function planPulse(
   const userRoot = `${configRoot}/${GENERATED_PREFIX}`.replace(/\/$/, "");
   const existing = read(`${userRoot}/${file.relPath}`);
   // ScaffoldUser copies upstream's PULSE.user.toml template, which carries no provenance line. A byte-identical
-  // copy of the shipped template is not a user edit, so it is replaced like any other template.
+  // copy of the shipped template that Life2 never recorded is not a user edit, so it is replaced like a template.
   const shipped =
     read(`${configRoot}/skills/LifeOS/install/USER/${file.relPath}`) ?? read(`${env.repoRoot}/LifeOS/install/USER/${file.relPath}`);
+  // R38: only while Life2 has never recorded the file, which is exactly the fresh-scaffold case.
   const action =
-    existing !== null && existing !== file.content && shipped !== null && existing === shipped
+    existing !== null && existing !== file.content && shipped !== null && existing === shipped && prior?.[file.relPath] === undefined
       ? "update"
       : planWrite(existing, file.content, prior?.[file.relPath] ?? null);
   const step: Step | null =
@@ -460,7 +461,9 @@ export function buildPlanDetailed(
       );
   }
 
-  const runEnv: Record<string, string> = { CLAUDE_CONFIG_DIR: configRoot, LIFEOS_CONFIG_DIR: dataHome };
+  // LIFEOS_DIR too: a session of an existing install exports its own absolute LIFEOS_DIR, which upstream tools
+  // prefer over $HOME. The runner also drops every inherited LIFEOS_* and PROJECTS_DIR (ApplyProfile childEnv).
+  const runEnv: Record<string, string> = { CLAUDE_CONFIG_DIR: configRoot, LIFEOS_CONFIG_DIR: dataHome, LIFEOS_DIR: `${configRoot}/LIFEOS` };
   const tool = (name: string) => `${configRoot}/skills/LifeOS/Tools/${name}`;
   const steps: Step[] = [];
 

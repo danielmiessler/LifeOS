@@ -59,6 +59,26 @@ export interface ServiceReport {
   deferred_to_cutover: string[];
 }
 
+/**
+ * After InstallAll, side by side: null when its --json report shows that no core service was set up, else why the
+ * step fails. InstallAll re-reads the service list after its own steps, so a core row that appeared mid-run would
+ * be a target there even though the probe before it did not list it.
+ */
+export function setUpServices(installAllStdout: string): string | null {
+  let rep: { steps?: { name?: string; status?: string }[]; services?: { targets?: unknown } | null };
+  try {
+    rep = JSON.parse(installAllStdout);
+  } catch {
+    return "cannot confirm that InstallAll set up no core service: its report is not JSON";
+  }
+  const targets = Array.isArray(rep?.services?.targets) ? (rep.services!.targets as unknown[]).map(String) : null;
+  const core = rep?.steps?.find((s) => s?.name === "CoreServices");
+  if (targets === null || !core) return "cannot confirm that InstallAll set up no core service: its report has no services or CoreServices step";
+  if (targets.length || core.status !== "skipped")
+    return `InstallAll set up core services side by side: ${targets.join(", ") || `CoreServices ${core.status}`}`;
+  return null;
+}
+
 export const SERVICES_DRY_NOTE =
   "core services: decline labels are matched against upstream's service list on apply; side by side, every core service is deferred to cutover";
 
@@ -83,10 +103,20 @@ export function settleServices(probeStdout: string, plan: ServicePlan): ServiceR
   return { core, declined, not_offered: notOffered, deferred_to_cutover: deferred };
 }
 
+/** Inherited variables that would point upstream tools at another install: every LIFEOS_*, PROJECTS_DIR, CLAUDE_CONFIG_DIR. */
+const INHERITED_PATH_VAR = /^(LIFEOS_.*|PROJECTS_DIR|CLAUDE_CONFIG_DIR)$/;
+
+/** A child's environment: the parent's without inherited install paths, then the step's own, then HOME. */
+export function childEnv(parent: Record<string, string | undefined>, step: Record<string, string>, home: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parent)) if (v !== undefined && !INHERITED_PATH_VAR.test(k)) out[k] = v;
+  return { ...out, ...step, HOME: home };
+}
+
 export function realRunner(home: string): Runner {
   return (argv, env) => {
     const r = Bun.spawnSync(argv, {
-      env: { ...(process.env as Record<string, string>), ...env, HOME: home },
+      env: childEnv(process.env, env, home),
       stdout: "pipe",
       stderr: "pipe",
       stdin: "ignore",
@@ -280,6 +310,10 @@ export function applyProfile(opts: {
             r.exit !== 0
               ? { status: step.advisory ? "advisory-failed" : "failed", detail: `exit ${r.exit}: ${out}` }
               : { status: "ok", detail: step.advisory ? `exit 0: ${out}` : undefined };
+          if (r.exit === 0 && step.services?.deferCore) {
+            const why = setUpServices(r.stdout);
+            if (why) base = { status: "failed", detail: why };
+          }
         } catch (e) {
           if (!step.advisory) throw e;
           base = { status: "advisory-failed", detail: (e as Error).message };

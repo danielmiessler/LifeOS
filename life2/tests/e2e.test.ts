@@ -29,8 +29,54 @@ let pulse: ReturnType<typeof Bun.spawn> | null = null;
 let pulsePort = 0;
 
 const REAL_HOME = homedir();
-const realState = () => ["/.claude/LIFEOS", "/.config/LIFEOS", "/.config/life2", "/life2-data"].map((p) => existsSync(REAL_HOME + p));
-const realBefore = realState();
+
+/**
+ * Content snapshot of the real install's folders (path -> kind, size, mtime), taken before anything runs and
+ * compared at the end. Entries that Claude Code itself writes during a session (the session running this test
+ * writes its transcript there) are left out of ~/.claude. A primary install's own running Pulse also writes
+ * under ~/.claude/LIFEOS; if it is running the comparison fails loudly, which is the safe direction: stop it or
+ * read the listed paths.
+ */
+const SNAPSHOT_LIMIT = 200_000;
+const HARNESS_PATHS = new Set([
+  "projects", "sessions", "session-env", "shell-snapshots", "todos", "statsig", "history.jsonl", "file-history", "debug",
+  "ide", "plans", "backups", "telemetry", "cache", "paste-cache", "state", "rm-guard", ".last-cleanup", ".credentials.json",
+  // Claude Code's own skill sync folder (not a LifeOS skill); it is rewritten during a session.
+  "skills/synced",
+]);
+type Snapshot = { root: string; entries: Map<string, string> | null; tooLarge: boolean };
+/** `skip` holds paths relative to `root`. */
+function snapshotTree(root: string, skip: Set<string>): Snapshot {
+  if (!existsSync(root)) return { root, entries: new Map(), tooLarge: false };
+  const entries = new Map<string, string>();
+  const walk = (dir: string): boolean => {
+    for (const name of readdirSync(dir)) {
+      const path = `${dir}/${name}`;
+      if (skip.has(path.slice(root.length + 1))) continue;
+      const st = lstatSync(path);
+      entries.set(path, `${st.isDirectory() ? "d" : st.isSymbolicLink() ? "l" : "f"}:${st.size}:${st.mtimeMs}`);
+      if (entries.size > SNAPSHOT_LIMIT) return false;
+      if (st.isDirectory() && !walk(path)) return false;
+    }
+    return true;
+  };
+  return walk(root) ? { root, entries, tooLarge: false } : { root, entries: null, tooLarge: true };
+}
+const snapshotReal = (): Snapshot[] => [snapshotTree(`${REAL_HOME}/.claude`, HARNESS_PATHS), snapshotTree(`${REAL_HOME}/.config/LIFEOS`, new Set())];
+const realExtra = () => ["/.config/life2", "/life2-data", "/.claude-life2", "/.config/LIFE2"].map((p) => existsSync(REAL_HOME + p));
+const realBefore = E2E ? snapshotReal() : [];
+const realExtraBefore = E2E ? realExtra() : [];
+const tooLarge = realBefore.filter((x) => x.tooLarge).map((x) => x.root);
+if (tooLarge.length) console.warn(`e2e: real-HOME snapshot skipped, more than ${SNAPSHOT_LIMIT} entries under ${tooLarge.join(", ")}`);
+
+/** Install-path variables a caller (for example a session of an existing install) may export; never inherited. */
+const SCRUB = /^(LIFEOS_.*|LIFE2_.*|PULSE_.*|PROJECTS_DIR|CLAUDE_CONFIG_DIR)$/;
+/** Every child process gets this: the caller's env without install paths, then the temporary install's own. */
+function childEnv(extra: Record<string, string> = {}): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !SCRUB.test(k)) out[k] = v;
+  return { ...out, HOME: home, CLAUDE_CONFIG_DIR: cfg, LIFEOS_DIR: `${cfg}/LIFEOS`, LIFEOS_CONFIG_DIR: data, ...extra };
+}
 
 type Report = {
   ok: boolean;
@@ -41,7 +87,7 @@ type Report = {
 
 /** Asynchronous on purpose: the fake agentsview API is served from this process, so it must not be blocked. */
 async function sh(argv: string[], env: Record<string, string> = {}, cwd = REPO) {
-  const p = Bun.spawn(argv, { cwd, env: { ...(process.env as Record<string, string>), HOME: home, ...env }, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+  const p = Bun.spawn(argv, { cwd, env: childEnv(env), stdout: "pipe", stderr: "pipe", stdin: "ignore" });
   const [out, err, exit] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { exit, out, err };
 }
@@ -129,6 +175,10 @@ describe.skipIf(!E2E)("end-to-end scratch install", () => {
     cfg = join(home, prof.install.config_root.replace(/^~\//, ""));
     data = join(home, prof.install.data_home.replace(/^~\//, ""));
     user = `${cfg}/LIFEOS/USER`;
+    // Fail fast if the child env would point anywhere but the temporary install.
+    const e = childEnv();
+    for (const [k, v] of Object.entries(e))
+      if (SCRUB.test(k) && !v.startsWith(`${home}/`)) throw new Error(`child env ${k} points outside the temporary HOME`);
     // Fixture USER tree: two projects in the data home before the install.
     for (const [slug, name, id, work] of [
       ["alpha", "Alpha", "AA", "/Users/a/code/alpha"],
@@ -178,7 +228,7 @@ describe.skipIf(!E2E)("end-to-end scratch install", () => {
     expect(commands("PreToolUse").filter((c) => c === zg)).toHaveLength(1);
     const p = Bun.spawnSync(["bun", zg], {
       stdin: new TextEncoder().encode(JSON.stringify({ tool_name: "Read", tool_input: { file_path: `${home}/Records/x` }, cwd: home })),
-      env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: cfg },
+      env: childEnv(),
       stdout: "pipe",
     });
     expect(p.stdout.toString()).toContain('"permissionDecision":"deny"');
@@ -229,8 +279,19 @@ describe.skipIf(!E2E)("end-to-end scratch install", () => {
     if (place.kind !== "run") throw new Error("place-skill is a run step on linux");
     const r = await sh(place.argv, place.env);
     if (r.exit !== 0) throw new Error(`place-skill exit ${r.exit}: ${(r.out + r.err).slice(-2000)}`);
+    const restoredByPlace = existsSync(`${cfg}/skills/${RETIRE}`);
+    const retiredBefore = readdirSync(cfg).filter((d) => d.startsWith(".retired-life2-"));
     second = await apply();
     expect(second.ok).toBe(true);
+    // The retirement step either found the skill back (from place-skill or install-all) and retired it again into a
+    // new folder, or found nothing to do. Which one upstream does is recorded, and must be consistent.
+    const retire = second.steps.find((s) => s.id === `retire:${RETIRE}`)?.status;
+    const newRetired = readdirSync(cfg).filter((d) => d.startsWith(".retired-life2-") && !retiredBefore.includes(d));
+    console.log(`e2e: after place-skill the retired skill was ${restoredByPlace ? "restored" : "absent"}; second apply retire:${RETIRE} = ${retire}`);
+    if (restoredByPlace) expect(retire).toBe("ok");
+    expect(["ok", "skipped"]).toContain(retire!);
+    if (retire === "ok") expect(newRetired.some((d) => existsSync(`${cfg}/${d}/skills/${RETIRE}/SKILL.md`))).toBe(true);
+    else expect(newRetired).toEqual([]);
     const zg = `${cfg}/hooks/life2/ZoneGuard.hook.ts`;
     expect(commands("PreToolUse").filter((c) => c === zg)).toHaveLength(1);
     expect(commands("SessionEnd").filter((c) => c === `${cfg}/hooks/life2/SessionReceipt.hook.ts`)).toHaveLength(1);
@@ -242,9 +303,8 @@ describe.skipIf(!E2E)("end-to-end scratch install", () => {
     expect(snapshot()).toEqual(afterFirst);
   }, 10 * MIN);
 
-  test("R35: the temporary HOME's .claude was never created by the install, and the real HOME is untouched", () => {
+  test("R35: the temporary HOME's .claude was never created by the install", () => {
     expect(existsSync(`${home}/.claude`)).toBe(false);
-    expect(realState()).toEqual(realBefore);
   });
 
   test("SessionLedger evidence (fake agentsview API) and build write the evidence file and PROJECTS.md", async () => {
@@ -270,7 +330,7 @@ describe.skipIf(!E2E)("end-to-end scratch install", () => {
     pulsePort = await freePort();
     pulse = Bun.spawn(["bun", "run", "pulse.ts"], {
       cwd: `${cfg}/LIFEOS/PULSE`,
-      env: { ...(process.env as Record<string, string>), HOME: home, CLAUDE_CONFIG_DIR: cfg, PULSE_PORT: String(pulsePort) },
+      env: childEnv({ PULSE_PORT: String(pulsePort) }),
       stdout: "ignore",
       stderr: "ignore",
     });
@@ -300,4 +360,16 @@ describe.skipIf(!E2E)("end-to-end scratch install", () => {
     expect(alpha.stack).toContain("Now: M-AA-02");
     unlinkSync(`${home}/.claude`);
   }, 2 * MIN);
+
+  test.skipIf(tooLarge.length > 0)("R35: the real ~/.claude and ~/.config/LIFEOS are unchanged (content snapshot), and no Life2 roots appeared in the real HOME", () => {
+    const after = snapshotReal();
+    for (const [i, b] of realBefore.entries()) {
+      const a = after[i]!;
+      const changed: string[] = [];
+      for (const [path, sig] of a.entries!) if (b.entries!.get(path) !== sig) changed.push(path);
+      for (const path of b.entries!.keys()) if (!a.entries!.has(path)) changed.push(`${path} (removed)`);
+      expect(changed, `changed under ${b.root}`).toEqual([]);
+    }
+    expect(realExtra()).toEqual(realExtraBefore);
+  });
 });

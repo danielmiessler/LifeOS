@@ -88,6 +88,7 @@ describe("buildPlan", () => {
     expect(s.env).toEqual({
       CLAUDE_CONFIG_DIR: CFG,
       LIFEOS_CONFIG_DIR: DATA,
+      LIFEOS_DIR: `${CFG}/LIFEOS`,
       LIFEOS_SRC: "/src/repo",
       LIFEOS_NO_LAUNCH: "1",
       LIFEOS_SKIP_ALIAS: "1",
@@ -99,7 +100,7 @@ describe("buildPlan", () => {
     if (s.kind !== "run") throw new Error("run expected");
     expect(s.argv).toEqual(["bun", `${CFG}/skills/LifeOS/Tools/InstallAll.ts`, "--yes", "--json", "--components", "statusline,agents"]);
     expect(s.argv.join(" ")).not.toContain("automode");
-    expect(s.env).toEqual({ CLAUDE_CONFIG_DIR: CFG, LIFEOS_CONFIG_DIR: DATA });
+    expect(s.env).toEqual({ CLAUDE_CONFIG_DIR: CFG, LIFEOS_CONFIG_DIR: DATA, LIFEOS_DIR: `${CFG}/LIFEOS` });
     expect(s.services).toEqual({
       decline: ["svc.a", "svc.b", "svc.c", "svc.d", "com.lifeos.pulse-menubar"],
       deferCore: true,
@@ -233,6 +234,19 @@ describe("buildPlan", () => {
     );
     expect(tpl.skipped_edited).not.toContain("CONFIG/PULSE.user.toml");
     expect(tpl.steps.find((x) => x.id === "pulse-modules")).toMatchObject({ kind: "write" });
+    // R38: once Life2 has recorded the file, an exact copy of the template is a user choice and is kept.
+    const recorded = buildPlanDetailed(
+      p,
+      p.machines.mac,
+      ENV,
+      installed({
+        [`${user}CONFIG/PULSE.user.toml`]: shipped,
+        [`${CFG}/skills/LifeOS/install/USER/CONFIG/PULSE.user.toml`]: shipped,
+        [`${user}CONFIG/LIFE2/RENDERED.json`]: JSON.stringify({ files: { "CONFIG/PULSE.user.toml": "0".repeat(64) } }),
+      }),
+    );
+    expect(recorded.skipped_edited).toContain("CONFIG/PULSE.user.toml");
+    expect(recorded.steps.map((x) => x.id)).not.toContain("pulse-modules");
     const fresh = buildPlan(p, p.machines.mac, ENV, files({}));
     expect(fresh.find((x) => x.id === "pulse-modules")).toMatchObject({ kind: "render", target: "generated", relPath: "CONFIG/PULSE.user.toml" });
     const ids = fresh.map((x) => x.id);

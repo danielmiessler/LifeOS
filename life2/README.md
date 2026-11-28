@@ -50,8 +50,10 @@ You need:
 
 ## Install
 
-1. Run a dry run. It changes nothing and prints the full plan as JSON, plus
-   notes about what will be decided on apply:
+1. Run a dry run. It changes nothing. It prints JSON listing each step id in
+   order (status `planned`), any generated file you edited (`skipped_edited`),
+   the PATH line, and notes about what is decided on apply, such as the core
+   services and the agentsview version:
 
    ```sh
    bun life2/tools/ApplyProfile.ts --profile <profile.json> --machine <id>
@@ -86,9 +88,11 @@ if the upstream installer put it back, and reports unchanged files as
 While Life2 runs side by side, it starts **no background services**:
 
 - Upstream's core services (Pulse, the Pulse deriver, the menu-bar app,
-  Conduit, the model sync) write under `$HOME/.claude` and reuse your existing
+  Conduit, the model sync) write under `~/.claude` or reuse your existing
   install's service names. ApplyProfile therefore declines every core service.
-  It lists the ones your profile did not decline as `deferred-to-cutover`.
+  It lists the ones your profile did not decline as `deferred-to-cutover`. If
+  InstallAll's report still shows a service set up, the apply fails at
+  `install-all`.
 - A decline label that upstream does not offer on this computer is reported as
   `not-offered` and is not passed on. For example, the contacts sync appears
   only where its private adapter is installed.
@@ -130,10 +134,10 @@ While Life2 runs side by side, it starts **no background services**:
 
 ## Remove
 
-1. Move the config root and the data home aside, for example
-   `mv ~/.claude-life2 ~/.claude-life2.removed` and
-   `mv ~/.config/LIFE2 ~/.config/LIFE2.removed`. Use the paths from your
-   profile's `install.config_root` and `install.data_home`.
+1. Move the config root and the data home aside. With the example profile's
+   defaults that is `mv ~/.config/life2 ~/.config/life2.removed` and
+   `mv ~/life2-data ~/life2-data.removed`. Use the paths from your profile's
+   `install.config_root` and `install.data_home`.
 1. Remove the `PATH` line you added.
 
 Plain `claude` and `~/.claude` are untouched throughout. Life2 never writes
