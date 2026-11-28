@@ -52,7 +52,8 @@ export function toolOf(agent: string): string {
   const a = (agent ?? "").trim().toLowerCase();
   return SESSION_TOOL[a] ?? a;
 }
-const toolLabel = (tool: string): string => TOOL_LABELS[tool] ?? tool;
+/** Display name for a tool id; unknown tools keep their id. */
+export const toolLabel = (tool: string): string => TOOL_LABELS[tool] ?? tool;
 
 /** YYYY-MM-DD (UTC) for a timestamp, or "". Offset-less timestamps count as UTC. */
 export function dayOf(ts: string | null | undefined): string {

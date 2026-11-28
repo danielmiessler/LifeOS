@@ -1,7 +1,9 @@
 import { posix } from "node:path";
 import { FILL_IN, ProfileError, expandHome } from "./profile.ts";
 import type { Machine, Profile } from "./profile.ts";
-import { planWrite, renderGenerated, sha256, type RenderedFile, type WriteAction } from "./render.ts";
+import { RENDERED_REL, planWrite, renderGenerated, sha256, type RenderedFile, type WriteAction } from "./render.ts";
+
+export { RENDERED_REL };
 
 /**
  * Pure planning for ApplyProfile: turns a Profile into an ordered list of steps for a side-by-side
@@ -54,28 +56,31 @@ export interface PlanResult {
   dataHome: string;
 }
 
+/** Every module under life2/sessions/ (a test keeps this list equal to the folder). */
+export const SESSION_MODULES = ["brief.ts", "flags.ts", "ledger.ts", "match.ts", "projects.ts", "receipts.ts", "registry.ts", "rules.ts", "source.ts"];
+
 /**
- * Files the hook layer needs on disk, as `<repo>/life2/<from>` to `<configRoot>/hooks/life2/<to>`. Modules under
- * sessions/ and tools/ import ../lib and ../sessions, and the hooks locate tools/ at run time, so the same
- * relative imports resolve in the repository and in the installed layout.
+ * Files the hook layer needs on disk, as `<repo>/life2/<from>` to `<configRoot>/hooks/life2/<to>`: both hooks,
+ * the libraries they and the tools import, all of sessions/, and the two session tools. Modules under sessions/
+ * and tools/ import ../lib and ../sessions, and the hooks locate tools/ at run time, so the same relative imports
+ * resolve in the repository and in the installed layout.
  */
 export const HOOK_FILES: CopyFile[] = [
   { from: "hooks/ZoneGuard.hook.ts", to: "ZoneGuard.hook.ts", mode: 0o755 },
   { from: "hooks/SessionReceipt.hook.ts", to: "SessionReceipt.hook.ts", mode: 0o755 },
   { from: "lib/zones.ts", to: "lib/zones.ts" },
   { from: "lib/profile.ts", to: "lib/profile.ts" },
-  { from: "sessions/flags.ts", to: "sessions/flags.ts" },
-  { from: "sessions/match.ts", to: "sessions/match.ts" },
-  { from: "sessions/page.ts", to: "sessions/page.ts" },
-  { from: "sessions/projects.ts", to: "sessions/projects.ts" },
-  { from: "sessions/receipts.ts", to: "sessions/receipts.ts" },
-  { from: "sessions/source.ts", to: "sessions/source.ts" },
+  { from: "lib/render.ts", to: "lib/render.ts" },
+  ...SESSION_MODULES.map((f) => ({ from: `sessions/${f}`, to: `sessions/${f}` })),
   { from: "tools/SessionLedger.ts", to: "tools/SessionLedger.ts", mode: 0o755 },
+  { from: "tools/ProjectRules.ts", to: "tools/ProjectRules.ts", mode: 0o755 },
 ];
+
+/** Beside the installed hooks: which computer this install is, for SessionReceipt (relative to the config root). */
+export const MACHINE_FILE_REL = "hooks/life2/machine.json";
 
 export const ZONEGUARD_MATCHER = "Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Bash";
 export const GENERATED_PREFIX = "LIFEOS/USER/";
-export const RENDERED_REL = "CONFIG/LIFE2/RENDERED.json";
 
 const PROTECTED = ["~/.claude", "~/.config/LIFEOS"];
 
@@ -269,6 +274,8 @@ export function generatedSteps(
       content: f.content,
     });
   }
+  // Entries other tools recorded (SessionLedger's PROJECTS.md) are kept, after this tool's own.
+  for (const [k, v] of Object.entries(prior ?? {})) if (!files.some((f) => f.relPath === k) && !(k in recorded)) recorded[k] = v;
   if (JSON.stringify(prior) !== JSON.stringify(recorded)) {
     steps.push({
       id: "rendered-manifest",
@@ -492,11 +499,19 @@ export function buildPlanDetailed(
 
   steps.push({
     id: "hook-files",
-    describe: "copy ZoneGuard, the session receipt hook, the session modules and the ledger tool into hooks/life2 of the config root",
+    describe: "copy ZoneGuard, the session receipt hook, the libraries, the session modules and the session tools into hooks/life2 of the config root",
     kind: "copy",
     from: `${env.repoRoot}/life2`,
     to: `${configRoot}/hooks/life2`,
     files: HOOK_FILES,
+  });
+
+  steps.push({
+    id: "machine-id",
+    describe: `record that this install is machine ${id}, so the SessionEnd hook files its evidence under that name`,
+    kind: "write",
+    relPath: MACHINE_FILE_REL,
+    content: JSON.stringify({ machine: id }, null, 2) + "\n",
   });
 
   steps.push({ id: "settings:zoneguard", describe: "register the ZoneGuard PreToolUse hook in settings.json", kind: "settings", patch: "zoneguard" });

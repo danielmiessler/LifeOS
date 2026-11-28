@@ -49,9 +49,9 @@ function block(o: Partial<{ project: string; milestone: string; agent: string; d
 let root: string;
 let file: string;
 const writeProject = (slug: string, text: string | Uint8Array) => {
-  mkdirSync(join(root, "PROJECTS", slug), { recursive: true });
-  writeFileSync(join(root, "PROJECTS", slug, "PROJECT.md"), text);
-  return join(root, "PROJECTS", slug, "PROJECT.md");
+  mkdirSync(join(root, "VAULT", "40_PROJECTS", slug), { recursive: true });
+  writeFileSync(join(root, "VAULT", "40_PROJECTS", slug, "PROJECT.md"), text);
+  return join(root, "VAULT", "40_PROJECTS", slug, "PROJECT.md");
 };
 const bytes = () => readFileSync(file);
 const text = () => readFileSync(file, "utf8");
@@ -139,18 +139,18 @@ describe("validation against the tree", () => {
     hasError(prev(block({ project: "" })), "project is required");
   });
   test("a folder without PROJECT.md is unknown", () => {
-    mkdirSync(join(root, "PROJECTS", "empty"));
+    mkdirSync(join(root, "VAULT", "40_PROJECTS", "empty"));
     hasError(prev(block({ project: "empty" })), "unknown project");
   });
   test("a project folder that is a symlink is refused", () => {
-    symlinkSync(join(root, "PROJECTS", "p-one"), join(root, "PROJECTS", "p-alias"), "dir");
+    symlinkSync(join(root, "VAULT", "40_PROJECTS", "p-one"), join(root, "VAULT", "40_PROJECTS", "p-alias"), "dir");
     hasError(prev(block({ project: "p-alias" })), "symlink");
   });
   test("a symlinked project outside the tree is refused and left alone", () => {
     const outside = mkdtempSync(join(tmpdir(), "receipts-out-"));
     try {
       writeFileSync(join(outside, "PROJECT.md"), projectText());
-      symlinkSync(outside, join(root, "PROJECTS", "evil"), "dir");
+      symlinkSync(outside, join(root, "VAULT", "40_PROJECTS", "evil"), "dir");
       hasError(prev(block({ project: "evil" })), "symlink");
       expect(apply(block({ project: "evil" }), "0".repeat(64)).ok).toBe(false);
       expect(readFileSync(join(outside, "PROJECT.md"), "utf8")).toBe(projectText());
@@ -206,6 +206,23 @@ describe("validation against the tree", () => {
   });
 });
 
+describe("vault prefix", () => {
+  test("the target is <prefix>/40_PROJECTS/<slug>/PROJECT.md and another prefix is another tree", () => {
+    const c = checkReceipt(root, block(), TODAY);
+    expect(c.target).toBe("VAULT/40_PROJECTS/p-one/PROJECT.md");
+    expect(previewReceipt(root, c.receipt!).diff).toContain("--- a/VAULT/40_PROJECTS/p-one/PROJECT.md");
+    expect(checkReceipt(root, block(), TODAY, "OTHER").errors).toEqual(["40_PROJECTS folder not found"]);
+    mkdirSync(join(root, "OTHER", "40_PROJECTS", "p-one"), { recursive: true });
+    writeFileSync(join(root, "OTHER", "40_PROJECTS", "p-one", "PROJECT.md"), projectText());
+    const o = checkReceipt(root, block(), TODAY, "OTHER");
+    const pv = previewReceipt(root, o.receipt!, "OTHER");
+    expect(pv.target).toBe("OTHER/40_PROJECTS/p-one/PROJECT.md");
+    expect(applyReceipt(root, o.receipt!, pv.sha256_before, "OTHER").changed).toBe(true);
+    expect(readFileSync(join(root, "OTHER", "40_PROJECTS", "p-one", "PROJECT.md"), "utf8")).toContain("*(receipt)*");
+    expect(text()).not.toContain("*(receipt)*");
+  });
+});
+
 describe("previewReceipt", () => {
   test("writes nothing and reports the hash and the diff", () => {
     const before = bytes();
@@ -215,7 +232,7 @@ describe("previewReceipt", () => {
     expect(got.diff).toContain("+" + ROW);
     expect(got.diff).toContain("-" + ROW_M02_TODO);
     expect(got.diff).toContain("+updated: 2026-10-08");
-    expect(readdirSync(join(root, "PROJECTS", "p-one"))).toEqual(["PROJECT.md"]);
+    expect(readdirSync(join(root, "VAULT", "40_PROJECTS", "p-one"))).toEqual(["PROJECT.md"]);
   });
   test("test_preview_of_invalid_receipt_has_no_diff", () => {
     const got = prev(block({ agent: "Bard" }));
@@ -386,20 +403,20 @@ describe("applyReceipt", () => {
   });
   test("a read-only target fails cleanly and leaves no temp file", () => {
     const before = bytes();
-    chmodSync(join(root, "PROJECTS", "p-one"), 0o555);
+    chmodSync(join(root, "VAULT", "40_PROJECTS", "p-one"), 0o555);
     try {
       if (process.getuid?.() === 0) return; // root ignores directory modes
       const got = apply(block());
       expect(got.ok).toBe(false);
       expect(bytes().equals(before)).toBe(true);
     } finally {
-      chmodSync(join(root, "PROJECTS", "p-one"), 0o755);
+      chmodSync(join(root, "VAULT", "40_PROJECTS", "p-one"), 0o755);
     }
-    expect(readdirSync(join(root, "PROJECTS", "p-one"))).toEqual(["PROJECT.md"]);
+    expect(readdirSync(join(root, "VAULT", "40_PROJECTS", "p-one"))).toEqual(["PROJECT.md"]);
   });
   test("a successful apply leaves no temp files", () => {
     apply(block());
-    expect(readdirSync(join(root, "PROJECTS", "p-one"))).toEqual(["PROJECT.md"]);
+    expect(readdirSync(join(root, "VAULT", "40_PROJECTS", "p-one"))).toEqual(["PROJECT.md"]);
   });
 });
 
@@ -409,8 +426,8 @@ describe("receipts match the reference implementation", () => {
   const copyTree = (): string => {
     const dir = mkdtempSync(join(tmpdir(), "receipts-gold-"));
     for (const f of readdirSync(FX).filter((n) => n.endsWith(".md"))) {
-      mkdirSync(join(dir, "PROJECTS", f.slice(0, -3)), { recursive: true });
-      writeFileSync(join(dir, "PROJECTS", f.slice(0, -3), "PROJECT.md"), readFileSync(join(FX, f)));
+      mkdirSync(join(dir, "VAULT", "40_PROJECTS", f.slice(0, -3)), { recursive: true });
+      writeFileSync(join(dir, "VAULT", "40_PROJECTS", f.slice(0, -3), "PROJECT.md"), readFileSync(join(FX, f)));
     }
     return dir;
   };
@@ -445,23 +462,23 @@ describe("receipts match the reference implementation", () => {
         expect(res.ok).toBe(g.apply.ok);
         expect(res.changed).toBe(g.apply.applied);
         const slug = g.fields.project as string;
-        expect(readFileSync(join(dir, "PROJECTS", slug, "PROJECT.md")).toString("base64")).toBe(g.bytes_b64);
+        expect(readFileSync(join(dir, "VAULT", "40_PROJECTS", slug, "PROJECT.md")).toString("base64")).toBe(g.bytes_b64);
         if (c.twice) {
-          const again = applyReceipt(dir, v.receipt!, sha256(readFileSync(join(dir, "PROJECTS", slug, "PROJECT.md"), "utf8")));
+          const again = applyReceipt(dir, v.receipt!, sha256(readFileSync(join(dir, "VAULT", "40_PROJECTS", slug, "PROJECT.md"), "utf8")));
           expect(again.ok).toBe(g.again.ok);
           expect(again.changed).toBe(g.again.applied);
-          expect(readFileSync(join(dir, "PROJECTS", slug, "PROJECT.md")).toString("base64")).toBe(g.again_bytes_b64);
+          expect(readFileSync(join(dir, "VAULT", "40_PROJECTS", slug, "PROJECT.md")).toString("base64")).toBe(g.again_bytes_b64);
         }
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
     });
   }
-  test("a missing PROJECTS folder is reported", () => {
+  test("a missing projects folder is reported", () => {
     const empty = mkdtempSync(join(tmpdir(), "receipts-empty-"));
     try {
-      expect(existsSync(join(empty, "PROJECTS"))).toBe(false);
-      expect(checkReceipt(empty, block(), TODAY).errors).toEqual(["PROJECTS folder not found"]);
+      expect(existsSync(join(empty, "VAULT", "40_PROJECTS"))).toBe(false);
+      expect(checkReceipt(empty, block(), TODAY).errors).toEqual(["40_PROJECTS folder not found"]);
     } finally {
       rmSync(empty, { recursive: true, force: true });
     }

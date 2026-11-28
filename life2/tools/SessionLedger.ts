@@ -1,24 +1,37 @@
 #!/usr/bin/env bun
-// SessionLedger: the session ledger, the local Pulse page and end-of-session receipts.
-//   SessionLedger build   [--input <ndjson>] [--apply] [--profile <path>] [--user <dir>]
-//   SessionLedger receipt --file <txt> [--apply --sha <hex>] [--user <dir>]
-//   SessionLedger brief   <slug> [--input <ndjson>] [--profile <path>] [--user <dir>]
-// Dry run by default. `build --apply` overwrites STATE/life2-sessions.json and PULSE/pages/sessions.html (generated
-// files, written atomically and only under the user root). `receipt --apply` is the only writer of a PROJECT.md.
-// Runs from the repository (life2/tools) and from the installed copy (hooks/life2/tools): it imports only
-// ../lib and ../sessions, which sit beside tools/ in both layouts.
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+// SessionLedger: project progress across computers, end-of-session receipts and the project brief.
+//   SessionLedger evidence --machine <id> [--input <ndjson>] [--apply]
+//   SessionLedger build    [--apply]
+//   SessionLedger receipt  --file <txt> [--apply --sha <hex>]
+//   SessionLedger brief    <slug>
+//   options for every command: --profile <path> --user <dir>
+// Every command is a dry run by default and prints JSON (brief prints text). `--apply` mutates:
+//   evidence  writes STATE/life2-evidence/<machine>.json, the only file a computer contributes;
+//   build     merges every STATE/life2-evidence/*.json and writes STATE/life2-ledger.json, PROJECTS.md and (when a
+//             project is retired) PROJECTS_RETIRED.md. The registry files go through planWrite and RENDERED.json,
+//             so a hand-edited one is reported, never overwritten;
+//   receipt   is the only writer of a PROJECT.md (three edits, hash checked).
+// Files are written atomically and only under the user root. Runs from the repository (life2/tools) and from the
+// installed copy (hooks/life2/tools): it imports only ../lib and ../sessions, which sit beside tools/ in both layouts.
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { loadProfile, type Profile } from "../lib/profile.ts";
-import { buildLedger, recentSessions, renderPage, type Ledger, type LedgerConfig } from "../sessions/page.ts";
-import { dayOf, toolOf } from "../sessions/flags.ts";
-import { matchSession } from "../sessions/match.ts";
-import { loadProjects } from "../sessions/projects.ts";
+import { RENDERED_REL, planWrite, sha256, vaultPrefix, type WriteAction } from "../lib/render.ts";
+import { nextPrompt, renderBrief } from "../sessions/brief.ts";
+import { MACHINE_RE, buildEvidence, buildLedger, parseEvidence, type Evidence, type Ledger, type LedgerConfig } from "../sessions/ledger.ts";
+import { slugCollisions, type MatchOptions } from "../sessions/match.ts";
+import { PROJECTS_DIR, loadProjects, type Project } from "../sessions/projects.ts";
 import { applyReceipt, checkReceipt, previewReceipt } from "../sessions/receipts.ts";
-import { pinFileFor, readSessions, type Api, type SourceResult } from "../sessions/source.ts";
+import { renderRegistry, renderRetired } from "../sessions/registry.ts";
+import { pinFileFor, readSessions, type Api } from "../sessions/source.ts";
 
+/** USER-level folders whose sessions are System maintenance (the vault prefix root is added at run time). */
 const SYSTEM_DIRS = ["CONFIG", "CUSTOMIZATIONS", "DECISIONS", "INBOX", "STATE", "PULSE"];
+export const EVIDENCE_DIR = "STATE/life2-evidence";
+export const LEDGER_REL = "STATE/life2-ledger.json";
+export const REGISTRY_REL = "PROJECTS.md";
+export const RETIRED_REL = "PROJECTS_RETIRED.md";
 
 export interface IO {
   out: (s: string) => void;
@@ -94,16 +107,23 @@ function writeUnder(userRoot: string, rel: string, content: string): string {
   return target;
 }
 
-export interface BuildOptions {
-  userRoot: string;
-  profile: Profile;
-  /** Export text to use instead of running agentsview. */
-  input?: string;
-  /** Test seams, passed through to the session source. */
-  exportText?: string;
-  api?: Api;
-  configText?: string;
-  now?: Date;
+function readText(path: string): string | null {
+  try {
+    return lstatSync(path).isFile() ? readFileSync(path, "utf8") : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Match rules for this tree: System is the USER-level folders and the vault root, except its project folders. */
+export function matchOptions(userRoot: string, prefix: string): MatchOptions {
+  return {
+    lifeRoots: [userRoot],
+    systemDirs: [...SYSTEM_DIRS, prefix],
+    systemExclude: [`${prefix}/${PROJECTS_DIR}`],
+    projectsDir: `${prefix}/${PROJECTS_DIR}`,
+    mountNames: [],
+  };
 }
 
 function ledgerConfig(profile: Profile, userRoot: string, now: Date): LedgerConfig {
@@ -114,12 +134,28 @@ function ledgerConfig(profile: Profile, userRoot: string, now: Date): LedgerConf
     drift_days: s.drift_days,
     recent_days: s.brief_recent_days,
     now: now.toISOString(),
-    match: { lifeRoots: [userRoot], systemDirs: SYSTEM_DIRS, mountNames: [] },
+    match: matchOptions(userRoot, vaultPrefix(profile)),
   };
 }
 
-function source(o: BuildOptions): Promise<SourceResult> {
-  return readSessions({
+export interface EvidenceOptions {
+  userRoot: string;
+  profile: Profile;
+  machine: string;
+  /** Export text to use instead of running agentsview. */
+  input?: string;
+  /** Test seams, passed through to the session source. */
+  exportText?: string;
+  api?: Api;
+  configText?: string;
+  now?: Date;
+}
+
+/** This computer's evidence: agentsview sessions matched to the projects, content dropped. */
+export async function collectEvidence(o: EvidenceOptions): Promise<Evidence> {
+  const now = o.now ?? new Date();
+  const projects = loadProjects(o.userRoot, vaultPrefix(o.profile));
+  const src = await readSessions({
     bin: o.profile.sessions.agentsview_bin,
     url: o.profile.sessions.agentsview_url,
     input: o.input,
@@ -128,21 +164,66 @@ function source(o: BuildOptions): Promise<SourceResult> {
     configText: o.configText,
     pin: { configured: o.profile.sessions.agentsview_version, pinFile: pinFileFor(o.userRoot) },
   });
+  return buildEvidence(o.machine, src, projects, now.toISOString().slice(0, 10), ledgerConfig(o.profile, o.userRoot, now));
 }
 
-export async function buildOutputs(o: BuildOptions): Promise<{ ledger: Ledger; html: string }> {
-  const now = o.now ?? new Date();
-  const today = now.toISOString().slice(0, 10);
-  const projects = loadProjects(o.userRoot);
-  const cfg = ledgerConfig(o.profile, o.userRoot, now);
-  const src = await source(o);
-  const ledger = buildLedger(src, projects, today, cfg);
-  const html = renderPage(ledger, {
-    agentsviewUrl: o.profile.sessions.agentsview_url,
-    recent: recentSessions(src, projects, today, cfg),
-    toolPath: import.meta.path,
-  });
-  return { ledger, html };
+/** Every computer's evidence file. Unreadable or misnamed files are skipped with a warning. */
+export function readEvidence(userRoot: string): { evidence: Evidence[]; warnings: string[] } {
+  const dir = join(userRoot, EVIDENCE_DIR);
+  const evidence: Evidence[] = [];
+  const warnings: string[] = [];
+  let names: string[] = [];
+  try {
+    names = readdirSync(dir).sort();
+  } catch {
+    return { evidence, warnings };
+  }
+  for (const name of names) {
+    if (!name.endsWith(".json") || name.startsWith(".")) continue;
+    const text = readText(join(dir, name));
+    const e = text === null ? null : parseEvidence(text);
+    if (!e) warnings.push(`${EVIDENCE_DIR}/${name} is not a readable evidence file; skipped`);
+    else if (`${e.machine}.json` !== name) warnings.push(`${EVIDENCE_DIR}/${name} holds evidence for machine ${e.machine}; skipped`);
+    else evidence.push(e);
+  }
+  return { evidence, warnings };
+}
+
+export interface BuildResult {
+  ledger: Ledger;
+  projects: Project[];
+  warnings: string[];
+  files: { rel: string; content: string; action: WriteAction }[];
+  manifest: { raw: Record<string, unknown>; files: Record<string, string> };
+}
+
+function readManifest(userRoot: string): BuildResult["manifest"] {
+  const text = readText(join(userRoot, RENDERED_REL));
+  try {
+    const raw = text === null ? {} : (JSON.parse(text) as Record<string, unknown>);
+    const files = typeof raw.files === "object" && raw.files !== null && !Array.isArray(raw.files) ? (raw.files as Record<string, string>) : {};
+    return { raw: typeof raw === "object" && raw !== null && !Array.isArray(raw) ? raw : {}, files: { ...files } };
+  } catch {
+    return { raw: {}, files: {} };
+  }
+}
+
+/** The merged ledger and the registry files, with what planWrite says about each. Reads, never writes. */
+export function planBuild(userRoot: string, profile: Profile, now: Date = new Date()): BuildResult {
+  const prefix = vaultPrefix(profile);
+  const projects = loadProjects(userRoot, prefix);
+  const { evidence, warnings } = readEvidence(userRoot);
+  for (const c of slugCollisions(projects))
+    warnings.push(`slugs ${c.slugs.join(" and ")} share the agentsview project name ${c.normalised}; their sessions are matched by path, not by that name`);
+  const ledger = buildLedger(evidence, projects, now.toISOString().slice(0, 10), ledgerConfig(profile, userRoot, now));
+  const manifest = readManifest(userRoot);
+  const wanted: { rel: string; content: string }[] = [{ rel: REGISTRY_REL, content: renderRegistry(ledger, projects, { prefix }) }];
+  const retired = renderRetired(ledger, projects, { prefix });
+  if (retired !== null) wanted.push({ rel: RETIRED_REL, content: retired });
+  const files = wanted.map((f) => ({ ...f, action: planWrite(readText(join(userRoot, f.rel)), f.content, manifest.files[f.rel] ?? null) }));
+  for (const f of files)
+    if (f.action === "skip-edited") warnings.push(`${f.rel} was edited by hand, so it was not regenerated; edit each PROJECT.md instead, and rename your copy to let it regenerate`);
+  return { ledger, projects, warnings, files, manifest };
 }
 
 function flags(argv: string[], withValue: string[], bool: string[]): { values: Record<string, string>; on: Set<string>; rest: string[] } {
@@ -163,9 +244,10 @@ function flags(argv: string[], withValue: string[], bool: string[]): { values: R
 }
 
 const USAGE =
-  "usage: SessionLedger build [--input <ndjson>] [--apply]\n" +
+  "usage: SessionLedger evidence --machine <id> [--input <ndjson>] [--apply]\n" +
+  "       SessionLedger build [--apply]\n" +
   "       SessionLedger receipt --file <txt> [--apply --sha <hex>]\n" +
-  "       SessionLedger brief <slug> [--input <ndjson>]\n" +
+  "       SessionLedger brief <slug>\n" +
   "options: --profile <path> --user <dir>";
 
 function loadProfileOrThrow(path: string): Profile {
@@ -173,97 +255,112 @@ function loadProfileOrThrow(path: string): Profile {
   return loadProfile(path);
 }
 
-async function cmdBuild(argv: string[], io: IO): Promise<number> {
-  const f = flags(argv, ["--input", "--profile", "--user"], ["--apply"]);
+function context(values: Record<string, string>): { userRoot: string; profile: Profile } {
+  const userRoot = values["--user"] ?? defaultUser();
+  return { userRoot, profile: loadProfileOrThrow(values["--profile"] ?? defaultProfile(userRoot)) };
+}
+
+async function cmdEvidence(argv: string[], io: IO): Promise<number> {
+  const f = flags(argv, ["--machine", "--input", "--profile", "--user"], ["--apply"]);
   if (f.rest.length) throw new Usage(`unexpected argument ${f.rest[0]}`);
-  const userRoot = f.values["--user"] ?? defaultUser();
-  const profile = loadProfileOrThrow(f.values["--profile"] ?? defaultProfile(userRoot));
+  const machine = f.values["--machine"];
+  if (!machine) throw new Usage("evidence needs --machine <id>");
+  const { userRoot, profile } = context(f.values);
+  if (!MACHINE_RE.test(machine)) throw new Error("--machine must be letters, digits, dash or underscore");
+  if (!Object.hasOwn(profile.machines, machine)) throw new Error(`machine ${machine} is not in the profile`);
   const input = f.values["--input"] ? readFileSync(f.values["--input"], "utf8") : undefined;
   if (f.on.has("--apply")) assertWritable(userRoot);
-  const { ledger, html } = await buildOutputs({ userRoot, profile, input });
+  const evidence = await collectEvidence({ userRoot, profile, machine, input });
+  const path = `${EVIDENCE_DIR}/${machine}.json`;
   if (!f.on.has("--apply")) {
-    io.out(JSON.stringify(ledger, null, 2));
+    io.out(JSON.stringify({ apply: false, path, evidence }, null, 2));
     return 0;
   }
-  writeUnder(userRoot, "STATE/life2-sessions.json", JSON.stringify(ledger, null, 2) + "\n");
-  writeUnder(userRoot, "PULSE/pages/sessions.html", html);
-  io.out(JSON.stringify({ ok: true, source: ledger.source, wrote: ["STATE/life2-sessions.json", "PULSE/pages/sessions.html"] }));
+  writeUnder(userRoot, path, JSON.stringify(evidence, null, 2) + "\n");
+  io.out(JSON.stringify({ apply: true, ok: true, path, source: evidence.source }, null, 2));
+  return 0;
+}
+
+function cmdBuild(argv: string[], io: IO): number {
+  const f = flags(argv, ["--profile", "--user"], ["--apply"]);
+  if (f.rest.length) throw new Usage(`unexpected argument ${f.rest[0]}`);
+  const { userRoot, profile } = context(f.values);
+  const apply = f.on.has("--apply");
+  if (apply) assertWritable(userRoot);
+  const b = planBuild(userRoot, profile);
+  const writes = [{ path: LEDGER_REL, action: "write" }, ...b.files.map((x) => ({ path: x.rel, action: x.action }))];
+  if (!apply) {
+    io.out(JSON.stringify({ apply: false, ledger: b.ledger, warnings: b.warnings, writes }, null, 2));
+    return 0;
+  }
+  writeUnder(userRoot, LEDGER_REL, JSON.stringify(b.ledger, null, 2) + "\n");
+  let recorded = false;
+  for (const x of b.files) {
+    if (x.action === "skip-edited") continue;
+    if (x.action === "create" || x.action === "update") writeUnder(userRoot, x.rel, x.content);
+    const hash = sha256(x.content);
+    if (b.manifest.files[x.rel] !== hash) {
+      b.manifest.files[x.rel] = hash;
+      recorded = true;
+    }
+  }
+  if (recorded) writeUnder(userRoot, RENDERED_REL, JSON.stringify({ ...b.manifest.raw, files: b.manifest.files }, null, 2) + "\n");
+  io.out(JSON.stringify({ apply: true, ok: true, machines: b.ledger.machines, warnings: b.warnings, writes }, null, 2));
   return 0;
 }
 
 function cmdReceipt(argv: string[], io: IO): number {
-  const f = flags(argv, ["--file", "--sha", "--user"], ["--apply"]);
+  const f = flags(argv, ["--file", "--sha", "--user", "--profile"], ["--apply"]);
   const file = f.values["--file"];
   if (!file) throw new Usage("receipt needs --file <txt>");
   if (f.on.has("--apply") && !f.values["--sha"]) throw new Usage("--apply needs --sha <hex> (take it from the preview)");
-  const userRoot = f.values["--user"] ?? defaultUser();
+  const { userRoot, profile } = context(f.values);
+  const prefix = vaultPrefix(profile);
   const text = readFileSync(file, "utf8");
-  const checked = checkReceipt(userRoot, text);
+  const checked = checkReceipt(userRoot, text, undefined, prefix);
   if (!checked.receipt) {
     io.out(JSON.stringify({ ok: false, errors: checked.errors, warnings: checked.warnings }, null, 2));
     return 1;
   }
   if (!f.on.has("--apply")) {
-    const p = previewReceipt(userRoot, checked.receipt);
+    const p = previewReceipt(userRoot, checked.receipt, prefix);
     io.out(JSON.stringify(p, null, 2));
     return p.ok ? 0 : 1;
   }
   assertWritable(userRoot);
-  const r = applyReceipt(userRoot, checked.receipt, f.values["--sha"]!);
+  const r = applyReceipt(userRoot, checked.receipt, f.values["--sha"]!, prefix);
   io.out(JSON.stringify(r, null, 2));
   return r.ok ? 0 : 1;
 }
 
-async function cmdBrief(argv: string[], io: IO): Promise<number> {
-  const f = flags(argv, ["--input", "--profile", "--user"], []);
+function cmdBrief(argv: string[], io: IO): number {
+  const f = flags(argv, ["--profile", "--user"], []);
   const slug = f.rest[0];
   if (!slug || f.rest.length > 1) throw new Usage("brief needs one project slug");
-  const userRoot = f.values["--user"] ?? defaultUser();
-  const profile = loadProfileOrThrow(f.values["--profile"] ?? defaultProfile(userRoot));
-  const projects = loadProjects(userRoot);
+  const { userRoot, profile } = context(f.values);
+  const now = new Date();
+  const projects = loadProjects(userRoot, vaultPrefix(profile));
   const project = projects.find((p) => p.slug === slug);
   if (!project) throw new Error(`unknown project '${slug.slice(0, 40)}'`);
-
-  const lines = [`Project ${project.slug}`, `Status: ${project.current_status || "not written"}`];
-  const open = project.milestones.filter((m) => m.status !== "done" && m.status !== "dropped");
-  lines.push("Open milestones:");
-  if (open.length) for (const m of open) lines.push(`  ${m.id} ${m.status}  ${m.title}`);
-  else lines.push(project.ladder_state === "ok" ? "  none open" : `  ladder ${project.ladder_state}`);
-  lines.push("Next actions:");
-  if (project.next_actions.length) project.next_actions.forEach((a, i) => lines.push(`  ${i + 1}. ${a}`));
-  else lines.push("  none written");
-
-  const now = new Date();
-  const days = profile.sessions.brief_recent_days;
-  const input = f.values["--input"] ? readFileSync(f.values["--input"], "utf8") : undefined;
-  const src = await source({ userRoot, profile, input });
-  if (src.status !== "ok") lines.push(`Sessions in the last ${days} days: not tracked (${src.reason.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S*/gi, "[address]")})`);
-  else {
-    const cfg = ledgerConfig(profile, userRoot, now);
-    const today = now.toISOString().slice(0, 10);
-    const counts = new Map<string, number>();
-    for (const r of src.rows) {
-      if (matchSession(r, projects, cfg.match).project !== slug) continue;
-      const day = dayOf(r.last_activity_at) || dayOf(r.ended_at) || dayOf(r.started_at);
-      const gap = Math.round((Date.parse(today + "T00:00:00Z") - Date.parse(day + "T00:00:00Z")) / 86_400_000);
-      if (!day || !(gap < days)) continue;
-      counts.set(toolOf(r.agent), (counts.get(toolOf(r.agent)) ?? 0) + 1);
-    }
-    const total = [...counts.values()].reduce((a, b) => a + b, 0);
-    lines.push(
-      `Sessions in the last ${days} days: ${total}` + (total ? ` (${[...counts].sort().map(([t, n]) => `${t} ${n}`).join(", ")})` : ""),
-    );
-  }
-  io.out(lines.join("\n"));
+  const { evidence } = readEvidence(userRoot);
+  const today = now.toISOString().slice(0, 10);
+  const ledger = buildLedger(evidence, projects, today, ledgerConfig(profile, userRoot, now));
+  const prompt = nextPrompt(project, ledger);
+  io.out(
+    renderBrief(project, ledger, evidence, today, profile.sessions.brief_recent_days) +
+      "\nNEXT PROMPT (copy it into the next session)\n" +
+      (prompt ?? "none: no step is doing or todo in PROJECT.md"),
+  );
   return 0;
 }
 
 export async function main(argv: string[], io: IO = { out: (s) => console.log(s), err: (s) => console.error(s) }): Promise<number> {
   const [cmd, ...rest] = argv;
   try {
-    if (cmd === "build") return await cmdBuild(rest, io);
+    if (cmd === "evidence") return await cmdEvidence(rest, io);
+    if (cmd === "build") return cmdBuild(rest, io);
     if (cmd === "receipt") return cmdReceipt(rest, io);
-    if (cmd === "brief") return await cmdBrief(rest, io);
+    if (cmd === "brief") return cmdBrief(rest, io);
     io.err(USAGE);
     return 2;
   } catch (e) {

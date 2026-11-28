@@ -20,6 +20,11 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
+PROJECTS_DIR = "40_PROJECTS"  # the project folder name of the public layout, under the vault prefix
+BRIEF_NOW = "2026-11-28T12:00:00+00:00"
+NEUTRAL_START = "--- PROJECT BRIEF ---"
+NEUTRAL_PRODUCT = "agentsview"
+
 TOOL_OF_AGENT = {"claude": "claude_code", "codex": "codex", "antigravity": "antigravity",
                  "chatgpt": "chatgpt", "claude.ai": "claude_ai"}
 
@@ -31,17 +36,28 @@ def load_reference(ref):
     return config, matching, overlap, projects, Session, receipts
 
 
+def load_brief_modules():
+    """The reference brief and next-prompt modules (imported after load_reference put them on the path)."""
+    import brief, workstreams  # noqa: E401
+    from sources import common
+    return brief, workstreams, common
+
+
 def project_json(p, fm):
     state = {"table": "ok"}.get(p.ladder_state, p.ladder_state)
     updated = fm.get("updated")
+    repo = fm.get("repo")
     return {
         "slug": p.slug,
+        "name": p.name,
         "status": p.status,
+        "repo": repo if isinstance(repo, str) and repo else None,
         "updated": updated if isinstance(updated, str) and updated else None,
         "work_paths": p.work_paths,
         "match_keywords": p.match_keywords,
         "ladder_state": state,
-        "milestones": [{"id": m.id, "title": m.name, "status": m.status, "date": m.date or None}
+        "milestones": [{"id": m.id, "stage": m.stage, "title": m.name, "status": m.status,
+                        "unverified": m.unverified, "date": m.date or None}
                        for m in p.milestones],
         "change_history": [{"date": r.date, "agent": r.agent, "text": r.change} for r in p.change_history],
         "current_status": p.current_status,
@@ -166,8 +182,11 @@ def main():
     write("flags.json", {"today": fspec["today"], "cfg": cfg, "flags": flags})
 
     # Receipts: every fixture receipt runs parse, validate, preview and apply against a fresh temp copy of
-    # the fixture projects. The reference keeps projects in another folder name, so names are translated back.
+    # the fixture projects.
     write("receipts.json", dump_receipts(receipts, fx))
+
+    # Brief and next prompt: the reference texts for each fixture project, with no sessions and no flags.
+    write("brief.json", dump_brief(parsed))
 
 
 def receipt_project_dir(receipts):
@@ -189,7 +208,7 @@ def dump_receipts(receipts, fx):
             shutil.copyfile(path, dest / "PROJECT.md")
 
         def tr(x):
-            return x.replace(theirs, "PROJECTS") if isinstance(x, str) else x
+            return x.replace(theirs, PROJECTS_DIR) if isinstance(x, str) else x
 
         out = []
         for case in cases:
@@ -235,6 +254,30 @@ def dump_receipts(receipts, fx):
         return out
     finally:
         shutil.rmtree(pristine, ignore_errors=True)
+
+
+def dump_brief(parsed):
+    """build_brief with no sessions and no flags, and next_prompt for a synthetic session, per project.
+
+    The reference names itself in its brief marker and in the next prompt; both are replaced with neutral
+    words (the marker by NEUTRAL_START, the product name by NEUTRAL_PRODUCT) before anything is written.
+    """
+    from datetime import datetime
+    brief, workstreams, common = load_brief_modules()
+    from model import Session
+    now = datetime.fromisoformat(BRIEF_NOW)
+    out = {"now": BRIEF_NOW, "start": NEUTRAL_START, "end": common.BRIEF_END, "projects": {}}
+    for slug, p in parsed.items():
+        text = brief.build_brief(p, [], [], now).replace(common.BRIEF_START, NEUTRAL_START)
+        s = Session(tool="codex", id="s-1", title="t", first_prompt="p", started_at="", updated_at="",
+                    cwd="", paths=[], written_paths=[], milestone_ids_seen=[], project=slug)
+        prompt = workstreams.next_prompt(s, p.name)
+        product = re.match(r"Continue this (.+?) workstream\.", prompt)
+        if not product:
+            sys.exit("cannot find the reference product name in its next prompt")
+        prompt = prompt.replace(product.group(1), NEUTRAL_PRODUCT)
+        out["projects"][slug] = {"brief": text, "next_prompt": prompt}
+    return out
 
 
 if __name__ == "__main__":

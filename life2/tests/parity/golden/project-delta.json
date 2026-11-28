@@ -1,6 +1,8 @@
 {
   "slug": "delta",
+  "name": "Delta",
   "status": "active",
+  "repo": null,
   "updated": "2026-11-20",
   "work_paths": [],
   "match_keywords": [],

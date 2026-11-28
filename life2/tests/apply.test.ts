@@ -146,7 +146,11 @@ describe("apply", () => {
       "hooks/life2/lib/zones.ts",
       "hooks/life2/lib/profile.ts",
       "hooks/life2/sessions/receipts.ts",
-      "hooks/life2/sessions/page.ts",
+      "hooks/life2/sessions/ledger.ts",
+      "hooks/life2/sessions/registry.ts",
+      "hooks/life2/sessions/brief.ts",
+      "hooks/life2/tools/ProjectRules.ts",
+      "hooks/life2/machine.json",
       "hooks/life2/tools/SessionLedger.ts",
     ])
       expect(existsSync(`${cfg}/${f}`)).toBe(true);

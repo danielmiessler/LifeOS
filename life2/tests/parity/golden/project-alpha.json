@@ -1,6 +1,8 @@
 {
   "slug": "alpha",
+  "name": "Alpha",
   "status": "active",
+  "repo": null,
   "updated": "2026-11-20",
   "work_paths": [
     "/work/alpha",
@@ -14,26 +16,34 @@
   "milestones": [
     {
       "id": "M-AA-01",
+      "stage": "Build",
       "title": "Invoice export",
       "status": "doing",
+      "unverified": true,
       "date": null
     },
     {
       "id": "M-AA-02",
+      "stage": "Build",
       "title": "Ledger import",
       "status": "todo",
+      "unverified": false,
       "date": null
     },
     {
       "id": "M-AA-03",
+      "stage": "Ship",
       "title": "First release",
       "status": "done",
+      "unverified": false,
       "date": "2026-09-01"
     },
     {
       "id": "M-AA-04",
+      "stage": "Run",
       "title": "Weekly cadence",
       "status": "dropped",
+      "unverified": false,
       "date": "2026-09-02"
     }
   ],

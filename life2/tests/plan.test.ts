@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { HOOK_FILES, PULSE_NOTE, PULSE_TOML_REL, parseTomlModuleKeys, MODULES_SRC_REL as MODULES_REL, PIN_REL, parseModuleKeys, renderPulseModules, isUnder, buildPlan, buildPlanDetailed, mergeSessionEnd, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
 import { ProfileError, type Machine, type Profile } from "../lib/profile.ts";
@@ -67,6 +67,7 @@ describe("buildPlan", () => {
       "generated:CONFIG/OPERATIONAL_PREFERENCES.md",
       "rendered-manifest",
       "hook-files",
+      "machine-id",
       "settings:zoneguard",
       "settings:session-end",
       "settings:statusline-weather-off",
@@ -133,25 +134,31 @@ describe("buildPlan", () => {
     });
   });
 
-  test("hook-files copies the hooks, the libraries, the session modules and the ledger tool", () => {
+  test("hook-files copies the hooks, the libraries, every session module and both session tools", () => {
     const s = steps.find((x) => x.id === "hook-files")!;
     expect(s).toMatchObject({ kind: "copy", from: "/src/repo/life2", to: `${CFG}/hooks/life2` });
     if (s.kind !== "copy") throw new Error();
+    const sessionModules = readdirSync(join(import.meta.dir, "..", "sessions")).filter((f) => f.endsWith(".ts")).sort();
     expect(s.files!.map((f) => `${f.from}>${f.to}`)).toEqual([
       "hooks/ZoneGuard.hook.ts>ZoneGuard.hook.ts",
       "hooks/SessionReceipt.hook.ts>SessionReceipt.hook.ts",
       "lib/zones.ts>lib/zones.ts",
       "lib/profile.ts>lib/profile.ts",
-      "sessions/flags.ts>sessions/flags.ts",
-      "sessions/match.ts>sessions/match.ts",
-      "sessions/page.ts>sessions/page.ts",
-      "sessions/projects.ts>sessions/projects.ts",
-      "sessions/receipts.ts>sessions/receipts.ts",
-      "sessions/source.ts>sessions/source.ts",
+      "lib/render.ts>lib/render.ts",
+      ...sessionModules.map((f) => `sessions/${f}>sessions/${f}`),
       "tools/SessionLedger.ts>tools/SessionLedger.ts",
+      "tools/ProjectRules.ts>tools/ProjectRules.ts",
     ]);
-    for (const name of ["ZoneGuard.hook.ts", "SessionReceipt.hook.ts", "tools/SessionLedger.ts"])
+    expect(sessionModules).not.toContain("page.ts");
+    for (const name of ["ZoneGuard.hook.ts", "SessionReceipt.hook.ts", "tools/SessionLedger.ts", "tools/ProjectRules.ts"])
       expect(s.files!.find((f) => f.to === name)!.mode).toBe(0o755);
+  });
+
+  test("machine-id tells the installed hook which computer it runs on", () => {
+    const s = steps.find((x) => x.id === "machine-id")!;
+    expect(s).toMatchObject({ kind: "write", relPath: "hooks/life2/machine.json" });
+    if (s.kind !== "write") throw new Error();
+    expect(JSON.parse(s.content)).toEqual({ machine: "mac" });
   });
 
   test("every relative import of an installed module resolves inside the installed layout", () => {
@@ -342,6 +349,24 @@ describe("generated files", () => {
     const upToDate = buildPlan(p, m, ENV, installed({ ...disk, [`${USER}/CONFIG/LIFE2/RENDERED.json`]: JSON.stringify({ files: hashes }) }));
     expect(upToDate.filter((s) => s.id.startsWith("generated:") || s.id === "rendered-manifest" || s.id === "pulse-modules")).toEqual([]);
     expect(planWrite("old", "new", sha256("old"))).toBe("update");
+  });
+
+  test("manifest entries another tool recorded (the session registry) are kept", () => {
+    const hashes: Record<string, string> = {};
+    const disk: Record<string, string> = {};
+    for (const f of rendered) {
+      hashes[f.relPath] = sha256(f.content);
+      disk[`${USER}/${f.relPath}`] = f.content;
+    }
+    const manifest = { files: { ...hashes, "PROJECTS.md": "1".repeat(64) } };
+    const upToDate = buildPlan(p, m, ENV, installed({ ...disk, [`${USER}/CONFIG/LIFE2/RENDERED.json`]: JSON.stringify(manifest) }));
+    expect(upToDate.find((s) => s.id === "rendered-manifest")).toBeUndefined();
+    const { [`${USER}/CUSTOMIZATIONS/LIFE2/ADDENDUM.md`]: _gone, ...without } = disk;
+    const stale = { files: { ...manifest.files, "CUSTOMIZATIONS/LIFE2/ADDENDUM.md": "0".repeat(64) } };
+    const changed = buildPlan(p, m, ENV, installed({ ...without, [`${USER}/CONFIG/LIFE2/RENDERED.json`]: JSON.stringify(stale) }));
+    const step = changed.find((s) => s.id === "rendered-manifest")!;
+    if (step.kind !== "write") throw new Error("write expected");
+    expect(JSON.parse(step.content).files["PROJECTS.md"]).toBe("1".repeat(64));
   });
 
   test("an absent upstream prompt defers the generated steps in the same order", () => {

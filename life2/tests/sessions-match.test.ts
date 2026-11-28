@@ -129,6 +129,22 @@ describe("keyword, system and unassigned", () => {
   });
 });
 
+describe("project folders and System under a vault prefix", () => {
+  const a = mk("proj-a", ["c:/work/alpha"]);
+  test("projectsDir moves the written rule to <root>/<projectsDir>/<slug>/", () => {
+    const o = { lifeRoots: [ROOT], projectsDir: "VAULT/40_PROJECTS" };
+    expect(matchSession(row({ cwd: "/x", written_paths: [`${ROOT}/VAULT/40_PROJECTS/proj-a/PROJECT.md`] }), [a], o)).toMatchObject({ project: "proj-a", rule: "written" });
+    expect(matchSession(row({ cwd: "/x", written_paths: [`${ROOT}/PROJECTS/proj-a/PROJECT.md`] }), [a], o).rule).toBe("none");
+  });
+  test("systemExclude keeps a subtree of a system folder out of System", () => {
+    const o = { lifeRoots: [ROOT], systemDirs: ["STATE", "VAULT"], systemExclude: ["VAULT/40_PROJECTS"] };
+    for (const cwd of [ROOT + "/VAULT", ROOT + "/VAULT/10_SYSTEM", ROOT + "/STATE"])
+      expect(matchSession(row({ cwd }), [a], o).project).toBe("System");
+    for (const cwd of [ROOT + "/VAULT/40_PROJECTS", ROOT + "/VAULT/40_projects/proj-a/x"])
+      expect(matchSession(row({ cwd }), [a], o).project).toBe("Unassigned");
+  });
+});
+
 describe("milestones", () => {
   const a = mk("proj-a", ["c:/work/alpha"], [], LADDER.replace("M-AA-01", "M-AA-01"));
   test("M-AA-01 seen confirms only when the matched project's ladder has it", () => {

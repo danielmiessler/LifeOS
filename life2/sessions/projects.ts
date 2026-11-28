@@ -1,12 +1,14 @@
 /**
  * Project state reader: PROJECT.md frontmatter, Milestones ladder, Change History.
  *
- * Reads only `PROJECTS/<slug>/PROJECT.md` under the user root. Never throws on
- * malformed content: a bad table gives `ladder_state: "unreadable"`. No YAML library.
+ * Reads only `<prefix>/40_PROJECTS/<slug>/PROJECT.md` under the user root, where `<prefix>` is the
+ * profile's `vault.prefix`. Never throws on malformed content: a bad table gives
+ * `ladder_state: "unreadable"`. No YAML library.
  * Port of the reference implementation's project reader; goldens pin the behaviour.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { DEFAULT_VAULT_PREFIX } from "../lib/profile.ts";
 
 export const STATUSES = ["todo", "doing", "done", "blocked", "dropped"] as const;
 export const KNOWN_AGENTS = ["Claude Code", "Claude.ai", "ChatGPT", "Codex", "Antigravity", "Hermes", "Operator"] as const;
@@ -15,6 +17,12 @@ export const KNOWN_AGENTS = ["Claude Code", "Claude.ai", "ChatGPT", "Codex", "An
  * (internal/parser/project.go). Slugs and exported project values are compared in that form.
  */
 export const normalizeName = (s: string): string => s.replaceAll("-", "_");
+
+/** The folder that holds one folder per project, inside the vault prefix. */
+export const PROJECTS_DIR = "40_PROJECTS";
+
+/** `<userRoot>/<prefix>/40_PROJECTS`. */
+export const projectsBase = (userRoot: string, prefix: string = DEFAULT_VAULT_PREFIX): string => join(userRoot, prefix, PROJECTS_DIR);
 
 export const SYSTEM = "System";
 export const UNASSIGNED = "Unassigned";
@@ -27,8 +35,11 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export interface Milestone {
   id: string;
+  stage: string;
   title: string;
   status: string;
+  /** The Status cell carries an `[INFERRED` marker. */
+  unverified: boolean;
   date: string | null;
 }
 
@@ -40,7 +51,11 @@ export interface HistoryRow {
 
 export interface Project {
   slug: string;
+  /** The first `# ` heading, else the slug. */
+  name: string;
   status: string;
+  /** Frontmatter `repo:`, or null. */
+  repo: string | null;
   updated: string | null;
   work_paths: string[];
   match_keywords: string[];
@@ -204,7 +219,7 @@ function parseLadder(section: string[] | undefined): Ladder {
       continue;
     }
     seen.add(mid);
-    milestones.push({ id: mid, title: name, status: firstWord, date: DATE_RE.test(date) ? date : null });
+    milestones.push({ id: mid, stage, title: name, status: firstWord, unverified: status.includes("[INFERRED"), date: DATE_RE.test(date) ? date : null });
   }
   return { state: problems ? "unreadable" : "ok", milestones };
 }
@@ -262,9 +277,13 @@ export function parseProject(slug: string, text: string): Project {
   const secs = sections(norm.split("\n"));
   const ladder = parseLadder(secs.get("Milestones"));
   const updated = asString(fm.updated);
+  const repo = asString(fm.repo);
+  const heading = norm.split("\n").find((ln) => ln.startsWith("# "));
   return {
     slug,
+    name: heading === undefined ? slug : heading.slice(2).trim(),
     status: asString(fm.status),
+    repo: repo === "" ? null : repo,
     updated: updated === "" ? null : updated,
     work_paths: asList(fm.work_paths),
     match_keywords: asList(fm.match_keywords),
@@ -276,9 +295,9 @@ export function parseProject(slug: string, text: string): Project {
   };
 }
 
-/** Every `PROJECTS/<slug>/PROJECT.md` under the user root, sorted by slug. */
-export function loadProjects(userRoot: string): Project[] {
-  const base = join(userRoot, "PROJECTS");
+/** Every `<prefix>/40_PROJECTS/<slug>/PROJECT.md` under the user root, sorted by slug. */
+export function loadProjects(userRoot: string, prefix: string = DEFAULT_VAULT_PREFIX): Project[] {
+  const base = projectsBase(userRoot, prefix);
   let names: string[];
   try {
     if (!statSync(base).isDirectory()) return [];
@@ -298,7 +317,7 @@ export function loadProjects(userRoot: string): Project[] {
       out.push(parseProject(slug, readFileSync(file, "utf8")));
     } catch {
       out.push({
-        slug, status: "", updated: null, work_paths: [], match_keywords: [], ladder_state: "unreadable",
+        slug, name: slug, status: "", repo: null, updated: null, work_paths: [], match_keywords: [], ladder_state: "unreadable",
         milestones: [], change_history: [], current_status: "", next_actions: [],
       });
     }

@@ -27,6 +27,10 @@ export interface MatchOptions {
   systemDirs?: string[];
   /** Names of the tree as a VM mounts it (`$HOME/mnt/<name>`, `/sessions/<id>/mnt/<name>`). */
   mountNames?: string[];
+  /** Folder inside a root that holds one folder per project, for the written rule. Default `PROJECTS`. */
+  projectsDir?: string;
+  /** Folders inside a root that are never System, even when a systemDirs folder contains them. */
+  systemExclude?: string[];
 }
 
 const GITBASH_DRIVE_RE = /^\/(?:mnt\/)?([a-z])(?=\/|$)/;
@@ -94,14 +98,14 @@ function resolve(path: string, cwd: string | null, root: string, mount: Mount): 
 
 
 /**
- * `userRoot` entries of `lifeRoots` also hold `projects/<slug>/` folders: a session that
+ * `userRoot` entries of `lifeRoots` also hold `<projectsDir>/<slug>/` folders: a session that
  * wrote into one of them belongs to that project (most writes wins; a tie gives none).
  */
-function writtenRule(s: SessionRow, slugs: string[], lifeRoots: string[], mount: Mount): string | null {
+function writtenRule(s: SessionRow, slugs: string[], lifeRoots: string[], mount: Mount, projectsDir: string): string | null {
   const writes = new Map<string, number>();
   for (const rootRaw of lifeRoots) {
     const root = normPath(rootRaw);
-    const prefix = root + "/projects/";
+    const prefix = normPath(root + "/" + projectsDir) + "/";
     for (const p of s.written_paths ?? []) {
       const low = resolve(p, s.cwd, root, mount);
       if (!low.startsWith(prefix)) continue;
@@ -158,7 +162,7 @@ export function matchSession(s: SessionRow, projects: Project[], opts: MatchOpti
   }
   if (best) return done(best[1], "touched");
 
-  const written = writtenRule(s, projects.map((p) => p.slug), opts.lifeRoots, mount);
+  const written = writtenRule(s, projects.map((p) => p.slug), opts.lifeRoots, mount, opts.projectsDir ?? "PROJECTS");
   if (written) return done(written, "written");
 
   const text = (s.title ?? "").toLowerCase();
@@ -177,8 +181,10 @@ export function matchSession(s: SessionRow, projects: Project[], opts: MatchOpti
   }
 
   const systemDirs = opts.systemDirs ?? [];
+  const exclude = opts.systemExclude ?? [];
   const isSystem = opts.lifeRoots.some((r) => {
     const root = normPath(r);
+    if (exclude.some((d) => under(cwd, normPath(root + "/" + d)))) return false;
     return cwd === root || systemDirs.some((d) => under(cwd, normPath(root + "/" + d)));
   });
   if (cwd && isSystem) return { project: SYSTEM, rule: "system", milestones_confirmed: [] };

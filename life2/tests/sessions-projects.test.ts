@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { KNOWN_AGENTS, loadProjects, parseProject, STATUSES, SYSTEM, UNASSIGNED } from "../sessions/projects.ts";
+import { KNOWN_AGENTS, loadProjects, parseProject, projectsBase, STATUSES, SYSTEM, UNASSIGNED } from "../sessions/projects.ts";
 
 const FX = join(import.meta.dir, "fixtures", "projects");
 const GOLDEN = join(import.meta.dir, "parity", "golden");
@@ -115,19 +115,35 @@ describe("ported reference cases", () => {
 });
 
 describe("loadProjects", () => {
-  test("reads PROJECTS/*/PROJECT.md sorted, skipping loose files and empty folders", () => {
+  test("reads <prefix>/40_PROJECTS/*/PROJECT.md sorted, skipping loose files and empty folders", () => {
     const root = mkdtempSync(join(tmpdir(), "life2-proj-"));
-    mkdirSync(join(root, "PROJECTS", "two"), { recursive: true });
-    mkdirSync(join(root, "PROJECTS", "one"), { recursive: true });
-    mkdirSync(join(root, "PROJECTS", "empty"), { recursive: true });
-    writeFileSync(join(root, "PROJECTS", "loose.md"), "x");
-    writeFileSync(join(root, "PROJECTS", "one", "PROJECT.md"), "\ufeff" + projectText(LADDER, "", "work_paths: [/w]\n").replaceAll("\n", "\r\n"));
-    writeFileSync(join(root, "PROJECTS", "two", "PROJECT.md"), projectText(null));
+    const base = join(root, "VAULT", "40_PROJECTS");
+    mkdirSync(join(base, "two"), { recursive: true });
+    mkdirSync(join(base, "one"), { recursive: true });
+    mkdirSync(join(base, "empty"), { recursive: true });
+    writeFileSync(join(base, "loose.md"), "x");
+    writeFileSync(join(base, "one", "PROJECT.md"), "\ufeff" + projectText(LADDER, "", "work_paths: [/w]\n").replaceAll("\n", "\r\n"));
+    writeFileSync(join(base, "two", "PROJECT.md"), projectText(null));
     const got = loadProjects(root);
     expect(got.map((p) => p.slug)).toEqual(["one", "two"]);
     expect([got[0]!.work_paths, got[0]!.ladder_state, got[1]!.ladder_state]).toEqual([["/w"], "ok", "fill-in"]);
+    expect(loadProjects(root, "OTHER")).toEqual([]);
+    expect(projectsBase(root, "MINE")).toBe(join(root, "MINE", "40_PROJECTS"));
   });
-  test("a missing PROJECTS folder gives no projects", () => {
+  test("a missing projects folder gives no projects", () => {
     expect(loadProjects(join(tmpdir(), "life2-does-not-exist"))).toEqual([]);
+  });
+});
+
+describe("name, repo, stage and unverified", () => {
+  test("the name is the first heading, the repo a frontmatter key", () => {
+    const p = parseProject("one", projectText(LADDER, "", "repo: https://github.com/OWNER/one\n"));
+    expect([p.name, p.repo]).toEqual(["One", "https://github.com/OWNER/one"]);
+    expect(parseProject("bare", "no heading").name).toBe("bare");
+    expect(parseProject("one", projectText()).repo).toBeNull();
+  });
+  test("milestones carry their stage and the inferred marker", () => {
+    const m = parseProject("one", projectText()).milestones;
+    expect(m.map((x) => [x.stage, x.unverified])).toEqual([["Build", true], ["Build", false], ["Ship", false], ["Run", false]]);
   });
 });
