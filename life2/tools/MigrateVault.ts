@@ -5,7 +5,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { dirname, join, resolve, relative, isAbsolute } from "node:path";
 import { planWrite } from "../lib/render.ts";
 import type { WriteAction } from "../lib/render.ts";
-import { bodyOf, planMigration, sha256Bytes, toCsv, verifyWritten, withProvenance, type MoveRow, type VaultMap } from "../lib/migrate.ts";
+import { bodyOf, hasProvenanceConflict, planMigration, sha256Bytes, toCsv, verifyWritten, withProvenance, type MoveRow, type VaultMap } from "../lib/migrate.ts";
 import { sha256 } from "../lib/render.ts";
 
 const fail = (msg: string, code = 1): never => {
@@ -42,7 +42,7 @@ const ok =
   Array.isArray(map!.rules) && map!.rules.every((r) => r && typeof r.from === "string" && typeof r.to === "string" && (r.mode === "verbatim" || r.mode === "provenance"));
 if (!ok) fail("map is malformed (need schema 1, source_commit, source_label, rules[], exclude[], archive_rest_to)", 2);
 
-const git = (...a: string[]) => Bun.spawnSync(["git", "-C", vault, ...a]);
+const git = (...a: string[]) => Bun.spawnSync(["git", "-C", vault, ...a], { env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } });
 const head = git("rev-parse", "HEAD");
 if (head.exitCode !== 0) fail(`not a git repository: ${vault}`);
 const headSha = head.stdout.toString().trim();
@@ -76,6 +76,7 @@ const inUser = (d: string) => {
   const rel = relative(user, resolve(user, d));
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 };
+const conflicts: string[] = [];
 const planned = new Map<string, Buffer>(); // dest -> bytes to write
 
 for (const row of rows) {
@@ -89,6 +90,9 @@ for (const row of rows) {
     const text = src.toString("utf8");
     if (!Buffer.from(text, "utf8").equals(src)) {
       row.mode = "verbatim"; // not valid UTF-8: copy bytes untouched rather than risk altering them
+    } else if (hasProvenanceConflict(text, row.src, headSha, map.source_label, date)) {
+      row.mode = "verbatim"; // existing source_paths cannot be extended safely; copy untouched
+      conflicts.push(row.src);
     } else {
       const destPath = join(user, row.dest);
       let useDate = date;
@@ -140,5 +144,5 @@ if (apply) {
   }
   bad = verifyWritten(user, rows);
 }
-console.log(JSON.stringify({ dry_run: !apply, counts, rows: rows.length, ...(bad.length ? { mismatches: bad } : {}) }, null, 2));
+console.log(JSON.stringify({ dry_run: !apply, counts, rows: rows.length, ...(conflicts.length ? { "provenance-conflict": conflicts } : {}), ...(bad.length ? { mismatches: bad } : {}) }, null, 2));
 if (bad.length) fail(`sha256 check failed after apply for:\n${bad.join("\n")}`);

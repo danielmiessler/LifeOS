@@ -109,6 +109,9 @@ function safeDest(dir: string, remainder: string, src: string): string {
 export function planMigration(files: string[], map: VaultMap): MoveRow[] {
   const excl = map.exclude.map(matcher);
   const rules = map.rules.map((r) => ({ r, m: matcher(r.from) }));
+  for (const [what, dir] of [["archive_rest_to", map.archive_rest_to], ...map.rules.map((r, i) => [`rules[${i}].to`, r.to])]) {
+    if (dir.replace(/\/+$/, "") === "" || dir === ".") throw new Error(`${what} must be a non-empty USER-relative directory, got "${dir}"`);
+  }
   const seen = new Map<string, string>();
   return files.map((src) => {
     if (excl.some((m) => m.test(src))) {
@@ -119,9 +122,10 @@ export function planMigration(files: string[], map: VaultMap): MoveRow[] {
       idx >= 0
         ? safeDest(rules[idx].r.to, rules[idx].m.remainder(src), src)
         : safeDest(map.archive_rest_to, src, src);
-    const prev = seen.get(dest);
-    if (prev !== undefined) throw new Error(`destination collision: ${prev} and ${src} both map to ${dest}`);
-    seen.set(dest, src);
+    const key = dest.toLowerCase(); // case-insensitive file systems would merge these
+    const prev = seen.get(key);
+    if (prev !== undefined) throw new Error(`destination collision: ${prev} and ${src} both map to ${dest} (compared case-insensitively)`);
+    seen.set(key, src);
     const mode = idx >= 0 && rules[idx].r.mode === "provenance" && src.endsWith(".md") ? "provenance" : "verbatim";
     return { src, dest, sha256_src: "", sha256_dest_body: "", rule: idx >= 0 ? idx : "archive", action: "create", mode } as MoveRow;
   });
@@ -156,7 +160,9 @@ function split(text: string): Split {
   for (let pos = e0; pos < t.length; ) {
     const e = lineEnd(t, pos);
     const line = t.slice(pos, e);
-    if (/^---[ \t]*\r?\n?$/.test(line)) return { bom, fm, openLine: open, closeLine: line, body: t.slice(e) };
+    if (/^(---|\.\.\.)[ \t]*\r?\n?$/.test(line)) return { bom, fm, openLine: open, closeLine: line, body: t.slice(e) };
+    // Anything that is not YAML-shaped means this was a horizontal rule, not frontmatter.
+    if (!/^\s*$|^#|^[A-Za-z0-9_][\w .-]*:|^[ \t]|^- /.test(line)) return none;
     fm.push(line);
     pos = e;
   }
@@ -178,6 +184,20 @@ const fmtValue = (v: string) => (/^[A-Za-z0-9_./ -]+$/.test(v) && v === v.trim()
  * Everything below the closing fence is byte-for-byte unchanged.
  */
 export function withProvenance(body: string, src: string, commit: string, label: string, date: string): string {
+  return build(body, src, commit, label, date).text;
+}
+
+/**
+ * True when the file's existing `source_paths` value is not a shape we can safely extend (flow
+ * list with a trailing comment, multi-line flow list, mapping, quoted scalar, ...). The caller
+ * should copy such a file verbatim: withProvenance leaves that line untouched and adds nothing for it.
+ */
+export function hasProvenanceConflict(body: string, src: string, commit: string, label: string, date: string): boolean {
+  return build(body, src, commit, label, date).conflict;
+}
+
+function build(body: string, src: string, commit: string, label: string, date: string): { text: string; conflict: boolean } {
+  let conflict = false;
   const s = split(body);
   const eol = s.fm ? (/\r\n$/.test(s.openLine) ? "\r\n" : "\n") : "\n";
   const ours = fmtValue(`${label}/${src}`);
@@ -197,7 +217,7 @@ export function withProvenance(body: string, src: string, commit: string, label:
     const line = lines[spIdx];
     const m = /^source_paths:[ \t]*(.*?)(\r?\n?)$/.exec(line)!;
     const inline = m[1];
-    if (inline.startsWith("[") && inline.endsWith("]")) {
+    if (inline.startsWith("[") && /^\[[^\]\[#]*\]$/.test(inline)) {
       const items = inline.slice(1, -1).split(",").map(unquote).filter(Boolean);
       if (!items.includes(`${label}/${src}`)) {
         const raw = inline.slice(1, -1).trim();
@@ -213,8 +233,10 @@ export function withProvenance(body: string, src: string, commit: string, label:
         j++;
       }
       if (!items.includes(`${label}/${src}`)) lines.splice(j, 0, `${indent}- ${ours}${eol}`);
-    } else if (unquote(inline) !== `${label}/${src}`) {
-      lines[spIdx] = `source_paths: [${inline}, ${ours}]${m[2] || eol}`; // scalar form: promote to a list
+    } else if (/^[^[{"'\s]/.test(inline) && !/\s#/.test(inline)) {
+      if (inline !== `${label}/${src}`) lines[spIdx] = `source_paths: [${inline}, ${ours}]${m[2] || eol}`; // plain scalar: promote
+    } else {
+      conflict = true; // leave the line as it is
     }
   }
 
@@ -232,7 +254,7 @@ export function withProvenance(body: string, src: string, commit: string, label:
 
   const open = s.fm ? s.openLine : `---${eol}`;
   const close = s.fm ? s.closeLine : `---${eol}`;
-  return s.bom + open + lines.join("") + close + s.body;
+  return { text: s.bom + open + lines.join("") + close + s.body, conflict };
 }
 
 // ---- manifest -------------------------------------------------------------------------------

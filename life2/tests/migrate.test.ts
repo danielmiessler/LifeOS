@@ -2,7 +2,7 @@ import { describe, expect, test, beforeEach, afterEach } from "bun:test";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
-import { planMigration, withProvenance, bodyOf, toCsv, verifyWritten, type VaultMap } from "../lib/migrate.ts";
+import { planMigration, withProvenance, hasProvenanceConflict, bodyOf, toCsv, verifyWritten, type VaultMap } from "../lib/migrate.ts";
 import { sha256 } from "../lib/render.ts";
 
 const TOOL = join(import.meta.dir, "../tools/MigrateVault.ts");
@@ -71,6 +71,15 @@ describe("planMigration", () => {
     expect(() => planMigration(["a/x.md", "b/x.md"], map)).toThrow(/a\/x\.md.*b\/x\.md/s);
   });
 
+  test("collisions fold case; empty or dot destination dirs are rejected", () => {
+    const map = baseMap({ rules: [{ from: "**", to: "OUT", mode: "verbatim" }] });
+    expect(() => planMigration(["a/X.md", "a/x.md"], map)).toThrow(/a\/X\.md.*a\/x\.md/s);
+    for (const to of ["", ".", "/"]) {
+      expect(() => planMigration(["a.md"], baseMap({ rules: [{ from: "**", to, mode: "verbatim" }] }))).toThrow(/non-empty/);
+    }
+    expect(() => planMigration(["a.md"], baseMap({ archive_rest_to: "." }))).toThrow(/non-empty/);
+  });
+
   test("destinations escaping the user dir are rejected", () => {
     expect(() => planMigration(["a.md"], baseMap({ archive_rest_to: "../out" }))).toThrow(/\.\./);
     expect(() => planMigration(["a.md"], baseMap({ archive_rest_to: "/abs" }))).toThrow();
@@ -110,6 +119,28 @@ describe("withProvenance", () => {
     const src = "---\nsource_paths:\n  - other/z.md\nk: v\n---\nb\n";
     const out = add(src);
     expect(out.startsWith("---\nsource_paths:\n  - other/z.md\n  - vault/40_PROJECTS/a.md\nk: v\n")).toBe(true);
+  });
+
+  test("unsafe source_paths shapes are left untouched and flagged", () => {
+    for (const v of ["[x] # c", "[x,", "{a: 1}", '"q"', "[a, [b]]"]) {
+      const src = `---\nsource_paths: ${v}\n---\nb\n`;
+      expect(hasProvenanceConflict(src, "p.md", "c", "vault", DATE)).toBe(true);
+      expect(add(src)).toContain(`source_paths: ${v}\n`);
+      expect(add(src)).not.toContain("vault/40_PROJECTS/a.md");
+    }
+    expect(hasProvenanceConflict("---\nsource_paths: plain/x.md\n---\n", "p.md", "c", "vault", DATE)).toBe(false);
+    expect(add("---\nsource_paths: plain/x.md\n---\n")).toContain("source_paths: [plain/x.md, vault/40_PROJECTS/a.md]");
+  });
+
+  test("a horizontal-rule lead is not frontmatter; ... closes frontmatter", () => {
+    const hr = "---\n\nintro\n---\nrest";
+    const out = add(hr);
+    expect(out.startsWith("---\nsource_paths:")).toBe(true);
+    expect(out.endsWith("---\n" + hr)).toBe(true);
+    const dots = "---\na: 1\n...\n---\nrest";
+    const o2 = add(dots);
+    expect(o2.startsWith("---\na: 1\nsource_paths:")).toBe(true);
+    expect(o2.endsWith("...\n---\nrest")).toBe(true);
   });
 
   test("BOM stays first and body is untouched", () => {
@@ -237,6 +268,19 @@ describe("MigrateVault CLI", () => {
     expect(walk(user).map((p) => [p, statSync(p).mtimeMs])).toEqual(before);
     const csv = readFileSync(manifest, "utf8");
     expect(csv).not.toContain("create");
+  });
+
+  test("a provenance-conflict file is copied verbatim and reported", () => {
+    put("40_PROJECTS/alpha/odd.md", "---\nsource_paths: [x] # c\n---\nbody\n");
+    git("add", "-A");
+    git("commit", "-q", "-m", "odd");
+    const m = JSON.parse(readFileSync(mapFile, "utf8"));
+    m.source_commit = git("rev-parse", "HEAD");
+    writeFileSync(mapFile, JSON.stringify(m));
+    const r = run("--apply");
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.out)["provenance-conflict"]).toEqual(["40_PROJECTS/alpha/odd.md"]);
+    expect(readFileSync(join(user, "PROJECTS/alpha/odd.md"), "utf8")).toBe("---\nsource_paths: [x] # c\n---\nbody\n");
   });
 
   test("never overwrites an edited destination", () => {
