@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "source_commit": "[FILL-IN]",
+  "source_label": "vault",
+  "rules": [
+    { "from": "40_PROJECTS/**", "to": "PROJECTS", "mode": "provenance" },
+    { "from": "30_AREAS/**", "to": "AREAS", "mode": "provenance" },
+    { "from": "60_REFERENCE/**", "to": "REFERENCE", "mode": "verbatim" },
+    { "from": "50_REVIEW_QUEUES/PROPOSAL_*", "to": "ARCHIVE/review-queues", "mode": "verbatim" },
+    { "from": "90_ARCHIVE/**", "to": "ARCHIVE/vault-archive", "mode": "verbatim" },
+    { "from": "SOUL.md", "to": "ARCHIVE/vault-root", "mode": "verbatim" }
+  ],
+  "exclude": [".git/**", ".obsidian/**", "**/.DS_Store"],
+  "archive_rest_to": "ARCHIVE/vault-unmapped"
+}
