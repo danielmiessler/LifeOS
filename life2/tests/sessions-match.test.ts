@@ -38,7 +38,7 @@ describe("matchSession matches the reference implementation", () => {
   const golden = JSON.parse(readFileSync(join(GOLDEN, "match.json"), "utf8")) as { id: string }[];
   test("golden covers every fixture session", () => expect(golden.map((g) => g.id)).toEqual(spec.sessions.map((s: { id: string }) => s.id)));
   test("every fixture session deep-equals its golden", () => {
-    const got = spec.sessions.map((s: Partial<SessionRow>) => ({ id: s.id, ...matchSession(row(s), projects, { lifeRoots: spec.lifeRoots }) }));
+    const got = spec.sessions.map((s: Partial<SessionRow>) => ({ id: s.id, ...matchSession(row(s), projects, { lifeRoots: spec.lifeRoots, systemDirs: spec.systemDirs, mountNames: spec.mountNames }) }));
     expect(got).toEqual(golden);
   });
 });
@@ -82,6 +82,24 @@ describe("path rules", () => {
   });
 });
 
+describe("VM mount prefixes", () => {
+  const o = { lifeRoots: [ROOT], mountNames: ["userroot"], systemDirs: ["notes"] };
+  const w = mk("proj-w", [ROOT + "/PROJECTS/proj-w"]);
+  test("$HOME/mnt/<name> and /sessions/<id>/mnt/<name> map to the tree root", () => {
+    for (const cwd of ["$HOME/mnt/UserRoot/PROJECTS/proj-w/sub", "/sessions/abc-def/mnt/userroot/PROJECTS/proj-w", "~/mnt/userroot/PROJECTS/proj-w", "/home/someone/mnt/userroot/PROJECTS/proj-w"])
+      expect(matchSession(row({ cwd }), [w], o)).toMatchObject({ project: "proj-w", rule: "cwd" });
+    expect(matchSession(row({ cwd: "$HOME/mnt/userroot" }), [w], o).project).toBe("System");
+    expect(matchSession(row({ cwd: "$HOME/mnt/userroot/notes/x" }), [w], o).project).toBe("System");
+  });
+  test("other mount names, and no configured names, do not map", () => {
+    expect(matchSession(row({ cwd: "$HOME/mnt/userroot-other/PROJECTS/proj-w" }), [w], o).project).toBe("Unassigned");
+    expect(matchSession(row({ cwd: "$HOME/mnt/userroot/PROJECTS/proj-w" }), [w], { lifeRoots: [ROOT] }).project).toBe("Unassigned");
+  });
+  test("a written path under a mount counts as a write into the project folder", () => {
+    expect(matchSession(row({ cwd: "/x", written_paths: ["/sessions/a/mnt/userroot/PROJECTS/proj-w/f.md"] }), [mk("proj-w")], o)).toMatchObject({ project: "proj-w", rule: "written" });
+  });
+});
+
 describe("keyword, system and unassigned", () => {
   const a = mk("proj-a", ["c:/work/alpha"], ["invoice", "job search"]);
   const b = mk("proj-b", ["c:/work/b"], ["interview"]);
@@ -98,11 +116,13 @@ describe("keyword, system and unassigned", () => {
     expect(matchSession(chat, [a, b], opts)).toMatchObject({ project: "proj-a", rule: "keyword" });
     expect(matchSession(row({ agent: "claude.ai", title: "weather" }), [a, b], opts).project).toBe("Unassigned");
   });
-  test("a session inside a life root is System; the cwd path rule still wins", () => {
-    for (const cwd of [ROOT, ROOT + "/PROJECTS/x", "C:\\Users\\w\\USER\\notes"])
-      expect(matchSession(row({ cwd }), [a, b], opts)).toMatchObject({ project: "System", rule: "system" });
-    for (const cwd of [ROOT + "-copy", "C:/Users/w", null])
-      expect(matchSession(row({ cwd }), [a, b], opts)).toMatchObject({ project: "Unassigned", rule: "none" });
+  test("System only for a cwd equal to a life root or inside a systemDirs folder of one", () => {
+    const o = { lifeRoots: [ROOT], systemDirs: ["notes"] };
+    for (const cwd of [ROOT, "C:\\Users\\w\\USER", ROOT + "/notes", ROOT + "/notes/deep/x"])
+      expect(matchSession(row({ cwd }), [a, b], o)).toMatchObject({ project: "System", rule: "system" });
+    for (const cwd of [ROOT + "/PROJECTS/x", ROOT + "/notes-old", ROOT + "-copy", "C:/Users/w", null])
+      expect(matchSession(row({ cwd }), [a, b], o)).toMatchObject({ project: "Unassigned", rule: "none" });
+    expect(matchSession(row({ cwd: ROOT + "/notes" }), [a, b], opts).project).toBe("Unassigned");
   });
   test("keyword beats System", () => {
     expect(matchSession(row({ cwd: ROOT, title: "invoice" }), [a], opts).project).toBe("proj-a");

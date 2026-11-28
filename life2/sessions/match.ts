@@ -2,6 +2,11 @@
  * Session to project matching. Deterministic, no model.
  * Precedence, first rule wins: cwd, touched paths, written paths, keyword, then
  * System or Unassigned. Port of the reference implementation's matcher.
+ *
+ * Known differences from the reference (accepted, the session source is content-free):
+ *  - keywords are matched against the title only (a session row carries no first prompt);
+ *  - no "suggested" milestone tier: only IDs seen in the session, present in the matched
+ *    project's ladder, are confirmed.
  */
 import type { Project } from "./projects.ts";
 import { SYSTEM, UNASSIGNED } from "./projects.ts";
@@ -15,7 +20,18 @@ export interface MatchResult {
   milestones_confirmed: string[];
 }
 
+export interface MatchOptions {
+  /** Roots of the user's tree. The first is where mounted copies of the tree are mapped. */
+  lifeRoots: string[];
+  /** Folders inside a root whose sessions are System. A cwd equal to a root is System too. */
+  systemDirs?: string[];
+  /** Names of the tree as a VM mounts it (`$HOME/mnt/<name>`, `/sessions/<id>/mnt/<name>`). */
+  mountNames?: string[];
+}
+
 const GITBASH_DRIVE_RE = /^\/(?:mnt\/)?([a-z])(?=\/|$)/;
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 function collapseDots(low: string): string {
   const out: string[] = [];
@@ -30,11 +46,21 @@ function collapseDots(low: string): string {
   return out.join("/");
 }
 
-/** Lower-case, slash-normalised path with `.`/`..` collapsed and Git Bash drives mapped. */
-export function normPath(value: string | null | undefined): string {
+/**
+ * Lower-case, slash-normalised path with `.`/`..` collapsed and Git Bash drives mapped.
+ * With `mount`, a VM-mount prefix is replaced by the (already normalised) tree root.
+ */
+export function normPath(value: string | null | undefined, mount?: { names: string[]; root: string }): string {
   let text = String(value ?? "").trim().replaceAll("\\", "/");
   text = text.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
   let low = collapseDots(text.toLowerCase());
+  if (mount && mount.names.length) {
+    const re = new RegExp(
+      "^(?:\\$home|~|/sessions/[^/]+|/home/[^/]+|/root)/mnt/(?:" + mount.names.map((n) => escapeRe(n.toLowerCase())).join("|") + ")(?=/|$)",
+    );
+    const hit = low.match(re);
+    if (hit) return mount.root + low.slice(hit[0].length);
+  }
   const m = low.match(GITBASH_DRIVE_RE);
   if (m && low.length > m[0].length) low = `${m[1]}:${low.slice(m[0].length)}`;
   else if (m) low = `${m[1]}:`;
@@ -52,26 +78,27 @@ function bestPrefix(path: string, index: Index): [number, string] | null {
   return best;
 }
 
-function resolve(path: string, cwd: string | null, root: string): string {
-  const low = normPath(path);
+type Mount = { names: string[]; root: string };
+
+function resolve(path: string, cwd: string | null, root: string, mount: Mount): string {
+  const low = normPath(path, mount);
   if (isAbsolute(low)) return low;
-  const base = cwd ? normPath(cwd) : root;
+  const base = cwd ? normPath(cwd, mount) : root;
   return base + "/" + low.replace(/^\.\//, "");
 }
 
-const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
  * `userRoot` entries of `lifeRoots` also hold `projects/<slug>/` folders: a session that
  * wrote into one of them belongs to that project (most writes wins; a tie gives none).
  */
-function writtenRule(s: SessionRow, slugs: string[], lifeRoots: string[]): string | null {
+function writtenRule(s: SessionRow, slugs: string[], lifeRoots: string[], mount: Mount): string | null {
   const writes = new Map<string, number>();
   for (const rootRaw of lifeRoots) {
     const root = normPath(rootRaw);
     const prefix = root + "/projects/";
     for (const p of s.written_paths ?? []) {
-      const low = resolve(p, s.cwd, root);
+      const low = resolve(p, s.cwd, root, mount);
       if (!low.startsWith(prefix)) continue;
       const rest = low.slice(prefix.length);
       const dir = rest.split("/")[0]!;
@@ -85,7 +112,8 @@ function writtenRule(s: SessionRow, slugs: string[], lifeRoots: string[]): strin
   return leaders.length === 1 ? leaders[0]! : null;
 }
 
-export function matchSession(s: SessionRow, projects: Project[], opts: { lifeRoots: string[] }): MatchResult {
+export function matchSession(s: SessionRow, projects: Project[], opts: MatchOptions): MatchResult {
+  const mount: Mount = { names: opts.mountNames ?? [], root: normPath(opts.lifeRoots[0] ?? "") };
   const done = (project: string, rule: MatchRule): MatchResult => {
     const found = projects.find((p) => p.slug === project);
     const own = new Set((found?.milestones ?? []).map((m) => m.id));
@@ -95,20 +123,20 @@ export function matchSession(s: SessionRow, projects: Project[], opts: { lifeRoo
       milestones_confirmed: found ? (s.milestone_ids_seen ?? []).filter((i) => own.has(i)) : [],
     };
   };
-  const index: Index = projects.flatMap((p) => p.work_paths.map((wp): [string, string] => [p.slug, normPath(wp)]));
+  const index: Index = projects.flatMap((p) => p.work_paths.map((wp): [string, string] => [p.slug, normPath(wp, mount)]));
 
-  const cwd = s.cwd ? normPath(s.cwd) : "";
+  const cwd = s.cwd ? normPath(s.cwd, mount) : "";
   const cwdHit = cwd ? bestPrefix(cwd, index) : null;
   if (cwdHit) return done(cwdHit[1], "cwd");
 
   let best: [number, string] | null = null;
   for (const p of s.touched_paths ?? []) {
-    const found = bestPrefix(normPath(p), index);
+    const found = bestPrefix(normPath(p, mount), index);
     if (found && (best === null || found[0] > best[0])) best = found;
   }
   if (best) return done(best[1], "touched");
 
-  const written = writtenRule(s, projects.map((p) => p.slug), opts.lifeRoots);
+  const written = writtenRule(s, projects.map((p) => p.slug), opts.lifeRoots, mount);
   if (written) return done(written, "written");
 
   const text = (s.title ?? "").toLowerCase();
@@ -126,6 +154,11 @@ export function matchSession(s: SessionRow, projects: Project[], opts: { lifeRoo
     if (leaders.length === 1) return done(leaders[0]!, "keyword");
   }
 
-  if (cwd && opts.lifeRoots.some((r) => under(cwd, normPath(r)))) return { project: SYSTEM, rule: "system", milestones_confirmed: [] };
+  const systemDirs = opts.systemDirs ?? [];
+  const isSystem = opts.lifeRoots.some((r) => {
+    const root = normPath(r);
+    return cwd === root || systemDirs.some((d) => under(cwd, normPath(root + "/" + d)));
+  });
+  if (cwd && isSystem) return { project: SYSTEM, rule: "system", milestones_confirmed: [] };
   return { project: UNASSIGNED, rule: "none", milestones_confirmed: [] };
 }

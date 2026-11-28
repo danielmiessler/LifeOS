@@ -4,6 +4,10 @@
  * clock is read: every rule compares UTC calendar dates found in the data.
  * Port of the reference implementation's overlap rules.
  *
+ * Known differences from the reference (accepted, the session source is content-free):
+ *  - no "suggested" milestone evidence: only milestone IDs seen in the session count;
+ *  - the reference reads the first prompt; a session row has none, so the title stands in.
+ *
  * Mapping from a session row: tool comes from `agent`; the day of a session is its
  * `last_activity_at` (else `ended_at`, else `started_at`); the prompt text used by
  * the repeat rule is the `title`; confirmed milestones are `milestone_ids_seen` that
@@ -62,7 +66,7 @@ export function dayOf(ts: string | null | undefined): string {
 const toDay = (s: string): number | null => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
   const t = Date.parse(s + "T00:00:00Z");
-  if (Number.isNaN(t)) return null;
+  if (Number.isNaN(t) || new Date(t).toISOString().slice(0, 10) !== s) return null;
   return t / 86_400_000;
 };
 function gap(a: string, b: string): number | null {
@@ -143,10 +147,15 @@ function rankLess(a: [number, number, string, string], b: [number, number, strin
   return (a[0] - b[0] || a[1] - b[1] || cmp(a[2], b[2]) || cmp(a[3], b[3])) < 0;
 }
 
-/** Two-decimal formatting with round-half-to-even on exact ties, as the reference prints it. */
+/**
+ * Two-decimal formatting as Python prints it. toFixed rounds by the exact binary value,
+ * as Python does, except on an exact tie (a multiple of 1/8 that is not of 1/4), where
+ * Python rounds half to even and toFixed rounds up.
+ */
 function fixed2(x: number): string {
-  const scaled = x * 100;
-  if (Math.abs(scaled - Math.floor(scaled) - 0.5) < 1e-9) {
+  const e = x * 8;
+  if (Number.isInteger(e) && Math.abs(e) % 2 === 1) {
+    const scaled = x * 100; // exact: x is k/8
     const lo = Math.floor(scaled);
     return ((lo % 2 === 0 ? lo : lo + 1) / 100).toFixed(2);
   }

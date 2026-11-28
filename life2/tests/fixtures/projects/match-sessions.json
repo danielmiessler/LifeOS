@@ -123,7 +123,7 @@
       "id": "m10",
       "agent": "claude",
       "title": "",
-      "cwd": "C:/Users/w/USER/10_SYSTEM/scripts",
+      "cwd": "C:/Users/w/USER/notes/scripts",
       "touched_paths": [],
       "written_paths": [],
       "milestone_ids_seen": [],
@@ -234,6 +234,86 @@
       "started_at": null,
       "ended_at": null,
       "last_activity_at": null
+    },
+    {
+      "id": "m19",
+      "agent": "claude",
+      "title": "",
+      "cwd": "C:/Users/w/USER/PROJECTS/x",
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m20",
+      "agent": "claude",
+      "title": "",
+      "cwd": "/elsewhere",
+      "touched_paths": [],
+      "written_paths": [
+        "/sessions/abc-def/mnt/userroot/PROJECTS/beta/x.md"
+      ],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m21",
+      "agent": "claude",
+      "title": "",
+      "cwd": "$HOME/mnt/userroot",
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m22",
+      "agent": "claude",
+      "title": "",
+      "cwd": "/home/someone/mnt/userroot/notes/x",
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m23",
+      "agent": "claude",
+      "title": "",
+      "cwd": "$HOME/mnt/userroot/PROJECTS",
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m24",
+      "agent": "claude",
+      "title": "",
+      "cwd": "~/mnt/userroot-other",
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
     }
+  ],
+  "systemDirs": [
+    "notes"
+  ],
+  "mountNames": [
+    "userroot"
   ]
 }

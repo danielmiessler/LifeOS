@@ -72,6 +72,15 @@ def reference_project_dir(matching):
     return m.group(1)
 
 
+def reference_names(matching):
+    """Reference's mount name and system folder name, read from its matcher source."""
+    mount = re.search(r"/mnt/([a-z0-9_]+)\(\?=", matching.COWORK_PREFIX_RE.pattern)
+    system = re.search(r'_under\(cwd, root \+ "/([^"/]+)"\)', inspect.getsource(matching.match_project))
+    if not mount or not system:
+        sys.exit("cannot find the reference mount or system folder name")
+    return mount.group(1), system.group(1)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--reference", required=True)
@@ -96,19 +105,26 @@ def main():
     # Matching. The public layout keeps project folders in <root>/PROJECTS; the reference
     # keeps them under another folder name, so written paths are translated before the call.
     theirs = reference_project_dir(matching)
+    their_mount, their_system = reference_names(matching)
     spec = json.loads((fx / "match-sessions.json").read_text(encoding="utf-8"))
     root = spec["lifeRoots"][0]
 
     def translate(x):
+        mount = "/mnt/" + spec["mountNames"][0]
+        x = x.replace(mount + "/" + spec["systemDirs"][0], "/mnt/" + their_mount + "/" + their_system)
+        x = x.replace(mount, "/mnt/" + their_mount)
+        x = x.replace(root + "/" + spec["systemDirs"][0], root + "/" + their_system)
+        x = re.sub(r"/PROJECTS(?=/|$)", "/" + theirs, x)
         if x.startswith("PROJECTS/"):
             return theirs + "/" + x[len("PROJECTS/"):]
-        return x.replace(root + "/PROJECTS/", root + "/" + theirs + "/")
+        return x
 
     results = []
     for row in spec["sessions"]:
         row = dict(row)
         for key in ("touched_paths", "written_paths"):
             row[key] = [translate(x) for x in row[key]]
+        row["cwd"] = translate(row["cwd"]) if row.get("cwd") else row.get("cwd")
         s = matching.match_session(ref_session(Session, row), plist, Path(root))
         if s.project_confidence == "path":
             index = matching._index(plist, Path(root))

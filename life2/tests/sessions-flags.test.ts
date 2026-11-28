@@ -112,6 +112,33 @@ describe("repeat start", () => {
   });
 });
 
+describe("two-decimal formatting follows Python", () => {
+  /** Two sessions whose prompts share `shared` words and differ by a and b extra words. */
+  const overlap = (shared: number, a: number, b: number) => {
+    const w = (p: string, n: number, from = 0) => Array.from({ length: n }, (_, i) => `${p}${String(i + from).padStart(3, "0")}`);
+    const common = w("sh", shared).join(" ");
+    return flags(proj(), [
+      sess("claude", "a", "2026-10-01", [], `${common} ${w("xa", a).join(" ")}`),
+      sess("codex", "b", "2026-10-01", [], `${common} ${w("yb", b).join(" ")}`),
+    ]).find((x) => x.kind === "repeat_start")?.detail;
+  };
+  test("21/40 prints 0.53, 23/40 prints 0.57", () => {
+    expect(overlap(21, 9, 10)).toContain("overlap 0.53)");
+    expect(overlap(23, 8, 9)).toContain("overlap 0.57)");
+  });
+  test("exact ties round half to even: 5/8 prints 0.62, 7/8 prints 0.88", () => {
+    expect(overlap(5, 1, 2)).toContain("overlap 0.62)");
+    expect(overlap(7, 1, 0)).toContain("overlap 0.88)");
+  });
+});
+
+describe("impossible dates", () => {
+  test("a change history row dated 2026-02-30 is ignored", () => {
+    const f = flags(proj("| 2026-02-30 | Codex | x |\n"), [sess("codex", "a", "2026-10-03")]);
+    expect(f[0]!.detail).toContain("no rows");
+  });
+});
+
 describe("state drift", () => {
   const ROW = "| 2026-10-01 | Codex | untagged work |\n";
   const drift = (s: SessionRow[], changes = ROW, fm = "") => flags(proj(changes, fm), s).filter((f) => f.kind === "state_drift");

@@ -88,6 +88,56 @@
         "started_at": null,
         "ended_at": null,
         "last_activity_at": "2026-11-03T12:00:00Z"
+      },
+      {
+        "id": "g1",
+        "agent": "claude",
+        "title": "alpha bravo charlie delta echo",
+        "cwd": null,
+        "touched_paths": [],
+        "written_paths": [],
+        "milestone_ids_seen": [],
+        "started_at": "2026-11-01T12:00:00Z",
+        "ended_at": null,
+        "last_activity_at": "2026-11-01T12:00:00Z"
+      },
+      {
+        "id": "g2",
+        "agent": "codex",
+        "title": "alpha bravo charlie delta echo foxtrot golf hotel",
+        "cwd": null,
+        "touched_paths": [],
+        "written_paths": [],
+        "milestone_ids_seen": [],
+        "started_at": "2026-11-02T12:00:00Z",
+        "ended_at": null,
+        "last_activity_at": "2026-11-02T12:00:00Z"
+      }
+    ],
+    "gamma": [
+      {
+        "id": "h1",
+        "agent": "claude",
+        "title": "w00 w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 x00 x01 x02 x03 x04 x05 x06 x07 x08",
+        "cwd": null,
+        "touched_paths": [],
+        "written_paths": [],
+        "milestone_ids_seen": [],
+        "started_at": "2026-11-05T12:00:00Z",
+        "ended_at": null,
+        "last_activity_at": "2026-11-05T12:00:00Z"
+      },
+      {
+        "id": "h2",
+        "agent": "codex",
+        "title": "w00 w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 y00 y01 y02 y03 y04 y05 y06 y07 y08 y09",
+        "cwd": null,
+        "touched_paths": [],
+        "written_paths": [],
+        "milestone_ids_seen": [],
+        "started_at": "2026-11-06T12:00:00Z",
+        "ended_at": null,
+        "last_activity_at": "2026-11-06T12:00:00Z"
       }
     ]
   }
