@@ -3,9 +3,9 @@
 //   bun life2/tools/ApplyProfile.ts --profile <path> --machine <id> [--apply] [--json]
 // Dry run by default and always JSON. With --apply it executes the plan in order and stops at the first failing run step.
 // It never edits a shell rc file; the PATH line to add yourself is printed as `alias_hint`.
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import {
   aliasHint,
   buildPlanDetailed,
@@ -17,7 +17,7 @@ import {
   type Env,
   type Step,
 } from "../lib/plan.ts";
-import { ProfileError, loadProfile, selectMachine, type Machine, type Profile } from "../lib/profile.ts";
+import { ProfileError, expandHome, loadProfile, selectMachine, type Machine, type Profile } from "../lib/profile.ts";
 
 export interface RunResult {
   exit: number;
@@ -29,7 +29,7 @@ export type Runner = (argv: string[], env: Record<string, string>) => RunResult;
 
 export interface StepReport {
   id: string;
-  status: "planned" | "ok" | "unchanged" | "skipped" | "skip-edited" | "failed" | "not-run";
+  status: "planned" | "ok" | "advisory-failed" | "unchanged" | "skipped" | "skip-edited" | "failed" | "not-run";
   detail?: string;
 }
 
@@ -90,11 +90,42 @@ export function applyProfile(opts: {
 
   const runner = opts.runner ?? realRunner(env.home);
 
-  /** Every concrete write, copy and move target must sit under the config root or data home, never a protected root. */
-  const guard = (abs: string): string => {
-    const ok = (isUnder(abs, configRoot) || isUnder(abs, dataHome)) && !isProtectedPath(abs, env.home);
-    if (!ok) throw new Error(`refusing to write outside the config root and data home: ${abs}`);
+  const ci = env.platform !== "linux";
+  /** Resolve symlinks in the nearest existing ancestor; the not-yet-existing tail is appended unchanged. */
+  const real = (abs: string, followLast = true): string => {
+    let cur = followLast ? abs : dirname(abs);
+    const tail: string[] = followLast ? [] : [basename(abs)];
+    for (;;) {
+      if (existsSync(cur)) break;
+      try {
+        lstatSync(cur);
+        throw new Error(`refusing a dangling symlink: ${cur}`);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      }
+      const up = dirname(cur);
+      if (up === cur) break;
+      tail.unshift(basename(cur));
+      cur = up;
+    }
+    return [realpathSync(cur).replace(/\\/g, "/").replace(/\/$/, ""), ...tail].join("/");
+  };
+  const realRoots = [real(configRoot), real(dataHome)];
+  const realProtected = ["~/.claude", "~/.config/LIFEOS"].map((x) => real(expandHome(x, env.home)));
+
+  /**
+   * Every concrete write, copy and move target must resolve (through symlinks) to a place under the real config
+   * root or real data home, and never under a real protected root. `followLast:false` is for moves, which act
+   * on a link itself rather than on what it points to.
+   */
+  const guard = (abs: string, followLast = true): string => {
     if (abs.split("/").includes("..")) throw new Error(`refusing a path with "..": ${abs}`);
+    const lexical = (isUnder(abs, configRoot, ci) || isUnder(abs, dataHome, ci)) && !isProtectedPath(abs, env.home);
+    if (!lexical) throw new Error(`refusing to write outside the config root and data home: ${abs}`);
+    const r = real(abs, followLast);
+    const inside = realRoots.some((root) => isUnder(r, root, ci));
+    const protectedHit = realProtected.some((root) => isUnder(r, root, ci)) || isProtectedPath(r, env.home);
+    if (!inside || protectedHit) throw new Error(`refusing ${abs}: it resolves to ${r}, outside the config root and data home or inside a protected root`);
     return abs;
   };
 
@@ -134,10 +165,16 @@ export function applyProfile(opts: {
       case "marker":
         return { status: "ok" };
       case "run": {
-        const r = runner(step.argv, step.env);
+        let r: RunResult;
+        try {
+          r = runner(step.argv, step.env);
+        } catch (e) {
+          if (step.advisory) return { status: "advisory-failed", detail: (e as Error).message };
+          throw e;
+        }
         const out = tail(r.stdout + (r.stderr ? "\n" + r.stderr : ""), step.advisory ? 4000 : 600);
-        if (r.exit !== 0 && !step.advisory) return { status: "failed", detail: `exit ${r.exit}: ${out}` };
-        return { status: "ok", detail: step.advisory ? `exit ${r.exit}: ${out}` : undefined };
+        if (r.exit !== 0) return { status: step.advisory ? "advisory-failed" : "failed", detail: `exit ${r.exit}: ${out}` };
+        return { status: "ok", detail: step.advisory ? `exit 0: ${out}` : undefined };
       }
       case "write":
         return { status: writeBytes(guard(`${configRoot}/${step.relPath}`), step.content, step.mode) };
@@ -169,8 +206,8 @@ export function applyProfile(opts: {
         return { status: changed ? "ok" : "unchanged" };
       }
       case "move": {
-        guard(step.from);
-        guard(step.to);
+        guard(step.from, false);
+        guard(step.to, false);
         if (!existsSync(step.from)) {
           return step.optional ? { status: "skipped", detail: "not installed" } : { status: "failed", detail: `missing ${step.from}` };
         }

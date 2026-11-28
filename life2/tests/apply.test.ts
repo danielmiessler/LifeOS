@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, symlinkSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { applyProfile, type Runner } from "../tools/ApplyProfile.ts";
@@ -217,5 +217,42 @@ describe("apply", () => {
     }
     expect(envs[0]).toMatchObject({ LIFEOS_SKIP_ALIAS: "1", LIFEOS_NO_LAUNCH: "1", LIFEOS_SRC: REPO });
     expect(envs[1].LIFEOS_SKIP_ALIAS).toBeUndefined();
+  });
+
+  test("USER symlinked into data_home is allowed", () => {
+    mkdirSync(`${cfg}/LIFEOS`, { recursive: true });
+    mkdirSync(`${home}/life2-data/user`, { recursive: true });
+    symlinkSync(`${home}/life2-data/user`, `${cfg}/LIFEOS/USER`);
+    const r = run("20260101-120000", true);
+    expect(r.ok).toBe(true);
+    expect(existsSync(`${home}/life2-data/user/CUSTOMIZATIONS/LIFE2/zones.json`)).toBe(true);
+  });
+
+  test("USER symlinked into a protected root is refused and nothing is written there", () => {
+    mkdirSync(`${cfg}/LIFEOS`, { recursive: true });
+    mkdirSync(`${home}/.config/LIFEOS`, { recursive: true });
+    symlinkSync(`${home}/.config/LIFEOS`, `${cfg}/LIFEOS/USER`);
+    const r = run("20260101-120000", true);
+    expect(r.ok).toBe(false);
+    const gen = r.steps.find((s) => s.id === "generated:CUSTOMIZATIONS/LIFE2/zones.json")!;
+    expect(gen.status).toBe("failed");
+    expect(gen.detail).toContain("protected root");
+    expect(readdirSync(`${home}/.config/LIFEOS`)).toEqual([]);
+    expect(r.steps.find((s) => s.id === "launcher")?.status).toBe("not-run");
+  });
+
+  test("a failing Doctor is advisory-failed and the run still succeeds", () => {
+    const base = fakeRunner();
+    const exit1: Runner = (argv, e) => (argv.join(" ").includes("Doctor.ts") ? { exit: 1, stdout: "warn", stderr: "" } : base(argv, e));
+    const r = run("20260101-120000", true, exit1);
+    expect(r.ok).toBe(true);
+    expect(r.steps.at(-1)).toMatchObject({ id: "doctor", status: "advisory-failed" });
+    const thrower: Runner = (argv, e) => {
+      if (argv.join(" ").includes("Doctor.ts")) throw new Error("spawn failed");
+      return base(argv, e);
+    };
+    const r2 = run("20260101-130000", true, thrower);
+    expect(r2.ok).toBe(true);
+    expect(r2.steps.at(-1)).toMatchObject({ id: "doctor", status: "advisory-failed", detail: "spawn failed" });
   });
 });

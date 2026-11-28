@@ -63,9 +63,16 @@ export function normPath(path: string): string {
   return posix.normalize(path.trim().replace(/\\/g, "/")).replace(/(.)\/+$/, "$1");
 }
 
-export function isUnder(path: string, root: string): boolean {
-  const p = normPath(path);
-  const r = normPath(root);
+const CASE_INSENSITIVE_HOST = process.platform === "darwin" || process.platform === "win32";
+
+/** Case-insensitive by default on darwin and win32, like the protected-root check. */
+export function isUnder(path: string, root: string, ci: boolean = CASE_INSENSITIVE_HOST): boolean {
+  let p = normPath(path);
+  let r = normPath(root);
+  if (ci) {
+    p = p.toLowerCase();
+    r = r.toLowerCase();
+  }
   return p === r || p.startsWith(r + "/");
 }
 

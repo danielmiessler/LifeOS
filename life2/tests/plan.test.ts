@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildPlan, buildPlanDetailed, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
+import { isUnder, buildPlan, buildPlanDetailed, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
 import { ProfileError, type Machine, type Profile } from "../lib/profile.ts";
 import { planWrite, renderGenerated, sha256 } from "../lib/render.ts";
 
@@ -264,5 +264,13 @@ describe("mergeZoneGuard", () => {
     const a = mergeWeatherOff({ preferences: { temperatureUnit: "celsius" } });
     expect(a).toEqual({ settings: { preferences: { temperatureUnit: "celsius", statusline: { weather: false } } }, changed: true });
     expect(mergeWeatherOff(a.settings).changed).toBe(false);
+  });
+});
+
+describe("isUnder", () => {
+  test("case-insensitive on request, exact otherwise", () => {
+    expect(isUnder("/Users/A/Cfg/x", "/users/a/cfg", true)).toBe(true);
+    expect(isUnder("/Users/A/Cfg/x", "/users/a/cfg", false)).toBe(false);
+    expect(isUnder("/users/a/cfgx", "/users/a/cfg", true)).toBe(false);
   });
 });
