@@ -11,7 +11,10 @@ function git(...args: string[]) {
   if (r.exitCode !== 0) throw new Error(r.stderr.toString());
 }
 function run(...args: string[]) {
-  const r = Bun.spawnSync(["bun", tool, ...args], { cwd: repo });
+  return runIn(repo, ...args);
+}
+function runIn(cwd: string, ...args: string[]) {
+  const r = Bun.spawnSync(["bun", tool, ...args], { cwd });
   return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString() };
 }
 
@@ -40,6 +43,19 @@ describe("CheckPristine", () => {
     const r = run("--base", "HEAD");
     expect(r.code).toBe(1);
     expect(r.out).toContain("LifeOS/a.md");
+  });
+  test("detects edits when run from a subdirectory", () => {
+    const r = runIn(join(repo, "life2"), "--base", "HEAD");
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("LifeOS/a.md");
+  });
+  test("reports untracked files under LifeOS", () => {
+    git("checkout", "--", "LifeOS/a.md");
+    expect(run("--base", "HEAD").code).toBe(0);
+    writeFileSync(join(repo, "LifeOS/new.md"), "n\n");
+    const r = runIn(join(repo, "life2"), "--base", "HEAD");
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("LifeOS/new.md");
   });
   test("missing --base exits 2", () => {
     expect(run().code).toBe(2);
