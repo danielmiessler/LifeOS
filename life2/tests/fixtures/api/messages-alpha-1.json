@@ -1,0 +1,35 @@
+{
+  "messages": [
+    {
+      "id": 0,
+      "session_id": "x",
+      "ordinal": 0,
+      "role": "user",
+      "content": "Please finish the work for M-AD-09 and keep going.",
+      "thinking_text": "",
+      "timestamp": "2026-07-03T10:00:00Z",
+      "has_thinking": false,
+      "has_tool_use": false,
+      "content_length": 50,
+      "model": "",
+      "is_system": false
+    },
+    {
+      "id": 1,
+      "session_id": "x",
+      "ordinal": 1,
+      "role": "assistant",
+      "content": "Done with M-AD-09; moving to M-AD-10 next, see also m-ad-11 and M-TOOLONG-1.",
+      "thinking_text": "",
+      "timestamp": "2026-07-03T10:00:00Z",
+      "has_thinking": false,
+      "has_tool_use": false,
+      "content_length": 76,
+      "model": "",
+      "is_system": false
+    }
+  ],
+  "count": 2,
+  "first_ordinal": 0,
+  "last_ordinal": 1
+}

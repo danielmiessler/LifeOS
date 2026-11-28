@@ -1,0 +1,321 @@
+/**
+ * Session source: reads every AI tool's sessions from agentsview.
+ *
+ * Two inputs, both local:
+ *   1. the content-free export (`agentsview export sessions --format ndjson --all`):
+ *      identity, times, tokens, cost;
+ *   2. the daemon's loopback API, per session: working directory, tool-call file
+ *      paths and message text.
+ *
+ * Message text is scanned in memory for milestone IDs and then dropped. Only file
+ * paths, the working directory and the milestone IDs survive into a row. Nothing in
+ * this module writes to disk.
+ */
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+/** Export schema versions this reader understands. */
+const SUPPORTED_SCHEMAS = [6];
+
+/** Concurrent requests against the loopback API. */
+const CONCURRENCY = 4;
+const MESSAGE_PAGE = 1000;
+const MAX_TITLE = 120;
+const MILESTONE_RE = /\bM-[A-Z]{2,5}-\d{2}\b/g;
+/** Keys under which tool calls carry a file path in their input JSON. */
+const PATH_KEYS = ["file_path", "path", "notebook_path", "filePath", "target_file", "TargetFile"];
+
+export interface SessionRow {
+  id: string;
+  agent: string;
+  project: string;
+  machine: string;
+  git_branch: string | null;
+  started_at: string | null;
+  ended_at: string | null;
+  last_activity_at: string | null;
+  parent_session_id: string | null;
+  is_automated: boolean;
+  message_count: number;
+  cost_microdollars: number | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  title: string | null;
+  cwd: string | null;
+  touched_paths: string[];
+  written_paths: string[];
+  milestone_ids_seen: string[];
+}
+
+export type SourceResult =
+  | { status: "ok"; rows: SessionRow[]; schema_version: number; fetched_at: string }
+  | { status: "not tracked"; reason: string; since: string }
+  | { status: "error"; reason: string };
+
+export interface Api {
+  get(path: string): Promise<unknown>;
+}
+
+type ExportRow = Omit<SessionRow, "cwd" | "touched_paths" | "written_paths" | "milestone_ids_seen">;
+
+export class ExportError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ExportError";
+  }
+}
+
+type Json = Record<string, unknown>;
+const isObj = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
+const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+/** Parse the NDJSON export. Whitelist only: any field not named here is dropped. */
+export function parseExport(ndjson: string): ExportRow[] {
+  return parseExportFull(ndjson).rows;
+}
+
+function parseExportFull(ndjson: string): { schema_version: number; rows: ExportRow[] } {
+  let schema = 0;
+  const lines = ndjson.split(/\r?\n/);
+  let meta = false;
+  const rows: ExportRow[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const text = lines[i]!;
+    if (text.trim() === "") continue;
+    const n = i + 1;
+    let v: unknown;
+    try {
+      v = JSON.parse(text);
+    } catch {
+      throw new ExportError(`export line ${n} is not valid JSON`);
+    }
+    if (!isObj(v)) throw new ExportError(`export line ${n} is not a JSON object`);
+    if (!meta) {
+      if (v.type !== "meta") throw new ExportError(`export line ${n}: expected the meta line first`);
+      if (!SUPPORTED_SCHEMAS.includes(v.schema_version as number))
+        throw new ExportError(
+          `unsupported export schema_version ${String(v.schema_version)} (supported: ${SUPPORTED_SCHEMAS.join(", ")})`,
+        );
+      meta = true;
+      schema = v.schema_version as number;
+      continue;
+    }
+    if (v.type === "meta") continue;
+    const id = str(v.id);
+    if (!id) throw new ExportError(`export line ${n}: session row has no id`);
+    const project = isObj(v.project) ? v.project : {};
+    const checkout = isObj(project.checkout) ? project.checkout : {};
+    const usage = isObj(v.model_usage) ? v.model_usage : null;
+    const cost = usage && usage.has_cost === true && isObj(usage.cost) ? num(usage.cost.microdollars) : null;
+    rows.push({
+      id,
+      agent: str(v.agent) ?? "",
+      project: str(project.display_label) ?? "",
+      machine: "", // not in the export; enrich fills it from the session detail
+      git_branch: checkout.state === "branch" ? str(checkout.branch) : null,
+      started_at: str(v.started_at),
+      ended_at: str(v.ended_at),
+      last_activity_at: str(v.last_activity_at),
+      parent_session_id: str(v.parent_session_id),
+      is_automated: v.is_automated === true,
+      message_count: num(v.message_count) ?? 0,
+      cost_microdollars: cost,
+      input_tokens: usage ? num(usage.input_tokens) : null,
+      output_tokens: usage ? num(usage.output_tokens) : null,
+      title: null, // not in the export; enrich fills it from the session detail
+    });
+  }
+  if (!meta) throw new ExportError("export is empty: no meta line");
+  return { schema_version: schema, rows };
+}
+
+export function scanMilestoneIds(text: string): string[] {
+  return [...new Set(text.match(MILESTONE_RE) ?? [])].sort();
+}
+
+function inputPaths(inputJson: unknown): string[] {
+  if (typeof inputJson !== "string") return [];
+  let v: unknown;
+  try {
+    v = JSON.parse(inputJson);
+  } catch {
+    return [];
+  }
+  if (!isObj(v)) return [];
+  const out: string[] = [];
+  for (const k of PATH_KEYS) if (typeof v[k] === "string" && v[k] !== "") out.push(v[k] as string);
+  return out;
+}
+
+async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
+/**
+ * Fill cwd, machine, title, touched/written paths and milestone IDs. Message text is
+ * read, scanned and discarded inside this function; tool-call input other than file
+ * paths is never kept. Any API failure rejects.
+ */
+export async function enrich(
+  rows: ExportRow[],
+  api: Api,
+  opts: { pageSize?: number } = {},
+): Promise<SessionRow[]> {
+  const pageSize = opts.pageSize ?? MESSAGE_PAGE;
+  return mapLimit(rows, CONCURRENCY, async (row) => {
+    const sid = encodeURIComponent(row.id);
+    const detail = await api.get(`/api/v1/sessions/${sid}`);
+    const d = isObj(detail) ? detail : {};
+    const tcs = await api.get(`/api/v1/sessions/${sid}/tool-calls`);
+    const touched = new Set<string>();
+    const written = new Set<string>();
+    const calls = isObj(tcs) && Array.isArray(tcs.tool_calls) ? tcs.tool_calls : [];
+    for (const c of calls) {
+      if (!isObj(c)) continue;
+      const paths = inputPaths(c.input_json);
+      for (const p of paths) touched.add(p);
+      if (c.category === "Edit" || c.category === "Write") for (const p of paths) written.add(p);
+    }
+    const milestones = new Set<string>();
+    let from = 0;
+    for (let page = 0; page < 10_000; page++) {
+      const res = await api.get(`/api/v1/sessions/${sid}/messages?limit=${pageSize}&from=${from}`);
+      const msgs = isObj(res) && Array.isArray(res.messages) ? res.messages : [];
+      let last = from - 1;
+      for (const m of msgs) {
+        if (!isObj(m)) continue;
+        if (typeof m.content === "string") for (const id of scanMilestoneIds(m.content)) milestones.add(id);
+        if (typeof m.ordinal === "number") last = Math.max(last, m.ordinal);
+      }
+      if (msgs.length < pageSize || last < from) break;
+      from = last + 1;
+    }
+    const title = str(d.display_name);
+    return {
+      ...row,
+      machine: str(d.machine) ?? row.machine,
+      git_branch: row.git_branch ?? (str(d.git_branch) || null),
+      title: title ? title.slice(0, MAX_TITLE) : null,
+      cwd: str(d.cwd) || null,
+      touched_paths: [...touched].sort(),
+      written_paths: [...written].sort(),
+      milestone_ids_seen: [...milestones].sort(),
+    };
+  });
+}
+
+const EGRESS_SECTIONS: { re: RegExp; keys: string[]; label: string }[] = [
+  { re: /^pg(\.|$)/, keys: ["url"], label: "PostgreSQL mirror" },
+  { re: /^clickhouse(\.|$)/, keys: ["url"], label: "ClickHouse mirror" },
+  { re: /^duckdb(\.|$)/, keys: ["url", "path"], label: "DuckDB mirror" },
+  { re: /^insights(\.|$)/, keys: ["endpoint"], label: "insights endpoint" },
+];
+
+/**
+ * Reasons agentsview could send session content off this machine, or null when none
+ * is configured. The daemon's settings endpoint exposes only whether a publish
+ * credential exists; mirror and insights targets live in its config file, so that
+ * text is scanned too (`configText`, read from the data directory by default).
+ * Rejects when the API is unreachable.
+ */
+export async function checkEgress(api: Api, configText = ""): Promise<string | null> {
+  const settings = await api.get("/api/v1/settings");
+  const reasons: string[] = [];
+  if (isObj(settings) && settings.github_configured === true)
+    reasons.push("publish credential configured (session publish is enabled)");
+  let section = "";
+  for (const raw of configText.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const h = line.match(/^\[\[?\s*([^\]]+?)\s*\]\]?$/);
+    if (h) {
+      section = h[1]!.replace(/\s/g, "").replace(/"/g, "");
+      continue;
+    }
+    const kv = line.match(/^([A-Za-z0-9_-]+)\s*=\s*(.*)$/);
+    if (!kv) continue;
+    const value = kv[2]!.replace(/\s+#.*$/, "").trim().replace(/^["']|["']$/g, "");
+    if (value === "") continue;
+    for (const s of EGRESS_SECTIONS)
+      if (s.re.test(section) && s.keys.includes(kv[1]!) && !reasons.includes(s.label)) reasons.push(s.label);
+  }
+  return reasons.length ? `agentsview egress is enabled: ${reasons.join("; ")}` : null;
+}
+
+export interface ReadOptions {
+  bin: string;
+  url: string;
+  /** Export text to use instead of running the binary. */
+  input?: string;
+  /** Test seams: same effect as `input`, an injected API, and injected config text. */
+  exportText?: string;
+  api?: Api;
+  configText?: string;
+}
+
+function defaultApi(url: string): Api {
+  const base = url.replace(/\/+$/, "");
+  return {
+    async get(path: string): Promise<unknown> {
+      const res = await fetch(base + path, { signal: AbortSignal.timeout(15_000) });
+      if (!res.ok) throw new Error(`GET ${path.split("?")[0]} returned ${res.status}`);
+      return res.json();
+    },
+  };
+}
+
+function defaultConfigText(): string {
+  const dir = process.env.AGENTSVIEW_DATA_DIR || join(homedir(), ".agentsview");
+  const file = join(dir, "config.toml");
+  try {
+    return existsSync(file) ? readFileSync(file, "utf8") : "";
+  } catch {
+    return "";
+  }
+}
+
+export async function readSessions(opts: ReadOptions): Promise<SourceResult> {
+  const notTracked = (reason: string): SourceResult => ({ status: "not tracked", reason, since: new Date().toISOString() });
+  let text = opts.input ?? opts.exportText;
+  if (text === undefined) {
+    try {
+      const p = Bun.spawnSync([opts.bin, "export", "sessions", "--format", "ndjson", "--all"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (p.exitCode !== 0)
+        return notTracked(`agentsview export failed (exit ${p.exitCode}): ${p.stderr.toString().trim().split("\n")[0]!.slice(0, 200)}`);
+      text = p.stdout.toString();
+    } catch {
+      return notTracked("agentsview binary not found or not runnable");
+    }
+  }
+  let base: ExportRow[];
+  let schema: number;
+  try {
+    ({ rows: base, schema_version: schema } = parseExportFull(text));
+  } catch (e) {
+    return { status: "error", reason: e instanceof Error ? e.message : String(e) };
+  }
+  if (base.length === 0) return notTracked("agentsview export returned no sessions");
+  const api = opts.api ?? defaultApi(opts.url);
+  try {
+    const egress = await checkEgress(api, opts.configText ?? defaultConfigText());
+    if (egress) return { status: "error", reason: egress };
+    const rows = await enrich(base, api);
+    return { status: "ok", rows, schema_version: schema, fetched_at: new Date().toISOString() };
+  } catch (e) {
+    return notTracked(`agentsview API unreachable: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}

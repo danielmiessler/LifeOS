@@ -1,0 +1,14 @@
+{
+  "id": "alpha-1",
+  "project": "proj-alpha-1",
+  "machine": "machine-a",
+  "agent": "claude",
+  "first_message": "LEAK detail first message sentence for alpha-1",
+  "display_name": "Alpha session",
+  "started_at": "2026-07-03T10:00:00Z",
+  "ended_at": null,
+  "message_count": 4,
+  "user_message_count": 2,
+  "cwd": "/Users/a/code/alpha",
+  "git_branch": "main"
+}

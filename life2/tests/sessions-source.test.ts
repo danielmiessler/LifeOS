@@ -1,0 +1,273 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  checkEgress,
+  enrich,
+  ExportError,
+  parseExport,
+  readSessions,
+  scanMilestoneIds,
+  type SessionRow,
+} from "../sessions/source.ts";
+
+const FX = join(import.meta.dir, "fixtures");
+const exportText = readFileSync(join(FX, "export-v6.ndjson"), "utf8");
+const apiFile = (name: string) => JSON.parse(readFileSync(join(FX, "api", name), "utf8"));
+
+/** Fake loopback API serving the fixture files; query strings ignored. */
+function fakeApi(settings = "settings.json") {
+  const calls: string[] = [];
+  return {
+    calls,
+    async get(path: string): Promise<unknown> {
+      calls.push(path);
+      const p = path.split("?")[0]!;
+      if (p === "/api/v1/settings") return apiFile(settings);
+      let m = p.match(/^\/api\/v1\/sessions\/([^/]+)\/tool-calls$/);
+      if (m) return apiFile(`tool-calls-${m[1]}.json`);
+      m = p.match(/^\/api\/v1\/sessions\/([^/]+)\/messages$/);
+      if (m) return apiFile(`messages-${m[1]}.json`);
+      m = p.match(/^\/api\/v1\/sessions\/([^/]+)$/);
+      if (m) return apiFile(`session-${m[1]}.json`);
+      throw new Error("unexpected " + path);
+    },
+  };
+}
+
+describe("parseExport", () => {
+  const rows = parseExport(exportText);
+
+  test("maps real v6 fields exactly", () => {
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toEqual({
+      id: "alpha-1",
+      agent: "claude",
+      project: "alpha",
+      machine: "",
+      git_branch: "main",
+      started_at: "2026-07-03T10:00:00Z",
+      ended_at: "2026-07-03T10:30:00Z",
+      last_activity_at: "2026-07-03T10:30:00Z",
+      parent_session_id: null,
+      is_automated: false,
+      message_count: 4,
+      cost_microdollars: 4760,
+      input_tokens: 1200,
+      output_tokens: 240,
+      title: null,
+    });
+    expect(rows[2]).toMatchObject({ parent_session_id: "alpha-1", is_automated: true, ended_at: null, git_branch: "feat/x" });
+  });
+
+  test("whitelist: unknown fields never survive", () => {
+    const json = JSON.stringify(rows);
+    expect(json).not.toContain("first_message");
+    expect(json).not.toContain("LEAK");
+    expect(json).not.toContain("leak-cwd");
+    for (const r of rows) expect(Object.keys(r).sort()).toEqual(Object.keys(rows[0]!).sort());
+  });
+
+  test("missing cost is null, never 0", () => {
+    expect(rows[1]!.cost_microdollars).toBeNull(); // has_cost false
+    expect(rows[2]!.cost_microdollars).toBeNull(); // no model_usage
+    expect(rows[2]!.input_tokens).toBeNull();
+    expect(rows[1]!.input_tokens).toBe(300);
+    expect(rows[1]!.git_branch).toBeNull(); // checkout state unknown
+  });
+
+  test("unsupported schema_version throws naming it", () => {
+    const bad = exportText.replace('"schema_version": 6', '"schema_version": 99');
+    expect(() => parseExport(bad)).toThrow(ExportError);
+    expect(() => parseExport(bad)).toThrow(/99/);
+  });
+
+  test("bad JSON names the line", () => {
+    const lines = exportText.trim().split("\n");
+    lines[2] = "{not json";
+    expect(() => parseExport(lines.join("\n"))).toThrow(/line 3/);
+  });
+
+  test("missing meta line is an error", () => {
+    const lines = exportText.trim().split("\n").slice(1);
+    expect(() => parseExport(lines.join("\n"))).toThrow(ExportError);
+  });
+
+  test("meta only gives zero rows", () => {
+    expect(parseExport(exportText.trim().split("\n")[0]!)).toEqual([]);
+  });
+});
+
+describe("scanMilestoneIds", () => {
+  test("unique, sorted, case sensitive", () => {
+    expect(scanMilestoneIds("did M-AD-09 and M-AD-09, then m-ad-10")).toEqual(["M-AD-09"]);
+    expect(scanMilestoneIds("M-ZZ-02 then M-AD-10 and M-AD-09")).toEqual(["M-AD-09", "M-AD-10", "M-ZZ-02"]);
+    expect(scanMilestoneIds("no ids; M-TOOLONG-1 and XM-AD-09x")).toEqual([]);
+  });
+});
+
+describe("enrich", () => {
+  test("fills cwd, machine, title, paths, milestones", async () => {
+    const out = await enrich(parseExport(exportText), fakeApi());
+    const a = out.find((r) => r.id === "alpha-1")!;
+    expect(a.cwd).toBe("/Users/a/code/alpha");
+    expect(a.machine).toBe("machine-a");
+    expect(a.title).toBe("Alpha session");
+    expect(a.touched_paths).toEqual([
+      "/Users/a/code/alpha/README.md",
+      "/Users/a/code/alpha/notes.md",
+      "/Users/a/code/alpha/src",
+      "/Users/a/code/alpha/src/main.ts",
+    ]);
+    expect(a.written_paths).toEqual(["/Users/a/code/alpha/notes.md", "/Users/a/code/alpha/src/main.ts"]);
+    expect(a.touched_paths).toContain("/Users/a/code/alpha/README.md");
+    expect(a.written_paths).not.toContain("/Users/a/code/alpha/README.md");
+    expect(a.milestone_ids_seen).toEqual(["M-AD-09", "M-AD-10"]);
+    const b = out.find((r) => r.id === "beta-1")!;
+    expect(b.written_paths).toEqual(["C:/Users/w/beta/lib.py"]);
+    expect(b.title).toBeNull();
+    expect(b.milestone_ids_seen).toEqual([]);
+    const g = out.find((r) => r.id === "gamma-1")!;
+    expect(g.touched_paths).toEqual([]);
+  });
+
+  test("content-free: no message text, first message or tool input content in the result", async () => {
+    const out = await enrich(parseExport(exportText), fakeApi());
+    const json = JSON.stringify(out);
+    for (const s of [
+      "Please finish the work",
+      "Done with",
+      "Nothing about milestones",
+      "LEAK",
+      "echo",
+      "shell command text",
+      "old string",
+      "written file content",
+      "grep pattern",
+      "first message",
+    ]) {
+      expect(json).not.toContain(s);
+    }
+    for (const r of out)
+      expect(Object.keys(r).sort()).toEqual(
+        [
+          "agent", "cost_microdollars", "cwd", "ended_at", "git_branch", "id", "input_tokens", "is_automated",
+          "last_activity_at", "machine", "message_count", "milestone_ids_seen", "output_tokens", "parent_session_id",
+          "project", "started_at", "title", "touched_paths", "written_paths",
+        ].sort(),
+      );
+  });
+
+  test("pages messages and runs at most 4 requests at once", async () => {
+    const calls: string[] = [];
+    let live = 0;
+    let peak = 0;
+    const api = {
+      async get(path: string): Promise<unknown> {
+        live++;
+        peak = Math.max(peak, live);
+        calls.push(path);
+        await new Promise((r) => setTimeout(r, 3));
+        live--;
+        const base = fakeApi();
+        const m = path.match(/^\/api\/v1\/sessions\/([^/]+)\/messages\?limit=(\d+)&from=(\d+)$/);
+        if (m && m[1] === "alpha-1") {
+          const all = (apiFile("messages-alpha-1.json") as { messages: unknown[] }).messages;
+          const from = Number(m[3]);
+          const page = all.slice(from, from + Number(m[2]));
+          return { messages: page, count: page.length, last_ordinal: from + page.length - 1 };
+        }
+        return base.get(path);
+      },
+    };
+    const many = Array.from({ length: 10 }, () => parseExport(exportText)[0]!);
+    const out = await enrich(many, api, { pageSize: 1 });
+    expect(out[0]!.milestone_ids_seen).toEqual(["M-AD-09", "M-AD-10"]);
+    expect(calls.filter((c) => c.includes("limit=1&from=1")).length).toBe(10);
+    expect(peak).toBeLessThanOrEqual(4);
+    expect(peak).toBeGreaterThan(1);
+  });
+});
+
+describe("checkEgress", () => {
+  test("clean settings and no config: null", async () => {
+    expect(await checkEgress(fakeApi())).toBeNull();
+    expect(await checkEgress(fakeApi(), '[terminal]\nmode = "auto"\n')).toBeNull();
+  });
+
+  test("a configured mirror is a reason", async () => {
+    expect(await checkEgress(fakeApi(), '[pg]\nurl = "postgres://u@h/db"\n')).toMatch(/PostgreSQL/);
+    expect(await checkEgress(fakeApi(), '[clickhouse]\nurl = "https://ch.example"\n')).toMatch(/ClickHouse/);
+    expect(await checkEgress(fakeApi(), '[duckdb]\nurl = "quack://x"\n')).toMatch(/DuckDB/);
+    expect(await checkEgress(fakeApi(), '[insights]\nendpoint = "https://llm.example"\n')).toMatch(/insights/);
+  });
+
+  test("empty values and comments do not count", async () => {
+    expect(await checkEgress(fakeApi(), '[pg]\nurl = ""\n# [clickhouse]\n[duckdb]\npath = ""\n')).toBeNull();
+  });
+
+  test("publish credential is a reason", async () => {
+    expect(await checkEgress(fakeApi("settings-github.json"))).toMatch(/publish/);
+  });
+});
+
+describe("readSessions", () => {
+  const url = "http://127.0.0.1:1";
+  const goodApi = () => fakeApi();
+
+  test("ok with injected export and api", async () => {
+    const r = await readSessions({ bin: "x", url, exportText, api: goodApi(), configText: "" });
+    expect(r.status).toBe("ok");
+    if (r.status !== "ok") return;
+    expect(r.rows).toHaveLength(3);
+    expect(r.schema_version).toBe(6);
+    expect(Date.parse(r.fetched_at)).not.toBeNaN();
+  });
+
+  test("input option is used instead of the binary", async () => {
+    const r = await readSessions({ bin: "/nonexistent/agentsview", url, input: exportText, api: goodApi(), configText: "" });
+    expect(r.status).toBe("ok");
+  });
+
+  test("missing binary: not tracked with since", async () => {
+    const r = await readSessions({ bin: "/nonexistent/agentsview-xyz", url, api: goodApi(), configText: "" });
+    expect(r.status).toBe("not tracked");
+    if (r.status === "not tracked") expect(Date.parse(r.since)).not.toBeNaN();
+  });
+
+  test("unreachable url: not tracked (default fetch)", async () => {
+    const r = await readSessions({ bin: "x", url: "http://127.0.0.1:1", exportText, configText: "" });
+    expect(r.status).toBe("not tracked");
+  });
+
+  test("api failure: not tracked", async () => {
+    const api = { get: async () => { throw new Error("ECONNREFUSED"); } };
+    const r = await readSessions({ bin: "x", url, exportText, api, configText: "" });
+    expect(r.status).toBe("not tracked");
+  });
+
+  test("egress on: error, and no session detail was fetched", async () => {
+    const api = fakeApi();
+    const r = await readSessions({ bin: "x", url, exportText, api, configText: '[pg]\nurl = "postgres://u@h/db"\n' });
+    expect(r.status).toBe("error");
+    if (r.status === "error") expect(r.reason).toMatch(/PostgreSQL/);
+    expect(api.calls.filter((c) => c.includes("/sessions/"))).toEqual([]);
+  });
+
+  test("zero rows: not tracked with the fixed reason", async () => {
+    const meta = exportText.trim().split("\n")[0]!;
+    const r = await readSessions({ bin: "x", url, exportText: meta, api: goodApi(), configText: "" });
+    expect(r).toMatchObject({ status: "not tracked", reason: "agentsview export returned no sessions" });
+  });
+
+  test("bad export schema: error", async () => {
+    const r = await readSessions({ bin: "x", url, exportText: exportText.replace('"schema_version": 6', '"schema_version": 99'), api: goodApi(), configText: "" });
+    expect(r.status).toBe("error");
+    if (r.status === "error") expect(r.reason).toMatch(/99/);
+  });
+});
+
+test("SessionRow type is exported", () => {
+  const r: SessionRow | null = null;
+  expect(r).toBeNull();
+});

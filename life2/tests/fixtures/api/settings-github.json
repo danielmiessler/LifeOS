@@ -1,0 +1,16 @@
+{
+  "agent_dirs": {},
+  "session_providers": [],
+  "disabled_agents": [],
+  "terminal": {
+    "mode": "auto"
+  },
+  "github_configured": true,
+  "host": "127.0.0.1",
+  "port": 8080,
+  "chart_palette": "default",
+  "tool_result_images": "keep",
+  "insight_default_agent": "claude",
+  "require_auth": false,
+  "read_only": false
+}
