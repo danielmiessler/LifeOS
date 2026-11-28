@@ -1,0 +1,221 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { applyProfile, type Runner } from "../tools/ApplyProfile.ts";
+import type { Env } from "../lib/plan.ts";
+import type { Profile } from "../lib/profile.ts";
+
+const REPO = resolve(import.meta.dir, "..", "..");
+let home: string;
+let cfg: string;
+let calls: string[][];
+let envs: Record<string, string>[];
+
+const profile = (): Profile =>
+  ({
+    schema: 1,
+    upstream: { repo: "x", base_commit: "y", version: "1" },
+    principal: { name: "P", timezone: "UTC", currency: "USD" },
+    da: { name: "D", voice: false },
+    install: {
+      config_root: "~/.config/life2",
+      data_home: "~/life2-data",
+      launcher_name: "life2",
+      components: ["statusline"],
+      decline_services: ["svc.a"],
+      automode: false,
+      statusline_weather: false,
+      hooks: true,
+      import_previous: null,
+    },
+    user_remote: null,
+    user_branch: "main",
+    sessions: { agentsview_bin: "a", agentsview_url: "u", parallel_days: 1, repeat_days: 1, drift_days: 1, brief_recent_days: 1 },
+    skills: { disable: { Alpha: "r", Beta: "r" } },
+    zones: { secret_basenames: [".env"], secret_suffixes: [".pem"], allow_basenames: [] },
+    machines: { mac: { os: "darwin", records_roots: ["~/Records"] } },
+  }) as Profile;
+
+const env = (stamp: string): Env => ({ home, repoRoot: REPO, platform: "darwin", stamp });
+
+function put(path: string, text: string) {
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, text);
+}
+
+/** Stands in for the upstream installer: creates just enough of an install for the later steps. */
+function fakeRunner(opts: { restoreSkills?: boolean; failInstallAll?: boolean } = {}): Runner {
+  return (argv, stepEnv) => {
+    calls.push(argv);
+    envs.push(stepEnv);
+    const text = argv.join(" ");
+    if (text.includes("install.sh")) {
+      if (!existsSync(`${cfg}/LIFEOS`) || opts.restoreSkills) {
+        for (const s of ["Alpha", "Beta", "Gamma"]) put(`${cfg}/skills/${s}/SKILL.md`, "x");
+      }
+      if (!existsSync(`${cfg}/settings.json`))
+        put(`${cfg}/settings.json`, JSON.stringify({ theme: "dark", hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "/u/up.ts" }] }] } }, null, 2) + "\n");
+    } else if (text.includes("InstallAll.ts")) {
+      if (opts.failInstallAll) return { exit: 3, stdout: "", stderr: "boom" };
+      mkdirSync(`${cfg}/LIFEOS/USER`, { recursive: true });
+      if (!existsSync(`${cfg}/LIFEOS/LIFEOS_SYSTEM_PROMPT.md`)) put(`${cfg}/LIFEOS/LIFEOS_SYSTEM_PROMPT.md`, "# Upstream\n");
+    }
+    return { exit: 0, stdout: "ok", stderr: "" };
+  };
+}
+
+function listing(dir: string): string[] {
+  const out: string[] = [];
+  const walk = (d: string) => {
+    for (const e of readdirSync(d, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const p = join(d, e.name);
+      out.push(p.slice(dir.length) + (e.isDirectory() ? "/" : ` ${statSync(p).size}`));
+      if (e.isDirectory()) walk(p);
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+const run = (stamp: string, apply: boolean, runner = fakeRunner()) => {
+  const p = profile();
+  return applyProfile({ profile: p, machine: p.machines.mac, env: env(stamp), apply, runner });
+};
+
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), "apply-"));
+  cfg = `${home}/.config/life2`;
+  writeFileSync(join(home, "marker.txt"), "keep");
+  calls = [];
+  envs = [];
+});
+afterEach(() => rmSync(home, { recursive: true, force: true }));
+
+describe("dry run", () => {
+  test("changes nothing under the fake home and reports dry_run true", () => {
+    const before = listing(home);
+    const r = run("20260101-120000", false);
+    expect(listing(home)).toEqual(before);
+    expect(calls).toEqual([]);
+    expect(JSON.stringify(r, null, 2)).toContain('"dry_run": true');
+    expect(r.steps[0]).toEqual({ id: "preflight", status: "planned" });
+    expect(r.alias_hint).toContain(`${cfg}/bin`);
+  });
+});
+
+describe("apply", () => {
+  test("creates backup, one ZoneGuard entry, retired skills, executable launcher, and no protected roots", () => {
+    const r = run("20260101-120000", true);
+    expect(r.steps.filter((s) => s.status === "failed")).toEqual([]);
+    expect(r.ok).toBe(true);
+
+    expect(existsSync(`${cfg}/settings.json.life2-backup-20260101-120000`)).toBe(true);
+    const backup = JSON.parse(readFileSync(`${cfg}/settings.json.life2-backup-20260101-120000`, "utf8"));
+    expect(backup.hooks.PreToolUse).toHaveLength(1);
+    const settings = JSON.parse(readFileSync(`${cfg}/settings.json`, "utf8"));
+    const pre = settings.hooks.PreToolUse;
+    expect(pre).toHaveLength(2);
+    expect(pre[0].hooks[0].command).toBe("/u/up.ts");
+    expect(pre.filter((e: any) => e.hooks[0].command === `${cfg}/hooks/life2/ZoneGuard.hook.ts`)).toHaveLength(1);
+    expect(settings.preferences.statusline.weather).toBe(false);
+
+    const retired = `${cfg}/.retired-life2-20260101-120000/skills`;
+    expect(existsSync(`${retired}/Alpha/SKILL.md`)).toBe(true);
+    expect(existsSync(`${retired}/Beta/SKILL.md`)).toBe(true);
+    expect(existsSync(`${cfg}/skills/Alpha`)).toBe(false);
+    expect(existsSync(`${cfg}/skills/Gamma/SKILL.md`)).toBe(true);
+
+    const launcher = `${cfg}/bin/life2`;
+    expect(statSync(launcher).mode & 0o111).toBeGreaterThan(0);
+    expect(readFileSync(launcher, "utf8").startsWith("#!/bin/sh\n")).toBe(true);
+
+    for (const f of ["hooks/life2/ZoneGuard.hook.ts", "hooks/life2/lib/zones.ts", "hooks/life2/lib/profile.ts"])
+      expect(existsSync(`${cfg}/${f}`)).toBe(true);
+    expect(statSync(`${cfg}/hooks/life2/ZoneGuard.hook.ts`).mode & 0o111).toBeGreaterThan(0);
+
+    for (const f of ["zones.json", "ADDENDUM.md", "SYSTEM_PROMPT.merged.md"])
+      expect(existsSync(`${cfg}/LIFEOS/USER/CUSTOMIZATIONS/LIFE2/${f}`)).toBe(true);
+    const manifest = JSON.parse(readFileSync(`${cfg}/LIFEOS/USER/CONFIG/LIFE2/RENDERED.json`, "utf8"));
+    expect(Object.keys(manifest.files)).toHaveLength(3);
+
+    expect(existsSync(`${home}/.claude`)).toBe(false);
+    expect(existsSync(`${home}/.config/LIFEOS`)).toBe(false);
+    expect(r.steps.find((s) => s.id === "doctor")?.status).toBe("ok");
+  });
+
+  test("the copied hook runs from the config root and denies a Zone 3 read", () => {
+    run("20260101-120000", true);
+    const p = Bun.spawnSync(["bun", `${cfg}/hooks/life2/ZoneGuard.hook.ts`], {
+      stdin: new TextEncoder().encode(JSON.stringify({ tool_name: "Read", tool_input: { file_path: `${home}/Records/a.txt` }, cwd: home })),
+      env: { ...process.env, CLAUDE_CONFIG_DIR: cfg },
+      stdout: "pipe",
+    });
+    expect(p.stdout.toString()).toContain('"permissionDecision":"deny"');
+  });
+
+  test("a second apply adds nothing", () => {
+    run("20260101-120000", true);
+    const before = listing(home);
+    const bytes = readFileSync(`${cfg}/settings.json`, "utf8");
+    const r = run("20260101-130000", true);
+    expect(r.ok).toBe(true);
+    expect(listing(home)).toEqual(before);
+    expect(readFileSync(`${cfg}/settings.json`, "utf8")).toBe(bytes);
+    expect(r.steps.find((s) => s.id === "settings:zoneguard")?.status).toBe("unchanged");
+    expect(r.steps.find((s) => s.id === "retire:Alpha")?.status).toBe("skipped");
+  });
+
+  test("a re-run that restores a retired skill retires it again without touching the earlier retirement", () => {
+    run("20260101-120000", true);
+    const r = run("20260101-130000", true, fakeRunner({ restoreSkills: true }));
+    expect(r.ok).toBe(true);
+    expect(existsSync(`${cfg}/skills/Alpha`)).toBe(false);
+    expect(existsSync(`${cfg}/.retired-life2-20260101-130000/skills/Alpha/SKILL.md`)).toBe(true);
+    expect(existsSync(`${cfg}/.retired-life2-20260101-120000/skills/Alpha/SKILL.md`)).toBe(true);
+  });
+
+  test("a hand-edited ADDENDUM.md is reported skip-edited and its bytes are kept", () => {
+    run("20260101-120000", true);
+    const addendum = `${cfg}/LIFEOS/USER/CUSTOMIZATIONS/LIFE2/ADDENDUM.md`;
+    writeFileSync(addendum, "my own rules\n");
+    const r = run("20260101-130000", true);
+    expect(r.ok).toBe(true);
+    expect(r.skipped_edited).toEqual(["CUSTOMIZATIONS/LIFE2/ADDENDUM.md"]);
+    expect(readFileSync(addendum, "utf8")).toBe("my own rules\n");
+    expect(r.steps.map((s) => s.id)).not.toContain("generated:CUSTOMIZATIONS/LIFE2/ADDENDUM.md");
+  });
+
+  test("stops at the first failing run step and reports which steps ran", () => {
+    const r = run("20260101-120000", true, fakeRunner({ failInstallAll: true }));
+    expect(r.ok).toBe(false);
+    const byId = Object.fromEntries(r.steps.map((s) => [s.id, s.status]));
+    expect(byId["place-skill"]).toBe("ok");
+    expect(byId["install-all"]).toBe("failed");
+    expect(byId["hook-files"]).toBe("not-run");
+    expect(byId["launcher"]).toBe("not-run");
+    expect(r.steps.find((s) => s.id === "install-all")?.detail).toContain("boom");
+    expect(existsSync(`${cfg}/bin`)).toBe(false);
+  });
+
+  test("an install-all that leaves no upstream prompt fails the generated step instead of writing a bare prompt", () => {
+    const noPrompt: Runner = (argv) => {
+      calls.push(argv);
+      return { exit: 0, stdout: "", stderr: "" };
+    };
+    const r = run("20260101-120000", true, noPrompt);
+    expect(r.steps.find((s) => s.id === "generated:CUSTOMIZATIONS/LIFE2/zones.json")?.status).toBe("failed");
+    expect(existsSync(`${cfg}/LIFEOS/USER/CUSTOMIZATIONS/LIFE2/SYSTEM_PROMPT.merged.md`)).toBe(false);
+  });
+
+  test("every run step gets the side-by-side roots, and only place-skill gets the installer opt-outs", () => {
+    run("20260101-120000", true);
+    expect(calls.map((c) => c[1].split("/").pop())).toEqual(["install.sh", "InstallAll.ts", "ActivateImports.ts", "Doctor.ts"]);
+    for (const e of envs) {
+      expect(e.CLAUDE_CONFIG_DIR).toBe(cfg);
+      expect(e.LIFEOS_CONFIG_DIR).toBe(`${home}/life2-data`);
+    }
+    expect(envs[0]).toMatchObject({ LIFEOS_SKIP_ALIAS: "1", LIFEOS_NO_LAUNCH: "1", LIFEOS_SRC: REPO });
+    expect(envs[1].LIFEOS_SKIP_ALIAS).toBeUndefined();
+  });
+});

@@ -1,0 +1,403 @@
+import { posix } from "node:path";
+import { FILL_IN, ProfileError, expandHome } from "./profile.ts";
+import type { Machine, Profile } from "./profile.ts";
+import { planWrite, renderGenerated, sha256 } from "./render.ts";
+
+/**
+ * Pure planning for ApplyProfile: turns a Profile into an ordered list of steps for a side-by-side
+ * install at a custom config root. Nothing here writes; the only input from the machine is the
+ * `read` callback (absolute path to file text, or null when the file is absent or unreadable).
+ */
+
+export interface Env {
+  home: string;
+  repoRoot: string;
+  platform: "darwin" | "win32" | "linux";
+  /** YYYYMMDD-HHMMSS, used for retirement folders and settings backups. */
+  stamp: string;
+}
+
+export interface CopyFile {
+  /** Relative to the step's `from`. */
+  from: string;
+  /** Relative to the step's `to`. */
+  to: string;
+  mode?: number;
+}
+
+export type Step = { id: string; describe: string } & (
+  | { kind: "marker" }
+  | { kind: "run"; argv: string[]; env: Record<string, string>; advisory?: boolean }
+  /** `relPath` is relative to the config root. */
+  | { kind: "write"; relPath: string; content: string; mode?: number }
+  /** Without `files`, copies one file (or, for a directory, the whole tree). With `files`, copies each listed pair. */
+  | { kind: "copy"; from: string; to: string; files?: CopyFile[] }
+  | { kind: "move"; from: string; to: string; optional?: boolean }
+  | { kind: "settings"; patch: "zoneguard" | "statusline-weather-off" }
+  /** Resolved during execution, once the upstream prompt exists. `target` is a generated file or the manifest. */
+  | { kind: "render"; target: "generated" | "manifest"; relPath: string }
+);
+
+export interface PlanResult {
+  steps: Step[];
+  /** Generated files (relative to LIFEOS/USER) the user edited, so they are left alone. */
+  skipped_edited: string[];
+  configRoot: string;
+  dataHome: string;
+}
+
+/** Files the hook layer needs on disk. Extend this list when the hook gains modules (sessions/, tools/). */
+export const HOOK_FILES: CopyFile[] = [
+  { from: "hooks/ZoneGuard.hook.ts", to: "ZoneGuard.hook.ts", mode: 0o755 },
+  { from: "lib/zones.ts", to: "lib/zones.ts" },
+  { from: "lib/profile.ts", to: "lib/profile.ts" },
+];
+
+export const ZONEGUARD_MATCHER = "Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Bash";
+export const GENERATED_PREFIX = "LIFEOS/USER/";
+export const RENDERED_REL = "CONFIG/LIFE2/RENDERED.json";
+
+const PROTECTED = ["~/.claude", "~/.config/LIFEOS"];
+
+export function normPath(path: string): string {
+  return posix.normalize(path.trim().replace(/\\/g, "/")).replace(/(.)\/+$/, "$1");
+}
+
+export function isUnder(path: string, root: string): boolean {
+  const p = normPath(path);
+  const r = normPath(root);
+  return p === r || p.startsWith(r + "/");
+}
+
+/** True when `path` is inside ~/.claude or ~/.config/LIFEOS of `home` (case-insensitive, either separator). */
+export function isProtectedPath(path: string, home: string): boolean {
+  const lower = normPath(path).toLowerCase();
+  return PROTECTED.some((p) => isUnder(lower, normPath(expandHome(p, home)).toLowerCase()));
+}
+
+function isAbsolute(path: string): boolean {
+  return path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path);
+}
+
+function resolveRoot(raw: string, key: string, home: string, issues: string[]): string {
+  const abs = normPath(expandHome(raw.trim().replace(/\\/g, "/"), home.replace(/\\/g, "/")));
+  if (!isAbsolute(abs)) issues.push(`install.${key} must be an absolute path or start with ~ (got ${raw})`);
+  else if (isProtectedPath(abs, home)) issues.push(`install.${key} must not be inside ~/.claude or ~/.config/LIFEOS`);
+  return abs;
+}
+
+function machineId(p: Profile, m: Machine): string {
+  const entries = Object.entries(p.machines);
+  return (
+    entries.find(([, v]) => v === m)?.[0] ??
+    entries.find(([, v]) => JSON.stringify(v) === JSON.stringify(m))?.[0] ??
+    "machine"
+  );
+}
+
+function parseManifest(text: string | null): Record<string, string> | null {
+  if (text === null) return null;
+  try {
+    const files = (JSON.parse(text) as { files?: unknown }).files;
+    if (typeof files !== "object" || files === null || Array.isArray(files)) return null;
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(files)) if (typeof v === "string") out[k] = v;
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Concrete generated-file steps given the upstream prompt. Used by buildPlan when the prompt is already on
+ * disk, and by execution after install-all has put it there.
+ */
+export function generatedSteps(
+  p: Profile,
+  m: Machine,
+  env: Env,
+  read: (absPath: string) => string | null,
+  upstreamPrompt: string,
+): { steps: Step[]; skipped_edited: string[] } {
+  const { configRoot } = roots(p, env);
+  const userRoot = `${configRoot}/${GENERATED_PREFIX}`.replace(/\/$/, "");
+  const files = renderGenerated(p, m, { home: env.home, upstreamPrompt });
+  const prior = parseManifest(read(`${userRoot}/${RENDERED_REL}`));
+  const steps: Step[] = [];
+  const skipped: string[] = [];
+  const recorded: Record<string, string> = {};
+  for (const f of files) {
+    const action = planWrite(read(`${userRoot}/${f.relPath}`), f.content, prior?.[f.relPath] ?? null);
+    if (action === "skip-edited") {
+      skipped.push(f.relPath);
+      if (prior?.[f.relPath]) recorded[f.relPath] = prior[f.relPath];
+      continue;
+    }
+    recorded[f.relPath] = sha256(f.content);
+    if (action === "unchanged") continue;
+    steps.push({
+      id: `generated:${f.relPath}`,
+      describe: `${action} ${f.relPath} under LIFEOS/USER`,
+      kind: "write",
+      relPath: GENERATED_PREFIX + f.relPath,
+      content: f.content,
+    });
+  }
+  if (JSON.stringify(prior) !== JSON.stringify(recorded)) {
+    steps.push({
+      id: "rendered-manifest",
+      describe: `record the hashes of the generated files in ${RENDERED_REL}`,
+      kind: "write",
+      relPath: GENERATED_PREFIX + RENDERED_REL,
+      content: JSON.stringify({ files: recorded, rendered_at: env.stamp }, null, 2) + "\n",
+    });
+  }
+  return { steps, skipped_edited: skipped };
+}
+
+function roots(p: Profile, env: Env): { configRoot: string; dataHome: string } {
+  const issues: string[] = [];
+  const configRoot = resolveRoot(p.install.config_root, "config_root", env.home, issues);
+  const dataHome = resolveRoot(p.install.data_home, "data_home", env.home, issues);
+  if (issues.length) throw new ProfileError(issues);
+  return { configRoot, dataHome };
+}
+
+const q = (s: string) => s.replace(/(["\\$`])/g, "\\$1");
+
+export function launcherFile(p: Profile, env: Env, configRoot: string, dataHome: string): { relPath: string; content: string; mode?: number } {
+  const prompt = `${configRoot}/LIFEOS/USER/CUSTOMIZATIONS/LIFE2/SYSTEM_PROMPT.merged.md`;
+  const launcher = `${configRoot}/LIFEOS/TOOLS/lifeos.ts`;
+  if (env.platform === "win32") {
+    const w = (s: string) => s.replace(/\//g, "\\");
+    return {
+      relPath: `bin/${p.install.launcher_name}.cmd`,
+      content:
+        "@echo off\r\n" +
+        `set "CLAUDE_CONFIG_DIR=${w(configRoot)}"\r\n` +
+        `set "LIFEOS_CONFIG_DIR=${w(dataHome)}"\r\n` +
+        `bun "${w(launcher)}" -s "${w(prompt)}" %*\r\n`,
+    };
+  }
+  return {
+    relPath: `bin/${p.install.launcher_name}`,
+    // Mirrors upstream's own launch path. lifeos.ts turns -s into --append-system-prompt-file and -s replaces
+    // the default prompt file, so the merged prompt (upstream prompt plus addendum) is appended once.
+    content:
+      "#!/bin/sh\n" +
+      `CLAUDE_CONFIG_DIR="${q(configRoot)}" LIFEOS_CONFIG_DIR="${q(dataHome)}" ` +
+      `exec bun "${q(launcher)}" -s "${q(prompt)}" "$@"\n`,
+    mode: 0o755,
+  };
+}
+
+export function aliasHint(p: Profile, env: Env, configRoot: string): string {
+  if (env.platform === "win32")
+    return `Add ${configRoot.replace(/\//g, "\\")}\\bin to your PATH to run ${p.install.launcher_name}. Your profile was not edited.`;
+  return `export PATH="${q(configRoot)}/bin:$PATH"  # add to your shell profile to run ${p.install.launcher_name}; not edited for you`;
+}
+
+function isObj(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** Adds the ZoneGuard PreToolUse entry once. Existing entries are kept in order; the input is not modified. */
+export function mergeZoneGuard(
+  settings: Record<string, unknown>,
+  configRoot: string,
+): { settings: Record<string, unknown>; changed: boolean } {
+  const out = structuredClone(settings);
+  const command = `${configRoot}/hooks/life2/ZoneGuard.hook.ts`;
+  if (out.hooks === undefined) out.hooks = {};
+  if (!isObj(out.hooks)) throw new Error("settings.hooks must be an object");
+  if (out.hooks.PreToolUse === undefined) out.hooks.PreToolUse = [];
+  if (!Array.isArray(out.hooks.PreToolUse)) throw new Error("settings.hooks.PreToolUse must be an array");
+  const pre = out.hooks.PreToolUse as unknown[];
+  const present = pre.some(
+    (e) => isObj(e) && Array.isArray(e.hooks) && e.hooks.some((h) => isObj(h) && h.command === command),
+  );
+  if (present) return { settings: out, changed: false };
+  pre.push({ matcher: ZONEGUARD_MATCHER, hooks: [{ type: "command", command, timeout: 5 }] });
+  return { settings: out, changed: true };
+}
+
+/** Sets preferences.statusline.weather = false. Idempotent; the input is not modified. */
+export function mergeWeatherOff(settings: Record<string, unknown>): { settings: Record<string, unknown>; changed: boolean } {
+  const out = structuredClone(settings);
+  if (out.preferences === undefined) out.preferences = {};
+  if (!isObj(out.preferences)) throw new Error("settings.preferences must be an object");
+  if (out.preferences.statusline === undefined) out.preferences.statusline = {};
+  if (!isObj(out.preferences.statusline)) throw new Error("settings.preferences.statusline must be an object");
+  const sl = out.preferences.statusline;
+  if (sl.weather === false) return { settings: out, changed: false };
+  sl.weather = false;
+  return { settings: out, changed: true };
+}
+
+export function buildPlanDetailed(
+  p: Profile,
+  m: Machine,
+  env: Env,
+  read: (absPath: string) => string | null,
+): PlanResult {
+  const id = machineId(p, m);
+  const issues: string[] = [];
+  if (m.os === (FILL_IN as string)) issues.push(`machines.${id}.os is ${FILL_IN}`);
+  m.records_roots.forEach((r, i) => {
+    if (r === FILL_IN) issues.push(`machines.${id}.records_roots[${i}] is ${FILL_IN}`);
+  });
+  if (p.install.components.includes("automode")) issues.push("install.components must not include automode");
+  if (issues.length) throw new ProfileError(issues);
+  const { configRoot, dataHome } = roots(p, env);
+
+  const runEnv: Record<string, string> = { CLAUDE_CONFIG_DIR: configRoot, LIFEOS_CONFIG_DIR: dataHome };
+  const tool = (name: string) => `${configRoot}/skills/LifeOS/Tools/${name}`;
+  const steps: Step[] = [];
+
+  steps.push({
+    id: "preflight",
+    describe: `machine and install roots are finished and outside ~/.claude and ~/.config/LIFEOS (config ${configRoot}, data ${dataHome})`,
+    kind: "marker",
+  });
+
+  if (env.platform === "win32") {
+    steps.push({
+      id: "place-skill",
+      describe: "copy the LifeOS skill into the config root (Windows has no install.sh)",
+      kind: "copy",
+      from: `${env.repoRoot}/LifeOS`,
+      to: `${configRoot}/skills/LifeOS`,
+    });
+  } else {
+    steps.push({
+      id: "place-skill",
+      describe: "run the upstream install.sh into the side-by-side config root, with launch and shell alias edits off",
+      kind: "run",
+      argv: ["bash", `${env.repoRoot}/LifeOS/install/install.sh`],
+      // install.sh resolves the skill at $LIFEOS_SRC/LifeOS, so LIFEOS_SRC is the repository root.
+      // LIFEOS_SKIP_ALIAS=1 is the only thing that keeps install.sh away from shell rc files.
+      env: {
+        ...runEnv,
+        LIFEOS_SRC: env.repoRoot,
+        LIFEOS_NO_LAUNCH: "1",
+        LIFEOS_SKIP_ALIAS: "1",
+      },
+    });
+  }
+
+  const installArgv = ["bun", tool("InstallAll.ts"), "--yes", "--json"];
+  if (p.install.components.length) installArgv.push("--components", p.install.components.join(","));
+  if (p.install.decline_services.length) installArgv.push("--decline-services", p.install.decline_services.join(","));
+  if (!p.install.hooks) installArgv.push("--no-hooks");
+  steps.push({
+    id: "install-all",
+    describe: "run the upstream InstallAll chain (never enables automode)",
+    kind: "run",
+    argv: installArgv,
+    env: runEnv,
+  });
+
+  if (p.install.import_previous) {
+    steps.push({
+      id: "import-previous",
+      describe: "copy missing files from the previous install; conflicts are reported, not resolved",
+      kind: "run",
+      argv: ["bun", tool("ImportPrevious.ts"), "--from", expandHome(p.install.import_previous, env.home), "--apply", "--json"],
+      env: runEnv,
+    });
+  }
+
+  const upstreamPrompt = read(`${configRoot}/LIFEOS/LIFEOS_SYSTEM_PROMPT.md`);
+  let skipped: string[] = [];
+  if (upstreamPrompt !== null) {
+    const g = generatedSteps(p, m, env, read, upstreamPrompt);
+    steps.push(...g.steps);
+    skipped = g.skipped_edited;
+  } else {
+    const why = "decided after install-all, because the upstream system prompt does not exist yet";
+    for (const f of renderGenerated(p, m, { home: env.home, upstreamPrompt: "" })) {
+      steps.push({
+        id: `generated:${f.relPath}`,
+        describe: `${f.relPath} under LIFEOS/USER, ${why}`,
+        kind: "render",
+        target: "generated",
+        relPath: f.relPath,
+      });
+    }
+    steps.push({
+      id: "rendered-manifest",
+      describe: `${RENDERED_REL}, ${why}`,
+      kind: "render",
+      target: "manifest",
+      relPath: RENDERED_REL,
+    });
+  }
+
+  steps.push({
+    id: "hook-files",
+    describe: "copy ZoneGuard and the zone library into hooks/life2 of the config root",
+    kind: "copy",
+    from: `${env.repoRoot}/life2`,
+    to: `${configRoot}/hooks/life2`,
+    files: HOOK_FILES,
+  });
+
+  steps.push({ id: "settings:zoneguard", describe: "register the ZoneGuard PreToolUse hook in settings.json", kind: "settings", patch: "zoneguard" });
+  if (!p.install.statusline_weather) {
+    steps.push({
+      id: "settings:statusline-weather-off",
+      describe: "turn the statusline weather off in settings.json",
+      kind: "settings",
+      patch: "statusline-weather-off",
+    });
+  }
+
+  for (const skill of Object.keys(p.skills.disable)) {
+    // Always planned, and skipped at execution when the skill is absent: a re-run of the installer can put a
+    // retired skill back, and the move after it must catch that.
+    steps.push({
+      id: `retire:${skill}`,
+      describe: `move skills/${skill} to .retired-life2-${env.stamp}/skills/${skill} (${p.skills.disable[skill]}); skipped when it is not installed`,
+      kind: "move",
+      from: `${configRoot}/skills/${skill}`,
+      to: `${configRoot}/.retired-life2-${env.stamp}/skills/${skill}`,
+      optional: true,
+    });
+  }
+
+  steps.push({
+    id: "activate-imports",
+    describe: "activate the imported material",
+    kind: "run",
+    argv: ["bun", tool("ActivateImports.ts"), "--apply"],
+    env: runEnv,
+  });
+
+  const launcher = launcherFile(p, env, configRoot, dataHome);
+  steps.push({
+    id: "launcher",
+    describe: `write ${launcher.relPath} so the new install starts without touching the existing one`,
+    kind: "write",
+    ...launcher,
+  });
+
+  steps.push({
+    id: "doctor",
+    describe: "run the upstream Doctor (read-only) and report its output",
+    kind: "run",
+    argv: ["bun", `${configRoot}/LIFEOS/TOOLS/Doctor.ts`],
+    env: runEnv,
+    advisory: true,
+  });
+
+  return { steps, skipped_edited: skipped, configRoot, dataHome };
+}
+
+export function buildPlan(
+  p: Profile,
+  m: Machine,
+  env: Env,
+  read: (absPath: string) => string | null,
+): Step[] {
+  return buildPlanDetailed(p, m, env, read).steps;
+}
