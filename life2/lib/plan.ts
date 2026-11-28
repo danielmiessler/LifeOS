@@ -1,7 +1,7 @@
 import { posix } from "node:path";
 import { FILL_IN, ProfileError, expandHome } from "./profile.ts";
 import type { Machine, Profile } from "./profile.ts";
-import { planWrite, renderGenerated, sha256 } from "./render.ts";
+import { planWrite, renderGenerated, sha256, type RenderedFile, type WriteAction } from "./render.ts";
 
 /**
  * Pure planning for ApplyProfile: turns a Profile into an ordered list of steps for a side-by-side
@@ -135,14 +135,12 @@ function parseManifest(text: string | null): Record<string, string> | null {
   }
 }
 
-/**
- * Concrete generated-file steps given the upstream prompt. Used by buildPlan when the prompt is already on
- * disk, and by execution after install-all has put it there.
- */
 
 export const PULSE_MODULES_REL = "CONFIG/PULSE.user.toml";
 export const MODULES_SRC_REL = "LifeOS/install/LIFEOS/PULSE/lib/modules.ts";
 export const PIN_REL = `${GENERATED_PREFIX}CUSTOMIZATIONS/LIFE2/agentsview.pin.json`;
+export const PULSE_TOML_REL = "LifeOS/install/LIFEOS/PULSE/PULSE.toml";
+export const PULSE_NOTE = "VERIFY: Pulse reads ~/.claude/LIFEOS/USER/CONFIG/PULSE.user.toml; tab limits apply only after cutover";
 export const AGENTSVIEW_VERSION_PATH = "/api/v1/version";
 
 /**
@@ -164,11 +162,34 @@ export function parseModuleKeys(src: string): string[] {
   return keys;
 }
 
+/**
+ * Boolean keys in the `[modules]` table of upstream PULSE.toml that MODULE_DEFAULTS does not list (today
+ * `workflows`, which pulse.ts forces on before resolveModules layers the user tier over it, so a user-tier
+ * `workflows = false` wins).
+ */
+export function parseTomlModuleKeys(toml: string): string[] {
+  const keys: string[] = [];
+  let inModules = false;
+  for (const raw of toml.split("\n")) {
+    const line = raw.replace(/#.*$/, "").trim();
+    if (/^\[.*\]$/.test(line)) {
+      inModules = line === "[modules]";
+      continue;
+    }
+    const m = inModules ? line.match(/^(?:"([^"]+)"|([A-Za-z0-9_-]+))\s*=\s*(?:true|false)$/) : null;
+    if (m) keys.push(m[1] ?? m[2]);
+  }
+  return keys;
+}
+
 /** The module keys, read from the repository copy first and the installed copy second. Throws when neither is readable. */
 function moduleKeys(env: Env, configRoot: string, read: (absPath: string) => string | null): string[] {
   const src = read(`${env.repoRoot}/${MODULES_SRC_REL}`) ?? read(`${configRoot}/${MODULES_SRC_REL.replace("LifeOS/install/", "")}`);
   const keys = src === null ? [] : parseModuleKeys(src);
   if (!keys.length) throw new ProfileError([`cannot read the Pulse module list from ${MODULES_SRC_REL}`]);
+  const toml = read(`${env.repoRoot}/${PULSE_TOML_REL}`) ?? read(`${configRoot}/${PULSE_TOML_REL.replace("LifeOS/install/", "")}`);
+  if (toml === null) throw new ProfileError([`cannot read the Pulse module table from ${PULSE_TOML_REL}`]);
+  for (const k of parseTomlModuleKeys(toml)) if (!keys.includes(k)) keys.push(k);
   return keys;
 }
 
@@ -185,6 +206,35 @@ export function renderPulseModules(keys: string[], on: string[]): string {
   );
 }
 
+
+/** The pulse-modules file, what planWrite says about it, and the step (null when unchanged or hand-edited). */
+function planPulse(
+  p: Profile,
+  env: Env,
+  configRoot: string,
+  read: (absPath: string) => string | null,
+  prior: Record<string, string> | null,
+): { file: RenderedFile; action: WriteAction; step: Step | null } {
+  const file = { relPath: PULSE_MODULES_REL, content: renderPulseModules(moduleKeys(env, configRoot, read), p.pulse_modules_on) };
+  const userRoot = `${configRoot}/${GENERATED_PREFIX}`.replace(/\/$/, "");
+  const action = planWrite(read(`${userRoot}/${file.relPath}`), file.content, prior?.[file.relPath] ?? null);
+  const step: Step | null =
+    action === "skip-edited" || action === "unchanged"
+      ? null
+      : {
+          id: "pulse-modules",
+          describe: `${action} ${file.relPath} under LIFEOS/USER: every Pulse module off except ${p.pulse_modules_on.join(", ") || "none"}. ${PULSE_NOTE}`,
+          kind: "write",
+          relPath: GENERATED_PREFIX + file.relPath,
+          content: file.content,
+        };
+  return { file, action, step };
+}
+
+/**
+ * Concrete generated-file steps given the upstream prompt. Used by buildPlan when the prompt is already on
+ * disk, and by execution after install-all has put it there.
+ */
 export function generatedSteps(
   p: Profile,
   m: Machine,
@@ -194,15 +244,15 @@ export function generatedSteps(
 ): { steps: Step[]; skipped_edited: string[]; pulse: Step | null } {
   const { configRoot } = roots(p, env);
   const userRoot = `${configRoot}/${GENERATED_PREFIX}`.replace(/\/$/, "");
-  const pulseFile = { relPath: PULSE_MODULES_REL, content: renderPulseModules(moduleKeys(env, configRoot, read), p.pulse_modules_on) };
-  const files = [...renderGenerated(p, m, { home: env.home, upstreamPrompt }), pulseFile];
-  let pulse: Step | null = null;
   const prior = parseManifest(read(`${userRoot}/${RENDERED_REL}`));
+  const pulsePlan = planPulse(p, env, configRoot, read, prior);
+  const pulseFile = pulsePlan.file;
+  const files = [...renderGenerated(p, m, { home: env.home, upstreamPrompt }), pulseFile];
   const steps: Step[] = [];
   const skipped: string[] = [];
   const recorded: Record<string, string> = {};
   for (const f of files) {
-    const action = planWrite(read(`${userRoot}/${f.relPath}`), f.content, prior?.[f.relPath] ?? null);
+    const action = f === pulseFile ? pulsePlan.action : planWrite(read(`${userRoot}/${f.relPath}`), f.content, prior?.[f.relPath] ?? null);
     if (action === "skip-edited") {
       skipped.push(f.relPath);
       if (prior?.[f.relPath]) recorded[f.relPath] = prior[f.relPath];
@@ -210,16 +260,7 @@ export function generatedSteps(
     }
     recorded[f.relPath] = sha256(f.content);
     if (action === "unchanged") continue;
-    if (f === pulseFile) {
-      pulse = {
-        id: "pulse-modules",
-        describe: `${action} ${f.relPath} under LIFEOS/USER: every Pulse module off except ${p.pulse_modules_on.join(", ") || "none"}`,
-        kind: "write",
-        relPath: GENERATED_PREFIX + f.relPath,
-        content: f.content,
-      };
-      continue;
-    }
+    if (f === pulseFile) continue;
     steps.push({
       id: `generated:${f.relPath}`,
       describe: `${action} ${f.relPath} under LIFEOS/USER`,
@@ -237,7 +278,7 @@ export function generatedSteps(
       content: JSON.stringify({ files: recorded, rendered_at: env.stamp }, null, 2) + "\n",
     });
   }
-  return { steps, skipped_edited: skipped, pulse };
+  return { steps, skipped_edited: skipped, pulse: pulsePlan.step };
 }
 
 function roots(p: Profile, env: Env): { configRoot: string; dataHome: string } {
@@ -425,21 +466,11 @@ export function buildPlanDetailed(
     skipped = g.skipped_edited;
     pulseStep = g.pulse;
   } else {
-    // generatedSteps would do this once the prompt exists; the module list does not depend on the prompt, so an
-    // unknown module is refused now.
-    const pulseFile = { relPath: PULSE_MODULES_REL, content: renderPulseModules(moduleKeys(env, configRoot, read), p.pulse_modules_on) };
-    const userRoot = `${configRoot}/${GENERATED_PREFIX}`.replace(/\/$/, "");
-    const action = planWrite(read(`${userRoot}/${pulseFile.relPath}`), pulseFile.content, null);
-    if (action === "skip-edited") skipped.push(pulseFile.relPath);
-    else if (action !== "unchanged") {
-      pulseStep = {
-        id: "pulse-modules",
-        describe: `${action} ${pulseFile.relPath} under LIFEOS/USER: every Pulse module off except ${p.pulse_modules_on.join(", ") || "none"}`,
-        kind: "write",
-        relPath: GENERATED_PREFIX + pulseFile.relPath,
-        content: pulseFile.content,
-      };
-    }
+    // The module list does not depend on the prompt, so the pulse file is planned (and an unknown module
+    // refused) now.
+    const pp = planPulse(p, env, configRoot, read, null);
+    if (pp.action === "skip-edited") skipped.push(pp.file.relPath);
+    pulseStep = pp.step;
     const why = "decided after install-all, because the upstream system prompt does not exist yet";
     for (const f of renderGenerated(p, m, { home: env.home, upstreamPrompt: "" })) {
       steps.push({
@@ -523,7 +554,7 @@ export function buildPlanDetailed(
     env: runEnv,
     advisory: true,
     doctor: {
-      notes: m.records_roots.length === 0 ? [`records_roots: none configured on ${id}`] : [],
+      notes: [...(m.records_roots.length === 0 ? [`records_roots: none configured on ${id}`] : []), PULSE_NOTE],
       ...(p.sessions.agentsview_version === "detect"
         ? { pin: { url: `${p.sessions.agentsview_url.replace(/\/+$/, "")}${AGENTSVIEW_VERSION_PATH}`, relPath: PIN_REL } }
         : {}),

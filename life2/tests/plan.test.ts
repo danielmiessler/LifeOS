@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { HOOK_FILES, MODULES_SRC_REL as MODULES_REL, PIN_REL, parseModuleKeys, renderPulseModules, isUnder, buildPlan, buildPlanDetailed, mergeSessionEnd, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
+import { HOOK_FILES, PULSE_NOTE, PULSE_TOML_REL, parseTomlModuleKeys, MODULES_SRC_REL as MODULES_REL, PIN_REL, parseModuleKeys, renderPulseModules, isUnder, buildPlan, buildPlanDetailed, mergeSessionEnd, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
 import { ProfileError, type Machine, type Profile } from "../lib/profile.ts";
 import { planWrite, renderGenerated, sha256 } from "../lib/render.ts";
 
@@ -39,7 +39,9 @@ const profile = (over: Partial<Profile["install"]> = {}, disable: Record<string,
   }) as Profile;
 
 const MODULES_SRC = readFileSync(join(import.meta.dir, "..", "..", "LifeOS/install/LIFEOS/PULSE/lib/modules.ts"), "utf8");
-const files = (map: Record<string, string>) => (p: string) => map[p] ?? (p === `${ENV.repoRoot}/${MODULES_REL}` ? MODULES_SRC : null);
+const PULSE_TOML = readFileSync(join(import.meta.dir, "..", "..", PULSE_TOML_REL), "utf8");
+const files = (map: Record<string, string>) => (p: string) =>
+  map[p] ?? (p === `${ENV.repoRoot}/${MODULES_REL}` ? MODULES_SRC : p === `${ENV.repoRoot}/${PULSE_TOML_REL}` ? PULSE_TOML : null);
 const installed = (extra: Record<string, string> = {}) =>
   files({
     [`${CFG}/LIFEOS/LIFEOS_SYSTEM_PROMPT.md`]: UPSTREAM,
@@ -192,7 +194,7 @@ describe("buildPlan", () => {
     const s = steps.find((x) => x.id === "pulse-modules")!;
     if (s.kind !== "write") throw new Error("write expected");
     expect(s.relPath).toBe("LIFEOS/USER/CONFIG/PULSE.user.toml");
-    const keys = parseModuleKeys(MODULES_SRC);
+    const keys = [...parseModuleKeys(MODULES_SRC), "workflows"];
     expect(keys).toContain("ideal-state");
     expect(keys).toContain("corpus");
     expect(keys.length).toBeGreaterThan(40);
@@ -230,6 +232,24 @@ describe("buildPlan", () => {
     expect(() => buildPlan(p, p.machines.mac, ENV, (x) => (x.endsWith("modules.ts") ? null : installed()(x)))).toThrow("cannot read the Pulse module list");
   });
 
+  test("workflows (a [modules] key missing from MODULE_DEFAULTS) is switched off, and is a valid name", () => {
+    expect(parseTomlModuleKeys(PULSE_TOML)).toContain("workflows");
+    expect(parseTomlModuleKeys("[x]\na = true\n[modules]\nb = false # c\n\"d-e\" = true\nn = 5\n[y]\nz = true\n")).toEqual(["b", "d-e"]);
+    const s = steps.find((x) => x.id === "pulse-modules")!;
+    if (s.kind !== "write") throw new Error("write expected");
+    expect(s.content.split("\n")).toContain("workflows = false");
+    const q = profile();
+    q.pulse_modules_on = ["workflows"];
+    const w = buildPlan(q, q.machines.mac, ENV, installed()).find((x) => x.id === "pulse-modules")!;
+    if (w.kind !== "write") throw new Error("write expected");
+    expect(w.content.split("\n")).toContain("workflows = true");
+    expect(w.describe).toContain(PULSE_NOTE);
+  });
+
+  test("an unreadable upstream PULSE.toml is refused", () => {
+    expect(() => buildPlan(p, p.machines.mac, ENV, (x) => (x.endsWith("PULSE.toml") ? null : installed()(x)))).toThrow("cannot read the Pulse module table");
+  });
+
   test("renderPulseModules quotes keys that are not bare", () => {
     expect(renderPulseModules(["a", "b c"], ["a"])).toContain('"b c" = false');
   });
@@ -237,14 +257,15 @@ describe("buildPlan", () => {
   test("doctor carries the records note and the agentsview pin target", () => {
     const d = steps.at(-1)!;
     if (d.kind !== "run") throw new Error("run expected");
-    expect(d.doctor).toEqual({ notes: [] });
+    expect(d.doctor).toEqual({ notes: [PULSE_NOTE] });
+    expect(PULSE_NOTE).toBe("VERIFY: Pulse reads ~/.claude/LIFEOS/USER/CONFIG/PULSE.user.toml; tab limits apply only after cutover");
     const q = profile();
     q.machines.mac.records_roots = [];
     q.sessions.agentsview_version = "detect";
     const dq = buildPlan(q, q.machines.mac, ENV, installed()).at(-1)!;
     if (dq.kind !== "run") throw new Error("run expected");
     expect(dq.doctor).toEqual({
-      notes: ["records_roots: none configured on mac"],
+      notes: ["records_roots: none configured on mac", PULSE_NOTE],
       pin: { url: "http://127.0.0.1:8080/api/v1/version", relPath: PIN_REL },
     });
     expect(PIN_REL).toBe("LIFEOS/USER/CUSTOMIZATIONS/LIFE2/agentsview.pin.json");
@@ -292,7 +313,7 @@ describe("generated files", () => {
   const m: Machine = p.machines.mac;
   const rendered = [
     ...renderGenerated(p, m, { home: HOME, upstreamPrompt: UPSTREAM }),
-    { relPath: "CONFIG/PULSE.user.toml", content: renderPulseModules(parseModuleKeys(MODULES_SRC), p.pulse_modules_on) },
+    { relPath: "CONFIG/PULSE.user.toml", content: renderPulseModules([...parseModuleKeys(MODULES_SRC), "workflows"], p.pulse_modules_on) },
   ];
   const USER = `${CFG}/LIFEOS/USER`;
 

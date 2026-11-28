@@ -40,6 +40,8 @@ export interface Report {
   ok: boolean;
   steps: StepReport[];
   skipped_edited: string[];
+  /** Advisory lines: what Pulse will and will not honour, the records-roots state, the pending agentsview pin. */
+  notes: string[];
   alias_hint: string;
 }
 
@@ -81,6 +83,12 @@ export function applyProfile(opts: {
   const { configRoot, dataHome } = plan;
   const hint = aliasHint(p, env, configRoot);
   const skipped = [...plan.skipped_edited];
+  const doctorStep = plan.steps.find((x) => x.id === "doctor");
+  const notes: string[] = [];
+  if (doctorStep?.kind === "run" && doctorStep.doctor) {
+    notes.push(...doctorStep.doctor.notes);
+    if (doctorStep.doctor.pin) notes.push(`agentsview pin: the version will be read from ${doctorStep.doctor.pin.url} on apply`);
+  }
 
   if (!apply) {
     return {
@@ -88,6 +96,7 @@ export function applyProfile(opts: {
       ok: true,
       steps: plan.steps.map((s) => ({ id: s.id, status: "planned" as const })),
       skipped_edited: skipped,
+      notes,
       alias_hint: hint,
     };
   }
@@ -164,6 +173,8 @@ export function applyProfile(opts: {
     } catch {
       // handled below as unreachable
     }
+    // Only the version lookup is advisory. A refused or failing write below is deliberately not caught: the
+    // symlink guard must be able to stop the run, so it surfaces as a failed step.
     if (version === null) return `agentsview pin: not written, ${url} did not answer with a version`;
     const abs = `${configRoot}/${relPath}`;
     const baseUrl = url.slice(0, url.length - AGENTSVIEW_VERSION_PATH.length);
@@ -314,7 +325,7 @@ export function applyProfile(opts: {
     reports.push({ id: step.id, status: r.status, ...(r.detail ? { detail: r.detail } : {}) });
     if (r.status === "failed") failed = true;
   }
-  return { dry_run: false, ok: !failed, steps: reports, skipped_edited: skipped, alias_hint: hint };
+  return { dry_run: false, ok: !failed, steps: reports, skipped_edited: skipped, notes, alias_hint: hint };
 }
 
 export function stampNow(d = new Date()): string {

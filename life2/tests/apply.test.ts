@@ -273,13 +273,30 @@ describe("apply", () => {
     };
     const r2 = run("20260101-130000", true, thrower);
     expect(r2.ok).toBe(true);
-    expect(r2.steps.at(-1)).toMatchObject({ id: "doctor", status: "advisory-failed", detail: "spawn failed" });
+    expect(r2.steps.at(-1)).toMatchObject({ id: "doctor", status: "advisory-failed", detail: expect.stringContaining("spawn failed") });
   });
 });
 
 describe("pulse modules, agentsview pin and empty records roots", () => {
   const detect = (p: Profile) => void (p.sessions.agentsview_version = "detect");
   const PIN = () => `${cfg}/LIFEOS/USER/CUSTOMIZATIONS/LIFE2/agentsview.pin.json`;
+
+  test("the dry run lists the Pulse note, the pin to come and the empty records roots; apply repeats the note in doctor output", () => {
+    const p = profile();
+    p.machines.mac.records_roots = [];
+    detect(p);
+    const dry = applyProfile({ profile: p, machine: p.machines.mac, env: env("20260101-120000"), apply: false });
+    expect(dry.notes).toEqual([
+      "records_roots: none configured on mac",
+      "VERIFY: Pulse reads ~/.claude/LIFEOS/USER/CONFIG/PULSE.user.toml; tab limits apply only after cutover",
+      "agentsview pin: the version will be read from http://127.0.0.1:8080/api/v1/version on apply",
+    ]);
+    expect(JSON.stringify(dry)).toContain('"notes"');
+    const r = run("20260101-120000", true);
+    expect(r.steps.at(-1)?.detail).toContain("VERIFY: Pulse reads ~/.claude/LIFEOS/USER/CONFIG/PULSE.user.toml");
+    expect(existsSync(`${home}/.claude`)).toBe(false);
+    expect(readFileSync(`${cfg}/LIFEOS/USER/CONFIG/PULSE.user.toml`, "utf8")).toContain("workflows = false");
+  });
 
   test("writes PULSE.user.toml with every other module off, and a second apply changes nothing", () => {
     const r = run("20260101-120000", true);
