@@ -233,18 +233,16 @@ const EGRESS_SECTIONS: { re: RegExp; keys: string[]; label: string }[] = [
 /**
  * Reasons agentsview could send session content off this machine, or null when none
  * is configured. Mirror and insights targets are not exposed by the API; they live
- * in the daemon's config file, so that text is scanned (`configText`, read from the
- * data directory by default). The settings call confirms the API is reachable and
- * rejects when it is not.
+ * in the daemon's config file, so that text (`config.toml`, read from the data
+ * directory by default) is scanned.
  *
  * Known limits of the scan: it is a line scanner, not a TOML parser. It misses dotted
  * keys (`pg.url = "..."` at top level), inline tables (`pg = { url = "..." }`),
  * named target tables whose section name does not start with pg, clickhouse, duckdb
  * or insights, and targets set only through environment variables.
  */
-export async function checkEgress(api: Api, configText = ""): Promise<string | null> {
-  const settings = await api.get("/api/v1/settings");
-  void settings; // reachability only: a publish credential is not egress (publishing is a separate user action)
+export function checkEgress(configText: string): string | null {
+  // A publish or GitHub credential is not egress: publishing is a separate user action.
   const reasons: string[] = [];
   let section = "";
   for (const raw of configText.split(/\r?\n/)) {
@@ -274,6 +272,28 @@ export interface ReadOptions {
   exportText?: string;
   api?: Api;
   configText?: string;
+  /**
+   * Version pin. `configured` is the profile's `sessions.agentsview_version`: a version string, or "detect" to read
+   * the version ApplyProfile's doctor step recorded in `pinFile`. Left out, the version is not checked.
+   */
+  pin?: { configured: string; pinFile: string };
+}
+
+/** agentsview version endpoint; the JSON field is `version`. */
+export const VERSION_PATH = "/api/v1/version";
+export const NOT_PINNED = "agentsview version not pinned; run ApplyProfile doctor";
+
+const cleanVersion = (v: string): string => v.trim().replace(/^v(?=\d)/, "");
+
+/** The pinned version, or null when the profile says "detect" and no usable pin file exists. */
+export function resolvePin(configured: string, pinFile: string): string | null {
+  if (configured.trim() !== "detect") return cleanVersion(configured) || null;
+  try {
+    const v = (JSON.parse(readFileSync(pinFile, "utf8")) as { version?: unknown }).version;
+    return typeof v === "string" && cleanVersion(v) !== "" ? cleanVersion(v) : null;
+  } catch {
+    return null;
+  }
 }
 
 function defaultApi(url: string): Api {
@@ -322,8 +342,20 @@ export async function readSessions(opts: ReadOptions): Promise<SourceResult> {
   }
   if (base.length === 0) return notTracked("agentsview export returned no sessions");
   const api = opts.api ?? defaultApi(opts.url);
+  let pinned: string | null = null;
+  if (opts.pin) {
+    pinned = resolvePin(opts.pin.configured, opts.pin.pinFile);
+    if (pinned === null) return notTracked(NOT_PINNED);
+  }
   try {
-    const egress = await checkEgress(api, opts.configText ?? defaultConfigText());
+    if (pinned !== null) {
+      const res = await api.get(VERSION_PATH);
+      const running = isObj(res) && typeof res.version === "string" ? cleanVersion(res.version) : "";
+      if (running === "") return notTracked(`agentsview did not report a version at ${VERSION_PATH}`);
+      if (running !== pinned)
+        return { status: "error", reason: `agentsview version mismatch: pinned ${pinned}, running ${running}` };
+    }
+    const egress = checkEgress(opts.configText ?? defaultConfigText());
     if (egress) return { status: "error", reason: egress };
     const rows = await enrich(base, api);
     return { status: "ok", rows, schema_version: schema, fetched_at: new Date().toISOString() };

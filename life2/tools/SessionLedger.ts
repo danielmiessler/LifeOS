@@ -126,6 +126,7 @@ function source(o: BuildOptions): Promise<SourceResult> {
     exportText: o.exportText,
     api: o.api,
     configText: o.configText,
+    pin: { configured: o.profile.sessions.agentsview_version, pinFile: join(o.userRoot, "CUSTOMIZATIONS", "LIFE2", "agentsview.pin.json") },
   });
 }
 

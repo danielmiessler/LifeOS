@@ -15,6 +15,7 @@ const apiFile = (name: string) => JSON.parse(readFileSync(join(FX, "api", name),
 const fakeApi = () => ({
   async get(path: string): Promise<unknown> {
     const p = path.split("?")[0]!;
+    if (p === "/api/v1/version") return { version: "0.30.0" };
     if (p === "/api/v1/settings") return apiFile("settings.json");
     let m = p.match(/^\/api\/v1\/sessions\/([^/]+)\/tool-calls$/);
     if (m) return apiFile(`tool-calls-${m[1]}.json`);
@@ -39,6 +40,7 @@ function writeProfile(bin: string) {
   const p = JSON.parse(readFileSync(join(REPO, "profile", "example.profile.json"), "utf8"));
   p.sessions.agentsview_bin = bin;
   p.sessions.agentsview_url = "http://127.0.0.1:9";
+  p.sessions.agentsview_version = "0.30.0";
   mkdirSync(join(user, "CONFIG", "LIFE2"), { recursive: true });
   writeFileSync(profilePath, JSON.stringify(p, null, 2));
 }

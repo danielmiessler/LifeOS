@@ -1,5 +1,6 @@
-import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ApiHttpError,
@@ -192,23 +193,23 @@ describe("enrich", () => {
 
 describe("checkEgress", () => {
   test("clean settings and no config: null", async () => {
-    expect(await checkEgress(fakeApi())).toBeNull();
-    expect(await checkEgress(fakeApi(), '[terminal]\nmode = "auto"\n')).toBeNull();
+    expect(checkEgress("")).toBeNull();
+    expect(checkEgress('[terminal]\nmode = "auto"\n')).toBeNull();
   });
 
   test("a configured mirror is a reason", async () => {
-    expect(await checkEgress(fakeApi(), '[pg]\nurl = "postgres://u@h/db"\n')).toMatch(/PostgreSQL/);
-    expect(await checkEgress(fakeApi(), '[clickhouse]\nurl = "https://ch.example"\n')).toMatch(/ClickHouse/);
-    expect(await checkEgress(fakeApi(), '[duckdb]\nurl = "quack://x"\n')).toMatch(/DuckDB/);
-    expect(await checkEgress(fakeApi(), '[insights]\nendpoint = "https://llm.example"\n')).toMatch(/insights/);
+    expect(checkEgress('[pg]\nurl = "postgres://u@h/db"\n')).toMatch(/PostgreSQL/);
+    expect(checkEgress('[clickhouse]\nurl = "https://ch.example"\n')).toMatch(/ClickHouse/);
+    expect(checkEgress('[duckdb]\nurl = "quack://x"\n')).toMatch(/DuckDB/);
+    expect(checkEgress('[insights]\nendpoint = "https://llm.example"\n')).toMatch(/insights/);
   });
 
   test("empty values and comments do not count", async () => {
-    expect(await checkEgress(fakeApi(), '[pg]\nurl = ""\n# [clickhouse]\n[duckdb]\npath = ""\n')).toBeNull();
+    expect(checkEgress('[pg]\nurl = ""\n# [clickhouse]\n[duckdb]\npath = ""\n')).toBeNull();
   });
 
-  test("a publish credential alone is not egress", async () => {
-    expect(await checkEgress(fakeApi("settings-github.json"))).toBeNull();
+  test("a publish credential alone is not egress", () => {
+    expect(checkEgress('[github]\ntoken = "x"\n[terminal]\nmode = "auto"\n')).toBeNull();
   });
 });
 
@@ -278,6 +279,70 @@ describe("readSessions", () => {
     const r = await readSessions({ bin: "x", url, exportText: exportText.replace('"schema_version": 6', '"schema_version": 99'), api: goodApi(), configText: "" });
     expect(r.status).toBe("error");
     if (r.status === "error") expect(r.reason).toMatch(/99/);
+  });
+});
+
+describe("agentsview version pin", () => {
+  const url = "http://127.0.0.1:1";
+  const withVersion = (version: unknown) => {
+    const base = fakeApi();
+    return {
+      calls: base.calls,
+      async get(p: string): Promise<unknown> {
+        if (p === "/api/v1/version") {
+          base.calls.push(p);
+          return { version, commit: "abc" };
+        }
+        return base.get(p);
+      },
+    };
+  };
+  let dir: string;
+  const pinFile = () => join(dir, "agentsview.pin.json");
+  beforeEach(() => void (dir = mkdtempSync(join(tmpdir(), "pin-"))));
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  test("a configured version that matches the running one reads sessions", async () => {
+    const api = withVersion("0.30.0");
+    const r = await readSessions({ bin: "x", url, exportText, api, configText: "", pin: { configured: "0.30.0", pinFile: pinFile() } });
+    expect(r.status).toBe("ok");
+    expect(api.calls).toContain("/api/v1/version");
+  });
+
+  test("a mismatch is an error naming both versions, and no session detail is fetched", async () => {
+    const api = withVersion("0.31.2");
+    const r = await readSessions({ bin: "x", url, exportText, api, configText: "", pin: { configured: "0.30.0", pinFile: pinFile() } });
+    expect(r.status).toBe("error");
+    if (r.status === "error") {
+      expect(r.reason).toContain("0.30.0");
+      expect(r.reason).toContain("0.31.2");
+    }
+    expect(api.calls.filter((c) => c.includes("/sessions/"))).toEqual([]);
+  });
+
+  test("detect reads the pin file ApplyProfile wrote", async () => {
+    writeFileSync(pinFile(), JSON.stringify({ version: "0.31.2", detected_at: "2026-01-02T03:04:05.000Z", url: "http://127.0.0.1:8080" }));
+    const ok = await readSessions({ bin: "x", url, exportText, api: withVersion("0.31.2"), configText: "", pin: { configured: "detect", pinFile: pinFile() } });
+    expect(ok.status).toBe("ok");
+    const bad = await readSessions({ bin: "x", url, exportText, api: withVersion("0.30.0"), configText: "", pin: { configured: "detect", pinFile: pinFile() } });
+    expect(bad.status).toBe("error");
+    if (bad.status === "error") expect(bad.reason).toMatch(/0\.31\.2.*0\.30\.0|0\.30\.0.*0\.31\.2/);
+  });
+
+  test("detect without a pin file is not tracked, with the fixed reason, and calls nothing", async () => {
+    const api = withVersion("0.30.0");
+    const r = await readSessions({ bin: "x", url, exportText, api, configText: "", pin: { configured: "detect", pinFile: pinFile() } });
+    expect(r).toMatchObject({ status: "not tracked", reason: "agentsview version not pinned; run ApplyProfile doctor" });
+    if (r.status === "not tracked") expect(Date.parse(r.since)).not.toBeNaN();
+    expect(api.calls).toEqual([]);
+  });
+
+  test("an unreadable pin file counts as not pinned; the version endpoint without a version is not tracked", async () => {
+    writeFileSync(pinFile(), "{nope");
+    const r = await readSessions({ bin: "x", url, exportText, api: withVersion("0.30.0"), configText: "", pin: { configured: "detect", pinFile: pinFile() } });
+    expect(r.status).toBe("not tracked");
+    const r2 = await readSessions({ bin: "x", url, exportText, api: withVersion(undefined), configText: "", pin: { configured: "0.30.0", pinFile: pinFile() } });
+    expect(r2.status).toBe("not tracked");
   });
 });
 

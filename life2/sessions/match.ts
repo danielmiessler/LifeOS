@@ -50,10 +50,14 @@ function collapseDots(low: string): string {
  * Lower-case, slash-normalised path with `.`/`..` collapsed and Git Bash drives mapped.
  * With `mount`, a VM-mount prefix is replaced by the (already normalised) tree root.
  */
-export function normPath(value: string | null | undefined, mount?: { names: string[]; root: string }): string {
+export function normPath(
+  value: string | null | undefined,
+  mount?: { names: string[]; root: string },
+  keepCase = false,
+): string {
   let text = String(value ?? "").trim().replaceAll("\\", "/");
   text = text.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
-  let low = collapseDots(text.toLowerCase());
+  let low = collapseDots(keepCase ? text : text.toLowerCase());
   if (mount && mount.names.length) {
     const re = new RegExp(
       "^(?:\\$home|~|/sessions/[^/]+|/home/[^/]+|/root)/mnt/(?:" + mount.names.map((n) => escapeRe(n.toLowerCase())).join("|") + ")(?=/|$)",
@@ -61,7 +65,8 @@ export function normPath(value: string | null | undefined, mount?: { names: stri
     const hit = low.match(re);
     if (hit) return mount.root + low.slice(hit[0].length);
   }
-  const m = low.match(GITBASH_DRIVE_RE);
+  // keepCase is for rule prefixes, which stay as the user wrote them: /a/b is a POSIX path there, not drive a.
+  const m = keepCase ? null : low.match(GITBASH_DRIVE_RE);
   if (m && low.length > m[0].length) low = `${m[1]}:${low.slice(m[0].length)}`;
   else if (m) low = `${m[1]}:`;
   return low;
