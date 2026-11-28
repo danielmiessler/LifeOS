@@ -95,8 +95,8 @@ function safeDest(dir: string, remainder: string, src: string): string {
     throw new Error(`destination for ${src} is absolute: ${m}${dir}`);
   });
   if (/^[A-Za-z]:/.test(dest) || dest.includes("\\")) throw new Error(`destination for ${src} is not a plain relative path: ${dest}`);
-  if (dest.split("/").some((s) => s === ".." || s === "")) {
-    throw new Error(`destination for ${src} escapes or is malformed (".." or empty segment): ${dest}`);
+  if (dest.split("/").some((s) => s === ".." || s === "." || s === "")) {
+    throw new Error(`destination for ${src} has a ".", ".." or empty path segment: ${dest}`);
   }
   return dest;
 }
@@ -144,6 +144,8 @@ interface Split {
   body: string;
 }
 
+const FM_KEY = /^(?:"[^"]*"|'[^']*'|[\p{L}\p{N}_][\p{L}\p{N}_ .-]*):(\s|$)/u;
+
 function lineEnd(text: string, from: number): number {
   const i = text.indexOf("\n", from);
   return i < 0 ? text.length : i + 1;
@@ -157,12 +159,17 @@ function split(text: string): Split {
   const open = t.slice(0, e0);
   if (!/^---[ \t]*\r?\n$/.test(open)) return none;
   const fm: string[] = [];
+  let hasKey = false;
   for (let pos = e0; pos < t.length; ) {
     const e = lineEnd(t, pos);
     const line = t.slice(pos, e);
-    if (/^(---|\.\.\.)[ \t]*\r?\n?$/.test(line)) return { bom, fm, openLine: open, closeLine: line, body: t.slice(e) };
+    if (/^(---|\.\.\.)[ \t]*\r?\n?$/.test(line)) {
+      if (!hasKey) return none; // no key line at all: a horizontal rule, not frontmatter
+      return { bom, fm, openLine: open, closeLine: line, body: t.slice(e) };
+    }
     // Anything that is not YAML-shaped means this was a horizontal rule, not frontmatter.
-    if (!/^\s*$|^#|^[A-Za-z0-9_][\w .-]*:|^[ \t]|^- /.test(line)) return none;
+    if (!/^\s*$|^#|^[ \t]|^-([ \t]|\r?\n?$)/.test(line) && !FM_KEY.test(line)) return none;
+    if (FM_KEY.test(line)) hasKey = true;
     fm.push(line);
     pos = e;
   }
@@ -217,26 +224,30 @@ function build(body: string, src: string, commit: string, label: string, date: s
     const line = lines[spIdx];
     const m = /^source_paths:[ \t]*(.*?)(\r?\n?)$/.exec(line)!;
     const inline = m[1];
-    if (inline.startsWith("[") && /^\[[^\]\[#]*\]$/.test(inline)) {
+    if (/^\[[^\[\]{}#]*\]$/.test(inline)) {
       const items = inline.slice(1, -1).split(",").map(unquote).filter(Boolean);
       if (!items.includes(`${label}/${src}`)) {
         const raw = inline.slice(1, -1).trim();
         lines[spIdx] = `source_paths: [${raw ? raw + ", " : ""}${ours}]${m[2] || eol}`;
       }
     } else if (inline === "") {
+      // Block list: every following indented line must be `  - item`. Anything else is a conflict.
       let j = spIdx + 1;
       const items: string[] = [];
       let indent = "  ";
-      while (j < lines.length && /^[ \t]*-[ \t]/.test(lines[j])) {
-        items.push(unquote(lines[j].replace(/^[ \t]*-[ \t]+/, "").replace(/\r?\n$/, "")));
-        indent = /^([ \t]*)/.exec(lines[j])![1];
+      while (j < lines.length && /^[ \t]/.test(lines[j])) {
+        const im = /^([ \t]+)-[ \t]+(\S.*?)\r?\n?$/.exec(lines[j]);
+        if (!im || /\s#/.test(im[2])) {
+          conflict = true;
+          break;
+        }
+        items.push(unquote(im[2]));
+        indent = im[1];
         j++;
       }
-      if (!items.includes(`${label}/${src}`)) lines.splice(j, 0, `${indent}- ${ours}${eol}`);
-    } else if (/^[^[{"'\s]/.test(inline) && !/\s#/.test(inline)) {
-      if (inline !== `${label}/${src}`) lines[spIdx] = `source_paths: [${inline}, ${ours}]${m[2] || eol}`; // plain scalar: promote
+      if (!conflict && !items.includes(`${label}/${src}`)) lines.splice(j, 0, `${indent}- ${ours}${eol}`);
     } else {
-      conflict = true; // leave the line as it is
+      conflict = true; // scalar, block scalar, anchor, mapping, quoted...: leave the line as it is
     }
   }
 

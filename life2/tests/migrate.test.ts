@@ -78,6 +78,9 @@ describe("planMigration", () => {
       expect(() => planMigration(["a.md"], baseMap({ rules: [{ from: "**", to, mode: "verbatim" }] }))).toThrow(/non-empty/);
     }
     expect(() => planMigration(["a.md"], baseMap({ archive_rest_to: "." }))).toThrow(/non-empty/);
+    for (const to of ["./", "a/./b", "a//b", "a/../b"]) {
+      expect(() => planMigration(["a.md"], baseMap({ rules: [{ from: "**", to, mode: "verbatim" }] }))).toThrow(/segment|non-empty/);
+    }
   });
 
   test("destinations escaping the user dir are rejected", () => {
@@ -128,8 +131,24 @@ describe("withProvenance", () => {
       expect(add(src)).toContain(`source_paths: ${v}\n`);
       expect(add(src)).not.toContain("vault/40_PROJECTS/a.md");
     }
-    expect(hasProvenanceConflict("---\nsource_paths: plain/x.md\n---\n", "p.md", "c", "vault", DATE)).toBe(false);
-    expect(add("---\nsource_paths: plain/x.md\n---\n")).toContain("source_paths: [plain/x.md, vault/40_PROJECTS/a.md]");
+  });
+
+  test("source_paths shapes other than flow or block lists are conflicts, bytes unchanged", () => {
+    for (const fm of ["source_paths: x\n", "source_paths: |\n  a\n", "source_paths:\n  a: b\n", "source_paths: &a [x]\n", "source_paths:\n  - a\n  # c\n"]) {
+      const src = `---\n${fm}---\nb\n`;
+      expect(hasProvenanceConflict(src, "p.md", "c", "vault", DATE)).toBe(true);
+      expect(add(src)).toContain(fm);
+      expect(add(src)).not.toContain("vault/40_PROJECTS/a.md");
+    }
+  });
+
+  test("tricky frontmatter detection", () => {
+    const hr = "---\n\n# Heading\n---\nrest";
+    expect(bodyOf(add(hr))).toBe(hr);
+    expect(add(hr).startsWith("---\nsource_paths:")).toBe(true);
+    const uni = "---\ntítulo: 1\n\"a b\": 2\n- \n-\n# c\n---\nbody";
+    expect(bodyOf(uni)).toBe("body");
+    expect(add("---\n'a b': 1\n---\nz")).toContain("'a b': 1\nsource_paths");
   });
 
   test("a horizontal-rule lead is not frontmatter; ... closes frontmatter", () => {
