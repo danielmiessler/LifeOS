@@ -38,6 +38,13 @@ const LIST_PATH = "/api/v1/data/project-rules";
 const MAPPINGS_PATH = "/api/v1/settings/worktree-mappings";
 const LAYOUT = "explicit";
 
+/**
+ * agentsview stores a rule's project as parser.NormalizeName(project): every "-" becomes "_"
+ * (internal/db/worktree_mappings.go normalizeWorktreeMapping, internal/parser/project.go:185). Slugs are compared in
+ * that form, so a hyphenated slug is recognised as Life2's own rule and the export's `project` is its underscored form.
+ */
+const normalizeName = (s: string): string => s.replaceAll("-", "_");
+
 type Json = Record<string, unknown>;
 const isObj = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -62,7 +69,7 @@ function parseArgs(argv: string[]): { values: Record<string, string>; apply: boo
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--apply") apply = true;
-    else if (a === "--machine" || a === "--projects" || a === "--profile") {
+    else if (a === "--machine" || a === "--projects" || a === "--profile" || a === "--agentsview-machine") {
       const v = argv[++i];
       if (v === undefined) throw new Usage(`${a} needs a value`);
       values[a] = v;
@@ -89,7 +96,9 @@ function readProjects(path: string): Array<{ slug: string; work_paths: string[] 
   });
 }
 
-const USAGE = "usage: ProjectRules --machine <id> --projects <json> [--profile <path>] [--apply]";
+const USAGE =
+  "usage: ProjectRules --machine <profile machine id> --projects <json> [--profile <path>] [--agentsview-machine <name>] [--apply]\n" +
+  "--agentsview-machine is the machine name agentsview uses for this computer (default: --machine); aliases such as local are resolved by agentsview.";
 
 export async function main(argv: string[], io: IO = { out: (s) => console.log(s), err: (s) => console.error(s) }, deps: Deps = {}): Promise<number> {
   try {
@@ -101,11 +110,16 @@ export async function main(argv: string[], io: IO = { out: (s) => console.log(s)
     selectMachine(profile, machine);
     const projects = readProjects(values["--projects"]!);
     const home = deps.home ?? (process.env.HOME || process.env.USERPROFILE || homedir());
-    const { rules, overlaps } = rulesFromProjects(projects, machine, home);
-    const known = new Set(projects.map((p) => p.slug));
+    const asked = values["--agentsview-machine"] ?? machine;
+    const { rules, overlaps } = rulesFromProjects(projects, asked, home);
+    const known = new Set(projects.map((p) => normalizeName(p.slug)));
     const api = deps.api ?? httpApi(profile.sessions.agentsview_url);
 
-    const listing = await api.get(`${LIST_PATH}?machine=${encodeURIComponent(machine)}`);
+    const listing = await api.get(`${LIST_PATH}?machine=${encodeURIComponent(asked)}`);
+    // The listing echoes the machine agentsview resolved (aliases included). Rules are created under that name so
+    // the next listing returns them; an empty echo means agentsview could not resolve the machine.
+    const amachine = isObj(listing) && typeof listing.machine === "string" ? listing.machine.trim() : "";
+    if (amachine === "") throw new Error(`agentsview did not resolve machine "${asked}"; pass --agentsview-machine <name>`);
     const existing = (isObj(listing) && Array.isArray(listing.rules) ? listing.rules : []).filter(isObj);
     const byPrefix = new Map<string, Json>();
     for (const r of existing) if (typeof r.path_prefix === "string") byPrefix.set(r.path_prefix, r);
@@ -121,25 +135,40 @@ export async function main(argv: string[], io: IO = { out: (s) => console.log(s)
         continue;
       }
       const current = typeof have.project === "string" ? have.project : "";
-      const same = current === rule.project && have.layout === LAYOUT && have.enabled === true;
+      const same = current === normalizeName(rule.project) && have.layout === LAYOUT && have.enabled === true;
       if (same) unchanged++;
-      else if (known.has(current) && typeof have.id === "number")
+      else if (known.has(normalizeName(current)) && typeof have.id === "number")
         updates.push({ id: have.id, prefix: rule.prefix, from_project: current, project: rule.project });
       else foreign.push({ prefix: rule.prefix, project: rule.project, existing_project: current });
     }
 
+    const report = (extra: Json = {}) => JSON.stringify({ machine, agentsview_machine: amachine, applied: false, rules, overlaps, creates, updates, foreign, unchanged, ...extra }, null, 2);
     if (apply && overlaps.length) {
       io.err(`ProjectRules: refusing to apply, ${overlaps.length} overlap(s) between projects: ${overlaps.map((o) => `${o.outer} contains ${o.inner}`).join("; ")}`);
-      io.out(JSON.stringify({ machine, applied: false, rules, overlaps, creates, updates, foreign, unchanged }, null, 2));
+      io.out(report());
       return 1;
     }
     if (apply) {
-      for (const c of creates)
-        await api.send("POST", MAPPINGS_PATH, { machine, path_prefix: c.prefix, layout: LAYOUT, project: c.project, enabled: true });
-      for (const u of updates)
-        await api.send("PUT", `${MAPPINGS_PATH}/${u.id}`, { path_prefix: u.prefix, layout: LAYOUT, project: u.project, enabled: true });
+      const done: Array<{ op: "create" | "update"; prefix: string; project: string }> = [];
+      let step: { op: "create" | "update"; prefix: string; project: string } | null = null;
+      try {
+        for (const c of creates) {
+          step = { op: "create", prefix: c.prefix, project: c.project };
+          await api.send("POST", MAPPINGS_PATH, { machine: amachine, path_prefix: c.prefix, layout: LAYOUT, project: c.project, enabled: true });
+          done.push(step);
+        }
+        for (const u of updates) {
+          step = { op: "update", prefix: u.prefix, project: u.project };
+          await api.send("PUT", `${MAPPINGS_PATH}/${u.id}`, { path_prefix: u.prefix, layout: LAYOUT, project: u.project, enabled: true });
+          done.push(step);
+        }
+      } catch (e) {
+        io.err(`ProjectRules: apply stopped after ${done.length} change(s): ${e instanceof Error ? e.message : String(e)}`);
+        io.out(report({ done, failed: { ...step, error: e instanceof Error ? e.message : String(e) } }));
+        return 1;
+      }
     }
-    io.out(JSON.stringify({ machine, applied: apply, rules, overlaps, creates, updates, foreign, unchanged }, null, 2));
+    io.out(report({ applied: apply }));
     return 0;
   } catch (e) {
     if (e instanceof Usage) {

@@ -25,6 +25,7 @@ function fakeApi(settings = "settings.json") {
     async get(path: string): Promise<unknown> {
       calls.push(path);
       const p = path.split("?")[0]!;
+      if (p === "/api/v1/version") return { version: "0.30.0" };
       if (p === "/api/v1/settings") return apiFile(settings);
       let m = p.match(/^\/api\/v1\/sessions\/([^/]+)\/tool-calls$/);
       if (m) return apiFile(`tool-calls-${m[1]}.json`);
@@ -208,6 +209,12 @@ describe("checkEgress", () => {
     expect(checkEgress('[pg]\nurl = ""\n# [clickhouse]\n[duckdb]\npath = ""\n')).toBeNull();
   });
 
+  test("a remote embeddings server is egress; a loopback one is not", () => {
+    expect(checkEgress('[vector.embeddings.servers.cloud]\nendpoint = "https://emb.example/v1"\n')).toMatch(/embeddings/);
+    expect(checkEgress('[vector.embeddings.servers.local]\nendpoint = "http://127.0.0.1:11434/v1"\n')).toBeNull();
+    expect(checkEgress('[vector.embeddings.servers.local]\nendpoint = "http://localhost:8081"\n')).toBeNull();
+  });
+
   test("a publish credential alone is not egress", () => {
     expect(checkEgress('[github]\ntoken = "x"\n[terminal]\nmode = "auto"\n')).toBeNull();
   });
@@ -216,9 +223,17 @@ describe("checkEgress", () => {
 describe("readSessions", () => {
   const url = "http://127.0.0.1:1";
   const goodApi = () => fakeApi();
+  const PIN = { configured: "0.30.0", pinFile: "/nonexistent/agentsview.pin.json" };
+
+  test("no pin option: not tracked with the not-pinned reason, nothing fetched", async () => {
+    const api = goodApi();
+    const r = await readSessions({ bin: "x", url, exportText, api, configText: "" });
+    expect(r).toMatchObject({ status: "not tracked", reason: "agentsview version not pinned; run ApplyProfile doctor" });
+    expect(api.calls).toEqual([]);
+  });
 
   test("ok with injected export and api", async () => {
-    const r = await readSessions({ bin: "x", url, exportText, api: goodApi(), configText: "" });
+    const r = await readSessions({ bin: "x", url, exportText, api: goodApi(), configText: "", pin: PIN });
     expect(r.status).toBe("ok");
     if (r.status !== "ok") return;
     expect(r.rows).toHaveLength(3);
@@ -227,24 +242,24 @@ describe("readSessions", () => {
   });
 
   test("input option is used instead of the binary", async () => {
-    const r = await readSessions({ bin: "/nonexistent/agentsview", url, input: exportText, api: goodApi(), configText: "" });
+    const r = await readSessions({ bin: "/nonexistent/agentsview", url, input: exportText, api: goodApi(), configText: "", pin: PIN });
     expect(r.status).toBe("ok");
   });
 
   test("missing binary: not tracked with since", async () => {
-    const r = await readSessions({ bin: "/nonexistent/agentsview-xyz", url, api: goodApi(), configText: "" });
+    const r = await readSessions({ bin: "/nonexistent/agentsview-xyz", url, api: goodApi(), configText: "", pin: PIN });
     expect(r.status).toBe("not tracked");
     if (r.status === "not tracked") expect(Date.parse(r.since)).not.toBeNaN();
   });
 
   test("unreachable url: not tracked (default fetch)", async () => {
-    const r = await readSessions({ bin: "x", url: "http://127.0.0.1:1", exportText, configText: "" });
+    const r = await readSessions({ bin: "x", url: "http://127.0.0.1:1", exportText, configText: "", pin: PIN });
     expect(r.status).toBe("not tracked");
   });
 
   test("api failure: not tracked", async () => {
     const api = { get: async () => { throw new Error("ECONNREFUSED"); } };
-    const r = await readSessions({ bin: "x", url, exportText, api, configText: "" });
+    const r = await readSessions({ bin: "x", url, exportText, api, configText: "", pin: PIN });
     expect(r.status).toBe("not tracked");
   });
 
@@ -256,14 +271,14 @@ describe("readSessions", () => {
         return base.get(p);
       },
     };
-    const r = await readSessions({ bin: "x", url, exportText, api, configText: "" });
+    const r = await readSessions({ bin: "x", url, exportText, api, configText: "", pin: PIN });
     expect(r).toMatchObject({ status: "not tracked" });
     if (r.status === "not tracked") expect(r.reason).toBe("agentsview API request failed: /api/v1/sessions/alpha-1/tool-calls returned 404");
   });
 
   test("egress on: error, and no session detail was fetched", async () => {
     const api = fakeApi();
-    const r = await readSessions({ bin: "x", url, exportText, api, configText: '[pg]\nurl = "postgres://u@h/db"\n' });
+    const r = await readSessions({ bin: "x", url, exportText, api, configText: '[pg]\nurl = "postgres://u@h/db"\n', pin: PIN });
     expect(r.status).toBe("error");
     if (r.status === "error") expect(r.reason).toMatch(/PostgreSQL/);
     expect(api.calls.filter((c) => c.includes("/sessions/"))).toEqual([]);
@@ -271,12 +286,12 @@ describe("readSessions", () => {
 
   test("zero rows: not tracked with the fixed reason", async () => {
     const meta = exportText.trim().split("\n")[0]!;
-    const r = await readSessions({ bin: "x", url, exportText: meta, api: goodApi(), configText: "" });
+    const r = await readSessions({ bin: "x", url, exportText: meta, api: goodApi(), configText: "", pin: PIN });
     expect(r).toMatchObject({ status: "not tracked", reason: "agentsview export returned no sessions" });
   });
 
   test("bad export schema: error", async () => {
-    const r = await readSessions({ bin: "x", url, exportText: exportText.replace('"schema_version": 6', '"schema_version": 99'), api: goodApi(), configText: "" });
+    const r = await readSessions({ bin: "x", url, exportText: exportText.replace('"schema_version": 6', '"schema_version": 99'), api: goodApi(), configText: "", pin: PIN });
     expect(r.status).toBe("error");
     if (r.status === "error") expect(r.reason).toMatch(/99/);
   });

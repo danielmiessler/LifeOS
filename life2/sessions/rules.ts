@@ -21,9 +21,9 @@ const under = (path: string, base: string): boolean => path === base || path.sta
 
 /**
  * Rules sorted longest prefix first. `~` is expanded against `home`; separators and dots are normalised the way the
- * session matcher does (case is kept, because agentsview compares prefixes case-sensitively). A path listed twice
+ * session matcher does (case is kept, because agentsview compares prefixes case-sensitively, so /A/x and /a/x are two rules). A path listed twice
  * for the same slug yields one rule. Every pair of rules for different slugs where one prefix contains the other
- * (or both are equal) is reported in `overlaps`: whether agentsview prefers the longest match is unverified.
+ * (or both are equal), compared case-sensitively like agentsview is reported in `overlaps`: whether agentsview prefers the longest match is unverified.
  */
 export function rulesFromProjects(
   projects: Array<{ slug: string; work_paths: string[] }>,
@@ -36,7 +36,7 @@ export function rulesFromProjects(
     for (const wp of p.work_paths) {
       const prefix = normPath(expandHome(wp.trim(), home.replaceAll("\\", "/")), undefined, true);
       if (prefix === "") continue;
-      const key = `${p.slug}\0${prefix.toLowerCase()}`;
+      const key = `${p.slug}\0${prefix}`;
       if (seen.has(key)) continue;
       seen.add(key);
       rules.push({ machine, prefix, project: p.slug });
@@ -49,7 +49,7 @@ export function rulesFromProjects(
       const longer = rules[i]!;
       const shorter = rules[j]!;
       if (longer.project === shorter.project) continue;
-      if (under(longer.prefix.toLowerCase(), shorter.prefix.toLowerCase()))
+      if (under(longer.prefix, shorter.prefix))
         overlaps.push({ outer: shorter.prefix, inner: longer.prefix });
     }
   }

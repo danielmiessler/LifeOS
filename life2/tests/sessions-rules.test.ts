@@ -44,25 +44,26 @@ describe("rulesFromProjects", () => {
     ).toEqual([]);
   });
 
-  test("the same prefix under two slugs is an overlap; the prefix keeps its case", () => {
-    const r = rulesFromProjects(
-      [{ slug: "alpha", work_paths: ["/A/Code"] }, { slug: "beta", work_paths: ["/a/code/"] }],
-      "m1",
-      "/h",
-    );
+  test("prefixes are case-sensitive like agentsview: /A/x and /a/x are two rules and not an overlap", () => {
+    const r = rulesFromProjects([{ slug: "alpha", work_paths: ["/A/x", "/a/x"] }, { slug: "beta", work_paths: ["/a/x/y"] }], "m1", "/h");
+    expect(r.rules.map((x) => x.prefix).sort()).toEqual(["/A/x", "/a/x", "/a/x/y"]);
+    expect(r.overlaps).toEqual([{ outer: "/a/x", inner: "/a/x/y" }]);
+  });
+
+  test("the identical prefix under two slugs is an overlap", () => {
+    const r = rulesFromProjects([{ slug: "alpha", work_paths: ["/A/Code"] }, { slug: "beta", work_paths: ["/A/Code/"] }], "m1", "/h");
     expect(r.overlaps).toHaveLength(1);
-    expect(r.rules.map((x) => x.prefix)).toContain("/A/Code");
   });
 });
 
 // ---- ProjectRules CLI against a fake API ----------------------------------------------------------------
 
 interface Call { method: string; path: string; body?: unknown }
-function fakeApi(existing: unknown[], calls: Call[]): RuleApi {
+function fakeApi(existing: unknown[], calls: Call[], echo = "m1"): RuleApi {
   return {
     async get(path: string) {
       calls.push({ method: "GET", path });
-      return { machine: "m1", machines: ["m1"], local_machine: "m1", rules: existing };
+      return { machine: echo, machines: [echo], local_machine: echo, rules: existing };
     },
     async send(method, path, body) {
       calls.push({ method, path, body });
@@ -179,5 +180,87 @@ describe("ProjectRules", () => {
     writeProjects({ slug: "alpha" });
     expect((await run(["--machine", "m1", "--projects", projectsPath, "--profile", profilePath], fakeApi([], []))).code).toBe(1);
     expect((await run(["--projects", projectsPath], fakeApi([], []))).code).toBe(2);
+  });
+});
+
+// ---- fix round 1 ----------------------------------------------------------------------------------------
+
+/** A stateful stand-in for agentsview: stores rules the way the server does (project name with - turned into _). */
+function statefulApi(echo: string, calls: Call[], failOn = -1): RuleApi {
+  const rules: Array<Record<string, unknown>> = [];
+  let writes = 0;
+  return {
+    async get(path: string) {
+      calls.push({ method: "GET", path });
+      return { machine: echo, machines: [echo], local_machine: echo, rules: rules.filter((r) => r.machine === echo) };
+    },
+    async send(method, path, body) {
+      calls.push({ method, path, body });
+      if (writes++ === failOn) throw new Error(`${method} ${path} returned 500`);
+      const b = body as Record<string, unknown>;
+      if (method === "POST") rules.push({ id: rules.length + 1, ...b, project: String(b.project).replaceAll("-", "_"), enabled: true, layout: "explicit" });
+      else {
+        const r = rules.find((x) => path.endsWith("/" + x.id))!;
+        Object.assign(r, b, { project: String(b.project).replaceAll("-", "_") });
+      }
+      return { id: 1 };
+    },
+  };
+}
+
+describe("ProjectRules against agentsview's own normalisation", () => {
+  const args = () => ["--machine", "m1", "--projects", projectsPath, "--profile", profilePath];
+
+  test("a hyphenated slug matches the underscored name agentsview stores: unchanged, not foreign", async () => {
+    writeProjects([{ slug: "my-app", work_paths: ["/w/my-app"] }, { slug: "other-app", work_paths: ["/w/other"] }]);
+    const api = fakeApi([existingRule({ id: 5, path_prefix: "/w/my-app", project: "my_app" }), existingRule({ id: 6, path_prefix: "/w/other", project: "my_app" })], []);
+    const j = JSON.parse((await run(args(), api)).out);
+    expect(j.unchanged).toBe(1);
+    expect(j.foreign).toEqual([]);
+    expect(j.updates).toEqual([{ id: 6, prefix: "/w/other", from_project: "my_app", project: "other-app" }]);
+  });
+
+  test("the listing's machine is used for the POST, and re-apply plans zero creates", async () => {
+    writeProjects([{ slug: "my-app", work_paths: ["/w/a", "/w/b"] }]);
+    const calls: Call[] = [];
+    const api = statefulApi("install-uuid", calls);
+    const first = await run([...args(), "--apply"], api);
+    expect(first.code).toBe(0);
+    const posts = calls.filter((c) => c.method === "POST");
+    expect(posts).toHaveLength(2);
+    expect(posts.every((c) => (c.body as { machine: string }).machine === "install-uuid")).toBe(true);
+    const second = JSON.parse((await run([...args(), "--apply"], api)).out);
+    expect(second.creates).toEqual([]);
+    expect(second.updates).toEqual([]);
+    expect(second.unchanged).toBe(2);
+    expect(calls.filter((c) => c.method === "POST")).toHaveLength(2);
+  });
+
+  test("--agentsview-machine overrides the name sent to agentsview", async () => {
+    writeProjects([{ slug: "alpha", work_paths: ["/w/a"] }]);
+    const calls: Call[] = [];
+    const r = await run([...args(), "--agentsview-machine", "host-1"], fakeApi([], calls, "host-1"));
+    expect(r.code).toBe(0);
+    expect(calls[0]!.path).toBe("/api/v1/data/project-rules?machine=host-1");
+    expect(JSON.parse(r.out).agentsview_machine).toBe("host-1");
+  });
+
+  test("an empty machine in the listing is a clear failure", async () => {
+    writeProjects([{ slug: "alpha", work_paths: ["/w/a"] }]);
+    const r = await run(args(), fakeApi([], [], ""));
+    expect(r.code).toBe(1);
+    expect(r.err).toMatch(/machine/);
+  });
+
+  test("a failing request mid-apply reports what was applied and what failed, and exits 1", async () => {
+    writeProjects([{ slug: "alpha", work_paths: ["/w/a", "/w/b", "/w/c"] }]);
+    const calls: Call[] = [];
+    const r = await run([...args(), "--apply"], statefulApi("m1", calls, 1));
+    expect(r.code).toBe(1);
+    const j = JSON.parse(r.out);
+    expect(j.applied).toBe(false);
+    expect(j.done).toHaveLength(1);
+    expect(j.failed).toMatchObject({ prefix: expect.any(String), error: expect.stringContaining("500") });
+    expect(calls.filter((c) => c.method !== "GET")).toHaveLength(2);
   });
 });

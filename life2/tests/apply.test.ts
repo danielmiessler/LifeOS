@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, symlinkSync, mkdtempSync, readFileSync, readdirS
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { applyProfile, type Runner } from "../tools/ApplyProfile.ts";
+import { pinFileFor, resolvePin } from "../sessions/source.ts";
 import type { Env } from "../lib/plan.ts";
 import type { Profile } from "../lib/profile.ts";
 
@@ -324,6 +325,11 @@ describe("pulse modules, agentsview pin and empty records roots", () => {
   test("an unknown module fails the plan before anything runs", () => {
     expect(() => run("20260101-120000", true, fakeRunner(), (p) => (p.pulse_modules_on = ["nope"]))).toThrow("pulse_modules_on.nope");
     expect(calls).toEqual([]);
+  });
+
+  test("the pin ApplyProfile writes is the one the session reader resolves, from the same tree", () => {
+    run("20260101-120000", true, fakeRunner(), detect);
+    expect(resolvePin("detect", pinFileFor(`${cfg}/LIFEOS/USER`))).toBe("0.31.2");
   });
 
   test("detect reads the version from agentsview and writes the pin; a rerun keeps detected_at", () => {

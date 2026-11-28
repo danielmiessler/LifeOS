@@ -16,7 +16,7 @@ import { dayOf, toolOf } from "../sessions/flags.ts";
 import { matchSession } from "../sessions/match.ts";
 import { loadProjects } from "../sessions/projects.ts";
 import { applyReceipt, checkReceipt, previewReceipt } from "../sessions/receipts.ts";
-import { readSessions, type Api, type SourceResult } from "../sessions/source.ts";
+import { pinFileFor, readSessions, type Api, type SourceResult } from "../sessions/source.ts";
 
 const SYSTEM_DIRS = ["CONFIG", "CUSTOMIZATIONS", "DECISIONS", "INBOX", "STATE", "PULSE"];
 
@@ -126,7 +126,7 @@ function source(o: BuildOptions): Promise<SourceResult> {
     exportText: o.exportText,
     api: o.api,
     configText: o.configText,
-    pin: { configured: o.profile.sessions.agentsview_version, pinFile: join(o.userRoot, "CUSTOMIZATIONS", "LIFE2", "agentsview.pin.json") },
+    pin: { configured: o.profile.sessions.agentsview_version, pinFile: pinFileFor(o.userRoot) },
   });
 }
 

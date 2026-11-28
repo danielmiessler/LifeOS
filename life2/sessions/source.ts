@@ -223,7 +223,10 @@ export async function enrich(
   });
 }
 
-const EGRESS_SECTIONS: { re: RegExp; keys: string[]; label: string }[] = [
+const EGRESS_SECTIONS: { re: RegExp; keys: string[]; label: string; remoteOnly?: boolean }[] = [
+  // [vector.embeddings.servers.<name>] endpoint (internal/config/config.go VectorEmbeddingsServerConfig): a loopback
+  // server keeps content on this machine, so only a non-loopback endpoint counts.
+  { re: /^vector\.embeddings\.servers\./, keys: ["endpoint"], label: "remote embeddings server", remoteOnly: true },
   { re: /^pg(\.|$)/, keys: ["url"], label: "PostgreSQL mirror" },
   { re: /^clickhouse(\.|$)/, keys: ["url"], label: "ClickHouse mirror" },
   { re: /^duckdb(\.|$)/, keys: ["url", "path"], label: "DuckDB mirror" },
@@ -239,8 +242,18 @@ const EGRESS_SECTIONS: { re: RegExp; keys: string[]; label: string }[] = [
  * Known limits of the scan: it is a line scanner, not a TOML parser. It misses dotted
  * keys (`pg.url = "..."` at top level), inline tables (`pg = { url = "..." }`),
  * named target tables whose section name does not start with pg, clickhouse, duckdb
- * or insights, and targets set only through environment variables.
+ * or insights, and targets set only through environment variables. agentsview has no
+ * config-visible upload setting, so none is checked; a publish credential is not egress.
  */
+const isLoopback = (endpoint: string): boolean => {
+  try {
+    const h = new URL(endpoint).hostname.replace(/^\[|\]$/g, "");
+    return h === "localhost" || h === "::1" || /^127\./.test(h);
+  } catch {
+    return false;
+  }
+};
+
 export function checkEgress(configText: string): string | null {
   // A publish or GitHub credential is not egress: publishing is a separate user action.
   const reasons: string[] = [];
@@ -258,7 +271,8 @@ export function checkEgress(configText: string): string | null {
     const value = kv[2]!.replace(/\s+#.*$/, "").trim().replace(/^["']|["']$/g, "");
     if (value === "") continue;
     for (const s of EGRESS_SECTIONS)
-      if (s.re.test(section) && s.keys.includes(kv[1]!) && !reasons.includes(s.label)) reasons.push(s.label);
+      if (s.re.test(section) && s.keys.includes(kv[1]!) && !(s.remoteOnly && isLoopback(value)) && !reasons.includes(s.label))
+        reasons.push(s.label);
   }
   return reasons.length ? `agentsview egress is enabled: ${reasons.join("; ")}` : null;
 }
@@ -274,7 +288,7 @@ export interface ReadOptions {
   configText?: string;
   /**
    * Version pin. `configured` is the profile's `sessions.agentsview_version`: a version string, or "detect" to read
-   * the version ApplyProfile's doctor step recorded in `pinFile`. Left out, the version is not checked.
+   * the version ApplyProfile's doctor step recorded in `pinFile`. Left out, nothing is read: `not tracked`.
    */
   pin?: { configured: string; pinFile: string };
 }
@@ -284,6 +298,9 @@ export const VERSION_PATH = "/api/v1/version";
 export const NOT_PINNED = "agentsview version not pinned; run ApplyProfile doctor";
 
 const cleanVersion = (v: string): string => v.trim().replace(/^v(?=\d)/, "");
+
+/** Where ApplyProfile's doctor step records the detected version, relative to the USER tree root. */
+export const pinFileFor = (userRoot: string): string => join(userRoot, "CUSTOMIZATIONS", "LIFE2", "agentsview.pin.json");
 
 /** The pinned version, or null when the profile says "detect" and no usable pin file exists. */
 export function resolvePin(configured: string, pinFile: string): string | null {
@@ -342,13 +359,11 @@ export async function readSessions(opts: ReadOptions): Promise<SourceResult> {
   }
   if (base.length === 0) return notTracked("agentsview export returned no sessions");
   const api = opts.api ?? defaultApi(opts.url);
-  let pinned: string | null = null;
-  if (opts.pin) {
-    pinned = resolvePin(opts.pin.configured, opts.pin.pinFile);
-    if (pinned === null) return notTracked(NOT_PINNED);
-  }
+  // The API reader runs only against a pinned version (the export alone is the versioned contract).
+  const pinned = opts.pin ? resolvePin(opts.pin.configured, opts.pin.pinFile) : null;
+  if (pinned === null) return notTracked(NOT_PINNED);
   try {
-    if (pinned !== null) {
+    {
       const res = await api.get(VERSION_PATH);
       const running = isObj(res) && typeof res.version === "string" ? cleanVersion(res.version) : "";
       if (running === "") return notTracked(`agentsview did not report a version at ${VERSION_PATH}`);
