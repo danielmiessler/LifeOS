@@ -182,7 +182,11 @@ export function bodyOf(text: string): string {
 }
 
 const unquote = (s: string) => s.trim().replace(/^(["'])(.*)\1$/, "$2");
-const keyOf = (line: string) => /^([A-Za-z0-9_-]+):/.exec(line)?.[1];
+const KEY_RE = /^("[^"]*"|'[^']*'|[\p{L}\p{N}_][\p{L}\p{N}_ .-]*):(\s|$)/u;
+const keyOf = (line: string) => {
+  const k = KEY_RE.exec(line)?.[1];
+  return k === undefined ? undefined : unquote(k);
+};
 const fmtValue = (v: string) => (/^[A-Za-z0-9_./ -]+$/.test(v) && v === v.trim() ? v : JSON.stringify(v));
 
 /**
@@ -222,22 +226,22 @@ function build(body: string, src: string, commit: string, label: string, date: s
     lines.push(`source_paths: [${ours}]${eol}`);
   } else {
     const line = lines[spIdx];
-    const m = /^source_paths:[ \t]*(.*?)(\r?\n?)$/.exec(line)!;
-    const inline = m[1];
+    const m = /^source_paths:[ \t]*(.*?)(\r?\n?)$/.exec(line);
+    const inline = m ? m[1] : "?";
     if (/^\[[^\[\]{}#]*\]$/.test(inline)) {
       const items = inline.slice(1, -1).split(",").map(unquote).filter(Boolean);
       if (!items.includes(`${label}/${src}`)) {
         const raw = inline.slice(1, -1).trim();
-        lines[spIdx] = `source_paths: [${raw ? raw + ", " : ""}${ours}]${m[2] || eol}`;
+        lines[spIdx] = `source_paths: [${raw ? raw + ", " : ""}${ours}]${m![2] || eol}`;
       }
     } else if (inline === "") {
       // Block list: every following indented line must be `  - item`. Anything else is a conflict.
       let j = spIdx + 1;
       const items: string[] = [];
-      let indent = "  ";
-      while (j < lines.length && /^[ \t]/.test(lines[j])) {
-        const im = /^([ \t]+)-[ \t]+(\S.*?)\r?\n?$/.exec(lines[j]);
-        if (!im || /\s#/.test(im[2])) {
+      let indent: string | null = null;
+      while (j < lines.length && (/^[ \t]/.test(lines[j]) || /^-([ \t]|\r?\n?$)/.test(lines[j]))) {
+        const im = /^([ \t]*)-[ \t]+(\S.*?)\r?\n?$/.exec(lines[j]);
+        if (!im || /\s#/.test(im[2]) || (indent !== null && im[1] !== indent)) {
           conflict = true;
           break;
         }
@@ -245,7 +249,7 @@ function build(body: string, src: string, commit: string, label: string, date: s
         indent = im[1];
         j++;
       }
-      if (!conflict && !items.includes(`${label}/${src}`)) lines.splice(j, 0, `${indent}- ${ours}${eol}`);
+      if (!conflict && !items.includes(`${label}/${src}`)) lines.splice(j, 0, `${indent ?? "  "}- ${ours}${eol}`);
     } else {
       conflict = true; // scalar, block scalar, anchor, mapping, quoted...: leave the line as it is
     }

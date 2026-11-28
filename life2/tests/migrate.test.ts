@@ -142,6 +142,14 @@ describe("withProvenance", () => {
     }
   });
 
+  test("unindented block list is extended in place; mixed indents conflict", () => {
+    const out = add("---\nsource_paths:\n- a\n- b\nk: 1\n---\nz");
+    expect(out.startsWith("---\nsource_paths:\n- a\n- b\n- vault/40_PROJECTS/a.md\nk: 1\n")).toBe(true);
+    const mixed = "---\nsource_paths:\n- a\n  - b\nk: 1\n---\nz";
+    expect(hasProvenanceConflict(mixed, "p.md", "c", "vault", DATE)).toBe(true);
+    expect(add(mixed)).toContain("source_paths:\n- a\n  - b\nk: 1\n");
+  });
+
   test("tricky frontmatter detection", () => {
     const hr = "---\n\n# Heading\n---\nrest";
     expect(bodyOf(add(hr))).toBe(hr);
