@@ -1,0 +1,183 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { applyMoveCopy, parseMoveList, planMoveCopy } from "../lib/migrate.ts";
+import { parseRules } from "../lib/zones.ts";
+
+const made: string[] = [];
+afterAll(() => made.forEach((d) => rmSync(d, { recursive: true, force: true })));
+const mkdir = () => {
+  const d = mkdtempSync(join(tmpdir(), "copyml-"));
+  made.push(d);
+  return d;
+};
+const H = (t: string) => new Bun.CryptoHasher("sha256").update(t).digest("hex");
+const put = (root: string, files: Record<string, string>) => {
+  for (const [p, c] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, p)), { recursive: true });
+    writeFileSync(join(root, p), c);
+  }
+};
+const COMMIT = "b".repeat(40);
+const mkList = (entries: { source: string; label: string; content: string }[]) =>
+  parseMoveList({ schema: 1, vault_commit: COMMIT, entries: entries.map((e) => ({ source: e.source, label: e.label, sha256: H(e.content) })) });
+
+function setup() {
+  const src = mkdir();
+  const user = mkdir();
+  put(src, { "notes/a.md": "alpha\n", "notes/b.md": "beta\n", "ext/l.md": "link\n", "Records/r.txt": "secret\n", "k/.env": "X=1\n" });
+  const zones = parseRules({ home: "/Users/a", records_roots: [join(src, "Records")], secret_basenames: [".env"], secret_suffixes: [".pem"], allow_basenames: [], case_insensitive: false });
+  return { src, user, zones };
+}
+const base = [
+  { source: "notes/a.md", label: "MOVE", content: "alpha\n" },
+  { source: "notes/b.md", label: "MOVE", content: "beta\n" },
+  { source: "ext/l.md", label: "LINK", content: "link\n" },
+];
+const plan = (s: ReturnType<typeof setup>, list = mkList(base)) => planMoveCopy({ src: s.src, user: s.user, prefix: "VAULT", list, zones: s.zones });
+
+describe("planMoveCopy", () => {
+  test("plans create for MOVE entries only, and writes nothing", () => {
+    const s = setup();
+    const p = plan(s);
+    expect(p.ok).toBe(true);
+    expect(p.entries.map((e) => [e.source, e.action])).toEqual([["notes/a.md", "create"], ["notes/b.md", "create"]]);
+    expect(p.entries[0].dest).toBe("VAULT/notes/a.md");
+    expect(p.link_paths).toEqual(["ext/l.md"]);
+    expect(existsSync(join(s.user, "VAULT"))).toBe(false);
+  });
+  test("an empty list plans nothing", () => {
+    const s = setup();
+    const p = plan(s, mkList([]));
+    expect(p.ok).toBe(true);
+    expect(p.entries).toEqual([]);
+  });
+  test("a source hash that differs from the list refuses the whole run", () => {
+    const s = setup();
+    put(s.src, { "notes/b.md": "edited\n" });
+    const p = plan(s);
+    expect(p.ok).toBe(false);
+    expect(p.refusals.join("\n")).toContain("notes/b.md");
+  });
+  test("unchanged and conflict actions; conflict never overwrites", () => {
+    const s = setup();
+    put(s.user, { "VAULT/notes/a.md": "alpha\n", "VAULT/notes/b.md": "mine\n" });
+    const p = plan(s);
+    expect(p.entries.map((e) => e.action)).toEqual(["unchanged", "conflict"]);
+    expect(p.ok).toBe(false);
+    expect(() => applyMoveCopy({ src: s.src, user: s.user, prefix: "VAULT", list: mkList(base), zones: s.zones })).toThrow();
+    expect(readFileSync(join(s.user, "VAULT/notes/b.md"), "utf8")).toBe("mine\n");
+  });
+  test("a MOVE source in Zone 3 or Zone 4 is refused before hashing", () => {
+    const s = setup();
+    const list = mkList([...base, { source: "Records/r.txt", label: "MOVE", content: "secret\n" }, { source: "k/.env", label: "MOVE", content: "X=1\n" }]);
+    const p = plan(s, list);
+    expect(p.ok).toBe(false);
+    expect(p.refusals.length).toBe(2);
+    expect(p.entries.filter((e) => e.source === "Records/r.txt" || e.source === "k/.env").every((e) => e.sha256_actual === null)).toBe(true);
+  });
+  test("a zone-matching source is refused even with a wrong list hash (path checked first)", () => {
+    const s = setup();
+    const list = parseMoveList({ schema: 1, vault_commit: COMMIT, entries: [{ source: "Records/r.txt", label: "MOVE", sha256: "0".repeat(64) }] });
+    const p = plan(s, list);
+    expect(p.refusals[0]).toContain("Zone 3");
+  });
+  test("a symlinked source or a symlinked parent is refused", () => {
+    const s = setup();
+    symlinkSync(join(s.src, "notes/a.md"), join(s.src, "notes/link.md"));
+    symlinkSync(join(s.src, "notes"), join(s.src, "dirlink"));
+    const list = mkList([
+      { source: "notes/link.md", label: "MOVE", content: "alpha\n" },
+      { source: "dirlink/b.md", label: "MOVE", content: "beta\n" },
+    ]);
+    const p = plan(s, list);
+    expect(p.ok).toBe(false);
+    expect(p.refusals.length).toBe(2);
+  });
+});
+
+describe("applyMoveCopy", () => {
+  test("copies creates, writes provenance, is idempotent, never touches LINK", () => {
+    const s = setup();
+    const o = { src: s.src, user: s.user, prefix: "VAULT", list: mkList(base), zones: s.zones, now: new Date("2026-01-02T03:04:05Z") };
+    const r = applyMoveCopy(o);
+    expect(r.ok).toBe(true);
+    expect(readFileSync(join(s.user, "VAULT/notes/a.md"), "utf8")).toBe("alpha\n");
+    expect(existsSync(join(s.user, "VAULT/ext/l.md"))).toBe(false);
+    expect(JSON.parse(readFileSync(join(s.user, "VAULT/.provenance.json"), "utf8"))).toEqual({
+      schema: 1,
+      vault_commit: COMMIT,
+      copied_at: "2026-01-02T03:04:05.000Z",
+      entries: 2,
+    });
+    const again = applyMoveCopy({ ...o, now: new Date("2027-01-01T00:00:00Z") });
+    expect(again.entries.map((e) => e.action)).toEqual(["unchanged", "unchanged"]);
+    expect(JSON.parse(readFileSync(join(s.user, "VAULT/.provenance.json"), "utf8")).copied_at).toBe("2026-01-02T03:04:05.000Z");
+  });
+  test("an empty list writes nothing", () => {
+    const s = setup();
+    applyMoveCopy({ src: s.src, user: s.user, prefix: "VAULT", list: mkList([]), zones: s.zones });
+    expect(existsSync(join(s.user, "VAULT"))).toBe(false);
+  });
+  test("apply without zones is refused; a bad prefix is refused", () => {
+    const s = setup();
+    expect(() => applyMoveCopy({ src: s.src, user: s.user, prefix: "VAULT", list: mkList(base) })).toThrow("zones");
+    expect(() => planMoveCopy({ src: s.src, user: s.user, prefix: "../x", list: mkList(base), zones: s.zones })).toThrow("prefix");
+  });
+  test("a symlinked destination directory is refused", () => {
+    const s = setup();
+    const outside = mkdir();
+    mkdirSync(join(s.user, "VAULT"));
+    symlinkSync(outside, join(s.user, "VAULT/notes"));
+    expect(() => applyMoveCopy({ src: s.src, user: s.user, prefix: "VAULT", list: mkList(base), zones: s.zones })).toThrow();
+    expect(existsSync(join(outside, "a.md"))).toBe(false);
+  });
+});
+
+describe("CopyMoveList CLI", () => {
+  const tool = join(import.meta.dir, "../tools/CopyMoveList.ts");
+  const cli = (args: string[]) => {
+    const r = Bun.spawnSync(["bun", tool, ...args], { stdout: "pipe", stderr: "pipe" });
+    return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
+  };
+  function files(s: ReturnType<typeof setup>, list: unknown) {
+    const dir = mkdir();
+    const lp = join(dir, "list.json");
+    const zp = join(dir, "zones.json");
+    writeFileSync(lp, JSON.stringify(list));
+    writeFileSync(zp, JSON.stringify(s.zones));
+    return { lp, zp };
+  }
+  const raw = (l = mkList(base)) => ({ schema: 1, vault_commit: l.vault_commit, entries: l.entries });
+  test("dry run prints JSON and writes nothing; --apply writes", () => {
+    const s = setup();
+    const { lp, zp } = files(s, raw());
+    const common = ["--src", s.src, "--user", s.user, "--prefix", "VAULT", "--list", lp, "--zones", zp];
+    const d = cli([...common, "--json"]);
+    expect(d.code).toBe(0);
+    expect(JSON.parse(d.out).entries.length).toBe(2);
+    expect(JSON.parse(d.out).applied).toBe(false);
+    expect(existsSync(join(s.user, "VAULT"))).toBe(false);
+    const a = cli([...common, "--apply", "--json"]);
+    expect(a.code).toBe(0);
+    expect(existsSync(join(s.user, "VAULT/notes/a.md"))).toBe(true);
+  });
+  test("a hash mismatch exits 1 with no writes", () => {
+    const s = setup();
+    const l = raw();
+    l.entries[0].sha256 = "0".repeat(64);
+    const { lp, zp } = files(s, l);
+    const r = cli(["--src", s.src, "--user", s.user, "--prefix", "VAULT", "--list", lp, "--zones", zp, "--apply"]);
+    expect(r.code).toBe(1);
+    expect(existsSync(join(s.user, "VAULT"))).toBe(false);
+  });
+  test("a missing default list is an empty plan; a missing explicit list is an error", () => {
+    const s = setup();
+    const r = cli(["--src", s.src, "--user", s.user, "--prefix", "VAULT"]);
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.out).entries).toEqual([]);
+    const e = cli(["--src", s.src, "--user", s.user, "--prefix", "VAULT", "--list", join(s.user, "nope.json")]);
+    expect(e.code).toBe(2);
+  });
+});

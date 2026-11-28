@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { sha256 } from "./render.ts";
 import { classifyPath, type ZoneRules } from "./zones.ts";
 
@@ -33,7 +33,12 @@ export interface MigrationReport {
   secret_findings: string[];
   zone3_findings: string[];
   validators: ValidatorResult[];
-  history_preserved: boolean;
+  /** null in move-list mode: no history is imported. */
+  history_preserved: boolean | null;
+  /** Move-list mode: files under the prefix that are not MOVE entries. */
+  unexpected: string[];
+  /** Move-list mode: destination matches the list but the source file has since changed. */
+  source_changed: string[];
   pass: boolean;
   /** Why `pass` is false (empty when it passes). */
   reasons: string[];
@@ -218,9 +223,12 @@ export interface VerifyOptions {
   prefix: string;
   zones?: ZoneRules;
   validators?: ValidatorSpec[];
+  /** When given, verify only the MOVE entries of this list. `dest` is then the USER root (a plain directory). */
+  moveList?: MoveList;
 }
 
 export function verifyMigration(o: VerifyOptions): MigrationReport {
+  if (o.moveList) return verifyMoveList(o, o.moveList);
   const prefix = o.prefix.replace(/\\/g, "/").replace(/\/+$/, "");
   const reasons: string[] = [];
   const head = git(o.src, ["rev-parse", "HEAD"]);
@@ -293,6 +301,8 @@ export function verifyMigration(o: VerifyOptions): MigrationReport {
     zone3_findings,
     validators,
     history_preserved,
+    unexpected: [],
+    source_changed: [],
     pass: reasons.length === 0,
     reasons,
   };
@@ -312,4 +322,329 @@ export function parseValidators(raw: unknown): ValidatorSpec[] {
     if (o.cwd_rel !== undefined && typeof o.cwd_rel !== "string") throw new Error(`validators[${i}].cwd_rel must be a string`);
     return { cmd: o.cmd as string[], ...(o.cwd_rel !== undefined ? { cwd_rel: o.cwd_rel as string } : {}) };
   });
+}
+
+// ---------------------------------------------------------------- move list (selective migration)
+
+export type MoveLabel = "MOVE" | "LINK" | "LEAVE";
+export interface MoveEntry {
+  source: string;
+  label: MoveLabel;
+  sha256: string;
+}
+export interface MoveList {
+  schema: 1;
+  vault_commit: string;
+  entries: MoveEntry[];
+}
+
+/** Default allow-list filename. A private profile passes its own name with --list. */
+export const DEFAULT_MOVE_LIST_NAME = "vault-move-list.json";
+/** Where the allow-list lives under the USER root by default. */
+export const MOVE_LIST_DIR = "CUSTOMIZATIONS/LIFE2";
+export const PROVENANCE_FILE = ".provenance.json";
+
+export const emptyMoveList = (): MoveList => ({ schema: 1, vault_commit: "", entries: [] });
+
+/** Validate a move list (object or JSON text). Throws naming the offending entry. */
+export function parseMoveList(json: unknown): MoveList {
+  const raw = typeof json === "string" ? JSON.parse(json) : json;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("move list must be an object");
+  const o = raw as Record<string, unknown>;
+  if (o.schema !== 1) throw new Error("move list schema must be 1");
+  if (o.vault_commit !== "" && !(typeof o.vault_commit === "string" && /^[0-9a-f]{40}$/i.test(o.vault_commit)))
+    throw new Error("move list vault_commit must be 40 hex characters");
+  if (!Array.isArray(o.entries)) throw new Error("move list entries must be an array");
+  const seen = new Set<string>();
+  const entries = o.entries.map((e, i): MoveEntry => {
+    const x = (typeof e === "object" && e !== null ? e : {}) as Record<string, unknown>;
+    const name = typeof x.source === "string" ? x.source : "?";
+    const fail = (why: string): never => {
+      throw new Error(`entries[${i}] (${name}): ${why}`);
+    };
+    if (typeof x.source !== "string" || x.source === "") fail("source must be a non-empty string");
+    const src = x.source as string;
+    if (src.startsWith("/") || /^[A-Za-z]:/.test(src) || src.startsWith("\\") || src.startsWith("~")) fail("source must be relative, not absolute");
+    if (src.includes("\\")) fail("source must use POSIX separators");
+    if (src.split("/").some((seg) => seg === "..")) fail("source must not contain a .. segment");
+    if (src.split("/").some((seg) => seg === "" || seg === ".")) fail("source must be normalised (no empty or . segment)");
+    if (seen.has(src)) fail("duplicate source");
+    seen.add(src);
+    if (x.label !== "MOVE" && x.label !== "LINK" && x.label !== "LEAVE") fail(`label must be MOVE, LINK or LEAVE, got ${JSON.stringify(x.label)}`);
+    if (typeof x.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(x.sha256)) fail("sha256 must be 64 lowercase hex characters");
+    return { source: src, label: x.label as MoveLabel, sha256: x.sha256 as string };
+  });
+  return { schema: 1, vault_commit: o.vault_commit as string, entries };
+}
+
+/** Sources that stay on the source machine and are exported as external work paths. */
+export function linkPaths(list: MoveList): string[] {
+  return list.entries.filter((e) => e.label === "LINK").map((e) => e.source).sort();
+}
+
+const moveEntries = (list: MoveList) => list.entries.filter((e) => e.label === "MOVE");
+
+function checkPrefix(prefix: string): string {
+  if (!prefix || prefix === "." || prefix === ".." || /[\\/]/.test(prefix)) throw new Error(`invalid prefix: ${JSON.stringify(prefix)}`);
+  return prefix;
+}
+
+/** Every non-directory under root as POSIX paths relative to root (symlinks are listed, not followed). */
+function walkFiles(root: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const go = (rel: string) => {
+    let names: import("node:fs").Dirent[];
+    try {
+      names = readdirSync(join(root, rel), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const d of names) {
+      const r = rel ? `${rel}/${d.name}` : d.name;
+      if (d.isDirectory()) go(r);
+      else out.set(r, "");
+    }
+  };
+  go("");
+  return out;
+}
+
+/** Is any component of rel (under root) a symlink? Missing components are fine. */
+function viaSymlink(root: string, rel: string): boolean {
+  let cur = root;
+  for (const seg of rel.split("/")) {
+    cur = join(cur, seg);
+    try {
+      if (lstatSync(cur).isSymbolicLink()) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function verifyMoveList(o: VerifyOptions, list: MoveList): MigrationReport {
+  const prefix = checkPrefix(o.prefix.replace(/\\/g, "/").replace(/\/+$/, ""));
+  const reasons: string[] = [];
+  const mv = moveEntries(list);
+  const destRoot = join(o.dest, prefix);
+  const listMap = new Map(mv.map((e) => [e.source, e.sha256]));
+
+  const destFiles = walkFiles(destRoot);
+  destFiles.delete(PROVENANCE_FILE);
+  const destMap = new Map<string, string>();
+  const zone3_findings: string[] = [];
+  const skipRead = new Set<string>();
+  for (const rel of destFiles.keys()) {
+    const abs = join(destRoot, rel);
+    const zone = o.zones ? classifyPath(abs, o.zones, o.dest) : null;
+    if (zone === "zone3") zone3_findings.push(`${prefix}/${rel}`);
+    if (zone) skipRead.add(rel);
+    let sym = false;
+    try {
+      sym = lstatSync(abs).isSymbolicLink();
+    } catch {}
+    // A Zone 3 or Zone 4 path is never hashed or read; a symlink is never followed.
+    destMap.set(rel, sym ? "symlink" : zone ? "withheld" : hashFile(destRoot, rel));
+  }
+  if (!o.zones) reasons.push("zones not provided");
+
+  const rows = compareTrees(listMap, destMap);
+  const missing = rows.filter((r) => r.status === "missing").map((r) => r.path);
+  const changed = rows.filter((r) => r.status === "changed").map((r) => r.path);
+  const unexpected = rows.filter((r) => r.status === "extra").map((r) => r.path);
+  if (missing.length) reasons.push(`${missing.length} MOVE file(s) missing`);
+  if (changed.length) reasons.push(`${changed.length} MOVE file(s) differ from the list`);
+  if (unexpected.length) reasons.push(`${unexpected.length} file(s) under the prefix are not MOVE entries`);
+
+  // Destination versus the source's current bytes. A source path in Zone 3 or 4 is reported and never hashed.
+  const source_changed: string[] = [];
+  for (const e of mv) {
+    const abs = join(o.src, e.source);
+    const zone = o.zones ? classifyPath(abs, o.zones, o.src) : null;
+    if (zone) {
+      zone3_findings.push(`source:${e.source}`);
+      continue;
+    }
+    if (viaSymlink(o.src, e.source)) {
+      source_changed.push(e.source);
+      continue;
+    }
+    const d = destMap.get(e.source);
+    if (d !== undefined && d !== "withheld" && hashFile(o.src, e.source) !== d) source_changed.push(e.source);
+  }
+  if (source_changed.length) reasons.push(`${source_changed.length} MOVE file(s) differ from the source`);
+  if (zone3_findings.length) reasons.push(`${zone3_findings.length} path(s) in Zone 3 or Zone 4`);
+
+  const destAll = [...destFiles.keys()].map((r) => `${prefix}/${r}`);
+  const authority_copies = findAuthorityCopies(destAll);
+  for (const name of Object.keys(authority_copies)) reasons.push(`more than one live ${name}`);
+
+  const secret_findings: string[] = [];
+  for (const rel of destFiles.keys()) {
+    if (skipRead.has(rel) || destMap.get(rel) === "symlink") continue;
+    let b: Uint8Array;
+    try {
+      b = readFileSync(join(destRoot, rel));
+    } catch {
+      continue;
+    }
+    if (looksBinary(b)) continue;
+    const ids = scanSecrets(Buffer.from(b).toString("utf8"));
+    if (ids.length) secret_findings.push(`${prefix}/${rel} [${ids.join(",")}]`);
+  }
+  if (secret_findings.length) reasons.push(`${secret_findings.length} file(s) with secret-pattern findings`);
+
+  const validators: ValidatorResult[] = [];
+  if (!o.validators) reasons.push("validators not provided");
+  else
+    for (const v of o.validators) {
+      const at = (root: string) => (v.cwd_rel ? join(root, v.cwd_rel) : root);
+      const b = run(v.cmd, at(o.src));
+      const a = run(v.cmd, at(destRoot));
+      const new_failures = diffValidatorOutput(b.out, a.out, o.src, destRoot);
+      const cmd = v.cmd.join(" ");
+      validators.push({ cmd, exit: a.code, new_failures });
+      if (new_failures.length) reasons.push(`validator "${cmd}" has new failures`);
+      else if (a.code !== 0 && b.code === 0) reasons.push(`validator "${cmd}" exits ${a.code} in dest but 0 in source`);
+    }
+
+  return {
+    source_commit: list.vault_commit,
+    dest_prefix: prefix,
+    files: mv.length,
+    ok: rows.filter((r) => r.status === "ok").length,
+    missing,
+    changed,
+    extra: [],
+    authority_copies,
+    secret_findings,
+    zone3_findings,
+    validators,
+    history_preserved: null,
+    unexpected,
+    source_changed,
+    pass: reasons.length === 0,
+    reasons,
+  };
+}
+
+export interface CopyOptions {
+  src: string;
+  user: string;
+  prefix: string;
+  list: MoveList;
+  zones?: ZoneRules;
+  now?: Date;
+}
+
+export interface CopyEntryPlan {
+  source: string;
+  dest: string;
+  sha256_list: string;
+  /** null when the path was refused before hashing. */
+  sha256_actual: string | null;
+  action: "create" | "unchanged" | "conflict" | "refused";
+}
+
+export interface CopyPlan {
+  ok: boolean;
+  applied: boolean;
+  vault_commit: string;
+  prefix: string;
+  entries: CopyEntryPlan[];
+  link_paths: string[];
+  refusals: string[];
+  warnings: string[];
+}
+
+/** Dry-run plan. Reads source files only after the path passes the Zone and symlink checks. Writes nothing. */
+export function planMoveCopy(o: CopyOptions): CopyPlan {
+  const prefix = checkPrefix(o.prefix);
+  const refusals: string[] = [];
+  const warnings: string[] = [];
+  if (!o.zones) warnings.push("zones not provided: Zone 3 and Zone 4 source check skipped");
+  const entries: CopyEntryPlan[] = [];
+  for (const e of moveEntries(o.list)) {
+    const dest = `${prefix}/${e.source}`;
+    const row: CopyEntryPlan = { source: e.source, dest, sha256_list: e.sha256, sha256_actual: null, action: "refused" };
+    entries.push(row);
+    const abs = join(o.src, e.source);
+    const zone = o.zones ? classifyPath(abs, o.zones, o.src) : null;
+    if (zone) {
+      refusals.push(`${e.source}: source is in ${zone === "zone3" ? "Zone 3" : "Zone 4"}, refused without reading`);
+      continue;
+    }
+    if (viaSymlink(o.src, e.source)) {
+      refusals.push(`${e.source}: source is or passes through a symlink`);
+      continue;
+    }
+    let st;
+    try {
+      st = lstatSync(abs);
+    } catch {
+      refusals.push(`${e.source}: source file not found`);
+      continue;
+    }
+    if (!st.isFile()) {
+      refusals.push(`${e.source}: source is not a regular file`);
+      continue;
+    }
+    row.sha256_actual = hashFile(o.src, e.source);
+    if (row.sha256_actual !== e.sha256) {
+      refusals.push(`${e.source}: source sha256 differs from the list`);
+      continue;
+    }
+    const target = join(o.user, dest);
+    if (viaSymlink(o.user, dest)) {
+      refusals.push(`${e.source}: destination passes through a symlink`);
+      continue;
+    }
+    if (!existsSync(target)) row.action = "create";
+    else if (lstatSync(target).isFile() && hashFile(o.user, dest) === e.sha256) row.action = "unchanged";
+    else {
+      row.action = "conflict";
+      refusals.push(`${e.source}: destination exists with different content, never overwritten`);
+    }
+  }
+  return {
+    ok: refusals.length === 0,
+    applied: false,
+    vault_commit: o.list.vault_commit,
+    prefix,
+    entries,
+    link_paths: linkPaths(o.list),
+    refusals,
+    warnings,
+  };
+}
+
+/** Copy create-only entries, then write provenance. Throws without writing when the plan has any refusal. */
+export function applyMoveCopy(o: CopyOptions): CopyPlan {
+  if (!o.zones) throw new Error("--apply requires zones: the Zone 3 and Zone 4 check cannot be skipped");
+  const plan = planMoveCopy(o);
+  if (!plan.ok) throw new Error(`refusing to copy: ${plan.refusals.join("; ")}`);
+  const base = join(o.user, plan.prefix);
+  for (const e of plan.entries) {
+    if (e.action !== "create") continue;
+    const target = join(o.user, e.dest);
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(join(o.src, e.source), target, 1 /* COPYFILE_EXCL: never overwrite */);
+  }
+  const count = plan.entries.length;
+  if (count > 0) {
+    const pf = join(base, PROVENANCE_FILE);
+    let keep = false;
+    if (existsSync(pf)) {
+      try {
+        const cur = JSON.parse(readFileSync(pf, "utf8"));
+        keep = cur.vault_commit === o.list.vault_commit && cur.entries === count;
+      } catch {}
+    }
+    if (!keep) {
+      const prov = { schema: 1, vault_commit: o.list.vault_commit, copied_at: (o.now ?? new Date()).toISOString(), entries: count };
+      writeFileSync(pf, JSON.stringify(prov, null, 2) + "\n");
+    }
+  }
+  return { ...plan, applied: true };
 }

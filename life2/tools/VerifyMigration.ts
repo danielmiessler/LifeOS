@@ -1,10 +1,11 @@
 #!/usr/bin/env bun
-import { parseValidators, loadJson, verifyMigration } from "../lib/migrate.ts";
+import { parseMoveList, parseValidators, loadJson, verifyMigration } from "../lib/migrate.ts";
 import { parseRules } from "../lib/zones.ts";
 
 /**
  * VerifyMigration --src <clone> --dest <repo> --prefix <dir> [--zones <zones.json>]
- *                 [--validators <validators.json>] [--json]
+ *                 [--validators <validators.json>] [--move-list <json>] [--json]
+ * With --move-list only the MOVE entries are compared (by sha256); --dest is then the USER root.
  * Read-only. Prints the report as JSON; exits 0 only when it passes.
  */
 function main(argv: string[]): number {
@@ -20,7 +21,7 @@ function main(argv: string[]): number {
   }
   for (const k of ["src", "dest", "prefix"])
     if (!opt[k]) {
-      console.error("usage: VerifyMigration --src <dir> --dest <dir> --prefix <dir> [--zones f] [--validators f] [--json]");
+      console.error("usage: VerifyMigration --src <dir> --dest <dir> --prefix <dir> [--zones f] [--validators f] [--move-list f] [--json]");
       return 2;
     }
   try {
@@ -30,6 +31,7 @@ function main(argv: string[]): number {
       prefix: opt.prefix,
       zones: opt.zones ? parseRules(loadJson(opt.zones)) : undefined,
       validators: opt.validators ? parseValidators(loadJson(opt.validators)) : undefined,
+      moveList: opt["move-list"] ? parseMoveList(loadJson(opt["move-list"])) : undefined,
     });
     console.log(JSON.stringify(report, null, 2));
     return report.pass ? 0 : 1;
