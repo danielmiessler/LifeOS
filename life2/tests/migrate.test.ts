@@ -233,6 +233,10 @@ describe("parseMoveList", () => {
     bad([{ source: "a.md", label: "MOVE", sha256: "abc" }], "a.md");
     bad([{ source: "a.md", label: "MOVE" }], "a.md");
   });
+  test("an empty vault_commit is allowed only when there is no MOVE entry", () => {
+    expect(parseMoveList({ schema: 1, vault_commit: "", entries: [entry("a.md", "LINK")] }).entries.length).toBe(1);
+    expect(() => parseMoveList({ schema: 1, vault_commit: "", entries: [entry("a.md", "MOVE")] })).toThrow("vault_commit");
+  });
   test("rejects bad schema and commit", () => {
     expect(() => parseMoveList({ schema: 2, vault_commit: COMMIT, entries: [] })).toThrow("schema");
     expect(() => parseMoveList({ schema: 1, vault_commit: "xyz", entries: [] })).toThrow("vault_commit");
@@ -260,6 +264,10 @@ describe("verifyMigration with a move list", () => {
   const run = (m: ReturnType<typeof mv>) =>
     verifyMigration({ src: m.src, dest: m.user, prefix: P, zones: m.zones, validators: [], moveList: m.list });
 
+  test("missing zones throw before any read", () => {
+    const m = mv();
+    expect(() => verifyMigration({ src: m.src, dest: m.user, prefix: P, validators: [], moveList: m.list })).toThrow("zones");
+  });
   test("passes when only MOVE entries arrived intact", () => {
     const r = run(mv());
     expect(r.reasons).toEqual([]);

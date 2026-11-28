@@ -1,4 +1,5 @@
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import type { Dirent } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { sha256 } from "./render.ts";
 import { classifyPath, type ZoneRules } from "./zones.ts";
@@ -352,9 +353,11 @@ export function parseMoveList(json: unknown): MoveList {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("move list must be an object");
   const o = raw as Record<string, unknown>;
   if (o.schema !== 1) throw new Error("move list schema must be 1");
-  if (o.vault_commit !== "" && !(typeof o.vault_commit === "string" && /^[0-9a-f]{40}$/i.test(o.vault_commit)))
-    throw new Error("move list vault_commit must be 40 hex characters");
   if (!Array.isArray(o.entries)) throw new Error("move list entries must be an array");
+  // An empty commit is allowed only for a list that moves nothing.
+  const hasMove = o.entries.some((e) => (e as Record<string, unknown> | null)?.label === "MOVE");
+  if (!(typeof o.vault_commit === "string" && (/^[0-9a-f]{40}$/i.test(o.vault_commit) || (o.vault_commit === "" && !hasMove))))
+    throw new Error("move list vault_commit must be 40 hex characters");
   const seen = new Set<string>();
   const entries = o.entries.map((e, i): MoveEntry => {
     const x = (typeof e === "object" && e !== null ? e : {}) as Record<string, unknown>;
@@ -393,7 +396,7 @@ function checkPrefix(prefix: string): string {
 function walkFiles(root: string): Map<string, string> {
   const out = new Map<string, string>();
   const go = (rel: string) => {
-    let names: import("node:fs").Dirent[];
+    let names: Dirent[];
     try {
       names = readdirSync(join(root, rel), { withFileTypes: true });
     } catch {
@@ -424,6 +427,9 @@ function viaSymlink(root: string, rel: string): boolean {
 }
 
 function verifyMoveList(o: VerifyOptions, list: MoveList): MigrationReport {
+  // Fail closed: without zone rules nothing may be read.
+  const zones = o.zones;
+  if (!zones) throw new Error("zones are required in move-list mode: nothing is read without them");
   const prefix = checkPrefix(o.prefix.replace(/\\/g, "/").replace(/\/+$/, ""));
   const reasons: string[] = [];
   const mv = moveEntries(list);
@@ -437,7 +443,7 @@ function verifyMoveList(o: VerifyOptions, list: MoveList): MigrationReport {
   const skipRead = new Set<string>();
   for (const rel of destFiles.keys()) {
     const abs = join(destRoot, rel);
-    const zone = o.zones ? classifyPath(abs, o.zones, o.dest) : null;
+    const zone = classifyPath(abs, zones, o.dest);
     if (zone === "zone3") zone3_findings.push(`${prefix}/${rel}`);
     if (zone) skipRead.add(rel);
     let sym = false;
@@ -447,7 +453,6 @@ function verifyMoveList(o: VerifyOptions, list: MoveList): MigrationReport {
     // A Zone 3 or Zone 4 path is never hashed or read; a symlink is never followed.
     destMap.set(rel, sym ? "symlink" : zone ? "withheld" : hashFile(destRoot, rel));
   }
-  if (!o.zones) reasons.push("zones not provided");
 
   const rows = compareTrees(listMap, destMap);
   const missing = rows.filter((r) => r.status === "missing").map((r) => r.path);
@@ -461,7 +466,7 @@ function verifyMoveList(o: VerifyOptions, list: MoveList): MigrationReport {
   const source_changed: string[] = [];
   for (const e of mv) {
     const abs = join(o.src, e.source);
-    const zone = o.zones ? classifyPath(abs, o.zones, o.src) : null;
+    const zone = classifyPath(abs, zones, o.src);
     if (zone) {
       zone3_findings.push(`source:${e.source}`);
       continue;
@@ -536,6 +541,8 @@ export interface CopyOptions {
   list: MoveList;
   zones?: ZoneRules;
   now?: Date;
+  /** Test seam: replaces the file copy. */
+  copy?: (from: string, to: string) => void;
 }
 
 export interface CopyEntryPlan {
@@ -556,21 +563,27 @@ export interface CopyPlan {
   link_paths: string[];
   refusals: string[];
   warnings: string[];
+  /** State of <prefix>/.provenance.json: none (no MOVE entries), create, unchanged or conflict. */
+  provenance: "none" | "create" | "unchanged" | "conflict";
+  /** Files whose bytes did not re-hash to the list after copying. They are left in place. */
+  copy_failures: string[];
 }
 
 /** Dry-run plan. Reads source files only after the path passes the Zone and symlink checks. Writes nothing. */
 export function planMoveCopy(o: CopyOptions): CopyPlan {
   const prefix = checkPrefix(o.prefix);
+  // Fail closed: without zone rules nothing may be read.
+  const zones = o.zones;
+  if (!zones) throw new Error("zones are required: nothing is read without them");
   const refusals: string[] = [];
   const warnings: string[] = [];
-  if (!o.zones) warnings.push("zones not provided: Zone 3 and Zone 4 source check skipped");
   const entries: CopyEntryPlan[] = [];
   for (const e of moveEntries(o.list)) {
     const dest = `${prefix}/${e.source}`;
     const row: CopyEntryPlan = { source: e.source, dest, sha256_list: e.sha256, sha256_actual: null, action: "refused" };
     entries.push(row);
     const abs = join(o.src, e.source);
-    const zone = o.zones ? classifyPath(abs, o.zones, o.src) : null;
+    const zone = classifyPath(abs, zones, o.src);
     if (zone) {
       refusals.push(`${e.source}: source is in ${zone === "zone3" ? "Zone 3" : "Zone 4"}, refused without reading`);
       continue;
@@ -607,6 +620,23 @@ export function planMoveCopy(o: CopyOptions): CopyPlan {
       refusals.push(`${e.source}: destination exists with different content, never overwritten`);
     }
   }
+  let provenance: CopyPlan["provenance"] = "none";
+  if (entries.length > 0) {
+    const rel = `${prefix}/${PROVENANCE_FILE}`;
+    if (viaSymlink(o.user, rel)) {
+      provenance = "conflict";
+      refusals.push(`${rel}: provenance path is or passes through a symlink`);
+    } else if (!existsSync(join(o.user, rel))) provenance = "create";
+    else {
+      let same = false;
+      try {
+        const cur = JSON.parse(readFileSync(join(o.user, rel), "utf8"));
+        same = cur.vault_commit === o.list.vault_commit && cur.entries === entries.length;
+      } catch {}
+      provenance = same ? "unchanged" : "conflict";
+      if (!same) refusals.push(`${rel}: existing provenance differs, never overwritten`);
+    }
+  }
   return {
     ok: refusals.length === 0,
     applied: false,
@@ -616,35 +646,37 @@ export function planMoveCopy(o: CopyOptions): CopyPlan {
     link_paths: linkPaths(o.list),
     refusals,
     warnings,
+    provenance,
+    copy_failures: [],
   };
 }
 
-/** Copy create-only entries, then write provenance. Throws without writing when the plan has any refusal. */
+/**
+ * Copy create-only entries, then write provenance. Throws without writing when the plan has any
+ * refusal. Known limit: symlinks are detected with lstat per path component; Windows junctions are
+ * not specially handled.
+ */
 export function applyMoveCopy(o: CopyOptions): CopyPlan {
-  if (!o.zones) throw new Error("--apply requires zones: the Zone 3 and Zone 4 check cannot be skipped");
+  if (!o.zones) throw new Error("zones are required: nothing is read without them");
   const plan = planMoveCopy(o);
   if (!plan.ok) throw new Error(`refusing to copy: ${plan.refusals.join("; ")}`);
-  const base = join(o.user, plan.prefix);
+  const doCopy = o.copy ?? ((from: string, to: string) => copyFileSync(from, to, 1 /* COPYFILE_EXCL: never overwrite */));
+  const copy_failures: string[] = [];
   for (const e of plan.entries) {
     if (e.action !== "create") continue;
     const target = join(o.user, e.dest);
     mkdirSync(dirname(target), { recursive: true });
-    copyFileSync(join(o.src, e.source), target, 1 /* COPYFILE_EXCL: never overwrite */);
+    doCopy(join(o.src, e.source), target);
+    // Re-hash what was written; a mismatch is reported and the file is left in place, never deleted.
+    if (hashFile(o.user, e.dest) !== e.sha256_list) copy_failures.push(`${e.source}: copied bytes do not match the list`);
   }
-  const count = plan.entries.length;
-  if (count > 0) {
-    const pf = join(base, PROVENANCE_FILE);
-    let keep = false;
-    if (existsSync(pf)) {
-      try {
-        const cur = JSON.parse(readFileSync(pf, "utf8"));
-        keep = cur.vault_commit === o.list.vault_commit && cur.entries === count;
-      } catch {}
-    }
-    if (!keep) {
-      const prov = { schema: 1, vault_commit: o.list.vault_commit, copied_at: (o.now ?? new Date()).toISOString(), entries: count };
-      writeFileSync(pf, JSON.stringify(prov, null, 2) + "\n");
-    }
+  if (copy_failures.length) return { ...plan, ok: false, applied: true, copy_failures };
+  if (plan.provenance === "create") {
+    const pf = join(o.user, plan.prefix, PROVENANCE_FILE);
+    const prov = { schema: 1, vault_commit: o.list.vault_commit, copied_at: (o.now ?? new Date()).toISOString(), entries: plan.entries.length };
+    const tmp = `${pf}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(prov, null, 2) + "\n", { flag: "wx" });
+    renameSync(tmp, pf);
   }
   return { ...plan, applied: true };
 }
