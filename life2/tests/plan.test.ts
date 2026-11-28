@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { HOOK_FILES, isUnder, buildPlan, buildPlanDetailed, mergeSessionEnd, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
+import { HOOK_FILES, MODULES_SRC_REL as MODULES_REL, PIN_REL, parseModuleKeys, renderPulseModules, isUnder, buildPlan, buildPlanDetailed, mergeSessionEnd, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
 import { ProfileError, type Machine, type Profile } from "../lib/profile.ts";
 import { planWrite, renderGenerated, sha256 } from "../lib/render.ts";
 
@@ -22,7 +22,7 @@ const profile = (over: Partial<Profile["install"]> = {}, disable: Record<string,
       data_home: "~/life2-data",
       launcher_name: "life2",
       components: ["statusline", "agents"],
-      decline_services: ["svc.a", "svc.b", "svc.c", "svc.d"],
+      decline_services: ["svc.a", "svc.b", "svc.c", "svc.d", "com.lifeos.pulse-menubar"],
       automode: false,
       statusline_weather: false,
       hooks: true,
@@ -31,13 +31,15 @@ const profile = (over: Partial<Profile["install"]> = {}, disable: Record<string,
     },
     user_remote: null,
     user_branch: "main",
-    sessions: { agentsview_bin: "a", agentsview_url: "u", parallel_days: 1, repeat_days: 1, drift_days: 1, brief_recent_days: 1 },
+    pulse_modules_on: ["projects", "telos"],
+    sessions: { agentsview_bin: "a", agentsview_url: "http://127.0.0.1:8080/", agentsview_version: "0.1.0", parallel_days: 1, repeat_days: 1, drift_days: 1, brief_recent_days: 1 },
     skills: { disable },
     zones: { secret_basenames: [".env"], secret_suffixes: [".pem"], allow_basenames: [] },
     machines: { mac: { os: "darwin", records_roots: ["~/Records"] } },
   }) as Profile;
 
-const files = (map: Record<string, string>) => (p: string) => map[p] ?? null;
+const MODULES_SRC = readFileSync(join(import.meta.dir, "..", "..", "LifeOS/install/LIFEOS/PULSE/lib/modules.ts"), "utf8");
+const files = (map: Record<string, string>) => (p: string) => map[p] ?? (p === `${ENV.repoRoot}/${MODULES_REL}` ? MODULES_SRC : null);
 const installed = (extra: Record<string, string> = {}) =>
   files({
     [`${CFG}/LIFEOS/LIFEOS_SYSTEM_PROMPT.md`]: UPSTREAM,
@@ -66,6 +68,7 @@ describe("buildPlan", () => {
       "settings:zoneguard",
       "settings:session-end",
       "settings:statusline-weather-off",
+      "pulse-modules",
       "retire:Alpha",
       "retire:Beta",
       "retire:Gamma",
@@ -88,7 +91,7 @@ describe("buildPlan", () => {
     });
   });
 
-  test("install-all argv declines the four services and never names automode", () => {
+  test("install-all argv declines the five services and never names automode", () => {
     const s = steps.find((x) => x.id === "install-all")!;
     if (s.kind !== "run") throw new Error("run expected");
     expect(s.argv).toEqual([
@@ -99,7 +102,7 @@ describe("buildPlan", () => {
       "--components",
       "statusline,agents",
       "--decline-services",
-      "svc.a,svc.b,svc.c,svc.d",
+      "svc.a,svc.b,svc.c,svc.d,com.lifeos.pulse-menubar",
     ]);
     expect(s.argv.join(" ")).not.toContain("automode");
     expect(s.env).toEqual({ CLAUDE_CONFIG_DIR: CFG, LIFEOS_CONFIG_DIR: DATA });
@@ -183,9 +186,79 @@ describe("buildPlan", () => {
     expect(s).toMatchObject({ id: "doctor", kind: "run", advisory: true });
   });
 
+  test("pulse-modules writes every upstream key off except pulse_modules_on, after the settings steps", () => {
+    const ids = steps.map((x) => x.id);
+    expect(ids.indexOf("pulse-modules")).toBe(ids.indexOf("settings:statusline-weather-off") + 1);
+    const s = steps.find((x) => x.id === "pulse-modules")!;
+    if (s.kind !== "write") throw new Error("write expected");
+    expect(s.relPath).toBe("LIFEOS/USER/CONFIG/PULSE.user.toml");
+    const keys = parseModuleKeys(MODULES_SRC);
+    expect(keys).toContain("ideal-state");
+    expect(keys).toContain("corpus");
+    expect(keys.length).toBeGreaterThan(40);
+    const lines = s.content.split("\n");
+    expect(lines).toContain("[modules]");
+    for (const k of keys) expect(lines).toContain(`${k} = ${k === "projects" || k === "telos" ? "true" : "false"}`);
+    expect(lines.filter((l) => l.endsWith("= true"))).toHaveLength(2);
+    expect(lines.filter((l) => / = (true|false)$/.test(l))).toHaveLength(keys.length);
+  });
+
+  test("the pulse file is recorded in RENDERED.json and a hand edit is left alone", () => {
+    const m = steps.find((x) => x.id === "rendered-manifest")!;
+    if (m.kind !== "write") throw new Error("write expected");
+    expect(Object.keys(JSON.parse(m.content).files)).toContain("CONFIG/PULSE.user.toml");
+    const pulse = steps.find((x) => x.id === "pulse-modules")!;
+    if (pulse.kind !== "write") throw new Error("write expected");
+    const user = `${CFG}/LIFEOS/USER/`;
+    const unchanged = buildPlanDetailed(p, p.machines.mac, ENV, installed({ [`${user}CONFIG/PULSE.user.toml`]: pulse.content }));
+    expect(unchanged.steps.map((x) => x.id)).not.toContain("pulse-modules");
+    const edited = buildPlanDetailed(p, p.machines.mac, ENV, installed({ [`${user}CONFIG/PULSE.user.toml`]: "[modules]\ntelos = true\n" }));
+    expect(edited.steps.map((x) => x.id)).not.toContain("pulse-modules");
+    expect(edited.skipped_edited).toContain("CONFIG/PULSE.user.toml");
+  });
+
+  test("an unknown pulse module is a ProfileError naming it, before and after the prompt exists", () => {
+    const q = profile();
+    q.pulse_modules_on = ["telos", "nope"];
+    for (const read of [installed(), files({})]) {
+      expect(() => buildPlan(q, q.machines.mac, ENV, read)).toThrow(ProfileError);
+      expect(() => buildPlan(q, q.machines.mac, ENV, read)).toThrow("pulse_modules_on.nope is not a Pulse module");
+    }
+  });
+
+  test("an unreadable upstream module list is refused rather than guessed", () => {
+    expect(() => buildPlan(p, p.machines.mac, ENV, (x) => (x.endsWith("modules.ts") ? null : installed()(x)))).toThrow("cannot read the Pulse module list");
+  });
+
+  test("renderPulseModules quotes keys that are not bare", () => {
+    expect(renderPulseModules(["a", "b c"], ["a"])).toContain('"b c" = false');
+  });
+
+  test("doctor carries the records note and the agentsview pin target", () => {
+    const d = steps.at(-1)!;
+    if (d.kind !== "run") throw new Error("run expected");
+    expect(d.doctor).toEqual({ notes: [] });
+    const q = profile();
+    q.machines.mac.records_roots = [];
+    q.sessions.agentsview_version = "detect";
+    const dq = buildPlan(q, q.machines.mac, ENV, installed()).at(-1)!;
+    if (dq.kind !== "run") throw new Error("run expected");
+    expect(dq.doctor).toEqual({
+      notes: ["records_roots: none configured on mac"],
+      pin: { url: "http://127.0.0.1:8080/api/v1/version", relPath: PIN_REL },
+    });
+    expect(PIN_REL).toBe("LIFEOS/USER/CUSTOMIZATIONS/LIFE2/agentsview.pin.json");
+  });
+
+  test("an empty records_roots machine plans", () => {
+    const q = profile();
+    q.machines.mac.records_roots = [];
+    expect(() => buildPlan(q, q.machines.mac, ENV, installed())).not.toThrow();
+  });
+
   test("win32 copies the skill and writes a .cmd launcher", () => {
     const q = profile({ config_root: "C:/Users/w/life2", data_home: "C:/Users/w/life2-data" });
-    const w = buildPlan(q, q.machines.mac, { ...ENV, platform: "win32", home: "C:/Users/w" }, () => null);
+    const w = buildPlan(q, q.machines.mac, { ...ENV, platform: "win32", home: "C:/Users/w" }, files({}));
     expect(w.find((x) => x.id === "place-skill")).toMatchObject({ kind: "copy", to: "C:/Users/w/life2/skills/LifeOS" });
     expect(w.find((x) => x.id === "launcher")).toMatchObject({ relPath: "bin/life2.cmd" });
   });
@@ -217,7 +290,10 @@ describe("buildPlan refusals", () => {
 describe("generated files", () => {
   const p = profile();
   const m: Machine = p.machines.mac;
-  const rendered = renderGenerated(p, m, { home: HOME, upstreamPrompt: UPSTREAM });
+  const rendered = [
+    ...renderGenerated(p, m, { home: HOME, upstreamPrompt: UPSTREAM }),
+    { relPath: "CONFIG/PULSE.user.toml", content: renderPulseModules(parseModuleKeys(MODULES_SRC), p.pulse_modules_on) },
+  ];
   const USER = `${CFG}/LIFEOS/USER`;
 
   test("a skip-edited file is omitted from steps and listed", () => {
@@ -243,12 +319,12 @@ describe("generated files", () => {
       disk[`${USER}/${f.relPath}`] = f.content;
     }
     const upToDate = buildPlan(p, m, ENV, installed({ ...disk, [`${USER}/CONFIG/LIFE2/RENDERED.json`]: JSON.stringify({ files: hashes }) }));
-    expect(upToDate.filter((s) => s.id.startsWith("generated:") || s.id === "rendered-manifest")).toEqual([]);
+    expect(upToDate.filter((s) => s.id.startsWith("generated:") || s.id === "rendered-manifest" || s.id === "pulse-modules")).toEqual([]);
     expect(planWrite("old", "new", sha256("old"))).toBe("update");
   });
 
   test("an absent upstream prompt defers the generated steps in the same order", () => {
-    const steps = buildPlan(p, m, ENV, () => null);
+    const steps = buildPlan(p, m, ENV, files({}));
     const ids = steps.map((s) => s.id);
     expect(ids.slice(ids.indexOf("generated:CUSTOMIZATIONS/LIFE2/zones.json"), ids.indexOf("hook-files"))).toEqual([
       "generated:CUSTOMIZATIONS/LIFE2/zones.json",

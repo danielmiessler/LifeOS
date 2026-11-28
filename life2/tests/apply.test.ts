@@ -23,7 +23,7 @@ const profile = (): Profile =>
       data_home: "~/life2-data",
       launcher_name: "life2",
       components: ["statusline"],
-      decline_services: ["svc.a"],
+      decline_services: ["svc.a", "com.lifeos.pulse-menubar"],
       automode: false,
       statusline_weather: false,
       hooks: true,
@@ -31,7 +31,8 @@ const profile = (): Profile =>
     },
     user_remote: null,
     user_branch: "main",
-    sessions: { agentsview_bin: "a", agentsview_url: "u", parallel_days: 1, repeat_days: 1, drift_days: 1, brief_recent_days: 1 },
+    pulse_modules_on: ["projects", "telos"],
+    sessions: { agentsview_bin: "a", agentsview_url: "http://127.0.0.1:8080", agentsview_version: "0.30.0", parallel_days: 1, repeat_days: 1, drift_days: 1, brief_recent_days: 1 },
     skills: { disable: { Alpha: "r", Beta: "r" } },
     zones: { secret_basenames: [".env"], secret_suffixes: [".pem"], allow_basenames: [] },
     machines: { mac: { os: "darwin", records_roots: ["~/Records"] } },
@@ -45,11 +46,15 @@ function put(path: string, text: string) {
 }
 
 /** Stands in for the upstream installer: creates just enough of an install for the later steps. */
-function fakeRunner(opts: { restoreSkills?: boolean; failInstallAll?: boolean } = {}): Runner {
+function fakeRunner(opts: { restoreSkills?: boolean; failInstallAll?: boolean; agentsview?: "up" | "down" } = {}): Runner {
   return (argv, stepEnv) => {
     calls.push(argv);
     envs.push(stepEnv);
     const text = argv.join(" ");
+    if (argv[0] === "curl") {
+      if (opts.agentsview === "down") return { exit: 7, stdout: "", stderr: "refused" };
+      return { exit: 0, stdout: JSON.stringify({ version: "0.31.2", commit: "abc" }), stderr: "" };
+    }
     if (text.includes("install.sh")) {
       if (!existsSync(`${cfg}/LIFEOS`) || opts.restoreSkills) {
         for (const s of ["Alpha", "Beta", "Gamma"]) put(`${cfg}/skills/${s}/SKILL.md`, "x");
@@ -78,9 +83,10 @@ function listing(dir: string): string[] {
   return out;
 }
 
-const run = (stamp: string, apply: boolean, runner = fakeRunner()) => {
+const run = (stamp: string, apply: boolean, runner = fakeRunner(), tweak: (p: Profile) => void = () => {}) => {
   const p = profile();
-  return applyProfile({ profile: p, machine: p.machines.mac, env: env(stamp), apply, runner });
+  tweak(p);
+  return applyProfile({ profile: p, machine: p.machines.mac, env: env(stamp), apply, runner, now: () => new Date("2026-01-02T03:04:05.000Z") });
 };
 
 beforeEach(() => {
@@ -148,7 +154,7 @@ describe("apply", () => {
     for (const f of ["zones.json", "ADDENDUM.md", "SYSTEM_PROMPT.merged.md"])
       expect(existsSync(`${cfg}/LIFEOS/USER/CUSTOMIZATIONS/LIFE2/${f}`)).toBe(true);
     const manifest = JSON.parse(readFileSync(`${cfg}/LIFEOS/USER/CONFIG/LIFE2/RENDERED.json`, "utf8"));
-    expect(Object.keys(manifest.files)).toHaveLength(5);
+    expect(Object.keys(manifest.files)).toHaveLength(6);
 
     expect(existsSync(`${home}/.claude`)).toBe(false);
     expect(existsSync(`${home}/.config/LIFEOS`)).toBe(false);
@@ -268,5 +274,89 @@ describe("apply", () => {
     const r2 = run("20260101-130000", true, thrower);
     expect(r2.ok).toBe(true);
     expect(r2.steps.at(-1)).toMatchObject({ id: "doctor", status: "advisory-failed", detail: "spawn failed" });
+  });
+});
+
+describe("pulse modules, agentsview pin and empty records roots", () => {
+  const detect = (p: Profile) => void (p.sessions.agentsview_version = "detect");
+  const PIN = () => `${cfg}/LIFEOS/USER/CUSTOMIZATIONS/LIFE2/agentsview.pin.json`;
+
+  test("writes PULSE.user.toml with every other module off, and a second apply changes nothing", () => {
+    const r = run("20260101-120000", true);
+    expect(r.steps.find((s) => s.id === "pulse-modules")?.status).toBe("ok");
+    const toml = readFileSync(`${cfg}/LIFEOS/USER/CONFIG/PULSE.user.toml`, "utf8");
+    expect(toml).toContain("[modules]");
+    expect(toml).toContain("projects = true");
+    expect(toml).toContain("telos = true");
+    expect(toml).toContain("gear = false");
+    expect(toml.split("\n").filter((l) => l.endsWith("= true"))).toHaveLength(2);
+    const before = listing(home);
+    const r2 = run("20260101-130000", true);
+    expect(r2.steps.map((s) => s.id)).not.toContain("pulse-modules");
+    expect(listing(home).filter((l) => !l.includes(".life2-backup-"))).toEqual(before.filter((l) => !l.includes(".life2-backup-")));
+  });
+
+  test("a hand-edited PULSE.user.toml is reported skip-edited and kept", () => {
+    run("20260101-120000", true);
+    writeFileSync(`${cfg}/LIFEOS/USER/CONFIG/PULSE.user.toml`, "[modules]\ngear = true\n");
+    const r = run("20260101-130000", true);
+    expect(r.skipped_edited).toContain("CONFIG/PULSE.user.toml");
+    expect(readFileSync(`${cfg}/LIFEOS/USER/CONFIG/PULSE.user.toml`, "utf8")).toBe("[modules]\ngear = true\n");
+  });
+
+  test("an unknown module fails the plan before anything runs", () => {
+    expect(() => run("20260101-120000", true, fakeRunner(), (p) => (p.pulse_modules_on = ["nope"]))).toThrow("pulse_modules_on.nope");
+    expect(calls).toEqual([]);
+  });
+
+  test("detect reads the version from agentsview and writes the pin; a rerun keeps detected_at", () => {
+    const r = run("20260101-120000", true, fakeRunner(), detect);
+    expect(calls.some((c) => c.join(" ") === "curl -fsS -m 5 http://127.0.0.1:8080/api/v1/version")).toBe(true);
+    expect(JSON.parse(readFileSync(PIN(), "utf8"))).toEqual({ version: "0.31.2", detected_at: "2026-01-02T03:04:05.000Z", url: "http://127.0.0.1:8080" });
+    expect(r.steps.at(-1)?.detail).toContain("agentsview pin: 0.31.2 (written)");
+    const dp = profile();
+    detect(dp);
+    const r2 = applyProfile({ profile: dp, machine: dp.machines.mac, env: env("20260101-130000"), apply: true, runner: fakeRunner(), now: () => new Date("2027-01-01T00:00:00Z") });
+    expect(JSON.parse(readFileSync(PIN(), "utf8")).detected_at).toBe("2026-01-02T03:04:05.000Z");
+    expect(r2.steps.at(-1)?.detail).toContain("(unchanged)");
+  });
+
+  test("unreachable agentsview is an advisory note and no pin is written", () => {
+    const r = run("20260101-120000", true, fakeRunner({ agentsview: "down" }), detect);
+    expect(r.ok).toBe(true);
+    expect(existsSync(PIN())).toBe(false);
+    expect(r.steps.at(-1)?.detail).toContain("agentsview pin: not written");
+  });
+
+  test("a fixed version does not call agentsview", () => {
+    run("20260101-120000", true, fakeRunner(), () => {});
+    expect(calls.some((c) => c[0] === "curl")).toBe(false);
+    expect(existsSync(PIN())).toBe(false);
+  });
+
+  test("an empty records_roots machine prints the note and still guards <home>/Records", () => {
+    const p = profile();
+    p.machines.mac.records_roots = [];
+    const r = applyProfile({ profile: p, machine: p.machines.mac, env: env("20260101-120000"), apply: true, runner: fakeRunner() });
+    expect(r.ok).toBe(true);
+    expect(r.steps.at(-1)?.detail).toContain("records_roots: none configured on mac");
+    const zones = JSON.parse(readFileSync(`${cfg}/LIFEOS/USER/CUSTOMIZATIONS/LIFE2/zones.json`, "utf8"));
+    expect(zones.records_roots).toEqual([`${home}/Records`]);
+  });
+
+  test("the pin write is guarded: a USER symlink into a protected root is refused", () => {
+    mkdirSync(`${home}/.config/LIFEOS`, { recursive: true });
+    const base = fakeRunner();
+    const r = run("20260101-120000", true, (argv, e) => {
+      const out = base(argv, e);
+      if (argv.join(" ").includes("InstallAll.ts")) {
+        rmSync(`${cfg}/LIFEOS/USER`, { recursive: true, force: true });
+        symlinkSync(`${home}/.config/LIFEOS`, `${cfg}/LIFEOS/USER`);
+      }
+      return out;
+    });
+    expect(r.ok).toBe(false);
+    expect(readdirSync(`${home}/.config/LIFEOS`)).toEqual([]);
+    expect(existsSync(`${home}/.config/LIFEOS/CUSTOMIZATIONS`)).toBe(false);
   });
 });

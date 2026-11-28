@@ -15,6 +15,7 @@ import {
   mergeSessionEnd,
   mergeWeatherOff,
   mergeZoneGuard,
+  AGENTSVIEW_VERSION_PATH,
   type Env,
   type Step,
 } from "../lib/plan.ts";
@@ -71,6 +72,8 @@ export function applyProfile(opts: {
   apply: boolean;
   runner?: Runner;
   read?: (absPath: string) => string | null;
+  /** Clock for the pin's detected_at. */
+  now?: () => Date;
 }): Report {
   const { profile: p, machine: m, env, apply } = opts;
   const read = opts.read ?? readOrNull;
@@ -146,6 +149,35 @@ export function applyProfile(opts: {
     return "ok";
   };
 
+  /**
+   * Read the agentsview version through the runner (curl, so tests need no network) and record it. An unreachable
+   * or unreadable agentsview is a note, never a failure, and writes nothing. An unchanged pin keeps its detected_at.
+   */
+  const detectPin = (url: string, relPath: string): string => {
+    let version: string | null = null;
+    try {
+      const r = runner(["curl", "-fsS", "-m", "5", url], {});
+      if (r.exit === 0) {
+        const v = (JSON.parse(r.stdout) as { version?: unknown }).version;
+        if (typeof v === "string" && v.trim() !== "") version = v.trim();
+      }
+    } catch {
+      // handled below as unreachable
+    }
+    if (version === null) return `agentsview pin: not written, ${url} did not answer with a version`;
+    const abs = `${configRoot}/${relPath}`;
+    const baseUrl = url.slice(0, url.length - AGENTSVIEW_VERSION_PATH.length);
+    let detectedAt = (opts.now ?? (() => new Date()))().toISOString();
+    try {
+      const prior = JSON.parse(readOrNull(abs) ?? "null");
+      if (prior && prior.version === version && prior.url === baseUrl && typeof prior.detected_at === "string") detectedAt = prior.detected_at;
+    } catch {
+      // an unreadable prior pin is replaced
+    }
+    const st = writeBytes(guard(abs), JSON.stringify({ version, detected_at: detectedAt, url: baseUrl }, null, 2) + "\n");
+    return `agentsview pin: ${version} (${st === "ok" ? "written" : "unchanged"})`;
+  };
+
   const settingsPath = `${configRoot}/settings.json`;
   const settingsSteps = plan.steps.filter((s) => s.kind === "settings");
   const patch = (settings: Record<string, unknown>, which: "zoneguard" | "session-end" | "statusline-weather-off") =>
@@ -170,16 +202,23 @@ export function applyProfile(opts: {
       case "marker":
         return { status: "ok" };
       case "run": {
-        let r: RunResult;
+        let base: { status: StepReport["status"]; detail?: string };
         try {
-          r = runner(step.argv, step.env);
+          const r = runner(step.argv, step.env);
+          const out = tail(r.stdout + (r.stderr ? "\n" + r.stderr : ""), step.advisory ? 4000 : 600);
+          base =
+            r.exit !== 0
+              ? { status: step.advisory ? "advisory-failed" : "failed", detail: `exit ${r.exit}: ${out}` }
+              : { status: "ok", detail: step.advisory ? `exit 0: ${out}` : undefined };
         } catch (e) {
-          if (step.advisory) return { status: "advisory-failed", detail: (e as Error).message };
-          throw e;
+          if (!step.advisory) throw e;
+          base = { status: "advisory-failed", detail: (e as Error).message };
         }
-        const out = tail(r.stdout + (r.stderr ? "\n" + r.stderr : ""), step.advisory ? 4000 : 600);
-        if (r.exit !== 0) return { status: step.advisory ? "advisory-failed" : "failed", detail: `exit ${r.exit}: ${out}` };
-        return { status: "ok", detail: step.advisory ? `exit 0: ${out}` : undefined };
+        if (!step.doctor) return base;
+        const notes = [...step.doctor.notes];
+        const pin = step.doctor.pin;
+        if (pin) notes.push(detectPin(pin.url, pin.relPath));
+        return { status: base.status, detail: [base.detail, ...notes].filter(Boolean).join("\n") };
       }
       case "write":
         return { status: writeBytes(guard(`${configRoot}/${step.relPath}`), step.content, step.mode) };

@@ -53,6 +53,11 @@ describe("rulesFrom", () => {
     expect(r.records_roots).toContain("/Users/a/Vault/Records");
     expect(r.case_insensitive).toBe(true);
   });
+  test("an empty records_roots list still guards <home>/Records and parses", () => {
+    const r = rulesFrom(profile, { os: "darwin", records_roots: [] }, "/Users/a");
+    expect(r.records_roots).toEqual(["/Users/a/Records"]);
+    expect(parseRules(JSON.parse(JSON.stringify(r))).records_roots).toEqual(["/Users/a/Records"]);
+  });
   test("case sensitivity follows the OS", () => {
     expect(rulesFrom(profile, { os: "linux", records_roots: [] }, "/home/a").case_insensitive).toBe(false);
     expect(rulesFrom(profile, { os: "win32", records_roots: [] }, "C:/Users/w").case_insensitive).toBe(true);

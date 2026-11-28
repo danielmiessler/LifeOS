@@ -28,9 +28,13 @@ export interface Profile {
   };
   user_remote: string | null;
   user_branch: string;
+  /** Pulse tabs to leave on; every other upstream module is switched off in PULSE.user.toml. */
+  pulse_modules_on: string[];
   sessions: {
     agentsview_bin: string;
     agentsview_url: string;
+    /** A version string, or "detect" to read it from the running agentsview at apply time. */
+    agentsview_version: string;
     parallel_days: number;
     repeat_days: number;
     drift_days: number;
@@ -152,10 +156,14 @@ export function validateProfile(raw: unknown, skillNames?: string[]): Profile {
   else if (raw.user_remote !== null && typeof raw.user_remote !== "string")
     issues.push("user_remote must be a string or null");
   str(raw, "user_branch", "user_branch");
+  strList(raw, "pulse_modules_on", "pulse_modules_on");
 
   const sessions = section(raw, "sessions", "sessions");
   str(sessions, "agentsview_bin", "sessions.agentsview_bin");
   str(sessions, "agentsview_url", "sessions.agentsview_url");
+  str(sessions, "agentsview_version", "sessions.agentsview_version");
+  if (typeof sessions.agentsview_version === "string" && sessions.agentsview_version.startsWith("[FILL-IN"))
+    issues.push("sessions.agentsview_version is [FILL-IN]; set a version or \"detect\"");
   for (const k of ["parallel_days", "repeat_days", "drift_days", "brief_recent_days"])
     num(sessions, k, `sessions.${k}`);
 

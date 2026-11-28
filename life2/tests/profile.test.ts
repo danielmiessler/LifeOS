@@ -92,6 +92,38 @@ describe("profile", () => {
     expect(selectMachine(prof, "example").os).toBe("darwin");
   });
 
+  test("an empty records_roots list is a finished machine", () => {
+    const p = example();
+    p.machines.mac = { os: "darwin", records_roots: [] };
+    const prof = validateProfile(p);
+    expect(selectMachine(prof, "mac").records_roots).toEqual([]);
+  });
+
+  test("pulse_modules_on is a required list of strings", () => {
+    const p = example();
+    delete p.pulse_modules_on;
+    expect(issuesOf(p)).toContain("pulse_modules_on is required");
+    p.pulse_modules_on = [1];
+    expect(issuesOf(p)).toContain("pulse_modules_on must be an array of strings");
+    p.pulse_modules_on = [];
+    expect(issuesOf(p)).toEqual([]);
+  });
+
+  test("sessions.agentsview_version takes a version or detect, never a placeholder", () => {
+    for (const ok of ["detect", "0.31.2"]) {
+      const p = example();
+      p.sessions.agentsview_version = ok;
+      expect(issuesOf(p)).toEqual([]);
+    }
+    const p = example();
+    delete p.sessions.agentsview_version;
+    expect(issuesOf(p)).toContain("sessions.agentsview_version is required");
+    p.sessions.agentsview_version = "[FILL-IN]";
+    expect(issuesOf(p).some((i) => i.startsWith("sessions.agentsview_version is [FILL-IN]"))).toBe(true);
+    p.sessions.agentsview_version = "[FILL-IN: version]";
+    expect(issuesOf(p).some((i) => i.startsWith("sessions.agentsview_version is [FILL-IN]"))).toBe(true);
+  });
+
   test("refuses protected roots", () => {
     const p = example();
     p.install.config_root = "~/.claude";
@@ -123,7 +155,8 @@ describe("profile", () => {
       "Principal", "Assistant", "UTC", "USD", "94bd8f2", "8.761.0", "main", "life2",
       "agentsview", "http://127.0.0.1:8080", "darwin",
       "statusline", "agents", "commands", "workflows",
-      "com.lifeos.conduit", "com.lifeos.modelsync",
+      "com.lifeos.pulse-menubar", "com.lifeos.conduit", "com.lifeos.conduit.insight", "com.lifeos.people", "com.lifeos.modelsync",
+      "projects", "telos", "today", "detect",
       ".env", "credentials.json", "id_rsa", "id_ed25519", ".netrc", "_key", ".pem", ".env.example",
       ...skillNames,
     ]);
