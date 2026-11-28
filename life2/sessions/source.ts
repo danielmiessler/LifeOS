@@ -48,10 +48,26 @@ export interface SessionRow {
   milestone_ids_seen: string[];
 }
 
+/**
+ * Fixed categories for a source that is not ok. Only the category (and, for a mismatch, the two version strings)
+ * may leave this machine; `reason` is free text (stderr, exception messages) for the local log only.
+ */
+export type SourceCode =
+  | "binary-missing"
+  | "export-failed"
+  | "bad-export"
+  | "no-rows"
+  | "version-not-pinned"
+  | "version-unknown"
+  | "version-mismatch"
+  | "egress-enabled"
+  | "api-request-failed"
+  | "api-unreachable";
+
 export type SourceResult =
   | { status: "ok"; rows: SessionRow[]; schema_version: number; fetched_at: string }
-  | { status: "not tracked"; reason: string; since: string }
-  | { status: "error"; reason: string };
+  | { status: "not tracked"; code: SourceCode; reason: string; since: string }
+  | { status: "error"; code: SourceCode; reason: string; versions?: { pinned: string; running: string } };
 
 export interface Api {
   get(path: string): Promise<unknown>;
@@ -335,7 +351,7 @@ function defaultConfigText(): string {
 }
 
 export async function readSessions(opts: ReadOptions): Promise<SourceResult> {
-  const notTracked = (reason: string): SourceResult => ({ status: "not tracked", reason, since: new Date().toISOString() });
+  const notTracked = (code: SourceCode, reason: string): SourceResult => ({ status: "not tracked", code, reason, since: new Date().toISOString() });
   let text = opts.input ?? opts.exportText;
   if (text === undefined) {
     try {
@@ -344,10 +360,10 @@ export async function readSessions(opts: ReadOptions): Promise<SourceResult> {
         stderr: "pipe",
       });
       if (p.exitCode !== 0)
-        return notTracked(`agentsview export failed (exit ${p.exitCode}): ${p.stderr.toString().trim().split("\n")[0]!.slice(0, 200)}`);
+        return notTracked("export-failed", `agentsview export failed (exit ${p.exitCode}): ${p.stderr.toString().trim().split("\n")[0]!.slice(0, 200)}`);
       text = p.stdout.toString();
     } catch {
-      return notTracked("agentsview binary not found or not runnable");
+      return notTracked("binary-missing", "agentsview binary not found or not runnable");
     }
   }
   let base: ExportRow[];
@@ -355,27 +371,32 @@ export async function readSessions(opts: ReadOptions): Promise<SourceResult> {
   try {
     ({ rows: base, schema_version: schema } = parseExportFull(text));
   } catch (e) {
-    return { status: "error", reason: e instanceof Error ? e.message : String(e) };
+    return { status: "error", code: "bad-export", reason: e instanceof Error ? e.message : String(e) };
   }
-  if (base.length === 0) return notTracked("agentsview export returned no sessions");
+  if (base.length === 0) return notTracked("no-rows", "agentsview export returned no sessions");
   const api = opts.api ?? defaultApi(opts.url);
   // The API reader runs only against a pinned version (the export alone is the versioned contract).
   const pinned = opts.pin ? resolvePin(opts.pin.configured, opts.pin.pinFile) : null;
-  if (pinned === null) return notTracked(NOT_PINNED);
+  if (pinned === null) return notTracked("version-not-pinned", NOT_PINNED);
   try {
     {
       const res = await api.get(VERSION_PATH);
       const running = isObj(res) && typeof res.version === "string" ? cleanVersion(res.version) : "";
-      if (running === "") return notTracked(`agentsview did not report a version at ${VERSION_PATH}`);
+      if (running === "") return notTracked("version-unknown", `agentsview did not report a version at ${VERSION_PATH}`);
       if (running !== pinned)
-        return { status: "error", reason: `agentsview version mismatch: pinned ${pinned}, running ${running}` };
+        return {
+          status: "error",
+          code: "version-mismatch",
+          versions: { pinned, running },
+          reason: `agentsview version mismatch: pinned ${pinned}, running ${running}`,
+        };
     }
     const egress = checkEgress(opts.configText ?? defaultConfigText());
-    if (egress) return { status: "error", reason: egress };
+    if (egress) return { status: "error", code: "egress-enabled", reason: egress };
     const rows = await enrich(base, api);
     return { status: "ok", rows, schema_version: schema, fetched_at: new Date().toISOString() };
   } catch (e) {
-    if (e instanceof ApiHttpError) return notTracked(`agentsview API request failed: ${e.message}`);
-    return notTracked(`agentsview API unreachable: ${e instanceof Error ? e.message : String(e)}`);
+    if (e instanceof ApiHttpError) return notTracked("api-request-failed", `agentsview API request failed: ${e.message}`);
+    return notTracked("api-unreachable", `agentsview API unreachable: ${e instanceof Error ? e.message : String(e)}`);
   }
 }

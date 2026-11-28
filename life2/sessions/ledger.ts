@@ -22,6 +22,8 @@ export interface LedgerConfig extends FlagConfig {
   /** ISO time stamped on evidence and ledger. */
   now: string;
   match: MatchOptions;
+  /** Machine IDs the profile lists. One with no evidence is shown as not tracked and not reporting. */
+  machines?: string[];
 }
 
 export interface RecentSession {
@@ -49,6 +51,7 @@ export interface Evidence {
   machine: string;
   generated_at: string;
   source: "agentsview" | "not tracked" | "error";
+  /** A fixed category (a SourceCode, or "unknown"); for version-mismatch also the two versions. Never free text. */
   source_reason?: string;
   since?: string;
   per_project: ProjectEvidence[];
@@ -74,7 +77,8 @@ export interface ProjectProgress {
 
 export interface Ledger {
   generated_at: string;
-  machines: Array<{ machine: string; source: string; generated_at: string; stale: boolean }>;
+  /** `reporting` is false for a profile machine with no evidence file; its generated_at is then null. */
+  machines: Array<{ machine: string; source: string; generated_at: string | null; stale: boolean; reporting: boolean }>;
   projects: ProjectProgress[];
   unassigned: number;
   system: number;
@@ -82,6 +86,20 @@ export interface Ledger {
 
 export const MACHINE_RE = /^[A-Za-z0-9_-]+$/;
 const SOURCES = ["agentsview", "not tracked", "error"];
+const CODES = [
+  "binary-missing", "export-failed", "bad-export", "no-rows", "version-not-pinned", "version-unknown",
+  "version-mismatch", "egress-enabled", "api-request-failed", "api-unreachable", "unknown",
+];
+const VERSION_RE = /^[0-9A-Za-z.+-]{1,40}$/;
+const REASON_RE = new RegExp(`^(?:${CODES.join("|")})$|^version-mismatch: pinned [0-9A-Za-z.+-]{1,40}, running [0-9A-Za-z.+-]{1,40}$`);
+
+/** The content-free reason kept in evidence: the category, plus the two versions for a mismatch. */
+function reasonOf(rows: Exclude<SourceResult, { status: "ok" }>): string {
+  const code = CODES.includes(rows.code as string) ? rows.code : "unknown";
+  if (code !== "version-mismatch" || rows.status !== "error" || !rows.versions) return code;
+  const v = (x: string) => (VERSION_RE.test(x) ? x : "unknown");
+  return `version-mismatch: pinned ${v(rows.versions.pinned)}, running ${v(rows.versions.running)}`;
+}
 
 const sessionDay = (s: SessionRow): string => dayOf(s.last_activity_at) || dayOf(s.ended_at) || dayOf(s.started_at);
 const dayNum = (d: string): number | null => {
@@ -119,7 +137,7 @@ export function buildEvidence(machine: string, rows: SourceResult, projects: Pro
     return {
       ...base,
       source: rows.status,
-      source_reason: rows.reason,
+      source_reason: reasonOf(rows),
       ...(rows.status === "not tracked" ? { since: rows.since } : {}),
       per_project: projects.map((p) => emptyProject(p.slug)),
       unassigned: 0,
@@ -177,6 +195,8 @@ export function buildEvidence(machine: string, rows: SourceResult, projects: Pro
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const isNum = (v: unknown) => typeof v === "number" && Number.isFinite(v);
 const isStrOrNull = (v: unknown) => v === null || typeof v === "string";
+const isNumOrNull = (v: unknown) => v === null || isNum(v);
+const isStrList = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string");
 
 /** An Evidence record read back from disk, or null when the text is not one. */
 export function parseEvidence(text: string): Evidence | null {
@@ -189,12 +209,17 @@ export function parseEvidence(text: string): Evidence | null {
   if (!isObj(v)) return null;
   if (typeof v.machine !== "string" || !MACHINE_RE.test(v.machine)) return null;
   if (typeof v.generated_at !== "string" || !SOURCES.includes(v.source as string)) return null;
+  if (v.source_reason !== undefined && (typeof v.source_reason !== "string" || !REASON_RE.test(v.source_reason))) return null;
+  if (v.since !== undefined && typeof v.since !== "string") return null;
   if (!isNum(v.unassigned) || !isNum(v.system) || !Array.isArray(v.per_project)) return null;
   for (const p of v.per_project) {
     if (!isObj(p) || typeof p.slug !== "string" || !isNum(p.sessions) || !isStrOrNull(p.last_activity) || !isStrOrNull(p.last_tool)) return null;
-    if (!Array.isArray(p.milestones_seen) || !Array.isArray(p.recent) || typeof p.cost_partial !== "boolean") return null;
-    if (p.cost_microdollars !== null && !isNum(p.cost_microdollars)) return null;
-    for (const r of p.recent) if (!isObj(r) || typeof r.id !== "string" || typeof r.agent !== "string" || !Array.isArray(r.milestones_confirmed)) return null;
+    if (!isStrList(p.milestones_seen) || !Array.isArray(p.recent) || typeof p.cost_partial !== "boolean") return null;
+    if (!isNumOrNull(p.cost_microdollars)) return null;
+    for (const r of p.recent) {
+      if (!isObj(r) || typeof r.id !== "string" || typeof r.agent !== "string" || !isStrList(r.milestones_confirmed)) return null;
+      if (!isStrOrNull(r.started_at) || !isNumOrNull(r.duration_seconds) || !isNumOrNull(r.cost_microdollars)) return null;
+    }
   }
   return v as unknown as Evidence;
 }
@@ -226,12 +251,16 @@ function evidenceRows(machine: string, pe: ProjectEvidence): SessionRow[] {
   return out;
 }
 
-/** Two computers with evidence on the same step within parallel_days. */
-function machineParallel(p: Project, per: Map<string, ProjectEvidence>, cfg: FlagConfig): { date: string; flag: Flag }[] {
+/**
+ * Two computers with evidence on the same step within parallel_days. A step that Task 8's rules already flag as
+ * parallel work (`covered`) gets no second flag: one fact, one flag.
+ */
+function machineParallel(p: Project, per: Map<string, ProjectEvidence>, cfg: FlagConfig, covered: Set<string>): { date: string; flag: Flag }[] {
   if (p.status === "archived") return [];
   const out: { date: string; flag: Flag }[] = [];
   const machines = [...per.keys()].sort();
   for (const m of p.milestones) {
+    if (covered.has(m.id)) continue;
     const days = new Map<string, string[]>();
     for (const mc of machines) {
       const ds = per.get(mc)!.recent.filter((r) => r.milestones_confirmed.includes(m.id)).map((r) => dayOf(r.started_at)).filter(Boolean);
@@ -279,20 +308,25 @@ function lastMoved(p: Project, per: Map<string, ProjectEvidence>): ProjectProgre
 /** Merge every computer's evidence with the projects. A project's cost is null unless some computer knows it. */
 export function buildLedger(evidence: Evidence[], projects: Project[], today: string, cfg: LedgerConfig): Ledger {
   const sorted = [...evidence].sort((a, b) => cmp(a.machine, b.machine));
-  const machines = sorted.map((e) => {
-    const gap = gapDays(dayOf(e.generated_at), today);
-    return { machine: e.machine, source: e.source, generated_at: e.generated_at, stale: gap === null || gap > cfg.drift_days };
-  });
+  const reported = new Set(sorted.map((e) => e.machine));
+  const silent = [...new Set(cfg.machines ?? [])].filter((m) => !reported.has(m));
+  const machines: Ledger["machines"] = [
+    ...sorted.map((e) => {
+      const gap = gapDays(dayOf(e.generated_at), today);
+      return { machine: e.machine, source: e.source, generated_at: e.generated_at, stale: gap === null || gap > cfg.drift_days, reporting: true };
+    }),
+    ...silent.map((m) => ({ machine: m, source: "not tracked", generated_at: null, stale: false, reporting: false })),
+  ].sort((a, b) => cmp(a.machine, b.machine));
   const tracked = sorted.filter((e) => e.source === "agentsview");
-  const untracked = sorted.length - tracked.length;
+  const untracked = sorted.length - tracked.length + silent.length;
   const out: ProjectProgress[] = [];
   for (const p of projects) {
     const per = new Map<string, ProjectEvidence>();
     for (const e of tracked) per.set(e.machine, e.per_project.find((x) => x.slug === p.slug) ?? emptyProject(p.slug));
     const evidence_by_machine: ProjectProgress["evidence_by_machine"] = {};
-    for (const e of sorted) {
-      const pe = per.get(e.machine);
-      evidence_by_machine[e.machine] = { sessions: pe?.sessions ?? 0, last_activity: pe?.last_activity ?? null, source: e.source };
+    for (const m of machines) {
+      const pe = per.get(m.machine);
+      evidence_by_machine[m.machine] = { sessions: pe?.sessions ?? 0, last_activity: pe?.last_activity ?? null, source: m.source };
     }
     const known = [...per.values()].filter((pe) => pe.cost_microdollars !== null);
     const cost = known.length ? known.reduce((a, pe) => a + pe.cost_microdollars!, 0) : null;
@@ -301,7 +335,9 @@ export function buildLedger(evidence: Evidence[], projects: Project[], today: st
       (known.some((pe) => pe.cost_partial) || [...per.values()].some((pe) => pe.sessions > 0 && pe.cost_microdollars === null) || untracked > 0);
 
     const rows = [...per].flatMap(([m, pe]) => evidenceRows(m, pe));
-    const flags = [...computeFlags(p, rows, today, cfg).map((flag) => ({ flag, date: "" })), ...machineParallel(p, per, cfg)];
+    const own = computeFlags(p, rows, today, cfg);
+    const covered = new Set(p.milestones.filter((m) => own.some((f) => f.kind === "parallel_work" && f.detail.includes(` on ${m.id} `))).map((m) => m.id));
+    const flags = [...own.map((flag) => ({ flag, date: "" })), ...machineParallel(p, per, cfg, covered)];
     // computeFlags is already newest first; machine flags are placed by their newest date, ties after.
     const merged = flags.filter((f) => f.date === "").map((f) => f.flag);
     for (const f of flags.filter((x) => x.date !== "").sort((a, b) => cmp(b.date, a.date))) merged.push(f.flag);

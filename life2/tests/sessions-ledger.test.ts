@@ -45,7 +45,8 @@ function row(id: string, cwd: string | null, over: Partial<SessionRow> = {}): Se
   };
 }
 const ok = (rows: SessionRow[]): SourceResult => ({ status: "ok", rows, schema_version: 6, fetched_at: "2026-11-28T12:00:00Z" });
-const notTracked: SourceResult = { status: "not tracked", reason: "agentsview binary not found or not runnable", since: "2026-11-28T09:00:00.000Z" };
+const notTracked: SourceResult = { status: "not tracked", code: "binary-missing", reason: "agentsview binary not found or not runnable", since: "2026-11-28T09:00:00.000Z" };
+const LEAKY = "agentsview export failed (exit 3): cannot open /Users/a/.agentsview/sessions.db via http://127.0.0.1:8080/api";
 const per = (e: Evidence, slug: string) => e.per_project.find((p) => p.slug === slug)!;
 
 describe("buildEvidence", () => {
@@ -78,7 +79,7 @@ describe("buildEvidence", () => {
   test("not tracked gives every project cost null, no sessions and the reason", () => {
     const e = buildEvidence("mac", notTracked, PROJECTS, TODAY, CFG);
     expect(e.source).toBe("not tracked");
-    expect(e.source_reason).toBe(notTracked.status === "not tracked" ? notTracked.reason : "");
+    expect(e.source_reason).toBe("binary-missing");
     expect(e.since).toBe("2026-11-28T09:00:00.000Z");
     expect(e.per_project.map((p) => p.slug)).toEqual(["alpha", "beta"]);
     for (const p of e.per_project) {
@@ -88,8 +89,12 @@ describe("buildEvidence", () => {
     }
   });
   test("an error source is recorded as error", () => {
-    const e = buildEvidence("mac", { status: "error", reason: "bad export" }, PROJECTS, TODAY, CFG);
-    expect([e.source, e.source_reason]).toEqual(["error", "bad export"]);
+    const e = buildEvidence("mac", { status: "error", code: "bad-export", reason: "bad export" }, PROJECTS, TODAY, CFG);
+    expect([e.source, e.source_reason]).toEqual(["error", "bad-export"]);
+    const v = buildEvidence("mac", { status: "error", code: "version-mismatch", versions: { pinned: "0.30.0", running: "0.31.2" }, reason: "x" }, PROJECTS, TODAY, CFG);
+    expect(v.source_reason).toBe("version-mismatch: pinned 0.30.0, running 0.31.2");
+    const odd = buildEvidence("mac", { status: "error", code: "version-mismatch", versions: { pinned: "0.30.0", running: "/Users/a x" }, reason: "x" }, PROJECTS, TODAY, CFG);
+    expect(odd.source_reason).toBe("version-mismatch: pinned 0.30.0, running unknown");
   });
   test("cost is null unless a matched session has cost; one of two costing gives partial", () => {
     const none = buildEvidence("mac", ok([row("s1", "/work/alpha"), row("s2", "/work/alpha")]), PROJECTS, TODAY, CFG);
@@ -99,6 +104,16 @@ describe("buildEvidence", () => {
     expect(per(half, "alpha").cost_partial).toBe(true);
     const all = buildEvidence("mac", ok([row("s1", "/work/alpha", { cost_microdollars: 1_000_000 }), row("s2", "/work/alpha", { cost_microdollars: 500_000 })]), PROJECTS, TODAY, CFG);
     expect([per(all, "alpha").cost_microdollars, per(all, "alpha").cost_partial]).toEqual([1_500_000, false]);
+  });
+  test("a not tracked or error source keeps only a fixed reason category, never the raw text", () => {
+    const nt = buildEvidence("mac", { status: "not tracked", code: "export-failed", reason: LEAKY, since: CFG.now }, PROJECTS, TODAY, CFG);
+    const er = buildEvidence("mac", { status: "error", code: "api-unreachable", reason: LEAKY }, PROJECTS, TODAY, CFG);
+    const unknown = buildEvidence("mac", { status: "error", reason: LEAKY } as SourceResult, PROJECTS, TODAY, CFG);
+    expect([nt.source_reason, er.source_reason, unknown.source_reason]).toEqual(["export-failed", "api-unreachable", "unknown"]);
+    for (const e of [nt, er, unknown]) {
+      const json = JSON.stringify(e);
+      for (const leak of ["/Users/a", "http://", "sessions.db", "cannot open", "exit 3"]) expect(json).not.toContain(leak);
+    }
   });
   test("evidence JSON holds no title, cwd, path or message text", () => {
     const rows = [row("s1", "/work/alpha/secret-dir", { git_branch: "branch-leak", milestone_ids_seen: ["M-AA-03"] }), row("s2", "/nowhere/leak-cwd")];
@@ -146,6 +161,7 @@ describe("buildLedger: the step metric", () => {
 
 describe("buildLedger: two computers", () => {
   const mac = buildEvidence("mac", ok([row("m1", "/work/alpha", { milestone_ids_seen: ["M-AA-03"], cost_microdollars: 1_000_000 })]), PROJECTS, TODAY, CFG);
+  const UNTAGGED = [project("alpha", "/work/alpha", { history: "| 2026-11-27 | Codex | did it |\n" }), BETA];
   const pcRows = [
     row("p1", "/work/alpha", { agent: "Claude Code", started_at: "2026-11-25T09:00:00Z", ended_at: "2026-11-25T09:10:00Z", last_activity_at: "2026-11-25T09:10:00Z", milestone_ids_seen: ["M-AA-03"] }),
     row("p2", "/work/beta"),
@@ -160,18 +176,35 @@ describe("buildLedger: two computers", () => {
       mac: { sessions: 1, last_activity: "2026-11-27", source: "agentsview" },
       pc: { sessions: 1, last_activity: "2026-11-25", source: "agentsview" },
     });
-    expect(l.machines.map((m) => [m.machine, m.source, m.stale])).toEqual([["mac", "agentsview", false], ["pc", "agentsview", false]]);
+    expect(l.machines.map((m) => [m.machine, m.source, m.stale, m.reporting])).toEqual([["mac", "agentsview", false, true], ["pc", "agentsview", false, true]]);
     expect(l.unassigned + l.system).toBe(0);
   });
   test("the same step worked on both computers within parallel_days raises parallel work", () => {
-    const a = buildLedger([mac, pc], PROJECTS, TODAY, CFG).projects.find((p) => p.slug === "alpha")!;
+    const a = buildLedger([mac, pc], UNTAGGED, TODAY, CFG).projects.find((p) => p.slug === "alpha")!;
     expect(a.flags).toContainEqual({
       project: "alpha",
       kind: "parallel_work",
       detail: "Computers mac and pc both have evidence on M-AA-03 within 2 days (2026-11-25, 2026-11-27).",
     });
-    const onlyMac = buildLedger([mac], PROJECTS, TODAY, CFG).projects.find((p) => p.slug === "alpha")!;
+    const onlyMac = buildLedger([mac], UNTAGGED, TODAY, CFG).projects.find((p) => p.slug === "alpha")!;
     expect(onlyMac.flags.some((f) => f.detail.startsWith("Computers "))).toBe(false);
+  });
+  test("one fact, one flag: a step Task 8 already flags as parallel gets no second computer flag", () => {
+    // The tagged Codex row and the Claude Code sessions are already a Task 8 parallel flag on M-AA-03.
+    const a = buildLedger([mac, pc], PROJECTS, TODAY, CFG).projects.find((p) => p.slug === "alpha")!;
+    const onStep = a.flags.filter((f) => f.kind === "parallel_work" && f.detail.includes("M-AA-03"));
+    expect(onStep).toHaveLength(1);
+    expect(onStep[0]!.detail.startsWith("Computers ")).toBe(false);
+  });
+  test("a profile computer with no evidence is listed as not tracked and not reporting", () => {
+    const l = buildLedger([mac], PROJECTS, TODAY, { ...CFG, machines: ["mac", "pc"] });
+    expect(l.machines).toEqual([
+      { machine: "mac", source: "agentsview", generated_at: CFG.now, stale: false, reporting: true },
+      { machine: "pc", source: "not tracked", generated_at: null, stale: false, reporting: false },
+    ]);
+    const a = l.projects.find((p) => p.slug === "alpha")!;
+    expect(a.evidence_by_machine.pc).toEqual({ sessions: 0, last_activity: null, source: "not tracked" });
+    expect(a.cost_partial).toBe(true);
   });
   test("a computer whose evidence is older than drift_days is stale", () => {
     const oldPc = { ...pc, generated_at: "2026-11-20T08:00:00.000Z" };
@@ -211,5 +244,21 @@ describe("parseEvidence", () => {
     expect(parseEvidence(JSON.stringify(e))).toEqual(e);
     for (const bad of ["", "{", "[]", JSON.stringify({ ...e, machine: "../x" }), JSON.stringify({ ...e, source: "maybe" }), JSON.stringify({ ...e, per_project: "x" })])
       expect(parseEvidence(bad)).toBeNull();
+  });
+  test("refuses malformed recent sessions, milestone lists and free-text reasons", () => {
+    const e = buildEvidence("mac", ok([row("s1", "/work/alpha", { milestone_ids_seen: ["M-AA-03"] })]), PROJECTS, TODAY, CFG);
+    const withRecent = (r: Record<string, unknown>) => {
+      const c = structuredClone(e) as any;
+      c.per_project[0].recent[0] = { ...c.per_project[0].recent[0], ...r };
+      return JSON.stringify(c);
+    };
+    for (const bad of [{ started_at: 5 }, { duration_seconds: "x" }, { cost_microdollars: "1" }, { milestones_confirmed: [1] }, { agent: 3 }, { id: null }])
+      expect(parseEvidence(withRecent(bad))).toBeNull();
+    const seen = structuredClone(e) as any;
+    seen.per_project[0].milestones_seen = [{}];
+    expect(parseEvidence(JSON.stringify(seen))).toBeNull();
+    const nt = buildEvidence("pc", notTracked, PROJECTS, TODAY, CFG);
+    expect(parseEvidence(JSON.stringify(nt))).toEqual(nt);
+    expect(parseEvidence(JSON.stringify({ ...nt, source_reason: "cannot open /Users/a/db" }))).toBeNull();
   });
 });

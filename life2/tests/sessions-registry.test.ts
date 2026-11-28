@@ -43,7 +43,7 @@ function row(id: string, cwd: string, over: Partial<SessionRow> = {}): SessionRo
   };
 }
 const ok = (rows: SessionRow[]): SourceResult => ({ status: "ok", rows, schema_version: 6, fetched_at: CFG.now });
-const notTracked: SourceResult = { status: "not tracked", reason: "agentsview export returned no sessions", since: CFG.now };
+const notTracked: SourceResult = { status: "not tracked", code: "no-rows", reason: "agentsview export returned no sessions", since: CFG.now };
 
 const ALPHA = project("alpha", { repo: "https://github.com/OWNER/alpha" });
 const BETA = project("beta", { ladder: "| ID | Stage |\n|---|---|\n| M-AA-01 | Build |\n", status: "paused" });
@@ -86,6 +86,9 @@ describe("renderRegistry follows Pulse's Projects tab contract", () => {
     const empty = project("empty", { ladder: "| ID | Stage | Milestone | Done when | Status | Date |\n|---|---|---|---|---|---|\n" });
     const none = parseProjects(renderRegistry(buildLedger([ev], [empty], TODAY, CFG), [empty]))[0]!;
     expect(none.stack.startsWith("Steps: no ladder · ")).toBe(true);
+    const dropped = project("dropped", { ladder: "| ID | Stage | Milestone | Done when | Status | Date |\n|---|---|---|---|---|---|\n| M-AA-01 | Build | A | a | dropped | 2026-10-01 |\n" });
+    const allDropped = parseProjects(renderRegistry(buildLedger([ev], [dropped], TODAY, CFG), [dropped]))[0]!;
+    expect(allDropped.stack.startsWith("Steps: all dropped · ")).toBe(true);
     expect(md).not.toContain("0/0");
     expect(md).not.toContain("0%");
   });
@@ -104,6 +107,12 @@ describe("renderRegistry follows Pulse's Projects tab contract", () => {
     expect(a.stack).toContain("pc last reported 2026-11-20");
     expect(a.stack).not.toContain("Flags:");
     expect(by("Alpha").stack).not.toContain("last reported");
+  });
+  test("a profile computer that never reported is named", () => {
+    const l2 = buildLedger([ev], ALL, TODAY, { ...CFG, machines: ["mac", "pc"] });
+    const a = parseProjects(renderRegistry(l2, ALL)).find((p) => p.name === "Alpha")!;
+    expect(a.stack).toContain(" · mac not reporting · ");
+    expect(a.stack).not.toContain("pc not reporting");
   });
   test("flags are named in plain words", () => {
     const mac = buildEvidence("mac", ok([row("m1", "/work/alpha", { agent: "Claude Code", milestone_ids_seen: ["M-AA-03"] })]), ALL, TODAY, CFG);

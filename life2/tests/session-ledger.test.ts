@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseProjects } from "../../LifeOS/install/LIFEOS/PULSE/modules/projects.ts";
@@ -108,7 +108,18 @@ describe("SessionLedger evidence", () => {
     const r = await run(["evidence", "--machine", "pc", "--apply", ...common()]);
     expect(r.code).toBe(0);
     expect(readdirSync(evDir())).toEqual(["pc.json"]);
-    expect(JSON.parse(readFileSync(join(evDir(), "pc.json"), "utf8")).source).toBe("not tracked");
+    const ev = JSON.parse(readFileSync(join(evDir(), "pc.json"), "utf8"));
+    expect([ev.source, ev.source_reason]).toEqual(["not tracked", "binary-missing"]);
+  });
+  test("the raw reason goes only to the local log, on apply", async () => {
+    const dry = await run(["evidence", "--machine", "pc", ...common()]);
+    expect(dry.out).not.toContain("not found or not runnable");
+    expect(existsSync(join(user, "STATE"))).toBe(false);
+    await run(["evidence", "--machine", "pc", "--apply", ...common()]);
+    expect(readFileSync(join(evDir(), "pc.json"), "utf8")).not.toContain("not runnable");
+    const log = readFileSync(join(user, "STATE", "life2-sessions.log"), "utf8");
+    expect(log.trim().split("\n")).toHaveLength(1);
+    expect(log).toContain("evidence pc: binary-missing: agentsview binary not found or not runnable");
   });
   test("a machine not in the profile, or not a plain name, is refused", async () => {
     for (const m of ["laptop", "../x", "a/b"]) {
@@ -137,7 +148,7 @@ describe("SessionLedger build", () => {
     expect(r.code).toBe(0);
     const out = JSON.parse(r.out);
     expect(out.apply).toBe(false);
-    expect(out.ledger.machines.map((m: { machine: string }) => m.machine)).toEqual(["mac"]);
+    expect(out.ledger.machines.map((m: { machine: string; reporting: boolean }) => [m.machine, m.reporting])).toEqual([["mac", true], ["pc", false]]);
     expect(out.writes).toContainEqual({ path: "PROJECTS.md", action: "create" });
     expect(out.warnings).toEqual([]);
     expect(existsSync(join(user, "PROJECTS.md"))).toBe(false);
@@ -181,6 +192,42 @@ describe("SessionLedger build", () => {
     expect(out.writes).toContainEqual({ path: "PROJECTS.md", action: "skip-edited" });
     expect(out.warnings.some((w: string) => w.includes("PROJECTS.md") && w.includes("edited"))).toBe(true);
     expect(readFileSync(join(user, "PROJECTS.md"), "utf8")).toBe("# my own table\n");
+  });
+  test("a generated PROJECTS_RETIRED.md whose last project came back is emptied; a hand-edited one is reported", async () => {
+    addProject("old", PROJECT("/Users/a/code/old", "archived").replace("# Alpha", "# Old"));
+    await run(["build", "--apply", ...common()]);
+    writeFileSync(join(projDir("old"), "PROJECT.md"), PROJECT("/Users/a/code/old").replace("# Alpha", "# Old"));
+    const out = JSON.parse((await run(["build", "--apply", ...common()])).out);
+    expect(out.writes).toContainEqual({ path: "PROJECTS_RETIRED.md", action: "update" });
+    const retired = readFileSync(join(user, "PROJECTS_RETIRED.md"), "utf8");
+    expect(retired).toContain("| Project | Path | URL | Deploy | Progress |");
+    expect(parseProjects(retired)).toEqual([]);
+    writeFileSync(join(user, "PROJECTS_RETIRED.md"), "# mine\n");
+    const again = JSON.parse((await run(["build", "--apply", ...common()])).out);
+    expect(again.writes).toContainEqual({ path: "PROJECTS_RETIRED.md", action: "skip-edited" });
+    expect(readFileSync(join(user, "PROJECTS_RETIRED.md"), "utf8")).toBe("# mine\n");
+  });
+  test("a PROJECTS_RETIRED.md this tool never wrote is left alone when nothing is retired", async () => {
+    writeFileSync(join(user, "PROJECTS_RETIRED.md"), "---\nprovenance: template\n---\n# Retired\n");
+    const out = JSON.parse((await run(["build", "--apply", ...common()])).out);
+    expect(out.writes.map((w: { path: string }) => w.path)).not.toContain("PROJECTS_RETIRED.md");
+    expect(readFileSync(join(user, "PROJECTS_RETIRED.md"), "utf8")).toContain("provenance: template");
+  });
+  test("a build held by another build waits, then skips with a log line and exit 0; a stale lock is taken over", async () => {
+    mkdirSync(join(user, "STATE"), { recursive: true });
+    const lock = join(user, "STATE", ".life2-build.lock");
+    writeFileSync(lock, "other");
+    const r = await run(["build", "--apply", ...common()], { LIFE2_LOCK_WAIT_MS: "50" });
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.out)).toMatchObject({ apply: true, ok: true, skipped: "locked" });
+    expect(existsSync(join(user, "PROJECTS.md"))).toBe(false);
+    expect(readFileSync(join(user, "STATE", "life2-sessions.log"), "utf8")).toContain("build skipped");
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(lock, old, old);
+    const s = await run(["build", "--apply", ...common()], { LIFE2_LOCK_WAIT_MS: "50" });
+    expect(s.code).toBe(0);
+    expect(existsSync(join(user, "PROJECTS.md"))).toBe(true);
+    expect(existsSync(lock)).toBe(false);
   });
   test("archived projects go to PROJECTS_RETIRED.md", async () => {
     addProject("old", PROJECT("/Users/a/code/old", "archived").replace("# Alpha", "# Old"));
@@ -301,7 +348,8 @@ describe("SessionLedger brief", () => {
   });
   test("without evidence recent work is not tracked", async () => {
     const r = await run(["brief", "alpha", ...common()]);
-    expect(r.out).toContain("RECENT WORK (14 days, all tools)\n  not tracked");
+    expect(r.out).toContain("RECENT WORK (14 days, all tools)\n  mac: not tracked\n  pc: not tracked");
+    expect(r.out).toContain("state file VAULT/40_PROJECTS/alpha/PROJECT.md");
   });
   test("an unknown slug is an error", async () => {
     const r = await run(["brief", "nope", ...common()]);
@@ -339,7 +387,10 @@ describe("installed layout and the SessionEnd hook", () => {
     expect(readdirSync(evDir())).toEqual(["mac.json"]);
     expect(existsSync(join(user, "STATE", "life2-ledger.json"))).toBe(true);
     expect(existsSync(join(user, "PROJECTS.md"))).toBe(true);
-    expect(existsSync(join(user, "STATE", "life2-sessions.log"))).toBe(false);
+    // agentsview is absent in the test, so the only log line is the local reason for "not tracked".
+    const log = readFileSync(join(user, "STATE", "life2-sessions.log"), "utf8").trim().split("\n");
+    expect(log).toHaveLength(1);
+    expect(log[0]).toContain("evidence mac: binary-missing");
   });
   test("the repo-layout hook takes the machine from LIFE2_MACHINE", () => {
     expect(hook(join(REPO, "hooks", "SessionReceipt.hook.ts"), env({ LIFE2_MACHINE: "pc" })).exitCode).toBe(0);

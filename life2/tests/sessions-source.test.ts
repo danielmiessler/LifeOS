@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   ApiHttpError,
   checkEgress,
@@ -228,7 +228,7 @@ describe("readSessions", () => {
   test("no pin option: not tracked with the not-pinned reason, nothing fetched", async () => {
     const api = goodApi();
     const r = await readSessions({ bin: "x", url, exportText, api, configText: "" });
-    expect(r).toMatchObject({ status: "not tracked", reason: "agentsview version not pinned; run ApplyProfile doctor" });
+    expect(r).toMatchObject({ status: "not tracked", code: "version-not-pinned", reason: "agentsview version not pinned; run ApplyProfile doctor" });
     expect(api.calls).toEqual([]);
   });
 
@@ -248,19 +248,19 @@ describe("readSessions", () => {
 
   test("missing binary: not tracked with since", async () => {
     const r = await readSessions({ bin: "/nonexistent/agentsview-xyz", url, api: goodApi(), configText: "", pin: PIN });
-    expect(r.status).toBe("not tracked");
+    expect(r).toMatchObject({ status: "not tracked", code: "binary-missing" });
     if (r.status === "not tracked") expect(Date.parse(r.since)).not.toBeNaN();
   });
 
   test("unreachable url: not tracked (default fetch)", async () => {
     const r = await readSessions({ bin: "x", url: "http://127.0.0.1:1", exportText, configText: "", pin: PIN });
-    expect(r.status).toBe("not tracked");
+    expect(r).toMatchObject({ status: "not tracked", code: "api-unreachable" });
   });
 
   test("api failure: not tracked", async () => {
     const api = { get: async () => { throw new Error("ECONNREFUSED"); } };
     const r = await readSessions({ bin: "x", url, exportText, api, configText: "", pin: PIN });
-    expect(r.status).toBe("not tracked");
+    expect(r).toMatchObject({ status: "not tracked", code: "api-unreachable" });
   });
 
   test("non-2xx during enrich: not tracked, names path and status", async () => {
@@ -272,14 +272,14 @@ describe("readSessions", () => {
       },
     };
     const r = await readSessions({ bin: "x", url, exportText, api, configText: "", pin: PIN });
-    expect(r).toMatchObject({ status: "not tracked" });
+    expect(r).toMatchObject({ status: "not tracked", code: "api-request-failed" });
     if (r.status === "not tracked") expect(r.reason).toBe("agentsview API request failed: /api/v1/sessions/alpha-1/tool-calls returned 404");
   });
 
   test("egress on: error, and no session detail was fetched", async () => {
     const api = fakeApi();
     const r = await readSessions({ bin: "x", url, exportText, api, configText: '[pg]\nurl = "postgres://u@h/db"\n', pin: PIN });
-    expect(r.status).toBe("error");
+    expect(r).toMatchObject({ status: "error", code: "egress-enabled" });
     if (r.status === "error") expect(r.reason).toMatch(/PostgreSQL/);
     expect(api.calls.filter((c) => c.includes("/sessions/"))).toEqual([]);
   });
@@ -287,14 +287,23 @@ describe("readSessions", () => {
   test("zero rows: not tracked with the fixed reason", async () => {
     const meta = exportText.trim().split("\n")[0]!;
     const r = await readSessions({ bin: "x", url, exportText: meta, api: goodApi(), configText: "", pin: PIN });
-    expect(r).toMatchObject({ status: "not tracked", reason: "agentsview export returned no sessions" });
+    expect(r).toMatchObject({ status: "not tracked", code: "no-rows", reason: "agentsview export returned no sessions" });
   });
 
   test("bad export schema: error", async () => {
     const r = await readSessions({ bin: "x", url, exportText: exportText.replace('"schema_version": 6', '"schema_version": 99'), api: goodApi(), configText: "", pin: PIN });
-    expect(r.status).toBe("error");
+    expect(r).toMatchObject({ status: "error", code: "bad-export" });
     if (r.status === "error") expect(r.reason).toMatch(/99/);
   });
+});
+
+test("a failing export binary is export-failed", async () => {
+  const bin = join(mkdtempSync(join(tmpdir(), "av-bin-")), "agentsview");
+  writeFileSync(bin, "#!/bin/sh\necho 'cannot open /Users/a/.agentsview/db' >&2\nexit 3\n");
+  chmodSync(bin, 0o755);
+  const r = await readSessions({ bin, url: "http://127.0.0.1:1", configText: "", pin: { configured: "0.30.0", pinFile: "/nonexistent" } });
+  expect(r).toMatchObject({ status: "not tracked", code: "export-failed" });
+  rmSync(dirname(bin), { recursive: true, force: true });
 });
 
 describe("agentsview version pin", () => {
@@ -328,6 +337,7 @@ describe("agentsview version pin", () => {
     const api = withVersion("0.31.2");
     const r = await readSessions({ bin: "x", url, exportText, api, configText: "", pin: { configured: "0.30.0", pinFile: pinFile() } });
     expect(r.status).toBe("error");
+    expect(r).toMatchObject({ code: "version-mismatch", versions: { pinned: "0.30.0", running: "0.31.2" } });
     if (r.status === "error") {
       expect(r.reason).toContain("0.30.0");
       expect(r.reason).toContain("0.31.2");
@@ -357,7 +367,7 @@ describe("agentsview version pin", () => {
     const r = await readSessions({ bin: "x", url, exportText, api: withVersion("0.30.0"), configText: "", pin: { configured: "detect", pinFile: pinFile() } });
     expect(r.status).toBe("not tracked");
     const r2 = await readSessions({ bin: "x", url, exportText, api: withVersion(undefined), configText: "", pin: { configured: "0.30.0", pinFile: pinFile() } });
-    expect(r2.status).toBe("not tracked");
+    expect(r2).toMatchObject({ status: "not tracked", code: "version-unknown" });
   });
 });
 

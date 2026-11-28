@@ -29,7 +29,12 @@ describe("renderBrief matches the reference brief", () => {
   test("the golden covers every fixture project", () => expect(Object.keys(GOLDEN.projects).sort()).toEqual(slugs));
   test("the neutral start marker is the one in use", () => expect(BRIEF_START).toBe(GOLDEN.start));
   for (const p of projects)
-    test(p.slug, () => expect(renderBrief(p, ledger, evidence, TODAY, 14)).toBe(GOLDEN.projects[p.slug]!.brief));
+    test(p.slug, () => {
+      // Life2 names the state file from the USER root, so the vault prefix leads the reference's path.
+      const want = GOLDEN.projects[p.slug]!.brief.replace(" · state file 40_PROJECTS/", " · state file VAULT/40_PROJECTS/");
+      expect(renderBrief(p, ledger, evidence, TODAY, 14)).toBe(want);
+      expect(renderBrief(p, ledger, evidence, TODAY, 14, "MINE")).toContain(" · state file MINE/40_PROJECTS/" + p.slug + "/PROJECT.md");
+    });
 });
 
 describe("renderBrief across computers", () => {
@@ -42,11 +47,16 @@ describe("renderBrief across computers", () => {
   });
   test("recent work shows per-computer counts and never a title", () => {
     const mac = buildEvidence("mac", { status: "ok", rows: [row("a", "Claude Code"), row("b", "Codex"), row("c", "Codex")], schema_version: 6, fetched_at: CFG.now }, projects, TODAY, CFG);
-    const pc = buildEvidence("pc", { status: "not tracked", reason: "x", since: CFG.now }, projects, TODAY, CFG);
+    const pc = buildEvidence("pc", { status: "not tracked", code: "no-rows", reason: "x", since: CFG.now }, projects, TODAY, CFG);
     const l = buildLedger([mac, pc], projects, TODAY, CFG);
     const text = renderBrief(p, l, [mac, pc], TODAY, 14);
     expect(text).toContain("RECENT WORK (14 days, all tools)\n  mac: 3 sessions (Codex 2, Claude Code 1)\n  pc: not tracked\n");
     expect(text).not.toContain("TITLE-LEAK");
+  });
+  test("a profile computer with no evidence file is not tracked in recent work", () => {
+    const mac = buildEvidence("mac", { status: "ok", rows: [], schema_version: 6, fetched_at: CFG.now }, projects, TODAY, CFG);
+    const l = buildLedger([mac], projects, TODAY, { ...CFG, machines: ["mac", "pc"] });
+    expect(renderBrief(p, l, [mac], TODAY, 14)).toContain("RECENT WORK (14 days, all tools)\n  mac: 0 sessions\n  pc: not tracked\n");
   });
   test("no evidence at all is not tracked, never none", () => {
     const text = renderBrief(p, buildLedger([], projects, TODAY, CFG), [], TODAY, 14);

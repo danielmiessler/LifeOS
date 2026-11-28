@@ -38,10 +38,11 @@ function money(micro: number): string {
   return `$${(micro / 1_000_000).toFixed(2)}`;
 }
 
-/** The description cell: Steps · Now · Next · Last moved · Flags · Cost · stale computers · Work. */
+/** The description cell: Steps · Now · Next · Last moved · Flags · Cost · silent or stale computers · Work. */
 export function metricLine(pp: ProjectProgress, project: Project, l: Ledger): string {
   const parts: string[] = [];
   if (project.ladder_state === "ok" && pp.steps_total > 0) parts.push(`Steps ${pp.steps_done}/${pp.steps_total}`);
+  else if (project.ladder_state === "ok" && pp.steps_dropped > 0) parts.push("Steps: all dropped");
   else if (project.ladder_state === "ok" || project.ladder_state === "none") parts.push("Steps: no ladder");
   else parts.push("Steps: ladder needs [FILL-IN]");
   if (pp.current_step) parts.push(`Now: ${step(pp.current_step)}`);
@@ -51,7 +52,10 @@ export function metricLine(pp: ProjectProgress, project: Project, l: Ledger): st
   const kinds = [...new Set(pp.flags.map((f) => FLAG_WORDS[f.kind] ?? f.kind))];
   if (kinds.length) parts.push(`Flags: ${kinds.join(", ")}`);
   parts.push(pp.cost_microdollars === null ? "Cost: not tracked" : `Cost: ${money(pp.cost_microdollars)}${pp.cost_partial ? " (partial)" : ""}`);
-  for (const m of l.machines) if (m.stale) parts.push(`${m.machine} last reported ${dayOf(m.generated_at) || "at an unknown date"}`);
+  for (const m of l.machines) {
+    if (!m.reporting) parts.push(`${m.machine} not reporting`);
+    else if (m.stale) parts.push(`${m.machine} last reported ${dayOf(m.generated_at) || "at an unknown date"}`);
+  }
   if (project.work_paths[0]) parts.push(`Work: ${project.work_paths[0]}`);
   return parts.join(" · ");
 }
@@ -77,8 +81,12 @@ export function renderRegistry(l: Ledger, projects: Project[], opts: { prefix?: 
   return table("Projects", ordered, l, opts.prefix ?? DEFAULT_VAULT_PREFIX);
 }
 
-/** USER/PROJECTS_RETIRED.md in the same table, or null when no project is retired (the file is then left alone). */
-export function renderRetired(l: Ledger, projects: Project[], opts: { prefix?: string } = {}): string | null {
+/**
+ * USER/PROJECTS_RETIRED.md in the same table. With no retired project it is null (a file this tool never wrote is
+ * left alone), or, with `empty: true`, the header-only table that replaces a stale generated copy.
+ */
+export function renderRetired(l: Ledger, projects: Project[], opts: { prefix?: string; empty?: boolean } = {}): string | null {
   const retired = projects.filter(isRetired);
-  return retired.length ? table("Retired projects", retired, l, opts.prefix ?? DEFAULT_VAULT_PREFIX) : null;
+  if (!retired.length && !opts.empty) return null;
+  return table("Retired projects", retired, l, opts.prefix ?? DEFAULT_VAULT_PREFIX);
 }

@@ -13,7 +13,22 @@
 //   receipt   is the only writer of a PROJECT.md (three edits, hash checked).
 // Files are written atomically and only under the user root. Runs from the repository (life2/tools) and from the
 // installed copy (hooks/life2/tools): it imports only ../lib and ../sessions, which sit beside tools/ in both layouts.
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { loadProfile, type Profile } from "../lib/profile.ts";
@@ -32,6 +47,11 @@ export const EVIDENCE_DIR = "STATE/life2-evidence";
 export const LEDGER_REL = "STATE/life2-ledger.json";
 export const REGISTRY_REL = "PROJECTS.md";
 export const RETIRED_REL = "PROJECTS_RETIRED.md";
+export const LOG_REL = "STATE/life2-sessions.log";
+export const LOCK_REL = "STATE/.life2-build.lock";
+/** A lock older than this is from a build that died; it is taken over. */
+const LOCK_STALE_MS = 60_000;
+const LOCK_WAIT_MS = 5_000;
 
 export interface IO {
   out: (s: string) => void;
@@ -107,6 +127,60 @@ function writeUnder(userRoot: string, rel: string, content: string): string {
   return target;
 }
 
+/** The real STATE folder under the user root, created if needed; refuses a link. */
+function stateDir(userRoot: string): string {
+  if (!existsSync(userRoot) || !statSync(userRoot).isDirectory()) throw new Error(`user root not found: ${userRoot}`);
+  const dir = join(realpathSync(userRoot), "STATE");
+  mkdirSync(dir, { recursive: true });
+  if (realpathSync(dir) !== dir) throw new Error("refusing to write through a link: STATE");
+  return dir;
+}
+
+/** One line in the local log (never synced content: it stays in this USER tree's STATE, like the hook's lines). */
+export function logLine(userRoot: string, message: string): void {
+  try {
+    appendFileSync(join(stateDir(userRoot), "life2-sessions.log"), `${new Date().toISOString()} ${message.replace(/\s+/g, " ").slice(0, 300)}\n`);
+  } catch {
+    // best effort
+  }
+}
+
+/**
+ * An exclusive build lock (O_EXCL file in STATE). Waits up to LIFE2_LOCK_WAIT_MS (default 5 s); a lock older than
+ * 60 s is taken over. Returns a release function, or null when another build still holds it.
+ */
+function takeLock(userRoot: string): (() => void) | null {
+  const path = join(stateDir(userRoot), ".life2-build.lock");
+  const wait = Number(process.env.LIFE2_LOCK_WAIT_MS ?? LOCK_WAIT_MS);
+  const until = Date.now() + (Number.isFinite(wait) && wait >= 0 ? wait : LOCK_WAIT_MS);
+  for (;;) {
+    try {
+      const fd = openSync(path, "wx", 0o644);
+      writeSync(fd, `${process.pid} ${new Date().toISOString()}\n`);
+      closeSync(fd);
+      return () => {
+        try {
+          unlinkSync(path);
+        } catch {
+          // already gone
+        }
+      };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+    try {
+      if (Date.now() - lstatSync(path).mtimeMs > LOCK_STALE_MS) {
+        unlinkSync(path);
+        continue;
+      }
+    } catch {
+      continue; // released between the two calls
+    }
+    if (Date.now() >= until) return null;
+    Bun.sleepSync(100);
+  }
+}
+
 function readText(path: string): string | null {
   try {
     return lstatSync(path).isFile() ? readFileSync(path, "utf8") : null;
@@ -135,6 +209,7 @@ function ledgerConfig(profile: Profile, userRoot: string, now: Date): LedgerConf
     recent_days: s.brief_recent_days,
     now: now.toISOString(),
     match: matchOptions(userRoot, vaultPrefix(profile)),
+    machines: Object.keys(profile.machines),
   };
 }
 
@@ -153,6 +228,11 @@ export interface EvidenceOptions {
 
 /** This computer's evidence: agentsview sessions matched to the projects, content dropped. */
 export async function collectEvidence(o: EvidenceOptions): Promise<Evidence> {
+  return (await collect(o)).evidence;
+}
+
+/** The evidence, plus the source's raw reason (for the local log only) when it was not ok. */
+async function collect(o: EvidenceOptions): Promise<{ evidence: Evidence; detail: string | null }> {
   const now = o.now ?? new Date();
   const projects = loadProjects(o.userRoot, vaultPrefix(o.profile));
   const src = await readSessions({
@@ -164,7 +244,8 @@ export async function collectEvidence(o: EvidenceOptions): Promise<Evidence> {
     configText: o.configText,
     pin: { configured: o.profile.sessions.agentsview_version, pinFile: pinFileFor(o.userRoot) },
   });
-  return buildEvidence(o.machine, src, projects, now.toISOString().slice(0, 10), ledgerConfig(o.profile, o.userRoot, now));
+  const evidence = buildEvidence(o.machine, src, projects, now.toISOString().slice(0, 10), ledgerConfig(o.profile, o.userRoot, now));
+  return { evidence, detail: src.status === "ok" ? null : src.reason };
 }
 
 /** Every computer's evidence file. Unreadable or misnamed files are skipped with a warning. */
@@ -218,7 +299,10 @@ export function planBuild(userRoot: string, profile: Profile, now: Date = new Da
   const ledger = buildLedger(evidence, projects, now.toISOString().slice(0, 10), ledgerConfig(profile, userRoot, now));
   const manifest = readManifest(userRoot);
   const wanted: { rel: string; content: string }[] = [{ rel: REGISTRY_REL, content: renderRegistry(ledger, projects, { prefix }) }];
-  const retired = renderRetired(ledger, projects, { prefix });
+  // With nothing retired, a retired file this tool generated is emptied (its rows would show twice in Pulse);
+  // one it never wrote is left alone.
+  const ours = manifest.files[RETIRED_REL] !== undefined && readText(join(userRoot, RETIRED_REL)) !== null;
+  const retired = renderRetired(ledger, projects, { prefix, empty: ours });
   if (retired !== null) wanted.push({ rel: RETIRED_REL, content: retired });
   const files = wanted.map((f) => ({ ...f, action: planWrite(readText(join(userRoot, f.rel)), f.content, manifest.files[f.rel] ?? null) }));
   for (const f of files)
@@ -270,13 +354,14 @@ async function cmdEvidence(argv: string[], io: IO): Promise<number> {
   if (!Object.hasOwn(profile.machines, machine)) throw new Error(`machine ${machine} is not in the profile`);
   const input = f.values["--input"] ? readFileSync(f.values["--input"], "utf8") : undefined;
   if (f.on.has("--apply")) assertWritable(userRoot);
-  const evidence = await collectEvidence({ userRoot, profile, machine, input });
+  const { evidence, detail } = await collect({ userRoot, profile, machine, input });
   const path = `${EVIDENCE_DIR}/${machine}.json`;
   if (!f.on.has("--apply")) {
     io.out(JSON.stringify({ apply: false, path, evidence }, null, 2));
     return 0;
   }
   writeUnder(userRoot, path, JSON.stringify(evidence, null, 2) + "\n");
+  if (detail !== null) logLine(userRoot, `SessionLedger: evidence ${machine}: ${evidence.source_reason}: ${detail}`);
   io.out(JSON.stringify({ apply: true, ok: true, path, source: evidence.source }, null, 2));
   return 0;
 }
@@ -287,6 +372,20 @@ function cmdBuild(argv: string[], io: IO): number {
   const { userRoot, profile } = context(f.values);
   const apply = f.on.has("--apply");
   if (apply) assertWritable(userRoot);
+  const release = apply ? takeLock(userRoot) : () => {};
+  if (!release) {
+    logLine(userRoot, "SessionLedger: build skipped: another build holds STATE/.life2-build.lock");
+    io.out(JSON.stringify({ apply: true, ok: true, skipped: "locked" }, null, 2));
+    return 0;
+  }
+  try {
+    return buildWith(userRoot, profile, apply, io);
+  } finally {
+    release();
+  }
+}
+
+function buildWith(userRoot: string, profile: Profile, apply: boolean, io: IO): number {
   const b = planBuild(userRoot, profile);
   const writes = [{ path: LEDGER_REL, action: "write" }, ...b.files.map((x) => ({ path: x.rel, action: x.action }))];
   if (!apply) {
@@ -347,7 +446,7 @@ function cmdBrief(argv: string[], io: IO): number {
   const ledger = buildLedger(evidence, projects, today, ledgerConfig(profile, userRoot, now));
   const prompt = nextPrompt(project, ledger);
   io.out(
-    renderBrief(project, ledger, evidence, today, profile.sessions.brief_recent_days) +
+    renderBrief(project, ledger, evidence, today, profile.sessions.brief_recent_days, vaultPrefix(profile)) +
       "\nNEXT PROMPT (copy it into the next session)\n" +
       (prompt ?? "none: no step is doing or todo in PROJECT.md"),
   );
