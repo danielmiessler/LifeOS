@@ -47,11 +47,28 @@ function put(path: string, text: string) {
 }
 
 /** Stands in for the upstream installer: creates just enough of an install for the later steps. */
-function fakeRunner(opts: { restoreSkills?: boolean; failInstallAll?: boolean; agentsview?: "up" | "down" } = {}): Runner {
+/** Upstream's core services as `Services.ts status --json` lists them in a public install (no contacts adapter). */
+const CORE_ROWS = [
+  { label: "com.lifeos.pulse", optIn: false },
+  { label: "com.lifeos.pulse-menubar", optIn: false },
+  { label: "com.lifeos.deriver", optIn: false },
+  { label: "com.lifeos.conduit", optIn: false },
+  { label: "com.lifeos.atlas", optIn: true },
+];
+const CONFIG_MD_REL = "LIFEOS/USER/CUSTOMIZATIONS/SKILLS/LifeOS/Config.md";
+const CONFIG_MD = "---\nprovenance: template\n---\n\n| Key | Value | Meaning |\n|-----|-------|---------|\n| `pulse_templates_dir` | `~/.claude/skills/LifeOS/install/USER` | where templates live |\n";
+
+function fakeRunner(
+  opts: { restoreSkills?: boolean; failInstallAll?: boolean; agentsview?: "up" | "down"; services?: "ok" | "fail"; configMd?: boolean } = {},
+): Runner {
   return (argv, stepEnv) => {
     calls.push(argv);
     envs.push(stepEnv);
     const text = argv.join(" ");
+    if (text.includes("Services.ts status --json")) {
+      if (opts.services === "fail") return { exit: 1, stdout: "", stderr: "no registry" };
+      return { exit: 0, stdout: JSON.stringify(CORE_ROWS), stderr: "" };
+    }
     if (argv[0] === "curl") {
       if (opts.agentsview === "down") return { exit: 7, stdout: "", stderr: "refused" };
       return { exit: 0, stdout: JSON.stringify({ version: "0.31.2", commit: "abc" }), stderr: "" };
@@ -66,6 +83,8 @@ function fakeRunner(opts: { restoreSkills?: boolean; failInstallAll?: boolean; a
       if (opts.failInstallAll) return { exit: 3, stdout: "", stderr: "boom" };
       mkdirSync(`${cfg}/LIFEOS/USER`, { recursive: true });
       if (!existsSync(`${cfg}/LIFEOS/LIFEOS_SYSTEM_PROMPT.md`)) put(`${cfg}/LIFEOS/LIFEOS_SYSTEM_PROMPT.md`, "# Upstream\n");
+      // Like ScaffoldUser: copies the template only when it is missing.
+      if (opts.configMd && !existsSync(`${cfg}/${CONFIG_MD_REL}`)) put(`${cfg}/${CONFIG_MD_REL}`, CONFIG_MD);
     }
     return { exit: 0, stdout: "ok", stderr: "" };
   };
@@ -226,6 +245,7 @@ describe("apply", () => {
   test("an install-all that leaves no upstream prompt fails the generated step instead of writing a bare prompt", () => {
     const noPrompt: Runner = (argv) => {
       calls.push(argv);
+      if (argv.join(" ").includes("Services.ts status --json")) return { exit: 0, stdout: JSON.stringify(CORE_ROWS), stderr: "" };
       return { exit: 0, stdout: "", stderr: "" };
     };
     const r = run("20260101-120000", true, noPrompt);
@@ -235,7 +255,7 @@ describe("apply", () => {
 
   test("every run step gets the side-by-side roots, and only place-skill gets the installer opt-outs", () => {
     run("20260101-120000", true);
-    expect(calls.map((c) => c[1].split("/").pop())).toEqual(["install.sh", "InstallAll.ts", "ActivateImports.ts", "Doctor.ts"]);
+    expect(calls.map((c) => c[1].split("/").pop())).toEqual(["install.sh", "Services.ts", "InstallAll.ts", "ActivateImports.ts", "Doctor.ts"]);
     for (const e of envs) {
       expect(e.CLAUDE_CONFIG_DIR).toBe(cfg);
       expect(e.LIFEOS_CONFIG_DIR).toBe(`${home}/life2-data`);
@@ -282,6 +302,66 @@ describe("apply", () => {
   });
 });
 
+describe("core services and the skill template tree", () => {
+  test("only offered labels reach InstallAll; the rest are not-offered; every other core service is deferred to cutover", () => {
+    const r = run("20260101-120000", true);
+    expect(r.ok).toBe(true);
+    const ia = calls.find((c) => c[1].endsWith("InstallAll.ts"))!;
+    const i = ia.indexOf("--decline-services");
+    expect(i).toBeGreaterThan(0);
+    expect(ia[i + 1].split(",")).toEqual(["com.lifeos.pulse-menubar", "com.lifeos.pulse", "com.lifeos.deriver", "com.lifeos.conduit"]);
+    expect(calls.findIndex((c) => c[1].endsWith("Services.ts"))).toBeLessThan(calls.indexOf(ia));
+    expect(r.services).toEqual({
+      core: ["com.lifeos.pulse", "com.lifeos.pulse-menubar", "com.lifeos.deriver", "com.lifeos.conduit"],
+      declined: ["com.lifeos.pulse-menubar"],
+      not_offered: ["svc.a"],
+      deferred_to_cutover: ["com.lifeos.pulse", "com.lifeos.deriver", "com.lifeos.conduit"],
+    });
+    const detail = r.steps.find((s) => s.id === "install-all")?.detail ?? "";
+    expect(detail).toContain("not-offered: svc.a");
+    expect(detail).toContain("deferred-to-cutover: com.lifeos.pulse, com.lifeos.deriver, com.lifeos.conduit");
+  });
+
+  test("a short name in the profile matches its core label", () => {
+    const r = run("20260101-120000", true, fakeRunner(), (p) => (p.install.decline_services = ["deriver"]));
+    expect(r.services?.declined).toEqual(["com.lifeos.deriver"]);
+    expect(r.services?.not_offered).toEqual([]);
+  });
+
+  test("an unreadable core service list fails install-all before InstallAll runs", () => {
+    const r = run("20260101-120000", true, fakeRunner({ services: "fail" }));
+    expect(r.ok).toBe(false);
+    const ia = r.steps.find((s) => s.id === "install-all")!;
+    expect(ia.status).toBe("failed");
+    expect(ia.detail).toContain("cannot read upstream's core services");
+    expect(calls.some((c) => c[1].endsWith("InstallAll.ts"))).toBe(false);
+    expect(r.steps.find((s) => s.id === "hook-files")?.status).toBe("not-run");
+  });
+
+  test("the dry run says the services are decided on apply and runs nothing", () => {
+    const r = run("20260101-120000", false);
+    expect(calls).toEqual([]);
+    expect(r.services).toBeNull();
+    expect(r.notes.some((n) => n.includes("deferred to cutover"))).toBe(true);
+  });
+
+  test("the scaffolded skill Config.md points at this install's templates, a rerun keeps it, a hand-owned copy is kept", () => {
+    const r = run("20260101-120000", true, fakeRunner({ configMd: true }));
+    expect(r.steps.find((s) => s.id === "generated:CUSTOMIZATIONS/SKILLS/LifeOS/Config.md")?.status).toBe("ok");
+    const text = readFileSync(`${cfg}/${CONFIG_MD_REL}`, "utf8");
+    expect(text).toContain(`| \`pulse_templates_dir\` | \`${cfg}/skills/LifeOS/install/USER\` |`);
+    expect(text).not.toContain("~/.claude");
+    const r2 = run("20260101-130000", true, fakeRunner({ configMd: true }));
+    expect(r2.steps.map((s) => s.id)).not.toContain("generated:CUSTOMIZATIONS/SKILLS/LifeOS/Config.md");
+    expect(readFileSync(`${cfg}/${CONFIG_MD_REL}`, "utf8")).toBe(text);
+    const owned = text.replace("provenance: template", "provenance: user").replace(`${cfg}/skills`, "/elsewhere");
+    writeFileSync(`${cfg}/${CONFIG_MD_REL}`, owned);
+    const r3 = run("20260101-140000", true, fakeRunner({ configMd: true }));
+    expect(r3.skipped_edited).toContain("CUSTOMIZATIONS/SKILLS/LifeOS/Config.md");
+    expect(readFileSync(`${cfg}/${CONFIG_MD_REL}`, "utf8")).toBe(owned);
+  });
+});
+
 describe("pulse modules, agentsview pin and empty records roots", () => {
   const detect = (p: Profile) => void (p.sessions.agentsview_version = "detect");
   const PIN = () => `${cfg}/LIFEOS/USER/CUSTOMIZATIONS/LIFE2/agentsview.pin.json`;
@@ -295,6 +375,7 @@ describe("pulse modules, agentsview pin and empty records roots", () => {
       "records_roots: none configured on mac",
       "VERIFY: Pulse reads ~/.claude/LIFEOS/USER/CONFIG/PULSE.user.toml; tab limits apply only after cutover",
       "agentsview pin: the version will be read from http://127.0.0.1:8080/api/v1/version on apply",
+      "core services: decline labels are matched against upstream's service list on apply; side by side, every core service is deferred to cutover",
     ]);
     expect(JSON.stringify(dry)).toContain('"notes"');
     const r = run("20260101-120000", true);
@@ -316,6 +397,24 @@ describe("pulse modules, agentsview pin and empty records roots", () => {
     const r2 = run("20260101-130000", true);
     expect(r2.steps.map((s) => s.id)).not.toContain("pulse-modules");
     expect(listing(home).filter((l) => !l.includes(".life2-backup-"))).toEqual(before.filter((l) => !l.includes(".life2-backup-")));
+  });
+
+  test("a fresh install replaces the PULSE.user.toml template install-all scaffolds, and a rerun changes no generated file", () => {
+    const shipped = readFileSync(`${REPO}/LifeOS/install/USER/CONFIG/PULSE.user.toml`, "utf8");
+    const base = fakeRunner();
+    const scaffold: Runner = (argv, e) => {
+      const out = base(argv, e);
+      if (argv.join(" ").includes("InstallAll.ts") && !existsSync(`${cfg}/LIFEOS/USER/CONFIG/PULSE.user.toml`))
+        put(`${cfg}/LIFEOS/USER/CONFIG/PULSE.user.toml`, shipped);
+      return out;
+    };
+    const r = run("20260101-120000", true, scaffold);
+    expect(r.skipped_edited).toEqual([]);
+    expect(r.steps.find((s) => s.id === "pulse-modules")?.status).toBe("ok");
+    expect(readFileSync(`${cfg}/LIFEOS/USER/CONFIG/PULSE.user.toml`, "utf8")).toContain("projects = true");
+    const r2 = run("20260101-130000", true, scaffold);
+    expect(r2.skipped_edited).toEqual([]);
+    expect(r2.steps.filter((s) => s.id.startsWith("generated:") || s.id === "rendered-manifest" || s.id === "pulse-modules")).toEqual([]);
   });
 
   test("a hand-edited PULSE.user.toml is reported skip-edited and kept", () => {

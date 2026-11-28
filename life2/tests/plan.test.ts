@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { HOOK_FILES, PULSE_NOTE, PULSE_TOML_REL, parseTomlModuleKeys, MODULES_SRC_REL as MODULES_REL, PIN_REL, parseModuleKeys, renderPulseModules, isUnder, buildPlan, buildPlanDetailed, mergeSessionEnd, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
+import { HOOK_FILES, SERVICE_COMPONENTS, SKILL_CONFIG_REL, rewriteTemplatesDir, PULSE_NOTE, PULSE_TOML_REL, parseTomlModuleKeys, MODULES_SRC_REL as MODULES_REL, PIN_REL, parseModuleKeys, renderPulseModules, isUnder, buildPlan, buildPlanDetailed, mergeSessionEnd, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
 import { ProfileError, type Machine, type Profile } from "../lib/profile.ts";
 import { planWrite, renderGenerated, sha256 } from "../lib/render.ts";
 
@@ -94,21 +94,17 @@ describe("buildPlan", () => {
     });
   });
 
-  test("install-all argv declines the five services and never names automode", () => {
+  test("install-all never names automode and leaves the decline list to apply time, with every core service deferred side by side", () => {
     const s = steps.find((x) => x.id === "install-all")!;
     if (s.kind !== "run") throw new Error("run expected");
-    expect(s.argv).toEqual([
-      "bun",
-      `${CFG}/skills/LifeOS/Tools/InstallAll.ts`,
-      "--yes",
-      "--json",
-      "--components",
-      "statusline,agents",
-      "--decline-services",
-      "svc.a,svc.b,svc.c,svc.d,com.lifeos.pulse-menubar",
-    ]);
+    expect(s.argv).toEqual(["bun", `${CFG}/skills/LifeOS/Tools/InstallAll.ts`, "--yes", "--json", "--components", "statusline,agents"]);
     expect(s.argv.join(" ")).not.toContain("automode");
     expect(s.env).toEqual({ CLAUDE_CONFIG_DIR: CFG, LIFEOS_CONFIG_DIR: DATA });
+    expect(s.services).toEqual({
+      decline: ["svc.a", "svc.b", "svc.c", "svc.d", "com.lifeos.pulse-menubar"],
+      deferCore: true,
+      probe: ["bun", `${CFG}/skills/LifeOS/install/LIFEOS/TOOLS/Services.ts`, "status", "--json"],
+    });
   });
 
   test("hooks:false adds --no-hooks", () => {
@@ -226,6 +222,23 @@ describe("buildPlan", () => {
     expect(edited.skipped_edited).toContain("CONFIG/PULSE.user.toml");
   });
 
+  test("upstream's untouched PULSE.user.toml template is replaced; a fresh install decides the pulse file after install-all", () => {
+    const shipped = readFileSync(join(import.meta.dir, "..", "..", "LifeOS/install/USER/CONFIG/PULSE.user.toml"), "utf8");
+    const user = `${CFG}/LIFEOS/USER/`;
+    const tpl = buildPlanDetailed(
+      p,
+      p.machines.mac,
+      ENV,
+      installed({ [`${user}CONFIG/PULSE.user.toml`]: shipped, [`${CFG}/skills/LifeOS/install/USER/CONFIG/PULSE.user.toml`]: shipped }),
+    );
+    expect(tpl.skipped_edited).not.toContain("CONFIG/PULSE.user.toml");
+    expect(tpl.steps.find((x) => x.id === "pulse-modules")).toMatchObject({ kind: "write" });
+    const fresh = buildPlan(p, p.machines.mac, ENV, files({}));
+    expect(fresh.find((x) => x.id === "pulse-modules")).toMatchObject({ kind: "render", target: "generated", relPath: "CONFIG/PULSE.user.toml" });
+    const ids = fresh.map((x) => x.id);
+    expect(ids.indexOf("pulse-modules")).toBeGreaterThan(ids.indexOf("settings:statusline-weather-off"));
+  });
+
   test("an unknown pulse module is a ProfileError naming it, before and after the prompt exists", () => {
     const q = profile();
     q.pulse_modules_on = ["telos", "nope"];
@@ -313,6 +326,22 @@ describe("buildPlan refusals", () => {
     const p = profile({ components: ["automode"] });
     expect(() => buildPlan(p, p.machines.mac, ENV, installed())).toThrow("automode");
   });
+
+  test("a side-by-side profile that keeps a background-service component throws, naming it", () => {
+    for (const c of ["pulse", "worksweep", "derivedsync"]) {
+      const p = profile({ components: ["statusline", c] });
+      expect(() => buildPlan(p, p.machines.mac, ENV, installed())).toThrow(`install.components.${c} installs a background service`);
+    }
+  });
+
+  test("SERVICE_COMPONENTS is upstream's documented components minus its non-launchd ones", () => {
+    const src = readFileSync(join(import.meta.dir, "..", "..", "LifeOS/install/skills/LifeOS/Tools/DeployComponents.ts"), "utf8");
+    const list = (name: string) =>
+      [...src.match(new RegExp(`export const ${name} = \\[([^\\]]*)\\]`))![1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    const nonLaunchd = list("NON_LAUNCHD_COMPONENTS");
+    expect(nonLaunchd).toContain("statusline");
+    expect([...SERVICE_COMPONENTS].sort()).toEqual(list("DOCUMENTED_OPTIONAL_COMPONENTS").filter((c) => !nonLaunchd.includes(c)).sort());
+  });
 });
 
 describe("generated files", () => {
@@ -369,6 +398,44 @@ describe("generated files", () => {
     expect(JSON.parse(step.content).files["PROJECTS.md"]).toBe("1".repeat(64));
   });
 
+  const CONFIG_MD = readFileSync(join(import.meta.dir, "..", "..", "LifeOS/install/USER", SKILL_CONFIG_REL), "utf8");
+  const TEMPLATES = `${CFG}/skills/LifeOS/install/USER`;
+
+  test("rewriteTemplatesDir changes only the pulse_templates_dir value", () => {
+    const out = rewriteTemplatesDir(CONFIG_MD, TEMPLATES);
+    expect(CONFIG_MD).toContain("| `pulse_templates_dir` | `~/.claude/skills/LifeOS/install/USER` |");
+    expect(out).toContain(`| \`pulse_templates_dir\` | \`${TEMPLATES}\` |`);
+    const a = CONFIG_MD.split("\n");
+    const b = out.split("\n");
+    expect(b).toHaveLength(a.length);
+    expect(a.filter((l, i) => l !== b[i])).toHaveLength(1);
+    expect(out).toContain("~/Downloads/lifeos-release/LifeOS/install/USER");
+    expect(rewriteTemplatesDir("no table\n", TEMPLATES)).toBe("no table\n");
+  });
+
+  test("the skill Config.md (still a template) gets this install's template tree and is recorded", () => {
+    const r = buildPlanDetailed(p, m, ENV, installed({ [`${USER}/${SKILL_CONFIG_REL}`]: CONFIG_MD }));
+    const step = r.steps.find((s) => s.id === `generated:${SKILL_CONFIG_REL}`)!;
+    if (step.kind !== "write") throw new Error("write expected");
+    expect(step.relPath).toBe(`LIFEOS/USER/${SKILL_CONFIG_REL}`);
+    expect(step.content).toBe(rewriteTemplatesDir(CONFIG_MD, TEMPLATES));
+    expect(step.content).not.toContain("| `~/.claude/skills/LifeOS/install/USER` |");
+    const manifest = r.steps.find((s) => s.id === "rendered-manifest")!;
+    if (manifest.kind !== "write") throw new Error("write expected");
+    expect(JSON.parse(manifest.content).files[SKILL_CONFIG_REL]).toBe(sha256(step.content));
+  });
+
+  test("a Config.md already rewritten plans nothing; a hand-owned one is skip-edited; an absent one is not created", () => {
+    const done = buildPlanDetailed(p, m, ENV, installed({ [`${USER}/${SKILL_CONFIG_REL}`]: rewriteTemplatesDir(CONFIG_MD, TEMPLATES) }));
+    expect(done.steps.map((s) => s.id)).not.toContain(`generated:${SKILL_CONFIG_REL}`);
+    const owned = CONFIG_MD.replace("provenance: template", "provenance: user");
+    const edited = buildPlanDetailed(p, m, ENV, installed({ [`${USER}/${SKILL_CONFIG_REL}`]: owned }));
+    expect(edited.skipped_edited).toContain(SKILL_CONFIG_REL);
+    expect(edited.steps.map((s) => s.id)).not.toContain(`generated:${SKILL_CONFIG_REL}`);
+    const absent = buildPlanDetailed(p, m, ENV, installed());
+    expect(absent.steps.map((s) => s.id)).not.toContain(`generated:${SKILL_CONFIG_REL}`);
+  });
+
   test("an absent upstream prompt defers the generated steps in the same order", () => {
     const steps = buildPlan(p, m, ENV, files({}));
     const ids = steps.map((s) => s.id);
@@ -378,6 +445,7 @@ describe("generated files", () => {
       "generated:CUSTOMIZATIONS/LIFE2/SYSTEM_PROMPT.merged.md",
       "generated:PRINCIPAL/PRINCIPAL_IDENTITY.md",
       "generated:CONFIG/OPERATIONAL_PREFERENCES.md",
+      `generated:${SKILL_CONFIG_REL}`,
       "rendered-manifest",
     ]);
     expect(steps.find((s) => s.id === "generated:CUSTOMIZATIONS/LIFE2/zones.json")).toMatchObject({ kind: "render" });

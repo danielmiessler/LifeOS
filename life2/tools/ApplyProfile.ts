@@ -17,6 +17,7 @@ import {
   mergeZoneGuard,
   AGENTSVIEW_VERSION_PATH,
   type Env,
+  type ServicePlan,
   type Step,
 } from "../lib/plan.ts";
 import { ProfileError, expandHome, loadProfile, selectMachine, type Machine, type Profile } from "../lib/profile.ts";
@@ -42,7 +43,44 @@ export interface Report {
   skipped_edited: string[];
   /** Advisory lines: what Pulse will and will not honour, the records-roots state, the pending agentsview pin. */
   notes: string[];
+  /** The decline list InstallAll was given, as settled on apply; null in a dry run or when install-all did not get that far. */
+  services: ServiceReport | null;
   alias_hint: string;
+}
+
+export interface ServiceReport {
+  /** Core services upstream offers in this install. */
+  core: string[];
+  /** Profile decline labels that upstream offers, as core labels. */
+  declined: string[];
+  /** Profile decline labels upstream does not offer here; not passed to InstallAll. */
+  not_offered: string[];
+  /** Core services the profile did not decline, declined anyway because the install is side by side. */
+  deferred_to_cutover: string[];
+}
+
+export const SERVICES_DRY_NOTE =
+  "core services: decline labels are matched against upstream's service list on apply; side by side, every core service is deferred to cutover";
+
+/** Settles InstallAll's decline list from the probe output (`Services.ts status --json`). Throws on unreadable output. */
+export function settleServices(probeStdout: string, plan: ServicePlan): ServiceReport {
+  const rows = JSON.parse(probeStdout) as unknown;
+  if (!Array.isArray(rows)) throw new Error("not a JSON array");
+  const core = rows
+    .filter((r): r is { label: string; optIn: boolean } => typeof r?.label === "string" && r?.optIn === false)
+    .map((r) => r.label);
+  if (!core.length) throw new Error("no core services listed");
+  const short = (l: string) => l.replace(/^com\.lifeos\./, "");
+  const match = (name: string) => core.find((l) => l === name || short(l) === name);
+  const declined: string[] = [];
+  const notOffered: string[] = [];
+  for (const n of plan.decline) {
+    const l = match(n);
+    if (l === undefined) notOffered.push(n);
+    else if (!declined.includes(l)) declined.push(l);
+  }
+  const deferred = plan.deferCore ? core.filter((l) => !declined.includes(l)) : [];
+  return { core, declined, not_offered: notOffered, deferred_to_cutover: deferred };
 }
 
 export function realRunner(home: string): Runner {
@@ -90,6 +128,8 @@ export function applyProfile(opts: {
     if (doctorStep.doctor.pin) notes.push(`agentsview pin: the version will be read from ${doctorStep.doctor.pin.url} on apply`);
   }
 
+  if (!apply && plan.steps.some((s) => s.kind === "run" && s.services)) notes.push(SERVICES_DRY_NOTE);
+
   if (!apply) {
     return {
       dry_run: true,
@@ -97,9 +137,11 @@ export function applyProfile(opts: {
       steps: plan.steps.map((s) => ({ id: s.id, status: "planned" as const })),
       skipped_edited: skipped,
       notes,
+      services: null,
       alias_hint: hint,
     };
   }
+  let services: ServiceReport | null = null;
 
   const runner = opts.runner ?? realRunner(env.home);
 
@@ -213,9 +255,26 @@ export function applyProfile(opts: {
       case "marker":
         return { status: "ok" };
       case "run": {
+        let argv = step.argv;
+        let servicesLine: string | undefined;
+        if (step.services) {
+          // Fails closed: without upstream's list the side-by-side deferral cannot be applied.
+          const pr = runner(step.services.probe, step.env);
+          try {
+            if (pr.exit !== 0) throw new Error(`exit ${pr.exit}: ${tail(pr.stderr || pr.stdout, 300)}`);
+            services = settleServices(pr.stdout, step.services);
+          } catch (e) {
+            return { status: "failed", detail: `cannot read upstream's core services: ${(e as Error).message}` };
+          }
+          const all = [...services.declined, ...services.deferred_to_cutover];
+          if (all.length) argv = [...argv, "--decline-services", all.join(",")];
+          servicesLine =
+            `declined: ${services.declined.join(", ") || "none"}; not-offered: ${services.not_offered.join(", ") || "none"}; ` +
+            `deferred-to-cutover: ${services.deferred_to_cutover.join(", ") || "none"}`;
+        }
         let base: { status: StepReport["status"]; detail?: string };
         try {
-          const r = runner(step.argv, step.env);
+          const r = runner(argv, step.env);
           const out = tail(r.stdout + (r.stderr ? "\n" + r.stderr : ""), step.advisory ? 4000 : 600);
           base =
             r.exit !== 0
@@ -225,6 +284,7 @@ export function applyProfile(opts: {
           if (!step.advisory) throw e;
           base = { status: "advisory-failed", detail: (e as Error).message };
         }
+        if (servicesLine) base = { status: base.status, detail: [servicesLine, base.detail].filter(Boolean).join("\n") };
         if (!step.doctor) return base;
         const notes = [...step.doctor.notes];
         const pin = step.doctor.pin;
@@ -299,6 +359,7 @@ export function applyProfile(opts: {
           if (prompt === null) return { status: "failed", detail: "upstream system prompt not found after install-all" };
           const g = generatedSteps(p, m, env, read, prompt);
           expanded = new Map(g.steps.map((s) => [s.id, s]));
+          if (g.pulse) expanded.set(g.pulse.id, g.pulse);
           for (const f of g.skipped_edited) if (!skipped.includes(f)) skipped.push(f);
         }
         const concrete = expanded.get(step.id);
@@ -325,7 +386,7 @@ export function applyProfile(opts: {
     reports.push({ id: step.id, status: r.status, ...(r.detail ? { detail: r.detail } : {}) });
     if (r.status === "failed") failed = true;
   }
-  return { dry_run: false, ok: !failed, steps: reports, skipped_edited: skipped, notes, alias_hint: hint };
+  return { dry_run: false, ok: !failed, steps: reports, skipped_edited: skipped, notes, services, alias_hint: hint };
 }
 
 export function stampNow(d = new Date()): string {

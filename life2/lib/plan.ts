@@ -29,7 +29,7 @@ export interface CopyFile {
 
 export type Step = { id: string; describe: string } & (
   | { kind: "marker" }
-  | { kind: "run"; argv: string[]; env: Record<string, string>; advisory?: boolean; doctor?: DoctorExtras }
+  | { kind: "run"; argv: string[]; env: Record<string, string>; advisory?: boolean; doctor?: DoctorExtras; services?: ServicePlan }
   /** `relPath` is relative to the config root. */
   | { kind: "write"; relPath: string; content: string; mode?: number }
   /** Without `files`, copies one file (or, for a directory, the whole tree). With `files`, copies each listed pair. */
@@ -39,6 +39,20 @@ export type Step = { id: string; describe: string } & (
   /** Resolved during execution, once the upstream prompt exists. `target` is a generated file or the manifest. */
   | { kind: "render"; target: "generated" | "manifest"; relPath: string }
 );
+
+/**
+ * The decline list for InstallAll, settled at apply time. `probe` lists upstream's services (`Services.ts status
+ * --json`); its core rows (`optIn: false`) are what this install offers. Only offered labels from `decline` are
+ * passed on, so a label upstream does not offer here (the contacts sync without its adapter) cannot make InstallAll
+ * throw. With `deferCore`, every other core service is declined too: upstream's service setup writes under
+ * `$HOME/.claude` and reuses the primary install's service labels, so a side-by-side install keeps them all off
+ * until cutover.
+ */
+export interface ServicePlan {
+  decline: string[];
+  deferCore: boolean;
+  probe: string[];
+}
 
 /** Extra advisory work attached to the Doctor step. Neither part can fail the run. */
 export interface DoctorExtras {
@@ -75,6 +89,25 @@ export const HOOK_FILES: CopyFile[] = [
   { from: "tools/SessionLedger.ts", to: "tools/SessionLedger.ts", mode: 0o755 },
   { from: "tools/ProjectRules.ts", to: "tools/ProjectRules.ts", mode: 0o755 },
 ];
+
+/**
+ * Upstream components that install a background service through Services.ts: DOCUMENTED_OPTIONAL_COMPONENTS minus
+ * NON_LAUNCHD_COMPONENTS in LifeOS/install/skills/LifeOS/Tools/DeployComponents.ts (a test keeps them equal).
+ * A side-by-side profile may not select them, for the reason given on ServicePlan.
+ */
+export const SERVICE_COMPONENTS = ["pulse", "worksweep", "derivedsync"] as const;
+
+/** The LifeOS skill's USER Config.md, relative to LIFEOS/USER. */
+export const SKILL_CONFIG_REL = "CUSTOMIZATIONS/SKILLS/LifeOS/Config.md";
+
+/**
+ * Points the `pulse_templates_dir` row of the skill Config.md at `dir`, changing nothing else. The shipped template
+ * names `~/.claude/skills/LifeOS/install/USER`, and upstream's re-install runs ScaffoldUser without --skill-root, so
+ * a side-by-side install would otherwise fail there (or copy templates from the primary install).
+ */
+export function rewriteTemplatesDir(text: string, dir: string): string {
+  return text.replace(/^(\|\s*`pulse_templates_dir`\s*\|\s*)`[^`\n]*`/m, (_m, head: string) => `${head}\`${dir}\``);
+}
 
 /** Beside the installed hooks: which computer this install is, for SessionReceipt (relative to the config root). */
 export const MACHINE_FILE_REL = "hooks/life2/machine.json";
@@ -222,7 +255,15 @@ function planPulse(
 ): { file: RenderedFile; action: WriteAction; step: Step | null } {
   const file = { relPath: PULSE_MODULES_REL, content: renderPulseModules(moduleKeys(env, configRoot, read), p.pulse_modules_on) };
   const userRoot = `${configRoot}/${GENERATED_PREFIX}`.replace(/\/$/, "");
-  const action = planWrite(read(`${userRoot}/${file.relPath}`), file.content, prior?.[file.relPath] ?? null);
+  const existing = read(`${userRoot}/${file.relPath}`);
+  // ScaffoldUser copies upstream's PULSE.user.toml template, which carries no provenance line. A byte-identical
+  // copy of the shipped template is not a user edit, so it is replaced like any other template.
+  const shipped =
+    read(`${configRoot}/skills/LifeOS/install/USER/${file.relPath}`) ?? read(`${env.repoRoot}/LifeOS/install/USER/${file.relPath}`);
+  const action =
+    existing !== null && existing !== file.content && shipped !== null && existing === shipped
+      ? "update"
+      : planWrite(existing, file.content, prior?.[file.relPath] ?? null);
   const step: Step | null =
     action === "skip-edited" || action === "unchanged"
       ? null
@@ -253,6 +294,9 @@ export function generatedSteps(
   const pulsePlan = planPulse(p, env, configRoot, read, prior);
   const pulseFile = pulsePlan.file;
   const files = [...renderGenerated(p, m, { home: env.home, upstreamPrompt }), pulseFile];
+  // The skill Config.md is upstream's file: it is only ever rewritten, never created.
+  const skillConfig = read(`${userRoot}/${SKILL_CONFIG_REL}`);
+  if (skillConfig !== null) files.push({ relPath: SKILL_CONFIG_REL, content: rewriteTemplatesDir(skillConfig, `${configRoot}/skills/LifeOS/install/USER`) });
   const steps: Step[] = [];
   const skipped: string[] = [];
   const recorded: Record<string, string> = {};
@@ -406,6 +450,15 @@ export function buildPlanDetailed(
   if (p.install.components.includes("automode")) issues.push("install.components must not include automode");
   if (issues.length) throw new ProfileError(issues);
   const { configRoot, dataHome } = roots(p, env);
+  // Always true today (roots() refuses a config root inside ~/.claude), kept explicit for a future cutover mode.
+  const sideBySide = !isUnder(configRoot, expandHome("~/.claude", env.home), true);
+  if (sideBySide) {
+    const bad = p.install.components.filter((c) => (SERVICE_COMPONENTS as readonly string[]).includes(c));
+    if (bad.length)
+      throw new ProfileError(
+        bad.map((c) => `install.components.${c} installs a background service; a side-by-side install keeps services off until cutover`),
+      );
+  }
 
   const runEnv: Record<string, string> = { CLAUDE_CONFIG_DIR: configRoot, LIFEOS_CONFIG_DIR: dataHome };
   const tool = (name: string) => `${configRoot}/skills/LifeOS/Tools/${name}`;
@@ -444,14 +497,20 @@ export function buildPlanDetailed(
 
   const installArgv = ["bun", tool("InstallAll.ts"), "--yes", "--json"];
   if (p.install.components.length) installArgv.push("--components", p.install.components.join(","));
-  if (p.install.decline_services.length) installArgv.push("--decline-services", p.install.decline_services.join(","));
   if (!p.install.hooks) installArgv.push("--no-hooks");
   steps.push({
     id: "install-all",
-    describe: "run the upstream InstallAll chain (never enables automode)",
+    describe:
+      "run the upstream InstallAll chain (never enables automode); decline labels upstream does not offer are reported not-offered" +
+      (sideBySide ? ", and every other core service is deferred to cutover" : ""),
     kind: "run",
     argv: installArgv,
     env: runEnv,
+    services: {
+      decline: [...p.install.decline_services],
+      deferCore: sideBySide,
+      probe: ["bun", `${configRoot}/skills/LifeOS/install/LIFEOS/TOOLS/Services.ts`, "status", "--json"],
+    },
   });
 
   if (p.install.import_previous) {
@@ -473,13 +532,19 @@ export function buildPlanDetailed(
     skipped = g.skipped_edited;
     pulseStep = g.pulse;
   } else {
-    // The module list does not depend on the prompt, so the pulse file is planned (and an unknown module
-    // refused) now.
+    // The module list does not depend on the prompt, so an unknown module is refused now. The write itself is
+    // decided after install-all, which scaffolds upstream's own copy of the file.
     const pp = planPulse(p, env, configRoot, read, null);
     if (pp.action === "skip-edited") skipped.push(pp.file.relPath);
-    pulseStep = pp.step;
     const why = "decided after install-all, because the upstream system prompt does not exist yet";
-    for (const f of renderGenerated(p, m, { home: env.home, upstreamPrompt: "" })) {
+    pulseStep = {
+      id: "pulse-modules",
+      describe: `${PULSE_MODULES_REL} under LIFEOS/USER, ${why}: every Pulse module off except ${p.pulse_modules_on.join(", ") || "none"}. ${PULSE_NOTE}`,
+      kind: "render",
+      target: "generated",
+      relPath: PULSE_MODULES_REL,
+    };
+    for (const f of [...renderGenerated(p, m, { home: env.home, upstreamPrompt: "" }), { relPath: SKILL_CONFIG_REL }]) {
       steps.push({
         id: `generated:${f.relPath}`,
         describe: `${f.relPath} under LIFEOS/USER, ${why}`,
