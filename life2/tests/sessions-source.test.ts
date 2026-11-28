@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  ApiHttpError,
   checkEgress,
   enrich,
   ExportError,
@@ -206,8 +207,8 @@ describe("checkEgress", () => {
     expect(await checkEgress(fakeApi(), '[pg]\nurl = ""\n# [clickhouse]\n[duckdb]\npath = ""\n')).toBeNull();
   });
 
-  test("publish credential is a reason", async () => {
-    expect(await checkEgress(fakeApi("settings-github.json"))).toMatch(/publish/);
+  test("a publish credential alone is not egress", async () => {
+    expect(await checkEgress(fakeApi("settings-github.json"))).toBeNull();
   });
 });
 
@@ -244,6 +245,19 @@ describe("readSessions", () => {
     const api = { get: async () => { throw new Error("ECONNREFUSED"); } };
     const r = await readSessions({ bin: "x", url, exportText, api, configText: "" });
     expect(r.status).toBe("not tracked");
+  });
+
+  test("non-2xx during enrich: not tracked, names path and status", async () => {
+    const base = fakeApi();
+    const api = {
+      get: async (p: string) => {
+        if (p.endsWith("/tool-calls")) throw new ApiHttpError("/api/v1/sessions/alpha-1/tool-calls", 404);
+        return base.get(p);
+      },
+    };
+    const r = await readSessions({ bin: "x", url, exportText, api, configText: "" });
+    expect(r).toMatchObject({ status: "not tracked" });
+    if (r.status === "not tracked") expect(r.reason).toBe("agentsview API request failed: /api/v1/sessions/alpha-1/tool-calls returned 404");
   });
 
   test("egress on: error, and no session detail was fetched", async () => {
