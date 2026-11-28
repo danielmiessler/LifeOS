@@ -1,0 +1,72 @@
+{
+  "slug": "alpha",
+  "status": "active",
+  "updated": "2026-11-20",
+  "work_paths": [
+    "/work/alpha",
+    "C:/Work/Alpha"
+  ],
+  "match_keywords": [
+    "invoice",
+    "month end"
+  ],
+  "ladder_state": "ok",
+  "milestones": [
+    {
+      "id": "M-AA-01",
+      "title": "Invoice export",
+      "status": "doing",
+      "date": null
+    },
+    {
+      "id": "M-AA-02",
+      "title": "Ledger import",
+      "status": "todo",
+      "date": null
+    },
+    {
+      "id": "M-AA-03",
+      "title": "First release",
+      "status": "done",
+      "date": "2026-09-01"
+    },
+    {
+      "id": "M-AA-04",
+      "title": "Weekly cadence",
+      "status": "dropped",
+      "date": "2026-09-02"
+    }
+  ],
+  "change_history": [
+    {
+      "date": "2026-11-10",
+      "agent": "Claude Code",
+      "text": "[M-AA-01] Added export, also [M-AA-02] and plain M-AA-03"
+    },
+    {
+      "date": "2026-11-12",
+      "agent": "Claude (any surface)",
+      "text": "historic row"
+    },
+    {
+      "date": "2026-11-15",
+      "agent": "unknown",
+      "text": "unknown agent"
+    },
+    {
+      "date": "2026-11-18",
+      "agent": "Codex",
+      "text": "lower case [M-AA-02]"
+    },
+    {
+      "date": "2026-11-20",
+      "agent": "Claude.ai",
+      "text": "a | pipe in text"
+    }
+  ],
+  "current_status": "Alpha is in build.",
+  "next_actions": [
+    "First step continued here",
+    "Second step"
+  ]
+}

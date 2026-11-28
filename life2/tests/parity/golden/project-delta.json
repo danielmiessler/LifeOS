@@ -1,0 +1,21 @@
+{
+  "slug": "delta",
+  "status": "active",
+  "updated": "2026-11-20",
+  "work_paths": [],
+  "match_keywords": [],
+  "ladder_state": "unreadable",
+  "milestones": [],
+  "change_history": [
+    {
+      "date": "2026-11-02",
+      "agent": "Hermes",
+      "text": "h"
+    }
+  ],
+  "current_status": "Alpha is in build.",
+  "next_actions": [
+    "First step continued here",
+    "Second step"
+  ]
+}

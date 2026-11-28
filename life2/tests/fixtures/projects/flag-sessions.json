@@ -1,0 +1,94 @@
+{
+  "today": "2026-11-28",
+  "cfg": {
+    "parallel_days": 7,
+    "repeat_days": 14,
+    "drift_days": 2
+  },
+  "sessions": {
+    "alpha": [
+      {
+        "id": "f1",
+        "agent": "claude",
+        "title": "export every invoice into csv",
+        "cwd": null,
+        "touched_paths": [],
+        "written_paths": [],
+        "milestone_ids_seen": [
+          "M-AA-01"
+        ],
+        "started_at": "2026-11-20T12:00:00Z",
+        "ended_at": null,
+        "last_activity_at": "2026-11-20T12:00:00Z"
+      },
+      {
+        "id": "f2",
+        "agent": "codex",
+        "title": "export every invoice into csv",
+        "cwd": null,
+        "touched_paths": [],
+        "written_paths": [],
+        "milestone_ids_seen": [
+          "M-AA-01"
+        ],
+        "started_at": "2026-11-23T12:00:00Z",
+        "ended_at": null,
+        "last_activity_at": "2026-11-23T12:00:00Z"
+      },
+      {
+        "id": "f3",
+        "agent": "claude",
+        "title": "tidy",
+        "cwd": null,
+        "touched_paths": [],
+        "written_paths": [],
+        "milestone_ids_seen": [],
+        "started_at": "2026-11-26T12:00:00Z",
+        "ended_at": null,
+        "last_activity_at": "2026-11-27T12:00:00Z"
+      },
+      {
+        "id": "f4",
+        "agent": "codex",
+        "title": "short",
+        "cwd": null,
+        "touched_paths": [],
+        "written_paths": [],
+        "milestone_ids_seen": [
+          "M-AA-02"
+        ],
+        "started_at": null,
+        "ended_at": null,
+        "last_activity_at": "2026-11-21T01:30:00+02:00"
+      }
+    ],
+    "beta": [
+      {
+        "id": "f5",
+        "agent": "claude",
+        "title": "one",
+        "cwd": null,
+        "touched_paths": [],
+        "written_paths": [],
+        "milestone_ids_seen": [
+          "M-AA-01"
+        ],
+        "started_at": null,
+        "ended_at": null,
+        "last_activity_at": "2026-11-02T12:00:00Z"
+      },
+      {
+        "id": "f6",
+        "agent": "claude",
+        "title": "two",
+        "cwd": null,
+        "touched_paths": [],
+        "written_paths": [],
+        "milestone_ids_seen": [],
+        "started_at": null,
+        "ended_at": null,
+        "last_activity_at": "2026-11-03T12:00:00Z"
+      }
+    ]
+  }
+}

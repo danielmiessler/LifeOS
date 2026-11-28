@@ -1,0 +1,239 @@
+{
+  "lifeRoots": [
+    "C:/Users/w/USER"
+  ],
+  "sessions": [
+    {
+      "id": "m01",
+      "agent": "claude",
+      "title": "",
+      "cwd": "C:\\Work\\Alpha\\src",
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m02",
+      "agent": "claude",
+      "title": "",
+      "cwd": "c:/work/alphabet",
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m03",
+      "agent": "claude",
+      "title": "",
+      "cwd": "/c/work/alpha",
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m04",
+      "agent": "claude",
+      "title": "",
+      "cwd": "/work/beta/x",
+      "touched_paths": [
+        "/work/alpha/f.md"
+      ],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m05",
+      "agent": "claude",
+      "title": "",
+      "cwd": "/elsewhere",
+      "touched_paths": [
+        "/work/alpha/f.md"
+      ],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m06",
+      "agent": "claude",
+      "title": "",
+      "cwd": "/elsewhere",
+      "touched_paths": [
+        "C:/Users/w/USER/PROJECTS/beta/PROJECT.md"
+      ],
+      "written_paths": [
+        "C:/Users/w/USER/PROJECTS/beta/PROJECT.md"
+      ],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m07",
+      "agent": "claude",
+      "title": "fix invoice export",
+      "cwd": "/tmp/x",
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m08",
+      "agent": "claude",
+      "title": "fix invoices",
+      "cwd": "/tmp/x",
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m09",
+      "agent": "claude",
+      "title": "",
+      "cwd": "C:/Users/w/USER",
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m10",
+      "agent": "claude",
+      "title": "",
+      "cwd": "C:/Users/w/USER/10_SYSTEM/scripts",
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m11",
+      "agent": "claude",
+      "title": "",
+      "cwd": "/work/alpha",
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [
+        "M-AA-01",
+        "M-ZZ-09",
+        "M-AA-02"
+      ],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m12",
+      "agent": "claude",
+      "title": "",
+      "cwd": "/nowhere",
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [
+        "M-AA-01"
+      ],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m13",
+      "agent": "claude",
+      "title": "invoice ledger run",
+      "cwd": null,
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m14",
+      "agent": "claude",
+      "title": "ledger and budget review",
+      "cwd": null,
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m15",
+      "agent": "claude",
+      "title": "something else",
+      "cwd": null,
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m16",
+      "agent": "claude",
+      "title": "",
+      "cwd": "/elsewhere",
+      "touched_paths": [],
+      "written_paths": [
+        "PROJECTS/beta/x.md"
+      ],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m17",
+      "agent": "claude",
+      "title": "",
+      "cwd": "/work/alpha/../beta/x",
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    },
+    {
+      "id": "m18",
+      "agent": "claude",
+      "title": "",
+      "cwd": "C:/Users/w/USER-copy",
+      "touched_paths": [],
+      "written_paths": [],
+      "milestone_ids_seen": [],
+      "started_at": null,
+      "ended_at": null,
+      "last_activity_at": null
+    }
+  ]
+}
