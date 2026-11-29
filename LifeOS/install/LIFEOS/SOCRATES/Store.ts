@@ -297,8 +297,12 @@ export class Store {
   private resolveGoneInstances(result: { complete: boolean; answers: Array<Pick<AnswerInput, "question_id" | "instance_key">> }, now: string): FindingEvent[] {
     if (!result.complete) return [];
     const seen = new Map<string, Set<string>>();
+    // Every key this run answered, the bare whole-question key included.
+    const named = new Map<string, Set<string>>();
     for (const a of result.answers) {
       const ik = a.instance_key ?? "";
+      if (!named.has(a.question_id)) named.set(a.question_id, new Set());
+      named.get(a.question_id)!.add(ik);
       if (!ik) continue;
       if (!seen.has(a.question_id)) seen.set(a.question_id, new Set());
       seen.get(a.question_id)!.add(ik);
@@ -313,6 +317,16 @@ export class Store {
         first_seen: open.first_seen, resolved_at: now, last_seen: open.last_seen, seen_count: open.seen_count, last_value: open.last_value,
         reason: "instance-gone", ...(open.routed ? { routed: open.routed } : {}),
       });
+    }
+    // The same run also settles the latest-answer fold. A bare whole-question unknown from an
+    // earlier failed run, and the last answer of a gone instance, would otherwise stay in
+    // latest.json forever, and the board keeps the question at unknown or fail although every
+    // enumerated instance now passes. Kept: every key this run answered (a run can answer the
+    // question as a whole and per instance), and any answer whose finding is still open, so the
+    // board never shows a question green beside an open finding.
+    for (const [k, a] of Object.entries(this.fold.answers)) {
+      if (!seen.has(a.question_id) || named.get(a.question_id)!.has(a.instance_key ?? "")) continue;
+      if (!this.fold.open[k]) delete this.fold.answers[k];
     }
     return out;
   }
