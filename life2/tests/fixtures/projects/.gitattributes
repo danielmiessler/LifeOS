@@ -1,0 +1,2 @@
+# Fixtures keep their exact bytes: one has CRLF line endings, one a BOM.
+*.md -text -eol

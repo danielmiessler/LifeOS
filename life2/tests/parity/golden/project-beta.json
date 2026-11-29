@@ -1,0 +1,28 @@
+{
+  "slug": "beta",
+  "name": "Beta",
+  "status": "active",
+  "repo": null,
+  "updated": "2026-11-20",
+  "work_paths": [
+    "/work/beta"
+  ],
+  "match_keywords": [
+    "ledger",
+    "budget"
+  ],
+  "ladder_state": "fill-in",
+  "milestones": [],
+  "change_history": [
+    {
+      "date": "2026-11-01",
+      "agent": "Operator",
+      "text": "checked by hand"
+    }
+  ],
+  "current_status": "Beta waits.",
+  "next_actions": [
+    "First step continued here",
+    "Second step"
+  ]
+}

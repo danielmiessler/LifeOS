@@ -1,0 +1,149 @@
+[
+  {
+    "id": "m01",
+    "project": "alpha",
+    "rule": "cwd",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m02",
+    "project": "Unassigned",
+    "rule": "none",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m03",
+    "project": "alpha",
+    "rule": "cwd",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m04",
+    "project": "beta",
+    "rule": "cwd",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m05",
+    "project": "alpha",
+    "rule": "touched",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m06",
+    "project": "beta",
+    "rule": "written",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m07",
+    "project": "alpha",
+    "rule": "keyword",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m08",
+    "project": "Unassigned",
+    "rule": "none",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m09",
+    "project": "System",
+    "rule": "system",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m10",
+    "project": "System",
+    "rule": "system",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m11",
+    "project": "alpha",
+    "rule": "cwd",
+    "milestones_confirmed": [
+      "M-AA-01",
+      "M-AA-02"
+    ]
+  },
+  {
+    "id": "m12",
+    "project": "Unassigned",
+    "rule": "none",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m13",
+    "project": "Unassigned",
+    "rule": "none",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m14",
+    "project": "beta",
+    "rule": "keyword",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m15",
+    "project": "Unassigned",
+    "rule": "none",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m16",
+    "project": "Unassigned",
+    "rule": "none",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m17",
+    "project": "beta",
+    "rule": "cwd",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m18",
+    "project": "Unassigned",
+    "rule": "none",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m19",
+    "project": "Unassigned",
+    "rule": "none",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m20",
+    "project": "beta",
+    "rule": "written",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m21",
+    "project": "System",
+    "rule": "system",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m22",
+    "project": "System",
+    "rule": "system",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m23",
+    "project": "Unassigned",
+    "rule": "none",
+    "milestones_confirmed": []
+  },
+  {
+    "id": "m24",
+    "project": "Unassigned",
+    "rule": "none",
+    "milestones_confirmed": []
+  }
+]

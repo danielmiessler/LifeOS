@@ -1,0 +1,21 @@
+{
+  "messages": [
+    {
+      "id": 0,
+      "session_id": "x",
+      "ordinal": 0,
+      "role": "user",
+      "content": "Nothing about milestones in this sentence.",
+      "thinking_text": "",
+      "timestamp": "2026-07-03T10:00:00Z",
+      "has_thinking": false,
+      "has_tool_use": false,
+      "content_length": 42,
+      "model": "",
+      "is_system": false
+    }
+  ],
+  "count": 1,
+  "first_ordinal": 0,
+  "last_ordinal": 0
+}

@@ -1,0 +1,51 @@
+{
+  "today": "2026-11-28",
+  "cfg": {
+    "parallel_days": 7,
+    "repeat_days": 14,
+    "drift_days": 2
+  },
+  "flags": {
+    "alpha": [
+      {
+        "project": "alpha",
+        "kind": "state_drift",
+        "detail": "Sessions through 2026-11-27 are 7 days newer than the last Change History row (2026-11-20)."
+      },
+      {
+        "project": "alpha",
+        "kind": "parallel_work",
+        "detail": "Claude Code and Codex both have evidence on M-AA-01 within 3 days (2026-11-20, 2026-11-23)."
+      },
+      {
+        "project": "alpha",
+        "kind": "repeat_start",
+        "detail": "Claude Code and Codex started similar work on 2026-11-20 and 2026-11-23 (prompt overlap 1.00)."
+      }
+    ],
+    "beta": [
+      {
+        "project": "beta",
+        "kind": "state_drift",
+        "detail": "Sessions through 2026-11-03 are 2 days newer than the last Change History row (2026-11-01)."
+      },
+      {
+        "project": "beta",
+        "kind": "repeat_start",
+        "detail": "Claude Code and Codex started similar work on 2026-11-01 and 2026-11-02 (prompt overlap 0.62)."
+      }
+    ],
+    "gamma": [
+      {
+        "project": "gamma",
+        "kind": "repeat_start",
+        "detail": "Claude Code and Codex started similar work on 2026-11-05 and 2026-11-06 (prompt overlap 0.53)."
+      },
+      {
+        "project": "gamma",
+        "kind": "state_drift",
+        "detail": "Sessions through 2026-11-06 exist but Change History has no rows."
+      }
+    ]
+  }
+}

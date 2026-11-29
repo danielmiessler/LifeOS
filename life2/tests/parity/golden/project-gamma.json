@@ -1,0 +1,17 @@
+{
+  "slug": "gamma",
+  "name": "Gamma",
+  "status": "active",
+  "repo": null,
+  "updated": "2026-11-20",
+  "work_paths": [],
+  "match_keywords": [],
+  "ladder_state": "unreadable",
+  "milestones": [],
+  "change_history": [],
+  "current_status": "Alpha is in build.",
+  "next_actions": [
+    "First step continued here",
+    "Second step"
+  ]
+}

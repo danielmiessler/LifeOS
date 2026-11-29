@@ -1,0 +1,1235 @@
+[
+  {
+    "name": "alpha-plain",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing",
+      "status": ""
+    },
+    "preview_ok": true,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNQp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAp8IDIwMjYtMTEtMjUgfCBDaGF0R1BUIHwgW00tQUEtMDJdIERpZCBhIHRoaW5nICoocmVjZWlwdCkqIHwK",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "e1715862d2df93247d2f5dfae1ccb5a5e0fbd4bd6bd4de8f6a84577d8b7331c6",
+    "again": {
+      "ok": true,
+      "applied": false,
+      "errors": []
+    },
+    "again_bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNQp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAp8IDIwMjYtMTEtMjUgfCBDaGF0R1BUIHwgW00tQUEtMDJdIERpZCBhIHRoaW5nICoocmVjZWlwdCkqIHwK"
+  },
+  {
+    "name": "alpha-status-doing",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing",
+      "status": "M-AA-02 doing"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing",
+      "status": "doing"
+    },
+    "preview_ok": true,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNQp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IGRvaW5nIHwgfAp8IE0tQUEtMDMgfCBTaGlwIHwgRmlyc3QgcmVsZWFzZSB8IHJlbGVhc2UgdGFnZ2VkIGFuZCByZWNvcmRlZCB8IGRvbmUgfCAyMDI2LTA5LTAxIHwKfCBNLUFBLTA0IHwgUnVuIHwgV2Vla2x5IGNhZGVuY2UgfCBmb3VyIHdlZWtzIGF0IHF1b3RhIHwgZHJvcHBlZCB8IDIwMjYtMDktMDIgfAoKIyMgTmV4dCBBY3Rpb25zCjEuIEZpcnN0IHN0ZXAKICAgY29udGludWVkIGhlcmUKMi4gU2Vjb25kIHN0ZXAKCiMjIENoYW5nZSBIaXN0b3J5CnwgRGF0ZSB8IEFnZW50IHwgQ2hhbmdlIHwKfC0tLXwtLS18LS0tfAp8IDIwMjYtMTEtMTAgfCBDbGF1ZGUgQ29kZSB8IFtNLUFBLTAxXSBBZGRlZCBleHBvcnQsIGFsc28gW00tQUEtMDJdIGFuZCBwbGFpbiBNLUFBLTAzIHwKfCAyMDI2LTExLTEyIHwgQ2xhdWRlIHwgaGlzdG9yaWMgcm93IHwKfCAyMDI2LTExLTE1IHwg4oCUIHwgdW5rbm93biBhZ2VudCB8CnwgMjAyNi0xMS0xOCB8IGNvZGV4IHwgbG93ZXIgY2FzZSBbTS1BQS0wMl0gfAp8IDIwMjYtMTEtMjAgfCBDbGF1ZGUuYWkgfCBhIHwgcGlwZSBpbiB0ZXh0IHwKfCAyMDI2LTExLTI1IHwgQ2hhdEdQVCB8IFtNLUFBLTAyXSBEaWQgYSB0aGluZyAqKHJlY2VpcHQpKiB8Cg==",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "6c61bf00fd7668f9da9d0acf74adfd92bd13504e0f789b36ebb888662987cdc9",
+    "again": {
+      "ok": true,
+      "applied": false,
+      "errors": []
+    },
+    "again_bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNQp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IGRvaW5nIHwgfAp8IE0tQUEtMDMgfCBTaGlwIHwgRmlyc3QgcmVsZWFzZSB8IHJlbGVhc2UgdGFnZ2VkIGFuZCByZWNvcmRlZCB8IGRvbmUgfCAyMDI2LTA5LTAxIHwKfCBNLUFBLTA0IHwgUnVuIHwgV2Vla2x5IGNhZGVuY2UgfCBmb3VyIHdlZWtzIGF0IHF1b3RhIHwgZHJvcHBlZCB8IDIwMjYtMDktMDIgfAoKIyMgTmV4dCBBY3Rpb25zCjEuIEZpcnN0IHN0ZXAKICAgY29udGludWVkIGhlcmUKMi4gU2Vjb25kIHN0ZXAKCiMjIENoYW5nZSBIaXN0b3J5CnwgRGF0ZSB8IEFnZW50IHwgQ2hhbmdlIHwKfC0tLXwtLS18LS0tfAp8IDIwMjYtMTEtMTAgfCBDbGF1ZGUgQ29kZSB8IFtNLUFBLTAxXSBBZGRlZCBleHBvcnQsIGFsc28gW00tQUEtMDJdIGFuZCBwbGFpbiBNLUFBLTAzIHwKfCAyMDI2LTExLTEyIHwgQ2xhdWRlIHwgaGlzdG9yaWMgcm93IHwKfCAyMDI2LTExLTE1IHwg4oCUIHwgdW5rbm93biBhZ2VudCB8CnwgMjAyNi0xMS0xOCB8IGNvZGV4IHwgbG93ZXIgY2FzZSBbTS1BQS0wMl0gfAp8IDIwMjYtMTEtMjAgfCBDbGF1ZGUuYWkgfCBhIHwgcGlwZSBpbiB0ZXh0IHwKfCAyMDI2LTExLTI1IHwgQ2hhdEdQVCB8IFtNLUFBLTAyXSBEaWQgYSB0aGluZyAqKHJlY2VpcHQpKiB8Cg=="
+  },
+  {
+    "name": "alpha-status-done",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing",
+      "status": "M-AA-02 done"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing",
+      "status": "done"
+    },
+    "preview_ok": true,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNQp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IGRvbmUgfCAyMDI2LTExLTI1IHwKfCBNLUFBLTAzIHwgU2hpcCB8IEZpcnN0IHJlbGVhc2UgfCByZWxlYXNlIHRhZ2dlZCBhbmQgcmVjb3JkZWQgfCBkb25lIHwgMjAyNi0wOS0wMSB8CnwgTS1BQS0wNCB8IFJ1biB8IFdlZWtseSBjYWRlbmNlIHwgZm91ciB3ZWVrcyBhdCBxdW90YSB8IGRyb3BwZWQgfCAyMDI2LTA5LTAyIHwKCiMjIE5leHQgQWN0aW9ucwoxLiBGaXJzdCBzdGVwCiAgIGNvbnRpbnVlZCBoZXJlCjIuIFNlY29uZCBzdGVwCgojIyBDaGFuZ2UgSGlzdG9yeQp8IERhdGUgfCBBZ2VudCB8IENoYW5nZSB8CnwtLS18LS0tfC0tLXwKfCAyMDI2LTExLTEwIHwgQ2xhdWRlIENvZGUgfCBbTS1BQS0wMV0gQWRkZWQgZXhwb3J0LCBhbHNvIFtNLUFBLTAyXSBhbmQgcGxhaW4gTS1BQS0wMyB8CnwgMjAyNi0xMS0xMiB8IENsYXVkZSB8IGhpc3RvcmljIHJvdyB8CnwgMjAyNi0xMS0xNSB8IOKAlCB8IHVua25vd24gYWdlbnQgfAp8IDIwMjYtMTEtMTggfCBjb2RleCB8IGxvd2VyIGNhc2UgW00tQUEtMDJdIHwKfCAyMDI2LTExLTIwIHwgQ2xhdWRlLmFpIHwgYSB8IHBpcGUgaW4gdGV4dCB8CnwgMjAyNi0xMS0yNSB8IENoYXRHUFQgfCBbTS1BQS0wMl0gRGlkIGEgdGhpbmcgKihyZWNlaXB0KSogfAo=",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "486b9172dec529088b59b8847555fae1866022c6e29f9d192f154ea1e56449d0"
+  },
+  {
+    "name": "alpha-status-dropped-lower-case-id",
+    "fields": {
+      "project": "alpha",
+      "milestone": "m-aa-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "retired it",
+      "status": "m-aa-02 DROPPED"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "retired it",
+      "status": "dropped"
+    },
+    "preview_ok": true,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNQp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IGRyb3BwZWQgfCAyMDI2LTExLTI1IHwKfCBNLUFBLTAzIHwgU2hpcCB8IEZpcnN0IHJlbGVhc2UgfCByZWxlYXNlIHRhZ2dlZCBhbmQgcmVjb3JkZWQgfCBkb25lIHwgMjAyNi0wOS0wMSB8CnwgTS1BQS0wNCB8IFJ1biB8IFdlZWtseSBjYWRlbmNlIHwgZm91ciB3ZWVrcyBhdCBxdW90YSB8IGRyb3BwZWQgfCAyMDI2LTA5LTAyIHwKCiMjIE5leHQgQWN0aW9ucwoxLiBGaXJzdCBzdGVwCiAgIGNvbnRpbnVlZCBoZXJlCjIuIFNlY29uZCBzdGVwCgojIyBDaGFuZ2UgSGlzdG9yeQp8IERhdGUgfCBBZ2VudCB8IENoYW5nZSB8CnwtLS18LS0tfC0tLXwKfCAyMDI2LTExLTEwIHwgQ2xhdWRlIENvZGUgfCBbTS1BQS0wMV0gQWRkZWQgZXhwb3J0LCBhbHNvIFtNLUFBLTAyXSBhbmQgcGxhaW4gTS1BQS0wMyB8CnwgMjAyNi0xMS0xMiB8IENsYXVkZSB8IGhpc3RvcmljIHJvdyB8CnwgMjAyNi0xMS0xNSB8IOKAlCB8IHVua25vd24gYWdlbnQgfAp8IDIwMjYtMTEtMTggfCBjb2RleCB8IGxvd2VyIGNhc2UgW00tQUEtMDJdIHwKfCAyMDI2LTExLTIwIHwgQ2xhdWRlLmFpIHwgYSB8IHBpcGUgaW4gdGV4dCB8CnwgMjAyNi0xMS0yNSB8IENoYXRHUFQgfCBbTS1BQS0wMl0gcmV0aXJlZCBpdCAqKHJlY2VpcHQpKiB8Cg==",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "9240784b21882762cd765e463f8cb82f1d48850a15330ba9174ff06284527841"
+  },
+  {
+    "name": "alpha-inferred-marker",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-01",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "verified",
+      "status": "M-AA-01 doing"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "alpha",
+      "milestone": "M-AA-01",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "verified",
+      "status": "doing"
+    },
+    "preview_ok": true,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNQp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgfCB8CnwgTS1BQS0wMiB8IEJ1aWxkIHwgTGVkZ2VyIGltcG9ydCB8IGltcG9ydCByZWFkcyB0aGUgbGVkZ2VyIGZpbGUgfCB0b2RvIHwgfAp8IE0tQUEtMDMgfCBTaGlwIHwgRmlyc3QgcmVsZWFzZSB8IHJlbGVhc2UgdGFnZ2VkIGFuZCByZWNvcmRlZCB8IGRvbmUgfCAyMDI2LTA5LTAxIHwKfCBNLUFBLTA0IHwgUnVuIHwgV2Vla2x5IGNhZGVuY2UgfCBmb3VyIHdlZWtzIGF0IHF1b3RhIHwgZHJvcHBlZCB8IDIwMjYtMDktMDIgfAoKIyMgTmV4dCBBY3Rpb25zCjEuIEZpcnN0IHN0ZXAKICAgY29udGludWVkIGhlcmUKMi4gU2Vjb25kIHN0ZXAKCiMjIENoYW5nZSBIaXN0b3J5CnwgRGF0ZSB8IEFnZW50IHwgQ2hhbmdlIHwKfC0tLXwtLS18LS0tfAp8IDIwMjYtMTEtMTAgfCBDbGF1ZGUgQ29kZSB8IFtNLUFBLTAxXSBBZGRlZCBleHBvcnQsIGFsc28gW00tQUEtMDJdIGFuZCBwbGFpbiBNLUFBLTAzIHwKfCAyMDI2LTExLTEyIHwgQ2xhdWRlIHwgaGlzdG9yaWMgcm93IHwKfCAyMDI2LTExLTE1IHwg4oCUIHwgdW5rbm93biBhZ2VudCB8CnwgMjAyNi0xMS0xOCB8IGNvZGV4IHwgbG93ZXIgY2FzZSBbTS1BQS0wMl0gfAp8IDIwMjYtMTEtMjAgfCBDbGF1ZGUuYWkgfCBhIHwgcGlwZSBpbiB0ZXh0IHwKfCAyMDI2LTExLTI1IHwgQ2hhdEdQVCB8IFtNLUFBLTAxXSB2ZXJpZmllZCAqKHJlY2VpcHQpKiB8Cg==",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "f2c2f831e4af8e45ba7cef0479cf2e42a342af07888e0363a8b4d5f21f84a1b1"
+  },
+  {
+    "name": "alpha-done-milestone-reopened",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-03",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "reopened",
+      "status": "M-AA-03 doing"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "alpha",
+      "milestone": "M-AA-03",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "reopened",
+      "status": "doing"
+    },
+    "preview_ok": true,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNQp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9pbmcgfCAyMDI2LTA5LTAxIHwKfCBNLUFBLTA0IHwgUnVuIHwgV2Vla2x5IGNhZGVuY2UgfCBmb3VyIHdlZWtzIGF0IHF1b3RhIHwgZHJvcHBlZCB8IDIwMjYtMDktMDIgfAoKIyMgTmV4dCBBY3Rpb25zCjEuIEZpcnN0IHN0ZXAKICAgY29udGludWVkIGhlcmUKMi4gU2Vjb25kIHN0ZXAKCiMjIENoYW5nZSBIaXN0b3J5CnwgRGF0ZSB8IEFnZW50IHwgQ2hhbmdlIHwKfC0tLXwtLS18LS0tfAp8IDIwMjYtMTEtMTAgfCBDbGF1ZGUgQ29kZSB8IFtNLUFBLTAxXSBBZGRlZCBleHBvcnQsIGFsc28gW00tQUEtMDJdIGFuZCBwbGFpbiBNLUFBLTAzIHwKfCAyMDI2LTExLTEyIHwgQ2xhdWRlIHwgaGlzdG9yaWMgcm93IHwKfCAyMDI2LTExLTE1IHwg4oCUIHwgdW5rbm93biBhZ2VudCB8CnwgMjAyNi0xMS0xOCB8IGNvZGV4IHwgbG93ZXIgY2FzZSBbTS1BQS0wMl0gfAp8IDIwMjYtMTEtMjAgfCBDbGF1ZGUuYWkgfCBhIHwgcGlwZSBpbiB0ZXh0IHwKfCAyMDI2LTExLTI1IHwgQ2hhdEdQVCB8IFtNLUFBLTAzXSByZW9wZW5lZCAqKHJlY2VpcHQpKiB8Cg==",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "331d9cc337fe8205a957c377e6087e8520bfc3d6938b3bb4111272d466f203f5"
+  },
+  {
+    "name": "alpha-dropped-milestone-warns",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-04",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [
+      "milestone M-AA-04 is dropped; the receipt is still allowed"
+    ],
+    "receipt": {
+      "project": "alpha",
+      "milestone": "M-AA-04",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing",
+      "status": ""
+    },
+    "preview_ok": true,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNQp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAp8IDIwMjYtMTEtMjUgfCBDaGF0R1BUIHwgW00tQUEtMDRdIERpZCBhIHRoaW5nICoocmVjZWlwdCkqIHwK",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "a2f1c5b6b44cd9b312e98f27b0d1cbcb0379456a2522b58aa2ecceba45596f2c"
+  },
+  {
+    "name": "alpha-date-before-newest-row",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-01",
+      "did": "Did a thing"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-01",
+      "did": "Did a thing",
+      "status": ""
+    },
+    "preview_ok": true,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yMAp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAp8IDIwMjYtMTEtMDEgfCBDaGF0R1BUIHwgW00tQUEtMDJdIERpZCBhIHRoaW5nICoocmVjZWlwdCkqIHwK",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "417ec732a43e6f37d5025135f661c43e931654a816f5173329303242b70735ac"
+  },
+  {
+    "name": "alpha-date-after-updated",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-27",
+      "did": "Did a thing"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-27",
+      "did": "Did a thing",
+      "status": ""
+    },
+    "preview_ok": true,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNwp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAp8IDIwMjYtMTEtMjcgfCBDaGF0R1BUIHwgW00tQUEtMDJdIERpZCBhIHRoaW5nICoocmVjZWlwdCkqIHwK",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "e8bbbb768c89749db2559b0a73590be005186513d4edad0815f9950cd13fd132"
+  },
+  {
+    "name": "alpha-default-date",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "did": "Did a thing"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-27",
+      "did": "Did a thing",
+      "status": ""
+    },
+    "preview_ok": true,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNwp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAp8IDIwMjYtMTEtMjcgfCBDaGF0R1BUIHwgW00tQUEtMDJdIERpZCBhIHRoaW5nICoocmVjZWlwdCkqIHwK",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "e8bbbb768c89749db2559b0a73590be005186513d4edad0815f9950cd13fd132"
+  },
+  {
+    "name": "alpha-milestone-none",
+    "fields": {
+      "project": "alpha",
+      "milestone": "NONE",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "housekeeping"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "alpha",
+      "milestone": "none",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "housekeeping",
+      "status": ""
+    },
+    "preview_ok": true,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNQp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAp8IDIwMjYtMTEtMjUgfCBDaGF0R1BUIHwgaG91c2VrZWVwaW5nICoocmVjZWlwdCkqIHwK",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "1adc6bafe91b67ed632412543c59418f6f62a9c7c844b8758b56519d2aa56843"
+  },
+  {
+    "name": "alpha-pipe-in-did",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "a | b"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "a / b",
+      "status": ""
+    },
+    "preview_ok": true,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNQp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAp8IDIwMjYtMTEtMjUgfCBDaGF0R1BUIHwgW00tQUEtMDJdIGEgLyBiICoocmVjZWlwdCkqIHwK",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "10277d908500ff5ae1fdf3d719e9d3e38318e0a1de3d8258441b587d8c1bccd1"
+  },
+  {
+    "name": "alpha-agent-case",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "claude code",
+      "date": "2026-11-25",
+      "did": "Did a thing"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "Claude Code",
+      "date": "2026-11-25",
+      "did": "Did a thing",
+      "status": ""
+    },
+    "preview_ok": true,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNQp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAp8IDIwMjYtMTEtMjUgfCBDbGF1ZGUgQ29kZSB8IFtNLUFBLTAyXSBEaWQgYSB0aGluZyAqKHJlY2VpcHQpKiB8Cg==",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "dfc319a469c8c67b5436f42ac1b6b61d6b0b21b8b2d3b4709152dab034c6cdb0"
+  },
+  {
+    "name": "alpha-fenced-block",
+    "fields": {
+      "did": "fenced one",
+      "agent": "Codex",
+      "project": "alpha",
+      "milestone": "M-AA-02"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "Codex",
+      "date": "2026-11-27",
+      "did": "fenced one",
+      "status": ""
+    },
+    "preview_ok": true,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNwp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAp8IDIwMjYtMTEtMjcgfCBDb2RleCB8IFtNLUFBLTAyXSBmZW5jZWQgb25lICoocmVjZWlwdCkqIHwK",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "e4fef4f36d795a6ebfde7aac994b26a9dfffc066e5b6d4af6ce03c7dc0acd95c"
+  },
+  {
+    "name": "alpha-comment-and-hash",
+    "fields": {
+      "project": "alpha",
+      "milestone": "none",
+      "agent": "Hermes",
+      "did": "fix issue #12  # keep",
+      "date": "2026-11-26"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "alpha",
+      "milestone": "none",
+      "agent": "Hermes",
+      "date": "2026-11-26",
+      "did": "fix issue #12  # keep",
+      "status": ""
+    },
+    "preview_ok": true,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNgp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAp8IDIwMjYtMTEtMjYgfCBIZXJtZXMgfCBmaXggaXNzdWUgIzEyICAjIGtlZXAgKihyZWNlaXB0KSogfAo=",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "78aaaff146dbf99324743045ac8b2f9351800529c52e10a46f37c9b2f49293a4"
+  },
+  {
+    "name": "alpha-bad-agent",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "Bard",
+      "date": "2026-11-25",
+      "did": "Did a thing"
+    },
+    "parse_errors": [],
+    "errors": [
+      "agent must be one of: Claude Code | Claude.ai | ChatGPT | Codex | Antigravity | Hermes | Operator"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yMAp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAo=",
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "agent must be one of: Claude Code | Claude.ai | ChatGPT | Codex | Antigravity | Hermes | Operator"
+      ]
+    },
+    "new_sha256": null
+  },
+  {
+    "name": "alpha-future-date",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-28",
+      "did": "Did a thing"
+    },
+    "parse_errors": [],
+    "errors": [
+      "date 2026-11-28 is in the future (today is 2026-11-27 UTC)"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yMAp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAo=",
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "date 2026-11-28 is in the future (today is 2026-11-27 UTC)"
+      ]
+    },
+    "new_sha256": null
+  },
+  {
+    "name": "alpha-impossible-date",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-02-30",
+      "did": "Did a thing"
+    },
+    "parse_errors": [],
+    "errors": [
+      "date 2026-02-30 is not a real calendar date"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yMAp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAo=",
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "date 2026-02-30 is not a real calendar date"
+      ]
+    },
+    "new_sha256": null
+  },
+  {
+    "name": "alpha-date-format",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "11/25/2026",
+      "did": "Did a thing"
+    },
+    "parse_errors": [],
+    "errors": [
+      "date must be YYYY-MM-DD"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yMAp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAo=",
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "date must be YYYY-MM-DD"
+      ]
+    },
+    "new_sha256": null
+  },
+  {
+    "name": "alpha-did-too-long",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    "parse_errors": [],
+    "errors": [
+      "did is 301 characters; the limit is 300"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yMAp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAo=",
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "did is 301 characters; the limit is 300"
+      ]
+    },
+    "new_sha256": null
+  },
+  {
+    "name": "alpha-did-at-limit",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "status": ""
+    },
+    "preview_ok": true,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNQp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAp8IDIwMjYtMTEtMjUgfCBDaGF0R1BUIHwgW00tQUEtMDJdIHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eCAqKHJlY2VpcHQpKiB8Cg==",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "16b98e975afe317968911f004216a4382e86c00c4937007ce3a2425273504670"
+  },
+  {
+    "name": "alpha-did-missing",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": ""
+    },
+    "parse_errors": [],
+    "errors": [
+      "did is required"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yMAp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAo=",
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "did is required"
+      ]
+    },
+    "new_sha256": null
+  },
+  {
+    "name": "alpha-unknown-milestone",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-99",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing"
+    },
+    "parse_errors": [],
+    "errors": [
+      "milestone M-AA-99 is not in the project's Milestones table"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yMAp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAo=",
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "milestone M-AA-99 is not in the project's Milestones table"
+      ]
+    },
+    "new_sha256": null
+  },
+  {
+    "name": "alpha-status-id-mismatch",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing",
+      "status": "M-AA-01 doing"
+    },
+    "parse_errors": [],
+    "errors": [
+      "status ID M-AA-01 must equal milestone M-AA-02"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yMAp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAo=",
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "status ID M-AA-01 must equal milestone M-AA-02"
+      ]
+    },
+    "new_sha256": null
+  },
+  {
+    "name": "alpha-status-bad-value",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing",
+      "status": "M-AA-02 finished"
+    },
+    "parse_errors": [],
+    "errors": [
+      "status value must be one of: blocked | doing | done | dropped | todo"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yMAp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAo=",
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "status value must be one of: blocked | doing | done | dropped | todo"
+      ]
+    },
+    "new_sha256": null
+  },
+  {
+    "name": "alpha-status-one-word",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing",
+      "status": "doing"
+    },
+    "parse_errors": [],
+    "errors": [
+      "status must look like '<ID> <value>'"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yMAp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAo=",
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "status must look like '<ID> <value>'"
+      ]
+    },
+    "new_sha256": null
+  },
+  {
+    "name": "alpha-status-with-none",
+    "fields": {
+      "project": "alpha",
+      "milestone": "none",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing",
+      "status": "M-AA-02 doing"
+    },
+    "parse_errors": [],
+    "errors": [
+      "status is not allowed when milestone is none"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yMAp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAo=",
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "status is not allowed when milestone is none"
+      ]
+    },
+    "new_sha256": null
+  },
+  {
+    "name": "alpha-duplicate-and-unknown-keys",
+    "fields": {
+      "project": "alpha",
+      "milestone": "none",
+      "agent": "Codex",
+      "did": "x"
+    },
+    "parse_errors": [
+      "duplicate key 'project'",
+      "unknown key 'colour'"
+    ],
+    "errors": [
+      "duplicate key 'project'",
+      "unknown key 'colour'"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yMAp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAo=",
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "duplicate key 'project'",
+        "unknown key 'colour'"
+      ]
+    },
+    "new_sha256": null
+  },
+  {
+    "name": "alpha-two-blocks",
+    "fields": {
+      "project": "alpha"
+    },
+    "parse_errors": [
+      "more than one RECEIPT block; paste one receipt at a time"
+    ],
+    "errors": [
+      "more than one RECEIPT block; paste one receipt at a time",
+      "milestone is required (an ID from the project table, or none)",
+      "agent is required",
+      "did is required"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yMAp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAo=",
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "more than one RECEIPT block; paste one receipt at a time",
+        "milestone is required (an ID from the project table, or none)",
+        "agent is required",
+        "did is required"
+      ]
+    },
+    "new_sha256": null
+  },
+  {
+    "name": "no-block",
+    "fields": {},
+    "parse_errors": [
+      "no RECEIPT block found"
+    ],
+    "errors": [
+      "no RECEIPT block found"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": null,
+    "already_applied": false,
+    "bytes_b64": null,
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "no RECEIPT block found"
+      ]
+    }
+  },
+  {
+    "name": "unknown-project",
+    "fields": {
+      "project": "nope",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing"
+    },
+    "parse_errors": [],
+    "errors": [
+      "unknown project 'nope'"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": null,
+    "already_applied": false,
+    "bytes_b64": null,
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "unknown project 'nope'"
+      ]
+    }
+  },
+  {
+    "name": "hostile-slug-dotdot",
+    "fields": {
+      "project": "../x",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing"
+    },
+    "parse_errors": [],
+    "errors": [
+      "project must be a slug of letters, digits, dash or underscore"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": null,
+    "already_applied": false,
+    "bytes_b64": null,
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "project must be a slug of letters, digits, dash or underscore"
+      ]
+    }
+  },
+  {
+    "name": "hostile-slug-slash",
+    "fields": {
+      "project": "a/b",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing"
+    },
+    "parse_errors": [],
+    "errors": [
+      "project must be a slug of letters, digits, dash or underscore"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": null,
+    "already_applied": false,
+    "bytes_b64": null,
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "project must be a slug of letters, digits, dash or underscore"
+      ]
+    }
+  },
+  {
+    "name": "hostile-slug-empty",
+    "fields": {
+      "project": "",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing"
+    },
+    "parse_errors": [],
+    "errors": [
+      "project is required"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": null,
+    "already_applied": false,
+    "bytes_b64": null,
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "project is required"
+      ]
+    }
+  },
+  {
+    "name": "hostile-slug-case",
+    "fields": {
+      "project": "ALPHA",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing"
+    },
+    "parse_errors": [],
+    "errors": [
+      "unknown project 'ALPHA'"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": null,
+    "already_applied": false,
+    "bytes_b64": null,
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "unknown project 'ALPHA'"
+      ]
+    }
+  },
+  {
+    "name": "beta-crlf-none",
+    "fields": {
+      "project": "beta",
+      "milestone": "none",
+      "agent": "Operator",
+      "date": "2026-11-25",
+      "did": "checked"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "beta",
+      "milestone": "none",
+      "agent": "Operator",
+      "date": "2026-11-25",
+      "did": "checked",
+      "status": ""
+    },
+    "preview_ok": true,
+    "base_sha256": "025bc79be370cad52781df4b6402d518ea29ae4ffc99c06aedc3eb9e8ff2dc13",
+    "already_applied": false,
+    "bytes_b64": "LS0tDQpzdGF0dXM6IGFjdGl2ZQ0KdHlwZTogcHJvamVjdA0KdXBkYXRlZDogMjAyNi0xMS0yNQ0Kd29ya19wYXRoczogWycvd29yay9iZXRhJ10NCm1hdGNoX2tleXdvcmRzOiBbbGVkZ2VyLCBidWRnZXRdDQp0YWdzOiBbYSwgYl0NCi0tLQ0KIyBCZXRhDQoNCiMjIEN1cnJlbnQgU3RhdHVzDQpCZXRhIHdhaXRzLg0KDQojIyBNaWxlc3RvbmVzDQpbRklMTC1JTjogbWlsZXN0b25lIGxhZGRlcl0NCg0KIyMgTmV4dCBBY3Rpb25zDQoxLiBGaXJzdCBzdGVwDQogICBjb250aW51ZWQgaGVyZQ0KMi4gU2Vjb25kIHN0ZXANCg0KIyMgQ2hhbmdlIEhpc3RvcnkNCnwgRGF0ZSB8IEFnZW50IHwgQ2hhbmdlIHwNCnwtLS18LS0tfC0tLXwNCnwgMjAyNi0xMS0wMSB8IE9wZXJhdG9yIHwgY2hlY2tlZCBieSBoYW5kIHwNCnwgMjAyNi0xMS0yNSB8IE9wZXJhdG9yIHwgY2hlY2tlZCAqKHJlY2VpcHQpKiB8DQo=",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "21b3ed4a15286859136848d603dd4acc496bca45ce7f9778f23f4b0160fe37ed",
+    "again": {
+      "ok": true,
+      "applied": false,
+      "errors": []
+    },
+    "again_bytes_b64": "LS0tDQpzdGF0dXM6IGFjdGl2ZQ0KdHlwZTogcHJvamVjdA0KdXBkYXRlZDogMjAyNi0xMS0yNQ0Kd29ya19wYXRoczogWycvd29yay9iZXRhJ10NCm1hdGNoX2tleXdvcmRzOiBbbGVkZ2VyLCBidWRnZXRdDQp0YWdzOiBbYSwgYl0NCi0tLQ0KIyBCZXRhDQoNCiMjIEN1cnJlbnQgU3RhdHVzDQpCZXRhIHdhaXRzLg0KDQojIyBNaWxlc3RvbmVzDQpbRklMTC1JTjogbWlsZXN0b25lIGxhZGRlcl0NCg0KIyMgTmV4dCBBY3Rpb25zDQoxLiBGaXJzdCBzdGVwDQogICBjb250aW51ZWQgaGVyZQ0KMi4gU2Vjb25kIHN0ZXANCg0KIyMgQ2hhbmdlIEhpc3RvcnkNCnwgRGF0ZSB8IEFnZW50IHwgQ2hhbmdlIHwNCnwtLS18LS0tfC0tLXwNCnwgMjAyNi0xMS0wMSB8IE9wZXJhdG9yIHwgY2hlY2tlZCBieSBoYW5kIHwNCnwgMjAyNi0xMS0yNSB8IE9wZXJhdG9yIHwgY2hlY2tlZCAqKHJlY2VpcHQpKiB8DQo="
+  },
+  {
+    "name": "beta-fill-in-ladder-milestone",
+    "fields": {
+      "project": "beta",
+      "milestone": "M-BB-01",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing"
+    },
+    "parse_errors": [],
+    "errors": [
+      "this project's milestone ladder is [FILL-IN]; use milestone: none"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": "025bc79be370cad52781df4b6402d518ea29ae4ffc99c06aedc3eb9e8ff2dc13",
+    "already_applied": false,
+    "bytes_b64": "LS0tDQpzdGF0dXM6IGFjdGl2ZQ0KdHlwZTogcHJvamVjdA0KdXBkYXRlZDogMjAyNi0xMS0yMA0Kd29ya19wYXRoczogWycvd29yay9iZXRhJ10NCm1hdGNoX2tleXdvcmRzOiBbbGVkZ2VyLCBidWRnZXRdDQp0YWdzOiBbYSwgYl0NCi0tLQ0KIyBCZXRhDQoNCiMjIEN1cnJlbnQgU3RhdHVzDQpCZXRhIHdhaXRzLg0KDQojIyBNaWxlc3RvbmVzDQpbRklMTC1JTjogbWlsZXN0b25lIGxhZGRlcl0NCg0KIyMgTmV4dCBBY3Rpb25zDQoxLiBGaXJzdCBzdGVwDQogICBjb250aW51ZWQgaGVyZQ0KMi4gU2Vjb25kIHN0ZXANCg0KIyMgQ2hhbmdlIEhpc3RvcnkNCnwgRGF0ZSB8IEFnZW50IHwgQ2hhbmdlIHwNCnwtLS18LS0tfC0tLXwNCnwgMjAyNi0xMS0wMSB8IE9wZXJhdG9yIHwgY2hlY2tlZCBieSBoYW5kIHwNCg==",
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "this project's milestone ladder is [FILL-IN]; use milestone: none"
+      ]
+    },
+    "new_sha256": null
+  },
+  {
+    "name": "gamma-bom-none",
+    "fields": {
+      "project": "gamma",
+      "milestone": "none",
+      "agent": "Codex",
+      "date": "2026-11-25",
+      "did": "bom file"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "gamma",
+      "milestone": "none",
+      "agent": "Codex",
+      "date": "2026-11-25",
+      "did": "bom file",
+      "status": ""
+    },
+    "preview_ok": true,
+    "base_sha256": "242544eaf1960bba4da42161a123f0581ee73776d6b9539be5bf484a29c695f3",
+    "already_applied": false,
+    "bytes_b64": "77u/LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNQp0YWdzOiBbYSwgYl0KLS0tCiMgR2FtbWEKCiMjIEN1cnJlbnQgU3RhdHVzCioqQWxwaGEgaXMgaW4gYnVpbGQuKiogwrcgVXBkYXRlZCAyMDI2LTExLTIwIGJ5IFgKCiMjIE1pbGVzdG9uZXMKfCBJRCB8IFN0YWdlIHwgTmFtZSB8CnwtLS18LS0tfC0tLXwKfCBNLUdHLTAxIHwgQnVpbGQgfCB4IHwKCiMjIE5leHQgQWN0aW9ucwoxLiBGaXJzdCBzdGVwCiAgIGNvbnRpbnVlZCBoZXJlCjIuIFNlY29uZCBzdGVwCgojIyBDaGFuZ2UgSGlzdG9yeQp8IERhdGUgfCBBZ2VudCB8IENoYW5nZSB8CnwtLS18LS0tfC0tLXwKfCAyMDI2LTExLTI1IHwgQ29kZXggfCBib20gZmlsZSAqKHJlY2VpcHQpKiB8Cg==",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "55afeca0bdae0a34f43827fb7164fab566ead83bd82edd82c43932c883eff64c"
+  },
+  {
+    "name": "gamma-unreadable-ladder-milestone",
+    "fields": {
+      "project": "gamma",
+      "milestone": "M-GG-01",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "Did a thing"
+    },
+    "parse_errors": [],
+    "errors": [
+      "this project's milestone ladder is unreadable; use milestone: none"
+    ],
+    "warnings": [],
+    "receipt": null,
+    "preview_ok": false,
+    "base_sha256": "242544eaf1960bba4da42161a123f0581ee73776d6b9539be5bf484a29c695f3",
+    "already_applied": false,
+    "bytes_b64": "77u/LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yMAp0YWdzOiBbYSwgYl0KLS0tCiMgR2FtbWEKCiMjIEN1cnJlbnQgU3RhdHVzCioqQWxwaGEgaXMgaW4gYnVpbGQuKiogwrcgVXBkYXRlZCAyMDI2LTExLTIwIGJ5IFgKCiMjIE1pbGVzdG9uZXMKfCBJRCB8IFN0YWdlIHwgTmFtZSB8CnwtLS18LS0tfC0tLXwKfCBNLUdHLTAxIHwgQnVpbGQgfCB4IHwKCiMjIE5leHQgQWN0aW9ucwoxLiBGaXJzdCBzdGVwCiAgIGNvbnRpbnVlZCBoZXJlCjIuIFNlY29uZCBzdGVwCgojIyBDaGFuZ2UgSGlzdG9yeQp8IERhdGUgfCBBZ2VudCB8IENoYW5nZSB8CnwtLS18LS0tfC0tLXwK",
+    "apply": {
+      "ok": false,
+      "applied": false,
+      "errors": [
+        "this project's milestone ladder is unreadable; use milestone: none"
+      ]
+    },
+    "new_sha256": null
+  },
+  {
+    "name": "delta-no-ladder-none",
+    "fields": {
+      "project": "delta",
+      "milestone": "none",
+      "agent": "Hermes",
+      "date": "2026-11-25",
+      "did": "no ladder"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "delta",
+      "milestone": "none",
+      "agent": "Hermes",
+      "date": "2026-11-25",
+      "did": "no ladder",
+      "status": ""
+    },
+    "preview_ok": true,
+    "base_sha256": "c631844748716a0424e41c19483522014de30508a4d88476d025d41090868e54",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNQpzdGF0dXNfbm90ZTogbm9uZQp0YWdzOiBbYSwgYl0KLS0tCiMgRGVsdGEKCiMjIEN1cnJlbnQgU3RhdHVzCioqQWxwaGEgaXMgaW4gYnVpbGQuKiogwrcgVXBkYXRlZCAyMDI2LTExLTIwIGJ5IFgKCiMjIE5leHQgQWN0aW9ucwoxLiBGaXJzdCBzdGVwCiAgIGNvbnRpbnVlZCBoZXJlCjIuIFNlY29uZCBzdGVwCgojIyBDaGFuZ2UgSGlzdG9yeQp8IERhdGUgfCBBZ2VudCB8IENoYW5nZSB8CnwtLS18LS0tfC0tLXwKfCAyMDI2LTExLTAyIHwgSGVybWVzIHwgaCB8CnwgMjAyNi0xMS0yNSB8IEhlcm1lcyB8IG5vIGxhZGRlciAqKHJlY2VpcHQpKiB8Cg==",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "8c084c3cb2914f11c4705b108475edea206de2a603c9efb4a4245c5ba0933131"
+  },
+  {
+    "name": "alpha-non-ascii-did",
+    "fields": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "café — ✓"
+    },
+    "parse_errors": [],
+    "errors": [],
+    "warnings": [],
+    "receipt": {
+      "project": "alpha",
+      "milestone": "M-AA-02",
+      "agent": "ChatGPT",
+      "date": "2026-11-25",
+      "did": "café — ✓",
+      "status": ""
+    },
+    "preview_ok": true,
+    "base_sha256": "c08d65622e5c5380627f25b0bb7c6f7e0b8296d1ac5b42321f6c86f317925dcd",
+    "already_applied": false,
+    "bytes_b64": "LS0tCnN0YXR1czogYWN0aXZlCnR5cGU6IHByb2plY3QKdXBkYXRlZDogMjAyNi0xMS0yNQp3b3JrX3BhdGhzOgogIC0gJy93b3JrL2FscGhhJwogIC0gJ0M6L1dvcmsvQWxwaGEnICAgIyB3aW5kb3dzIGNvcHkKbWF0Y2hfa2V5d29yZHM6IFtpbnZvaWNlLCAibW9udGggZW5kIl0KdGFnczogW2EsIGJdCi0tLQojIEFscGhhCgojIyBDdXJyZW50IFN0YXR1cwoqKkFscGhhIGlzIGluIGJ1aWxkLioqIMK3IFVwZGF0ZWQgMjAyNi0xMS0yMCBieSBYCgojIyBNaWxlc3RvbmVzCnwgSUQgfCBTdGFnZSB8IE1pbGVzdG9uZSB8IERvbmUgd2hlbiB8IFN0YXR1cyB8IERhdGUgfAp8LS0tfC0tLXwtLS18LS0tfC0tLXwtLS18CnwgTS1BQS0wMSB8IEJ1aWxkIHwgSW52b2ljZSBleHBvcnQgfCBleHBvcnQgd3JpdGVzIGEgY3N2IGZvciBldmVyeSBpbnZvaWNlIHwgZG9pbmcgW0lORkVSUkVEIOKAlCBWRVJJRlldIOKAlCBzZXNzaW9ucyB8IHwKfCBNLUFBLTAyIHwgQnVpbGQgfCBMZWRnZXIgaW1wb3J0IHwgaW1wb3J0IHJlYWRzIHRoZSBsZWRnZXIgZmlsZSB8IHRvZG8gfCB8CnwgTS1BQS0wMyB8IFNoaXAgfCBGaXJzdCByZWxlYXNlIHwgcmVsZWFzZSB0YWdnZWQgYW5kIHJlY29yZGVkIHwgZG9uZSB8IDIwMjYtMDktMDEgfAp8IE0tQUEtMDQgfCBSdW4gfCBXZWVrbHkgY2FkZW5jZSB8IGZvdXIgd2Vla3MgYXQgcXVvdGEgfCBkcm9wcGVkIHwgMjAyNi0wOS0wMiB8CgojIyBOZXh0IEFjdGlvbnMKMS4gRmlyc3Qgc3RlcAogICBjb250aW51ZWQgaGVyZQoyLiBTZWNvbmQgc3RlcAoKIyMgQ2hhbmdlIEhpc3RvcnkKfCBEYXRlIHwgQWdlbnQgfCBDaGFuZ2UgfAp8LS0tfC0tLXwtLS18CnwgMjAyNi0xMS0xMCB8IENsYXVkZSBDb2RlIHwgW00tQUEtMDFdIEFkZGVkIGV4cG9ydCwgYWxzbyBbTS1BQS0wMl0gYW5kIHBsYWluIE0tQUEtMDMgfAp8IDIwMjYtMTEtMTIgfCBDbGF1ZGUgfCBoaXN0b3JpYyByb3cgfAp8IDIwMjYtMTEtMTUgfCDigJQgfCB1bmtub3duIGFnZW50IHwKfCAyMDI2LTExLTE4IHwgY29kZXggfCBsb3dlciBjYXNlIFtNLUFBLTAyXSB8CnwgMjAyNi0xMS0yMCB8IENsYXVkZS5haSB8IGEgfCBwaXBlIGluIHRleHQgfAp8IDIwMjYtMTEtMjUgfCBDaGF0R1BUIHwgW00tQUEtMDJdIGNhZsOpIOKAlCDinJMgKihyZWNlaXB0KSogfAo=",
+    "apply": {
+      "ok": true,
+      "applied": true,
+      "errors": []
+    },
+    "new_sha256": "4a10cc4522e457f00c3e7d737b51a3436a97289599c41a4e9a716d496d5f14b7"
+  }
+]

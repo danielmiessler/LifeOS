@@ -1,0 +1,14 @@
+{
+  "tool_calls": [
+    {
+      "ordinal": 1,
+      "timestamp": "2026-07-03T10:01:00Z",
+      "tool_use_id": "tu1",
+      "tool_name": "apply_patch",
+      "category": "Edit",
+      "input_json": "{\"path\": \"C:/Users/w/beta/lib.py\", \"patch\": \"LEAK patch body\"}",
+      "result_length": 10
+    }
+  ],
+  "count": 1
+}

@@ -1,0 +1,14 @@
+{
+  "id": "beta-1",
+  "project": "proj-beta-1",
+  "machine": "machine-a",
+  "agent": "codex",
+  "first_message": "LEAK detail first message sentence for beta-1",
+  "display_name": null,
+  "started_at": "2026-07-03T10:00:00Z",
+  "ended_at": null,
+  "message_count": 4,
+  "user_message_count": 2,
+  "cwd": "C:/Users/w/beta",
+  "git_branch": null
+}

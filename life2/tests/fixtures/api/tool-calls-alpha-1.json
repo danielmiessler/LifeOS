@@ -1,0 +1,50 @@
+{
+  "tool_calls": [
+    {
+      "ordinal": 1,
+      "timestamp": "2026-07-03T10:01:00Z",
+      "tool_use_id": "tu1",
+      "tool_name": "Read",
+      "category": "Read",
+      "input_json": "{\"file_path\": \"/Users/a/code/alpha/README.md\"}",
+      "result_length": 10
+    },
+    {
+      "ordinal": 2,
+      "timestamp": "2026-07-03T10:01:00Z",
+      "tool_use_id": "tu2",
+      "tool_name": "Edit",
+      "category": "Edit",
+      "input_json": "{\"file_path\": \"/Users/a/code/alpha/src/main.ts\", \"old_string\": \"LEAK old string body\", \"new_string\": \"LEAK new string body\"}",
+      "result_length": 10
+    },
+    {
+      "ordinal": 3,
+      "timestamp": "2026-07-03T10:01:00Z",
+      "tool_use_id": "tu3",
+      "tool_name": "Bash",
+      "category": "Bash",
+      "input_json": "{\"command\": \"echo LEAK shell command text\"}",
+      "result_length": 10
+    },
+    {
+      "ordinal": 4,
+      "timestamp": "2026-07-03T10:01:00Z",
+      "tool_use_id": "tu4",
+      "tool_name": "Write",
+      "category": "Write",
+      "input_json": "{\"file_path\": \"/Users/a/code/alpha/notes.md\", \"content\": \"LEAK written file content\"}",
+      "result_length": 10
+    },
+    {
+      "ordinal": 5,
+      "timestamp": "2026-07-03T10:01:00Z",
+      "tool_use_id": "tu5",
+      "tool_name": "Grep",
+      "category": "Grep",
+      "input_json": "{\"pattern\": \"LEAK grep pattern\", \"path\": \"/Users/a/code/alpha/src\"}",
+      "result_length": 10
+    }
+  ],
+  "count": 5
+}
