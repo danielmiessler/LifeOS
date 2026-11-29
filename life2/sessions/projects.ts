@@ -56,6 +56,10 @@ export interface Project {
   status: string;
   /** Frontmatter `repo:`, or null. */
   repo: string | null;
+  /** Frontmatter `sensitivity:`, or null. */
+  sensitivity: string | null;
+  /** Frontmatter `context_node:`, or null. */
+  context_node: string | null;
   updated: string | null;
   work_paths: string[];
   match_keywords: string[];
@@ -278,12 +282,16 @@ export function parseProject(slug: string, text: string): Project {
   const ladder = parseLadder(secs.get("Milestones"));
   const updated = asString(fm.updated);
   const repo = asString(fm.repo);
+  const sensitivity = asString(fm.sensitivity).trim();
+  const contextNode = asString(fm.context_node).trim();
   const heading = norm.split("\n").find((ln) => ln.startsWith("# "));
   return {
     slug,
     name: heading === undefined ? slug : heading.slice(2).trim(),
     status: asString(fm.status),
     repo: repo === "" ? null : repo,
+    sensitivity: sensitivity === "" ? null : sensitivity,
+    context_node: contextNode === "" ? null : contextNode,
     updated: updated === "" ? null : updated,
     work_paths: asList(fm.work_paths),
     match_keywords: asList(fm.match_keywords),

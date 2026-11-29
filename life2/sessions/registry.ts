@@ -5,7 +5,9 @@
  * names both "Project" and "Deploy"; each row needs five cells, read as name, path, URL, deploy, description;
  * cells split on unescaped pipes; the name is the bold span; the URL cell becomes a link only for a full
  * http(s) address or a bare domain; "—" means none. The board shows the description clamped to three lines,
- * so the metric leads the cell in a fixed order and step titles are shortened.
+ * so the metric leads the cell in a fixed order and step titles are shortened. Pulse derives its `sensitive` badge
+ * from a 🚨 anywhere in the name, URL or description cell, and drops the emoji from the display name; client work
+ * carries that marker after the bold name.
  *
  * Pure: the caller writes the text, through planWrite, so a hand-edited registry is never overwritten.
  */
@@ -22,6 +24,16 @@ const TITLE_MAX = 48;
 const FLAG_WORDS: Record<string, string> = { parallel_work: "parallel work", repeat_start: "repeat start", state_drift: "state drift" };
 
 export const isRetired = (p: Project): boolean => RETIRED.includes(p.status.trim().toLowerCase());
+
+/** Pulse's sensitive marker (LIFEOS/PULSE/modules/projects.ts, deriveBadges). */
+export const SENSITIVE_MARK = "\u{1F6A8}";
+const CLIENT_SENSITIVITY = ["client_confidential", "legal_sensitive"];
+
+/** Client (Zone 2) work: frontmatter sensitivity client_confidential or legal_sensitive, or a context node under BUSINESS/. */
+export function isClientSensitive(p: Project): boolean {
+  if (p.sensitivity !== null && p.sensitivity !== undefined && CLIENT_SENSITIVITY.includes(p.sensitivity.trim().toLowerCase())) return true;
+  return typeof p.context_node === "string" && /^\/?BUSINESS(\/|$)/i.test(p.context_node.trim());
+}
 
 /** One table cell: a single line, pipes escaped the way Pulse unescapes them. */
 const cell = (text: string): string => text.replace(/[\r\n]+/g, " ").replace(/\|/g, "\\|").trim();
@@ -66,7 +78,8 @@ function row(project: Project, l: Ledger, prefix: string): string | null {
   const name = project.name.replaceAll("*", "").trim() || project.slug;
   const repo = project.repo && /^https?:\/\/[^\s|<>]+$/i.test(project.repo) ? project.repo : "—";
   const path = `${prefix}/${PROJECTS_DIR}/${project.slug}/`;
-  return `| **${cell(name)}** | \`${path}\` | ${cell(repo)} | — | ${cell(metricLine(pp, project, l))} |`;
+  const mark = isClientSensitive(project) ? ` ${SENSITIVE_MARK}` : "";
+  return `| **${cell(name)}**${mark} | \`${path}\` | ${cell(repo)} | — | ${cell(metricLine(pp, project, l))} |`;
 }
 
 function table(title: string, list: Project[], l: Ledger, prefix: string): string {
