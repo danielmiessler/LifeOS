@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { HOOK_FILES, ZONEGUARD_MATCHER, SERVICE_COMPONENTS, SCHEDULED_COMPONENTS, SKILL_CONFIG_REL, rewriteTemplatesDir, PULSE_NOTE, PULSE_TOML_REL, parseTomlModuleKeys, MODULES_SRC_REL as MODULES_REL, PIN_REL, parseModuleKeys, renderPulseModules, isUnder, buildPlan, buildPlanDetailed, mergeSessionEnd, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
+import { HOOK_FILES, ZONEGUARD_MATCHER, SERVICE_COMPONENTS, SCHEDULED_COMPONENTS, SKILL_CONFIG_REL, rewriteTemplatesDir, PULSE_NOTE, PULSE_TOML_REL, parseTomlModuleKeys, MODULES_SRC_REL as MODULES_REL, PIN_REL, parseModuleKeys, renderPulseModules, isUnder, buildPlan, buildPlanDetailed, mergeSessionEnd, mergeDataHome, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
 import { ProfileError, type Machine, type Profile } from "../lib/profile.ts";
 import { planWrite, renderGenerated, sha256 } from "../lib/render.ts";
 
@@ -70,6 +70,7 @@ describe("buildPlan", () => {
       "machine-id",
       "settings:zoneguard",
       "settings:session-end",
+      "settings:data-home",
       "settings:statusline-weather-off",
       "pulse-modules",
       "retire:Alpha",
@@ -546,6 +547,14 @@ describe("mergeZoneGuard", () => {
     const r = mergeZoneGuard({}, CFG);
     expect(r.changed).toBe(true);
     expect((r.settings.hooks as any).PreToolUse).toHaveLength(1);
+  });
+
+  test("mergeDataHome points env.LIFEOS_CONFIG_DIR at the data home and is idempotent", () => {
+    const a = mergeDataHome({ env: { LIFEOS_CONFIG_DIR: "$HOME/.config/LIFEOS", OTHER: "1" } }, "/h/.config/life2");
+    expect(a.changed).toBe(true);
+    expect(a.settings.env).toEqual({ LIFEOS_CONFIG_DIR: "/h/.config/life2", OTHER: "1" });
+    expect(mergeDataHome(a.settings, "/h/.config/life2").changed).toBe(false);
+    expect(() => mergeDataHome({ env: [] }, "/x")).toThrow("settings.env must be an object");
   });
 
   test("weather off is idempotent and keeps other preferences", () => {

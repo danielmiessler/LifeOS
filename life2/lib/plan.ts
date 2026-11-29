@@ -34,7 +34,7 @@ export type Step = { id: string; describe: string } & (
   /** Without `files`, copies one file (or, for a directory, the whole tree). With `files`, copies each listed pair. */
   | { kind: "copy"; from: string; to: string; files?: CopyFile[] }
   | { kind: "move"; from: string; to: string; optional?: boolean }
-  | { kind: "settings"; patch: "zoneguard" | "session-end" | "statusline-weather-off" }
+  | { kind: "settings"; patch: "zoneguard" | "session-end" | "data-home" | "statusline-weather-off" }
   /** Resolved during execution, once the upstream prompt exists. `target` is a generated file or the manifest. */
   | { kind: "render"; target: "generated" | "manifest"; relPath: string }
 );
@@ -421,6 +421,20 @@ export function mergeSessionEnd(
   return { settings: out, changed: true };
 }
 
+/**
+ * Sets env.LIFEOS_CONFIG_DIR to the profile's data home. Upstream's settings template hard-codes
+ * "$HOME/.config/LIFEOS", which would point every session of a side-by-side install at the other install's data.
+ * Idempotent; the input is not modified.
+ */
+export function mergeDataHome(settings: Record<string, unknown>, dataHome: string): { settings: Record<string, unknown>; changed: boolean } {
+  const out = structuredClone(settings);
+  if (out.env === undefined) out.env = {};
+  if (!isObj(out.env)) throw new Error("settings.env must be an object");
+  if (out.env.LIFEOS_CONFIG_DIR === dataHome) return { settings: out, changed: false };
+  out.env.LIFEOS_CONFIG_DIR = dataHome;
+  return { settings: out, changed: true };
+}
+
 /** Sets preferences.statusline.weather = false. Idempotent; the input is not modified. */
 export function mergeWeatherOff(settings: Record<string, unknown>): { settings: Record<string, unknown>; changed: boolean } {
   const out = structuredClone(settings);
@@ -597,6 +611,12 @@ export function buildPlanDetailed(
     describe: "register the SessionReceipt SessionEnd hook (async, 30 second timeout) in settings.json",
     kind: "settings",
     patch: "session-end",
+  });
+  steps.push({
+    id: "settings:data-home",
+    describe: "point env.LIFEOS_CONFIG_DIR in settings.json at the profile's data home",
+    kind: "settings",
+    patch: "data-home",
   });
   if (!p.install.statusline_weather) {
     steps.push({
