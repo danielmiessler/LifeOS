@@ -374,7 +374,8 @@ const SLUG_RE = /[^a-z0-9]+/g;
 // against a copy of this body, so reverting the NFKD fix here left them green.
 export function slugify(s: string): string {
   // Strip diacritics first so "ação" → "acao", not "a-o" (public issue #2131, @drpaulobernardy).
-  return s.trim().toLowerCase().normalize("NFKD").replace(/\p{M}/gu, "").replace(SLUG_RE, "-").replace(/^-+|-+$/g, "").slice(0, 64) || "untitled";
+  // "ß" has no NFKD decomposition, so it fell to SLUG_RE and "Straße" became "stra-e".
+  return s.trim().toLowerCase().replace(/ß/g, "ss").normalize("NFKD").replace(/\p{M}/gu, "").replace(SLUG_RE, "-").replace(/^-+|-+$/g, "").slice(0, 64) || "untitled";
 }
 
 function entityTypeToSubdir(et: EntityType): string {
@@ -513,6 +514,12 @@ function smokeTest(): number {
   // 7. Path resolution — idea routes to KNOWLEDGE/Ideas/
   const idea = resolveStoragePath({ type: "idea", title: "Single Memory System Insight", content: "..." });
   check("idea → KNOWLEDGE/Ideas/", idea.endsWith("/MEMORY/KNOWLEDGE/Ideas/single-memory-system-insight.md"), idea);
+
+  // 7b. slugify — "ß" and "ẞ" become "ss"; inputs NFKD already handled keep their slug
+  for (const [input, want] of [["Straße", "strasse"], ["GROẞ", "gross"], ["für Zürich", "fur-zurich"], ["ação", "acao"]]) {
+    const got = slugify(input);
+    check(`slugify("${input}") → ${want}`, got === want, got);
+  }
 
   // 8. Path resolution — proposal always goes to pending-proposals.jsonl
   const prop = resolveStoragePath({
