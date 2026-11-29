@@ -11,7 +11,7 @@
     "config_root": "~/.config/life2",
     "data_home": "~/life2-data",
     "launcher_name": "life2",
-    "components": ["statusline", "agents", "commands", "workflows"],
+    "components": ["agents", "commands", "workflows"],
     "decline_services": ["com.lifeos.pulse-menubar", "com.lifeos.conduit", "com.lifeos.conduit.insight", "com.lifeos.people", "com.lifeos.modelsync"],
     "automode": false,
     "statusline_weather": false,

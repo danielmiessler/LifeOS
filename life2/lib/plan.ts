@@ -96,6 +96,14 @@ export const HOOK_FILES: CopyFile[] = [
  */
 export const SERVICE_COMPONENTS = ["pulse", "worksweep", "derivedsync"] as const;
 
+/**
+ * Upstream components listed as non-launchd that still schedule a background job. On macOS, deploying "statusline"
+ * also installs the statusline refresher (DeployComponents.ts installStatuslineRefresh): the Workflows dispatcher
+ * LaunchAgent, which runs every minute and reads the Claude Code credential from the Keychain to fetch usage.
+ * A side-by-side profile may not select them either.
+ */
+export const SCHEDULED_COMPONENTS = ["statusline"] as const;
+
 /** The LifeOS skill's USER Config.md, relative to LIFEOS/USER. */
 export const SKILL_CONFIG_REL = "CUSTOMIZATIONS/SKILLS/LifeOS/Config.md";
 
@@ -443,7 +451,9 @@ export function buildPlanDetailed(
   // Always true today (roots() refuses a config root inside ~/.claude), kept explicit for a future cutover mode.
   const sideBySide = !isUnder(configRoot, expandHome("~/.claude", env.home), true);
   if (sideBySide) {
-    const bad = p.install.components.filter((c) => (SERVICE_COMPONENTS as readonly string[]).includes(c));
+    const bad = p.install.components.filter(
+      (c) => (SERVICE_COMPONENTS as readonly string[]).includes(c) || (SCHEDULED_COMPONENTS as readonly string[]).includes(c),
+    );
     if (bad.length)
       throw new ProfileError(
         bad.map((c) => `install.components.${c} installs a background service; a side-by-side install keeps services off until cutover`),
