@@ -355,6 +355,20 @@ describe("buildPlan refusals", () => {
     }
   });
 
+  test("statusline is allowed side by side only when install.allow_scheduled names it", () => {
+    const ok = profile({ components: ["agents", "statusline"] });
+    ok.install.allow_scheduled = ["statusline"];
+    const s = buildPlan(ok, ok.machines.mac, ENV, installed()).find((x) => x.id === "install-all")!;
+    if (s.kind !== "run") throw new Error("run expected");
+    expect(s.argv).toContain("agents,statusline");
+    const worker = profile({ components: ["agents", "pulse"] });
+    worker.install.allow_scheduled = ["statusline"];
+    expect(() => buildPlan(worker, worker.machines.mac, ENV, installed())).toThrow("install.components.pulse installs a background service");
+    const typo = profile({ components: ["agents"] });
+    typo.install.allow_scheduled = ["pulse"];
+    expect(() => buildPlan(typo, typo.machines.mac, ENV, installed())).toThrow("install.allow_scheduled.pulse is not a scheduled component");
+  });
+
   test("SERVICE_COMPONENTS is upstream's documented components minus its non-launchd ones", () => {
     const src = readFileSync(join(import.meta.dir, "..", "..", "LifeOS/install/skills/LifeOS/Tools/DeployComponents.ts"), "utf8");
     const list = (name: string) =>

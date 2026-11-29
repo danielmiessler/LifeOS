@@ -100,7 +100,8 @@ export const SERVICE_COMPONENTS = ["pulse", "worksweep", "derivedsync"] as const
  * Upstream components listed as non-launchd that still schedule a background job. On macOS, deploying "statusline"
  * also installs the statusline refresher (DeployComponents.ts installStatuslineRefresh): the Workflows dispatcher
  * LaunchAgent, which runs every minute and reads the Claude Code credential from the Keychain to fetch usage.
- * A side-by-side profile may not select them either.
+ * A side-by-side profile may select one only when install.allow_scheduled also names it, as the operator's explicit
+ * acceptance of that job.
  */
 export const SCHEDULED_COMPONENTS = ["statusline"] as const;
 
@@ -451,13 +452,22 @@ export function buildPlanDetailed(
   // Always true today (roots() refuses a config root inside ~/.claude), kept explicit for a future cutover mode.
   const sideBySide = !isUnder(configRoot, expandHome("~/.claude", env.home), true);
   if (sideBySide) {
+    const allowed = p.install.allow_scheduled ?? [];
+    const unknown = allowed.filter((c) => !(SCHEDULED_COMPONENTS as readonly string[]).includes(c));
     const bad = p.install.components.filter(
-      (c) => (SERVICE_COMPONENTS as readonly string[]).includes(c) || (SCHEDULED_COMPONENTS as readonly string[]).includes(c),
+      (c) =>
+        (SERVICE_COMPONENTS as readonly string[]).includes(c) ||
+        ((SCHEDULED_COMPONENTS as readonly string[]).includes(c) && !allowed.includes(c)),
     );
-    if (bad.length)
-      throw new ProfileError(
-        bad.map((c) => `install.components.${c} installs a background service; a side-by-side install keeps services off until cutover`),
-      );
+    if (bad.length || unknown.length)
+      throw new ProfileError([
+        ...bad.map((c) =>
+          (SCHEDULED_COMPONENTS as readonly string[]).includes(c)
+            ? `install.components.${c} installs a background service; a side-by-side install keeps services off until cutover unless install.allow_scheduled names it`
+            : `install.components.${c} installs a background service; a side-by-side install keeps services off until cutover`,
+        ),
+        ...unknown.map((c) => `install.allow_scheduled.${c} is not a scheduled component (${SCHEDULED_COMPONENTS.join(", ")})`),
+      ]);
   }
 
   // LIFEOS_DIR too: a session of an existing install exports its own absolute LIFEOS_DIR, which upstream tools

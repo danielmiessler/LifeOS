@@ -21,6 +21,11 @@ export interface Profile {
     launcher_name: string;
     components: string[];
     decline_services: string[];
+    /**
+     * Optional. Components that schedule a background job (SCHEDULED_COMPONENTS in plan.ts) which the operator
+     * accepts side by side. Absent means none.
+     */
+    allow_scheduled?: string[];
     automode: false;
     statusline_weather: boolean;
     hooks: boolean;
@@ -192,6 +197,7 @@ export function validateProfile(raw: unknown, skillNames?: string[]): Profile {
   for (const k of ["config_root", "data_home", "launcher_name"]) str(install, k, `install.${k}`);
   strList(install, "components", "install.components");
   strList(install, "decline_services", "install.decline_services");
+  if (install.allow_scheduled !== undefined) strList(install, "allow_scheduled", "install.allow_scheduled");
   if (install.automode === undefined) issues.push("install.automode is required");
   else if (install.automode !== false) issues.push("install.automode must be false");
   bool(install, "statusline_weather", "install.statusline_weather");
