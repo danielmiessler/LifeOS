@@ -75,6 +75,8 @@ export function verifyCiphertext(cipher: Uint8Array, meta: Pick<Meta, "ciphertex
 }
 
 function run(cmd: string[], stdin?: string | Uint8Array): { code: number; out: string; err: string } {
+  // A missing binary (`security` off macOS, `age` not installed) throws instead of exiting non-zero.
+  if (!Bun.which(cmd[0])) return { code: 127, out: "", err: `${cmd[0]}: not found` };
   const p = Bun.spawnSync(cmd, { stdin: stdin === undefined ? "ignore" : (typeof stdin === "string" ? Buffer.from(stdin) : stdin), stdout: "pipe", stderr: "pipe" });
   return { code: p.exitCode, out: p.stdout.toString(), err: p.stderr.toString() };
 }
