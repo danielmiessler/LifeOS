@@ -41,7 +41,10 @@ describe("parseProject matches the reference implementation", () => {
   for (const slug of slugs) {
     test(`parseProject matches reference: ${slug}`, () => {
       const golden = JSON.parse(readFileSync(join(GOLDEN, `project-${slug}.json`), "utf8"));
-      expect(parseProject(slug, readFileSync(join(FX, `${slug}.md`), "utf8"))).toEqual(golden);
+      // sensitivity and context_node are Life2 additions the reference does not have; every reference field must match.
+      const { sensitivity, context_node, ...core } = parseProject(slug, readFileSync(join(FX, `${slug}.md`), "utf8"));
+      expect(core).toEqual(golden);
+      expect([typeof sensitivity === "string" || sensitivity === null, typeof context_node === "string" || context_node === null]).toEqual([true, true]);
     });
   }
   test("fixtures cover table, fill-in, unreadable, CRLF and BOM", () => {

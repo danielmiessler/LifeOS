@@ -147,3 +147,37 @@ describe("renderRetired", () => {
     expect(renderRetired(buildLedger([], [ALPHA], TODAY, CFG), [ALPHA])).toBeNull();
   });
 });
+
+describe("client-sensitive projects carry Pulse's sensitive marker", () => {
+  const withFm = (slug: string, extra: string): Project =>
+    parseProject(slug, `---\nstatus: active\n${extra}---\n# ${slug[0]!.toUpperCase() + slug.slice(1)}\n\n## Milestones\n${LADDER5}\n`);
+  const CONF = withFm("alpha", "sensitivity: client_confidential\n");
+  const LEGAL = withFm("beta", "sensitivity: legal_sensitive\n");
+  const BIZ = withFm("gamma", "context_node: BUSINESS/technology/example\n");
+  const PLAIN = withFm("delta", "sensitivity: internal\ncontext_node: PERSONAL/systems/example\n");
+  const NEAR = withFm("epsilon", "context_node: PERSONAL/BUSINESS-notes\n");
+  const SET = [CONF, LEGAL, BIZ, PLAIN, NEAR];
+  const md = renderRegistry(buildLedger([], SET, TODAY, CFG), SET);
+  const parsed = parseProjects(md);
+  const badges = (name: string) => parsed.find((p) => p.name === name)!.badges;
+
+  test("parseProject reads sensitivity and context_node from the frontmatter", () => {
+    expect(CONF.sensitivity).toBe("client_confidential");
+    expect(BIZ.context_node).toBe("BUSINESS/technology/example");
+    expect(withFm("zeta", "").sensitivity).toBeNull();
+    expect(withFm("zeta", "").context_node).toBeNull();
+  });
+  test("Pulse's own parser marks client_confidential, legal_sensitive and BUSINESS/ rows sensitive", () => {
+    expect(badges("Alpha")).toContain("sensitive");
+    expect(badges("Beta")).toContain("sensitive");
+    expect(badges("Gamma")).toContain("sensitive");
+  });
+  test("personal rows, and a node that only mentions BUSINESS, are not marked", () => {
+    expect(badges("Delta")).not.toContain("sensitive");
+    expect(badges("Epsilon")).not.toContain("sensitive");
+  });
+  test("the marker sits outside the bold name, so Pulse's display name is unchanged", () => {
+    expect(md).toContain("| **Alpha** 🚨 |");
+    expect(parsed.map((p) => p.name).sort()).toEqual(["Alpha", "Beta", "Delta", "Epsilon", "Gamma"]);
+  });
+});
