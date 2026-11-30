@@ -260,6 +260,7 @@ export function applyProfile(opts: {
   };
 
   const settingsPath = `${configRoot}/settings.json`;
+  const overlayPath = `${configRoot}/LIFEOS/USER/CONFIG/settings.user.json`;
   const settingsSteps = plan.steps.filter((s) => s.kind === "settings");
   const patch = (settings: Record<string, unknown>, which: "zoneguard" | "session-end" | "data-home" | "statusline-weather-off") =>
     which === "zoneguard"
@@ -383,9 +384,25 @@ export function applyProfile(opts: {
           }
         }
         const r = patch(loadSettings(), step.patch);
-        if (!r.changed) return { status: "unchanged" };
-        writeBytes(settingsPath, JSON.stringify(r.settings, null, 2) + "\n");
-        return { status: "ok" };
+        if (r.changed) writeBytes(settingsPath, JSON.stringify(r.settings, null, 2) + "\n");
+        // Upstream rebuilds settings.json from settings.system.json plus the USER overlay at session start after an
+        // upgrade (MergeSettings.ts). env and preferences are not installer-owned keys there, so a patch written only
+        // to settings.json is lost. Mirror these two into the overlay; hooks are installer-owned and survive.
+        let overlayChanged = false;
+        if (step.patch === "data-home" || step.patch === "statusline-weather-off") {
+          const text = readOrNull(overlayPath);
+          const current = text === null ? {} : JSON.parse(text);
+          if (typeof current !== "object" || current === null || Array.isArray(current))
+            return { status: "failed", detail: "USER/CONFIG/settings.user.json is not an object" };
+          const o = patch(current, step.patch);
+          if (o.changed) {
+            const backup = `${overlayPath}.life2-backup-${env.stamp}`;
+            if (text !== null && !existsSync(backup)) copyFileSync(overlayPath, guard(backup));
+            writeBytes(guard(overlayPath), JSON.stringify(o.settings, null, 2) + "\n");
+            overlayChanged = true;
+          }
+        }
+        return { status: r.changed || overlayChanged ? "ok" : "unchanged" };
       }
       case "render": {
         if (!expanded) {
