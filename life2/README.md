@@ -21,7 +21,8 @@ proves it.
   instead of copying it.
 - **Retired skills and quiet defaults.** Skills named in the profile move to a
   dated `.retired-life2-<stamp>/` folder; nothing is deleted. The statusline
-  weather is off, and Pulse shows only the tabs the profile lists.
+  weather is off, `env.LIFEOS_CONFIG_DIR` in the new `settings.json` points at
+  the profile's data home, and Pulse shows only the tabs the profile lists.
 - **Project progress.** `SessionLedger` reads sessions from agentsview, matches
   them to the vault's projects, and writes a content-free evidence file per
   computer. It then builds the `USER/PROJECTS.md` table that Pulse's Projects
@@ -96,6 +97,13 @@ While Life2 runs side by side, it starts **no background services**:
   It lists the ones your profile did not decline as `deferred-to-cutover`. If
   InstallAll's report still shows a service set up, the apply fails at
   `install-all`.
+- Components that install a background service (`pulse`, `worksweep`,
+  `derivedsync`) or schedule one (`statusline`, which on macOS adds the
+  Workflows dispatcher LaunchAgent that refreshes its caches every minute and
+  reads the Claude Code credential from the Keychain) are refused in a
+  side-by-side profile. The plan stops with a `ProfileError` naming them. To
+  accept the statusline job anyway, list it in both `install.components` and
+  `install.allow_scheduled`.
 - A decline label that upstream does not offer on this computer is reported as
   `not-offered` and is not passed on. For example, the contacts sync appears
   only where its private adapter is installed.

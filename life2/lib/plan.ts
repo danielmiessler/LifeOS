@@ -34,7 +34,7 @@ export type Step = { id: string; describe: string } & (
   /** Without `files`, copies one file (or, for a directory, the whole tree). With `files`, copies each listed pair. */
   | { kind: "copy"; from: string; to: string; files?: CopyFile[] }
   | { kind: "move"; from: string; to: string; optional?: boolean }
-  | { kind: "settings"; patch: "zoneguard" | "session-end" | "statusline-weather-off" }
+  | { kind: "settings"; patch: "zoneguard" | "session-end" | "data-home" | "statusline-weather-off" }
   /** Resolved during execution, once the upstream prompt exists. `target` is a generated file or the manifest. */
   | { kind: "render"; target: "generated" | "manifest"; relPath: string }
 );
@@ -95,6 +95,15 @@ export const HOOK_FILES: CopyFile[] = [
  * A side-by-side profile may not select them, for the reason given on ServicePlan.
  */
 export const SERVICE_COMPONENTS = ["pulse", "worksweep", "derivedsync"] as const;
+
+/**
+ * Upstream components listed as non-launchd that still schedule a background job. On macOS, deploying "statusline"
+ * also installs the statusline refresher (DeployComponents.ts installStatuslineRefresh): the Workflows dispatcher
+ * LaunchAgent, which runs every minute and reads the Claude Code credential from the Keychain to fetch usage.
+ * A side-by-side profile may select one only when install.allow_scheduled also names it, as the operator's explicit
+ * acceptance of that job.
+ */
+export const SCHEDULED_COMPONENTS = ["statusline"] as const;
 
 /** The LifeOS skill's USER Config.md, relative to LIFEOS/USER. */
 export const SKILL_CONFIG_REL = "CUSTOMIZATIONS/SKILLS/LifeOS/Config.md";
@@ -412,6 +421,20 @@ export function mergeSessionEnd(
   return { settings: out, changed: true };
 }
 
+/**
+ * Sets env.LIFEOS_CONFIG_DIR to the profile's data home. Upstream's settings template hard-codes
+ * "$HOME/.config/LIFEOS", which would point every session of a side-by-side install at the other install's data.
+ * Idempotent; the input is not modified.
+ */
+export function mergeDataHome(settings: Record<string, unknown>, dataHome: string): { settings: Record<string, unknown>; changed: boolean } {
+  const out = structuredClone(settings);
+  if (out.env === undefined) out.env = {};
+  if (!isObj(out.env)) throw new Error("settings.env must be an object");
+  if (out.env.LIFEOS_CONFIG_DIR === dataHome) return { settings: out, changed: false };
+  out.env.LIFEOS_CONFIG_DIR = dataHome;
+  return { settings: out, changed: true };
+}
+
 /** Sets preferences.statusline.weather = false. Idempotent; the input is not modified. */
 export function mergeWeatherOff(settings: Record<string, unknown>): { settings: Record<string, unknown>; changed: boolean } {
   const out = structuredClone(settings);
@@ -443,11 +466,22 @@ export function buildPlanDetailed(
   // Always true today (roots() refuses a config root inside ~/.claude), kept explicit for a future cutover mode.
   const sideBySide = !isUnder(configRoot, expandHome("~/.claude", env.home), true);
   if (sideBySide) {
-    const bad = p.install.components.filter((c) => (SERVICE_COMPONENTS as readonly string[]).includes(c));
-    if (bad.length)
-      throw new ProfileError(
-        bad.map((c) => `install.components.${c} installs a background service; a side-by-side install keeps services off until cutover`),
-      );
+    const allowed = p.install.allow_scheduled ?? [];
+    const unknown = allowed.filter((c) => !(SCHEDULED_COMPONENTS as readonly string[]).includes(c));
+    const bad = p.install.components.filter(
+      (c) =>
+        (SERVICE_COMPONENTS as readonly string[]).includes(c) ||
+        ((SCHEDULED_COMPONENTS as readonly string[]).includes(c) && !allowed.includes(c)),
+    );
+    if (bad.length || unknown.length)
+      throw new ProfileError([
+        ...bad.map((c) =>
+          (SCHEDULED_COMPONENTS as readonly string[]).includes(c)
+            ? `install.components.${c} installs a background service; a side-by-side install keeps services off until cutover unless install.allow_scheduled names it`
+            : `install.components.${c} installs a background service; a side-by-side install keeps services off until cutover`,
+        ),
+        ...unknown.map((c) => `install.allow_scheduled.${c} is not a scheduled component (${SCHEDULED_COMPONENTS.join(", ")})`),
+      ]);
   }
 
   // LIFEOS_DIR too: a session of an existing install exports its own absolute LIFEOS_DIR, which upstream tools
@@ -577,6 +611,12 @@ export function buildPlanDetailed(
     describe: "register the SessionReceipt SessionEnd hook (async, 30 second timeout) in settings.json",
     kind: "settings",
     patch: "session-end",
+  });
+  steps.push({
+    id: "settings:data-home",
+    describe: "point env.LIFEOS_CONFIG_DIR in settings.json at the profile's data home",
+    kind: "settings",
+    patch: "data-home",
   });
   if (!p.install.statusline_weather) {
     steps.push({

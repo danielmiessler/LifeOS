@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { HOOK_FILES, ZONEGUARD_MATCHER, SERVICE_COMPONENTS, SKILL_CONFIG_REL, rewriteTemplatesDir, PULSE_NOTE, PULSE_TOML_REL, parseTomlModuleKeys, MODULES_SRC_REL as MODULES_REL, PIN_REL, parseModuleKeys, renderPulseModules, isUnder, buildPlan, buildPlanDetailed, mergeSessionEnd, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
+import { HOOK_FILES, ZONEGUARD_MATCHER, SERVICE_COMPONENTS, SCHEDULED_COMPONENTS, SKILL_CONFIG_REL, rewriteTemplatesDir, PULSE_NOTE, PULSE_TOML_REL, parseTomlModuleKeys, MODULES_SRC_REL as MODULES_REL, PIN_REL, parseModuleKeys, renderPulseModules, isUnder, buildPlan, buildPlanDetailed, mergeSessionEnd, mergeDataHome, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
 import { ProfileError, type Machine, type Profile } from "../lib/profile.ts";
 import { planWrite, renderGenerated, sha256 } from "../lib/render.ts";
 
@@ -21,7 +21,7 @@ const profile = (over: Partial<Profile["install"]> = {}, disable: Record<string,
       config_root: "~/.config/life2",
       data_home: "~/life2-data",
       launcher_name: "life2",
-      components: ["statusline", "agents"],
+      components: ["agents"],
       decline_services: ["svc.a", "svc.b", "svc.c", "svc.d", "com.lifeos.pulse-menubar"],
       automode: false,
       statusline_weather: false,
@@ -70,6 +70,7 @@ describe("buildPlan", () => {
       "machine-id",
       "settings:zoneguard",
       "settings:session-end",
+      "settings:data-home",
       "settings:statusline-weather-off",
       "pulse-modules",
       "retire:Alpha",
@@ -98,7 +99,7 @@ describe("buildPlan", () => {
   test("install-all never names automode and leaves the decline list to apply time, with every core service deferred side by side", () => {
     const s = steps.find((x) => x.id === "install-all")!;
     if (s.kind !== "run") throw new Error("run expected");
-    expect(s.argv).toEqual(["bun", `${CFG}/skills/LifeOS/Tools/InstallAll.ts`, "--yes", "--json", "--components", "statusline,agents"]);
+    expect(s.argv).toEqual(["bun", `${CFG}/skills/LifeOS/Tools/InstallAll.ts`, "--yes", "--json", "--components", "agents"]);
     expect(s.argv.join(" ")).not.toContain("automode");
     expect(s.env).toEqual({ CLAUDE_CONFIG_DIR: CFG, LIFEOS_CONFIG_DIR: DATA, LIFEOS_DIR: `${CFG}/LIFEOS` });
     expect(s.services).toEqual({
@@ -349,10 +350,24 @@ describe("buildPlan refusals", () => {
   });
 
   test("a side-by-side profile that keeps a background-service component throws, naming it", () => {
-    for (const c of ["pulse", "worksweep", "derivedsync"]) {
-      const p = profile({ components: ["statusline", c] });
+    for (const c of ["pulse", "worksweep", "derivedsync", "statusline"]) {
+      const p = profile({ components: ["agents", c] });
       expect(() => buildPlan(p, p.machines.mac, ENV, installed())).toThrow(`install.components.${c} installs a background service`);
     }
+  });
+
+  test("statusline is allowed side by side only when install.allow_scheduled names it", () => {
+    const ok = profile({ components: ["agents", "statusline"] });
+    ok.install.allow_scheduled = ["statusline"];
+    const s = buildPlan(ok, ok.machines.mac, ENV, installed()).find((x) => x.id === "install-all")!;
+    if (s.kind !== "run") throw new Error("run expected");
+    expect(s.argv).toContain("agents,statusline");
+    const worker = profile({ components: ["agents", "pulse"] });
+    worker.install.allow_scheduled = ["statusline"];
+    expect(() => buildPlan(worker, worker.machines.mac, ENV, installed())).toThrow("install.components.pulse installs a background service");
+    const typo = profile({ components: ["agents"] });
+    typo.install.allow_scheduled = ["pulse"];
+    expect(() => buildPlan(typo, typo.machines.mac, ENV, installed())).toThrow("install.allow_scheduled.pulse is not a scheduled component");
   });
 
   test("SERVICE_COMPONENTS is upstream's documented components minus its non-launchd ones", () => {
@@ -362,6 +377,15 @@ describe("buildPlan refusals", () => {
     const nonLaunchd = list("NON_LAUNCHD_COMPONENTS");
     expect(nonLaunchd).toContain("statusline");
     expect([...SERVICE_COMPONENTS].sort()).toEqual(list("DOCUMENTED_OPTIONAL_COMPONENTS").filter((c) => !nonLaunchd.includes(c)).sort());
+  });
+});
+
+describe("scheduled components", () => {
+  test("upstream's statusline deploy still schedules the Workflows dispatcher, so SCHEDULED_COMPONENTS must list it", () => {
+    const src = readFileSync(join(import.meta.dir, "..", "..", "LifeOS/install/skills/LifeOS/Tools/DeployComponents.ts"), "utf8");
+    expect(src).toContain('STATUSLINE_REFRESH_LABEL = "com.lifeos.workflows-dispatcher"');
+    expect(src).toContain("const refresh = installStatuslineRefresh(ctx);");
+    expect([...SCHEDULED_COMPONENTS]).toEqual(["statusline"]);
   });
 });
 
@@ -523,6 +547,14 @@ describe("mergeZoneGuard", () => {
     const r = mergeZoneGuard({}, CFG);
     expect(r.changed).toBe(true);
     expect((r.settings.hooks as any).PreToolUse).toHaveLength(1);
+  });
+
+  test("mergeDataHome points env.LIFEOS_CONFIG_DIR at the data home and is idempotent", () => {
+    const a = mergeDataHome({ env: { LIFEOS_CONFIG_DIR: "$HOME/.config/LIFEOS", OTHER: "1" } }, "/h/.config/life2");
+    expect(a.changed).toBe(true);
+    expect(a.settings.env).toEqual({ LIFEOS_CONFIG_DIR: "/h/.config/life2", OTHER: "1" });
+    expect(mergeDataHome(a.settings, "/h/.config/life2").changed).toBe(false);
+    expect(() => mergeDataHome({ env: [] }, "/x")).toThrow("settings.env must be an object");
   });
 
   test("weather off is idempotent and keeps other preferences", () => {

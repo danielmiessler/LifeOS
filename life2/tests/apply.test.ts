@@ -23,7 +23,7 @@ const profile = (): Profile =>
       config_root: "~/.config/life2",
       data_home: "~/life2-data",
       launcher_name: "life2",
-      components: ["statusline"],
+      components: ["agents"],
       decline_services: ["svc.a", "com.lifeos.pulse-menubar"],
       automode: false,
       statusline_weather: false,
