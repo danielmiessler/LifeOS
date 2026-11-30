@@ -23,6 +23,9 @@ proves it.
   dated `.retired-life2-<stamp>/` folder; nothing is deleted. The statusline
   weather is off, `env.LIFEOS_CONFIG_DIR` in the new `settings.json` points at
   the profile's data home, and Pulse shows only the tabs the profile lists.
+  The data-home and weather settings are also written to
+  `USER/CONFIG/settings.user.json`, because upstream rebuilds `settings.json`
+  from that overlay at session start after an upgrade.
 - **Project progress.** `SessionLedger` reads sessions from agentsview, matches
   them to the vault's projects, and writes a content-free evidence file per
   computer. It then builds the `USER/PROJECTS.md` table that Pulse's Projects

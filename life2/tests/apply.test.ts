@@ -161,6 +161,10 @@ describe("apply", () => {
     expect(pre[0].hooks[0].command).toBe("/u/up.ts");
     expect(pre.filter((e: any) => e.hooks[0].command === `${cfg}/hooks/life2/ZoneGuard.hook.ts`)).toHaveLength(1);
     expect(settings.preferences.statusline.weather).toBe(false);
+    expect(settings.env.LIFEOS_CONFIG_DIR).toBe(`${home}/life2-data`);
+    // Mirrored into the USER overlay, which upstream re-merges into settings.json at session start.
+    const overlay = JSON.parse(readFileSync(`${cfg}/LIFEOS/USER/CONFIG/settings.user.json`, "utf8"));
+    expect(overlay).toEqual({ env: { LIFEOS_CONFIG_DIR: `${home}/life2-data` }, preferences: { statusline: { weather: false } } });
     const end = settings.hooks.SessionEnd;
     expect(end.filter((e: any) => e.hooks[0].command === `${cfg}/hooks/life2/SessionReceipt.hook.ts`)).toHaveLength(1);
     expect(end.at(-1).hooks[0]).toEqual({ type: "command", command: `${cfg}/hooks/life2/SessionReceipt.hook.ts`, timeout: 30, async: true });
