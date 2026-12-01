@@ -35,6 +35,11 @@ export type Step = { id: string; describe: string } & (
   | { kind: "copy"; from: string; to: string; files?: CopyFile[] }
   | { kind: "move"; from: string; to: string; optional?: boolean }
   | { kind: "settings"; patch: "zoneguard" | "session-end" | "data-home" | "statusline-weather-off" }
+  /**
+   * Replaces one exact string in an installed upstream file (relPath is relative to the config root). The repo's
+   * LifeOS/ payload is never edited. Already patched is "unchanged"; neither string present is "skipped" with a note.
+   */
+  | { kind: "patch"; relPath: string; find: string; replace: string }
   /** Resolved during execution, once the upstream prompt exists. `target` is a generated file or the manifest. */
   | { kind: "render"; target: "generated" | "manifest"; relPath: string }
 );
@@ -95,6 +100,23 @@ export const HOOK_FILES: CopyFile[] = [
  * A side-by-side profile may not select them, for the reason given on ServicePlan.
  */
 export const SERVICE_COMPONENTS = ["pulse", "worksweep", "derivedsync"] as const;
+
+/**
+ * Post-install fixes to upstream code, applied to the installed copy only. Each one is removed once upstream ships its
+ * own fix (a test reads the payload and fails when `find` is no longer there).
+ *
+ * statvs-leading-dash-slug: STATVS refuses a turn row whose transcript path has a 32+ character segment that is not
+ * slug-shaped. A side-by-side install's Claude project folder (for example "-Users-name--claude-life2") starts with a
+ * dash, so every turn row was refused silently. The fix lets a slug segment start with separator characters.
+ */
+export const UPSTREAM_PATCHES = [
+  {
+    id: "statvs-leading-dash-slug",
+    relPath: "LIFEOS/STATVS/lib/refuse.ts",
+    find: "const SLUG_SEGMENT = /^[A-Za-z0-9%]{1,24}(?:[-_.~+]+[A-Za-z0-9%]{1,24})*[-_.~+]*$/;",
+    replace: "const SLUG_SEGMENT = /^[-_.~+]*[A-Za-z0-9%]{1,24}(?:[-_.~+]+[A-Za-z0-9%]{1,24})*[-_.~+]*$/;",
+  },
+] as const;
 
 /**
  * Upstream components listed as non-launchd that still schedule a background job. On macOS, deploying "statusline"
@@ -649,6 +671,10 @@ export function buildPlanDetailed(
     argv: ["bun", tool("ActivateImports.ts"), "--apply"],
     env: runEnv,
   });
+
+  for (const u of UPSTREAM_PATCHES) {
+    steps.push({ id: `patch:${u.id}`, describe: `apply the ${u.id} fix to the installed ${u.relPath}`, kind: "patch", relPath: u.relPath, find: u.find, replace: u.replace });
+  }
 
   const launcher = launcherFile(p, env, configRoot, dataHome);
   steps.push({

@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { HOOK_FILES, ZONEGUARD_MATCHER, SERVICE_COMPONENTS, SCHEDULED_COMPONENTS, SKILL_CONFIG_REL, rewriteTemplatesDir, PULSE_NOTE, PULSE_TOML_REL, parseTomlModuleKeys, MODULES_SRC_REL as MODULES_REL, PIN_REL, parseModuleKeys, renderPulseModules, isUnder, buildPlan, buildPlanDetailed, mergeSessionEnd, mergeDataHome, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
+import { HOOK_FILES, ZONEGUARD_MATCHER, SERVICE_COMPONENTS, SCHEDULED_COMPONENTS, UPSTREAM_PATCHES, SKILL_CONFIG_REL, rewriteTemplatesDir, PULSE_NOTE, PULSE_TOML_REL, parseTomlModuleKeys, MODULES_SRC_REL as MODULES_REL, PIN_REL, parseModuleKeys, renderPulseModules, isUnder, buildPlan, buildPlanDetailed, mergeSessionEnd, mergeDataHome, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
 import { ProfileError, type Machine, type Profile } from "../lib/profile.ts";
 import { planWrite, renderGenerated, sha256 } from "../lib/render.ts";
 
@@ -77,6 +78,7 @@ describe("buildPlan", () => {
       "retire:Beta",
       "retire:Gamma",
       "activate-imports",
+      "patch:statvs-leading-dash-slug",
       "launcher",
       "doctor",
     ]);
@@ -377,6 +379,33 @@ describe("buildPlan refusals", () => {
     const nonLaunchd = list("NON_LAUNCHD_COMPONENTS");
     expect(nonLaunchd).toContain("statusline");
     expect([...SERVICE_COMPONENTS].sort()).toEqual(list("DOCUMENTED_OPTIONAL_COMPONENTS").filter((c) => !nonLaunchd.includes(c)).sort());
+  });
+});
+
+describe("upstream patches", () => {
+  test("each fix's line is still in the upstream payload exactly once; drop the patch when upstream fixes it", () => {
+    for (const u of UPSTREAM_PATCHES) {
+      const src = readFileSync(join(import.meta.dir, "..", "..", "LifeOS/install", u.relPath), "utf8");
+      expect(src.split(u.find).length - 1).toBe(1);
+      expect(src).not.toContain(u.replace);
+    }
+  });
+
+  test("the STATVS fix accepts a leading-dash project folder and still refuses a token", async () => {
+    const u = UPSTREAM_PATCHES.find((x) => x.id === "statvs-leading-dash-slug")!;
+    const src = readFileSync(join(import.meta.dir, "..", "..", "LifeOS/install", u.relPath), "utf8");
+    const dir = mkdtempSync(join(tmpdir(), "life2-refuse-"));
+    const before = join(dir, "before.ts");
+    const after = join(dir, "after.ts");
+    writeFileSync(before, src);
+    writeFileSync(after, src.replace(u.find, u.replace));
+    const path = "/home/tester/.claude-life2/projects/-home-tester--claude-life2-workspace/1.jsonl";
+    const token = "x/" + "Ab9".repeat(20);
+    const b = await import(before);
+    const a = await import(after);
+    expect(b.credentialRefusal(path, { slugs: true })).not.toBeNull();
+    expect(a.credentialRefusal(path, { slugs: true })).toBeNull();
+    expect(a.credentialRefusal(token, { slugs: true })).not.toBeNull();
   });
 });
 
