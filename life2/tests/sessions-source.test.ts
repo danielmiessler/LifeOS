@@ -6,6 +6,7 @@ import {
   ApiHttpError,
   checkEgress,
   enrich,
+  EXPORT_ARGS,
   ExportError,
   parseExport,
   readSessions,
@@ -77,6 +78,18 @@ describe("parseExport", () => {
     expect(rows[2]!.input_tokens).toBeNull();
     expect(rows[1]!.input_tokens).toBe(300);
     expect(rows[1]!.git_branch).toBeNull(); // checkout state unknown
+  });
+
+  test("schema v7 is read, and a null model_usage gives null cost and tokens", () => {
+    const lines = exportText.trim().split("\n");
+    const row = JSON.parse(lines[1]!);
+    row.model_usage = null;
+    const v7 = [lines[0]!.replace('"schema_version": 6', '"schema_version": 7'), JSON.stringify(row)].join("\n");
+    const [r] = parseExport(v7);
+    expect(r!.id).toBe(row.id);
+    expect(r!.cost_microdollars).toBeNull();
+    expect(r!.input_tokens).toBeNull();
+    expect(r!.output_tokens).toBeNull();
   });
 
   test("unsupported schema_version throws naming it", () => {
@@ -246,6 +259,26 @@ describe("readSessions", () => {
   test("input option is used instead of the binary", async () => {
     const r = await readSessions({ bin: "/nonexistent/agentsview", url, input: exportText, api: goodApi(), configText: "", pin: PIN });
     expect(r.status).toBe("ok");
+  });
+
+  test("the binary is asked for one-shot and automated sessions, but not child sessions", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "life2-export-args-"));
+    const argsFile = join(dir, "args");
+    const bin = join(dir, "agentsview");
+    writeFileSync(join(dir, "export.ndjson"), exportText);
+    writeFileSync(bin, `#!/bin/sh\nprintf '%s\\n' "$@" > "${argsFile}"\ncat "${join(dir, "export.ndjson")}"\n`);
+    chmodSync(bin, 0o755);
+    try {
+      const r = await readSessions({ bin, url, api: goodApi(), configText: "", pin: PIN });
+      expect(r.status).toBe("ok");
+      const args = readFileSync(argsFile, "utf8").trim().split("\n");
+      expect(args).toEqual([...EXPORT_ARGS]);
+      expect(args).toContain("--include-one-shot");
+      expect(args).toContain("--include-automated");
+      expect(args).not.toContain("--include-children");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("missing binary: not tracked with since", async () => {
