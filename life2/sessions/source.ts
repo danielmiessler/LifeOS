@@ -22,7 +22,8 @@ const SUPPORTED_SCHEMAS = [6];
 const CONCURRENCY = 4;
 const MESSAGE_PAGE = 1000;
 const MAX_TITLE = 120;
-const MILESTONE_RE = /\bM-[A-Z]{2,5}-\d{2}\b/g;
+/** Same ID shape as the PROJECT.md parser (projects.ts ID_RE) and the reference ledger: 2-4 letters, 2+ digits. */
+const MILESTONE_RE = /\bM-[A-Z]{2,4}-\d{2,}\b/g;
 /** Keys under which tool calls carry a file path in their input JSON. */
 const PATH_KEYS = ["file_path", "path", "notebook_path", "filePath", "target_file", "TargetFile"];
 

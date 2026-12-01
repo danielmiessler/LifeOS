@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { applyProfile, childEnv, type Runner } from "../tools/ApplyProfile.ts";
 import { pinFileFor, resolvePin } from "../sessions/source.ts";
-import type { Env } from "../lib/plan.ts";
+import { UPSTREAM_PATCHES, type Env } from "../lib/plan.ts";
 import type { Profile } from "../lib/profile.ts";
 
 const REPO = resolve(import.meta.dir, "..", "..");
@@ -62,6 +62,7 @@ const INSTALL_ALL_OK = JSON.stringify({
   services: { targets: [] },
 });
 const CONFIG_MD_REL = "LIFEOS/USER/CUSTOMIZATIONS/SKILLS/LifeOS/Config.md";
+const REFUSE_REL = "LIFEOS/STATVS/lib/refuse.ts";
 const CONFIG_MD = "---\nprovenance: template\n---\n\n| Key | Value | Meaning |\n|-----|-------|---------|\n| `pulse_templates_dir` | `~/.claude/skills/LifeOS/install/USER` | where templates live |\n";
 
 function fakeRunner(
@@ -98,6 +99,7 @@ function fakeRunner(
         return { exit: 0, stdout: JSON.stringify({ ok: true, steps: [{ name: "CoreServices", status: "ok" }], services: { targets: ["com.lifeos.people"] } }), stderr: "" };
       mkdirSync(`${cfg}/LIFEOS/USER`, { recursive: true });
       if (!existsSync(`${cfg}/LIFEOS/LIFEOS_SYSTEM_PROMPT.md`)) put(`${cfg}/LIFEOS/LIFEOS_SYSTEM_PROMPT.md`, "# Upstream\n");
+      if (!existsSync(`${cfg}/${REFUSE_REL}`)) put(`${cfg}/${REFUSE_REL}`, `// upstream\n${UPSTREAM_PATCHES[0].find}\n`);
       // Like ScaffoldUser: copies the template only when it is missing.
       if (opts.configMd && !existsSync(`${cfg}/${CONFIG_MD_REL}`)) put(`${cfg}/${CONFIG_MD_REL}`, CONFIG_MD);
       return { exit: 0, stdout: INSTALL_ALL_OK, stderr: "" };
@@ -167,6 +169,8 @@ describe("apply", () => {
     expect(overlay).toEqual({ env: { LIFEOS_CONFIG_DIR: `${home}/life2-data` }, preferences: { statusline: { weather: false } } });
     const end = settings.hooks.SessionEnd;
     expect(end.filter((e: any) => e.hooks[0].command === `${cfg}/hooks/life2/SessionReceipt.hook.ts`)).toHaveLength(1);
+    expect(readFileSync(`${cfg}/${REFUSE_REL}`, "utf8")).toBe(`// upstream\n${UPSTREAM_PATCHES[0].replace}\n`);
+    expect(r.steps.find((s) => s.id === "patch:statvs-leading-dash-slug")?.status).toBe("ok");
     expect(end.at(-1).hooks[0]).toEqual({ type: "command", command: `${cfg}/hooks/life2/SessionReceipt.hook.ts`, timeout: 30, async: true });
 
     const retired = `${cfg}/.retired-life2-20260101-120000/skills`;
@@ -225,6 +229,7 @@ describe("apply", () => {
     expect(readFileSync(`${cfg}/settings.json`, "utf8")).toBe(bytes);
     expect(r.steps.find((s) => s.id === "settings:zoneguard")?.status).toBe("unchanged");
     expect(r.steps.find((s) => s.id === "settings:session-end")?.status).toBe("unchanged");
+    expect(r.steps.find((s) => s.id === "patch:statvs-leading-dash-slug")?.status).toBe("unchanged");
     const end = JSON.parse(readFileSync(`${cfg}/settings.json`, "utf8")).hooks.SessionEnd;
     expect(end.filter((e: any) => e.hooks.some((h: any) => h.command.endsWith("SessionReceipt.hook.ts")))).toHaveLength(1);
     expect(r.steps.find((s) => s.id === "retire:Alpha")?.status).toBe("skipped");

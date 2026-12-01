@@ -328,6 +328,17 @@ export function applyProfile(opts: {
       }
       case "write":
         return { status: writeBytes(guard(`${configRoot}/${step.relPath}`), step.content, step.mode) };
+      case "patch": {
+        const abs = guard(`${configRoot}/${step.relPath}`);
+        const text = readOrNull(abs);
+        if (text === null) return { status: "skipped", detail: `${step.relPath} not installed` };
+        if (text.includes(step.replace)) return { status: "unchanged" };
+        const at = text.indexOf(step.find);
+        if (at < 0 || text.indexOf(step.find, at + 1) >= 0)
+          return { status: "skipped", detail: `${step.relPath} no longer has the expected line once; upstream changed it, check whether the fix is still needed` };
+        writeBytes(abs, text.slice(0, at) + step.replace + text.slice(at + step.find.length));
+        return { status: "ok" };
+      }
       case "copy": {
         const pairs = step.files
           ? step.files.map((f) => ({ from: `${step.from}/${f.from}`, to: `${step.to}/${f.to}`, mode: f.mode }))
