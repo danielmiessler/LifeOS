@@ -106,6 +106,8 @@ describe("scanMilestoneIds", () => {
     expect(scanMilestoneIds("did M-AD-09 and M-AD-09, then m-ad-10")).toEqual(["M-AD-09"]);
     expect(scanMilestoneIds("M-ZZ-02 then M-AD-10 and M-AD-09")).toEqual(["M-AD-09", "M-AD-10", "M-ZZ-02"]);
     expect(scanMilestoneIds("no ids; M-TOOLONG-1 and XM-AD-09x")).toEqual([]);
+    // Matches the PROJECT.md parser: three-digit numbers count, five-letter prefixes do not.
+    expect(scanMilestoneIds("moved M-LIFE-100 and M-ABCDE-01")).toEqual(["M-LIFE-100"]);
   });
 });
 
