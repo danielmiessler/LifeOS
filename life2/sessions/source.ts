@@ -2,7 +2,8 @@
  * Session source: reads every AI tool's sessions from agentsview.
  *
  * Two inputs, both local:
- *   1. the content-free export (`agentsview export sessions --format ndjson --all`):
+ *   1. the content-free export (`agentsview export sessions --format ndjson --all`,
+ *      plus one-shot and automated sessions; see EXPORT_ARGS):
  *      identity, times, tokens, cost;
  *   2. the daemon's loopback API, per session: working directory, tool-call file
  *      paths and message text.
@@ -15,8 +16,15 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-/** Export schema versions this reader understands. */
-const SUPPORTED_SCHEMAS = [6];
+/** Export schema versions this reader understands. v7 (agentsview 0.48) only allows `model_usage: null`, which the parser already treats as absent. */
+const SUPPORTED_SCHEMAS = [6, 7];
+
+/**
+ * Export arguments. agentsview's default export drops one-shot and automated sessions
+ * (for example `codex exec` or `claude -p` runs), which are still work on a project.
+ * Child sessions stay out so a parent and its sub-agents count as one session.
+ */
+export const EXPORT_ARGS = ["export", "sessions", "--format", "ndjson", "--all", "--include-one-shot", "--include-automated"] as const;
 
 /** Concurrent requests against the loopback API. */
 const CONCURRENCY = 4;
@@ -356,7 +364,7 @@ export async function readSessions(opts: ReadOptions): Promise<SourceResult> {
   let text = opts.input ?? opts.exportText;
   if (text === undefined) {
     try {
-      const p = Bun.spawnSync([opts.bin, "export", "sessions", "--format", "ndjson", "--all"], {
+      const p = Bun.spawnSync([opts.bin, ...EXPORT_ARGS], {
         stdout: "pipe",
         stderr: "pipe",
       });
