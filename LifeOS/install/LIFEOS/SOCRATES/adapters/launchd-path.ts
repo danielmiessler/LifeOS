@@ -16,14 +16,18 @@
  * command built from a variable) stay untouched and are named as such.
  */
 
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { Adapter } from "./types";
 import type { AnswerInput } from "../Store";
 import type { Question } from "../Registry";
 
-const VERSION = "launchd-path/1.0.0";
+const VERSION = "launchd-path/1.0.1";
+
+/** A regular file, never a directory: `./lib` exists as a folder next to `./lib.ts`, and reading the folder threw
+ *  EISDIR, which left the launchd-path question unknown for every job. */
+const isFile = (p: string): boolean => { try { return statSync(p).isFile(); } catch { return false; } };
 /** launchd's PATH when a plist sets none (launchd.plist(5)). */
 export const LAUNCHD_DEFAULT_PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
 const BUILTINS = new Set(["cd", "echo", "test", "true", "false", "exit", "export", "source", "set", "read", "printf", "eval", "exec", "trap", "wait", "kill", "command", "type", "sleep"]);
@@ -36,7 +40,7 @@ export interface JobSpec { label: string; program: string[]; path: string }
 
 /** Command names a script (and its ./ imports, one level) hands to spawn-shaped calls. */
 export function commandsIn(file: string, depth = 1, seen = new Set<string>()): string[] {
-  if (seen.has(file) || !existsSync(file)) return [];
+  if (seen.has(file) || !isFile(file)) return [];
   seen.add(file);
   const src = readFileSync(file, "utf8");
   const names = new Set<string>();
@@ -45,7 +49,7 @@ export function commandsIn(file: string, depth = 1, seen = new Set<string>()): s
   if (depth > 0) {
     for (const m of src.matchAll(/from\s+["'](\.{1,2}\/[^"']+)["']/g)) {
       const base = resolve(dirname(file), m[1]);
-      for (const cand of [base, base + ".ts", base + ".js", join(base, "index.ts")]) if (existsSync(cand)) { for (const n of commandsIn(cand, depth - 1, seen)) names.add(n); break; }
+      for (const cand of [base, base + ".ts", base + ".js", join(base, "index.ts")]) if (isFile(cand)) { for (const n of commandsIn(cand, depth - 1, seen)) names.add(n); break; }
     }
   }
   return [...names].filter((n) => !n.includes("/") && !BUILTINS.has(n)).sort();
