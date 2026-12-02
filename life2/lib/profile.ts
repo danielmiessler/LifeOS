@@ -9,6 +9,8 @@ export type Layout = "vault" | "native";
 export const LAYOUTS: readonly Layout[] = ["vault", "native"];
 export type HealthPolicy = "session-only" | "private-tree";
 export const HEALTH_POLICIES: readonly HealthPolicy[] = ["session-only", "private-tree"];
+/** The LifeOS private-skill form: release tooling skips `_*` skills, so they never leave the machine. */
+export const PRIVATE_SKILL = /^_[A-Z0-9]+$/;
 
 export interface Machine {
   os: "darwin" | "win32" | "linux";
@@ -50,7 +52,14 @@ export interface Profile {
     drift_days: number;
     brief_recent_days: number;
   };
-  skills: { disable: Record<string, string> };
+  skills: {
+    disable: Record<string, string>;
+    /**
+     * Optional. Private `_ALLCAPS` skills kept in the USER tree at `SKILLS/<name>/` and copied into the config
+     * root's `skills/` on every apply. The USER tree is the source; the installed copy is overwritten.
+     */
+    private?: string[];
+  };
   zones: {
     secret_basenames: string[];
     secret_suffixes: string[];
@@ -261,6 +270,18 @@ export function validateProfile(raw: unknown, skillNames?: string[]): Profile {
     if (CORE_SKILLS.includes(name)) issues.push(`${path} is required and cannot be disabled`);
     else if (skillNames && !skillNames.includes(name)) issues.push(`${path} is not a shipped skill`);
     if (typeof reason !== "string" || reason === "") issues.push(`${path} must be a non-empty reason string`);
+  }
+  const privateSkills = skills.private;
+  if (privateSkills !== undefined) {
+    if (!Array.isArray(privateSkills)) issues.push("skills.private must be a list of skill names");
+    else
+      privateSkills.forEach((name: unknown, i: number) => {
+        const path = `skills.private[${i}]`;
+        if (typeof name !== "string" || !PRIVATE_SKILL.test(name))
+          issues.push(`${path} must be a private skill name like _MYSKILL (an underscore, then capitals or digits)`);
+        else if (privateSkills.indexOf(name) !== i) issues.push(`${path} repeats ${name}`);
+        else if (Object.prototype.hasOwnProperty.call(disable, name)) issues.push(`${path} ${name} is also in skills.disable`);
+      });
   }
 
   const zones = section(raw, "zones", "zones");

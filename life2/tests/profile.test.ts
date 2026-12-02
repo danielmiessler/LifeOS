@@ -91,6 +91,23 @@ describe("profile", () => {
     expect(issuesOf(p)).toContain("zones.health must be one of session-only, private-tree");
   });
 
+  test("skills.private is optional and takes only distinct _ALLCAPS names not also disabled", () => {
+    const p = example();
+    p.skills.private = ["_SESSIONLOOP", "_GATED2"];
+    expect(issuesOf(p)).toEqual([]);
+    p.skills.private = "_SESSIONLOOP";
+    expect(issuesOf(p)).toContain("skills.private must be a list of skill names");
+    p.skills.private = ["SessionLoop", "_lower", "_A/B", 7];
+    const issues = issuesOf(p);
+    for (const i of [0, 1, 2, 3])
+      expect(issues).toContain(`skills.private[${i}] must be a private skill name like _MYSKILL (an underscore, then capitals or digits)`);
+    p.skills.private = ["_ONE", "_ONE"];
+    expect(issuesOf(p)).toContain("skills.private[1] repeats _ONE");
+    p.skills.private = ["_ONE"];
+    p.skills.disable = { _ONE: "retired" };
+    expect(issuesOf(p)).toContain("skills.private[0] _ONE is also in skills.disable");
+  });
+
   test("rejects non-objects and wrong schema", () => {
     expect(issuesOf(null)).toContain("profile must be an object");
     const p = example();

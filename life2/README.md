@@ -28,6 +28,11 @@ proves it.
 
   Rule 6 follows `zones.health`: `session-only` (the default) never writes
   health data, and `private-tree` allows it in the private USER tree only.
+- **Private skills.** Each `_ALLCAPS` name in the profile's `skills.private` is
+  copied from `USER/SKILLS/<name>/` into the config root's `skills/` on every
+  apply. The USER tree is the source, so edit the skill there; the installed
+  copy is overwritten. Files removed from the source are not removed from the
+  installed copy. A listed skill with no source folder fails its step.
 - **Retired skills and quiet defaults.** Skills named in the profile move to a
   dated `.retired-life2-<stamp>/` folder; nothing is deleted. The statusline
   weather is off, `env.LIFEOS_CONFIG_DIR` in the new `settings.json` points at

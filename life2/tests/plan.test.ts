@@ -84,6 +84,23 @@ describe("buildPlan", () => {
     ]);
   });
 
+  test("private skills are copied from the USER tree after the retirements and before activate-imports", () => {
+    const q = profile({}, { Alpha: "r1" });
+    q.skills.private = ["_ONE", "_TWO"];
+    const ids = buildPlan(q, q.machines.mac, ENV, installed()).map((s) => s.id);
+    expect(ids.slice(ids.indexOf("retire:Alpha"), ids.indexOf("activate-imports") + 1)).toEqual([
+      "retire:Alpha",
+      "private-skill:_ONE",
+      "private-skill:_TWO",
+      "activate-imports",
+    ]);
+    const s = buildPlan(q, q.machines.mac, ENV, installed()).find((x) => x.id === "private-skill:_ONE")!;
+    if (s.kind !== "copy") throw new Error("copy expected");
+    expect(s.from).toBe(`${CFG}/LIFEOS/USER/SKILLS/_ONE`);
+    expect(s.to).toBe(`${CFG}/skills/_ONE`);
+    expect(s.files).toBeUndefined();
+  });
+
   test("place-skill env keeps install.sh away from rc files and launching", () => {
     const s = steps.find((x) => x.id === "place-skill")!;
     if (s.kind !== "run") throw new Error("run expected");
