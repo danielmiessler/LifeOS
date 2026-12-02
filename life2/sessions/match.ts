@@ -1,7 +1,8 @@
 /**
  * Session to project matching. Deterministic, no model.
- * Precedence, first rule wins: agentsview-rule (the session's project is a known slug), cwd, touched paths, written paths, keyword, then
- * System or Unassigned. Port of the reference implementation's matcher.
+ * Precedence, first rule wins: agentsview-rule (the session's project is a known slug), cwd, touched paths, written paths,
+ * repo (the session's project is a repository or Drive folder named in exactly one PROJECT.md), keyword, then System or
+ * Unassigned. Port of the reference implementation's matcher.
  *
  * Known differences from the reference (accepted, the session source is content-free):
  *  - keywords are matched against the title only (a session row carries no first prompt);
@@ -12,7 +13,7 @@ import type { Project } from "./projects.ts";
 import { normalizeName, SYSTEM, UNASSIGNED } from "./projects.ts";
 import type { SessionRow } from "./source.ts";
 
-export type MatchRule = "agentsview-rule" | "cwd" | "touched" | "written" | "keyword" | "system" | "none";
+export type MatchRule = "agentsview-rule" | "cwd" | "touched" | "written" | "repo" | "keyword" | "system" | "none";
 
 export interface MatchResult {
   project: string;
@@ -133,6 +134,22 @@ export function slugCollisions(projects: Project[]): SlugCollision[] {
   return [...by].filter(([, slugs]) => slugs.length > 1).map(([normalised, slugs]) => ({ normalised, slugs }));
 }
 
+/** The name agentsview gives a checkout or folder, compared case-insensitively in its normalised form. */
+const folderKey = (name: string): string => normalizeName(name.trim().toLowerCase());
+
+/**
+ * The repo rule: the session's agentsview project equals the name part of one `repos:` entry (`owner/<name>`) or one
+ * `drive_folders:` entry. A name claimed by two projects matches neither.
+ */
+function repoRule(s: SessionRow, projects: Project[]): string | null {
+  const key = folderKey(s.project ?? "");
+  if (key === "") return null;
+  const hits = projects.filter(
+    (p) => p.repos.some((r) => folderKey(r.split("/").pop() ?? "") === key) || p.drive_folders.some((d) => folderKey(d) === key),
+  );
+  return hits.length === 1 ? hits[0]!.slug : null;
+}
+
 export function matchSession(s: SessionRow, projects: Project[], opts: MatchOptions): MatchResult {
   const mount: Mount = { names: opts.mountNames ?? [], root: normPath(opts.lifeRoots[0] ?? "") };
   const done = (project: string, rule: MatchRule): MatchResult => {
@@ -164,6 +181,9 @@ export function matchSession(s: SessionRow, projects: Project[], opts: MatchOpti
 
   const written = writtenRule(s, projects.map((p) => p.slug), opts.lifeRoots, mount, opts.projectsDir ?? "PROJECTS");
   if (written) return done(written, "written");
+
+  const repo = repoRule(s, projects);
+  if (repo) return done(repo, "repo");
 
   const text = (s.title ?? "").toLowerCase();
   const hits = new Map<string, number>();

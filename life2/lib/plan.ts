@@ -75,7 +75,7 @@ export interface PlanResult {
 }
 
 /** Every module under life2/sessions/ (a test keeps this list equal to the folder). */
-export const SESSION_MODULES = ["brief.ts", "flags.ts", "ledger.ts", "match.ts", "projects.ts", "receipts.ts", "registry.ts", "rules.ts", "source.ts"];
+export const SESSION_MODULES = ["brief.ts", "flags.ts", "github.ts", "ledger.ts", "match.ts", "projects.ts", "receipts.ts", "registry.ts", "rules.ts", "source.ts"];
 
 /**
  * Files the hook layer needs on disk, as `<repo>/life2/<from>` to `<configRoot>/hooks/life2/<to>`: both hooks,
