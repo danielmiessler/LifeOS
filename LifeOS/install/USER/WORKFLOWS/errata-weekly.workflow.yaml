@@ -1,0 +1,28 @@
+version: 2
+name: errata-weekly
+description: "Every Sunday at 05:15, run the Errata weekly pass: rule index, coverage, clusters, recommendations (never filed automatically) and the report. Model stages run on the unattended OpenAI lane (codex exec on the ChatGPT plan, no API key)."
+sop: DOCUMENTATION/Errata/ErrataSystem.md
+destination: "Errata ledger (USER/ERRATA) and its weekly report"
+runs_on: local
+triggers:
+  - type: manual
+  - type: schedule
+    cron: "15 5 * * 0"
+    timezone: principal
+    missed_run: once
+steps:
+  weekly:
+    kind: command
+    description: "errata weekly --json: each stage is fault-isolated; stdout is one { ok, failed, stages } value."
+    side_effects: [ read, write ]
+    timeout_ms: 3600000
+    env: [ LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:$PATH"; exec bun "${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}/ERRATA/Errata.ts" weekly --json' ]
+    output:
+      type: object
+      required: [ ok, failed, stages ]
+      properties:
+        ok: { type: boolean }
+        failed: { type: array, items: { type: string } }
+        stages: { type: object }
+result: { $ref: steps.weekly.output }

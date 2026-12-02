@@ -1,0 +1,28 @@
+version: 2
+name: errata-daily
+description: "Every day at 04:15, run the Errata daily pass: mine transcripts for complaints, enrich and label new entries, triage them into Upgrades, write the report, then the v4 pass. Model stages run on the unattended OpenAI lane (codex exec on the ChatGPT plan, no API key)."
+sop: DOCUMENTATION/Errata/ErrataSystem.md
+destination: "Errata ledger (USER/ERRATA), triage report, Upgrades proposals, one Vigil roll-up event"
+runs_on: local
+triggers:
+  - type: manual
+  - type: schedule
+    cron: "15 4 * * *"
+    timezone: principal
+    missed_run: once
+steps:
+  daily:
+    kind: command
+    description: "errata daily --json: each stage is fault-isolated; stdout is one { ok, failed, stages } value."
+    side_effects: [ read, write ]
+    timeout_ms: 3600000
+    env: [ LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:$PATH"; exec bun "${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}/ERRATA/Errata.ts" daily --json' ]
+    output:
+      type: object
+      required: [ ok, failed, stages ]
+      properties:
+        ok: { type: boolean }
+        failed: { type: array, items: { type: string } }
+        stages: { type: object }
+result: { $ref: steps.daily.output }
