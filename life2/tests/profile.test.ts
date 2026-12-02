@@ -73,6 +73,24 @@ describe("profile", () => {
     expect(issuesOf(p)).toContain("vault must be an object");
   });
 
+  test("layout and zones.health are optional and limited to their known values", () => {
+    const p = example();
+    expect(issuesOf(p)).toEqual([]);
+    for (const ok of ["vault", "native"]) {
+      p.layout = ok;
+      expect(issuesOf(p)).toEqual([]);
+    }
+    p.layout = "flat";
+    expect(issuesOf(p)).toContain("layout must be one of vault, native");
+    delete p.layout;
+    for (const ok of ["session-only", "private-tree"]) {
+      p.zones.health = ok;
+      expect(issuesOf(p)).toEqual([]);
+    }
+    p.zones.health = "anywhere";
+    expect(issuesOf(p)).toContain("zones.health must be one of session-only, private-tree");
+  });
+
   test("rejects non-objects and wrong schema", () => {
     expect(issuesOf(null)).toContain("profile must be an object");
     const p = example();

@@ -272,6 +272,21 @@ describe("SessionLedger build", () => {
     expect(r.code).toBe(0);
     expect(existsSync(join(user, "STATE", "life2-ledger.json"))).toBe(true);
   });
+  test("the native layout reads PROJECTS/<slug>/PROJECT.md and ignores the vault folder", async () => {
+    const prof = JSON.parse(readFileSync(profilePath, "utf8"));
+    prof.layout = "native";
+    writeFileSync(profilePath, JSON.stringify(prof, null, 2));
+    mkdirSync(join(user, "PROJECTS", "beta"), { recursive: true });
+    writeFileSync(join(user, "PROJECTS", "beta", "PROJECT.md"), PROJECT("/Users/a/code/beta"));
+    seedEvidence("mac");
+    const r = await run(["build", "--apply", ...common()]);
+    expect(r.code).toBe(0);
+    const rows = parseProjects(readFileSync(join(user, "PROJECTS.md"), "utf8"));
+    expect(rows.map((p) => p.path)).toEqual(["PROJECTS/beta/"]);
+    const brief = await run(["brief", "beta", ...common()]);
+    expect(brief.out).toContain("state file PROJECTS/beta/PROJECT.md");
+  });
+
   test("a missing profile is an error and writes nothing", async () => {
     rmSync(profilePath);
     const r = await run(["build", "--apply", ...common()]);

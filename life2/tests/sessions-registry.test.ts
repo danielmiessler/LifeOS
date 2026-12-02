@@ -66,13 +66,13 @@ describe("renderRegistry follows Pulse's Projects tab contract", () => {
   test("Pulse's own parser reads one project per live project, active first; retired are left out", () => {
     expect(parsed.map((p) => p.name)).toEqual(["Alpha", "Gamma", "Beta"]);
   });
-  test("path is the project folder under the vault prefix, url is the repo link", () => {
+  test("path is the project folder under the projects folder, url is the repo link", () => {
     const a = by("Alpha");
     expect(a.path).toBe("VAULT/40_PROJECTS/alpha/");
     expect(a.href).toBe("https://github.com/OWNER/alpha");
     expect(a.deploy).toBe("—");
     expect(by("Beta").href).toBeNull();
-    expect(parseProjects(renderRegistry(l, ALL, { prefix: "MYVAULT" }))[0]!.path).toBe("MYVAULT/40_PROJECTS/alpha/");
+    expect(parseProjects(renderRegistry(l, ALL, { projectsRel: "MYVAULT/40_PROJECTS" }))[0]!.path).toBe("MYVAULT/40_PROJECTS/alpha/");
   });
   test("the description carries the metric in fixed order, then Work", () => {
     expect(by("Alpha").stack).toBe(

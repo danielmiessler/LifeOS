@@ -33,7 +33,7 @@ describe("renderBrief matches the reference brief", () => {
       // Life2 names the state file from the USER root, so the vault prefix leads the reference's path.
       const want = GOLDEN.projects[p.slug]!.brief.replace(" · state file 40_PROJECTS/", " · state file VAULT/40_PROJECTS/");
       expect(renderBrief(p, ledger, evidence, TODAY, 14)).toBe(want);
-      expect(renderBrief(p, ledger, evidence, TODAY, 14, "MINE")).toContain(" · state file MINE/40_PROJECTS/" + p.slug + "/PROJECT.md");
+      expect(renderBrief(p, ledger, evidence, TODAY, 14, "MINE/40_PROJECTS")).toContain(" · state file MINE/40_PROJECTS/" + p.slug + "/PROJECT.md");
     });
 });
 

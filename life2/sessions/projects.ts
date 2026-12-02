@@ -1,13 +1,13 @@
 /**
  * Project state reader: PROJECT.md frontmatter, Milestones ladder, Change History.
  *
- * Reads only `<prefix>/40_PROJECTS/<slug>/PROJECT.md` under the user root, where `<prefix>` is the
- * profile's `vault.prefix`. Never throws on malformed content: a bad table gives
+ * Reads only `<projects>/<slug>/PROJECT.md` under the user root, where `<projects>` is the profile's
+ * projects folder (`<vault.prefix>/40_PROJECTS` in the vault layout, `PROJECTS` in the native layout). Never throws on malformed content: a bad table gives
  * `ladder_state: "unreadable"`. No YAML library.
  * Port of the reference implementation's project reader; goldens pin the behaviour.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { DEFAULT_VAULT_PREFIX } from "../lib/profile.ts";
 
 export const STATUSES = ["todo", "doing", "done", "blocked", "dropped"] as const;
@@ -18,11 +18,18 @@ export const KNOWN_AGENTS = ["Claude Code", "Claude.ai", "ChatGPT", "Codex", "An
  */
 export const normalizeName = (s: string): string => s.replaceAll("-", "_");
 
-/** The folder that holds one folder per project, inside the vault prefix. */
+/** The folder that holds one folder per project, inside the vault prefix (vault layout). */
 export const PROJECTS_DIR = "40_PROJECTS";
 
-/** `<userRoot>/<prefix>/40_PROJECTS`. */
-export const projectsBase = (userRoot: string, prefix: string = DEFAULT_VAULT_PREFIX): string => join(userRoot, prefix, PROJECTS_DIR);
+/** Default projects folder relative to the user root: the vault layout with the neutral vault name. */
+export const DEFAULT_PROJECTS_REL = `${DEFAULT_VAULT_PREFIX}/${PROJECTS_DIR}`;
+
+/** `<userRoot>/<projects>`, where `projects` is relative to the user root and uses "/" separators. */
+export const projectsBase = (userRoot: string, projects: string = DEFAULT_PROJECTS_REL): string =>
+  join(userRoot, ...projects.split("/").filter(Boolean));
+
+/** The last segment of the projects folder, for messages. */
+export const projectsLabel = (projects: string): string => basename(projects.replace(/\/+$/, "")) || projects;
 
 export const SYSTEM = "System";
 export const UNASSIGNED = "Unassigned";
@@ -303,9 +310,9 @@ export function parseProject(slug: string, text: string): Project {
   };
 }
 
-/** Every `<prefix>/40_PROJECTS/<slug>/PROJECT.md` under the user root, sorted by slug. */
-export function loadProjects(userRoot: string, prefix: string = DEFAULT_VAULT_PREFIX): Project[] {
-  const base = projectsBase(userRoot, prefix);
+/** Every `<projects>/<slug>/PROJECT.md` under the user root, sorted by slug. */
+export function loadProjects(userRoot: string, projects: string = DEFAULT_PROJECTS_REL): Project[] {
+  const base = projectsBase(userRoot, projects);
   let names: string[];
   try {
     if (!statSync(base).isDirectory()) return [];

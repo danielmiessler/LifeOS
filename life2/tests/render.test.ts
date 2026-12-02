@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { planWrite, renderAddendum, renderGenerated, renderedManifest, sha256 } from "../lib/render.ts";
+import { planWrite, projectsRel, renderAddendum, renderGenerated, renderNativeAddendum, renderedManifest, sha256, vaultRoot } from "../lib/render.ts";
 import { parseRules, rulesFrom } from "../lib/zones.ts";
 import type { Machine, Profile } from "../lib/profile.ts";
 
@@ -58,6 +58,55 @@ describe("renderGenerated", () => {
     expect(custom[3].content).toContain("/USER/MYVAULT/SOUL.md");
     expect(custom[3].content).toContain("from MYVAULT authorities");
     expect(render()[3].content).toContain("/USER/VAULT/SOUL.md");
+  });
+
+  test("the native layout renders no pointer files and an addendum that names Life2's own slots", () => {
+    const native = renderGenerated({ ...p, layout: "native", vault: { prefix: "MYVAULT" } } as Profile, m, { home: HOME, upstreamPrompt: UPSTREAM });
+    expect(native.map((f) => f.relPath)).toEqual([
+      "CUSTOMIZATIONS/LIFE2/zones.json",
+      "CUSTOMIZATIONS/LIFE2/ADDENDUM.md",
+      "CUSTOMIZATIONS/LIFE2/SYSTEM_PROMPT.merged.md",
+    ]);
+    const add = native[1].content;
+    expect(add).toBe(renderNativeAddendum());
+    expect(native[2].content).toBe(UPSTREAM + "\n---\n\n" + add);
+    expect(add).toContain(
+      "Authority order, highest first: the rules below, PRINCIPAL/PRINCIPAL_IDENTITY.md, CONFIG/OPERATIONAL_PREFERENCES.md, the project's PROJECTS/<slug>/PROJECT.md, its PROJECTS/<slug>/HANDOFF.md, then this system prompt.",
+    );
+    expect(add).toContain("moves to ARCHIVE/<date>/ with a row in its _MOVE_MANIFEST.csv.");
+    for (const gone of ["MYVAULT", "SOUL.md", "AGENTS.md", "15_CONTEXT", "40_PROJECTS", "PICK_UP_HERE", "resolve_context", "90_ARCHIVE"])
+      expect(add).not.toContain(gone);
+    for (let i = 1; i <= 7; i++) expect(add).toContain(`\n${i}. `);
+    expect(add).not.toContain("\n8. ");
+    expect(add.endsWith("touching the live database.\n")).toBe(true);
+  });
+
+  test("both layouts share the seven rules word for word, apart from the archive folder", () => {
+    const rules = (t: string) => t.slice(t.indexOf("These rules hold")).replace(/moves to \S+\/<date>/, "moves to X/<date>");
+    expect(rules(renderNativeAddendum())).toBe(rules(renderAddendum("VAULT")));
+    expect(rules(renderNativeAddendum("private-tree"))).toBe(rules(renderAddendum("VAULT", "private-tree")));
+  });
+
+  test("zones.health switches rule 6 and nothing else; session-only is the default", () => {
+    const plain = render()[1].content;
+    expect(plain).toContain("\n6. Health data is session-only. Never write it to memory or any file.\n");
+    const tree = renderGenerated({ ...p, zones: { ...p.zones, health: "private-tree" } } as Profile, m, { home: HOME, upstreamPrompt: UPSTREAM })[1].content;
+    expect(tree).toContain(
+      "\n6. Health data may be read and saved only in the private USER tree. Original health records are never copied, committed or sent off this machine.\n",
+    );
+    expect(tree).not.toContain("session-only");
+    const strip6 = (t: string) => t.replace(/\n6\. [^\n]*\n/, "\n");
+    expect(strip6(tree)).toBe(strip6(plain));
+  });
+
+  test("projectsRel and vaultRoot follow the layout", () => {
+    expect(projectsRel(p)).toBe("VAULT/40_PROJECTS");
+    expect(vaultRoot(p)).toBe("VAULT");
+    const mine = { ...p, vault: { prefix: "MYVAULT" } } as Profile;
+    expect(projectsRel(mine)).toBe("MYVAULT/40_PROJECTS");
+    const native = { ...mine, layout: "native" } as Profile;
+    expect(projectsRel(native)).toBe("PROJECTS");
+    expect(vaultRoot(native)).toBeNull();
   });
 
   test("identity and preference files are one banner plus absolute @ imports, with no copied text", () => {

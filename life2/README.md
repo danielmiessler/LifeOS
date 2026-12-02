@@ -17,8 +17,17 @@ proves it.
 - **ZoneGuard.** A `PreToolUse` hook that refuses tool calls touching records
   folders (Zone 3: path, name, size and hash only) or secret files (Zone 4).
 - **Addendum and identity pointers.** A short rules addendum is merged into the
-  upstream system prompt. The identity and preference files point at the vault
-  instead of copying it.
+  upstream system prompt. What it names depends on the profile's `layout`:
+  - `vault` (the default): a migrated vault folder is the authority. The
+    identity and preference files are generated pointers to the vault's files,
+    and projects live in `<vault>/40_PROJECTS/<slug>/PROJECT.md`.
+  - `native`: Life2's own slots are the authority. `PRINCIPAL/PRINCIPAL_IDENTITY.md`
+    and `CONFIG/OPERATIONAL_PREFERENCES.md` are ordinary files you keep, and
+    projects live in `USER/PROJECTS/<slug>/PROJECT.md`. No pointer files are
+    rendered, and existing ones are left as they are.
+
+  Rule 6 follows `zones.health`: `session-only` (the default) never writes
+  health data, and `private-tree` allows it in the private USER tree only.
 - **Retired skills and quiet defaults.** Skills named in the profile move to a
   dated `.retired-life2-<stamp>/` folder; nothing is deleted. The statusline
   weather is off, `env.LIFEOS_CONFIG_DIR` in the new `settings.json` points at
@@ -27,7 +36,7 @@ proves it.
   `USER/CONFIG/settings.user.json`, because upstream rebuilds `settings.json`
   from that overlay at session start after an upgrade.
 - **Project progress.** `SessionLedger` reads sessions from agentsview, matches
-  them to the vault's projects, and writes a content-free evidence file per
+  them to the profile's projects, and writes a content-free evidence file per
   computer. It then builds the `USER/PROJECTS.md` table that Pulse's Projects
   tab shows, with a progress line for each project. The `SessionReceipt` hook
   runs this at the end of every session.

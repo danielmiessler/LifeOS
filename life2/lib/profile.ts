@@ -5,6 +5,11 @@ import { dirname, posix, resolve } from "node:path";
 export const FILL_IN = "[FILL-IN]";
 export const DEFAULT_VAULT_PREFIX = "VAULT";
 
+export type Layout = "vault" | "native";
+export const LAYOUTS: readonly Layout[] = ["vault", "native"];
+export type HealthPolicy = "session-only" | "private-tree";
+export const HEALTH_POLICIES: readonly HealthPolicy[] = ["session-only", "private-tree"];
+
 export interface Machine {
   os: "darwin" | "win32" | "linux";
   records_roots: string[];
@@ -46,8 +51,23 @@ export interface Profile {
     brief_recent_days: number;
   };
   skills: { disable: Record<string, string> };
-  zones: { secret_basenames: string[]; secret_suffixes: string[]; allow_basenames: string[] };
-  /** Name of the vault folder the addendum and identity pointers refer to. Defaults to DEFAULT_VAULT_PREFIX. */
+  zones: {
+    secret_basenames: string[];
+    secret_suffixes: string[];
+    allow_basenames: string[];
+    /**
+     * Optional. How the rendered rules treat health data: "session-only" (default) never writes it anywhere;
+     * "private-tree" lets it be saved in the private USER tree while original records are never copied.
+     */
+    health?: HealthPolicy;
+  };
+  /**
+   * Optional. Where Life2 reads its context. "vault" (default) treats a migrated vault folder as the authority:
+   * the addendum names its files and the identity pointers import them. "native" reads Life2's own slots:
+   * PRINCIPAL/, CONFIG/ and PROJECTS/<slug>/PROJECT.md, and renders no pointer files.
+   */
+  layout?: Layout;
+  /** Name of the vault folder the addendum and identity pointers refer to (vault layout only). Defaults to DEFAULT_VAULT_PREFIX. */
   vault?: { prefix: string };
   machines: Record<string, Machine>;
 }
@@ -246,6 +266,11 @@ export function validateProfile(raw: unknown, skillNames?: string[]): Profile {
   const zones = section(raw, "zones", "zones");
   for (const k of ["secret_basenames", "secret_suffixes", "allow_basenames"])
     strList(zones, k, `zones.${k}`);
+  if (zones.health !== undefined && !HEALTH_POLICIES.includes(zones.health as HealthPolicy))
+    issues.push(`zones.health must be one of ${HEALTH_POLICIES.join(", ")}`);
+
+  if (raw.layout !== undefined && !LAYOUTS.includes(raw.layout as Layout))
+    issues.push(`layout must be one of ${LAYOUTS.join(", ")}`);
 
   if (raw.vault !== undefined) {
     if (!isObj(raw.vault)) issues.push("vault must be an object");

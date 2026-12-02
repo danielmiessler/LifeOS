@@ -2,8 +2,8 @@
  * Session receipts: parse a pasted RECEIPT block, preview its effect, apply it to one PROJECT.md.
  *
  * This is the only code that writes a PROJECT.md. The target path is built only from a validated slug that
- * appears in the `<prefix>/40_PROJECTS/` folder listing under the user root (`<prefix>` is the profile's
- * `vault.prefix`). Exactly three things change: one Change
+ * appears in the projects folder listing under the user root (`<vault.prefix>/40_PROJECTS/` in the vault
+ * layout, `PROJECTS/` in the native layout). Exactly three things change: one Change
  * History row, one milestone Status (and Date for done or dropped), and the frontmatter `updated:` date.
  * No other byte moves; line endings, a leading BOM and a missing final newline are kept. Port of the
  * reference implementation's receipts module; goldens pin the behaviour.
@@ -26,8 +26,7 @@ import {
   writeSync,
 } from "node:fs";
 import { dirname, join, sep } from "node:path";
-import { DEFAULT_VAULT_PREFIX } from "../lib/profile.ts";
-import { KNOWN_AGENTS, PROJECTS_DIR, STATUSES, parseProject, projectsBase } from "./projects.ts";
+import { DEFAULT_PROJECTS_REL, KNOWN_AGENTS, STATUSES, parseProject, projectsBase, projectsLabel } from "./projects.ts";
 
 export interface Receipt {
   project: string;
@@ -100,14 +99,14 @@ interface Located {
   error: string | null;
 }
 
-/** The file for a slug. The slug must be in the 40_PROJECTS listing; no path is taken from input. */
-function locate(userRoot: string, slug: string, prefix: string): Located {
-  const base = projectsBase(userRoot, prefix);
+/** The file for a slug. The slug must be in the projects folder listing; no path is taken from input. */
+function locate(userRoot: string, slug: string, projectsRel: string): Located {
+  const base = projectsBase(userRoot, projectsRel);
   let names: string[];
   try {
     names = readdirSync(base);
   } catch {
-    return { path: null, target: null, error: `${PROJECTS_DIR} folder not found` };
+    return { path: null, target: null, error: `${projectsLabel(projectsRel)} folder not found` };
   }
   const unknown = { path: null, target: null, error: `unknown project '${slug.slice(0, 40)}'` };
   if (!names.includes(slug)) return unknown;
@@ -122,8 +121,8 @@ function locate(userRoot: string, slug: string, prefix: string): Located {
     const resolved = realpathSync(candidate);
     const expected = join(realpathSync(folder), "PROJECT.md");
     if (!resolved.startsWith(baseReal + sep) || resolved !== expected)
-      return { path: null, target: null, error: `target for '${slug}' resolves outside ${PROJECTS_DIR}; refused` };
-    return { path: resolved, target: `${prefix}/${PROJECTS_DIR}/${slug}/PROJECT.md`, error: null };
+      return { path: null, target: null, error: `target for '${slug}' resolves outside ${projectsLabel(projectsRel)}; refused` };
+    return { path: resolved, target: `${projectsRel}/${slug}/PROJECT.md`, error: null };
   } catch {
     return unknown;
   }
@@ -146,7 +145,7 @@ function validate(
   userRoot: string | null,
   parsed: { fields: Record<string, string>; errors: string[] },
   todayIn: string | Date | undefined,
-  prefix: string,
+  projectsRel: string,
 ): Checked {
   const errors = [...parsed.errors];
   const warnings: string[] = [];
@@ -160,7 +159,7 @@ function validate(
   if (!slug) errors.push("project is required");
   else if (!SLUG_RE.test(slug)) errors.push("project must be a slug of letters, digits, dash or underscore");
   else if (userRoot !== null) {
-    const loc = locate(userRoot, slug, prefix);
+    const loc = locate(userRoot, slug, projectsRel);
     if (loc.error) errors.push(loc.error);
     else {
       out.path = loc.path;
@@ -235,8 +234,8 @@ function validate(
  * Parse and validate pasted text. With a user root the project and ladder rules are checked too and the
  * milestone is canonicalised to the table's ID; with `null` only the text itself is checked.
  */
-export function checkReceipt(userRoot: string | null, text: string, today?: string | Date, prefix: string = DEFAULT_VAULT_PREFIX): Checked {
-  return validate(userRoot, parseFields(text), today, prefix);
+export function checkReceipt(userRoot: string | null, text: string, today?: string | Date, projectsRel: string = DEFAULT_PROJECTS_REL): Checked {
+  return validate(userRoot, parseFields(text), today, projectsRel);
 }
 
 export function parseReceipt(text: string, today?: string | Date): { ok: true; receipt: Receipt } | { ok: false; errors: string[] } {
@@ -503,7 +502,7 @@ interface Prepared {
 }
 
 /** Validate against the tree and compute the new bytes. Reads, never writes. */
-function prepare(userRoot: string, r: Receipt, prefix: string): Prepared {
+function prepare(userRoot: string, r: Receipt, projectsRel: string): Prepared {
   // The receipt's own date is the reference "today", so an already accepted receipt is never rejected as future.
   const fields: Record<string, string> = {
     project: r.project,
@@ -513,7 +512,7 @@ function prepare(userRoot: string, r: Receipt, prefix: string): Prepared {
     did: r.did,
     ...(r.status ? { status: `${r.milestone} ${r.status}` } : {}),
   };
-  const v = validate(userRoot, { fields, errors: [] }, r.date, prefix);
+  const v = validate(userRoot, { fields, errors: [] }, r.date, projectsRel);
   const res: Prepared = {
     errors: [...v.errors],
     warnings: [...v.warnings],
@@ -537,9 +536,9 @@ function prepare(userRoot: string, r: Receipt, prefix: string): Prepared {
 export function previewReceipt(
   userRoot: string,
   r: Receipt,
-  prefix: string = DEFAULT_VAULT_PREFIX,
+  projectsRel: string = DEFAULT_PROJECTS_REL,
 ): { ok: boolean; errors: string[]; diff: string; sha256_before: string; warnings: string[]; already_applied: boolean; target: string | null } {
-  const p = prepare(userRoot, r, prefix);
+  const p = prepare(userRoot, r, projectsRel);
   return {
     ok: p.errors.length === 0,
     errors: p.errors,
@@ -593,13 +592,13 @@ export function applyReceipt(
   userRoot: string,
   r: Receipt,
   expectedSha256: string,
-  prefix: string = DEFAULT_VAULT_PREFIX,
+  projectsRel: string = DEFAULT_PROJECTS_REL,
 ): { ok: boolean; errors: string[]; changed: boolean; kind: "validation" | "conflict" | "io" | null; new_sha256: string | null } {
   const fail = (kind: "validation" | "conflict" | "io", errors: string[]) => ({ ok: false, errors, changed: false, kind, new_sha256: null });
   if (typeof expectedSha256 !== "string" || !SHA_RE.test(expectedSha256.toLowerCase()))
     return fail("validation", ["sha256 is required (take it from the preview)"]);
   const want = expectedSha256.toLowerCase();
-  const p = prepare(userRoot, r, prefix);
+  const p = prepare(userRoot, r, projectsRel);
   if (p.sha !== null && p.sha !== want) return fail("conflict", ["changed since preview; preview again"]);
   if (p.errors.length) return fail("validation", p.errors);
   if (p.already) return { ok: true, errors: [], changed: false, kind: null, new_sha256: p.sha };

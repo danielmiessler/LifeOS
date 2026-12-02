@@ -207,17 +207,17 @@ describe("validation against the tree", () => {
 });
 
 describe("vault prefix", () => {
-  test("the target is <prefix>/40_PROJECTS/<slug>/PROJECT.md and another prefix is another tree", () => {
+  test("the target is <projects>/<slug>/PROJECT.md and another projects folder is another tree", () => {
     const c = checkReceipt(root, block(), TODAY);
     expect(c.target).toBe("VAULT/40_PROJECTS/p-one/PROJECT.md");
     expect(previewReceipt(root, c.receipt!).diff).toContain("--- a/VAULT/40_PROJECTS/p-one/PROJECT.md");
-    expect(checkReceipt(root, block(), TODAY, "OTHER").errors).toEqual(["40_PROJECTS folder not found"]);
+    expect(checkReceipt(root, block(), TODAY, "OTHER/40_PROJECTS").errors).toEqual(["40_PROJECTS folder not found"]);
     mkdirSync(join(root, "OTHER", "40_PROJECTS", "p-one"), { recursive: true });
     writeFileSync(join(root, "OTHER", "40_PROJECTS", "p-one", "PROJECT.md"), projectText());
-    const o = checkReceipt(root, block(), TODAY, "OTHER");
-    const pv = previewReceipt(root, o.receipt!, "OTHER");
+    const o = checkReceipt(root, block(), TODAY, "OTHER/40_PROJECTS");
+    const pv = previewReceipt(root, o.receipt!, "OTHER/40_PROJECTS");
     expect(pv.target).toBe("OTHER/40_PROJECTS/p-one/PROJECT.md");
-    expect(applyReceipt(root, o.receipt!, pv.sha256_before, "OTHER").changed).toBe(true);
+    expect(applyReceipt(root, o.receipt!, pv.sha256_before, "OTHER/40_PROJECTS").changed).toBe(true);
     expect(readFileSync(join(root, "OTHER", "40_PROJECTS", "p-one", "PROJECT.md"), "utf8")).toContain("*(receipt)*");
     expect(text()).not.toContain("*(receipt)*");
   });
