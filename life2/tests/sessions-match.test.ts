@@ -202,3 +202,44 @@ describe("agentsview-rule is the first rule", () => {
     expect(matchSession(row({ project: "" }), [alpha], opts).rule).toBe("none");
   });
 });
+
+describe("repo rule", () => {
+  const withSources = (slug: string, repos: string[], drive: string[] = [], extra = ""): Project =>
+    parseProject(
+      slug,
+      `---\nstatus: active\nrepos:\n${repos.map((r) => `  - ${r}\n`).join("")}drive_folders: [${drive.map((d) => `'${d}'`).join(", ")}]\n${extra}---\n# ${slug}\n\n## Milestones\n${LADDER}\n`,
+    );
+  const life = withSources("life-two", ["someone/Life2.0", "someone/vault-os"]);
+  const jobs = withSources("job-hunt", ["someone/ai-job-search"], ["Job Search 2026"]);
+  const all = [life, jobs];
+
+  test("PROJECT.md repos and drive_folders are parsed; malformed repo entries are dropped", () => {
+    const p = withSources("x", ["someone/Life2.0", "not a repo", "a/b/c"], ["Folder A"]);
+    expect(p.repos).toEqual(["someone/Life2.0"]);
+    expect(p.drive_folders).toEqual(["Folder A"]);
+    expect(parseProject("y", "---\nstatus: active\ndrive_folders: []  # none\n---\n# y\n").drive_folders).toEqual([]);
+  });
+  test("a session whose agentsview project is a listed repo name matches that project", () => {
+    expect(matchSession(row({ project: "Life2.0" }), all, opts)).toMatchObject({ project: "life-two", rule: "repo" });
+    expect(matchSession(row({ project: "vault_os" }), all, opts)).toMatchObject({ project: "life-two", rule: "repo" });
+    expect(matchSession(row({ project: "AI-Job-Search" }), all, opts)).toMatchObject({ project: "job-hunt", rule: "repo" });
+  });
+  test("a Drive folder name matches too", () => {
+    expect(matchSession(row({ project: "job search 2026" }), all, opts)).toMatchObject({ project: "job-hunt", rule: "repo" });
+  });
+  test("confirmed milestones still come only from the matched ladder", () => {
+    expect(matchSession(row({ project: "Life2.0", milestone_ids_seen: ["M-AA-01", "M-ZZ-09"] }), all, opts).milestones_confirmed).toEqual(["M-AA-01"]);
+  });
+  test("a name two projects list matches neither", () => {
+    const twin = withSources("other", ["else/Life2.0"]);
+    expect(matchSession(row({ project: "Life2.0" }), [life, twin], opts)).toMatchObject({ project: "Unassigned", rule: "none" });
+  });
+  test("path rules win over the repo rule", () => {
+    const pathy = mk("pathy", ["c:/work/alpha"]);
+    expect(matchSession(row({ project: "Life2.0", cwd: "c:/work/alpha" }), [life, pathy], opts)).toMatchObject({ project: "pathy", rule: "cwd" });
+  });
+  test("the repo rule wins over keywords", () => {
+    const kw = mk("kw", [], ["resume"]);
+    expect(matchSession(row({ project: "ai-job-search", title: "fix resume" }), [jobs, kw], opts)).toMatchObject({ project: "job-hunt", rule: "repo" });
+  });
+});

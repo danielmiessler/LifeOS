@@ -51,7 +51,8 @@ export interface ProjectEvidence {
 export interface Evidence {
   machine: string;
   generated_at: string;
-  source: "agentsview" | "not tracked" | "error";
+  /** "github" is the GitHub evidence record (sessions/github.ts): commits and pull requests, never cost. */
+  source: "agentsview" | "github" | "not tracked" | "error";
   /** A fixed category (a SourceCode, or "unknown"); for version-mismatch also the two versions. Never free text. */
   source_reason?: string;
   since?: string;
@@ -88,10 +89,10 @@ export interface Ledger {
 }
 
 export const MACHINE_RE = /^[A-Za-z0-9_-]+$/;
-const SOURCES = ["agentsview", "not tracked", "error"];
+const SOURCES = ["agentsview", "github", "not tracked", "error"];
 const CODES = [
   "binary-missing", "export-failed", "bad-export", "no-rows", "version-not-pinned", "version-unknown",
-  "version-mismatch", "egress-enabled", "api-request-failed", "api-unreachable", "unknown",
+  "version-mismatch", "egress-enabled", "api-request-failed", "api-unreachable", "gh-missing", "gh-request-failed", "unknown",
 ];
 const VERSION_RE = /^[0-9A-Za-z.+-]{1,40}$/;
 const REASON_RE = new RegExp(`^(?:${CODES.join("|")})$|^version-mismatch: pinned [0-9A-Za-z.+-]{1,40}, running [0-9A-Za-z.+-]{1,40}$`);
@@ -320,16 +321,20 @@ export function buildLedger(evidence: Evidence[], projects: Project[], today: st
     }),
     ...silent.map((m) => ({ machine: m, source: "not tracked", generated_at: null, stale: false, reporting: false })),
   ].sort((a, b) => cmp(a.machine, b.machine));
+  // Sessions drive flags, cost and last-moved; GitHub items only add counts and step evidence.
   const tracked = sorted.filter((e) => e.source === "agentsview");
-  const untracked = sorted.length - tracked.length + silent.length;
+  const github = sorted.filter((e) => e.source === "github");
+  // The github pseudo-machine never supplies cost, so it never makes a cost partial, even when it is not tracked.
+  const untracked = sorted.filter((e) => e.source !== "agentsview" && e.source !== "github" && e.machine !== "github").length + silent.length;
   const out: ProjectProgress[] = [];
   for (const p of projects) {
     const per = new Map<string, ProjectEvidence>();
     for (const e of tracked) per.set(e.machine, e.per_project.find((x) => x.slug === p.slug) ?? emptyProject(p.slug));
     const evidence_by_machine: ProjectProgress["evidence_by_machine"] = {};
     for (const m of machines) {
-      const pe = per.get(m.machine);
-      evidence_by_machine[m.machine] = { sessions: m.source === "agentsview" ? (pe?.sessions ?? 0) : null, last_activity: pe?.last_activity ?? null, source: m.source };
+      const pe = per.get(m.machine) ?? (m.source === "github" ? github.find((e) => e.machine === m.machine)?.per_project.find((x) => x.slug === p.slug) : undefined);
+      const counted = m.source === "agentsview" || m.source === "github";
+      evidence_by_machine[m.machine] = { sessions: counted ? (pe?.sessions ?? 0) : null, last_activity: pe?.last_activity ?? null, source: m.source };
     }
     const known = [...per.values()].filter((pe) => pe.cost_microdollars !== null);
     const cost = known.length ? known.reduce((a, pe) => a + pe.cost_microdollars!, 0) : null;
