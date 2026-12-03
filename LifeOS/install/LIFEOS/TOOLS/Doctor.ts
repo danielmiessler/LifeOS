@@ -666,6 +666,16 @@ const CAPS: CapSpec[] = [
     fixCmd: 'bun install -g @openai/codex && codex login',
   },
   {
+    id: 'antigravity-cli',
+    title: 'Antigravity CLI executable',
+    powers: 'Antigravity CLI executable detection only; project configuration, discovery and runtime functionality are not verified',
+    ttlHours: 24 * 7,
+    configured: () => which('agy'),
+    offWhenUnconfigured: 'off — agy executable not on PATH; Antigravity is optional',
+    probeOffline: async () => ({ ok: which('agy'), detail: 'agy executable on PATH only; project configuration, discovery and runtime unverified' }),
+    fixCmd: 'Install the Antigravity CLI and add agy to PATH',
+  },
+  {
     id: 'interceptor',
     title: 'Browser verification (Interceptor)',
     powers: 'real-browser verification of all web/UI claims',
