@@ -1,0 +1,13 @@
+{
+  "_provenance": "template",
+  "_comment": "Every value here is made up. For the Telegram transport: copy this file to bridge-config.json (mode 0600), replace tg:123456789 with your own tg:<numeric Telegram user id> in both places (bun --env-file ~/.claude/.env LIFEOS/RELAY/bridge/telegram.ts ids prints it), put the bot token in ~/.claude/.env as LIFEOS_RELAY_TELEGRAM_BOT_TOKEN, then run Countersign.ts set. Setup: LIFEOS/DOCUMENTATION/Setup/Relay.md § Telegram. Nothing reads this example file.",
+  "transport": "telegram",
+  "allowFrom": ["tg:123456789"],
+  "ownChannels": { "numbers": ["tg:123456789"], "emails": [], "discordUserIds": [] },
+  "chatFrom": [],
+  "unlockIdleMs": 7200000,
+  "challengeTtlMs": 900000,
+  "confirmTtlMs": 600000,
+  "replyTimeoutMs": 900000,
+  "interimAfterMs": 120000
+}
