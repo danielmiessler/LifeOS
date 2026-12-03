@@ -141,6 +141,9 @@ async function linuxSpec(): Promise<systemd.UnitSpec> {
     label: LABEL,
     description: "LifeOS codex update",
     exec: [bunPath, lifeosPath("TOOLS", "CodexUpdate.ts")],
+    // As the plist's PATH does: CodexUpdate.ts runs bare `codex` and `bun install -g`, so the unit needs bun's
+    // directory and its global bin (~/.bun/bin for a default bun install), which the user manager's PATH lacks.
+    environment: { PATH: await systemd.unitPath([bunPath.replace(/\/bun$/, ""), await detectBunGlobalBin()]) },
     logPath: lifeosPath("MEMORY", "STATE", "com.lifeos.codexupdate.log"),
     workingDirectory: getClaudeDir(),
     schedule: { kind: "calendar", hour: 4, minute: 0 },

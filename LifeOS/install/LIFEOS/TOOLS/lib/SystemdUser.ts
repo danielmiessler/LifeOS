@@ -301,6 +301,28 @@ export async function which(bin: string): Promise<string> {
   return r.ok ? r.out.trim() : "";
 }
 
+/** systemd's compiled-in PATH for a manager whose environment names none. */
+const SYSTEMD_DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/** Pure: `dirs` first, then every directory of `managerPath`, empty entries and repeats dropped. */
+export function joinUnitPath(dirs: string[], managerPath: string): string {
+  return [...new Set([...dirs, ...managerPath.split(":")].filter(Boolean))].join(":");
+}
+
+/**
+ * A PATH for a unit's Environment= that finds bun and anything installed beside
+ * it. The user manager's own PATH omits ~/.bun/bin (bun's default home), so a
+ * job that spawns bare `bun` or a `bun install -g` binary fails under systemd
+ * while it works from a terminal. The plists solve this with an explicit PATH;
+ * this does the same, keeping every directory the manager already searches
+ * (Environment=PATH= replaces it rather than extending it).
+ */
+export async function unitPath(dirs: string[]): Promise<string> {
+  const r = await systemctl(["show-environment"]);
+  const managerPath = r.ok ? r.out.match(/^PATH=(.*)$/m)?.[1] ?? SYSTEMD_DEFAULT_PATH : SYSTEMD_DEFAULT_PATH;
+  return joinUnitPath(dirs, managerPath);
+}
+
 /** The unit that gets enabled: the timer/path if there is one, else the service. */
 function primaryUnit(spec: UnitSpec): string {
   assertValidLabel(spec.label);
