@@ -1,5 +1,5 @@
 ---
-version: 1.0.1
+version: 1.1.0
 ---
 
 # Security Rings
@@ -16,6 +16,8 @@ Security Rings decides how much of LifeOS a person or a conversation can reach. 
 ## How it works
 
 **Rings hold their members.** Nothing carries a ring field. Each ring file lists its members by People record id, so every phone number and email a person has lands in the same ring, and one file shows everyone in a ring. Anything listed in no ring is Ring 3. One person listed in two rings fails validation.
+
+**A member may also list Telegram handles.** People records carry no Telegram id, so a member can list `telegram: ["tg:<numeric user id>"]` next to its People ids, the handle Relay gives a Telegram sender. A listed handle counts wherever a phone counts: the sender's ring, the Ring 0 check of Relay's allowFrom, the Ring 0 or 1 check before Relay sends, and the Ring 1 handles `Rings.ts relay --apply` writes to chatFrom. The Ring 0 template carries the line commented out. Validation reports a handle that is not `tg:<digits>` and one handle in two rings.
 
 **A conversation takes the highest ring present.** A group of Ring 1 people is Ring 1. Add one Ring 2 member and the whole conversation is Ring 2. The principal in a Ring 1 group is Ring 1, because a group never inherits the principal's authority. The ring is recomputed every turn from the live membership, and a membership that cannot be read makes the conversation Ring 3.
 
@@ -47,12 +49,12 @@ Ring 0's protection against outside words follows the same rule. Every consequen
 ```bash
 bun LIFEOS/RINGS/Rings.ts validate          # all four rings present, every section, no person twice
 bun LIFEOS/RINGS/Rings.ts list              # each ring's members, pending names and skills
-bun LIFEOS/RINGS/Rings.ts resolve <handle>  # the ring a phone or email belongs to
+bun LIFEOS/RINGS/Rings.ts resolve <handle>  # the ring a phone, email or tg:<id> belongs to
 bun LIFEOS/RINGS/Rings.ts conversation <handle>...
 bun LIFEOS/RINGS/Rings.ts relay [--apply]   # compare the texting bridge's allowlists with the rings
 ```
 
-The CLI prints names and counts, never a phone number or email.
+The CLI prints names and counts, never a phone number, email or Telegram handle.
 
 ## Setting up
 
