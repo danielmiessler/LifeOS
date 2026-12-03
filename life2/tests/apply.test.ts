@@ -244,6 +244,23 @@ describe("apply", () => {
     expect(existsSync(`${cfg}/.retired-life2-20260101-120000/skills/Alpha/SKILL.md`)).toBe(true);
   });
 
+  test("a private skill in the USER tree is installed into skills/, and a missing one fails its step", () => {
+    put(`${cfg}/LIFEOS/USER/SKILLS/_ONE/SKILL.md`, "---\nname: _ONE\n---\nbody v1\n");
+    put(`${cfg}/LIFEOS/USER/SKILLS/_ONE/References/Notes.md`, "notes");
+    const r = run("20260101-120000", true, fakeRunner(), (p) => (p.skills.private = ["_ONE"]));
+    expect(r.steps.find((s) => s.id === "private-skill:_ONE")?.status).toBe("ok");
+    expect(readFileSync(`${cfg}/skills/_ONE/SKILL.md`, "utf8")).toContain("body v1");
+    expect(readFileSync(`${cfg}/skills/_ONE/References/Notes.md`, "utf8")).toBe("notes");
+    // The USER tree is the source: an edit there reaches the installed copy on the next apply.
+    put(`${cfg}/LIFEOS/USER/SKILLS/_ONE/SKILL.md`, "---\nname: _ONE\n---\nbody v2\n");
+    run("20260101-130000", true, fakeRunner(), (p) => (p.skills.private = ["_ONE"]));
+    expect(readFileSync(`${cfg}/skills/_ONE/SKILL.md`, "utf8")).toContain("body v2");
+
+    const missing = run("20260101-140000", true, fakeRunner(), (p) => (p.skills.private = ["_NONE"]));
+    expect(missing.steps.find((s) => s.id === "private-skill:_NONE")).toMatchObject({ status: "failed" });
+    expect(existsSync(`${cfg}/skills/_NONE`)).toBe(false);
+  });
+
   test("a hand-edited ADDENDUM.md is reported skip-edited and its bytes are kept", () => {
     run("20260101-120000", true);
     const addendum = `${cfg}/LIFEOS/USER/CUSTOMIZATIONS/LIFE2/ADDENDUM.md`;

@@ -2,7 +2,7 @@
  * The project brief and the next prompt: plain text a chat-only agent reads before it starts a step.
  *
  * Port of the reference ledger implementation's brief and next-prompt texts, with the same wording, except:
- *  - the state file path starts with the vault prefix, so it resolves from the USER root;
+ *  - the state file path starts with the projects folder, so it resolves from the USER root;
  *  - RECENT WORK lists per-computer session counts by agent instead of session titles (Life2 keeps no titles);
  *  - the next prompt is per project step, not per session, so it names the step and the project's sessions.
  * Only this project's evidence enters the text. Pure: the caller passes `today`.
@@ -97,7 +97,7 @@ function recentLines(slug: string, evidence: Evidence[], ledger: Ledger): string
 }
 
 /** The text/plain brief for one project, at most 40 lines. The state file is named from the USER root. */
-export function renderBrief(p: Project, ledger: Ledger, evidence: Evidence[], today: string, recentDays: number, prefix: string = DEFAULT_VAULT_PREFIX): string {
+export function renderBrief(p: Project, ledger: Ledger, evidence: Evidence[], today: string, recentDays: number, projectsRel: string = DEFAULT_PROJECTS_REL): string {
   const flags = (ledger.projects.find((x) => x.slug === p.slug)?.flags ?? []).filter((f) => f.project === p.slug);
   const msAll = milestoneLines(p, evidence);
   const ms0 = msAll.length ? msAll : [`  ${NO_LADDER}`];
@@ -115,7 +115,7 @@ export function renderBrief(p: Project, ledger: Ledger, evidence: Evidence[], to
     };
     return [
       BRIEF_START,
-      `PROJECT: ${clean(p.name)} (${p.slug}) · state file ${prefix}/${PROJECTS_DIR}/${p.slug}/PROJECT.md`,
+      `PROJECT: ${clean(p.name)} (${p.slug}) · state file ${projectsRel}/${p.slug}/PROJECT.md`,
       `STATUS: ${clean(p.current_status, 240) || "none recorded"}`,
       "MILESTONES", ...cut(ms0, "ms"),
       `RECENT WORK (${recentDays} days, all tools)`, ...(recent.length ? recent : ["  none"]),

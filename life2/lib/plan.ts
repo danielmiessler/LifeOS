@@ -664,6 +664,17 @@ export function buildPlanDetailed(
     });
   }
 
+  // After the upstream install and the retirements, so neither can remove what this puts in place.
+  for (const name of p.skills.private ?? []) {
+    steps.push({
+      id: `private-skill:${name}`,
+      describe: `copy the private skill ${name} from the USER tree (SKILLS/${name}) into skills/${name}; the USER tree is the source`,
+      kind: "copy",
+      from: `${configRoot}/${GENERATED_PREFIX}SKILLS/${name}`,
+      to: `${configRoot}/skills/${name}`,
+    });
+  }
+
   steps.push({
     id: "activate-imports",
     describe: "activate the imported material",

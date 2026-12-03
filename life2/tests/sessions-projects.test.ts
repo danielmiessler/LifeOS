@@ -119,7 +119,7 @@ describe("ported reference cases", () => {
 });
 
 describe("loadProjects", () => {
-  test("reads <prefix>/40_PROJECTS/*/PROJECT.md sorted, skipping loose files and empty folders", () => {
+  test("reads <projects>/*/PROJECT.md sorted, skipping loose files and empty folders", () => {
     const root = mkdtempSync(join(tmpdir(), "life2-proj-"));
     const base = join(root, "VAULT", "40_PROJECTS");
     mkdirSync(join(base, "two"), { recursive: true });
@@ -131,8 +131,9 @@ describe("loadProjects", () => {
     const got = loadProjects(root);
     expect(got.map((p) => p.slug)).toEqual(["one", "two"]);
     expect([got[0]!.work_paths, got[0]!.ladder_state, got[1]!.ladder_state]).toEqual([["/w"], "ok", "fill-in"]);
-    expect(loadProjects(root, "OTHER")).toEqual([]);
-    expect(projectsBase(root, "MINE")).toBe(join(root, "MINE", "40_PROJECTS"));
+    expect(loadProjects(root, "OTHER/40_PROJECTS")).toEqual([]);
+    expect(projectsBase(root, "MINE/40_PROJECTS")).toBe(join(root, "MINE", "40_PROJECTS"));
+    expect(projectsBase(root, "PROJECTS")).toBe(join(root, "PROJECTS"));
   });
   test("a missing projects folder gives no projects", () => {
     expect(loadProjects(join(tmpdir(), "life2-does-not-exist"))).toEqual([]);
