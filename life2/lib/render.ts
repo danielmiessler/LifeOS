@@ -66,7 +66,11 @@ export function renderGenerated(
     { relPath: "CUSTOMIZATIONS/LIFE2/zones.json", content: zones },
     { relPath: "CUSTOMIZATIONS/LIFE2/ADDENDUM.md", content: addendum },
     { relPath: "CUSTOMIZATIONS/LIFE2/SYSTEM_PROMPT.merged.md", content: upstream + "\n---\n\n" + addendum },
-    { relPath: "PRINCIPAL/PRINCIPAL_IDENTITY.md", content: `${generatedBanner(V)}\n@${vaultDir}/SOUL.md\n` },
+    {
+      relPath: "PRINCIPAL/PRINCIPAL_IDENTITY.md",
+      // Frontmatter must open the file for the freshness reader. No timestamps: this render is deterministic.
+      content: `---\nlast_updated_by: ApplyProfile\nconvention: lifeos-freshness-v1\nderived_from: LIFEOS/USER/${V}/SOUL.md\ngenerator: hooks/life2/lib/render.ts\n---\n${generatedBanner(V)}\n@${vaultDir}/SOUL.md\n`,
+    },
     {
       relPath: "CONFIG/OPERATIONAL_PREFERENCES.md",
       content: `${generatedBanner(V)}\n@${vaultDir}/AGENTS.md\n@${vaultDir}/00_HOME/PICK_UP_HERE.md\n`,
