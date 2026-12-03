@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { invariant } from "./Invariant";
 import { getMemoryDir } from "./Paths";
 import { windowStart } from "./VelocityDeeds";
+import { ghRun } from "./lib/GhGuard";
 
 export type GhRunner = (args: string[]) => Promise<string>;
 export interface PrWeek { week: string; merged: number }
@@ -88,9 +89,9 @@ function defaultStateDir(): string {
 
 function defaultGh(): GhRunner {
   const bin = process.env.VELOCITY_GH_BIN || "gh";
+  // GhGuard: the shared rate-limit pause and 502/503/504 retries.
   return async (args) => {
-    const p = Bun.spawn([bin, ...args], { stdout: "pipe", stderr: "pipe" });
-    const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+    const { code, out, err } = await ghRun(args, { bin });
     if (code !== 0) throw new Error((err.trim() || `gh exited ${code}`).split("\n")[0]);
     return out;
   };

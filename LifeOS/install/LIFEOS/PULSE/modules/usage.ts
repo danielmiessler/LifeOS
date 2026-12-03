@@ -17,6 +17,7 @@
  */
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { readJsonlCached, readJsonlTail } from "../lib/jsonl-window.ts";
+import { ceilingChecked } from "../../TOOLS/Overage.ts";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -28,18 +29,6 @@ const USAGE_DAILY = join(OBS_DIR, "usage-daily.jsonl");
 const OVERAGE_SUMMARY = join(OBS_DIR, "overage-summary.json");
 const OVERAGE_LEDGER = join(OBS_DIR, "overage-ledger.jsonl");
 const OVERAGE_STATE = join(OBS_DIR, "overage-state.json");
-const OVERAGE_CONFIG = join(CLAUDE_DIR, "LIFEOS", "USER", "CONFIG", "overage.json");
-const OVERAGE_CEILING_DEFAULT_USD = 1000;
-
-/** The ceiling Overage.ts enforces. Read from the same config file so this surface and the
- *  CLI can never quote different numbers (ISC O1). */
-function overageCeiling(): number {
-  try {
-    const n = Number((JSON.parse(readFileSync(OVERAGE_CONFIG, "utf8")) as { ceilingUsd?: unknown }).ceilingUsd);
-    if (Number.isFinite(n) && n > 0) return n;
-  } catch { /* no config → the default */ }
-  return OVERAGE_CEILING_DEFAULT_USD;
-}
 
 /** The live arm state, so a recompute never reports "disarmed" while the lane is on. */
 function overageArm(): { armed: boolean; sessionId?: string; reason?: string; expiresAt?: number } {
@@ -67,6 +56,8 @@ interface OverageSummary {
   byVendor: (Pick<OverageCall, "vendor" | "lane" | "model" | "inputTokens" | "outputTokens" | "costUsd"> & { calls: number })[];
   armed: { armed: boolean; sessionId?: string; reason?: string; expiresAt?: number };
   recent: OverageCall[]; updated: string;
+  /** Set when overage.json cannot be read or validated: Overage.ts then enforces a zero ceiling and refuses to bill. */
+  configError?: string;
 }
 
 // ── Source readers ───────────────────────────────────────────────────────────
@@ -87,10 +78,17 @@ function readDaily(): DayAgg[] {
 function monthNow(): string { return new Date().toISOString().slice(0, 7); }
 function asNumber(value: unknown): number { return typeof value === "number" && Number.isFinite(value) ? value : 0; }
 function roundUsd(value: number): number { return Math.round(value * 100) / 100; }
+/**
+ * The ceiling comes from Overage.ts itself, so this surface and the CLI can never quote different numbers (ISC O1).
+ * A local re-parse treated `ceilingUsd: 0` (or an unreadable file) as "use the $1,000 default", while Overage.ts
+ * enforces a zero ceiling and refuses to bill: the page showed a ceiling nothing enforced.
+ */
 function emptyOverage(): OverageSummary {
+  const ceiling = ceilingChecked();
   return {
-    month: monthNow(), ceilingUsd: overageCeiling(), spentUsd: 0, remainingUsd: overageCeiling(),
+    month: monthNow(), ceilingUsd: ceiling.ceilingUsd, spentUsd: 0, remainingUsd: ceiling.ceilingUsd,
     byVendor: [], armed: overageArm(), recent: [], updated: new Date().toISOString(),
+    ...(ceiling.error ? { configError: ceiling.error } : {}),
   };
 }
 
@@ -101,7 +99,7 @@ function isOverageCall(value: unknown): value is OverageCall {
     && typeof row.lane === "string" && typeof row.model === "string";
 }
 
-function buildOverage(): OverageSummary {
+export function buildOverage(): OverageSummary {
   const empty = emptyOverage();
   if (!existsSync(OVERAGE_LEDGER)) return empty;
   const rows = (readJsonlCached(OVERAGE_LEDGER) as unknown[])

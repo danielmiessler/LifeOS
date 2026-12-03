@@ -20,15 +20,40 @@ export function token(): string | null {
   return m ? m[1] : null;
 }
 
+/** Statuses worth another try: rate limit and server-side errors. A 4xx such as 403 is final. */
+export const RETRYABLE = (status: number): boolean => status === 429 || status >= 500;
+
+/**
+ * fetch with up to `tries` attempts on a 429, a 5xx or a network error, waiting `baseMs`, then three times that, and
+ * so on (a Retry-After header wins, capped at 30 s). Cloudflare's API answers routine 503/504s on per-zone routes and
+ * DNS lookups; without a retry each one turned a whole hourly Atlas run PARTIAL. What still fails after the last try
+ * is returned (or thrown) as before, so the caller's partial-run handling is unchanged.
+ */
+export async function fetchRetry(url: string, headers: Record<string, string>, tries = 3, baseMs = 1000, doFetch: typeof fetch = fetch): Promise<Response> {
+  for (let attempt = 1; ; attempt++) {
+    let res: Response | null = null;
+    try { res = await doFetch(url, { headers }); }
+    catch (e) { if (attempt >= tries) throw e; }
+    if (res && (!RETRYABLE(res.status) || attempt >= tries)) return res;
+    // Cloudflare answers a token that lacks a permission with 503 + code 10001. That is final, not an outage.
+    if (res && (await res.clone().text().catch(() => "")).includes('"code":10001')) return res;
+    const after = Number(res?.headers.get("retry-after"));
+    const wait = Number.isFinite(after) && after > 0 ? Math.min(after * 1000, 30_000) : baseMs * 3 ** (attempt - 1);
+    await Bun.sleep(wait);
+  }
+}
+
 export async function cf(path: string, tok: string, extra?: Record<string, string>): Promise<unknown[]> {
   const out: unknown[] = [];
   let page = 1;
   for (;;) {
     const sep = path.includes("?") ? "&" : "?";
-    const res = await fetch(`${API}${path}${sep}per_page=50&page=${page}`, {
-      headers: { Authorization: `Bearer ${tok}`, ...extra },
-    });
-    if (!res.ok) throw new Error(`CF ${path} -> ${res.status}`);
+    const res = await fetchRetry(`${API}${path}${sep}per_page=50&page=${page}`, { Authorization: `Bearer ${tok}`, ...extra });
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      const hint = body.includes('"code":10001') ? " (the token lacks this permission; Cloudflare sends 503 for it)" : "";
+      throw new Error(`CF ${path} -> ${res.status}${hint}`);
+    }
     const body = (await res.json()) as {
       success: boolean;
       result: unknown[];
@@ -46,7 +71,7 @@ export async function cf(path: string, tok: string, extra?: Record<string, strin
 
 /** Single-object GET (settings, subdomain, schedules). Returns null on any non-OK. */
 export async function cfOne(path: string, tok: string): Promise<any | null> {
-  const res = await fetch(`${API}${path}`, { headers: { Authorization: `Bearer ${tok}` } });
+  const res = await fetchRetry(`${API}${path}`, { Authorization: `Bearer ${tok}` });
   if (!res.ok) return null;
   const body = (await res.json()) as { success: boolean; result: unknown };
   return body.success ? body.result : null;

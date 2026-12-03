@@ -1288,12 +1288,28 @@ function handleLadderApi(): Response {
 // 3. One consolidated Safety.hook.ts (PermissionRequest + PostToolUse on WebFetch|WebSearch)
 // (See LIFEOS/DOCUMENTATION/Security/README.md for the full model.)
 //
-// This API surfaces the deny list and active hook list to the dashboard.
+// This API surfaces the deny list and every hook registered in settings.json to the dashboard.
 // The legacy PATTERNS.yaml + SECURITY_RULES.md + inspector pipeline are gone.
+
+/**
+ * The script a hook command runs, with ~, $HOME and $CLAUDE_CONFIG_DIR expanded: the first token that names a
+ * script file (quoted or not), else the first token. Handles `bun <path>`, a bare path, and a quoted path.
+ */
+export function hookScriptPath(command: string, home: string = HOME, configDir: string = process.env.CLAUDE_CONFIG_DIR || join(home, ".claude")): string {
+  const tokens = [...command.matchAll(/"([^"]+)"|'([^']+)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3] ?? "")
+  const script = tokens.find((t) => /\.(ts|js|mjs|cjs|sh)$/i.test(t)) ?? tokens[0] ?? command
+  return script
+    .replace(/^~(?=[\\/])/, home)
+    .replace(/\$\{HOME\}|\$HOME\b/g, home)
+    .replace(/\$\{CLAUDE_CONFIG_DIR\}|\$CLAUDE_CONFIG_DIR\b/g, configDir)
+}
 
 function handleSecurityApi(): Response {
   let denyList: string[] = []
-  const hooks: Array<{ type: string; matcher: string; command: string; status: string }> = []
+  // Every registered hook, so "Active Hooks" counts what actually runs. This used to keep only Safety.hook and the
+  // skill/agent guard URLs; no install registers those any more, so the page read "Active Hooks 0" on every install.
+  // `security` still marks a hook that can gate a tool call, for an install that registers one.
+  const hooks: Array<{ type: string; matcher: string; command: string; status: string; security: boolean }> = []
 
   try {
     if (existsSync(SETTINGS_PATH)) {
@@ -1304,28 +1320,25 @@ function handleSecurityApi(): Response {
         if (!Array.isArray(entries)) continue
         for (const entry of entries as any[]) {
           const hookList = entry.hooks ?? []
-          const matcher = entry.matcher ?? "(all)"
+          const matcher = entry.matcher || "(all)"
           for (const hook of hookList) {
-            const isSecurityHook =
+            const security = Boolean(
               hook.command?.includes("Safety.hook") ||
               hook.url?.includes("skill-guard") ||
-              hook.url?.includes("agent-guard")
-            if (!isSecurityHook) continue
-
+              hook.url?.includes("agent-guard"),
+            )
             if (hook.type === "command" && hook.command) {
-              const filename = hook.command.split("/").pop() ?? hook.command
-              const expandedPath = hook.command
-                .replace("bun ", "")
-                .replace("$HOME", HOME)
-                .replace("${HOME}", HOME)
+              const expandedPath = hookScriptPath(hook.command)
+              const filename = expandedPath.split(/[\\/]/).pop() || hook.command
               hooks.push({
                 type: eventType,
                 matcher,
                 command: filename,
                 status: existsSync(expandedPath) ? "active" : "missing",
+                security,
               })
             } else if (hook.type === "http" && hook.url) {
-              hooks.push({ type: eventType, matcher, command: hook.url, status: "active" })
+              hooks.push({ type: eventType, matcher, command: hook.url, status: "active", security })
             }
           }
         }

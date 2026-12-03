@@ -20,7 +20,7 @@ import { auditFact, LinqClient, linqVoiceClient, mapEvent } from "./linq.ts";
 import { InboxLink } from "./inbox-link.ts";
 import { bridgeToken } from "../worker/deploy.ts";
 import { callTranscript, callTurn } from "./call-turns.ts";
-import { countBridges, HEALTH_PROMPT, HEALTH_SENDER, startHealthCheck, writeHealthEvent } from "./health.ts";
+import { countBridges, HEALTH_PROMPT, HEALTH_SENDER, readWasFailing, startHealthCheck, writeHealthEvent } from "./health.ts";
 import { synthesizeSpeech } from "./voice.ts";
 import { remoteLinks } from "./remote-links.ts";
 import { CONVERSATIONS, ConversationStore } from "./conversation.ts";
@@ -107,7 +107,7 @@ const ratchet = serviceRatchet();
 // Relay F26: one real turn through this process's own spawn path, two minutes after start and then hourly.
 startHealthCheck({
   ask: () => { forgetSession(HEALTH_SENDER); return askDA(HEALTH_SENDER, HEALTH_PROMPT, cfg); },
-  bridges: countBridges, emit: writeHealthEvent, log,
+  bridges: countBridges, emit: writeHealthEvent, log, wasFailing: readWasFailing,
 });
 
 /** What a transport does for one inbound message; everything else the handler needs is the same on every transport. */

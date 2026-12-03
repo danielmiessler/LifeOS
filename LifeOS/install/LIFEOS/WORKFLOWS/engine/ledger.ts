@@ -544,9 +544,27 @@ interface EvidenceIndex {
   bytes: number;
   malformed: number;
   by: Record<string, WorkflowEvidence>;
+  /** ledgerTail(ledger, bytes) when the index was written; a mismatch means the ledger was rewritten under it. */
+  tail?: string;
 }
 
 const INDEX_CHUNK_BYTES = 64 * 1024 * 1024;
+const TAIL_BYTES = 64;
+
+/**
+ * A fingerprint of the ledger bytes just before `bytes`: the hex of the last (up to) 64 of them. The byte-offset index
+ * keeps it so it can tell an appended ledger from a rewritten one. A repair that removes bytes in the middle (null
+ * bytes left by a power cut, for example) can leave the file at or above the old offset, so a size check alone kept
+ * the stale counts and resumed reading mid-line. Not a security hash; it only has to notice a rewrite.
+ */
+export function ledgerTail(path: string, bytes: number): string {
+  if (bytes <= 0) return "";
+  const start = Math.max(0, bytes - TAIL_BYTES);
+  const buf = Buffer.alloc(bytes - start);
+  const fd = openSync(path, "r");
+  try { readSync(fd, buf, 0, buf.length, start); } finally { closeSync(fd); }
+  return buf.toString("hex");
+}
 const NEEDLE_WORKFLOW = Buffer.from('"workflow":"');
 const NEEDLE_FINISHED = Buffer.from('"finished_at":"');
 const STATUS_TAIL = Buffer.from(',"status":"');
@@ -637,7 +655,8 @@ export function evidenceIndexPath(ledger: string): string {
  * Per-workflow run count, last finish time and last status over the WHOLE
  * ledger, however long. An index beside the ledger remembers how far it has
  * read, so each call scans only the lines appended since the last call; with no
- * index (or a ledger that shrank) it scans everything once and writes one.
+ * index (or a ledger that shrank or was rewritten: see ledgerTail) it scans
+ * everything once and writes one.
  * Read-only with respect to the ledger.
  */
 export function ledgerEvidence(ledger: string): { by: Map<string, WorkflowEvidence>; malformed: number } {
@@ -648,14 +667,17 @@ export function ledgerEvidence(ledger: string): { by: Map<string, WorkflowEviden
   if (existsSync(indexPath)) {
     try {
       const saved = JSON.parse(readFileSync(indexPath, "utf8")) as EvidenceIndex;
-      if (saved.version === 1 && Number.isInteger(saved.bytes) && saved.bytes >= 0 && saved.bytes <= size && saved.by && typeof saved.by === "object") index = saved;
+      // A saved index counts only while the bytes it ends on are still there: a rewritten ledger is rescanned whole.
+      if (saved.version === 1 && Number.isInteger(saved.bytes) && saved.bytes >= 0 && saved.bytes <= size && saved.by && typeof saved.by === "object"
+        && saved.tail === ledgerTail(ledger, saved.bytes)) index = saved;
     } catch {
       /* a damaged index is rebuilt from the ledger */
     }
   }
-  if (index.bytes < size) {
+  if (index.bytes < size || index.tail === undefined) {
     index.bytes = foldRange(ledger, index, index.bytes, size);
     invariant(index.bytes <= size && index.bytes >= 0, "Evidence index offset left the ledger");
+    index.tail = ledgerTail(ledger, index.bytes);
     try {
       writeFileAtomic(indexPath, JSON.stringify(index));
     } catch {

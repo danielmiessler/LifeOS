@@ -87,6 +87,17 @@ export class TranscriptUnreadableError extends Error {
 }
 
 /**
+ * A throwaway file outside every project: the harness scratchpad and the OS temp folders (Windows
+ * AppData\Local\Temp, /tmp, macOS /var/folders). Writing an analysis script there is not a code change, so it must
+ * not demand a passing test: counted as code, two scratch scripts turned a read-only analysis turn into a
+ * CODE-CLAIM gap.
+ */
+export function isScratchPath(p: string): boolean {
+  const n = p.replace(/\\/g, "/").toLowerCase();
+  return /\/scratchpad\//.test(n) || /\/appdata\/local\/temp\//.test(n) || /^\/tmp\//.test(n) || /^\/(private\/)?var\/folders\//.test(n);
+}
+
+/**
  * The call was answered by a tool_result (or the event was built by hand). Every
  * consumer that CREDITS an event (a pass, a probe, a view, a delegation, an ISA
  * write) asks this; a consumer that counts an OBLIGATION (a deploy, a code edit)
@@ -259,6 +270,10 @@ function scanLines(read: TranscriptView, strict: boolean): Scan {
       continue;
     }
     if (!relevant) continue;
+    // Not a turn of the conversation: newer Claude Code versions write `api-request-blob` lines that repeat earlier
+    // messages, tool calls included. Read as entries, every repeated Edit became a fresh unanswered code edit after
+    // the real test run, so a tested turn was blocked as a CODE-CLAIM gap.
+    if ((entry as { type?: string }).type === "api-request-blob") continue;
     parsed.push({ i, entry });
     const content = entry.message?.content ?? entry.content;
     if (Array.isArray(content) && userCarried(entry)) {
@@ -351,7 +366,7 @@ export function parseTurnEvents(
 
       if (name === "Edit" || name === "MultiEdit" || name === "Write" || name === "NotebookEdit") {
         const p = String(input.file_path ?? input.notebook_path ?? "");
-        const isCode = !!p && !/\.(md|markdown|txt)$|\/MEMORY\/|\/ISA\.md$|ISA\.md$/i.test(p);
+        const isCode = !!p && !/\.(md|markdown|txt)$|\/MEMORY\/|\/ISA\.md$|ISA\.md$/i.test(p) && !isScratchPath(p);
         push("edit", p, isCode);
       } else if (name === "Bash") {
         const cmd = String(input.command ?? "");

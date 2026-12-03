@@ -53,13 +53,23 @@ export function vigilCredentials(env: NodeJS.ProcessEnv = process.env): { url: s
   const fileEnv = envFile(), url = env.VIGIL_URL ?? fileEnv.VIGIL_URL, token = env.VIGIL_TOKEN ?? fileEnv.VIGIL_TOKEN;
   return url && token ? { url, token } : null;
 }
+/**
+ * The rule forward() uses to pick what still has to be sent: an outbox event is pending unless sent.json records its id
+ * or its dedup_key (an event whose key already went out is a repeat, never posted again). `vigil status` counts with
+ * the same rule, so its "unsent" matches what forward() would send.
+ */
+export function isPendingWith(saved: ReadonlyArray<string | { id: string; dedup_key?: string }>): (e: Pick<VigilEvent, "id" | "dedup_key">) => boolean {
+  const sentIds = new Set(saved.map((x) => typeof x === "string" ? x : x.id));
+  const sentKeys = new Set(saved.flatMap((x) => typeof x === "string" || !x.dedup_key ? [] : [x.dedup_key]));
+  return (e) => !sentIds.has(e.id) && !sentKeys.has(e.dedup_key);
+}
 export async function forward(opts: { url?: string; token?: string; batch?: number; fetchImpl?: typeof fetch } = {}): Promise<ForwardResult> {
   const credentials = vigilCredentials(), url = opts.url ?? credentials?.url, token = opts.token ?? credentials?.token;
   const rows: VigilEvent[] = existsSync(statePath("outbox.jsonl")) ? readFileSync(statePath("outbox.jsonl"), "utf8").split("\n").filter(Boolean).map((x) => JSON.parse(x)) : [];
-  const saved = readJson<Array<string | { id: string; dedup_key: string }>>(statePath("sent.json"), []); const sentIds = new Set(saved.map((x) => typeof x === "string" ? x : x.id)), sentKeys = new Set(saved.flatMap((x) => typeof x === "string" ? [] : [x.dedup_key])); const pending = rows.filter((e) => !sentIds.has(e.id) && !sentKeys.has(e.dedup_key));
+  const saved = readJson<Array<string | { id: string; dedup_key: string }>>(statePath("sent.json"), []); const sentIds = new Set(saved.map((x) => typeof x === "string" ? x : x.id)), sentKeys = new Set(saved.flatMap((x) => typeof x === "string" ? [] : [x.dedup_key])); const pending = rows.filter(isPendingWith(saved));
   if (!url) return { skipped: true, sent: 0, refused: 0, remaining: pending.length };
   if (!token) return { sent: 0, refused: 0, remaining: pending.length };
-  let count = 0, refused = 0; const size = Math.min(100, Math.max(1, opts.batch ?? 100));
+  let count = 0, refused = 0; let size = Math.min(100, Math.max(1, opts.batch ?? 100));
   const post = (batch: VigilEvent[]) => (opts.fetchImpl ?? fetch)(`${url.replace(/\/$/, "")}/events`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(batch) });
   const mark = (batch: VigilEvent[]) => {
     invariant(batch.every((e) => e.id && e.dedup_key), "sent batch identities exist");
@@ -68,11 +78,17 @@ export async function forward(opts: { url?: string; token?: string; batch?: numb
     invariant(records.every((e) => e.id && e.dedup_key), "sent records have identities");
     writeJson(statePath("sent.json"), records);
   };
-  for (let i = 0; i < pending.length; i += size) {
+  // A store that is over its CPU budget answers 503, or Cloudflare error 1102 (Worker exceeded resource limits), for a
+  // batch it could take in smaller pieces. Such an answer halves the batch and retries the same events, so a long
+  // backlog drains over normal ticks instead of stalling on the first batch forever; only a batch of 1 that still
+  // fails ends the tick.
+  const overloaded = async (res: Response) => res.status === 503 || (res.status >= 500 && /\b1102\b/.test(await res.clone().text().catch(() => "")));
+  for (let i = 0; i < pending.length;) {
     const batch = pending.slice(i, i + size);
     try {
       const res = await post(batch);
-      if (res.ok) { mark(batch); count += batch.length; continue; }
+      if (res.ok) { mark(batch); count += batch.length; i += batch.length; continue; }
+      if (size > 1 && await overloaded(res)) { size = Math.max(1, Math.floor(size / 2)); continue; }
       if (res.status !== 400 && res.status !== 403) break;
       for (const event of batch) {
         const single = await post([event]);
@@ -82,6 +98,7 @@ export async function forward(opts: { url?: string; token?: string; batch?: numb
         invariant(record.id && record.dedup_key && record.source && [400, 403].includes(record.status) && record.error.length <= 200 && Number.isFinite(Date.parse(record.ts)), "refused event record is valid");
         appendJson(statePath("refused.jsonl"), record); mark([event]); refused++;
       }
+      i += batch.length;
     } catch { break; }
   }
   return { sent: count, refused, remaining: pending.length - count - refused };

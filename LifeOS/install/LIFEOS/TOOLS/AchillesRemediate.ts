@@ -233,7 +233,9 @@ export function resolveRepo(e: Pick<AchillesEntry, "source" | "affected" | "sour
     const urlCell = cells[3] ?? "";
     // ISC-28: a project NAME in `affected` matches the row whose first cell names it, case-insensitively.
     const rowName = (cells[1] ?? "").match(/^\*\*([^*]+)\*\*/)?.[1]?.trim().toLowerCase() ?? "";
-    if (!domains.some((d) => urlCell.includes(d)) && !(rowName && names.has(rowName))) continue;
+    // A domain matches only as a whole host: "example.com" must not match the row serving "shop.example.com".
+    const hostIn = (d: string) => new RegExp(`(^|[^a-z0-9.-])${d.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}($|[^a-z0-9.-])`, "i").test(urlCell);
+    if (!domains.some(hostIn) && !(rowName && names.has(rowName))) continue;
     const m = (cells[2] ?? "").match(/`(~\/[^`]+|\/[^`]+)`/);
     if (m) return m[1]!.replace(/^~/, home);
   }

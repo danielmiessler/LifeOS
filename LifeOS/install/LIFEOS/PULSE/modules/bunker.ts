@@ -149,8 +149,9 @@ export function health(): { status: string; details?: Record<string, unknown> } 
 // from ~/.config/workflows/config.yaml (subdomain + auth_token) — nothing
 // user-specific is hardcoded here (this file ships in releases).
 
-interface ScanCheck { target: string; category: string; check: string; status: string; evidence?: string; severity: string }
-interface ScanReport { timestamp: string; summary: { pass: number; fail: number; error: number; skip: number }; checks: ScanCheck[] }
+/** `app`, when the scanner sets it, names the Bunker app a check belongs to. */
+export interface ScanCheck { target: string; category: string; check: string; status: string; evidence?: string; severity: string; app?: string }
+export interface ScanReport { timestamp: string; summary: { pass: number; fail: number; error: number; skip: number }; checks: ScanCheck[] }
 
 let scanCache: { at: number; report: ScanReport } | null = null;
 let pentestCache: { at: number; online: boolean } | null = null;
@@ -236,12 +237,18 @@ export interface AppSecurity {
   failing: { target: string; category: string; check: string; severity: string }[];
 }
 
-function securityForApp(appName: string, report: ScanReport): AppSecurity | null {
+export function securityForApp(appName: string, report: ScanReport): AppSecurity | null {
   const name = appName.toLowerCase().replace(/[^a-z0-9]/g, "");
   // Normalize the target exactly like the name: keeping "." on the target side
   // only meant an app named after its domain ("docs.example" → "docsexample")
   // never matched its own target. public issue #2243, @pai-scaffolde
-  const checks = report.checks.filter((c) => c.target.toLowerCase().replace(/[^a-z0-9]/g, "").includes(name));
+  // A report whose checks name their app is matched exactly. The substring match is the fallback for a scanner that
+  // names no app, and it over-matches: an app "book" takes every target containing "book", and an app named after an
+  // apex domain takes every subdomain's findings.
+  const appAware = report.checks.some((c) => typeof c.app === "string" && c.app !== "");
+  const checks = appAware
+    ? report.checks.filter((c) => c.app === appName)
+    : report.checks.filter((c) => c.target.toLowerCase().replace(/[^a-z0-9]/g, "").includes(name));
   if (checks.length === 0) return null;
   const failing = checks.filter((c) => c.status === "fail");
   const errors = checks.filter((c) => c.status === "error").length;
