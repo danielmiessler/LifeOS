@@ -177,13 +177,15 @@ function writeAtomic(path: string, data: Uint8Array | string, mode: number): voi
 }
 
 // ── read-only key inspection (no values ever leave this function) ──────────
+// .env text is split on \r?\n: a CRLF file (Windows editors write them) leaves a \r on every line, `.` never
+// matches it, so ENV_LINE matched only the last line and `has`/`keys` missed every other key.
 const ENV_LINE = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/;
 const KEY_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 function envKeyNames(): string[] {
   if (!existsSync(ENV_PATH)) die(`${ENV_PATH} not found`);
   const names: string[] = [];
-  for (const line of readFileSync(ENV_PATH, "utf8").split("\n")) {
+  for (const line of readFileSync(ENV_PATH, "utf8").split(/\r?\n/)) {
     const m = ENV_LINE.exec(line);
     if (m) names.push(m[1]!);
   }
@@ -209,7 +211,7 @@ export function envValueIsNonEmpty(rest: string): boolean {
 function envKeysWithValues(): Set<string> {
   if (!existsSync(ENV_PATH)) die(`${ENV_PATH} not found`);
   const state = new Map<string, boolean>();
-  for (const line of readFileSync(ENV_PATH, "utf8").split("\n")) {
+  for (const line of readFileSync(ENV_PATH, "utf8").split(/\r?\n/)) {
     const m = ENV_LINE.exec(line);
     if (m) state.set(m[1]!, envValueIsNonEmpty(m[2]!));
   }
@@ -288,7 +290,7 @@ export function formatEnvLine(key: string, value: string): string {
 export function upsertEnvText(text: string, key: string, line: string): string {
   const out: string[] = [];
   let placed = false;
-  for (const l of text.split("\n")) {
+  for (const l of text.split(/\r?\n/)) {
     const m = ENV_LINE.exec(l);
     if (m && m[1] === key) { if (!placed) { out.push(line); placed = true; } continue; }
     out.push(l);
@@ -297,7 +299,7 @@ export function upsertEnvText(text: string, key: string, line: string): string {
     while (out.length > 0 && out[out.length - 1] === "") out.pop();
     out.push(line, "");
   }
-  return out.join("\n");
+  return out.join(text.includes("\r\n") ? "\r\n" : "\n"); // keep the file's own line endings
 }
 
 async function cmdSet(key: string | undefined): Promise<void> {
@@ -314,8 +316,8 @@ async function cmdSet(key: string | undefined): Promise<void> {
   const target = existsSync(ENV_PATH) ? realpathSync(ENV_PATH) : ENV_PATH;
   const before = existsSync(target) ? readFileSync(target, "utf8") : "";
   const after = upsertEnvText(before, key, line);
-  const namesBefore = new Set(before.split("\n").map((l) => ENV_LINE.exec(l)?.[1]).filter(Boolean));
-  const namesAfter = after.split("\n").map((l) => ENV_LINE.exec(l)?.[1]).filter(Boolean);
+  const namesBefore = new Set(before.split(/\r?\n/).map((l) => ENV_LINE.exec(l)?.[1]).filter(Boolean));
+  const namesAfter = after.split(/\r?\n/).map((l) => ENV_LINE.exec(l)?.[1]).filter(Boolean);
   invariant(namesAfter.filter((n) => n === key).length === 1, "the new .env must define the key exactly once");
   invariant([...namesBefore].every((n) => namesAfter.includes(n)), "setting one key must keep every other key");
   mkdirSync(dirname(target), { recursive: true });
