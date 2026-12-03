@@ -1,11 +1,11 @@
 ---
 provenance: template
-version: 1.2.0
+version: 1.3.0
 ---
 
 # RELAY — the text bridge to your own phone
 
-Relay answers your iMessages with the real DA and texts you when something needs you now. It is optional. If you do not want to text your DA, skip this whole page: nothing else in LifeOS needs Relay, and the bridge stays off until you install its service.
+Relay answers your iMessages (or your Telegram messages, for a phone without iMessage) with the real DA and texts you when something needs you now. It is optional. If you do not want to text your DA, skip this whole page: nothing else in LifeOS needs Relay, and the bridge stays off until you install its service.
 
 Two things live here:
 
@@ -19,6 +19,8 @@ The bridge code is in `LIFEOS/RELAY/bridge/`. Every command below uses only file
 - A Mac that stays on, with iMessage signed in.
 - An account with Photon, the iMessage provider behind the bridge's `spectrum-ts` SDK. Sign up at https://photon.codes/spectrum, open a project, and connect the iMessage line you will text.
 - A phone that sends iMessage from your own number.
+
+Without an iPhone, use Telegram instead of Photon: `LIFEOS/DOCUMENTATION/Setup/Relay.md` § Telegram walks through the bot, your user id and the config. Steps 2 and 3 below apply unchanged, with `tg:<your numeric Telegram user id>` wherever a phone number goes.
 
 ## Set it up
 
@@ -45,8 +47,9 @@ Create `state/` at mode 0700 and `state/bridge-config.json` at mode 0600. `state
 
 | Field | Required | Meaning |
 |-------|----------|---------|
-| `allowFrom` | yes | Senders the bridge admits, E.164 phone numbers. At least one. Everyone else is dropped before any model runs. |
-| `ownChannels.numbers` | yes | Your own line, exactly one number. Sends to you go here. It never falls back to `allowFrom`, which lists who may text in, not whose line this is. |
+| `transport` | no | `"photon"` (the default), `"linq"`, or `"telegram"`. Telegram needs `LIFEOS_RELAY_TELEGRAM_BOT_TOKEN` in `~/.claude/.env` and no Photon secrets. |
+| `allowFrom` | yes | Senders the bridge admits, E.164 phone numbers, or `tg:<numeric user id>` handles on the Telegram transport. At least one. Everyone else is dropped before any model runs. |
+| `ownChannels.numbers` | yes | Your own line, exactly one number (your `tg:` handle on Telegram). Sends to you go here. It never falls back to `allowFrom`, which lists who may text in, not whose line this is. |
 | `ownChannels.emails` | no | iMessage email handles that are also you. |
 | `ownChannels.discordUserIds` | no | Discord user ids that are also you. |
 | `countersignSalt`, `countersignSha256` | yes | Written by `Countersign.ts set` in step 3. Never edit them by hand. |

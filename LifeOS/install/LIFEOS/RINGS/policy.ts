@@ -20,8 +20,15 @@ export type Ring = 0 | 1 | 2 | 3;
 export const RINGS: readonly Ring[] = [0, 1, 2, 3];
 export const OUTSIDE: Ring = 3;
 
-/** A member names one person by every People record id that is that person. */
-export type Member = { name: string; people: string[]; note?: string };
+/**
+ * A member names one person by every People record id that is that person.
+ * A member may also list Telegram handles (`tg:<numeric user id>`,
+ * the handle Relay gives a Telegram sender). People records carry no Telegram handle, so the ring file holds them,
+ * and a listed handle counts wherever a phone of the member's People records counts.
+ */
+export type Member = { name: string; people: string[]; telegram?: string[]; note?: string };
+/** A well-formed Telegram handle, as Relay names a Telegram user. */
+export const TELEGRAM_HANDLE = /^tg:\d+$/;
 /** A member the principal named who is not yet matched to a People record; it resolves nothing. */
 export type PendingMember = { name: string; note?: string };
 
@@ -73,7 +80,17 @@ export function parseRing(text: string, expected: Ring): { policy?: RingPolicy; 
       errors.push(`ring-${expected}: a member needs a name and at least one People id`);
       continue;
     }
-    members.push({ name: m.name, people: m.people, ...(m.note ? { note: String(m.note) } : {}) });
+    const telegram: string[] = [];
+    if (m.telegram != null) {
+      if (!Array.isArray(m.telegram)) errors.push(`ring-${expected}: ${m.name}: telegram must be a list of tg:<digits> handles`);
+      // The handle is never printed: a malformed one is reported by its member's name only.
+      else for (const t of m.telegram) {
+        const n = typeof t === "string" ? normalizeHandle(t) : "";
+        if (TELEGRAM_HANDLE.test(n)) telegram.push(n);
+        else errors.push(`ring-${expected}: ${m.name} lists a Telegram handle that is not tg:<digits>`);
+      }
+    }
+    members.push({ name: m.name, people: m.people, ...(telegram.length ? { telegram } : {}), ...(m.note ? { note: String(m.note) } : {}) });
   }
   const pending: PendingMember[] = list("pending").filter((p: any) => p && typeof p.name === "string").map((p: any) => ({ name: p.name, ...(p.note ? { note: String(p.note) } : {}) }));
   const strings = (k: string) => list(k).filter((x: unknown) => typeof x === "string") as string[];
@@ -111,6 +128,12 @@ export function loadRings(dir = ringsDir()): { rings: RingPolicy[]; errors: stri
     if (prior !== undefined && prior !== p.ring) errors.push(`${id} is listed in ring ${prior} and ring ${p.ring}`);
     seen.set(id, p.ring);
   }
+  const seenTelegram = new Map<string, Ring>();
+  for (const p of rings) for (const m of p.members) for (const t of m.telegram ?? []) {
+    const prior = seenTelegram.get(t);
+    if (prior !== undefined && prior !== p.ring) errors.push(`a Telegram handle of ${m.name} is listed in ring ${prior} and ring ${p.ring}`);
+    seenTelegram.set(t, p.ring);
+  }
   if (rings.find(p => p.ring === 0)?.members.length === 0) errors.push("ring-0: the principal must be a member");
   if (rings.find(p => p.ring === 3)?.members.length) errors.push("ring-3: lists no members; it is everything not in another ring");
   return { rings, errors };
@@ -129,10 +152,12 @@ export function ringOfPerson(id: string, rings: RingPolicy[]): Ring {
   return OUTSIDE;
 }
 
-/** A phone in E.164, or an email lowercased; anything else unchanged. */
+/** A phone in E.164, an email lowercased, a Telegram handle as `tg:<id>`; anything else unchanged. */
 export function normalizeHandle(h: string): string {
   const t = h.trim();
   if (t.includes("@")) return t.toLowerCase().replace(/^mailto:/, "");
+  // A Telegram user id is not a phone number.
+  if (/^tg:/i.test(t)) return "tg:" + t.slice(3).trim();
   let d = t.replace(/\D/g, "");
   if (d.length === 10) d = "1" + d;
   return d ? "+" + d : t;
@@ -142,16 +167,21 @@ export function handlesOf(r: PersonRecord): string[] {
   return [...(r.phones ?? []), ...(r.emails ?? [])].map(normalizeHandle);
 }
 
+/** The rings whose members list this Telegram handle in their ring file. */
+export function ringsOfTelegram(handle: string, rings: RingPolicy[]): Ring[] {
+  return rings.filter(p => p.members.some(m => m.telegram?.includes(handle))).map(p => p.ring);
+}
+
 /**
- * The ring a handle belongs to: every People record carrying that handle is found, and the
- * highest ring among them wins, so a handle shared by two people never gains trust. A handle
- * with no record is Ring 3.
+ * The ring a handle belongs to: every People record carrying that handle, and every ring member
+ * listing it as a Telegram handle, is found, and the highest ring among them wins, so a handle
+ * shared by two people never gains trust. A handle nothing carries is Ring 3.
  */
 export function ringOfHandle(handle: string, rings: RingPolicy[], records: PersonRecord[]): Ring {
   const n = normalizeHandle(handle);
-  const hits = records.filter(r => handlesOf(r).includes(n));
+  const hits = [...records.filter(r => handlesOf(r).includes(n)).map(r => ringOfPerson(r.id, rings)), ...ringsOfTelegram(n, rings)];
   if (!hits.length) return OUTSIDE;
-  return Math.max(...hits.map(r => ringOfPerson(r.id, rings))) as Ring;
+  return Math.max(...hits) as Ring;
 }
 
 /** A conversation's ring: the highest ring among its members; no members, or any error, is Ring 3. */
@@ -165,10 +195,20 @@ export function conversationRing(handles: string[], load: () => { rings: RingPol
   }
 }
 
-/** Every handle of every member of one ring, normalized and deduped. */
+/** Every handle of every member of one ring, Telegram handles included, normalized and deduped. */
 export function ringHandles(ring: Ring, rings: RingPolicy[], records: PersonRecord[]): string[] {
-  const ids = new Set(rings.find(p => p.ring === ring)?.members.flatMap(m => m.people) ?? []);
-  return [...new Set(records.filter(r => ids.has(r.id)).flatMap(handlesOf))].sort();
+  const members = rings.find(p => p.ring === ring)?.members ?? [];
+  const ids = new Set(members.flatMap(m => m.people));
+  return [...new Set([...records.filter(r => ids.has(r.id)).flatMap(handlesOf), ...members.flatMap(m => m.telegram ?? [])])].sort();
+}
+
+/**
+ * Whether every handle in Relay's allowFrom, which drives the DA, is a Ring 0 phone or Telegram handle
+ * (Rings.ts relay). An email in Ring 0 does not cover allowFrom.
+ */
+export function allowFromInRing0(allowFrom: string[], rings: RingPolicy[], records: PersonRecord[]): boolean {
+  const ring0 = new Set(ringHandles(0, rings, records).filter(h => h.startsWith("+") || h.startsWith("tg:")));
+  return allowFrom.map(normalizeHandle).every(h => ring0.has(h));
 }
 
 /** Member ids in a ring file that match no People record: a typo, or a record that was merged away. */

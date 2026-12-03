@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// One-shot outbound send: bun send.ts <+E164> ["message"] [--image <path>] (add --md to render **bold**, *italic*, bullets as styled text)
+// One-shot outbound send: bun send.ts <+E164 | tg:<id>> ["message"] [--image <path>] (add --md to render **bold**, *italic*, bullets as styled text)
 // Own-line texts are designed cards (Relay ISA F13): a body that opens `<emoji> **<title>**` is sent as markdown without --md; a body with no
 // lead emoji gets its origin's emoji and a miss line in the format-miss ledger; nothing is ever blocked for its shape.
 // Every send is proofed by SendGate immediately before the transmit. A message to the principal's own line is a hand-off
@@ -96,7 +96,7 @@ export function shapeOwnText(o: { body: string; md: boolean; origin: string }, m
 
 /** The principal's own line is where cards live; any other number is an outward send and is passed as the caller gave it. */
 export type SendArgs = { to: string; body: string; imagePath?: string; md: boolean; origin: string; approved: boolean };
-const USAGE = "usage: send.ts <+E164 | chat:<linq chat id>> [message] [--image <path>] [--md] [--origin <name>] [--approved]";
+const USAGE = "usage: send.ts <+E164 | chat:<linq chat id> | tg:<telegram user id>> [message] [--image <path>] [--md] [--origin <name>] [--approved]";
 /** The argv after `send.ts`: flags anywhere, the first positional is the number, the rest (joined by spaces) is the body, newlines kept. */
 export function parseSendArgs(rawArgs: string[]): { ok: true; args: SendArgs } | { ok: false; usage: string } {
   const md = rawArgs.includes("--md");
@@ -145,10 +145,37 @@ export async function photonTransmit(a: RelayTransmitArgs) {
   return textMessage && imageMessage ? { textMessageId: textMessage.id ?? null, imageMessageId: imageMessage.id ?? null } : { messageId: (textMessage ?? imageMessage)?.id ?? null };
 }
 
-/** Relay F28: the transport the bridge config names (`transport: "linq"`), Photon until the cutover. */
-export function configuredTransport(configPath = lifeosPath("USER", "RELAY", "state", "bridge-config.json")): "linq" | "photon" {
-  try { return (JSON.parse(readFileSync(configPath, "utf8")) as { transport?: string }).transport === "linq" ? "linq" : "photon"; }
+/** Relay F28: the transport the bridge config names (`transport: "linq"` or `"telegram"`), Photon until the cutover. */
+export function configuredTransport(configPath = lifeosPath("USER", "RELAY", "state", "bridge-config.json")): "linq" | "photon" | "telegram" {
+  try {
+    const t = (JSON.parse(readFileSync(configPath, "utf8")) as { transport?: string }).transport;
+    return t === "linq" ? "linq" : t === "telegram" ? "telegram" : "photon";
+  }
   catch { return "photon"; }
+}
+
+/**
+ * Telegram transport: send to `tg:<user id>` through the bridge's bot, recorded on that person's direct thread. A bot
+ * can write only to someone who has opened a chat with it, so a send to anyone else fails at Telegram.
+ */
+export async function telegramTransmit(a: RelayTransmitArgs, deps: { client?: import("./telegram.ts").TelegramClient; store?: import("./conversation.ts").ConversationStore } = {}) {
+  const { TELEGRAM_TOKEN_ENV, TG_HANDLE, TelegramClient, threadIdFor } = await import("./telegram.ts");
+  const { ConversationStore, recordSend } = await import("./conversation.ts");
+  const { redactSecrets } = await import("./thread.ts");
+  if (!TG_HANDLE.test(a.to)) throw new Error("the Telegram transport sends only to tg:<user id>");
+  let client = deps.client;
+  if (!client) {
+    const { loadEnv } = await import("./session.ts");
+    client = new TelegramClient({ token: loadEnv()[TELEGRAM_TOKEN_ENV] ?? "" });
+  }
+  const chatId = a.to.slice(3);
+  const thread = threadIdFor(chatId, false, a.to);
+  const body = a.body ? redactSecrets(a.body) : a.body;
+  const store = deps.store ?? new ConversationStore();
+  const textMessage = body ? await recordSend(store, a.to, thread, body, "notification", () => client!.sendText(chatId, body, a.md)) : undefined;
+  const imageMessage = a.imageBuffer ? await recordSend(store, a.to, thread, `[image: ${a.imageName}]`, "notification", () =>
+    client!.sendFile("sendPhoto", chatId, new Uint8Array(a.imageBuffer!), a.imageName ?? "image", a.mimeType ?? "application/octet-stream")) : undefined;
+  return textMessage && imageMessage ? { textMessageId: textMessage.id ?? null, imageMessageId: imageMessage.id ?? null } : { messageId: (textMessage ?? imageMessage)?.id ?? null };
 }
 
 /** Linq transport (Relay F28): send to the number, letting Linq reuse its chat, and record it on that thread. */
@@ -229,7 +256,8 @@ export async function relaySend(o: RelaySendOpts, deps: RelaySendDeps = {}): Pro
       return { ok: false, message: `${NEEDS_YES}: ${trust.why}. Nothing was sent. Ask the principal with the exact words, then rerun with --approved.` };
     }
   }
-  const transmit = deps.transmit ?? (configuredTransport() === "linq" ? linqTransmit : photonTransmit);
+  const transport = configuredTransport();
+  const transmit = deps.transmit ?? (transport === "linq" ? linqTransmit : transport === "telegram" ? telegramTransmit : photonTransmit);
   // Shaped once, before the gate: the body the gate proofs is the body transmit sends (ISC-158). Another number's text is passed as given (ISC-135).
   const shaped = toPrincipal ? shapeOwnText({ body: (deps.remoteLinks ?? remoteLinks)(o.body), md: o.md === true, origin: o.origin ?? "unknown" }, deps.missLog) : { body: o.body, md: o.md === true };
   const sent = await gatedTransmit(

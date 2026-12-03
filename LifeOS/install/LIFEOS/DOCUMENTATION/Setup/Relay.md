@@ -1,8 +1,8 @@
 ---
-version: 1.0.5
+version: 1.1.0
 ---
 
-# Relay (texting your DA over iMessage)
+# Relay (texting your DA over iMessage or Telegram)
 
 Status: `bun LIFEOS/RELAY/bridge/Install.ts --status` · optional
 
@@ -11,6 +11,8 @@ Status: `bun LIFEOS/RELAY/bridge/Install.ts --status` · optional
 Tex is how you talk to your DA by text. You send an iMessage to your DA's line from your own phone and the real DA answers, with the same identity, skills and memory it has in the terminal. It shows it saw your message, reports progress on long jobs, takes a thumbs-up or thumbs-down as yes or no, and understands voice notes and photos. It also texts you when something needs you right away. The full feature list is in `LIFEOS/DOCUMENTATION/Tex/TexSystem.md`.
 
 Relay is the small background program that carries it. It holds the iMessage connection, starts a guarded DA session for each text, and sends the reply. Only the numbers you list in its config can drive it. A text from you runs under the same permission rules as the terminal, and a guard hook asks in the thread before deleting, deploying, spending or messaging other people.
+
+No iPhone? The same line runs over Telegram, on macOS, Linux or Windows; see § Telegram below and skip the Photon parts.
 
 You need this only if you want to text your DA. Nothing else in LifeOS depends on it, except that other systems (Location pairing, urgent alerts) use it to reach your phone when it is set up.
 
@@ -77,6 +79,59 @@ bun ./Install.ts     # writes the launchd job com.lifeos.relay and starts it (ru
 ### Phone line and Linq texting (optional)
 
 The Cloudflare Worker in `LIFEOS/RELAY/worker/` carries voice calls to your DA and the Linq texting line. Skip this unless you want calls. Deploy it with `bun LIFEOS/RELAY/worker/deploy.ts deploy`, then put its https URL in `LIFEOS/USER/RELAY/tex-worker.json` as `{"url": "https://<your worker host>"}`; `LinqSetup.ts` reads it and refuses an empty or non-https value. Set the spoken call passphrase with `bun LIFEOS/RELAY/worker/deploy.ts passphrase`, which asks at a hidden prompt and writes only a salted hash to `LIFEOS/USER/RELAY/call-passphrase.json`.
+
+## Telegram (Android and everyone else)
+
+Use this instead of Photon when you have no iPhone. The bridge talks to one Telegram bot that only you drive. Nothing else changes: the guard, the countersign, Security Rings and Vigil work as above. What the line does differently on Telegram is in `LIFEOS/DOCUMENTATION/Tex/TexSystem.md` § Telegram.
+
+1. **Create the bot.** In Telegram, open a chat with **@BotFather** (the official bot for making bots; check the blue tick), send `/newbot`, and pick a name and a username ending in `bot`. BotFather replies with a token shaped like `123456789:AA…`. Treat it like a password: anyone with it can read and send your texts.
+2. **Save the token.** Put it in `~/.claude/.env` as `LIFEOS_RELAY_TELEGRAM_BOT_TOKEN=<token from BotFather>`, and nowhere else. Check it is set without printing it: `bun LIFEOS/TOOLS/Secrets.ts has LIFEOS_RELAY_TELEGRAM_BOT_TOKEN`.
+3. **Find your user id.** Open your new bot in Telegram, press Start, and send it any text. Then, with the bridge not running, run:
+
+   ```bash
+   bun --env-file ~/.claude/.env LIFEOS/RELAY/bridge/telegram.ts ids
+   ```
+
+   It prints `tg:<digits>` and the name of everyone who has written to the bot. Yours is the `tg:` handle next to your name. The id is a number Telegram gives your account; it is not your phone number and it never changes.
+4. **Write the bridge config.** `state/bridge-config.telegram.example.json` is a placeholder copy. The smallest working `state/bridge-config.json` (mode 0600) is:
+
+   ```json
+   {
+     "transport": "telegram",
+     "allowFrom": ["tg:<your numeric Telegram user id>"],
+     "ownChannels": { "numbers": ["tg:<your numeric Telegram user id>"], "emails": [], "discordUserIds": [] },
+     "chatFrom": []
+   }
+   ```
+
+   Replace both placeholders with the same handle, for example `tg:123456789`. `ownChannels.numbers` makes it your own line, so urgent texts from Vigil and other jobs reach you on Telegram. The bridge refuses to start without the token or without a `tg:` handle in `allowFrom`.
+5. **Put yourself in Ring 0.** In your `ring-0.yaml` (Security Rings), uncomment the `telegram:` line under your member entry and put in the same handle: `telegram: ["tg:123456789"]`. Someone you want in Ring 1 (contacts chat) gets a `telegram:` line in `ring-1.yaml`, after they have pressed Start on your bot; `bun LIFEOS/RINGS/Rings.ts relay --apply` then adds their handle to `chatFrom`. Check with `bun LIFEOS/RINGS/Rings.ts validate` and `bun LIFEOS/RINGS/Rings.ts relay`, which should report `allowFrom: 1 handle(s), all in Ring 0`.
+6. **Pin the allowlist and set the countersign**, exactly as in § Fill in. `PinAllowlist.ts` accepts `tg:` handles, and on Linux it prints the `root` group instead of macOS's `wheel`.
+7. **Start the bridge.** Install its dependency first: `cd LIFEOS/RELAY/bridge && bun install`.
+   - **macOS:** `bun ./Install.ts`, as above.
+   - **Linux:** run it as a systemd user service. Save this as `~/.config/systemd/user/com.lifeos.relay.service`, adjusting the two paths if bun or your install live elsewhere:
+
+     ```ini
+     [Unit]
+     Description=LifeOS Relay bridge (Telegram)
+
+     [Service]
+     ExecStart=%h/.bun/bin/bun %h/.claude/LIFEOS/RELAY/bridge/index.ts
+     WorkingDirectory=%h/.claude/LIFEOS/RELAY/bridge
+     Restart=always
+     RestartSec=10
+
+     [Install]
+     WantedBy=default.target
+     ```
+
+     Then `systemctl --user daemon-reload && systemctl --user enable --now com.lifeos.relay`, and `loginctl enable-linger $USER` so it keeps running when you are logged out.
+   - **Windows:** run `bun <install>\LIFEOS\RELAY\bridge\index.ts` from Task Scheduler at log-on, set to restart on failure.
+
+   Run exactly one bridge. Do not start it from a terminal you will close: the bridge exits when the process that started it goes away, so a second copy never answers the same texts. `Install.ts --status` and the Relay status tools read launchd and work only on macOS; on Linux use `systemctl --user status com.lifeos.relay` instead.
+8. **Optional, for a group.** Telegram lets you keep the line in a group that holds only you and the bot. In BotFather, `/setprivacy` → your bot → Disable, so the bot sees every message there and not only replies to it, and make the bot an admin of the group if you want reactions to count. Once a third person joins, the bot stops answering in that group.
+
+To prove it works, send your bot a text: a 👀 reaction appears within seconds and a reply follows. Then `bun LIFEOS/RELAY/bridge/send.ts "tg:<your id>" "test"` sends a one-way test through the bot. If nothing comes back, read the end of `state/bridge.log` (the command in `LIFEOS/USER/RELAY/state/README.md`); `telegram_conflict_exit` means another program is polling the same bot.
 
 ## Prove it works
 

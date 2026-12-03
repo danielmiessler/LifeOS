@@ -5,6 +5,8 @@ description: The principal on their own channels. The whole system, under the Pe
 members:
   - name: Your name
     people: ["<People id from `people who <you> --json`>"]
+    # Optional: if you write to LifeOS from Telegram, remove the # and put in your numeric Telegram user id.
+    # telegram: ["tg:<your numeric Telegram user id>"]
 pending: []
 answers:
   can: ["Anything, under the Permission Boundaries table"]

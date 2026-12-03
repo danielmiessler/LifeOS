@@ -1226,6 +1226,23 @@ const EMAIL_RE = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 const PHONE_RE = /(?<![\w.])(?:\+\d{8,15}|\+?1?[\s.-]?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4})(?![\w.])/g;
 const OWNED_ALWAYS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
+/** The phone numbers in a list of own or trusted handles. A `tg:<id>` handle (Relay's Telegram transport) is a
+ *  Telegram user id, not a phone number, so it is left out: its digits must never make a phone number owned. */
+export function phoneNumbersOf(handles: readonly string[]): string[] {
+  return handles.filter((h) => !/^\s*tg:/i.test(h));
+}
+/** A Telegram handle exactly as Relay writes it. Only this spelling is ever owned; `TG:` or `tg: 1` is not. */
+const TG_EXACT = /^tg:\d{1,20}$/;
+/** The exact `tg:<id>` handles in a list of own or trusted handles. */
+export function telegramHandlesOf(handles: readonly string[]): Set<string> {
+  return new Set(handles.map((h) => h.trim()).filter((h) => TG_EXACT.test(h)));
+}
+/** The text with each listed Telegram handle replaced by a word with no digits, so a listed handle's id is never read
+ *  as a phone number. An unlisted `tg:` handle is left as written, and its digits are judged like any number. */
+export function maskTelegramHandles(text: string, listed: ReadonlySet<string>): string {
+  if (!listed.size) return text;
+  return text.replace(/(?<![\w:])tg:\d{1,20}(?!\d)/g, (h) => (listed.has(h) ? "tg:listed" : h));
+}
 export function normalizeNumber(s: string): string {
   const digits = s.replace(/\D/g, "");
   if (digits.length === 10) return `+1${digits}`;
@@ -1239,8 +1256,10 @@ export function egressCheck(command: string, cfg: GuardConfig, isSend: boolean):
   const offenders: string[] = [];
   if (isSend) {
     const emails = new Set(cfg.ownChannels.emails.map((e) => e.toLowerCase()));
-    const numbers = new Set(cfg.ownChannels.numbers.map(normalizeNumber));
-    for (const norm of normalForms(command)) {
+    const numbers = new Set(phoneNumbersOf(cfg.ownChannels.numbers).map(normalizeNumber));
+    const telegram = telegramHandlesOf(cfg.ownChannels.numbers);
+    for (const form of normalForms(command)) {
+      const norm = maskTelegramHandles(form, telegram);
       for (const m of norm.matchAll(EMAIL_RE)) if (!emails.has(m[0].toLowerCase())) offenders.push(`email:${m[0]}`);
       for (const m of norm.matchAll(PHONE_RE)) if (!numbers.has(normalizeNumber(m[0]))) offenders.push(`number:${normalizeNumber(m[0])}`);
     }
@@ -1352,7 +1371,8 @@ export function ownRecipientsOnly(command: string, cfg: GuardConfig): boolean {
   const walk = walkShell(command);
   if (walk.opaque || walk.stdinShell) return false;
   const emails = new Set(cfg.ownChannels.emails.map((e) => e.toLowerCase()));
-  const numbers = new Set(cfg.ownChannels.numbers.map(normalizeNumber));
+  const numbers = new Set(phoneNumbersOf(cfg.ownChannels.numbers).map(normalizeNumber));
+  const telegram = telegramHandlesOf(cfg.ownChannels.numbers);
   const owned = (w: LexWord): boolean => {
     if (w.computed) return false;
     for (const raw of w.text.split(",")) {
@@ -1362,6 +1382,7 @@ export function ownRecipientsOnly(command: string, cfg: GuardConfig): boolean {
       const r = angle ? angle[1]! : raw.trim();
       if (!r || /[$`*?{}()<>;&|\\'"\s\u0001]/.test(r)) return false;
       if (EMAIL_EXACT.test(r)) { if (!emails.has(r.toLowerCase())) return false; continue; }
+      if (TG_EXACT.test(r)) { if (!telegram.has(r)) return false; continue; }
       if (PHONE_EXACT.test(r)) { if (!numbers.has(normalizeNumber(r))) return false; continue; }
       return false;
     }
@@ -1436,7 +1457,8 @@ export function trustedRelaySend(command: string, cfg: GuardConfig): boolean {
   const walk = walkShell(command);
   if (walk.opaque || walk.stdinShell || walk.computedProgram || walk.writes.length) return false;
   const emails = new Set([...cfg.ownChannels.emails, ...(cfg.trustedHandles ?? []).filter((h) => h.includes("@"))].map((e) => e.toLowerCase()));
-  const numbers = new Set([...cfg.ownChannels.numbers, ...(cfg.trustedHandles ?? []).filter((h) => !h.includes("@"))].map(normalizeNumber));
+  const numbers = new Set(phoneNumbersOf([...cfg.ownChannels.numbers, ...(cfg.trustedHandles ?? []).filter((h) => !h.includes("@"))]).map(normalizeNumber));
+  const telegram = telegramHandlesOf([...cfg.ownChannels.numbers, ...(cfg.trustedHandles ?? [])]);
   const tools = relaySendToolPaths();
   let sends = 0;
   for (const c of walk.commands) {
@@ -1451,13 +1473,15 @@ export function trustedRelaySend(command: string, cfg: GuardConfig): boolean {
     if (args.some((w) => w.text === "--approved")) return false;
     const to = sendTsRecipient(args);
     if (!to || to.computed) return false;
-    if (!/^chat:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(to.text)) {
+    if (TG_EXACT.test(to.text)) { if (!telegram.has(to.text)) return false; }
+    else if (!/^chat:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(to.text)) {
       if (EMAIL_EXACT.test(to.text) ? !emails.has(to.text.toLowerCase()) : !PHONE_EXACT.test(to.text) || !numbers.has(normalizeNumber(to.text))) return false;
     }
     sends++;
   }
   if (sends !== 1) return false;
-  for (const norm of normalForms(command)) {
+  for (const form of normalForms(command)) {
+    const norm = maskTelegramHandles(form, telegram);
     for (const m of norm.matchAll(EMAIL_RE)) if (!emails.has(m[0].toLowerCase())) return false;
     for (const m of norm.matchAll(PHONE_RE)) if (!numbers.has(normalizeNumber(m[0]))) return false;
   }

@@ -1,10 +1,11 @@
 ---
-version: 1.3.3
+version: 1.4.0
 ---
 
 # Tex — texting your DA
 
-> Tex is how you talk to your DA over iMessage. You text your own line and the
+> Tex is how you talk to your DA over iMessage, or over Telegram if you have no
+> iPhone (see Telegram below). You text your own line and the
 > real DA answers: the same identity, skills, memory and tools as the terminal,
 > in replies that read like texts. It understands tapbacks, voice notes, photos
 > and files, tells you it saw your message, reports progress on long work, and
@@ -72,17 +73,38 @@ A text session carries LifeOS memory too. The bridge puts the hot layer, standin
 
 The texting prompt opens with the shared assistant directive (`LIFEOS/TOOLS/AssistantDirective.ts`), the same text scheduled jobs carry: send only what the principal must know, must decide, or asked for, and never report that nothing changed.
 
+## Telegram (Android and everyone else)
+
+Without an iPhone you can run the same line over Telegram. One Telegram bot is your DA's line: you write to it from your own Telegram account and the bridge answers through the Bot API. Set `transport: "telegram"` in the bridge config, put the bot token in `.env` as `LIFEOS_RELAY_TELEGRAM_BOT_TOKEN`, and list yourself as `tg:<your numeric Telegram user id>`. The step-by-step setup is in `LIFEOS/DOCUMENTATION/Setup/Relay.md` § Telegram. Everything above the transport is the same code: the guard, the thread and its memory, ask first, sends with a yes, Security Rings, Vigil.
+
+**Who you are.** A Telegram user is the handle `tg:<numeric user id>`. Telegram's servers put that id on every update, so a sender cannot type or fake it. Only the handles in `allowFrom` drive the DA, exactly as phone numbers do on iMessage. In the ring files a member lists the same handle under `telegram:` (People records carry no Telegram id), so you are Ring 0 on Telegram and a friend you list in Ring 1 gets the contacts chat. A Telegram id is never read as a phone number: `tg:1234567890` and `+11234567890` are different people everywhere (allowFrom, rings, SendGate, the guard).
+
+**What differs from iMessage.**
+
+| Feature | On Telegram |
+|---|---|
+| **Seen** | Bots have no read receipts, so the 👀 reaction alone is the receipt. Typing shows while the DA works. |
+| **Tapback answers** | A 👍 or 👎 reaction works as on iMessage. A held action (the guard's "🔒 Held for your yes" line) and a yes/no question also get ✅ Yes / ❌ No buttons under them. A tap counts as a 👍 or 👎 on that message, so the tapback rules decide it: only a tap on the DA's newest reply counts, only from you, and only on a reply that asked something. After your tap the buttons disappear. |
+| **Photos and files** | A photo or file with a caption is one question. An album (several photos sent at once, which Telegram delivers one by one) is held two seconds after its last photo and handed to the DA as one message, so it reads every page before it answers. The reply quotes the photo it answers. Bots can download files up to 20 MB. |
+| **Voice notes** | In: transcribed where the local transcriber is installed (mlx_whisper, macOS); elsewhere the DA asks you to type it. Out: Fish Audio voice notes, as on iMessage. |
+| **Groups** | A group that holds only you and the bot is your direct line in another window: it shares your thread and memory. This is checked on every message (member count 2, you a member), so the moment anyone else joins, the group is a normal group again and gets no answer (the Bot API cannot list a group's members, so other groups are never answered). |
+| **Memory** | Your Telegram chat is your own-line thread (`Telegram;-;tg:<id>`), the long-term record the running thread keeps. |
+| **Urgent texts** | Vigil and every other sender to your own line reach you on Telegram when `ownChannels.numbers` is your `tg:` handle: `send.ts tg:<id> "…"` sends through the bot. |
+| **Sending to others** | A bot can write only to people who have opened a chat with it, so a send to anyone else usually fails at Telegram. The ask-first rules are unchanged. |
+
+One bridge polls one bot. A second program polling the same bot gets HTTP 409 from Telegram, and the bridge then exits rather than share your texts.
+
 ## Voice
 
 Inbound audio is transcribed on your Mac with mlx_whisper, so it never leaves the machine; outbound speech is Fish Audio in the DA's configured voice (`[da.voices.main]` in `LIFEOS_CONFIG.toml`). Audio is stored owner-only beside the other attachments and never in the guard's state directory. Model names come from `LIFEOS/TOOLS/models.ts`. `bun LIFEOS/RELAY/bridge/VoiceProbe.ts` checks the whole round trip: it speaks a test line through Fish and transcribes it locally.
 
 ## Security in one paragraph
 
-Your number, over iMessage and not SMS, is the only sender that can drive the DA. Ring 1 of Security Rings can text it too (`Rings.ts relay --apply` rebuilds the bridge's `chatFrom` list from Ring 1), but they get a separate chat persona with no tools and no access to your data, and nothing they write grants anything. Every other sender is dropped, except that a reply from someone you texted in the last 30 days is forwarded to you as one plain message that no model or tool sees. The allowlist of your number can be pinned in a root-owned file (`bun LIFEOS/RELAY/bridge/PinAllowlist.ts` prints the one `sudo` command), and once it is, no text session can add a number to it. The phone line uses the same pinned list: only your number gets past the greeting, and nothing runs before you say the passphrase. A text from your number runs exactly like the terminal: the same `settings.json` permissions, auto mode, hooks and skills, secrets included (guard 4.0.0). The guard adds only two things. It asks in the thread before the actions the terminal also asks about (deploy, delete, money, publish or push, messages to people outside Ring 1). It also refuses any change to the text line's own login layer: the bridge, the allowlist of your number, and the guard itself. Since guard 4.2.0 that includes a settings write that changes hook registration, any write to the Relay launchd job, and a `launchctl` stop, restart or unload of it. Since guard 4.1.0 it also refuses typing into another terminal (herdr agent or pane input, kitty remote control, tmux send-keys), because those sessions run outside the guard; the herdr hand-off is driven by the bridge, never by the text session. The full model, its history and its open questions are in the Tex ISA and in the Lockbox doc (`Lockbox/LockboxSystem.md`), which will carry the security layer for every non-terminal channel.
+Your number, over iMessage and not SMS (or your `tg:` handle on the Telegram transport), is the only sender that can drive the DA. Ring 1 of Security Rings can text it too (`Rings.ts relay --apply` rebuilds the bridge's `chatFrom` list from Ring 1), but they get a separate chat persona with no tools and no access to your data, and nothing they write grants anything. Every other sender is dropped, except that a reply from someone you texted in the last 30 days is forwarded to you as one plain message that no model or tool sees. The allowlist of your number can be pinned in a root-owned file (`bun LIFEOS/RELAY/bridge/PinAllowlist.ts` prints the one `sudo` command), and once it is, no text session can add a number to it. The phone line uses the same pinned list: only your number gets past the greeting, and nothing runs before you say the passphrase. A text from your number runs exactly like the terminal: the same `settings.json` permissions, auto mode, hooks and skills, secrets included (guard 4.0.0). The guard adds only two things. It asks in the thread before the actions the terminal also asks about (deploy, delete, money, publish or push, messages to people outside Ring 1). It also refuses any change to the text line's own login layer: the bridge, the allowlist of your number, and the guard itself. Since guard 4.2.0 that includes a settings write that changes hook registration, any write to the Relay launchd job, and a `launchctl` stop, restart or unload of it. Since guard 4.1.0 it also refuses typing into another terminal (herdr agent or pane input, kitty remote control, tmux send-keys), because those sessions run outside the guard; the herdr hand-off is driven by the bridge, never by the text session. The full model, its history and its open questions are in the Tex ISA and in the Lockbox doc (`Lockbox/LockboxSystem.md`), which will carry the security layer for every non-terminal channel.
 
 ## Where things live
 
-- Code: `LIFEOS/RELAY/bridge/` (`index.ts` stream loop, `handler.ts` per-message flow, `session.ts` spawn and admission, `thread.ts` the running thread's log, tree and view, `compactor.ts` the Haiku summarizer, `ThreadCli.ts` status/view/backfill, `tapback.ts`, `voice.ts`, `orphan.ts` the exit-when-orphaned watch, `health.ts` the self-check, `identity.ts` resolves a handle to a People person).
+- Code: `LIFEOS/RELAY/bridge/` (`index.ts` stream loop, `telegram.ts` the Telegram transport, `handler.ts` per-message flow, `session.ts` spawn and admission, `thread.ts` the running thread's log, tree and view, `compactor.ts` the Haiku summarizer, `ThreadCli.ts` status/view/backfill, `tapback.ts`, `voice.ts`, `orphan.ts` the exit-when-orphaned watch, `health.ts` the self-check, `identity.ts` resolves a handle to a People person).
 - Health: `LIFEOS/TOOLS/RelayStatus.ts` is the one read of whether the line is healthy (service, bridge count, last self-check), shared by the Relay skill's Status tool, the Pulse /relay card and the `relay-watch` workflow.
 - Guard: `hooks/TextingGuard.hook.ts` + `hooks/lib/texting-guard-core.ts`. The bridge registers it itself on every text session it starts (`--settings`, `GUARD_SETTINGS` in `session.ts`), never through `settings.json`, so no harness settings edit can drop or reshape it; terminal sessions never start it. A leftover harness entry for the hook stands down in a text session so one call never runs the guard twice. Only `disableAllHooks` or `allowManagedHooksOnly` in settings can still stop texting, and the bridge then replies that the line is misconfigured.
 - Private state (0700/0600): `LIFEOS/USER/RELAY/state/`, attachments in `LIFEOS/USER/RELAY/inbox/`, the running thread in `LIFEOS/USER/RELAY/thread/` (git-ignored).

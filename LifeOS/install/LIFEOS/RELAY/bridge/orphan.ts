@@ -18,8 +18,12 @@ export function livePpid(): () => number {
 export function exitWhenOrphaned(
   log: (event: string, data?: Record<string, unknown>) => void,
   everyMs = 1_000,
-  parentOf: () => number = livePpid(),
+  parentOf?: () => number,
 ): void {
+  // Windows has no libc getppid and no RelayHost: a supervisor such as Task Scheduler starts the bridge directly.
+  // The Telegram transport, the one that runs there, exits on its own when a second bridge polls the same bot (409).
+  if (!parentOf && process.platform === "win32") { log("orphan_watch_skipped", { platform: "win32" }); return; }
+  parentOf ??= livePpid();
   const parent = parentOf();
   if (parent === 1) return;
   setInterval(() => {

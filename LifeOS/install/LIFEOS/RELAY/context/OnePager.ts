@@ -24,7 +24,7 @@ import { parse as parseYaml } from "yaml";
 import { invariant } from "../../TOOLS/Invariant.ts";
 import { getLifeosDir } from "../../TOOLS/Paths.ts";
 import { getDAName } from "../../../hooks/lib/identity";
-import { redactSecrets } from "../bridge/thread.ts";
+import { principalThreadIds, redactSecrets } from "../bridge/thread.ts";
 import { ensureContextDir } from "./Fold.ts";
 
 export const ONEPAGER_TOKEN_BUDGET = 4000;
@@ -265,7 +265,7 @@ async function liveThread(): Promise<ThreadMsg[]> {
   const sender = cfg.ownChannels.numbers[0]!;
   const store = new ConversationStore();
   let best: ThreadMsg[] = [];
-  for (const thread of ["iMessage", "any", "SMS", "RCS"].map(p => `${p};-;${sender}`)) {
+  for (const thread of principalThreadIds(sender)) {
     const all = [...store.archived(sender, thread), ...store.messages(sender, thread)] as { id: string; timestamp: string; direction: string; text: string; source?: string; replyTo?: string }[];
     if (all.length > best.length) best = all.map(m => ({ tid: m.id, ts: m.timestamp, direction: m.direction === "inbound" ? "inbound" : "outbound", text: m.text, ...(m.source ? { source: m.source } : {}), ...(m.replyTo ? { replyTo: m.replyTo } : {}) }));
   }

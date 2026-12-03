@@ -12,6 +12,9 @@ export const YES_TAPBACK = "👍";
 export const NO_TAPBACK = "👎";
 /** {{DA_NAME}}'s own tapback for a thank-you or an "ok" that needs no answer. */
 export const ACK_TAPBACK = "❤️";
+/** The marker a yes/no question ends with on Telegram (session.ts soul). The transport removes it before the text
+ *  leaves and puts ✅ / ❌ buttons under the question; the record keeps it, so the question still reads as one. */
+export const YESNO_MARK = "⟦yesno⟧";
 
 const GUID = /[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}/i;
 /** iMessage ids arrive bare, part-prefixed ("p:0/…") or part-suffixed; the message GUID is the identity. */
@@ -31,9 +34,10 @@ export function latestAnswerable(messages: ConversationMessage[]): ConversationM
   return undefined;
 }
 
-/** Did this message ask the principal something? A question mark near the end is the signal. */
+/** Did this message ask the principal something? A question mark near the end, or the yes/no marker, is the signal. */
 export function asksQuestion(text: string): boolean {
-  return /\?/.test(text.trim().slice(-160));
+  const end = text.trim().slice(-160);
+  return end.includes("?") || end.includes(YESNO_MARK);
 }
 
 export type TapbackIntent =
