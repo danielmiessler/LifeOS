@@ -60,6 +60,7 @@ interface OverageCall { ts: string; vendor: string; lane: string; model: string;
 interface Overage {
   month: string; ceilingUsd: number; spentUsd: number; remainingUsd: number; byVendor: OverageRow[];
   armed: { armed: boolean; sessionId?: string; reason?: string; expiresAt?: number }; recent: OverageCall[]; updated: string;
+  configError?: string;
 }
 
 type Range = "daily" | "weekly" | "monthly";
@@ -234,6 +235,7 @@ function OveragePanel({ overage }: { overage: Overage | null }) {
       <PanelHeader title="Overage" actions={overage ? <span className="text-[12px] text-ink-3">Emergency API · {overage.month}</span> : null} />
       {!overage ? <EmptyState title="Loading emergency API spend…" /> : (
         <div className="flex flex-col gap-5">
+          {overage.configError && <div className="text-[12px] rounded-md px-3 py-2" style={{ color: "var(--warn)", background: "rgba(251,191,36,0.10)", border: "1px solid rgba(251,191,36,0.35)" }}>Ceiling not set: {overage.configError}. The lane refuses to bill until USER/CONFIG/overage.json has a positive ceilingUsd.</div>}
           <div className="grid gap-3 sm:grid-cols-3">
             <div><div className="text-[12px] font-semibold uppercase tracking-[0.12em] text-ink-3">This month</div><div className="text-[28px] leading-none font-semibold mono text-ink-1 mt-1">{fmtUsd(overage.spentUsd)}</div></div>
             <div className="text-[13px] text-ink-3">Ceiling <span className="mono text-ink-1">{fmtUsd(overage.ceilingUsd)}</span><br />Remaining <span className="mono text-ink-1">{fmtUsd(overage.remainingUsd)}</span></div>
