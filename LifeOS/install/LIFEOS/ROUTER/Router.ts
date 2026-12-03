@@ -27,7 +27,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CROSS_VENDOR, EFFORT_MODEL, INTELLIGENCE_AGENT, WORK_LADDER, agentForIntelligence } from "../TOOLS/models";
-import { lifeosPath } from "../TOOLS/Paths";
+import { getClaudeDir, lifeosPath } from "../TOOLS/Paths";
 import { SIDE_LANES, renderRules } from "../../hooks/lib/lane-rules";
 
 export type AgentRoute = {
@@ -207,7 +207,8 @@ if (import.meta.main) {
   const json = argv.includes("--json");
   const args = argv.filter((a) => a !== "--json");
   const cmd = args[0] ?? "lanes";
-  const claudeDir = process.env.CLAUDE_DIR ?? join(process.env.HOME ?? "", ".claude");
+  // Agents live under the install root, which is ~/.claude only on a default install.
+  const claudeDir = process.env.CLAUDE_DIR ?? getClaudeDir();
   const routes = roster(join(claudeDir, "agents"));
   if (cmd === "lanes") {
     if (json) console.log(JSON.stringify({ routes, ladder: WORK_LADDER, sideLanes: SIDE_LANES, tiers: EFFORT_MODEL, levels: INTELLIGENCE_AGENT }, null, 2));
