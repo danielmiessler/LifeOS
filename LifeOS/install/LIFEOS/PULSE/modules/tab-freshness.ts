@@ -31,9 +31,12 @@ import { existsSync, statSync, readdirSync, readFileSync } from "fs"
 import { join, relative } from "path"
 import { homedir } from "node:os";
 import { businessSourcePaths } from "../lib/business-sources.ts"
+import { getClaudeDir, getLifeosDir } from "../../TOOLS/Paths.ts"
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
-const LIFEOS_DIR = join(HOME, ".claude", "LIFEOS")
+// The install root and its LIFEOS dir, which are ~/.claude and ~/.claude/LIFEOS only on a default install.
+const CLAUDE_DIR = getClaudeDir()
+const LIFEOS_DIR = getLifeosDir()
 const USER_DIR = join(LIFEOS_DIR, "USER")
 const TELOS_DIR = join(USER_DIR, "TELOS")
 
@@ -98,8 +101,8 @@ const REGISTRY: Record<string, SourceEntry> = {
     { name: "KNOWLEDGE/", path: join(LIFEOS_DIR, "MEMORY", "KNOWLEDGE"), expand: true },
   ],
   hooks: [
-    { name: "hooks/", path: join(HOME, ".claude", "hooks"), expand: true },
-    { name: "settings.json", path: join(HOME, ".claude", "settings.json") },
+    { name: "hooks/", path: join(CLAUDE_DIR, "hooks"), expand: true },
+    { name: "settings.json", path: join(CLAUDE_DIR, "settings.json") },
   ],
   algorithm: [
     { name: "ALGORITHM/", path: join(LIFEOS_DIR, "ALGORITHM"), expand: true },
@@ -108,10 +111,10 @@ const REGISTRY: Record<string, SourceEntry> = {
     { name: "OPERATIONAL_PREFERENCES.md", path: join(USER_DIR, "CONFIG", "OPERATIONAL_PREFERENCES.md") },
   ],
   skills: [
-    { name: "skills/", path: join(HOME, ".claude", "skills"), expand: true },
+    { name: "skills/", path: join(CLAUDE_DIR, "skills"), expand: true },
   ],
   agents: [
-    { name: "agents/", path: join(HOME, ".claude", "agents"), expand: true },
+    { name: "agents/", path: join(CLAUDE_DIR, "agents"), expand: true },
   ],
   docs: [
     { name: "DOCUMENTATION/", path: join(LIFEOS_DIR, "DOCUMENTATION"), expand: true },
@@ -127,7 +130,7 @@ const REGISTRY: Record<string, SourceEntry> = {
   ],
   synapse: [
     { name: "KNOWLEDGE/Ideas/", path: join(LIFEOS_DIR, "MEMORY", "KNOWLEDGE", "Ideas"), expand: true },
-    { name: `${PRIVATE_SKILL_NAMES.social}/State/`, path: join(HOME, ".claude", "skills", PRIVATE_SKILL_NAMES.social, "State") },
+    { name: `${PRIVATE_SKILL_NAMES.social}/State/`, path: join(CLAUDE_DIR, "skills", PRIVATE_SKILL_NAMES.social, "State") },
   ],
   ledger: [
     { name: "SYSTEMUPDATES/index.json", path: join(LIFEOS_DIR, "MEMORY", "SYSTEMUPDATES", "index.json") },

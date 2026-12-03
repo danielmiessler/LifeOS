@@ -10,8 +10,8 @@ import { PRIVATE_SKILL_NAMES } from "../../TOOLS/CodeDataBoundary.ts";
  *   POST /api/prioritize/run → spawn the Prioritize tool
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { getSkillsDir, lifeosPath } from "../../TOOLS/Paths.ts";
 
 const MODULE_NAME = "prioritize";
 const state = { running: false };
@@ -61,8 +61,8 @@ function getDataDir(): string {
   if (process.env.LIFEOS_PRIORITIZE_DIR) {
     return process.env.LIFEOS_PRIORITIZE_DIR;
   }
-  const home = process.env.HOME || process.env.USERPROFILE || homedir();
-  return join(home, ".claude", "LIFEOS", "MEMORY", "STATE", "prioritize");
+  // Same directory the Prioritize tool writes (getLifeosDir), so a relocated install reads its own output.
+  return lifeosPath("MEMORY", "STATE", "prioritize");
 }
 
 function readJson<T>(path: string): T | null {
@@ -165,11 +165,9 @@ async function handleUndismiss(req: Request): Promise<Response> {
 }
 
 async function handleRun(): Promise<Response> {
-  const home = process.env.HOME || process.env.USERPROFILE || homedir();
+  // Skills live under the install root, which is ~/.claude only on a default install.
   const toolPath = join(
-    home,
-    ".claude",
-    "skills",
+    getSkillsDir(),
     PRIVATE_SKILL_NAMES.prioritize,
     "Tools",
     "Prioritize.ts"
