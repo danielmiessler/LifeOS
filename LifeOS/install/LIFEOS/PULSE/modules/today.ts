@@ -344,7 +344,7 @@ const SEV_RANK: Record<Severity, number> = { critical: 0, high: 1, medium: 2 };
 export interface BlockerInputs {
   workColumns?: Record<string, WorkIssue[] | Array<Omit<WorkIssue, "column">>> | null;
   achilles?: Array<{ id: string; title: string; severity?: string; status?: string; first_seen?: string; affected?: string[] }> | null;
-  vigilEvents?: Array<{ id: string; ts: string; title: string; summary?: string | null; severity: string; source?: string; kind?: string }> | null;
+  vigilEvents?: Array<{ id: string; ts: string; title: string; summary?: string | null; severity: string; source?: string; kind?: string; meta?: { resolves?: unknown; kind?: unknown } | null }> | null;
   vigilTick?: { stale?: boolean; age_minutes?: number; reason?: string | null } | null;
 }
 
@@ -380,11 +380,28 @@ export function mergeBlockers(input: BlockerInputs, now: Date, limit = 12): { it
   }
   const since = now.getTime() - 86_400_000;
   const vigil = new Map<string, Blocker>();
+  // A later event from the same source whose meta.resolves names this title ends that break (Relay's
+  // "Texting is working again" resolves "Texting is broken"), so the break leaves the list once it is fixed.
+  const resolvedAt = new Map<string, string>();
+  // A summary event (meta.kind "summary", e.g. the security audit's roll-up) states the current state, not an
+  // incident: only the newest one per source counts, so yesterday's roll-up under an older title drops off.
+  const newestSummary = new Map<string, string>();
+  for (const ev of input.vigilEvents ?? []) {
+    if (!(Date.parse(ev.ts) <= now.getTime())) continue; // a future-dated row never resolves or replaces anything
+    const r = ev.meta?.resolves;
+    if (typeof r === "string") {
+      const k = `${ev.source ?? ""}|${r}`;
+      if (ev.ts > (resolvedAt.get(k) ?? "")) resolvedAt.set(k, ev.ts);
+    }
+    if (ev.meta?.kind === "summary" && ev.ts > (newestSummary.get(ev.source ?? "") ?? "")) newestSummary.set(ev.source ?? "", ev.ts);
+  }
   for (const ev of input.vigilEvents ?? []) {
     if (ev.severity !== "critical" && ev.severity !== "high") continue;
     const t = Date.parse(ev.ts);
     if (!(t >= since && t <= now.getTime())) continue; // future-dated test rows never count
     const key = `${ev.source ?? ""}|${ev.title}`;
+    if ((resolvedAt.get(key) ?? "") > ev.ts) continue;
+    if (ev.meta?.kind === "summary" && (newestSummary.get(ev.source ?? "") ?? "") > ev.ts) continue;
     const prev = vigil.get(key);
     if (prev) {
       prev.count += 1;
