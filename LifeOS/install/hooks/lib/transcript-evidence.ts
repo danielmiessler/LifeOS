@@ -270,6 +270,10 @@ function scanLines(read: TranscriptView, strict: boolean): Scan {
       continue;
     }
     if (!relevant) continue;
+    // Not a turn of the conversation: newer Claude Code versions write `api-request-blob` lines that repeat earlier
+    // messages, tool calls included. Read as entries, every repeated Edit became a fresh unanswered code edit after
+    // the real test run, so a tested turn was blocked as a CODE-CLAIM gap.
+    if ((entry as { type?: string }).type === "api-request-blob") continue;
     parsed.push({ i, entry });
     const content = entry.message?.content ?? entry.content;
     if (Array.isArray(content) && userCarried(entry)) {
