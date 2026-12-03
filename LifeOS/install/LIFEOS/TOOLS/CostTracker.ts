@@ -29,7 +29,7 @@
  * Designed to be called hourly by Pulse cron. Zero AI cost — pure data aggregation.
  */
 
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync, appendFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, appendFileSync } from "fs";
 import { join } from "path";
 import { spawnSync } from "child_process";
 import { PULSE_BASE } from "../PULSE/endpoint";
@@ -241,8 +241,10 @@ export function classifyCallSite(file: string, reason: string): { classification
   if (file.endsWith(".json")) {
     return { classification: "legit", note: "JSON manifest (dependency/config) — not an executable call site" };
   }
+  // Hints are written with "/"; Windows paths use "\", so there they are matched against a slash-normalized path.
+  const hinted = process.platform === "win32" ? file.replace(/\\/g, "/") : file;
   for (const [hint, note] of Object.entries(LEGIT_HINTS)) {
-    if (file.includes(hint)) return { classification: "legit", note };
+    if (hinted.includes(hint)) return { classification: "legit", note };
   }
   // File has the ANTHROPIC_API_KEY-delete guard → its SDK/API-risk usage is neutralized
   if (fileHasGuard(file)) {
@@ -309,10 +311,66 @@ export function runRg(root: string, pattern: string, rgBin = "rg"): { ok: true; 
   for (const e of SCAN_EXCLUDES) args.push("-g", `!${e}/**`);
   args.push("-e", pattern, "--", root);
   const r = spawnSync(rgBin, args, { encoding: "utf-8", maxBuffer: 64 * 1024 * 1024 });
+  // Windows: an rg that cannot start at all (missing, or blocked by Smart App Control, which refuses the unsigned
+  // rg.exe winget installs: "EUNKNOWN uv_spawn") falls back to the built-in scan, which prints the same events.
+  if (r.error && rgBin === "rg" && process.platform === "win32") return nativeScan(root, pattern);
   if (r.error) return { ok: false, reason: `rg did not run: ${(r.error as Error).message}` };
   if (r.status === 1) return { ok: true, output: "" };
   if (r.status !== 0) return { ok: false, reason: `rg exited ${r.status ?? r.signal}: ${(r.stderr ?? "").trim().slice(0, 200)}` };
   return { ok: true, output: (r.stdout ?? "").trim() };
+}
+
+/** True when a root-relative path (forward slashes) is hidden, as rg skips it, or hits a SCAN_EXCLUDES entry at any depth. */
+function scanExcluded(rel: string): boolean {
+  const p = `/${rel}/`;
+  return rel.split("/").some((part) => part.startsWith(".")) || SCAN_EXCLUDES.some((e) => p.includes(`/${e}/`));
+}
+
+/**
+ * The files rg would search under root, relative to it with forward slashes: git's tracked plus untracked-but-not-
+ * ignored list when root is inside a work tree (so .gitignore is honored as rg honors it), otherwise a plain walk.
+ */
+function nativeScanFiles(root: string): { ok: true; files: string[] } | { ok: false; reason: string } {
+  const g = spawnSync("git", ["-C", root, "ls-files", "-co", "--exclude-standard", "-z"], { encoding: "utf-8", maxBuffer: 256 * 1024 * 1024, timeout: 60_000 });
+  if (!g.error && g.status === 0) return { ok: true, files: g.stdout.split("\0").filter(Boolean) };
+  const files: string[] = [];
+  const walk = (dir: string, rel: string): void => {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const r = rel ? `${rel}/${ent.name}` : ent.name;
+      if (scanExcluded(r)) continue;
+      if (ent.isDirectory()) walk(join(dir, ent.name), r);
+      else if (ent.isFile()) files.push(r);
+    }
+  };
+  try { walk(root, ""); } catch (e) { return { ok: false, reason: `built-in scan could not list files: ${(e as Error).message}` }; }
+  return { ok: true, files };
+}
+
+/**
+ * Built-in stand-in for one rg run (Windows only, when rg cannot start): the same pattern as a JS RegExp, the same
+ * excludes, binary and large files skipped, and output in rg's `--json` match-event shape so parseRgJson reads it.
+ */
+export function nativeScan(root: string, pattern: string): { ok: true; output: string } | { ok: false; reason: string } {
+  let re: RegExp;
+  try { re = new RegExp(pattern); } catch (e) { return { ok: false, reason: `pattern not valid for the built-in scan: ${(e as Error).message}` }; }
+  const listed = nativeScanFiles(root);
+  if (!listed.ok) return listed;
+  const events: string[] = [];
+  for (const rel of listed.files) {
+    if (scanExcluded(rel)) continue;
+    const path = join(root, rel);
+    let buf: Buffer;
+    try {
+      if (statSync(path).size > 8 * 1024 * 1024) continue;
+      buf = readFileSync(path);
+    } catch { continue; } // vanished or unreadable since listing, as rg skips it
+    if (buf.subarray(0, 8000).includes(0)) continue; // binary: rg skips it too
+    const lines = buf.toString("utf8").split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (re.test(lines[i]!)) events.push(JSON.stringify({ type: "match", data: { path: { text: path }, lines: { text: `${lines[i]}\n` }, line_number: i + 1 } }));
+    }
+  }
+  return { ok: true, output: events.join("\n") };
 }
 
 /**
