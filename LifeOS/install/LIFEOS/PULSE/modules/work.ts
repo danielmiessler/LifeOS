@@ -32,6 +32,7 @@ import { join } from "path";
 import { loadWorkConfig, type WorkConfig } from "../../../hooks/lib/work-config";
 import { getDAName } from "../../../hooks/lib/identity";
 import { homedir } from "node:os";
+import { ghRun } from "../../TOOLS/lib/GhGuard";
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -199,27 +200,12 @@ async function fetchIssues(repo: string): Promise<IssueRecord[] | null> {
 }
 
 async function ghIssueList(repo: string, issueState: "open" | "closed", limit: number, timeout: number): Promise<any[] | null> {
-  const proc = Bun.spawn(
-    [
-      "gh", "issue", "list",
-      "--repo", repo,
-      "--state", issueState,
-      "--limit", String(limit),
-      "--json", "number,title,url,state,labels,assignees,updatedAt,createdAt,body",
-    ],
-    { stdout: "pipe", stderr: "pipe", timeout },
+  // GhGuard drains stdout and stderr together (issue #1482), shares the rate-limit pause with every LifeOS gh caller,
+  // and retries a 502/503/504. A paused call returns null, like any other gh failure.
+  const { code: exitCode, out: stdout, err: stderr } = await ghRun(
+    ["issue", "list", "--repo", repo, "--state", issueState, "--limit", String(limit), "--json", "number,title,url,state,labels,assignees,updatedAt,createdAt,body"],
+    { timeoutMs: timeout },
   );
-
-  // Drain stdout AND stderr concurrently (issue #1482). stderr was piped but
-  // never read — a chatty gh error fills the OS pipe buffer, gh blocks on the
-  // write, and since only stdout was drained the whole call hung until the 12s
-  // timeout. Reading both in parallel prevents the deadlock and surfaces the
-  // actual failure cause instead of a bare exit code.
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
   if (exitCode !== 0) {
     console.error(`[${MODULE}] gh issue list failed (exit ${exitCode}): ${stderr.trim() || "no stderr"}`);
     return null;
