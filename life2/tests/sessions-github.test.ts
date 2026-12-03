@@ -129,6 +129,12 @@ describe("the ledger with GitHub evidence", () => {
     expect(withGh.cost_partial).toBe(false);
     expect(withGh.flags).toEqual(without.flags);
   });
+  test("a GitHub source that is not tracked does not make cost partial either", () => {
+    const down = buildGithubEvidence({ status: "not tracked", code: "gh-missing", reason: "x", since: "T" }, [a], TODAY, cfg);
+    const p = buildLedger([mac, down], [a], TODAY, cfg).projects[0]!;
+    expect(p.cost_partial).toBe(false);
+    expect(p.evidence_by_machine.github).toEqual({ sessions: null, last_activity: null, source: "not tracked" });
+  });
 });
 
 describe("renderHandoff", () => {

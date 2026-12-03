@@ -324,7 +324,8 @@ export function buildLedger(evidence: Evidence[], projects: Project[], today: st
   // Sessions drive flags, cost and last-moved; GitHub items only add counts and step evidence.
   const tracked = sorted.filter((e) => e.source === "agentsview");
   const github = sorted.filter((e) => e.source === "github");
-  const untracked = sorted.filter((e) => e.source !== "agentsview" && e.source !== "github").length + silent.length;
+  // The github pseudo-machine never supplies cost, so it never makes a cost partial, even when it is not tracked.
+  const untracked = sorted.filter((e) => e.source !== "agentsview" && e.source !== "github" && e.machine !== "github").length + silent.length;
   const out: ProjectProgress[] = [];
   for (const p of projects) {
     const per = new Map<string, ProjectEvidence>();
