@@ -10,8 +10,9 @@
  */
 import { execFile } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir, homedir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getEnvPath } from "../../TOOLS/Paths.ts";
 import { promisify } from "node:util";
 import { Spectrum } from "spectrum-ts";
 import { imessage } from "spectrum-ts/providers/imessage";
@@ -29,7 +30,7 @@ if (flag !== "--text-principal") {
 
 const execFileP = promisify(execFile);
 const env: Record<string, string> = {};
-for (const line of readFileSync(join(homedir(), ".claude/.env"), "utf8").split("\n")) {
+for (const line of readFileSync(getEnvPath(), "utf8").split("\n")) {
   const match = line.match(/^\s*(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
   if (match) env[match[1]!] = match[2]!.replace(/^["']|["']$/g, "");
 }

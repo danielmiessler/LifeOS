@@ -1,9 +1,10 @@
 import { chmodSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { getClaudeDir } from "../../TOOLS/Paths.ts";
 
-const root = join(homedir(), ".claude");
+// The install root, which is ~/.claude only on a default install.
+const root = getClaudeDir();
 const { normalizeNumber } = await import(join(root, "hooks/lib/texting-guard-core.ts"));
 
 /** Sync address-book destinations without exposing contact values in results or errors. */

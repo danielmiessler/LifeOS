@@ -1,10 +1,11 @@
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { loadValidRings, type RingPolicy } from "../../RINGS/policy.ts";
+import { getHooksDir, lifeosPath } from "../../TOOLS/Paths.ts";
 import { identityBlock, type Speaker } from "./identity.ts";
 
-const { inference } = await import(join(homedir(), ".claude/LIFEOS/TOOLS/Inference.ts"));
-const { getDAName, getPrincipalName } = await import(join(homedir(), ".claude/hooks/lib/identity.ts"));
+// Resolved from the install root, which is ~/.claude only on a default install.
+const { inference } = await import(lifeosPath("TOOLS", "Inference.ts"));
+const { getDAName, getPrincipalName } = await import(join(getHooksDir(), "lib", "identity.ts"));
 
 const daName = getDAName();
 const principalName = getPrincipalName();

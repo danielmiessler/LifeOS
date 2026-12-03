@@ -33,19 +33,20 @@ import {
   type Stats,
 } from "fs"
 import MiniSearch from "minisearch"
-import { homedir } from "node:os";
 import { invariant } from "../../TOOLS/Invariant.ts"
+import { getClaudeDir, getLifeosDir } from "../../TOOLS/Paths.ts"
 
 // Path Construction
 
-const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
-const LIFEOS_DIR = join(HOME, ".claude", "LIFEOS")
+// The install root and its LIFEOS dir, which are ~/.claude and ~/.claude/LIFEOS only on a default install.
+const CLAUDE_DIR = getClaudeDir()
+const LIFEOS_DIR = getLifeosDir()
 const DOCUMENTATION_DIR = join(LIFEOS_DIR, "DOCUMENTATION")
 const KNOWLEDGE_DIR = join(LIFEOS_DIR, "MEMORY", "KNOWLEDGE")
 const ALGORITHM_DIR = join(LIFEOS_DIR, "ALGORITHM")
-const SKILLS_DIR = join(HOME, ".claude", "skills")
-const HOOKS_DIR = join(HOME, ".claude", "hooks")
-const SETTINGS_PATH = join(HOME, ".claude", "settings.json")
+const SKILLS_DIR = join(CLAUDE_DIR, "skills")
+const HOOKS_DIR = join(CLAUDE_DIR, "hooks")
+const SETTINGS_PATH = join(CLAUDE_DIR, "settings.json")
 const WORKERS_DIR = join(LIFEOS_DIR, "USER", "CUSTOMIZATIONS", "WORKFLOWS", "Workers")
 
 const SYSTEM_PROMPT_PATH = join(LIFEOS_DIR, "LIFEOS_SYSTEM_PROMPT.md")

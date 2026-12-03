@@ -39,9 +39,11 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { getClaudeDir } from "../../TOOLS/Paths.ts";
 
 const MODULE_NAME = "algorithm-tab";
-const HOME = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+// The install root (CLAUDE_PLUGIN_ROOT, CLAUDE_CONFIG_DIR or LIFEOS_SKILLS_DIR), ~/.claude on a default install.
+const HOME = getClaudeDir();
 const LIFEOS_DIR = join(HOME, "LIFEOS");
 const ALGO_DIR = join(LIFEOS_DIR, "ALGORITHM");
 const STATE_PATH = join(LIFEOS_DIR, "MEMORY", "STATE", "algorithm-tab-summary.json");

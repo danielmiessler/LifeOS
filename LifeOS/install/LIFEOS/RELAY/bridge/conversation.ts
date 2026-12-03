@@ -6,9 +6,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { homedir } from "node:os";
+import { getClaudeDir } from "../../TOOLS/Paths.ts";
 
-export const CONVERSATIONS = join(homedir(), ".claude/LIFEOS/USER/RELAY/state/conversations");
+export const CONVERSATIONS = join(getClaudeDir(), "LIFEOS/USER/RELAY/state/conversations");
 function invariant(ok: unknown, message: string): asserts ok { if (!ok) throw new Error(`InvariantViolation: ${message}`); }
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 /** Marks a thread directory as the principal's for good. A thread is the principal's once it holds a principal message
