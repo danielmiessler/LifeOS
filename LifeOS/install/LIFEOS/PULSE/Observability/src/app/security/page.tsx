@@ -16,7 +16,7 @@ import TelosRiskRegister from "@/components/TelosRiskRegister";
 // ── API shape (as of the 2026-05-06 minimal-v1 security model) ──
 // GET /api/security             → { model, description, denyList, hooks }
 // GET /api/security/hooks-detail → Record<command, HookDetail>
-interface HookRegistration { type: string; matcher: string; command: string; status: "active" | "missing" }
+interface HookRegistration { type: string; matcher: string; command: string; status: "active" | "missing"; security?: boolean }
 interface HookDetail { description: string; behavior: string; event: string; canBlock: boolean }
 interface SecurityData {
   model: string;
@@ -368,6 +368,7 @@ export default function SecurityPage() {
   const hooks = data.hooks ?? [];
   const activeHooks = hooks.filter(h => h.status === "active").length;
   const missingHooks = hooks.length - activeHooks;
+  const gatingHooks = hooks.filter(h => h.security).length;
   const shownHooks = hookFilter
     ? hooks.filter(h => (hookFilter === "active" ? h.status === "active" : h.status !== "active"))
     : hooks;
@@ -439,13 +440,13 @@ export default function SecurityPage() {
 
       {/* Hooks */}
       <div>
-        <SectionHeader icon={Server} title="Security Hooks" count={shownHooks.length} />
+        <SectionHeader icon={Server} title="Registered Hooks" count={shownHooks.length} />
         <p className="text-xs mb-3 flex items-center gap-1.5 text-ink-2">
-          <Info className="w-3 h-3" /> Click a hook to see what it does and whether it can block a call. Green = registered and the file exists.
+          <Info className="w-3 h-3" /> Click a hook to see what it does and whether it can block a call. Green = registered and the file exists. {gatingHooks === 0 ? "None of these gates a tool call; the deny list and git hooks do that." : `${gatingHooks} of them can gate a tool call.`}
         </p>
         {shownHooks.length === 0 ? (
           <Panel>
-            <p className="text-xs text-center py-6 text-ink-3">{hookFilter ? "No hooks in this view." : "No security hooks registered."}</p>
+            <p className="text-xs text-center py-6 text-ink-3">{hookFilter ? "No hooks in this view." : "No hooks registered in settings.json."}</p>
           </Panel>
         ) : (
           <Panel className="p-2">
