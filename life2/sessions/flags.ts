@@ -39,11 +39,11 @@ const AGENT_TOOL: Record<string, string> = {
   "Claude Code": "claude_code", Codex: "codex", Antigravity: "antigravity", ChatGPT: "chatgpt", "Claude.ai": "claude_ai",
 };
 const TOOL_LABELS: Record<string, string> = {
-  claude_code: "Claude Code", codex: "Codex", antigravity: "Antigravity", chatgpt: "ChatGPT", claude_ai: "Claude.ai",
+  claude_code: "Claude Code", codex: "Codex", antigravity: "Antigravity", chatgpt: "ChatGPT", claude_ai: "Claude.ai", github: "GitHub",
 };
 const SESSION_TOOL: Record<string, string> = {
   claude: "claude_code", claude_code: "claude_code", "claude-code": "claude_code", "claude code": "claude_code",
-  codex: "codex", antigravity: "antigravity", chatgpt: "chatgpt", claude_ai: "claude_ai", "claude.ai": "claude_ai",
+  codex: "codex", antigravity: "antigravity", chatgpt: "chatgpt", claude_ai: "claude_ai", "claude.ai": "claude_ai", github: "github",
 };
 const TAG_RE = /\[(M-[A-Z]{2,4}-\d{2,})\]/g;
 

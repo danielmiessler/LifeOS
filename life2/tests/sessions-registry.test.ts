@@ -58,8 +58,16 @@ describe("renderRegistry follows Pulse's Projects tab contract", () => {
   const parsed = parseProjects(md);
   const by = (name: string) => parsed.find((p) => p.name === name)!;
 
-  test("it opens with the GENERATED banner", () => {
-    expect(md.split("\n")[0]).toBe(REGISTRY_BANNER);
+  test("it opens with freshness metadata followed by the GENERATED banner", () => {
+    expect(md.split("\n").slice(0, 7)).toEqual([
+      "---",
+      `last_updated: ${l.generated_at.slice(0, 10)}`,
+      "last_updated_by: SessionLedger",
+      "convention: lifeos-freshness-v1",
+      "generator: hooks/life2/tools/SessionLedger.ts",
+      "---",
+      REGISTRY_BANNER,
+    ]);
     expect(REGISTRY_BANNER).toContain("GENERATED");
     expect(REGISTRY_BANNER).toContain("edit each PROJECT.md, not this file");
   });

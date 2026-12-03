@@ -81,9 +81,18 @@ function row(project: Project, l: Ledger, projectsRel: string): string | null {
   return `| **${cell(name)}**${mark} | \`${path}\` | ${cell(repo)} | — | ${cell(metricLine(pp, project, l))} |`;
 }
 
-function table(title: string, list: Project[], l: Ledger, projectsRel: string): string {
-  const rows = list.map((p) => row(p, l, projectsRel)).filter((r): r is string => r !== null);
-  return [REGISTRY_BANNER, "", `# ${title}`, "", ...HEADER, ...rows, ""].join("\n");
+function table(title: string, list: Project[], l: Ledger, prefix: string): string {
+  const rows = list.map((p) => row(p, l, prefix)).filter((r): r is string => r !== null);
+  // Frontmatter must open the file for the freshness reader. No last_reviewed: only the principal's review sets it.
+  const frontmatter = [
+    "---",
+    `last_updated: ${l.generated_at.slice(0, 10)}`,
+    "last_updated_by: SessionLedger",
+    "convention: lifeos-freshness-v1",
+    "generator: hooks/life2/tools/SessionLedger.ts",
+    "---",
+  ];
+  return [...frontmatter, REGISTRY_BANNER, "", `# ${title}`, "", ...HEADER, ...rows, ""].join("\n");
 }
 
 /** The whole USER/PROJECTS.md: one row per project that is not retired, active ones first. */

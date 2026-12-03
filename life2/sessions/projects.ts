@@ -68,6 +68,10 @@ export interface Project {
   /** Frontmatter `context_node:`, or null. */
   context_node: string | null;
   updated: string | null;
+  /** Frontmatter `repos:` (`owner/name`), the GitHub repositories whose work counts for this project. */
+  repos: string[];
+  /** Frontmatter `drive_folders:`, folder names whose sessions (for example Cowork) count for this project. */
+  drive_folders: string[];
   work_paths: string[];
   match_keywords: string[];
   ladder_state: "ok" | "fill-in" | "none" | "unreadable";
@@ -300,6 +304,8 @@ export function parseProject(slug: string, text: string): Project {
     sensitivity: sensitivity === "" ? null : sensitivity,
     context_node: contextNode === "" ? null : contextNode,
     updated: updated === "" ? null : updated,
+    repos: asList(fm.repos).map((r) => r.trim()).filter((r) => /^(?!\.\.?\/)[\w.-]+\/(?!\.\.?$)[\w.-]+$/.test(r)),
+    drive_folders: asList(fm.drive_folders).map((d) => d.trim()).filter(Boolean),
     work_paths: asList(fm.work_paths),
     match_keywords: asList(fm.match_keywords),
     ladder_state: ladder.state,
@@ -332,7 +338,8 @@ export function loadProjects(userRoot: string, projects: string = DEFAULT_PROJEC
       out.push(parseProject(slug, readFileSync(file, "utf8")));
     } catch {
       out.push({
-        slug, name: slug, status: "", repo: null, updated: null, work_paths: [], match_keywords: [], ladder_state: "unreadable",
+        slug, name: slug, status: "", repo: null, sensitivity: null, context_node: null, updated: null, repos: [], drive_folders: [],
+        work_paths: [], match_keywords: [], ladder_state: "unreadable",
         milestones: [], change_history: [], current_status: "", next_actions: [],
       });
     }

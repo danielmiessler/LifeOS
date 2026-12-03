@@ -441,3 +441,69 @@ describe("installed layout and the SessionEnd hook", () => {
     expect(existsSync(evDir())).toBe(false);
   });
 });
+
+describe("SessionLedger github and HANDOFF.md", () => {
+  const ghTable: Record<string, string> = {
+    "repos/o/app/commits": JSON.stringify({ sha: "abcdef1234", date: new Date().toISOString(), message: "Export [M-AA-01] private words" }) + "\n",
+    "repos/o/app/pulls": "",
+  };
+  const fakeGh = (args: string[]) => (args[3]! in ghTable ? { code: 0, stdout: ghTable[args[3]!]! } : { code: 1, stdout: "" });
+  const runGh = async (argv: string[], gh: (a: string[]) => { code: number; stdout: string } | null) => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const saved = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      const code = await main(argv, { out: (s) => out.push(s), err: (s) => err.push(s) }, gh);
+      return { code, out: out.join("\n"), err: err.join("\n") };
+    } finally {
+      process.env.HOME = saved;
+    }
+  };
+  const withRepo = () => addProject("alpha", PROJECT("/Users/a/code/alpha").replace("updated: 2026-07-01\n", "updated: 2026-07-01\nrepos:\n  - o/app\n"));
+
+  test("a dry run prints the GitHub evidence and writes nothing; --apply writes only github.json, with no text", async () => {
+    withRepo();
+    const dry = await runGh(["github", ...common()], fakeGh);
+    expect(dry.code).toBe(0);
+    expect(JSON.parse(dry.out)).toMatchObject({ apply: false, repos: 1, evidence: { machine: "github", source: "github" } });
+    expect(existsSync(evDir())).toBe(false);
+    const r = await runGh(["github", "--apply", ...common()], fakeGh);
+    expect(r.code).toBe(0);
+    expect(readdirSync(evDir())).toEqual(["github.json"]);
+    const text = readFileSync(join(evDir(), "github.json"), "utf8");
+    expect(text).not.toContain("private words");
+    expect(JSON.parse(text).per_project[0]).toMatchObject({ slug: "alpha", sessions: 1, milestones_seen: ["M-AA-01"] });
+  });
+  test("without gh the evidence is not tracked, and the reason goes only to the local log", async () => {
+    withRepo();
+    const r = await runGh(["github", "--apply", ...common()], () => null);
+    expect(JSON.parse(r.out)).toMatchObject({ source: "not tracked" });
+    expect(readFileSync(join(user, "STATE", "life2-sessions.log"), "utf8")).toContain("gh-missing");
+  });
+  test("--days is checked, and the machine name github is reserved for this command", async () => {
+    expect((await runGh(["github", "--days", "0", ...common()], fakeGh)).code).toBe(2);
+    expect((await runGh(["github", "--days", "x", ...common()], fakeGh)).code).toBe(2);
+    const r = await run(["evidence", "--machine", "github", ...common()]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("reserved");
+  });
+  test("build writes a HANDOFF.md per live project, records its hash, and never overwrites a hand edit", async () => {
+    withRepo();
+    addProject("old", PROJECT("/Users/a/code/old", "archived"));
+    await runGh(["github", "--apply", ...common()], fakeGh);
+    const r = await run(["build", "--apply", ...common()]);
+    expect(r.code).toBe(0);
+    const rel = "VAULT/40_PROJECTS/alpha/HANDOFF.md";
+    const handoff = readFileSync(join(user, rel), "utf8");
+    expect(handoff).toContain("## Next prompt for Codex");
+    expect(handoff).toContain("github: 1 commit, 0 pull requests");
+    expect(existsSync(join(projDir("old"), "HANDOFF.md"))).toBe(false);
+    const manifest = JSON.parse(readFileSync(join(user, "CONFIG", "LIFE2", "RENDERED.json"), "utf8"));
+    expect(manifest.files[rel]).toBe(sha256(handoff));
+    writeFileSync(join(user, rel), "my notes\n");
+    const again = JSON.parse((await run(["build", "--apply", ...common()])).out);
+    expect(again.writes).toContainEqual({ path: rel, action: "skip-edited" });
+    expect(readFileSync(join(user, rel), "utf8")).toBe("my notes\n");
+  });
+});

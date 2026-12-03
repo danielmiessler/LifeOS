@@ -1,15 +1,18 @@
 #!/usr/bin/env bun
 // SessionLedger: project progress across computers, end-of-session receipts and the project brief.
 //   SessionLedger evidence --machine <id> [--input <ndjson>] [--apply]
+//   SessionLedger github   [--days <n>] [--apply]
 //   SessionLedger build    [--apply]
 //   SessionLedger receipt  --file <txt> [--apply --sha <hex>]
 //   SessionLedger brief    <slug>
 //   options for every command: --profile <path> --user <dir>
 // Every command is a dry run by default and prints JSON (brief prints text). `--apply` mutates:
 //   evidence  writes STATE/life2-evidence/<machine>.json, the only file a computer contributes;
-//   build     merges every STATE/life2-evidence/*.json and writes STATE/life2-ledger.json, PROJECTS.md and (when a
-//             project is retired) PROJECTS_RETIRED.md. The registry files go through planWrite and RENDERED.json,
-//             so a hand-edited one is reported, never overwritten;
+//   github    writes STATE/life2-evidence/github.json: commits and pull requests in each project's `repos:`, read with
+//             `gh api` (any signed-in computer can run it; the last run wins);
+//   build     merges every STATE/life2-evidence/*.json and writes STATE/life2-ledger.json, PROJECTS.md, (when a
+//             project is retired) PROJECTS_RETIRED.md and one HANDOFF.md per live project. Those files go through
+//             planWrite and RENDERED.json, so a hand-edited one is reported, never overwritten;
 //   receipt   is the only writer of a PROJECT.md (three edits, hash checked).
 // Files are written atomically and only under the user root. Runs from the repository (life2/tools) and from the
 // installed copy (hooks/life2/tools): it imports only ../lib and ../sessions, which sit beside tools/ in both layouts.
@@ -31,13 +34,14 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homeDir, isProtectedReal, loadProfile, type Profile } from "../lib/profile.ts";
-import { RENDERED_REL, planWrite, projectsRel, sha256, vaultRoot, type WriteAction } from "../lib/render.ts";
-import { nextPrompt, renderBrief } from "../sessions/brief.ts";
+import { RENDERED_REL, planWrite, sha256, vaultPrefix, type WriteAction } from "../lib/render.ts";
+import { HANDOFF_FILE, nextPrompt, renderBrief, renderHandoff } from "../sessions/brief.ts";
+import { GITHUB_MACHINE, buildGithubEvidence, listedRepos, readGithub, type GhRunner } from "../sessions/github.ts";
 import { MACHINE_RE, buildEvidence, buildLedger, parseEvidence, type Evidence, type Ledger, type LedgerConfig } from "../sessions/ledger.ts";
 import { slugCollisions, type MatchOptions } from "../sessions/match.ts";
 import { loadProjects, type Project } from "../sessions/projects.ts";
 import { applyReceipt, checkReceipt, previewReceipt } from "../sessions/receipts.ts";
-import { renderRegistry, renderRetired } from "../sessions/registry.ts";
+import { isRetired, renderRegistry, renderRetired } from "../sessions/registry.ts";
 import { pinFileFor, readSessions, type Api } from "../sessions/source.ts";
 
 /** USER-level folders whose sessions are System maintenance (in the vault layout, the vault root is added at run time). */
@@ -284,10 +288,37 @@ export function planBuild(userRoot: string, profile: Profile, now: Date = new Da
   const ours = manifest.files[RETIRED_REL] !== undefined && readText(join(userRoot, RETIRED_REL)) !== null;
   const retired = renderRetired(ledger, projects, { projectsRel: rel, empty: ours });
   if (retired !== null) wanted.push({ rel: RETIRED_REL, content: retired });
+  const today = now.toISOString().slice(0, 10);
+  for (const p of projects.filter((x) => !isRetired(x)))
+    wanted.push({
+      rel: `${prefix}/${PROJECTS_DIR}/${p.slug}/${HANDOFF_FILE}`,
+      content: renderHandoff(p, ledger, evidence, today, profile.sessions.brief_recent_days, prefix),
+    });
   const files = wanted.map((f) => ({ ...f, action: planWrite(readText(join(userRoot, f.rel)), f.content, manifest.files[f.rel] ?? null) }));
   for (const f of files)
     if (f.action === "skip-edited") warnings.push(`${f.rel} was edited by hand, so it was not regenerated; edit each PROJECT.md instead, and rename your copy to let it regenerate`);
   return { ledger, projects, warnings, files, manifest };
+}
+
+export interface GithubOptions {
+  userRoot: string;
+  profile: Profile;
+  /** Days of commits and pull requests to read. */
+  days: number;
+  /** Test seam for `gh`. */
+  gh?: GhRunner;
+  now?: Date;
+}
+
+/** GitHub evidence for every repository a project lists, content dropped. */
+export function collectGithub(o: GithubOptions): { evidence: Evidence; repos: number; detail: string | null } {
+  const now = o.now ?? new Date();
+  const projects = loadProjects(o.userRoot, vaultPrefix(o.profile));
+  const repos = listedRepos(projects);
+  const since = new Date(now.getTime() - o.days * 86_400_000).toISOString();
+  const result = readGithub(repos, since, o.gh, now.toISOString());
+  const evidence = buildGithubEvidence(result, projects, now.toISOString().slice(0, 10), ledgerConfig(o.profile, o.userRoot, now));
+  return { evidence, repos: repos.length, detail: result.status === "ok" ? null : result.reason };
 }
 
 function flags(argv: string[], withValue: string[], bool: string[]): { values: Record<string, string>; on: Set<string>; rest: string[] } {
@@ -309,6 +340,7 @@ function flags(argv: string[], withValue: string[], bool: string[]): { values: R
 
 const USAGE =
   "usage: SessionLedger evidence --machine <id> [--input <ndjson>] [--apply]\n" +
+  "       SessionLedger github [--days <n>] [--apply]\n" +
   "       SessionLedger build [--apply]\n" +
   "       SessionLedger receipt --file <txt> [--apply --sha <hex>]\n" +
   "       SessionLedger brief <slug>\n" +
@@ -331,6 +363,7 @@ async function cmdEvidence(argv: string[], io: IO): Promise<number> {
   if (!machine) throw new Usage("evidence needs --machine <id>");
   const { userRoot, profile } = context(f.values);
   if (!MACHINE_RE.test(machine)) throw new Error("--machine must be letters, digits, dash or underscore");
+  if (machine === GITHUB_MACHINE) throw new Error(`--machine ${GITHUB_MACHINE} is reserved for SessionLedger github`);
   if (!Object.hasOwn(profile.machines, machine)) throw new Error(`machine ${machine} is not in the profile`);
   const input = f.values["--input"] ? readFileSync(f.values["--input"], "utf8") : undefined;
   if (f.on.has("--apply")) assertWritable(userRoot);
@@ -343,6 +376,25 @@ async function cmdEvidence(argv: string[], io: IO): Promise<number> {
   writeUnder(userRoot, path, JSON.stringify(evidence, null, 2) + "\n");
   if (detail !== null) logLine(userRoot, `SessionLedger: evidence ${machine}: ${evidence.source_reason}: ${detail}`);
   io.out(JSON.stringify({ apply: true, ok: true, path, source: evidence.source }, null, 2));
+  return 0;
+}
+
+function cmdGithub(argv: string[], io: IO, gh?: GhRunner): number {
+  const f = flags(argv, ["--days", "--profile", "--user"], ["--apply"]);
+  if (f.rest.length) throw new Usage(`unexpected argument ${f.rest[0]}`);
+  const days = Number(f.values["--days"] ?? 30);
+  if (!Number.isInteger(days) || days < 1 || days > 365) throw new Usage("--days must be a whole number from 1 to 365");
+  const { userRoot, profile } = context(f.values);
+  if (f.on.has("--apply")) assertWritable(userRoot);
+  const { evidence, repos, detail } = collectGithub({ userRoot, profile, days, gh });
+  const path = `${EVIDENCE_DIR}/${GITHUB_MACHINE}.json`;
+  if (!f.on.has("--apply")) {
+    io.out(JSON.stringify({ apply: false, path, repos, evidence }, null, 2));
+    return 0;
+  }
+  writeUnder(userRoot, path, JSON.stringify(evidence, null, 2) + "\n");
+  if (detail !== null) logLine(userRoot, `SessionLedger: github: ${evidence.source_reason}: ${detail}`);
+  io.out(JSON.stringify({ apply: true, ok: true, path, repos, source: evidence.source }, null, 2));
   return 0;
 }
 
@@ -433,10 +485,11 @@ function cmdBrief(argv: string[], io: IO): number {
   return 0;
 }
 
-export async function main(argv: string[], io: IO = { out: (s) => console.log(s), err: (s) => console.error(s) }): Promise<number> {
+export async function main(argv: string[], io: IO = { out: (s) => console.log(s), err: (s) => console.error(s) }, gh?: GhRunner): Promise<number> {
   const [cmd, ...rest] = argv;
   try {
     if (cmd === "evidence") return await cmdEvidence(rest, io);
+    if (cmd === "github") return cmdGithub(rest, io, gh);
     if (cmd === "build") return cmdBuild(rest, io);
     if (cmd === "receipt") return cmdReceipt(rest, io);
     if (cmd === "brief") return cmdBrief(rest, io);
