@@ -9,10 +9,12 @@
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { homedir } from "node:os";
+import { getClaudeDir } from "../../TOOLS/Paths.ts";
 
-const CONFIG = join(homedir(), ".claude/LIFEOS/USER/RELAY/state/bridge-config.json");
-const core = await import(join(homedir(), ".claude/hooks/lib/texting-guard-core.ts"));
+// The install root, which is ~/.claude only on a default install.
+const ROOT = getClaudeDir();
+const CONFIG = join(ROOT, "LIFEOS/USER/RELAY/state/bridge-config.json");
+const core = await import(join(ROOT, "hooks/lib/texting-guard-core.ts"));
 
 const mode = process.argv[2];
 const phrase = (await Bun.stdin.text()).trim();
