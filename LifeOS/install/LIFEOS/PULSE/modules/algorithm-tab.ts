@@ -45,7 +45,6 @@ const HOME = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
 const LIFEOS_DIR = join(HOME, "LIFEOS");
 const ALGO_DIR = join(LIFEOS_DIR, "ALGORITHM");
 const STATE_PATH = join(LIFEOS_DIR, "MEMORY", "STATE", "algorithm-tab-summary.json");
-const INFERENCE = join(LIFEOS_DIR, "TOOLS", "Inference.ts");
 // The USER tree is a symlink into the private USER-data repo — commits for
 // files that resolve there must land in THAT repo, not ~/.claude.
 const USER_REPO = join(homedir(), ".config", "LIFEOS", "USER");
@@ -290,18 +289,22 @@ async function chainHash(): Promise<string> {
 
 /* ── Inference ── */
 
+// Inference runs in-process rather than as `bun Inference.ts ... <system> <user>`. The overview prompt carries
+// every chain file, and as one argv string it passes Linux's 128 KiB per-argument limit (MAX_ARG_STRLEN): the
+// spawn failed with E2BIG and the Algorithm page's "How It Works" panel never left its loading state.
+// inference() itself sends the user prompt over stdin and spills a large system prompt to a file.
 async function inference(level: "low" | "high", system: string, user: string, timeoutMs: number): Promise<string | null> {
-  const proc = Bun.spawn(
-    ["bun", INFERENCE, "--level", level, "--timeout", String(timeoutMs), system, user],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-  const [out, err, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  if (code !== 0 || !out.trim()) {
-    console.log(`[${MODULE_NAME}] inference(${level}) failed (exit ${code}): ${err.slice(0, 300)}`);
+  let out: string;
+  try {
+    const { inference: run } = await import("../../TOOLS/Inference.ts");
+    const r = await run({ systemPrompt: system, userPrompt: user, level, timeout: timeoutMs });
+    if (!r.success || !r.output.trim()) {
+      console.log(`[${MODULE_NAME}] inference(${level}) failed: ${String(r.error ?? "empty output").slice(0, 300)}`);
+      return null;
+    }
+    out = r.output;
+  } catch (e) {
+    console.log(`[${MODULE_NAME}] inference(${level}) threw: ${String(e instanceof Error ? e.message : e).slice(0, 300)}`);
     return null;
   }
   // Strip trailing meta-commentary paragraphs the subprocess sometimes appends.

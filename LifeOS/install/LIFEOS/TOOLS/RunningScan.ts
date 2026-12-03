@@ -28,7 +28,7 @@ export const IDLE_MIN_S = 3600;
 /** CPU seconds per wall second under which a tree that old is idle: 0.01%. A hung install sits far below it. */
 export const IDLE_RATIO = 1e-4;
 
-/** A launchd job: scheduled (StartInterval or calendar) with its interval in seconds, or a daemon/app (null). */
+/** A launchd job (a systemd unit on Linux): scheduled (StartInterval, calendar or timer) with its interval in seconds, or a daemon/app (null). */
 export interface Service { label: string; intervalS: number | null }
 export type Owner = { kind: "service"; label: string; intervalS: number | null; main: boolean } | { kind: "session"; session: string | null } | { kind: "dead-session"; session: string } | { kind: "terminal"; tty: string } | { kind: "none" };
 export type FindingKind = "overrun" | "idle" | "unowned" | "dead-session" | "straggler" | "blind-reader" | "workflow-overdue";
@@ -43,11 +43,14 @@ export const label = (command: string): string => {
   const words = command.split(/\s+/), first = exe(command), arg = words.slice(1).find((w) => w && !w.startsWith("-"));
   return (arg ? `${first} ${arg.split("/").slice(-2).join("/")}` : first).slice(0, 80);
 };
-export const ownerText = (o: Owner): string => o.kind === "service" ? `service ${o.label}` : o.kind === "session" ? `live session${o.session ? ` ${o.session.slice(0, 8)}` : ""}` : o.kind === "dead-session" ? `dead session ${o.session.slice(0, 8)}` : o.kind === "terminal" ? `terminal ${o.tty}` : "nobody";
+export const ownerText = (o: Owner): string => o.kind === "service" ? `service ${o.label}` : o.kind === "session" ? `live session${o.session ? ` ${o.session.slice(0, 8)}` : ""}` : o.kind === "dead-session" ? `dead session ${o.session.slice(0, 8)}` : o.kind === "terminal" ? (o.tty.startsWith("login session") ? o.tty : `terminal ${o.tty}`) : "nobody";
+/** A real controlling terminal. ps prints "??" for none on macOS and "?" on Linux. */
+export const hasTty = (tty: string | undefined): tty is string => !!tty && tty !== "?" && tty !== "??" && tty !== "-";
 export const age = (s: number): string => s >= 86400 ? `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h` : s >= 3600 ? `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m` : `${Math.floor(s / 60)}m`;
 
-/** Pure: the trees and findings from one process table, its CPU times, the launchd pid map and Vigil's verdicts. */
-export function scan(input: { procs: Proc[]; cpu: Map<number, number>; services: Map<number, Service>; verdicts: Verdicts; verdictsAt?: string | null; now?: Date }): Scan {
+/** Pure: the trees and findings from one process table, its CPU times, the service pid map (launchd, or systemd on
+ *  Linux), Vigil's verdicts and, on Linux, the login session (systemd scope) each process belongs to. */
+export function scan(input: { procs: Proc[]; cpu: Map<number, number>; services: Map<number, Service>; verdicts: Verdicts; verdictsAt?: string | null; now?: Date; scopes?: Map<number, string> }): Scan {
   const started = performance.now(), now = input.now ?? new Date();
   const byPid = new Map(input.procs.map((p) => [p.pid, p]));
   const children = new Map<number, Proc[]>();
@@ -62,7 +65,9 @@ export function scan(input: { procs: Proc[]; cpu: Map<number, number>; services:
       if (svc) return { kind: "service", label: svc.label, intervalS: svc.intervalS, main: q === p };
       if (exe(q.command) === "claude" && q !== p) return { kind: "session", session: p.session ?? null };
       if (q.session) return claudeLive(q.claudePid) ? { kind: "session", session: q.session } : { kind: "dead-session", session: q.session };
-      if (q.tty && q.tty !== "??") return { kind: "terminal", tty: q.tty };
+      if (hasTty(q.tty)) return { kind: "terminal", tty: q.tty };
+      const scope = input.scopes?.get(q.pid);
+      if (scope) return { kind: "terminal", tty: scope };
       if (q.ppid <= 1) break;
     }
     return { kind: "none" };
@@ -129,6 +134,59 @@ function readServices(oldPids: Set<number>): Map<number, Service> {
   return out;
 }
 
+/** Pure: what a Linux /proc/<pid>/cgroup names as the process's owner. A systemd `.service` unit is a service
+ *  (user@N.service, the user manager itself, is not); a `session-N.scope` is a login session (ssh, console). */
+export function cgroupOwner(text: string): { service?: string; user?: boolean; scope?: string } {
+  const path = text.split("\n").map((l) => l.trim()).find((l) => l.startsWith("0::"))?.slice(3) ?? text.split("\n")[0]?.split(":").slice(2).join(":") ?? "";
+  const leaf = path.split("/").filter(Boolean).pop() ?? "";
+  if (leaf.endsWith(".service") && !/^user@\d+\.service$/.test(leaf)) return { service: leaf.replace(/\.service$/, ""), user: path.includes("/user@") };
+  const m = /^session-(\w+)\.scope$/.exec(leaf);
+  return m ? { scope: `login session ${m[1]}` } : {};
+}
+
+/** Pure: a `systemctl show` timestamp ("Thu 2026-12-03 05:10:00 UTC", or "@<seconds>") in ms, NaN when absent.
+ *  The zone name is dropped and the time read as local: Date.parse rejects most zone abbreviations, and both
+ *  ends of an interval are printed in the same zone, so their difference is unaffected. */
+export function systemdTimeMs(text: string | undefined): number {
+  const unix = /^@(\d+)$/.exec(text?.trim() ?? "");
+  if (unix) return Number(unix[1]) * 1000;
+  const m = /(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})/.exec(text ?? "");
+  return m ? Date.parse(`${m[1]}T${m[2]}`) : NaN;
+}
+
+/** Pure: a timer's period in seconds from its last and next trigger (systemctl show timestamps), else a day. */
+export function timerIntervalS(lastTrigger: string | undefined, nextElapse: string | undefined): number {
+  const last = systemdTimeMs(lastTrigger), next = systemdTimeMs(nextElapse);
+  return Number.isFinite(last) && Number.isFinite(next) && next > last ? Math.round((next - last) / 1000) : 86400;
+}
+
+/** Linux has no launchd: services and login sessions come from each process's systemd cgroup. A unit a timer
+ *  starts gets its interval from the timer's last and next run; any other unit is a daemon (interval null). */
+function readSystemdOwners(procs: Proc[], oldPids: Set<number>): { services: Map<number, Service>; scopes: Map<number, string> } {
+  const services = new Map<number, Service>(), scopes = new Map<number, string>(), intervals = new Map<string, number | null>();
+  const show = (user: boolean, unit: string, props: string[]): Record<string, string> => {
+    const r = spawnSync("systemctl", [...(user ? ["--user"] : []), "show", unit, ...props.flatMap((p) => ["-p", p])], { encoding: "utf8", timeout: 5_000 });
+    return Object.fromEntries((r.stdout ?? "").split("\n").filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+  };
+  const intervalOf = (user: boolean, unit: string): number | null => {
+    const key = `${user}:${unit}`;
+    if (intervals.has(key)) return intervals.get(key)!;
+    let interval: number | null = null;
+    const timer = (show(user, `${unit}.service`, ["TriggeredBy"]).TriggeredBy ?? "").split(/\s+/).find((t) => t.endsWith(".timer"));
+    if (timer) { const t = show(user, timer, ["LastTriggerUSec", "NextElapseUSecRealtime"]); interval = timerIntervalS(t.LastTriggerUSec, t.NextElapseUSecRealtime); }
+    intervals.set(key, interval);
+    return interval;
+  };
+  for (const p of procs) {
+    let text = "";
+    try { text = readFileSync(`/proc/${p.pid}/cgroup`, "utf8"); } catch { continue; } // exited since the table was read
+    const o = cgroupOwner(text);
+    if (o.service) services.set(p.pid, { label: o.service, intervalS: oldPids.has(p.pid) ? intervalOf(!!o.user, o.service) : null });
+    else if (o.scope) scopes.set(p.pid, o.scope);
+  }
+  return { services, scopes };
+}
+
 const vigilState = () => process.env.VIGIL_STATE_DIR || join(homedir(), ".local/state/lifeos/vigil");
 const readJsonFile = <T>(path: string): T | null => { try { return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) as T : null; } catch { return null; } };
 
@@ -150,7 +208,12 @@ export async function readVerdicts(): Promise<{ verdicts: Verdicts; at: string |
 
 export async function liveScan(): Promise<Scan> {
   const procs = readProcs(), { verdicts, at } = await readVerdicts();
-  return scan({ procs, cpu: readCpu(), services: readServices(new Set(procs.filter((p) => p.ageS >= LONG_S).map((p) => p.pid))), verdicts, verdictsAt: at });
+  const oldPids = new Set(procs.filter((p) => p.ageS >= LONG_S).map((p) => p.pid));
+  if (process.platform === "linux") {
+    const { services, scopes } = readSystemdOwners(procs, oldPids);
+    return scan({ procs, cpu: readCpu(), services, scopes, verdicts, verdictsAt: at });
+  }
+  return scan({ procs, cpu: readCpu(), services: readServices(oldPids), verdicts, verdictsAt: at });
 }
 
 if (import.meta.main) {

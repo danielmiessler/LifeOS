@@ -491,7 +491,8 @@ export async function serve(deps: DispatchDeps = defaultDeps(), opts: { passes?:
     passes++;
     if (opts.passes !== undefined && passes >= opts.passes) return passes;
     if (version() !== startedWith) {
-      console.error("dispatcher: engine source changed; exiting so launchd starts the new code");
+      // The service manager that restarts the dispatcher is launchd on macOS and systemd on Linux.
+      console.error(`dispatcher: engine source changed; exiting so ${process.platform === "linux" ? "systemd" : "launchd"} starts the new code`);
       return passes;
     }
     const now = deps.now().getTime();

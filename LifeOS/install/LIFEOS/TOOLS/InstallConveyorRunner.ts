@@ -126,6 +126,9 @@ async function linuxSpec(): Promise<systemd.UnitSpec> {
     label: LABEL,
     description: "LifeOS Conveyor stage engine",
     exec: [bunPath, lifeosPath("TOOLS", "Conveyor", "Runner.ts")],
+    // As the plist's PATH does: Runner.ts spawns bare `bun` for transcription, so the unit needs bun's
+    // directory (~/.bun/bin for a default bun install), which the user manager's PATH lacks.
+    environment: { PATH: await systemd.unitPath([bunPath.replace(/\/bun$/, "")]) },
     logPath: lifeosPath("MEMORY", "STATE", "com.lifeos.conveyor-runner.log"),
     workingDirectory: getClaudeDir(),
     schedule: { kind: "daemon", restartSec: 30 },
