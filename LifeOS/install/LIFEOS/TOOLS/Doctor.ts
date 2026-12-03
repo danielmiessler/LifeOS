@@ -38,7 +38,7 @@
  */
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, readdirSync, statSync, lstatSync, readlinkSync, realpathSync } from 'fs';
-import { join, basename, delimiter } from 'path';
+import { join, basename, delimiter, dirname } from 'path';
 import { createHash, randomBytes } from 'crypto';
 import { homedir } from "node:os";
 import { userDataRoot } from './lib/ForeignDataCheck';
@@ -289,6 +289,31 @@ async function findShadowHomeDirs(): Promise<string[]> {
   return (await searchShadowHomeDirs()).found;
 }
 
+let posixFindCache: string | null | undefined;
+
+/**
+ * The POSIX `find` to run. On Windows a bare `find` resolves to System32's find.exe, an unrelated text search
+ * that rejects every argument below, so each root came back "incomplete". There the find that ships with Git
+ * for Windows is used: from PATH when it is not the System32 one (a Git Bash shell), else next to `git` or in
+ * the default install folder. null when Windows has none, so the caller can say the search did not run.
+ */
+function posixFind(): string | null {
+  if (!IS_WIN) return 'find';
+  if (posixFindCache !== undefined) return posixFindCache;
+  const systemRoot = (process.env.SystemRoot || 'C:\\Windows').toLowerCase();
+  const onPath = whichPath('find');
+  if (onPath && !onPath.toLowerCase().startsWith(systemRoot)) return (posixFindCache = onPath);
+  // git.exe sits at <git>/cmd/git.exe or <git>/mingw64/bin/git.exe; find.exe at <git>/usr/bin/find.exe.
+  const gitRoots: string[] = [];
+  const git = whichPath('git');
+  if (git) for (let d = dirname(dirname(git)), i = 0; i < 2; d = dirname(d), i++) gitRoots.push(d);
+  for (const base of [process.env.ProgramFiles, process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'Programs')]) {
+    if (base) gitRoots.push(join(base, 'Git'));
+  }
+  posixFindCache = gitRoots.map(r => join(r, 'usr', 'bin', 'find.exe')).find(p => existsSync(p)) ?? null;
+  return posixFindCache;
+}
+
 /** Search result that says whether the scan finished; incomplete is unknown, never "none found". */
 async function searchShadowHomeDirs(): Promise<{ found: string[]; incomplete: string[] }> {
   // `find` for guaranteed availability; prune heavy/irrelevant dirs and our
@@ -308,9 +333,12 @@ async function searchShadowHomeDirs(): Promise<{ found: string[]; incomplete: st
   }
   const found = new Set<string>();
   const incomplete: string[] = [];
+  const find = posixFind();
+  // No POSIX find (Windows without Git for Windows): nothing was searched, so every root is unknown.
+  if (!find) return { found: [], incomplete: [...roots] };
   for (const root of roots) {
     const r = await run([
-      'find', root, '-maxdepth', '6',
+      find, root, '-maxdepth', '6',
       '(', '-name', 'node_modules', '-o', '-name', '.git', '-o', '-name', 'Library', '-o', '-path', RECLAIM_BACKUP_DIR, ')', '-prune',
       '-o', '-type', 'd', '-name', '$HOME', '-print',
     ], 60_000);
@@ -575,7 +603,8 @@ const CAPS: CapSpec[] = [
       const { found: shadows, incomplete } = await searchShadowHomeDirs();
       // Fail closed: an unfinished search cannot claim "none on disk".
       if (incomplete.length) {
-        return { ok: false, detail: `shadow-$HOME search incomplete (timed out or could not run) under ${incomplete.join(', ')}; status unknown${shadows.length ? `; ${shadows.length} found so far` : ''}` };
+        const noFind = posixFind() === null ? '; no POSIX find on this machine (Git for Windows ships one)' : '';
+        return { ok: false, detail: `shadow-$HOME search incomplete (timed out or could not run) under ${incomplete.join(', ')}; status unknown${shadows.length ? `; ${shadows.length} found so far` : ''}${noFind}` };
       }
       if (!shadows.length) return { ok: true, detail: 'no shadow-$HOME trees on disk' };
       const files = countShadowMemoryFiles(shadows);
