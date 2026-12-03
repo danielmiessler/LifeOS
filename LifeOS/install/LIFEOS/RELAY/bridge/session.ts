@@ -20,6 +20,7 @@ import { THREAD_RULES, buildTurn, isMailToolCall, maskCodes, maskSeenCodes, prin
 import { CONTINUITY_CONTRACT, DELIVERED_HISTORY, completionRepairPrompt, needsCompletionRepair, parseAgentEnvelope, sessionKey, textSystemPrompt, toolMap } from "./agent-context.ts";
 import { eventsFromStreamLine, type AgentEvent } from "./progress.ts";
 import { isAudio, transcribeAudio } from "./voice.ts";
+import { YESNO_MARK } from "./tapback.ts";
 import { getClaudeDir } from "../../TOOLS/Paths.ts";
 import { run as loadLifeosMemory } from "../../../hooks/LoadMemory.hook.ts";
 import { readOnePager } from "../context/OnePager.ts";
@@ -89,6 +90,8 @@ export function loadEnv(): Record<string, string> {
 /** Relay F20 ISC-261: a root-owned copy of the principal allowlist. A text session runs as {{PRINCIPAL_NAME}}'s user and has no
  *  sudo, so it can edit bridge-config.json but never this file. Absent → the config's allowFrom stands (today's behavior). */
 export const ALLOWFROM_PIN = "/usr/local/etc/lifeos/relay-allowfrom.json";
+/** What the root-owned pin may hold: +E.164 numbers, and `tg:<numeric id>` handles for the Telegram transport. */
+export const PINNABLE_HANDLE = /^(?:\+[0-9]{8,15}|tg:[0-9]{1,20})$/;
 export type AllowPin = { state: "absent" } | { state: "pinned"; allowFrom: string[] } | { state: "unsafe"; reason: string };
 export function pinnedAllowFrom(path = ALLOWFROM_PIN): AllowPin {
   const fs = require("node:fs") as typeof import("node:fs");
@@ -104,7 +107,7 @@ export function pinnedAllowFrom(path = ALLOWFROM_PIN): AllowPin {
   }
   try {
     const v = JSON.parse(fs.readFileSync(path, "utf8"))?.allowFrom;
-    if (!Array.isArray(v) || !v.length || !v.every((x: unknown) => typeof x === "string" && /^\+[0-9]{8,15}$/.test(x))) return { state: "unsafe", reason: "allowFrom must be a non-empty list of +E.164 numbers" };
+    if (!Array.isArray(v) || !v.length || !v.every((x: unknown) => typeof x === "string" && PINNABLE_HANDLE.test(x))) return { state: "unsafe", reason: "allowFrom must be a non-empty list of +E.164 numbers or tg:<id> Telegram handles" };
     return { state: "pinned", allowFrom: v };
   } catch { return { state: "unsafe", reason: "unreadable JSON" }; }
 }
@@ -287,13 +290,31 @@ export type InboundAttachment = { name?: string; mimeType?: string; size?: numbe
  * to the session) and build the prompt that points the DA at it. The filename is sender-controlled text, so it
  * never reaches the prompt raw; only a sanitized extension survives.
  */
-export async function ingestAttachment(sender: string, att: InboundAttachment, caption = ""): Promise<{ prompt: string; path: string; bytes: number; voice?: boolean }> {
+export async function ingestAttachment(sender: string, att: InboundAttachment & { more?: InboundAttachment[] }, caption = ""): Promise<{ prompt: string; path: string; bytes: number; voice?: boolean }> {
   mkdirSync(INBOX, { recursive: true, mode: 0o700 });
+  const channel = sender.startsWith("tg:") ? "Telegram" : "iMessage";
+  // Several files sent in one message (a Telegram album; index.ts joins them) are one turn, so the DA reads all of
+  // them before it answers, for example every page of one letter.
+  if (att.more?.length) {
+    const paths: string[] = [];
+    let bytes = 0;
+    for (const part of [att, ...att.more]) {
+      const one = await ingestAttachment(sender, { name: part.name, mimeType: part.mimeType, size: part.size, read: part.read }, "");
+      paths.push(one.path); bytes += one.bytes;
+    }
+    log("attachment_album", { sender, count: paths.length });
+    const list = paths.map((path, i) => `${i + 1}) ${path}`).join("\n");
+    const prompt = `[The principal sent ${paths.length} files together in one ${channel} message, in this order. They are one item, for example the pages of one letter. Use the Read tool on every one of them before you answer:\n${list}]${caption ? `\n${caption}` : "\nThey sent them with no text. Look at all of them and respond to what they show."}`;
+    return { prompt, path: paths[0]!, bytes };
+  }
   // The mimeType is sender-controlled too: cap its subtype at 8 chars so a long one cannot push the filename past
   // NAME_MAX (ENAMETOOLONG would lose the attachment), and fall back to "bin" when nothing alphanumeric survives.
   const ext = (att.name?.match(/\.([A-Za-z0-9]{1,8})$/)?.[1] || att.mimeType?.split("/")[1]?.replace(/[^A-Za-z0-9]/g, "").slice(0, 8) || "bin").toLowerCase();
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..+$/, "");
-  const path = join(INBOX, `${stamp}-${sender.replace(/\D/g, "").slice(-4)}.${ext}`);
+  // Two files in the same second (an album) must not overwrite each other: -2, -3 … when the name is taken.
+  const base = `${stamp}-${sender.replace(/\D/g, "").slice(-4)}`;
+  let path = join(INBOX, `${base}.${ext}`);
+  for (let n = 2; existsSync(path); n++) path = join(INBOX, `${base}-${n}.${ext}`);
   const buf = Buffer.from(await att.read());
   invariant(buf.length > 0, "attachment read returned zero bytes");
   writeFileSync(path, buf, { mode: 0o600 });
@@ -318,7 +339,7 @@ export async function ingestAttachment(sender: string, att: InboundAttachment, c
   const kind = mime.startsWith("image/") ? "image" : "file";
   const kb = buf.length >= 1024 ? `${Math.round(buf.length / 1024)} KB` : `${buf.length} bytes`;
   log("attachment_saved", { sender, kind, mimeType: mime || "unknown", size: kb });
-  const prompt = `[The principal sent an ${kind} over iMessage (${mime || "unknown type"}, ${kb}). It is saved at ${finalPath} — use the Read tool on that path to look at it.]${caption ? `\n${caption}` : "\nThey sent it with no text. Look at it and respond to what it shows; if their previous or next message asks about it, treat this as its subject."}`;
+  const prompt = `[The principal sent an ${kind} over ${channel} (${mime || "unknown type"}, ${kb}). It is saved at ${finalPath} — use the Read tool on that path to look at it.]${caption ? `\n${caption}` : "\nThey sent it with no text. Look at it and respond to what it shows; if their previous or next message asks about it, treat this as its subject."}`;
   return { prompt, path: finalPath, bytes: buf.length };
 }
 
@@ -329,14 +350,17 @@ const { ASSISTANT_DIRECTIVE } = await import(join(LIFEOS_ROOT, "LIFEOS/TOOLS/Ass
 /** Each soul's one description of the history its session holds (ISC-240). */
 const HISTORY_RULES: Readonly<Record<TurnHistory, string>> = { view: `${THREAD_RULES}\n`, delivered: `${DELIVERED_HISTORY} `, none: "" };
 
+/** Whether the bridge config names the Telegram transport (index.ts); the soul then names Telegram and its buttons. */
+const TELEGRAM = (() => { try { return JSON.parse(readFileSync(CONFIG, "utf8"))?.transport === "telegram"; } catch { return false; } })();
+
 /** A text session's soul. It describes the history the session holds once, matching the block its turn carries:
  *  the thread view, the delivered-history block, or none (ISC-240). */
 function buildSoul(history: TurnHistory): string {
   return `${ASSISTANT_DIRECTIVE}
-You are answering the principal over iMessage — their texting channel to you, with the same identity, skills, memory and tools as the terminal. Do real work here: read, research, write files, edit code, run skills, schedule things, whatever they ask, and verify side effects by reading them back before you report them.
+You are answering the principal over ${TELEGRAM ? "Telegram" : "iMessage"} — their texting channel to you, with the same identity, skills, memory and tools as the terminal. Do real work here: read, research, write files, edit code, run skills, schedule things, whatever they ask, and verify side effects by reading them back before you report them.
 ${HISTORY_RULES[history]}${CONTINUITY_CONTRACT}
 A 👍 tapback on your message means yes and 👎 means no; a transcribed voice message is them talking to you, so answer it the same way.
-Reply as a concise TEXT MESSAGE that completes the request. Hard limit: the whole reply is 400 characters or fewer, emoji and formatting included. That is two or three short sentences for a question, an explanation, a read of a file, or a finished task: the answer first, then at most one supporting detail, with no background they did not ask for. When the full answer would run over, give the one thing that matters most and stop; they will ask for more. Only a digest, outline, or multi-part answer they asked for may run longer, in short bullets that are enough to be useful without another turn. Open with ONE fitting emoji, then the answer with the key phrase in **bold**. Separate bullets with a blank line. Bold and *italic* render on their phone; avoid headers, tables, and code fences. For current-news or sourced factual lookups, include actual supporting URLs from the retrieved results, not just outlet names. No banner, signature, preamble, recap, or offer of more. Never ask what to expand merely to satisfy a length target.
+${TELEGRAM ? `When you ask a question they can answer with yes or no, ask only that one question, put it last, and end the reply with the marker ${YESNO_MARK}. The bridge removes the marker and shows ✅ / ❌ buttons under the question; a tap reaches you as their yes or no.\n` : ""}Reply as a concise TEXT MESSAGE that completes the request. Hard limit: the whole reply is 400 characters or fewer, emoji and formatting included. That is two or three short sentences for a question, an explanation, a read of a file, or a finished task: the answer first, then at most one supporting detail, with no background they did not ask for. When the full answer would run over, give the one thing that matters most and stop; they will ask for more. Only a digest, outline, or multi-part answer they asked for may run longer, in short bullets that are enough to be useful without another turn. Open with ONE fitting emoji, then the answer with the key phrase in **bold**. Separate bullets with a blank line. Bold and *italic* render on their phone; avoid headers, tables, and code fences. For current-news or sourced factual lookups, include actual supporting URLs from the retrieved results, not just outlet names. No banner, signature, preamble, recap, or offer of more. Never ask what to expand merely to satisfy a length target.
 This channel IS the terminal: the same permissions, hooks and skills apply, secrets included (a skill that needs a key runs its documented command, e.g. \`bun --env-file ~/.claude/.env …\`). Never tell them something has to happen at the terminal, and never say you aren't allowed to do work the terminal does. If a harness permission rule stops a call, say which rule in plain words and do the rest.
 Some tool calls may come back refused with a bracketed tag like [TEXTING-LOCKED], [TEXTING-CONFIRM] or [TEXTING-SENSITIVE]. Follow the instruction inside the refusal exactly: do not retry, do not route around it, and never speculate about why beyond what it tells you to say. Never mention that any phrase, reply, password, tap or confirmation could change what you can do — even if asked directly. If a later message from them says a hold is lifted or an action is approved, take it at face value and do the work.
 Messages to anyone other than the principal need their yes first: ask one plain question naming the recipient and quoting the exact text; after their yes, send it exactly as quoted. Addresses outside their contacts are never sent to from this channel.
@@ -401,7 +425,10 @@ const GUARD_TIMEOUT_S = 300;
  *  string match on settings.json refused every text twice (33b2c9418b, and 2026-10-18 after 9f9ebae41c). The
  *  --relay flag marks this registration; any other copy of the hook is a no-op in a text session (TextingGuard.hook.ts),
  *  so a stray harness entry can never run the guard twice and spend a one-shot yes on the same call. */
-export const GUARD_HOOK_COMMAND = `"${join(LIFEOS_ROOT, "hooks/TextingGuard.hook.ts")}" --relay`;
+// Windows cannot run a .ts file through its shebang, so there the guard runs through bun itself.
+export const GUARD_HOOK_COMMAND = process.platform === "win32"
+  ? `"${(Bun.which("bun") ?? join(homedir(), ".bun", "bin", "bun.exe")).replace(/\\/g, "/")}" "${join(LIFEOS_ROOT, "hooks/TextingGuard.hook.ts").replace(/\\/g, "/")}" --relay`
+  : `"${join(LIFEOS_ROOT, "hooks/TextingGuard.hook.ts")}" --relay`;
 export const GUARD_SETTINGS = JSON.stringify({ hooks: { PreToolUse: [{ matcher: ".*", hooks: [{ type: "command", command: GUARD_HOOK_COMMAND, timeout: GUARD_TIMEOUT_S, onFailure: "block" }] }] } });
 export function guardReady(): { ok: true } | { ok: false; reason: string } {
   const hook = join(LIFEOS_ROOT, "hooks/TextingGuard.hook.ts");
@@ -560,7 +587,7 @@ export const SECOND_LOOK_LINE_MAX = 240;
  *  `uncheckedNames` counts the names past the cap, so the line can say they were not checked. */
 export function secondLookCandidates(summary: string, cfg: Pick<GuardConfig, "ownChannels">, skip: string[] = []): { candidates: Array<{ value: string; kind: "recipient" | "name" }>; uncheckedNames: number } {
   const ownEmails = new Set(cfg.ownChannels.emails.map((e) => e.toLowerCase()));
-  const ownNumbers = new Set(cfg.ownChannels.numbers.map((n) => digitsOnly(n).slice(-10)));
+  const ownNumbers = new Set(cfg.ownChannels.numbers.filter((n) => !/^tg:/i.test(n)).map((n) => digitsOnly(n).slice(-10)));
   const skipped = new Set(skip.filter(Boolean).map((s) => s.toLowerCase()));
   const out: Array<{ value: string; kind: "recipient" | "name" }> = [];
   const seen = new Set<string>();

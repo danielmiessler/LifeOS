@@ -136,8 +136,10 @@ export async function fileHeadsUpMiss(text: string, opts: { env?: Record<string,
 
 /** The sender service of a request {{PRINCIPAL_NAME}} spoke on a phone call (Relay F29). */
 export const CALL_SERVICE = "tex-call";
+/** The sender service the Telegram transport sets (telegram.ts TG_SERVICE). */
+export const TELEGRAM_SERVICE = "Telegram";
 
-/** An allowlisted number is the principal only over iMessage. SMS and RCS never are. An unmarked or "unknown"
+/** An allowlisted number is the principal only over iMessage (or an allowlisted `tg:` handle over Telegram). SMS and RCS never are. An unmarked or "unknown"
  *  service is admitted only until this number has once arrived marked iMessage: that closes the gap the moment
  *  Photon has shown it sends the mark, and can never lock the principal out before then (Relay F20). */
 export function principalTier(message: IncomingMessage, allowFrom: string[], iMessageSeen = false): boolean {
@@ -146,6 +148,9 @@ export function principalTier(message: IncomingMessage, allowFrom: string[], iMe
   // CALL_SERVICE is set only by the bridge, for a request spoken on a call the Worker admitted after the passphrase
   // (Relay F29); the Linq mapping drops any service it does not know, so a text can never carry it.
   if (service === "iMessage" || service === CALL_SERVICE) return true;
+  // A Telegram user id is set by Telegram's servers on every update, never by the sender, so an allowlisted
+  // `tg:<id>` is the principal. Only the Telegram transport (telegram.ts) produces that handle and that service.
+  if (service === TELEGRAM_SERVICE && message.sender.id.startsWith("tg:")) return true;
   if (/^(SMS|RCS)$/i.test(service ?? "")) return false;
   return !iMessageSeen;
 }
@@ -165,11 +170,14 @@ export function withOutboundRedaction(d: HandlerDependencies): HandlerDependenci
   };
 }
 
+/** How every held-action line starts; the Telegram transport puts ✅ / ❌ buttons under a reply that carries it. */
+export const HELD_ACTION_MARK = "🔒 Held for your yes:";
+
 /** The bridge-written line that names the held action, so what the principal approves is what the guard holds.
  *  It ends on its own question, so a 👍 on this reply still reads as an answer (tapback.ts asksQuestion). */
 export function heldActionLine(summary: string): string {
   const s = summary.replace(/\s+/g, " ").trim();
-  return `🔒 Held for your yes: ${s.length > 110 ? `${s.slice(0, 109)}…` : s}. Run it?`;
+  return `${HELD_ACTION_MARK} ${s.length > 110 ? `${s.slice(0, 109)}…` : s}. Run it?`;
 }
 
 /** What the record holds in place of a countersign or injection-shaped text, the same rule the thread uses. */

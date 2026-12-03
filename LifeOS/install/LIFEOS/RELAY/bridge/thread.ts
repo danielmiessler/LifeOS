@@ -1674,8 +1674,9 @@ export async function buildTurn(input: TurnInput): Promise<{ prompt: string; his
 /** The words alone, for callers that pick no soul. */
 export async function buildTurnPrompt(input: TurnInput): Promise<string> { return (await buildTurn(input)).prompt; }
 
-/** Every provider space id the own-line DM can take. */
+/** Every provider space id the own-line DM can take. A Telegram handle (`tg:<id>`) has one: its Telegram DM (telegram.ts). */
 export function principalThreadIds(sender: string): string[] {
+  if (sender.startsWith("tg:")) return [`Telegram;-;${sender}`];
   return ["iMessage", "any", "SMS", "RCS"].map(prefix => `${prefix};-;${sender}`);
 }
 
@@ -1686,7 +1687,7 @@ export function resolvePrincipalThread(ownNumbers: readonly string[], store: { m
   // prefix whose log already exists wins: shifting live counts must never move the principal to a new, empty log.
   const ids = principalThreadIds(sender);
   const logged = ids.filter(thread => existsSync(join(threadDir(sender, thread, root), "main")));
-  let best = { thread: logged[0] ?? `iMessage;-;${sender}`, count: 0 };
+  let best = { thread: logged[0] ?? ids[0]!, count: 0 };
   for (const thread of logged.length > 0 ? logged : ids) {
     const count = store.messages(sender, thread).length;
     if (count > best.count) best = { thread, count };

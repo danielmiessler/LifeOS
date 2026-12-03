@@ -8,6 +8,8 @@
  *           replies through Linq's REST API (linq.ts). Relay ISA F28.
  *   photon  (default until F28's cutover) Photon Spectrum's gRPC stream through spectrum-ts. ISC-9 guard: refuses
  *           the production project while Hermes' photon plugin is still enabled (single-consumer rule).
+ *   telegram  for a principal without iMessage: one Telegram bot, long-polled with getUpdates (telegram.ts); the
+ *           token is LIFEOS_RELAY_TELEGRAM_BOT_TOKEN in the install .env. A second bridge on the same bot exits.
  */
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -15,7 +17,7 @@ import { homedir } from "node:os";
 import { Spectrum, markdown, text, typing } from "spectrum-ts";
 import { imessage } from "spectrum-ts/providers/imessage";
 import { admit, askDA, confirmIsOpen, forgetSession, heldSummary, ingestAttachment, invariant, loadConfig, loadEnv, log, pinnedAllowFrom, safeHistoryText, serviceRatchet, STATE, CONFIG } from "./session.ts";
-import type { IncomingMessage, MessageSpace } from "./handler.ts";
+import { HELD_ACTION_MARK, type IncomingMessage, type MessageSpace } from "./handler.ts";
 import { auditFact, LinqClient, linqVoiceClient, mapEvent } from "./linq.ts";
 import { InboxLink } from "./inbox-link.ts";
 import { bridgeToken } from "../worker/deploy.ts";
@@ -44,16 +46,18 @@ import { PrincipalThread, PrincipalThreadHandle, THREAD_ROOT, resolvePrincipalTh
 import { inferenceSummarizer } from "./compactor.ts";
 import { exitWhenOrphaned } from "./orphan.ts";
 import { relaySend } from "./send.ts";
+import { asDirect, mapUpdate, principalOnlyGroup, replyMarkup, TELEGRAM_TOKEN_ENV, TelegramClient, TG_HANDLE, updateSender, type Mapped } from "./telegram.ts";
 
-/** Relay F31: the principal's own number, where a reply from someone {{DA_NAME}} texted is forwarded. */
-function ownNumber(): string | undefined { return cfg.allowFrom.find(n => /^\+\d{8,15}$/.test(n)); }
+/** Relay F31: the principal's own number (or, on Telegram, their tg: handle), where a reply from someone {{DA_NAME}} texted is forwarded. */
+function ownNumber(): string | undefined { return cfg.allowFrom.find(n => /^\+\d{8,15}$/.test(n)) ?? (transport === "telegram" ? cfg.allowFrom.find(n => TG_HANDLE.test(n)) : undefined); }
 /** Relay F31 / ISC-423: the People name for any handle (phone in any format, email, thread id); unresolved is undefined. */
 const nameFor = (sender: string): string | undefined => identify(sender)?.name;
 
 const cfg = loadConfig();
 try { log("contacts_synced", syncContactChannels({ configPath: CONFIG })); }
 catch (error) { log("contacts_sync_failed", { error: error instanceof Error ? error.message : "Contact sync failed" }); }
-const transport: "linq" | "photon" = (cfg as { transport?: string }).transport === "linq" ? "linq" : "photon";
+const transportName = (cfg as { transport?: string }).transport;
+const transport: "linq" | "photon" | "telegram" = transportName === "linq" ? "linq" : transportName === "telegram" ? "telegram" : "photon";
 if (transport === "photon") invariant(cfg.projectId && cfg.projectSecret, "PHOTON_PROJECT_ID / PHOTON_PROJECT_SECRET missing from ~/.claude/.env");
 
 if (transport === "photon" && cfg.projectId === cfg.prodProjectId) {
@@ -136,7 +140,8 @@ function dispatch(space: MessageSpace, message: IncomingMessage, ops: TransportO
       ringOf: ringOfSender,
       ...(ops.groupMembers ? { groupMembers: ops.groupMembers } : {}),
       herdr,
-      attachment: ingestAttachment,
+      // A Telegram photo carries its caption on the content (telegram.ts); the other transports never set one.
+      attachment: (sender, content) => ingestAttachment(sender, content, typeof content?.caption === "string" ? content.caption : ""),
       confirmOpen: sender => confirmIsOpen(sender, cfg),
       serviceRatchet: ratchet,
       heldAction: sender => heldSummary(sender, cfg),
@@ -226,6 +231,102 @@ if (transport === "linq") {
     }
     // The conversation store has claimed each message by now, so a replay after a crash is recognised as a duplicate.
     link.ack(event.event_id);
+  }
+}
+
+if (transport === "telegram") {
+  const env = loadEnv();
+  const token = env[TELEGRAM_TOKEN_ENV] ?? "";
+  invariant(!!token, `${TELEGRAM_TOKEN_ENV} missing from the install .env`);
+  invariant(cfg.allowFrom.some(h => TG_HANDLE.test(h)), "allowFrom must name the principal's Telegram handle, tg:<numeric user id>");
+  const tg = new TelegramClient({ token, log });
+  await tg.me();
+  log("stream_connected", { transport });
+  // Telegram delivers an album (several photos sent at once) as one message per photo, all with the same
+  // media_group_id. They are held ALBUM_WAIT_MS after the last one arrives, then handed over as ONE message that
+  // carries every file (content.more), so the DA reads all of them before it answers.
+  const ALBUM_WAIT_MS = 2000;
+  const albums = new Map<string, { items: Mapped[]; timer?: ReturnType<typeof setTimeout> }>();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const contentOf = (item: Mapped): any => item.message.content;
+  const flushAlbum = (group: string) => {
+    const album = albums.get(group);
+    albums.delete(group);
+    if (!album?.items.length) return;
+    // The caption sits on one photo (usually the first); that one leads, the rest follow in order.
+    const lead = album.items.find(i => contentOf(i)?.caption) ?? album.items[0]!;
+    const rest = album.items.filter(i => i !== lead);
+    const merged: Mapped = { ...lead, message: { ...lead.message, content: { ...contentOf(lead), more: rest.map(contentOf) } } };
+    log("telegram_album", { count: album.items.length });
+    void handleTgItem(merged).catch(e => log("loop_error", { error: String(e).slice(0, 500) }));
+  };
+  const handleTgItem = async (input: Mapped) => {
+    let item = input;
+    // A group that holds only the principal and this bot is the principal's direct line; any other group stays a
+    // group, and handler.ts drops it (the Bot API cannot list a group's members).
+    if (item.space.type === "group") {
+      const privateGroup = await principalOnlyGroup(tg, item.space.chatId, item.message.sender?.id ?? "", cfg.allowFrom);
+      log("telegram_group", { private: privateGroup });
+      if (privateGroup) item = asDirect(item);
+    }
+    const { space, message } = item;
+    const inner = contentOf(item)?.type === "reply" ? contentOf(item).content : contentOf(item);
+    // A reply to a photo or file quotes it, so the principal sees which one each answer is about.
+    const quoteId = inner?.type === "attachment" ? Number(message.id.split(":").pop()) || undefined : undefined;
+    dispatch(space, message, {
+      // A held action, or a yes/no question the DA marked (session.ts), gets ✅ / ❌ buttons; mapUpdate reads a tap
+      // as a 👍 / 👎 on that message, so the tapback rules decide it exactly as they decide a reaction.
+      send: (body, rich) => {
+        const { text, markup } = replyMarkup(body, HELD_ACTION_MARK);
+        return tg.sendText(space.chatId, text, rich, markup, quoteId);
+      },
+      typing: state => tg.typing(space.chatId, state),
+      react: async (m, emoji) => {
+        if (m.id !== message.id || message.id.startsWith("react:")) throw new Error("react unavailable");
+        await tg.react(message.id, emoji);
+      },
+      // 👀 on receipt (F8 ISC-78). Bots have no read receipts, so the reaction is the receipt. It stays, as on iMessage.
+      ack: async (m) => {
+        if (m.id !== message.id || message.id.startsWith("react:")) return undefined;
+        await tg.react(message.id, "👀").catch(() => {});
+        return undefined;
+      },
+      sendVoice: async (body) => {
+        const { buffer, mimeType } = await synthesizeSpeech(body);
+        return tg.sendFile("sendVoice", space.chatId, new Uint8Array(buffer), "voice.mp3", mimeType);
+      },
+    });
+  };
+  for await (const update of tg.updates()) {
+    try {
+      const sender = updateSender(update);
+      const cq = update.callback_query;
+      if (cq?.id) {
+        // Stop the button's spinner. Only the principal's tap takes the buttons off its message; anyone else's tap is
+        // dropped by the handler like any stranger's text, and the buttons stay for the principal.
+        const principal = !!sender && cfg.allowFrom.includes(sender);
+        const yes = cq.data === "confirm:yes";
+        await tg.call("answerCallbackQuery", { callback_query_id: cq.id, ...(principal ? { text: yes ? "✅ Yes" : "❌ No" } : {}) }).catch(() => {});
+        if (principal && cq.message?.chat?.id && cq.message?.message_id) {
+          await tg.call("editMessageReplyMarkup", { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: { inline_keyboard: [] } }).catch(() => {});
+        }
+        log("telegram_button", { choice: yes ? "yes" : "no", principal });
+      }
+      for (const item of mapUpdate(update, tg)) {
+        const group = contentOf(item)?.type === "attachment" ? contentOf(item).group as string | undefined : undefined;
+        if (group) {
+          const album = albums.get(group) ?? { items: [] };
+          album.items.push(item);
+          if (album.timer) clearTimeout(album.timer);
+          album.timer = setTimeout(() => flushAlbum(group), ALBUM_WAIT_MS);
+          albums.set(group, album);
+          continue;
+        }
+        await handleTgItem(item);
+      }
+    } catch (e) {
+      log("loop_error", { error: String(e).slice(0, 500) });
+    }
   }
 }
 
