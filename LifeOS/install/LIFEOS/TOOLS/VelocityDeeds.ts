@@ -119,11 +119,11 @@ export function windowStart(since: string, now: Date = new Date()): Date {
   return new Date(t);
 }
 
-interface GhRepo { name: string; isPrivate: boolean; isFork: boolean; isArchived: boolean; pushedAt: string; defaultBranchRef?: { name: string } | null }
+interface GhRepo { name: string; isPrivate: boolean; isFork: boolean; isArchived: boolean; isEmpty?: boolean; pushedAt: string; defaultBranchRef?: { name: string } | null }
 
 /** The owner's repos with a push inside the window, minus forks and the exclusion list. */
 export function discoverTargets(cfg: DeedsConfig, ghBin: string, now: Date = new Date()): RepoTarget[] {
-  const r = Bun.spawnSync([ghBin, "repo", "list", cfg.owner, "--limit", String(cfg.limit), "--json", "name,isPrivate,isFork,isArchived,pushedAt,defaultBranchRef"], { timeout: 120_000 });
+  const r = Bun.spawnSync([ghBin, "repo", "list", cfg.owner, "--limit", String(cfg.limit), "--json", "name,isPrivate,isFork,isArchived,isEmpty,pushedAt,defaultBranchRef"], { timeout: 120_000 });
   if (r.exitCode !== 0) throw new TypedError("gh_failed", `gh repo list failed: ${r.stderr.toString().split("\n", 1)[0]}`);
   let list: GhRepo[];
   try { list = JSON.parse(r.stdout.toString()); } catch { throw new TypedError("gh_failed", "gh repo list returned unreadable output"); }
@@ -131,7 +131,9 @@ export function discoverTargets(cfg: DeedsConfig, ghBin: string, now: Date = new
   const exclude = cfg.exclude.map((s) => new RegExp(s));
   const from = windowStart(cfg.since, now).getTime();
   return list
-    .filter((g) => !g.isFork && !g.isArchived && Date.parse(g.pushedAt) >= from && !exclude.some((re) => re.test(g.name)))
+    // An empty repo (no commits yet, or an issues-only tracker) has no branch to fetch and no deeds: skipping it is not a
+    // failure. Counted, it failed every run and turned the exit code into 2.
+    .filter((g) => !g.isFork && !g.isArchived && !g.isEmpty && Date.parse(g.pushedAt) >= from && !exclude.some((re) => re.test(g.name)))
     .map((g) => ({ owner: cfg.owner, name: g.name, public: !g.isPrivate, defaultBranch: g.defaultBranchRef?.name ?? "main" }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
