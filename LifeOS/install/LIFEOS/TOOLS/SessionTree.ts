@@ -183,7 +183,7 @@ export function parseTables(plain: string, withEnv: string): Proc[] {
 
 /**
  * The process table. On macOS it is read from the kernel directly (readProcsNative); anywhere that read is
- * unavailable it falls back to the two `ps` tables. Both give the same rows for the same machine state.
+ * unavailable it falls back to the two `ps` tables. Windows reads Win32_Process instead (readProcsWin). Both give the same rows for the same machine state.
  * WHY (2026-10-09): the two `ps` spawns cost ~400 ms CPU per call (setuid `ps` gathers task info for every
  * process, and the `tty` column does a devname lookup per row), the largest single cost in the statusline.
  */
@@ -198,7 +198,39 @@ export function readProcs(): Proc[] {
       process.stderr.write(`SessionTree: native process read failed, using ps: ${String(err)}\n`);
     }
   }
+  if (process.platform === "win32") return readProcsWin();
   return readProcsPs();
+}
+
+/** Win32_Process rows as compact JSON. CreationDate is a DateTime: Windows PowerShell 5.1 writes it as "/Date(ms)/", PowerShell 7 as ISO 8601. */
+const WIN_PROCS_PS = "Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ p = $_.ProcessId; pp = $_.ParentProcessId; c = $_.CreationDate; cmd = $(if ($_.CommandLine) { $_.CommandLine } else { $_.Name }) } } | ConvertTo-Json -Compress";
+
+/**
+ * Windows has no `ps` (Git for Windows ships one without -w/-A/-o, so readProcsPs throws there). Read
+ * Win32_Process through PowerShell and print the same `pid ppid tty etime command` rows the ps path prints,
+ * so parseTables reads both alike. Windows exposes no per-process environment here, so env tags stay empty.
+ */
+export function readProcsWin(): Proc[] {
+  const out = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WIN_PROCS_PS], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 30_000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+  return parseTables(winProcRows(out, Date.now()), "");
+}
+
+/** ConvertTo-Json output of WIN_PROCS_PS to ps-style rows. One process comes back as an object, not an array. */
+export function winProcRows(json: string, nowMs: number): string {
+  const parsed = JSON.parse(json.trim() || "[]") as unknown;
+  const rows = (Array.isArray(parsed) ? parsed : [parsed]) as Array<{ p?: unknown; pp?: unknown; c?: unknown; cmd?: unknown }>;
+  const lines: string[] = [];
+  for (const r of rows) {
+    if (!r || typeof r !== "object" || !Number.isInteger(r.p) || !Number.isInteger(r.pp)) continue;
+    // A DateTime that carries extra note properties serializes as { value, DateTime, ... } instead of a string.
+    const cRaw = r.c && typeof r.c === "object" ? (r.c as { value?: unknown }).value : r.c;
+    const c = typeof cRaw === "string" ? cRaw : "";
+    const started = c ? Number(/\/Date\((-?\d+)\)\//.exec(c)?.[1] ?? Date.parse(c)) : NaN;
+    const ageS = Number.isFinite(started) ? Math.max(0, Math.floor((nowMs - started) / 1000)) : 0;
+    const command = String(r.cmd ?? "").replace(/\s+/g, " ").trim() || "?";
+    lines.push(`${r.p} ${r.pp} ?? ${fmtEtime(ageS)} ${command}`);
+  }
+  return lines.join("\n");
 }
 
 export function readProcsPs(): Proc[] {
