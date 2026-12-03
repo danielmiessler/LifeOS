@@ -821,13 +821,20 @@ export async function runCodexOnSubscription(prompt: string, model: string, time
   if (!existsSync(auth)) return { ok: false, error: "no ChatGPT subscription login (~/.codex/auth.json); an API key is never used" };
   const login = codexSubscriptionAuth(readFileSync(auth, "utf8"));
   if (!login.ok) return login;
-  const { symlinkSync, rmSync } = await import("fs");
+  const { symlinkSync, linkSync, rmSync } = await import("fs");
   const home = join(homedir(), ".cache", "lifeos-codex-homes", `inference-${process.pid}-${randomUUID().slice(0, 8)}`);
   const work = join(home, "work");
   mkdirSync(work, { recursive: true, mode: 0o700 });
   try {
     await Bun.write(join(home, "config.toml"), "");
-    symlinkSync(auth, join(home, "auth.json"));
+    // Windows refuses file symlinks (EPERM) unless the user is an administrator or Developer Mode is on.
+    // A hard link needs neither and, like the symlink, gives codex the same login file, not a copy of it.
+    try {
+      symlinkSync(auth, join(home, "auth.json"));
+    } catch (e) {
+      if (process.platform !== "win32" || (e as NodeJS.ErrnoException).code !== "EPERM") throw e;
+      linkSync(auth, join(home, "auth.json"));
+    }
     const finalFile = join(home, "final.txt");
     const env: Record<string, string | undefined> = { ...process.env, CODEX_HOME: home };
     for (const k of Object.keys(env)) if (k.startsWith("OPENAI_API_KEY") || k === "OPENAI_BASE_URL") delete env[k];

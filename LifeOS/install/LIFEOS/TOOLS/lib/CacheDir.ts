@@ -9,7 +9,7 @@
  * round 22, 7.52.0 cut). Callers that need a throwaway path still use `mkdtemp`.
  *
  * Fails closed (LOSIntegrity S123): when the directory cannot be created, is a symlink or not a
- * directory, belongs to another user, or cannot be made 0700, cacheDir throws with the reason.
+ * directory, belongs to another user, or cannot be made 0700 (where POSIX modes exist), cacheDir throws with the reason.
  * It never hands back a path that is not an owner-only real directory, and it checks each
  * component before creating the next, so a link below the root cannot have a directory made
  * through it.
@@ -39,6 +39,10 @@ export function cacheDir(...name: string[]): string {
   // and made exactly 0700, BEFORE anything is created inside it. A symlink would carry the chmod and
   // the private files somewhere else, so it is refused before a descendant could be made through it.
   const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  // Windows has no POSIX mode bits: stat reports group/other bits on every directory and chmod cannot clear
+  // them, so the 0700 checks could never pass there. Privacy on Windows comes from the ACL the user profile hands down.
+  // The symlink, directory and realpath checks still run.
+  const posixModes = process.platform !== "win32";
   let cur = root;
   for (const part of parts) {
     cur = join(cur, part);
@@ -50,7 +54,7 @@ export function cacheDir(...name: string[]): string {
     if (uid !== undefined && st.uid !== uid) throw new Error(`cacheDir: ${cur} belongs to uid ${st.uid}, not ${uid}; refusing a private cache there`);
     // Exactly 0700: group/other bits removed AND the owner's rwx restored (a 0500 directory is private
     // but unusable, and every file a caller writes into it would fail).
-    if ((st.mode & 0o7777) !== 0o700) {
+    if (posixModes && (st.mode & 0o7777) !== 0o700) {
       try { chmodSync(cur, 0o700); } catch (e) { throw new Error(`cacheDir: cannot make ${cur} owner-only (${why(e)})`); }
     }
   }
@@ -60,7 +64,7 @@ export function cacheDir(...name: string[]): string {
   try { real = realpathSync(dir); rootReal = realpathSync(root); } catch (e) { throw new Error(`cacheDir: cannot resolve ${dir} (${why(e)})`); }
   if (real !== join(rootReal, ...parts)) throw new Error(`cacheDir: ${dir} resolves to ${real}, outside the checked path; refusing a private cache there`);
   const final = lstatSync(dir);
-  invariant(final.isDirectory() && !final.isSymbolicLink() && (final.mode & 0o777) === 0o700, `cacheDir: ${dir} is not an owner-only directory after setup (mode ${(final.mode & 0o777).toString(8)})`);
+  invariant(final.isDirectory() && !final.isSymbolicLink() && (!posixModes || (final.mode & 0o777) === 0o700), `cacheDir: ${dir} is not an owner-only directory after setup (mode ${(final.mode & 0o777).toString(8)})`);
   return dir;
 }
 

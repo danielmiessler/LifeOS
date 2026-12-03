@@ -10,6 +10,8 @@ import { dirname, join } from "node:path";
 import { invariant } from "./Invariant";
 
 const DEFAULT_ROOT = join(homedir(), ".cache", "lifeos", "cf");
+/** The bin bun links for cf: on Windows it writes `.bin/cf.exe` (beside `cf.bunx`), never a bare `cf`. */
+const CF_BIN_NAME = process.platform === "win32" ? "cf.exe" : "cf";
 
 /** The install directory for one pinned package, named after the pin so moving the pin installs fresh. */
 export function cfCacheDir(pkg: string, root = DEFAULT_ROOT): string {
@@ -24,7 +26,7 @@ export function cfCacheDir(pkg: string, root = DEFAULT_ROOT): string {
  */
 export function cfCommand(pkg: string, root = DEFAULT_ROOT): string[] {
   const dir = cfCacheDir(pkg, root);
-  const bin = join(dir, "node_modules", ".bin", "cf");
+  const bin = join(dir, "node_modules", ".bin", CF_BIN_NAME);
   if (existsSync(bin)) return [bin];
   mkdirSync(dirname(dir), { recursive: true });
   const tmp = mkdtempSync(`${dir}.tmp-`);
@@ -33,7 +35,7 @@ export function cfCommand(pkg: string, root = DEFAULT_ROOT): string[] {
     // to whatever parent project it finds (it wrote LIFEOS/TOOLS/package.json once).
     writeFileSync(join(tmp, "package.json"), `${JSON.stringify({ name: "lifeos-cf-pin", private: true })}\n`);
     const r = spawnSync(process.execPath, ["add", "--exact", pkg], { cwd: tmp, encoding: "utf8" });
-    invariant(r.status === 0 && existsSync(join(tmp, "node_modules", ".bin", "cf")), `cf install of ${pkg} failed: ${(r.stderr || r.stdout || "").slice(-400)}`);
+    invariant(r.status === 0 && existsSync(join(tmp, "node_modules", ".bin", CF_BIN_NAME)), `cf install of ${pkg} failed: ${(r.stderr || r.stdout || "").slice(-400)}`);
     try {
       renameSync(tmp, dir);
     } catch (e) {

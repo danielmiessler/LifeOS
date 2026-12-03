@@ -110,6 +110,31 @@ case "$(uname -s)" in
             "$START_URL" >/dev/null 2>&1 &
         exit 0
         ;;
+    MINGW*|MSYS*|CYGWIN*)
+        # Windows under Git Bash / MSYS / Cygwin. Honors the same override as the
+        # other branches; otherwise the per-machine Chrome install (Program Files,
+        # then Program Files (x86)), then a per-user one under %LOCALAPPDATA%, else
+        # chrome.exe from PATH. chrome.exe forwards the args to a running instance
+        # through its process singleton, and is backgrounded like Darwin and Linux
+        # so EnsureTestProfile can poll. public issue #3150
+        if [ -z "${INTERCEPTOR_TEST_BROWSER_BIN:-}" ]; then
+            for win_base in "${PROGRAMFILES:-}" "$(printenv 'ProgramFiles(x86)' || true)" "${LOCALAPPDATA:-}"; do
+                [ -n "$win_base" ] || continue
+                # Windows-form env paths to this shell's POSIX form (/c/... or /cygdrive/c/...).
+                base="$(cygpath -u "$win_base" 2>/dev/null || printf '%s' "$win_base")"
+                if [ -f "$base/Google/Chrome/Application/chrome.exe" ]; then
+                    INTERCEPTOR_TEST_BROWSER_BIN="$base/Google/Chrome/Application/chrome.exe"
+                    break
+                fi
+            done
+        fi
+        CHROME_BIN="${INTERCEPTOR_TEST_BROWSER_BIN:-chrome.exe}"
+        "$CHROME_BIN" \
+            --profile-directory="$CHROME_PROFILE" \
+            --new-window ${WIN_ARGS[@]+"${WIN_ARGS[@]}"} \
+            "$START_URL" >/dev/null 2>&1 &
+        exit 0
+        ;;
     *)
         echo "LaunchTestProfile.sh: unsupported OS $(uname -s)" >&2
         exit 1
