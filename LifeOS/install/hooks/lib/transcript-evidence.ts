@@ -87,6 +87,17 @@ export class TranscriptUnreadableError extends Error {
 }
 
 /**
+ * A throwaway file outside every project: the harness scratchpad and the OS temp folders (Windows
+ * AppData\Local\Temp, /tmp, macOS /var/folders). Writing an analysis script there is not a code change, so it must
+ * not demand a passing test: counted as code, two scratch scripts turned a read-only analysis turn into a
+ * CODE-CLAIM gap.
+ */
+export function isScratchPath(p: string): boolean {
+  const n = p.replace(/\\/g, "/").toLowerCase();
+  return /\/scratchpad\//.test(n) || /\/appdata\/local\/temp\//.test(n) || /^\/tmp\//.test(n) || /^\/(private\/)?var\/folders\//.test(n);
+}
+
+/**
  * The call was answered by a tool_result (or the event was built by hand). Every
  * consumer that CREDITS an event (a pass, a probe, a view, a delegation, an ISA
  * write) asks this; a consumer that counts an OBLIGATION (a deploy, a code edit)
@@ -351,7 +362,7 @@ export function parseTurnEvents(
 
       if (name === "Edit" || name === "MultiEdit" || name === "Write" || name === "NotebookEdit") {
         const p = String(input.file_path ?? input.notebook_path ?? "");
-        const isCode = !!p && !/\.(md|markdown|txt)$|\/MEMORY\/|\/ISA\.md$|ISA\.md$/i.test(p);
+        const isCode = !!p && !/\.(md|markdown|txt)$|\/MEMORY\/|\/ISA\.md$|ISA\.md$/i.test(p) && !isScratchPath(p);
         push("edit", p, isCode);
       } else if (name === "Bash") {
         const cmd = String(input.command ?? "");

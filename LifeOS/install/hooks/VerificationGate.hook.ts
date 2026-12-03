@@ -155,7 +155,10 @@ export function stripNoise(msg: string): string {
   return msg
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`[^`]*`/g, " ")
-    .replace(/^\s*>.*$/gm, " ");
+    .replace(/^\s*>.*$/gm, " ")
+    // A quoted phrase named as a claim, line or wording ("it caught a "tests pass" claim") is talked about, not
+    // asserted. Only a quote followed by such a noun counts, so scare quotes around a real claim still block.
+    .replace(/["“][^"”\n]{1,120}["”]\s+(claims?|lines?|phrases?|wording|messages?|sentences?)\b/gi, " ");
 }
 
 // Whole-message escapes.
