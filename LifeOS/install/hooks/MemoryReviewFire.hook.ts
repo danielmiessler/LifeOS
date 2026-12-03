@@ -221,6 +221,16 @@ export function planReviewWindow(session: SessionReviewState, lastRun: LastRun |
   return { turns, restored };
 }
 
+/**
+ * A reviewer that never started reviewed nothing: give its window back so the next fire sends those turns again.
+ * The lost-window compensation above covers only a run that started and then failed, because it reads that run's
+ * reviewer-runs.jsonl row; a failed start writes no row. Mutates `session`.
+ */
+export function undoWindow(session: SessionReviewState, turns: number): void {
+  session.turn_count_since_last_review += turns;
+  session.last_turns_sent = 0;
+}
+
 function saveSessionState(sessionId: string | null, state: SessionReviewState): void {
   invariant(Number.isInteger(state.turn_count_since_last_review) && state.turn_count_since_last_review >= 0, `session turn counter must be a non-negative integer, got ${state.turn_count_since_last_review}`);
   invariant(Number.isInteger(state.last_turns_sent) && state.last_turns_sent >= 0, `last_turns_sent must be a non-negative integer, got ${state.last_turns_sent}`);
@@ -309,7 +319,12 @@ export function reviewerArgs(
   return args;
 }
 
-function spawnReviewer(turnsReviewed: number, transcriptPath: string | null): { spawned: boolean; reason: string } {
+/** The bun running this hook, so starting the reviewer never depends on finding `bun` on the hook's PATH. */
+export function reviewerRuntime(): string {
+  return process.versions.bun ? process.execPath : "bun";
+}
+
+export function spawnReviewer(turnsReviewed: number, transcriptPath: string | null, bin: string = reviewerRuntime()): { spawned: boolean; reason: string } {
   if (!existsSync(REVIEWER_PATH)) {
     return { spawned: false, reason: "reviewer-not-found" };
   }
@@ -318,12 +333,17 @@ function spawnReviewer(turnsReviewed: number, transcriptPath: string | null): { 
     delete env.ANTHROPIC_API_KEY;
     delete env.ANTHROPIC_AUTH_TOKEN;
     delete env.CLAUDECODE;
-    const proc = spawn("bun", reviewerArgs(turnsReviewed, transcriptPath), {
+    const proc = spawn(bin, reviewerArgs(turnsReviewed, transcriptPath), {
       env,
       stdio: "ignore",
       detached: true,
     });
+    // A start that fails (ENOENT, EACCES, EAGAIN) does not throw here: it comes back with no pid and an "error" event
+    // on the next tick. Unhandled, that event crashed the hook after it had logged the fire as spawned and spent the
+    // window. The missing pid below reports it instead.
+    proc.on("error", () => {});
     proc.unref();
+    if (proc.pid === undefined) return { spawned: false, reason: "spawn-failed: no pid" };
     return { spawned: true, reason: `pid=${proc.pid}` };
   } catch (e) {
     return { spawned: false, reason: `spawn-failed: ${(e as Error)?.message || String(e)}` };
@@ -369,6 +389,9 @@ function main(): void {
       // Restore a lost window once, cap it, subtract instead of zeroing (public issue #1908, @jacobo-ortiz).
       const { turns: turnsReviewed, restored } = planReviewWindow(session, lastRunFor(transcriptPath), config.turn_threshold);
       const { spawned, reason } = spawnReviewer(turnsReviewed, transcriptPath);
+      // The clocks below are still stamped on a failed start, so a start that keeps failing is retried once per
+      // min_minutes_between rather than on every Stop; the turns themselves are kept for that retry.
+      if (!spawned) undoWindow(session, turnsReviewed);
       logFire({ ts: now, turns_since_last_review: turnsReviewed, restored_turns: restored, turns_carried: session.turn_count_since_last_review, trigger: turnsDue ? "turns" : "stale", spawned, reason, session_id: sessionId, transcript_path: transcriptPath });
       session.last_review_at = now;
       global.last_review_at = now;
