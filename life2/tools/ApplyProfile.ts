@@ -339,6 +339,16 @@ export function applyProfile(opts: {
         writeBytes(abs, text.slice(0, at) + step.replace + text.slice(at + step.find.length));
         return { status: "ok" };
       }
+      case "diff": {
+        // -f: never ask; -F 0: no fuzz, so a diff never lands on lines it was not written for.
+        const base = ["patch", "-p1", "-s", "-f", "-F", "0", "-d", configRoot, "-i", step.patchFile];
+        if (runner([...base, "-R", "--dry-run"], {}).exit === 0) return { status: "unchanged" };
+        const check = runner([...base, "-N", "--dry-run"], {});
+        if (check.exit !== 0)
+          return { status: "skipped", detail: `${step.patchFile.split("/").pop()} no longer applies cleanly; upstream changed those lines, check whether the fix is still needed` };
+        const r = runner([...base, "-N"], {});
+        return r.exit === 0 ? { status: "ok" } : { status: "failed", detail: `patch exit ${r.exit}: ${tail(r.stdout + r.stderr, 300)}` };
+      }
       case "copy": {
         const pairs = step.files
           ? step.files.map((f) => ({ from: `${step.from}/${f.from}`, to: `${step.to}/${f.to}`, mode: f.mode }))

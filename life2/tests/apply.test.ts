@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, symlinkSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, symlinkSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { applyProfile, childEnv, type Runner } from "../tools/ApplyProfile.ts";
@@ -298,14 +298,16 @@ describe("apply", () => {
 
   test("every run step gets the side-by-side roots, and only place-skill gets the installer opt-outs", () => {
     run("20260101-120000", true);
-    expect(calls.map((c) => c[1].split("/").pop())).toEqual(["install.sh", "Services.ts", "InstallAll.ts", "ActivateImports.ts", "Doctor.ts"]);
-    for (const e of envs) {
+    // patch(1) calls belong to the diff steps, which run with no extra environment.
+    const steps = calls.map((c, i) => ({ c, e: envs[i]! })).filter(({ c }) => c[0] !== "patch");
+    expect(steps.map(({ c }) => c[1]!.split("/").pop())).toEqual(["install.sh", "Services.ts", "InstallAll.ts", "ActivateImports.ts", "Doctor.ts"]);
+    for (const { e } of steps) {
       expect(e.CLAUDE_CONFIG_DIR).toBe(cfg);
       expect(e.LIFEOS_CONFIG_DIR).toBe(`${home}/life2-data`);
       expect(e.LIFEOS_DIR).toBe(`${cfg}/LIFEOS`);
     }
-    expect(envs[0]).toMatchObject({ LIFEOS_SKIP_ALIAS: "1", LIFEOS_NO_LAUNCH: "1", LIFEOS_SRC: REPO });
-    expect(envs[1].LIFEOS_SKIP_ALIAS).toBeUndefined();
+    expect(steps[0]!.e).toMatchObject({ LIFEOS_SKIP_ALIAS: "1", LIFEOS_NO_LAUNCH: "1", LIFEOS_SRC: REPO });
+    expect(steps[1]!.e.LIFEOS_SKIP_ALIAS).toBeUndefined();
   });
 
   test("USER symlinked into data_home is allowed", () => {
@@ -552,5 +554,49 @@ describe("pulse modules, agentsview pin and empty records roots", () => {
     expect(r.ok).toBe(false);
     expect(readdirSync(`${home}/.config/LIFEOS`)).toEqual([]);
     expect(existsSync(`${home}/.config/LIFEOS/CUSTOMIZATIONS`)).toBe(false);
+  });
+});
+
+
+describe("upstream diffs", () => {
+  /** The fake runner for everything except patch(1), which really runs, so the diff step is tested end to end. */
+  const withRealPatch = (): Runner => {
+    const fake = fakeRunner();
+    return (argv, stepEnv) => {
+      if (argv[0] !== "patch") return fake(argv, stepEnv);
+      calls.push(argv);
+      envs.push(stepEnv);
+      const r = Bun.spawnSync(argv, { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+      return { exit: r.exitCode ?? 1, stdout: r.stdout.toString(), stderr: r.stderr.toString() };
+    };
+  };
+  const pulse = () => cpSync(`${REPO}/LifeOS/install/LIFEOS/PULSE`, `${cfg}/LIFEOS/PULSE`, { recursive: true });
+  const diffStep = (r: ReturnType<typeof run>) => r.steps.find((s) => s.id === "diff:pulse-relocation");
+
+  test("the Pulse relocation fix is applied once, then reported unchanged", () => {
+    pulse();
+    const first = run("20260101-120000", true, withRealPatch());
+    expect(diffStep(first)?.status).toBe("ok");
+    const backend = readFileSync(`${cfg}/LIFEOS/PULSE/Dashboard/backend.ts`, "utf8");
+    expect(backend).toContain('import { getClaudeDir } from "../../TOOLS/Paths"');
+    const second = run("20260101-130000", true, withRealPatch());
+    expect(diffStep(second)?.status).toBe("unchanged");
+    expect(readFileSync(`${cfg}/LIFEOS/PULSE/Dashboard/backend.ts`, "utf8")).toBe(backend);
+  });
+  test("a diff that no longer applies is skipped with a note and changes nothing", () => {
+    pulse();
+    const file = `${cfg}/LIFEOS/PULSE/Dashboard/backend.ts`;
+    writeFileSync(file, "// upstream rewrote this file\n");
+    const r = run("20260101-120000", true, withRealPatch());
+    expect(diffStep(r)).toMatchObject({ status: "skipped" });
+    expect(diffStep(r)?.detail).toContain("no longer applies cleanly");
+    expect(readFileSync(file, "utf8")).toBe("// upstream rewrote this file\n");
+    expect(readdirSync(`${cfg}/LIFEOS/PULSE/Dashboard`).some((n) => n.endsWith(".rej") || n.endsWith(".orig"))).toBe(false);
+  });
+  test("a dry run plans the step and runs no patch", () => {
+    pulse();
+    const r = run("20260101-120000", false, withRealPatch());
+    expect(r.steps.some((s) => s.id === "diff:pulse-relocation")).toBe(true);
+    expect(calls.some((c) => c[0] === "patch")).toBe(false);
   });
 });
