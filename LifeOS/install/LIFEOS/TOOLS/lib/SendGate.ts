@@ -629,19 +629,23 @@ export async function gatedTransmit<T>(input: GateInput, transmit: (g: GateOk) =
 // ── Relay: messages to the principal's own line are notifications, not outward ─
 
 const digits = (s: string): string => s.replace(/\D/g, "");
+/** A Telegram handle (`tg:<user id>`, the Telegram transport). Its digits are a user id, never a phone number. */
+const isTelegramHandle = (s: string): boolean => /^tg:\d+$/i.test(s.trim());
 
-/** True only when `to` is exactly one of the principal's own numbers in the bridge's 0600 config. Unreadable config means not own. */
+/** True only when `to` is exactly one of the principal's own numbers in the bridge's 0600 config. Unreadable config means not own.
+ *  A `tg:` handle matches only the same `tg:` handle, so a phone number made of a Telegram id's digits is never own. */
 export function isOwnLine(to: string, deps: { configPath?: string; numbers?: string[] } = {}): boolean {
   try {
     const want = digits(to);
-    if (want.length < 7) return false;
+    const telegram = isTelegramHandle(to);
+    if (want.length < (telegram ? 1 : 7)) return false;
     let numbers = deps.numbers;
     if (!numbers) {
       const cfgPath = deps.configPath ?? join(getLifeosDir(), "USER", "RELAY", "state", "bridge-config.json");
       const raw = JSON.parse(readFileSync(cfgPath, "utf8")) as { ownChannels?: { numbers?: string[] } };
       numbers = raw.ownChannels?.numbers ?? []; // only the principal's own numbers count; allowFrom is who may text in, not who is the principal
     }
-    return numbers.some((n) => digits(String(n)) === want);
+    return numbers.some((n) => isTelegramHandle(String(n)) === telegram && digits(String(n)) === want);
   } catch { return false; }
 }
 
