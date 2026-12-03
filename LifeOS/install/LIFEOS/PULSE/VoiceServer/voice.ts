@@ -675,6 +675,43 @@ async function playAudio(audioBuffer: ArrayBuffer | Uint8Array, volume: number =
 // times a day and a per-call warning is journal spam (public issue #2024).
 let warnedNoNotifySend = false
 
+/** True when `busctl --user list --no-legend` output names the freedesktop notification service. */
+export function hasNotificationService(busList: string): boolean {
+  return busList.split("\n").some((l) => l.trim().split(/\s+/)[0] === "org.freedesktop.Notifications")
+}
+
+// A host with no desktop login (a headless server, a box reached only over SSH) can have notify-send
+// installed but no notification service on its session bus, so every call exits 1 and logs an error.
+// Ask the bus before sending: with no session bus, or a bus that has no org.freedesktop.Notifications
+// (running or activatable), skip the send. The answer is kept for NOTIFY_PROBE_TTL_MS, so a service
+// that starts before the desktop login picks notifications up once the principal logs in. The "off"
+// warning is logged once per process.
+const NOTIFY_PROBE_TTL_MS = 10 * 60_000
+let linuxNotifyProbe: { available: boolean; at: number } | undefined
+let warnedNoNotifyService = false
+function linuxNotifyAvailable(): boolean {
+  const now = Date.now()
+  if (linuxNotifyProbe && now - linuxNotifyProbe.at < NOTIFY_PROBE_TTL_MS) return linuxNotifyProbe.available
+  const uid = process.getuid?.()
+  const busctl = Bun.which("busctl")
+  let available = true
+  if (!process.env.DBUS_SESSION_BUS_ADDRESS && (uid === undefined || !existsSync(`/run/user/${uid}/bus`))) available = false
+  else if (busctl) {
+    const p = Bun.spawnSync([busctl, "--user", "list", "--no-legend"], { stdout: "pipe", stderr: "pipe", timeout: 5_000 })
+    // A failed probe proves nothing either way, so the send goes ahead.
+    available = p.exitCode !== 0 || hasNotificationService(p.stdout.toString())
+  }
+  linuxNotifyProbe = { available, at: now }
+  if (!available && !warnedNoNotifyService) {
+    warnedNoNotifyService = true
+    log("warn", "Voice: no notification service on the session bus (no desktop login); desktop notifications are skipped until one appears")
+  }
+  return available
+}
+
+// After the probe passes, a failing send is logged once per process, not once per call.
+let warnedNotifySendFailed = false
+
 async function showDesktopNotification(title: string, message: string): Promise<void> {
   if (!voiceConfig.desktopNotifications) return
   if (process.platform === "linux") {
@@ -689,6 +726,7 @@ async function showDesktopNotification(title: string, message: string): Promise<
       }
       return
     }
+    if (!linuxNotifyAvailable()) return
     try {
       await new Promise<void>((resolve, reject) => {
         const proc = spawn(bin, ["--app-name=LifeOS", "--", title, message])
@@ -696,7 +734,10 @@ async function showDesktopNotification(title: string, message: string): Promise<
         proc.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`notify-send exited ${code}`))))
       })
     } catch (error) {
-      log("error", "Voice: notification display error", { error: String(error) })
+      if (!warnedNotifySendFailed) {
+        warnedNotifySendFailed = true
+        log("error", "Voice: notification display error (further notify-send failures in this process are not logged)", { error: String(error) })
+      }
     }
     return
   }
