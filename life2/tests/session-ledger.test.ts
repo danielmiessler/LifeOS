@@ -285,6 +285,10 @@ describe("SessionLedger build", () => {
     expect(rows.map((p) => p.path)).toEqual(["PROJECTS/beta/"]);
     const brief = await run(["brief", "beta", ...common()]);
     expect(brief.out).toContain("state file PROJECTS/beta/PROJECT.md");
+    const handoff = readFileSync(join(user, "PROJECTS", "beta", "HANDOFF.md"), "utf8");
+    expect(handoff).toContain("from `PROJECTS/beta/PROJECT.md`");
+    expect(handoff).toContain("state file PROJECTS/beta/PROJECT.md");
+    expect(existsSync(join(user, "VAULT", "40_PROJECTS", "beta", "HANDOFF.md"))).toBe(false);
   });
 
   test("a missing profile is an error and writes nothing", async () => {

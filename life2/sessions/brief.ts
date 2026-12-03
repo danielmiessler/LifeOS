@@ -9,8 +9,7 @@
  */
 import type { Evidence, Ledger } from "./ledger.ts";
 import { dayOf, toolLabel, toolOf } from "./flags.ts";
-import { DEFAULT_VAULT_PREFIX } from "../lib/profile.ts";
-import { KNOWN_AGENTS, PROJECTS_DIR, type Project } from "./projects.ts";
+import { DEFAULT_PROJECTS_REL, KNOWN_AGENTS, type Project } from "./projects.ts";
 import { isClientSensitive } from "./registry.ts";
 
 export const BRIEF_START = "--- PROJECT BRIEF ---";
@@ -188,10 +187,10 @@ export const CLIENT_ZONE_RULES = [
 ];
 
 /**
- * The generated `<prefix>/40_PROJECTS/<slug>/HANDOFF.md`: the brief, then the next prompt once per tool, each in a
+ * The generated `<projects>/<slug>/HANDOFF.md`: the brief, then the next prompt once per tool, each in a
  * copy block. Deterministic (ADR-028 H2): built only from PROJECT.md, the ledger and evidence; no model writes it.
  */
-export function renderHandoff(p: Project, ledger: Ledger, evidence: Evidence[], today: string, recentDays: number, prefix: string = DEFAULT_VAULT_PREFIX): string {
+export function renderHandoff(p: Project, ledger: Ledger, evidence: Evidence[], today: string, recentDays: number, projectsRel: string = DEFAULT_PROJECTS_REL): string {
   const zone = isClientSensitive(p) ? CLIENT_ZONE_RULES : [];
   const prompt = nextPrompt(p, ledger);
   const out = [
@@ -199,12 +198,12 @@ export function renderHandoff(p: Project, ledger: Ledger, evidence: Evidence[], 
     "",
     `# Handoff: ${clean(p.name)}`,
     "",
-    `Generated ${today} from \`${prefix}/${PROJECTS_DIR}/${p.slug}/PROJECT.md\`. Read it before starting work on this project in any tool.`,
+    `Generated ${today} from \`${projectsRel}/${p.slug}/PROJECT.md\`. Read it before starting work on this project in any tool.`,
     "",
     "## Brief",
     "",
     "```text",
-    renderBrief(p, ledger, evidence, today, recentDays, prefix).trimEnd(),
+    renderBrief(p, ledger, evidence, today, recentDays, projectsRel).trimEnd(),
     "```",
   ];
   if (zone.length) out.push("", "## Zone rules", "", "```text", ...zone, "```");

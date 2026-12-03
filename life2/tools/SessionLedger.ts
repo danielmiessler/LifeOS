@@ -34,7 +34,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homeDir, isProtectedReal, loadProfile, type Profile } from "../lib/profile.ts";
-import { RENDERED_REL, planWrite, sha256, vaultPrefix, type WriteAction } from "../lib/render.ts";
+import { RENDERED_REL, planWrite, projectsRel, sha256, vaultRoot, type WriteAction } from "../lib/render.ts";
 import { HANDOFF_FILE, nextPrompt, renderBrief, renderHandoff } from "../sessions/brief.ts";
 import { GITHUB_MACHINE, buildGithubEvidence, listedRepos, readGithub, type GhRunner } from "../sessions/github.ts";
 import { MACHINE_RE, buildEvidence, buildLedger, parseEvidence, type Evidence, type Ledger, type LedgerConfig } from "../sessions/ledger.ts";
@@ -291,8 +291,8 @@ export function planBuild(userRoot: string, profile: Profile, now: Date = new Da
   const today = now.toISOString().slice(0, 10);
   for (const p of projects.filter((x) => !isRetired(x)))
     wanted.push({
-      rel: `${prefix}/${PROJECTS_DIR}/${p.slug}/${HANDOFF_FILE}`,
-      content: renderHandoff(p, ledger, evidence, today, profile.sessions.brief_recent_days, prefix),
+      rel: `${rel}/${p.slug}/${HANDOFF_FILE}`,
+      content: renderHandoff(p, ledger, evidence, today, profile.sessions.brief_recent_days, rel),
     });
   const files = wanted.map((f) => ({ ...f, action: planWrite(readText(join(userRoot, f.rel)), f.content, manifest.files[f.rel] ?? null) }));
   for (const f of files)
@@ -313,7 +313,7 @@ export interface GithubOptions {
 /** GitHub evidence for every repository a project lists, content dropped. */
 export function collectGithub(o: GithubOptions): { evidence: Evidence; repos: number; detail: string | null } {
   const now = o.now ?? new Date();
-  const projects = loadProjects(o.userRoot, vaultPrefix(o.profile));
+  const projects = loadProjects(o.userRoot, projectsRel(o.profile));
   const repos = listedRepos(projects);
   const since = new Date(now.getTime() - o.days * 86_400_000).toISOString();
   const result = readGithub(repos, since, o.gh, now.toISOString());
