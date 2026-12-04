@@ -17,6 +17,7 @@ const fakeApi = () => ({
     const p = path.split("?")[0]!;
     if (p === "/api/v1/version") return { version: "0.30.0" };
     if (p === "/api/v1/settings") return apiFile("settings.json");
+    if (p === "/api/v1/recent-edits") return { files: [], has_more: false };
     let m = p.match(/^\/api\/v1\/sessions\/([^/]+)\/tool-calls$/);
     if (m) return apiFile(`tool-calls-${m[1]}.json`);
     m = p.match(/^\/api\/v1\/sessions\/([^/]+)\/messages$/);
