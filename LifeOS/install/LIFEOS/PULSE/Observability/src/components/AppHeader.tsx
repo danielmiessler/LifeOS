@@ -130,7 +130,7 @@ export default function AppHeader() {
             {/* Wraps to additional lines when items overflow — same pattern as the
                 machine row. Never clips items behind a hidden scrollbar. */}
             <nav
-              className="hidden md:flex flex-wrap flex-1 items-center justify-start xl:justify-center gap-1 gap-y-1 min-w-0"
+              className="hidden xl:flex flex-wrap flex-1 items-center justify-start xl:justify-center gap-1 gap-y-1 min-w-0"
             >
               {tier1.map((item) => {
                 const active = isActive(item.href);
@@ -157,7 +157,7 @@ export default function AppHeader() {
               <Link
                 href={agentsItem.href}
                 className={cn(
-                  "hidden md:flex items-center gap-1.5 px-3 py-2 text-[13px] xl:text-[14px] tracking-[0.12em] rounded-md transition-all duration-200 shrink-0",
+                  "hidden xl:flex items-center gap-1.5 px-3 py-2 text-[13px] xl:text-[14px] tracking-[0.12em] rounded-md transition-all duration-200 shrink-0",
                   isActive(agentsItem.href)
                     ? "text-ink-1 font-semibold"
                     : "font-medium text-ink-2 hover:text-ink-1"
@@ -188,7 +188,7 @@ export default function AppHeader() {
               </button>
               <button
                 onClick={() => setMobileMenuOpen((prev) => !prev)}
-                className="flex md:hidden items-center justify-center w-10 h-10 rounded-lg text-ink-3 hover:text-ink-1 hover:bg-surface-3 transition-colors"
+                className="flex xl:hidden items-center justify-center w-10 h-10 rounded-lg text-ink-3 hover:text-ink-1 hover:bg-surface-3 transition-colors"
               >
                 {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
               </button>
@@ -214,7 +214,7 @@ export default function AppHeader() {
           ground + smaller type keep it visually second-rank without hiding it. ── */}
       <div className="rounded-b-2xl" style={{ background: "var(--surface-1)" }}>
         <div className="max-w-[1920px] mx-auto px-4 sm:px-6">
-          <div className="hidden md:flex items-center min-h-11 py-1 gap-1">
+          <div className="hidden xl:flex items-center min-h-11 py-1 gap-1">
             <nav className="flex flex-wrap flex-1 items-center justify-start gap-1 gap-y-1.5 min-w-0">
               {components.map(machineLink)}
 
@@ -229,7 +229,7 @@ export default function AppHeader() {
 
       {/* Mobile menu */}
       {mobileMenuOpen && (
-        <div ref={mobileMenuRef} className="md:hidden border-b border-line-1 rounded-b-2xl overflow-hidden" style={{ background: "var(--sheet-bg)", backdropFilter: "blur(22px) saturate(1.6)", WebkitBackdropFilter: "blur(22px) saturate(1.6)" }}>
+        <div ref={mobileMenuRef} className="xl:hidden border-b border-line-1 rounded-b-2xl overflow-hidden" style={{ background: "var(--sheet-bg)", backdropFilter: "blur(22px) saturate(1.6)", WebkitBackdropFilter: "blur(22px) saturate(1.6)" }}>
           <nav className="flex flex-col px-4 py-3 gap-1">
             <div className="text-xs uppercase tracking-wider text-ink-3 px-3 py-1">Sections</div>
             {tier1.map((item) => mobileLink(item, "lg"))}
