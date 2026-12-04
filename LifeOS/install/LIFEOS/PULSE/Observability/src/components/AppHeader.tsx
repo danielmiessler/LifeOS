@@ -75,8 +75,8 @@ export default function AppHeader() {
         className={cn("flex items-center gap-2.5 px-3 rounded-lg transition-colors",
           size === "lg" ? "py-2.5 text-[15px] tracking-[0.12em]" : "py-2 text-[13px] tracking-[0.08em]",
           active
-            ? size === "lg" ? "bg-white/15 text-ink-1 font-semibold" : "bg-white/10 text-ink-1"
-            : size === "lg" ? "font-medium text-ink-2 hover:text-ink-1 hover:bg-white/5" : "text-ink-3 hover:text-ink-2 hover:bg-white/5"
+            ? size === "lg" ? "bg-surface-3 text-ink-1 font-semibold" : "bg-surface-3 text-ink-1"
+            : size === "lg" ? "font-medium text-ink-2 hover:text-ink-1 hover:bg-surface-3" : "text-ink-3 hover:text-ink-2 hover:bg-surface-3"
         )} style={fontStyle}>
         <Icon className={size === "lg" ? "w-4 h-4" : "w-3.5 h-3.5"} />{item.label}
       </Link>
@@ -92,7 +92,7 @@ export default function AppHeader() {
         href={item.href}
         className={cn(
           "flex items-center gap-1.5 px-2.5 py-1.5 text-[13px] tracking-[0.08em] rounded transition-colors shrink-0",
-          active ? "bg-white/10 text-ink-1" : "text-ink-3 hover:text-ink-2 hover:bg-white/5"
+          active ? "bg-surface-3 text-ink-1" : "text-ink-3 hover:text-ink-2 hover:bg-surface-3"
         )}
         style={fontStyle}
       >
@@ -111,7 +111,7 @@ export default function AppHeader() {
             "var(--sheet-bg)",
           backdropFilter: "blur(28px) saturate(1.5)",
           WebkitBackdropFilter: "blur(28px) saturate(1.5)",
-          border: "1px solid rgba(255,255,255,0.16)",
+          border: "1px solid var(--line-2)",
           boxShadow:
             "var(--glass-shadow)",
         }}
@@ -141,7 +141,7 @@ export default function AppHeader() {
                     href={item.href}
                     className={cn(
                       "flex items-center gap-1.5 px-2 lg:px-2.5 xl:px-3 py-2 text-[12px] lg:text-[13px] xl:text-[14px] tracking-[0.08em] xl:tracking-[0.1em] rounded-md transition-all duration-200 shrink-0",
-                      active ? "bg-blue-500/20 text-ink-1 font-semibold" : "font-medium text-ink-3 hover:text-ink-1 hover:bg-white/5"
+                      active ? "bg-blue-500/20 text-ink-1 font-semibold" : "font-medium text-ink-3 hover:text-ink-1 hover:bg-surface-3"
                     )}
                     style={fontStyle}
                   >
@@ -178,7 +178,7 @@ export default function AppHeader() {
                   "flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[12px] tracking-[0.1em] transition-all duration-200",
                   observerMode
                     ? "text-warn"
-                    : "text-ink-3 hover:text-ink-2 hover:bg-white/5"
+                    : "text-ink-3 hover:text-ink-2 hover:bg-surface-3"
                 )}
                 style={observerMode ? { background: "rgba(251,191,36,0.14)", border: "1px solid rgba(251,191,36,0.3)" } : undefined}
                 title={observerMode ? "Observer mode ON — sensitive data hidden" : "Toggle observer mode"}
@@ -188,7 +188,7 @@ export default function AppHeader() {
               </button>
               <button
                 onClick={() => setMobileMenuOpen((prev) => !prev)}
-                className="flex md:hidden items-center justify-center w-10 h-10 rounded-lg text-ink-3 hover:text-ink-1 hover:bg-white/5 transition-colors"
+                className="flex md:hidden items-center justify-center w-10 h-10 rounded-lg text-ink-3 hover:text-ink-1 hover:bg-surface-3 transition-colors"
               >
                 {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
               </button>
@@ -229,7 +229,7 @@ export default function AppHeader() {
 
       {/* Mobile menu */}
       {mobileMenuOpen && (
-        <div ref={mobileMenuRef} className="md:hidden border-b border-line-1 rounded-b-2xl overflow-hidden" style={{ background: "rgba(5, 8, 20, 0.9)", backdropFilter: "blur(22px) saturate(1.6)", WebkitBackdropFilter: "blur(22px) saturate(1.6)" }}>
+        <div ref={mobileMenuRef} className="md:hidden border-b border-line-1 rounded-b-2xl overflow-hidden" style={{ background: "var(--sheet-bg)", backdropFilter: "blur(22px) saturate(1.6)", WebkitBackdropFilter: "blur(22px) saturate(1.6)" }}>
           <nav className="flex flex-col px-4 py-3 gap-1">
             <div className="text-xs uppercase tracking-wider text-ink-3 px-3 py-1">Sections</div>
             {tier1.map((item) => mobileLink(item, "lg"))}
