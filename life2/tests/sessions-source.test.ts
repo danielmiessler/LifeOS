@@ -28,6 +28,7 @@ function fakeApi(settings = "settings.json") {
       const p = path.split("?")[0]!;
       if (p === "/api/v1/version") return { version: "0.30.0" };
       if (p === "/api/v1/settings") return apiFile(settings);
+      if (p === "/api/v1/recent-edits") return { files: [], has_more: false };
       let m = p.match(/^\/api\/v1\/sessions\/([^/]+)\/tool-calls$/);
       if (m) return apiFile(`tool-calls-${m[1]}.json`);
       m = p.match(/^\/api\/v1\/sessions\/([^/]+)\/messages$/);
@@ -174,6 +175,52 @@ describe("enrich", () => {
           "project", "started_at", "title", "touched_paths", "written_paths",
         ].sort(),
       );
+  });
+
+  /** tool_calls without input_json, as agentsview serves them under archive_content = "transcripts". */
+  const noInputs = (feed: (offset: number) => unknown) => {
+    const base = fakeApi();
+    return {
+      async get(path: string): Promise<unknown> {
+        if (path.split("?")[0]!.endsWith("/tool-calls")) return { tool_calls: [{ category: "Edit", tool_name: "Edit" }] };
+        const m = path.match(/^\/api\/v1\/recent-edits\?limit=200&offset=(\d+)$/);
+        if (m) return feed(Number(m[1]));
+        return base.get(path);
+      },
+    };
+  };
+
+  test("edited files come from the recent-edits feed when tool inputs are not stored, across pages", async () => {
+    const pages: Record<number, unknown> = {
+      0: { has_more: true, files: [{ file_path: "/Users/a/code/alpha/b.ts", edits: [{ session_id: "alpha-1", tool_name: "LEAK" }] }] },
+      200: {
+        has_more: false,
+        files: [
+          { file_path: "/Users/a/code/alpha/a.ts", edits: [{ session_id: "alpha-1" }, { session_id: "gamma-1" }] },
+          { file_path: "/Users/a/code/alpha/t.ts", edits: [], edits_truncated: true, last_session_id: "gamma-1" },
+          { file_path: "/Users/a/code/alpha/ignored.ts", edits: [], last_session_id: "alpha-1" },
+        ],
+      },
+    };
+    const out = await enrich(parseExport(exportText), noInputs((o) => pages[o]));
+    const a = out.find((r) => r.id === "alpha-1")!;
+    expect(a.written_paths).toEqual(["/Users/a/code/alpha/a.ts", "/Users/a/code/alpha/b.ts"]);
+    expect(a.touched_paths).toEqual(a.written_paths);
+    expect(out.find((r) => r.id === "gamma-1")!.written_paths).toEqual(["/Users/a/code/alpha/a.ts", "/Users/a/code/alpha/t.ts"]);
+    expect(out.find((r) => r.id === "beta-1")!.written_paths).toEqual([]);
+    expect(JSON.stringify(out)).not.toContain("LEAK");
+  });
+
+  test("an agentsview without the recent-edits feed changes nothing; other failures reject", async () => {
+    const missing = noInputs(() => {
+      throw new ApiHttpError("/api/v1/recent-edits", 404);
+    });
+    const out = await enrich(parseExport(exportText), missing);
+    expect(out.every((r) => r.written_paths.length === 0)).toBe(true);
+    const broken = noInputs(() => {
+      throw new ApiHttpError("/api/v1/recent-edits", 500);
+    });
+    await expect(enrich(parseExport(exportText), broken)).rejects.toThrow(/recent-edits returned 500/);
   });
 
   test("pages messages and runs at most 4 requests at once", async () => {

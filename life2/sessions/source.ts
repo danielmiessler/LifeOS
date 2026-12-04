@@ -5,8 +5,10 @@
  *   1. the content-free export (`agentsview export sessions --format ndjson --all`,
  *      plus one-shot and automated sessions; see EXPORT_ARGS):
  *      identity, times, tokens, cost;
- *   2. the daemon's loopback API, per session: working directory, tool-call file
- *      paths and message text.
+ *   2. the daemon's loopback API: per session the working directory, tool-call file
+ *      paths and message text; across sessions the recent-edits feed, which still
+ *      names edited files when agentsview stores no tool inputs
+ *      (`archive_content = "transcripts"`).
  *
  * Message text is scanned in memory for milestone IDs and then dropped. Only file
  * paths, the working directory and the milestone IDs survive into a row. Nothing in
@@ -29,6 +31,8 @@ export const EXPORT_ARGS = ["export", "sessions", "--format", "ndjson", "--all",
 /** Concurrent requests against the loopback API. */
 const CONCURRENCY = 4;
 const MESSAGE_PAGE = 1000;
+/** Largest page the recent-edits feed accepts. */
+const EDITS_PAGE = 200;
 const MAX_TITLE = 120;
 /** Same ID shape as the PROJECT.md parser (projects.ts ID_RE) and the reference ledger: 2-4 letters, 2+ digits. */
 const MILESTONE_RE = /\bM-[A-Z]{2,4}-\d{2,}\b/g;
@@ -196,6 +200,37 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 }
 
 /**
+ * File paths each session edited, from the recent-edits feed. Only the path and the session ids are read. When a file's
+ * edit list is truncated, its last editing session is still counted. An agentsview without the feed (404) gives an
+ * empty map; any other API failure rejects.
+ */
+export async function editedPaths(api: Api): Promise<Map<string, Set<string>>> {
+  const out = new Map<string, Set<string>>();
+  const add = (id: unknown, path: string) => {
+    if (typeof id !== "string" || id === "") return;
+    if (!out.has(id)) out.set(id, new Set());
+    out.get(id)!.add(path);
+  };
+  for (let page = 0; page < 1_000; page++) {
+    let res: unknown;
+    try {
+      res = await api.get(`/api/v1/recent-edits?limit=${EDITS_PAGE}&offset=${page * EDITS_PAGE}`);
+    } catch (e) {
+      if (e instanceof ApiHttpError && e.status === 404) return out;
+      throw e;
+    }
+    const files = isObj(res) && Array.isArray(res.files) ? res.files : [];
+    for (const f of files) {
+      if (!isObj(f) || typeof f.file_path !== "string" || f.file_path === "") continue;
+      for (const edit of Array.isArray(f.edits) ? f.edits : []) if (isObj(edit)) add(edit.session_id, f.file_path);
+      if (f.edits_truncated === true) add(f.last_session_id, f.file_path);
+    }
+    if (!isObj(res) || res.has_more !== true || files.length === 0) break;
+  }
+  return out;
+}
+
+/**
  * Fill cwd, machine, title, touched/written paths and milestone IDs. Message text is
  * read, scanned and discarded inside this function; tool-call input other than file
  * paths is never kept. Any API failure rejects.
@@ -206,6 +241,7 @@ export async function enrich(
   opts: { pageSize?: number } = {},
 ): Promise<SessionRow[]> {
   const pageSize = opts.pageSize ?? MESSAGE_PAGE;
+  const edited = rows.length ? await editedPaths(api) : new Map<string, Set<string>>();
   return mapLimit(rows, CONCURRENCY, async (row) => {
     const sid = encodeURIComponent(row.id);
     const detail = await api.get(`/api/v1/sessions/${sid}`);
@@ -219,6 +255,10 @@ export async function enrich(
       const paths = inputPaths(c.input_json);
       for (const p of paths) touched.add(p);
       if (c.category === "Edit" || c.category === "Write") for (const p of paths) written.add(p);
+    }
+    for (const p of edited.get(row.id) ?? []) {
+      touched.add(p);
+      written.add(p);
     }
     const milestones = new Set<string>();
     let from = 0;
