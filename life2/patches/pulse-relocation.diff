@@ -1,0 +1,1277 @@
+diff --git a/LIFEOS/PULSE/Dashboard/backend.ts b/LIFEOS/PULSE/Dashboard/backend.ts
+index 185e0d2..29e0a59 100644
+--- a/LIFEOS/PULSE/Dashboard/backend.ts
++++ b/LIFEOS/PULSE/Dashboard/backend.ts
+@@ -1,3 +1,4 @@
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import {execFile} from 'node:child_process';
+ import {promisify} from 'node:util';
+ import {homedir} from 'node:os';
+@@ -6,7 +7,7 @@ import {readFileSync,existsSync} from 'node:fs';
+ // Private tools the backend may reach live in USER/CONFIG/pulse-private-tools.json (paths relative
+ // to the config root); the shipped code names none of them (Fable in-family audit, round 9, 7.52.0).
+ function privateTool(key:string):string|null{
+- const root=process.env.CLAUDE_CONFIG_DIR||join(homedir(),'.claude');
++ const root=process.env.CLAUDE_CONFIG_DIR||join(getClaudeDir());
+  const p=join(root,'LIFEOS','USER','CONFIG','pulse-private-tools.json');
+  if(!existsSync(p))return null;
+  try{const v=(JSON.parse(readFileSync(p,'utf8')) as Record<string,unknown>)[key];return typeof v==='string'&&v&&!v.includes('..')?join(root,v):null;}catch{return null;}
+diff --git a/LIFEOS/PULSE/Observability/observability.ts b/LIFEOS/PULSE/Observability/observability.ts
+index 46a48fe..f72d60d 100644
+--- a/LIFEOS/PULSE/Observability/observability.ts
++++ b/LIFEOS/PULSE/Observability/observability.ts
+@@ -40,7 +40,7 @@ import { PULSE_BASE } from "../endpoint"
+ import { handleCameraPreviews } from "./home-camera-previews"
+ import { RUN_ACTIVITY } from "../../TOOLS/ascent"
+ import { loadLifeosConfig } from "../../TOOLS/LifeosConfig"
+-import { getSkillsDir } from "../../TOOLS/Paths"
++import { getSkillsDir, getClaudeDir } from "../../TOOLS/Paths"
+ import { houseCommand, houseScript, type HouseActionBody } from "./house-skill"
+ import { hasRealContent } from "../../TOOLS/GenerateTelosSummary"
+ import { exciseRegions, parseRegions } from "../../TOOLS/TelosRegions"
+@@ -96,7 +96,7 @@ export interface ObservabilityConfig {
+ // ── Path Construction ──
+ 
+ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
+-const LIFEOS_DIR = join(HOME, ".claude", "LIFEOS")
++const LIFEOS_DIR = join(getClaudeDir(), "LIFEOS")
+ const MEMORY_DIR = join(LIFEOS_DIR, "MEMORY")
+ 
+ const WORK_JSON_PATH = join(MEMORY_DIR, "STATE", "work.json")
+@@ -106,7 +106,7 @@ const SUBAGENT_EVENTS_PATH = join(MEMORY_DIR, "OBSERVABILITY", "subagent-events.
+ const VOICE_EVENTS_PATH = join(MEMORY_DIR, "VOICE", "voice-events.jsonl")
+ const TOOL_FAILURES_PATH = join(MEMORY_DIR, "OBSERVABILITY", "tool-failures.jsonl")
+ const TOOL_ACTIVITY_PATH = join(MEMORY_DIR, "OBSERVABILITY", "tool-activity.jsonl")
+-const SETTINGS_PATH = join(HOME, ".claude", "settings.json")
++const SETTINGS_PATH = join(getClaudeDir(), "settings.json")
+ const LADDER_DIR = join(HOME, "Projects", "Ladder")
+ 
+ const DEFAULT_DASHBOARD_DIR = join(LIFEOS_DIR, "PULSE", "Observability", "out")
+@@ -215,7 +215,7 @@ function getDashboardDir(): string {
+   const dir = config.dashboard_dir ?? DEFAULT_DASHBOARD_DIR
+   // Resolve relative paths against Pulse directory
+   if (!dir.startsWith("/")) {
+-    return join(HOME, ".claude", "LIFEOS", "PULSE", dir)
++    return join(getClaudeDir(), "LIFEOS", "PULSE", dir)
+   }
+   return dir
+ }
+@@ -2562,7 +2562,7 @@ function readDirMdFiles(dir: string): { name: string, content: string, sections:
+ 
+ function handleUserIndexApi(filter: string | null): Response {
+   try {
+-    const LIFEOS_DIR = process.env.LIFEOS_DIR || join(homedir(), ".claude", "LIFEOS")
++    const LIFEOS_DIR = process.env.LIFEOS_DIR || join(getClaudeDir(), "LIFEOS")
+     const indexPath = join(LIFEOS_DIR, "PULSE", "state", "user-index.json")
+     const raw = Bun.file(indexPath)
+     if (!raw.size) {
+diff --git a/LIFEOS/PULSE/PULSE.toml b/LIFEOS/PULSE/PULSE.toml
+index e55b4c2..d1e6e2f 100644
+--- a/LIFEOS/PULSE/PULSE.toml
++++ b/LIFEOS/PULSE/PULSE.toml
+@@ -214,7 +214,7 @@ schedule = "0 3 * * *"
+ # timeout_ms is explicit because spawnScript's 60s default is far too short for
+ # a 20-session harvest plus a week of pattern synthesis.
+ type = "script"
+-command = "bun run ~/.claude/LIFEOS/TOOLS/SessionHarvester.ts --recent 20 && bun run ~/.claude/LIFEOS/TOOLS/LearningPatternSynthesis.ts --week"
++command = "bun run $LIFEOS_DIR/TOOLS/SessionHarvester.ts --recent 20 && bun run $LIFEOS_DIR/TOOLS/LearningPatternSynthesis.ts --week"
+ timeout_ms = 600000
+ output = "log"
+ enabled = true
+@@ -231,7 +231,7 @@ schedule = "45 3 * * *"
+ # section above it, which is why re-running finds nothing. Runs at :45 so it
+ # collects whatever memory-consolidation (0 3) just wrote.
+ type = "script"
+-command = "bun run ~/.claude/LIFEOS/TOOLS/ProposalGC.ts --auto"
++command = "bun run $LIFEOS_DIR/TOOLS/ProposalGC.ts --auto"
+ output = "log"
+ enabled = true
+ 
+diff --git a/LIFEOS/PULSE/Performance/cost-aggregator.ts b/LIFEOS/PULSE/Performance/cost-aggregator.ts
+index 8ef813a..7fa2aec 100755
+--- a/LIFEOS/PULSE/Performance/cost-aggregator.ts
++++ b/LIFEOS/PULSE/Performance/cost-aggregator.ts
+@@ -11,14 +11,15 @@
+  * Called by Pulse cron every 15 minutes or directly for initial scan.
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { join, basename, dirname } from "path"
+ import { existsSync, readFileSync, writeFileSync, appendFileSync, readdirSync, statSync, mkdirSync } from "fs"
+ import { homedir } from "node:os";
+ import { pricingFor, currentModel, type Pricing } from "../../TOOLS/models"
+ 
+ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
+-const LIFEOS_DIR = join(HOME, ".claude", "LIFEOS")
+-const PROJECTS_DIR = join(HOME, ".claude", "projects")
++const LIFEOS_DIR = join(getClaudeDir(), "LIFEOS")
++const PROJECTS_DIR = join(getClaudeDir(), "projects")
+ const OUTPUT_FILE = join(LIFEOS_DIR, "MEMORY", "OBSERVABILITY", "session-costs.jsonl")
+ const STATE_FILE = join(LIFEOS_DIR, "PULSE", "Performance", "aggregator-state.json")
+ 
+diff --git a/LIFEOS/PULSE/Performance/module.ts b/LIFEOS/PULSE/Performance/module.ts
+index a9ce90a..baea683 100644
+--- a/LIFEOS/PULSE/Performance/module.ts
++++ b/LIFEOS/PULSE/Performance/module.ts
+@@ -10,13 +10,14 @@
+  *   GET /api/performance/summary   — Combined overview (top-level stats)
+  */
+ 
++import { getClaudeDir, claudeDirFor } from "../../TOOLS/Paths"
+ import { join } from "path"
+ import { readJsonlCached, readJsonlSince } from "../lib/jsonl-window.ts"
+ import { existsSync, readFileSync } from "fs"
+ import { homedir } from "node:os";
+ 
+ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
+-const LIFEOS_DIR = join(HOME, ".claude", "LIFEOS")
++const LIFEOS_DIR = join(getClaudeDir(), "LIFEOS")
+ const MEMORY_DIR = join(LIFEOS_DIR, "MEMORY")
+ const SESSION_COSTS_PATH = join(MEMORY_DIR, "OBSERVABILITY", "session-costs.jsonl")
+ const TOOL_FAILURES_PATH = join(MEMORY_DIR, "OBSERVABILITY", "tool-failures.jsonl")
+@@ -279,7 +280,7 @@ async function handleAnthropicCostApi(): Promise<Response> {
+   const { readFileSync, existsSync } = await import("fs")
+   const { join } = await import("path")
+   const home = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
+-  const obsDir = join(home, ".claude", "LIFEOS", "MEMORY", "OBSERVABILITY")
++  const obsDir = join(claudeDirFor(process.env, home), "LIFEOS", "MEMORY", "OBSERVABILITY")
+   const ledgerPath = join(obsDir, "anthropic-cost.jsonl")
+   const sitesPath = join(obsDir, "anthropic-call-sites.json")
+ 
+diff --git a/LIFEOS/PULSE/Tools/ReleaseAudit.ts b/LIFEOS/PULSE/Tools/ReleaseAudit.ts
+index c2b18a2..2dee06e 100644
+--- a/LIFEOS/PULSE/Tools/ReleaseAudit.ts
++++ b/LIFEOS/PULSE/Tools/ReleaseAudit.ts
+@@ -1,4 +1,5 @@
+ #!/usr/bin/env bun
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { readdirSync, statSync, readFileSync, existsSync, openSync, readSync, closeSync } from "node:fs";
+ import { resolve, join, relative, extname } from "node:path";
+ import { homedir } from "node:os";
+@@ -58,8 +59,7 @@ function hasNulInFirst8KiB(file: string): boolean {
+ function loadProhibitedStrings(): string[] {
+   const candidates = [
+     process.env.LIFEOS_RELEASE_AUDIT_STRINGS,
+-    join(homedir(), ".config/LIFEOS/USER/CONFIG/release-audit-strings.json"),
+-    join(homedir(), ".claude/LIFEOS/USER/CONFIG/release-audit-strings.json"),
++    join(getClaudeDir(), "LIFEOS/USER/CONFIG/release-audit-strings.json"),
+   ].filter(Boolean) as string[];
+   for (const p of candidates) {
+     try {
+diff --git a/LIFEOS/PULSE/VoiceServer/voice.ts b/LIFEOS/PULSE/VoiceServer/voice.ts
+index 1fc9aa2..41c313f 100644
+--- a/LIFEOS/PULSE/VoiceServer/voice.ts
++++ b/LIFEOS/PULSE/VoiceServer/voice.ts
+@@ -20,6 +20,7 @@
+  * parent pulse.ts to call on matching routes.
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { spawn } from "child_process"
+ import { join } from "path"
+ import { existsSync, readFileSync, rmSync, writeFileSync } from "fs"
+@@ -131,7 +132,7 @@ const EMOJI_TO_EMOTION: Record<string, string> = {
+ // can't un-mute; live-read per call so toggles apply instantly. Toggled by
+ // the menu row and the Hammerspoon Ctrl+Cmd+M hotkey via /voice/mute.
+ 
+-const MUTE_STATE_PATH = join(HOME, ".claude", "LIFEOS", "MEMORY", "STATE", "voice-mute.json")
++const MUTE_STATE_PATH = join(getClaudeDir(), "LIFEOS", "MEMORY", "STATE", "voice-mute.json")
+ 
+ function isMuted(): boolean {
+   try {
+@@ -180,7 +181,7 @@ const pronunciations = (): Record<string, string> => principalPronunciations(pro
+ // ── Voice Config from settings.json ──
+ 
+ function loadVoiceConfigFromSettings(): LoadedVoiceConfig {
+-  const settingsPath = join(HOME, ".claude", "settings.json")
++  const settingsPath = join(getClaudeDir(), "settings.json")
+ 
+   try {
+     if (!existsSync(settingsPath)) {
+@@ -1017,7 +1018,7 @@ export async function handleVoiceRequest(req: Request): Promise<Response | null>
+       }
+       if (!voiceId) {
+         try {
+-          const settingsFile = join(HOME, ".claude", "settings.json")
++          const settingsFile = join(getClaudeDir(), "settings.json")
+           const settings = JSON.parse(readFileSync(settingsFile, "utf-8"))
+           const main = settings?.daidentity?.voices?.main
+           const vid = (main?.voiceId || main?.VOICE_ID || main?.voice_id) as string | undefined
+diff --git a/LIFEOS/PULSE/checks/airgradient-poll.ts b/LIFEOS/PULSE/checks/airgradient-poll.ts
+index a938c3a..5531c2a 100755
+--- a/LIFEOS/PULSE/checks/airgradient-poll.ts
++++ b/LIFEOS/PULSE/checks/airgradient-poll.ts
+@@ -15,12 +15,13 @@
+  * Output: NO_ACTION on success, or a one-line error message.
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { join } from "node:path"
+ import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync } from "node:fs"
+ import { homedir } from "node:os";
+ 
+ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
+-const CACHE_DIR = join(HOME, ".claude", "LIFEOS", "MEMORY", "_AIRGRADIENT")
++const CACHE_DIR = join(getClaudeDir(), "LIFEOS", "MEMORY", "_AIRGRADIENT")
+ const LATEST = join(CACHE_DIR, "latest.json")
+ const HISTORY = join(CACHE_DIR, "history.jsonl")
+ 
+@@ -29,7 +30,7 @@ const API_BASE = "https://api.airgradient.com/public/api/v1"
+ // Bun auto-loads .env from CWD only; Pulse cron runs from LIFEOS/PULSE/, so the
+ // symlink at ~/.claude/.env isn't picked up. Read it directly if env is empty.
+ function loadTokenFromDotenv(): string | null {
+-  const envPath = join(HOME, ".claude", ".env")
++  const envPath = join(getClaudeDir(), ".env")
+   if (!existsSync(envPath)) return null
+   try {
+     const raw = readFileSync(envPath, "utf8")
+diff --git a/LIFEOS/PULSE/checks/calendar.ts b/LIFEOS/PULSE/checks/calendar.ts
+index a98fa8d..b1cfd66 100644
+--- a/LIFEOS/PULSE/checks/calendar.ts
++++ b/LIFEOS/PULSE/checks/calendar.ts
+@@ -8,6 +8,7 @@
+  * Output: spoken notification or NO_EVENTS
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { readFileSync } from "fs"
+ import { join } from "path"
+ import { homedir } from "node:os";
+@@ -18,7 +19,7 @@ const LOOKAHEAD_MS = 30 * 60 * 1000
+ 
+ function loadEnv(): Record<string, string> {
+   try {
+-    const content = readFileSync(join(HOME, ".claude", ".env"), "utf-8")
++    const content = readFileSync(join(getClaudeDir(), ".env"), "utf-8")
+     // public issue #2100, @bowlax: use unified parseEnv to handle CRLF and export prefix
+     return parseEnv(content)
+   } catch {}
+diff --git a/LIFEOS/PULSE/checks/github-work.ts b/LIFEOS/PULSE/checks/github-work.ts
+index 1d57174..9504e30 100755
+--- a/LIFEOS/PULSE/checks/github-work.ts
++++ b/LIFEOS/PULSE/checks/github-work.ts
+@@ -8,6 +8,7 @@
+  * Output: summary of claimed work or NO_ACTION
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { join } from "path"
+ import { readFileSync } from "fs"
+ import { parse } from "smol-toml"
+@@ -15,7 +16,7 @@ import { SignJWT, importPKCS8 } from "jose"
+ import { homedir } from "node:os";
+ 
+ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
+-const PULSE_DIR = join(HOME, ".claude", "LIFEOS", "PULSE")
++const PULSE_DIR = join(getClaudeDir(), "LIFEOS", "PULSE")
+ const STATE_FILE = join(PULSE_DIR, "state", "work-token.json")
+ 
+ // ── Worker Config (from PULSE.toml [worker] section) ──
+diff --git a/LIFEOS/PULSE/checks/github.ts b/LIFEOS/PULSE/checks/github.ts
+index 7e9fdab..285c335 100755
+--- a/LIFEOS/PULSE/checks/github.ts
++++ b/LIFEOS/PULSE/checks/github.ts
+@@ -8,13 +8,14 @@
+  * Output: summary of new activity or NO_ACTION
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+ import { dirname, join } from "path"
+ import { homedir } from "node:os";
+ 
+ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
+-const LEGACY_STATE_FILE = join(HOME, ".claude", "LIFEOS", "PULSE", "state", "github-seen.json")
+-const STATE_FILE = join(HOME, ".claude", "LIFEOS", "PULSE", "state", "github-seen.jsonl")
++const LEGACY_STATE_FILE = join(getClaudeDir(), "LIFEOS", "PULSE", "state", "github-seen.json")
++const STATE_FILE = join(getClaudeDir(), "LIFEOS", "PULSE", "state", "github-seen.jsonl")
+ // Repos to monitor for new issues / activity. Override via LIFEOS_PULSE_REPOS
+ // env var (comma-separated "owner/name" pairs). Empty default keeps fresh
+ // installs from polling repos the user hasn't opted into.
+diff --git a/LIFEOS/PULSE/checks/house-poll.ts b/LIFEOS/PULSE/checks/house-poll.ts
+index b73333d..99f8394 100644
+--- a/LIFEOS/PULSE/checks/house-poll.ts
++++ b/LIFEOS/PULSE/checks/house-poll.ts
+@@ -1,4 +1,5 @@
+ #!/usr/bin/env bun
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { PRIVATE_SKILL_NAMES } from "../../TOOLS/CodeDataBoundary.ts";
+ /**
+  * House Poller — Script-type job
+@@ -26,8 +27,8 @@ import { readHouseDevices } from "../lib/house-devices";
+ import { invariant } from "../../TOOLS/Invariant";
+ 
+ const HOME = process.env.HOME ?? homedir();
+-const SKILL = join(HOME, `.claude/skills/${PRIVATE_SKILL_NAMES.home}`);
+-const CACHE_DIR = join(HOME, ".claude/LIFEOS/MEMORY/_HOUSE");
++const SKILL = join(getClaudeDir(), `skills/${PRIVATE_SKILL_NAMES.home}`);
++const CACHE_DIR = join(getClaudeDir(), "LIFEOS/MEMORY/_HOUSE");
+ const LATEST = join(CACHE_DIR, "latest.json");
+ 
+ /** Run a device CLI and parse its JSON stdout; returns null on any failure. */
+diff --git a/LIFEOS/PULSE/checks/poller-meta-monitor.ts b/LIFEOS/PULSE/checks/poller-meta-monitor.ts
+index 668c6b5..e42edb8 100755
+--- a/LIFEOS/PULSE/checks/poller-meta-monitor.ts
++++ b/LIFEOS/PULSE/checks/poller-meta-monitor.ts
+@@ -22,6 +22,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
+  * Runs via PULSE.toml as a script-type job every 4 hours.
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { readFileSync, existsSync } from "fs";
+ import { join } from "path";
+ import { homedir } from "node:os";
+@@ -34,7 +35,7 @@ for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
+ 
+ 
+ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
+-const LIFEOS_DIR = process.env.LIFEOS_DIR || join(HOME, ".claude", "LIFEOS");
++const LIFEOS_DIR = process.env.LIFEOS_DIR || join(getClaudeDir(), "LIFEOS");
+ const PULSE_STATE = join(LIFEOS_DIR, "PULSE", "state", "state.json");
+ const PULSE_TOML = join(LIFEOS_DIR, "PULSE", "PULSE.toml");
+ 
+diff --git a/LIFEOS/PULSE/com.lifeos.pulse.plist b/LIFEOS/PULSE/com.lifeos.pulse.plist
+index eb2c21e..9fbcbec 100644
+--- a/LIFEOS/PULSE/com.lifeos.pulse.plist
++++ b/LIFEOS/PULSE/com.lifeos.pulse.plist
+@@ -12,7 +12,7 @@
+         <string>pulse.ts</string>
+     </array>
+     <key>WorkingDirectory</key>
+-    <string>__HOME__/.claude/LIFEOS/PULSE</string>
++    <string>__CLAUDE_DIR__/LIFEOS/PULSE</string>
+     <key>EnvironmentVariables</key>
+     <dict>
+         <key>HOME</key>
+@@ -25,9 +25,9 @@
+     <key>KeepAlive</key>
+     <true/>
+     <key>StandardOutPath</key>
+-    <string>__HOME__/.claude/LIFEOS/PULSE/logs/pulse-stdout.log</string>
++    <string>__CLAUDE_DIR__/LIFEOS/PULSE/logs/pulse-stdout.log</string>
+     <key>StandardErrorPath</key>
+-    <string>__HOME__/.claude/LIFEOS/PULSE/logs/pulse-stderr.log</string>
++    <string>__CLAUDE_DIR__/LIFEOS/PULSE/logs/pulse-stderr.log</string>
+     <key>ThrottleInterval</key>
+     <integer>30</integer>
+ </dict>
+diff --git a/LIFEOS/PULSE/lib.ts b/LIFEOS/PULSE/lib.ts
+index 3477efe..69230b9 100644
+--- a/LIFEOS/PULSE/lib.ts
++++ b/LIFEOS/PULSE/lib.ts
+@@ -5,6 +5,7 @@
+  * Extracted from Monitor's proven code, stripped to essentials.
+  */
+ 
++import { getClaudeDir, getLifeosDir } from "../TOOLS/Paths"
+ import { parse } from "smol-toml"
+ import { join } from "path"
+ import { existsSync } from "fs"
+@@ -75,9 +76,10 @@ export interface DaemonConfig {
+ // written here is automatically stripped from shadow releases. That's the
+ // structural privacy lever — no separate scrub policy needed.
+ 
+-export const USER_CRON_PATH = join(
+-  homedir(),
+-  ".claude", "LIFEOS", "USER", "CONFIG", "PULSE.user.toml",
++// PULSE.toml job commands name $LIFEOS_DIR; set it before any config is parsed.
++process.env.LIFEOS_DIR ||= getLifeosDir()
++
++export const USER_CRON_PATH = join(getClaudeDir(), "LIFEOS", "USER", "CONFIG", "PULSE.user.toml",
+ )
+ 
+ export interface JobState {
+@@ -615,7 +617,7 @@ export async function spawnScript(command: string, timeoutMs = 60_000): Promise<
+   const proc = Bun.spawn([BASH_PATH, "-c", command], {
+     stdout: "pipe",
+     stderr: "pipe",
+-    cwd: join(homedir(), ".claude", "LIFEOS", "PULSE"),
++    cwd: join(getClaudeDir(), "LIFEOS", "PULSE"),
+     env: { ...process.env },
+   })
+ 
+diff --git a/LIFEOS/PULSE/lib/lifeos-context.ts b/LIFEOS/PULSE/lib/lifeos-context.ts
+index 1dc9b24..367df0d 100644
+--- a/LIFEOS/PULSE/lib/lifeos-context.ts
++++ b/LIFEOS/PULSE/lib/lifeos-context.ts
+@@ -8,6 +8,7 @@
+  * remote channel import it from here.
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { principalTimezone } from "../../TOOLS/lib/Timezone"
+ import { join } from "path"
+ import { readFile } from "fs/promises"
+@@ -17,7 +18,7 @@ import { getRelevantContext } from "../../TOOLS/MemoryRetriever"
+ import { homedir } from "node:os";
+ 
+ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
+-const LIFEOS_DIR = join(HOME, ".claude", "LIFEOS")
++const LIFEOS_DIR = join(getClaudeDir(), "LIFEOS")
+ 
+ // Ceiling on the per-turn LifeOS memory injection — fits DA + PRINCIPAL
+ // identity + TELOS + active sessions + the two _MEMORY.md hot-layer files
+diff --git a/LIFEOS/PULSE/lib/memory-proposals.ts b/LIFEOS/PULSE/lib/memory-proposals.ts
+index 1745e58..c83a531 100644
+--- a/LIFEOS/PULSE/lib/memory-proposals.ts
++++ b/LIFEOS/PULSE/lib/memory-proposals.ts
+@@ -18,6 +18,7 @@
+  * (public issues #1804, #1805, @catchingknives)
+  */
+ 
++import { getClaudeDir, claudeDirFor } from "../../TOOLS/Paths"
+ import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+ import { createHash } from "node:crypto";
+ import { homedir } from "node:os";
+@@ -31,7 +32,7 @@ import {
+ import { assertInsideUserData } from "../../TOOLS/lib/ForeignDataCheck";
+ 
+ const HOME = process.env.HOME ?? homedir();
+-const OBS_DIR = join(HOME, ".claude", "LIFEOS", "MEMORY", "OBSERVABILITY");
++const OBS_DIR = join(getClaudeDir(), "LIFEOS", "MEMORY", "OBSERVABILITY");
+ const PROPOSAL_REPLIES_LOG_PATH = join(OBS_DIR, "proposal-replies.jsonl");
+ const IDENTITY_PROPOSALS_LOG_PATH = join(OBS_DIR, "identity-proposals.jsonl");
+ 
+@@ -173,7 +174,7 @@ export function logProposalReply(event: Record<string, unknown>, path: string =
+ }
+ 
+ export function formatProposalMessage(p: ProposalRow, home: string = HOME): string {
+-  const fileLabel = p.target_file.replace(`${home}/.claude/`, "");
++  const fileLabel = p.target_file.replace(`${claudeDirFor(process.env, home)}/`, "");
+   const conf = p.confidence.toFixed(2);
+   const obs = p.observed_across_sessions ?? 1;
+   // P1 2026-05-25: prepend subtype badge so the principal sees at a glance
+@@ -240,7 +241,7 @@ export function applyProposalEdit(
+   // from LIFEOS/PULSE, so a bare relative path resolved to a nonexistent nested path and every
+   // apply failed with "target file missing" even though the file was present (public PR #1507,
+   // credit @anikinsasha).
+-  const resolved = isAbsolute(targetFile) ? targetFile : join(HOME, ".claude", targetFile);
++  const resolved = isAbsolute(targetFile) ? targetFile : join(getClaudeDir(), targetFile);
+   if (!existsSync(resolved)) return { ok: false, reason: `target file missing: ${targetFile}` };
+   // Boundary (2026-08-11 incident class): a proposal edit is personal content —
+   // its target must physically resolve into the USER_DATA repo. pinProposalTargetFile
+diff --git a/LIFEOS/PULSE/manage.sh b/LIFEOS/PULSE/manage.sh
+index d78264a..69f8098 100755
+--- a/LIFEOS/PULSE/manage.sh
++++ b/LIFEOS/PULSE/manage.sh
+@@ -2,7 +2,9 @@
+ # LifeOS Pulse — Process Management
+ # Usage: manage.sh {start|stop|restart|status|install|uninstall}
+ 
+-PULSE_DIR="$HOME/.claude/LIFEOS/PULSE"
++# The install is whichever config root this script sits in (~/.claude by default).
++PULSE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++CLAUDE_DIR="$(dirname "$(dirname "$PULSE_DIR")")"
+ PLIST_NAME="com.lifeos.pulse"
+ PLIST_SRC="$PULSE_DIR/$PLIST_NAME.plist"
+ PLIST_DST="$HOME/Library/LaunchAgents/$PLIST_NAME.plist"
+@@ -28,6 +30,22 @@ else
+   BUN_PATH="$(command -v bun || echo "$HOME/.bun/bin/bun")"
+ fi
+ 
++# launchd reads neither the shell nor settings.json, so a relocated install has to
++# be named in the job itself. A default ~/.claude install gets no extra variables.
++render_plist() {
++  sed -e "s|__CLAUDE_DIR__|$CLAUDE_DIR|g" -e "s|__HOME__|$HOME|g" -e "s|__BUN_PATH__|$BUN_PATH|g" "$PLIST_SRC" > "$PLIST_DST"
++  [ "$CLAUDE_DIR" = "$HOME/.claude" ] && return 0
++  local config_dir="${LIFEOS_CONFIG_DIR:-}"
++  if [ -z "$config_dir" ]; then
++    config_dir="$("$BUN_PATH" -e 'const f = Bun.file(process.argv[1]); if (await f.exists()) process.stdout.write((await f.json()).env?.LIFEOS_CONFIG_DIR ?? "")' "$CLAUDE_DIR/settings.json")"
++  fi
++  plutil -insert EnvironmentVariables.CLAUDE_CONFIG_DIR -string "$CLAUDE_DIR" "$PLIST_DST"
++  plutil -insert EnvironmentVariables.LIFEOS_DIR -string "$CLAUDE_DIR/LIFEOS" "$PLIST_DST"
++  if [ -n "$config_dir" ]; then
++    plutil -insert EnvironmentVariables.LIFEOS_CONFIG_DIR -string "$config_dir" "$PLIST_DST"
++  fi
++}
++
+ # OS detection — Linux uses systemd --user, macOS uses launchctl.
+ OS=$(uname -s)
+ SERVICE_SRC="$PULSE_DIR/$PLIST_NAME.service"
+@@ -44,7 +62,7 @@ case "$1" in
+         mkdir -p "$(dirname "$PLIST_DST")"
+         # Substitute __HOME__ + __BUN_PATH__ placeholders (public template);
+         # no-op on plists that already have literal paths.
+-        sed -e "s|__HOME__|$HOME|g" -e "s|__BUN_PATH__|$BUN_PATH|g" "$PLIST_SRC" > "$PLIST_DST"
++        render_plist
+       fi
+       launchctl load "$PLIST_DST" 2>/dev/null
+       # `launchctl load` is a silent no-op when the agent is still registered
+@@ -146,7 +164,7 @@ case "$1" in
+       # Substitute __HOME__ + __BUN_PATH__ placeholders (public template);
+       # no-op on plists that already have literal paths.
+       mkdir -p "$(dirname "$PLIST_DST")"
+-      sed -e "s|__HOME__|$HOME|g" -e "s|__BUN_PATH__|$BUN_PATH|g" "$PLIST_SRC" > "$PLIST_DST"
++      render_plist
+       # A failed load must not fall through to the port poll below: it reported
+       # "did not bind" and pointed at a stderr log that never existed
+       # (public issue #2256, @coygeek). Legacy `launchctl load` exits 0 on failure
+diff --git a/LIFEOS/PULSE/modules/algorithm-tab.ts b/LIFEOS/PULSE/modules/algorithm-tab.ts
+index ac8a63b..fcb474e 100644
+--- a/LIFEOS/PULSE/modules/algorithm-tab.ts
++++ b/LIFEOS/PULSE/modules/algorithm-tab.ts
+@@ -35,13 +35,14 @@
+  * interpolation). Tagged doctrine versions are immutable by construction: the
+  * writer refuses to overwrite an existing v*.md.
+  */
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { createHash } from "node:crypto";
+ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+ import { homedir } from "node:os";
+ import { join } from "node:path";
+ 
+ const MODULE_NAME = "algorithm-tab";
+-const HOME = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
++const HOME = process.env.CLAUDE_CONFIG_DIR || join(getClaudeDir());
+ const LIFEOS_DIR = join(HOME, "LIFEOS");
+ const ALGO_DIR = join(LIFEOS_DIR, "ALGORITHM");
+ const STATE_PATH = join(LIFEOS_DIR, "MEMORY", "STATE", "algorithm-tab-summary.json");
+diff --git a/LIFEOS/PULSE/modules/assets.ts b/LIFEOS/PULSE/modules/assets.ts
+index 1de6b0b..e5880e7 100644
+--- a/LIFEOS/PULSE/modules/assets.ts
++++ b/LIFEOS/PULSE/modules/assets.ts
+@@ -1,3 +1,4 @@
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { PRIVATE_SKILL_NAMES } from "../../TOOLS/CodeDataBoundary.ts";
+ /**
+  * Assets Pulse module — read-only unified inventory surface over the user's existing
+@@ -21,7 +22,7 @@ import { homedir } from "node:os";
+ import { join } from "node:path";
+ 
+ const MODULE_NAME = "assets";
+-const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
++const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(getClaudeDir());
+ const GEAR_PATH = join(CLAUDE_DIR, "LIFEOS", "USER", "GEAR.md");
+ const NETWORK_DIR = join(CLAUDE_DIR, "LIFEOS", "MEMORY", PRIVATE_SKILL_NAMES.network);
+ const NETWORK_ASSETS_JSON = join(NETWORK_DIR, "assets.json");
+diff --git a/LIFEOS/PULSE/modules/atlas.ts b/LIFEOS/PULSE/modules/atlas.ts
+index 8c207f4..071e43e 100644
+--- a/LIFEOS/PULSE/modules/atlas.ts
++++ b/LIFEOS/PULSE/modules/atlas.ts
+@@ -12,13 +12,14 @@
+  * keyed by a metric content hash, regenerated when the graph changes (mirrors
+  * the algorithm-tab summary pattern). No secrets in this module or its payloads.
+  */
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { createHash } from "node:crypto";
+ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+ import { homedir } from "node:os";
+ import { join } from "node:path";
+ 
+ const MODULE_NAME = "atlas";
+-const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
++const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(getClaudeDir());
+ const LIFEOS_DIR = join(CLAUDE_DIR, "LIFEOS");
+ const ATLAS_CLI = join(LIFEOS_DIR, "ATLAS", "Atlas.ts");
+ const INFERENCE = join(LIFEOS_DIR, "TOOLS", "Inference.ts");
+diff --git a/LIFEOS/PULSE/modules/books.ts b/LIFEOS/PULSE/modules/books.ts
+index ecb51e7..e7c58b1 100644
+--- a/LIFEOS/PULSE/modules/books.ts
++++ b/LIFEOS/PULSE/modules/books.ts
+@@ -5,12 +5,13 @@
+  *
+  * Route: GET /api/books → { count, lastUpdated, groups: [{ category, books:[…] }] }
+  */
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { existsSync, readFileSync } from "node:fs";
+ import { homedir } from "node:os";
+ import { join } from "node:path";
+ 
+ const MODULE_NAME = "books";
+-const USER_DIR = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "LIFEOS", "USER");
++const USER_DIR = join(process.env.CLAUDE_CONFIG_DIR || join(getClaudeDir()), "LIFEOS", "USER");
+ // USER/BOOKS.md is the pseudo-YAML store; the install scaffold ships only
+ // USER/TELOS/BOOKS.md, so that is the fallback. (public issue #1960, @hjbrandt)
+ const BOOKS_PATHS = [join(USER_DIR, "BOOKS.md"), join(USER_DIR, "TELOS", "BOOKS.md")];
+diff --git a/LIFEOS/PULSE/modules/bunker.ts b/LIFEOS/PULSE/modules/bunker.ts
+index 20de29f..97068cb 100644
+--- a/LIFEOS/PULSE/modules/bunker.ts
++++ b/LIFEOS/PULSE/modules/bunker.ts
+@@ -14,6 +14,7 @@
+  *   POST /api/bunker/refresh  → re-read the snapshot file now
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { join } from "path";
+ import { existsSync, readFileSync, readdirSync } from "fs";
+ import { homedir } from "node:os";
+@@ -23,7 +24,7 @@ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
+ const MODULE = "bunker";
+ // Bunker CODE folded under Pulse (data/code separation); DATA (shots) lives in
+ // the USER config tree, so shot images are read from there, never from BUNKER_DIR.
+-const BUNKER_DIR = process.env.BUNKER_DIR || join(HOME, ".claude", "LIFEOS", "PULSE", "Bunker");
++const BUNKER_DIR = process.env.BUNKER_DIR || join(getClaudeDir(), "LIFEOS", "PULSE", "Bunker");
+ const BUNKER_BIN = join(BUNKER_DIR, "bin", "bunker.ts");
+ const BUNKER_SHOTS_DIR = join(HOME, ".config", "LIFEOS", "USER", "PULSE", "Bunker", "shots");
+ const CODESWEEP_DIR = join(HOME, ".config", "LIFEOS", "USER", "PULSE", "Bunker", "codesweep");
+@@ -325,7 +326,7 @@ function cfCreds(): { acct: string; token: string } | null {
+   let token = process.env.CLOUDFLARE_API_TOKEN;
+   if (!acct || !token) {
+     try {
+-      const env = readFileSync(join(HOME, ".claude", ".env"), "utf8");
++      const env = readFileSync(join(getClaudeDir(), ".env"), "utf8");
+       acct ||= env.match(/^CLOUDFLARE_ACCOUNT_ID=["']?([^"'\n]+)/m)?.[1];
+       token ||= env.match(/^CLOUDFLARE_API_TOKEN=["']?([^"'\n]+)/m)?.[1];
+     } catch { /* no env file */ }
+diff --git a/LIFEOS/PULSE/modules/content.ts b/LIFEOS/PULSE/modules/content.ts
+index d7ddcdc..a8177b0 100644
+--- a/LIFEOS/PULSE/modules/content.ts
++++ b/LIFEOS/PULSE/modules/content.ts
+@@ -20,6 +20,7 @@
+  *                                 inbox/prep only (409 once produce starts).
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { existsSync, mkdirSync, renameSync, rmSync, watch } from "fs";
+ import { basename, dirname, join } from "path";
+ import { homedir } from "os";
+@@ -163,7 +164,7 @@ function deleteItem(id: string): Response {
+ 
+   // 3. Artifacts (audio, transcript, derivatives).
+   const artifacts = join(
+-    process.env.LIFEOS_DIR || join(homedir(), ".claude", "LIFEOS"),
++    process.env.LIFEOS_DIR || join(getClaudeDir(), "LIFEOS"),
+     "MEMORY", "STATE", "content-pipeline", "artifacts", id,
+   );
+   try {
+diff --git a/LIFEOS/PULSE/modules/doctor.ts b/LIFEOS/PULSE/modules/doctor.ts
+index ec37e47..7043787 100644
+--- a/LIFEOS/PULSE/modules/doctor.ts
++++ b/LIFEOS/PULSE/modules/doctor.ts
+@@ -10,12 +10,13 @@
+  *
+  * Route: GET /api/doctor → { manifest, heartbeat, reconcile }
+  */
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { existsSync, readFileSync } from "node:fs";
+ import { homedir } from "node:os";
+ import { join } from "node:path";
+ 
+ const MODULE_NAME = "doctor";
+-const CONFIG_ROOT = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
++const CONFIG_ROOT = process.env.CLAUDE_CONFIG_DIR || join(getClaudeDir());
+ const LIFEOS_DIR = join(CONFIG_ROOT, "LIFEOS");
+ const STATE_DIR = join(LIFEOS_DIR, "MEMORY", "STATE");
+ const MANIFEST_PATH = join(STATE_DIR, "capabilities.json");
+diff --git a/LIFEOS/PULSE/modules/evals.ts b/LIFEOS/PULSE/modules/evals.ts
+index e4c0f30..f64d2e9 100644
+--- a/LIFEOS/PULSE/modules/evals.ts
++++ b/LIFEOS/PULSE/modules/evals.ts
+@@ -15,12 +15,13 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
+  * Route: GET /api/evals → { suites: [...], ts }
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { existsSync, readdirSync, readFileSync, statSync } from "fs";
+ import { join } from "path";
+ import { homedir } from "node:os";
+ 
+ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
+-const LIFEOS_DIR = process.env.LIFEOS_DIR || join(HOME, ".claude", "LIFEOS");
++const LIFEOS_DIR = process.env.LIFEOS_DIR || join(getClaudeDir(), "LIFEOS");
+ const RESULTS_DIR = join(LIFEOS_DIR, "MEMORY", "STATE", "Evals-Results");
+ 
+ interface SuiteStatus {
+diff --git a/LIFEOS/PULSE/modules/gptlive.ts b/LIFEOS/PULSE/modules/gptlive.ts
+index 6e7456d..1ce170b 100644
+--- a/LIFEOS/PULSE/modules/gptlive.ts
++++ b/LIFEOS/PULSE/modules/gptlive.ts
+@@ -37,6 +37,7 @@
+ // must also say the call is transcribed (principal decision, 2026-10-21; California
+ // is an all-party-consent state). The same greeting check refuses a call spec
+ // whose disclosureLine does not say so. Audio is never recorded here.
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { createHmac, timingSafeEqual, randomBytes } from "node:crypto"
+ import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
+ import { homedir } from "node:os"
+@@ -48,7 +49,7 @@ import { getDAName, getPrincipalName } from "../../../hooks/lib/identity"
+ import { redactSecrets } from "./callredact"
+ 
+ const HOME = homedir()
+-const CWD = process.env.CLAUDE_CONFIG_DIR ?? join(HOME, ".claude")
++const CWD = process.env.CLAUDE_CONFIG_DIR ?? join(getClaudeDir())
+ const WORK_ROOT = join(CWD, "LIFEOS", "MEMORY", "WORK")
+ const ROUTE_PREFIX = "/api/voicellm/live"
+ export const MEDIA_PATH = `${ROUTE_PREFIX}/media`
+diff --git a/LIFEOS/PULSE/modules/hermes.ts b/LIFEOS/PULSE/modules/hermes.ts
+index dcf4814..b71083e 100644
+--- a/LIFEOS/PULSE/modules/hermes.ts
++++ b/LIFEOS/PULSE/modules/hermes.ts
+@@ -35,6 +35,7 @@
+  * same rule the guard plugin enforces on the sidecar itself — a dashboard is not
+  * an exemption.
+  */
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { spawn } from "node:child_process";
+ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+ import { homedir } from "node:os";
+@@ -44,7 +45,7 @@ import { analyzeGuardLog } from "../../HERMES/LogAnalysis.ts";
+ import { assertClean, scrubPaths } from "../../HERMES/RenderSoul.ts";
+ 
+ const MODULE_NAME = "hermes";
+-const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
++const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(getClaudeDir());
+ const LIFEOS_DIR = join(CLAUDE_DIR, "LIFEOS");
+ const USER_DIR = join(LIFEOS_DIR, "USER");
+ const HERMES_DIR = join(LIFEOS_DIR, "HERMES");
+diff --git a/LIFEOS/PULSE/modules/hypotheses.ts b/LIFEOS/PULSE/modules/hypotheses.ts
+index ee751f3..58050a3 100644
+--- a/LIFEOS/PULSE/modules/hypotheses.ts
++++ b/LIFEOS/PULSE/modules/hypotheses.ts
+@@ -30,6 +30,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
+  *   POST /api/hypotheses/:slug/reject   → { ok, slug }
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { existsSync, readFileSync, readdirSync, writeFileSync, unlinkSync, mkdirSync } from "fs";
+ import { join } from "path";
+ import { homedir } from "node:os";
+@@ -42,7 +43,7 @@ for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
+ 
+ 
+ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
+-const LIFEOS_DIR = process.env.LIFEOS_DIR || join(HOME, ".claude", "LIFEOS");
++const LIFEOS_DIR = process.env.LIFEOS_DIR || join(getClaudeDir(), "LIFEOS");
+ const FRAMES_DIR = join(LIFEOS_DIR, "MEMORY", "WISDOM", "FRAMES");
+ const HYPOTHESES_DIR = join(FRAMES_DIR, "_hypotheses");
+ const ARCHIVE_DIR = join(HYPOTHESES_DIR, "_archive");
+diff --git a/LIFEOS/PULSE/modules/ledger.ts b/LIFEOS/PULSE/modules/ledger.ts
+index c8764b9..4e56e36 100644
+--- a/LIFEOS/PULSE/modules/ledger.ts
++++ b/LIFEOS/PULSE/modules/ledger.ts
+@@ -13,11 +13,12 @@
+  * Canonical doc: LIFEOS/DOCUMENTATION/Ledger/LedgerSystem.md. Nothing
+  * principal-specific lives here; all paths resolve under the install home.
+  */
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { existsSync, readFileSync } from "node:fs";
+ import { homedir } from "node:os";
+ import { join } from "node:path";
+ 
+-const HOME = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
++const HOME = process.env.CLAUDE_CONFIG_DIR || join(getClaudeDir());
+ const LIFEOS_DIR = join(HOME, "LIFEOS");
+ const SYSTEMUPDATES = join(LIFEOS_DIR, "MEMORY", "SYSTEMUPDATES");
+ const STATE_DIR = join(LIFEOS_DIR, "MEMORY", "STATE");
+diff --git a/LIFEOS/PULSE/modules/local-intelligence.ts b/LIFEOS/PULSE/modules/local-intelligence.ts
+index 337c1dc..54b9414 100644
+--- a/LIFEOS/PULSE/modules/local-intelligence.ts
++++ b/LIFEOS/PULSE/modules/local-intelligence.ts
+@@ -14,6 +14,7 @@
+  * reads the resulting JSON for serves.
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { spawn } from "node:child_process"
+ import { readFile, readdir, mkdir, writeFile, stat } from "node:fs/promises"
+ import { join } from "node:path"
+@@ -27,13 +28,13 @@ const MODULE_NAME = "local-intelligence"
+ 
+ // Primary path: user-scoped customizations directory (OPERATIONAL_PREFERENCES § Model selection).
+ // Fallback path: legacy MEMORY/DATA path (used when customizations file absent).
+-const CUSTOMIZATIONS_DIR = join(HOME, ".claude", "LIFEOS", "USER", "CUSTOMIZATIONS", "SKILLS", PRIVATE_SKILL_NAMES.localintelligence)
+-const LEGACY_DATA_DIR = join(HOME, ".claude", "LIFEOS", "MEMORY", "DATA", "LocalIntelligence")
++const CUSTOMIZATIONS_DIR = join(getClaudeDir(), "LIFEOS", "USER", "CUSTOMIZATIONS", "SKILLS", PRIVATE_SKILL_NAMES.localintelligence)
++const LEGACY_DATA_DIR = join(getClaudeDir(), "LIFEOS", "MEMORY", "DATA", "LocalIntelligence")
+ const LATEST_PATH = join(CUSTOMIZATIONS_DIR, "latest.json")
+ const LEGACY_LATEST_PATH = join(LEGACY_DATA_DIR, "latest.json")
+ const DATA_DIR = CUSTOMIZATIONS_DIR  // alias for existing references in this file
+ const RUNS_DIR = join(CUSTOMIZATIONS_DIR, "runs")
+-const REFRESH_SCRIPT = join(HOME, ".claude", "skills", PRIVATE_SKILL_NAMES.localintelligence, "Tools", "Refresh.ts")
++const REFRESH_SCRIPT = join(getClaudeDir(), "skills", PRIVATE_SKILL_NAMES.localintelligence, "Tools", "Refresh.ts")
+ 
+ async function readLatest(): Promise<string | null> {
+   try { return await readFile(LATEST_PATH, "utf8") } catch {}
+diff --git a/LIFEOS/PULSE/modules/memory.ts b/LIFEOS/PULSE/modules/memory.ts
+index 7a88649..9425099 100644
+--- a/LIFEOS/PULSE/modules/memory.ts
++++ b/LIFEOS/PULSE/modules/memory.ts
+@@ -21,6 +21,7 @@
+  * reviewer, never touches identity files. Observation only.
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import {
+   existsSync,
+   readFileSync,
+@@ -34,7 +35,7 @@ import { isTerminalStatus } from "../lib/memory-proposals";
+ import { homedir } from "node:os";
+ 
+ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
+-const CLAUDE = join(HOME, ".claude");
++const CLAUDE = join(getClaudeDir());
+ const OBS_DIR = join(CLAUDE, "LIFEOS/MEMORY/OBSERVABILITY");
+ 
+ const REVIEW_STATE = join(OBS_DIR, "review-state.json");
+diff --git a/LIFEOS/PULSE/modules/menubar.ts b/LIFEOS/PULSE/modules/menubar.ts
+index f0ed682..66cf36b 100644
+--- a/LIFEOS/PULSE/modules/menubar.ts
++++ b/LIFEOS/PULSE/modules/menubar.ts
+@@ -14,6 +14,7 @@
+  *
+  * Read-only. No capture, no mutation. Register in pulse.ts like the conduit module.
+  */
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { existsSync, readFileSync, statSync } from "node:fs"
+ import { homedir } from "node:os"
+ import { join } from "node:path"
+@@ -23,7 +24,7 @@ import { workflowsConfigPath } from "../../TOOLS/WorkflowsConfig"
+ const MODULE_NAME = "menubar"
+ const state = { running: false, startedAt: null as Date | null }
+ 
+-const CLAUDE = join(homedir(), ".claude")
++const CLAUDE = join(getClaudeDir())
+ const LIFEOS = join(CLAUDE, "LIFEOS")
+ const OBS = join(LIFEOS, "MEMORY", "OBSERVABILITY")
+ const STATE_DIR = join(LIFEOS, "PULSE", "state")
+diff --git a/LIFEOS/PULSE/modules/prioritize.ts b/LIFEOS/PULSE/modules/prioritize.ts
+index 1815244..b034164 100644
+--- a/LIFEOS/PULSE/modules/prioritize.ts
++++ b/LIFEOS/PULSE/modules/prioritize.ts
+@@ -1,3 +1,4 @@
++import { claudeDirFor } from "../../TOOLS/Paths"
+ import { PRIVATE_SKILL_NAMES } from "../../TOOLS/CodeDataBoundary.ts";
+ /**
+  * Prioritize Pulse module — recommendations service for work prioritization.
+@@ -62,7 +63,7 @@ function getDataDir(): string {
+     return process.env.LIFEOS_PRIORITIZE_DIR;
+   }
+   const home = process.env.HOME || process.env.USERPROFILE || homedir();
+-  return join(home, ".claude", "LIFEOS", "MEMORY", "STATE", "prioritize");
++  return join(claudeDirFor(process.env, home), "LIFEOS", "MEMORY", "STATE", "prioritize");
+ }
+ 
+ function readJson<T>(path: string): T | null {
+@@ -166,9 +167,7 @@ async function handleUndismiss(req: Request): Promise<Response> {
+ 
+ async function handleRun(): Promise<Response> {
+   const home = process.env.HOME || process.env.USERPROFILE || homedir();
+-  const toolPath = join(
+-    home,
+-    ".claude",
++  const toolPath = join(claudeDirFor(process.env, home),
+     "skills",
+     PRIVATE_SKILL_NAMES.prioritize,
+     "Tools",
+diff --git a/LIFEOS/PULSE/modules/projects.ts b/LIFEOS/PULSE/modules/projects.ts
+index 5c7bd41..22a5b58 100644
+--- a/LIFEOS/PULSE/modules/projects.ts
++++ b/LIFEOS/PULSE/modules/projects.ts
+@@ -11,13 +11,14 @@
+  * Data/code separation: no project name, path, URL, or stack is hardcoded here.
+  * Every field is derived from the markdown at request time.
+  */
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { existsSync, readFileSync } from "node:fs";
+ import { homedir } from "node:os";
+ import { join } from "node:path";
+ import { conform } from "../../TOOLS/lib/IsaTemplate";
+ 
+ const MODULE_NAME = "projects";
+-const USER_DIR = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "LIFEOS", "USER");
++const USER_DIR = join(process.env.CLAUDE_CONFIG_DIR || join(getClaudeDir()), "LIFEOS", "USER");
+ const PROJECTS_PATH = join(USER_DIR, "PROJECTS.md");
+ 
+ /** Every project source Pulse knows about — one tab each on the dashboard. */
+diff --git a/LIFEOS/PULSE/modules/scheduled.ts b/LIFEOS/PULSE/modules/scheduled.ts
+index 86ffca0..4d1d999 100644
+--- a/LIFEOS/PULSE/modules/scheduled.ts
++++ b/LIFEOS/PULSE/modules/scheduled.ts
+@@ -24,6 +24,7 @@
+  * scheduled-task view and its source model; this feeds `aggregateTasks()` there.
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+ import { homedir } from "node:os";
+ import { join } from "node:path";
+@@ -33,7 +34,7 @@ import { cloudCronJobsAt } from "../../WORKFLOWS/sources/cloud.ts";
+ import { parseJsonc, describeCron } from "../../WORKFLOWS/sources/shared.ts";
+ 
+ const HOME = homedir();
+-const CLOUD_WORKERS = join(HOME, ".claude/LIFEOS/USER/CUSTOMIZATIONS/WORKFLOWS/Workers");
++const CLOUD_WORKERS = join(getClaudeDir(), "LIFEOS/USER/CUSTOMIZATIONS/WORKFLOWS/Workers");
+ const HERMES_HOME = process.env.HERMES_HOME || join(HOME, ".hermes");
+ 
+ export type Executor = "local" | "workflows" | "hermes";
+diff --git a/LIFEOS/PULSE/modules/siri.ts b/LIFEOS/PULSE/modules/siri.ts
+index 3431101..f9fed5f 100644
+--- a/LIFEOS/PULSE/modules/siri.ts
++++ b/LIFEOS/PULSE/modules/siri.ts
+@@ -20,10 +20,10 @@
+ import { query } from "@anthropic-ai/claude-agent-sdk"
+ import { buildLifeosContextBlock } from "../lib/lifeos-context"
+ import { loadRemoteMcpServers, mcpStatusPromptLine } from "../lib/mcp-allowlist"
+-import { homedir } from "node:os";
++import { getClaudeDir } from "../../TOOLS/Paths";
+ import { getDAName, getPrincipalName } from "../../../hooks/lib/identity";
+ 
+-const CWD = `${homedir()}/.claude`
++const CWD = getClaudeDir()
+ const IDLE_TIMEOUT_MS = 60 * 60 * 1000 // 60 min idle gap resets the SDK thread
+ const SDK_TIMEOUT_MS = 50_000 // Shortcuts' Get Contents of URL times out ~60s; stay under it
+ const MAX_TURNS = 10 // speed over depth — this is a spoken exchange, not a work session
+diff --git a/LIFEOS/PULSE/modules/socrates.ts b/LIFEOS/PULSE/modules/socrates.ts
+index 0ff1a7c..59333e6 100644
+--- a/LIFEOS/PULSE/modules/socrates.ts
++++ b/LIFEOS/PULSE/modules/socrates.ts
+@@ -10,6 +10,7 @@
+  *   GET /api/socrates        → { generated_at, stale, domains, questions, answers, findings, status }
+  *   GET /api/socrates/banner → { alert, open_findings, unknown, stale }
+  */
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { existsSync, readFileSync } from "node:fs";
+ import { homedir } from "node:os";
+ import { join } from "node:path";
+@@ -37,7 +38,7 @@ interface Payload extends Snapshot {
+   domains: Array<{ domain: string; pass: number; fail: number; unknown: number; unanswerable: number }>;
+ }
+ 
+-const SCHEDULER_STATE = join(homedir(), ".claude/LIFEOS/MEMORY/STATE/scheduler-watch.json");
++const SCHEDULER_STATE = join(getClaudeDir(), "LIFEOS/MEMORY/STATE/scheduler-watch.json");
+ 
+ /** The one cause this machine can name: launchd in on-demand-only mode (SchedulerWatch episode open). */
+ function staleReason(): string | null {
+diff --git a/LIFEOS/PULSE/modules/synapse.ts b/LIFEOS/PULSE/modules/synapse.ts
+index 8426259..5739611 100644
+--- a/LIFEOS/PULSE/modules/synapse.ts
++++ b/LIFEOS/PULSE/modules/synapse.ts
+@@ -23,10 +23,10 @@ import { open, readdir, stat } from "node:fs/promises";
+ import { homedir } from "node:os";
+ import { join } from "node:path";
+ import { workflowsConfigPath } from "../../TOOLS/WorkflowsConfig";
+-import { lifeosPath } from "../../TOOLS/Paths.ts";
++import { lifeosPath, getClaudeDir } from "../../TOOLS/Paths.ts";
+ 
+ const MODULE_NAME = "synapse";
+-const HOME = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
++const HOME = process.env.CLAUDE_CONFIG_DIR || join(getClaudeDir());
+ const KNOWLEDGE_DIR = join(HOME, "LIFEOS", "MEMORY", "KNOWLEDGE");
+ const X_STATE_DIR = join(HOME, "skills", PRIVATE_SKILL_NAMES.social, "State");
+ const ENV_PATH = join(HOME, ".env");
+diff --git a/LIFEOS/PULSE/modules/syslog.ts b/LIFEOS/PULSE/modules/syslog.ts
+index 42e6c8e..ca9fea1 100644
+--- a/LIFEOS/PULSE/modules/syslog.ts
++++ b/LIFEOS/PULSE/modules/syslog.ts
+@@ -12,6 +12,7 @@
+  *   GET /api/syslog/tail?n=50        → last N raw lines
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { createSocket, type Socket } from "dgram"
+ import { appendFileSync, mkdirSync, existsSync, statSync, readFileSync } from "fs"
+ import { dirname, join } from "path"
+@@ -115,9 +116,7 @@ export const rateLimited = (addr: string, now: number): boolean => {
+   return e.count > MAX_MSGS_PER_SENDER_PER_SEC
+ }
+ 
+-const LOG_PATH = join(
+-  HOME,
+-  ".claude",
++const LOG_PATH = join(getClaudeDir(),
+   "LIFEOS",
+   "MEMORY",
+   "OBSERVABILITY",
+diff --git a/LIFEOS/PULSE/modules/tab-freshness.ts b/LIFEOS/PULSE/modules/tab-freshness.ts
+index 0598105..284e71b 100644
+--- a/LIFEOS/PULSE/modules/tab-freshness.ts
++++ b/LIFEOS/PULSE/modules/tab-freshness.ts
+@@ -1,3 +1,4 @@
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { PRIVATE_SKILL_NAMES } from "../../TOOLS/CodeDataBoundary.ts";
+ /**
+  * Pulse Tab Freshness Module
+@@ -33,7 +34,7 @@ import { homedir } from "node:os";
+ import { businessSourcePaths } from "../lib/business-sources.ts"
+ 
+ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
+-const LIFEOS_DIR = join(HOME, ".claude", "LIFEOS")
++const LIFEOS_DIR = join(getClaudeDir(), "LIFEOS")
+ const USER_DIR = join(LIFEOS_DIR, "USER")
+ const TELOS_DIR = join(USER_DIR, "TELOS")
+ 
+@@ -98,8 +99,8 @@ const REGISTRY: Record<string, SourceEntry> = {
+     { name: "KNOWLEDGE/", path: join(LIFEOS_DIR, "MEMORY", "KNOWLEDGE"), expand: true },
+   ],
+   hooks: [
+-    { name: "hooks/", path: join(HOME, ".claude", "hooks"), expand: true },
+-    { name: "settings.json", path: join(HOME, ".claude", "settings.json") },
++    { name: "hooks/", path: join(getClaudeDir(), "hooks"), expand: true },
++    { name: "settings.json", path: join(getClaudeDir(), "settings.json") },
+   ],
+   algorithm: [
+     { name: "ALGORITHM/", path: join(LIFEOS_DIR, "ALGORITHM"), expand: true },
+@@ -108,10 +109,10 @@ const REGISTRY: Record<string, SourceEntry> = {
+     { name: "OPERATIONAL_PREFERENCES.md", path: join(USER_DIR, "CONFIG", "OPERATIONAL_PREFERENCES.md") },
+   ],
+   skills: [
+-    { name: "skills/", path: join(HOME, ".claude", "skills"), expand: true },
++    { name: "skills/", path: join(getClaudeDir(), "skills"), expand: true },
+   ],
+   agents: [
+-    { name: "agents/", path: join(HOME, ".claude", "agents"), expand: true },
++    { name: "agents/", path: join(getClaudeDir(), "agents"), expand: true },
+   ],
+   docs: [
+     { name: "DOCUMENTATION/", path: join(LIFEOS_DIR, "DOCUMENTATION"), expand: true },
+@@ -127,7 +128,7 @@ const REGISTRY: Record<string, SourceEntry> = {
+   ],
+   synapse: [
+     { name: "KNOWLEDGE/Ideas/", path: join(LIFEOS_DIR, "MEMORY", "KNOWLEDGE", "Ideas"), expand: true },
+-    { name: `${PRIVATE_SKILL_NAMES.social}/State/`, path: join(HOME, ".claude", "skills", PRIVATE_SKILL_NAMES.social, "State") },
++    { name: `${PRIVATE_SKILL_NAMES.social}/State/`, path: join(getClaudeDir(), "skills", PRIVATE_SKILL_NAMES.social, "State") },
+   ],
+   ledger: [
+     { name: "SYSTEMUPDATES/index.json", path: join(LIFEOS_DIR, "MEMORY", "SYSTEMUPDATES", "index.json") },
+diff --git a/LIFEOS/PULSE/modules/threatmodel.ts b/LIFEOS/PULSE/modules/threatmodel.ts
+index b5890ee..938f35c 100644
+--- a/LIFEOS/PULSE/modules/threatmodel.ts
++++ b/LIFEOS/PULSE/modules/threatmodel.ts
+@@ -14,12 +14,13 @@
+  * history and notes so the browser payload stays a posture summary, not the raw
+  * record. Data dir is the private USER tree, never bundled into the client.
+  */
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { existsSync, readFileSync, statSync } from "node:fs";
+ import { homedir } from "node:os";
+ import { join } from "node:path";
+ 
+ const MODULE_NAME = "threatmodel";
+-const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
++const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(getClaudeDir());
+ const DATA_DIR =
+   process.env.THREATMODEL_DATA_DIR ||
+   join(CLAUDE_DIR, "LIFEOS", "USER", "SECURITY", "THREATMODEL");
+diff --git a/LIFEOS/PULSE/modules/usage.ts b/LIFEOS/PULSE/modules/usage.ts
+index af2d040..af54dc0 100644
+--- a/LIFEOS/PULSE/modules/usage.ts
++++ b/LIFEOS/PULSE/modules/usage.ts
+@@ -15,13 +15,14 @@
+  *
+  * No secret is read or emitted here — only the already-computed aggregates.
+  */
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { existsSync, readFileSync, statSync } from "node:fs";
+ import { readJsonlCached, readJsonlTail } from "../lib/jsonl-window.ts";
+ import { homedir } from "node:os";
+ import { dirname, join } from "node:path";
+ 
+ const MODULE_NAME = "usage";
+-const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
++const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(getClaudeDir());
+ const OBS_DIR = join(CLAUDE_DIR, "LIFEOS", "MEMORY", "OBSERVABILITY");
+ const ANTHROPIC_COST = join(OBS_DIR, "anthropic-cost.jsonl");
+ const USAGE_DAILY = join(OBS_DIR, "usage-daily.jsonl");
+diff --git a/LIFEOS/PULSE/modules/user-index.ts b/LIFEOS/PULSE/modules/user-index.ts
+index f2ecde8..dc73c92 100644
+--- a/LIFEOS/PULSE/modules/user-index.ts
++++ b/LIFEOS/PULSE/modules/user-index.ts
+@@ -26,6 +26,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
+  *   bun run Pulse/modules/user-index.ts --watch      # scan + fs.watch daemon
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { readFileSync, writeFileSync, statSync, readdirSync, mkdirSync, existsSync, watch } from "fs"
+ import { join, relative, basename, dirname } from "path"
+ import { homedir } from "node:os";
+@@ -38,7 +39,7 @@ for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
+ 
+ 
+ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
+-const LIFEOS_DIR = process.env.LIFEOS_DIR || join(HOME, ".claude", "LIFEOS")
++const LIFEOS_DIR = process.env.LIFEOS_DIR || join(getClaudeDir(), "LIFEOS")
+ const USER_DIR = join(LIFEOS_DIR, "USER")
+ const STATE_DIR = join(LIFEOS_DIR, "PULSE", "state")
+ const INDEX_PATH = join(STATE_DIR, "user-index.json")
+diff --git a/LIFEOS/PULSE/modules/velocity.ts b/LIFEOS/PULSE/modules/velocity.ts
+index a7c11da..7e971a2 100644
+--- a/LIFEOS/PULSE/modules/velocity.ts
++++ b/LIFEOS/PULSE/modules/velocity.ts
+@@ -15,13 +15,14 @@
+  * collector (nightly com.lifeos.velocity, or the refresh route) and reloads when meta.json's
+  * mtime moves. No file paths, no secrets in any payload beyond the repo tilde paths in meta.
+  */
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+ import { homedir } from "node:os";
+ import { join } from "node:path";
+ import { principalTimezone } from "../../TOOLS/lib/Timezone";
+ 
+ const MODULE_NAME = "velocity";
+-const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
++const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(getClaudeDir());
+ const LIFEOS_DIR = join(CLAUDE_DIR, "LIFEOS");
+ const TOOL = join(LIFEOS_DIR, "TOOLS", "ShippingVelocity.ts");
+ const DEFAULT_STATE_DIR = join(LIFEOS_DIR, "MEMORY", "STATE", "velocity");
+diff --git a/LIFEOS/PULSE/modules/vera.ts b/LIFEOS/PULSE/modules/vera.ts
+index 7403e44..f53ae2d 100644
+--- a/LIFEOS/PULSE/modules/vera.ts
++++ b/LIFEOS/PULSE/modules/vera.ts
+@@ -11,6 +11,7 @@
+  * Routes:
+  *   GET /api/vera → { generated, stale, age_minutes, axes, people }
+  */
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { existsSync, readFileSync } from "node:fs";
+ import { homedir } from "node:os";
+ import { join } from "node:path";
+@@ -18,7 +19,7 @@ import { join } from "node:path";
+ const MODULE_NAME = "vera";
+ const SNAPSHOT = process.env.VERA_DATA_DIR
+   ? join(process.env.VERA_DATA_DIR, "pulse-snapshot.json")
+-  : join(homedir(), ".claude/LIFEOS/USER/VERA/pulse-snapshot.json");
++  : join(getClaudeDir(), "LIFEOS/USER/VERA/pulse-snapshot.json");
+ 
+ /** Ledger changes are event-driven, not scheduled — stale after 7 days. */
+ const STALE_MS = 7 * 24 * 3600_000;
+diff --git a/LIFEOS/PULSE/modules/wiki.ts b/LIFEOS/PULSE/modules/wiki.ts
+index c9b0fee..5dfee82 100644
+--- a/LIFEOS/PULSE/modules/wiki.ts
++++ b/LIFEOS/PULSE/modules/wiki.ts
+@@ -20,6 +20,7 @@
+  *   GET /api/wiki/workers/:name
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "path"
+ import {
+   Dirent,
+@@ -39,13 +40,13 @@ import { invariant } from "../../TOOLS/Invariant.ts"
+ // Path Construction
+ 
+ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
+-const LIFEOS_DIR = join(HOME, ".claude", "LIFEOS")
++const LIFEOS_DIR = join(getClaudeDir(), "LIFEOS")
+ const DOCUMENTATION_DIR = join(LIFEOS_DIR, "DOCUMENTATION")
+ const KNOWLEDGE_DIR = join(LIFEOS_DIR, "MEMORY", "KNOWLEDGE")
+ const ALGORITHM_DIR = join(LIFEOS_DIR, "ALGORITHM")
+-const SKILLS_DIR = join(HOME, ".claude", "skills")
+-const HOOKS_DIR = join(HOME, ".claude", "hooks")
+-const SETTINGS_PATH = join(HOME, ".claude", "settings.json")
++const SKILLS_DIR = join(getClaudeDir(), "skills")
++const HOOKS_DIR = join(getClaudeDir(), "hooks")
++const SETTINGS_PATH = join(getClaudeDir(), "settings.json")
+ const WORKERS_DIR = join(LIFEOS_DIR, "USER", "CUSTOMIZATIONS", "WORKFLOWS", "Workers")
+ 
+ const SYSTEM_PROMPT_PATH = join(LIFEOS_DIR, "LIFEOS_SYSTEM_PROMPT.md")
+diff --git a/LIFEOS/PULSE/modules/work.ts b/LIFEOS/PULSE/modules/work.ts
+index 5669404..6c2fd20 100644
+--- a/LIFEOS/PULSE/modules/work.ts
++++ b/LIFEOS/PULSE/modules/work.ts
+@@ -27,6 +27,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
+  * Polling cadence is configurable via WORK.POLL_INTERVAL_SECONDS (default 60).
+  */
+ 
++import { getClaudeDir } from "../../TOOLS/Paths"
+ import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from "fs";
+ import { join } from "path";
+ import { loadWorkConfig, type WorkConfig } from "../../../hooks/lib/work-config";
+@@ -41,7 +42,7 @@ for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
+ 
+ 
+ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
+-const LIFEOS_DIR = process.env.LIFEOS_DIR || join(HOME, ".claude", "LIFEOS");
++const LIFEOS_DIR = process.env.LIFEOS_DIR || join(getClaudeDir(), "LIFEOS");
+ const PULSE_STATE_DIR = join(LIFEOS_DIR, "PULSE", "state");
+ const CACHE_PATH = join(PULSE_STATE_DIR, "work-cache.json");
+ const MODULE = "work";
+@@ -165,7 +166,7 @@ function extractSlug(title: string): string | undefined {
+ // issues; the workload is bounded and the files are small.
+ function extractPrincipalGoal(slug: string | undefined): string | undefined {
+   if (!slug) return undefined;
+-  const isaPath = join(HOME, ".claude", "LIFEOS", "MEMORY", "WORK", slug, "ISA.md");
++  const isaPath = join(getClaudeDir(), "LIFEOS", "MEMORY", "WORK", slug, "ISA.md");
+   if (!existsSync(isaPath)) return undefined;
+   try {
+     const content = readFileSync(isaPath, "utf-8");
+diff --git a/LIFEOS/PULSE/pulse.ts b/LIFEOS/PULSE/pulse.ts
+index 9bb73ab..100e40f 100644
+--- a/LIFEOS/PULSE/pulse.ts
++++ b/LIFEOS/PULSE/pulse.ts
+@@ -12,6 +12,7 @@
+  * One process. One port. One launchd plist. One log file.
+  */
+ 
++import { getClaudeDir } from "../TOOLS/Paths"
+ import { join } from "path"
+ import { readFileSync, existsSync } from "fs"
+ import { loadLifeosConfig } from "../TOOLS/LifeosConfig"
+@@ -33,10 +34,10 @@ const TUNNEL_SENTINEL_HOSTS: ReadonlySet<string> = new Set([
+ // ── Load .env before anything else ──
+ 
+ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
+-const LIFEOS_DIR = join(HOME, ".claude", "LIFEOS")
++const LIFEOS_DIR = join(getClaudeDir(), "LIFEOS")
+ const PULSE_DIR = join(LIFEOS_DIR, "PULSE")
+ 
+-const envPath = join(HOME, ".claude", ".env")
++const envPath = join(getClaudeDir(), ".env")
+ try {
+   const envContent = readFileSync(envPath, "utf-8")
+   // public issue #2100, @bowlax: use unified parseEnv to handle CRLF and export prefix
+diff --git a/LIFEOS/PULSE/run-job.ts b/LIFEOS/PULSE/run-job.ts
+index 217473b..0cab16d 100755
+--- a/LIFEOS/PULSE/run-job.ts
++++ b/LIFEOS/PULSE/run-job.ts
+@@ -3,11 +3,12 @@
+  * Manually run a specific Pulse job by name.
+  * Usage: bun run run-job.ts <job-name>
+  */
++import { getClaudeDir } from "../TOOLS/Paths"
+ import { join } from "path"
+ import { readFileSync } from "fs"
+ 
+ // Load .env
+-const envPath = join(homedir(), ".claude", ".env")
++const envPath = join(getClaudeDir(), ".env")
+ try {
+   const envContent = readFileSync(envPath, "utf-8")
+   for (const line of envContent.split("\n")) {
+@@ -32,7 +33,7 @@ if (!jobName) {
+   process.exit(1)
+ }
+ 
+-const PULSE_DIR = join(homedir(), ".claude", "LIFEOS", "PULSE")
++const PULSE_DIR = join(getClaudeDir(), "LIFEOS", "PULSE")
+ const config = await loadConfig(PULSE_DIR)
+ const job = config.jobs.find((j) => j.name === jobName)
+ if (!job) {
+diff --git a/LIFEOS/PULSE/setup.ts b/LIFEOS/PULSE/setup.ts
+index ea14568..47d9716 100755
+--- a/LIFEOS/PULSE/setup.ts
++++ b/LIFEOS/PULSE/setup.ts
+@@ -14,6 +14,7 @@
+  * announces it first and copies the old file aside with a timestamp.
+  */
+ 
++import { getClaudeDir } from "../TOOLS/Paths"
+ import { join, resolve } from "path"
+ import { copyFileSync, existsSync, mkdirSync } from "fs"
+ import { PULSE_BASE } from "./endpoint"
+@@ -21,7 +22,7 @@ import { homedir } from "node:os";
+ import { writeAgent } from "../TOOLS/lib/LaunchAgent"
+ 
+ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
+-const LIFEOS_DIR = join(HOME, ".claude", "LIFEOS")
++const LIFEOS_DIR = join(getClaudeDir(), "LIFEOS")
+ const PULSE_DIR = join(LIFEOS_DIR, "PULSE")
+ 
+ // ── Helpers ──
+@@ -275,7 +276,7 @@ enabled = true
+     ``,
+   ]
+ 
+-  const envPath = join(HOME, ".claude", ".env")
++  const envPath = join(getClaudeDir(), ".env")
+   if (existsSync(envPath)) {
+     warn(`.env already exists — appending worker config`)
+     const existing = await Bun.file(envPath).text()
+@@ -428,7 +429,7 @@ ${"═".repeat(50)}
+   Time: ${Math.floor(elapsed / 60)}m ${elapsed % 60}s
+ 
+   Next steps:
+-  - Verify ANTHROPIC_API_KEY is set in ${join(HOME, ".claude", ".env")}
++  - Verify ANTHROPIC_API_KEY is set in ${join(getClaudeDir(), ".env")}
+   - Create a test issue with label "status:ready" in one of your repos
+   - Watch: tail -f ${join(PULSE_DIR, "logs", "pulse-stdout.log")}
+   - Status: ${join(PULSE_DIR, "manage.sh")} status

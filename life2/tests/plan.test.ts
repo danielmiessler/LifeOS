@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { HOOK_FILES, ZONEGUARD_MATCHER, SERVICE_COMPONENTS, SCHEDULED_COMPONENTS, UPSTREAM_PATCHES, SKILL_CONFIG_REL, rewriteTemplatesDir, PULSE_NOTE, PULSE_TOML_REL, parseTomlModuleKeys, MODULES_SRC_REL as MODULES_REL, PIN_REL, parseModuleKeys, renderPulseModules, isUnder, buildPlan, buildPlanDetailed, mergeSessionEnd, mergeDataHome, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
+import { HOOK_FILES, ZONEGUARD_MATCHER, SERVICE_COMPONENTS, SCHEDULED_COMPONENTS, UPSTREAM_PATCHES, UPSTREAM_DIFFS, SKILL_CONFIG_REL, rewriteTemplatesDir, PULSE_NOTE, PULSE_TOML_REL, parseTomlModuleKeys, MODULES_SRC_REL as MODULES_REL, PIN_REL, parseModuleKeys, renderPulseModules, isUnder, buildPlan, buildPlanDetailed, mergeSessionEnd, mergeDataHome, mergeWeatherOff, mergeZoneGuard, type Env } from "../lib/plan.ts";
 import { ProfileError, type Machine, type Profile } from "../lib/profile.ts";
 import { planWrite, renderGenerated, sha256 } from "../lib/render.ts";
 
@@ -79,6 +79,7 @@ describe("buildPlan", () => {
       "retire:Gamma",
       "activate-imports",
       "patch:statvs-leading-dash-slug",
+      "diff:pulse-relocation",
       "launcher",
       "doctor",
     ]);
@@ -396,6 +397,29 @@ describe("buildPlan refusals", () => {
     const nonLaunchd = list("NON_LAUNCHD_COMPONENTS");
     expect(nonLaunchd).toContain("statusline");
     expect([...SERVICE_COMPONENTS].sort()).toEqual(list("DOCUMENTED_OPTIONAL_COMPONENTS").filter((c) => !nonLaunchd.includes(c)).sort());
+  });
+});
+
+describe("upstream diffs", () => {
+  test("each diff applies to the upstream payload with no fuzz; drop it when upstream ships the fix", () => {
+    for (const d of UPSTREAM_DIFFS) {
+      const dir = mkdtempSync(join(tmpdir(), "life2-diff-"));
+      cpSync(join(import.meta.dir, "..", "..", "LifeOS/install/LIFEOS"), join(dir, "LIFEOS"), { recursive: true });
+      const patch = (...extra: string[]) =>
+        Bun.spawnSync(["patch", "-p1", "-s", "-f", "-F", "0", "-d", dir, "-i", join(import.meta.dir, "..", "..", d.file), ...extra]).exitCode;
+      expect(patch("-R", "--dry-run")).not.toBe(0);
+      expect(patch("-N", "--dry-run")).toBe(0);
+      expect(patch("-N")).toBe(0);
+      expect(patch("-R", "--dry-run")).toBe(0);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  test("the Pulse relocation diff only touches LIFEOS/PULSE and names no person, home folder or address", () => {
+    const text = readFileSync(join(import.meta.dir, "..", "..", "life2/patches/pulse-relocation.diff"), "utf8");
+    const files = [...text.matchAll(/^diff --git a\/(\S+) b\/\S+$/gm)].map((m) => m[1]!);
+    expect(files.length).toBeGreaterThan(0);
+    expect(files.every((f) => f.startsWith("LIFEOS/PULSE/"))).toBe(true);
+    expect(text).not.toMatch(/\/Users\/[^/\s]+|\/home\/[a-z]|@[a-z0-9-]+\.[a-z]{2,}/i);
   });
 });
 
