@@ -2,8 +2,9 @@
  * Project progress across computers.
  *
  * Each computer turns its own agentsview sessions into one Evidence record: per project, how many sessions,
- * when, by which agent, which milestone IDs were confirmed and what they cost. Evidence is content-free: slugs,
- * counts, session IDs, dates, agent names and machine IDs only, never a title, path or message text.
+ * when, by which agent, which milestone IDs were confirmed and what they cost, and which RECEIPT blocks its sessions
+ * wrote. Evidence is content-free: slugs, counts, session IDs, milestone IDs, statuses, dates, agent names and machine
+ * IDs only, never a title, path, message text or a receipt's `did:` line.
  *
  * buildLedger merges every computer's Evidence with the projects' own PROJECT.md files. The step counts come
  * from the PROJECT.md Milestones ladder only; sessions never mark a step done. Flags run on the merged
@@ -45,6 +46,25 @@ export interface ProjectEvidence {
   cost_microdollars: number | null;
   cost_partial: boolean;
   recent: RecentSession[];
+  /**
+   * RECEIPT blocks naming this project, from any session on this computer (a receipt counts for the project it names,
+   * whatever the session matched). Left out when there are none, so older evidence files still read the same.
+   */
+  receipts?: EvidenceReceipt[];
+}
+
+/** One receipt a session wrote: where to find it again, never its text. */
+export interface EvidenceReceipt {
+  session: string;
+  milestone: string;
+  status: string;
+  date: string;
+  agent: string;
+}
+
+/** A receipt no Change History row records yet: it waits for the user's review (SessionLedger receipts). */
+export interface PendingReceipt extends EvidenceReceipt {
+  machine: string;
 }
 
 /** What one computer contributes. */
@@ -76,6 +96,8 @@ export interface ProjectProgress {
   evidence_by_machine: Record<string, { sessions: number | null; last_activity: string | null; source: string }>;
   cost_microdollars: number | null;
   cost_partial: boolean;
+  /** Receipts from sessions that PROJECT.md does not record yet, oldest first. Only a reviewed receipt changes a step. */
+  receipts_pending: PendingReceipt[];
 }
 
 export interface Ledger {
@@ -117,6 +139,23 @@ const gapDays = (a: string, b: string): number | null => {
   return x === null || y === null ? null : Math.abs(x - y);
 };
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+const receiptOrder = (a: EvidenceReceipt, b: EvidenceReceipt): number =>
+  cmp(a.date, b.date) || cmp(a.milestone, b.milestone) || cmp(a.session, b.session) || cmp(a.status, b.status) || cmp(a.agent, b.agent);
+
+/**
+ * Whether PROJECT.md already records a receipt: a Change History row on its date, by its agent, written by the receipt
+ * tool (`*(receipt)*`) for its milestone (`[ID] ...`, or no ID for `none`). The `did:` text is not compared, since
+ * evidence never holds it; the preview in SessionLedger receipts still checks the exact row.
+ */
+export function receiptRecorded(p: Project, r: EvidenceReceipt): boolean {
+  return p.change_history.some(
+    (h) =>
+      h.date === r.date &&
+      h.agent === r.agent &&
+      h.text.trimEnd().endsWith("*(receipt)*") &&
+      (r.milestone === "none" ? !h.text.trimStart().startsWith("[") : h.text.trimStart().startsWith(`[${r.milestone}]`)),
+  );
+}
 const labelOf = (agent: string): string => toolLabel(toolOf(agent));
 
 function duration(s: SessionRow): number | null {
@@ -151,7 +190,15 @@ export function buildEvidence(machine: string, rows: SourceResult, projects: Pro
   const by = new Map(projects.map((p) => [p.slug, { e: emptyProject(p.slug), costed: 0, lastId: "", seen: new Set<string>() }]));
   let unassigned = 0;
   let system = 0;
+  const receipts = new Map<string, EvidenceReceipt[]>();
   for (const r of rows.rows) {
+    for (const rc of r.receipts_seen ?? []) {
+      if (!by.has(rc.project)) continue;
+      const list = receipts.get(rc.project) ?? [];
+      const item: EvidenceReceipt = { session: r.id, milestone: rc.milestone, status: rc.status, date: rc.date, agent: rc.agent };
+      if (!list.some((x) => JSON.stringify(x) === JSON.stringify(item))) list.push(item);
+      receipts.set(rc.project, list);
+    }
     const m = matchSession(r, projects, cfg.match);
     if (m.project === SYSTEM) {
       system++;
@@ -191,6 +238,8 @@ export function buildEvidence(machine: string, rows: SourceResult, projects: Pro
     e.cost_partial = costed > 0 && costed < (e.sessions ?? 0);
     e.milestones_seen = [...seen].sort();
     e.recent.sort((a, b) => cmp(b.started_at ?? "", a.started_at ?? "") || cmp(a.id, b.id));
+    const own = receipts.get(e.slug);
+    if (own?.length) e.receipts = own.sort(receiptOrder);
     return e;
   });
   return { ...base, source: "agentsview", per_project, unassigned, system };
@@ -224,6 +273,11 @@ export function parseEvidence(text: string): Evidence | null {
       if (!isObj(r) || typeof r.id !== "string" || typeof r.agent !== "string" || !isStrList(r.milestones_confirmed)) return null;
       if (!isStrOrNull(r.started_at) || !isNumOrNull(r.duration_seconds) || !isNumOrNull(r.cost_microdollars)) return null;
     }
+    if (p.receipts !== undefined) {
+      if (!Array.isArray(p.receipts)) return null;
+      for (const r of p.receipts)
+        if (!isObj(r) || !["session", "milestone", "status", "date", "agent"].every((k) => typeof r[k] === "string")) return null;
+    }
   }
   return v as unknown as Evidence;
 }
@@ -247,7 +301,7 @@ function evidenceRows(machine: string, pe: ProjectEvidence): SessionRow[] {
   const row = (id: string, agent: string, started: string | null, last: string | null, ms: string[]): SessionRow => ({
     id, agent, project: "", machine, git_branch: null, started_at: started, ended_at: null, last_activity_at: last,
     parent_session_id: null, is_automated: false, message_count: 0, cost_microdollars: null, input_tokens: null,
-    output_tokens: null, title: null, cwd: null, touched_paths: [], written_paths: [], milestone_ids_seen: ms,
+    output_tokens: null, title: null, cwd: null, touched_paths: [], written_paths: [], milestone_ids_seen: ms, receipts_seen: [],
   });
   const out = pe.recent.map((r) => row(`${machine}:${r.id}`, r.agent, r.started_at, null, r.milestones_confirmed));
   // The newest session may be older than the recent window; it still counts for state drift.
@@ -350,6 +404,11 @@ export function buildLedger(evidence: Evidence[], projects: Project[], today: st
     const merged = flags.filter((f) => f.date === "").map((f) => f.flag);
     for (const f of flags.filter((x) => x.date !== "").sort((a, b) => cmp(b.date, a.date))) merged.push(f.flag);
 
+    const pending: PendingReceipt[] = [];
+    for (const [machine, pe] of per)
+      for (const r of pe.receipts ?? []) if (!receiptRecorded(p, r)) pending.push({ machine, ...r });
+    pending.sort((a, b) => receiptOrder(a, b) || cmp(a.machine, b.machine));
+
     out.push({
       slug: p.slug,
       status: p.status,
@@ -359,6 +418,7 @@ export function buildLedger(evidence: Evidence[], projects: Project[], today: st
       evidence_by_machine,
       cost_microdollars: cost,
       cost_partial: partial,
+      receipts_pending: pending,
     });
   }
   return {

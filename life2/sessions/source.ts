@@ -10,13 +10,15 @@
  *      names edited files when agentsview stores no tool inputs
  *      (`archive_content = "transcripts"`).
  *
- * Message text is scanned in memory for milestone IDs and then dropped. Only file
- * paths, the working directory and the milestone IDs survive into a row. Nothing in
- * this module writes to disk.
+ * Message text is scanned in memory for milestone IDs and RECEIPT blocks and then
+ * dropped. Only file paths, the working directory, the milestone IDs and the content-free
+ * part of each valid receipt (project, milestone, status, date, agent; never the `did:`
+ * line) survive into a row. Nothing in this module writes to disk.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { HEADER_RE, checkReceipt } from "./receipts.ts";
 
 /** Export schema versions this reader understands. v7 (agentsview 0.48) only allows `model_usage: null`, which the parser already treats as absent. */
 const SUPPORTED_SCHEMAS = [6, 7];
@@ -59,6 +61,19 @@ export interface SessionRow {
   touched_paths: string[];
   written_paths: string[];
   milestone_ids_seen: string[];
+  /** Valid RECEIPT blocks an assistant wrote in this session, without their `did:` line. */
+  receipts_seen: ReceiptSeen[];
+}
+
+/** The content-free part of a RECEIPT block: enough to find it again, never its text. */
+export interface ReceiptSeen {
+  project: string;
+  /** A milestone ID, or "none". */
+  milestone: string;
+  /** A status value, or "" when the receipt leaves the milestone status alone. */
+  status: string;
+  date: string;
+  agent: string;
 }
 
 /**
@@ -86,7 +101,7 @@ export interface Api {
   get(path: string): Promise<unknown>;
 }
 
-type ExportRow = Omit<SessionRow, "cwd" | "touched_paths" | "written_paths" | "milestone_ids_seen">;
+type ExportRow = Omit<SessionRow, "cwd" | "touched_paths" | "written_paths" | "milestone_ids_seen" | "receipts_seen">;
 
 /** Non-2xx response from the loopback API. */
 export class ApiHttpError extends Error {
@@ -172,6 +187,70 @@ export function scanMilestoneIds(text: string): string[] {
   return [...new Set(text.match(MILESTONE_RE) ?? [])].sort();
 }
 
+/** A whole milestone ID, the same shape as MILESTONE_RE. */
+const MILESTONE_ONLY_RE = /^M-[A-Z]{2,4}-\d{2,}$/;
+/** A template placeholder such as `<one line>`: a value that is still a fill-in, not a real receipt. */
+const PLACEHOLDER_RE = /^<.*>$/s;
+
+/**
+ * Every RECEIPT block in one message, each checked on its own. A block counts only when the text alone is valid
+ * (receipts.ts checkReceipt with no user root), its milestone is an ID or `none`, and neither the milestone nor the
+ * `did:` line is a `<...>` placeholder, so a pasted template or brief never counts. Project and ladder checks happen
+ * later, against the projects. The `did:` line is read here and dropped.
+ */
+export function scanReceipts(text: string, today?: string): ReceiptSeen[] {
+  const lines = String(text ?? "").split(/\r\n|\r|\n/);
+  const heads = lines.flatMap((ln, i) => (HEADER_RE.test(ln) ? [i] : []));
+  const out: ReceiptSeen[] = [];
+  heads.forEach((start, k) => {
+    const block = lines.slice(start, heads[k + 1] ?? lines.length).join("\n");
+    const c = checkReceipt(null, block, today);
+    const r = c.receipt;
+    if (!r || c.errors.length) return;
+    if (r.milestone !== "none" && !MILESTONE_ONLY_RE.test(r.milestone)) return;
+    if (PLACEHOLDER_RE.test(r.did.trim()) || PLACEHOLDER_RE.test(r.project)) return;
+    if (!out.some((x) => x.project === r.project && x.milestone === r.milestone && x.status === r.status && x.date === r.date && x.agent === r.agent))
+      out.push({ project: r.project, milestone: r.milestone, status: r.status, date: r.date, agent: r.agent });
+  });
+  return out;
+}
+
+/** The full text of each valid RECEIPT block in one message, for review only (receipts command); never stored. */
+export function receiptBlocks(text: string): string[] {
+  const lines = String(text ?? "").split(/\r\n|\r|\n/);
+  const heads = lines.flatMap((ln, i) => (HEADER_RE.test(ln) ? [i] : []));
+  return heads.map((start, k) => lines.slice(start, heads[k + 1] ?? lines.length).join("\n"));
+}
+
+/** Walk one session's messages page by page, passing each message's text and role (absent on older daemons). */
+export async function eachMessage(
+  api: Api,
+  sessionId: string,
+  fn: (content: string, role: string | null) => void,
+  pageSize = MESSAGE_PAGE,
+): Promise<void> {
+  const sid = encodeURIComponent(sessionId);
+  let from = 0;
+  for (let page = 0; page < 10_000; page++) {
+    const res = await api.get(`/api/v1/sessions/${sid}/messages?limit=${pageSize}&from=${from}`);
+    const msgs = isObj(res) && Array.isArray(res.messages) ? res.messages : [];
+    let last = from - 1;
+    for (const m of msgs) {
+      if (!isObj(m)) continue;
+      if (typeof m.content === "string") fn(m.content, str(m.role));
+      if (typeof m.ordinal === "number") last = Math.max(last, m.ordinal);
+    }
+    if (msgs.length < pageSize || last < from) break;
+    from = last + 1;
+  }
+}
+
+/**
+ * Receipts count only from the agent's own replies: a receipt the user pasted (a template, a brief) is not the
+ * agent's report. A daemon that sends no role is trusted, since the placeholder checks still apply.
+ */
+export const fromAgent = (role: string | null): boolean => role === null || role === "assistant";
+
 function inputPaths(inputJson: unknown): string[] {
   if (typeof inputJson !== "string") return [];
   let v: unknown;
@@ -231,9 +310,10 @@ export async function editedPaths(api: Api): Promise<Map<string, Set<string>>> {
 }
 
 /**
- * Fill cwd, machine, title, touched/written paths and milestone IDs. Message text is
- * read, scanned and discarded inside this function; tool-call input other than file
- * paths is never kept. Any API failure rejects.
+ * Fill cwd, machine, title, touched/written paths, milestone IDs and receipts. Message
+ * text is read, scanned and discarded inside this function; tool-call input other than
+ * file paths is never kept, and of a receipt only its content-free fields are. Any API
+ * failure rejects.
  */
 export async function enrich(
   rows: ExportRow[],
@@ -261,19 +341,17 @@ export async function enrich(
       written.add(p);
     }
     const milestones = new Set<string>();
-    let from = 0;
-    for (let page = 0; page < 10_000; page++) {
-      const res = await api.get(`/api/v1/sessions/${sid}/messages?limit=${pageSize}&from=${from}`);
-      const msgs = isObj(res) && Array.isArray(res.messages) ? res.messages : [];
-      let last = from - 1;
-      for (const m of msgs) {
-        if (!isObj(m)) continue;
-        if (typeof m.content === "string") for (const id of scanMilestoneIds(m.content)) milestones.add(id);
-        if (typeof m.ordinal === "number") last = Math.max(last, m.ordinal);
-      }
-      if (msgs.length < pageSize || last < from) break;
-      from = last + 1;
-    }
+    const receipts: ReceiptSeen[] = [];
+    await eachMessage(
+      api,
+      row.id,
+      (content, role) => {
+        for (const id of scanMilestoneIds(content)) milestones.add(id);
+        if (fromAgent(role))
+          for (const r of scanReceipts(content)) if (!receipts.some((x) => JSON.stringify(x) === JSON.stringify(r))) receipts.push(r);
+      },
+      pageSize,
+    );
     const title = str(d.display_name);
     return {
       ...row,
@@ -284,6 +362,7 @@ export async function enrich(
       touched_paths: [...touched].sort(),
       written_paths: [...written].sort(),
       milestone_ids_seen: [...milestones].sort(),
+      receipts_seen: receipts,
     };
   });
 }
@@ -378,7 +457,8 @@ export function resolvePin(configured: string, pinFile: string): string | null {
   }
 }
 
-function defaultApi(url: string): Api {
+/** The daemon's loopback API at `url` (the profile's sessions.agentsview_url). */
+export function defaultApi(url: string): Api {
   const base = url.replace(/\/+$/, "");
   return {
     async get(path: string): Promise<unknown> {

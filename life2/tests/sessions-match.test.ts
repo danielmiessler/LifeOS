@@ -25,7 +25,7 @@ function row(o: Partial<SessionRow> = {}): SessionRow {
     id: "s1", agent: "claude", project: "", machine: "", git_branch: null, started_at: null, ended_at: null,
     last_activity_at: null, parent_session_id: null, is_automated: false, message_count: 0, cost_microdollars: null,
     input_tokens: null, output_tokens: null, title: null, cwd: null, touched_paths: [], written_paths: [],
-    milestone_ids_seen: [], ...o,
+    milestone_ids_seen: [], receipts_seen: [], ...o,
   };
 }
 
@@ -37,9 +37,18 @@ describe("matchSession matches the reference implementation", () => {
   const spec = JSON.parse(readFileSync(join(FX, "match-sessions.json"), "utf8"));
   const golden = JSON.parse(readFileSync(join(GOLDEN, "match.json"), "utf8")) as { id: string }[];
   test("golden covers every fixture session", () => expect(golden.map((g) => g.id)).toEqual(spec.sessions.map((s: { id: string }) => s.id)));
-  test("every fixture session deep-equals its golden", () => {
+  /**
+   * Intended differences from the reference. m12 names one project's step ID from an unknown folder: the reference
+   * leaves it Unassigned, Life2 links it by the ids rule (decision 2026-12-02: sessions link to projects by repository
+   * and step IDs).
+   */
+  const DIVERGES: Record<string, object> = { m12: { id: "m12", project: "alpha", rule: "ids", milestones_confirmed: ["M-AA-01"] } };
+  test("every fixture session deep-equals its golden, apart from the listed intended differences", () => {
     const got = spec.sessions.map((s: Partial<SessionRow>) => ({ id: s.id, ...matchSession(row(s), projects, { lifeRoots: spec.lifeRoots, systemDirs: spec.systemDirs, mountNames: spec.mountNames }) }));
-    expect(got).toEqual(golden);
+    expect(got).toEqual(golden.map((g) => DIVERGES[g.id] ?? g));
+  });
+  test("the intended differences are still differences", () => {
+    for (const id of Object.keys(DIVERGES)) expect(golden.find((g) => g.id === id)).not.toEqual(DIVERGES[id]);
   });
 });
 
@@ -153,11 +162,15 @@ describe("milestones", () => {
     const other = mk("proj-b", ["c:/work/b"], [], LADDER.replace("M-AA-01", "M-BB-01"));
     expect(matchSession(row({ cwd: "c:/work/b", milestone_ids_seen: ["M-AA-01"] }), [a, other], opts).milestones_confirmed).toEqual([]);
   });
-  test("test_unmatched_session_never_links_a_milestone", () => {
+  test("a session no path matches links to the one project whose ladder holds its step IDs (ids rule)", () => {
     const r = matchSession(row({ cwd: "c:/nowhere", milestone_ids_seen: ["M-AA-01"] }), [a], opts);
+    expect(r).toEqual({ project: "proj-a", rule: "ids", milestones_confirmed: ["M-AA-01"] });
+  });
+  test("unknown step IDs, or IDs named in a System folder, never link a milestone", () => {
+    const r = matchSession(row({ cwd: "c:/nowhere", milestone_ids_seen: ["M-ZZ-99"] }), [a], opts);
     expect(r).toEqual({ project: "Unassigned", rule: "none", milestones_confirmed: [] });
     const s = matchSession(row({ cwd: ROOT, milestone_ids_seen: ["M-AA-01"] }), [a], opts);
-    expect(s.milestones_confirmed).toEqual([]);
+    expect(s).toEqual({ project: "System", rule: "system", milestones_confirmed: [] });
   });
   test("a project with no table links no milestone", () => {
     const f = mk("proj-f", ["c:/work/f"], [], "[FILL-IN: milestone ladder]\n");

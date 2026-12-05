@@ -4,6 +4,7 @@
 //   SessionLedger github   [--days <n>] [--apply]
 //   SessionLedger build    [--apply]
 //   SessionLedger receipt  --file <txt> [--apply --sha <hex>]
+//   SessionLedger receipts --machine <id> [--apply <n> --sha <hex>]
 //   SessionLedger brief    <slug>
 //   options for every command: --profile <path> --user <dir>
 // Every command is a dry run by default and prints JSON (brief prints text). `--apply` mutates:
@@ -13,7 +14,10 @@
 //   build     merges every STATE/life2-evidence/*.json and writes STATE/life2-ledger.json, PROJECTS.md, (when a
 //             project is retired) PROJECTS_RETIRED.md and one HANDOFF.md per live project. Those files go through
 //             planWrite and RENDERED.json, so a hand-edited one is reported, never overwritten;
-//   receipt   is the only writer of a PROJECT.md (three edits, hash checked).
+//   receipt   is the only writer of a PROJECT.md (three edits, hash checked);
+//   receipts  lists the receipts this computer's sessions wrote that PROJECT.md does not record yet, each with its
+//             preview read back from the local agentsview, and with --apply writes one of them through the same
+//             receipt code. Receipts are found by the hourly evidence run; applying one is always the user's step.
 // Files are written atomically and only under the user root. Runs from the repository (life2/tools) and from the
 // installed copy (hooks/life2/tools): it imports only ../lib and ../sessions, which sit beside tools/ in both layouts.
 import {
@@ -37,12 +41,12 @@ import { homeDir, isProtectedReal, loadProfile, type Profile } from "../lib/prof
 import { RENDERED_REL, planWrite, projectsRel, sha256, vaultRoot, type WriteAction } from "../lib/render.ts";
 import { HANDOFF_FILE, nextPrompt, renderBrief, renderHandoff } from "../sessions/brief.ts";
 import { GITHUB_MACHINE, buildGithubEvidence, listedRepos, readGithub, type GhRunner } from "../sessions/github.ts";
-import { MACHINE_RE, buildEvidence, buildLedger, parseEvidence, type Evidence, type Ledger, type LedgerConfig } from "../sessions/ledger.ts";
+import { MACHINE_RE, buildEvidence, buildLedger, parseEvidence, type Evidence, type Ledger, type LedgerConfig, type PendingReceipt } from "../sessions/ledger.ts";
 import { slugCollisions, type MatchOptions } from "../sessions/match.ts";
 import { loadProjects, type Project } from "../sessions/projects.ts";
-import { applyReceipt, checkReceipt, previewReceipt } from "../sessions/receipts.ts";
+import { applyReceipt, checkReceipt, previewReceipt, type Receipt } from "../sessions/receipts.ts";
 import { isRetired, renderRegistry, renderRetired } from "../sessions/registry.ts";
-import { pinFileFor, readSessions, type Api } from "../sessions/source.ts";
+import { defaultApi, eachMessage, fromAgent, pinFileFor, readSessions, receiptBlocks, type Api } from "../sessions/source.ts";
 
 /** USER-level folders whose sessions are System maintenance (in the vault layout, the vault root is added at run time). */
 const SYSTEM_DIRS = ["CONFIG", "CUSTOMIZATIONS", "DECISIONS", "INBOX", "STATE", "PULSE"];
@@ -343,6 +347,7 @@ const USAGE =
   "       SessionLedger github [--days <n>] [--apply]\n" +
   "       SessionLedger build [--apply]\n" +
   "       SessionLedger receipt --file <txt> [--apply --sha <hex>]\n" +
+  "       SessionLedger receipts --machine <id> [--apply <n> --sha <hex>]\n" +
   "       SessionLedger brief <slug>\n" +
   "options: --profile <path> --user <dir>";
 
@@ -464,6 +469,99 @@ function cmdReceipt(argv: string[], io: IO): number {
   return r.ok ? 0 : 1;
 }
 
+export interface ReviewItem {
+  n: number;
+  project: string;
+  machine: string;
+  session: string;
+  milestone: string;
+  status: string;
+  date: string;
+  agent: string;
+  /** The receipt's one-line summary, read back from the session for this review; never stored. */
+  did: string | null;
+  ok: boolean;
+  errors: string[];
+  warnings: string[];
+  already_applied: boolean;
+  diff: string;
+  sha256_before: string;
+  receipt: Receipt | null;
+}
+
+const sameKey = (r: Receipt, p: PendingReceipt, slug: string): boolean =>
+  r.project === slug && r.milestone === p.milestone && r.status === p.status && r.date === p.date && r.agent === p.agent;
+
+/**
+ * This computer's receipts that PROJECT.md does not record yet, numbered from 1 in a stable order (oldest first),
+ * each with the full receipt read back from its session in the local agentsview and a preview of the change.
+ */
+export async function reviewReceipts(userRoot: string, profile: Profile, machine: string, api?: Api, now: Date = new Date()): Promise<ReviewItem[]> {
+  const rel = projectsRel(profile);
+  const projects = loadProjects(userRoot, rel);
+  const { evidence } = readEvidence(userRoot);
+  const ledger = buildLedger(evidence, projects, now.toISOString().slice(0, 10), ledgerConfig(profile, userRoot, now));
+  const pending = ledger.projects.flatMap((pp) => pp.receipts_pending.filter((r) => r.machine === machine).map((r) => ({ slug: pp.slug, r })));
+  pending.sort((a, b) => (a.r.date < b.r.date ? -1 : a.r.date > b.r.date ? 1 : a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  const source = api ?? defaultApi(profile.sessions.agentsview_url);
+  const items: ReviewItem[] = [];
+  for (const [i, { slug, r }] of pending.entries()) {
+    const base = { n: i + 1, project: slug, machine, session: r.session, milestone: r.milestone, status: r.status, date: r.date, agent: r.agent };
+    let found: Receipt | null = null;
+    let failed: string | null = null;
+    try {
+      await eachMessage(source, r.session, (content, role) => {
+        if (!fromAgent(role)) return;
+        for (const block of receiptBlocks(content)) {
+          const c = checkReceipt(userRoot, block, now, rel);
+          if (c.receipt && sameKey(c.receipt, r, slug)) found = c.receipt; // the last matching block wins
+        }
+      });
+    } catch (e) {
+      failed = `the session could not be read from agentsview: ${e instanceof Error ? e.message : String(e)}`;
+    }
+    const receipt = found as Receipt | null;
+    if (!receipt) {
+      const why = failed ?? "the receipt was not found in the session, or no longer passes the project and step checks";
+      items.push({ ...base, did: null, ok: false, errors: [why], warnings: [], already_applied: false, diff: "", sha256_before: "", receipt: null });
+      continue;
+    }
+    const p = previewReceipt(userRoot, receipt, rel);
+    items.push({ ...base, did: receipt.did, ok: p.ok, errors: p.errors, warnings: p.warnings, already_applied: p.already_applied, diff: p.diff, sha256_before: p.sha256_before, receipt });
+  }
+  return items;
+}
+
+async function cmdReceipts(argv: string[], io: IO, api?: Api): Promise<number> {
+  const f = flags(argv, ["--machine", "--apply", "--sha", "--profile", "--user"], []);
+  if (f.rest.length) throw new Usage(`unexpected argument ${f.rest[0]}`);
+  const machine = f.values["--machine"];
+  if (!machine) throw new Usage("receipts needs --machine <id>");
+  if (!MACHINE_RE.test(machine)) throw new Error("--machine must be letters, digits, dash or underscore");
+  const applyN = f.values["--apply"];
+  if (applyN !== undefined && !f.values["--sha"]) throw new Usage("--apply needs --sha <hex> (take it from the list)");
+  if (applyN !== undefined && !/^[1-9][0-9]*$/.test(applyN)) throw new Usage("--apply takes the receipt's number from the list");
+  const { userRoot, profile } = context(f.values);
+  const items = await reviewReceipts(userRoot, profile, machine, api);
+  if (applyN === undefined) {
+    io.out(JSON.stringify({ machine, pending: items.map(({ receipt: _r, ...rest }) => rest) }, null, 2));
+    return 0;
+  }
+  const item = items.find((x) => x.n === Number(applyN));
+  if (!item) {
+    io.out(JSON.stringify({ ok: false, errors: [`no receipt number ${applyN}; list them again`] }, null, 2));
+    return 1;
+  }
+  if (!item.receipt || !item.ok) {
+    io.out(JSON.stringify({ ok: false, n: item.n, errors: item.errors }, null, 2));
+    return 1;
+  }
+  assertWritable(userRoot);
+  const r = applyReceipt(userRoot, item.receipt, f.values["--sha"]!, projectsRel(profile));
+  io.out(JSON.stringify({ n: item.n, project: item.project, ...r, next: r.changed ? "SessionLedger build --apply" : null }, null, 2));
+  return r.ok ? 0 : 1;
+}
+
 function cmdBrief(argv: string[], io: IO): number {
   const f = flags(argv, ["--profile", "--user"], []);
   const slug = f.rest[0];
@@ -485,13 +583,19 @@ function cmdBrief(argv: string[], io: IO): number {
   return 0;
 }
 
-export async function main(argv: string[], io: IO = { out: (s) => console.log(s), err: (s) => console.error(s) }, gh?: GhRunner): Promise<number> {
+export async function main(
+  argv: string[],
+  io: IO = { out: (s) => console.log(s), err: (s) => console.error(s) },
+  gh?: GhRunner,
+  api?: Api,
+): Promise<number> {
   const [cmd, ...rest] = argv;
   try {
     if (cmd === "evidence") return await cmdEvidence(rest, io);
     if (cmd === "github") return cmdGithub(rest, io, gh);
     if (cmd === "build") return cmdBuild(rest, io);
     if (cmd === "receipt") return cmdReceipt(rest, io);
+    if (cmd === "receipts") return await cmdReceipts(rest, io, api);
     if (cmd === "brief") return cmdBrief(rest, io);
     io.err(USAGE);
     return 2;

@@ -207,6 +207,14 @@ export function renderHandoff(p: Project, ledger: Ledger, evidence: Evidence[], 
     "```",
   ];
   if (zone.length) out.push("", "## Zone rules", "", "```text", ...zone, "```");
+  const pending = ledger.projects.find((x) => x.slug === p.slug)?.receipts_pending ?? [];
+  if (pending.length) {
+    out.push("", "## Receipts waiting for review", "", "Sessions wrote these receipts; PROJECT.md does not record them yet. Nothing changes until each one is reviewed.", "");
+    for (const r of pending)
+      out.push(`- ${r.date} ${r.agent}: ${r.milestone === "none" ? "no step" : r.milestone}${r.status ? `, status ${r.status}` : ""} (computer ${r.machine}, session ${r.session})`);
+    const machines = [...new Set(pending.map((r) => r.machine))].sort();
+    out.push("", `Review on ${machines.join(" or ")} with \`SessionLedger receipts --machine <id>\`.`);
+  }
   for (const tool of HANDOFF_TOOLS) {
     out.push("", `## Next prompt for ${tool}`, "");
     if (prompt === null) {

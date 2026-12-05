@@ -46,7 +46,8 @@ const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
 const SLUG_RE = /^[A-Za-z0-9_-]+$/;
 const DATE_RE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/;
 const SHA_RE = /^[0-9a-f]{64}$/;
-const HEADER_RE = /^\s*(?:`{3,}[ \t]*)?RECEIPT[ \t]*(?:`{3,})?\s*$/i;
+/** The RECEIPT header line, optionally inside a code fence. The session source splits messages at it too. */
+export const HEADER_RE = /^\s*(?:`{3,}[ \t]*)?RECEIPT[ \t]*(?:`{3,})?\s*$/i;
 const KEY_RE = /^\s*([A-Za-z][A-Za-z0-9_-]*)\s*:(.*)$/s;
 const COMMENT_RE = /[ \t]{2,}#.*$/s;
 const LINE_RE = /[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+/g;

@@ -172,7 +172,7 @@ describe("enrich", () => {
         [
           "agent", "cost_microdollars", "cwd", "ended_at", "git_branch", "id", "input_tokens", "is_automated",
           "last_activity_at", "machine", "message_count", "milestone_ids_seen", "output_tokens", "parent_session_id",
-          "project", "started_at", "title", "touched_paths", "written_paths",
+          "project", "receipts_seen", "started_at", "title", "touched_paths", "written_paths",
         ].sort(),
       );
   });

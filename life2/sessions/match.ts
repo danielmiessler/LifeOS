@@ -1,8 +1,9 @@
 /**
  * Session to project matching. Deterministic, no model.
  * Precedence, first rule wins: agentsview-rule (the session's project is a known slug), cwd, touched paths, written paths,
- * repo (the session's project is a repository or Drive folder named in exactly one PROJECT.md), keyword, then System or
- * Unassigned. Port of the reference implementation's matcher.
+ * receipt (the session's RECEIPT blocks name exactly one known project), repo (the session's project is a repository or
+ * Drive folder named in exactly one PROJECT.md), ids (every step ID the session names belongs to one project's ladder),
+ * keyword, then System or Unassigned. Port of the reference implementation's matcher, plus the receipt, repo and ids rules.
  *
  * Known differences from the reference (accepted, the session source is content-free):
  *  - keywords are matched against the title only (a session row carries no first prompt);
@@ -13,7 +14,7 @@ import type { Project } from "./projects.ts";
 import { normalizeName, SYSTEM, UNASSIGNED } from "./projects.ts";
 import type { SessionRow } from "./source.ts";
 
-export type MatchRule = "agentsview-rule" | "cwd" | "touched" | "written" | "repo" | "keyword" | "system" | "none";
+export type MatchRule = "agentsview-rule" | "cwd" | "touched" | "written" | "receipt" | "repo" | "ids" | "keyword" | "system" | "none";
 
 export interface MatchResult {
   project: string;
@@ -150,6 +151,26 @@ function repoRule(s: SessionRow, projects: Project[]): string | null {
   return hits.length === 1 ? hits[0]!.slug : null;
 }
 
+/** The receipt rule: the session's receipts name exactly one known project. Receipts for two projects match neither. */
+function receiptRule(s: SessionRow, projects: Project[]): string | null {
+  const named = new Set((s.receipts_seen ?? []).map((r) => r.project).filter((slug) => projects.some((p) => p.slug === slug)));
+  return named.size === 1 ? [...named][0]! : null;
+}
+
+/**
+ * The ids rule: of the step IDs the session names, every one that some ladder holds belongs to the same project. An
+ * ID two ladders share, or IDs from two projects, match neither. It does not apply to a session in a System folder.
+ */
+function idsRule(s: SessionRow, projects: Project[]): string | null {
+  const owners = new Set<string>();
+  for (const id of s.milestone_ids_seen ?? []) {
+    const hits = projects.filter((p) => p.milestones.some((m) => m.id === id));
+    if (hits.length > 1) return null;
+    if (hits.length === 1) owners.add(hits[0]!.slug);
+  }
+  return owners.size === 1 ? [...owners][0]! : null;
+}
+
 export function matchSession(s: SessionRow, projects: Project[], opts: MatchOptions): MatchResult {
   const mount: Mount = { names: opts.mountNames ?? [], root: normPath(opts.lifeRoots[0] ?? "") };
   const done = (project: string, rule: MatchRule): MatchResult => {
@@ -182,8 +203,23 @@ export function matchSession(s: SessionRow, projects: Project[], opts: MatchOpti
   const written = writtenRule(s, projects.map((p) => p.slug), opts.lifeRoots, mount, opts.projectsDir ?? "PROJECTS");
   if (written) return done(written, "written");
 
+  const receipt = receiptRule(s, projects);
+  if (receipt) return done(receipt, "receipt");
+
   const repo = repoRule(s, projects);
   if (repo) return done(repo, "repo");
+
+  const systemDirs = opts.systemDirs ?? [];
+  const exclude = opts.systemExclude ?? [];
+  const isSystem = opts.lifeRoots.some((r) => {
+    const root = normPath(r);
+    if (exclude.some((d) => under(cwd, normPath(root + "/" + d)))) return false;
+    return cwd === root || systemDirs.some((d) => under(cwd, normPath(root + "/" + d)));
+  });
+
+  // Step IDs named in maintenance of the tree itself (a System folder) are not work on that project.
+  const ids = cwd && isSystem ? null : idsRule(s, projects);
+  if (ids) return done(ids, "ids");
 
   const text = (s.title ?? "").toLowerCase();
   const hits = new Map<string, number>();
@@ -200,13 +236,6 @@ export function matchSession(s: SessionRow, projects: Project[], opts: MatchOpti
     if (leaders.length === 1) return done(leaders[0]!, "keyword");
   }
 
-  const systemDirs = opts.systemDirs ?? [];
-  const exclude = opts.systemExclude ?? [];
-  const isSystem = opts.lifeRoots.some((r) => {
-    const root = normPath(r);
-    if (exclude.some((d) => under(cwd, normPath(root + "/" + d)))) return false;
-    return cwd === root || systemDirs.some((d) => under(cwd, normPath(root + "/" + d)));
-  });
   if (cwd && isSystem) return { project: SYSTEM, rule: "system", milestones_confirmed: [] };
   return { project: UNASSIGNED, rule: "none", milestones_confirmed: [] };
 }
