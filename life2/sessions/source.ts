@@ -18,7 +18,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { HEADER_RE, checkReceipt } from "./receipts.ts";
+import { HEADER_RE, checkReceipt, parseFields } from "./receipts.ts";
 
 /** Export schema versions this reader understands. v7 (agentsview 0.48) only allows `model_usage: null`, which the parser already treats as absent. */
 const SUPPORTED_SCHEMAS = [6, 7];
@@ -192,41 +192,63 @@ const MILESTONE_ONLY_RE = /^M-[A-Z]{2,4}-\d{2,}$/;
 /** A template placeholder such as `<one line>`: a value that is still a fill-in, not a real receipt. */
 const PLACEHOLDER_RE = /^<.*>$/s;
 
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * A RECEIPT block with a date it keeps. A block that leaves `date:` out or blank would get "today" from the receipt
+ * checker, which moves each day; it takes the day its message was written instead, so harvest and review agree.
+ * Without a message day such a block cannot be dated stably and is skipped (null).
+ */
+export function datedBlock(block: string, day: string | null): string | null {
+  const given = parseFields(block).fields.date;
+  if (given !== undefined && given.trim() !== "") return block;
+  if (day === null || !DAY_RE.test(day)) return null;
+  const lines = block.split("\n");
+  const at = lines.findIndex((ln, i) => i > 0 && /^\s*date\s*:/i.test(ln));
+  if (at > 0) lines[at] = `date: ${day}`;
+  else lines.splice(1, 0, `date: ${day}`);
+  return lines.join("\n");
+}
+
+/** Each RECEIPT block in one message, dated as datedBlock says. Read for checking and review; never stored. */
+export function receiptBlocks(text: string, day: string | null = null): string[] {
+  const lines = String(text ?? "").split(/\r\n|\r|\n/);
+  const heads = lines.flatMap((ln, i) => (HEADER_RE.test(ln) ? [i] : []));
+  return heads.flatMap((start, k) => {
+    const block = datedBlock(lines.slice(start, heads[k + 1] ?? lines.length).join("\n"), day);
+    return block === null ? [] : [block];
+  });
+}
+
 /**
  * Every RECEIPT block in one message, each checked on its own. A block counts only when the text alone is valid
  * (receipts.ts checkReceipt with no user root), its milestone is an ID or `none`, and neither the milestone nor the
  * `did:` line is a `<...>` placeholder, so a pasted template or brief never counts. Project and ladder checks happen
- * later, against the projects. The `did:` line is read here and dropped.
+ * later, against the projects. The `did:` line is read here and dropped. `day` is the message's own date, used only
+ * for a block with no date of its own.
  */
-export function scanReceipts(text: string, today?: string): ReceiptSeen[] {
-  const lines = String(text ?? "").split(/\r\n|\r|\n/);
-  const heads = lines.flatMap((ln, i) => (HEADER_RE.test(ln) ? [i] : []));
+export function scanReceipts(text: string, day: string | null = null): ReceiptSeen[] {
   const out: ReceiptSeen[] = [];
-  heads.forEach((start, k) => {
-    const block = lines.slice(start, heads[k + 1] ?? lines.length).join("\n");
-    const c = checkReceipt(null, block, today);
+  for (const block of receiptBlocks(text, day)) {
+    const c = checkReceipt(null, block);
     const r = c.receipt;
-    if (!r || c.errors.length) return;
-    if (r.milestone !== "none" && !MILESTONE_ONLY_RE.test(r.milestone)) return;
-    if (PLACEHOLDER_RE.test(r.did.trim()) || PLACEHOLDER_RE.test(r.project)) return;
+    if (!r || c.errors.length) continue;
+    if (r.milestone !== "none" && !MILESTONE_ONLY_RE.test(r.milestone)) continue;
+    if (PLACEHOLDER_RE.test(r.did.trim()) || PLACEHOLDER_RE.test(r.project)) continue;
     if (!out.some((x) => x.project === r.project && x.milestone === r.milestone && x.status === r.status && x.date === r.date && x.agent === r.agent))
       out.push({ project: r.project, milestone: r.milestone, status: r.status, date: r.date, agent: r.agent });
-  });
+  }
   return out;
 }
 
-/** The full text of each valid RECEIPT block in one message, for review only (receipts command); never stored. */
-export function receiptBlocks(text: string): string[] {
-  const lines = String(text ?? "").split(/\r\n|\r|\n/);
-  const heads = lines.flatMap((ln, i) => (HEADER_RE.test(ln) ? [i] : []));
-  return heads.map((start, k) => lines.slice(start, heads[k + 1] ?? lines.length).join("\n"));
-}
-
-/** Walk one session's messages page by page, passing each message's text and role (absent on older daemons). */
+/**
+ * Walk one session's messages page by page, passing each message's text, its role (absent on older daemons) and the
+ * day it was written (null without a usable timestamp).
+ */
 export async function eachMessage(
   api: Api,
   sessionId: string,
-  fn: (content: string, role: string | null) => void,
+  fn: (content: string, role: string | null, day: string | null) => void,
   pageSize = MESSAGE_PAGE,
 ): Promise<void> {
   const sid = encodeURIComponent(sessionId);
@@ -237,7 +259,8 @@ export async function eachMessage(
     let last = from - 1;
     for (const m of msgs) {
       if (!isObj(m)) continue;
-      if (typeof m.content === "string") fn(m.content, str(m.role));
+      const stamp = str(m.timestamp)?.slice(0, 10) ?? "";
+      if (typeof m.content === "string") fn(m.content, str(m.role), DAY_RE.test(stamp) ? stamp : null);
       if (typeof m.ordinal === "number") last = Math.max(last, m.ordinal);
     }
     if (msgs.length < pageSize || last < from) break;
@@ -345,10 +368,10 @@ export async function enrich(
     await eachMessage(
       api,
       row.id,
-      (content, role) => {
+      (content, role, day) => {
         for (const id of scanMilestoneIds(content)) milestones.add(id);
         if (fromAgent(role))
-          for (const r of scanReceipts(content)) if (!receipts.some((x) => JSON.stringify(x) === JSON.stringify(r))) receipts.push(r);
+          for (const r of scanReceipts(content, day)) if (!receipts.some((x) => JSON.stringify(x) === JSON.stringify(r))) receipts.push(r);
       },
       pageSize,
     );

@@ -4,7 +4,7 @@
 //   SessionLedger github   [--days <n>] [--apply]
 //   SessionLedger build    [--apply]
 //   SessionLedger receipt  --file <txt> [--apply --sha <hex>]
-//   SessionLedger receipts --machine <id> [--apply <n> --sha <hex>]
+//   SessionLedger receipts --machine <id> [--apply <n> --token <hex>]
 //   SessionLedger brief    <slug>
 //   options for every command: --profile <path> --user <dir>
 // Every command is a dry run by default and prints JSON (brief prints text). `--apply` mutates:
@@ -16,8 +16,9 @@
 //             planWrite and RENDERED.json, so a hand-edited one is reported, never overwritten;
 //   receipt   is the only writer of a PROJECT.md (three edits, hash checked);
 //   receipts  lists the receipts this computer's sessions wrote that PROJECT.md does not record yet, each with its
-//             preview read back from the local agentsview, and with --apply writes one of them through the same
-//             receipt code. Receipts are found by the hourly evidence run; applying one is always the user's step.
+//             preview read back from the local agentsview and a token over that receipt and the file's hash; --apply
+//             writes the receipt only while its number still names the same receipt and file (the token matches).
+//             Receipts are found by the hourly evidence run; applying one is always the user's step.
 // Files are written atomically and only under the user root. Runs from the repository (life2/tools) and from the
 // installed copy (hooks/life2/tools): it imports only ../lib and ../sessions, which sit beside tools/ in both layouts.
 import {
@@ -347,7 +348,7 @@ const USAGE =
   "       SessionLedger github [--days <n>] [--apply]\n" +
   "       SessionLedger build [--apply]\n" +
   "       SessionLedger receipt --file <txt> [--apply --sha <hex>]\n" +
-  "       SessionLedger receipts --machine <id> [--apply <n> --sha <hex>]\n" +
+  "       SessionLedger receipts --machine <id> [--apply <n> --token <hex>]\n" +
   "       SessionLedger brief <slug>\n" +
   "options: --profile <path> --user <dir>";
 
@@ -486,8 +487,13 @@ export interface ReviewItem {
   already_applied: boolean;
   diff: string;
   sha256_before: string;
+  /** Hash over the session, the full receipt and sha256_before: what --apply must be given. "" when it cannot apply. */
+  token: string;
   receipt: Receipt | null;
 }
+
+/** Binds an apply to the exact receipt that was reviewed and to the PROJECT.md it was previewed against. */
+const reviewToken = (session: string, r: Receipt, before: string): string => sha256(JSON.stringify({ session, receipt: r, sha256_before: before }));
 
 const sameKey = (r: Receipt, p: PendingReceipt, slug: string): boolean =>
   r.project === slug && r.milestone === p.milestone && r.status === p.status && r.date === p.date && r.agent === p.agent;
@@ -510,9 +516,9 @@ export async function reviewReceipts(userRoot: string, profile: Profile, machine
     let found: Receipt | null = null;
     let failed: string | null = null;
     try {
-      await eachMessage(source, r.session, (content, role) => {
+      await eachMessage(source, r.session, (content, role, day) => {
         if (!fromAgent(role)) return;
-        for (const block of receiptBlocks(content)) {
+        for (const block of receiptBlocks(content, day)) {
           const c = checkReceipt(userRoot, block, now, rel);
           if (c.receipt && sameKey(c.receipt, r, slug)) found = c.receipt; // the last matching block wins
         }
@@ -523,23 +529,24 @@ export async function reviewReceipts(userRoot: string, profile: Profile, machine
     const receipt = found as Receipt | null;
     if (!receipt) {
       const why = failed ?? "the receipt was not found in the session, or no longer passes the project and step checks";
-      items.push({ ...base, did: null, ok: false, errors: [why], warnings: [], already_applied: false, diff: "", sha256_before: "", receipt: null });
+      items.push({ ...base, did: null, ok: false, errors: [why], warnings: [], already_applied: false, diff: "", sha256_before: "", token: "", receipt: null });
       continue;
     }
     const p = previewReceipt(userRoot, receipt, rel);
-    items.push({ ...base, did: receipt.did, ok: p.ok, errors: p.errors, warnings: p.warnings, already_applied: p.already_applied, diff: p.diff, sha256_before: p.sha256_before, receipt });
+    const token = p.ok ? reviewToken(r.session, receipt, p.sha256_before) : "";
+    items.push({ ...base, did: receipt.did, ok: p.ok, errors: p.errors, warnings: p.warnings, already_applied: p.already_applied, diff: p.diff, sha256_before: p.sha256_before, token, receipt });
   }
   return items;
 }
 
 async function cmdReceipts(argv: string[], io: IO, api?: Api): Promise<number> {
-  const f = flags(argv, ["--machine", "--apply", "--sha", "--profile", "--user"], []);
+  const f = flags(argv, ["--machine", "--apply", "--token", "--profile", "--user"], []);
   if (f.rest.length) throw new Usage(`unexpected argument ${f.rest[0]}`);
   const machine = f.values["--machine"];
   if (!machine) throw new Usage("receipts needs --machine <id>");
   if (!MACHINE_RE.test(machine)) throw new Error("--machine must be letters, digits, dash or underscore");
   const applyN = f.values["--apply"];
-  if (applyN !== undefined && !f.values["--sha"]) throw new Usage("--apply needs --sha <hex> (take it from the list)");
+  if (applyN !== undefined && !/^[0-9a-f]{64}$/.test(f.values["--token"] ?? "")) throw new Usage("--apply needs --token <hex> (take it from the list)");
   if (applyN !== undefined && !/^[1-9][0-9]*$/.test(applyN)) throw new Usage("--apply takes the receipt's number from the list");
   const { userRoot, profile } = context(f.values);
   const items = await reviewReceipts(userRoot, profile, machine, api);
@@ -556,8 +563,12 @@ async function cmdReceipts(argv: string[], io: IO, api?: Api): Promise<number> {
     io.out(JSON.stringify({ ok: false, n: item.n, errors: item.errors }, null, 2));
     return 1;
   }
+  if (item.token !== f.values["--token"]) {
+    io.out(JSON.stringify({ ok: false, n: item.n, kind: "conflict", errors: ["the waiting list or the project file changed since this receipt was reviewed; list again"] }, null, 2));
+    return 1;
+  }
   assertWritable(userRoot);
-  const r = applyReceipt(userRoot, item.receipt, f.values["--sha"]!, projectsRel(profile));
+  const r = applyReceipt(userRoot, item.receipt, item.sha256_before, projectsRel(profile));
   io.out(JSON.stringify({ n: item.n, project: item.project, ...r, next: r.changed ? "SessionLedger build --apply" : null }, null, 2));
   return r.ok ? 0 : 1;
 }

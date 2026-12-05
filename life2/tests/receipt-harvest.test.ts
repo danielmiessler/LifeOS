@@ -34,6 +34,10 @@ const RECEIPT = (o: Partial<Record<string, string>> = {}) =>
     ...(o.status ? [`status: ${o.status}`] : []),
   ].join("\n");
 
+/** A receipt whose author left the date out (or blank): it takes the day of the message that holds it. */
+const UNDATED = (o: Partial<Record<string, string>> = {}, blank = false) =>
+  RECEIPT(o).split("\n").map((ln) => (ln.startsWith("date:") ? (blank ? "date: " : null) : ln)).filter((ln) => ln !== null).join("\n");
+
 function row(o: Partial<SessionRow> = {}): SessionRow {
   return {
     id: "s1", agent: "codex", project: "", machine: "", git_branch: null, started_at: null, ended_at: null,
@@ -68,13 +72,20 @@ describe("scanReceipts", () => {
   test("a milestone that is not an ID or none is refused", () => {
     expect(scanReceipts(RECEIPT({ milestone: "the import step" }))).toEqual([]);
   });
+  test("an undated receipt takes the message's day, the same on every later run; with no day it is skipped", () => {
+    expect(scanReceipts(UNDATED(), "2026-07-02")).toEqual([{ project: "alpha", milestone: "M-AA-02", status: "", date: "2026-07-02", agent: "Codex" }]);
+    expect(scanReceipts(UNDATED({}, true), "2026-07-02")[0]!.date).toBe("2026-07-02");
+    expect(scanReceipts(UNDATED())).toEqual([]);
+    expect(scanReceipts(UNDATED(), "July 2")).toEqual([]);
+    expect(scanReceipts(RECEIPT({ date: "2026-07-01" }), "2026-07-02")[0]!.date).toBe("2026-07-01"); // a written date wins
+  });
 });
 
 describe("enrich reads receipts only from the agent's replies", () => {
   const exportText =
     '{"type":"meta","schema_version":7}\n' +
     '{"id":"s1","agent":"codex","project":{"display_label":"home"},"started_at":"2026-07-02T09:00:00Z","last_activity_at":"2026-07-02T10:00:00Z","message_count":3}\n';
-  const api = (messages: { role: string; content: string }[]) => ({
+  const api = (messages: { role: string; content: string; timestamp?: string }[]) => ({
     async get(path: string): Promise<unknown> {
       const p = path.split("?")[0]!;
       if (p === "/api/v1/recent-edits") return { files: [], has_more: false };
@@ -92,6 +103,10 @@ describe("enrich reads receipts only from the agent's replies", () => {
     expect(r!.receipts_seen).toEqual([{ project: "alpha", milestone: "M-AA-02", status: "", date: "2026-07-02", agent: "Codex" }]);
     expect(JSON.stringify(r)).not.toContain("Imported the ledger rows");
     expect(JSON.stringify(r)).not.toContain("pasted by the user");
+  });
+  test("an undated receipt is dated by its message's timestamp", async () => {
+    const [r] = await enrich(parseExport(exportText), api([{ role: "assistant", content: UNDATED(), timestamp: "2026-07-02T09:30:00Z" }]));
+    expect(r!.receipts_seen).toEqual([{ project: "alpha", milestone: "M-AA-02", status: "", date: "2026-07-02", agent: "Codex" }]);
   });
 });
 
@@ -168,7 +183,7 @@ describe("SessionLedger receipts", () => {
   let user: string;
   let profilePath: string;
   const project = () => readFileSync(join(user, "PROJECTS", "alpha", "PROJECT.md"), "utf8");
-  const messages = { current: [] as { role: string; content: string }[] };
+  const messages = { current: [] as { role: string; content: string; timestamp?: string }[] };
   const api = {
     async get(path: string): Promise<unknown> {
       if (path.startsWith("/api/v1/sessions/codex%3A1/messages")) return { messages: messages.current.map((m, i) => ({ ...m, ordinal: i })) };
@@ -215,27 +230,66 @@ describe("SessionLedger receipts", () => {
     expect(item).toMatchObject({ n: 1, project: "alpha", session: "codex:1", did: "Imported the ledger rows", ok: true, already_applied: false });
     expect(item.diff).toContain("| 2026-07-02 | Codex | [M-AA-02] Imported the ledger rows *(receipt)* |");
     expect(item.sha256_before).toMatch(/^[0-9a-f]{64}$/);
+    expect(item.token).toMatch(/^[0-9a-f]{64}$/);
+    expect(item.token).not.toBe(item.sha256_before);
     expect(item.receipt).toBeUndefined();
     expect(project()).toBe(before);
   });
-  test("--apply <n> --sha writes that one receipt, then it no longer waits", async () => {
-    const sha = JSON.parse((await run(["receipts", "--machine", "mac"])).out).pending[0].sha256_before;
+  test("--apply <n> --token writes that one receipt, then it no longer waits", async () => {
+    const token = JSON.parse((await run(["receipts", "--machine", "mac"])).out).pending[0].token;
     expect((await run(["receipts", "--machine", "mac", "--apply", "1"])).code).toBe(2);
-    const done = await run(["receipts", "--machine", "mac", "--apply", "1", "--sha", sha]);
+    expect((await run(["receipts", "--machine", "mac", "--apply", "1", "--token", "abc"])).code).toBe(2);
+    const done = await run(["receipts", "--machine", "mac", "--apply", "1", "--token", token]);
     expect(done.code).toBe(0);
     expect(JSON.parse(done.out)).toMatchObject({ n: 1, changed: true, next: "SessionLedger build --apply" });
     expect(project()).toContain("| M-AA-02 | Build | Import | b | doing | |");
     expect(project()).toContain("[M-AA-02] Imported the ledger rows *(receipt)*");
     expect(JSON.parse((await run(["receipts", "--machine", "mac"])).out).pending).toEqual([]);
   });
-  test("a wrong hash, a missing number or a receipt the session no longer holds is refused and writes nothing", async () => {
+  test("a wrong token, a missing number or a receipt the session no longer holds is refused and writes nothing", async () => {
     const before = project();
-    expect((await run(["receipts", "--machine", "mac", "--apply", "1", "--sha", "0".repeat(64)])).code).toBe(1);
-    expect((await run(["receipts", "--machine", "mac", "--apply", "2", "--sha", "0".repeat(64)])).code).toBe(1);
+    expect((await run(["receipts", "--machine", "mac", "--apply", "1", "--token", "0".repeat(64)])).code).toBe(1);
+    expect((await run(["receipts", "--machine", "mac", "--apply", "2", "--token", "0".repeat(64)])).code).toBe(1);
     messages.current = [{ role: "user", content: RECEIPT({ status: "M-AA-02 doing" }) }];
     const gone = await run(["receipts", "--machine", "mac"]);
     expect(JSON.parse(gone.out).pending[0]).toMatchObject({ ok: false, did: null });
     expect(project()).toBe(before);
+  });
+  test("a token from an earlier list is refused once the numbers shift or the project file changes", async () => {
+    const before = project();
+    const token = JSON.parse((await run(["receipts", "--machine", "mac"])).out).pending[0].token;
+    // An older receipt arrives with the next evidence run: it sorts first and takes number 1.
+    writeFileSync(
+      join(user, "STATE", "life2-evidence", "mac.json"),
+      JSON.stringify(evidence([
+        { session: "codex:1", milestone: "M-AA-02", status: "doing", date: "2026-07-02", agent: "Codex" },
+        { session: "codex:1", milestone: "M-AA-01", status: "done", date: "2026-07-01", agent: "Codex" },
+      ])),
+    );
+    messages.current = [
+      { role: "assistant", content: RECEIPT({ milestone: "M-AA-01", date: "2026-07-01", status: "M-AA-01 done", did: "Shipped the export" }) },
+      ...messages.current,
+    ];
+    const shifted = await run(["receipts", "--machine", "mac", "--apply", "1", "--token", token]);
+    expect(shifted.code).toBe(1);
+    expect(JSON.parse(shifted.out)).toMatchObject({ ok: false, n: 1, kind: "conflict" });
+    expect(project()).toBe(before);
+    // Same receipt, same number, but PROJECT.md was edited after the review.
+    const list = JSON.parse((await run(["receipts", "--machine", "mac"])).out).pending;
+    expect(list.map((i: { milestone: string }) => i.milestone)).toEqual(["M-AA-01", "M-AA-02"]);
+    writeFileSync(join(user, "PROJECTS", "alpha", "PROJECT.md"), before.replace("1. First step", "1. First step, edited"));
+    const edited = await run(["receipts", "--machine", "mac", "--apply", "1", "--token", list[0].token]);
+    expect(JSON.parse(edited.out)).toMatchObject({ ok: false, kind: "conflict" });
+    expect(project()).toContain("1. First step, edited");
+    expect(project()).not.toContain("*(receipt)*");
+  });
+  test("an undated receipt stays reviewable on later days: it is dated by its message, not by today", async () => {
+    messages.current = [{ role: "assistant", content: `Done.\n${UNDATED({ status: "M-AA-02 doing" })}`, timestamp: "2026-07-02T10:00:00Z" }];
+    const [item] = JSON.parse((await run(["receipts", "--machine", "mac"])).out).pending;
+    expect(item).toMatchObject({ ok: true, date: "2026-07-02", did: "Imported the ledger rows" });
+    const done = await run(["receipts", "--machine", "mac", "--apply", "1", "--token", item.token]);
+    expect(done.code).toBe(0);
+    expect(project()).toContain("| 2026-07-02 | Codex | [M-AA-02] Imported the ledger rows *(receipt)* |");
   });
   test("receipts from another computer are not listed here", async () => {
     expect(JSON.parse((await run(["receipts", "--machine", "pc"])).out).pending).toEqual([]);
