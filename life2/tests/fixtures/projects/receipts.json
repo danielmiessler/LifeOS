@@ -1,0 +1,248 @@
+[
+  {
+    "name": "alpha-plain",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-25\ndid: Did a thing\n",
+    "today": "2026-11-27",
+    "twice": true
+  },
+  {
+    "name": "alpha-status-doing",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-25\ndid: Did a thing\nstatus: M-AA-02 doing\n",
+    "today": "2026-11-27",
+    "twice": true
+  },
+  {
+    "name": "alpha-status-done",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-25\ndid: Did a thing\nstatus: M-AA-02 done\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-status-dropped-lower-case-id",
+    "text": "RECEIPT\nproject: alpha\nmilestone: m-aa-02\nagent: ChatGPT\ndate: 2026-11-25\ndid: retired it\nstatus: m-aa-02 DROPPED\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-inferred-marker",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-01\nagent: ChatGPT\ndate: 2026-11-25\ndid: verified\nstatus: M-AA-01 doing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-done-milestone-reopened",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-03\nagent: ChatGPT\ndate: 2026-11-25\ndid: reopened\nstatus: M-AA-03 doing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-dropped-milestone-warns",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-04\nagent: ChatGPT\ndate: 2026-11-25\ndid: Did a thing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-date-before-newest-row",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-01\ndid: Did a thing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-date-after-updated",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-27\ndid: Did a thing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-default-date",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: ChatGPT\ndid: Did a thing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-milestone-none",
+    "text": "RECEIPT\nproject: alpha\nmilestone: NONE\nagent: ChatGPT\ndate: 2026-11-25\ndid: housekeeping\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-pipe-in-did",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-25\ndid: a | b\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-agent-case",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: claude code\ndate: 2026-11-25\ndid: Did a thing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-fenced-block",
+    "text": "Here you go.\n```\n  receipt  \nDID: fenced one\nAgent: Codex\nPROJECT: alpha\nmilestone: M-AA-02   # note\n```\nproject: nope\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-comment-and-hash",
+    "text": "RECEIPT\nproject: alpha   # slug\nmilestone: none  # x\nagent: Hermes  \t# t\ndid: fix issue #12  # keep\ndate: 2026-11-26\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-bad-agent",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: Bard\ndate: 2026-11-25\ndid: Did a thing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-future-date",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-28\ndid: Did a thing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-impossible-date",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-02-30\ndid: Did a thing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-date-format",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 11/25/2026\ndid: Did a thing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-did-too-long",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-25\ndid: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-did-at-limit",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-25\ndid: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-did-missing",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-25\ndid: \n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-unknown-milestone",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-99\nagent: ChatGPT\ndate: 2026-11-25\ndid: Did a thing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-status-id-mismatch",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-25\ndid: Did a thing\nstatus: M-AA-01 doing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-status-bad-value",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-25\ndid: Did a thing\nstatus: M-AA-02 finished\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-status-one-word",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-25\ndid: Did a thing\nstatus: doing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-status-with-none",
+    "text": "RECEIPT\nproject: alpha\nmilestone: none\nagent: ChatGPT\ndate: 2026-11-25\ndid: Did a thing\nstatus: M-AA-02 doing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-duplicate-and-unknown-keys",
+    "text": "RECEIPT\nproject: alpha\nproject: beta\ncolour: red\nmilestone: none\nagent: Codex\ndid: x\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-two-blocks",
+    "text": "RECEIPT\nproject: alpha\n\nRECEIPT\nproject: beta\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "no-block",
+    "text": "just prose, project: alpha\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "unknown-project",
+    "text": "RECEIPT\nproject: nope\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-25\ndid: Did a thing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "hostile-slug-dotdot",
+    "text": "RECEIPT\nproject: ../x\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-25\ndid: Did a thing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "hostile-slug-slash",
+    "text": "RECEIPT\nproject: a/b\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-25\ndid: Did a thing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "hostile-slug-empty",
+    "text": "RECEIPT\nproject: \nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-25\ndid: Did a thing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "hostile-slug-case",
+    "text": "RECEIPT\nproject: ALPHA\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-25\ndid: Did a thing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "beta-crlf-none",
+    "text": "RECEIPT\nproject: beta\nmilestone: none\nagent: Operator\ndate: 2026-11-25\ndid: checked\n",
+    "today": "2026-11-27",
+    "twice": true
+  },
+  {
+    "name": "beta-fill-in-ladder-milestone",
+    "text": "RECEIPT\nproject: beta\nmilestone: M-BB-01\nagent: ChatGPT\ndate: 2026-11-25\ndid: Did a thing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "gamma-bom-none",
+    "text": "RECEIPT\nproject: gamma\nmilestone: none\nagent: Codex\ndate: 2026-11-25\ndid: bom file\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "gamma-unreadable-ladder-milestone",
+    "text": "RECEIPT\nproject: gamma\nmilestone: M-GG-01\nagent: ChatGPT\ndate: 2026-11-25\ndid: Did a thing\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "delta-no-ladder-none",
+    "text": "RECEIPT\nproject: delta\nmilestone: none\nagent: Hermes\ndate: 2026-11-25\ndid: no ladder\n",
+    "today": "2026-11-27",
+    "twice": false
+  },
+  {
+    "name": "alpha-non-ascii-did",
+    "text": "RECEIPT\nproject: alpha\nmilestone: M-AA-02\nagent: ChatGPT\ndate: 2026-11-25\ndid: café — ✓\n",
+    "today": "2026-11-27",
+    "twice": false
+  }
+]
