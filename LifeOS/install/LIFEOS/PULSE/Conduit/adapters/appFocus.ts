@@ -1,12 +1,22 @@
 /**
  * app-focus adapter — the foreground application at poll time.
  *
- * Uses `osascript` via execFile (argument array, never a shell string — no
+ * Uses `/usr/bin/lsappinfo` via execFile (argument array, never a shell string — no
  * interpolation, per the security protocol). Captures the app NAME only, no window
  * title (window titles need Screen Recording permission; deferred to v1.1). Cheap:
- * one ~50ms osascript call per poll. Never throws — returns [] on any failure.
+ * two ~10ms lsappinfo calls per poll. Never throws — returns [] on any failure.
  *
- * macOS ONLY, and it says so now. `osascript` does not exist off macOS, so on any
+ * Why lsappinfo and not osascript: asking System Events for the frontmost process
+ * needs the macOS Automation permission. Under launchd that prompt names `bun`, so
+ * granting it lets every bun process script System Events, which can change "require
+ * password to wake" or shut the Mac down. Until the prompt is answered, the call times
+ * out and app-focus turns itself off. lsappinfo reads the same answer from Launch
+ * Services with no permission at all, and returns the same display names.
+ *
+ * The locked screen reports as `loginwindow`; that is not time in any app, so it is
+ * skipped rather than counted as neutral time.
+ *
+ * macOS ONLY, and it says so now. `lsappinfo` does not exist off macOS, so on any
  * other platform every poll used to fall into the bare `catch` and return [] with no
  * log line. That hides the gap indefinitely: capture reports ok, events accumulate,
  * and the whole time model silently reads zero, because rollup derives every minute
@@ -25,8 +35,13 @@ import { platform } from "node:os";
 import type { ConduitConfig } from "../config.ts";
 import type { ConduitEvent } from "../types.ts";
 
-const FRONT_APP_SCRIPT =
-  'tell application "System Events" to get name of first application process whose frontmost is true';
+const LSAPPINFO = "/usr/bin/lsappinfo";
+const LOCK_SCREEN = "loginwindow";
+
+/** `lsappinfo info -only name <ASN>` prints the display name as the first quoted string. */
+export function parseAppName(out: string): string {
+  return out.match(/"([^"]*)"/)?.[1]?.trim() ?? "";
+}
 
 /** One line per process, not per poll — a 2-minute cron would drown the log. */
 let warned = false;
@@ -40,15 +55,15 @@ function warnOnce(reason: string): void {
 
 export function capture(config: ConduitConfig): ConduitEvent[] {
   if (platform() !== "darwin") {
-    warnOnce(`app-focus requires macOS \`osascript\`, host is ${platform()}`);
+    warnOnce(`app-focus requires macOS \`lsappinfo\`, host is ${platform()}`);
     return [];
   }
   try {
-    const app = execFileSync("osascript", ["-e", FRONT_APP_SCRIPT], {
-      encoding: "utf8",
-      timeout: 5000,
-    }).trim();
-    if (!app) return [];
+    const opts = { encoding: "utf8" as const, timeout: 5000 };
+    const asn = execFileSync(LSAPPINFO, ["front"], opts).trim();
+    if (!asn) return [];
+    const app = parseAppName(execFileSync(LSAPPINFO, ["info", "-only", "name", asn], opts));
+    if (!app || app === LOCK_SCREEN) return [];
     // Pin the interval this span represents onto the event, so rollup values it at the
     // interval in effect at capture time — not whatever the config says later.
     return [
@@ -61,10 +76,9 @@ export function capture(config: ConduitConfig): ConduitEvent[] {
       },
     ];
   } catch (err) {
-    // On macOS a throw here is a real fault (Automation permission not granted,
-    // System Events unresponsive) — not an expected platform gap, so it is worth
-    // saying out loud exactly once.
-    warnOnce(`osascript failed: ${String((err as Error)?.message ?? err).slice(0, 120)}`);
+    // On macOS a throw here is a real fault (Launch Services unresponsive), not an
+    // expected platform gap, so it is worth saying out loud exactly once.
+    warnOnce(`lsappinfo failed: ${String((err as Error)?.message ?? err).slice(0, 120)}`);
     return [];
   }
 }

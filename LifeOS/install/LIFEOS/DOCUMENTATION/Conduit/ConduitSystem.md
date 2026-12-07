@@ -58,7 +58,7 @@ launchd (com.lifeos.conduit, every 120s)
       │  conduit capture
       ▼
 ┌─────────────── adapters (fault-isolated) ───────────────┐
-│ appFocus (osascript front app)                          │
+│ appFocus (lsappinfo front app, no permission prompt)    │
 │ git (new commits across configured repos)               │
 │ claudeSession (reads MEMORY/STATE/work-events.jsonl)    │
 │ github (opt-in: your commits and PRs through gh)        │
@@ -174,7 +174,7 @@ failed read never clobbers a good one. The tab reads the cached file; it never c
 
 > launchd gives jobs a minimal PATH that lacks `claude`, so the installer bakes the installer's PATH
 > into the plist (`EnvironmentVariables`) — otherwise the scheduled job `spawn ENOENT`s and falls back
-> forever. On Linux both installers write a `systemd --user` unit instead (`LIFEOS/TOOLS/lib/SystemdUser.ts`, same installer-PATH bake). The app-focus adapter is macOS-only (`osascript`); elsewhere rollup falls back to time derived from session cadence and labels it as derived.
+> forever. On Linux both installers write a `systemd --user` unit instead (`LIFEOS/TOOLS/lib/SystemdUser.ts`, same installer-PATH bake). The app-focus adapter is macOS-only (`lsappinfo`, which needs no Automation permission); elsewhere rollup falls back to time derived from session cadence and labels it as derived.
 
 ## Configuration (`USER/CONDUIT/config.json`)
 

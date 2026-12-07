@@ -6,7 +6,7 @@
  * Time model: each app-focus event represents one poll interval of that app (capped —
  * a sleep gap does not inflate time because launchd fires no polls while asleep).
  *
- * FALLBACK: app-focus needs macOS `osascript`, so on every other platform it yields
+ * FALLBACK: app-focus needs macOS `lsappinfo`, so on every other platform it yields
  * nothing and the whole time model reads zero while capture reports healthy. When a
  * day has no focus time, time is derived from claude-session cadence instead — the
  * signal that IS present everywhere. It is labelled as derived in the block itself,
