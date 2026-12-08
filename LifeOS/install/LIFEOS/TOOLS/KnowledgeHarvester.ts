@@ -46,7 +46,6 @@ import { ALL_DIRS } from "./KnowledgeSchema.ts"; // public PR #2149, @Bowlerjim;
 import { assertAnswerArtifact } from "./AnswerArtifact";
 import { invariant } from "./Invariant";
 import { confinedPath } from "./lib/Boundary";
-import { ErrataStore } from "../ERRATA/Store";
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
