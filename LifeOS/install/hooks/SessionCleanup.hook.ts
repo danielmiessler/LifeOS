@@ -48,7 +48,7 @@ import { setTabState, cleanupKittySession, clearSessionLabel } from './lib/tab-s
 import { readRegistry, writeRegistry, findArtifactPath, findActiveSessionByUUID, applyAscent, countCriteria } from './lib/isa-utils';
 import { PHASE_TO_ASCENT } from '../LIFEOS/TOOLS/ascent';
 import { invariant } from '../LIFEOS/TOOLS/Invariant';
-import { unregisterSession } from '../LIFEOS/TOOLS/LiveSessions';
+import { endSession } from '../LIFEOS/TOOLS/LiveSessions';
 import { getLifeosDir } from "./lib/paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
@@ -220,6 +220,7 @@ async function main() {
     // Read input from stdin with timeout — SessionEnd hooks may receive
     // empty or slow stdin. Proceed regardless since state is read from disk.
     let sessionId: string | undefined;
+    let endReason: string | undefined;
     try {
       const input = await Promise.race([
         Bun.stdin.text(),
@@ -228,6 +229,7 @@ async function main() {
       if (input && input.trim()) {
         const parsed = JSON.parse(input);
         sessionId = parsed.session_id;
+        endReason = typeof parsed.reason === 'string' ? parsed.reason : undefined;
       }
     } catch {
       // Timeout or parse error — proceed without session_id
@@ -247,7 +249,8 @@ async function main() {
     // Clean up per-session kitty env file (prevents unbounded file accumulation)
     if (sessionId) {
       cleanupKittySession(sessionId);
-      try { unregisterSession(sessionId); } catch { /* registry entry already gone */ }
+      // A reboot or closed terminal ends with reason "other": keep that entry so /rs can restore it.
+      try { console.error(`[SessionCleanup] live-sessions entry ${endSession(sessionId, endReason)} (reason: ${endReason ?? 'none'})`); } catch { /* registry entry unreadable */ }
       console.error(`[SessionCleanup] Cleaned up kitty session: ${sessionId}`);
     }
 

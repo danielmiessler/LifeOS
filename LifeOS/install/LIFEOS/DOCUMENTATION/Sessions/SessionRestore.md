@@ -16,8 +16,9 @@ When a terminal dies with several Claude sessions open, one LifeOS command bring
 ```
 
 - Written at SessionStart by `hooks/KittyEnvPersist.hook.ts`. Claude runs that hook natively. The Codex bridge skips it by name (`SKIP_LIST` in `LIFEOS/CODEX/Bridge.ts`), so a Codex session writes no entry and `/rs` cannot bring it back. The registry format and `LiveSessions.ts` already carry a `harness` field and the Codex resume command, for the day that bridge registers. `cwd` comes from the hook input; `pid` is found by walking up from the hook process to the harness process.
-- Removed at SessionEnd by `hooks/SessionCleanup.hook.ts`. A killed terminal never reaches SessionEnd, so the file survives. That surviving file is the whole signal.
-- Liveness is decided at restore time, never stored: the recorded pid must exist and its argv must still name the harness, so a reused pid does not count as alive.
+- Removed at SessionEnd by `hooks/SessionCleanup.hook.ts` only when the session was ended on purpose (reason `prompt_input_exit`, `logout` or `clear`). A reboot or a closed terminal still reaches SessionEnd, with reason `other`; that entry is kept and stamped `endedAt` and `endReason`. A kept file, or one whose harness was killed outright, is the signal. Clear ones you do not want back with `Sessions.ts forget <id>` or `prune`.
+- Liveness is decided at restore time, never stored: the session must have started since the last boot, the recorded pid must exist, and its argv must still name the harness, so a reused pid does not count as alive.
+- The resume is launched through a login interactive shell (`$SHELL -lic`), because kitty starts a command with its own environment and the launcher's `claude` and `bun` would not be on PATH.
 
 Code: `LIFEOS/TOOLS/LiveSessions.ts` (registry, liveness, per-harness resume argv, kitty launch argv). No daemon, no heartbeat.
 

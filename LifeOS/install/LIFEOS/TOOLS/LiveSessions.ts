@@ -1,13 +1,15 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1
+ * @version 1.1.0
  * LiveSessions — the harness-agnostic registry of interactive sessions.
  *
  * One file per session under MEMORY/STATE/live-sessions/<id>.json, written at
- * SessionStart by KittyEnvPersist (Claude, and Codex through its bridge)
- * and removed at SessionEnd by SessionCleanup. A session whose terminal was
- * killed never reaches SessionEnd, so its file survives; that surviving file
- * plus a dead harness pid is exactly what `Sessions.ts restore` looks for.
+ * SessionStart by KittyEnvPersist (Claude, and Codex through its bridge).
+ * SessionCleanup removes it at SessionEnd only when the principal ended the
+ * session on purpose (see forgetOnEnd). A reboot or a closed terminal still
+ * reaches SessionEnd, with reason "other", so that entry is kept and stamped;
+ * a kept or never-ended file plus a dead harness pid is what
+ * `Sessions.ts restore` looks for.
  *
  * Nothing here talks to a harness. It records which one ran the session, where,
  * and under which pid, and composes that harness's own resume command.
@@ -15,7 +17,7 @@
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { homedir } from 'node:os';
+import { homedir, uptime } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { invariant } from './Invariant';
 import { getLifeosDir, lifeosPath } from './Paths';
@@ -33,6 +35,9 @@ export interface LiveSession {
   pid: number | null;
   startedAt: string;
   kitty: KittyRef | null;
+  /** Set when SessionEnd ran but the session was not ended on purpose. */
+  endedAt?: string;
+  endReason?: string;
 }
 
 export type PsArgs = (pid: number) => { ppid: number; args: string } | null;
@@ -94,6 +99,28 @@ export function unregisterSession(sessionId: string, dir: string = registryDir()
   return true;
 }
 
+/** SessionEnd reasons that mean the principal chose to end the session. */
+const DELIBERATE_ENDS: readonly string[] = ['prompt_input_exit', 'logout', 'clear'];
+
+/**
+ * Forget a session only when it was ended on purpose. A reboot, a closed
+ * terminal or a killed harness arrives as "other" (or with no reason at all),
+ * and those are the sessions restore exists for.
+ */
+export function forgetOnEnd(reason: string | undefined): boolean {
+  return reason !== undefined && DELIBERATE_ENDS.includes(reason);
+}
+
+/** SessionEnd's registry step: drop a deliberate end, keep and stamp any other. */
+export function endSession(sessionId: string, reason: string | undefined, dir: string = registryDir()): 'forgotten' | 'kept' | 'absent' {
+  const path = entryPath(sessionId, dir);
+  if (!existsSync(path)) return 'absent';
+  if (forgetOnEnd(reason)) { unlinkSync(path); return 'forgotten'; }
+  const e = JSON.parse(readFileSync(path, 'utf-8')) as LiveSession;
+  writeFileSync(path, JSON.stringify({ ...e, endedAt: new Date().toISOString(), endReason: reason ?? 'unknown' }, null, 2) + '\n', 'utf-8');
+  return 'kept';
+}
+
 export function readSessions(dir: string = registryDir()): LiveSession[] {
   if (!existsSync(dir)) return [];
   const out: LiveSession[] = [];
@@ -113,9 +140,12 @@ export const defaultPidProbe: PidProbe = (pid) => { try { process.kill(pid, 0); 
  * Alive means the recorded pid exists AND still runs the recorded harness.
  * A reused pid running something else is dead for our purposes. No pid means
  * we could not see the harness at start; treat as dead so restore can offer it.
+ * A session registered before the last boot is dead whatever its pid runs now:
+ * pids start over after a reboot, and a new harness can land on the old number.
  */
-export function isAlive(entry: LiveSession, probe: PidProbe = defaultPidProbe, ps: PsArgs = defaultPsArgs): boolean {
+export function isAlive(entry: LiveSession, probe: PidProbe = defaultPidProbe, ps: PsArgs = defaultPsArgs, bootMs: number = Date.now() - uptime() * 1000): boolean {
   if (entry.pid === null) return false;
+  if (Date.parse(entry.startedAt) < bootMs) return false;
   if (!probe(entry.pid)) return false;
   const row = ps(entry.pid);
   return !!row && argsMatchHarness(row.args, entry.harness);
@@ -129,10 +159,16 @@ export function resumeCommand(entry: LiveSession, lifeosDir: string = getLifeosD
   }
 }
 
-/** kitty remote-control argv that opens the resume in a new tab at the session's cwd. */
-export function kittyLaunchArgs(socket: string, entry: LiveSession, argv: string[], title: string): string[] {
+/**
+ * kitty remote-control argv that opens the resume in a new tab at the session's cwd.
+ * kitty starts the command with its own environment, not the shell's, so a bare
+ * `bun` or the `claude` the launcher wraps is not on PATH. The resume runs
+ * through a login interactive shell, which reads the same profile and rc files
+ * a tab opened by hand does.
+ */
+export function kittyLaunchArgs(socket: string, entry: LiveSession, argv: string[], title: string, shell: string = process.env.SHELL || '/bin/zsh'): string[] {
   invariant(argv.length > 0, 'a command to launch');
-  return ['kitten', '@', '--to', socket, 'launch', '--type=tab', `--cwd=${entry.cwd}`, `--tab-title=${title}`, ...argv];
+  return ['kitten', '@', '--to', socket, 'launch', '--type=tab', `--cwd=${entry.cwd}`, `--tab-title=${title}`, shell, '-lic', `exec ${shellLine(argv)}`];
 }
 
 /** The kitty socket for this terminal: the live env first, then the last one a session persisted. */
