@@ -6,7 +6,7 @@
  * nothing leaves the machine.
  *
  * Subcommands:
- *   cost       — billed token totals priced at Opus 4.7 list rates
+ *   cost       — billed token totals priced per model at official API list rates
  *   breakdown  — headline table: tokens AND wall-clock per activity
  *   split      — main thread vs sidecar subagents
  *   reread     — per-activity cumulative input (the re-read multiplier)
@@ -23,6 +23,7 @@ import { globSync } from "fs";
 import { join } from "path";
 import { getEncoding } from "js-tiktoken";
 import { getClaudeDir, lifeosPath } from "../Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { CURRENT, pricingFor, type Pricing } from "../models";
 
 const enc = getEncoding("cl100k_base");
 
@@ -184,11 +185,81 @@ export function makeUsageLedger() {
   };
 }
 
+// ────────────────────────────────────────────────────────────────────
+// pricing — per-model official API list rates
+// ────────────────────────────────────────────────────────────────────
+
+// Rates (USD per million tokens) come from `pricingFor()` in models.ts, which reads
+// model-pricing.json, synced from the public pricing page. No second table here.
+// The one thing that table cannot hold is Haiku 5.5's long-prompt tier, so it lives
+// here: a prompt (input + cache reads + cache writes) over 100k tokens is priced higher.
+const HAIKU_5_5_HIGH: Pricing = { input: 0.5, cacheWrite5m: 0.625, cacheWrite1h: 1, cacheRead: 0.05, output: 2.5 };
+const HAIKU_5_5_TIER_LIMIT = 100_000;
+const FALLBACK_MODEL = CURRENT.opus; // what UsageAggregator and the other cost tools price an unplaceable model at
+
+interface Usage { input: number; read: number; w5m: number; w1h: number; output: number }
+
+export function usageOf(u: Record<string, unknown>): Usage {
+  const cc = (u.cache_creation as Record<string, unknown>) ?? {};
+  const w1h = Number(cc.ephemeral_1h_input_tokens ?? 0);
+  let w5m = Number(cc.ephemeral_5m_input_tokens ?? 0);
+  // No per-TTL split (older logs): the API default TTL is 5m.
+  w5m += Math.max(0, Number(u.cache_creation_input_tokens ?? 0) - w5m - w1h);
+  return {
+    input: Number(u.input_tokens ?? 0),
+    read: Number(u.cache_read_input_tokens ?? 0),
+    w5m,
+    w1h,
+    output: Number(u.output_tokens ?? 0),
+  };
+}
+
+export function normalizeModel(model: string): string {
+  return model.replace(/^anthropic\//, "").replace(/\[.*\]$/, "").replace(/-\d{8}$/, "");
+}
+
+/**
+ * Cost of `u` at `model`'s rates, split per bucket. `known` is false when the model
+ * fell back. `tierBasis` is the usage whose prompt size picks the Haiku 5.5 tier:
+ * pass a call's full usage when `u` is only the part of it not yet counted.
+ */
+export function priceMessage(model: string, u: Usage, tierBasis: Usage = u): { parts: Usage; total: number; known: boolean } {
+  const id = normalizeModel(model);
+  const match = pricingFor(id);
+  const known = match !== null;
+  let rate: Pricing = (match ?? pricingFor(FALLBACK_MODEL))!.pricing;
+  if (id === "claude-haiku-5-5" && tierBasis.input + tierBasis.read + tierBasis.w5m + tierBasis.w1h > HAIKU_5_5_TIER_LIMIT) {
+    rate = HAIKU_5_5_HIGH;
+  }
+  const M = 1e6;
+  const parts: Usage = {
+    input: (u.input / M) * rate.input,
+    read: (u.read / M) * rate.cacheRead,
+    w5m: (u.w5m / M) * rate.cacheWrite5m,
+    w1h: (u.w1h / M) * rate.cacheWrite1h,
+    output: (u.output / M) * rate.output,
+  };
+  const total = parts.input + parts.read + parts.w5m + parts.w1h + parts.output;
+  return { parts, total, known };
+}
+
+/** Records a fallback-priced model (only when it carried tokens). */
+function noteUnpriced(map: Map<string, number>, model: string, u: Usage): void {
+  if (u.input + u.read + u.w5m + u.w1h + u.output > 0) map.set(model, (map.get(model) ?? 0) + 1);
+}
+
+function fmtUnpriced(map: Map<string, number>): string {
+  return [...map.entries()].map(([k, v]) => `${k} (${fmtNum(v)} msgs)`).join(", ");
+}
+
+// ────────────────────────────────────────────────────────────────────
+
 interface CostTotals {
   rows: { key: string; label: string; tokens: number; cost: number }[];
   total: number;
   grand: number;
   no_caching: number;
+  unpriced: Map<string, number>;
 }
 
 function computeCostTotals(): CostTotals {
@@ -199,29 +270,42 @@ function computeCostTotals(): CostTotals {
     write_1h: 0,
     write_5m: 0,
   };
+  // Dollars per bucket, priced at each message's own model.
+  const C: Record<string, number> = { cache_read: 0, uncached: 0, output: 0, write_1h: 0, write_5m: 0 };
+  const unpriced = new Map<string, number>();
+  let no_caching = 0;
   const led = makeUsageLedger(); // count each call once, not once per block (PR #1894)
   for (const f of mainLogs()) {
     for (const o of readJsonl(f)) {
       const m = o.message as Record<string, unknown> | undefined;
       if (!m || typeof m !== "object" || m.role !== "assistant") continue;
-      const u = (m.usage as Record<string, unknown>) ?? {};
-      const cc = (u.cache_creation as Record<string, unknown>) ?? {};
-      T.cache_read += led.delta(o, "cache_read", Number(u.cache_read_input_tokens ?? 0));
-      T.uncached += led.delta(o, "uncached", Number(u.input_tokens ?? 0));
-      T.output += led.delta(o, "output", Number(u.output_tokens ?? 0));
-      T.write_1h += led.delta(o, "write_1h", Number(cc.ephemeral_1h_input_tokens ?? 0));
-      T.write_5m += led.delta(o, "write_5m", Number(cc.ephemeral_5m_input_tokens ?? 0));
+      const full = usageOf((m.usage as Record<string, unknown>) ?? {});
+      const model = String(m.model ?? "?");
+      // Only the part of this call not yet counted; `full` still picks the Haiku tier.
+      const d: Usage = {
+        input: led.delta(o, "uncached", full.input),
+        read: led.delta(o, "cache_read", full.read),
+        w5m: led.delta(o, "write_5m", full.w5m),
+        w1h: led.delta(o, "write_1h", full.w1h),
+        output: led.delta(o, "output", full.output),
+      };
+      const pm = priceMessage(model, d, full);
+      if (!pm.known) noteUnpriced(unpriced, model, d);
+      T.cache_read += d.read;
+      T.uncached += d.input;
+      T.output += d.output;
+      T.write_1h += d.w1h;
+      T.write_5m += d.w5m;
+      C.cache_read += pm.parts.read;
+      C.uncached += pm.parts.input;
+      C.output += pm.parts.output;
+      C.write_1h += pm.parts.w1h;
+      C.write_5m += pm.parts.w5m;
+      // No-caching counterfactual: all input tokens at this model's input rate.
+      no_caching += priceMessage(model, { input: d.input + d.read + d.w5m + d.w1h, read: 0, w5m: 0, w1h: 0, output: d.output }, full).total;
     }
   }
 
-  const M = 1_000_000;
-  const rates: Record<string, number> = {
-    uncached: 5.0,
-    cache_read: 0.5,
-    write_5m: 6.25,
-    write_1h: 10.0,
-    output: 25.0,
-  };
   const labels: Record<string, string> = {
     cache_read: "cache reads",
     write_1h: "cache writes (1h)",
@@ -234,23 +318,21 @@ function computeCostTotals(): CostTotals {
   let total = 0;
   const rows: CostTotals["rows"] = [];
   for (const k of order) {
-    const c = (T[k] / M) * rates[k];
+    const c = C[k];
     total += c;
     rows.push({ key: k, label: labels[k], tokens: T[k], cost: c });
   }
   const grand = Object.values(T).reduce((a, b) => a + b, 0);
-  const inp = T.cache_read + T.write_1h + T.write_5m + T.uncached;
-  const no_caching = (inp / M) * 5 + (T.output / M) * 25;
-  return { rows, total, grand, no_caching };
+  return { rows, total, grand, no_caching, unpriced };
 }
 
 function runCost(jsonOut: boolean): void {
-  const { rows, total, grand, no_caching } = computeCostTotals();
+  const { rows, total, grand, no_caching, unpriced } = computeCostTotals();
 
   if (jsonOut) {
     console.log(
       JSON.stringify(
-        { rows, total, grand_total_tokens: grand, no_caching_counterfactual: no_caching },
+        { rows, total, grand_total_tokens: grand, no_caching_counterfactual: no_caching, unpriced_models: Object.fromEntries(unpriced) },
         null,
         2,
       ),
@@ -263,7 +345,8 @@ function runCost(jsonOut: boolean): void {
   }
   console.log(`${"TOTAL".padEnd(26)} ${fmtNum(grand, 14)} tok  $${fmtMoney(total).padStart(9)}`);
   console.log("");
-  console.log(`if there were NO caching (all input at full $5/M): $${fmtMoney(no_caching)}`);
+  console.log(`if there were NO caching (all input at each model's full input rate): $${fmtMoney(no_caching)}`);
+  if (unpriced.size) console.log(`unpriced models (priced at ${FALLBACK_MODEL} rates): ${fmtUnpriced(unpriced)}`);
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -556,6 +639,8 @@ interface SplitResult {
   per_call_prompt: number[];
   per_call_out: number[];
   per_session: number[];
+  cost: number;
+  unpriced: Map<string, number>;
 }
 
 function analyze(files: string[]): SplitResult {
@@ -569,6 +654,8 @@ function analyze(files: string[]): SplitResult {
     per_call_prompt: [],
     per_call_out: [],
     per_session: [],
+    cost: 0,
+    unpriced: new Map(),
   };
   const bump = (m: Map<string, number>, k: string, v: number) => m.set(k, (m.get(k) ?? 0) + v);
   // Scoped to this analyze() call, so the main-log and sidecar passes keep
@@ -590,11 +677,25 @@ function analyze(files: string[]): SplitResult {
         const cw = Number(u.cache_creation_input_tokens ?? 0);
         const ot = Number(u.output_tokens ?? 0);
         const model = String(m.model ?? "?");
-        R.billed.uncached += led.delta(o, "uncached", ui);
-        R.billed.cache_read += led.delta(o, "cache_read", cr);
+        const full = usageOf(u);
+        const dU = led.delta(o, "uncached", ui);
+        const dR = led.delta(o, "cache_read", cr);
+        R.billed.uncached += dU;
+        R.billed.cache_read += dR;
         R.billed.cache_write += led.delta(o, "cache_write", cw);
         const dOut = led.delta(o, "output", ot);
         R.billed.output += dOut;
+        // Dollars: only the part of this call not yet counted, at its own model's rates.
+        const d: Usage = {
+          input: dU,
+          read: dR,
+          w5m: led.delta(o, "write_5m", full.w5m),
+          w1h: led.delta(o, "write_1h", full.w1h),
+          output: dOut,
+        };
+        const pm = priceMessage(model, d, full);
+        R.cost += pm.total;
+        if (!pm.known) noteUnpriced(R.unpriced, model, d);
         bump(R.model_out, model, dOut);
         // `calls` and the per-call distributions are per API call, so a call gets
         // one row; later records of it overwrite that row with the final numbers.
@@ -634,15 +735,6 @@ function analyze(files: string[]): SplitResult {
     R.per_session.push(fc);
   }
   return R;
-}
-
-function rateCost(b: Record<string, number>): number {
-  return (
-    (b.cache_read / 1e6) * 0.5 +
-    (b.cache_write / 1e6) * 10 +
-    (b.uncached / 1e6) * 5 +
-    (b.output / 1e6) * 25
-  );
 }
 
 function mean(xs: number[]): number {
@@ -693,7 +785,8 @@ function reportSplit(name: string, R: SplitResult): void {
     })
     .join(", ");
   console.log(`  model output split: ${msplit}`);
-  console.log(`  >> Opus-4.7-rate cost = $${fmtMoney(rateCost(b))}`);
+  console.log(`  >> API-list-rate cost = $${fmtMoney(R.cost)}`);
+  if (R.unpriced.size) console.log(`  >> unpriced models (priced at ${FALLBACK_MODEL} rates): ${fmtUnpriced(R.unpriced)}`);
 }
 
 function runSplit(jsonOut: boolean): void {
@@ -709,7 +802,10 @@ function runSplit(jsonOut: boolean): void {
     per_call_prompt: [...M.per_call_prompt, ...S.per_call_prompt],
     per_call_out: [...M.per_call_out, ...S.per_call_out],
     per_session: [],
+    cost: M.cost + S.cost,
+    unpriced: new Map(),
   };
+  for (const src of [M, S]) for (const [k, v] of src.unpriced) C.unpriced.set(k, (C.unpriced.get(k) ?? 0) + v);
   for (const k of Object.keys(M.billed)) C.billed[k] = M.billed[k] + S.billed[k];
   for (const k of Object.keys(M.content)) C.content[k] = M.content[k] + S.content[k];
   for (const [k, v] of M.model_out) C.model_out.set(k, (C.model_out.get(k) ?? 0) + v);
@@ -722,7 +818,8 @@ function runSplit(jsonOut: boolean): void {
       billed: R.billed,
       content: R.content,
       model_out: Object.fromEntries(R.model_out),
-      cost_usd: rateCost(R.billed),
+      cost_usd: R.cost,
+      unpriced_models: Object.fromEntries(R.unpriced),
     });
     console.log(
       JSON.stringify(
@@ -741,7 +838,7 @@ function runSplit(jsonOut: boolean): void {
                 ? (100 * Object.values(S.billed).reduce((a, b) => a + b, 0)) /
                   Object.values(C.billed).reduce((a, b) => a + b, 0)
                 : 0,
-            cost: rateCost(C.billed) > 0 ? (100 * rateCost(S.billed)) / rateCost(C.billed) : 0,
+            cost: C.cost > 0 ? (100 * S.cost) / C.cost : 0,
           },
         },
         null,
@@ -764,7 +861,7 @@ function runSplit(jsonOut: boolean): void {
   console.log(
     `sidecar share of: calls=${((100 * S.calls) / Math.max(1, C.calls)).toFixed(1)}%  ` +
       `billed-tokens=${((100 * billedAllS) / Math.max(1, billedAllC)).toFixed(1)}%  ` +
-      `cost=${((100 * rateCost(S.billed)) / Math.max(1, rateCost(C.billed))).toFixed(1)}%`,
+      `cost=${((100 * S.cost) / Math.max(1e-9, C.cost)).toFixed(1)}%`,
   );
 }
 
@@ -942,7 +1039,7 @@ USAGE
   bun TokenXray.ts <subcommand> [--json]
 
 SUBCOMMANDS
-  cost        Billed token totals at Opus 4.7 rates (exact, from API usage blocks)
+  cost        Billed token totals at per-model API list rates (exact, from API usage blocks)
   breakdown   Tokens AND wall-clock per activity (tiktoken-sized, ±15%)
   split       Main thread vs sidecar subagents
   reread      Per-activity cumulative input (the re-read multiplier)
