@@ -1,5 +1,14 @@
 import { expect, test } from "bun:test";
-import { priceMessage, usageOf } from "./TokenXray.ts";
+import { makeUsageLedger, priceMessage, usageOf } from "./TokenXray.ts";
+import { writeFileSync, mkdtempSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+
+const dir = mkdtempSync(join(tmpdir(), "xray-pricing-"));
+const customFile = join(dir, "custom-pricing.json");
+writeFileSync(customFile, JSON.stringify({ models: { "acme-llm-1": { input: 0.12, cacheRead: 0.008, output: 0.8 } } }));
+process.env.LIFEOS_CUSTOM_PRICING = customFile;
+
 
 const near = (a: number, b: number) => expect(Math.abs(a - b)).toBeLessThan(1e-9);
 
@@ -59,4 +68,42 @@ test("unknown model falls back to opus-5-5 and is flagged", () => {
   const p = priceMessage("openai/gpt-x", u);
   expect(p.known).toBe(false);
   near(p.total, 4);
+});
+
+test("provider prefix and dotted Claude ids resolve without a custom row", () => {
+  const u = usageOf({ input_tokens: 1_000_000, output_tokens: 1_000_000 });
+  const a = priceMessage("anthropic/claude-sonnet-5.5", u);
+  expect(a.known).toBe(true);
+  near(a.total, priceMessage("claude-sonnet-5-5", u).total);
+  const g = priceMessage("openai/gpt-5.6-luna", u);
+  expect(g.known).toBe(true);
+  near(g.total, 0.2 + 1.2);
+});
+
+test("a custom row prices an unknown model; no cache-write charge", () => {
+  const u = usageOf({ input_tokens: 1_000_000, cache_read_input_tokens: 1_000_000, cache_creation_input_tokens: 1_000_000, output_tokens: 1_000_000 });
+  const p = priceMessage("acme-llm-1", u); // from the temp custom file above
+  expect(p.known).toBe(true);
+  near(p.total, 0.12 + 0.008 + 0.12 + 0.8);
+});
+
+test("a model in no table is unknown and falls back", () => {
+  expect(priceMessage("nobody/never-heard-of-it", usageOf({ input_tokens: 1 })).known).toBe(false);
+});
+
+test("ledger counts a call once by requestId, else by message.id, else in full", () => {
+  const led = makeUsageLedger();
+  const withRid = { requestId: "req_1", message: { id: "msg_1" } };
+  expect(led.delta(withRid, "out", 100)).toBe(100);
+  expect(led.delta(withRid, "out", 100)).toBe(0);
+  // Same call logged again with no requestId: message.id is the key.
+  const noRid = { message: { id: "msg_2" } };
+  expect(led.delta(noRid, "out", 50)).toBe(50);
+  expect(led.delta({ message: { id: "msg_2" } }, "out", 50)).toBe(0);
+  expect(led.delta({ message: { id: "msg_2" } }, "out", 80)).toBe(30); // high-water mark
+  expect(led.firstRecord({ message: { id: "msg_3" } })).toBe(true);
+  expect(led.firstRecord({ message: { id: "msg_3" } })).toBe(false);
+  // Neither key: nothing to dedupe on, so it counts in full.
+  expect(led.delta({}, "out", 7)).toBe(7);
+  expect(led.delta({}, "out", 7)).toBe(7);
 });

@@ -109,8 +109,14 @@ function mainLogs(): string[] {
   return glob(join(getClaudeDir(), "projects", "*", "*.jsonl"));
 }
 
+// `**`: workflow agents write one level deeper, subagents/workflows/<run>/agent-*.jsonl.
 function sideLogs(): string[] {
-  return glob(join(getClaudeDir(), "projects", "*", "*", "subagents", "*.jsonl"));
+  return glob(join(getClaudeDir(), "projects", "*", "*", "subagents", "**", "*.jsonl"));
+}
+
+/** Every transcript that bills tokens: main sessions plus their subagents. */
+function allLogs(): string[] {
+  return [...mainLogs(), ...sideLogs()];
 }
 
 function fmtNum(n: number, w = 0): string {
@@ -170,9 +176,13 @@ export function makeUsageLedger() {
   return {
     /** The part of `value` not yet counted for this record's call. */
     delta(o: Record<string, unknown>, field: string, value: number): number {
+      // Claude Code 2.1 drops requestId on some records (copies of one call share
+      // one message.id), so message.id is the fallback key.
       const rid = o.requestId;
-      if (typeof rid !== "string" || rid.length === 0) return value;
-      const key = `${rid}\u0000${field}`;
+      const mid = (o.message as Record<string, unknown> | undefined)?.id;
+      const call = typeof rid === "string" && rid ? `r:${rid}` : typeof mid === "string" && mid ? `m:${mid}` : null;
+      if (call === null) return value;
+      const key = `${call}\u0000${field}`;
       const prior = counted.get(key) ?? 0;
       if (value <= prior) return 0;
       counted.set(key, value);
@@ -218,6 +228,56 @@ export function normalizeModel(model: string): string {
   return model.replace(/^anthropic\//, "").replace(/\[.*\]$/, "").replace(/-\d{8}$/, "");
 }
 
+// Rates the shared tables lack come from the user's own file, which survives upgrades:
+// USER/CONFIG/custom-pricing.json (override: LIFEOS_CUSTOM_PRICING). Non-Anthropic rows
+// have no cache-write charge, so cacheWrite defaults to input.
+interface CustomRow { input: number; output: number; cacheRead?: number; cacheWrite?: number }
+let customRows: Record<string, CustomRow> | null = null;
+
+function loadCustomPricing(): Record<string, CustomRow> {
+  if (customRows) return customRows;
+  const path = process.env.LIFEOS_CUSTOM_PRICING ?? lifeosPath("USER", "CONFIG", "custom-pricing.json");
+  try {
+    customRows = JSON.parse(readFileSync(path, "utf-8")).models ?? {};
+  } catch {
+    customRows = {};
+  }
+  return customRows!;
+}
+
+function toPricing(r: CustomRow): Pricing {
+  const write = r.cacheWrite ?? r.input;
+  return { input: r.input, output: r.output, cacheRead: r.cacheRead ?? r.input, cacheWrite5m: write, cacheWrite1h: write };
+}
+
+/** Candidate spellings of one model id: as logged, version-normalized, provider prefix stripped, dots as dashes for Claude. */
+function idCandidates(model: string): string[] {
+  const base = model.replace(/\[.*\]$/, "");
+  const norm = normalizeModel(model);
+  const bare = norm.replace(/^[^/]+\//, "");
+  const dashed = (s: string) => (s.startsWith("claude-") ? s.replace(/(\d)\.(\d)/g, "$1-$2") : s);
+  return [...new Set([base, norm, bare, dashed(bare)])];
+}
+
+/** The user's file first, then the shared Anthropic table, then vendor-pricing.json. Null when none has it. */
+function findRate(model: string): Pricing | null {
+  const ids = idCandidates(model);
+  const custom = loadCustomPricing();
+  for (const id of ids) if (custom[id]) return toPricing(custom[id]);
+  for (const id of ids) {
+    const m = pricingFor(id);
+    if (m) return m.pricing;
+  }
+  try {
+    const vendor = JSON.parse(readFileSync(join(import.meta.dir, "..", "vendor-pricing.json"), "utf-8")).models ?? {};
+    for (const id of ids) {
+      const v = vendor[id];
+      if (v) return toPricing({ input: v.input, output: v.output, cacheRead: v.cachedInput });
+    }
+  } catch {}
+  return null;
+}
+
 /**
  * Cost of `u` at `model`'s rates, split per bucket. `known` is false when the model
  * fell back. `tierBasis` is the usage whose prompt size picks the Haiku 5.5 tier:
@@ -225,9 +285,9 @@ export function normalizeModel(model: string): string {
  */
 export function priceMessage(model: string, u: Usage, tierBasis: Usage = u): { parts: Usage; total: number; known: boolean } {
   const id = normalizeModel(model);
-  const match = pricingFor(id);
-  const known = match !== null;
-  let rate: Pricing = (match ?? pricingFor(FALLBACK_MODEL))!.pricing;
+  const found = findRate(model);
+  const known = found !== null;
+  let rate: Pricing = found ?? pricingFor(FALLBACK_MODEL)!.pricing;
   if (id === "claude-haiku-5-5" && tierBasis.input + tierBasis.read + tierBasis.w5m + tierBasis.w1h > HAIKU_5_5_TIER_LIMIT) {
     rate = HAIKU_5_5_HIGH;
   }
@@ -275,7 +335,7 @@ function computeCostTotals(): CostTotals {
   const unpriced = new Map<string, number>();
   let no_caching = 0;
   const led = makeUsageLedger(); // count each call once, not once per block (PR #1894)
-  for (const f of mainLogs()) {
+  for (const f of allLogs()) {
     for (const o of readJsonl(f)) {
       const m = o.message as Record<string, unknown> | undefined;
       if (!m || typeof m !== "object" || m.role !== "assistant") continue;
@@ -346,7 +406,7 @@ function runCost(jsonOut: boolean): void {
   console.log(`${"TOTAL".padEnd(26)} ${fmtNum(grand, 14)} tok  $${fmtMoney(total).padStart(9)}`);
   console.log("");
   console.log(`if there were NO caching (all input at each model's full input rate): $${fmtMoney(no_caching)}`);
-  if (unpriced.size) console.log(`unpriced models (priced at ${FALLBACK_MODEL} rates): ${fmtUnpriced(unpriced)}`);
+  if (unpriced.size) console.log(`unpriced models (priced at ${FALLBACK_MODEL} rates): ${fmtUnpriced(unpriced)}\n  add rows to USER/CONFIG/custom-pricing.json: {"models":{"<id>":{"input":0,"cacheRead":0,"output":0}}}`);
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -463,7 +523,7 @@ function runBreakdown(jsonOut: boolean): void {
   const addMap = (m: Map<string, number>, k: string, v: number) => m.set(k, (m.get(k) ?? 0) + v);
   const led = makeUsageLedger(); // PR #1894 — see makeUsageLedger
 
-  for (const f of mainLogs()) {
+  for (const f of allLogs()) {
     type Ev = [number, "A" | "H" | "T"];
     const evs: Ev[] = [];
     const pend = new Map<string, [string, number | null]>();
@@ -699,7 +759,7 @@ function analyze(files: string[]): SplitResult {
         bump(R.model_out, model, dOut);
         // `calls` and the per-call distributions are per API call, so a call gets
         // one row; later records of it overwrite that row with the final numbers.
-        const rid = typeof o.requestId === "string" ? o.requestId : "";
+        const rid = typeof o.requestId === "string" && o.requestId ? `r:${o.requestId}` : typeof m.id === "string" ? `m:${m.id}` : "";
         if (led.firstRecord(o)) {
           R.calls += 1;
           fc += 1;
@@ -786,7 +846,7 @@ function reportSplit(name: string, R: SplitResult): void {
     .join(", ");
   console.log(`  model output split: ${msplit}`);
   console.log(`  >> API-list-rate cost = $${fmtMoney(R.cost)}`);
-  if (R.unpriced.size) console.log(`  >> unpriced models (priced at ${FALLBACK_MODEL} rates): ${fmtUnpriced(R.unpriced)}`);
+  if (R.unpriced.size) console.log(`  >> unpriced models (priced at ${FALLBACK_MODEL} rates): ${fmtUnpriced(R.unpriced)} (add rows to USER/CONFIG/custom-pricing.json)`);
 }
 
 function runSplit(jsonOut: boolean): void {
@@ -884,7 +944,7 @@ function runReread(jsonOut: boolean): void {
   const bump = (m: Map<string, number>, k: string, v: number) => m.set(k, (m.get(k) ?? 0) + v);
   const led = makeUsageLedger(); // PR #1894 — see makeUsageLedger
 
-  for (const f of mainLogs()) {
+  for (const f of allLogs()) {
     const ctx = new Map<string, number>();
     const pend = new Map<string, string>();
     let first = true;
@@ -1049,7 +1109,7 @@ FLAGS
   --json      Emit structured JSON instead of human tables
   --help, -h  Show this help
 
-Reads only ~/.claude/projects/*​/*.jsonl and LIFEOS/MEMORY/OBSERVABILITY/anthropic-cost.jsonl.
+Reads only ~/.claude/projects/ transcripts (sessions and their subagents) and LIFEOS/MEMORY/OBSERVABILITY/anthropic-cost.jsonl.
 Nothing leaves the machine.
 `);
 }
