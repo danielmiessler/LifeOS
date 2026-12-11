@@ -81,11 +81,13 @@ Upgrading from 8.761.0: ask your AI to update LifeOS, or hand it [INSTALL.md](./
 
 ---
 
-## ⚠️ Your Security Is Your Responsibility
+## ⚠️ Your security is your responsibility
 
-LifeOS is free and open source, provided as is, without warranty of any kind. It runs with access to your files, shell and accounts, so securing the machine it runs on is your responsibility.
+> [!WARNING]
+> Look, this thing is extremely powerful. It reads your files, runs your shell and acts in your accounts, which is exactly why it's useful and exactly why securing the machine it runs on is on you. It's free, MIT-licensed and comes with no warranty, so nobody is coming to rescue your dotfiles. Treat it like a brilliant new hire with root access: great to have, worth watching.
 
-Before anything is installed, the installer asks: *"Do you understand that LifeOS comes with no warranty and that securing your system is your responsibility?"* It goes ahead only if you answer yes. See [SECURITY.md](./SECURITY.md).
+The installer won't start until you agree to that. The details are in [SECURITY.md](./SECURITY.md).
+
 
 ---
 
