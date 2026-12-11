@@ -61,9 +61,9 @@ Stars help more people find the project and keep it moving. It takes one click.
 
 What it does now:
 
-- The rules that run LifeOS are one document. The Algorithm lives inside `LIFEOS/CONSTITUTION.md`, and doctrine is the Constitution plus your Preferences. The Algorithm's resident text went from 18.4 KB to 4.9 KB.
-- A fix reads verified only with a recorded proof (`Review.ts prove`), and a check counts only after it has failed a known-bad case once.
-- Security is one design across every way in, described in `LIFEOS/DOCUMENTATION/Security/SecurityModel.md`. The model treats instructions inside content as data, and Claude Code's auto-mode judge rules on any action that sends data out or changes how the system behaves. Native deny rules and Claude Code's Bash sandbox, on by default for new installs, limit what a session can reach.
+- The rules that run LifeOS are one document. The Algorithm lives inside `LIFEOS/CONSTITUTION.md`, and doctrine is the Constitution plus your Preferences. The Algorithm is five sections of it, 11.8 KB, with eleven criteria that decide when a run is complete.
+- A fix reads verified only with a recorded proof (`LIFEOS/REVIEW/Review.ts prove`), and a check counts only after it has failed a known-bad case once.
+- Security is one design across every way in, described door by door in `LIFEOS/DOCUMENTATION/Security/SecurityModel.md`. The model treats instructions inside content as data. In auto mode, which the terminal uses only after you say yes to it, Claude Code's judge rules on any action that sends data out or changes how the system behaves. Native deny rules limit what a session can reach, and new installs enable Claude Code's Bash sandbox, which runs on macOS and on Linux with bubblewrap and socat. Text sessions add the texting guard, a hook every tool call passes through.
 - Fleet sends workers to your other machines over key-only SSH, carrying only their task folder.
 - Council puts one question to a strong model from each of Anthropic, OpenAI and Google, with a blind first round and then cross-examination.
 - Pulse is redrawn: pages grouped by what you need, a ⌘K search, layouts that work at phone width and 26 themes.
@@ -73,11 +73,11 @@ Easier to start:
 - Setup asks for one consent and three answers: what to call you, what to call your assistant and what you want done first. Everything else waits until you need it.
 - A fresh install places the 22 Core skills and the skills they depend on. `lifeos add --list` shows the rest of the library, and `lifeos add <skill>` places one.
 - `lifeos` starts in the folder you ran it from and keeps your `ANTHROPIC_API_KEY` unless you set subscription-only billing. `lifeos update` updates LifeOS, and `lifeos update claude` updates Claude Code.
-- The installer installs the release it came with. On a Mac without the Xcode Command Line Tools it skips the menu-bar app and prints how to add it later.
+- The installer fetches the newest published release, checks it against the published sha256 and will not put an older release in place of its own. On a Mac without the Xcode Command Line Tools, the terminal install skips the menu-bar app and prints how to add it later.
 - Pulse starts with sample data, each sampled card marked Sample, until you set that page up.
-- `lifeos uninstall` removes the `com.lifeos` jobs, the LifeOS hooks in your settings and the shell alias.
+- `lifeos uninstall` previews what it would remove, and `lifeos uninstall --apply` removes the `com.lifeos` jobs, the LifeOS hooks in your settings and the shell alias.
 
-Upgrading from 8.761.0: ask your AI to update LifeOS, or hand it [INSTALL.md](./LifeOS/INSTALL.md). It shows the plan before it changes anything.
+Upgrading from 8.761.0: ask your AI to update LifeOS, or hand it [INSTALL.md](./LifeOS/INSTALL.md). It asks before it changes anything and backs up each file it replaces.
 
 ---
 
@@ -107,14 +107,14 @@ For Claude Code on macOS or Linux, the terminal install is one line:
 curl -fsSL https://ourlifeos.ai/install.sh | bash
 ```
 
-It installs the release it belongs to, and asks on your terminal before installing bun. The [quickstart](./DOCS.md#quickstart) walks through the same steps.
+It fetches the newest published release (`LIFEOS_VERSION=x.y.z` picks a specific one), refuses an archive whose sha256 doesn't match the published digest, and asks on your terminal before installing bun. The [quickstart](./DOCS.md#quickstart) walks through the same steps.
 
 ### Prerequisites
 
 - macOS or Linux (Linux support is partial — the Pulse menu bar is macOS-only). Windows isn't supported yet.
 - A working [Claude Code](https://docs.claude.com/claude-code) setup for the terminal install
 - [Bun](https://bun.sh), which the bootstrap can install with your permission
-- git. On a stock Mac it comes with the Xcode Command Line Tools (`xcode-select --install`), which also build the Pulse menu-bar app. Without them the installer skips the menu-bar app and tells you how to add it later.
+- git. On a stock Mac it comes with the Xcode Command Line Tools (`xcode-select --install`), which also build the Pulse menu-bar app. Without them the terminal install skips the menu-bar app and tells you how to add it later; the AI-led setup asks you to install them or to leave the menu-bar app out.
 - An [ElevenLabs API key](https://elevenlabs.io/) (optional — enables voice notifications)
 
 ### What the installer does
@@ -125,7 +125,7 @@ It installs the release it belongs to, and asks on your terminal before installi
 
 ### First session
 
-The first run opens your first session on the task you named. After that, start LifeOS with `lifeos`; a plain `claude` session loads none of it. Run `/interview` any time to keep personalizing your DA — mission, goals, challenges, preferences. The scaffold files at `USER/` are functional defaults; the interview upgrades them to your real identity and populates the Pulse dashboard with real data.
+The first run opens your first session on the task you named. After that, start LifeOS with `lifeos`; a plain `claude` session starts without the LifeOS system prompt. Run `/interview` any time to keep personalizing your DA — mission, goals, challenges, preferences. The scaffold files at `USER/` are functional defaults; the interview upgrades them to your real identity and populates the Pulse dashboard with real data.
 
 ### Uninstall
 
@@ -168,12 +168,12 @@ What actually makes LifeOS work: the **unique features** — the parts you won't
 - **Observability** — The agents dashboard — a live kanban of every run and every agent working. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Observability/ObservabilitySystem.md))
 - **Voice** — Spoken notifications. The system talks to you — work milestones, completions, alerts — in a voice you choose, so you can stay in flow without watching the terminal. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Notifications/NotificationSystem.md))
 - **Learning** — Every run reflects on itself. What worked, what didn't, and what a smarter version would have done gets captured and fed back into how the system behaves next time. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Memory/MemorySystem.md))
-- **Security** — Privacy and safety are enforced, not assumed. One design covers every way in: the model treats instructions inside content as data, Claude Code's auto-mode judge rules on actions that send data out, and deny rules plus the sandbox limit what a session can reach. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Security/README.md))
+- **Security** — Privacy and safety are enforced, not assumed. One design covers every way in: the model treats instructions inside content as data, Claude Code's auto-mode judge rules on actions that send data out once you turn auto mode on, and deny rules plus the Bash sandbox, where the host supports it, limit what a session can reach. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Security/README.md))
 - **Tex** — Text your DA over iMessage and the real DA answers, with the same memory, identity, and security rules as a terminal session. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Tex/TexSystem.md))
 - **Custom Spinner Verbs** — The small touch that makes the system feel alive. While LifeOS works, the statusline shows a custom animated working-verb — your own vocabulary, colors, and animation — alongside rotating tips about the system. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Spinner/SpinnerSystem.md))
 - **Custom Tooltips** — Context where you need it. The dashboard's tooltips and freshness indicators explain what each number, chart, and badge means the moment you hover — so the surface teaches itself instead of sending you to a manual. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Pulse/Tooltips.md))
 - **Integrated Evals** — Assay is the one eval system: every eval and every judge in LifeOS runs through it (`LIFEOS/DOCUMENTATION/Assay/AssaySystem.md` § One eval system). ([reference](./LifeOS/install/skills/Assay/SKILL.md))
-- **Helm** — The optional LifeOS terminal. Rex is the Helm terminal (`install.sh --rex`): it keeps every session alive in its own server, Helm adds the chord set and floating panes, and LifeOS hooks put each Claude session's status icon and name on its sidebar row, so you can see every run at a glance. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Terminal/Helm.md))
+- **Helm** — The optional LifeOS terminal. Rex is the Helm terminal (`bash ~/.claude/LIFEOS/DOCUMENTATION/Terminal/install.sh --rex`): it keeps every session alive in its own server, Helm adds the chord set and floating panes, and LifeOS hooks put each Claude session's status icon and name on its sidebar row, so you can see every run at a glance. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Terminal/Helm.md))
 - **Computer Use** — The single front door (`skills/ComputerUse`) for driving browsers and native macOS apps. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/ComputerUse/ComputerUseSystem.md))
 
 ---
@@ -204,7 +204,7 @@ The installer lays the system down under your engine's config dir (`~/.claude/` 
 └── hooks/                        # lifecycle integration (SessionStart → Stop)
 ```
 
-The DA loads the Constitution, your identity files and your Preferences at every session start (the `lifeos` launcher appends them as one system prompt, from the list in `LIFEOS/TOOLS/StartupContext.ts`; there is no CLAUDE.md, so a plain `claude` session loads none of LifeOS). Doctrine is exactly two documents: the Constitution and your Preferences. Every skill, agent, and hook composes with these durable contexts. The distribution unit is the single `LifeOS/` skill — the tree above is what it *installs*, not what ships in the repo.
+The DA loads the Constitution, your identity files and your Preferences at every session start (the `lifeos` launcher appends them as one system prompt, from the list in `LIFEOS/TOOLS/StartupContext.ts`; there is no CLAUDE.md, so a plain `claude` session runs the installed hooks without this system prompt). Doctrine is exactly two documents: the Constitution and your Preferences. Every skill, agent, and hook composes with these durable contexts. The distribution unit is the single `LifeOS/` skill — the tree above is what it *installs*, not what ships in the repo.
 
 ---
 
@@ -227,7 +227,7 @@ Your engine does the executing. LifeOS makes sure it's executing the right thing
 
 Any high-end one. LifeOS is engine-agnostic by design — it's built on universal primitives (hooks, skills, context files, agentic routing), not one vendor's features. The code is TypeScript and Bash, and the core ideas — TELOS, the Algorithm, skills, memory — port to any capable agent.
 
-The project is built and run on [Claude Code](https://docs.claude.com/claude-code), so that's the most-tested path today. Claude Code on macOS and Linux gets the full system. Other harnesses, such as Cursor, Codex or Gemini CLI, get the skill, your data and Pulse, plus as much of the always-on behavior as the harness supports; your AI tells you what it wired. Windows isn't supported yet.
+The project is built and run on [Claude Code](https://docs.claude.com/claude-code), so that's the most-tested path today. Claude Code on macOS gets the full system. On Linux the core runs the same way with Pulse as a systemd user service; the menu-bar app is macOS-only, and Claude Code's Bash sandbox needs bubblewrap and socat. Other harnesses, such as Cursor, Codex or Gemini CLI, get the skill, your data and Pulse, plus as much of the always-on behavior as the harness supports; your AI tells you what it wired. Windows isn't supported yet.
 
 ### How is this different from fabric?
 
@@ -240,7 +240,7 @@ LifeOS is infrastructure for *how your DA operates* — intent, memory, skills, 
 Recovery is straightforward:
 
 - **Back up first** — Before any upgrade: `cp -r ~/.claude ~/.claude-backup-$(date +%Y%m%d)`, and the same for `~/.config/LIFEOS`, where your data lives
-- **USER/ is safe** — Your customizations in `USER/` are never touched by the installer or upgrades
+- **USER/ is safe** — Neither the installer nor an upgrade overwrites what you wrote in `USER/`. An upgrade changes a file there only through a recorded migration (such as carrying an old rules file into `PREFERENCES.md`), after writing a backup it reads back
 - **Settings merge, not overwrite** — When `settings.json` exists, the installer backs it up and adds only what is missing: absent keys, the LifeOS hooks, and the shipped deny and ask rules. It also removes pre-approvals LifeOS has retired. Your own hooks, statusline, and custom config are preserved
 - **Git-backed** — Version control everything, roll back when needed
 - **History is preserved** — Your DA's memory survives mistakes
@@ -279,7 +279,7 @@ Start with the [quickstart and guides](./DOCS.md). See the [documentation site](
 
 **Voice server not found:** the voice server lives at `LIFEOS/PULSE/VoiceServer/`. Re-run setup if it wasn't wired.
 
-**Pulse won't start / port 31337 conflict:** `lsof -i :31337` to find the conflicting process. Edit `PULSE.toml` to change the port, or kill the conflicting process.
+**Pulse won't start / port 31337 conflict:** `lsof -i :31337` to find the conflicting process. To move Pulse, set a top-level `port` in `LIFEOS/PULSE/PULSE.toml` or the `PULSE_PORT` environment variable, or kill the conflicting process.
 
 **Menu bar icon doesn't appear:** `launchctl list | grep pulse` should show `com.lifeos.pulse-menubar` loaded. If not, install it with the `Services.ts` command under Post-install customization.
 
@@ -289,7 +289,7 @@ Start with the [quickstart and guides](./DOCS.md). See the [documentation site](
 
 The number one problem with AI systems is direction, not execution. Models will happily build the wrong thing brilliantly. LifeOS exists so that never happens to you: it holds what you ultimately want — your mission, your goals, your definition of done — and conveys it to your AI on every single task.
 
-You name your DA. You configure your voice. You capture your TELOS. The DA reads all of it at every session and operates as a peer, not a tool. The whole system works on one central concept: moving from your Current State to your Ideal State in pursuit of Euphoric Surprise.
+You name your DA. You configure your voice. You capture your TELOS. The DA starts every session with your identity and Preferences, pulls in TELOS and the rest when the work calls for it, and operates as a peer, not a tool. The whole system works on one central concept: moving from your Current State to your Ideal State in pursuit of Euphoric Surprise.
 
 ---
 

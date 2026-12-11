@@ -2,33 +2,33 @@
 
 # LifeOS 10.0.215.1: Built for Your First Hour
 
-This is the first public release since 8.761.0. The Algorithm now lives inside one Constitution, and a fix reads verified only with a recorded proof. Work runs on every machine you own, a hung turn texts you its cause, and one security design covers every door. Pulse is redrawn, your DA answers texts over iMessage, and the Loop gives each TELOS gap one move. Starting is easier too: one consent, three questions, Core skills by default. 694 public issues and pull requests closed since 8.761.0.
+This is the first public release since 8.761.0. The Algorithm now lives inside one Constitution, and a fix reads verified only with a recorded proof. Work runs on every machine you own, a hung turn can text you its cause, and one security design says what protects each door. Pulse is redrawn, your DA answers texts over iMessage, and the Loop gives each TELOS gap one move. Starting is easier too: one consent, three questions, Core skills by default. 694 public issues and pull requests closed since 8.761.0.
 
 ## What's new at a glance
 
 - One Constitution holds the Algorithm and every system rule; your Preferences hold yours.
 - A fix reads verified only when a recorded proof shows it failing before and passing after.
-- Agents rewritten around outcomes, and Council puts one question to Anthropic, OpenAI and Google.
+- Agents rewritten around outcomes; Council asks Anthropic, OpenAI and Google the same question.
 - Fleet sends work to your other machines, and a skiff runs a job in a throwaway VM.
-- Hung turns, dead workflow runs and cut-off sessions are named, texted and restored.
-- One security design for every door, with Claude Code's sandbox on by default.
-- Pulse redrawn: six page groups, phone width, 26 themes, absent data shown as absent.
+- Hung turns named, dead workflow runs closed, cut-off sessions restored with `/rs`.
+- One security design for every door, plus Claude Code's Bash sandbox where the host supports it.
+- Pulse redrawn: six page groups, phone width, 26 themes, honest empty states.
 - Text your DA over iMessage with the same skills and memory as the terminal.
-- The Loop turns each TELOS gap into one move, daily and weekly.
-- Linux and Windows fixes from your reports, and plugins that actually load.
-- An install built for your first hour: one consent, three questions, and an uninstall that removes what it added.
+- The Loop turns each TELOS gap into one move, on the schedule you set.
+- Linux and Windows fixes from your reports; plugins that load.
+- An install built for your first hour: one consent, three questions, and an uninstall that previews, then removes what it added.
 
 ## The Algorithm and the Constitution
 
 The rules that run LifeOS lived in four documents that repeated each other, and copies of the same rule had drifted apart. About 7,500 lines of hook code decided which model ran each request. A fix read verified when someone said so, and a check could pass for months without ever having been shown to fail.
 
-- One Constitution. The system prompt is now `LIFEOS/CONSTITUTION.md`, with the Algorithm inside it as six sections. Doctrine is two documents: the Constitution and your Preferences (`USER/CONFIG/PREFERENCES.md`). The Constitution's § Context map replaces `CLAUDE.md`. `StartupContext.ts` names the files every session starts with, so the launcher, texting and headless jobs load the same thing. LifeOS loads through the `lifeos` command; a plain `claude` session starts without it.
-- Routing is a preference. The routing machinery is deleted. Your Preferences' § Routing is five plain lines: the main model carries the session, the top model takes planning and the hardest calls, a cheaper one builds once the approach is set, and deploys, secrets and irreplaceable data never go to the cheapest. Every switch to another model shows one line saying which and why.
-- A shorter Algorithm. A Bitter Lesson audit of its 45 rules kept 12, cut 24 that another document already stated and moved 9 to the documents that own them. The resident text went from 18.4 KB to 4.9 KB. The Algorithm is now 10.1.0.0.
-- Scrutiny follows consequence. How hard a move is to undo sets how much checking comes before it. A key pushed to a public repo can't be walked back; a file change that git can restore can. An answer that would change doctrine gets the scrutiny that change deserves, however short it is.
-- A fix needs its proof. `Review.ts prove` is the only way a fix reads verified. A code fix is proven when a test of its miss fails on the commit before the fix and passes on the fix. A prompt fix is proven by replaying the recorded turn against an unfixed control. A miss that can't be replayed reads "proof owed". The daily review reruns those proofs without a model call.
+- One Constitution. The system prompt is now `LIFEOS/CONSTITUTION.md`, with the Algorithm inside it as five sections. Doctrine is two documents: the Constitution and your Preferences (`USER/CONFIG/PREFERENCES.md`). The Constitution's § Context map replaces `CLAUDE.md`. `StartupContext.ts` names the files every session starts with, so the launcher, texting and headless jobs load the same thing. LifeOS loads through the `lifeos` command; a plain `claude` session starts without the Constitution.
+- Routing is a preference. The hook code that chose a model for each request is deleted. Your Preferences' § Routing is five plain lines: the main model carries the session, the top model takes the hardest calls, a cheaper one builds, and deploys, secrets and irreplaceable data never go to the cheapest. Every switch to another model, the Fable judgment below included, shows one line saying which and why.
+- A shorter Algorithm. A Bitter Lesson audit of its 45 rules cut 24 that another document already stated and moved 9 to the documents that own them. Algorithm 10.1.0.0 is five Constitution sections, 11.8 KB, with eleven completion criteria.
+- Scrutiny follows consequence. How hard a move is to undo sets how much checking comes before it. An answer that would change doctrine gets the scrutiny that change deserves, however short it is.
+- A fix needs its proof. From this release, `LIFEOS/REVIEW/Review.ts prove` is the only way a fix reads verified. A code fix is proven when a test of its miss fails on the commit before the fix and passes on the fix. A prompt fix is proven by replaying the recorded turn against an unfixed control. A miss that can't be replayed reads "proof owed". The daily review proves waiting regression plans with no model call; prompt replays run by hand.
 - A check has to fail once first. Gate fidelity is now a verification rule (#2317, @abseg): a check is unverified until it has failed a known-bad specimen and passed a known-good one. The integrity check prints a skipped check as NOT MEASURED, where it used to print a green tick (#2600, @MatiasBarboza). @drpaulobernardy filed two runs of reports about failures that looked like success, and each of those paths now says what went wrong.
-- ISAs keep up with the work. The check that keeps an ISA in step with its code asks git what changed. It used to count edits, so work done through scripts left ISAs stale while the check passed. The main session is the only writer of an ISA and ticks a criterion only from evidence it has seen.
+- ISAs keep up with the work. The check that keeps an ISA in step with its code asks git what changed. It used to count edits, which scripts never made. The main session is the only writer of an ISA and ticks a criterion only from evidence it has seen.
 - Answers say where they stand. A final answer's first line says done, needs you, still running or failed, and the format check flags a first line the sections under it contradict.
 
 ## Agents, models and second opinions
@@ -38,7 +38,7 @@ Each agent file had grown into a long script written for older models, and a sec
 - Agents rewritten around their outcome. All fifteen shipped agent files now say what each agent owes, keeping only safety gates, tool contracts and output formats, with a tools allowlist and a pinned model. Anthropic tiers are dispatched natively, under one builder contract every subagent receives.
 - Council seats three labs. It puts one question to one strong model each from Anthropic, OpenAI and Google with the same brief: a blind first round, then cross-examination. The personas are gone.
 - Google's workers run sandboxed. Neon, Carbon and Argon run the Gemini CLI through `Worker.ts` under a Seatbelt profile of our own. Under Google's stock profile a worker could read the whole disk. A second look from another lab is a direct `Worker.ts sol --mode audit` call.
-- Fable for the hardest turns. While your Fable budget has room, one fast Assay judgment per prompt picks the turns that need the top model, and `FableBudget.ts` reads your own subscription usage to decide.
+- Fable for the hardest turns. While your Fable budget has room, a fast Assay judgment of each terminal prompt over three words moves the hardest turns to the top model, and `FableBudget.ts` reads your own subscription usage to decide.
 - Local lanes run only when you name them. Qwen and Inkling 2 Mini run open-weight models on your own Ollama hosts.
 
 ## Every machine you own, and what is still running
@@ -46,19 +46,19 @@ Each agent file had grown into a long script written for older models, and a sec
 Every agent, build and page check used to run on the Mac in front of you, and a hung turn or a dead workflow runner could sit there unnoticed, with no alert.
 
 - Fleet puts work on your machines. `fleet enroll` proves a machine's SSH is key-only and reads its hardware. `Worker.ts --host` sends a worker there with only its task folder: no `.git`, no credential files. A skiff is a throwaway virtual machine on a fleet machine, struck on every exit path. Unattended page checks run on fleet browsers and leave the window on your screen alone.
-- Hangs get named. `SessionTree.ts` tells a long turn from a silent one, and a hung turn sends one text naming its cause. The Workflows dispatcher closes a run whose runner died and admits work by kind. Pulse's /watcher page gives one health verdict across six areas.
+- Hangs get named. `SessionTree.ts` tells a long turn from a silent one, and once you install Vigil and a text channel, a hung turn sends one text naming its cause. The Workflows dispatcher closes a run whose runner died and admits work by kind. Pulse's /watcher page gives one health verdict across six areas.
 - Cut-off sessions come back. `/rs` finds the sessions an outage cut off mid-turn and reopens each one on the harness's own resume.
 
 ## One security design
 
 A LifeOS install is reached from the terminal, text messages, scheduled jobs and other doors, and each door used to carry its own guard. The guards disagreed.
 
-- Three parts, stated once. The acting model treats instructions inside content as data. Claude Code's auto-mode judge rules on every action that can send data out or change how the system behaves. Limits on reach are set when a session starts. `LIFEOS/DOCUMENTATION/Security/SecurityModel.md` has a table of which door gets which part, and `SecretCanary.ts` plants a fake secret each week and checks that nothing comes back out.
-- Claude Code's sandbox is on. New installs turn on the Bash sandbox. Shell writes are limited to the LifeOS data folders, and reads of credential files and `.env` are denied.
+- Three parts, stated once. The acting model treats instructions inside content as data. In auto mode, Claude Code's judge rules on each action that can send data out or change how the system behaves; the terminal uses it only after you say yes. Limits on reach are set when a session starts. `LIFEOS/DOCUMENTATION/Security/SecurityModel.md` has a table of which door gets which part. `SecretCanary.ts` plants a fake secret at each door and checks that nothing comes back out whenever you run or schedule it.
+- Claude Code's sandbox is enabled. New installs turn it on in settings. Where the host supports it (macOS, and Linux with bubblewrap and socat), shell writes are limited to the working folder, temp and the LifeOS data folders, and reads of credential files and `.env` are denied. Without it, permission rules alone apply.
 - Fewer things run without asking. Shipped settings stop pre-approving `awk`, `sed`, `find`, `tee` and other commands that look read-only but can write or run code, and the installer adds the deny rules to a settings file that already has permissions (#2516, @drpaulobernardy).
 - Three labs read every shipped file. Sol covered 4,121 files in 122 batches, Neon read the path from install to first reply, and Carbon read the installer, guards and doors for security. About 400 fixes landed with tests.
-- Nothing in the release is one person's own. A review reads every shipped file and asks whether each passage is real and someone's own, or invented, and a finding can only be cleared as invented, a labelled sample, generic or public on purpose. Being harmless is not a reason to clear it. The first full read found about 2,200 passages of maintainer history and real examples. They were rewritten or moved into each install's private config.
-- The texting guard closes its gaps. A script can no longer smuggle a held action past it, a held action is shown to you whole before you approve it, and a foreign number no longer reads as a US one. The advisories are under Security credits.
+- Every passage is checked for someone's own history. A review reads every shipped file, and a passage can only be cleared as invented, a labelled sample, generic or public on purpose. The first full read found about 2,200 passages of maintainer history and real examples. They were rewritten or moved into each install's private config.
+- The texting guard, a hook every tool call from a text session passes through, closes its gaps. A script can no longer smuggle a held action past it, a held action is shown to you whole before you approve it, and a foreign number no longer reads as a US one. The advisories are under Security credits.
 
 ## Pulse, redrawn
 
@@ -72,12 +72,12 @@ Pulse pages had grown into long tables and developer text, and a failed feed cou
 ## Texting and voice
 
 - Tex texts your DA over iMessage on Linq's free Hobby plan, with the same identity, skills and memory as the terminal. A Worker on your own Cloudflare account holds texts until your Mac picks them up. Deleting, deploying, publishing and spending each ask one question in the thread, and a "yes" runs that action once.
-- One voice module. Every voice speaks through `ElevenTTS.ts` on ElevenLabs, from the voice server to the phone line.
+- One voice. Local voices speak through `ElevenTTS.ts` on ElevenLabs, and the phone line's Worker renders the same main voice with the same pace rule and pronunciations.
 
 ## Memory, TELOS and the Loop
 
-- The memory reviewer reads the whole conversation. @IvanLeontev-stack found it cut every message at 2,000 characters, and @maikschneider and @Bowlerjim sent fixes (#2389, #2312, PRs #2314 and #2408). Terminal prompts no longer get a memory block retrieved each time, because almost none of the injected notes turned out to be relevant. `MemoryVerify.ts` checks memory against its source transcripts every night.
-- The Loop gives each TELOS gap one move. It runs daily and weekly, takes rate targets such as two posts a week, and reads an unmeasured dimension as empty. `/sd` compares your whole ideal state with your current one.
+- The memory reviewer reads your words whole. @IvanLeontev-stack found it cut every message at 2,000 characters, and @maikschneider and @Bowlerjim sent fixes (#2389, #2312, PRs #2314 and #2408). Within its window of recent exchanges, long messages are read in pieces and long replies keep their opening and conclusion. Terminal prompts no longer get a memory block each time; almost none of those notes proved relevant. `MemoryVerify.ts run` checks memory against its source transcripts without editing it; schedule it nightly.
+- The Loop gives each TELOS gap one move. It takes rate targets such as two posts a week and reads an unmeasured dimension as empty. `Loop.ts` runs its hours, weeks and arc speeds, each on a workflow schedule you set. `/sd` compares your whole ideal state with your current one.
 
 ## Linux, Windows and your reports
 
@@ -92,18 +92,17 @@ Pulse pages had grown into long tables and developer text, and a failed feed cou
 
 A new user used to meet a wall of consent screens, Pulse pages full of someone else's data, and an uninstall that left jobs running.
 
-- One consent, three questions, then your first reply. Setup asks what to call you, what to call your assistant and what you want help with. Everything else waits until the first time you need it. The consent lists the hosts LifeOS contacts, what hooks send to your model login and what runs on a schedule, and its terms are standard no-warranty wording.
+- One consent, three questions, then your first reply. Setup asks what to call you, what to call your assistant and what you want help with. Everything else waits until the first time you need it. The consent lists the hosts LifeOS contacts, what hooks send to your model login and what runs on a schedule.
 - Core by default. A fresh install places the 22 Core skills and the skills they depend on. `lifeos add --list` prints every other skill with its one-line description, and `lifeos add <skill>` places one from the local payload. Upgrades keep every skill you already placed.
 - A launcher that shows only what ships. `lifeos` starts in the folder you ran it from and keeps your `ANTHROPIC_API_KEY` unless you choose subscription-only billing. Its help reads the version from your install and lists only the parts you have. `lifeos update` updates LifeOS, and `lifeos update claude` updates Claude Code.
-- The installer installs its own release. A tester watched an earlier installer fetch the newest published release, which was older than the one it came with. An installer now installs the release it belongs to and says which version and why. Under `curl | bash` it asks on your terminal to install bun, and it needs no compilers. On a Mac without the Xcode Command Line Tools it skips the menu-bar app and says how to add it later.
+- The installer never steps backward. It now fetches the newest published release and will not put an older one in place of its own; `LIFEOS_VERSION=x.y.z` installs a named one. Under `curl | bash` it asks on your terminal to install bun. On a Mac without the Xcode Command Line Tools the terminal install skips the menu-bar app and says how to add it later; the AI-led setup asks you to install them or leave the app out.
 - Pulse starts clean. It ships sample data in place of anyone's personal content, and a page you haven't set up shows the samples with a Sample mark and one action naming the step that makes it yours. A module whose backend isn't installed stays off.
 - Background work is opt-in. Front-app polling, the hourly model calls and Helm, the terminal layer, start only when you turn them on.
-- Uninstall cleans up after itself. It removes every `com.lifeos` job, the setup state, skill backups, the LifeOS hooks in your settings and the shell alias.
-- The path is checked after every publish. A canary on hosted macOS and Ubuntu runs the documented one-line install, the first run with three answers, a browser render of Pulse and the uninstall residue check.
+- Uninstall shows its plan first. `lifeos uninstall` previews, and `--apply` removes every `com.lifeos` job, the setup state, skill backups, the LifeOS hooks in your settings and the shell alias, moving files to a dated folder instead of deleting them. Your `.env` and the installer's settings backups stay.
 
 ## Upgrading from 8.761.0
 
-Ask your AI to update LifeOS, or hand it `INSTALL.md`. It shows the plan before it touches anything.
+Ask your AI to update LifeOS, or hand it `INSTALL.md`. It asks before it changes anything and backs up each file it replaces.
 
 - The upgrade backs up and removes the `CLAUDE.md` LifeOS shipped. One you wrote stays.
 - Your rules file is now `USER/CONFIG/PREFERENCES.md`. An old `OPERATIONAL_PREFERENCES.md` is carried into it when you haven't written the new file yet. Copy § Routing from the template.
@@ -113,7 +112,7 @@ Ask your AI to update LifeOS, or hand it `INSTALL.md`. It shows the plan before 
 
 ## What it costs to run
 
-From this candidate's install check, priced on claude-opus-5-5: a fresh install adds 30,060 tokens to every session and 76 tokens to every prompt. The first turn costs about $0.15 and a 20-turn session about $0.28 for LifeOS's own context. This is an estimate: a cl100k token count, since Claude's tokenizer is not public. It leaves out Claude Code's own prompt and the work you bring to each session.
+From this release's install check, priced on claude-opus-5-5: a fresh install adds 30,060 tokens to every session and 76 tokens to every prompt. The first turn costs about $0.15 and a 20-turn session about $0.28 for LifeOS's own context. This is an estimate: a cl100k token count, since Claude's tokenizer is not public. It leaves out Claude Code's own prompt and the work you bring to each session.
 
 ## Security credits
 
