@@ -14,15 +14,16 @@ A published newsletter edition turned into an emoji-forward LinkedIn share post 
 - With `share_writing_audit = true`, the draft cleared the writing audit (Safety gates) before it was shown.
 - When Config.md sets `newsletter_share_overlay`, every rule in that file is met on top of this contract.
 - The draft was shown to the principal and got an explicit go before it posted.
+- The LinkedIn draft cleared `VoiceJudge.ts <file> --short --linkedin` before the principal saw it: the lines around the highlights read as the author talking casually, and the send gate admits the post only on that record.
 - Posted via Broadcast to LinkedIn, with the post URL or CLI success output as evidence.
-- Any X or Instagram share of the edition matches its Format Contract (X) or Format Contract (Instagram) below.
+- Any X or Instagram share of the edition matches its Format Contract (X) or Format Contract (Instagram) below; an X share carries emoji-led highlight bullets and one reply per sponsor.
 
 ## Anti-criteria
 
 - Never posts without the principal's explicit go; doing so violates the external-content approval boundary.
 - Story links never keep the newsletter platform's UTM params.
 - No take, quote or summary in the share that the edition does not contain.
-- A sponsor line never says more than the edition says about that sponsor, never appears in the "Some of what's inside" list or reads as the author's own endorsement, and a sponsor link is never altered.
+- A sponsor line never says more than the edition says about that sponsor, never appears in the highlight list or reads as the author's own endorsement, and a sponsor link is never altered.
 - The share card is never a raw screenshot conversion, never AI-generated art, and a first draft never ships unjudged.
 - A switched-on feature whose required key is missing never runs on a guess: the run stops and names the file and the key.
 
@@ -101,20 +102,22 @@ bun ~/.claude/skills/ArtDirection/Tools/Deliver.ts --artifact <png> --critique <
 ### Format Contract (LinkedIn)
 
 ```
-**[emoji] This week's [newsletter_name] ([edition_label] NNN) is out.**
+**[emoji] New [newsletter_name] is out ([edition_label] NNN), and [what this week was about, said the way the author would say it].**
 
-One-line theme observation in the author's voice, from the edition's own prose.
+One or two sentences on the theme, the author talking, from the edition's own prose.
 
-Some of what's inside:
+Here's what I'd read first:
 
-[emoji] Highlight sentence with story link (4-6 of these; each emoji matches the story's topic)
+[emoji] Highlight told the way the author would tell a friend, from the edition's one-line summary: [story link] (4-6 of these; each emoji matches the story's topic)
 ...
 
-Plus [one tease line of 3-4 more topics], and more.
+There's also [3-4 more topics].
 
 Full edition: [newsletter_url]/p/[slug]
 ```
 
+- Write the share in a conversational voice with contractions, natural transitions and one spoken sentence per highlight. Run `VoiceJudge.ts <file> --short --linkedin` before showing it to the principal. The send gate requires that result.
+- No feeling or stake the edition does not carry: casual comes from how it is said, never from added reactions.
 - 4-6 highlight lines.
 - Bare URLs only; LinkedIn auto-links. The bold hook line is part of this format; with `house_style = true` the tool also refuses unstyled LinkedIn content.
 - Target ≤1400 characters (LinkedIn caps at 3000; shorter wins).
@@ -122,12 +125,10 @@ Full edition: [newsletter_url]/p/[slug]
 
 ### Sponsor block (LinkedIn, with `share_sponsor_thanks = true`)
 
-Appended after the "Plus …, and more." tease line and before the full-edition link:
+Appended after the "There's also …" line and before the full-edition link:
 
 ```
-🙏 Thanks to this week's sponsor[s]:
-
-[emoji] SponsorName — one line from what the edition says about them. Their link, as the edition printed it, on the same line.
+🙏 Thanks to our sponsor[s] [SponsorName] this week. One plain sentence from what the edition says about them, their link as the edition printed it on the same line.
 ```
 
 - One line per sponsor the edition credits, its link byte-identical to the edition's.
@@ -138,15 +139,31 @@ Appended after the "Plus …, and more." tease line and before the full-edition 
 
 Two sizes, staged to `~/Downloads/<share_file_prefix><NNN>-share-card-{wide,4x5}.png` for approval alongside the drafts.
 
-- Left side lists the edition's main topics: the same emoji + highlight lines as the post's "Some of what's inside" block (4-6 rows, emoji on the left), plus the "Plus …, and more." tease line.
+- Left side lists the edition's main topics: the same emoji + highlight topics as the post's highlight lines (4-6 rows, emoji on the left), plus the "There's also …" topics.
 - A brand block above the topics: the mark, the newsletter wordmark in caps, an accent rule, `<edition_label> <NNN>` large, the date under it. Mark, fonts, weights, palette and layout system all come from the `share_card_spec` file; the skill carries none of them.
 - Right (wide) or bottom (4:5): a slightly rotated screenshot panel of the edition's web page top, captured through Interceptor and cropped to the post header and hero.
-- Built as real HTML/CSS through `Skill("Webdesign")` DirectDesign, fonts loaded through a fonts `<link>` (never fontconfig-name guessing or system fallbacks), rendered with `Interceptor/Tools/VerifyViewport.ts shot --width W --full`, cropped to exact dimensions, and read back as pixels. Browser rendering gives color emoji natively.
+- Built as real HTML/CSS through `Skill("Webdesign")` DirectDesign, fonts loaded through a fonts `<link>` (never fontconfig-name guessing or system fallbacks), rendered with `Interceptor/Tools/Viewport.ts shot --width W --full`, cropped to exact dimensions, and read back as pixels. Browser rendering gives color emoji natively.
 - The card runs the ArtDirection loop: critique each size, fix the ranked defects, re-render until it passes, then hand it over with `Deliver.ts`, the only path to Downloads for an artistic artifact.
 
 ### Format Contract (X)
 
-Weighted ≤280 via `X/Tools/TwitterText.ts` (`assertValidTweetText`). Shape: `[emoji] [newsletter_name] [edition_label] NNN is out.` + one line of 3-5 comma-joined topic teasers + the clean edition URL. Edition image attached when there is one.
+The main post is the X twin of the LinkedIn post, emoji-led bullets included; this overrides the no-emoji-on-X default for edition shares. Shape:
+
+```
+[newsletter_name] [edition_label] NNN is out.
+
+[emoji] Short highlight line (4-6 of these, the same topics and emoji as the LinkedIn highlights, no story links)
+...
+
+Plus [tease line], and more.
+
+[clean edition URL]
+```
+
+- One topic per line, each a short plain sentence under about 70 characters, emoji first; no story links, so the edition URL is the only link in the post.
+- If the account supports long posts, keep the share under about 1,000 characters and use `X/Tools/post.ts --long "<text>" --media <card>` for posts over 280 weighted characters. Attach the edition share card.
+
+**Sponsor replies (with `share_sponsor_thanks = true`):** one reply per sponsor the edition credits, each posted as its own reply to the main post (`X/Tools/post.ts "<text>" --reply-to <mainPostId>`), in the order the edition runs them. Each reply is `Thanks to our sponsor [Sponsor]: [one line from what the edition says about them] [their link, byte-identical to the edition's]`, weighted ≤280 via `X/Tools/TwitterText.ts` (`assertValidTweetText`). The relationship word ("sponsor") stays in every reply. An edition with no sponsors posts no replies.
 
 ### Format Contract (Instagram)
 

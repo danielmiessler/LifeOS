@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.4.0
+ * @version 1.0.5.1
  */
 // Direct Gmail API client using an OAuth refresh token: the one path for every mailbox
 // read and write in LifeOS (no third-party CLI, no quota-project header).
@@ -23,7 +23,7 @@
 //   gmail.ts sent-meta [max]                       # JSONL: Sent-folder id, threadId, ts, to, cc, bcc, subject
 //
 // Every send and drafts send from the DA's own mailbox (the SENDER_DA account in the Communication config) writes
-// one `mail` row to STATVS: each recipient by People id, never an address, with the subject and Gmail ids.
+// one `mail` row to Replay: each recipient by People id, never an address, with the subject and Gmail ids.
 //   gmail.ts labels                                # every label (id, name, type)
 //   gmail.ts drafts [list|get <id>]
 // Write (labels; ids are comma-separated, up to 1000 per call):
@@ -47,15 +47,17 @@
 //   2. LifeosConfig integrations.google.credentialsFile (LIFEOS_CONFIG.toml)
 //   3. {lifeosUserDir}/CONFIG/CREDENTIALS/google/credentials.json (conventional fallback)
 
-import { readFileSync, existsSync, mkdtempSync, writeFileSync, rmSync, chmodSync } from "node:fs";
+import "./LoadSecrets.ts"; // keys from .env, not the shell (injection-defense ISC-7)
+import { readFileSync, existsSync, mkdtempSync, writeFileSync, rmSync, chmodSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { lifeosUserDir } from "./LifeosConfig";
 import { type GoogleCreds, loadGoogleCreds } from "./GoogleCreds";
-import { formatBlocked, gatedTransmit, type GateDeps } from "./lib/SendGate.ts";
+import { googleAccessToken, googleFetch } from "./lib/GoogleApi.ts";
+import { authoredProse, formatBlocked, gatedTransmit, htmlText, overrideMinterInstalled, voiceHold, type GateDeps } from "./lib/SendGate.ts";
 import { invariant, InvariantViolation } from "./Invariant.ts";
-import type { StatvsInput } from "../STATVS/index.ts";
+import type { ReplayInput } from "../REPLAY/index.ts";
 
 // `--account <name>` anywhere on the line selects a mailbox credential by name; it is
 // stripped from ARGV so subcommands never see it.
@@ -69,49 +71,24 @@ for (let i = 2; i < process.argv.length; i++) {
 // Resolution lives in TOOLS/GoogleCreds.ts — one resolver for every consumer.
 // The resolver checks account → env → TOML → conventional,
 // plus a single-candidate directory scan for contexts that supply no env, which is
-// what scheduled launchd jobs are. See that file's header for the 2026-09 incident.
+// what scheduled launchd jobs are.
 type Creds = GoogleCreds;
 // Lazy: importing this file (tests of the send gate) must not need a credential file.
 let credsCache: Creds | null = null;
 const getCreds = (): Creds => (credsCache ??= loadGoogleCreds({ account: ACCOUNT }));
 
-let cachedToken: { token: string; expires: number } | null = null;
-async function accessToken(): Promise<string> {
-  if (cachedToken && cachedToken.expires > Date.now() + 60_000) return cachedToken.token;
-  const body = new URLSearchParams({
-    client_id: getCreds().client_id,
-    client_secret: getCreds().client_secret,
-    refresh_token: getCreds().refresh_token,
-    grant_type: "refresh_token",
-  });
-  const r = await fetch("https://oauth2.googleapis.com/token", {
-    signal: AbortSignal.timeout(30_000),
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body,
-  });
-  if (!r.ok) throw new Error(`token refresh failed ${r.status}: ${await r.text()}`);
-  const j = (await r.json()) as { access_token: string; expires_in: number };
-  cachedToken = { token: j.access_token, expires: Date.now() + j.expires_in * 1000 };
-  return cachedToken.token;
-}
+// Token exchange, timeout, status check and retry live in lib/GoogleApi.ts, the one Google HTTP path (shared with gcal.ts).
+const accessToken = (): Promise<string> => googleAccessToken(getCreds());
 
 type GmailApi = (path: string, init?: RequestInit) => Promise<any>;
 async function gmail(path: string, init?: RequestInit): Promise<any> {
   const t = await accessToken();
-  const url = `https://gmail.googleapis.com/gmail/v1/users/me${path}`;
-  const r = await fetch(url, {
-    signal: AbortSignal.timeout(60_000),
+  const r = await googleFetch("https://gmail.googleapis.com/gmail/v1/users/me" + path, {
     ...init,
-    headers: {
-      Authorization: `Bearer ${t}`,
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
+    headers: { Authorization: "Bearer " + t, "Content-Type": "application/json", ...(init?.headers ?? {}) },
   });
-  const text = await r.text();
-  if (!r.ok) throw new Error(`${r.status} ${path}: ${text}`);
-  return text ? JSON.parse(text) : {};
+  if (!r.ok) throw new Error(r.status + " " + path + ": " + r.text);
+  return r.text ? JSON.parse(r.text) : {};
 }
 
 async function listIds(q: string, max: number): Promise<string[]> {
@@ -164,6 +141,7 @@ async function fetchMin(id: string): Promise<any> {
   qp2.append("metadataHeaders", "Date");
   qp2.append("metadataHeaders", "List-Id");
   qp2.append("metadataHeaders", "List-Unsubscribe");
+  qp2.append("metadataHeaders", "Authentication-Results");
   const m = await gmail(`/messages/${id}?${qp2.toString()}`);
   const headers = m.payload?.headers ?? [];
   const h = (n: string) => headers.find((x: any) => x.name.toLowerCase() === n.toLowerCase())?.value ?? "";
@@ -171,6 +149,8 @@ async function fetchMin(id: string): Promise<any> {
     id, from: h("From"), subject: h("Subject"), date: h("Date"),
     snippet: (m.snippet ?? "").slice(0, 120),
     list_id: h("List-Id"), list_unsubscribe: h("List-Unsubscribe"),
+    // Google's own verdict on the sender, for the spam-rescue check (a From line alone proves nothing).
+    authResults: authenticationResults(headers),
   };
 }
 
@@ -194,7 +174,35 @@ export function authenticationResults(headers: Array<{ name?: unknown; value?: u
   return headers.filter((x) => String(x?.name ?? "").toLowerCase() === "authentication-results").map((x) => String(x?.value ?? ""));
 }
 
+import { parseAddressList } from "./lib/MailAuth.ts";
+export { parseAddressList, senderAuthenticated } from "./lib/MailAuth.ts";
+
 export type { GmailApi };
+/** HTML as text with its line structure kept; untrimmed, so fetchWithParts' body is byte-for-byte what it was. */
+function htmlRendered(html: string): string {
+  return html
+    .replace(/<style[\s\S]*?<\/style>/gi, "")
+    .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/p>/gi, "\n\n")
+    // Every block element starts and ends a line. Gmail and Apple Mail wrap each line of a forward in its own <div>;
+    // dropped without a break, the forward marker and the stranger's text landed on the owner's first line.
+    .replace(/<\/?(?:div|blockquote|tr|li|ul|ol|table|pre|hr|h[1-6])\b[^>]*>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    // &amp; is decoded last, so "&amp;lt;" stays the text "&lt;" and is not decoded twice.
+    .replace(/&nbsp;/g, " ")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"').replace(/&amp;/g, "&")
+    .replace(/\n{3,}/g, "\n\n");
+}
+/**
+ * An HTML-only message as text. Line breaks survive, because the command gate finds a forward or quote boundary only
+ * at the start of a line: flattened to one line, every address in a stranger's forwarded text read as the owner's own.
+ */
+export function htmlToText(html: string): string {
+  // Each line is trimmed on both sides: source indentation is not content, and a quote or forward marker is found only at a line start.
+  return htmlRendered(html).split("\n").map((l) => l.replace(/[ \t]+/g, " ").trim()).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
 export async function fetchWithParts(id: string, api: GmailApi = gmail): Promise<any> {
   const m = await api(`/messages/${id}?format=full`);
   const headers = m.payload?.headers ?? [];
@@ -207,18 +215,7 @@ export async function fetchWithParts(id: string, api: GmailApi = gmail): Promise
   const htmlParts = parts.filter((p) => p.mimeType === "text/html" && p.body?.data);
   let body = textParts.map((p) => decodeB64Url(p.body.data)).join("\n\n");
   if (!body && htmlParts.length) {
-    body = htmlParts
-      .map((p) => decodeB64Url(p.body.data))
-      .join("\n\n")
-      .replace(/<style[\s\S]*?<\/style>/gi, "")
-      .replace(/<script[\s\S]*?<\/script>/gi, "")
-      .replace(/<br\s*\/?>/gi, "\n")
-      .replace(/<\/p>/gi, "\n\n")
-      .replace(/<[^>]+>/g, "")
-      .replace(/&nbsp;/g, " ").replace(/&amp;/g, "&")
-      .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&#39;/g, "'")
-      .replace(/&quot;/g, '"')
-      .replace(/\n{3,}/g, "\n\n");
+    body = htmlRendered(htmlParts.map((p) => decodeB64Url(p.body.data)).join("\n\n"));
   }
   // Leaf parts that are neither a read text/html part nor a named attachment: nothing above reads them, so a proof of this
   // projection does not cover them (an inline image without a filename, a text/calendar part, a text part held by id).
@@ -253,6 +250,37 @@ export async function fetchWithParts(id: string, api: GmailApi = gmail): Promise
   };
 }
 
+/**
+ * Where `attach <id> <outdir>` may write. Inside a scheduled job (AGENTJOB_ID set) the outdir must resolve,
+ * symlinks dereferenced, inside the job state directory: a stranger's mail must never be able to steer an
+ * attachment into ~/Library/LaunchAgents or a workflow folder (ACH-0852). Outside a job any directory is fine.
+ * Returns the refusal reason, or null when the write may go ahead.
+ */
+export function attachOutdirRefusal(outdir: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  return jobPathRefusal(outdir, "attach", env);
+}
+
+/**
+ * Why a scheduled job may not touch a path, or null when it may. Inside a job (AGENTJOB_ID set) every path gmail.ts
+ * reads or writes for the model, the attach output directory ("attach") and a --body-file or --attach file ("file"),
+ * must resolve, symlinks followed, inside the job's own state directory. A body file is as good as a read tool:
+ * without this a stranger's mail could have any file on the machine copied into a draft. Outside a job any path is fine.
+ */
+export function jobPathRefusal(path: string, what: "attach" | "file", env: NodeJS.ProcessEnv = process.env): string | null {
+  if (!env.AGENTJOB_ID) return null;
+  const noun = what === "attach" ? "output directory " : "file ";
+  const stateRaw = env.AGENTJOB_STATE_DIR;
+  if (!stateRaw) return "gmail " + what + " refused in a job: AGENTJOB_STATE_DIR is not set";
+  // A parent step is folded by resolve() before any link is followed, while the kernel follows the link first: the
+  // checked path and the opened path could differ. A job has no need for one, so it is refused outright.
+  if (path.split(/[\\/]/).includes("..")) return "gmail " + what + " refused in a job: " + noun + path + " contains a parent step (..)";
+  let state: string, real: string;
+  try { state = realpathSync(stateRaw); } catch { return "gmail " + what + " refused in a job: state directory " + stateRaw + " does not exist"; }
+  try { real = realpathSync(resolve(path)); } catch { return "gmail " + what + " refused in a job: " + noun + path + " does not exist"; }
+  if (real !== state && !real.startsWith(state + "/")) return "gmail " + what + " refused in a job: " + path + " is outside the job state directory " + state;
+  return null;
+}
+
 async function saveAttachment(msgId: string, attId: string, dest: string): Promise<number> {
   const a = await gmail(`/messages/${msgId}/attachments/${attId}`);
   const buf = Buffer.from(String(a.data).replace(/-/g, "+").replace(/_/g, "/"), "base64");
@@ -272,7 +300,7 @@ function extractText(payload: any): string {
   }
   // fall back to html if no plain part
   if (payload.mimeType === "text/html" && payload.body?.data)
-    return decodeB64Url(payload.body.data).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    return htmlToText(decodeB64Url(payload.body.data));
   return "";
 }
 async function fetchFull(id: string): Promise<any> {
@@ -294,9 +322,9 @@ type SendOpts = {
   inReplyTo?: string;
   references?: string;
   threadId?: string;
-  /** Absolute paths of files to attach (multipart/mixed). Added 2026-09-07. */
+  /** Absolute paths of files to attach (multipart/mixed). */
   attachments?: string[];
-  /** Skip the standing principal copy (OPERATIONAL_PREFERENCES § Outbound messages: every send copies the principal). */
+  /** Skip the automatic Bcc to the resolved principal copy address. */
   noCopy?: boolean;
 };
 
@@ -306,7 +334,7 @@ function b64url(buf: Uint8Array | string): string {
 }
 
 // RFC 5322 headers are ASCII-only; non-ASCII (emoji, em-dashes) must be RFC 2047
-// encoded-words or clients render mojibake (the 2026-07-17 Bunker canary subject).
+// encoded-words or clients render mojibake.
 function encodeHeaderValue(v: string): string {
   return /^[\x20-\x7E]*$/.test(v) ? v : `=?UTF-8?B?${Buffer.from(v, "utf8").toString("base64")}?=`;
 }
@@ -338,7 +366,14 @@ export function mimeFilenameParam(param: "name" | "filename", rawName: string): 
   return `${param}="${fallback}"; ${param}*=UTF-8''${enc}`;
 }
 
-function buildRfc822(opts: SendOpts, names: string[] = []): string {
+export function buildRfc822(opts: SendOpts, names: string[] = []): string {
+  // Reply headers copied from Gmail may arrive folded; unfold them. After that no header value may hold a line break:
+  // one would let a caller add a header of its own choosing (an Authentication-Results line, a hidden Bcc).
+  const unfold = (v: string | undefined) => v?.replace(/\r?\n[ \t]+/g, " ");
+  opts = { ...opts, inReplyTo: unfold(opts.inReplyTo), references: unfold(opts.references) };
+  for (const [name, v] of [["From", opts.from], ["To", opts.to], ["Cc", opts.cc], ["Bcc", opts.bcc], ["Reply-To", opts.replyTo], ["In-Reply-To", opts.inReplyTo], ["References", opts.references]] as const) {
+    if (v && /[\r\n]/.test(v)) throw new Error("refused: the " + name + " header carries a line break; nothing built");
+  }
   const headers: string[] = [];
   headers.push(`MIME-Version: 1.0`);
   if (opts.from) headers.push(`From: ${opts.from}`);
@@ -389,84 +424,12 @@ async function resolveThreadFromReplyId(gmailId: string): Promise<{ threadId: st
 }
 
 /**
- * Standing principal copy (2026-09-07: "You are always supposed to copy me when you send anything").
+ * Apply the configured outbound copy policy.
  * Every send BCCs the copy address — LIFEOS_EMAIL_COPY_TO if set, else the authenticated mailbox —
  * unless --no-copy is passed or that address is already a recipient.
  */
 const principalCopyAddress = (): string => (process.env.LIFEOS_EMAIL_COPY_TO || process.env.GMAIL_USER || "").trim();
 
-const ADDR_SPEC = /^(?:[A-Za-z0-9!#$%&'*+\/=?^_`{|}~.-]+|"(?:[^"\\\r\n]|\\.)*")@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/;
-
-/**
- * Parse an RFC 5322 address-list header value into its bare lower-case envelope addresses, or null when the value is
- * malformed or ambiguous. Quoted display names, comments, angle addresses and groups are understood the way a mail
- * server reads them, so `"me@own.test" <them@ext.test>` yields them@ext.test (the address the message actually goes
- * to), never the text inside the display name. Anything the parser cannot read with certainty — an unbalanced quote,
- * comment or bracket, two angle addresses in one mailbox, text after the angle address, an addr-spec that is not one —
- * is null, and every caller treats null as the restrictive answer.
- */
-export function parseAddressList(v: string | undefined): string[] | null {
-  if (v === undefined || v.trim() === "") return [];
-  if (/[\r\n]/.test(v)) return null;
-  // Pass 1: strip comments (nested parentheses outside quotes) and split at top-level commas, tracking group syntax.
-  const segments: string[] = [];
-  let cur = "", inQuote = false, depth = 0, inAngle = false, inGroup = false;
-  for (let i = 0; i < v.length; i++) {
-    const c = v[i]!;
-    if (inQuote) {
-      cur += c;
-      if (c === "\\") { if (i + 1 >= v.length) return null; cur += v[++i]; continue; }
-      if (c === '"') inQuote = false;
-      continue;
-    }
-    if (depth > 0) {
-      if (c === "\\") { i++; continue; }
-      if (c === "(") depth++;
-      else if (c === ")") depth--;
-      continue;
-    }
-    if (c === "(") { depth = 1; cur += " "; continue; }
-    if (c === ")") return null;
-    if (c === '"') { inQuote = true; cur += c; continue; }
-    if (c === "<") { if (inAngle) return null; inAngle = true; cur += c; continue; }
-    if (c === ">") { if (!inAngle) return null; inAngle = false; cur += c; continue; }
-    if (inAngle) { cur += c; continue; }
-    if (c === ":") { if (inGroup) return null; inGroup = true; cur = ""; continue; }  // "Group name:" — the name is not an address
-    if (c === ";") { if (!inGroup) return null; inGroup = false; segments.push(cur); cur = ""; continue; }
-    if (c === ",") { segments.push(cur); cur = ""; continue; }
-    cur += c;
-  }
-  if (inQuote || depth > 0 || inAngle || inGroup) return null;
-  segments.push(cur);
-  // Pass 2: each non-empty segment is exactly one mailbox: `display <addr>` or a bare addr-spec.
-  const out: string[] = [];
-  for (const raw of segments) {
-    const seg = raw.trim();
-    if (!seg) continue;
-    // Find angle brackets outside quoted strings.
-    const opens: number[] = [];
-    let q = false;
-    for (let i = 0; i < seg.length; i++) {
-      const c = seg[i]!;
-      if (q) { if (c === "\\") i++; else if (c === '"') q = false; continue; }
-      if (c === '"') q = true; else if (c === "<") opens.push(i);
-    }
-    let addr: string;
-    if (opens.length > 1) return null;
-    if (opens.length === 1) {
-      const close = seg.indexOf(">", opens[0]!);
-      if (close < 0 || seg.slice(close + 1).trim() !== "") return null;
-      addr = seg.slice(opens[0]! + 1, close).trim();
-      // Obsolete source routes ("<@relay:a@b>") are refused rather than guessed at.
-      if (addr.startsWith("@")) return null;
-    } else {
-      addr = seg;
-    }
-    if (!ADDR_SPEC.test(addr)) return null;
-    out.push(addr.toLowerCase());
-  }
-  return out;
-}
 
 /** Bare lower-case addresses in a To/Cc/Bcc header value; throws when the value is malformed or ambiguous. */
 function headerAddresses(v: string | undefined, field = "recipient"): string[] {
@@ -509,7 +472,11 @@ export function withPrincipalCopy(opts: SendOpts, copyTo: string = principalCopy
  * Attachments are hashed separately by the gate. The message is BUILT from this text (see buildFromCanonical), so
  * what is proofed is what is sent. A header value with a line break is refused: it would smuggle another header.
  */
-export function canonicalSendText(opts: SendOpts): string {
+export function canonicalSendText(given: SendOpts): string {
+  // Gmail folds a long References or In-Reply-To across lines; unfolded here as buildRfc822 does, so a reply to a
+  // long thread is not refused as a header with a line break.
+  const unfold = (v: string | undefined) => v?.replace(/\r?\n[ \t]+/g, " ");
+  const opts: SendOpts = { ...given, inReplyTo: unfold(given.inReplyTo), references: unfold(given.references) };
   const hv = (k: string, v: string | undefined, always = false): string => {
     if (v && /[\r\n]/.test(v)) throw new Error(`header ${k} contains a line break; nothing sent`);
     return v || always ? `${k}: ${v ?? ""}` : "";
@@ -567,8 +534,8 @@ export type SendDeps = {
   beforeBuild?: () => void;
   /** The credential name this send goes out on; defaults to `--account`. Only the DA's own mailbox is recorded. */
   mailbox?: string | null;
-  /** Test seam: where the mail row goes (STATVS `append` by default). */
-  record?: (row: StatvsInput) => { ok: boolean; refused?: string };
+  /** Test seam: where the mail row goes (Replay `append` by default). */
+  record?: (row: ReplayInput) => { ok: boolean; refused?: string };
 };
 
 // ── the DA's sent mail on the record (conversation-memory ISA ISC-1, ISC-11) ────────────────────────────────────────
@@ -606,7 +573,7 @@ export function mailRecipients(m: Pick<SentMail, "to" | "cc" | "bcc">, personOf:
 
 /** The `mail` row for one email the DA's mailbox sent: recipients by person, the subject with any address or number
  *  replaced, and the Gmail ids. `backfill` marks a row written later from the Sent folder. */
-export function mailRow(m: SentMail, recipients: MailRecipient[], scrub: (s: string) => string): StatvsInput {
+export function mailRow(m: SentMail, recipients: MailRecipient[], scrub: (s: string) => string): ReplayInput {
   const data: Record<string, unknown> = {
     event: "email_out", mailbox: "da", recipients,
     subject: scrub(m.subject ?? ""),
@@ -630,7 +597,7 @@ export async function recordSentMail(m: SentMail, deps: Pick<SendDeps, "mailbox"
     const row = mailRow(m, mailRecipients(m, (a) => recordableForHandle(a)), (s) => scrubContact(s, "[redacted]"));
     invariant(row.stream === "mail" && Array.isArray((row.data as { recipients?: unknown }).recipients), "a mail row names its recipients");
     invariant(!MAIL_ADDRESS.test(JSON.stringify(row.data)), "a mail row never carries a raw address");
-    const append = deps.record ?? (await import("../STATVS/index.ts")).append;
+    const append = deps.record ?? (await import("../REPLAY/index.ts")).append;
     const r: { ok: boolean; refused?: string } = append(row);
     if (!r.ok && r.refused) console.error(`mail sent, record refused: ${r.refused.slice(0, 120)}`);
     return r.ok;
@@ -642,9 +609,42 @@ export async function recordSentMail(m: SentMail, deps: Pick<SendDeps, "mailbox"
   }
 }
 
+/**
+ * A send from the DA's own mailbox never opens by introducing the DA to people who already know it (People ISA
+ * ISC-67). People owns the answer (who each recipient is, and what the DA has exchanged with them); this only asks
+ * it, before the gate, for every recipient. Mail from any other mailbox is not the DA speaking and is not checked.
+ */
+export async function refuseKnownIntroduction(m: { to?: string; cc?: string; bcc?: string; body: string }, deps: Pick<SendDeps, "mailbox"> = {}): Promise<void> {
+  const mailbox = deps.mailbox === undefined ? ACCOUNT : deps.mailbox;
+  const da = daMailAccount();
+  if (!mailbox || !da || mailbox.replace(/\.json$/, "") !== da.replace(/\.json$/, "")) return;
+  const { introCheck } = await import("../PEOPLE/Card.ts");
+  // Everyone who reads it: To, Cc and Bcc. One reader who has never heard from the DA makes the introduction owed.
+  const verdict = introCheck(m.body, [m.to, m.cc, m.bcc].flatMap((h) => parseAddressList(h) ?? []));
+  if (!verdict.ok) throw new Error(verdict.reason);
+}
+
 /** A run that reads strangers' mail sets LIFEOS_NO_OUTBOUND=1 (the mail-monitor workflow); no send leaves it, whatever its permission rules allow. */
 function refuseWhenNoOutbound(): void {
-  if (process.env.LIFEOS_NO_OUTBOUND === "1") throw new Error("refused: this run has no outbound (LIFEOS_NO_OUTBOUND=1); nothing sent");
+  if (process.env.LIFEOS_NO_OUTBOUND === "1" || process.env.LIFEOS_MAIL_READONLY === "1") throw new Error("refused: this run has no outbound (" + (process.env.LIFEOS_NO_OUTBOUND === "1" ? "LIFEOS_NO_OUTBOUND" : "LIFEOS_MAIL_READONLY") + "=1); nothing sent");
+}
+
+/** The verbs that only read a mailbox. Everything else writes it or sends from it. */
+const READ_VERBS: ReadonlySet<string> = new Set(["list", "sent-meta", "thread", "threads", "profile", "count", "ids", "fetch", "fetchfull", "fetchall", "fetchmany", "threadmany", "body", "attach"]);
+/**
+ * Why a verb may not run in a no-outbound run, or null when it may. Such a run reads strangers' mail, so it reads the
+ * mailbox and nothing else: no draft (a draft can stage any text, and one stored as the owner looks like his own
+ * mail to the command gate), no label, archive or trash, no send. The list names what may run, so a verb added later
+ * is refused until someone decides it is a read. Judged on the parsed verb, never on command text. Pure.
+ */
+export function noOutboundVerbRefusal(cmd: string | undefined, args: readonly string[], env: NodeJS.ProcessEnv = process.env): string | null {
+  // LIFEOS_MAIL_READONLY is the same limit set by the job runner for every model it starts under an allow contract.
+  if (env.LIFEOS_NO_OUTBOUND !== "1" && env.LIFEOS_MAIL_READONLY !== "1") return null;
+  if (cmd !== undefined && READ_VERBS.has(cmd)) return null;
+  if (cmd === "labels" && args[0] !== "create" && args[0] !== "delete") return null;
+  // Bare drafts is drafts list.
+  if (cmd === "drafts" && (args[0] === undefined || args[0] === "list" || args[0] === "get")) return null;
+  return "refused: this run has no outbound and no mailbox writes (" + (env.LIFEOS_NO_OUTBOUND === "1" ? "LIFEOS_NO_OUTBOUND" : "LIFEOS_MAIL_READONLY") + "=1); " + [cmd, cmd === "drafts" || cmd === "labels" ? args[0] : undefined].filter(Boolean).join(" ") + " did not run";
 }
 
 async function sendMessage(opts: SendOpts & { dryRun?: boolean }, deps: SendDeps = {}): Promise<any> {
@@ -652,16 +652,25 @@ async function sendMessage(opts: SendOpts & { dryRun?: boolean }, deps: SendDeps
   // A recipient list the parser cannot read with certainty is refused outright, --no-copy included.
   headerAddresses(opts.to, "To"); headerAddresses(opts.cc, "Cc"); headerAddresses(opts.bcc, "Bcc");
   const toPrincipal = allRecipientsArePrincipal(opts, deps.principalAddresses);
+  await refuseKnownIntroduction(opts, deps);
   opts = withPrincipalCopy(opts);
   const attachPaths = (opts.attachments ?? []).map((f) => resolve(f));
   const names = attachPaths.map((f) => basename(f));
   const canonical = canonicalSendText(opts);
-  if (opts.dryRun) return { dryRun: true, rfc822_preview: buildFromCanonical(canonical, attachPaths, names).slice(0, 500) };
+  // The prose we wrote: the body without headers or the quoted reply. The voice check reads this, never the headers.
+  const voiceText = authoredProse(opts.html ? htmlText(opts.body) : opts.body);
+  if (opts.dryRun) {
+    const held = voiceHold({ channel: "gmail", destination: "send", body: canonical, toPrincipal, voiceText }, deps.gate ?? {});
+    const voice_check = toPrincipal ? "not needed: addressed only to the principal"
+      : !held ? "passed by the writing system"
+      : overrideMinterInstalled(deps.gate ?? {}) ? `HELD: ${held}` : `flag only (no principal override on this install): ${held}`;
+    return { dryRun: true, voice_check, rfc822_preview: buildFromCanonical(canonical, attachPaths, names).slice(0, 500) };
+  }
   const transmit = deps.transmit ?? ((p: any) => gmail(`/messages/send`, { method: "POST", body: JSON.stringify(p) }));
   // ISC-11: the proof of the exact bytes lives here, immediately before the network call, so it holds for every caller.
   // The message is built INSIDE the closure from the proofed copies, never from the caller's files or fields.
   const sent = await gatedTransmit(
-    { channel: "gmail", destination: "send", body: canonical, recipientClass: "email", attachments: attachPaths, toPrincipal },
+    { channel: "gmail", destination: "send", body: canonical, recipientClass: "email", attachments: attachPaths, toPrincipal, voiceText },
     async (g) => {
       deps.beforeBuild?.();
       const bodyItem = g.items.find((i) => i.role === "body");
@@ -848,13 +857,14 @@ export async function sendDraft(draftId: string, deps: { gate?: GateDeps; api?: 
   refuseWhenNoOutbound();
   const api = deps.api ?? gmail;
   const parts = await readDraftParts(draftId, api);
+  await refuseKnownIntroduction({ to: parts.headers.to, cc: parts.headers.cc, bcc: parts.headers.bcc, body: parts.text || parts.html }, deps);
   const dir = mkdtempSync(join(tmpdir(), "gmail-draft-"));
   chmodSync(dir, 0o700);
   try {
     const files = parts.atts.map((a, i) => { const f = join(dir, `${i}-${a.name.replace(/[^A-Za-z0-9._-]/g, "_")}`); writeFileSync(f, a.bytes, { mode: 0o600 }); return f; });
     const text = canonicalDraftText(parts);
     const sent = await gatedTransmit(
-      { channel: "gmail", destination: "send", body: text, recipientClass: "email", attachments: files, toPrincipal: draftToPrincipal(parts) },
+      { channel: "gmail", destination: "send", body: text, recipientClass: "email", attachments: files, toPrincipal: draftToPrincipal(parts), voiceText: parts.html ? authoredProse(htmlText(parts.html)) : authoredProse(parts.text ?? "") },
       async (g) => {
         const again = await readDraftParts(draftId, api);
         const attItems = g.items.filter((i) => i.role === "attachment");
@@ -880,7 +890,7 @@ export async function sendDraft(draftId: string, deps: { gate?: GateDeps; api?: 
 
 export { sendMessage };
 
-function parseSendArgs(argv: string[]): SendOpts & { bodyFile?: string; bodyStdin?: boolean; replyToId?: string; dryRun?: boolean } {
+export function parseSendArgs(argv: string[], env: NodeJS.ProcessEnv = process.env): SendOpts & { bodyFile?: string; bodyStdin?: boolean; replyToId?: string; dryRun?: boolean } {
   const out: any = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -905,6 +915,12 @@ function parseSendArgs(argv: string[]): SendOpts & { bodyFile?: string; bodyStdi
       default: throw new Error(`unknown arg: ${a}`);
     }
   }
+  // Inside a job the body and attachments are files the model named, so they stay in the job's own state directory.
+  for (const p of [out.bodyFile, ...(out.attachments ?? [])]) {
+    if (typeof p !== "string") continue;
+    const refusal = jobPathRefusal(p, "file", env);
+    if (refusal) throw new Error(refusal);
+  }
   return out;
 }
 
@@ -914,7 +930,7 @@ async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-// ── label + thread + draft operations (added 2026-09-02, gws retirement) ──────
+// ── label + thread + draft operations ──────
 const SYSTEM_LABELS = new Set(["INBOX", "SPAM", "TRASH", "UNREAD", "STARRED", "IMPORTANT", "SENT", "DRAFT", "CATEGORY_PERSONAL", "CATEGORY_SOCIAL", "CATEGORY_PROMOTIONS", "CATEGORY_UPDATES", "CATEGORY_FORUMS"]);
 let labelCache: { id: string; name: string; type: string }[] | null = null;
 async function allLabels() {
@@ -994,6 +1010,8 @@ export function draftMessage(opts: SendOpts & { threadId?: string }, body: strin
 const [cmd, ...args] = ARGV;
 if (import.meta.main) (async () => {
   try {
+    const refusal = noOutboundVerbRefusal(cmd, args);
+    if (refusal) throw new Error(refusal);
     if (cmd === "list") {
       const q = args[0] ?? "in:inbox";
       const max = args[1] ? parseInt(args[1], 10) : 50;
@@ -1003,11 +1021,11 @@ if (import.meta.main) (async () => {
         const rows = await Promise.all(ids.slice(i, i + conc).map(async id => {
           try {
             const qp = new URLSearchParams({ format: "metadata" });
-            for (const h of ["From", "To", "Subject", "Date", "Authentication-Results"]) qp.append("metadataHeaders", h);
+            for (const h of ["From", "To", "Cc", "Subject", "Date", "Authentication-Results"]) qp.append("metadataHeaders", h);
             const m = await gmail(`/messages/${id}?${qp.toString()}`);
             const headers = m.payload?.headers ?? [];
             const h = (n: string) => headers.find((x: any) => x.name.toLowerCase() === n.toLowerCase())?.value ?? "";
-            return { id, threadId: m.threadId, labels: m.labelIds ?? [], from: h("From"), to: h("To"), subject: h("Subject"), date: h("Date"), snippet: (m.snippet ?? "").slice(0, 160), authResults: authenticationResults(headers) };
+            return { id, threadId: m.threadId, labels: m.labelIds ?? [], from: h("From"), to: h("To"), cc: h("Cc"), subject: h("Subject"), date: h("Date"), snippet: (m.snippet ?? "").slice(0, 160), authResults: authenticationResults(headers) };
           } catch (e: any) { return { id, error: e.message }; }
         }));
         for (const r of rows) console.log(JSON.stringify(r));
@@ -1050,12 +1068,26 @@ if (import.meta.main) (async () => {
     } else if (cmd === "thread") {
       if (!args[0]) throw new Error("usage: gmail.ts thread <threadId>");
       console.log(JSON.stringify(await threadMeta(args[0]), null, 2));
+    } else if (cmd === "threadmany") {
+      // The same rows as thread, one JSON line each, for many threads in one process and one token exchange.
+      const tids = (args[0] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+      if (tids.length === 0) throw new Error("usage: gmail.ts threadmany <threadId,threadId,...>");
+      for (let i = 0; i < tids.length; i += 10) {
+        const out = await Promise.all(tids.slice(i, i + 10).map((tid) => threadMeta(tid).catch((e) => ({ threadId: tid, error: e.message }))));
+        for (const r of out) console.log(JSON.stringify(r));
+      }
     } else if (cmd === "threads") {
       const q = args[0] ?? "in:inbox";
       const max = args[1] ? parseInt(args[1], 10) : 50;
-      const qp = new URLSearchParams({ q, maxResults: String(Math.min(500, max)) });
-      const res = await gmail(`/threads?${qp.toString()}`);
-      for (const t of res.threads ?? []) console.log(JSON.stringify({ threadId: t.id, snippet: (t.snippet ?? "").slice(0, 160) }));
+      // Follow pages: one page holds at most 500 threads, and a larger ask used to stop there without saying so.
+      let pageToken: string | undefined, printed = 0;
+      do {
+        const qp = new URLSearchParams({ q, maxResults: String(Math.min(500, max - printed)) });
+        if (pageToken) qp.set("pageToken", pageToken);
+        const res = await gmail(`/threads?${qp.toString()}`);
+        for (const t of (res.threads ?? []).slice(0, max - printed)) { console.log(JSON.stringify({ threadId: t.id, snippet: (t.snippet ?? "").slice(0, 160) })); printed++; }
+        pageToken = res.nextPageToken;
+      } while (pageToken && printed < max);
     } else if (cmd === "labels") {
       if (args[0] === "create") {
         if (!args[1]) throw new Error("usage: gmail.ts labels create <name>");
@@ -1074,7 +1106,11 @@ if (import.meta.main) (async () => {
       const sub = args[0] ?? "list";
       if (sub === "list") {
         const res = await gmail(`/drafts?maxResults=${args[1] ?? 50}`);
-        for (const d of res.drafts ?? []) console.log(JSON.stringify(await draftMeta(await gmail(`/drafts/${d.id}?format=metadata`))));
+        const drafts = res.drafts ?? [];
+        for (let i = 0; i < drafts.length; i += 10) {
+          const metas = await Promise.all(drafts.slice(i, i + 10).map(async (d: { id: string }) => draftMeta(await gmail(`/drafts/${d.id}?format=metadata`))));
+          for (const m of metas) console.log(JSON.stringify(m));
+        }
       } else if (sub === "get") {
         if (!args[1]) throw new Error("usage: gmail.ts drafts get <draftId>");
         const d = await gmail(`/drafts/${args[1]}?format=full`);
@@ -1127,6 +1163,14 @@ if (import.meta.main) (async () => {
         const results = await Promise.all(chunk.map(id => fetchMin(id).catch(e => ({ id, error: e.message }))));
         for (const r of results) console.log(JSON.stringify(r));
       }
+    } else if (cmd === "fetchmany") {
+      // The same rows as fetchall, for ids the caller already holds: one process and one token for the whole set.
+      const ids = (args[0] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+      if (ids.length === 0) throw new Error("usage: gmail.ts fetchmany <id,id,...>");
+      for (let i = 0; i < ids.length; i += 20) {
+        const results = await Promise.all(ids.slice(i, i + 20).map((id) => fetchMin(id).catch((e) => ({ id, error: e.message }))));
+        for (const r of results) console.log(JSON.stringify(r));
+      }
     } else if (cmd === "body") {
       if (!args[0]) throw new Error("usage: gmail.ts body <id>");
       console.log(JSON.stringify(await fetchWithParts(args[0]), null, 2));
@@ -1134,13 +1178,15 @@ if (import.meta.main) (async () => {
       // gmail.ts attach <id>              → list attachments
       // gmail.ts attach <id> <outdir>     → download all attachments
       if (!args[0]) throw new Error("usage: gmail.ts attach <id> [outdir]");
+      if (args[1]) { const refusal = attachOutdirRefusal(args[1]); if (refusal) throw new Error(refusal); }
       const full = await fetchWithParts(args[0]);
       if (!args[1]) { console.log(JSON.stringify(full.attachments, null, 2)); }
       else {
+        const safeId = args[0].replace(/[^A-Za-z0-9_-]/g, "_");
         for (const a of full.attachments) {
           if (!a.attachmentId) continue;
           const safe = a.filename.replace(/[^A-Za-z0-9._-]/g, "_");
-          const dest = `${args[1]}/${args[0]}__${safe}`;
+          const dest = `${args[1]}/${safeId}__${safe}`;
           const n = await saveAttachment(args[0], a.attachmentId, dest);
           console.log(`${n}\t${dest}`);
         }
@@ -1161,7 +1207,7 @@ if (import.meta.main) (async () => {
       const res = await sendMessage({ ...opts, body });
       console.log(JSON.stringify(res, null, 2));
     } else {
-      console.log("usage: gmail.ts [--account <name>] profile|count|ids|list|sent-meta|fetch|fetchfull|fetchall|body|attach|thread|threads|labels|drafts|modify|archive|inbox|star|unstar|read|unread|important|unimportant|spam|unspam|trash|untrash|send ... (see header)");
+      console.log("usage: gmail.ts [--account <name>] profile|count|ids|list|sent-meta|fetch|fetchfull|fetchall|fetchmany|body|attach|thread|threads|labels|drafts|modify|archive|inbox|star|unstar|read|unread|important|unimportant|spam|unspam|trash|untrash|send ... (see header)");
       process.exit(1);
     }
   } catch (e: any) {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.8
+ * @version 1.0.1.10
  * CheckFileBoundary.ts — on-demand SystemFileGuard check.
  *
  * Wraps the same `evaluateWrite()` logic the runtime hook uses, but for use
@@ -156,8 +156,9 @@ function checkOne(absPath: string, content: string): boolean {
   }
   const hit = decision.hits[0]!;
   console.error(`BLOCK  ${decision.relPath}`);
-  console.error(`       pattern: ${hit.pattern}`);
-  console.error(`       match:   ${hit.match}`);
+  const rule = hit.pattern.startsWith("derived:") ? "derived-hash" : "deny-list-pattern";
+  const line = content.slice(0, Math.max(0, hit.index)).split("\n").length;
+  console.error(`       ${rule}, line ${line}`);
   return false;
 }
 

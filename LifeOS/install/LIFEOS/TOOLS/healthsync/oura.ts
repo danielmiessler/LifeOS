@@ -2,20 +2,25 @@
  * Oura source module — OFFICIAL API v2 (OAuth2; PATs were removed by Oura Dec 2025).
  * Provenance: https://cloud.ouraring.com/v2/docs + /docs/authentication, verified 2026-06-11.
  */
-import type { Ctx, SourceResult, TokenStore } from "./types";
+import { join } from "node:path";
+import type { Ctx, DayFile, OuraTokens, SourceResult } from "./types";
 import {
   dayKey,
   dayKeyLA,
   isoNowLA,
   loadTokens,
+  readJsonSafe,
   saveTokens,
   timedFetch,
+  timedReadRetry,
   writeDayFile,
 } from "./store";
 
 const BASE = "https://api.ouraring.com/v2/usercollection";
 const TOKEN_URL = "https://api.ouraring.com/oauth/token";
 const FETCH_TIMEOUT_MS = 15_000;
+/** Each of a data page's two tries (timedReadRetry): two still fit the 25 s each source gets. */
+const READ_ATTEMPT_MS = 10_000;
 const WINDOW_DAYS = 7;
 const REFRESH_SKEW_S = 120;
 
@@ -26,6 +31,7 @@ const ENDPOINTS = [
   "sleep",
   "daily_stress",
   "daily_spo2",
+  "workout",
 ] as const;
 
 type Endpoint = (typeof ENDPOINTS)[number];
@@ -60,6 +66,7 @@ export function groupOuraByDay(items: OuraItem[]): Record<string, OuraItem[]> {
 /** Pure: flatten one day's endpoint buckets into the day-file metrics shape. */
 export function summarizeOuraDay(
   byEndpoint: Partial<Record<Endpoint, OuraItem[]>>,
+  unavailable: readonly Endpoint[] = [],
 ): Record<string, unknown> {
   const dailySleep = byEndpoint.daily_sleep?.[0];
   const readiness = byEndpoint.daily_readiness?.[0];
@@ -88,18 +95,23 @@ export function summarizeOuraDay(
       ? num((spo2.spo2_percentage as OuraItem).average)
       : null;
 
-  return {
-    oura_sleep_score: dailySleep === undefined ? null : num(dailySleep.score),
-    oura_readiness_score: readiness === undefined ? null : num(readiness.score),
-    oura_activity_score: activity === undefined ? null : num(activity.score),
-    steps: activity === undefined ? null : num(activity.steps),
-    sleep_duration_h: durationS === null ? null : Math.round((durationS / 3600) * 100) / 100,
-    sleep_efficiency: efficiency,
-    avg_sleep_hr: avgHr,
-    avg_sleep_hrv: avgHrv,
-    spo2_avg: spo2Pct,
-    raw: byEndpoint,
+  const metricsByEndpoint: Partial<Record<Endpoint, Record<string, unknown>>> = {
+    daily_sleep: { oura_sleep_score: num(dailySleep?.score) },
+    daily_readiness: { oura_readiness_score: num(readiness?.score) },
+    daily_activity: { oura_activity_score: num(activity?.score), steps: num(activity?.steps) },
+    sleep: {
+      sleep_duration_h: durationS === null ? null : Math.round((durationS / 3600) * 100) / 100,
+      sleep_efficiency: efficiency,
+      avg_sleep_hr: avgHr,
+      avg_sleep_hrv: avgHrv,
+    },
+    daily_spo2: { spo2_avg: spo2Pct },
   };
+  const metrics: Record<string, unknown> = { raw: byEndpoint };
+  for (const endpoint of ENDPOINTS) {
+    if (!unavailable.includes(endpoint)) Object.assign(metrics, metricsByEndpoint[endpoint]);
+  }
+  return metrics;
 }
 
 function unconfigured(message: string, startedAt: number): SourceResult {
@@ -113,19 +125,18 @@ function unconfigured(message: string, startedAt: number): SourceResult {
   };
 }
 
-async function refreshTokens(ctx: Ctx, tokens: TokenStore): Promise<TokenStore | null> {
-  const clientId = ctx.env.OURA_CLIENT_ID;
-  const clientSecret = ctx.env.OURA_CLIENT_SECRET;
-  const oura = tokens.oura;
-  if (clientId === undefined || clientSecret === undefined || oura === undefined) {
-    return null;
-  }
+type RefreshOutcome =
+  | { ok: true; oura: OuraTokens }
+  | { ok: false; status: "failed" | "unconfigured"; error: string };
+
+async function refreshTokens(ctx: Ctx, oura: OuraTokens): Promise<RefreshOutcome> {
+  const failed = (reason: string): RefreshOutcome => ({ ok: false, status: "failed", error: `Oura token refresh failed: ${reason}` });
 
   const body = new URLSearchParams({
     grant_type: "refresh_token",
     refresh_token: oura.refresh_token,
-    client_id: clientId,
-    client_secret: clientSecret,
+    client_id: ctx.env.OURA_CLIENT_ID,
+    client_secret: ctx.env.OURA_CLIENT_SECRET,
   });
 
   try {
@@ -139,24 +150,32 @@ async function refreshTokens(ctx: Ctx, tokens: TokenStore): Promise<TokenStore |
       FETCH_TIMEOUT_MS,
     );
     if (!response.ok) {
-      return null;
+      const oauthError = response.status === 400 ? (await response.json().catch(() => null))?.error : null;
+      if (response.status === 401 || response.status === 403 ||
+          oauthError === "invalid_grant" || oauthError === "invalid_client" || oauthError === "unauthorized_client") {
+        return {
+          ok: false, status: "unconfigured",
+          error: "Oura token refresh failed — re-run: bun LIFEOS/TOOLS/HealthSync.ts auth oura",
+        };
+      }
+      return failed(`HTTP ${response.status}`);
     }
     const json = (await response.json()) as OuraItem;
     const accessToken = str(json.access_token);
     const refreshToken = str(json.refresh_token) ?? oura.refresh_token;
     const expiresIn = num(json.expires_in) ?? 86_400;
     if (accessToken === null) {
-      return null;
+      return failed("response missing an access token");
     }
-    tokens.oura = {
+    const updated = {
       access_token: accessToken,
       refresh_token: refreshToken,
       expires_at: Math.floor(Date.now() / 1000) + expiresIn,
     };
-    await saveTokens(ctx, tokens);
-    return tokens;
+    await saveTokens(ctx, { oura: updated });
+    return { ok: true, oura: updated };
   } catch {
-    return null;
+    return failed("could not complete the token refresh request or save its result");
   }
 }
 
@@ -167,17 +186,21 @@ async function fetchEndpoint(
   endDate: string,
 ): Promise<{ items: OuraItem[]; status: number }> {
   const url = `${BASE}/${endpoint}?start_date=${startDate}&end_date=${endDate}`;
-  const response = await timedFetch(
-    url,
-    { headers: { Authorization: `Bearer ${token}` } },
-    FETCH_TIMEOUT_MS,
-  );
-  if (!response.ok) {
-    return { items: [], status: response.status };
+  try {
+    const response = await timedFetch(
+      url,
+      { headers: { Authorization: `Bearer ${token}` } },
+      FETCH_TIMEOUT_MS,
+    );
+    if (!response.ok) return { items: [], status: response.status };
+    const json = (await response.json()) as OuraItem;
+    if (Array.isArray(json?.data) && json.data.every((item) => item && typeof item === "object" && !Array.isArray(item))) {
+      return { items: json.data as OuraItem[], status: response.status };
+    }
+  } catch {
+    // Transport and decoding failures leave this endpoint unavailable for the run.
   }
-  const json = (await response.json()) as OuraItem;
-  const data = Array.isArray(json.data) ? (json.data as OuraItem[]) : [];
-  return { items: data, status: response.status };
+  return { items: [], status: 0 };
 }
 
 export async function pull(ctx: Ctx): Promise<SourceResult> {
@@ -189,18 +212,17 @@ export async function pull(ctx: Ctx): Promise<SourceResult> {
     return unconfigured("OURA_CLIENT_ID / OURA_CLIENT_SECRET not set in ~/.claude/.env", startedAt);
   }
 
-  let tokens = await loadTokens(ctx);
-  if (tokens.oura === undefined) {
+  let { oura } = await loadTokens(ctx);
+  if (oura === undefined) {
     return unconfigured("no Oura tokens — run: bun LIFEOS/TOOLS/HealthSync.ts auth oura", startedAt);
   }
 
-  let oura = tokens.oura;
+  const refreshFailure = (result: Extract<RefreshOutcome, { ok: false }>): SourceResult => ({
+    ...unconfigured(result.error, startedAt), status: result.status,
+  });
   if (oura.expires_at <= Math.floor(Date.now() / 1000) + REFRESH_SKEW_S) {
-    const refreshed = await refreshTokens(ctx, tokens);
-    if (refreshed === null || refreshed.oura === undefined) {
-      return unconfigured("Oura token refresh failed — re-run: bun LIFEOS/TOOLS/HealthSync.ts auth oura", startedAt);
-    }
-    tokens = refreshed;
+    const refreshed = await refreshTokens(ctx, oura);
+    if (!refreshed.ok) return refreshFailure(refreshed);
     oura = refreshed.oura;
   }
 
@@ -216,10 +238,8 @@ export async function pull(ctx: Ctx): Promise<SourceResult> {
   );
 
   if (results.some((r) => r.status === 401)) {
-    const refreshed = await refreshTokens(ctx, tokens);
-    if (refreshed === null || refreshed.oura === undefined) {
-      return unconfigured("Oura rejected the token (401) and refresh failed — re-run auth oura", startedAt);
-    }
+    const refreshed = await refreshTokens(ctx, oura);
+    if (!refreshed.ok) return refreshFailure(refreshed);
     token = refreshed.oura.access_token;
     results = await Promise.all(
       ENDPOINTS.map((endpoint) => fetchEndpoint(endpoint, token, startDate, endDate)),
@@ -244,14 +264,15 @@ export async function pull(ctx: Ctx): Promise<SourceResult> {
   }
 
   const transientFailures = ENDPOINTS.filter(
-    (_endpoint, i) => results[i].status !== 200 && results[i].status !== 0,
+    (_endpoint, i) => results[i].status !== 200,
   );
+  const partial = transientFailures.length > 0;
   if (results.every((r) => r.items.length === 0) && transientFailures.length > 0) {
     return {
       source: "oura",
       status: "failed",
       records: 0,
-      lastError: `Oura API HTTP failures on: ${transientFailures.join(", ")}`,
+      lastError: `Oura API requests failed on: ${transientFailures.join(", ")}`,
       lastSuccess: null,
       ms: Date.now() - startedAt,
     };
@@ -268,17 +289,24 @@ export async function pull(ctx: Ctx): Promise<SourceResult> {
   });
 
   for (const [day, byEndpoint] of Object.entries(dayBuckets)) {
-    await writeDayFile(ctx, "oura", day, summarizeOuraDay(byEndpoint));
+    const previous = partial
+      ? (await readJsonSafe<DayFile | null>(join(ctx.dataDir, "oura", `${day}.json`), null))?.metrics
+      : undefined;
+    const metrics = summarizeOuraDay(byEndpoint, previous ? transientFailures : []);
+    const raw = previous?.raw as Partial<Record<Endpoint, OuraItem[]>> | undefined;
+    for (const endpoint of transientFailures) {
+      if (Array.isArray(raw?.[endpoint])) byEndpoint[endpoint] = raw[endpoint];
+    }
+    await writeDayFile(ctx, "oura", day, { ...previous, ...metrics });
   }
 
   return {
     source: "oura",
-    status: "ok",
+    status: partial ? "stale" : "ok",
     records,
-    lastError: null,
-    lastSuccess: isoNowLA(ctx.now),
+    lastError: partial ? `Oura partial pull; unavailable endpoints: ${transientFailures.join(", ")}` : null,
+    lastSuccess: partial ? null : isoNowLA(ctx.now),
     ms: Date.now() - startedAt,
-    note: transientFailures.length > 0 ? `partial: transient failures on ${transientFailures.join(", ")}` : undefined,
   };
 }
 
@@ -303,7 +331,7 @@ async function fetchAllPages(
     const url =
       `${BASE}/${endpoint}?start_date=${startDate}&end_date=${endDate}` +
       (next ? `&next_token=${encodeURIComponent(next)}` : "");
-    const response = await timedFetch(url, { headers: { Authorization: `Bearer ${token}` } }, FETCH_TIMEOUT_MS);
+    const response = await timedReadRetry(url, { headers: { Authorization: `Bearer ${token}` } }, READ_ATTEMPT_MS);
     if (!response.ok) return { items, status: response.status, pages };
     const json = (await response.json()) as OuraItem;
     if (Array.isArray(json.data)) items.push(...(json.data as OuraItem[]));
@@ -340,14 +368,14 @@ export async function backfill(
   if (str(ctx.env.OURA_CLIENT_ID) === null || str(ctx.env.OURA_CLIENT_SECRET) === null) {
     return { ...base, error: "OURA_CLIENT_ID / OURA_CLIENT_SECRET not set in ~/.claude/.env" };
   }
-  let tokens = await loadTokens(ctx);
-  if (tokens.oura === undefined) return { ...base, error: "no Oura tokens — run: bun LIFEOS/TOOLS/HealthSync.ts auth oura" };
-  if (tokens.oura.expires_at <= Math.floor(Date.now() / 1000) + REFRESH_SKEW_S) {
-    const refreshed = await refreshTokens(ctx, tokens);
-    if (refreshed === null || refreshed.oura === undefined) return { ...base, error: "Oura token refresh failed — re-run auth oura" };
-    tokens = refreshed;
+  let { oura } = await loadTokens(ctx);
+  if (oura === undefined) return { ...base, error: "no Oura tokens — run: bun LIFEOS/TOOLS/HealthSync.ts auth oura" };
+  if (oura.expires_at <= Math.floor(Date.now() / 1000) + REFRESH_SKEW_S) {
+    const refreshed = await refreshTokens(ctx, oura);
+    if (!refreshed.ok) return { ...base, error: refreshed.error };
+    oura = refreshed.oura;
   }
-  const token = tokens.oura!.access_token;
+  const token = oura.access_token;
 
   // Endpoints run one at a time: the whole history is ~20 requests, and
   // sequential keeps us far inside Oura's rate limit with no retry logic needed.
@@ -369,7 +397,6 @@ export async function backfill(
   let written = 0;
   let skipped = 0;
   const { existsSync } = await import("node:fs");
-  const { join } = await import("node:path");
   for (const day of days) {
     const path = join(ctx.dataDir, "oura", `${day}.json`);
     if (existsSync(path) && !opts.overwrite) { skipped += 1; continue; }

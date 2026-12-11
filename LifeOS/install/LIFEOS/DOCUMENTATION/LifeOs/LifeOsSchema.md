@@ -1,5 +1,5 @@
 ---
-version: 1.1.6
+version: 1.0.1.9
 ---
 
 # LifeOS Schema
@@ -117,7 +117,7 @@ No schema file needed. No registration. Drop the file, Pulse parses it.
 
 ## 7. The Publish Model (Daemon Broadcast)
 
-The `publish:` frontmatter field is the universal broadcast contract. `DaemonAggregator.ts` scans USER/ and publishes anything above `false`.
+The `publish:` frontmatter field is the universal broadcast contract.
 
 | Value | Behavior |
 |---|---|
@@ -149,8 +149,8 @@ Health/
   Fitness.md       # kind: narrative
   Nutrition.md     # kind: narrative
   Labs/            # subdirectory for time-series artifacts
-    2026-01.md
-    2025-09.md
+    2032-01.md
+    2031-03.md
 ```
 
 **Rules inside a directory:**
@@ -160,13 +160,13 @@ Health/
 
 ## 9. Pulse Render Contract
 
-Pulse reads `Pulse/state/user-index.json` — a typed JSON produced by `Pulse/modules/user-index.ts`. The indexer:
+Pulse reads `LIFEOS/PULSE/state/user-index.json` — a typed JSON produced by `LIFEOS/PULSE/modules/user-index.ts`. The indexer:
 
 1. Walks USER/ — root files (non-recursive) + one-level into each directory
 2. Parses frontmatter + body for each `.md`
 3. Computes derived fields (`completeness`, `staleness_days`, `overdue_review`, `item_count`, `preview`)
 4. Writes index
-5. Watches USER/ via `fs.watch` — re-parses changed files and broadcasts SSE `user.file.updated` events
+5. Watches USER/ via `fs.watch` — re-parses changed files (it sends no event; readers pick up the new index on their next read)
 
 **Pulse routes:**
 
@@ -181,8 +181,6 @@ Pulse reads `Pulse/state/user-index.json` — a typed JSON produced by `Pulse/mo
 Routing is data-driven. New files and new categories appear automatically; no code changes.
 
 ## 10. Daemon Integration
-
-`DaemonAggregator.ts` replaces its hardcoded file list with a scan:
 
 ```typescript
 // Every file with publish != "false" becomes a daemon entry
@@ -241,7 +239,7 @@ USER/BoardGames.md        # new taste file
 | Don't | Why |
 |---|---|
 | Nest preferences inside `Preferences/` wrapper | Single-concept files belong at root, not grouped |
-| Put time-series files at USER/ root (`lab_results_Jan2026.md`) | Goes inside the domain directory under a time-series subdir (`Health/Labs/`) |
+| Put time-series files at USER/ root (`lab_results_Jan2032.md`) | Goes inside the domain directory under a time-series subdir (`Health/Labs/`) |
 | Mix content-kind on a single file | One `kind:` per file. Split instead. |
 | Edit `PrincipalTelos.md` or other auto-generated files | Marked with `generated: true` in frontmatter. Write to sources; the generator rebuilds. |
 | Use `publish: true` / `publish: yes` | Use the enum values (`false | daemon-summary | daemon | public`) |
@@ -251,7 +249,7 @@ USER/BoardGames.md        # new taste file
 - **Private content lives in `USER/`.** Never committed to the public LifeOS repo.
 - **Templates live in the release templates' `USER/` scaffold.** Shipped with every LifeOS release. This is the scaffold a new LifeOS user starts with.
 - **This spec (`LifeOs/LifeOsSchema.md`) is the contract.** Public. Referenced by templates, Pulse renderer docs, Interview prompts.
-- **`ShadowRelease.ts` never reads USER/.** It reads the release templates' `USER/` scaffold + this spec.
+- **The release build never reads USER/.** It reads the release templates' `USER/` scaffold + this spec.
 
 New LifeOS user experience:
 1. Install LifeOS the platform-agnostic, AI-native way: hand the installer (`skills/LifeOS/install/install.sh`, or the install doc) to your own AI/harness, which installs the `LifeOS/` skill and scaffolds `USER/` from the release templates. No `git clone` into `~/.claude`.
@@ -301,8 +299,8 @@ A user decides to track the board games they own. The schema makes this a thirty
 2. **Frontmatter is the whole contract.** They set `category: taste`, `kind: collection`, `publish: false`, and add items in the standard line format:
 
    ```markdown
-   - **Terraforming Mars** — ★9 · long but worth it
-   - **Azul** — ★8 · fast, gorgeous tiles
+   - **Moon Garden** — ★9 · rewards planning ahead
+   - **Paper Harbor** — ★8 · quick to teach
    ```
 3. **Everything else is automatic.** Pulse's `fs.watch` sees the new file, the indexer parses it, and a new tile appears under the taste section — rendered by `<CollectionView>` because `kind: collection`. The Interview skill folds it into its phase-3 taste conversation. The Daemon ignores it, because `publish: false`. No code was changed in Pulse, the Daemon, or Interview.
 

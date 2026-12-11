@@ -221,10 +221,7 @@ export function emptiestBlock(png: string, ground: string): { share: number; rec
   return { share: r.cells / (GRID.w * GRID.h), rect: { x: r.x * GRID.cell, y: r.y * GRID.cell, w: r.w * GRID.cell, h: r.h * GRID.cell } };
 }
 
-/** Mean grey difference (0-255) under which two slide bodies read as the same slide. Measured 2026-10-04 on a
- *  real deck: slides the speaker called duplicates (a still of a page beside a GIF of the same page, one page
- *  shown twice) scored well under it; the closest distinct slides (different pages of one dark dashboard) well
- *  above it. The deck and its scores are install history (USER Presentation History.md). */
+/** Mean greyscale difference (0–255) below which slide bodies count as visually similar. */
 export const MAX_LOOKALIKE = 1.5;
 
 /** A slide's body with the title band and footer cut off, as a 32x18 grey thumbnail. */
@@ -426,11 +423,10 @@ export function selfTest(): number {
   }
   t("a book cover is a feature", lectureMode("full", "media", 350, 525) === "feature");
   t("a wide diagram sits below the title", lectureMode("full", "diagram", 2100, 900) === "below");
-  // A past failure: a trimmed drawing about 1.4:1, centred under the title with bare strips both sides.
-  t("a medium-wide drawing stands beside the title", lectureMode("full", "essay", 1734, 1210, false) === "feature");
-  t("a 1.5:1 picture fills the body under the title instead", lectureMode("full", "essay", 2281, 1536, false) === "below");
+  t("a medium-wide drawing stands beside the title", lectureMode("full", "essay", 1400, 1000, false) === "feature");
+  t("a 1.5:1 picture fills the body under the title", lectureMode("full", "essay", 1500, 1000, false) === "below");
   {
-    const m = lectureLayout("feature", 1734, 1210, 0, 0, LAYOUT_GEOMETRY);
+    const m = lectureLayout("feature", 1400, 1000, 0, 0, LAYOUT_GEOMETRY);
     t("it is drawn at least 1000 px wide and leaves a readable text column", m.image.w >= 1000 && (m.textW ?? 0) >= 500);
   }
   t("split stays split", lectureMode("split", "media", 350, 525) === "split");

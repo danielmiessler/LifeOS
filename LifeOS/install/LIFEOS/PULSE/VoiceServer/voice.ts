@@ -1,7 +1,7 @@
 /**
  * LifeOS Pulse — Voice Module
  *
- * Fish Audio TTS, macOS notifications, pronunciation preprocessing.
+ * ElevenLabs TTS, macOS notifications, pronunciation preprocessing.
  * Absorbed from VoiceServer/server.ts into a Pulse-embeddable module.
  *
  * Config resolution (2-tier):
@@ -12,26 +12,32 @@
  * hooks/lib/identity.ts reads) overlaid on the legacy settings.json
  * daidentity.voices block — see loadVoiceConfig() (public issue #2052).
  *
- * Backend: Fish Audio Drama 3, the only engine (principal directive, 2026-10-24). A voice
- * speaks through its fish_reference_id with the tags {{DA_NAME}} wrote in the closer. If Fish fails, or the voice has
- * no Fish clone, the line stays silent and the error is reported; no other voice ever plays.
+ * Backend: ElevenLabs v4 Turbo, the only engine. A voice speaks through its ElevenLabs voice_id and voice settings with the square-bracket audio tags
+ * the assistant wrote in the closer (LIFEOS/TOOLS/ElevenTTS.ts). The audio plays exactly as rendered: no mastering, tempo
+ * stretch or gain, and playback volume is capped at 1.0 because ElevenLabs audio already peaks near full scale
+ * (ElevenLabs voice ISA ISC-15). If ElevenLabs fails, or the voice is not configured, the line stays silent and the
+ * error is reported; no other voice ever plays.
  *
  * Does NOT create its own HTTP server. Exports handleVoiceRequest() for the
  * parent pulse.ts to call on matching routes.
  */
 
 import { spawn } from "child_process"
-import { join } from "path"
-import { existsSync, readFileSync, rmSync, writeFileSync } from "fs"
+import { dirname, join } from "path"
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs"
 import { log } from "../lib"
+import { callerRefusedResponse, moduleCallerRefusal, pulsePort } from "../lib/module-caller.ts"
+import { loadTailnetAccess } from "../lib/tailnet-identity.ts"
 import { principalPronunciations } from "../../TOOLS/Pronounce"
 import { homedir } from "node:os";
 import { invariant } from "../../TOOLS/Invariant"
+import { claudeDirFor, lifeosDirFor } from "../../TOOLS/Paths"
 import { loadLifeosConfig } from "../../TOOLS/LifeosConfig"
 import { record as recordInterruption } from "../../TOOLS/Interruptions"
-import { PAIRED_TAGS, hasVoiceTags, stripVoiceTags } from "../../TOOLS/VoiceTags"
-import { fishSpeak } from "../../TOOLS/FishTTS"
-import { masterVoice } from "../../TOOLS/VoiceMaster"
+import { stripVoiceTags } from "../../TOOLS/VoiceTags"
+import { phoneCallActive, phoneCallFlagPath } from "../../RELAY/bridge/call-active"
+import { elevenSpeak, type ElevenVoiceSettings } from "../../TOOLS/ElevenTTS"
+import { CROSS_VENDOR } from "../../TOOLS/models"
 
 // $HOME first, like hooks/lib/identity.ts and Doctor.ts: Bun's os.homedir()
 // reads the passwd entry and ignores $HOME, which made the module untestable
@@ -43,7 +49,7 @@ const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
 
 export interface VoiceConfig {
   enabled: boolean
-  fish_api_key?: string
+  elevenlabs_api_key?: string
   default_voice_id?: string
   pronunciations_path?: string
 }
@@ -54,9 +60,10 @@ interface VoiceEntry {
   voiceId: string
   voiceName?: string
   volume: number
-  /** Fish Audio voice model; a voice without one has no clone and stays silent. */
-  fishReferenceId?: string
-  fishSpeed?: number
+  /** ElevenLabs voice_settings for this voice; unset fields take the API defaults. */
+  settings?: ElevenVoiceSettings
+  /** A pace direction ElevenTTS merges into every line's opening tag (v4 ignores a speed setting). */
+  pace?: string
 }
 
 interface LoadedVoiceConfig {
@@ -87,51 +94,16 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Headers": "Content-Type",
 }
 
-// 13 emotions → Drama 3 direction tags. An emotion marker is performed by the model as a leading tag; tags are
-// free-form words Drama 3 acts out and never reads aloud.
-export const EMOTION_TAGS: Record<string, string> = {
-  excited: "excited",
-  celebration: "cheerful",
-  insight: "intrigued",
-  creative: "playful",
-  success: "pleased",
-  progress: "upbeat",
-  investigating: "curious",
-  debugging: "focused",
-  learning: "curious",
-  pondering: "thoughtful",
-  focused: "focused",
-  caution: "cautious",
-  urgent: "urgent",
-}
-
-// Emoji → emotion mapping for marker extraction
-const EMOJI_TO_EMOTION: Record<string, string> = {
-  "\u{1F4A5}": "excited",
-  "\u{1F389}": "celebration",
-  "\u{1F4A1}": "insight",
-  "\u{1F3A8}": "creative",
-  "\u{2728}": "success",
-  "\u{1F4C8}": "progress",
-  "\u{1F50D}": "investigating",
-  "\u{1F41B}": "debugging",
-  "\u{1F4DA}": "learning",
-  "\u{1F914}": "pondering",
-  "\u{1F3AF}": "focused",
-  "\u{26A0}\u{FE0F}": "caution",
-  "\u{1F6A8}": "urgent",
-}
-
 // ── Mute State ──
 //
 // Voice mute for recordings and calls on THIS machine: audio is skipped on its speakers, desktop
 // notifications still show. It does not silence a remote VoiceReceiver sink: when the principal is
-// attached from another machine that runs a receiver, the voice follows him there (Fish voice ISA F5,
+// attached from another machine that runs a receiver, the voice follows them there (remote playback,
 // pinned by voicemode.test.ts). File-backed so a Pulse restart mid-recording
 // can't un-mute; live-read per call so toggles apply instantly. Toggled by
-// the menu row and the Hammerspoon Ctrl+Cmd+M hotkey via /voice/mute.
+// the menu row, or any hotkey tool that calls /voice/mute.
 
-const MUTE_STATE_PATH = join(HOME, ".claude", "LIFEOS", "MEMORY", "STATE", "voice-mute.json")
+const MUTE_STATE_PATH = join(lifeosDirFor(process.env, HOME), "MEMORY", "STATE", "voice-mute.json")
 
 function isMuted(): boolean {
   try {
@@ -145,8 +117,24 @@ function isMuted(): boolean {
 function setMuted(muted: boolean, source: string): void {
   // A non-boolean here would fail open — voice keeps playing during a recording.
   invariant(typeof muted === "boolean", `voice mute state must be boolean, got ${typeof muted}`)
+  mkdirSync(dirname(MUTE_STATE_PATH), { recursive: true })
   writeFileSync(MUTE_STATE_PATH, JSON.stringify({ muted, since: new Date().toISOString(), source }, null, 2))
   log("info", `Voice: ${muted ? "MUTED" : "unmuted"}`, { source })
+}
+
+// ── Phone-Call Hold ──
+//
+// While the assistant is on a live phone call, this machine speaks nothing: not a closer, not the mute toggle's confirmation,
+// not through an attached receiver. A desktop closer reaches the phone mic and is transcribed as the principal, and after the
+// passphrase that carries their authority (Relay F44). The
+// bridge writes the flag from the Worker's call facts; a flag 45 minutes old is ignored, so a missed end never mutes
+// for good. The banner is silent (ISC-6.1), so it cannot reach the mic and keeps following only the user mute.
+
+const PHONE_CALL_FLAG_PATH = phoneCallFlagPath(HOME)
+
+/** The live call's id when the voice must hold, else null. */
+function phoneCallHold(): string | null {
+  return phoneCallActive(PHONE_CALL_FLAG_PATH)?.call ?? null
 }
 
 // ── Rate Limiting ──
@@ -171,8 +159,8 @@ function checkRateLimit(ip: string): boolean {
 }
 
 // ── Pronunciation ──
-// One pass for every LifeOS voice (LIFEOS/TOOLS/Pronounce.ts over PronounceCore.ts, Fish voice ISA F7): homographs,
-// then PRONUNCIATIONS.json, re-read when the file changes. fishSpeak runs it on the request; this module only names the
+// One pass for every LifeOS voice (LIFEOS/TOOLS/Pronounce.ts over PronounceCore.ts): homographs, then
+// PRONUNCIATIONS.json, re-read when the file changes. elevenSpeak runs it on the request; this module only names the
 // file (a PULSE.toml `pronunciations_path` override, else the principal's).
 let pronPath = ""
 const pronunciations = (): Record<string, string> => principalPronunciations(pronPath || undefined)
@@ -180,7 +168,7 @@ const pronunciations = (): Record<string, string> => principalPronunciations(pro
 // ── Voice Config from settings.json ──
 
 function loadVoiceConfigFromSettings(): LoadedVoiceConfig {
-  const settingsPath = join(HOME, ".claude", "settings.json")
+  const settingsPath = join(claudeDirFor(process.env, HOME), "settings.json")
 
   try {
     if (!existsSync(settingsPath)) {
@@ -205,8 +193,13 @@ function loadVoiceConfigFromSettings(): LoadedVoiceConfig {
           voiceId: vid,
           voiceName: (entry.voiceName || entry.VOICE_NAME || entry.voice_name) as string | undefined,
           volume: (entry.volume ?? entry.VOLUME ?? 1.0) as number,
-          fishReferenceId: (entry.fishReferenceId ?? entry.fish_reference_id) as string | undefined,
-          fishSpeed: (entry.fishSpeed ?? entry.fish_speed) as number | undefined,
+          settings: elevenSettings({
+            stability: entry.stability as number | undefined,
+            similarityBoost: (entry.similarityBoost ?? entry.similarity_boost) as number | undefined,
+            style: entry.style as number | undefined,
+            useSpeakerBoost: (entry.useSpeakerBoost ?? entry.use_speaker_boost) as boolean | undefined,
+          }),
+          pace: (entry.pace as string | undefined) || undefined,
         }
         voices[name.toLowerCase()] = voiceEntry
         voicesByVoiceId[vid] = voiceEntry
@@ -236,28 +229,24 @@ function loadVoiceConfigFromSettings(): LoadedVoiceConfig {
 // exposes `main` only; other named entries still come from settings.json.
 // public issue #2052, @lgertel
 
-/**
- * The id a TOML voice is keyed by: its voice_id (a lookup key only, never sent to a vendor), or for a Fish-only
- * profile (fish_reference_id and no voice_id, ISA 20261014-lifeos-installer ISC-20) a synthetic `fish:<reference id>`.
- */
-export const FISH_ONLY_PREFIX = "fish:"
-export function voiceKey(v: { voiceId?: string; fishReferenceId?: string } | undefined): string | null {
-  if (v?.voiceId) return v.voiceId
-  return v?.fishReferenceId ? `${FISH_ONLY_PREFIX}${v.fishReferenceId}` : null
+/** A voice's ElevenLabs voice_settings, snake_case as the API takes them, with unset fields left out. */
+function elevenSettings(v: { stability?: number; similarityBoost?: number; style?: number; useSpeakerBoost?: boolean }): ElevenVoiceSettings | undefined {
+  const out: ElevenVoiceSettings = {}
+  if (v.stability !== undefined) out.stability = v.stability
+  if (v.similarityBoost !== undefined) out.similarity_boost = v.similarityBoost
+  if (v.style !== undefined) out.style = v.style
+  if (v.useSpeakerBoost !== undefined) out.use_speaker_boost = v.useSpeakerBoost
+  return Object.keys(out).length ? out : undefined
+}
+
+function tomlVoiceEntry(v: { voiceId: string; voiceName?: string; volume?: number; stability?: number; similarityBoost?: number; style?: number; useSpeakerBoost?: boolean; pace?: string }): VoiceEntry {
+  return { voiceId: v.voiceId, voiceName: v.voiceName, volume: v.volume ?? FALLBACK_VOLUME, settings: elevenSettings(v), pace: v.pace || undefined }
 }
 
 function tomlMainVoice(): VoiceEntry | null {
   try {
     const v = loadLifeosConfig().da.voices.main
-    const key = voiceKey(v)
-    if (!key) return null
-    return {
-      voiceId: key,
-      voiceName: v.voiceName,
-      volume: v.volume ?? FALLBACK_VOLUME,
-      fishReferenceId: v.fishReferenceId,
-      fishSpeed: v.fishSpeed,
-    }
+    return v?.voiceId ? tomlVoiceEntry(v) : null
   } catch {
     return null // no TOML yet, or it fails validation — the legacy settings.json table stands
   }
@@ -271,17 +260,11 @@ function loadVoiceConfig(): LoadedVoiceConfig {
   cfg.voicesByVoiceId[main.voiceId] = main
   cfg.defaultVoiceId = main.voiceId
   log("info", "Voice: main voice from LIFEOS_CONFIG.toml", { voiceName: main.voiceName ?? null })
-  // Every other TOML voice with a Fish clone speaks on Fish too, keyed by its voice_id
-  // so callers that pass that id keep working (Fish voice ISA phase 3).
+  // Every other TOML voice speaks on ElevenLabs too, keyed by its voice_id so callers that pass that id keep working.
   try {
     for (const [role, v] of Object.entries(loadLifeosConfig().da.voices)) {
-      if (role === "main" || !v?.voiceId || !v.fishReferenceId || v.voiceId === main.voiceId) continue
-      const existing = cfg.voicesByVoiceId[v.voiceId]
-      cfg.voicesByVoiceId[v.voiceId] = {
-        ...(existing ?? { voiceId: v.voiceId, voiceName: v.voiceName, volume: v.volume ?? FALLBACK_VOLUME }),
-        fishReferenceId: v.fishReferenceId,
-        fishSpeed: v.fishSpeed,
-      }
+      if (role === "main" || !v?.voiceId || v.voiceId === main.voiceId) continue
+      cfg.voicesByVoiceId[v.voiceId] = tomlVoiceEntry(v)
     }
   } catch { /* TOML unreadable — main above already loaded or the legacy table stands */ }
   return cfg
@@ -289,15 +272,12 @@ function loadVoiceConfig(): LoadedVoiceConfig {
 
 // ── Input Sanitization ──
 
-// Drama 3's seven paired tags are the only angle brackets that survive sanitizing: they are parked
-// as control-character markers, every other < and > is stripped, and only known tag names come back.
-const PAIRED_TAG_IN = new RegExp(`<(/?)(${PAIRED_TAGS.join("|")})>`, "g")
-const PAIRED_TAG_OUT = new RegExp(`\u0001(/?)(${PAIRED_TAGS.join("|")})\u0002`, "g")
-
+// v4 audio tags are square-bracket tags and survive sanitizing. v4 has no paired per-word tags, so no angle bracket
+// survives: a whole <word> or </word> tag (a leftover <emphasis> from an older closer) is removed first, then any
+// stray < or >.
 function sanitizeForSpeech(input: string): string {
   return input
-    .replace(/[\u0001\u0002]/g, "")
-    .replace(PAIRED_TAG_IN, "\u0001$1$2\u0002")
+    .replace(/<\/?[a-z]+>/gi, "")
     .replace(/<script/gi, "")
     .replace(/\.\.\//g, "")
     .replace(/[;&|><`$\\]/g, "")
@@ -305,7 +285,6 @@ function sanitizeForSpeech(input: string): string {
     .replace(/\*([^*]+)\*/g, "$1")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/#{1,6}\s+/g, "")
-    .replace(PAIRED_TAG_OUT, "<$1$2>")
     .trim()
     .substring(0, 500)
 }
@@ -328,82 +307,47 @@ function validateInput(input: unknown): { valid: boolean; error?: string; saniti
   return { valid: true, sanitized }
 }
 
-// ── Emotional Marker Extraction ──
-
-function extractEmotionalMarker(message: string): { cleaned: string; emotion?: string } {
-  const emotionMatch = message.match(
-    /\[(\u{1F4A5}|\u{1F389}|\u{1F4A1}|\u{1F3A8}|\u{2728}|\u{1F4C8}|\u{1F50D}|\u{1F41B}|\u{1F4DA}|\u{1F914}|\u{1F3AF}|\u{26A0}\u{FE0F}|\u{1F6A8})\s+(\w+)\]/u,
-  )
-
-  if (emotionMatch) {
-    const emoji = emotionMatch[1]
-    const emotionName = emotionMatch[2].toLowerCase()
-
-    if (EMOJI_TO_EMOTION[emoji] === emotionName) {
-      return {
-        cleaned: message.replace(emotionMatch[0], "").trim(),
-        emotion: emotionName,
-      }
-    }
-  }
-
-  return { cleaned: message }
-}
-
 // ── AppleScript Escaping ──
 
 function escapeForAppleScript(input: string): string {
   return input.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
 }
 
-// ── Fish Audio (Drama 3) ──
+// ── ElevenLabs (v4 Turbo) ──
 
-// A Fish request that has not answered in this long is abandoned and reported.
-// Measured 2026-10-14: 0.58–1.33 s per closer, so 8 s is a hang, not a slow render.
-export const FISH_TIMEOUT_MS = 8_000
+// An ElevenLabs request that has not answered in this long is abandoned and reported.
+// Probed 2026-10-29: about 1.3 s per closer on v4 Turbo, so 10 s is a hang, not a slow render.
+export const ELEVEN_TIMEOUT_MS = 10_000
 
-/** The Fish request body. An emotion marker becomes a leading direction only when {{DA_NAME}} wrote no tags. */
-export function fishBody(text: string, emotion: string | undefined, referenceId: string, speed?: number): Record<string, unknown> {
-  const tag = emotion ? EMOTION_TAGS[emotion] : undefined
-  const performed = tag && !hasVoiceTags(text) ? `[${tag}] ${text}` : text
-  return {
-    text: performed,
-    reference_id: referenceId,
-    format: "mp3",
-    latency: "normal",
-    ...(speed && speed !== 1 ? { prosody: { speed } } : {}),
-  }
+/** Playback volume, capped at 1.0: ElevenLabs audio already peaks near full scale, so any gain above unity clips. */
+export function clampVolume(volume: number): number {
+  if (!Number.isFinite(volume)) return FALLBACK_VOLUME
+  return Math.min(1, Math.max(0, volume))
 }
 
-/** The voice entry to speak on Fish for this voice id, or undefined when Fish is not configured for it. */
-function fishVoiceFor(voiceId: string): VoiceEntry | undefined {
-  if (!moduleConfig.fish_api_key) return undefined
-  const entry = voiceConfig.voicesByVoiceId[voiceId] ?? (voiceId === defaultVoiceId ? voiceConfig.voices.main : undefined)
-  return entry?.fishReferenceId ? entry : undefined
+/** The voice entry to speak for this voice id, or undefined when ElevenLabs is not configured for it. */
+function elevenVoiceFor(voiceId: string): VoiceEntry | undefined {
+  if (!moduleConfig.elevenlabs_api_key) return undefined
+  return voiceConfig.voicesByVoiceId[voiceId] ?? (voiceId === defaultVoiceId ? voiceConfig.voices.main : undefined)
 }
 
-async function generateFishSpeech(text: string, entry: VoiceEntry, emotion?: string): Promise<Uint8Array> {
-  invariant(!!moduleConfig.fish_api_key && !!entry.fishReferenceId, "generateFishSpeech needs a Fish key and a reference id")
-  const performed = fishBody(text, emotion, entry.fishReferenceId!).text as string
-  const raw = await fishSpeak(performed, {
-    voice: { referenceId: entry.fishReferenceId! },
-    speed: entry.fishSpeed,
-    latency: "normal",
-    mp3Bitrate: 192,
-    timeoutMs: FISH_TIMEOUT_MS,
+/** Render the line through the one ElevenLabs client. The bytes come back as rendered and are played as they are. */
+async function generateElevenSpeech(text: string, entry: VoiceEntry): Promise<Uint8Array> {
+  invariant(!!moduleConfig.elevenlabs_api_key && !!entry.voiceId, "generateElevenSpeech needs an ElevenLabs key and a voice id")
+  return elevenSpeak(text, {
+    voice: { voiceId: entry.voiceId, settings: entry.settings, pace: entry.pace },
+    model: CROSS_VENDOR.elevenFast,
+    timeoutMs: ELEVEN_TIMEOUT_MS,
     pronunciationMap: pronunciations(),
-    apiKey: moduleConfig.fish_api_key,
+    apiKey: moduleConfig.elevenlabs_api_key,
   })
-  const { audio, mastered } = await masterVoice(raw)
-  if (!mastered) log("warn", "Voice: mastering skipped (no ffmpeg or it failed), playing the raw Fish clip")
-  return audio
 }
 
 // ── Audio Playback ──
 
 // Platform-aware audio player resolution. macOS ships afplay; Linux has no
 // single standard, so try the common CLI players in order. ffplay/mpg123 handle
-// the MP3 that Fish returns; paplay/aplay are last-resort fallbacks.
+// the MP3 that ElevenLabs returns; paplay/aplay are last-resort fallbacks.
 // Resolved once and cached. #1412 — hardcoding afplay ENOENT'd on Linux.
 interface AudioPlayer {
   path: string
@@ -483,6 +427,8 @@ let stoppedPlayer: ReturnType<typeof spawn> | null = null
 // dictating. Resolved per clip from LIFEOS/TOOLS/lib/MicActive.ts; tests inject one.
 let talkMicProbeOverride: (() => boolean) | null = null
 const TALK_MIC_POLL_MS = 40
+// How long a clip waits for an open talk mic to close before it is dropped (Pulse ISA ISC-6.6).
+let micHoldMs = 30_000
 
 async function resolveTalkMicProbe(): Promise<(() => boolean) | null> {
   if (talkMicProbeOverride) return talkMicProbeOverride
@@ -497,10 +443,10 @@ async function resolveTalkMicProbe(): Promise<(() => boolean) | null> {
 }
 
 /** Stop the playing clip and drop everything queued or generating before now. */
-// ── Remote voice (Fish voice ISA F5) ──
+// ── Remote voice (playback follows the principal to a VoiceReceiver machine) ──
 //
-// When {{PRINCIPAL_NAME}} is attached to this desktop from another machine on the tailnet (herdr --remote
-// comes in over SSH), clips play on that machine through its VoiceReceiver.ts instead of the
+// When the principal is attached to this desktop from another machine on the tailnet (a remote
+// terminal session comes in over SSH), clips play on that machine through its VoiceReceiver.ts instead of the
 // desktop speakers. The receiver holds no keys or config; it only plays what is POSTed to it.
 export const RECEIVER_PORT = 7790
 const SINK_CACHE_MS = 10_000
@@ -517,13 +463,37 @@ export function sshTailnetPeers(lsofOut: string): string[] {
   return [...peers]
 }
 
+/** The SSH peers that may receive a clip: tailnet peers that are also on the principal's device list. Pure. */
+export function receiverPeers(lsofOut: string, ownDevices: ReadonlySet<string>): string[] {
+  return sshTailnetPeers(lsofOut).filter((p) => ownDevices.has(p.toLowerCase()))
+}
+
+// The unscoped lsof walked every process's open files and took minutes, and it
+// ran through spawnSync, so each voice clip froze all of Pulse for minutes (Pulse ISA ISC-22d).
+// Scoped to sshd processes (-a -c sshd) with -b (never block on a kernel call) it answers in
+// ~30 ms; it also runs async under a hard cap. netstat lists no TCP sockets on Darwin 27.
+const SSH_PEER_PROBE_MS = 2000
+export const SSH_PEER_ARGV = ["/usr/sbin/lsof", "-b", "-w", "-nP", "-a", "-c", "sshd", "-iTCP:22", "-sTCP:ESTABLISHED"]
+async function sshPeerTable(): Promise<string> {
+  const proc = Bun.spawn(SSH_PEER_ARGV, { stdout: "pipe", stderr: "ignore" })
+  const timer = setTimeout(() => proc.kill("SIGKILL"), SSH_PEER_PROBE_MS)
+  try {
+    return await new Response(proc.stdout).text()
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 async function findSink(): Promise<string | null> {
   if (sinkProbe) return sinkProbe()
   if (process.platform !== "darwin") return null
-  const p = Bun.spawnSync(["/usr/sbin/lsof", "-nP", "-iTCP:22", "-sTCP:ESTABLISHED"], { stdout: "pipe", stderr: "ignore" })
-  for (const peer of sshTailnetPeers(p.stdout.toString())) {
+  const table = await sshPeerTable().catch(() => "")
+  // Only the principal's own devices (the F28 tailnet access list) ever receive a clip: an SSH session from any other
+  // tailnet node, however it got in, is never sent the audio. No access list, no remote sink.
+  const own = loadTailnetAccess(pulsePort()).deviceIps
+  for (const peer of receiverPeers(table, own)) {
     const url = `http://${peer}:${RECEIVER_PORT}`
-    const ok = await fetch(`${url}/health`, { signal: AbortSignal.timeout(500) }).then((r) => r.ok).catch(() => false)
+    const ok = await fetch(`${url}/health`, { redirect: "error", signal: AbortSignal.timeout(500) }).then((r) => r.ok).catch(() => false)
     if (ok) return url
   }
   return null
@@ -562,24 +532,35 @@ export const __remoteVoiceTest = {
   // Test files share one module (and one rate window) when bun runs them together.
   resetRateLimit: () => requestCounts.clear(),
   setSinkProbe: (p: (() => Promise<string | null>) | null) => { sinkProbe = p; sinkCache = { at: 0, url: null } },
+  // The flag path is fixed at first import, so test files sharing this module write where it reads.
+  phoneCallFlagPath: () => PHONE_CALL_FLAG_PATH,
 }
 
 export const __voiceModeTest = {
   setPlayer(p: { path: string; buildArgs: (file: string, volume: number) => string[] } | null) { resolvedPlayer = p ?? undefined },
   setTalkMicProbe(p: (() => boolean) | null) { talkMicProbeOverride = p },
+  setMicHoldMs(ms: number) { micHoldMs = ms },
   enqueue: (task: () => Promise<void>, gen?: number) => enqueuePlayback(task, gen),
   playAudio: (buf: Uint8Array, opts?: { interruptible?: boolean; bypassMute?: boolean }) => playAudio(buf, 0, "wav", opts),
   gen: () => playGen,
 }
 
-// `ext` names the container the buffer holds: Fish returns MP3; the
+// `ext` names the container the buffer holds: ElevenLabs returns MP3; the
 // voice-mode test seam plays WAV. Same player, queue and watchdog either way.
 async function playAudio(audioBuffer: ArrayBuffer | Uint8Array, volume: number = FALLBACK_VOLUME, ext: "mp3" | "wav" = "mp3", opts: { interruptible?: boolean; bypassMute?: boolean } = {}): Promise<void> {
-  // {{PRINCIPAL_NAME}} attached from another tailnet machine with a receiver: play there. Any failure plays here instead.
+  // A call that started after this clip was rendered still holds it: queued clips never play into a live call.
+  const onCall = phoneCallHold()
+  if (onCall) {
+    log("info", "Voice: phone call live — dropping clip", { call: onCall })
+    return
+  }
+  // Unity gain at most, whoever asked: a configured 1.2 or a caller-sent 1.2 plays at 1.0 (ISC-5).
+  volume = clampVolume(volume)
+  // The principal attached from another tailnet machine with a receiver: play there. Any failure plays here instead.
   const sink = await remoteSink()
   if (sink) {
     try {
-      const res = await fetch(`${sink}/play`, { method: "POST", headers: { "Content-Type": ext === "wav" ? "audio/wav" : "audio/mpeg", "X-Voice-Volume": String(volume), "X-Voice-Ext": ext }, body: audioBuffer, signal: AbortSignal.timeout(5000) })
+      const res = await fetch(`${sink}/play`, { method: "POST", redirect: "error", headers: { "Content-Type": ext === "wav" ? "audio/wav" : "audio/mpeg", "X-Voice-Volume": String(volume), "X-Voice-Ext": ext }, body: audioBuffer, signal: AbortSignal.timeout(5000) })
       if (res.ok) return
       throw new Error(`receiver answered ${res.status}`)
     } catch (error) {
@@ -605,9 +586,19 @@ async function playAudio(audioBuffer: ArrayBuffer | Uint8Array, volume: number =
   const gen = playGen
   const tempFile = `/tmp/voice-${Date.now()}.${ext}`
   await Bun.write(tempFile, audioBuffer)
-  const probe = opts.interruptible ? await resolveTalkMicProbe() : null
-  let micOpenAlready = false
-  try { micOpenAlready = !!probe?.() } catch {}
+  // All clips watch the Talk microphone (Pulse ISA ISC-6.6). Drop stale voice clips when it is already open.
+  // Other clips wait up to micHoldMs for it to close. Stop playback as soon as the microphone opens.
+  const probe = await resolveTalkMicProbe()
+  const micOpen = (): boolean => { try { return !!probe?.() } catch { return false } }
+  let micOpenAlready = micOpen()
+  if (micOpenAlready && !opts.interruptible) {
+    const until = Date.now() + micHoldMs
+    while (micOpenAlready && gen === playGen && Date.now() < until) {
+      await Bun.sleep(TALK_MIC_POLL_MS)
+      micOpenAlready = micOpen()
+    }
+    if (micOpenAlready) log("info", "Voice: talk mic stayed open — dropping clip")
+  }
   if (gen !== playGen || micOpenAlready) {
     try { rmSync(tempFile, { force: true }) } catch {}
     return
@@ -631,9 +622,6 @@ async function playAudio(audioBuffer: ArrayBuffer | Uint8Array, volume: number =
       : null
 
     // Watchdog: a hung player must not wedge the serialized playback queue.
-    // 2026-08-13 incident — one afplay froze for 9h and silently blocked every
-    // voice message behind it while /voice/health stayed green. Longest real
-    // messages finish well under a minute, so 90s only fires on a genuine hang.
     let timedOut = false
     const watchdog = setTimeout(() => {
       timedOut = true
@@ -730,7 +718,7 @@ async function sendNotification(
   callerVolume?: number | null,
   // Only the mute toggle's own confirmations set this — muting must audibly
   // say its last word, and unmuting must audibly confirm voice is back
-  // (principal directive 2026-08-18). Never expose it to HTTP callers.
+  // Never expose it to HTTP callers.
   bypassMute = false,
   // Voice mode: barge-in watch on, and the caller is answered once playback is queued.
   interruptible = false,
@@ -743,50 +731,51 @@ async function sendNotification(
   if (!messageValidation.valid) throw new Error(`Invalid message: ${messageValidation.error}`)
 
   const safeTitle = titleValidation.sanitized!
-  let safeMessage = messageValidation.sanitized!
-
-  const { cleaned, emotion } = extractEmotionalMarker(safeMessage)
-  safeMessage = cleaned
+  const safeMessage = messageValidation.sanitized!
 
   let voicePlayed = false
   let voiceError: string | undefined
 
-  // Mute silences this machine's speakers. When {{PRINCIPAL_NAME}} is attached from another machine with a receiver,
-  // the voice follows him there regardless (Fish voice ISA F5).
+  // A live phone call holds all speech, before any render (Relay F44). Logged here once; the clip never reaches playAudio.
+  const onCall = voiceEnabled ? phoneCallHold() : null
+  if (onCall) log("info", "Voice: phone call live — holding speech", { call: onCall, title: safeTitle })
+
+  // Mute silences this machine's speakers. When the principal is attached from another machine with a receiver,
+  // the voice follows them there regardless (remote playback, pinned by voicemode.test.ts).
   const muted = !bypassMute && isMuted() && !(await remoteSink())
   if (voiceEnabled && muted) {
     log("info", "Voice: muted — skipping TTS", { title: safeTitle })
   }
 
-  // Fish is the only engine (principal directive, 2026-10-24). A failed generation stays silent
-  // and reports; a voice with no Fish clone, or an install with no Fish key, is silent too: voice off, not a fault.
-  const fishEntry = voiceEnabled && !muted ? fishVoiceFor(voiceId || defaultVoiceId) : undefined
-  if (voiceEnabled && !muted && !fishEntry && moduleConfig.fish_api_key) {
-    log("warn", "Voice: no Fish clone for this voice id, staying silent", { voiceId: voiceId || defaultVoiceId })
+  // ElevenLabs is the only engine. A failed render stays silent and reports; a voice that is not
+  // configured, or an install with no ElevenLabs key, is silent too: voice off, not a fault.
+  const voiceEntry = voiceEnabled && !muted && !onCall ? elevenVoiceFor(voiceId || defaultVoiceId) : undefined
+  if (voiceEnabled && !muted && !onCall && !voiceEntry && moduleConfig.elevenlabs_api_key) {
+    log("warn", "Voice: no configured ElevenLabs voice for this voice id, staying silent", { voiceId: voiceId || defaultVoiceId })
   }
-  if (fishEntry) {
+  if (voiceEntry) {
     let audio: Uint8Array | undefined
     try {
-      audio = await generateFishSpeech(safeMessage, fishEntry, emotion)
+      audio = await generateElevenSpeech(safeMessage, voiceEntry)
     } catch (error: unknown) {
       voiceError = error instanceof Error ? error.message : String(error)
-      log("error", "Voice: Fish failed; staying silent", { error: voiceError })
+      log("error", "Voice: ElevenLabs failed; staying silent", { error: voiceError })
     }
     if (audio) {
-      const fishAudio = audio
+      const clip = audio
       try {
-        const played = enqueuePlayback(() => playAudio(fishAudio, callerVolume ?? fishEntry.volume ?? FALLBACK_VOLUME, "mp3", { interruptible, bypassMute }), gen)
+        const played = enqueuePlayback(() => playAudio(clip, callerVolume ?? voiceEntry.volume ?? FALLBACK_VOLUME, "mp3", { interruptible, bypassMute }), gen)
         if (interruptible) played.catch((e) => log("error", "Voice: interruptible playback failed", { error: String(e) }))
         else await played
         voicePlayed = true
       } catch (error: unknown) {
         voiceError = error instanceof Error ? error.message : String(error)
-        log("error", "Voice: failed to play Fish speech", { error: voiceError })
+        log("error", "Voice: failed to play ElevenLabs speech", { error: voiceError })
       }
     }
   }
 
-  // Desktop banner. Pausing the voice pauses the banner too (principal directive, 2026-10-24; Pulse ISA ISC-6.2).
+  // Desktop banner. Pausing the voice pauses the banner too (Pulse ISA ISC-6.2).
   if (!muted) await showDesktopNotification(safeTitle, stripVoiceTags(safeMessage))
 
   return { voicePlayed, voiceError }
@@ -812,8 +801,8 @@ function errorStatus(message: string): number {
  */
 export function startVoice(config: VoiceConfig): void {
   // Resolve API key: config → env
-  if (!config.fish_api_key && process.env.FISH_API_KEY) {
-    config.fish_api_key = process.env.FISH_API_KEY
+  if (!config.elevenlabs_api_key && process.env.ELEVENLABS_API_KEY) {
+    config.elevenlabs_api_key = process.env.ELEVENLABS_API_KEY
   }
   moduleConfig = config
 
@@ -823,8 +812,8 @@ export function startVoice(config: VoiceConfig): void {
   }
 
   // No voice key at all is a supported install (voice off), not a fault: said once at startup, never per line.
-  if (!config.fish_api_key) {
-    log("info", "Voice module: no FISH_API_KEY — voice is off, notifications stay silent")
+  if (!config.elevenlabs_api_key) {
+    log("info", "Voice module: no ELEVENLABS_API_KEY — voice is off, notifications stay silent")
   }
 
   // Pronunciation rules: the principal's file unless PULSE.toml names another
@@ -842,13 +831,13 @@ export function startVoice(config: VoiceConfig): void {
     defaultVoiceId,
     pronunciationRules: Object.keys(pronunciations()).length,
     configuredVoices: Object.keys(voiceConfig.voices),
-    fishConfigured: !!config.fish_api_key && !!voiceConfig.voices.main?.fishReferenceId,
+    elevenlabsConfigured: !!config.elevenlabs_api_key && !!voiceConfig.voices.main?.voiceId,
   })
 }
 
-/** Which engine speaks: Fish when a key and the main clone exist, otherwise off. */
-export function voiceSystem(cfg: { fish_api_key?: string }, main: { fishReferenceId?: string } | undefined): string {
-  return cfg.fish_api_key && main?.fishReferenceId ? "Fish" : "off"
+/** Which engine speaks: ElevenLabs when a key and the main voice id exist, otherwise off. */
+export function voiceSystem(cfg: { elevenlabs_api_key?: string }, main: { voiceId?: string } | undefined): string {
+  return cfg.elevenlabs_api_key && main?.voiceId ? "ElevenLabs" : "off"
 }
 
 /**
@@ -859,47 +848,39 @@ export function voiceHealth(): Record<string, unknown> {
     initialized,
     enabled: moduleConfig.enabled,
     muted: isMuted(),
+    phone_call_hold: phoneCallHold() !== null,
     voice_system: voiceSystem(moduleConfig, voiceConfig.voices.main),
     default_voice_id: defaultVoiceId,
-    fish_configured: !!moduleConfig.fish_api_key && !!voiceConfig.voices.main?.fishReferenceId,
+    elevenlabs_configured: !!moduleConfig.elevenlabs_api_key && !!voiceConfig.voices.main?.voiceId,
     pronunciation_rules: Object.keys(pronunciations()).length,
     configured_voices: Object.keys(voiceConfig.voices),
     desktop_notifications: voiceConfig.desktopNotifications,
   }
 }
 
-// ── Phase Capture: REMOVED ──
-//
-// Until 2026-04-27, /notify also wrote work.json `phase` and `phaseHistory` and
-// called setPhaseTab(). That was the second writer in a dual-source design with
-// ISASync.hook.ts (PostToolUse Edit/Write on ISA.md). It silently skipped when
-// the AI couldn't pass a resolvable session_id/slug — the dashboard then
-// "stuck" on whichever phase was last successfully captured.
-//
-// ISA frontmatter is now the SINGLE source of truth: AI edits ISA `phase:` →
-// ISASync syncs to work.json AND calls setPhaseTab. Voice is audio-only.
-//
-// If you're tempted to reintroduce a phase-capture path here, fix the AI's
-// ISA-edit discipline instead — that's the actual signal.
 /**
  * Handle an incoming HTTP request for voice routes.
  *
  * Routes:
  *   POST /notify              — main notification endpoint
  *   POST /notify/personality   — compatibility shim (Qwen3-TTS era)
- *   POST /pai                 — LifeOS assistant notification
  *   GET  /voice/health        — voice subsystem health
  *   GET  /voice/mute          — mute state {muted: bool}; mutes this machine's speakers only, not a remote receiver
  *   POST /voice/mute          — {} toggles, {"muted": bool} sets; returns new state
+ *   POST /voice/stop          — voice mode's barge-in: stop the playing clip and drop the queue
+ *
+ * `peerAddress` is the socket's remote address (Bun's server.requestIP). /voice/health names live call status, the mute
+ * state and the voice identifiers, so it runs the module caller gate (lib/module-caller.ts) at this door; the other routes
+ * are reached by local hooks and the menu-bar app and keep pulse.ts's gates.
  *
  * Returns a Response for matched routes, or null if the route is not ours.
  */
-export async function handleVoiceRequest(req: Request): Promise<Response | null> {
+export async function handleVoiceRequest(req: Request, peerAddress?: string | null): Promise<Response | null> {
   const url = new URL(req.url)
   const pathname = url.pathname
 
   // CORS preflight for any of our routes
-  if (req.method === "OPTIONS" && ["/notify", "/notify/personality", "/pai", "/voice/health", "/voice/mute", "/voice/stop"].includes(pathname)) {
+  if (req.method === "OPTIONS" && ["/notify", "/notify/personality", "/voice/health", "/voice/mute", "/voice/stop"].includes(pathname)) {
     return new Response(null, { headers: CORS_HEADERS, status: 204 })
   }
 
@@ -908,10 +889,12 @@ export async function handleVoiceRequest(req: Request): Promise<Response | null>
 
   // GET /voice/health
   if (pathname === "/voice/health" && req.method === "GET") {
+    const refusal = moduleCallerRefusal(req, peerAddress)
+    if (refusal) return callerRefusedResponse(refusal)
     return jsonResponse(voiceHealth(), 200)
   }
 
-  // /voice/mute — the recording/call mute for this machine's speakers (menu app + Hammerspoon); a remote receiver still plays.
+  // /voice/mute — the recording/call mute for this machine's speakers (the menu app or any hotkey tool); a remote receiver still plays.
   // Deliberately ABOVE the rate limiter: a notification burst is exactly when
   // the mute switch gets reached for, and it must never 429.
   if (pathname === "/voice/mute") {
@@ -928,8 +911,7 @@ export async function handleVoiceRequest(req: Request): Promise<Response | null>
         const prev = isMuted()
         const next = typeof data.muted === "boolean" ? data.muted : !prev
         setMuted(next, typeof data.source === "string" ? data.source.slice(0, 64) : "http")
-        // Audible confirmation on every state CHANGE (principal directive
-        // 2026-08-18): muting says its last word, unmuting confirms voice is
+        // Audible confirmation on every state CHANGE: muting says its last word, unmuting confirms voice is
         // back. bypassMute lets the muted-side confirmation through; fired
         // without await so the toggle responds instantly.
         if (next !== prev) {
@@ -987,7 +969,9 @@ export async function handleVoiceRequest(req: Request): Promise<Response | null>
         return jsonResponse({ status: "error", message: `TTS failed: ${result.voiceError}`, notification_sent: true }, 502)
       }
 
-      return jsonResponse({ status: "success", message: "Notification sent" }, 200)
+      // voice_played says whether the line was heard: false while muted, on a call, or with voice off,
+      // so a caller never marks a line as spoken that nobody heard (Pulse ISA ISC-6.7).
+      return jsonResponse({ status: "success", message: "Notification sent", voice_played: result.voicePlayed }, 200)
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : String(error)
       log("error", "Voice: notification error", { error: msg })
@@ -1017,7 +1001,7 @@ export async function handleVoiceRequest(req: Request): Promise<Response | null>
       }
       if (!voiceId) {
         try {
-          const settingsFile = join(HOME, ".claude", "settings.json")
+          const settingsFile = join(claudeDirFor(process.env, HOME), "settings.json")
           const settings = JSON.parse(readFileSync(settingsFile, "utf-8"))
           const main = settings?.daidentity?.voices?.main
           const vid = (main?.voiceId || main?.VOICE_ID || main?.voice_id) as string | undefined
@@ -1034,24 +1018,6 @@ export async function handleVoiceRequest(req: Request): Promise<Response | null>
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : String(error)
       log("error", "Voice: personality notification error", { error: msg })
-      return jsonResponse({ status: "error", message: "Notification failed" }, errorStatus(msg))
-    }
-  }
-
-  // POST /voice
-  if (pathname === "/voice") {
-    try {
-      const data = await req.json()
-      const title = data.title || "LifeOS Assistant"
-      const message = data.message || "Task completed"
-
-      log("info", `Voice: LifeOS notification "${title}" - "${message}"`)
-      await sendNotification(title, message, true, null)
-
-      return jsonResponse({ status: "success", message: "LifeOS notification sent" }, 200)
-    } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : String(error)
-      log("error", "Voice: LifeOS notification error", { error: msg })
       return jsonResponse({ status: "error", message: "Notification failed" }, errorStatus(msg))
     }
   }

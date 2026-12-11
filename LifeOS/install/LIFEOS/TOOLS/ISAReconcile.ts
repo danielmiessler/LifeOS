@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.3
+ * @version 1.0.3.4
  */
 //
 // ISAReconcile.ts — Sweep every MEMORY/WORK/<slug>/ISA.md and reconcile work.json.
@@ -9,9 +9,7 @@
 // were abandoned mid-run (e.g., stranded at `phase: verify`) and later fell
 // out of work.json never re-sync, so Pulse /agents can't see them.
 //
-// This tool runs the canonical `syncToWorkJson` for every ISA on disk in one
-// pass. ISA frontmatter is ground truth (Algorithm v6.3.0 doctrine); work.json
-// converges to it, never the other way.
+// Reconcile compares persisted rows with the ISA's frontmatter and body in one pass.
 //
 // RETIRED: `--abandon-old-verify` used to rewrite stranded verify-phase ISAs to
 // `phase: complete`. That erased the backlog signal instead of surfacing it — a
@@ -29,14 +27,24 @@
 
 import { readFileSync, readdirSync, existsSync, statSync } from "fs";
 import { join } from "path";
+import { isDeepStrictEqual } from "node:util";
 import {
   ARTIFACT_FILENAME,
   LEGACY_ARTIFACT_FILENAME,
+  applyAscent,
+  diagnoseCriteria,
+  extractIntentSnippet,
+  isaSessionName,
+  parseCapabilities,
+  parseCriteriaList,
   parseFrontmatter,
   syncToWorkJson,
   readRegistry,
+  writeRegistry,
   WORK_DIR,
+  type CriterionEntry,
 } from "../../hooks/lib/isa-utils";
+import { reconciledProgress } from "./WorkReconcile";
 
 const args = process.argv.slice(2);
 const fix = args.includes("--fix");
@@ -88,11 +96,37 @@ function ageDays(ts: number): number {
   return (Date.now() - ts) / (24 * 60 * 60 * 1000);
 }
 
-function classify(isaPhase: string, inWorkJson: boolean, workPhase: string, days: number): DriftStatus {
+function classify(isaPhase: string, inWorkJson: boolean, workPhase: string, days: number, fieldsDrifted: boolean): DriftStatus {
   if (!inWorkJson) {
     return isaPhase === "verify" && days > STRANDED_AGE_DAYS ? "stranded-verify" : "orphan";
   }
-  return isaPhase === workPhase ? "in-sync" : "drift";
+  return isaPhase === workPhase && !fieldsDrifted ? "in-sync" : "drift";
+}
+
+function displayedFields(fm: Record<string, string>, content: string, work: Record<string, any>, phase: string) {
+  const byId = new Map((work.criteria as CriterionEntry[] | undefined)?.map(item => [item.id, item]));
+  const criteria = parseCriteriaList(content).map(({ category, ...item }) => {
+    const existing = byId.get(item.id);
+    const savedCategory = category || existing?.category;
+    return {
+      ...item,
+      createdInPhase: existing?.createdInPhase || phase.toUpperCase(),
+      ...(savedCategory ? { category: savedCategory } : {}),
+    };
+  });
+  const capabilities = parseCapabilities(content);
+  const iteration = fm.iteration || fm.revision;
+  return {
+    criteria,
+    progress: reconciledProgress(content, fm.progress, criteria),
+    task: fm.task || fm.title || work.task || "",
+    sessionName: isaSessionName(fm, work.sessionName, content) || undefined,
+    nameAuthored: !!String(fm.name || fm.sessionName || "").trim(),
+    capabilities: capabilities.length ? capabilities : undefined,
+    intent: extractIntentSnippet(content) || undefined,
+    criteriaParseWarning: diagnoseCriteria(content) || undefined,
+    iteration: iteration ? parseInt(iteration, 10) || 1 : undefined,
+  };
 }
 
 const slugs = existsSync(WORK_DIR) ? readdirSync(WORK_DIR) : [];
@@ -141,7 +175,9 @@ for (const { slug, path } of sortedSlugs) {
     const workPhase = work?.phase || "MISSING";
     const inWorkJson = !!work;
     const days = ageDays(statSync(path).mtimeMs);
-    const status = classify(isaPhase, inWorkJson, workPhase, days);
+    const fields = work && isaPhase === workPhase ? displayedFields(fm, content, work, isaPhase) : null;
+    const fieldsDrifted = fields !== null && Object.entries(fields).some(([key, value]) => !isDeepStrictEqual(work[key], value));
+    const status = classify(isaPhase, inWorkJson, workPhase, days, fieldsDrifted);
 
     let action: DriftRow["action"] = "noop";
     if (fix && status !== "in-sync") {
@@ -159,7 +195,17 @@ for (const { slug, path } of sortedSlugs) {
         // Reported, never rewritten — a stalled run stays visibly stalled.
         action = "skipped";
       } else {
-        syncToWorkJson(fm, path, content);
+        if (fields) {
+          // A registry-only repair must not trigger ISASync's Resume After Complete.
+          for (const [key, value] of Object.entries(fields)) {
+            if (value === undefined) delete work[key];
+            else work[key] = value;
+          }
+          applyAscent(work);
+          writeRegistry(liveRegistry);
+        } else {
+          syncToWorkJson(fm, path, content);
+        }
         action = "synced";
       }
     }

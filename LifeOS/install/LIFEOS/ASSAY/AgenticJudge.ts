@@ -9,14 +9,15 @@
  * Moved here from CrossVendorAudit.ts (2026-10-13) so every eval that needs an agentic judge gets this one.
  * Only an OpenAI model has an agentic transport today; any other vendor returns an honest `ok: false`.
  */
-import { spawn } from 'node:child_process';
-import { existsSync, rmSync, unlinkSync } from 'node:fs';
-import { mkdir, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, rm, unlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { inferenceDisabledBy } from '../TOOLS/Inference';
 import { codexHomesRoot } from '../TOOLS/lib/CacheDir';
-import { judgeModelId, vendorOf } from './JudgeCall';
+import { codexChildEnv } from '../TOOLS/lib/CodexChildEnv';
+import { loadRegistry } from './Assay.ts';
 
 /** The registry name used when a caller names no model: the OpenAI lane in models.ts. */
 export const DEFAULT_AGENTIC_MODEL = 'sol';
@@ -28,6 +29,7 @@ export const DEFAULT_AGENTIC_TIMEOUT_MS = 300_000;
 
 /** Resolve the CLI robustly: env override, then PATH, then common install dirs (public issue #1500: one hard-coded path silently skipped audits). */
 export function resolveAgenticBin(env: NodeJS.ProcessEnv = process.env, home = homedir()): string {
+  require('../TOOLS/LoadSecrets.ts');
   const override = env.CODEX_BIN;
   if (override && existsSync(override)) return override;
   const fromPath = Bun.which('codex');
@@ -37,12 +39,15 @@ export function resolveAgenticBin(env: NodeJS.ProcessEnv = process.env, home = h
 }
 
 /**
- * A distinct private CLI home per process. The user's real home hosts a separate LifeOS-for-Codex install whose
- * AGENTS.md, hooks and read-refusal would put the judge in the DA's persona and stop it reading the work: a
- * "cross-vendor pass" on an audit that never read anything (2026-07-25). Under the 0700 cache root, never tmpdir().
+ * Give each judge process its own private CLI home under the mode-0700 cache root. The judge must
+ * start without the operator's interactive instructions and hooks.
  */
 export function isolatedHomePath(prefix: string, pid = process.pid, homesRoot = codexHomesRoot()): string {
   return join(homesRoot, `${prefix}-${pid}`);
+}
+
+export function newIsolatedHomePath(prefix: string, homesRoot = codexHomesRoot()): string {
+  return `${isolatedHomePath(prefix, process.pid, homesRoot)}-${crypto.randomUUID().slice(0, 8)}`;
 }
 
 export async function removeIsolatedHome(home: string): Promise<void> {
@@ -57,15 +62,123 @@ export function removeIsolatedHomeSync(home: string): void {
   rmSync(home, { recursive: true, force: true });
 }
 
+async function pruneDeadHomes(root: string): Promise<void> {
+  const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const match = /^(?:audit|judge|inference)-([1-9]\d*)(?:-[0-9a-fA-F]{8})?$/.exec(entry.name);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff || pid === process.pid) continue;
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
+        const stale = join(root, entry.name);
+        try {
+          if (lstatSync(stale).isDirectory()) await removeIsolatedHome(stale);
+        } catch { /* another run may have pruned it */ }
+      }
+    }
+  }
+}
+
 /**
  * Builds one process's private home without touching another run's. Auth is SYMLINKED, never copied, so no
  * credential is duplicated onto disk; absent auth means the user authenticates by API key, which the env carries.
  */
 export async function buildIsolatedHome(home: string, realAuth = join(homedir(), '.codex', 'auth.json')): Promise<string> {
+  await pruneDeadHomes(dirname(home));
   await removeIsolatedHome(home);
-  await mkdir(home, { recursive: true });
-  if (existsSync(realAuth)) await symlink(realAuth, join(home, 'auth.json'));
+  // Finish creating the home in one turn so signal cleanup cannot race its creation.
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  if (existsSync(realAuth)) symlinkSync(realAuth, join(home, 'auth.json'));
   return home;
+}
+
+// Linux process-group teardown and Windows tree handling are pending platform tests.
+const detached = process.platform === 'darwin';
+const KILL_GRACE_MS = 5_000;
+const terminationSignals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+const exitCleanups = new Set<() => void>();
+
+function runExitCleanup(): void {
+  // Home owners register before their children, so stop each child before removing its home.
+  for (const cleanup of [...exitCleanups].reverse()) cleanup();
+}
+
+function removeExitHandlers(): void {
+  process.off('exit', runExitCleanup);
+  if (detached) for (const signal of terminationSignals) process.off(signal, handleSignal);
+}
+
+function handleSignal(signal: NodeJS.Signals): void {
+  try {
+    runExitCleanup();
+  } finally {
+    exitCleanups.clear();
+    removeExitHandlers();
+    if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+  }
+}
+
+function registerExitCleanup(cleanup: () => void): () => void {
+  if (exitCleanups.size === 0) {
+    process.on('exit', runExitCleanup);
+    if (detached) for (const signal of terminationSignals) process.on(signal, handleSignal);
+  }
+  exitCleanups.add(cleanup);
+  return () => {
+    if (exitCleanups.delete(cleanup) && exitCleanups.size === 0) removeExitHandlers();
+  };
+}
+
+export function installAgenticHomeCleanup(home: string): () => void {
+  return registerExitCleanup(() => {
+    try { removeIsolatedHomeSync(home); } catch { /* best effort */ }
+  });
+}
+
+function trackChild(proc: ChildProcess): (onStopped: () => void) => void {
+  const groupPid = detached ? proc.pid : undefined;
+  const signalChild = (signal: NodeJS.Signals) => {
+    try {
+      if (groupPid === undefined) proc.kill(signal);
+      else process.kill(-groupPid, signal);
+    } catch { /* child may have already exited */ }
+  };
+  let escalation: ReturnType<typeof setTimeout> | undefined;
+  let onStopped: (() => void) | undefined;
+  const release = groupPid === undefined ? undefined : registerExitCleanup(() => signalChild(escalation ? 'SIGKILL' : 'SIGTERM'));
+  const finish = () => {
+    clearTimeout(escalation);
+    escalation = undefined;
+    release?.();
+    const callback = onStopped;
+    onStopped = undefined;
+    callback?.();
+  };
+  proc.once('close', () => {
+    if (escalation && groupPid !== undefined) {
+      try {
+        process.kill(-groupPid, 0);
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return;
+      }
+    }
+    finish();
+  });
+  return (callback) => {
+    // Keep the caller's home cleanup registered through the grace period. The
+    // leader can close before its descendants, so close alone may not suffice.
+    onStopped = callback;
+    escalation = setTimeout(() => {
+      signalChild('SIGKILL');
+      finish();
+    }, KILL_GRACE_MS);
+    signalChild('SIGTERM');
+  };
 }
 
 // ---- One run ---------------------------------------------------------------------------------------------
@@ -77,10 +190,7 @@ export type AgenticExec = (req: { bin: string; args: string[]; env: NodeJS.Proce
 export type AgenticJudgeOptions = {
   /** The whole judge prompt; piped on stdin. */
   prompt: string;
-  /**
-   * The run's working directory, where the judge starts reading. Default: the system temp dir. It is not a read
-   * boundary: the read-only sandbox stops writes, not reads, so the judge can open any file this user can read.
-   */
+  /** The review directory. A prompt-only run gets a fresh empty directory. */
   readDir?: string;
   /** A strict JSON schema file the CLI enforces on the final answer. */
   schemaPath?: string;
@@ -108,6 +218,7 @@ export type AgenticJudgeResult = {
   /** The model that ran: the id the CLI reported, else the requested id marked unverified. */
   model: string;
   error?: string;
+  needsConsent?: true;
   stdout: string;
   stderr: string;
   code: number | null;
@@ -116,16 +227,25 @@ export type AgenticJudgeResult = {
 
 /** The model's id and vendor for a registry name or id; throws on a model with no agentic transport. */
 export function agenticModel(name = DEFAULT_AGENTIC_MODEL): string {
+  // Home-only callers (Inference) do not need the judge transports or their secret loader.
+  const { judgeModelId, vendorOf } = require('./JudgeCall') as typeof import('./JudgeCall');
   const id = judgeModelId(name) ?? name;
   if (vendorOf(id) !== 'openai') throw new Error(`no agentic judge transport for ${name} (${id}, vendor ${vendorOf(id)}): only OpenAI models run through the codex transport`);
   return id;
 }
 
 /** The CLI argv for one read-only run. Pure. */
-export function agenticArgs(o: { schemaPath: string; model: string; reasoningEffort?: string }): string[] {
+export function agenticArgs(o: { schemaPath: string; model: string; reasoningEffort?: string; readDir: string }): string[] {
+  const review = JSON.stringify(o.readDir);
   return [
-    'exec', '--sandbox', 'read-only', '--skip-git-repo-check', '--ephemeral',
-    '-c', `model_reasoning_effort="${o.reasoningEffort ?? DEFAULT_AGENTIC_EFFORT}"`,
+    'exec', '--strict-config', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check', '--ephemeral',
+    '-c', `model_reasoning_effort=${JSON.stringify(o.reasoningEffort ?? DEFAULT_AGENTIC_EFFORT)}`,
+    '-c', 'approval_policy="never"', '-c', 'allow_login_shell=false', '-c', 'shell_environment_policy.inherit="none"',
+    '-c', 'project_doc_max_bytes=0', '-c', 'web_search="disabled"',
+    '-c', `projects={${review}={trust_level="untrusted"}}`,
+    '-c', 'default_permissions="assay-judge"',
+    '-c', `permissions.assay-judge.filesystem={":minimal"="read",${review}="read"}`,
+    '-c', 'permissions.assay-judge.network.enabled=false',
     '--output-schema', o.schemaPath, '--model', o.model, '-',
   ];
 }
@@ -136,10 +256,8 @@ export function agenticArgs(o: { schemaPath: string; model: string; reasoningEff
  * an auth file is configured (a user who authenticates solely by key keeps working). CODEX_HOME is the private home.
  */
 export function agenticEnv(base: NodeJS.ProcessEnv, home: string, authConfigured: boolean): NodeJS.ProcessEnv {
-  const env = { ...base };
-  if (authConfigured) { delete env.OPENAI_API_KEY; delete env.OPENAI_BASE_URL; }
-  env.CODEX_HOME = home;
-  return env;
+  // An allowlist, not a copy of the parent: the judge's shell can read what it inherits (GHSA-c8vr-g5rg-3g85, @Steffen025).
+  return codexChildEnv(base, { home, authConfigured });
 }
 
 /** The first JSON object in a text: the whole text, else the span from its first `{` to its last `}`. */
@@ -158,23 +276,44 @@ export function reportedModel(stderr: string): string | undefined {
 }
 
 const spawnExec: AgenticExec = ({ bin, args, env, cwd, stdin, timeoutMs }) => new Promise((resolvePromise) => {
-  const proc = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'], env, cwd });
+  const proc = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'], env, cwd, detached });
+  const stop = trackChild(proc);
   let stdout = '';
   let stderr = '';
+  let timedOut = false;
   const timer = setTimeout(() => {
-    proc.kill('SIGTERM');
-    resolvePromise({ stdout, stderr: stderr + `\n[TIMEOUT after ${timeoutMs / 1000}s]`, code: 124, timedOut: true });
+    timedOut = true;
+    stop(() => resolvePromise({ stdout, stderr: stderr + `\n[TIMEOUT after ${timeoutMs / 1000}s]`, code: 124, timedOut: true }));
   }, timeoutMs);
   proc.stdout.on('data', (c) => (stdout += c.toString()));
   proc.stderr.on('data', (c) => (stderr += c.toString()));
-  proc.on('error', (e) => { clearTimeout(timer); resolvePromise({ stdout, stderr: stderr + String(e), code: 127 }); });
-  proc.on('close', (code) => { clearTimeout(timer); resolvePromise({ stdout, stderr, code }); });
+  proc.on('error', (e) => { clearTimeout(timer); if (!timedOut) resolvePromise({ stdout, stderr: stderr + String(e), code: 127 }); });
+  proc.on('close', (code) => { clearTimeout(timer); if (!timedOut) resolvePromise({ stdout, stderr, code }); });
   proc.stdin.write(stdin);
   proc.stdin.end();
 });
 
 const fail = (model: string, error: string, run?: Partial<AgenticRun>): AgenticJudgeResult =>
   ({ ok: false, text: '', model, error, stdout: run?.stdout ?? '', stderr: run?.stderr ?? '', code: run?.code ?? null, timedOut: run?.timedOut ?? false });
+
+export const AGENTIC_CONSENT_NEEDED = 'needs consent: set defaults.agentic_judge_allow_private_review to true in assay-callers.json';
+
+export function agenticReviewAllowed(): boolean {
+  try { return loadRegistry().defaults.agentic_judge_allow_private_review === true; }
+  catch { return false; }
+}
+
+function reviewDirectory(candidate: string): string {
+  const dir = realpathSync(candidate);
+  if (!statSync(dir).isDirectory()) throw new Error('agentic judge review path must be a directory');
+  for (const root of [homedir(), tmpdir()]) {
+    const rel = relative(dir, realpathSync(root));
+    if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)) {
+      throw new Error('agentic judge needs a dedicated review directory');
+    }
+  }
+  return dir;
+}
 
 /** One agentic judge run. Never throws: a refusal, a missing CLI, a timeout or a bad exit is `ok: false` with the reason. */
 export async function agenticJudge(o: AgenticJudgeOptions): Promise<AgenticJudgeResult> {
@@ -183,11 +322,19 @@ export async function agenticJudge(o: AgenticJudgeOptions): Promise<AgenticJudge
   const disabled = inferenceDisabledBy(o.env ?? process.env);
   if (disabled) return fail(`${id} (not run)`, `inference disabled in this context (LIFEOS_INFERENCE_DISABLED=${disabled})`);
   if (!o.schemaPath && !o.schema) return fail(id, 'agentic judge needs a schema or schemaPath: the answer must be schema-enforced');
+  if (!agenticReviewAllowed()) return { ok: false, text: '', model: `${id} (not run)`, needsConsent: true, stdout: '', stderr: AGENTIC_CONSENT_NEEDED, code: null, timedOut: false };
 
   const ownsHome = !o.home;
-  const home = o.home ?? isolatedHomePath('judge');
+  const home = o.home ?? newIsolatedHomePath('judge');
+  const releaseHome = ownsHome ? installAgenticHomeCleanup(home) : undefined;
+  let emptyReview: string | undefined;
   try {
     if (ownsHome) await buildIsolatedHome(home);
+    if (o.readDir === undefined) {
+      await mkdir(home, { recursive: true, mode: 0o700 });
+      emptyReview = await mkdtemp(join(home, 'review-'));
+    }
+    const cwd = reviewDirectory(o.readDir ?? emptyReview!);
     let schemaPath = o.schemaPath;
     if (!schemaPath) {
       schemaPath = join(home, 'schema.json');
@@ -197,9 +344,9 @@ export async function agenticJudge(o: AgenticJudgeOptions): Promise<AgenticJudge
     const authConfigured = o.authConfigured ?? existsSync(join(homedir(), '.codex', 'auth.json'));
     const run = await (o.exec ?? spawnExec)({
       bin: o.bin ?? resolveAgenticBin(),
-      args: agenticArgs({ schemaPath, model: id, reasoningEffort: o.reasoningEffort }),
+      args: agenticArgs({ schemaPath, model: id, reasoningEffort: o.reasoningEffort, readDir: cwd }),
       env: agenticEnv(o.env ?? process.env, home, authConfigured),
-      cwd: o.readDir ?? tmpdir(),
+      cwd,
       stdin: o.prompt,
       timeoutMs: o.timeoutMs ?? DEFAULT_AGENTIC_TIMEOUT_MS,
     });
@@ -210,7 +357,12 @@ export async function agenticJudge(o: AgenticJudgeOptions): Promise<AgenticJudge
   } catch (e) {
     return fail(id, (e as Error).message);
   } finally {
-    if (ownsHome) await removeIsolatedHome(home).catch(() => { /* best effort */ });
+    try {
+      if (ownsHome) await removeIsolatedHome(home).catch(() => { /* best effort */ });
+      else if (emptyReview) await rm(emptyReview, { recursive: true, force: true }).catch(() => { /* best effort */ });
+    } finally {
+      releaseHome?.();
+    }
   }
 }
 
@@ -222,13 +374,20 @@ export async function agenticJudge(o: AgenticJudgeOptions): Promise<AgenticJudge
  * failure source. 30s cap.
  */
 export function agenticPreflight(home: string, bin = resolveAgenticBin()): Promise<{ healthy: boolean; summary: string }> {
+  require('../TOOLS/LoadSecrets.ts');
   return new Promise((resolvePromise) => {
-    const proc = spawn(bin, ['doctor', '--json'], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, CODEX_HOME: home } });
+    const proc = spawn(bin, ['doctor', '--json'], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, CODEX_HOME: home }, detached });
+    const stop = trackChild(proc);
     let out = '';
-    const timer = setTimeout(() => { proc.kill('SIGTERM'); resolvePromise({ healthy: true, summary: 'doctor timed out (proceeding)' }); }, 30_000);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stop(() => resolvePromise({ healthy: true, summary: 'doctor timed out (proceeding)' }));
+    }, 30_000);
     proc.stdout.on('data', (c) => (out += c.toString()));
     proc.on('close', () => {
       clearTimeout(timer);
+      if (timedOut) return;
       try {
         const status = (JSON.parse(out) as { overallStatus?: string }).overallStatus ?? 'unknown';
         resolvePromise({ healthy: status !== 'fail', summary: `overallStatus=${status}` });
@@ -236,6 +395,6 @@ export function agenticPreflight(home: string, bin = resolveAgenticBin()): Promi
         resolvePromise({ healthy: true, summary: 'doctor unparseable (proceeding)' });
       }
     });
-    proc.on('error', () => { clearTimeout(timer); resolvePromise({ healthy: true, summary: 'doctor unavailable (proceeding)' }); });
+    proc.on('error', () => { clearTimeout(timer); if (!timedOut) resolvePromise({ healthy: true, summary: 'doctor unavailable (proceeding)' }); });
   });
 }

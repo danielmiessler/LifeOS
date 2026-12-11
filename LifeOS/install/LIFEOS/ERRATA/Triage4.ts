@@ -17,9 +17,9 @@
  * failures, together with the kept discriminators (Questions.ts KEPT_DISCRIMINATORS). Answers are
  * stored raw (probabilities) and keyed by the asked question id; rows merge per exchange, so when a slot switches to a reworded variant (Questions.ts KEPT_VARIANTS) the next
  * run asks only that question. Composition happens at read time with the registry's current cuts,
- * so recalibrating never needs a re-ask. When LIFEOS/ERRATA/triage-model.json is present and valid
+ * so recalibrating never needs a re-ask. When the USER triage model is present and valid
  * the learned combiner (Combiner.ts) makes the failure call and names the primary class through
- * the model file's class source (since 2026-09-27 the composer settled by a discriminator
+ * the model file's class source (the composer settles its choice through a discriminator
  * tournament); otherwise the composer does. When the model file also carries an active class tier
  * (ClassTier.ts, ISC-53), `diagnose` first asks the model the class of every exchange the head
  * flags and, with the second look on (ISC-56), of every exchange it passes; the model's class
@@ -38,7 +38,7 @@ import { judgeMany, loadCallers, thresholdRows, type CallerConfig, type ManyResu
 import { redactForEngine, type Questions } from "../ASSAY/Engine";
 import { invariant, InvariantViolation } from "../TOOLS/Invariant";
 import { ErrataStore } from "./Store";
-import { captureIndex, captureMatch, loadExchanges, v4Dir, type Exchange } from "./Exchanges";
+import { captureIndex, captureMatch, loadExchanges, nextPromptTimes, v4Dir, type Exchange } from "./Exchanges";
 import { ASKED_STAGE1, ASKED_STAGE2, KNOWN_IDS, composeDetect, composeDiagnosis, cutsFrom, prob, stageOf, toSlots, type Cuts, type Diagnosis } from "./Questions";
 import { contextOf, diagnoseWithModel, failureDiagnosisWithModel, loadTriageModel, predictDetect, type TriageModel } from "./Combiner";
 import { activeTier, answerFor, applyClassTier, classify, loadTier, secondLookFlags, tierPath, usageBetween, type ClassifyOptions, type ClassifyResult, type ClassTierConfig, type TierAnswer, type TierCache } from "./ClassTier";
@@ -395,6 +395,11 @@ export function formatReport(s: Split, cfg: CallerConfig, examples: { ts: string
   const calibrated = Object.values(thresholdRows(cfg)).some((t) => t.calibrated);
   const sorted = (m: Record<string, number>) => Object.entries(m).sort((x, y) => y[1] - x[1]);
   const lines = [
+    // A dated record quotes the paths of its day; later renames are expected, so ReferenceCheck skips it.
+    "---",
+    "references: historical",
+    "---",
+    "",
     `# Errata v4 triage report — ${new Date().toISOString().slice(0, 10)}`,
     "",
     calibrated ? "" : "> UNCALIBRATED: every cut is the provisional registry value; ISC-44 (gold) has not run. Counts are shadow reads, not findings.",
@@ -429,18 +434,12 @@ export function report(opts: { dir?: string; store?: ErrataStore; cfg?: CallerCo
   const exchanges = loadExchanges(dir);
   const idx = captureIndex((opts.store ?? new ErrataStore()).all());
   // Recompute the capture join against today's ledger; the stored flag is extraction-time.
-  const bySession = new Map<string, Exchange[]>();
-  for (const e of exchanges) (bySession.get(e.session) ?? bySession.set(e.session, []).get(e.session)!).push(e);
-  const nextTs = new Map<string, number>();
-  for (const list of bySession.values()) {
-    list.sort((a, b) => a.ts.localeCompare(b.ts));
-    list.forEach((e, i) => nextTs.set(e.id, list[i + 1] ? Date.parse(list[i + 1]!.ts) : Infinity));
-  }
+  const nextTs = nextPromptTimes(exchanges);
   const model = opts.model === undefined ? loadTriageModel() : opts.model;
-  const split = reportSplit(exchanges, loadAnswers(dir), cuts, (e) => captureMatch(e, idx, nextTs.get(e.id)) !== null, model, dirLookup(model, dir));
+  const split = reportSplit(exchanges, loadAnswers(dir), cuts, (e) => captureMatch(e, idx, nextTs.get(e.id) ?? Infinity) !== null, model, dirLookup(model, dir));
   const examples = [...exchanges]
     .sort((x, y) => x.ts.localeCompare(y.ts))
-    .filter((e) => { const d = split.diagnoses.get(e.id); return d && d.severity >= 2 && captureMatch(e, idx, nextTs.get(e.id)) === null; })
+    .filter((e) => { const d = split.diagnoses.get(e.id); return d && d.severity >= 2 && captureMatch(e, idx, nextTs.get(e.id) ?? Infinity) === null; })
     .slice(-15)
     .map((e) => ({ ts: e.ts, cls: split.diagnoses.get(e.id)!.primary, sev: split.diagnoses.get(e.id)!.severity, text: scrub(e.prompt, e.session).replace(/\s+/g, " ").slice(0, 140) }));
   const { diagnoses: _diagnoses, ...plain } = split;

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 0.1.2
+ * @version 0.0.1.4
  * ReviewCases — turns a bug the code review let through into a case the reviewer can be replayed on
  * (review-miss-evals ISA, F4).
  *
@@ -25,12 +25,15 @@
  * Whether a case is a real defect, rather than a refactor, a new requirement or a wording change, is asked of Assay's
  * judgment layer (ISC-15, ISC-29). Judgment caller: `review-case-defect`, shadow until {{PRINCIPAL_NAME}}'s labels earn it
  * (LIFEOS/DOCUMENTATION/Assay/AssaySystem.md § Judgment layer). The answer is recorded on the case and decides nothing.
+ * A second question, asked beside it by the same `judge` command (verification-layer ISA ISC-20), names the cheapest check
+ * that would have caught the bug: type | lint | test | isa | model, caller `review-case-rung`, shadow, recorded in rungs.jsonl
+ * next to the judgment and never changing how cases are built, labelled or replayed.
  *
  * USAGE:
  *   bun ReviewCases.ts build [--json]   rebuild the case file from every review record, repo, Errata entry and Vigil incident; prints counts per source and skip reasons
- *   bun ReviewCases.ts judge [--json]   ask the judgment layer about every case not yet judged
+ *   bun ReviewCases.ts judge [--json]   ask the judgment layer both questions (defect, cheapest rung) of every case missing either answer
  *   bun ReviewCases.ts label <id> y|n   {{PRINCIPAL_NAME}}'s verdict: is this case a real defect the review missed
- *   bun ReviewCases.ts list [--json]    the current cases, with each judgment and label
+ *   bun ReviewCases.ts list [--json]    the current cases, with each judgment, rung and label
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -38,7 +41,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rena
 import { join } from "node:path";
 import { invariant } from "./Invariant";
 import { lifeosPath } from "./Paths";
-import { EMPTY_TREE } from "./Review";
+import { CATCH_KINDS, EMPTY_TREE } from "./Review";
 import { allRecords, rebuildInput, type ReviewRef } from "./ReviewReplay";
 
 export interface LabelSpan { file: string; lines: number[] }
@@ -126,13 +129,13 @@ export function readDeployLedger(path = process.env.LIFEOS_DEPLOY_LEDGER ?? life
   return rows.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
 }
 
-/** The live readers the CLI passes to buildCases: Errata's own store, the STATVS `event` stream read through Vigil's own row mapping, the deploy ledger. */
+/** The live readers the CLI passes to buildCases: Errata's own store, the Replay `event` stream read through Vigil's own row mapping, the deploy ledger. */
 export async function liveSources(): Promise<NamedSources> {
   // Imported here, not at the top: the Errata store loads with a top-level await, and a module that cannot load must
   // leave its source unread and reported (buildCases says so), never take the whole build down.
   const failed = (e: unknown) => () => { throw e; };
   const errata = await import("../ERRATA/Store").then((m) => (() => new m.ErrataStore().all() as ErrataLike[]), failed);
-  const vigil = await Promise.all([import("../STATVS/index"), import("../VIGIL/Reader")]).then(([s, v]) => (fromDate: string) =>
+  const vigil = await Promise.all([import("../REPLAY/index"), import("../VIGIL/Reader")]).then(([s, v]) => (fromDate: string) =>
     s.scan({ streams: ["event"], fromDate }).rows.flatMap((r) => { const e = v.toEvent(r); return e ? [{ ...e, meta: e.meta as Record<string, unknown> | undefined }] : []; }), failed);
   return { errata, vigil, deploys: () => readDeployLedger() };
 }
@@ -148,7 +151,34 @@ function git(cwd: string, args: string[]): string | null {
   const r = spawnSync("git", ["-c", "core.quotePath=false", ...args], { cwd, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
   return r.status === 0 ? r.stdout : null;
 }
-const isAncestor = (repo: string, a: string, b: string) => spawnSync("git", ["merge-base", "--is-ancestor", a, b], { cwd: repo }).status === 0;
+const askAncestor = (repo: string, a: string, b: string) => spawnSync("git", ["merge-base", "--is-ancestor", a, b], { cwd: repo }).status === 0;
+const isAncestor = (repo: string, a: string, b: string) => FIXED.test(a) && FIXED.test(b) ? remember(`anc\0${repo}\0${a}\0${b}`, () => askAncestor(repo, a, b)) : askAncestor(repo, a, b);
+// ── answers about fixed commits are kept (Assay ISA ISC-1126) ────────────────
+// A blame, diff or ancestry question about a commit id always has the same answer, so the daily build keeps them in
+// git-memo.jsonl beside the cases and asks git only about history it has not seen. The file is a cache: deleting it
+// costs one slow build and changes no case.
+const FIXED = /^[0-9a-f]{40}\^?$/;
+const memo = new Map<string, unknown>();
+const fresh: Array<[string, unknown]> = [];
+let memoLoaded = false;
+const memoPath = () => join(casesPath(), "..", "git-memo.jsonl");
+function remember<T>(key: string, f: () => T): T {
+  if (!memoLoaded) {
+    memoLoaded = true;
+    try { for (const l of readFileSync(memoPath(), "utf8").split("\n")) if (l) { try { const [k, v] = JSON.parse(l) as [string, unknown]; memo.set(k, v); } catch { /* a torn line is skipped */ } } } catch { /* no memo yet */ }
+  }
+  if (memo.has(key)) return memo.get(key) as T;
+  const v = f();
+  memo.set(key, v); fresh.push([key, v]);
+  return v;
+}
+function flushMemo(): void {
+  if (!fresh.length) return;
+  mkdirSync(join(memoPath(), ".."), { recursive: true });
+  appendFileSync(memoPath(), fresh.map((e) => JSON.stringify(e)).join("\n") + "\n");
+  fresh.length = 0;
+}
+
 /** Prose files: a changed line there is a wording change, never a code defect the reviewer missed (ISC-29). */
 const PROSE = /\.(?:md|mdx|txt|rst)$/i;
 const inScope = (scope: string, file: string) => scope === "." || file === scope || file.startsWith(scope + "/");
@@ -158,9 +188,24 @@ export function casesPath(): string {
 }
 
 /** Commits in base..head (head included, base excluded); base may be the empty tree. */
+/** Every id resolved to its full commit, or null, by one git process (`rev-parse --verify` semantics: missing or ambiguous is null). */
+function resolveBatch(repo: string, ids: string[]): Map<string, string | null> {
+  const out = new Map<string, string | null>();
+  if (!ids.length) return out;
+  const r = spawnSync("git", ["cat-file", "--batch-check=%(objectname) %(objecttype)"], { cwd: repo, input: ids.map((i) => `${i}^{commit}`).join("\n") + "\n", encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  if (r.status !== 0) return out;
+  const lines = r.stdout.split("\n");
+  if (lines.length < ids.length) return out;
+  ids.forEach((id, i) => { const m = /^([0-9a-f]{40}) commit$/.exec(lines[i] ?? ""); out.set(id, m ? m[1]! : null); });
+  return out;
+}
+
+// A commit that exists keeps existing; only a yes is kept.
+const commitExists = (repo: string, sha: string) => (FIXED.test(sha) && memo.get(`has\0${repo}\0${sha}`) === true) || (spawnSync("git", ["cat-file", "-e", `${sha}^{commit}`], { cwd: repo }).status === 0 && (FIXED.test(sha) ? remember(`has\0${repo}\0${sha}`, () => true) : true));
+
 function inSpan(repo: string, commit: string, base: string, head: string): boolean {
   if (!isAncestor(repo, commit, head)) return false;
-  if (base !== EMPTY_TREE && spawnSync("git", ["cat-file", "-e", `${base}^{commit}`], { cwd: repo }).status !== 0) return false;
+  if (base !== EMPTY_TREE && !commitExists(repo, base)) return false;
   return base === EMPTY_TREE || !isAncestor(repo, commit, base);
 }
 
@@ -173,6 +218,9 @@ function headerPath(line: string, prefix: string): string {
 
 /** Files the commit changed, with the line numbers it added in its own version of each file. */
 function addedLines(repo: string, commit: string): Map<string, number[]> {
+  return new Map(remember(`add\0${repo}\0${commit}`, () => [...addedLinesOnce(repo, commit)]));
+}
+function addedLinesOnce(repo: string, commit: string): Map<string, number[]> {
   const out = new Map<string, number[]>();
   const diff = git(repo, ["show", "--no-color", "--no-ext-diff", "--format=", "-U0", "--no-renames", commit]) ?? "";
   let file = "";
@@ -189,6 +237,9 @@ function addedLines(repo: string, commit: string): Map<string, number[]> {
 const COMMENT_LINE = /^\s*(?:\/\/|\/\*|\*(?:\s|\/|$)|#(?:\s|!|$)|--\s|<!--|-->|$)/;
 
 function changedParentLines(repo: string, fix: string): Map<string, number[]> {
+  return new Map(remember(`chg\0${repo}\0${fix}`, () => [...changedParentLinesOnce(repo, fix)]));
+}
+function changedParentLinesOnce(repo: string, fix: string): Map<string, number[]> {
   const out = new Map<string, number[]>();
   const diff = git(repo, ["diff", "--no-color", "--no-ext-diff", "-U0", "--no-renames", `${fix}^`, fix]) ?? "";
   let file = "";
@@ -207,6 +258,13 @@ function changedParentLines(repo: string, fix: string): Map<string, number[]> {
 
 /** Blame lines of `file` at `rev`: final line → { commit, origLine }. */
 function blame(repo: string, rev: string, file: string, lines?: number[]): Map<number, { commit: string; orig: number }> {
+  if (FIXED.test(rev)) {
+    const rows = remember(`blame\0${repo}\0${rev}\0${file}\0${(lines ?? []).join(",")}`, () => [...blameOnce(repo, rev, file, lines)].map(([n, b]) => [n, b.commit, b.orig] as const));
+    return new Map(rows.map(([n, c, o]) => [n, { commit: c, orig: o }]));
+  }
+  return blameOnce(repo, rev, file, lines);
+}
+function blameOnce(repo: string, rev: string, file: string, lines?: number[]): Map<number, { commit: string; orig: number }> {
   const out = new Map<number, { commit: string; orig: number }>();
   const ranges = lines?.length ? lines.map((n) => ["-L", `${n},${n}`]).flat() : [];
   const txt = git(repo, ["blame", "--porcelain", ...ranges, rev, "--", file]);
@@ -281,7 +339,11 @@ const passes: Pass[] = all.flatMap((r) => { const by = readingOf(r); return by &
       for (const side of [slot(repo).intro, slot(repo).fix]) { const a = side.get(commit) ?? []; if (!a.some((x) => refKey(x) === refKey(ref))) a.push(ref); side.set(commit, a); }
     };
     const outcome = (ref: NamedRef) => { const k = refKey(ref); let o = outcomes.get(k); if (!o) { o = { ref, linked: false, reason: null, lastSkip: null, fixSeen: false }; outcomes.set(k, o); } return o; };
-    const resolveIn = (repo: string, id: string) => git(repo, ["rev-parse", "--verify", "--quiet", `${id}^{commit}`])?.trim() || null;
+    // One cat-file per repo answers every named id at once. Asking git per id per repo was 78% of a ten-minute build (Assay ISA ISC-1126).
+    const askOne = (repo: string, id: string) => git(repo, ["rev-parse", "--verify", "--quiet", `${id}^{commit}`])?.trim() || null;
+    const allIds = [...new Set([...entries.flatMap((e) => e.commits), ...okRows.map((r) => r.sha!)])].filter((id) => /^[0-9a-f]{4,40}$/i.test(id));
+    const batch = new Map(repos.map((repo) => [repo, resolveBatch(repo, allIds)] as const));
+    const resolveIn = (repo: string, id: string) => { const b = batch.get(repo); return b && b.has(id) ? b.get(id)! : askOne(repo, id); };
 
     for (const e of entries) {
       const st = stats[e.source]; st.entries++;
@@ -389,6 +451,7 @@ const passes: Pass[] = all.flatMap((r) => { const by = readingOf(r); return by &
     if (o.linked) { stats[o.ref.source].linked++; continue; }
     skip(`${o.ref.source} entry: ${o.reason ?? (o.fixSeen ? `a fix for the ${o.ref.how} it named took no case (${o.lastSkip ?? "no label"})` : `no later fix or revert repaired the ${o.ref.how} it named`)}`);
   }
+  flushMemo();
   return { cases: [...cases.values()].sort((a, b) => (a.review.ts < b.review.ts ? -1 : a.review.ts > b.review.ts ? 1 : a.id < b.id ? -1 : 1)), skipped, sources: stats };
 }
 
@@ -413,7 +476,7 @@ export const DEFECT_QUESTION = {
   },
 };
 export interface CaseJudgment { id: string; defect: number | null; wouldAct: boolean | null; model: string | null; error: string | null; at: string }
-type JudgeManyFn = (items: Array<{ key: string; state: object }>, questions: typeof DEFECT_QUESTION, opts: { caller: string }) => Promise<Array<{ key: string; result: Record<string, { answer: { type: string; noul?: number }; verdict: { wouldAct: boolean }; model?: string }> | null; error: string | null }>>;
+type JudgeManyFn = (items: Array<{ key: string; state: object }>, questions: object, opts: { caller: string }) => Promise<Array<{ key: string; result: Record<string, { answer: { type: string; noul?: number; choice?: string }; verdict: { wouldAct: boolean }; model?: string }> | null; error: string | null }>>;
 
 export function judgmentsPath(): string { return join(casesPath(), "..", "judgments.jsonl"); }
 
@@ -452,6 +515,70 @@ export async function judgeCases(cases: ReviewCase[], run?: JudgeManyFn): Promis
   mkdirSync(join(judgmentsPath(), ".."), { recursive: true });
   appendFileSync(judgmentsPath(), out.map((j) => JSON.stringify(j)).join("\n") + "\n");
   return out;
+}
+
+// ── the cheapest check that would have caught it (verification-layer ISA ISC-20) ──
+// The five rungs, cheapest first. Defined here until the reviewer's own finding tag and this share one list.
+/** The same five the reviewer tags its own findings with, so a miss's rung and a catch can be compared. */
+export const RUNGS = CATCH_KINDS;
+export type Rung = (typeof RUNGS)[number];
+export const RUNG_CALLER = "review-case-rung";
+export const RUNG_QUESTION = {
+  rung: {
+    type: "choice" as const,
+    instructions: "reviewed_change is a code change that passed code review. later_change is a later commit that repaired a bug in it. Which is the cheapest check that would have caught the bug before the change shipped? Pick the cheapest rung that would really have caught it, not the most thorough.",
+    criteria: {
+      type: "a type checker would have rejected the reviewed change",
+      lint: "a static rule over the source text would have flagged it",
+      test: "a unit or property test of the changed code would have failed",
+      isa: "an ISA criterion's check would have failed",
+      model: "only a reader with judgment catches it",
+    },
+  },
+};
+/** `unknown` is a recorded answer outside the five; `null` means the question failed and is asked again. */
+export interface CaseRung { id: string; rung: Rung | "unknown" | null; confidence: number | null; model: string | null; error: string | null; at: string }
+
+export function rungsPath(): string { return join(casesPath(), "..", "rungs.jsonl"); }
+
+export function readRungs(): Map<string, CaseRung> {
+  const p = rungsPath();
+  const m = new Map<string, CaseRung>();
+  if (!existsSync(p)) return m;
+  for (const l of readFileSync(p, "utf8").split("\n").filter(Boolean)) { try { const j = JSON.parse(l) as CaseRung; m.set(j.id, j); } catch { /* a torn line is re-asked */ } }
+  return m;
+}
+
+/** Ask the rung question of every case without a rung answer; failures are recorded with their error and asked again next time. */
+export async function judgeRungs(cases: ReviewCase[], run?: JudgeManyFn): Promise<CaseRung[]> {
+  const done = readRungs();
+  const todo = cases.filter((c) => done.get(c.id)?.rung == null);
+  if (!todo.length) return [];
+  const judgeMany = run ?? ((await import("../ASSAY/Assay")).judgeMany as unknown as JudgeManyFn);
+  const res = await judgeMany(todo.map((c) => ({ key: c.id, state: caseState(c) })), RUNG_QUESTION, { caller: RUNG_CALLER });
+  const at = new Date().toISOString();
+  const out = res.map((r): CaseRung => {
+    const a = r.result?.rung;
+    const choice = a?.answer.type === "choice" ? a.answer.choice : undefined;
+    const rung: Rung | "unknown" | null = typeof choice !== "string" ? null : (RUNGS as readonly string[]).includes(choice) ? (choice as Rung) : "unknown";
+    const conf = (a?.answer as { confidence?: unknown } | undefined)?.confidence;
+    return { id: r.key, rung, confidence: typeof conf === "number" ? conf : null, model: a?.model ?? null, error: r.error ?? (rung === null ? "no choice answer" : null), at };
+  });
+  invariant(out.every((j) => j.rung === null || j.rung === "unknown" || (RUNGS as readonly string[]).includes(j.rung)), "a rung answer is one of the five or unknown");
+  invariant(out.every((j) => (j.rung === null) === (j.error !== null)), "a rung is missing exactly when its error is recorded");
+  invariant(out.every((j) => todo.some((c) => c.id === j.id)), "a rung is recorded only for a case that was asked");
+  mkdirSync(join(rungsPath(), ".."), { recursive: true });
+  appendFileSync(rungsPath(), out.map((j) => JSON.stringify(j)).join("\n") + "\n");
+  return out;
+}
+
+export function caseListLine(c: ReviewCase, j: CaseJudgment | undefined, r: CaseRung | undefined): string {
+  const rung = r?.rung ?? "not judged";
+  return `${c.id}  ${c.kind.padEnd(6)} ${c.review.ts.slice(0, 10)}  defect=${j?.defect?.toFixed(2) ?? "—"}  rung=${rung}  ${c.label.map((l) => `${l.file}:${l.lines[0]}${l.lines.length > 1 ? `-${l.lines[l.lines.length - 1]}` : ""}`).join(", ").slice(0, 90)}  ← ${c.fixSubject.slice(0, 60)}`;
+}
+export function caseListRows(cases: ReviewCase[]): Array<ReviewCase & { judgment: CaseJudgment | null; rung: CaseRung | null }> {
+  const js = readJudgments(), rs = readRungs();
+  return cases.map((c) => ({ ...c, judgment: js.get(c.id) ?? null, rung: rs.get(c.id) ?? null }));
 }
 
 export interface CaseLabel { id: string; defect: boolean; by: "principal"; at: string }
@@ -495,10 +622,14 @@ if (import.meta.main) {
     for (const [s, st] of Object.entries(r.sources)) console.log(`  ${s}: read ${st.entries}, ${st.namingCommit} name a commit, ${st.namingDeploy} name a deploy, ${st.linked} linked`);
     for (const [k, v] of Object.entries(r.skipped).sort((a, b) => b[1] - a[1])) console.log(`  skipped ${v} × ${k}`);
   } else if (cmd === "judge") {
-    const out = await judgeCases(readCases());
-    if (json) { console.log(JSON.stringify(out, null, 2)); process.exit(0); }
+    const all = readCases();
+    const out = await judgeCases(all);
+    const rungs = await judgeRungs(all);
+    if (json) { console.log(JSON.stringify({ defect: out, rung: rungs }, null, 2)); process.exit(0); }
     console.log(`Judged ${out.length} case(s) (caller ${DEFECT_CALLER}, shadow)`);
     for (const j of out) console.log(`  ${j.id}  defect=${j.defect === null ? "—" : j.defect.toFixed(2)}${j.error ? `  error: ${j.error}` : ""}`);
+    console.log(`Asked the rung question of ${rungs.length} case(s) (caller ${RUNG_CALLER}, shadow)`);
+    for (const j of rungs) console.log(`  ${j.id}  rung=${j.rung ?? "—"}${j.error ? `  error: ${j.error}` : ""}`);
   } else if (cmd === "label") {
     const [id, v] = rest;
     if (!id || (v !== "y" && v !== "n")) { console.error("usage: bun ReviewCases.ts label <case id> y|n   (y: a real defect the review missed)"); process.exit(2); }
@@ -507,8 +638,8 @@ if (import.meta.main) {
     console.log(`Labelled ${x.id} ${x.defect ? "defect" : "not a defect"}. Judgment agrees on ${a.agree} of ${a.labelled} labelled cases.`);
   } else if (cmd === "list") {
     const cs = readCases();
-    const js = readJudgments();
-    if (json) { console.log(JSON.stringify(cs.map((c) => ({ ...c, judgment: js.get(c.id) ?? null })), null, 2)); process.exit(0); }
-    for (const c of cs) console.log(`${c.id}  ${c.kind.padEnd(6)} ${c.review.ts.slice(0, 10)}  defect=${js.get(c.id)?.defect?.toFixed(2) ?? "—"}  ${c.label.map((l) => `${l.file}:${l.lines[0]}${l.lines.length > 1 ? `-${l.lines[l.lines.length - 1]}` : ""}`).join(", ").slice(0, 90)}  ← ${c.fixSubject.slice(0, 60)}`);
+    const js = readJudgments(), rs = readRungs();
+    if (json) { console.log(JSON.stringify(caseListRows(cs), null, 2)); process.exit(0); }
+    for (const c of cs) console.log(caseListLine(c, js.get(c.id), rs.get(c.id)));
   } else { console.error("usage: bun ReviewCases.ts build|judge|label|list [--json]"); process.exit(2); }
 }

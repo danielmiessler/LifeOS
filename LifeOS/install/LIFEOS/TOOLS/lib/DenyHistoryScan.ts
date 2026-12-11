@@ -1,12 +1,15 @@
 /**
  * DenyHistoryScan.ts — the deny-list scan PublicReady runs before a repo goes public: HEAD, every local branch and
- * tag tip, and full history, generic patterns case-sensitive and the user file case-insensitive. A hit is reported
- * as `ref:path` locations and opaque rule ids only, never the matched line or the pattern.
+ * tag tip, and full history, including commit and annotated tag metadata. Generic patterns are case-sensitive and
+ * the user file is case-insensitive. Reports contain locations and opaque rule IDs.
  *
  * PublicReady (skills/OpenSourceManagement/Tools/PublicReady.ts) is the one caller. Ordinary pushes are held
  * separately, by each private tree's pre-push hook (LIFEOS/TOOLS/githooks/PrePush.ts), which refuses any
  * remote GitHub does not confirm private.
  */
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 /**
  * True for a grep location (<ref>:<path>) whose blob equals the blob at the same path in one of the
@@ -69,17 +72,22 @@ function formatHit(h: GrepHit): string {
 /** One `git grep` over `refs`. Returns hit locations and rule ids, or null; throws on scan failure.
  *  An empty pattern set is a no-op (git grep with zero -e args would error and
  *  fail-close the push for the wrong reason — public installs ship no user file). */
-function grepRefs(dir: string, patterns: string[], caseInsensitive: boolean, refs: string[], label: string, perlRegexp = false, gitEnv: Record<string, string> = {}, ruleSet = "generic", skip?: (location: string) => boolean): GrepHit | null {
+function grepRefs(dir: string, patterns: string[], caseInsensitive: boolean, refs: string[], label: string, perlRegexp = false, gitEnv: Record<string, string> = {}, ruleSet = "generic", skip?: (location: string) => boolean, metadata = false): GrepHit | null {
   if (patterns.length === 0) return null;
   // PCRE with many -e patterns is pathological: on a data-heavy repo
   // 110 case-insensitive -P patterns passed as separate -e args ran past two minutes and every
   // public push died INCOMPLETE. The same patterns joined into ONE alternation match exactly the
   // same files (verified on HEAD and full history) in ~3s. Coverage is unchanged.
   const joined = perlRegexp && patterns.length > 1 ? [patterns.map((p) => `(?:${p})`).join("|")] : patterns;
-  const flags = ["-I", ...(caseInsensitive ? ["-i"] : []), perlRegexp ? "-P" : "-E"];
-  const env = Object.keys(gitEnv).length ? { ...process.env, ...gitEnv } : undefined;
+  const flags = [metadata ? "--no-index" : "-I", ...(caseInsensitive ? ["-i"] : []), perlRegexp ? "-P" : "-E"];
+  const env = metadata ? {
+    PATH: process.env.PATH ?? "", HOME: dir, SystemRoot: process.env.SystemRoot,
+    LANG: process.env.LANG, LC_ALL: process.env.LC_ALL, LC_CTYPE: process.env.LC_CTYPE,
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CEILING_DIRECTORIES: dir,
+  } : Object.keys(gitEnv).length ? { ...process.env, ...gitEnv } : undefined;
+  const input = (rules: string[]) => Buffer.from(rules.join("\n") + "\n");
   // `-l -z`: names only, NUL-separated. The matching line never leaves git.
-  const r = Bun.spawnSync(["git", "grep", ...flags, "-l", "-z", ...joined.flatMap((p) => ["-e", p]), ...refs], { cwd: dir, stdout: "pipe", stderr: "pipe", timeout: GREP_TIMEOUT_MS, env });
+  const r = Bun.spawnSync(["git", "grep", ...flags, "-l", "-z", "-f", "-", ...(metadata ? ["--", ...refs] : refs)], { cwd: dir, stdin: input(joined), stdout: "pipe", stderr: "pipe", timeout: GREP_TIMEOUT_MS, env });
   // git grep: 0 = matches, 1 = clean, >1 = error
   if (r.signalCode || (r.exitCode !== 0 && r.exitCode !== 1)) throw new Error(`${label} scan failed (${r.signalCode ?? `exit ${r.exitCode}`})`);
   if (r.exitCode !== 0) return null;
@@ -88,17 +96,71 @@ function grepRefs(dir: string, patterns: string[], caseInsensitive: boolean, ref
   const locations = all.slice(0, MAX_SHOWN_LOCATIONS);
   // Which rules matched: each pattern alone, over just the shown refs and paths. Bounded; a rule
   // the budget did not reach is reported as unidentified, never guessed.
-  const hitRefs = Array.from(new Set(locations.map((l) => l.slice(0, Math.max(0, l.indexOf(":"))) || l)));
-  const paths = Array.from(new Set(locations.map((l) => l.slice(l.indexOf(":") + 1)).filter(Boolean))).map((p) => `:(literal)${p}`);
+  const hitRefs = metadata ? [] : Array.from(new Set(locations.map((l) => l.slice(0, Math.max(0, l.indexOf(":"))) || l)));
+  const paths = metadata ? locations : Array.from(new Set(locations.map((l) => l.slice(l.indexOf(":") + 1)).filter(Boolean))).map((p) => `:(literal)${p}`);
   const rules: string[] = [];
   const started = Date.now();
   for (const [i, p] of patterns.entries()) {
     if (Date.now() - started > RULE_ID_BUDGET_MS) { rules.push(`${ruleSet}-unidentified`); break; }
-    const one = Bun.spawnSync(["git", "grep", ...flags, "-q", "-e", p, ...hitRefs, "--", ...paths], { cwd: dir, stdout: "ignore", stderr: "ignore", timeout: GREP_TIMEOUT_MS, env });
+    const one = Bun.spawnSync(["git", "grep", ...flags, "-q", "-f", "-", ...hitRefs, "--", ...paths], { cwd: dir, stdin: input([p]), stdout: "ignore", stderr: "ignore", timeout: GREP_TIMEOUT_MS, env });
     if (one.exitCode === 0) rules.push(`${ruleSet}-${i + 1}`);
   }
   if (!rules.length) rules.push(`${ruleSet}-unidentified`);
   return { locations, total: all.length, rules };
+}
+
+/** Read metadata in size-checked batches and apply the same Git regex engines used for the trees. */
+function metadataHit(dir: string, objects: string[], patterns: { generic: string[]; user: string[] }, gitEnv: Record<string, string>, tags: boolean): string | null {
+  if (!patterns.generic.length && !patterns.user.length) return null;
+  const queue = [...objects];
+  const seen = new Set<string>();
+  const limit = 16 * 1024 * 1024;
+  const cat = (ids: string[], flag: string) => {
+    const r = Bun.spawnSync(["git", "cat-file", flag], { cwd: dir, stdin: Buffer.from(ids.join("\n") + "\n"), stdout: "pipe", stderr: "ignore", timeout: GREP_TIMEOUT_MS, env: { ...process.env, ...gitEnv } });
+    if (r.exitCode !== 0 || r.signalCode) throw new Error("could not read publication metadata");
+    return r.stdout;
+  };
+  for (let start = 0; start < queue.length; start += HISTORY_SCAN_BATCH_SIZE) {
+    const ids = [...new Set(queue.slice(start, start + HISTORY_SCAN_BATCH_SIZE))].filter((id) => !seen.has(id));
+    if (!ids.length) continue;
+    ids.forEach((id) => seen.add(id));
+    const sizes = cat(ids, "--batch-check").toString().trimEnd().split("\n");
+    if (ids.length !== sizes.length) throw new Error("metadata object list is incomplete");
+    const wanted = new Map<string, number>();
+    for (const [i, row] of sizes.entries()) {
+      const [id, type, size] = row.split(" ");
+      if (id !== ids[i] || !type || !/^\d+$/.test(size ?? "")) throw new Error("metadata object could not be verified");
+      if (type === (tags ? "tag" : "commit")) wanted.set(id!, Number(size));
+    }
+    if (!wanted.size) continue;
+    if ([...wanted.values()].reduce((total, bytes) => total + bytes, 0) > limit) throw new Error("metadata batch exceeds inspection limit");
+    const scratch = mkdtempSync(join(tmpdir(), "publication-metadata-"));
+    try {
+      const data = cat([...wanted.keys()], "--batch");
+      let at = 0;
+      for (const [id, size] of wanted) {
+        const header = data.indexOf(10, at);
+        const end = header + 1 + size;
+        const type = tags ? "tag" : "commit";
+        if (header < 0 || data.subarray(at, header).toString() !== `${id} ${type} ${size}` || data[end] !== 10) throw new Error("metadata batch was truncated");
+        const raw = data.subarray(header + 1, end);
+        if (tags) {
+          const target = /^object ([0-9a-f]+)\ntype tag\n/.exec(raw.toString());
+          if (target && OID.test(target[1]!)) queue.push(target[1]!);
+        }
+        writeFileSync(join(scratch, id), raw, { flag: "wx", mode: 0o600 });
+        at = end + 1;
+      }
+      if (at !== data.length) throw new Error("unexpected publication metadata output");
+      const paths = [...wanted.keys()];
+      // The scratch files aren't repository entries. Keep the repository's Git
+      // directory and pathspec environment out of this grep.
+      const hit = grepRefs(scratch, patterns.generic, false, paths, "metadata", false, {}, "generic", undefined, true)
+        ?? grepRefs(scratch, patterns.user, true, paths, "metadata", true, {}, "private", undefined, true);
+      if (hit) return `IN ${tags ? "ANNOTATED TAG" : "COMMIT"} METADATA:\n  objects: ${hit.locations.map((id) => id.slice(0, 12)).join(", ")}\n  rules: ${hit.rules.join(", ")}`;
+    } finally { rmSync(scratch, { recursive: true, force: true }); }
+  }
+  return null;
 }
 
 /**
@@ -129,7 +191,9 @@ function resolveSources(dir: string, gitEnv: Record<string, string>, sources: Tr
     if (src.includes("*")) { out.push(...listRefs(src)); continue; }
     const r = sh(["git", "rev-parse", "--verify", "--quiet", `${src}^{commit}`], dir, 30_000, gitEnv);
     if (!r.ok || !OID.test(r.out)) throw new Error("a source object of this transfer does not resolve to a commit in the scanned tree");
-    out.push(r.out);
+    const original = sh(["git", "rev-parse", "--verify", "--quiet", src], dir, 30_000, gitEnv);
+    if (!original.ok || !OID.test(original.out)) throw new Error("could not verify the original transfer object");
+    out.push(original.out);
   }
   for (const o of out) if (!OID.test(o)) throw new Error("a transfer source resolved to an invalid object id");
   return Array.from(new Set(out));
@@ -187,7 +251,7 @@ export function scan(dir: string, patterns: { generic: string[]; user: string[] 
     const histRevs = revs.out.split("\n").filter(Boolean);
     const hist = histRevs.length ? hits(histRevs, "history") : null;
     if (hist) return "IN HISTORY (older commit blobs):\n" + hist;
-    return null;
+    return metadataHit(dir, histRevs, patterns, gitEnv, false) ?? metadataHit(dir, tipList, patterns, gitEnv, true);
   } catch (err) {
     return `INCOMPLETE: ${err instanceof Error ? err.message : String(err)}. Repair the scan and retry; public publication is blocked.`;
   }

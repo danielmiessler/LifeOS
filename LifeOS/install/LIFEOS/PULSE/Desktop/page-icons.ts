@@ -18,7 +18,6 @@ import {__iconNode as extra8} from '../Observability/node_modules/lucide-react/d
 import {__iconNode as extra9} from '../Observability/node_modules/lucide-react/dist/esm/icons/brain.js';
 import {__iconNode as extra10} from '../Observability/node_modules/lucide-react/dist/esm/icons/share-2.js';
 import {__iconNode as extra11} from '../Observability/node_modules/lucide-react/dist/esm/icons/users-round.js';
-import {__iconNode as extra12} from '../Observability/node_modules/lucide-react/dist/esm/icons/bot.js';
 import {__iconNode as extra13} from '../Observability/node_modules/lucide-react/dist/esm/icons/workflow.js';
 import {__iconNode as extra14} from '../Observability/node_modules/lucide-react/dist/esm/icons/container.js';
 import {__iconNode as extra15} from '../Observability/node_modules/lucide-react/dist/esm/icons/network.js';
@@ -35,13 +34,24 @@ import {__iconNode as extra26} from '../Observability/node_modules/lucide-react/
 import {__iconNode as extra27} from '../Observability/node_modules/lucide-react/dist/esm/icons/webhook.js';
 import {__iconNode as extra28} from '../Observability/node_modules/lucide-react/dist/esm/icons/book-open.js';
 import {__iconNode as extra29} from '../Observability/node_modules/lucide-react/dist/esm/icons/gem.js';
-
-const icons:Record<string,[string,Record<string,string>][]>= {'/':house,'/life':compass,'/health':activity,'/finances':dollar,'/telos':target,'/house':house,'/gauntlet':flask,'/velocity':gauge};
+import {__iconNode as sun} from '../Observability/node_modules/lucide-react/dist/esm/icons/sun.js';
+import {__iconNode as listOrdered} from '../Observability/node_modules/lucide-react/dist/esm/icons/list-ordered.js';
+import {__iconNode as megaphone} from '../Observability/node_modules/lucide-react/dist/esm/icons/megaphone.js';
+import {__iconNode as bookMarked} from '../Observability/node_modules/lucide-react/dist/esm/icons/book-marked.js';
+import {__iconNode as triangleAlert} from '../Observability/node_modules/lucide-react/dist/esm/icons/triangle-alert.js';
+import {__iconNode as history} from '../Observability/node_modules/lucide-react/dist/esm/icons/history.js';
+import {__iconNode as ship} from '../Observability/node_modules/lucide-react/dist/esm/icons/ship.js';
+import {__iconNode as messageSquare} from '../Observability/node_modules/lucide-react/dist/esm/icons/message-square.js';
+import {__iconNode as mountain} from '../Observability/node_modules/lucide-react/dist/esm/icons/mountain.js';
+export type IconNode=[string,Record<string,string>][];
+const icons:Record<string,IconNode>= {'/':house,'/life':compass,'/health':activity,'/finances':dollar,'/telos':target,'/house':house,'/gauntlet':flask,'/velocity':gauge};
+const extraIcons:Record<string,IconNode>= {'/work':extra0,'/content':extra1,'/business':extra2,'/growth':extra3,'/local':extra4,'/gear':extra5,'/share':extra6,'/books':extra7,'/atlas':extra8,'/memory':extra9,'/synapse':extra10,'/agents':extra11,'/algorithm':extra13,'/bunker':extra14,'/workflows':extra15,'/achilles':extra16,'/socrates':extra18,'/vera':extra19,'/conduit':extra20,'/review':extra21,'/ledger':extra22,'/security':extra23,'/performance':extra24,'/usage':extra25,'/skills':extra26,'/hooks':extra27,'/docs':extra28,'/styleguide':extra29,'/today':sun,'/prioritize':listOrdered,'/campaigns':megaphone,'/corpus':bookMarked,'/risk':triangleAlert,'/watcher':activity,'/vigil':history,'/fleet':ship,'/relay':messageSquare,'/hillclimb':mountain};
+/** The drawing for a page's tab: the Lucide icon nodes, or none for a route the manifest does not know. */
+export function iconNodes(path:string):IconNode{return icons[path]||extraIcons[path]||[]}
 export function pageIcon(path:string){
-  const extraIcons:Record<string,[string,Record<string,string>][]>= {'/work':extra0,'/content':extra1,'/business':extra2,'/growth':extra3,'/local':extra4,'/gear':extra5,'/share':extra6,'/books':extra7,'/atlas':extra8,'/memory':extra9,'/synapse':extra10,'/agents':extra11,'/assistant':extra12,'/algorithm':extra13,'/bunker':extra14,'/workflows':extra15,'/achilles':extra16,'/socrates':extra18,'/vera':extra19,'/conduit':extra20,'/review':extra21,'/ledger':extra22,'/security':extra23,'/performance':extra24,'/usage':extra25,'/skills':extra26,'/hooks':extra27,'/docs':extra28,'/styleguide':extra29};
   const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
   for(const [key,value] of Object.entries({viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','stroke-width':'1.8','stroke-linecap':'round','stroke-linejoin':'round','aria-hidden':'true',focusable:'false',class:'page-icon'}))svg.setAttribute(key,value);
-  for(const [tag,attributes] of icons[path]||extraIcons[path]||[]){
+  for(const [tag,attributes] of iconNodes(path)){
     const node=document.createElementNS('http://www.w3.org/2000/svg',tag);
     for(const [key,value] of Object.entries(attributes))if(key!=='key')node.setAttribute(key,value);
     svg.append(node);

@@ -185,7 +185,7 @@ export function parseShell(cmd: string): Simple[] {
       if (c === "(" && word === "$" && cmd[i + 1] !== "(") word = SUBST_MARK;
       else if (c === "`" && !inBacktick && !hasWord) { word = SUBST_MARK; hasWord = true; }
       // A substitution opened mid-word (`pu\`true\`sh`): the shell splices its output into this word,
-      // so the word keeps a backtick and reads as computed (2026-10-11 re-attack).
+      // Preserve the backtick so the word is still classified as computed.
       else if (c === "`" && !inBacktick && hasWord) word += "`";
       const opens = c === "(" || (c === "`" && !inBacktick);
       if (c === "`") inBacktick = !inBacktick;

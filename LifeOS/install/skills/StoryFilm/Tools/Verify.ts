@@ -24,6 +24,7 @@ import { join } from "node:path";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { beatSentences, sentenceAt, WORD_LIT_TAIL } from "./FilmTimeline.ts";
 import { FPS, HEIGHT, TARGET_LUFS, WIDTH, argValue, ensureDir, hasFlag, loadBeats, loadTimeline, normalizeText, probeDuration, resolveRunDir, runPaths, sh, writeJson, type Timeline } from "./Lib.ts";
+import { checkThreads } from "../../../LIFEOS/TOOLS/CpuBudget.ts";
 
 export interface Check { name: string; ok: boolean; detail: string; data?: unknown }
 
@@ -152,7 +153,7 @@ async function heardWords(video: string, s: CaptionSample, dir: string, model: s
   const t0 = Math.max(0, (s.s + s.e) / 2 - 2);
   const wav = join(dir, `${s.id}-word.wav`);
   await sh(["ffmpeg", "-y", "-v", "error", "-ss", t0.toFixed(3), "-t", "4", "-i", video, "-vn", "-ar", "16000", "-ac", "1", wav]);
-  await sh(["whisper", wav, "--model", model, "--language", "en", "--word_timestamps", "True", "--output_format", "json", "--output_dir", dir, "--fp16", "False", "--verbose", "False"]);
+  await sh(["whisper", wav, "--threads", String(checkThreads()), "--model", model, "--language", "en", "--word_timestamps", "True", "--output_format", "json", "--output_dir", dir, "--fp16", "False", "--verbose", "False"]);
   const json = JSON.parse(readFileSync(join(dir, `${s.id}-word.json`), "utf8")) as { segments?: { words?: { word: string; start: number; end: number }[] }[] };
   const words = (json.segments ?? []).flatMap((seg) => seg.words ?? []);
   const a = s.s - t0, b = s.e - t0;
@@ -183,8 +184,7 @@ export async function reviewSheets(video: string, tl: Timeline, dir: string): Pr
   await sh(["ffmpeg", "-y", "-v", "error", "-i", video, "-vf", `fps=1/${every},scale=240:-1,drawtext=text='%{pts\\:hms}':x=6:y=6:fontsize=16:fontcolor=white:box=1:boxcolor=black@0.6,tile=${across}x${rows}:padding=2:margin=2`, "-frames:v", "1", contact]);
   const strip = join(dir, "motion-strip.png");
   const n = 6;
-  // One seek per strip frame, then tile the stills. A single select expression with a term per frame
-  // (240 for 40 beats) ran ffmpeg out of memory building the filter graph (Checkup 2026-10-12).
+  // Seek once per strip frame, then tile the stills. This caps the size of ffmpeg's filter graph.
   const framesDir = join(dir, "strip-frames");
   rmSync(framesDir, { recursive: true, force: true });
   ensureDir(framesDir);
@@ -307,7 +307,7 @@ export async function verify(dir: string, opts: { only?: string; whisperModel?: 
       const b = tl.beats.find((x) => x.id === id)!;
       const wav = join(outDir, `${id}.wav`);
       await sh(["ffmpeg", "-y", "-v", "error", "-ss", b.start.toFixed(3), "-to", b.end.toFixed(3), "-i", paths.video, "-vn", "-ar", "16000", "-ac", "1", wav]);
-      await sh(["whisper", wav, "--model", model, "--language", "en", "--output_format", "txt", "--output_dir", outDir, "--fp16", "False", "--verbose", "False"]);
+      await sh(["whisper", wav, "--threads", String(checkThreads()), "--model", model, "--language", "en", "--output_format", "txt", "--output_dir", outDir, "--fp16", "False", "--verbose", "False"]);
       const hyp = readFileSync(join(outDir, `${id}.txt`), "utf8");
       const ref = beats.beats.find((x) => x.id === id)!.text;
       results.push({ id, wer: wordErrorRate(ref, hyp) });

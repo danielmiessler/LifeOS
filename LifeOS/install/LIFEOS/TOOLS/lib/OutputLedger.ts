@@ -26,21 +26,22 @@
  * the bytes that landed; when they differ from the approved sha the decision becomes "allowed-labelled" with reason
  * "post-state sha differs from proofed sha", receipt_id is null, and the result carries `mismatch: true` (the caller raises a Vigil event).
  *
- * STATVS dual-write (STATVS ISA F16, step 1 of the five-step migration): after the ledger line lands, the same output is
- * appended to the record's `output` stream through LIFEOS/STATVS/lib/quality.ts recordOutput (ids, sha, classes; no
+ * Replay dual-write (Replay ISA F16, step 1 of the five-step migration): after the ledger line lands, the same output is
+ * appended to the record's `output` stream through LIFEOS/REPLAY/lib/quality.ts recordOutput (ids, sha, classes; no
  * content, no reason text). The ledger keeps writing exactly as before and stays the store Errata reads. The record write
  * is loaded lazily, only when a line is actually written, so a hook that imports this file and writes nothing pays no
  * engine load; a record that refuses, spools or throws is logged and never fails recordOutput.
  *
- * @version 1.2.0
+ * @version 1.0.2.0
  */
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { invariant } from "../Invariant.ts";
 import { getLifeosDir } from "../Paths.ts";
 import { BOUNDARIES } from "./ProofReceipt.ts";
+import { openPrivateAppend } from "./NoFollowWrite.ts";
 
 export const OUTPUT_SCHEMA_VERSION = 1;
 
@@ -183,23 +184,23 @@ function hashFile(path: string): { sha256: string; bytes: number } {
 /** Asserts a line is well formed. Throws InvariantViolation; nothing has been written yet. */
 export function assertOutputLine(line: OutputLine): void {
   invariant(line.v === OUTPUT_SCHEMA_VERSION, "output line carries schema version 1");
-  invariant(/^out_[0-9a-f-]{36}$/.test(line.output_id), "output_id is a generated out_<uuid>");
-  invariant(Number.isFinite(Date.parse(line.ts)), "output line ts is a valid timestamp");
+  invariant(typeof line.output_id === "string" && /^out_[0-9a-f-]{36}$/.test(line.output_id), "output_id is a generated out_<uuid>");
+  invariant(typeof line.ts === "string" && Number.isFinite(Date.parse(line.ts)), "output line ts is a valid timestamp");
   invariant(typeof line.session_id === "string" && line.session_id.length > 0, "an output line names its session");
   invariant((BOUNDARIES as readonly string[]).includes(line.boundary), "boundary is one of handoff|send|publish|deploy|isa-close");
-  invariant(TOKEN.test(line.channel), "channel is a plain token");
+  invariant(typeof line.channel === "string" && TOKEN.test(line.channel), "channel is a plain token");
   invariant((KINDS as readonly string[]).includes(line.kind), "kind is one of video|image|audio|text|page|doc|diff|other");
   invariant(
-    TARGET_CLASS.test(line.target) && !/[@/\\\s]|:\/\//.test(line.target) && identifyingShape(line.target) === null,
+    typeof line.target === "string" && TARGET_CLASS.test(line.target) && !/[@/\\\s]|:\/\//.test(line.target) && identifyingShape(line.target) === null,
     "target is a redacted class, never an address, a path or an IP",
   );
-  invariant(SHA256.test(line.sha256), "sha256 is 64 lowercase hex characters");
+  invariant(typeof line.sha256 === "string" && SHA256.test(line.sha256), "sha256 is 64 lowercase hex characters");
   invariant(Number.isInteger(line.bytes) && line.bytes >= 0, "bytes is a non-negative integer");
   invariant((DECISIONS as readonly string[]).includes(line.decision), "decision is one of allowed|allowed-labelled|blocked|overridden");
   invariant(typeof line.reason === "string" && line.reason.length > 0 && line.reason.length <= REASON_MAX, `reason is 1..${REASON_MAX} characters`);
   invariant(identifyingShape(line.reason) === null, "reason never carries an address, a path or an IP");
-  invariant(line.receipt_id === null || line.receipt_id.length > 0, "receipt_id is null or non-empty");
-  invariant(line.run_id === null || line.run_id.length > 0, "run_id is null or non-empty");
+  invariant(line.receipt_id === null || (typeof line.receipt_id === "string" && line.receipt_id.length > 0), "receipt_id is null or non-empty");
+  invariant(line.run_id === null || (typeof line.run_id === "string" && line.run_id.length > 0), "run_id is null or non-empty");
 }
 
 /** Append one output line for the file at input.artifact. Call after the tool succeeded. */
@@ -242,25 +243,24 @@ export function recordOutput(input: OutputInput): RecordResult {
   const file = ledgerFile(now, dir);
   try {
     mkdirSync(dir, { recursive: true });
-    const existed = existsSync(file);
-    appendFileSync(file, JSON.stringify(line) + "\n", { encoding: "utf8", mode: 0o600 });
-    if (existed) chmodSync(file, 0o600); // tighten a file an older writer left loose
+    const fd = openPrivateAppend(file, { root: dir });
+    try { writeFileSync(fd, JSON.stringify(line) + "\n"); } finally { closeSync(fd); }
   } catch (e) {
     return { ok: false, error: `ledger-unwritable: ${e instanceof Error ? e.message : String(e)}` };
   }
   // A scratch ledger (a dir argument or LIFEOS_OUTPUT_LEDGER_DIR) mirrors only into a scratch record: under bun test the
   // record is a temp dir, and STATVS_DIR names one explicitly. The live ledger always mirrors into the live record.
-  if (mirrorsToRecord(input.dir)) recordOnStatvs(line);
+  if (mirrorsToRecord(input.dir)) recordOnReplay(line);
   return { ok: true, line, file, mismatch };
 }
 
-type QualityModule = typeof import("../../STATVS/lib/quality.ts");
+type QualityModule = typeof import("../../REPLAY/lib/quality.ts");
 let quality: QualityModule | null | undefined;
 /** The record's quality writers, loaded on first use; null (logged once) when the module cannot load. */
 function qualityModule(): QualityModule | null {
   if (quality === undefined) {
-    try { quality = require("../../STATVS/lib/quality.ts") as QualityModule; }
-    catch (e) { quality = null; console.error(`[OutputLedger] STATVS quality writer unavailable: ${e instanceof Error ? e.message : String(e)}`); }
+    try { quality = require("../../REPLAY/lib/quality.ts") as QualityModule; }
+    catch (e) { quality = null; console.error(`[OutputLedger] Replay quality writer unavailable: ${e instanceof Error ? e.message : String(e)}`); }
   }
   return quality;
 }
@@ -277,7 +277,7 @@ const ID_SHAPE = /^[^\s\u0000-\u001f]{1,160}$/;
  * receipt id that is not a sha256 key, or a skill or session that is not id-shaped, is left out rather than refusing the
  * row). Never throws: the ledger line already landed, and a record fault must not undo the caller's success.
  */
-export function recordOnStatvs(line: OutputLine): void {
+export function recordOnReplay(line: OutputLine): void {
   try {
     const q = qualityModule();
     if (!q) return;
@@ -294,13 +294,13 @@ export function recordOnStatvs(line: OutputLine): void {
       ...(line.receipt_id && SHA256.test(line.receipt_id) ? { receipt_id: line.receipt_id } : {}),
     });
   } catch (e) {
-    console.error(`[OutputLedger] STATVS output row not written: ${e instanceof Error ? e.message : String(e)}`);
+    console.error(`[OutputLedger] Replay output row not written: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
 
 /**
  * The ledger read for verification: every line, plus every reason the read is incomplete. A missing ledger dir is an
- * empty ledger (nothing was ever written); an unreadable dir or file, or a line that is not a JSON object, is an error.
+ * empty ledger (nothing was ever written); an unreadable dir or file, or a row outside the ledger schema, is an error.
  * Auditors must treat any error as "cannot verify", never as a clean ledger.
  */
 export function readOutputLinesChecked(dir = ledgerDir()): { lines: OutputLine[]; errors: string[] } {
@@ -319,6 +319,8 @@ export function readOutputLinesChecked(dir = ledgerDir()): { lines: OutputLine[]
       let v: unknown;
       try { v = JSON.parse(l); } catch { errors.push(`${f}:${i + 1} is not valid JSON`); return; }
       if (!v || typeof v !== "object" || Array.isArray(v)) { errors.push(`${f}:${i + 1} is not a JSON object`); return; }
+      try { assertOutputLine(v as OutputLine); }
+      catch { errors.push(`${f}:${i + 1} is not a valid output record`); return; }
       lines.push(v as OutputLine);
     });
   }

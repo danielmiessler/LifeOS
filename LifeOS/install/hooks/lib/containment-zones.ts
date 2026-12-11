@@ -1,5 +1,5 @@
 /**
- * @version 1.4.42
+ * @version 1.0.4.46
  */
 // containment-zones.ts — release-pipeline zone inventory.
 //
@@ -71,18 +71,15 @@ export const CONTAINMENT_ZONES: readonly ContainmentZone[] = [
       "plugins/known_marketplaces.json",
       "debug/**",
       "debug",
-      // Classed sensitive at release time too (ShadowRelease RSYNC excludes +
-      // ROOT_RUNTIME_STATE_DENY) — keep both surfaces in agreement. Parity is
-      // enforced by test/regression/runtime-state-zone-parity.test.ts: every
-      // file-shaped ROOT_RUNTIME_STATE_DENY entry must be zone-covered.
+      // Never shipped at release time either: skills/_LIFEOS/Release/public.lock lists exactly the files
+      // that ship, and none of these is in it.
       "remote-settings.json",
       "stats-cache.json",
       "stats.json",
       "ids.txt",
       "checkpoint-repos.txt",
       // Claude Code daemon supervisor (v2.1.233+): control.key, roster, dispatch mailbox,
-      // the daemon log, and the job pin file — harness-owned, found tracked at the 7.50.0
-      // zone review; also in ROOT_RUNTIME_STATE_DENY + rsync excludes (parity test above).
+      // the daemon log and the job pin file. Keep this in parity with ROOT_RUNTIME_STATE_DENY and rsync excludes.
       "daemon/**",
       "daemon",
       "daemon.log",
@@ -100,9 +97,9 @@ export const CONTAINMENT_ZONES: readonly ContainmentZone[] = [
       "LIFEOS/PULSE/logs/**",
       "LIFEOS/PULSE/state/**",
       // The LIVE out/ (this machine's rendered dashboard state) never ships.
-      // The release DOES ship a dashboard bundle at the same path: ShadowRelease
-      // Phase E (buildStagedDashboard) rebuilds it fresh inside staging and G11
-      // scans the rendered HTML for identity. Zone = live tree; rebuild = payload.
+      // The release DOES ship a dashboard bundle at the same path: skills/_LIFEOS/Release/build-dashboard.ts
+      // rebuilds it fresh for the payload and the scan reads the rendered HTML for identity.
+      // Zone = live tree; rebuild = payload.
       "LIFEOS/PULSE/Observability/out/**",
       "LIFEOS/PULSE/.playwright-cli/**",
       "LIFEOS/PULSE/Bunker/**",
@@ -114,29 +111,22 @@ export const CONTAINMENT_ZONES: readonly ContainmentZone[] = [
     ],
     description: "Top-level private infrastructure dirs (the Workflows v1 tree, now LIFEOS/WORKFLOWS/v1, left this zone 2026-09-09: the runner, declarative workflow format and example actions are SYSTEM and ship; a user's own worker code stays in LIFEOS/USER/CUSTOMIZATIONS/WORKFLOWS): Assistant runtime state (diary jsonl), planning docs, runtime logs/state, rendered HTML, Bunker app-harness code (personal probe targets + alert email; concept ships via DOCUMENTATION, impl stays private)",
   },
-  // The private offensive-security surface (pentest-cognition tool, its PostToolUse
-  // gate, and the private-gate registry StopGates loads via an existsSync guard) is
-  // release-excluded through the operative exclusion lists in the non-shipping
-  // ShadowRelease.ts — NOT named here. This inventory file ships in the public payload,
-  // and G18 forbids the codename in any lexical form, so listing those paths here would
-  // make the inventory itself the leak (self-referential redaction blind spot, 2026-08-17).
+  // Private extension paths are excluded by release classification. Keep their names out of this shipped inventory.
   {
     name: "pre-sanitization-backups",
     patterns: [
       "LIFEOS/Backups/**",
     ],
-    description: "Pre-sanitization snapshots of SYSTEM files (e.g. LIFEOS_SYSTEM_PROMPT pre-restructure copies). Legitimately retain identity literals from before sanitization; never ship publicly. Already excluded from staging by RSYNC_EXCLUDES — this zone makes DenyListCheck classify them as private-zone rather than real-leak.",
+    description: "Pre-sanitization snapshots of SYSTEM files (e.g. CONSTITUTION pre-restructure copies). Legitimately retain identity literals from before sanitization; never ship publicly. Never in skills/_LIFEOS/Release/public.lock, so never exported — this zone makes DenyListCheck classify them as private-zone rather than real-leak.",
   },
   {
     name: "skill-runtime-data",
     patterns: [
       "skills/*/profile-data/**",
       "skills/*/state/**",
-      // Capital-case variants: real skill dirs are TitleCase (State/, Cache/, Logs/)
-      // and the matcher is case-sensitive, so the lowercase patterns alone MISSED
-      // them. RSYNC_EXCLUDES already covers these; keeping the zone in sync so
-      // DenyListCheck classifies them as private-zone, not a real-leak false alarm
-      // (2026-08-11 skill/data-separation audit).
+      // The matcher is case-sensitive, so include both lowercase and TitleCase
+      // runtime directories. These patterns align DenyListCheck's private-zone
+      // classification with the files excluded by public.lock.
       "skills/*/State/**",
       "skills/*/cache/**",
       "skills/*/Cache/**",
@@ -152,7 +142,7 @@ export const CONTAINMENT_ZONES: readonly ContainmentZone[] = [
     patterns: [
       "security/**",
     ],
-    description: "Agent-SDK runtime/bootstrap state for security skills — python venv (agent-sdk-venv), .sdk_bootstrap_spawned marker, warning-state JSON, lock files, log.txt. Untracked machine-bound build artifacts; never ship. (Zoned 2026-05-31 after a shadow release surfaced the unzoned venv tripping G4/G13.)",
+    description: "Agent SDK runtime state for security skills: generated virtual environments, bootstrap markers, warning state, locks, and logs. Machine-bound artifacts stay out of the release.",
   },
 ];
 
@@ -161,18 +151,14 @@ export const CONTAINMENT_ZONES: readonly ContainmentZone[] = [
 // minimal — these are tracked in the living appendix of CONTAINMENT_POLICY.md.
 export const PATTERN_ALLOWLIST_FILES: readonly string[] = [
   "hooks/lib/containment-zones.ts",
-  "skills/_LIFEOS/Tools/ShadowRelease.ts",
   "LIFEOS/DOCUMENTATION/Tools/Containment.md",
   "skills/_DAEMON/Tools/SecurityFilter.ts",
   "skills/CreateSkill/Intents/ValidateSkill.md",
   "LIFEOS/TOOLS/SessionHarvester.ts",
   "LIFEOS/TOOLS/gmail.ts",
-  // NOTE for public installs: some allowlisted paths below (test files, private
-  // release tooling) do not SHIP in the release payload. That is coherent, not
-  // stale: an allowlist entry for an absent file matches nothing and allows
-  // nothing — fail-closed by construction. The inventory describes the
-  // maintainer tree, where these gates actually run. (Cross-vendor audit
-  // finding, 7.43.0 cut, dispositioned as-designed with this note.)
+  // This inventory covers source trees that contain tests and private release
+  // tooling. Public installs may omit those files, so their allowlist entries
+  // match nothing and the check stays fail-closed.
   // SystemFileGuard test file legitimately embeds deny-list pattern literals
   // as test fixtures — the whole point is verifying the gate catches them.
   "hooks/SystemFileGuard.test.ts",
@@ -188,21 +174,19 @@ export const PATTERN_ALLOWLIST_FILES: readonly string[] = [
   // Author attribution — blog/social links, contributor credits — is BY DESIGN
   // here and already public in the LifeOS repo on GitHub; the star-history
   // README refresh (2026-07-17) made G2 fire on it. Allowlisting also skips the
-  // token sanitizer so the links ship intact. (Principal approved 2026-07-21.)
+  // token sanitizer so the links ship intact.
   "README.md",
   "LIFEOS/DOCUMENTATION/BrandAssets.md",
-  // 2026-10-10: community leaderboard service address, a data-only file (Leaderboard ISA ISC-95). Principal approved.
+  // Data file containing the community leaderboard service address (Leaderboard ISA ISC-95).
   "LIFEOS/TOOLS/leaderboard-endpoint.json",
   // Fabric quiz/answer patterns that use standard ML terminology.
   // Allowed past G2.
   "skills/Fabric/Patterns/create_quiz/README.md",
   "skills/Fabric/Patterns/analyze_answers/README.md",
-  // Phase G.5 (added 2026-05-25 after Forge iter-4) — files that legitimately
-  // embed pattern literals as functional or doctrine content:
+  // These files use pattern literals to define checks or document policy:
   //   - DocsPublicAudit.ts defines the patterns it audits (maintainer-side, not shipped; the entry is inert on an install)
-  //   - CLAUDE.md (live) gets overlaid by RELEASE_TEMPLATES/CLAUDE.public.md
-  //     at build time — the live form ships only to the principal; the public
-  //     ship is the template overlay. Verified: staged CLAUDE.md is clean.
+  //   - CLAUDE.md (live): the release ships no CLAUDE.md (Release ISA ISC-48), so the live form never
+  //     reaches a public install.
   // NOTE (Phase G.6, 2026-05-25 after Forge iter-5): `LIFEOS/TOOLS/LifeosUpgrade.ts`
   // and `LIFEOS/PULSE/Tools/ReleaseAudit.ts` were REMOVED from this allowlist.
   // LifeosUpgrade.ts now uses a generic marker comment instead of the previous
@@ -251,12 +235,76 @@ export function matchesPattern(relPath: string, pattern: string): boolean {
   return i === pathParts.length;
 }
 
-// Normalize an absolute path to the path relative to CLAUDE_ROOT. Returns
-// the input unchanged if it does not live under CLAUDE_ROOT.
+// A path's anchor and its components, "." dropped and ".." folded; null when ".." climbs above the
+// anchor. Windows-shaped paths ("C:\\x", "c:/x", "\\\\host\\share") split on both separators and
+// compare case-insensitively (NTFS); every other path splits on "/" only, as before. Import-free on
+// purpose: this file is one of the pure cores (FUNCTIONHOOKS ISA), so it cannot use node:path, and
+// the Windows spelling rules below are the same ones portable-path.ts canonicalPath applies
+// (portable-path.test.ts holds the two to one table of spellings).
+function pathParts(p: string, windows: boolean): { anchor: string; parts: string[] } | null {
+  let anchor = "";
+  let rest = p;
+  let verbatim = false;
+  if (windows) {
+    rest = p.replace(/\//g, "\\");
+    // `\\?\C:\x`, `\??\C:\x`, `\\.\C:\x` and `\\?\UNC\srv\share\x` name the same file as `C:\x` and
+    // `\\srv\share\x` (public PR #2575, @JuckZ). A volume, device or pipe path names no file location,
+    // and `.`, `..` or an empty component after a prefix is a literal name or an unknown climb: null.
+    const prefix = /^(?:\\\\[?.]\\|\\\?\?\\)/.exec(rest)?.[0];
+    if (prefix) {
+      verbatim = prefix !== "\\\\.\\";
+      rest = rest.slice(prefix.length);
+      if (/^UNC\\/i.test(rest)) rest = "\\" + rest.slice(3);
+      else if (!/^[A-Za-z]:\\/.test(rest)) return null;
+      const literal = rest.replace(/^(?:[A-Za-z]:|\\)\\/, "").split("\\");
+      if (literal.some((c, i) => c === "." || c === ".." || (c === "" && i < literal.length - 1))) return null;
+    }
+    const drive = /^([A-Za-z]:)\\/.exec(rest);
+    if (drive) { anchor = drive[1].toLowerCase() + "\\"; rest = rest.slice(drive[0].length); }
+    else if (rest.startsWith("\\\\")) { anchor = "\\\\"; rest = rest.slice(2); }
+    else if (rest.startsWith("\\")) { anchor = "\\"; rest = rest.slice(1); }
+  } else if (p.startsWith("/")) {
+    anchor = "/";
+  }
+  const parts: string[] = [];
+  for (const c of rest.split(windows ? "\\" : "/")) {
+    if (c === "" || c === ".") continue;
+    if (c === "..") { if (parts.length === 0) return null; parts.pop(); continue; }
+    parts.push(c);
+  }
+  if (windows) {
+    // A stream suffix names the file it lives in (`x::$DATA` is `x`), and Win32 drops trailing dots
+    // and spaces from the last component; on a directory component, or under `\\?\`, either is a
+    // spelling with no certain meaning.
+    for (let i = 0; i < parts.length; i++) {
+      const last = i === parts.length - 1;
+      let c = parts[i];
+      const colon = c.indexOf(":");
+      if (colon >= 0) { if (!last) return null; c = c.slice(0, colon); }
+      const bare = c.replace(/[. ]+$/, "");
+      if (bare === "" || (bare !== c && (verbatim || !last))) return null;
+      parts[i] = bare;
+    }
+  }
+  return { anchor, parts };
+}
+
+// Normalize an absolute path to the path relative to CLAUDE_ROOT, "/"-separated on every platform.
+// Returns the input unchanged if it does not live under CLAUDE_ROOT. A path test, not a string test
+// (public PR #2573, @JuckZ): `root + "/"` never prefixed a Windows path, so no zone ever applied
+// there; `..` is folded first, so `<root>/LIFEOS/USER/../../x` is no longer keyed into the USER zone;
+// and an empty root holds nothing (`"" + "/"` prefixed every absolute path).
 export function relativeToClaudeRoot(absolutePath: string, claudeRoot: string): string {
+  if (!absolutePath || !claudeRoot) return absolutePath;
   if (absolutePath === claudeRoot) return "";
-  const prefix = claudeRoot.endsWith("/") ? claudeRoot : claudeRoot + "/";
-  return absolutePath.startsWith(prefix) ? absolutePath.slice(prefix.length) : absolutePath;
+  // Windows only for a drive-letter or backslash UNC root; a POSIX root (even "//x") keeps the "/"-only split.
+  const windows = /^([A-Za-z]:[\\/]|\\\\)/.test(claudeRoot);
+  const root = pathParts(claudeRoot, windows);
+  const path = pathParts(absolutePath, windows);
+  if (!root || !path || root.anchor !== path.anchor || path.parts.length < root.parts.length) return absolutePath;
+  const same = (a: string, b: string): boolean => (windows ? a.toLowerCase() === b.toLowerCase() : a === b);
+  for (let i = 0; i < root.parts.length; i++) if (!same(root.parts[i], path.parts[i])) return absolutePath;
+  return path.parts.slice(root.parts.length).join("/");
 }
 
 // Predicate: is this path inside any configured containment zone?

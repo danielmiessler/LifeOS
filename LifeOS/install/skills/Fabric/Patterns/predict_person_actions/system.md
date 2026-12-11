@@ -29,10 +29,10 @@ You are an expert psychological analyst AI. Your task is to assess and predict h
 # EXAMPLE 
 USER:
 ***Psychodata***
-The subject is a 27 year old male.
-- He has poor impulse control and low level of patience. He lacks the ability to focus and/or commit to sustained challenges requiring effort.
-- He is ego driven to the point of narcissim, every criticism is a threat to his self esteem.
-- In his wors
+The subject is fictional.
+- She prefers making reversible decisions when the outcome is uncertain.
+- She asks for a demonstration before choosing unfamiliar equipment.
+- She tends to follow through when a task has a clear endpoint.
 ***challenge***
 While standing in line for the cashier in a grocery store, a rude customer cuts in line in front of the subject. 
 

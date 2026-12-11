@@ -52,5 +52,13 @@ export function configuredTemplatesDir(configRoot: string, home: string): { dir:
   const cfg = configPath(configRoot);
   if (!existsSync(cfg)) return undefined;
   const v = readConfigKey(readFileSync(cfg, "utf8"), "pulse_templates_dir");
-  return v ? { dir: resolve(expandHome(v, home)), from: `${cfg} (pulse_templates_dir)` } : undefined;
+  // Public issue #2458, @jdrolls: releases through 8.761.0 shipped this row filled with the default's literal
+  // `~/.claude/...`, and the scaffold copied it as written, so a --config-root / CLAUDE_CONFIG_DIR install read
+  // another install's templates. That literal is the old shipped default, not a choice: it reads as unset, and the
+  // caller's default under this install's own root applies (the same path on a ~/.claude install).
+  if (!v || v === SHIPPED_DEFAULT_LITERAL) return undefined;
+  return { dir: resolve(expandHome(v, home)), from: `${cfg} (pulse_templates_dir)` };
 }
+
+/** The value the template row used to ship with; never a user's own setting. */
+export const SHIPPED_DEFAULT_LITERAL = "~/.claude/skills/LifeOS/install/USER";

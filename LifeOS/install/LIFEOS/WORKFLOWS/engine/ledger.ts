@@ -13,7 +13,10 @@
  * the key with an exclusive-create marker file so two processes racing on the
  * same occurrence cannot both start. Once the run's ledger line is written the
  * line is the dedup record, so `appendRecord` removes the marker: finished
- * markers would otherwise pile up and every claim reader would pay for them. A
+ * markers would otherwise pile up and every claim reader would pay for them.
+ * Lines older than the tail `readLedger` reads still count: the occurrence
+ * index beside the ledger (`<ledger>.occurrences/`) holds every workflow and
+ * key before the tail, sharded by hash, extended as the tail moves (ISC-341). A
  * failed occurrence is retried under a new key, never silently re-run. The
  * marker carries the run's deadline, so a run that died before writing its line
  * still holds its marker, which names the run and its deadline.
@@ -23,21 +26,22 @@
  * be neither cheap nor race-free). Every other file this module writes (the
  * evidence index) goes through temp file + rename.
  *
- * RES dual-write (CENSVS ISA F9, ISC-43): each run is also a `run:<id>` RES in
- * the STATVS record, written through LIFEOS/CENSVS/res.ts beside the ledger. A
- * successful claim creates it in state `running` with parent `workflow:<name>`;
- * the ledger line sets its step summary (`data.steps`, step id → status) and
- * moves it to the run's status, or creates it there when no start row exists
- * (a run pulled from the cloud). Only the live ledger dual-writes, unless
- * LIFEOS_RUN_RES=1; LIFEOS_RUN_RES=0 turns it off. The ledger line is written
- * first and a RES failure is reported on stderr, never thrown, so the record
- * can never fail a run.
+ * RES dual-write (Census ISA F9, ISC-43): each run is also a `run:<id>` RES in
+ * the Replay record, written through LIFEOS/CENSUS/res.ts beside the ledger: one
+ * create, in the run's final state, with parent `workflow:<name>` and the step
+ * summary (`data.steps`, step id → status), when the ledger line is written. A
+ * run in flight is the claim marker's to show, not the record's. `run` is a
+ * GENERA ledger kind, so creating a row avoids loading the Census fold (Census ISC-543). The live
+ * ledger dual-writes; LIFEOS_RUN_RES=0 turns it off and =1 turns it on for any
+ * ledger. The ledger line is written first and a RES failure is reported on
+ * stderr, never thrown, so the record can never fail a run.
  */
-import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, resolve, sep } from "node:path";
 import { invariant } from "../../TOOLS/Invariant.ts";
 import { DATA_CLASSES, type DataClass, type TriggerV2 } from "./format.ts";
+import { defaultLedgerPath } from "./paths.ts";
 
 export const LEDGER_SCHEMA = 1;
 /** The ledger is read from its tail; older lines stay on disk but are not scanned. */
@@ -90,6 +94,8 @@ export interface LedgerRecord {
   /** sha256 of the run's canonical JSON output; null when the run produced none. */
   output_digest: string | null;
   error?: string;
+  /** ISC-350: why a failed run failed, beyond its exit code — the failed step's last stderr line, redacted, or a named class; at most 200 characters. */
+  failure_reason?: string;
 }
 
 /** JSON with object keys sorted, so equal values always hash equal. */
@@ -179,7 +185,94 @@ export function readLedgerSlice(path: string, from?: number): LedgerSlice {
 }
 
 export function hasOccurrence(path: string, workflow: string, occurrenceKey: string): boolean {
-  return readLedger(path).records.some(r => r.workflow === workflow && r.occurrence_key === occurrenceKey);
+  if (readLedger(path).records.some(r => r.workflow === workflow && r.occurrence_key === occurrenceKey)) return true;
+  if (!existsSync(path)) return false;
+  const size = statSync(path).size;
+  if (size <= MAX_READ_BYTES) return false;
+  indexOlderOccurrences(path, size);
+  return indexedOccurrence(path, workflow, occurrenceKey);
+}
+
+/** The occurrence index beside a ledger: one plain-text shard per hash prefix, plus how far into the ledger it reaches. */
+export function occurrenceIndexDir(ledger: string): string {
+  return `${ledger}.occurrences`;
+}
+
+const occurrenceLine = (workflow: string, occurrenceKey: string): string => JSON.stringify([workflow, occurrenceKey]);
+const occurrenceShard = (dir: string, line: string): string => join(dir, `${createHash("sha256").update(line).digest("hex").slice(0, 2)}.jsonl`);
+
+/** Appends to one index shard, never through a symlink: O_NOFOLLOW makes a planted link an error (ELOOP), so nothing outside the index is written. */
+function appendShard(shard: string, text: string): void {
+  const fd = openSync(shard, fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW, 0o600);
+  try {
+    // A hard link is a second name for some other file, which O_NOFOLLOW does not catch: a shard has exactly one name.
+    invariant(fstatSync(fd).nlink === 1, `Occurrence index shard has more than one name: ${shard}`);
+    writeSync(fd, text);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function indexedOccurrence(ledger: string, workflow: string, occurrenceKey: string): boolean {
+  const line = occurrenceLine(workflow, occurrenceKey);
+  const shard = occurrenceShard(occurrenceIndexDir(ledger), line);
+  return existsSync(shard) && readFileSync(shard, "utf8").split("\n").includes(line);
+}
+
+/**
+ * Extends the occurrence index through every line that starts before the tail `readLedger` reads, so between them the
+ * two see every line however long the ledger grows. The index remembers the line boundary it reached; each call scans
+ * only what the tail has moved past since. A ledger shorter than that boundary was replaced, so the index starts over
+ * (an entry it keeps from the old file can only refuse a key, never start one twice). Returns the boundary reached.
+ */
+function indexOlderOccurrences(ledger: string, size: number): number {
+  const tailStart = Math.max(0, size - MAX_READ_BYTES);
+  const dir = occurrenceIndexDir(ledger);
+  const markPath = join(dir, "covered.json");
+  let covered = 0;
+  try {
+    const saved = JSON.parse(readFileSync(markPath, "utf8")) as { bytes?: unknown };
+    if (Number.isInteger(saved.bytes) && (saved.bytes as number) >= 0 && (saved.bytes as number) <= size) covered = saved.bytes as number;
+  } catch {
+    /* no index yet, or a damaged mark: scan from the start */
+  }
+  if (covered >= tailStart) return covered;
+  mkdirSync(dir, { recursive: true });
+  ensureInside(dirname(ledger), join(dir, "covered.json"), "Occurrence index");
+  const fd = openSync(ledger, "r");
+  let position = covered;
+  let lineStart = covered;
+  try {
+    let carry: Buffer = Buffer.alloc(0);
+    while (lineStart < tailStart && position < size) {
+      const chunk = Buffer.alloc(Math.min(OCCURRENCE_CHUNK_BYTES, size - position));
+      readSync(fd, chunk, 0, chunk.length, position);
+      const buf = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+      const bufStart = position - carry.length;
+      position += chunk.length;
+      const shards = new Map<string, string[]>();
+      let at = 0;
+      for (let nl = buf.indexOf(0x0a, at); nl >= 0 && bufStart + at < tailStart; nl = buf.indexOf(0x0a, at)) {
+        const found = new Set<string>();
+        addOccurrence(found, buf.subarray(at, nl).toString("utf8"));
+        for (const pair of found) {
+          const [workflow, key] = pair.split("\0") as [string, string];
+          const line = occurrenceLine(workflow, key);
+          const shard = occurrenceShard(dir, line);
+          (shards.get(shard) ?? shards.set(shard, []).get(shard)!).push(line);
+        }
+        at = nl + 1;
+      }
+      for (const [shard, lines] of shards) appendShard(shard, `${lines.join("\n")}\n`);
+      lineStart = bufStart + at;
+      carry = Buffer.from(buf.subarray(at));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  invariant(lineStart >= covered && lineStart <= size, "Occurrence index boundary left the ledger");
+  writeFileAtomic(markPath, JSON.stringify({ bytes: lineStart }));
+  return lineStart;
 }
 
 /** Resolves a directory through symlinks and confirms `child` sits inside it (the write guard). */
@@ -248,6 +341,7 @@ export interface Claim extends ClaimMeta {
 export function claimOccurrence(ledger: string, workflow: string, occurrenceKey: string, runId: string, meta: ClaimMeta = {}): boolean {
   invariant(workflow.length > 0 && occurrenceKey.length > 0 && runId.length > 0, "An occurrence claim needs a workflow, a key and a run id");
   invariant(meta.deadline_at === undefined || Number.isFinite(Date.parse(meta.deadline_at)), "A claim deadline must be a timestamp");
+  const sizeBefore = existsSync(ledger) ? statSync(ledger).size : 0;
   if (hasOccurrence(ledger, workflow, occurrenceKey)) return false;
   const path = claimPath(ledger, workflow, occurrenceKey);
   ensureInside(join(dirname(ledger), "claims"), path, "Occurrence claim");
@@ -264,8 +358,60 @@ export function claimOccurrence(ledger: string, workflow: string, occurrenceKey:
   } finally {
     closeSync(fd);
   }
-  recordRunStart(ledger, workflow, runId, meta);
+  // ISC-338: a run that finished between the ledger read above and the marker create appended its line before it
+  // removed its marker (appendRecord), so the line is on disk now. Found by the model check in the ISA's `## Model`.
+  // A re-check that throws drops this claim's own marker first, so a failed claim never leaves the occurrence blocked.
+  let finished: boolean;
+  try {
+    finished = appendedSince(ledger, sizeBefore, workflow, occurrenceKey);
+  } catch (error) {
+    releaseClaim(ledger, workflow, occurrenceKey, runId);
+    throw error;
+  }
+  if (finished) {
+    releaseClaim(ledger, workflow, occurrenceKey, runId); // only ever this run's own marker
+    return false;
+  }
   return true;
+}
+
+/** The re-read walks back from `since` in steps of this size until it finds the start of the line in progress there. */
+const RECHECK_STEP_BYTES = 64 * 1024;
+
+/** Whether a line for this occurrence was appended at or after byte `since` (a shrunk ledger is read in full). */
+function appendedSince(ledger: string, since: number, workflow: string, occurrenceKey: string): boolean {
+  if (!existsSync(ledger)) return false;
+  const size = statSync(ledger).size;
+  if (size < since) return hasOccurrence(ledger, workflow, occurrenceKey);
+  if (size === since) return false;
+  const fd = openSync(ledger, "r");
+  let text: string;
+  try {
+    // Start at the beginning of the line `since` falls in: a line being appended when the size was read is read whole.
+    let start = since;
+    while (start > 0) {
+      const from = Math.max(0, start - RECHECK_STEP_BYTES);
+      const chunk = Buffer.alloc(start - from);
+      readSync(fd, chunk, 0, chunk.length, from);
+      const nl = chunk.lastIndexOf(0x0a);
+      if (nl >= 0) { start = from + nl + 1; break; }
+      start = from;
+    }
+    const buffer = Buffer.alloc(size - start);
+    readSync(fd, buffer, 0, buffer.length, start);
+    text = buffer.toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+  const needle = JSON.stringify(occurrenceKey).slice(1, -1); // the key as it appears inside a JSON line
+  for (const line of text.split("\n")) {
+    if (!line.includes(needle)) continue;
+    try {
+      const r = JSON.parse(line) as Partial<LedgerRecord>;
+      if (r.workflow === workflow && r.occurrence_key === occurrenceKey) return true;
+    } catch { /* a line still being written at the end */ }
+  }
+  return false;
 }
 
 /** The marker `workflow stop` writes and the runner polls: `claims/<run_id>.stop` beside the ledger. */
@@ -400,6 +546,7 @@ export function assertRecord(record: LedgerRecord): void {
     }
   }
   invariant(!Object.hasOwn(record, "output"), "Ledger record must carry a digest, never an output value");
+  invariant(record.failure_reason === undefined || (typeof record.failure_reason === "string" && record.failure_reason.length > 0 && record.failure_reason.length <= 200 && !/[\r\n]/.test(record.failure_reason)), "Ledger failure_reason is one line of at most 200 characters");
 }
 
 /** Appends exactly one line for one finished run. A malformed record throws before anything is written. */
@@ -419,19 +566,18 @@ export function appendRecord(ledger: string, record: LedgerRecord): void {
   recordRunEnd(ledger, record);
 }
 
-/* ── RES dual-write (CENSVS ISA F9, ISC-43) ─────────────────────────────── */
+/* ── RES dual-write (Census ISA F9, ISC-43) ─────────────────────────────── */
 
 /** The writer every run RES row carries. */
 export const RUN_RES_WRITER = "tool:workflows";
 const RUN_KEY_RE = /^[A-Za-z0-9-]{8,}$/;
-const DEFAULT_LEDGER = join(resolve(import.meta.dir, "..", ".."), "MEMORY", "STATE", "workflows", "runs.jsonl");
 
-type ResModule = typeof import("../../CENSVS/res.ts");
-type GeneraModule = typeof import("../../CENSVS/genera.ts");
+type ResModule = typeof import("../../CENSUS/res.ts");
+type GeneraModule = typeof import("../../CENSUS/genera.ts");
 let resModules: { res: ResModule; genera: GeneraModule } | null = null;
 /** Loaded on first use, so a ledger reader never pays for the record (and no import cycle runs through here). */
 function resLib(): { res: ResModule; genera: GeneraModule } {
-  resModules ??= { res: require("../../CENSVS/res.ts") as ResModule, genera: require("../../CENSVS/genera.ts") as GeneraModule };
+  resModules ??= { res: require("../../CENSUS/res.ts") as ResModule, genera: require("../../CENSUS/genera.ts") as GeneraModule };
   return resModules;
 }
 
@@ -454,11 +600,14 @@ function workflowResId(workflow: string): string | null {
 }
 
 /** The live ledger dual-writes; any other ledger only with LIFEOS_RUN_RES=1. LIFEOS_RUN_RES=0 turns both off. */
-function runResEnabled(ledger: string): boolean {
+export function runResEnabled(ledger: string): boolean {
   const gate = process.env.LIFEOS_RUN_RES;
   if (gate === "0") return false;
   if (gate === "1") return true;
-  return resolve(ledger) === DEFAULT_LEDGER;
+  const real = (p: string): string => { try { return realpathSync(p); } catch { return resolve(p); } };
+  // Compared as real paths, against the live ledger itself: a slot session or service may reach it through a link
+  // (Census ISC-542), and a ledger moved with LIFEOS_WORKFLOWS_LEDGER is a scratch one.
+  return real(ledger) === real(defaultLedgerPath());
 }
 
 /** Step id → status: the step summary a run RES carries. Never a value or digest. */
@@ -481,52 +630,29 @@ function guarded(what: string, fn: () => { ok: boolean; refused?: string; reason
   }
 }
 
-function recordRunStart(ledger: string, workflow: string, runId: string, meta: ClaimMeta): void {
-  if (!runResEnabled(ledger)) return;
-  guarded("start", () => {
-    const { res } = resLib();
-    const id = runResId(runId);
-    const parent = workflowResId(workflow);
-    const data: Record<string, unknown> = { run_id: runId };
-    if (meta.trigger) data.trigger = meta.trigger;
-    if (meta.definition_hash) data.definition_hash = meta.definition_hash;
-    if (meta.started_at) data.started_at = meta.started_at;
-    return res.create(id, { title: `${workflow} run`, state: "running", ...(parent ? { parent } : {}), data }, { writer: RUN_RES_WRITER });
-  });
+/** What a run's one RES row says: its id and the create that brings it into the record in its final state. */
+export function runResCreate(record: LedgerRecord): { id: string; init: { title: string; state: string; parent?: string; data: Record<string, unknown> } } {
+  const { genera } = resLib();
+  // Every ledger status is a run state in GENERA; a status added to one and not the other is a bug.
+  invariant(genera.canonicalState("run", record.status) === record.status, `run status ${record.status} is not a GENERA run state`);
+  const parent = workflowResId(record.workflow);
+  const data = {
+    run_id: record.run_id,
+    trigger: record.trigger,
+    definition_hash: record.definition_hash,
+    started_at: record.started_at,
+    finished_at: record.finished_at,
+    steps: stepSummary(record.steps),
+  };
+  return { id: runResId(record.run_id), init: { title: `${record.workflow} run`, state: record.status, ...(parent ? { parent } : {}), data } };
 }
 
+/** One row per run, written with its ledger line: a create in its final state. It reads no Census fold (ISC-543). */
 function recordRunEnd(ledger: string, record: LedgerRecord): void {
   if (!runResEnabled(ledger)) return;
   guarded("end", () => {
-    const { res, genera } = resLib();
-    const id = runResId(record.run_id);
-    const parent = workflowResId(record.workflow);
-    const data = {
-      run_id: record.run_id,
-      trigger: record.trigger,
-      definition_hash: record.definition_hash,
-      started_at: record.started_at,
-      finished_at: record.finished_at,
-      steps: stepSummary(record.steps),
-    };
-    // Every ledger status is a run state in GENERA; a status added to one and not the other is a bug.
-    invariant(genera.canonicalState("run", record.status) === record.status, `run status ${record.status} is not a GENERA run state`);
-    const opts = { writer: RUN_RES_WRITER };
-    let known = res.recordFold().res[id];
-    if (!known) {
-      const created = res.create(id, { title: `${record.workflow} run`, state: record.status, ...(parent ? { parent } : {}), data }, opts);
-      if (created.ok || "spooled" in created) return created;
-      // A start row that was spooled lands when this append drains the spool, and wins; close that RES instead.
-      known = res.recordFold().res[id];
-      if (!known) return created;
-    }
-    // Set before move: a move to `dropped` retires the RES, and a retired RES takes no set.
-    if (!known.state || genera.bucketOf("run", known.state) !== "gone") {
-      const set = res.set(id, { data }, opts);
-      if (!set.ok && !("spooled" in set)) reportRes("end", set.refused);
-    }
-    if (known.state === record.status) return;
-    return res.move(id, record.status, opts);
+    const { id, init } = runResCreate(record);
+    return resLib().res.create(id, init, { writer: RUN_RES_WRITER });
   });
 }
 

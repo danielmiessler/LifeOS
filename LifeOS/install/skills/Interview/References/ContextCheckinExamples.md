@@ -5,11 +5,11 @@ Worked openings and a per-entry walk for `Intents/ContextCheckin.md`, showing th
 ## Opening on a system with stale system prompt
 
 ```
-read freshness ⇒ lifeos_system_prompt 112d/90d (most stale across both surfaces)
-Read LIFEOS/LIFEOS_SYSTEM_PROMPT.md fully
+read freshness ⇒ constitution 112d/90d (most stale across both surfaces)
+Read LIFEOS/CONSTITUTION.md fully
 ```
 
-> "I read your context. **LIFEOS_SYSTEM_PROMPT** hasn't been touched in **112d** (threshold 90d). The Hard Prohibitions section says: *'Never self-rate responses or add unsolicited ratings. Never modify working features unprompted. Analysis means read-only…'* Still want all three of those, or has anything changed in how you want me to operate?"
+> "I read your context. **CONSTITUTION** hasn't been touched in **112d** (threshold 90d). The Hard Prohibitions section says: *'Use metric units in reports. Ask before renaming a shared folder. File meeting notes under the event title.'* Still want all three of those, or has anything changed in how you want me to operate?"
 
 ## Opening when everything is fresh except an audit finding
 

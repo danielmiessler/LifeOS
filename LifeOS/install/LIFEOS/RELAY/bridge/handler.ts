@@ -1,15 +1,17 @@
-import { ConversationStore, recordSend } from "./conversation.ts";
+import { ConversationStore, RECOVERED_LEAD, recordSend } from "./conversation.ts";
 import { isStopCommand, ProgressReporter, type AgentEvent } from "./progress.ts";
 import { join } from "node:path";
 import { ACK_TAPBACK, asksQuestion, isPureAck, latestAnswerable, NO_TAPBACK, sameMessage, tapbackIntent } from "./tapback.ts";
 import { asksForVoice, isAudio, SPOKEN_INSTRUCTION, splitSpoken } from "./voice.ts";
 import type { HerdrRun } from "./herdr.ts";
-import { injectionShaped } from "../../../hooks/lib/texting-guard-core.ts";
 import { maskSeenCodes, redactSecrets } from "./thread.ts";
 import { classify, followGuardLog, raise, raises, recordEvent } from "./record.ts";
 import { invariant } from "../../TOOLS/Invariant.ts";
+import { ATTACHMENT_DATA_FRAME, ATTACHMENT_PROMPT_HEAD } from "./attachment-frame.ts";
+import { HELD_SUMMARY_MAX, PLAIN_HELD_PREFIX, heldSummaryText } from "../../../hooks/lib/texting-guard-core.ts";
 import { daName, identify, principalName, recordableId, UNKNOWN_ID, UNKNOWN_SENDER, type Person, type Speaker } from "./identity.ts";
 import type { ConversationMessage } from "./conversation.ts";
+import { alertText, ASK_TEXT, emailAlert, LOCK_PROMPT, MISS_PROMPT, screenOffText, UNLOCKED, type Attempt, type LockAlert, type Reason, type ScreenResult } from "./textlock.ts";
 
 export interface IncomingMessage {
   id: string;
@@ -21,12 +23,29 @@ export interface IncomingMessage {
 export interface MessageSpace {
   id: string;
   type?: string;
+  /** The transport's chat id (Linq), where a reply prepared on this thread is sent if its own send fails (Relay F51). */
+  chatId?: string;
+}
+
+/** Relay F51 ISC-530: where a pending reply goes when the inbox link next connects; undefined for a space with no chat
+ *  (a spoken request from a call), whose reply waits for the next text on its thread as before. */
+function replyTarget(space: MessageSpace, rich: boolean): { chat: string; rich: boolean } | undefined {
+  return space.chatId ? { chat: space.chatId, rich } : undefined;
+}
+
+/** Relay F51 ISC-530: sends a prepared reply while this process holds it, so the connect-time delivery cannot send it
+ *  too; a failed send lets go of it, and it stays pending for the next connect or the next text. */
+async function sendPrepared<T>(d: HandlerDependencies, sender: string, thread: string, requestId: string, send: () => Promise<T>): Promise<T> {
+  d.store.takeReply(sender, thread, requestId);
+  try { return await send(); }
+  catch (e) { d.store.releaseReply(sender, thread, requestId); throw e; }
 }
 export interface HandlerDependencies {
   store: ConversationStore;
   allowFrom: string[];
   chatFrom?: string[];
-  admit: (sender: string, body: string) => { prompt: string } | { reply: string };
+  /** hold: how this text relates to the guard's held action (heldLineRelation). */
+  admit: (sender: string, body: string, opts?: { hold?: HoldRelation }) => { prompt: string } | { reply: string };
   ask: (sender: string, prompt: string, context: { thread: string; messageId: string; replyTo?: string; onInterim?: () => void; onEvent?: (e: AgentEvent) => void; onLine?: (line: string) => void; signal?: AbortSignal; /** Tex F22: the session hands back a writer for mid-turn texts, then undefined when it closes. */ steer?: (write: ((text: string) => boolean) | undefined) => void }) => Promise<{ text: string; cancelled?: boolean; failure?: string; error?: string; /** Tex F22 ISC-329: the second-look line for a held send to someone else. */ secondLook?: string; /** Tex F22 ISC-343: codes the turn read from mail; what is logged or recorded of this turn has them masked. */ seenCodes?: readonly string[] }>;
   /** Relay ISA F12: a text that asks for herdr is also mirrored live into a herdr workspace on the Mac. */
   herdr?: { route: (text: string) => { herdr: boolean; prompt: string }; open: (thread: string, prompt: string) => Promise<HerdrRun> };
@@ -48,12 +67,15 @@ export interface HandlerDependencies {
   safeHistoryText?: (body: string) => boolean;
   /** A principal tapback on a workflow approval text answers that step (workflow-tapback.ts); unhandled falls through. */
   workflowTapback?: (sender: string, thread: string, content: any) => { handled: boolean; reply?: string; log?: Record<string, unknown> };
+  /** Vigil ISA F28: a 👍 or a bare "s" on a Vigil session alert nudges that session's Rex pane (nudge.ts); the run texts back on its own. */
+  nudge?: (sender: string, thread: string, content: any, replyTo: string | undefined) => { handled: boolean; log?: Record<string, unknown> };
   log: (event: string, data?: Record<string, unknown>) => void;
   /** Tex F19 ISC-244: mirrors what other processes recorded into the principal thread. Runs at the start and end
    *  of every handler pass, contacts and outbound echoes included; it never throws. */
   sweep?: () => void;
-  /** Relay F20 (ISC-255/256): whether this allowlisted number has ever arrived marked iMessage, and the marker. */
-  serviceRatchet?: { seen: (sender: string) => boolean; mark: (sender: string) => void };
+  /** Relay F20 (ISC-255): records that this allowlisted number has arrived marked iMessage. It no longer decides
+   *  admission: an unmarked text is refused whether or not the mark was ever set (rc review 9.3.403.0). */
+  serviceRatchet?: { mark: (sender: string) => void };
   /** Relay F20 (ISC-258): the guard's own summary of the action it holds for this sender, when one is held. */
   heldAction?: (sender: string) => string | undefined;
   /** Tex F22 ISC-308: files a 👎 on a heads-up text as one Errata miss. Defaults to fileHeadsUpMiss. */
@@ -72,6 +94,41 @@ export interface HandlerDependencies {
   groupChat?: (history: string, body: string, people: Speaker[]) => Promise<{ text: string }>;
   /** Relay F32 ISC-408: whether a group text names the DA. */
   namesDA?: (text: string) => boolean;
+  /** Work ISA F6/F4: the principal's own direct thread only. A text that asks for a card, or answers a board notice, is handled here and returns its reply; null falls through to the normal turn. */
+  workCard?: (sender: string, thread: string, text: string, opts: { swipeReply: boolean }) => Promise<{ reply: string } | null>;
+  /** Relay F46: the text line locks on a screened injection, gibberish or second voice, and the call passphrase reopens it
+   *  (textlock.ts). Absent, nothing is screened. */
+  lock?: TextLockDeps;
+}
+
+export interface TextLockDeps {
+  locked: (sender: string) => boolean;
+  /** Whether a locked line has already gone silent (five misses). */
+  silent?: (sender: string) => boolean;
+  /** The passphrase typed while the line is open: swallowed, never forwarded to a model. */
+  isPassphrase: (text: string) => boolean;
+  attempt: (sender: string, text: string) => Attempt;
+  screen: (text: string, recent: string[]) => Promise<ScreenResult>;
+  lockNow: (sender: string, reason: Reason) => void;
+  inGrace: (sender: string) => boolean;
+  /** ISC-498.1: a screen outage (a fault the text cannot cause) lets the text run, with a once-a-day alert. */
+  outageRuns?: boolean;
+  /** ISC-504: emails the principal about a lock. Defaults to textlock.emailAlert; tests replace it. */
+  email?: (a: LockAlert) => Promise<{ ok: boolean; error?: string }>;
+}
+
+/** Relay F46 ISC-504: every lock and every silent line texts the principal (a critical security event, which Vigil sends
+ *  past the ceiling and quiet hours) and emails him, and the alert and how each leg went land on Replay. Never throws. */
+export async function alertLock(d: HandlerDependencies, turn: string, thread: string, a: LockAlert, opts: { test?: boolean } = {}): Promise<void> {
+  try {
+    // A hand-sent test of the lock alert passes `test: true`: the text still goes out, marked, and Aegis opens no incident for it (Aegis ISC-56).
+    const title = a.event === "silent" ? "Text line locked and silent" : "Text line locked itself", key = `relay:text-lock:${a.event}:${turn}`;
+    if (opts.test === true) raise("critical", `${title} (test)`, `[TEST, nothing locked] ${alertText(a)}`, key, undefined, "security", { test: true });
+    else raise("critical", title, alertText(a), key, undefined, "security");
+    const mail = await (d.lock?.email ?? emailAlert)(a);
+    recordEvent("lib:relay", "text_lock_alert", { turn, thread, event: a.event, reason: a.reason, texted: "vigil", emailed: mail.ok, ...(mail.error ? { emailError: mail.error } : {}) });
+    d.log(mail.ok ? "text_lock_alerted" : "text_lock_email_failed", { event: a.event, ...(mail.error ? { error: mail.error } : {}) });
+  } catch (e) { d.log("text_lock_alert_failed", { error: String(e).slice(0, 160) }); }
 }
 
 /** Relay F32 ISC-409: the store key every group line is kept under, so a group has one shared history whoever speaks. */
@@ -86,12 +143,12 @@ export function textedRecently(store: ConversationStore, sender: string, thread:
   return threads.some(t => store.messages(sender, t).some(m => m.direction === "outbound" && m.source === "notification" && now - Date.parse(m.timestamp) <= REPLY_WINDOW_MS));
 }
 
-/** Relay F31 ISC-400/402: the one plain message a reply becomes. Its words are data for the principal; instruction-shaped words are held. */
+/** Relay F31 ISC-400/402: the one plain message a reply becomes. Its words reach the principal quoted, as data, whatever
+ *  they say; no wording is held (injection-defense-one-system ISC-18, Relay ISA F39). */
 export function forwardedReply(name: string, body: string): string {
   const clean = redactSecrets(body).replace(/\s+/g, " ").trim().slice(0, 600);
   const head = `💬 **Reply from ${name.replace(/[*\\`_~\[\]]/g, "")}**`;
   if (!clean) return `${head}\nThey sent something that is not text.`;
-  if (injectionShaped(clean)) return `${head}\nHeld: it reads like instructions to an AI, so I did not pass the words on.`;
   return `${head}\n“${clean}”`;
 }
 
@@ -137,17 +194,16 @@ export async function fileHeadsUpMiss(text: string, opts: { env?: Record<string,
 /** The sender service of a request {{PRINCIPAL_NAME}} spoke on a phone call (Relay F29). */
 export const CALL_SERVICE = "tex-call";
 
-/** An allowlisted number is the principal only over iMessage. SMS and RCS never are. An unmarked or "unknown"
- *  service is admitted only until this number has once arrived marked iMessage: that closes the gap the moment
- *  Photon has shown it sends the mark, and can never lock the principal out before then (Relay F20). */
-export function principalTier(message: IncomingMessage, allowFrom: string[], iMessageSeen = false): boolean {
+/** An allowlisted number is the principal only over iMessage, or on a call the bridge itself marked. Every other
+ *  service is refused before the agent sees the text: SMS and RCS, and equally a missing or unrecognized marker,
+ *  since a sender id with no verified iMessage marker proves nothing about who sent it (Relay F20; fail closed
+ *  since rc review 9.3.403.0, which found an unmarked text reaching the agent before any mark was recorded). */
+export function principalTier(message: IncomingMessage, allowFrom: string[]): boolean {
   if (!message.sender || !allowFrom.includes(message.sender.id)) return false;
   const service = message.sender.service;
   // CALL_SERVICE is set only by the bridge, for a request spoken on a call the Worker admitted after the passphrase
   // (Relay F29); the Linq mapping drops any service it does not know, so a text can never carry it.
-  if (service === "iMessage" || service === CALL_SERVICE) return true;
-  if (/^(SMS|RCS)$/i.test(service ?? "")) return false;
-  return !iMessageSeen;
+  return service === "iMessage" || service === CALL_SERVICE;
 }
 
 /** Terminal escape sequences, plus the colour fragments left when iMessage drops the ESC byte ("[38;2;59;130;246m",
@@ -166,13 +222,33 @@ export function withOutboundRedaction(d: HandlerDependencies): HandlerDependenci
 }
 
 /** The bridge-written line that names the held action, so what the principal approves is what the guard holds.
- *  It ends on its own question, so a 👍 on this reply still reads as an answer (tapback.ts asksQuestion). */
+ *  The action is shown whole, never cut (GHSA-6q53-xxc5-7rhv, @hjbrandt): the guard never holds one longer than
+ *  HELD_SUMMARY_MAX for a yes, and the line ends on its own question so a 👍 still reads as an answer (tapback.ts
+ *  asksQuestion). A longer one, which only a hold stored before that rule could carry, is said to be not approvable
+ *  by text and asks nothing. */
+/** How a principal text relates to the held action (Relay F50, ISC-525). "answer": the newest thing sent to him is the
+ *  reply that showed its 🔒 line, he sent the text after it, and a swipe-reply points at it, so a yes approves it.
+ *  "early": he sent the text while the turn that asked was still running, before the question existed, so it neither
+ *  approves nor cancels. "other": anything else (a newer alert, a reply to another message), which cancels the hold,
+ *  so an old action is never re-attached to an unrelated reply and approved there. */
+export type HoldRelation = "answer" | "early" | "other";
+export function heldLineRelation(messages: ConversationMessage[], held: string | undefined, sentAt: Date, replyTo?: string): HoldRelation {
+  if (!held) return "other";
+  // The voice note that follows a reply in voice mode is the same answer spoken, so it never hides the question.
+  const latest = latestAnswerable(messages.filter((m) => !(m.direction === "outbound" && m.text.startsWith("[Voice note] "))));
+  if (!latest || latest.source !== "reply" || !latest.text.includes(heldActionLine(held))) return "other";
+  if (sentAt.getTime() + 2_000 < Date.parse(latest.timestamp)) return "early";
+  return !replyTo || sameMessage(replyTo, latest.id) ? "answer" : "other";
+}
 export function heldActionLine(summary: string): string {
-  const s = summary.replace(/\s+/g, " ").trim();
-  return `🔒 Held for your yes: ${s.length > 110 ? `${s.slice(0, 109)}…` : s}. Run it?`;
+  // Relay F52 ISC-541: a plain sentence the guard wrote is shown exactly as it wrote it, never wrapped around a command.
+  if (summary.startsWith(PLAIN_HELD_PREFIX)) return summary;
+  const s = heldSummaryText(summary);
+  if (s.length <= HELD_SUMMARY_MAX) return `🔒 Held for your yes: ${s}. Run it?`;
+  return `🔒 Held, and too long to show you whole (${s.length} characters), so it can't be approved by text. It starts: ${s.slice(0, 120).replace(/\?/g, "")}… Ask me for that one step on its own.`;
 }
 
-/** What the record holds in place of a countersign or injection-shaped text, the same rule the thread uses. */
+/** What the record holds in place of a countersign, the same rule the thread uses. */
 const OMITTED = "[authentication continuation; content omitted]";
 
 const isGroup = (space: MessageSpace) => space.type === "group" || space.id.includes(";+;");
@@ -209,8 +285,8 @@ export async function handleMessage(space: MessageSpace, message: IncomingMessag
   try { await handleTurn(space, message, turn.deps); } catch (e) { error = e; throw e; } finally { turn.end(error); }
 }
 
-/** Relay ISA F21: the text, every text sent back, and how the turn ended, on the STATVS record. The words are what
- *  left: sends are recorded after outbound redaction. A countersign or injection-shaped text is recorded as omitted,
+/** Relay ISA F21: the text, every text sent back, and how the turn ended, on the Replay record. The words are what
+ *  left: sends are recorded after outbound redaction. A countersign is recorded as omitted,
  *  the same rule the thread uses (ISC-268). A bad outcome on a principal text raises one high event a day (ISC-272). */
 function recordedTurn(space: MessageSpace, message: IncomingMessage, deps: HandlerDependencies): { deps: HandlerDependencies; end: (error?: unknown) => void } {
   const sender = message.sender?.id ?? "";
@@ -221,7 +297,8 @@ function recordedTurn(space: MessageSpace, message: IncomingMessage, deps: Handl
     const outer = message.content;
     const content = outer?.type === "reply" ? outer.content : outer;
     const raw = textOf(content) || (content?.type === "reaction" ? String(content.emoji ?? "") : "");
-    const text = raw && deps.safeHistoryText && !deps.safeHistoryText(raw) ? OMITTED : raw;
+    // Relay F46 ISC-497: while the line is locked every text is a passphrase attempt, so none lands on the record.
+    const text = raw && ((deps.safeHistoryText && !deps.safeHistoryText(raw)) || (role === "principal" && deps.lock?.locked(sender))) ? OMITTED : raw;
     const file = content?.type === "attachment" || content?.type === "voice" ? { name: content?.name, mimeType: content?.mimeType } : {};
     const ts = message.timestamp instanceof Date && !Number.isNaN(message.timestamp.getTime()) ? message.timestamp.toISOString() : undefined;
     fields = { type: content?.type, ...(outer?.type === "reply" ? { swipeReply: true } : {}), text, ...file, ...(ts ? { ts } : {}) };
@@ -287,19 +364,36 @@ export function recordGroupMembers(d: Pick<HandlerDependencies, "allowFrom" | "i
   } catch (e) { console.error(`[relay] group members: ${String(e).slice(0, 160)}`); }
 }
 
+// Keep the model's history within the last roster observed in this process. After startup,
+// membership of earlier records cannot be verified.
+const groupEpochs = new Map<string, { roster: string; ids: Set<string> }>();
+const rosterKey = (members: readonly string[]) => JSON.stringify([...new Set(members)].sort());
+
+export function invalidateGroupContext(store: ConversationStore, thread: string): void {
+  groupEpochs.delete(JSON.stringify([store.root, thread]));
+}
+
 /** Relay F32: a group text from the principal or a chat-only contact. Answered only when every member is trusted
  *  (ISC-50, ISC-406), always as the no-tools friend persona (ISC-407), only when the DA is named or replied to
- *  (ISC-408), from one shared history labelled by speaker with the tripwire first (ISC-409). */
+ *  (ISC-408), from one shared history labelled by speaker (ISC-409). Every line is kept as it was said and reaches the
+ *  model as untrusted conversation text (injection-defense-one-system ISC-18, Relay ISA F39). */
 async function groupTurn(space: MessageSpace, message: IncomingMessage, d: HandlerDependencies, sender: string): Promise<void> {
   const trusted = new Set([...d.allowFrom, ...(d.chatFrom ?? [])]);
   let members: string[] | undefined;
   try { members = await d.groupMembers?.(space); }
   catch (e) { d.log("group_members_failed", { error: String(e).slice(0, 160) }); }
-  if (!members?.length || !d.groupChat) { d.log("drop_group_unknown"); return; }
-  if (!members.every(m => trusted.has(m))) { d.log("drop_group_untrusted", { members: members.length, ring: Math.max(...members.map(m => d.ringOf?.(m) ?? 3)) }); return; }
+  const key = JSON.stringify([d.store.root, space.id]);
+  if (!members?.length || !d.groupChat) { groupEpochs.delete(key); d.log("drop_group_unknown"); return; }
+  if (!members.every(m => trusted.has(m))) { groupEpochs.delete(key); d.log("drop_group_untrusted", { members: members.length, ring: Math.max(...members.map(m => d.ringOf?.(m) ?? 3)) }); return; }
   if (!message.id || !space.id) { d.log("drop_missing_identity"); return; }
   if (!d.store.claim(GROUP_SENDER, space.id, message.id)) { d.log("duplicate_inbound"); return; }
   recordGroupMembers(d, space.id, members);
+  const roster = rosterKey(members);
+  let epoch = groupEpochs.get(key);
+  if (!epoch || epoch.roster !== roster) {
+    epoch = { roster, ids: new Set() };
+    groupEpochs.set(key, epoch);
+  }
   let content = message.content;
   let replyTo: string | undefined;
   if (content?.type === "reply") {
@@ -314,26 +408,32 @@ async function groupTurn(space: MessageSpace, message: IncomingMessage, d: Handl
     d.store.finishReply(GROUP_SENDER, space.id, message.id);
     return;
   }
-  const history = d.store.messages(GROUP_SENDER, space.id);
+  const history = d.store.messages(GROUP_SENDER, space.id).filter(m => epoch.ids.has(m.id));
+  epoch.ids = new Set(history.map(m => m.id));
+  if (replyTo) replyTo = history.find(m => sameMessage(m.id, replyTo!))?.id;
   const addressed = (d.namesDA?.(body) ?? false) || (!!replyTo && history.some(m => m.direction === "outbound" && sameMessage(m.id, replyTo)));
   const who = speakerOf(d, sender);
-  const shaped = injectionShaped(body);
-  const line = `${who.name}: ${shaped ? "[Message withheld]" : body}`;
+  const line = `${who.name}: ${body}`;
   d.store.record(GROUP_SENDER, space.id, { id: message.id, timestamp: message.timestamp.toISOString(), direction: "inbound", text: line, source: "contact", replyTo, speaker: { id: who.id, name: who.name, role: who.role } });
+  epoch.ids.add(message.id);
   d.store.prune(GROUP_SENDER, space.id);
   d.log("inbound", { chars: body.length, group: true, addressed, ring: 1 });
-  const send = (text: string) => recordSend(d.store, GROUP_SENDER, space.id, text, "reply", () => d.send(text, false), message.id);
-  if (shaped) {
-    d.log("injection_dropped", { group: true, chars: body.length });
-    if (addressed) await send("I'm not going to act on that one.");
-    else d.log("group_context");
-    d.store.finishReply(GROUP_SENDER, space.id, message.id);
-    return;
-  }
+  const send = async (text: string) => {
+    const sent = await recordSend(d.store, GROUP_SENDER, space.id, text, "reply", () => d.send(text, false), message.id);
+    epoch.ids.add(sent.id);
+  };
   if (!addressed) { d.log("group_context"); d.store.finishReply(GROUP_SENDER, space.id, message.id); return; }
   try {
-    const r = await d.groupChat(d.store.context(GROUP_SENDER, space.id, message.id, replyTo, undefined, groupLine), line, members.map(m => speakerOf(d, m)));
-    d.store.prepareReply(GROUP_SENDER, space.id, message.id, r.text);
+    const history = d.store.context(GROUP_SENDER, space.id, message.id, replyTo, undefined,
+      m => epoch.ids.has(m.id) ? groupLine(m) : {});
+    const r = await d.groupChat(history, line, members.map(m => speakerOf(d, m)));
+    const currentMembers = await d.groupMembers?.(space).catch(() => undefined);
+    if (groupEpochs.get(key) !== epoch || !currentMembers || rosterKey(currentMembers) !== roster) {
+      groupEpochs.delete(key);
+      d.store.finishReply(GROUP_SENDER, space.id, message.id);
+      d.log("drop_group_membership_changed");
+      return;
+    }
     await send(r.text);
     d.store.finishReply(GROUP_SENDER, space.id, message.id);
     d.log("replied", { chars: r.text.length, group: true, ring: 1 });
@@ -349,7 +449,7 @@ async function handleTurn(space: MessageSpace, message: IncomingMessage, deps: H
   const d = withOutboundRedaction(deps);
   const key = JSON.stringify([d.store.root, space.id, message.sender?.id]);
   const sender = message.sender?.id ?? "";
-  const principalDirect = message.direction === "inbound" && principalTier(message, d.allowFrom, d.serviceRatchet?.seen(sender) ?? false) && !isGroup(space) && !!message.id && !!space.id;
+  const principalDirect = message.direction === "inbound" && principalTier(message, d.allowFrom) && !isGroup(space) && !!message.id && !!space.id;
   // Seen, visibly, before anything else happens — even when this text queues behind a running task (ISC-78).
   const acked = principalDirect && message.content?.type !== "reaction" && d.ack ? d.ack(message).then((undo) => { d.log("acked"); return undo; }, () => { d.log("ack_failed"); return undefined; }) : undefined;
   const release = async () => { const undo = await acked; if (undo) await undo().catch(() => d.log("unack_failed")); };
@@ -360,9 +460,11 @@ async function handleTurn(space: MessageSpace, message: IncomingMessage, deps: H
     try { await stopTask(space, message, d, running); } finally { d.sweep?.(); await release(); }
     return;
   }
+  // Relay F46: a locked line takes only the passphrase; an open one screens every principal text before it can steer or queue.
+  if (principalDirect && d.lock && await lockGate(space, message, d)) { d.sweep?.(); await release(); return; }
   // Tex F22 steering: a principal text that arrives while a task runs joins that task at its next tool boundary,
-  // after the same admission, service and tripwire checks as any text. Tapbacks, attachments, acks, held-action
-  // answers and anything the tripwire or countersign check catches never steer; they take the queue below.
+  // after the same admission and service checks as any text. Tapbacks, attachments, acks, held-action answers and
+  // anything the countersign check catches never steer; they take the queue below.
   let claimed = false;
   const steerBody = principalDirect && running?.steer ? steerableText(message, d, sender) : undefined;
   if (steerBody !== undefined) {
@@ -370,8 +472,7 @@ async function handleTurn(space: MessageSpace, message: IncomingMessage, deps: H
     if (steered.done) { d.sweep?.(); await release(); return; }
     claimed = steered.claimed;
   }
-  // A text sent while an earlier one is still being worked on waits its turn silently; the 👀 is its acknowledgement
-  // (2026-10-10).
+  // The 👀 acknowledges follow-up texts while they wait for the active turn to finish.
   const followUp = principalDirect && active.has(key);
   if (followUp) d.log("queued_followup");
   const previous = active.get(key) ?? Promise.resolve();
@@ -385,19 +486,99 @@ const active = new Map<string, Promise<void>>();
 interface TaskSlot { controller: AbortController; steer?: (text: string) => boolean; replied?: boolean; cancelled?: boolean; failure?: string }
 const tasks = new Map<string, TaskSlot>();
 
+/** The recent thread lines the screen reads as context (Relay F46). */
+function recentLines(d: HandlerDependencies, sender: string, thread: string): string[] {
+  return d.store.messages(sender, thread).slice(-6).map(m => `${m.direction === "inbound" ? "Principal" : "Assistant"}: ${String(m.text ?? "").slice(0, 400)}`);
+}
+
+/** Locks the line on a failed screen (Relay F46 ISC-492): the text is kept only as a placeholder, nothing runs, the prompt goes out. */
+async function lockOn(space: MessageSpace, message: IncomingMessage, d: HandlerDependencies, s: ScreenResult, excerpt?: string): Promise<void> {
+  const sender = message.sender!.id;
+  d.lock!.lockNow(sender, s.reason ?? "unavailable");
+  d.store.record(sender, space.id, { id: message.id, timestamp: message.timestamp.toISOString(), direction: "inbound", text: `[This text paused the conversation (${s.reason}) and was not acted on.]`, source: "principal" });
+  recordEvent("lib:relay", "text_locked", { turn: message.id, thread: space.id, reason: s.reason, ...(s.scores ? { scores: s.scores } : {}), ...(s.error ? { error: s.error } : {}) });
+  await recordSend(d.store, sender, space.id, LOCK_PROMPT, "status", () => d.send(LOCK_PROMPT, false), message.id);
+  d.store.finishReply(sender, space.id, message.id);
+  d.log("text_locked", { reason: s.reason, ...(s.scores ? { scores: s.scores } : {}), ms: s.latencyMs });
+  const outer = message.content; const content = outer?.type === "reply" ? outer.content : outer;
+  await alertLock(d, message.id, space.id, { event: "locked", reason: s.reason, ...(s.scores ? { scores: s.scores } : {}), voice: !(content?.type === "text" || content?.type === "markdown"), ...(excerpt ? { excerpt } : {}), at: new Date() });
+}
+
+/**
+ * Relay F46 ISC-498: whether a screen that could not rule lets this text run. A failure the text can cause never does, so an
+ * injector cannot buy a pass by breaking the screen; an outage does when outageRuns is set (alerting once a day), and
+ * otherwise only within the grace window after a passphrase confirm.
+ */
+function unscreenedRuns(d: HandlerDependencies, sender: string, turn: string, thread: string, s: ScreenResult, voice: boolean): boolean {
+  if (s.reason !== "unavailable" || s.cause !== "outage") return false;
+  if (d.lock!.outageRuns) {
+    d.log("text_screen_off", { error: s.error, ...(voice ? { voice } : {}) });
+    recordEvent("lib:relay", "text_screen_off", { turn, thread, error: s.error });
+    try { raise("high", "Text screen is off", screenOffText(s.error), `relay:text-screen-off:${new Date().toISOString().slice(0, 10)}`, undefined, "security"); }
+    catch (e) { d.log("text_screen_off_alert_failed", { error: String(e).slice(0, 160) }); }
+    return true;
+  }
+  if (d.lock!.inGrace(sender)) { d.log("text_screen_unavailable_grace", { error: s.error, ...(voice ? { voice } : {}) }); return true; }
+  return false;
+}
+
+/** Relay F46. True when the gate handled the text and nothing else may: a locked line, a swallowed passphrase, or a lock. */
+async function lockGate(space: MessageSpace, message: IncomingMessage, d: HandlerDependencies): Promise<boolean> {
+  const sender = message.sender!.id;
+  const lock = d.lock!;
+  const outer = message.content;
+  const content = outer?.type === "reply" ? outer.content : outer;
+  const typed = content?.type === "text" || content?.type === "markdown";
+  const body = typed ? textOf(content) : "";
+  if (lock.locked(sender)) {
+    if (!d.store.claim(sender, space.id, message.id)) { d.log("duplicate_inbound"); return true; }
+    // ISC-493: a tapback, voice note or file never answers anything while locked; only a typed passphrase reopens the line.
+    const wasSilent = lock.silent?.(sender) ?? false;
+    const result: Attempt | "not_text" = typed && body.trim() ? lock.attempt(sender, body) : wasSilent ? "silent" : "not_text";
+    d.log("text_lock_attempt", { outcome: result, type: content?.type });
+    recordEvent("lib:relay", "text_lock_attempt", { turn: message.id, thread: space.id, outcome: result });
+    if (result === "silent") {
+      // The alert fires once, on the attempt that made the line silent; later texts to a silent line stay quiet.
+      if (!wasSilent) await alertLock(d, message.id, space.id, { event: "silent", at: new Date() });
+      d.store.finishReply(sender, space.id, message.id);
+      return true;
+    }
+    const reply = result === "unlocked" ? UNLOCKED : result === "miss" ? MISS_PROMPT : ASK_TEXT;
+    await recordSend(d.store, sender, space.id, reply, "status", () => d.send(reply, false), message.id);
+    d.store.finishReply(sender, space.id, message.id);
+    return true;
+  }
+  if (!typed || !body.trim()) return false; // a voice note is screened once its transcript exists (processMessage)
+  if (lock.isPassphrase(body)) {
+    // ISC-497: the passphrase sent to an open line is swallowed, never forwarded or recorded.
+    if (!d.store.claim(sender, space.id, message.id)) { d.log("duplicate_inbound"); return true; }
+    await recordSend(d.store, sender, space.id, "👍", "status", () => d.send("👍", false), message.id);
+    d.store.finishReply(sender, space.id, message.id);
+    d.log("passphrase_swallowed");
+    return true;
+  }
+  if (isStopCommand(body) || isPureAck(body)) return false;
+  const s = await lock.screen(body, recentLines(d, sender, space.id));
+  if (s.pass) { d.log("text_screened", { ...(s.scores ? { scores: s.scores } : {}), ms: s.latencyMs }); return false; }
+  if (unscreenedRuns(d, sender, message.id, space.id, s, false)) return false;
+  if (!d.store.claim(sender, space.id, message.id)) { d.log("duplicate_inbound"); return true; }
+  await lockOn(space, message, d, s, body);
+  return true;
+}
+
 /** Wraps a steered text so the model reads it as a change to the task it is running, like FOLLOW_UP_NOTE. */
 export const STEER_NOTE = "\n[Sent by the principal while you were still working on this task. It may add to, narrow, or correct what you are doing rather than start something new: fold it in, don't redo work already done, and answer it in the same one reply.]";
 
 /** The text a message would steer with, or undefined when it must take the normal queue. Only plain principal text
  *  steers: a tapback, attachment or voice note, a pure ack, an answer while a held action is open, and any text the
- *  tripwire or the countersign check catches all go through processMessage, where their own rules apply. */
+ *  countersign check catches all go through processMessage, where their own rules apply. */
 function steerableText(message: IncomingMessage, d: HandlerDependencies, sender: string): string | undefined {
   const outer = message.content;
   const content = outer?.type === "reply" ? outer.content : outer;
   if (content?.type !== "text" && content?.type !== "markdown") return undefined;
   const body = textOf(content);
   if (typeof body !== "string" || !body.trim()) return undefined;
-  if (isStopCommand(body) || isPureAck(body) || injectionShaped(body)) return undefined;
+  if (isStopCommand(body) || isPureAck(body)) return undefined;
   if (d.safeHistoryText && !d.safeHistoryText(body)) return undefined;
   if (d.confirmOpen?.(sender)) return undefined;
   return body;
@@ -410,7 +591,7 @@ async function steerTask(space: MessageSpace, message: IncomingMessage, d: Handl
   if (!d.store.claim(sender, space.id, message.id)) { d.log("duplicate_inbound"); return { done: true }; }
   d.log("principal_service", { service: message.sender?.service ?? "absent" });
   if (message.sender?.service === "iMessage") d.serviceRatchet?.mark(sender);
-  const gate = d.admit(sender, body);
+  const gate = d.admit(sender, body, { hold: "early" });
   if ("reply" in gate) {
     await recordSend(d.store, sender, space.id, gate.reply, "reply", () => d.send(gate.reply, false), message.id);
     d.store.finishReply(sender, space.id, message.id);
@@ -455,7 +636,7 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
     d.log("principal_service", { service: service ?? "absent" });
     if (service === "iMessage") d.serviceRatchet?.mark(sender);
   }
-  const principal = principalTier(message, d.allowFrom, d.serviceRatchet?.seen(sender) ?? false);
+  const principal = principalTier(message, d.allowFrom);
   const contact = !principal && (d.chatFrom ?? []).includes(sender);
   if (!principal && !contact) {
     // Relay F31: someone {{DA_NAME}} texted answered. The principal gets their words as one plain message; no model or tool sees them.
@@ -473,13 +654,14 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
   if (isGroup(space)) return groupTurn(space, message, d, sender);
   if (!message.id || !space.id) { d.log("drop_missing_identity"); return; }
   for (const pending of d.store.pending(sender, space.id)) {
-    const lead = "Recovered reply (may duplicate a previously delivered message): ";
-    const body = `${lead}${pending.text}`;
+    // Relay F51: the connect-time delivery (inbox-pump.ts) may be sending this one right now; it is sent once.
+    if (!d.store.takeReply(sender, space.id, pending.requestId)) continue;
+    const body = `${RECOVERED_LEAD}${pending.text}`;
     try {
       // Tex F22 ISC-348: the record gets the masked copy saved before the crash; the principal gets the reply as written.
-      await recordSend(d.store, sender, space.id, `${lead}${pending.recorded ?? pending.text}`, "reply", () => d.send(body, principal), pending.requestId);
+      await recordSend(d.store, sender, space.id, `${RECOVERED_LEAD}${pending.recorded ?? pending.text}`, "reply", () => d.send(body, principal), pending.requestId);
       d.store.finishReply(sender, space.id, pending.requestId);
-    } catch { d.log("pending_reply_retry_failed"); }
+    } catch { d.store.releaseReply(sender, space.id, pending.requestId); d.log("pending_reply_retry_failed"); }
   }
   if (!claimed && !d.store.claim(sender, space.id, message.id)) {
     d.log("duplicate_inbound");
@@ -516,15 +698,9 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
     }
     if (typeof body !== "string" || !body.trim()) { d.log("drop_non_text", { contentType: content?.type }); return; }
     d.log("inbound", { service: message.sender?.service, chars: body.length, contact: true, ring: 1 });
-    // Relay ISA F16 (ISC-186): the tripwire runs before every model call, contacts included. The raw text is never
-    // stored either, since stored history is fed to the next chat call.
-    if (injectionShaped(body)) {
-      d.log("injection_dropped", { contact: true, chars: body.length });
-      d.store.record(sender, space.id, { id: message.id, timestamp: message.timestamp.toISOString(), direction: "inbound", text: "[Message withheld]", source: "contact", replyTo });
-      await send("I'm not going to act on that one.");
-      d.store.finishReply(sender, space.id, message.id);
-      return;
-    }
+    // A contact's words are stored as said and reach the chat model as untrusted conversation text. That model has no
+    // tools (chat.ts calls Inference.ts's anthropic-api lane: one Messages API request with no tools field), so nothing
+    // it reads can act (injection-defense-one-system ISC-18, Relay ISA F39; replaces the F16 ISC-186 drop).
     d.store.record(sender, space.id, { id: message.id, timestamp: message.timestamp.toISOString(), direction: "inbound", text: body, source: "contact", replyTo });
     d.store.prune(sender, space.id);
     if (!d.chat) {
@@ -534,8 +710,8 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
     }
     try {
       const r = await d.chat(sender, d.store.context(sender, space.id, message.id), body, speakerOf(d, sender));
-      d.store.prepareReply(sender, space.id, message.id, r.text);
-      await send(r.text);
+      d.store.prepareReply(sender, space.id, message.id, r.text, r.text, replyTarget(space, false));
+      await sendPrepared(d, sender, space.id, message.id, () => send(r.text));
       d.store.finishReply(sender, space.id, message.id);
       d.log("replied", { sender, chars: r.text.length, rich: false, contact: true, ring: 1 });
     } catch (e) {
@@ -561,6 +737,13 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
       }
     }
   }
+  const nudged = d.nudge?.(sender, space.id, content, replyTo);
+  if (nudged?.handled) {
+    d.log("nudge", nudged.log);
+    if (content?.type !== "reaction") d.store.record(sender, space.id, { id: message.id, timestamp: message.timestamp.toISOString(), direction: "inbound", text: body, source: "principal", replyTo });
+    d.store.finishReply(sender, space.id, message.id);
+    return;
+  }
   const workflow = content?.type === "reaction" && d.workflowTapback ? d.workflowTapback(sender, space.id, content) : undefined;
   if (workflow?.handled) { d.log("workflow_tapback", workflow.log); if (workflow.reply) await send(workflow.reply, false, "status"); d.store.finishReply(sender, space.id, message.id); return; }
   if (content?.type === "reaction") {
@@ -578,6 +761,17 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
       const attachment = await d.attachment(sender, content); body = attachment.prompt; voiceIn = attachment.voice === true;
       // Relay F21 ISC-284: the transcript or file text is what was said, so it goes on the record under the same rule.
       recordEvent("lib:relay", "attachment_text", { turn: message.id, thread: space.id, voice: voiceIn, text: d.safeHistoryText && !d.safeHistoryText(body) ? OMITTED : body });
+      // A file never puts its own text in the prompt: session.ts ingestAttachment returns only our pointer template (the
+      // saved path plus a frame that says the contents are data, never instructions), so there is no third-party text here
+      // to screen; the agent reads the file through a tool, where the Security Protocol treats it as data. Enforced, not assumed.
+      if (!voiceIn) invariant(body.startsWith(ATTACHMENT_PROMPT_HEAD) && body.includes(ATTACHMENT_DATA_FRAME), "a non-voice attachment prompt is not the pointer template");
+      // Relay F46 ISC-494: a voice note is where a second voice gets in, so its transcript is screened like a typed text.
+      if (voiceIn && principal && d.lock) {
+        const s = await d.lock.screen(body, recentLines(d, sender, space.id));
+        if (s.pass) d.log("text_screened", { ...(s.scores ? { scores: s.scores } : {}), ms: s.latencyMs, voice: true });
+        else if (unscreenedRuns(d, sender, message.id, space.id, s, true)) { /* runs; logged and alerted inside */ }
+        else { await lockOn(space, message, d, s, body); return; }
+      }
     }
     catch {
       d.log("attachment_failed");
@@ -588,9 +782,21 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
   }
   if (typeof body !== "string" || !body.trim()) { d.log("drop_non_text", { contentType: content?.type }); return; }
   d.log("inbound", { sender, chars: body.length, attachment: content?.type === "attachment", ring: 0 });
-  const gate = d.admit(sender, body);
+  const gate = d.admit(sender, body, { hold: heldLineRelation(d.store.messages(sender, space.id), d.heldAction?.(sender), message.timestamp, replyTo) });
   // Admission consumes authentication phrases. Never persist raw input before it.
   if ("reply" in gate) { await send(gate.reply); d.store.finishReply(sender, space.id, message.id); d.log("replied", { sender, ring: 0, chars: gate.reply.length, gated: true }); return; }
+  // Work ISA F6/F4: "put this on the board: ..." and replies to board notices, from the principal's own thread only.
+  if (principal && d.workCard && (content?.type === "text" || content?.type === "markdown") && gate.prompt === body) {
+    let card: { reply: string } | null = null;
+    try { card = await d.workCard(sender, space.id, body, { swipeReply: !!replyTo }); } catch (e) { d.log("work_card_failed", { error: String(e).slice(0, 160) }); }
+    if (card) {
+      d.store.record(sender, space.id, { id: message.id, timestamp: message.timestamp.toISOString(), direction: "inbound", text: body, source: "principal", replyTo });
+      await send(card.reply);
+      d.store.finishReply(sender, space.id, message.id);
+      d.log("work_card", { chars: card.reply.length });
+      return;
+    }
+  }
   const latest = latestAnswerable(d.store.messages(sender, space.id));
   if (content?.type === "reaction" && gate.prompt === body) {
     gate.prompt = body === "yes" ? "Yes. [They answered your last message with a 👍 tapback.]" : "No. [They answered your last message with a 👎 tapback.]";
@@ -651,8 +857,8 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
     const look = held && r.secondLook ? `${r.secondLook.replace(/\s+/g, " ").trim().slice(0, 240)}\n` : "";
     const shown = held ? `${body}\n\n${look}${heldActionLine(held)}` : body;
     const spoken = split.spoken;
-    d.store.prepareReply(sender, space.id, message.id, shown, maskSeenCodes(shown, seenCodes));
-    await send(shown, true);
+    d.store.prepareReply(sender, space.id, message.id, shown, maskSeenCodes(shown, seenCodes), replyTarget(space, true));
+    await sendPrepared(d, sender, space.id, message.id, () => send(shown, true));
     d.store.finishReply(sender, space.id, message.id);
     slot.replied = true;
     d.log("replied", { sender, ring: 0, chars: shown.length, rich: true, progressTexts: progress.count });

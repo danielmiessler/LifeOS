@@ -20,7 +20,12 @@ export function installVerb(argv: readonly string[], name: string, opts: { extra
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (verbs.has(a)) continue;
-    if (extra.has(a)) { i += 1; continue; } // its value
+    if (extra.has(a)) {
+      const value = args[i + 1];
+      if (!value?.trim() || value.startsWith("-")) bad.push(a + " (requires a value)");
+      else i += 1;
+      continue;
+    }
     bad.push(a);
   }
   if (bad.length) { console.error(`[${name}] unknown argument(s): ${bad.join(" ")}\n${usage()}`); process.exit(2); }

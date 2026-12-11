@@ -10,7 +10,7 @@ A TELOS life context file updated through a guided conversation, with an automat
 
 ## Ideal State
 
-- The update is in the right TELOS file, written by `bun ~/.claude/skills/Telos/Tools/UpdateTelos.ts` with three parameters: the exact file name, the content formatted for that file type (§ Output format), and a change description that accurately represents the change. When the target is a section of a section-structured TELOS.md (an ideal-state or current-state entry included), `--section` names that section so the entry sits under its heading.
+- The update is in the right TELOS file, written by `bun ~/.claude/skills/Telos/Tools/UpdateTelos.ts` with three parameters: the exact file name, the content formatted for that file type (§ Output format), and a change description that accurately represents the change. When the target is a section of a section-structured TELOS.md (an ideal-state or current-state entry included), `--section` names that section so the entry sits under its heading. A correction to an existing line passes `--replace "<the existing text>"` with the new line as the content: it swaps exactly one match (never inside an AUTOMATED region), writes nothing on zero or several matches, and logs a Content Replacement. The file is never edited by hand.
 - A timestamped backup of the file existed before it was modified, a hand-written entry was appended or inserted so existing content is preserved, updates.md logs the change with its description, and every timestamp is in the principal's timezone.
 - A refresh of TELOS.md's machine-owned AUTOMATED `current` or `ideal` region is written by the same tool with `--region current|ideal --body-file <file>`, the only sanctioned writer for those regions (§ Tool contract). Only the bytes between that region's markers change, every byte outside them and every `<!-- updated -->` marker stays as it was, and an unchanged body writes nothing.
 - Every Validation Rule held before the update executed: the target file and content were verified, the principal confirmed major changes, and the content makes sense for the file being modified.
@@ -41,7 +41,7 @@ The change description says what changed:
 
 ## Inputs
 
-TELOS is the principal's life framework stored in `~/.claude/LIFEOS/USER/TELOS/`. The valid file names are the taxonomy in SKILL.md § Data & Config, which the tool's `VALID_FILES` list matches; a valid file not yet present is created as a starter on first write. An install that keeps TELOS unified holds the categories as H2 sections of TELOS.md (Ideal State, Current State, Mission, Goals, Strategies, Wisdom, Wrong and so on), and its updates target TELOS.md with `--section`. `updates.md` is the change log and `Backups/` holds the timestamped backups.
+TELOS is the principal's life framework stored in `~/.claude/LIFEOS/USER/TELOS/`. The valid file names are the taxonomy in SKILL.md § Data & Config, which the tool's `VALID_FILES` list matches; a valid file not yet present is created as a starter on first write, except the split names that map to a TELOS.md section (MISSION, GOALS, PROBLEMS, STRATEGIES, PROJECTS, CHALLENGES, NARRATIVES, TRAUMAS, WRONG, MODELS, BELIEFS, FRAMES, WISDOM, PREDICTIONS, RISKS). An install that keeps TELOS unified holds the categories as H2 sections of TELOS.md (Ideal State, Current State, Mission, Goals, Strategies, Wisdom, Wrong and so on), and its updates target TELOS.md with `--section`. Those split names are aliases: with no split file present and a TELOS.md present, a write to `GOALS.md` lands in the TELOS.md GOALS section (a missing section is appended above the trailing footer), the tool never creates the split file, and a `--section` passed alongside is ignored. A split file that still exists is appended to as before. `updates.md` is the change log and `Backups/` holds the timestamped backups.
 
 ## Safety gates
 
@@ -61,7 +61,7 @@ Before executing update:
 
 ### Company system sync (if configured)
 
-Installs with a company-context gateway skill (a private skill, not in the public release payload) also push company-relevant slices of an update — business goals, work strategies, company state — to that tenant in the same motion, selectively; personal material never crosses. Installs without it skip this step.
+Installs with a company-context gateway skill also push company-relevant slices of an update — business goals, work strategies, company state — to that tenant in the same motion, selectively; personal material never crosses. Installs without it skip this step.
 
 ## Tool contract
 
@@ -87,12 +87,13 @@ Errors, each writing nothing: `❌ --region writes only TELOS.md`, `❌ --region
 !`head -50 ~/.claude/LIFEOS/USER/TELOS/updates.md`
 
 ### View Specific TELOS File
-!`FILE="$1"; cat ~/.claude/LIFEOS/USER/TELOS/"$FILE"`
+!`FILE="$(basename "$1")"; cat ~/.claude/LIFEOS/USER/TELOS/"$FILE"`
 
 Examples:
 ```bash
 bun ~/.claude/skills/Telos/Tools/UpdateTelos.ts "BOOKS.md" "- *Project Hail Mary* by Andy Weir" "Added favorite book: Project Hail Mary"
 bun ~/.claude/skills/Telos/Tools/UpdateTelos.ts "TELOS.md" "- Thought remote work would end mentorship; it did not" "Recorded a wrong belief" --section "Wrong"
+bun ~/.claude/skills/Telos/Tools/UpdateTelos.ts "GOALS.md" "- Ship the course by year end" "Added a goal"   # alias: lands in the TELOS.md GOALS section
 ```
 
 ### Backup System
@@ -117,7 +118,7 @@ The script (`~/.claude/skills/Telos/Tools/UpdateTelos.ts`) validates the file na
 ## Gotchas
 
 - The content argument must be a single quoted shell argument, as in the tool usage `update-telos <file> "<content>" "<change-description>"`.
-- The tool reaches TELOS.md and the split-file taxonomy only. A target that also lives in a per-domain `IDEAL_STATE/` or `CURRENT_STATE/` file is rejected there as `❌ Invalid file`, and the tool cannot replace a hand-written value in place; only the AUTOMATED regions are replaced, through `--region` (2026-10-01: a request to change one target named a value kept both in TELOS.md's Ideal State section and in an `IDEAL_STATE/` domain file).
+- The tool reaches TELOS.md and the split-file taxonomy only. A target that also lives in a per-domain `IDEAL_STATE/` or `CURRENT_STATE/` file is rejected there as `❌ Invalid file`, and the tool cannot replace a hand-written value in place; only the AUTOMATED regions are replaced, through `--region`.
 
 ## Examples
 

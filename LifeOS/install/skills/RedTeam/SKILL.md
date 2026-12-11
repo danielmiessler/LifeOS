@@ -6,7 +6,7 @@ evals:
     falsifier: "the reviewer finds a material claim untested, a finding unsupported, or remediation incompatible with the stated constraints, or a horizon ignores a material driver, misstates evidence, or fails to evaluate the supplied strategy"
 metadata:
   short-description: "Stress-test ideas and plans with adversarial agents, and test ideas against 11 world-model horizons (6 months to 50 years). Use Council for collaborative debate."
-version: 1.2.1
+version: 1.0.2.1
 description: "Adversarial analysis deploying parallel expert agents to stress-test ideas, strategies, and plans — attacks atomic claims, then steelmans and counter-argues, with severity-ranked findings and remediation; also tests an idea or investment against 11 persistent world models from 6 months to 50 years (Fast/Standard/Deep), and refreshes and reports on those models. USE WHEN red team, attack idea, counterarguments, critique, stress test, devil's advocate, find weaknesses, break this, poke holes, strongest objection, world threat model, world model, test idea against the future, how will this hold up in 10 or 20 years, time horizon, long-term risk, update world models, show world models. NOT FOR collaborative debate to find best path (use Council), or threat modeling your own estate (ThreatModel)."
 ---
 

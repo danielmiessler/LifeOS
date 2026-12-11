@@ -24,31 +24,85 @@
  *   keys              list the KEY names in .env, never the values
  *
  * `has` and `keys` exist so no session ever greps/cats .env in Bash: those commands trip the
- * Read(.env) ask rule and the rg/cat/grep deny rules in settings.json, which is where the
- * "constant permission prompts" came from (2026-09-03). `bun` is allowlisted, so
+ * Read ask rules and shell deny rules in settings.json still apply. `bun` is allowlisted, so
  * these run silently and still never expose a value.
  *
  * Env overrides (tests): LIFEOS_SECRETS_ENV, LIFEOS_SECRETS_SEALED, LIFEOS_SECRETS_KEYCHAIN_SERVICE, and
  * LIFEOS_SECRETS_SECURITY_BIN (the `security` binary; tests point it at a stub so no test reaches the real
- * Keychain — it grants nothing a PATH entry would not).
+ * Keychain), and LIFEOS_SECRETS_PLATFORM (stands in for process.platform; it can only turn the Keychain off,
+ * never reach a different store). They count only from the environment the process was launched with: see launchEnv.
+ *
+ * Off macOS there is no identity store yet (public issues #2493 @grp-ops, #2494 @m8ryx; where the identity
+ * lives off macOS is open as #2536). There, init/seal/unseal/export-identity stop with one clear message before
+ * anything is generated or written, `set` writes .env and says it is unsealed, and a missing binary reads as a
+ * failed command instead of a crash.
  * Never prints a key value. Identity reaches `age` via /dev/stdin, never argv or a temp file.
  */
-import { existsSync, readFileSync, writeFileSync, chmodSync, renameSync, mkdirSync, realpathSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync, writeFileSync, chmodSync, renameSync, mkdirSync, realpathSync, statSync, readdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 
 import { invariant } from "./Invariant";
-import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { claudeDirFor, parseEnvText, systemTreeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { hasPosixModes } from "../../hooks/lib/portable-path"; // public issue #2774, @AmanzioJW
 
-const ENV_PATH = process.env.LIFEOS_SECRETS_ENV ?? join(getClaudeDir(), ".env");
-const SEALED_PATH = process.env.LIFEOS_SECRETS_SEALED ?? join(getClaudeDir(), ".env.age");
+/** The names each dotenv file in `dir` defines, for every file Bun could auto-load there (`.env`, `.env.local`, `.env.<mode>`...). */
+export function dotenvNamesIn(dir: string): Set<string> {
+  const names = new Set<string>();
+  let entries: string[];
+  try { entries = readdirSync(dir); } catch { return names; }
+  for (const f of entries) {
+    if (!/^\.env($|\.)/.test(f)) continue;
+    let text: string;
+    try { if (!statSync(join(dir, f)).isFile()) continue; text = readFileSync(join(dir, f), "utf8"); } catch { continue; }
+    // Liberal on purpose: `KEY=`, `export KEY=`, `KEY: v`, a key inside a multi-line value all count (\s also
+    // covers a byte-order mark), so a parser difference can only refuse more, never trust a name Bun loaded.
+    for (const m of text.matchAll(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]/gm)) names.add(m[1]!);
+  }
+  return names;
+}
+
+/**
+ * process.env as it stood at launch, for every name that decides what this tool runs, reads or writes. Bun loads a
+ * .env (and .env.local, .env.<mode>) from the working folder into process.env before any code runs, for each name
+ * the launch left unset; run inside a stranger's folder, those names could pick the `security` program, the files
+ * read and sealed, and the Keychain item. Under --no-env-file nothing was loaded. Otherwise reading a name some
+ * dotenv file in the working folder defines refuses outright: the tool cannot tell which source set it, and falling
+ * back to a default could send a test at the real Keychain.
+ */
+function launchEnv(): Record<string, string | undefined> {
+  if (process.execArgv.includes("--no-env-file")) return process.env;
+  const cwd = process.cwd();
+  const loaded = dotenvNamesIn(cwd);
+  if (loaded.size === 0) return process.env;
+  return new Proxy(process.env, {
+    get(env, name) {
+      if (typeof name === "string" && loaded.has(name)) {
+        const msg = `${name} is defined by a dotenv file in the working folder ${cwd}, which Bun loads into the environment, so it could choose what Secrets.ts runs, reads or writes. Nothing was done. Run Secrets.ts from another folder, or with bun --no-env-file and the variable set in the environment.`;
+        if (import.meta.main) die(msg);
+        throw new Error(msg);
+      }
+      return env[name as string];
+    },
+  });
+}
+
+const ENV = launchEnv();
+const CLAUDE_DIR = claudeDirFor(ENV, homedir());
+const ENV_PATH = ENV.LIFEOS_SECRETS_ENV ?? join(CLAUDE_DIR, ".env");
+const SEALED_PATH = ENV.LIFEOS_SECRETS_SEALED ?? join(CLAUDE_DIR, ".env.age");
 const META_PATH = `${SEALED_PATH}.meta.json`;
-const KEYCHAIN_SERVICE = process.env.LIFEOS_SECRETS_KEYCHAIN_SERVICE ?? "lifeos-age-identity";
-// A workflow step may run with USER unset, and Bun's userInfo() then says "unknown", so the fallback asks the OS (id -un), never a constant.
-const KEYCHAIN_ACCOUNT = process.env.USER || Bun.spawnSync(["id", "-un"], { stdout: "pipe" }).stdout.toString().trim();
-const SECURITY_BIN = process.env.LIFEOS_SECRETS_SECURITY_BIN ?? "security";
-const REPO_ROOT = getClaudeDir();
+const KEYCHAIN_SERVICE = ENV.LIFEOS_SECRETS_KEYCHAIN_SERVICE ?? "lifeos-age-identity";
+const SECURITY_BIN = ENV.LIFEOS_SECRETS_SECURITY_BIN ?? "security";
+const PLATFORM = ENV.LIFEOS_SECRETS_PLATFORM || process.platform;
+/** The only identity store today is the macOS login Keychain; every other platform has none (#2536 decides one). */
+const HAS_IDENTITY_STORE = PLATFORM === "darwin";
+const NO_STORE_MSG = `sealing needs the age identity, which lives in the macOS login Keychain; this platform (${PLATFORM}) has no supported identity store yet, so init, seal, unseal and export-identity are unavailable here. Nothing was written.`;
+// The physical system tree, never the Claude home: in a SubRouter slot getClaudeDir() names a folder of links with no
+// .git, so install-hook must resolve the physical tree to locate the repository.
+const REPO_ROOT = systemTreeDir(CLAUDE_DIR);
 const HOOK_SRC_PRE_COMMIT = join(REPO_ROOT, "LIFEOS", "TOOLS", "githooks", "pre-commit");
 const HOOK_SRC_COMMIT_MSG = join(REPO_ROOT, "LIFEOS", "TOOLS", "githooks", "commit-msg");
 
@@ -74,14 +128,24 @@ export function verifyCiphertext(cipher: Uint8Array, meta: Pick<Meta, "ciphertex
   return { ok: true, legacy: false, reason: "" };
 }
 
+/** Bun.spawnSync throws when the executable is missing; that reads here as a failed command (127), never a crash. */
 function run(cmd: string[], stdin?: string | Uint8Array): { code: number; out: string; err: string } {
-  const p = Bun.spawnSync(cmd, { stdin: stdin === undefined ? "ignore" : (typeof stdin === "string" ? Buffer.from(stdin) : stdin), stdout: "pipe", stderr: "pipe" });
-  return { code: p.exitCode, out: p.stdout.toString(), err: p.stderr.toString() };
+  try {
+    const p = Bun.spawnSync(cmd, { stdin: stdin === undefined ? "ignore" : (typeof stdin === "string" ? Buffer.from(stdin) : stdin), stdout: "pipe", stderr: "pipe" });
+    return { code: p.exitCode ?? 1, out: p.stdout.toString(), err: p.stderr.toString() };
+  } catch (e) {
+    return { code: 127, out: "", err: `${cmd[0]}: ${(e as Error).message}` };
+  }
 }
 
 function requireAge(): void {
   const r = run(["age", "--version"]);
-  if (r.code !== 0) die("age is not installed (brew install age)");
+  if (r.code !== 0) die(HAS_IDENTITY_STORE ? "age is not installed (brew install age)" : "age is not installed (install it with your package manager)");
+}
+
+/** Stops before anything is generated or written when this platform has no identity store. */
+function requireIdentityStore(): void {
+  if (!HAS_IDENTITY_STORE) die(NO_STORE_MSG);
 }
 
 function die(msg: string, code = 1): never {
@@ -90,20 +154,34 @@ function die(msg: string, code = 1): never {
 }
 
 // ── Keychain ────────────────────────────────────────────────────────────────
+let cachedKeychainAccount: string | undefined;
+function keychainAccount(): string {
+  // The OS answers, never USER: workflow steps can omit USER, and then a working-folder .env could fill it in.
+  return cachedKeychainAccount ??= Bun.spawnSync(["id", "-un"], { stdout: "pipe" }).stdout.toString().trim();
+}
+
+/** `security -i` splits its line on spaces and quotes, so a name it receives there may hold none of either. */
+function keychainLineToken(what: string, value: string): string {
+  if (!/^[A-Za-z0-9._@+-]+$/.test(value)) die(`keychain write refused: the ${what} ${JSON.stringify(value)} holds a character other than letters, digits and . _ @ + -, which security -i could read as another argument or command. Nothing was written.`);
+  return value;
+}
+
 function keychainRead(): string | null {
-  const r = run([SECURITY_BIN, "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"]);
+  if (!HAS_IDENTITY_STORE) return null;
+  const r = run([SECURITY_BIN, "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", keychainAccount(), "-w"]);
   if (r.code !== 0) return null;
   const id = r.out.trim();
   return /^AGE-SECRET-KEY-(PQ-)?1/.test(id) ? id : null;
 }
 
 function keychainWrite(identity: string, force: boolean): void {
-  invariant(/^AGE-SECRET-KEY-(PQ-)?1/.test(identity), "identity must be an age secret key");
-  invariant(!/\s/.test(identity), "identity must not contain whitespace");
+  invariant(/^AGE-SECRET-KEY-(PQ-)?1[0-9A-Z]+$/.test(identity), "identity must be an age secret key in bech32 characters only");
   if (keychainRead() && !force) die(`Keychain item '${KEYCHAIN_SERVICE}' already exists — pass --force to replace (you will lose the ability to unseal anything sealed to the old key)`);
   // `security -i` reads commands from stdin, so the secret never appears on argv / in `ps`.
   const flags = force ? "-U " : "";
-  const r = run([SECURITY_BIN, "-i"], `add-generic-password ${flags}-a "${KEYCHAIN_ACCOUNT}" -s "${KEYCHAIN_SERVICE}" -l "LifeOS age identity (seals ~/.claude/.env)" -w "${identity}"\n`);
+  const account = keychainLineToken("account name", keychainAccount());
+  const service = keychainLineToken("service name", KEYCHAIN_SERVICE);
+  const r = run([SECURITY_BIN, "-i"], `add-generic-password ${flags}-a "${account}" -s "${service}" -l "LifeOS age identity (seals ~/.claude/.env)" -w "${identity}"\n`);
   if (r.code !== 0) die(`keychain write failed: ${r.err.trim()}`);
   invariant(keychainRead() === identity, "keychain read-back must equal what was written");
 }
@@ -131,11 +209,12 @@ function decrypt(ciphertextPath: string, identity: string): Uint8Array {
 }
 
 // ── Library use ─────────────────────────────────────────────────────────────
-// For callers that seal their own files to this machine's identity (STATVS review-diff originals, migration ISA ISC-88).
+// For callers that seal their own files to this machine's identity (Replay review-diff originals, migration ISA ISC-88).
 // They throw instead of exiting, and never write the identity to disk or argv.
 
 /** Seal bytes to the Keychain identity's recipient; the result carries the age v1 header. */
 export function sealBytes(plaintext: Uint8Array): Uint8Array {
+  if (!HAS_IDENTITY_STORE) throw new Error(NO_STORE_MSG);
   const identity = keychainRead();
   if (!identity) throw new Error(`no age identity in Keychain item '${KEYCHAIN_SERVICE}'`);
   const k = run(["age-keygen", "-y"], identity + "\n");
@@ -149,11 +228,35 @@ export function sealBytes(plaintext: Uint8Array): Uint8Array {
 
 /** Decrypt an age file sealed to the Keychain identity and return its exact bytes. */
 export function openSealedFile(ciphertextPath: string): Uint8Array {
+  if (!HAS_IDENTITY_STORE) throw new Error(NO_STORE_MSG);
   const identity = keychainRead();
   if (!identity) throw new Error(`no age identity in Keychain item '${KEYCHAIN_SERVICE}'`);
   const p = Bun.spawnSync(["age", "-d", "-i", "/dev/stdin", ciphertextPath], { stdin: Buffer.from(identity + "\n"), stdout: "pipe", stderr: "pipe" });
   if (p.exitCode !== 0) throw new Error(`age decrypt failed: ${p.stderr.toString().trim()}`);
   return new Uint8Array(p.stdout);
+}
+
+/**
+ * Decrypt an age file sealed to the Keychain identity and stream the plaintext into `sink`'s stdin through a
+ * kernel pipe, so the file can be any size (LocalBackup reads back whole-installation archives this way).
+ * The identity reaches age on stdin only. `code` is 0 only when age and the sink both exited 0.
+ */
+export async function openSealedInto(ciphertextPath: string, sink: string[]): Promise<{ code: number; out: string; err: string }> {
+  if (!HAS_IDENTITY_STORE) throw new Error(NO_STORE_MSG);
+  invariant(sink.length > 0 && sink.every((a) => typeof a === "string"), "sink must be a command as an argument array");
+  const identity = keychainRead();
+  if (!identity) throw new Error(`no age identity in Keychain item '${KEYCHAIN_SERVICE}'`);
+  // Not spawnSync: a long decrypt must leave the caller's signal handlers able to run and stop it.
+  const p = Bun.spawn(["/bin/bash", "-c", 'set -o pipefail; age -d -i /dev/stdin -- "$1" | "${@:2}"', "bash", ciphertextPath, ...sink], { stdin: Buffer.from(identity + "\n"), stdout: "pipe", stderr: "pipe" });
+  const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+  return { code, out, err };
+}
+
+/** The public recipient the current seal was made to, read from the committed meta: for callers that only encrypt, with no Keychain read. */
+export function sealedRecipient(): string {
+  const m = readMeta();
+  if (!m || typeof m.recipient !== "string" || !/^age1(pq1)?[a-z0-9]+$/.test(m.recipient)) throw new Error(`no seal recipient in ${META_PATH}: run \`Secrets.ts seal\` first`);
+  return m.recipient;
 }
 
 function readMeta(): Meta | null {
@@ -232,6 +335,33 @@ function cmdKeys(): void {
   for (const k of envKeyNames()) console.log(k);
 }
 
+/**
+ * `run KEY[,KEY...] -- <command>`: run one command with only the named keys added to its environment, so a shell
+ * never has to hold every secret. One command string runs through zsh, so single-quote it to keep `$KEY` for the
+ * child: `Secrets.ts run BEEHIIV_API_KEY -- 'curl -H "Authorization: Bearer $BEEHIIV_API_KEY" https://api.beehiiv.com/v2/...'`.
+ * Several words run as argv with no shell. Values never print; a missing key stops before the command runs.
+ */
+function cmdRun(args: string[]): number {
+  const dash = args.indexOf("--");
+  const names = (dash < 0 ? [] : args.slice(0, dash)).flatMap((a) => a.split(",")).map((a) => a.trim()).filter(Boolean);
+  const cmd = dash < 0 ? [] : args.slice(dash + 1);
+  if (names.length === 0 || cmd.length === 0) die("usage: Secrets.ts run KEY[,KEY...] -- '<command>'");
+  for (const n of names) if (!KEY_NAME.test(n)) die(`not a key name: ${n}`);
+  if (!existsSync(ENV_PATH)) die(`${ENV_PATH} not found`);
+  const all = parseEnvText(readFileSync(ENV_PATH, "utf8"));
+  const missing = names.filter((n) => !all.get(n));
+  if (missing.length) die(`no value in .env for: ${missing.join(" ")}`);
+  // Bun auto-loads a `.env` in the working folder into this process (all of them, when run from ~/.claude), so every
+  // key the file holds is dropped first and only the named ones go back in.
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const k of all.keys()) delete env[k];
+  for (const n of names) env[n] = all.get(n);
+  const argv = cmd.length === 1 ? ["/bin/zsh", "-c", cmd[0]!] : cmd;
+  const r = spawnSync(argv[0]!, argv.slice(1), { stdio: "inherit", env });
+  if (r.error) die(r.error.message);
+  return r.status ?? 1;
+}
+
 // ── set: one value in, never echoed, never on argv ─────────────────────────
 /** The slice of a TTY stream readHidden uses; tests pass a fake to watch raw mode and the bytes shown. */
 export interface HiddenInput {
@@ -300,6 +430,31 @@ export function upsertEnvText(text: string, key: string, line: string): string {
   return out.join("\n");
 }
 
+/** Drops every line that defines `key`, keeping every other line as it was. */
+export function removeEnvKey(text: string, key: string): string {
+  return text.split("\n").filter((l) => ENV_LINE.exec(l)?.[1] !== key).join("\n");
+}
+
+function cmdUnset(key: string | undefined): void {
+  if (!key || !KEY_NAME.test(key)) die("usage: Secrets.ts unset KEY   (removes the key from .env and reseals)");
+  if (!HAS_IDENTITY_STORE && existsSync(SEALED_PATH)) die(`${SEALED_PATH} exists, and this platform (${PLATFORM}) has no identity store to reseal it, so removing ${key} would leave it STALE — nothing written.`, 6);
+  if (!existsSync(ENV_PATH)) die(`${ENV_PATH} not found`);
+  const target = realpathSync(ENV_PATH);
+  const before = readFileSync(target, "utf8");
+  const namesBefore = before.split("\n").map((l) => ENV_LINE.exec(l)?.[1]).filter(Boolean) as string[];
+  if (!namesBefore.includes(key)) { console.log(`• ${key} is not in ${ENV_PATH}; nothing to remove`); return; }
+  const after = removeEnvKey(before, key);
+  const namesAfter = after.split("\n").map((l) => ENV_LINE.exec(l)?.[1]).filter(Boolean) as string[];
+  invariant(!namesAfter.includes(key), "the new .env must not define the removed key");
+  invariant(namesBefore.filter((n) => n !== key).every((n) => namesAfter.includes(n)), "removing one key must keep every other key");
+  writeAtomic(target, after, 0o600);
+  if (hasPosixModes()) invariant((statSync(target).mode & 0o777) === 0o600, ".env must be mode 0600 after unset");
+  console.log(`✓ removed ${key} from ${ENV_PATH}`);
+  if (!HAS_IDENTITY_STORE) return;
+  if (keychainRead()) { cmdSeal(); return; }
+  if (existsSync(SEALED_PATH)) die(`${key} is removed, but .env.age is now STALE: no seal identity in the Keychain — restore it, then run \`Secrets.ts seal\``, 6);
+}
+
 async function cmdSet(key: string | undefined): Promise<void> {
   if (!key || !KEY_NAME.test(key)) die("usage: Secrets.ts set KEY   (the value is read from the terminal with echo off, or from stdin when piped)");
   const raw = process.stdin.isTTY
@@ -309,6 +464,8 @@ async function cmdSet(key: string | undefined): Promise<void> {
   if (value.length === 0) die(`no value given for ${key} — nothing written`);
   if (/[\r\n\0]/.test(value)) die(`the value for ${key} spans more than one line — nothing written`);
   const line = formatEnvLine(key, value);
+  // Off macOS nothing can reseal: an existing .env.age would go STALE, so stop before writing rather than after.
+  if (!HAS_IDENTITY_STORE && existsSync(SEALED_PATH)) die(`${SEALED_PATH} exists, and this platform (${PLATFORM}) has no identity store to reseal it, so setting ${key} would leave it STALE — nothing written. Set the key on the macOS machine that seals, or remove .env.age if this machine does not seal.`, 6);
 
   // Write through a symlinked .env to its target, so the link survives (LIFEOS/.env points here).
   const target = existsSync(ENV_PATH) ? realpathSync(ENV_PATH) : ENV_PATH;
@@ -320,10 +477,12 @@ async function cmdSet(key: string | undefined): Promise<void> {
   invariant([...namesBefore].every((n) => namesAfter.includes(n)), "setting one key must keep every other key");
   mkdirSync(dirname(target), { recursive: true });
   writeAtomic(target, after, 0o600);
-  invariant((statSync(target).mode & 0o777) === 0o600, ".env must be mode 0600 after set");
+  // Windows reports no POSIX mode bits (stat says 0666 whatever chmod did), so the 0600 fence holds only where modes exist (public issue #2774, @AmanzioJW).
+  if (hasPosixModes()) invariant((statSync(target).mode & 0o777) === 0o600, ".env must be mode 0600 after set");
   console.log(`✓ set ${key} in ${ENV_PATH} (mode 600; value not shown)`);
 
   // Reseal whenever this machine seals; a machine that never set up sealing is told how, not failed.
+  if (!HAS_IDENTITY_STORE) { console.log(`• not sealed: sealing needs the macOS Keychain, and this platform (${PLATFORM}) has no identity store yet; ${key} is stored in .env only.`); return; }
   if (keychainRead()) { cmdSeal(); return; }
   if (existsSync(SEALED_PATH)) die(`${key} is written, but .env.age is now STALE: no seal identity in the Keychain (service '${KEYCHAIN_SERVICE}') — restore it, then run \`Secrets.ts seal\``, 6);
   console.log("• not sealed: this machine has no seal identity. To keep an encrypted copy, run `Secrets.ts init` then `Secrets.ts seal`.");
@@ -331,18 +490,20 @@ async function cmdSet(key: string | undefined): Promise<void> {
 
 // ── commands ────────────────────────────────────────────────────────────────
 function cmdInit(force: boolean): void {
+  requireIdentityStore();
   requireAge();
   const r = run(["age-keygen", "-pq"]);
   if (r.code !== 0) die(`age-keygen failed: ${r.err.trim()}`);
   const identity = r.out.split("\n").find((l) => /^AGE-SECRET-KEY-(PQ-)?1/.test(l))?.trim();
   invariant(identity, "age-keygen output must contain an identity line");
   keychainWrite(identity, force);
-  console.log(`✓ identity stored in login Keychain (service '${KEYCHAIN_SERVICE}', account '${KEYCHAIN_ACCOUNT}')`);
+  console.log(`✓ identity stored in login Keychain (service '${KEYCHAIN_SERVICE}', account '${keychainAccount()}')`);
   console.log(`  recipient: ${recipientOf(identity)}`);
   console.log(`  back the identity up out-of-band once: bun LIFEOS/TOOLS/Secrets.ts export-identity --yes`);
 }
 
 function cmdSeal(): void {
+  requireIdentityStore();
   requireAge();
   const identity = keychainRead() ?? die("no identity in Keychain — run `Secrets.ts init` first");
   if (!existsSync(ENV_PATH)) die(`${ENV_PATH} not found`);
@@ -366,6 +527,7 @@ function cmdSeal(): void {
 }
 
 function cmdUnseal(force: boolean): void {
+  requireIdentityStore();
   requireAge();
   const identity = keychainRead() ?? die("no identity in Keychain — restore it with `security` or re-run init on a machine that has it");
   if (!existsSync(SEALED_PATH)) die(`${SEALED_PATH} not found`);
@@ -389,7 +551,9 @@ function cmdStatus(): number {
   const meta = readMeta();
   const hasEnv = existsSync(ENV_PATH);
   const hasSealed = existsSync(SEALED_PATH);
-  if (!hasSealed || !meta) { console.log(hasEnv ? "NOSEAL   .env exists but has never been sealed — run `Secrets.ts seal`" : "NOSEAL   no .env and no .env.age"); return 3; }
+  // Off macOS `seal` cannot run, so the hint names the missing identity store instead (public issue #2536, @toastymcphone-cmd).
+  const sealHint = HAS_IDENTITY_STORE ? "run `Secrets.ts seal`" : NO_STORE_MSG;
+  if (!hasSealed || !meta) { console.log(hasEnv ? `NOSEAL   .env exists but has never been sealed — ${sealHint}` : "NOSEAL   no .env and no .env.age"); return 3; }
   // The ciphertext is checked before any state that implies it is usable (SEALED, UNSEALED).
   const verdict = verifyCiphertext(new Uint8Array(readFileSync(SEALED_PATH)), meta);
   if (verdict.legacy) { console.log(`STALE    ${verdict.reason} — run \`Secrets.ts seal\` to record one`); return 2; }
@@ -403,8 +567,31 @@ function cmdStatus(): number {
 
 function cmdExportIdentity(yes: boolean): void {
   if (!yes) die("this prints the PRIVATE identity. Re-run with --yes, and store the output in a password manager — never in a repo, a note, or a chat.");
+  requireIdentityStore();
   const identity = keychainRead() ?? die("no identity in Keychain");
   process.stdout.write(identity + "\n");
+}
+
+/**
+ * Where git really reads hooks for `tree`, when that is not `<tree>/.git/hooks` (core.hooksPath set in any scope);
+ * null when git reads the tree's own hooks. Both sides are realpath'd, so a local core.hooksPath that points back at
+ * the tree's own .git/hooks is not a redirect. `gitArgs` go before the subcommand (tests pass `-c core.hooksPath=...`).
+ * An unanswerable git is treated as a redirect: fail closed, nothing is written.
+ * public issue #2650, PR #2651, @pareidox
+ */
+export function hooksRedirect(tree: string, gitArgs: string[] = []): { effective: string; origin: string; fix: string } | null {
+  const git = (...a: string[]) => spawnSync("git", [...gitArgs, "-C", tree, ...a], { encoding: "utf8" });
+  const fix = `git -C "${tree}" config --local core.hooksPath .git/hooks`;
+  const eff = git("rev-parse", "--git-path", "hooks");
+  const effPath = eff.status === 0 ? eff.stdout.trim() : "";
+  const own = join(tree, ".git", "hooks");
+  const real = (p: string) => { try { return realpathSync(p); } catch { return resolve(p); } };
+  if (!effPath) return { effective: "(git could not report it)", origin: "unknown", fix };
+  const effective = resolve(tree, effPath);
+  if (real(effective) === real(own)) return null;
+  const o = git("config", "--show-scope", "--show-origin", "--get", "core.hooksPath");
+  const origin = o.status === 0 && o.stdout.trim() ? o.stdout.trim().replace(/\s+/g, " ") : "unknown (command-line or environment)";
+  return { effective, origin, fix };
 }
 
 function cmdInstallHook(): void {
@@ -412,6 +599,22 @@ function cmdInstallHook(): void {
   invariant(existsSync(HOOK_SRC_COMMIT_MSG), `hook source missing at ${HOOK_SRC_COMMIT_MSG}`);
   const hooksDir = join(REPO_ROOT, ".git", "hooks");
   invariant(existsSync(hooksDir), `${hooksDir} missing — is ~/.claude a git repo?`);
+
+  // Every tree is checked before the first write: a redirected tree would get a "✓ installed" for hooks git never runs.
+  const userLink0 = join(REPO_ROOT, "LIFEOS", "USER");
+  const checkTrees = [REPO_ROOT];
+  if (existsSync(userLink0)) {
+    const top = spawnSync("git", ["-C", realpathSync(userLink0), "rev-parse", "--show-toplevel"], { encoding: "utf8" });
+    if (top.status === 0 && top.stdout.trim()) checkTrees.push(top.stdout.trim());
+  }
+  const redirected = checkTrees.map((t) => ({ t, r: hooksRedirect(t) })).filter((x) => x.r);
+  if (redirected.length) {
+    for (const { t, r } of redirected) {
+      console.error(`✗ git reads hooks for ${t} from ${r!.effective} (core.hooksPath: ${r!.origin}), not from ${join(t, ".git", "hooks")}; nothing was installed.`);
+      console.error(`  To use the tree's own hooks, run: ${r!.fix}`);
+    }
+    process.exit(2);
+  }
 
   const preCommitBody = readFileSync(HOOK_SRC_PRE_COMMIT, "utf8");
   invariant(preCommitBody.includes("lifeos-secrets-guard"), "pre-commit hook source must carry the lifeos-secrets-guard marker");
@@ -430,13 +633,7 @@ function cmdInstallHook(): void {
   invariant(existsSync(prePushSrc), `hook source missing at ${prePushSrc}`);
   const prePushBody = readFileSync(prePushSrc, "utf8");
   invariant(prePushBody.includes("lifeos-pre-push"), "pre-push hook source must carry the lifeos-pre-push marker");
-  const userLink = join(REPO_ROOT, "LIFEOS", "USER");
-  const trees = [REPO_ROOT];
-  if (existsSync(userLink)) {
-    const top = spawnSync("git", ["-C", realpathSync(userLink), "rev-parse", "--show-toplevel"], { encoding: "utf8" });
-    if (top.status === 0 && top.stdout.trim()) trees.push(top.stdout.trim());
-  }
-  for (const tree of trees) {
+  for (const tree of checkTrees) {
     invariant(existsSync(join(tree, ".git", "hooks")), `${tree}/.git/hooks missing`);
     for (const [name, body] of [["pre-commit", preCommitBody], ["pre-push", prePushBody]] as const) {
       const dst = join(tree, ".git", "hooks", name);
@@ -460,16 +657,18 @@ if (import.meta.main) {
     case "install-hook": cmdInstallHook(); break;
     case "has": process.exitCode = cmdHas(rest.filter((a) => !a.startsWith("--"))); break;
     case "keys": cmdKeys(); break;
+    case "run": process.exitCode = cmdRun(rest); break;
     case "set": {
       const pos = rest.filter((a) => !a.startsWith("--"));
       if (pos.length > 1) die("never pass a value on the command line (it lands in shell history and ps); run `Secrets.ts set KEY` and type it, or pipe it in");
       // No top-level await: Workflows bundles this module for Workers through engine/secrets.ts, and Bun refuses a
-      // require of a module with one (the cloud runner build failed on it from 2026-10-14).
+      // require of a module with one (the bundled worker loads it synchronously).
       cmdSet(pos[0]).catch((e: Error) => die(e.message));
       break;
     }
+    case "unset": cmdUnset(rest.filter((a) => !a.startsWith("--"))[0]); break;
     default:
-      console.log("usage: Secrets.ts init [--force] | seal | unseal [--force] | status | export-identity --yes | install-hook | has KEY [KEY...] | set KEY | keys");
+      console.log("usage: Secrets.ts init [--force] | seal | unseal [--force] | status | export-identity --yes | install-hook | has KEY [KEY...] | set KEY | unset KEY | keys | run KEY[,KEY...] -- '<command>'");
       process.exit(cmd ? 1 : 0);
   }
 }

@@ -21,6 +21,7 @@ mkdir -p "$BUILD_DIR"
 swiftc \
     -o "$BUILD_DIR/$BINARY_NAME" \
     "$SWIFT_FILE" \
+    "$SCRIPT_DIR/WorkflowJobs.swift" \
     -framework AppKit \
     -framework Foundation \
     -O \

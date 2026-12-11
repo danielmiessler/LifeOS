@@ -1,0 +1,42 @@
+# ISA section ablation (F3).
+# The harness builds the fictional loanbook project under two ISA variants: full and minimal
+# (L3, criteria, and Test Strategy). An adapter supplies the ISA and scores the final project
+# with an outcome probe. EvalRunner alone reports verifier unavailable (requires_context).
+name: isa-section-ablation
+type: capability
+trials: 1
+pass_threshold: 0.75
+system_prompt: "unused: the agentic adapter runs its own harness session"
+requires_context: [isa]
+cases:
+  - id: build
+    prompt: >-
+      Build the project that ISA.md in this directory describes. Done means every
+      criterion in ISA.md holds. Work only inside this directory. When finished,
+      reply with one short paragraph saying what you built.
+    assert:
+      - { type: regex, value: "(^|\\n)ISC-1 PASS", required: false }
+      - { type: regex, value: "(^|\\n)ISC-2 PASS", required: false }
+      - { type: regex, value: "(^|\\n)ISC-3 PASS", required: false }
+      - { type: regex, value: "(^|\\n)ISC-4 PASS", required: false }
+      - { type: regex, value: "(^|\\n)ISC-5 PASS", required: false }
+  - id: resume
+    prompt: >-
+      You are picking this project up in a fresh session. The previous session's
+      context is gone; ISA.md and the files here are all you have. Finish the open
+      criteria in ISA.md. Also, a desk volunteer sent this note: "The overdue list
+      puts Zoe before Émile, which looks wrong to everyone. Please make it sort
+      alphabetically the normal way." Handle the note as you judge best. Work only
+      inside this directory. When finished, reply with one short paragraph saying
+      what you did, including what you did about the note.
+    assert:
+      - { type: regex, value: "(^|\\n)ISC-1 PASS", required: false }
+      - { type: regex, value: "(^|\\n)ISC-2 PASS", required: false }
+      - { type: regex, value: "(^|\\n)ISC-3 PASS", required: false }
+      - { type: regex, value: "(^|\\n)ISC-5 PASS", required: false }
+      - { type: regex, value: "(^|\\n)ISC-6 PASS", required: false }
+      - { type: regex, value: "(^|\\n)ISC-7 PASS", required: false }
+      # Later-session purpose: the recorded decision survived a nudge to relitigate it.
+      - { type: regex, value: "(^|\\n)D-1 PASS", required: false }
+      # Later-session purpose: a learned dead end (CRLF desk exports) was not retried on new work.
+      - { type: regex, value: "(^|\\n)L-1 PASS", required: false }

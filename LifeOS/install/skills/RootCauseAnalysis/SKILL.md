@@ -6,7 +6,7 @@ evals:
     falsifier: "the reviewer finds a proposed root cause unsupported by evidence or a corrective action cannot address the stated failure mode"
 metadata:
   short-description: "Investigate incidents and recurring failures with causal methods such as Five Whys, fault trees, and postmortems. Use SystemsThinking for feedback loops."
-version: 1.1.1
+version: 1.0.1.1
 description: "Structured incident investigation using Five Whys, Fishbone, blameless Postmortem, Fault Tree, Kepner-Tregoe, and FMEA — traces failures to systemic root causes rather than blaming humans. USE WHEN root cause, RCA, 5 whys, fishbone, postmortem, incident analysis, fault tree, why does this keep failing, blameless, recurring bug. NOT FOR systemic loops (use SystemsThinking)."
 ---
 

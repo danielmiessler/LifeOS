@@ -20,7 +20,7 @@
  *   bun Cosmos.ts           # segments: icon<TAB>LABEL<TAB>number<TAB>UNIT
  *   bun Cosmos.ts --json    # the Worker's full JSON, with sources
  *
- * @version 2.0.0
+ * @version 2.0.0.1
  */
 
 import { readFileSync } from "node:fs";
@@ -41,6 +41,11 @@ function readJson<T>(path: string): T | null {
   } catch {
     return null;
   }
+}
+
+/** True when cosmos.json names a Worker; a fresh install has none, and that is a setup state, not an error. */
+export function cosmosConfigured(): boolean {
+  return baseUrl() !== null;
 }
 
 function baseUrl(): string | null {
@@ -117,6 +122,13 @@ async function fetchBody(): Promise<string | null> {
   const lat = readJson<{ lat?: unknown }>(LOCATION_CACHE)?.lat;
   const q = typeof lat === "number" && Math.abs(lat) <= 90 ? `?lat=${lat.toFixed(2)}` : "";
   return get(`${base}/${q}`);
+}
+
+/** The Worker's JSON for this location, parsed, or null when unconfigured or unreachable (Pulse's /api/cosmos). */
+export async function cosmosJson(): Promise<unknown | null> {
+  const body = await fetchBody();
+  if (!body) return null;
+  try { return JSON.parse(body); } catch { return null; }
 }
 
 /** The segment lines the statusline caches (tab-separated, newline-joined, no trailing newline); empty when nothing is worth drawing. */

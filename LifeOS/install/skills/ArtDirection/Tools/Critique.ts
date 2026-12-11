@@ -9,7 +9,7 @@ import { CROSS_VENDOR } from '../../../LIFEOS/TOOLS/models.ts';
 import { invariant } from '../../../LIFEOS/TOOLS/Invariant.ts';
 import { getEnvPath } from '../../../LIFEOS/TOOLS/Paths.ts';
 import { extractJson } from '../../Assay/Tools/Judge.ts';
-import { guardVisionRequest, type VisionResponse } from '../../Assay/Tools/OpenAIVision.ts';
+import { guardVisionRequest, OPENAI_VISION_TIMEOUT_MS, type VisionResponse } from '../../Assay/Tools/OpenAIVision.ts';
 import { ANTHROPIC_CALL_MS, anthropicJudgeModel, type AnthropicVisionDeps } from '../../Assay/Tools/AnthropicVision.ts';
 import { anthropicVisionSeat } from '../../Assay/Tools/VisionJudge.ts';
 import { gemini, imgPart, judgeImage } from '../../../LIFEOS/ASSAY/JudgeCall.ts';
@@ -19,6 +19,8 @@ import { loadTaste, renderTaste } from '../../../LIFEOS/TOOLS/lib/CalibrateTaste
 import { lifeosUserDir } from '../../../LIFEOS/TOOLS/LifeosConfig.ts';
 import { assertEvaluatorVendor, type MaterialClass } from '../../../LIFEOS/TOOLS/lib/EvaluatorEgress.ts';
 import { ASSAY_RECEIPT_SCHEMA, appendFindings, deriveVerdict, isAssayReceipt, receiptFreshness, writeReceipt, type AssayReceipt, type ProofFinding } from '../../../LIFEOS/TOOLS/lib/ProofReceipt.ts';
+import { fileSha256 } from '../../../LIFEOS/TOOLS/lib/FileSha.ts';
+import { MAX_REFERENCES, SEEN_WHOLE_PX, assertOutsideSamples, briefForPrompt, buildDetailPrompt, detailSheet, longEdge, parseDetailVerdict, pickSubjects, referenceImages, sheetDir, type DetailVerdict } from './DetailSheet.ts';
 
 export type Vendor = 'google' | 'openai' | 'anthropic';
 /** Every vendor this tool can speak to. */
@@ -112,8 +114,8 @@ export function parseVendorsFlag(value: string | undefined, reachable: () => Art
 }
 /** The Anthropic image judge lives in Assay (skills/Assay/Tools/AnthropicVision.ts); re-exported for this file's importers. */
 export { ANTHROPIC_CALL_MS, ANTHROPIC_JUDGE_LEVEL, IMAGE_UNAVAILABLE, IMAGE_UNAVAILABLE_ATTEMPTS, anthropicJudgeModel, anthropicVision } from '../../Assay/Tools/AnthropicVision.ts';
-/** The per-attempt bound judgeSample puts around one call: an Anthropic call's own ceiling plus the CLI spawn time. */
-const attemptBoundMs = (vendor: Vendor) => vendor === 'anthropic' ? ANTHROPIC_CALL_MS + 10_000 : 65_000;
+/** Each attempt gets its vendor lane's own timeout plus CLI startup time. */
+const attemptBoundMs = (vendor: Vendor) => (vendor === 'anthropic' ? ANTHROPIC_CALL_MS : OPENAI_VISION_TIMEOUT_MS) + 10_000;
 /** Recorded on every report whose panel lacks the second vendor, so a one-vendor panel is never silent. */
 export const VENDOR_MISSING = 'vendor_missing';
 export const axisNames = ['concept', 'composition', 'hierarchy', 'craft', 'depth_and_light', 'motion', 'consistency', 'template_and_amateur_tells'] as const;
@@ -125,7 +127,7 @@ export interface Score extends JudgeVerdict { attempts: Attempt[] }
 export interface Unknown { status: 'UNKNOWN'; unavailable: boolean; attempts: Attempt[] }
 export interface Sample { id: string; file: string; t: number | null; scores: Record<Vendor, Score | Unknown> }
 export interface RankedDefect extends Defect { count: number; locations: string[] }
-export interface Report { artifact: string; artifactMtime: string; artifactSha256: string; brief: Brief; bar: number; judges: { vendor: Vendor; model: string }[]; samples: Sample[]; median: number | null; perVendorMedian: Record<Vendor, number | null>; defects: RankedDefect[]; verdict: 'pass' | 'fail' | 'unavailable'; reasons: string[]; round: number; outstanding: string[]; /** Present when the panel ran without a second approved vendor: [VENDOR_MISSING]. */ flags?: string[]; /** The assay-receipt/1 this critique wrote or appended to (ISC-1, ISC-3). Absent when it could not be written. */ receipt?: string; beats?: BeatReport[]; taste?: { target: string; labels_hash: string; updated: string }; /** The --sample-seed that jittered the video sample times, or null when times were the fixed grid. */ sampleSeed: number | null; /** The --sample-span the times were computed from (shared across a round's films), or null when they came from the file's own duration. */ sampleSpan: number | null }
+export interface Report { artifact: string; artifactMtime: string; artifactSha256: string; brief: Brief; bar: number; judges: { vendor: Vendor; model: string }[]; samples: Sample[]; median: number | null; perVendorMedian: Record<Vendor, number | null>; defects: RankedDefect[]; verdict: 'pass' | 'fail' | 'unavailable'; reasons: string[]; round: number; outstanding: string[]; /** Present when the panel ran without a second approved vendor: [VENDOR_MISSING]. */ flags?: string[]; /** The assay-receipt/1 this critique wrote or appended to (ISC-1, ISC-3). Absent when it could not be written. */ receipt?: string; beats?: BeatReport[]; /** Native-pixel crop sheets, beside the reference image when the brief names one. Defects only, never scores. */ details?: DetailReport[]; taste?: { target: string; labels_hash: string; updated: string }; /** The --sample-seed that jittered the video sample times, or null when times were the fixed grid. */ sampleSeed: number | null; /** The --sample-span the times were computed from (shared across a round's films), or null when they came from the file's own duration. */ sampleSpan: number | null }
 export type Request = (vendor: Vendor, file: string, prompt: string, allowIdentity: boolean) => Promise<VisionResponse>;
 export function isRecord(x: unknown): x is Record<string, unknown> { return typeof x === 'object' && x !== null && !Array.isArray(x); }
 export function isScore(x: unknown): x is number { return typeof x === 'number' && Number.isFinite(x) && x >= 1 && x <= 10; }
@@ -222,7 +224,7 @@ export function dedupeDefects(defects: (Defect & { pair: string })[]): RankedDef
   }
   return groups.map(g => g.value).sort((a, b) => rank[a.severity] - rank[b.severity] || b.count - a.count || a.what.localeCompare(b.what));
 }
-export function verdictFor(samples: Sample[], bar: number, beats: BeatReport[] = []): Pick<Report, 'median' | 'perVendorMedian' | 'defects' | 'verdict' | 'reasons'> {
+export function verdictFor(samples: Sample[], bar: number, beats: BeatReport[] = [], details: DetailReport[] = []): Pick<Report, 'median' | 'perVendorMedian' | 'defects' | 'verdict' | 'reasons'> {
   if (!isScore(bar)) throw new Error('Bar must be 1–10');
   // The panel is whoever was asked: a vendor with no score key on any sample was never part of this run.
   const asked = allVendors.filter(v => samples.some(s => v in s.scores));
@@ -231,7 +233,7 @@ export function verdictFor(samples: Sample[], bar: number, beats: BeatReport[] =
   const perVendorMedian = Object.fromEntries(allVendors.map(v => [v, panel.includes(v) ? median(values(v)) : null])) as Record<Vendor, number | null>;
   // Both UNKNOWN: neither score enters the median. Any UNKNOWN still blocks passing.
   const overall = median(panel.flatMap(values));
-  const defects = dedupeDefects([...samples.flatMap(s => panel.flatMap(v => known(s.scores[v]) ? s.scores[v].defects.map(d => ({ ...d, where: `${s.id}: ${d.where}`, pair: `${s.id}:${v}` })) : [])), ...beatDefects(beats)]);
+  const defects = dedupeDefects([...samples.flatMap(s => panel.flatMap(v => known(s.scores[v]) ? s.scores[v].defects.map(d => ({ ...d, where: `${s.id}: ${d.where}`, pair: `${s.id}:${v}` })) : [])), ...beatDefects(beats), ...detailDefects(details)]);
   const unavailable = panel.filter(v => samples.length > 0 && samples.every(s => !known(s.scores[v]) && s.scores[v].unavailable));
   const reasons: string[] = [];
   if (!samples.length) reasons.push('No samples');
@@ -241,6 +243,9 @@ export function verdictFor(samples: Sample[], bar: number, beats: BeatReport[] =
   // A beat both vendors could not judge blocks passing the same way an UNKNOWN sample does.
   const unjudged = beats.filter(b => b.verdict === 'unknown').map(b => b.id);
   if (unjudged.length) reasons.push(`No rationale verdict for beat(s) ${unjudged.join(', ')}`);
+  const unread = details.filter(d => Object.values(d.scores).some(s => 'status' in s)).map(d => d.id);
+  if (unread.length) reasons.push(`No detail verdict for sheet(s) ${unread.join(', ')}`);
+  for (const d of details) if (d.note) reasons.push(`Not compared with the reference ${d.reference ?? ''} (${d.id}): ${d.note}`);
   if (defects.some(d => d.severity === 'critical')) reasons.push('Critical defects remain');
   if (unavailable.length) reasons.push(`Vendor unavailable on every sample: ${unavailable.join(', ')}`);
   return { median: overall, perVendorMedian, defects, verdict: unavailable.length ? 'unavailable' : reasons.length ? 'fail' : 'pass', reasons: reasons.length ? reasons : ['Median and every panel vendor floor meet the bar; no UNKNOWN scores or critical defects'] };
@@ -249,7 +254,7 @@ export function roundNumber(outDir: string): number {
   const dir = join(outDir, 'Critique');
   return 1 + (existsSync(dir) ? readdirSync(dir).filter(f => /^round-\d+\.json$/.test(f)).length : 0);
 }
-export function sha256(file: string): string { return createHash('sha256').update(readFileSync(file)).digest('hex'); }
+export function sha256(file: string): string { return fileSha256(file); }
 export async function bounded<T>(operation: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try { return await Promise.race([operation, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms); })]); }
@@ -465,6 +470,69 @@ export function beatDefects(beats: BeatReport[]): (Defect & { pair: string })[] 
     }));
   });
 }
+// ── native-pixel detail sheets ──────────────────────────────────────────
+export interface DetailScore extends DetailVerdict { attempts: Attempt[] }
+export interface DetailReport { id: string; file: string; t: number | null; reference?: string; /** False when the artifact held nothing like the reference, so the sheet set unrelated content side by side. */ paired?: boolean; /** Why a comparison with the reference could not be made; blocks passing. */ note?: string; scores: Partial<Record<Vendor, DetailScore | Unknown>> }
+/** Soft pixels or a clear gap to the reference: critical when two judges say so, else major; a clear gap read off unrelated content is never more than major. A close gap is minor. */
+export function detailDefects(details: DetailReport[]): (Defect & { pair: string })[] {
+  return details.flatMap(d => {
+    const read = allVendors.flatMap(v => { const s = d.scores[v]; return s && !('status' in s) ? [{ v, s }] : []; });
+    const severity = (bad: (s: DetailScore) => boolean) => read.filter(r => bad(r.s)).length >= 2 ? 'critical' as const : 'major' as const;
+    const soft = severity(s => s.fidelity === 'soft'), clear = d.paired === false ? 'major' as const : severity(s => s.gap === 'clear');
+    return read.flatMap(({ v, s }) => {
+      const at = { where: `${d.id}${d.t === null ? '' : ` @${d.t.toFixed(1)}s`}`, fix: s.fix || 'match the finish of the reference', pair: `${d.id}:${v}` };
+      return [
+        ...(s.fidelity === 'soft' ? [{ ...at, severity: soft, what: `soft at full size: ${s.evidence}` }] : []),
+        ...(s.gap === 'clear' || s.gap === 'close' ? [{ ...at, severity: s.gap === 'clear' ? clear : 'minor' as const, what: `${s.gap === 'clear' ? 'clearly below' : 'just below'} the reference ${d.reference ?? ''}: ${s.evidence}` }] : []),
+      ];
+    });
+  });
+}
+export async function judgeDetail(vendor: Vendor, file: string, prompt: string, compared: boolean, allowIdentity: boolean, deps: { request?: Request; timeoutMs?: number; guardFiles?: string[]; material?: MaterialClass; fetch?: typeof fetch } = {}): Promise<DetailScore | Unknown> {
+  assertEvaluatorVendor(vendor, 'Critique.judgeDetail', deps.material ?? 'private');
+  const attempts: Attempt[] = [];
+  let reached = false;
+  for (let i = 1; i <= 2; i++) {
+    for (const source of [...(deps.guardFiles ?? []), file]) guardVisionRequest(source, allowIdentity);
+    const attempt: Attempt = { call: `${vendor}:${basename(file)}:${i}`, at: new Date().toISOString(), promptSha256: createHash('sha256').update(prompt).digest('hex') };
+    attempts.push(attempt);
+    try {
+      const response = await bounded((deps.request ?? makeRealRequest({ material: deps.material, fetch: deps.fetch }))(vendor, file, prompt, allowIdentity), deps.timeoutMs ?? attemptBoundMs(vendor), `${vendor} ${basename(file)} attempt ${i}`);
+      if (!isRecord(response) || typeof response.text !== 'string') throw new Error('Invalid vision response envelope');
+      reached = true; attempt.text = response.text; attempt.executed_model = response.executed_model;
+      const verdict = parseDetailVerdict(response.text, compared);
+      if (!verdict) { attempt.error = 'Unparseable detail verdict'; continue; }
+      return { ...verdict, attempts };
+    } catch (error) { attempt.error = `${vendor} ${basename(file)}: ${error instanceof Error ? error.message : String(error)}`; }
+  }
+  return { status: 'UNKNOWN', unavailable: !reached, attempts };
+}
+/** One unscaled frame, for the crops. */
+export async function nativeFrame(file: string, target: string, t: number, run = runMedia): Promise<string> {
+  invariant(resolve(target) !== resolve(file), 'Sample output cannot replace source');
+  await run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-ss', String(t), '-i', file, '-frames:v', '1', target]);
+  return target;
+}
+/** The sheets for one critique. A sheet that cannot be built is named in outstanding, never dropped quietly. */
+export async function buildDetails(artifact: string, video: boolean, frames: { id: string; file: string; t: number | null }[], references: string[], out: string, run = runMedia): Promise<{ details: DetailReport[]; outstanding: string[] }> {
+  const details: DetailReport[] = [], outstanding: string[] = [], dir = sheetDir(out);
+  const large = async (f: { file: string }) => { const edge = await longEdge(f.file); return edge === null || edge > SEEN_WHOLE_PX; };
+  const subjects = video || references.length ? frames : (await Promise.all(frames.map(async f => ({ f, keep: await large(f) })))).filter(x => x.keep).map(x => x.f);
+  for (const frame of pickSubjects(subjects)) for (const reference of references.length ? references.slice(0, MAX_REFERENCES) : [undefined]) {
+    const id = `detail-${frame.id}${reference ? `-ref-${String(references.indexOf(reference) + 1).padStart(2, '0')}` : ''}`;
+    try {
+      const source = video && frame.t !== null ? await nativeFrame(artifact, join(dir, `native-${frame.id}.png`), frame.t, run) : frame.file;
+      const sheet = await bounded(detailSheet(source, join(dir, `${id}.png`), reference), 60_000, `detail sheet ${id}`);
+      details.push({ id, file: relative(out, sheet.file), t: frame.t, ...(reference ? { reference: basename(reference), paired: sheet.paired } : {}), scores: {} });
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error);
+      outstanding.push(`Detail sheet ${id} was not built, so full-size finish was not judged there: ${why}`);
+      if (reference) details.push({ id, file: '', t: frame.t, reference: basename(reference), note: why, scores: {} });
+    }
+  }
+  if (references.length > MAX_REFERENCES) outstanding.push(`Only the first ${MAX_REFERENCES} of ${references.length} reference images were compared`);
+  return { details, outstanding };
+}
 export interface CritiqueOptions { artifact: string; video: boolean; images?: string[]; brief: Brief; bar?: number; samples?: number; out: string; allowIdentity?: boolean; /** Explicit consent that the material is public; it sets the egress class and no longer adds a vendor. */ publicMaterial?: boolean; direction?: CritiqueDirection; concurrency?: number; /** The judging panel, from the install's art_judges. Absent: panelFor() (OpenAI alone, flagged vendor_missing). */ vendors?: Vendor[]; /** Jitters video sample times deterministically (computeSampleTimes); absent keeps the fixed grid. Video only. */ sampleSeed?: number | null; /** Seconds the sample times are computed from instead of the file's duration, clamped inside the file. Video only. */ sampleSpan?: number | null }
 async function pooled<T>(tasks: (() => Promise<T>)[], concurrency: number): Promise<T[]> {
   if (!Number.isInteger(concurrency) || concurrency < 1) throw new Error('Concurrency must be a positive integer');
@@ -536,7 +604,7 @@ export async function writeCritiqueReceipt(report: Report, rubric: string, earne
   };
   return writeReceipt(receipt);
 }
-export async function critique(options: CritiqueOptions, deps: { earned?: boolean; request?: Request; fetch?: typeof fetch; sample?: typeof sampleVideo; strip?: typeof contactStrip; beatSample?: typeof sampleBeats; timeoutMs?: number } = {}): Promise<Report> {
+export async function critique(options: CritiqueOptions, deps: { earned?: boolean; request?: Request; fetch?: typeof fetch; sample?: typeof sampleVideo; strip?: typeof contactStrip; beatSample?: typeof sampleBeats; details?: typeof buildDetails; timeoutMs?: number } = {}): Promise<Report> {
   const artifact = resolve(options.artifact), out = resolve(options.out), allow = options.allowIdentity ?? false;
   const material: MaterialClass = options.publicMaterial ? 'public' : 'private';
   const panel: Vendor[] = validatePanel(options.vendors ?? panelFor(options.publicMaterial, options.brief.kind));
@@ -550,9 +618,11 @@ export async function critique(options: CritiqueOptions, deps: { earned?: boolea
   const brief = parseBrief(options.brief), bar = options.bar ?? brief.bar ?? 8.5;
   if (!isScore(bar)) throw new Error('Bar must be 1–10');
   const sources = [...new Set([artifact, ...(options.images ?? []).map(f => resolve(f))])];
-  for (const source of sources) { guardVisionRequest(source, allow); if (!statSync(source).isFile()) throw new Error(`Not a file: ${source}`); }
+  const references = referenceImages(brief.references);
+  assertOutsideSamples(references, out);
+  for (const source of [...sources, ...references]) { guardVisionRequest(source, allow); if (!statSync(source).isFile()) throw new Error(`Not a file: ${source}`); }
   const mtime = statSync(artifact).mtime.toISOString(), hash = sha256(artifact);
-  const snapshots = sources.map(file => ({ file, hash: sha256(file), mtime: statSync(file).mtime.toISOString() }));
+  const snapshots = [...sources, ...references].map(file => ({ file, hash: sha256(file), mtime: statSync(file).mtime.toISOString() }));
   if (sources.includes(join(out, 'Critique.json'))) throw new Error('Critique output would replace an input');
   invariant(sources.length > 0, 'Critique requires artifact');
   mkdirSync(out, { recursive: true });
@@ -572,9 +642,9 @@ export async function critique(options: CritiqueOptions, deps: { earned?: boolea
   const rubric = effectiveRubric(readFileSync(new URL('../References/Rubric.md', import.meta.url), 'utf8'));
   const taste = brief.calibration ? loadTaste(brief.calibration) : null;
   if (brief.calibration && !taste) outstanding.push(`Brief names calibration target ${brief.calibration}, which has no Taste.json yet; judged without the principal's taste`);
-  const basePrompt = buildRubricPrompt(rubric, brief, taste ? renderTaste(taste) : undefined);
+  const basePrompt = buildRubricPrompt(rubric, briefForPrompt(brief, references), taste ? renderTaste(taste) : undefined);
   const samples: Sample[] = inputs.map(input => ({ id: input.id, file: relative(out, input.file), t: input.t, scores: {} as Record<Vendor, Score | Unknown> }));
-  const judgeDeps = { ...deps, guardFiles: sources, material, document: brief.kind === 'document' };
+  const judgeDeps = { ...deps, guardFiles: [...sources, ...references], material, document: brief.kind === 'document' };
   const beats: BeatReport[] = [];
   const tasks: (() => Promise<void>)[] = [];
   const sampleResults: (Score | Unknown)[][] = inputs.map(() => []);
@@ -595,12 +665,22 @@ export async function critique(options: CritiqueOptions, deps: { earned?: boolea
     beatResults.push({ scores, results });
     for (const [vendorIndex, vendor] of panel.entries()) tasks.push(async () => { results[vendorIndex] = await judgeBeat(vendor, frame.file, prompt, allow, judgeDeps); });
   }
+  const built = await (deps.details ?? buildDetails)(artifact, options.video, frames, references, out);
+  const details = built.details;
+  outstanding.push(...built.outstanding);
+  const detailResults: (DetailScore | Unknown)[][] = details.map(() => []);
+  for (const [index, detail] of details.entries()) {
+    if (detail.note) continue;
+    const compared = detail.reference !== undefined, prompt = buildDetailPrompt(detail.id, compared, brief.register, detail.paired !== false);
+    for (const [vendorIndex, vendor] of panel.entries()) tasks.push(async () => { detailResults[index][vendorIndex] = await judgeDetail(vendor, join(out, detail.file), prompt, compared, allow, judgeDeps); });
+  }
   await pooled(tasks, options.concurrency ?? 8);
+  for (const [index, results] of detailResults.entries()) for (const [vendorIndex, vendor] of panel.entries()) if (results[vendorIndex]) details[index].scores[vendor] = results[vendorIndex];
   for (const [index, results] of sampleResults.entries()) for (const [vendorIndex, vendor] of panel.entries()) samples[index].scores[vendor] = results[vendorIndex];
   for (const { scores, results } of beatResults) for (const [vendorIndex, vendor] of panel.entries()) scores[vendor] = results[vendorIndex];
   for (const beat of beats) if (beat.verdict === 'unknown' && Object.keys(beat.scores).length) beat.verdict = beatCall(beat.scores);
   for (const snapshot of snapshots) invariant(statSync(snapshot.file).mtime.toISOString() === snapshot.mtime && sha256(snapshot.file) === snapshot.hash, `Input changed during critique: ${snapshot.file}`);
-  const report: Report = { artifact, artifactMtime: mtime, artifactSha256: hash, brief, bar, judges: panel.map(vendor => ({ vendor, model: judgeModelFor(vendor) })), samples, ...verdictFor(samples, bar, beats), round: roundNumber(out), outstanding, ...(flags.length ? { flags } : {}), ...(direction ? { beats } : {}), ...(taste ? { taste: { target: taste.target, labels_hash: taste.labels_hash, updated: taste.updated } } : {}), sampleSeed, sampleSpan };
+  const report: Report = { artifact, artifactMtime: mtime, artifactSha256: hash, brief, bar, judges: panel.map(vendor => ({ vendor, model: judgeModelFor(vendor) })), samples, ...verdictFor(samples, bar, beats, details), round: roundNumber(out), outstanding, ...(flags.length ? { flags } : {}), ...(direction ? { beats } : {}), ...(details.length ? { details } : {}), ...(taste ? { taste: { target: taste.target, labels_hash: taste.labels_hash, updated: taste.updated } } : {}), sampleSeed, sampleSpan };
   try { report.receipt = await writeCritiqueReceipt(report, rubric, deps.earned ?? await critiqueEarned()); }
   catch (error) { outstanding.push(`Assay receipt not written: ${error instanceof Error ? error.message : String(error)}`); }
   const roundPath = join(out, 'Critique', `round-${report.round}.json`), text = JSON.stringify(report, null, 2) + '\n';
@@ -793,4 +873,8 @@ if (import.meta.main && Bun.argv.slice(2).includes('--layout-qa')) {
     if (v.json) console.log(JSON.stringify(report, null, 2));
     process.exitCode = report.verdict === 'unavailable' ? 2 : report.verdict === 'pass' ? 0 : 1;
   } catch (error) { console.error(`Critique: ${error instanceof Error ? error.message : String(error)}`); process.exitCode = 1; }
+  // The report is written and printed, so nothing is left to do: exit now. A judge call that never settled
+  // (a hung vendor request) otherwise keeps the event loop alive and every caller waiting on this process
+  // can block indefinitely.
+  process.exit(process.exitCode ?? 0);
 }

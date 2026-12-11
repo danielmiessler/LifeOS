@@ -1,10 +1,7 @@
 ---
-status: RETIRED 2026-07-11 — historical doctrine. Modes/tiers were abolished with Algorithm v8 and system prompt v3.0.0 (one adaptive format). Kept as record only; nothing routes here.
-last_updated: 2026-05-13
-last_updated_by: da
-convention: lifeos-freshness-v1
+status: Retired by Algorithm v8 and system prompt v3.0.0, which use one adaptive format.
 mode: native
-status: response-mode-crossover
+purpose: response-mode-crossover
 ---
 
 # Native Mode — Response-Mode Crossover
@@ -18,7 +15,7 @@ status: response-mode-crossover
 Native is the **NATIVE response mode** — set by `TheRouter.hook.ts` (retired 2026-07-11) at UserPromptSubmit when the TheRouter classifier (level `max` via `EFFORT_MODEL`) determines the prompt's ideal state is pre-articulable in one line.
 
 When in NATIVE response mode:
-- The output template is the NATIVE template (see `LIFEOS/LIFEOS_SYSTEM_PROMPT.md` § Mode Templates).
+- The output template is the NATIVE template (see `LIFEOS/CONSTITUTION.md` § Mode Templates).
 - No ISA is created.
 - No 7-phase Algorithm runs.
 - Full skill / agent / parallel-research / extended-thinking capabilities remain available.
@@ -30,7 +27,7 @@ Even though no ISA is created, NATIVE response runs record session metadata to `
 ## Pulse surface
 
 - Tab: **Native**
-- Dashboard: `NativeDashboard` (`LIFEOS/PULSE/Observability/src/components/activity/NativeDashboard.tsx` (not in the public release))
+- Dashboard: `NativeDashboard`
 - Filter: `algorithmStates.filter(s => s.currentMode === "native" || s.mode === "native")`
 - Row component: `NativeSessionRow`
 
@@ -85,5 +82,5 @@ Five of six Pulse tabs map to ALGORITHM response mode plus an Algorithm-internal
 
 - All modes: [`README.md`](README.md)
 - Response mode classifier: `TheRouter.hook.ts` (retired 2026-07-11)
-- Mode templates (output shape): `LIFEOS/LIFEOS_SYSTEM_PROMPT.md` § "Mode Templates"
-- Constitutional discriminator rule: `LIFEOS/LIFEOS_SYSTEM_PROMPT.md` § "Mode Architecture"
+- Mode templates (output shape): `LIFEOS/CONSTITUTION.md` § "Mode Templates"
+- Constitutional discriminator rule: `LIFEOS/CONSTITUTION.md` § "Mode Architecture"

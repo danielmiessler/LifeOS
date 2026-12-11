@@ -286,7 +286,8 @@ import type { InferenceLevel, InferenceOptions, InferenceResult } from "../TOOLS
 
 /** A path into the artifact and what is wrong (or smelly) there. */
 export type Issue = { path: string; message: string };
-export type Validation = { errors: Issue[]; warnings: Issue[] };
+/** `wording_languages`: the languages the wording checks read; a system in any other language gets no wording warning. */
+export type Validation = { errors: Issue[]; warnings: Issue[]; wording_languages?: readonly string[] };
 /** Answers by question id; a missing id (or `undefined`) means the question was not asked. */
 export type Answers = Record<string, Answer | undefined>;
 export type Facts = Record<string, Scalar | null>;
@@ -332,6 +333,14 @@ const allQuestions = (system: QuestionSystem): Question[] => system.stages.flatM
 const NUMERIC_ASK = /\bhow many\b|\bcount (?:the|how)\b|\b(?:more|fewer|less) than \d|\bat least [2-9]|\b\d+\s*(?:days?|hours?|weeks?|months?|years?)\b|\b(?:sum|average|total|percentage|percent)\b|\b(?:before|after|since)\s+\d{4}/i;
 const SOFT_WORDS = /\b(?:recent(?:ly)?|older|newer|several|number of|many|few|often|rarely|soon|lately)\b/i;
 const NEGATION_SMELL = /\b(?:not|no|never|without|lacks?)\b|\bfree of\b|n't\b/i;
+// A condition inside a noul, and one noul about every item of a list (public issue #2769, @drpaulobernardy).
+const CONDITION_SMELL = /\b(?:when|whenever|unless|if|except)\b/i;
+const EVERY_ITEM_SMELL = /\b(?:every|each|all)\b/i;
+/**
+ * Every wording pattern above is English, so validate says so: a clean result on a system written in
+ * another language is not a pass of these checks (public issue #2768, @drpaulobernardy).
+ */
+export const WORDING_LANGUAGES: readonly string[] = Object.freeze(["English"]);
 const NEGATION_WORDS = /\b(?:not|no|never|without|lacks?|lacking|none|neither|nor|cannot|isn't|aren't|doesn't|don't|didn't|won't|can't)\b|\bfree of\b/g;
 const PATH_IN_TEXT = /`([A-Za-z_][\w-]*(?:\.[A-Za-z_]\w*|\[\d+\])+)`/g;
 
@@ -352,7 +361,7 @@ export function validateSystem(raw: unknown): Validation {
   const warnings: Issue[] = [];
   const err = (path: string, message: string) => { errors.push({ path, message }); };
   const warn = (path: string, message: string) => { warnings.push({ path, message }); };
-  if (!isObj(raw)) { err("", "the system must be a JSON object"); return { errors, warnings }; }
+  if (!isObj(raw)) { err("", "the system must be a JSON object"); return { errors, warnings, wording_languages: WORDING_LANGUAGES }; }
   const s = raw;
 
   const v2 = s.schema === SCHEMA_V2;
@@ -704,9 +713,19 @@ export function validateSystem(raw: unknown): Validation {
     }
 
     // wording: the engine does not count or do date arithmetic
+    // Each criteria side, level or option is read as its own string, and a quoted example inside a plain-string entry
+    // ("10 days", “10 days”) is skipped: it shows what an answer looks like, not what to compute. As one JSON string the
+    // quotes come escaped and pair wrongly. Instructions and structured entries keep the full check (public issue #2863, @drpaulobernardy).
+    // An entry that is nothing but one quoted span is the ask itself, not an example inside it, so it keeps the full check.
+    const unquoted = (t: unknown): string => typeof t !== "string" ? textOf(t)
+      : /^\s*(?:"[^"\n]*"|“[^”\n]*”)\s*$/.test(t) ? t : t.replace(/"[^"\n]*"|“[^”\n]*”/g, " ");
     const texts: [string, string][] = [[`${p}.instructions`, textOf(q.instructions)]];
-    if (q.criteria !== undefined) texts.push([`${p}.criteria`, textOf(q.criteria)]);
-    if (q.options !== undefined) texts.push([`${p}.options`, textOf(q.options)]);
+    for (const field of ["criteria", "options"] as const) {
+      const v = q[field];
+      if (v === undefined) continue;
+      if (Array.isArray(v) || isObj(v)) for (const [k, entry] of Object.entries(v)) texts.push([`${p}.${field}.${k}`, unquoted(entry)]);
+      else texts.push([`${p}.${field}`, textOf(v)]);
+    }
     for (const [tp, tx] of texts) {
       const m = NUMERIC_ASK.exec(tx);
       if (m) err(tp, `asks the engine to count, compute or compare in an explicit numeric or date form ("${m[0]}"); code computes that as a fact`);
@@ -723,6 +742,10 @@ export function validateSystem(raw: unknown): Validation {
         if (/\s(?:and|or)\s|and\/or/i.test(q.instructions)) warn(`${p}.instructions`, "a noul joining clauses with and/or asks two propositions; split it into two questions");
       }
       if (NEGATION_SMELL.test(ins)) warn(`${p}.instructions`, "a noul phrased with a negation; ask the affirmative and read the answer the other way");
+      const cond = CONDITION_SMELL.exec(ins);
+      if (cond) warn(`${p}.instructions`, `a noul with a condition word ("${cond[0]}"); ask the condition as its own question and combine the two in policy`);
+      const every = EVERY_ITEM_SMELL.exec(ins);
+      if (every) warn(`${p}.instructions`, `a noul about every item of a list ("${every[0]}"); ask one state or one question per item`);
       nouls.push({ id: qid, norm: propositionKey(ins), path: `${p}.instructions` });
     }
   }
@@ -838,7 +861,7 @@ export function validateSystem(raw: unknown): Validation {
       }
     }
   }
-  return { errors, warnings };
+  return { errors, warnings, wording_languages: WORDING_LANGUAGES };
 }
 
 /** Read a system file and refuse a structurally broken one. Consuming code loads its policy through this. */
@@ -2022,6 +2045,55 @@ export async function runSystem(system: QuestionSystem, cases: Case[], opts: Run
 }
 
 /** Fail loud before a report is written: a malformed report would poison every later read. */
+// ── Production: one item ─────────────────────────────────────────────────────
+
+/** One item's decisions, the trace behind each, the engine's answers and the state fields that were cut to their cap. */
+export type AskOneResult = { decisions: Record<string, string>; traces: EvalTrace[]; answers: Answers; truncated: string[]; /** The engine that answered each question, by question id; absent when the engine did not name one. */ models: Record<string, string> };
+export type AskOneOptions = Pick<ManyOptions, "caller" | "session" | "turn" | "extra" | "timeoutMs"> & { judge?: JudgeFn; thresholds?: Thresholds };
+
+/**
+ * Production's side of `run` (ISC-487): ask one item's stages as the runner asks a case (the same wire questions,
+ * state fields, caps and stage conditions) and apply the policy, so what a consumer sends is what the holdout
+ * measured. Decide tier only: a system with an extract or write block is refused, since neither is asked here. A
+ * stage whose call fails throws; the consumer decides what an unanswered item means.
+ */
+export async function askOne(system: QuestionSystem, input: { state: Record<string, unknown>; facts: Facts }, opts: AskOneOptions): Promise<AskOneResult> {
+  invariant(!system.extract?.length && !system.write, "askOne runs the decide tier only: this system has an extract or write block");
+  invariant(typeof opts?.caller === "string" && opts.caller.length > 0, "askOne: caller is required");
+  checkThresholds(opts.thresholds);
+  const askMany: JudgeFn = opts.judge ?? judgeMany;
+  const { judge: _seam, thresholds: _thresholds, ...askOpts } = opts;
+  const answers: Answers = {};
+  const models: Record<string, string> = {};
+  const truncated: string[] = [];
+  for (const stage of system.stages) {
+    if (stage.when && !condHolds(stage.when, makeEnv(system, input.facts, answers, undefined, opts.thresholds))) continue;
+    const state: Record<string, unknown> = {};
+    for (const f of new Set(stage.questions.flatMap((q) => q.reads))) {
+      if (!Object.hasOwn(input.state, f)) continue;
+      let v = input.state[f];
+      const max = system.state[f]?.max_chars;
+      if (typeof v === "string" && typeof max === "number" && v.length > max) {
+        if (!truncated.includes(f)) truncated.push(f);
+        v = truncateText(v, max, system.state[f]?.truncate ?? "head");
+      }
+      state[f] = v;
+    }
+    const [r] = await askMany([{ key: opts.turn ?? "one", state }], wireQuestions(stage), askOpts);
+    if (!r || r.error !== null || !r.result) throw new Error(`stage "${stage.id}": ${r?.error ?? "no result returned"}`);
+    for (const q of stage.questions) {
+      const a = r.result[q.id]?.answer;
+      if (a && a.type === q.kind) {
+        answers[q.id] = a;
+        const m = r.result[q.id]?.model;
+        if (typeof m === "string" && m) models[q.id] = m;
+      }
+    }
+  }
+  const traces = evaluate(system, input.facts, answers, { thresholds: opts.thresholds });
+  return { decisions: Object.fromEntries(traces.map((t) => [t.decision, t.outcome])), traces, answers, truncated, models };
+}
+
 export function assertReportShape(r: Report): void {
   invariant(r && r.schema === REPORT_SCHEMA, "report: schema tag");
   invariant(Number.isInteger(r.cases) && r.cases > 0, "report: cases is a positive integer");
@@ -2262,6 +2334,7 @@ export async function main(argv: string[], deps: { judge?: JudgeFn; extractor?: 
       printIssues("ERROR", validation.errors);
       printIssues("warn ", validation.warnings);
       console.log(validation.errors.length ? `${file}: ${validation.errors.length} error(s), ${validation.warnings.length} warning(s)` : `${file}: valid (${validation.warnings.length} warning(s))`);
+      console.log(`wording checks read ${WORDING_LANGUAGES.join(", ")} only; a system written in another language gets no wording warnings`);
     }
     return validation.errors.length ? 1 : 0;
   }

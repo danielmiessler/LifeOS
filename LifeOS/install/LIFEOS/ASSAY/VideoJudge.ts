@@ -18,6 +18,8 @@ import { CROSS_VENDOR } from '../TOOLS/models';
 import { getClaudeDir } from '../TOOLS/Paths';
 import { assertEvaluatorVendor, type MaterialClass } from '../TOOLS/lib/EvaluatorEgress';
 import { vendorOf } from './JudgeCall';
+import { agyAllowed, agyCall, lastJson, noteKeyCall } from '../TOOLS/lib/AgyCall';
+import { agyBin } from '../TOOLS/lib/AgyHome';
 
 export const VIDEO_JUDGE_API = 'https://generativelanguage.googleapis.com';
 
@@ -46,6 +48,8 @@ export type VideoJudgeOpts = {
   model?: string;
   /** Request MEDIA_RESOLUTION_LOW: cheaper per second of video, may miss small print. */
   lowRes?: boolean;
+  /** Frames sampled per second of video (Gemini `videoMetadata.fps`). Omitted, the API samples 1 a second, which misses a hand moving between small controls. */
+  fps?: number;
   /** Default 0. */
   temperature?: number;
   /** The upload's display name in the Files API. Default: the file's base name. */
@@ -96,16 +100,22 @@ export function assertVideoJudgeReady(o: { model?: string; caller?: string; publ
   const model = o.model ?? CROSS_VENDOR.gemini;
   if (vendorOf(model) !== 'google') throw new Error(`VideoJudge runs Google models only; "${model}" is not one`);
   const key = o.key ?? videoJudgeGoogleKey();
-  if (!key) throw new Error('GOOGLE_API_KEY missing from ~/.claude/.env');
+  // With the plan able to run, the key is only the fallback, so its absence is not a reason to stop (Router ISA F36).
+  if (!key && (agyAllowed() || !agyBin())) throw new Error('GOOGLE_API_KEY missing from ~/.claude/.env');
   return key;
 }
 
 /** The generateContent request body for one uploaded video. Pure. */
-export function buildVideoJudgeRequest(fileUri: string, o: Pick<VideoJudgeOpts, 'prompt' | 'schema' | 'lowRes' | 'temperature' | 'mimeType'>): { contents: unknown[]; generationConfig: Record<string, unknown> } {
+export function buildVideoJudgeRequest(fileUri: string, o: Pick<VideoJudgeOpts, 'prompt' | 'schema' | 'lowRes' | 'temperature' | 'mimeType' | 'fps'>): { contents: unknown[]; generationConfig: Record<string, unknown> } {
   const generationConfig: Record<string, unknown> = { temperature: o.temperature ?? 0, responseMimeType: 'application/json', responseSchema: o.schema };
   if (o.lowRes) generationConfig.mediaResolution = 'MEDIA_RESOLUTION_LOW';
+  const media: Record<string, unknown> = { fileData: { mimeType: o.mimeType ?? 'video/mp4', fileUri } };
+  if (o.fps !== undefined) {
+    if (!(Number.isFinite(o.fps) && o.fps > 0 && o.fps <= 24)) throw new Error(`fps must be above 0 and at most 24, got ${o.fps}`);
+    media.videoMetadata = { fps: o.fps };
+  }
   return {
-    contents: [{ role: 'user', parts: [{ fileData: { mimeType: o.mimeType ?? 'video/mp4', fileUri } }, { text: o.prompt }] }],
+    contents: [{ role: 'user', parts: [media, { text: o.prompt }] }],
     generationConfig,
   };
 }
@@ -187,6 +197,21 @@ export async function deleteVideoFile(name: string, key: string, o: { fetch?: ty
 export async function judgeVideo(file: string, opts: VideoJudgeOpts, deps: VideoJudgeDeps = {}): Promise<VideoJudgeResult> {
   const model = opts.model ?? CROSS_VENDOR.gemini;
   const key = assertVideoJudgeReady({ model, caller: opts.caller, publicMaterial: opts.publicMaterial, key: deps.key });
+  // The plan first (Router ISA F36, Assay ISC-446): the same model on the Antigravity plan reads the file itself, with the
+  // caller's schema. A call that sets fps stays on the key, because the plan cannot set a frame rate (a hand on a small
+  // control needs 4 frames a second, ISC-441), and so does a test's injected fetch. Low resolution is a way to fit a long
+  // video in the window; the plan reads it its own way, and a video too long for it falls back here.
+  if (!deps.fetch && opts.fps === undefined) {
+    const plan = await agyCall({ caller: opts.caller ?? 'VideoJudge', model, level: 'medium', prompt: opts.prompt, files: [file], schema: opts.schema });
+    let why = plan.served ? '' : plan.reason;
+    if (plan.served) {
+      const text = lastJson(plan.text) ?? plan.text;
+      try { return { parsed: JSON.parse(text), text, usage: plan.tokens ? { totalTokenCount: plan.tokens.input + plan.tokens.output } : null, executedModel: plan.model, requestedModel: model, deleted: true }; }
+      catch { why = 'the plan answered with no JSON'; }
+    }
+    if (!key) throw new Error(`GOOGLE_API_KEY missing, and the plan could not serve (${why})`);
+    noteKeyCall(opts.caller ?? 'VideoJudge', model, why);
+  } else if (!deps.fetch) noteKeyCall(opts.caller ?? 'VideoJudge', model, `it asks for ${opts.fps} frames a second, which only the API can set`);
   const f = deps.fetch ?? fetch;
   const mimeType = opts.mimeType ?? 'video/mp4';
   let uploaded: string | undefined;

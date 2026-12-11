@@ -1,16 +1,19 @@
 /** OpenAI image judge (Sol), run through codex on the ChatGPT subscription. openAiVisionBody/ResponseOf stay as the Responses payload contract.
  * Payload contract: https://developers.openai.com/api/docs/guides/images-vision
  */
-import { extname } from 'node:path';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { extname, join } from 'node:path';
 import { CROSS_VENDOR } from '../../../LIFEOS/TOOLS/models.ts';
 import { inferenceDisabledBy, runCodexOnSubscription } from '../../../LIFEOS/TOOLS/Inference.ts';
+import { faceBox } from '../../../LIFEOS/TOOLS/FaceBox.ts';
+import { IMAGE_CONSENT_NEEDED, privateImagesAllowed } from '../../../LIFEOS/TOOLS/lib/VisionJudgeConfig.ts';
 
-export interface VisionResponse { text: string; executed_model?: string }
+export interface VisionResponse { text: string; executed_model?: string; needsConsent?: true }
 
 /**
- * Every pixel egress path checks these before credentials, image reads, or network.
- * The identity guard is a filename heuristic (a path containing "headshot"), not face detection: a face photo under
- * another name passes, so identity-bearing images must be kept out of judged suites by their owner.
+ * An early refusal shared with the other vision seats. OpenAI also clears the actual
+ * image content before it attaches an image that has no explicit identity clearance.
  */
 export function guardVisionRequest(file: string, allowIdentity = false): void {
   if (!allowIdentity && /headshot/i.test(file)) throw new Error('identity guard: identity-bearing image requires explicit clearance (--allow-identity)');
@@ -48,16 +51,39 @@ export function openAiVisionResponseOf(value: unknown): VisionResponse {
  */
 export const OPENAI_VISION_TIMEOUT_MS = 360_000;
 
-export async function openAiVision(file: string, prompt: string, allowIdentity = false, deps: { run?: typeof runCodexOnSubscription } = {}): Promise<VisionResponse> {
-  guardVisionRequest(file, allowIdentity);
-  const ext = extname(file).toLowerCase();
-  if (!['.png', '.jpg', '.jpeg', '.webp'].includes(ext)) throw new Error('unsupported OpenAI vision image extension');
-  // A rubric read over a four-frame sheet runs past three minutes at the judge's reasoning level (2026-10-25: the
-  // sharpness and polish judges hit 180 s twice running while a one-line read of the same sheet took 31 s).
-  const t0 = Date.now();
-  const r = await (deps.run ?? runCodexOnSubscription)(prompt, CROSS_VENDOR.openaiJudge, OPENAI_VISION_TIMEOUT_MS, [file]);
-  // Never include provider error bodies: they may echo private request content. A timeout is named, since it carries none.
-  if (!r.ok) throw new Error(Date.now() - t0 >= OPENAI_VISION_TIMEOUT_MS - 1000 ? `OpenAI vision (codex) timed out after ${OPENAI_VISION_TIMEOUT_MS / 1000} s` : 'OpenAI vision (codex) failed');
-  // codex exec reports no executed model, so none is claimed; callers record the requested model separately.
-  return { text: r.output };
+export async function openAiVision(file: string | string[], prompt: string, allowIdentity = false, deps: {
+  run?: typeof runCodexOnSubscription;
+  detectFaces?: typeof faceBox;
+  publicMaterial?: boolean;
+  assertIdentityFree?: boolean;
+  configPath?: string;
+} = {}): Promise<VisionResponse> {
+  // Several images go in one call, in order (codex exec -i per image): the frames of one clip are read together.
+  const files = typeof file === 'string' ? [file] : file;
+  if (!files.length) throw new Error('OpenAI vision needs at least one image');
+  for (const f of files) {
+    guardVisionRequest(f, allowIdentity === true);
+    if (!['.png', '.jpg', '.jpeg', '.webp'].includes(extname(f).toLowerCase())) throw new Error('unsupported OpenAI vision image extension');
+  }
+  if (deps.publicMaterial !== true && !privateImagesAllowed(deps.configPath)) return { text: IMAGE_CONSENT_NEEDED, needsConsent: true };
+
+  const checkedDir = allowIdentity === true || deps.assertIdentityFree === true ? null : mkdtempSync(join(tmpdir(), 'assay-vision-'));
+  try {
+    // Detect on private copies so a source file replaced after detection cannot change the attachment.
+    const attachments = checkedDir ? files.map((file, index) => {
+      const copy = join(checkedDir, `${index}${extname(file).toLowerCase()}`);
+      try {
+        copyFileSync(file, copy);
+        const detected = (deps.detectFaces ?? faceBox)(copy);
+        if (Array.isArray(detected?.faces) && detected.faces.length === 0) return copy;
+      } catch { /* an unreadable or unclassifiable image needs explicit clearance */ }
+      throw new Error('identity guard: could not clear image content; explicit clearance required (--allow-identity)');
+    }) : files;
+    const t0 = Date.now();
+    const r = await (deps.run ?? runCodexOnSubscription)(prompt, CROSS_VENDOR.openaiJudge, OPENAI_VISION_TIMEOUT_MS, attachments);
+    if (!r.ok) throw new Error(Date.now() - t0 >= OPENAI_VISION_TIMEOUT_MS - 1000 ? `OpenAI vision (codex) timed out after ${OPENAI_VISION_TIMEOUT_MS / 1000} s` : 'OpenAI vision (codex) failed');
+    return { text: r.output };
+  } finally {
+    if (checkedDir) rmSync(checkedDir, { recursive: true, force: true });
+  }
 }

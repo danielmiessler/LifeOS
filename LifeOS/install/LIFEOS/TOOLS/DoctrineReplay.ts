@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.4
+ * @version 1.0.0.4
  * DoctrineReplay — sampled doctrine-coverage replay over archived ISAs.
  *
  * The regression corpus the Algorithm never had: 80+ doctrine versions shipped

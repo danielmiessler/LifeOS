@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.0
+ * @version 1.0.1.0
  * WatchOrder — follow a submitted DoorDash order to a terminal state and text
  * the principal at the moments that matter.
  *
@@ -11,6 +11,9 @@
  *
  * Usage:
  *   bun skills/Order/Tools/WatchOrder.ts --order-uuid <uuid> --label "two burritos from Example Taqueria" [--interval 60] [--max-minutes 180]
+ *   bun ~/.claude/skills/Order/Tools/WatchOrder.ts --once [--order-uuid <uuid>]
+ *     One status read and exit: where the order is and when it arrives. Without --order-uuid it reads the newest order
+ *     in the account's history. It moves no money, so it is the tracking command on every channel, text line included.
  *
  * Notifies on: picked_up ("on the way", with ETA), dasher_nearby ("about to
  * arrive"), completed, and every terminal problem (action_required,
@@ -66,8 +69,9 @@ async function status(orderUuid: string, intent: string): Promise<Status | null>
     const { stdout } = await run(DD_CLI, ["--json-output", "order", "status", "--order-uuid", orderUuid, "--intent", intent], {
       timeout: 60_000,
     });
-    const j = JSON.parse(stdout) as { structuredContent?: { result?: Status; success?: boolean } };
-    return j.structuredContent?.result ?? null;
+    // dd-cli v0.2.6 prints `result` at the top level; older builds nested it under `structuredContent`.
+    const j = JSON.parse(stdout) as { result?: Status; structuredContent?: { result?: Status; success?: boolean } };
+    return j.structuredContent?.result ?? j.result ?? null;
   } catch (e) {
     log({ event: "poll_error", error: String(e).slice(0, 300) });
     return null;
@@ -83,8 +87,41 @@ async function notify(type: string, message: string): Promise<void> {
   }
 }
 
+/** The newest order in `order history` JSON, or null. */
+export function newestOrder(history: unknown): { order_uuid: string; store_name?: string; order_date?: string } | null {
+  const orders = ((history as { orders?: unknown[] } | null)?.orders ?? []) as Array<{ order_uuid?: unknown; store_name?: string; order_date?: string }>;
+  const dated = orders.filter((o) => typeof o.order_uuid === "string").sort((a, b) => Date.parse(b.order_date ?? "") - Date.parse(a.order_date ?? ""));
+  const top = dated[0];
+  return top ? { order_uuid: String(top.order_uuid), store_name: top.store_name, order_date: top.order_date } : null;
+}
+
+/** One plain line: where the order is and when it arrives, in the principal's own time zone. */
+export function onceLine(s: Status, tz = principalTimezone()): string {
+  const t = (iso?: string | null) => (iso ? new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", timeZone: tz }) : "");
+  const where = (s.merchant_name ? s.merchant_name + " order: " : "Order: ") + s.status.replace(/_/g, " ");
+  const eta = t(s.quoted_delivery_time) || t(s.delivery_window_end);
+  return where + (eta ? ", arrives about " + eta : "") + "." + (s.status_message ? " " + s.status_message : "");
+}
+
+async function once(orderUuid: string | undefined, intent: string): Promise<number> {
+  let uuid = orderUuid;
+  if (!uuid) {
+    const { stdout } = await run(DD_CLI, ["--json-output", "order", "history", "--intent", intent], { timeout: 60_000 });
+    uuid = newestOrder(JSON.parse(stdout))?.order_uuid;
+    if (!uuid) { console.error("No orders in the account's history."); return 1; }
+  }
+  const s = await status(uuid, intent);
+  if (!s) { console.error("DoorDash did not answer the status read; nothing changed."); return 1; }
+  console.log(onceLine(s));
+  log({ event: "once", orderUuid: uuid });
+  return 0;
+}
+
 async function main(): Promise<number> {
   const orderUuid = arg("--order-uuid");
+  if (process.argv.includes("--once")) {
+    return once(orderUuid, `Summary: Keep the account owner informed about their delivery's progress\nuser prompt/purpose: "where is my food"`);
+  }
   const label = arg("--label", "your DoorDash order")!;
   const interval = Number(arg("--interval", "60")) * 1000;
   const maxMinutes = Number(arg("--max-minutes", "180"));
@@ -125,4 +162,4 @@ async function main(): Promise<number> {
   return 1;
 }
 
-process.exit(await main());
+if (import.meta.main) process.exit(await main());

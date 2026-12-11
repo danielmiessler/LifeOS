@@ -5,7 +5,7 @@
         "matcher": "Agent",
         "hooks": [
           {
-            "command": "$HOME/.claude/hooks/AgentInvocation.hook.ts",
+            "command": "bun $HOME/.claude/hooks/AgentInvocation.hook.ts",
             "type": "command"
           }
         ]
@@ -14,7 +14,7 @@
         "matcher": "AskUserQuestion",
         "hooks": [
           {
-            "command": "$HOME/.claude/hooks/TabState.hook.ts",
+            "command": "bun $HOME/.claude/hooks/TabState.hook.ts",
             "type": "command"
           }
         ]
@@ -25,7 +25,7 @@
         "matcher": "Agent",
         "hooks": [
           {
-            "command": "$HOME/.claude/hooks/AgentInvocation.hook.ts",
+            "command": "bun $HOME/.claude/hooks/AgentInvocation.hook.ts",
             "type": "command"
           }
         ]
@@ -34,7 +34,7 @@
         "matcher": "AskUserQuestion",
         "hooks": [
           {
-            "command": "$HOME/.claude/hooks/TabState.hook.ts",
+            "command": "bun $HOME/.claude/hooks/TabState.hook.ts",
             "timeout": 5,
             "type": "command"
           }
@@ -43,13 +43,13 @@
       {
         "hooks": [
           {
-            "command": "$HOME/.claude/hooks/PostToolObserver.hook.ts",
+            "command": "bun $HOME/.claude/hooks/PostToolObserver.hook.ts",
             "timeout": 35,
             "type": "command"
           },
           {
             "async": true,
-            "command": "$HOME/.claude/hooks/EventLogger.hook.ts",
+            "command": "bun $HOME/.claude/hooks/EventLogger.hook.ts",
             "timeout": 5,
             "type": "command"
           }
@@ -61,23 +61,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "$HOME/.claude/hooks/WorkCompletionLearning.hook.ts"
-          },
-          {
-            "type": "command",
-            "command": "$HOME/.claude/hooks/SessionCleanup.hook.ts"
-          },
-          {
-            "type": "command",
-            "command": "$HOME/.claude/hooks/UpdateCounts.hook.ts"
-          },
-          {
-            "type": "command",
-            "command": "$HOME/.claude/hooks/DocIntegrity.hook.ts"
-          },
-          {
-            "type": "command",
-            "command": "$HOME/.claude/hooks/IntegrityCheck.hook.ts"
+            "command": "bun $HOME/.claude/hooks/SessionEndMaintenance.hook.ts",
+            "timeout": 45
           }
         ]
       }
@@ -87,7 +72,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "$HOME/.claude/hooks/SessionTitle.hook.ts",
+            "command": "bun $HOME/.claude/hooks/SessionTitle.hook.ts",
             "timeout": 5
           }
         ]
@@ -96,7 +81,7 @@
         "hooks": [
           {
             "async": true,
-            "command": "$HOME/.claude/hooks/PromptProcessing.hook.ts",
+            "command": "bun $HOME/.claude/hooks/PromptProcessing.hook.ts",
             "timeout": 30,
             "type": "command"
           }
@@ -106,7 +91,7 @@
         "hooks": [
           {
             "async": true,
-            "command": "$HOME/.claude/hooks/SatisfactionCapture.hook.ts",
+            "command": "bun $HOME/.claude/hooks/SatisfactionCapture.hook.ts",
             "timeout": 20,
             "type": "command"
           }
@@ -115,7 +100,7 @@
       {
         "hooks": [
           {
-            "command": "$HOME/.claude/hooks/VersionDrift.hook.ts",
+            "command": "bun $HOME/.claude/hooks/VersionDrift.hook.ts",
             "timeout": 10,
             "type": "command"
           }
@@ -124,7 +109,7 @@
       {
         "hooks": [
           {
-            "command": "$HOME/.claude/hooks/DriftReminder.hook.ts",
+            "command": "bun $HOME/.claude/hooks/DriftReminder.hook.ts",
             "timeout": 10,
             "type": "command"
           }
@@ -133,7 +118,7 @@
       {
         "hooks": [
           {
-            "command": "$HOME/.claude/hooks/MemoryTurnStart.hook.ts",
+            "command": "bun $HOME/.claude/hooks/MemoryTurnStart.hook.ts",
             "timeout": 20,
             "type": "command"
           }
@@ -142,7 +127,7 @@
       {
         "hooks": [
           {
-            "command": "$HOME/.claude/hooks/AlgorithmNudge.hook.ts",
+            "command": "bun $HOME/.claude/hooks/AlgorithmNudge.hook.ts",
             "timeout": 10,
             "type": "command"
           }
@@ -151,7 +136,7 @@
       {
         "hooks": [
           {
-            "command": "$HOME/.claude/hooks/TimeContext.hook.ts",
+            "command": "bun $HOME/.claude/hooks/TimeContext.hook.ts",
             "timeout": 10,
             "type": "command"
           }
@@ -160,7 +145,7 @@
       {
         "hooks": [
           {
-            "command": "$HOME/.claude/hooks/VoiceMode.hook.ts",
+            "command": "bun $HOME/.claude/hooks/VoiceMode.hook.ts",
             "timeout": 5,
             "type": "command"
           }
@@ -169,7 +154,7 @@
       {
         "hooks": [
           {
-            "command": "$HOME/.claude/hooks/ModelDriftGuard.hook.ts",
+            "command": "bun $HOME/.claude/hooks/ModelDriftGuard.hook.ts",
             "timeout": 10,
             "type": "command"
           }
@@ -179,7 +164,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "$HOME/.claude/hooks/TurnRecord.hook.ts",
+            "command": "bun $HOME/.claude/hooks/TurnRecord.hook.ts",
             "timeout": 15,
             "async": true
           }
@@ -191,7 +176,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "$HOME/.claude/hooks/EventLogger.hook.ts"
+            "command": "bun $HOME/.claude/hooks/EventLogger.hook.ts"
           }
         ]
       },
@@ -199,7 +184,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "$HOME/.claude/hooks/AlgorithmNudge.hook.ts",
+            "command": "bun $HOME/.claude/hooks/AlgorithmNudge.hook.ts",
             "timeout": 5
           }
         ]
@@ -210,7 +195,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "$HOME/.claude/hooks/EventLogger.hook.ts"
+            "command": "bun $HOME/.claude/hooks/EventLogger.hook.ts"
           }
         ]
       }
@@ -219,16 +204,11 @@
       {
         "hooks": [
           {
-            "command": "bun $HOME/.claude/hooks/HookHealer.hook.ts",
-            "timeout": 10,
+            "command": "bun $HOME/.claude/hooks/KittyEnvPersist.hook.ts",
             "type": "command"
           },
           {
-            "command": "$HOME/.claude/hooks/KittyEnvPersist.hook.ts",
-            "type": "command"
-          },
-          {
-            "command": "$HOME/.claude/hooks/LoadContext.hook.ts",
+            "command": "bun $HOME/.claude/hooks/LoadContext.hook.ts",
             "type": "command"
           },
           {
@@ -242,6 +222,11 @@
             "command": "bun $HOME/.claude/LIFEOS/TOOLS/SettingsBackport.ts; bun $HOME/.claude/LIFEOS/TOOLS/MergeSettings.ts --system $HOME/.claude/settings.system.json --user $HOME/.claude/LIFEOS/USER/CONFIG/settings.user.json --output $HOME/.claude/settings.json",
             "timeout": 15,
             "type": "command"
+          },
+          {
+            "command": "bun $HOME/.claude/hooks/AccountSwitchNotice.hook.ts",
+            "timeout": 5,
+            "type": "command"
           }
         ]
       }
@@ -250,32 +235,38 @@
       {
         "hooks": [
           {
-            "command": "$HOME/.claude/hooks/LastResponseCache.hook.ts",
+            "command": "bun $HOME/.claude/hooks/LastResponseCache.hook.ts",
             "type": "command"
           },
           {
-            "command": "$HOME/.claude/hooks/TabState.hook.ts",
+            "command": "bun $HOME/.claude/hooks/TabState.hook.ts",
             "type": "command"
           },
           {
             "async": true,
-            "command": "$HOME/.claude/hooks/VoiceCompletion.hook.ts",
+            "command": "bun $HOME/.claude/hooks/VoiceCompletion.hook.ts",
             "type": "command"
           },
           {
-            "command": "$HOME/.claude/hooks/ISARenderOnStop.hook.ts",
+            "async": true,
+            "command": "bun $HOME/.claude/hooks/PromptProcessing.hook.ts",
+            "timeout": 30,
             "type": "command"
           },
           {
-            "command": "$HOME/.claude/hooks/StopGates.hook.ts",
+            "command": "bun $HOME/.claude/hooks/ISARenderOnStop.hook.ts",
             "type": "command"
           },
           {
-            "command": "$HOME/.claude/hooks/MemoryReviewFire.hook.ts",
+            "command": "bun $HOME/.claude/hooks/StopGates.hook.ts",
             "type": "command"
           },
           {
-            "command": "$HOME/.claude/hooks/TurnOutcome.hook.ts",
+            "command": "bun $HOME/.claude/hooks/MemoryReviewFire.hook.ts",
+            "type": "command"
+          },
+          {
+            "command": "bun $HOME/.claude/hooks/TurnOutcome.hook.ts",
             "type": "command"
           }
         ]
@@ -284,7 +275,7 @@
         "hooks": [
           {
             "async": true,
-            "command": "$HOME/.claude/hooks/MemoryHealthGate.hook.ts",
+            "command": "bun $HOME/.claude/hooks/MemoryHealthGate.hook.ts",
             "timeout": 15,
             "type": "command"
           }
@@ -294,7 +285,7 @@
         "hooks": [
           {
             "async": true,
-            "command": "$HOME/.claude/hooks/VigilTaskSummary.hook.ts",
+            "command": "bun $HOME/.claude/hooks/VigilTaskSummary.hook.ts",
             "timeout": 15,
             "type": "command"
           }
@@ -304,7 +295,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "$HOME/.claude/hooks/MemoryIndexRefresh.hook.ts",
+            "command": "bun $HOME/.claude/hooks/MemoryIndexRefresh.hook.ts",
             "timeout": 60,
             "async": true
           }
@@ -314,7 +305,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "$HOME/.claude/hooks/MicroIntegrity.hook.ts",
+            "command": "bun $HOME/.claude/hooks/MicroIntegrity.hook.ts",
             "timeout": 180,
             "async": true
           }
@@ -324,8 +315,24 @@
         "hooks": [
           {
             "type": "command",
-            "command": "$HOME/.claude/hooks/BlockerText.hook.ts",
+            "command": "bun $HOME/.claude/hooks/BlockerText.hook.ts",
             "async": true
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bun $HOME/.claude/hooks/PlainLead.hook.ts",
+            "async": true,
+            "timeout": 20
+          },
+          {
+            "type": "command",
+            "command": "bun $HOME/.claude/hooks/AskCheck.hook.ts",
+            "async": true,
+            "timeout": 600
           }
         ]
       }
@@ -335,11 +342,11 @@
         "hooks": [
           {
             "type": "command",
-            "command": "$HOME/.claude/hooks/EventLogger.hook.ts"
+            "command": "bun $HOME/.claude/hooks/EventLogger.hook.ts"
           },
           {
             "type": "command",
-            "command": "$HOME/.claude/hooks/TabState.hook.ts"
+            "command": "bun $HOME/.claude/hooks/TabState.hook.ts"
           }
         ]
       }
@@ -349,7 +356,7 @@
         "matcher": ".*",
         "hooks": [
           {
-            "command": "$HOME/.claude/hooks/TabState.hook.ts",
+            "command": "bun $HOME/.claude/hooks/TabState.hook.ts",
             "timeout": 5,
             "type": "command"
           }
@@ -361,8 +368,19 @@
         "hooks": [
           {
             "type": "command",
-            "command": "$HOME/.claude/hooks/BlockerText.hook.ts",
+            "command": "bun $HOME/.claude/hooks/BlockerText.hook.ts",
             "async": true
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bun $HOME/.claude/hooks/SubagentRules.hook.ts",
+            "timeout": 10
           }
         ]
       }

@@ -5,20 +5,18 @@ last_updated_by: bootstrap-template
 convention: lifeos-freshness-v1
 ---
 
-# Principal Identity — User
+# Principal Identity — {{PRINCIPAL_NAME}}
 
-> Bootstrap default — functional before interview. Run `/interview` to personalize.
->
-> ⚠ INTERVIEW REQUIRED — run `/interview` to populate this file with your real identity content. The DA loads it at every session start; without your content, the model operates on placeholders.
+> This fills in as we work together; `/interview` fills in the rest in one sitting whenever you want.
 
-Loaded at every session startup via CLAUDE.md `@` import. Gives the DA a concise identity reference.
+Loaded at every session startup by the `lifeos` launcher (`LIFEOS/TOOLS/StartupContext.ts`). Gives the DA a concise identity reference.
 
 ---
 
 ## Quick Reference
 
-- **Name:** User
-- **Pronunciation:** User
+- **Name:** {{PRINCIPAL_FULL_NAME}}
+- **Called:** {{PRINCIPAL_NAME}}
 - **Location:** (interview)
 - **Timezone:** {{TIMEZONE}}
 - **Role:** Human operator of this LifeOS instance
@@ -48,7 +46,7 @@ Loaded at every session startup via CLAUDE.md `@` import. Gives the DA a concise
 ## Preferences
 
 - **Units:** Metric (Celsius, meters, kilograms)
-- **Tools:** Built-in Claude tools (Grep, Glob, Read) for in-tool work — Grep already wraps ripgrep. In Bash: `rg` over `grep`, `fd` over `find`, `bat` over `cat`. In portable skill code: prefer language-native fs APIs; if shelling out, prefer `find` for guaranteed availability.
+- **Tools:** `Read` for file contents; the harness's own search tools where it has them, else `rg` over `grep`, `fd` over `find`, `bat` over `cat` through the shell. In portable skill code: prefer language-native fs APIs; if shelling out, prefer `find` for guaranteed availability.
 - **Decision style:** (interview — build vs ask, simple vs clever)
 
 ---

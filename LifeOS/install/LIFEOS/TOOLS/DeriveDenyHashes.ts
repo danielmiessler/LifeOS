@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // release-allow: profanity (stopword vocabulary: common words excluded from fingerprint hashing)
 /**
- * @version 1.3.0 (2026-10-14: passphrase values hashed through the guard's shared normalization; denyHashInputs() is the dependency list DerivedSync watches)
+ * @version 1.0.3.0 (2026-10-14: passphrase values hashed through the guard's shared normalization; denyHashInputs() is the dependency list DerivedSync watches)
  * DeriveDenyHashes.ts — turn the principal's PRIVATE corpus into a SALTED-HASH
  * leak filter, so the guard can block private data appearing in shipping code
  * WITHOUT the filter ever containing that data in the clear.
@@ -107,9 +107,8 @@ const STOPWORDS = new Set<string>([
   "the","and","for","with","this","that","from","have","will","your","you","are","was","were","been","they","them","their","what","when","where","which","while","would","could","should","about","into","over","under","then","than","also","some","most","more","much","many","such","only","other","these","those","here","there","after","before","being","because","between","through","during","above","below","again","once","each","both","very","just","like","make","made","time","work","home","user","name","role","note","kind","item","list","data","code","file","path","true","false","null","type","value","model","details","primary","secondary","sample","example","default",
   // generic gear/tech nouns that legitimately appear in code/docs
   "computer","laptop","monitor","display","camera","cameras","router","switch","switches","server","network","device","devices","system","software","language","framework","infrastructure","workstation","headphones","microphone","thermostat","garage","lighting","internet","studio","office","audio","music","coffee","health","sleep","house","stack","brand",
-  // modern-common words the classic /usr/share/dict/words list omits, so they read
-  // as the "distinctive" half of Title-Case phrases and got hashed as false private
-  // fingerprints (2026-07-08 fix; words ordered so no two form a currently-hashed pair).
+  // Common words missing from /usr/share/dict/words. Include them so the
+  // derivation does not treat ordinary title-case phrases as private fingerprints.
   "online","lifecycle","credentials","technologies","minis","wifi","division","mobile","live","fucking",
 ]);
 
@@ -123,11 +122,14 @@ const ALLOWLIST = new Set<string>([
   "auth","oauth","appsec","vulnmgmt","cpus","saas","chatgpt","xhtml","itops","secops","devops","kubernetes","webhook","webhooks","jsonl",
   // public social/platform names + shared email-provider LABELS (the domain check
   // tests domain.split(".")[0] against this set, so a bare label suffices). All are
-  // public, never private fingerprints — like github/google above (2026-07-08 fix).
+  // public provider labels, excluded from private fingerprints.
   "linkedin","youtube","twitter","instagram","facebook","tiktok","bluesky","mastodon","threads","discord","reddit","medium","substack","patreon","twitch","spotify",
   "gmail","googlemail","icloud","outlook","hotmail","yahoo","aol","proton","protonmail","mac",
   // generic OS/tool/vendor names — non-dictionary but universally public
   "kali","owasp","linux","microsoft","sdlc","nvidia","ubuntu","debian","macos","android","windows","intel",
+  // public consumer-hardware product lines: a model name ("MacBook Air", "Mac mini") says nothing private,
+  // and pairing one with a dictionary word can yield false-positive fingerprints.
+  "macbook","imac","iphone","ipad","airpods","homepod","thinkpad","chromebook","pixel","galaxy",
   // public hosting/platform domain labels (the domain check keys on the first label;
   // "workers.dev" is Cloudflare's shared suffix, not a private fingerprint — 2026-09-11)
   "workers","pages","cloudflare","vercel","netlify","fly","render","github","googleapis",

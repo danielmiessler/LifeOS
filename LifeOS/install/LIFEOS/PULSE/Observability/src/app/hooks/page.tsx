@@ -1,22 +1,26 @@
 "use client";
 
 import { Suspense } from "react";
+import { ObserverRowsNote } from "@/components/SampleMark";
 import { useApi } from "@/lib/api";
 import { useSearchParams } from "next/navigation";
-import { Webhook, ArrowLeft, FileCode, Globe } from "lucide-react";
+import { Webhook, ArrowLeft } from "lucide-react";
 import Link from "next/link";
 import EmptyStateGuide from "@/components/EmptyStateGuide";
-import { PageShell, PageHeader, Panel, StatTile, Pill } from "@/components/ui/chrome";
-import SystemHealthPanel from "@/components/SystemHealthPanel";
+import { PageShell, PageHeader, Panel } from "@/components/ui/chrome";
+import { MiniTiles } from "@/app/atlas/atlasMarks";
+import { SERIES } from "@/lib/halo-series";
+import { DoctorPanel, EventSection, FiresPanel, HooksGlance, InterceptPanel, TurnPanel, eventColor, eventOrder, type DoctorData, type HookEntry } from "./HooksViews";
 import { fmtDateParts } from "@/lib/time";
+import { FeedFailed, plainError } from "@/app/today/sections";
+import { useTemplateMode } from "@/lib/use-template-mode";
+import ShippedMark from "@/app/skills/ShippedMark";
 
-interface HookEntry {
-  event: string;
-  matcher: string;
-  type: string;
-  command: string;
-  fileName: string;
-}
+/** The one step that makes the hooks page the reader's own on a first install (Pulse ISA F67). */
+const OWN_HOOK = {
+  label: "Add a hook of your own",
+  prompt: "Help me add a hook of my own to LifeOS: ask me what I want to happen automatically and when, then write the hook, register it in my settings, and show me it firing once.",
+} as const;
 
 interface HookDetail {
   name: string;
@@ -26,53 +30,14 @@ interface HookDetail {
   size: number;
 }
 
-type Dimension = "health" | "money" | "freedom" | "creative" | "relationships" | "rhythms";
-
-const EVENT_DIMENSIONS: Record<string, Dimension> = {
-  PreToolUse: "creative",
-  PostToolUse: "rhythms",
-  PostToolUseFailure: "creative",
-  UserPromptSubmit: "creative",
-  Notification: "freedom",
-  PreCompact: "relationships",
-  PostCompact: "rhythms",
-  SessionStart: "freedom",
-  SessionEnd: "relationships",
-  SubagentStart: "health",
-  SubagentStop: "relationships",
-  Stop: "relationships",
-  StopFailure: "creative",
-  TaskCreated: "money",
-  TaskCompleted: "health",
-  TeammateIdle: "rhythms",
-  ConfigChange: "money",
-  PermissionRequest: "creative",
-  FileChanged: "freedom",
-  CwdChanged: "rhythms",
-  InstructionsLoaded: "relationships",
-  Elicitation: "freedom",
-  ElicitationResult: "relationships",
-};
-
-function eventDimension(event: string): Dimension {
-  return EVENT_DIMENSIONS[event] || "money";
-}
-
-function HooksLanding({ hooks, events }: { hooks: HookEntry[]; events: string[] }) {
-  const grouped = new Map<string, HookEntry[]>();
-  for (const hook of hooks) {
-    const list = grouped.get(hook.event) || [];
-    list.push(hook);
-    grouped.set(hook.event, list);
-  }
-
-  for (const event of events) {
-    if (!grouped.has(event)) {
-      grouped.set(event, []);
-    }
-  }
-
-  const sortedEvents = [...grouped.keys()].sort();
+function HooksLanding({ hooks, events, answer }: { hooks: HookEntry[]; events: string[]; answer?: unknown }) {
+  // The health section is for an install whose doctor has run; before that it would only repeat a command to run.
+  const doctor = useApi<DoctorData>("/api/doctor", { staleTime: 30_000 });
+  const doctorRan = !!doctor.data && (doctor.data.heartbeat.present || doctor.data.manifest.present);
+  const order = eventOrder(hooks, events);
+  // On a first install every hook listed is one LifeOS ships: the header says so and offers the step that adds the
+  // reader's own, and each hook row drops the default matcher and kind, which say nothing yet (Pulse ISA F67).
+  const template = useTemplateMode();
 
   return (
     <PageShell>
@@ -88,60 +53,31 @@ function HooksLanding({ hooks, events }: { hooks: HookEntry[]; events: string[] 
         title="Hooks"
         icon={Webhook}
         subtitle="Lifecycle event handlers that run shell commands or HTTP requests in response to Claude Code events. Configured in settings.json; they intercept tool calls, session events, and system changes."
+        actions={template && hooks.length > 0 ? <ShippedMark what="hooks" label={OWN_HOOK.label} prompt={OWN_HOOK.prompt} /> : undefined}
       />
+      <ObserverRowsNote data={answer} collections={["hooks"]} className="-mt-4" />
 
-      <div className="grid gap-4" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(180px, 220px))" }}>
-        <StatTile label="Hooks" value={hooks.length} icon={Webhook} dim="money" />
-        <StatTile label="Events" value={events.length} icon={FileCode} dim="freedom" />
+      {/* The answer first: how many hooks, over how many events, on what, what they wait on and when in a session they
+          run (F44 ISC-1030). The two columns stretch to one height and the session rail takes the right column's spare
+          height, so neither column ends in a bare gap at 1440 (Pulse ISA F67). */}
+      <div className="grid gap-5 xl:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] min-w-0">
+        <div className="flex flex-col gap-5 min-w-0">
+          <HooksGlance hooks={hooks} events={events} unwired={doctorRan && doctor.data!.reconcile ? doctor.data!.reconcile.unwired.length : null} />
+          <FiresPanel note={doctor.data?.reconcile?.note ?? null} className="flex-1" />
+        </div>
+        <div className="flex flex-col gap-5 min-w-0">
+          <InterceptPanel hooks={hooks} />
+          <TurnPanel hooks={hooks} events={events} className="flex-1" />
+        </div>
       </div>
 
-      <SystemHealthPanel />
+      {doctorRan && <DoctorPanel data={doctor.data!} />}
+      {doctor.isError && <FeedFailed feed="The doctor's health read" still="The hooks and events below still read." detail={plainError(doctor.error?.message ?? "") || undefined} />}
 
-      <div className="flex flex-col gap-6">
-        {sortedEvents.map((event) => {
-          const eventHooks = grouped.get(event) || [];
-          const dimension = eventDimension(event);
-
-          return (
-            <div key={event} className="flex flex-col gap-2">
-              <div className="flex items-center gap-2">
-                <Pill dim={dimension}>{event}</Pill>
-                <span className="text-[12px] text-ink-3 mono">({eventHooks.length})</span>
-              </div>
-              {eventHooks.length === 0 ? (
-                <p className="pl-1 text-[13px] italic text-ink-3">No hooks registered</p>
-              ) : (
-                <div className="flex flex-col gap-2">
-                  {eventHooks.map((hook, i) => (
-                    <Link
-                      key={`${hook.event}-${hook.matcher}-${i}`}
-                      href={`/hooks?name=${encodeURIComponent(hook.fileName)}`}
-                      className="block"
-                    >
-                      <Panel hover className="py-3 px-4">
-                        <div className="flex items-center gap-3 flex-wrap">
-                          {hook.type === "http" ? (
-                            <Globe className="w-4 h-4 shrink-0 text-dim-freedom" />
-                          ) : (
-                            <FileCode className="w-4 h-4 shrink-0 text-dim-money" />
-                          )}
-                          <span className="mono text-[13px] text-ink-1">{hook.fileName}</span>
-                          <span className="text-[12px] text-ink-3">
-                            matcher:{" "}
-                            <span className="mono text-ink-2">{hook.matcher}</span>
-                          </span>
-                          <span className="ml-auto shrink-0">
-                            <Pill dim={hook.type === "http" ? "freedom" : "money"}>{hook.type}</Pill>
-                          </span>
-                        </div>
-                      </Panel>
-                    </Link>
-                  ))}
-                </div>
-              )}
-            </div>
-          );
-        })}
+      {/* One section per lifecycle event, each in its own colour, packed by height in two columns from lg: a card is
+          as tall as its hooks, so a three-hook event never stretches to sit beside a seventeen-hook one (F44 ISC-1030). */}
+      <div data-event-sections className="columns-1 lg:columns-2 gap-5 min-w-0 [&>*]:break-inside-avoid [&>*]:mb-5 [&>*:last-child]:mb-0">
+        {order.map((event) => <EventSection key={event} event={event} hooks={hooks.filter((h) => h.event === event)} color={eventColor(order, event)} plain={template} />)}
       </div>
     </PageShell>
   );
@@ -149,26 +85,42 @@ function HooksLanding({ hooks, events }: { hooks: HookEntry[]; events: string[] 
 
 function HookDetailView({ hook }: { hook: HookDetail }) {
   return (
-    <div className="max-w-4xl mx-auto w-full px-4 sm:px-6 py-6 flex flex-col gap-4">
-      <div className="flex items-center gap-3">
-        <Link href="/hooks" className="text-ink-2 hover:text-ink-1">
-          <ArrowLeft className="w-5 h-5" />
-        </Link>
-        <div>
-          <h1 className="text-ink-1">{hook.name}</h1>
-          <p className="mt-0.5 text-[13px] text-ink-2">
+    <div className="max-w-4xl mx-auto w-full px-4 sm:px-8 pt-6 pb-14 flex flex-col gap-6 page-enter">
+      <PageHeader
+        title={
+          <span className="flex items-center gap-3 min-w-0">
+            <Link href="/hooks" className="text-ash hover:text-halo transition-colors shrink-0" aria-label="Back to hooks">
+              <ArrowLeft className="w-5 h-5" strokeWidth={1.6} />
+            </Link>
+            <span className="truncate">{hook.name}</span>
+          </span>
+        }
+        subtitle={
+          <span className="font-mono text-[13px] text-pewter">
             {(hook.size / 1024).toFixed(1)} KB ·{" "}
             {fmtDateParts(hook.lastModified, {
               month: "short",
               day: "numeric",
               year: "numeric",
             })}
-          </p>
-        </div>
+          </span>
+        }
+      />
+
+      <div className="grid gap-2 sm:grid-cols-2 min-w-0">
+      <MiniTiles name="hook-facts" tiles={[
+        { k: "Size", v: (hook.size / 1024).toFixed(1) + " KB", c: SERIES[0]! },
+        { k: "Lines", v: hook.content.split("\n").length.toLocaleString("en-US"), c: SERIES[1]! },
+      ]} />
+      <MiniTiles name="hook-facts-2" tiles={[
+        { k: "Kind", v: /\.tsx?$/.test(hook.name) ? "TypeScript" : /\.sh$/.test(hook.name) ? "Shell" : "Other", c: SERIES[3]! },
+        { k: "Changed", v: fmtDateParts(hook.lastModified, { month: "short", day: "numeric" }), c: SERIES[5]! },
+      ]} />
       </div>
 
-      <Panel className="p-0 overflow-hidden">
-        <pre className="text-xs mono overflow-x-auto max-h-[700px] overflow-y-auto leading-relaxed p-4 m-0 bg-ground text-ink-2">
+      <Panel variant="crystal" className="p-0 overflow-hidden">
+        {/* the hook's source shown as itself (data-literal: configuration and code, not page prose) */}
+        <pre data-literal className="font-mono text-[12.5px] whitespace-pre-wrap break-words leading-relaxed p-4 m-0 text-bone">
           <code>{hook.content}</code>
         </pre>
       </Panel>
@@ -181,12 +133,12 @@ function HooksPageInner() {
   const hookName = searchParams.get("name");
   const isViewing = !!hookName;
 
-  const { data: listData } = useApi<{ hooks: HookEntry[]; total: number; events: string[] }>(
+  const { data: listData, error: listError } = useApi<{ hooks: HookEntry[]; total: number; events: string[] }>(
     isViewing ? null : "/api/wiki/hooks",
     { staleTime: 30_000 },
   );
 
-  const { data: detailData } = useApi<HookDetail>(
+  const { data: detailData, error: detailError } = useApi<HookDetail>(
     isViewing ? `/api/wiki/hooks/${encodeURIComponent(hookName!)}` : null,
   );
 
@@ -195,12 +147,22 @@ function HooksPageInner() {
   }
 
   if (!isViewing && listData) {
-    return <HooksLanding hooks={listData.hooks} events={listData.events} />;
+    return <HooksLanding hooks={listData.hooks} events={listData.events} answer={listData} />;
+  }
+
+  const failure = isViewing ? detailError : listError;
+  if (failure) {
+    return (
+      <PageShell>
+        <PageHeader title="Hooks" icon={Webhook} subtitle="Lifecycle event handlers that run shell commands or HTTP requests in response to Claude Code events." />
+        <FeedFailed feed={isViewing ? "This hook" : "The hook list"} still="Nothing else on this page reads without it." detail={plainError(failure.message) || undefined} />
+      </PageShell>
+    );
   }
 
   return (
     <div className="flex items-center justify-center h-full">
-      <div className="text-sm text-ink-3">Loading...</div>
+      <div className="text-[14px] font-semibold text-pewter">Loading...</div>
     </div>
   );
 }
@@ -210,7 +172,7 @@ export default function HooksPage() {
     <Suspense
       fallback={
         <div className="flex items-center justify-center h-full">
-          <div className="text-sm text-ink-3">Loading...</div>
+          <div className="text-[14px] font-semibold text-pewter">Loading...</div>
         </div>
       }
     >

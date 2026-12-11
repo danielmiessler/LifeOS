@@ -27,7 +27,8 @@
         "./src/*"
       ]
     },
-    "target": "ES2017"
+    "target": "ES2022",
+    "allowImportingTsExtensions": true
   },
   "include": [
     "**/*.ts",

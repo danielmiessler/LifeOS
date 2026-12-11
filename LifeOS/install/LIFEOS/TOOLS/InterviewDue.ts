@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.10
+ * @version 1.0.0.13
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -33,15 +33,16 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *                                     (the principal said stop); prints what remains
  */
 
-import { readFileSync, existsSync, writeFileSync, renameSync, mkdirSync } from "fs";
-import { join } from "path";
-import { homedir } from "node:os";
+import { readFileSync, existsSync } from "fs";
+import { join, resolve } from "path";
 import * as Freshness from "./TelosFreshness";
 import { readContextFreshness } from "./TelosFreshness";
 import type { ContextFreshness } from "./TelosFreshness";
-import { gatherEvidence, writeEvidenceCache, readEvidenceCache, type Evidence } from "./StateEvidence";
+import { EVIDENCE_CACHE_PATH, gatherEvidence, readEvidenceCache, type Evidence } from "./StateEvidence";
+import { buildFreshnessPayload, FRESHNESS_CACHE_PATH } from "./FreshnessCache";
 import { getPrincipalName } from "../../hooks/lib/identity";
 import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { atomicWrite, confinedPath } from "./lib/Boundary";
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -49,8 +50,8 @@ for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
   if (v && /^\$\{?HOME\}?(\/|$)/.test(v)) process.env[k] = v.replace(/^\$\{?HOME\}?/, process.env.HOME ?? "~");
 }
 
-const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
 const LIFEOS_DIR = getLifeosDir();
+const USER_ROOT = join(LIFEOS_DIR, "USER");
 const CACHE_PATH = join(LIFEOS_DIR, "USER", "CACHE", "interview-due.json");
 const INTERVIEW_STATE = join(LIFEOS_DIR, "MEMORY", "STATE", "interview.json");
 
@@ -83,7 +84,6 @@ export function claimFileFor<T extends { slug: string }>(files: readonly T[] | u
 
 /** Which evidence source's liveness gates each domain's skew condition. */
 const DOMAIN_SOURCE_IDS: Record<string, string> = {
-  health: "oura",
   activity: "conduit",
   money: "expenses",
 };
@@ -189,9 +189,7 @@ export function computeVerdict(inputs: VerdictInputs, now: Date = new Date()): V
     if (!headline) headline = `${inputs.stale_constitutional} files overdue`;
   }
 
-  // State-file staleness fires on its own so the ideal-state half of the
-  // goal has a nudge beyond the generic cadence (Astra review 2026-08-11,
-  // finding 5 — stale_state was carried in inputs but inert).
+  // Check state-file staleness independently so the ideal-state goal can prompt an interview between cadence checks.
   const stateFired = inputs.stale_state >= STATE_STALE_THRESHOLD;
   if (stateFired) {
     reasons.push(`${inputs.stale_state} current/ideal-state files are past their review cadence`);
@@ -245,14 +243,12 @@ function readJson<T>(path: string): T | null {
   }
 }
 
-function atomicWrite(path: string, body: string): boolean {
+function writeJson(path: string, value: unknown): boolean {
   try {
-    mkdirSync(join(path, ".."), { recursive: true });
-    const tmp = `${path}.tmp`;
-    writeFileSync(tmp, body, "utf8");
-    renameSync(tmp, path);
+    atomicWrite(resolve(path), `${JSON.stringify(value, null, 2)}\n`);
     return true;
-  } catch {
+  } catch (error) {
+    console.error(`InterviewDue: could not write ${path}: ${error instanceof Error ? error.message : String(error)}`);
     return false;
   }
 }
@@ -293,10 +289,14 @@ function principalReviewers(): Set<string> {
 }
 
 /** The newest review stamp the principal put on any file in this freshness set. */
-export function newestPrincipalReview(f: ContextFreshness | null): string | null {
+export function newestPrincipalReview(
+  f: ContextFreshness | null,
+  accept: (file: ContextFreshness["files"][number]) => boolean = () => true,
+): string | null {
   const reviewers = principalReviewers();
   const stamps = (f?.files ?? [])
     .filter((x) => typeof x.reviewed_by === "string" && reviewers.has(x.reviewed_by.toLowerCase()))
+    .filter(accept)
     .map((x) => x.reviewed ?? null);
   return latestIso(stamps);
 }
@@ -336,8 +336,7 @@ export function buildInputs(evidence: Evidence | null, now: Date = new Date()): 
     // Claim file absent from the registry (e.g. retired via the interview's
     // ratify-or-retire flow): there is no claim to contradict, so the domain
     // contributes no skew. never_reviewed means exists-but-unreviewed, never
-    // "file gone" — otherwise retiring a file makes the chip permanently due
-    // (Astra review 2026-08-11, finding 2).
+    // "file gone". Retired files should stop contributing to the due calculation.
     if (!claim && state !== null) continue;
     const reviewed = claim?.effective_reviewed ?? claim?.reviewed ?? null;
     const reviewedIso = reviewed ? new Date(reviewed).toISOString() : null;
@@ -349,18 +348,20 @@ export function buildInputs(evidence: Evidence | null, now: Date = new Date()): 
     // Reviewed: skew is how far the newest observation has run past the review.
     // Never reviewed: nothing has ever been examined, so the whole 30d window counts.
     // Date strings arrive from evidence caches verbatim — guard the parse; an
-    // Invalid Date would make toISOString throw INSIDE the daily cron and freeze
-    // the verdict cache (Astra review 2026-08-11, finding 3).
+    // Validate the date before toISOString so a malformed value cannot stop the verdict cache from refreshing.
     const newestParsed = newest ? new Date(/^\d{4}-\d{2}-\d{2}$/.test(newest) ? `${newest}T00:00:00` : newest) : null;
     const newestIso = newestParsed && !isNaN(newestParsed.getTime()) ? newestParsed.toISOString() : null;
     const skew = neverReviewed
       ? daysSinceIso(oldest30, now)
       : wholeDaysBetween(reviewedIso, newestIso);
 
-    const sourceId = DOMAIN_SOURCE_IDS[domain];
-    const source = evidence?.domains?.[domain as keyof Evidence["domains"]]?.sources?.find(
-      (s) => s.id === sourceId,
-    );
+    const domainEvidence = evidence?.domains?.[domain as keyof Evidence["domains"]];
+    // Older evidence caches predate Apple aggregates and omit the source field.
+    const aggregateSource = domainEvidence?.metrics?.health_metric_source;
+    const sourceId = domain === "health"
+      ? (aggregateSource === undefined ? "oura" : aggregateSource)
+      : DOMAIN_SOURCE_IDS[domain];
+    const source = domainEvidence?.sources?.find((s) => s.id === sourceId);
 
     domains.push({
       domain,
@@ -373,10 +374,11 @@ export function buildInputs(evidence: Evidence | null, now: Date = new Date()): 
   }
 
   const last = readJson<{ last_interview?: string }>(INTERVIEW_STATE);
-  // The last interview is the later of the explicit mark and the newest principal review
-  // stamp on a file the interview covers: a review that happened is the evidence, so a
-  // wrap that never reached --mark-done cannot leave the chip saying "no interview".
-  const lastIso = latestIso([last?.last_interview ?? null, newestPrincipalReview(context), newestPrincipalReview(state)]);
+  // Release files also carry principal-looking review stamps. Only the interview
+  // record and reviews in this install's private USER tree establish cadence.
+  const userReview = (file: ContextFreshness["files"][number]) =>
+    !file.derived_from && confinedPath(USER_ROOT, file.path) !== null;
+  const lastIso = latestIso([last?.last_interview, newestPrincipalReview(context, userReview), newestPrincipalReview(state, userReview)]);
 
   return {
     domains,
@@ -397,20 +399,16 @@ export function remainingAfterInterview(reasons: string[]): string[] {
 }
 
 export function writeVerdictCache(verdict: Verdict, path: string = CACHE_PATH): boolean {
-  return atomicWrite(path, `${JSON.stringify(verdict, null, 2)}\n`);
+  return writeJson(path, verdict);
 }
 
 export function markInterviewDone(now: Date = new Date(), path: string = INTERVIEW_STATE): boolean {
-  return atomicWrite(
-    path,
-    `${JSON.stringify({ last_interview: now.toISOString(), marked_by: "interview-skill" }, null, 2)}\n`,
-  );
+  return writeJson(path, { last_interview: now.toISOString(), marked_by: "interview-skill" });
 }
 
 // ---------- CLI ----------
 
-if (import.meta.main) {
-  const args = process.argv.slice(2);
+function main(args: string[]): number {
   const now = new Date();
 
   let evidence: Evidence | null;
@@ -419,13 +417,8 @@ if (import.meta.main) {
     // snapshot (#915), which writes USER/FINANCES/stripe-mrr.json, runs just
     // before this in the delta-daily workflow's evidence step, not from here.
     evidence = gatherEvidence(now);
-    writeEvidenceCache(evidence);
-    try {
-      const { writeFreshnessCache } = await import("./FreshnessCache");
-      writeFreshnessCache();
-    } catch {
-      // A freshness-cache rebuild failure must not take the cron verdict down with it.
-    }
+    if (!writeJson(EVIDENCE_CACHE_PATH, evidence)) return 1;
+    if (!writeJson(FRESHNESS_CACHE_PATH, buildFreshnessPayload())) return 1;
   } else {
     evidence = readEvidenceCache();
   }
@@ -436,15 +429,25 @@ if (import.meta.main) {
     const before = computeVerdict(buildInputs(evidence, now), now);
     const remaining = remainingAfterInterview(before.reasons);
     if (remaining.length > 0 && !args.includes("--partial")) {
-      writeVerdictCache(before);
+      if (!writeVerdictCache(before)) return 1;
       console.error(`INTERVIEW INCOMPLETE — not marked done. Still due:\n  ${remaining.join("\n  ")}\nReview those items (the intent's agenda), or pass --partial if the principal said stop.`);
-      process.exit(2);
+      return 2;
     }
-    markInterviewDone(now);
+    if (!markInterviewDone(now)) return 1;
     if (remaining.length > 0) console.error(`Marked done (partial). Still due:\n  ${remaining.join("\n  ")}`);
   }
 
   const verdict = computeVerdict(buildInputs(evidence, now), now);
-  writeVerdictCache(verdict);
+  if (!writeVerdictCache(verdict)) return 1;
   console.log(JSON.stringify(verdict, null, 2));
+  return 0;
+}
+
+if (import.meta.main) {
+  try {
+    process.exitCode = main(process.argv.slice(2));
+  } catch (error) {
+    console.error(`InterviewDue: ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  }
 }

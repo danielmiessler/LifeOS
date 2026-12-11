@@ -1,22 +1,29 @@
 #!/usr/bin/env bun
 /**
- * @version 1.7.0
+ * @version 1.0.8.2
  * ReferenceCheck.ts — Full-surface reference validator for the LifeOS system.
  *
  * Walks every file under ~/.claude (excluding noise dirs), extracts every
  * reference from .md/.ts/.json files, validates each against the filesystem,
  * and emits three categories: missing, stale, orphan.
  *
+ * A missing target named on a prose line that says it does not ship ("not
+ * shipped", "not in the public release", "maintainer-side", ...) is not
+ * counted, nor is any other mention of that same target in the same file; every
+ * such skip is listed in --json unshippedAcknowledged. A USER file the setup
+ * manifest marks runtime-created is a runtime target, like MEMORY/STATE.
+ *
  * A file whose own leading frontmatter declares `references: historical` is
  * skipped (a generated record quoting paths as they stood); the marker is per
- * file, never per directory, and every skip is listed in --json historicalSkipped.
+ * file, never per directory, and every skip is listed in --json historicalSkipped. A generated JSON
+ * record carries the same marker as a top-level `"references": "historical"` key.
  *
  * A skill-internal ref (`Tools/`, `References/`, `Intents/`, `Workflows/`) in a
  * markdown doc also resolves against any skill the same line names by path
  * (`skills/X/...`); absent there, it is still missing.
  *
- * Superset of DocCheck.ts. DocCheck stays for the narrow doc-specific use
- * consumed by DocIntegrity.hook.ts; this tool covers the full release surface.
+ * Superset of DocCheck.ts, the narrow doc-specific checker, which no hook calls any
+ * more and runs standalone; this tool covers the full release surface.
  *
  * Usage:
  *   bun ReferenceCheck.ts                # default: missing only
@@ -24,6 +31,7 @@
  *   bun ReferenceCheck.ts --quiet        # issues only
  *   bun ReferenceCheck.ts --changed      # git-dirty files + dependents
  *   bun ReferenceCheck.ts --stale        # include stale findings
+ *   bun ReferenceCheck.ts --content      # also check `path:line` — `snippet` citations by content (lib/CitationCheck.ts)
  *   bun ReferenceCheck.ts --orphans      # include orphan findings
  *   bun ReferenceCheck.ts --root <dir>   # scan an install root other than ~/.claude (a staged release)
  *   bun ReferenceCheck.ts --shipped-paths # also resolve quoted install paths + spawn/dynamic-import specifiers
@@ -31,14 +39,16 @@
  *
  * Exit codes:
  *   0 — no missing refs (stale/orphan do not fail)
- *   1 — missing refs found
+ *   1 — missing refs found (with --content, also rotten citations)
  *   2 — scan error (unreadable root, etc)
  */
 
 import { readFileSync, statSync, lstatSync, existsSync, readdirSync, realpathSync } from 'fs';
 import { join, resolve, dirname, relative, extname, sep, basename } from 'path';
 import { execFileSync } from 'child_process';
-import { getClaudeDir } from './Paths';
+import { getClaudeDir, systemTreeDir } from './Paths';
+import { ANY_VERSION_RE, VERSION_SRC, compareVersions } from './Version'; // four-level Major.Minor.Feature.Patch; legacy three-level still reads
+import { checkCitation, findCitations, isRotten, type CitationState } from './lib/CitationCheck';
 
 // ── Arg parsing (manual, zero deps) ──
 
@@ -53,6 +63,9 @@ Flags:
   --quiet      Suppress OK lines; issues only
   --changed    Only scan git-dirty files + their dependents
   --stale      Include stale findings (ref mtime > referrer mtime)
+  --content    Also check "path:line" — "snippet" citations in .md files by content:
+               ok, moved, ambiguous, changed, gone, dir, outside. Pointers with no
+               snippet are counted, not checked. Not narrowed by --changed.
   --orphans    Include orphan findings (file exists, nothing refs it)
   --root <dir> Scan <dir> as the install root instead of ~/.claude (a staged release tree)
   --shipped-paths
@@ -61,7 +74,7 @@ Flags:
                dynamic import() specifiers — in code files too. The staged G7 lane.
   --help       This message
 
-Exit codes: 0 clean, 1 missing refs, 2 scan error`);
+Exit codes: 0 clean, 1 missing refs (or rotten citations under --content), 2 scan error`);
   process.exit(0);
 }
 
@@ -69,10 +82,13 @@ const jsonOutput = args.includes('--json');
 const quiet = args.includes('--quiet');
 const changedOnly = args.includes('--changed');
 const includeStale = args.includes('--stale');
+// --content: the opt-in content check of `path:line` — `snippet` citations; the default run and --stale are unchanged.
+// public issue #2221, PR #2688, @drpaulobernardy
+const contentMode = args.includes('--content');
 const includeOrphans = args.includes('--orphans');
 // --shipped-paths / --root: the staged-install lane. G7 used to run only against
 // the live tree, so a shipped file naming a path that the release scrub removes
-// (a private skill, Bunker, a zoned tool) passed every gate and 404'd on every
+// (a private skill, a private harness, a zoned tool) passed every gate and 404'd on every
 // install. public issue #1955, @pybe
 const shippedPaths = args.includes('--shipped-paths');
 const rootArg = args.indexOf('--root') >= 0 ? args[args.indexOf('--root') + 1] : undefined;
@@ -114,7 +130,7 @@ const EXCLUDE_DIR_NAMES = new Set([
   'node_modules', '.git', '.next', '.turbo', '.cache', 'dist', 'build',
   'logs',
   'Archive', 'Backups',  // frozen historical snapshots — broken refs are expected
-  'SYSTEMUPDATES',     // historical system-update records reference long-renamed files (added 2026-05-24)
+  'SYSTEMUPDATES',     // historical records may reference renamed files
   'WORK',                 // per-session work archives — refs to files renamed/deleted after the session
 ]);
 
@@ -131,8 +147,10 @@ const EXCLUDE_PATH_PREFIXES = [
   'LIFEOS/USER/DAEMON',        // private daemon work
   'LIFEOS/USER/CACHE',         // regenerable run artifacts (cortex-replay transcripts etc.) — they quote file paths as they stood mid-session, so a later rename makes a cache entry 'broken' when nothing live is (2026-08-19)
   'LIFEOS/USER/CUSTOMIZATIONS/SKILLS',
+  'LIFEOS/USER/GAUNTLET/ship',  // archived item sets and runs contain historical paths
   'skills/LifeOS/install',     // redistribution payload — template sources staged for release, not the live system; their refs resolve on the INSTALLED tree, not here (public issues #1853, @DRAZY; #1732, @umair-a11y)
   'jobs',                      // background-job scratch (harness-owned; holds scratch copies of docs). public PR #2124, @pai-scaffolde
+  'skills/synced',             // claude.ai skill sync Claude Code writes: vendor-owned, rewritten every sync (public issue #2683, @glitchking1337)
   'LIFEOS/WORKFLOWS/v1',       // the v1 cloud fleet's docs (actions/flows/pipelines) consolidated here
   'MEMORY',
   'Projects',
@@ -180,10 +198,10 @@ const EXCLUDE_PATH_PREFIXES = [
 // or deleted files at the time of writing.
 function isArchivedAlgorithmVersion(relPath: string): boolean {
   if (relPath === 'LIFEOS/ALGORITHM/changelog.md') return true;
-  // Match LIFEOS/ALGORITHM/v{major}.{minor}.{patch}.md but not the latest.
+  // Match LIFEOS/ALGORITHM/v{major}.{minor}.{feature}.{patch}.md (or legacy v{major}.{feature}.{patch}.md) but not the latest.
   // Anything except the current LATEST is excluded — covers historical AND
   // pre-release drafts (e.g., v6.10.0.md when LATEST is 6.9.0).
-  const m = relPath.match(/^LIFEOS\/ALGORITHM\/v(\d+\.\d+\.\d+)\.md$/);
+  const m = relPath.match(new RegExp(String.raw`^LIFEOS\/ALGORITHM\/v(${VERSION_SRC})\.md$`));
   if (!m) return false;
   return m[1] !== getLatestAlgorithmVersion();
 }
@@ -199,7 +217,7 @@ function getLatestAlgorithmVersion(): string {
   try {
     const latestPath = join(CLAUDE_DIR, 'LIFEOS', 'ALGORITHM', 'LATEST');
     const content = readFileSync(latestPath, 'utf-8').trim();
-    if (/^\d+\.\d+\.\d+$/.test(content)) {
+    if (ANY_VERSION_RE.test(content)) {
       _latestAlgVersionCache = content;
       return _latestAlgVersionCache;
     }
@@ -208,17 +226,9 @@ function getLatestAlgorithmVersion(): string {
   try {
     const algDir = join(CLAUDE_DIR, 'LIFEOS', 'ALGORITHM');
     const versions = readdirSync(algDir)
-      .map(f => f.match(/^v(\d+\.\d+\.\d+)\.md$/)?.[1])
+      .map(f => f.match(new RegExp(String.raw`^v(${VERSION_SRC})\.md$`))?.[1])
       .filter((v): v is string => !!v)
-      .sort((a, b) => {
-        const pa = a.split('.').map(Number);
-        const pb = b.split('.').map(Number);
-        for (let i = 0; i < 3; i++) {
-          const d = (pa[i] || 0) - (pb[i] || 0);
-          if (d !== 0) return d;
-        }
-        return 0;
-      });
+      .sort(compareVersions);
     _latestAlgVersionCache = versions[versions.length - 1] || '';
   } catch {
     _latestAlgVersionCache = '';
@@ -234,6 +244,7 @@ const EXCLUDE_SUBSTRINGS = [
   '/MigrationNotes.md',      // historical migration docs
   '/Templates/',             // public-release templates w/ placeholders
   '/test/regression/fixtures/', // replay-corpus fixture DATA — synthetic path literals, not refs
+  '/.wf-deploy.',            // WORKFLOWS/deploy.sh clean worktrees: gitignored partial copies of HEAD, removed on exit; a killed deploy leaves one behind, and every file in it would report as a false finding
 ];
 
 // Per-file historical marker. A generated record (an Errata triage report, say)
@@ -262,6 +273,19 @@ function declaresHistoricalReferences(content: string): boolean {
   return false;   // never closed: not frontmatter
 }
 
+/**
+ * The same marker for a generated JSON record, which has no frontmatter to carry it: a top-level
+ * `"references": "historical"` key on the file's root object (the Errata rule index quotes rule text, paths
+ * included, as it stood at build time). Per file, listed in historicalSkipped like the frontmatter form.
+ * (public issue #2750, @gjaworski86)
+ */
+function jsonDeclaresHistoricalReferences(content: string): boolean {
+  try {
+    const v = JSON.parse(content) as unknown;
+    return !!v && typeof v === 'object' && !Array.isArray(v) && (v as Record<string, unknown>).references === 'historical';
+  } catch { return false; }
+}
+
 const EXCLUDE_FILE_SUFFIXES = [
   '.backup', '.old', '.retired', '.bak', '.orig',
   '.log', '.jsonl', '.lock',
@@ -279,9 +303,13 @@ function isExcludedDir(absPath: string): boolean {
   for (const pref of EXCLUDE_PATH_PREFIXES) {
     if (rel === pref || rel.startsWith(pref + sep)) return true;
   }
-  // Private (underscore-prefixed) skills are deleted from the staging tree
-  // before release — their internal references are not a public-release
-  // concern. ShadowRelease.ts's G1 + skill-deletion sweep guarantees they
+  // The updater's own aside folders at the config root (OverlaySystem.ts): retired install paths moved to
+  // `.retired-<ts>/` and backed-up files in `.lifeos-overlay-backups/`. Snapshots, not the live system
+  // (public issue #2683, @glitchking1337).
+  if (!rel.includes(sep) && (rel.startsWith('.retired-') || rel === '.lifeos-overlay-backups')) return true;
+  // Private (underscore-prefixed) skills never reach the release payload (the
+  // export ships only paths classified public) — their internal references are
+  // not a public-release concern. The classification guarantees they
   // never ship, so a broken ref inside _SOMESKILL/Tools/foo.ts does not
   // affect the bundle that reaches the public LifeOS repo. Skipping
   // them here keeps a half-built private skill from gating release.
@@ -310,7 +338,7 @@ function isScannableFile(absPath: string): boolean {
 // /Library/Application Support). Their relative links point into the vendor's own
 // repo layout — the same class as plugin caches, and not ours to fix.
 // public PR #2124, @pai-scaffolde
-const CLAUDE_DIR_REAL = (() => { try { return realpathSync(CLAUDE_DIR); } catch { return CLAUDE_DIR; } })();
+const CLAUDE_DIR_REAL = rootArg ? (() => { try { return realpathSync(CLAUDE_DIR); } catch { return CLAUDE_DIR; } })() : systemTreeDir(CLAUDE_DIR); // a SubRouter slot resolves to the tree (2026-11-24)
 function isForeignSkillLink(absPath: string): boolean {
   const rel = relative(CLAUDE_DIR, absPath);
   if (!rel.startsWith(`skills${sep}`)) return false;
@@ -456,7 +484,7 @@ const REF_PATTERNS: { re: RegExp; label: string; fenceSafe?: true; shipped?: tru
     code: true,
   },
   // Dynamic import("./x") / import("../y.ts") — a static `from` import is already
-  // covered by ts-import; the dynamic form was invisible (ISAGate's Bunker parser).
+  // covered by ts-import; the dynamic form was invisible (a private ISA parser).
   {
     re: /import\(\s*["'](\.\.?\/[\w/@.-]+?)["']\s*\)/g,
     label: 'dynamic-import',
@@ -632,8 +660,7 @@ function extractRefs(content: string, referringFile: string): RefHit[] {
       if (isaAbsence && isaAbsence(m.index)) continue;
       if (isTs && label === 'ts-import') {
         // A relative-path import written in a docblock example or inside a template-literal test
-        // fixture is source-as-data, not a module the file loads (2026-09-03:
-        // Bunker codesweep parses Hono entry files and carries one as a fixture).
+        // fixture describes a sample import and does not load the module.
         const lead = content.slice(content.lastIndexOf('\n', m.index) + 1, m.index);
         const t = lead.trimStart();
         if (t.startsWith('//') || t.startsWith('*') || t.startsWith('/*')) continue;
@@ -728,7 +755,7 @@ function extractRefs(content: string, referringFile: string): RefHit[] {
         }
         // Section-aware: if the markdown referrer is under `## ... (paths under \`X\`)`,
         // also try resolving the relative ref against that section root. This is the
-        // intentional convention used by CLAUDE.md routing entries.
+        // intentional convention used by the Constitution § Context map and Preferences routing entries.
         if (sectionRoots) {
           const sectionRoot = getSectionRootAt(sectionRoots, m.index);
           if (sectionRoot) candidates.push(resolve(CLAUDE_DIR, sectionRoot, raw));
@@ -808,6 +835,15 @@ const referenced = new Set<string>();  // absolute paths of files that are refer
 let scannedFiles = 0;
 let scannedRefs = 0;
 const historicalSkipped: string[] = [];   // files whose own frontmatter says `references: historical`
+// --content results (public issue #2221). A citation resolves inside the scanned root; on the live tree also inside the
+// real targets of the symlinked USER and MEMORY trees, which sit outside ~/.claude on disk. Under --root, the staged
+// root alone, the same confinement present() applies.
+const citationResults: { file: string; line: number; cited: string; snippet: string; state: CitationState; foundAt?: number[] }[] = [];
+let citationsWithoutSnippet = 0;
+const citationExtraRoots: string[] = rootArg ? [] : ['LIFEOS/USER', 'LIFEOS/MEMORY'].flatMap((p) => {
+  const abs = join(CLAUDE_DIR, p);
+  try { return lstatSync(abs).isSymbolicLink() ? [realpathSync(abs)] : []; } catch { return []; }
+});
 
 let allFiles: string[];
 try {
@@ -838,9 +874,20 @@ for (const file of allFiles) {
     continue;
   }
   scannedFiles++;
-  if (declaresHistoricalReferences(content)) {
+  if (declaresHistoricalReferences(content) || (file.endsWith('.json') && jsonDeclaresHistoricalReferences(content))) {
     historicalSkipped.push(relative(CLAUDE_DIR, file));
     continue;
+  }
+  if (contentMode && file.endsWith('.md')) {
+    const found = findCitations(content);
+    citationsWithoutSnippet += found.withoutSnippet;
+    for (const c of found.citations) {
+      try {
+        citationResults.push({ file: relative(CLAUDE_DIR, file), line: c.line, cited: `${c.path}:${c.citedLine}`, snippet: c.snippet, ...checkCitation(CLAUDE_DIR, c.path, c.citedLine, c.snippet, citationExtraRoots) });
+      } catch (e) {
+        scanFailed(`cannot check citation ${c.path}:${c.citedLine} in`, file, e);
+      }
+    }
   }
   const refs = extractRefs(content, file);
   if (refs.length > 0) fileRefs.set(file, refs);
@@ -877,7 +924,59 @@ const RUNTIME_TARGET_SUBSTRINGS = [
   'MEMORY/STATE/',
   'MEMORY/DATA/',
   '/state/',
+  'USER/LOCATION/',   // written by the location sync once the feature is set up; a fresh install has none (public issue #2825, @Luo0oo)
 ];
+// Runtime config at the config root that the release does not ship and a fresh install lacks (public issue #2825).
+const RUNTIME_TARGET_FILES = new Set(['.mcp.json']);
+
+// A prose line that says its target does not ship is not a broken reference on an install: the doc already says
+// the file is maintainer-side. The same acknowledgement the release gate G7 makes, narrowed to explicit phrasing
+// (public issue #2750, @gjaworski86). Prose referrers only; every skip is listed in --json unshippedAcknowledged.
+const UNSHIPPED_QUALIFIER_RE = /\bnot shipped\b|\bdoes not ship\b|\bnot in the (?:public )?release(?: payload)?\b|\bsource tree only\b|\bmaintainer[- ](?:side|only|tree)\b/i;
+const unshippedAcknowledged: string[] = [];
+const lineCache = new Map<string, string[]>();
+function referrerLine(file: string, line: number | null): string {
+  if (line === null) return '';
+  if (!lineCache.has(file)) {
+    try { lineCache.set(file, readFileSync(file, 'utf-8').split('\n')); } catch { lineCache.set(file, []); }
+  }
+  return lineCache.get(file)![line - 1] ?? '';
+}
+
+/**
+ * Targets a prose file has said do not ship, on any of its lines: the doc stated it once, so a later mention of the
+ * same target in the same file (a table row, a changelog line) is not a broken reference either. Same target string,
+ * same file, prose referrers only (public issue #2750, @gjaworski86).
+ */
+const ackedTargetsByFile = new Map<string, Set<string>>();
+function ackedTargets(file: string, refs: RefHit[]): Set<string> {
+  let acked = ackedTargetsByFile.get(file);
+  if (!acked) {
+    acked = new Set(refs.filter((r) => !r.exists && UNSHIPPED_QUALIFIER_RE.test(referrerLine(file, r.line))).map((r) => r.resolved));
+    ackedTargetsByFile.set(file, acked);
+  }
+  return acked;
+}
+
+/**
+ * USER files the setup manifest (LIFEOS/SETUP/SetupManifest.json under the scanned root) marks `runtime-created`: the
+ * system writes them on first run, so a doc naming one is not broken before that run, the same rule as the generated
+ * MEMORY/STATE subtrees. The manifest is the declared list; a USER path it does not mark stays a finding.
+ * (public issues #2741 @Luo0oo, #2750 @gjaworski86)
+ */
+const RUNTIME_CREATED_USER: string[] = (() => {
+  try {
+    const m = JSON.parse(readFileSync(join(LIFEOS_DIR, 'SETUP', 'SetupManifest.json'), 'utf-8')) as { paths?: Array<{ path?: unknown; disposition?: unknown }> };
+    return (m.paths ?? []).filter((e) => e.disposition === 'runtime-created' && typeof e.path === 'string' && e.path).map((e) => e.path as string);
+  } catch { return []; }
+})();
+function isRuntimeCreatedUser(relResolved: string): boolean {
+  const m = relResolved.match(/(?:^|\/)USER\/(.+)$/);
+  if (!m) return false;
+  // An exact entry, or a path under a nested directory entry. A top-level USER directory entry (MEMORY, ERRATA, ...)
+  // holds authored files too, so it never exempts what sits under it.
+  return RUNTIME_CREATED_USER.some((e) => m[1] === e || (e.includes("/") && m[1].startsWith(`${e}/`)));
+}
 
 /** Referrers whose references are imports, not descriptions — never stale-checked. */
 const CODE_REFERRER = /\.(ts|tsx|js|jsx|mjs|cjs|json)$/;
@@ -890,7 +989,7 @@ const CODE_REFERRER = /\.(ts|tsx|js|jsx|mjs|cjs|json)$/;
  */
 const isRuntimeTarget = (relResolved: string, relReferrer: string): boolean => {
   if (CODE_REFERRER.test(relReferrer)) return false;
-  return RUNTIME_TARGET_SUBSTRINGS.some(s => relResolved.includes(s)) || relResolved.endsWith('.jsonl');
+  return RUNTIME_TARGET_SUBSTRINGS.some(s => relResolved.includes(s)) || relResolved.endsWith('.jsonl') || RUNTIME_TARGET_FILES.has(relResolved) || isRuntimeCreatedUser(relResolved);
 };
 
 /**
@@ -923,6 +1022,10 @@ for (const [file, refs] of fileRefs) {
       // referencing one is not a broken reference.
       const relResolved = relative(CLAUDE_DIR, r.resolved);
       if (isRuntimeTarget(relResolved, relFile)) continue;
+      if (!CODE_REFERRER.test(relFile) && (UNSHIPPED_QUALIFIER_RE.test(referrerLine(file, r.line)) || ackedTargets(file, refs).has(r.resolved))) {
+        unshippedAcknowledged.push(`${relFile}:${r.line} ${r.raw}`);
+        continue;
+      }
       findings.push({
         type: 'missing',
         file: relFile,
@@ -935,8 +1038,7 @@ for (const [file, refs] of fileRefs) {
     }
     // Staleness is a PROSE heuristic: "this description may no longer match what it
     // describes." It is meaningless for a code import — a module changing is the normal
-    // life of a dependency, not rot in the file that imports it. Applying it to code
-    // produced 201 of 418 findings, which is most of why nobody read the other 217.
+    // life of a dependency, not rot in the file that imports it. Skip code imports in the freshness check.
     if (includeStale && !CODE_REFERRER.test(relFile)
         && !LIVING_TARGET_SUBSTRINGS.some(s => relative(CLAUDE_DIR, r.resolved).includes(s))) {
       try {
@@ -976,6 +1078,8 @@ if (includeOrphans) {
     // limitation; widening it is a separate design decision.
     const isLifeosTopMd = /^LIFEOS\/[^/]+\.md$/.test(rel);
     if (!isLifeosTopMd) continue;
+    // A symlink is another name for its target (a rename shim), never a document of its own.
+    if (lstatSync(file).isSymbolicLink()) continue;
     if (!referenced.has(file)) {
       findings.push({
         type: 'orphan',
@@ -998,12 +1102,22 @@ const elapsedMs = Date.now() - startedAt;
 const missing = uniqueFindings.filter(f => f.type === 'missing');
 const stale = uniqueFindings.filter(f => f.type === 'stale');
 const orphan = uniqueFindings.filter(f => f.type === 'orphan');
+const movedCitations = citationResults.filter(c => c.state === 'moved');
+const rottenCitations = citationResults.filter(c => isRotten(c.state));
+const content = contentMode ? {
+  citations: citationResults.length,
+  ok: citationResults.filter(c => c.state === 'ok').length,
+  moved: movedCitations,
+  rotten: rottenCitations,
+  withoutSnippet: citationsWithoutSnippet,
+} : null;
 
 const summary = {
   scannedFiles,
   scannedRefs,
   elapsedMs,
   historicalSkipped: [...historicalSkipped].sort(),
+  unshippedAcknowledged: [...new Set(unshippedAcknowledged)].sort(),
   scanErrors: [...scanErrors],
   findings: uniqueFindings,
   summary: {
@@ -1011,6 +1125,7 @@ const summary = {
     stale: stale.length,
     orphan: orphan.length,
   },
+  ...(content ? { content } : {}),
 };
 
 if (jsonOutput) {
@@ -1039,7 +1154,18 @@ if (jsonOutput) {
       `\nReferenceCheck: ${scannedFiles} files, ${scannedRefs} refs, ${missing.length} missing, ${stale.length} stale, ${orphan.length} orphan, ${historicalSkipped.length} historical (skipped by their own frontmatter) — ${elapsedMs}ms`
     );
   }
-  if (uniqueFindings.length === 0 && !quiet) {
+  if (content && movedCitations.length > 0) {
+    console.error(`\n📍 MOVED CITATIONS (${movedCitations.length}) — the claim holds, the line number is old:`);
+    for (const c of movedCitations) console.error(`  ${c.file}:${c.line} → ${c.cited} now at line ${c.foundAt![0]}`);
+  }
+  if (content && rottenCitations.length > 0) {
+    console.error(`\n❌ ROTTEN CITATIONS (${rottenCitations.length}) — re-read the cited code:`);
+    for (const c of rottenCitations) console.error(`  ${c.file}:${c.line} → ${c.cited} (${c.state}${c.foundAt ? ` at lines ${c.foundAt.join(', ')}` : ''})`);
+  }
+  if (content && (!quiet || movedCitations.length + rottenCitations.length > 0)) {
+    console.error(`Citations: ${content.citations} checked, ${content.ok} ok, ${movedCitations.length} moved, ${rottenCitations.length} rotten; ${content.withoutSnippet} path:line without a snippet (not checked)`);
+  }
+  if (uniqueFindings.length === 0 && rottenCitations.length === 0 && !quiet) {
     console.error('✅ All references valid.');
   }
 }
@@ -1051,4 +1177,4 @@ if (scanErrors.length > 0) {
   if (scanErrors.length > 20) console.error(`  … and ${scanErrors.length - 20} more`);
   process.exit(2);
 }
-process.exit(missing.length > 0 ? 1 : 0);
+process.exit(missing.length > 0 || rottenCitations.length > 0 ? 1 : 0);   // rottenCitations is empty unless --content

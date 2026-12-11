@@ -27,7 +27,7 @@
  * validates first and writes nothing when the result is invalid. Only `run`
  * without --dry-run, and `test` (with stubs), execute steps.
  *
- * @version 2.0.0
+ * @version 2.0.0.0
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -46,10 +46,14 @@ import {
 } from "./engine/format.ts";
 import { issueOfError, type Issue } from "./engine/format-issues.ts";
 import { readLedger } from "./engine/ledger.ts";
+import { dispatcherStateDir, gapLabel, holdView, markResumed } from "./engine/failing-hold.ts";
 import { isGloballyPaused, setGlobalPause } from "./engine/pause.ts";
+import { describeUntil, pauseEnd } from "./engine/paused.ts";
 import { nextFire, scheduleStateDir } from "./engine/schedule.ts";
 import { installSchedule, launchdOptionsFromEnv, uninstallSchedule } from "./engine/schedule-install.ts";
 import { syncLaunchd } from "./engine/launchd-sync.ts";
+import { crowdingReport, hhmm, loadByMinute, minuteOfDay, neighborStarts, timeTriggersOf, type SpreadDef } from "./engine/spread.ts";
+import { principalTimezone } from "../TOOLS/lib/Timezone.ts";
 import { DEFINITION_SUFFIX, definitionsDir, ledgerPath, NAME_RE, resolveDefinition } from "./engine/paths.ts";
 import { definitionResolver, resolveActions, runDefinition, type RunReport, type TriggerContext } from "./engine/runner.ts";
 import { isTemplateKind, renderTemplate, TEMPLATE_CATALOG, templateKinds, type TemplateKind } from "./engine/templates.ts";
@@ -103,15 +107,15 @@ export const COMMANDS: CommandSpec[] = [
   },
   {
     name: "pause",
-    usage: "workflow pause (<name> | --all) [--json]",
-    summary: "Set enabled: false and stop the dispatcher starting it; with --all, pause the whole fleet: nothing new starts until resume --all.",
-    options: { "--all": "pause every workflow at once (the global pause); runs already going are not touched", ...JSON_OPT },
+    usage: "workflow pause (<name> | --all) --until \"<what ends the pause>\" [--json]",
+    summary: "Set enabled: false and stop the dispatcher starting it, with a note of what ends the pause; with --all, pause the whole fleet: nothing new starts until resume --all.",
+    options: { "--until": "required: what ends the pause, a ruling or fix (named in every session's open loops from the start), a YYYY-MM-DD day or ISO time (quiet until then), or \"by design: ...\" (never listed)", "--all": "pause every workflow at once (the global pause); runs already going are not touched", ...JSON_OPT },
     executes_steps: false,
   },
   {
     name: "resume",
     usage: "workflow resume (<name> | --all) [--json]",
-    summary: "Set enabled: true and let the dispatcher start it on schedule again; with --all, lift the global pause.",
+    summary: "Set enabled: true and let the dispatcher start it on schedule again, lifting a failing-streak hold; with --all, lift the global pause.",
     options: { "--all": "lift the global pause", ...JSON_OPT },
     executes_steps: false,
   },
@@ -124,8 +128,8 @@ export const COMMANDS: CommandSpec[] = [
   },
   {
     name: "schedule",
-    usage: "workflow schedule <name> [--cron EXPR --tz TZ] [--every N] [--at ISO] [--in DURATION] [--remove TRIGGER] [--json]",
-    summary: "Add, replace or remove a time trigger. Writes triggers only, and nothing when the result is invalid.",
+    usage: "workflow schedule <name> [--cron EXPR --tz TZ [--crowd-ok REASON]] [--every N] [--at ISO] [--in DURATION] [--remove TRIGGER] [--json]",
+    summary: "Add, replace or remove a time trigger. Writes triggers only, and nothing when the result is invalid. A local --cron time with another local start within 5 minutes is refused, with the neighbors and the nearest quiet minutes.",
     options: {
       "--cron": "five-field cron expression (needs --tz)",
       "--tz": "IANA time zone for --cron",
@@ -133,6 +137,7 @@ export const COMMANDS: CommandSpec[] = [
       "--at": "one run at this ISO time (with offset)",
       "--in": "one run this long from now: 20m, 2h, 1d",
       "--remove": "remove a trigger by type (schedule, interval, once, ...) or by position",
+      "--crowd-ok": "a reason to keep a --cron time that another local workflow starts within 5 minutes of (refused without it)",
       ...JSON_OPT,
     },
     executes_steps: false,
@@ -163,11 +168,12 @@ export const COMMANDS: CommandSpec[] = [
   },
   {
     name: "deploy",
-    usage: "workflow deploy <name> [--confirm <name>] [--allow-dirty <reason>] [--waive-blockers <reason>] [--json]",
-    summary: "Deploy a cloud workflow's runner through the gated deploy script: read-only preflight first, refused on any failure before an upload; deploying needs --confirm <name> and env WORKFLOWS_DEPLOY_APPROVED=<name>.",
+    usage: "workflow deploy <name> [--confirm <name>] [--allow-dirty <reason>] [--waive-blockers <reason>] [--appeal <why>] [--json]",
+    summary: "Deploy a cloud workflow's runner after a read-only preflight. Use --confirm <name> with live ship approval for this session, or set WORKFLOWS_DEPLOY_APPROVED=<name> when deploying directly (ISC-601).",
     options: {
-      "--confirm": "the workflow's own name, to approve the deploy (env WORKFLOWS_DEPLOY_APPROVED must match too)",
+      "--confirm": "the workflow's own name, to approve the deploy (the principal's live ship approval, or env WORKFLOWS_DEPLOY_APPROVED naming it, is needed too)",
       "--allow-dirty": "a reason to ship uncommitted files past the deploy's code review (the model review still runs and its blockers still stop it), passed to the Cloudflare deploy helper, which records it; an empty or missing reason is refused before any build",
+      "--appeal": "under a live ship approval, a rebuttal of a blocked review's findings, sent with them to a lab that wrote neither the code nor the first review, passed to the Cloudflare deploy helper",
       "--waive-blockers": "a reason to ship past the code review's blockers, a reviewer outage or an over-limit diff (never uncommitted files), passed to the Cloudflare deploy helper, which records it; an empty or missing reason is refused before any build",
       ...JSON_OPT,
     },
@@ -214,6 +220,13 @@ export const COMMANDS: CommandSpec[] = [
     options: JSON_OPT,
     executes_steps: false,
   },
+  {
+    name: "spread",
+    usage: "workflow spread [<name>] [--json]",
+    summary: "Where this week's local starts fall by minute of day: the busiest minutes and their workflows, or for one workflow each start with another local start within 5 minutes and the quietest minutes near it.",
+    options: JSON_OPT,
+    executes_steps: false,
+  },
 ];
 
 class UsageError extends Error {}
@@ -225,7 +238,7 @@ interface Parsed {
   json: boolean;
 }
 
-const VALUE_FLAGS = new Set(["--input", "--occurrence", "--occurrence-key", "--trigger", "--at", "--template", "--after", "--status", "--since", "--limit", "--cron", "--tz", "--every", "--in", "--remove", "--confirm", "--allow-dirty", "--waive-blockers", "--kind", "--fields", "--needs", "--base-hash", "--file"]);
+const VALUE_FLAGS = new Set(["--input", "--occurrence", "--occurrence-key", "--trigger", "--at", "--template", "--after", "--status", "--since", "--limit", "--cron", "--tz", "--every", "--in", "--remove", "--crowd-ok", "--confirm", "--allow-dirty", "--waive-blockers", "--appeal", "--kind", "--fields", "--needs", "--base-hash", "--file", "--until"]);
 const BOOLEAN_FLAGS = new Set(["--json", "--dry-run", "--active", "--all"]);
 /** Positional count as [min, max], and the flags each command takes. */
 const ALLOWED: Record<string, { positional: [number, number]; flags: string[] }> = {
@@ -236,18 +249,19 @@ const ALLOWED: Record<string, { positional: [number, number]; flags: string[] }>
   graph: { positional: [1, 1], flags: ["--json"] },
   next: { positional: [1, 1], flags: ["--json", "--at"] },
   run: { positional: [1, 1], flags: ["--json", "--input", "--dry-run", "--occurrence", "--occurrence-key", "--trigger"] },
-  pause: { positional: [0, 1], flags: ["--json", "--all"] },
+  pause: { positional: [0, 1], flags: ["--json", "--all", "--until"] },
   resume: { positional: [0, 1], flags: ["--json", "--all"] },
   link: { positional: [2, 2], flags: ["--json", "--status"] },
-  schedule: { positional: [1, 1], flags: ["--json", "--cron", "--tz", "--every", "--at", "--in", "--remove"] },
+  schedule: { positional: [1, 1], flags: ["--json", "--cron", "--tz", "--every", "--at", "--in", "--remove", "--crowd-ok"] },
   set: { positional: [3, 3], flags: ["--json"] },
   rename: { positional: [2, 2], flags: ["--json"] },
   runs: { positional: [0, 1], flags: ["--json", "--active", "--status", "--since", "--limit"] },
   stop: { positional: [1, 1], flags: ["--json"] },
   test: { positional: [1, 1], flags: ["--json"] },
   emit: { positional: [1, 1], flags: ["--json", "--input"] },
-  deploy: { positional: [1, 1], flags: ["--json", "--confirm", "--allow-dirty", "--waive-blockers"] },
+  deploy: { positional: [1, 1], flags: ["--json", "--confirm", "--allow-dirty", "--waive-blockers", "--appeal"] },
   contracts: { positional: [0, 1], flags: ["--json"] },
+  spread: { positional: [0, 1], flags: ["--json"] },
   show: { positional: [1, 1], flags: ["--json"] },
   step: { positional: [3, 4], flags: ["--json", "--kind", "--fields", "--needs", "--base-hash"] },
   put: { positional: [1, 1], flags: ["--json", "--file", "--base-hash"] },
@@ -466,28 +480,52 @@ function list(json: boolean): Exit {
   const dir = definitionsDir();
   const files = existsSync(dir) ? readdirSync(dir).filter(f => f.endsWith(DEFINITION_SUFFIX)).sort() : [];
   const resolver = definitionResolver(dir);
-  interface Listed { name: string; path: string; valid: boolean; errors: string[]; summary?: { version: 1 | 2; runs_on: string; triggers: string[]; steps: number } }
+  // ISC-349: a workflow the dispatcher holds for a failing streak lists as held, with its last failure's reason.
+  const ledger = ledgerPath();
+  const runs = files.length ? readLedger(ledger).records : [];
+  const holdDir = dispatcherStateDir(ledger);
+  const now = new Date();
+  type Held = NonNullable<ReturnType<typeof holdView>>;
+  interface Listed { name: string; path: string; valid: boolean; errors: string[]; paused?: boolean; paused_since?: string; paused_until?: string; held?: Held; summary?: { version: 1 | 2; runs_on: string; triggers: string[]; steps: number } }
   const workflows: Listed[] = files.map(file => {
     const path = join(dir, file);
     try {
-      const { def } = loadDefinitionFile(path);
+      const { def, hash } = loadDefinitionFile(path);
       const analysis = analyzeDefinition(def, { resolveWorkflow: resolver });
+      const held = def.enabled === false ? null : holdView({ stateDir: holdDir, runs, workflow: def.name, hash, now });
       return { name: def.name, path, valid: analysis.valid, errors: analysis.errors,
+        ...(def.enabled === false ? { paused: true, ...(def.paused ? { paused_since: def.paused.since, paused_until: def.paused.until } : {}) } : def.triggers.length && def.triggers.every(t => t.enabled === false) ? { paused: true, paused_until: "every trigger is switched off, no reason recorded" } : {}), ...(held ? { held } : {}),
         summary: { version: def.version, runs_on: def.runs_on, triggers: def.triggers.map(t => t.type), steps: Object.keys(def.steps).length } };
     } catch (error) {
       return { name: file.slice(0, -DEFINITION_SUFFIX.length), path, valid: false, errors: [message(error)] };
     }
   });
+  const state = (w: Listed): string => w.held
+    ? `  held · failing streak (${w.held.failures} in a row, next probe within ${gapLabel(w.held.probe_every_ms)})${w.held.reason ? `: ${w.held.reason}` : ""}`
+    : w.paused ? `  paused${w.paused_since ? ` ${pauseAge(w.paused_since, now)} · until: ${w.paused_until}` : ` · ${w.paused_until ?? "no reason recorded"}`}` : "";
   emit(json, { ok: true, definitions: dir, workflows: workflows.map(({ summary, ...w }) => ({ ...w, ...summary })) }, workflows.length
-    ? workflows.map(w => `${w.valid ? "ok     " : "INVALID"}  ${w.name}${w.summary ? `  ${w.summary.runs_on}  ${w.summary.triggers.join(",")}  ${w.summary.steps} steps` : ""}`)
+    ? workflows.map(w => `${w.valid ? "ok     " : "INVALID"}  ${w.name}${w.summary ? `  ${w.summary.runs_on}  ${w.summary.triggers.join(",")}  ${w.summary.steps} steps` : ""}${state(w)}`)
     : [`No definitions in ${dir}.`]);
   return EXIT.ok;
+}
+
+/** How long a pause has run, in days or hours (ISC-1392). */
+function pauseAge(since: string, now: Date): string {
+  const ms = Math.max(0, now.getTime() - Date.parse(since));
+  const h = Math.floor(ms / 3_600_000);
+  return h >= 24 ? `${Math.floor(h / 24)}d` : `${h}h`;
 }
 
 async function validate(ref: string, json: boolean): Promise<Exit> {
   const loaded = loadOrReport(ref, json);
   if (!loaded) return EXIT.failed;
   const analysis = await analyzeLoaded(loaded);
+  const crowd = loaded.def.runs_on === "local" && loaded.def.enabled !== false ? crowdingReport(loaded.def.name, timeTriggersOf(loaded.def), localDefinitions()) : null;
+  if (crowd?.crowded) {
+    const text = crowdText(crowd);
+    analysis.warnings.push(text);
+    analysis.warningIssues.push({ path: "triggers", code: "schedule-crowded", message: text });
+  }
   const counts = classCounts(analysis);
   emit(json, {
     ok: analysis.valid, valid: analysis.valid, name: loaded.def.name, path: loaded.path, version: loaded.def.version, runs_on: loaded.def.runs_on,
@@ -587,20 +625,28 @@ async function run(ref: string, flags: Map<string, string | true>, json: boolean
 
 /* ── Editing commands: every write goes through engine/definitions.ts ───── */
 
-async function pauseResume(name: string | undefined, all: boolean, enabled: boolean, json: boolean): Promise<Exit> {
+async function pauseResume(name: string | undefined, all: boolean, enabled: boolean, json: boolean, until?: string): Promise<Exit> {
   if (all) {
     if (name !== undefined) throw new UsageError("--all takes no workflow name.");
-    setGlobalPause(!enabled, ledgerPath());
-    emit(json, { ok: true, all: true, paused: !enabled }, [enabled ? "fleet resumed: the global pause is lifted" : "fleet paused: nothing new starts until: workflow resume --all"]);
+    // ISC-1391: the global pause says what ends it too; the session digest shows it (hooks/LoadContext).
+    if (!enabled && !until?.trim()) throw new UsageError(`pause --all needs --until "<what ends the pause>". Usage: ${usageOf("pause")}`);
+    if (!enabled && pauseEnd(until!) === null) throw new UsageError(`--until starts like a date or time but is not a real one: "${until}".`);
+    setGlobalPause(!enabled, ledgerPath(), until);
+    emit(json, { ok: true, all: true, paused: !enabled, ...(!enabled ? { until: until!.trim() } : {}) }, [enabled ? "fleet resumed: the global pause is lifted" : `fleet paused: nothing new starts until: workflow resume --all\n  until: ${until!.trim()}`]);
     return EXIT.ok;
   }
   if (name === undefined) throw new UsageError(`"${enabled ? "resume" : "pause"}" takes a workflow name or --all. Usage: ${usageOf(enabled ? "resume" : "pause")}`);
-  const result = await editDefinition(requireName(name), setEnabled(enabled));
+  // ISC-1391: a pause says what ends it, so it cannot outlive the ruling or fix it waited on.
+  if (!enabled && !until?.trim()) throw new UsageError(`pause needs --until "<what ends the pause>": the ruling, fix or YYYY-MM-DD date it waits on. Usage: ${usageOf("pause")}`);
+  const result = await editDefinition(requireName(name), setEnabled(enabled, until));
   if (!result.ok) return editOutcome(json, result, () => []);
+  // ISC-348: resume also lifts a failing-streak hold; the runs before now stop counting toward its streak.
+  if (enabled) markResumed(dispatcherStateDir(ledgerPath()), result.definition.name);
   // ISC-121: the launchd job follows the switch before this returns: paused unloads it, resumed loads it again.
   const launchd = await syncLaunchd(name, result.definition.triggers, enabled);
   return editOutcome(json, result, done => [
     `${enabled ? "resumed" : "paused"} ${done.name}${done.detail.changed === false ? " (already)" : ""}`,
+    ...(!enabled && until ? [`  until: ${until.trim()} (${describeUntil(until)})`] : []),
     ...(launchd.touched ? [`  launchd: ${launchd.reason}`] : []),
   ], () => ({ launchd }));
 }
@@ -635,9 +681,24 @@ async function scheduleCommand(name: string, flags: Map<string, string | true>, 
   if (given !== 1) throw new UsageError("schedule needs exactly one of --cron (with --tz), --every, --at, --in or --remove.");
   if (tz !== undefined && cron === undefined) throw new UsageError("--tz belongs to --cron.");
   let change: ScheduleChange;
+  const crowdOk = flagText(flags, "--crowd-ok");
+  if (crowdOk !== undefined && cron === undefined) throw new UsageError("--crowd-ok belongs to --cron.");
   if (cron !== undefined) {
     if (!tz) throw new UsageError("--cron needs --tz (an IANA time zone such as Europe/London); there is no silent UTC default.");
     change = { action: "cron", cron, timezone: tz };
+    const resolved = resolveDefinition(name);
+    const target = resolved.ok ? loadDefinitionFile(resolved.path).def : null;
+    if (target?.runs_on === "local" && target.enabled !== false) {
+      let crowd: ReturnType<typeof crowdingReport> | null = null;
+      try { crowd = crowdingReport(name, [{ type: "schedule", cron, timezone: tz, missed_run: "once" }], localDefinitions()); }
+      catch { crowd = null; } // an invalid cron is refused below by the edit's own validation, with its own message
+      if (crowd?.crowded && !crowdOk) {
+        const error = `Refused: ${crowdText(crowd)} Pick a quieter minute, or pass --crowd-ok "<reason>".`;
+        emit(json, { ok: false, refused: "schedule-crowded", name, error, neighbors: crowd.neighbors, quiet: crowd.quiet, collisions: crowd.collisions.slice(0, 5) }, [error]);
+        return EXIT.failed;
+      }
+      if (crowd?.crowded) console.error(`schedule: kept a crowded time (${crowd.neighbors.join(", ")}) because: ${crowdOk}`);
+    }
   } else if (every !== undefined) {
     const minutes = parseMinutes(every);
     if (minutes === null) throw new UsageError(`--every "${every}" is not a number of minutes (or 90m, 2h, 1d).`);
@@ -675,6 +736,58 @@ async function renameCommand(from: string, to: string, json: boolean): Promise<E
   emit(json, { ok: true, from, to, name: to, path: shown(result.path), rewritten: result.rewritten }, [
     `renamed ${from} -> ${to} (${shown(result.path)})`,
     ...result.rewritten.map(w => `  repointed ${w}`),
+  ]);
+  return EXIT.ok;
+}
+
+/* ── Schedule spread (ISA ISC-323..325) ─────────────────────────────────── */
+
+/** Every valid local definition, for comparing start times; an unreadable file is left out here and reported by list. */
+function localDefinitions(): SpreadDef[] {
+  const dir = definitionsDir();
+  if (!existsSync(dir)) return [];
+  const out: SpreadDef[] = [];
+  for (const file of readdirSync(dir).filter(f => f.endsWith(DEFINITION_SUFFIX))) {
+    try {
+      const { def } = loadDefinitionFile(join(dir, file));
+      if (def.runs_on === "local") out.push(def);
+    } catch { /* invalid definitions do not run, so they crowd nothing */ }
+  }
+  return out;
+}
+
+function crowdText(crowd: ReturnType<typeof crowdingReport>): string {
+  const first = crowd.collisions[0];
+  const quiet = crowd.quiet.map(q => `${q.hhmm} (${q.nearby} nearby)`).join(", ");
+  return `${crowd.collisions.length} start(s) this week land within 5 minutes of another local workflow (${crowd.neighbors.join(", ")}), first at ${first.at}. Quieter minutes nearby in ${crowd.zone}: ${quiet || "none within 3 hours"}.`;
+}
+
+function spreadCommand(ref: string | undefined, json: boolean): Exit {
+  const defs = localDefinitions();
+  const now = new Date();
+  if (ref) {
+    const loaded = loadOrReport(ref, json);
+    if (!loaded) return EXIT.failed;
+    const crowd = crowdingReport(loaded.def.name, timeTriggersOf(loaded.def), defs, now);
+    emit(json, { ok: true, name: loaded.def.name, ...crowd, collisions: crowd.collisions }, [
+      crowd.crowded ? `${loaded.def.name}: ${crowdText(crowd)}` : `${loaded.def.name}: no other local start within 5 minutes this week.`,
+      ...crowd.collisions.slice(0, 5).map(c => `  ${c.at}  ${c.neighbors.map(n => n.name).join(", ")}`),
+    ]);
+    return EXIT.ok;
+  }
+  const zone = principalTimezone();
+  const starts = neighborStarts(defs, "", now);
+  const per = new Map<number, Set<string>>();
+  for (const s of starts) {
+    const m = minuteOfDay(s.at, zone);
+    (per.get(m) ?? per.set(m, new Set()).get(m)!).add(s.name);
+  }
+  const load = loadByMinute(starts, zone);
+  const busiest = [...per.entries()].sort((a, b) => load[b[0]] - load[a[0]] || b[1].size - a[1].size).slice(0, 10)
+    .map(([m, names]) => ({ minute: m, hhmm: hhmm(m), within_5_min: load[m], workflows: [...names].sort() }));
+  emit(json, { ok: true, zone, days: 7, starts: starts.length, busiest }, [
+    `${starts.length} local starts this week (background polls left out), by minute of day in ${zone}. Busiest:`,
+    ...busiest.map(b => `  ${b.hhmm}  ${b.within_5_min} within 5 min  ${b.workflows.join(", ")}`),
   ]);
   return EXIT.ok;
 }
@@ -847,9 +960,9 @@ function emitCommand(name: string, flags: Map<string, string | true>, json: bool
 /* ── Deploy and contracts ───────────────────────────────────────────────── */
 
 /** The review waivers `workflow deploy` forwards, each with its reason. */
-export interface DeployWaivers { allowDirty?: string; waiveBlockers?: string }
+export interface DeployWaivers { allowDirty?: string; waiveBlockers?: string; appeal?: string }
 
-/** The retired one-reason review override; the deploy script, CfEnv and Review.ts refuse it the same way. */
+/** The retired one-reason review override; the deploy script, Airlock and Review.ts refuse it the same way. */
 const RETIRED_ACCEPT = `--accept is retired. Use --allow-dirty "<reason>" to ship uncommitted files in the deploy dir (the model review still runs), or --waive-blockers "<reason>" to ship past model blockers, a reviewer outage or an over-limit diff (never uncommitted files).`;
 
 /**
@@ -864,6 +977,7 @@ export function deployScriptArgv(name: string, confirm: string | undefined, waiv
     ...(confirm !== undefined ? ["--confirm", confirm] : []),
     ...(waivers.allowDirty !== undefined ? ["--allow-dirty", waivers.allowDirty] : []),
     ...(waivers.waiveBlockers !== undefined ? ["--waive-blockers", waivers.waiveBlockers] : []),
+    ...(waivers.appeal !== undefined ? ["--appeal", waivers.appeal] : []),
     ...(json ? ["--json"] : []),
   ];
 }
@@ -908,7 +1022,7 @@ export async function main(argv: string[]): Promise<Exit> {
       case "graph": return await graph(positional[0], json);
       case "next": return next(positional[0], flagText(flags, "--at"), json);
       case "run": return await run(positional[0], flags, json);
-      case "pause": return await pauseResume(positional[0], flags.get("--all") === true, false, json);
+      case "pause": return await pauseResume(positional[0], flags.get("--all") === true, false, json, flagText(flags, "--until"));
       case "resume": return await pauseResume(positional[0], flags.get("--all") === true, true, json);
       case "link": return await linkCommand(positional[0], positional[1], flags, json);
       case "schedule": return await scheduleCommand(positional[0], flags, json);
@@ -918,8 +1032,9 @@ export async function main(argv: string[]): Promise<Exit> {
       case "stop": return stopCommand(positional[0], json);
       case "test": return await testCommand(positional[0], json);
       case "emit": return emitCommand(positional[0], flags, json);
-      case "deploy": return deployCommand(positional[0], flagText(flags, "--confirm"), { allowDirty: flagText(flags, "--allow-dirty"), waiveBlockers: flagText(flags, "--waive-blockers") }, json);
+      case "deploy": return deployCommand(positional[0], flagText(flags, "--confirm"), { allowDirty: flagText(flags, "--allow-dirty"), waiveBlockers: flagText(flags, "--waive-blockers"), appeal: flagText(flags, "--appeal") }, json);
       case "contracts": return contractsCommand(positional[0], json);
+      case "spread": return spreadCommand(positional[0], json);
       case "show": return showCommand(positional[0], json);
       case "step": return await stepCommand(positional, flags, json);
       case "put": return await putCommand(positional[0], flags, json);

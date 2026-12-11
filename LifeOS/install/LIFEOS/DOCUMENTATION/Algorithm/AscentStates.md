@@ -1,5 +1,5 @@
 ---
-version: 1.3.10
+version: 1.0.3.12
 last_updated: 2026-08-11
 convention: lifeos-freshness-v1
 source_of_truth: LIFEOS/TOOLS/ascent.ts
@@ -51,7 +51,7 @@ live tool stream        ─┘  (Pulse only)                            │
 
 The theme is climbing a hill you had to name first — the Algorithm's own loop. A run marks the summit (states what done means), ascends, anchors each hold in evidence, and leaves a cairn.
 
-**SIX states since 2026-07-30** (principal directive). These are UI/UX indicators only — the Algorithm itself doesn't consume them. The fold: Routefinding and Roped merged into Ascending (exploring and delegating are *how* you climb, not stages), Summit merged into Cairn (a minutes-long transient that was almost always an empty column). Legacy keys resolve forever via `LEGACY_ASCENT_ALIASES`.
+**SIX states since 2026-07-30**. These are UI/UX indicators only — the Algorithm itself doesn't consume them. The fold: Routefinding and Roped merged into Ascending (exploring and delegating are *how* you climb, not stages), Summit merged into Cairn (a minutes-long transient that was almost always an empty column). Legacy keys resolve forever via `LEGACY_ASCENT_ALIASES`.
 
 | State | What it means | How it's derived |
 |---|---|---|
@@ -65,7 +65,7 @@ The theme is climbing a hill you had to name first — the Algorithm's own loop.
 
 **Anchoring is the verification doctrine in one word.** A climber weights a hold before trusting it; a criterion closes on evidence, never on "should work."
 
-**Colors are a staged gradient (2026-08-12), in two registers.** Traverse is gray — off the scheme because no route is declared — then the arc escalates blue → green (marking → ascending → anchoring → cairn). Camped sits off the ramp on a dim slate: a run can camp at any point, so its color can't honestly encode progress; 💤 carries the pause. Pulse surfaces read the bright `color`; Kitty tabs read `tabBg`, the same hue darkened. The tab title also carries an activity glyph from `TAB_ACTIVITY` (⚡ working · ⏳ waiting on the principal · ❌ failed, the turn died on an API error until the next prompt · ✅ done · 💤 quiet) — state says where in the climb, activity says whether anything is moving. Values live only in the table; `hooks/TabTitleComposition.test.ts` (not in the public release) pins both registers.
+**Colors are a staged gradient (2026-08-12), in two registers.** Traverse is gray — off the scheme because no route is declared — then the arc escalates blue → green (marking → ascending → anchoring → cairn). Camped sits off the ramp on a dim slate: a run can camp at any point, so its color can't honestly encode progress; 💤 carries the pause. Pulse surfaces read the bright `color`; Kitty tabs read `tabBg`, the same hue darkened. The tab title also carries an activity glyph from `TAB_ACTIVITY` (⚡ working · ⏳ waiting on the principal · ❌ failed, the turn died on an API error until the next prompt · ✅ done · 💤 quiet) — state says where in the climb, activity says whether anything is moving. Values live only in the table.
 
 ## What the model writes
 
@@ -75,18 +75,16 @@ This is deliberate: the fix was to make the *display* derive more, not to make t
 
 ## Drift bugs this design prevents — and the ones it didn't
 
-Deriving from the table removes the bug wherever the derivation is actually used. It does nothing for a consumer that quietly keeps its own list, which is why this class has now recurred five times. Enforcement, not design, is what closed it: the `/ic` `ascent-vocabulary` gate, whose **phase-key lane** (2026-07-30) fails any bracketed literal in `hooks/`, `LIFEOS/TOOLS/` or Pulse src that enumerates 3+ `PHASE_TO_ASCENT` keys. Literals whose statement already references the table are exempt — a filter applied to derived keys is derivation, not a second spelling.
+Consumers that maintain their own phase lists can drift from the table. The `/ic` `ascent-vocabulary` gate's **phase-key lane** fails any bracketed literal in `hooks/`, `LIFEOS/TOOLS/` or Pulse src that enumerates 3+ `PHASE_TO_ASCENT` keys. Literals whose statement already references the table are exempt — a filter applied to derived keys is derivation, not a second spelling.
 
-Found 2026-07-27, all fixed by deriving from `PHASE_TO_ASCENT`:
+Consumers use `PHASE_TO_ASCENT` to avoid these failure modes.
 
 1. **`ISASync` stopped repainting tabs mid-run** — its `VALID_PHASES` allowlist gated the tab update; unknown values were dropped silently.
 2. **`PromptProcessing` wiped a run's tab on every follow-up prompt** — its `ALGO_PHASES` set listed only retired stations, so `algoIteration` was always false and the generic orange gear overwrote the run's state. This was the exact regression a comment in that file claimed to have fixed.
 3. **`ACTIVE_LOOKUP_PHASES` in `isa-utils.ts` matched no current run** — `scoping` and `climbing` were never added, so SessionEnd lookups missed every 8.x run.
 
-Found 2026-07-30, when the new gate's first run enumerated the rest of the class:
-
-4. **Both ISA nudge rows were silent for a week** — `AlgorithmNudge`'s `ACTIVE_PHASES` held the retired 8-station enum, so no run resolved as live and `stale-isa` never fired (last fire 2026-07-23; `toolCallsSinceISAEditAbs` = 0 across all 392 recorded sessions). Its sibling `hasRegisteredRun` counted the `native-<uuid>` placeholder as a registered run, so `late-isa` had never fired once. A nudge that doesn't fire breaks nothing visibly — nothing fails, so nothing tells you.
-5. **`ULWorkSync` (maintainer-side hook) and `WorkSweep` each carried `["execute","verify","learn","complete"]`** — a modern `climbing` run read as an abandoned scaffold, so it was skipped for issue creation.
+4. **ISA nudges depend on current phase and run identity.** A retired phase enum prevents `stale-isa` from recognizing active work. Treating a native placeholder as registered suppresses `late-isa`. Verify that each nudge fires in its intended state.
+5. **`WorkSweep` used `["execute","verify","learn","complete"]`** — a modern `climbing` run read as an abandoned scaffold, so it was skipped for issue creation.
 
 For consumers that hold only a phase string and no criterion counts, `phaseBracket()` and `phaseHasWorkStarted()` are the sanctioned readers — feeding a countless row to `deriveAscent` correctly reports `marking`, which is the wrong answer to "has work started?".
 
@@ -96,7 +94,7 @@ For consumers that hold only a phase string and no criterion counts, `phaseBrack
 
 Stored derived state has one rule: **any writer that moves a row's `phase` or `progress` recomputes the blob through `applyAscent()` in `hooks/lib/isa-utils.ts`** — the single derivation site, which reads `tracked` off the row's own `isa` pointer so placeholder rows resolve to 🥾 traverse rather than a run state.
 
-Four writers touch rows. `syncToWorkJson`, `WorkReconcile` and `SessionCleanup` all call it; `upsertSession` writes placeholder rows and leaves them blob-less, which the band handles by rendering no chip. Two of the four skipped the recompute until 2026-07-30 — `WorkReconcile` reconciled a row to `climbing 6/7` while its blob still said 📐 Marking, and `SessionCleanup` stamped `complete` over a blob still reading 🧗 Ascending — leaving six rows contradicting themselves. `WorkReconcile` now heals this BEFORE its per-ISA mtime memo, so a blob that was wrong at write time recovers without the ISA file ever changing.
+Four writers touch rows. `syncToWorkJson`, `WorkReconcile` and `SessionCleanup` all call it; `upsertSession` writes placeholder rows and leaves them blob-less, which the band handles by rendering no chip. `WorkReconcile` heals stale blobs BEFORE its per-ISA mtime memo, so a blob that was wrong at write time recovers without the ISA file ever changing.
 
 ## Consumers
 
@@ -114,5 +112,5 @@ Four writers touch rows. `syncToWorkJson`, `WorkReconcile` and `SessionCleanup` 
 | `PULSE/Observability/.../WorkBoard.tsx` | static lanes from the table's `board` placement field (2026-07-30 — every run state is a permanent column; lane membership is table policy, never a component-local list), ordering, table glyphs |
 | `LIFEOS/TOOLS/ISARender.ts` | stage bar + phase badge |
 | `hooks/AlgorithmNudge.hook.ts` | `isTrackedRow` / `isInFlightRow` — which rows count as a registered run and as live, for the ISA nudge rows |
-| `hooks/ULWorkSync.hook.ts` (maintainer tree, not in the release payload), `LIFEOS/TOOLS/WorkSweep.ts` | `phaseHasWorkStarted()` — has the run left articulation |
+| `LIFEOS/TOOLS/WorkSweep.ts` | `phaseHasWorkStarted()` — has the run left articulation |
 | `LIFEOS/TOOLS/IntegrityCheck.ts` | the gate: label + icon lanes, living-doc lane, phase-key lane |

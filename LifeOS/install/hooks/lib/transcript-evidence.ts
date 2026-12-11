@@ -1,5 +1,5 @@
 /**
- * @version 1.4.0
+ * @version 1.0.5.3
  * transcript-evidence.ts — ground-truth evidence extraction for VerificationGate.
  *
  * The message is a CLAIM; the transcript is the EVIDENCE. This module parses the
@@ -10,8 +10,9 @@
  * pass, and a terse message that cites nothing but whose transcript shows a real
  * round-trip does.
  *
- * Design: Fable + Forge synthesis (2026-07-08). Fail-OPEN on every ambiguity —
- * this module must never be the reason a Stop is blocked.
+ * Default reads fail open on ambiguity (an unreadable
+ * transcript or a bad line reads as no evidence, never a block); { strict: true } instead throws
+ * TranscriptUnreadableError for callers that must fail closed (1.2.0 below) (public issue #2725, @drpaulobernardy).
  *
  * 1.2.0 (2026-10-15, LOSIntegrity S045/S046): two ambiguities no longer read as
  * evidence. A tool_use with no paired tool_result (an interrupted call, a cut
@@ -35,11 +36,13 @@
  * name or input is not well formed; MultiEdit is an edit like Edit and Write.
  */
 
+import { normalize as posixNormalize } from "node:path/posix";
 import { readFileSync, existsSync, statSync } from "fs";
+import { parseShell } from "./shell-parse";
 
 export type EventKind =
   | "edit"              // Edit/MultiEdit/Write/NotebookEdit
-  | "deploy"            // wrangler/cf/pages deploy, CfEnv.ts deploy, bun run deploy
+  | "deploy"            // wrangler/cf/pages deploy, Airlock.ts deploy, bun run deploy
   | "probe"             // curl/http/WebFetch to a URL
   | "interceptor-nav"   // interceptor open|navigate|goto
   | "interceptor-interact" // interceptor click|type|fill|act|eval|submit
@@ -52,6 +55,7 @@ export type EventKind =
 
 export interface TxEvent {
   seq: number;
+  callId?: string;
   command?: string;
   kind: EventKind;
   tool: string;
@@ -72,6 +76,8 @@ export interface TxEvent {
    * result is not evidence that anything ran, passed or was seen. Absent only on
    * events built by hand, which read as answered. */
   hasResult?: boolean;
+  /** Verifier in command position and the harness's outcome for its foreground shell call. */
+  verifier?: { runner: string; silent: boolean; succeeded: boolean };
 }
 
 /**
@@ -133,15 +139,45 @@ function extractHost(cmd: string): string {
   return m ? eTLD1(m[1]!) : "";
 }
 
-// cf CLI (replaced Wrangler 2026-09-29): `cf deploy` bare/bunx/pinned or through CfEnv.ts, plus the
+// cf CLI: `cf deploy` bare/bunx/pinned or through Airlock.ts, plus the
 // cf shapes that move production traffic (triggers deploy, deployments create). `pages deploy` is
 // already covered for either CLI; `cf builds deploy-hooks` and `deployments list` are reads.
-const DEPLOY_RE = /\b(wrangler(@\S+)?\s+(pages\s+)?deploy|bun\s+run\s+deploy|pages\s+deploy)\b|(?:(?<![\w.-])cf(?:@\S+)?|\bCfEnv\.ts)\s+(?:cf\s+)?(?:workers\s+triggers\s+)?deploy\b(?!-)|(?:(?<![\w.-])cf(?:@\S+)?|\bCfEnv\.ts)\s+(?:cf\s+)?workers\s+deployments\s+create\b/i;
-// 2026-08-17 (T4 promotion, Max second-look): typecheck/syntax verifiers count as
-// test-runs — this stack's own doctrine verifies with `tsc --noEmit`, `bash -n`,
-// and `bun build --no-bundle` daily, and T4 blocking without them would punish
-// exactly the verified claims it exists to protect.
-const TEST_RE = /\b(bun\s+test|pytest|go\s+test|cargo\s+test|vitest|npm\s+(run\s+)?test|jest|deno\s+test|tsc\b|--noEmit|typecheck|bash\s+-n|bun\s+build)\b/i;
+const DEPLOY_RE = /\b(wrangler(@\S+)?\s+(pages\s+)?deploy|bun\s+run\s+deploy|pages\s+deploy)\b|(?:(?<![\w.-])cf(?:@\S+)?|\b(?:CfEnv|Airlock)\.ts)\s+(?:cf\s+)?(?:workers\s+triggers\s+)?deploy\b(?!-)|(?:(?<![\w.-])cf(?:@\S+)?|\b(?:CfEnv|Airlock)\.ts)\s+(?:cf\s+)?workers\s+deployments\s+create\b/i;
+// Type and syntax checks such as `tsc --noEmit` and `bash -n` count as verifiers for T4.
+function verifierInvocation(command: string): { runner: string; silent: boolean } | undefined {
+  // Only a foreground verifier, optionally preceded by a successful cd, can own the shell's outcome.
+  const line = command.trim();
+  if (/[\r\n|;<>()[\]{}`$\\]/.test(line)) return;
+  const parts = line.split("&&");
+  if (parts.length > 2 || parts.some((part) => part.includes("&"))) return;
+  const segments = parseShell(line);
+  if (segments.length !== parts.length || segments.some((s) => s.commented || s.forked || s.subs.length)) return;
+  if (parts.length === 2) {
+    const prefix = segments[0]!.toks;
+    if (prefix.length !== 2 || prefix[0]!.text !== "cd" || prefix[1]!.text.startsWith("-")) return;
+  }
+  const args = segments.at(-1)?.toks.map((tok) => tok.text) ?? [];
+  if (args.some((arg) => /^(?:--dry-run|--help|--version|--list(?:Tests)?|--collect-only|-h|-V)(?:=|$)/.test(arg))) return;
+  const program = args.shift() ?? "";
+  // An arbitrary project executable with a runner's basename is not a known runner.
+  const runnerPath = /^(?:\/(?:usr\/(?:local\/)?|opt\/homebrew\/)?bin\/|(?:\.\/)?node_modules\/\.bin\/)?([a-z]+)$/;
+  let runner = runnerPath.exec(program)?.[1] ?? "";
+  if (runner === "bunx" || (runner === "bun" && args[0] === "x")) {
+    if (runner === "bun") args.shift();
+    if (args[0] === "--bun") args.shift();
+    runner = (args.shift() ?? "").split("@")[0]!;
+    if (!["tsc", "vitest", "jest"].includes(runner)) return;
+  }
+  if (runner === "tsc" || (runner === "bash" && args[0] === "-n" && args.length > 1) ||
+      (runner === "bun" && args[0] === "build" && args.length > 1)) {
+    return { runner, silent: true };
+  }
+  if (["pytest", "vitest", "jest"].includes(runner) ||
+      (["bun", "go", "cargo", "deno", "npm"].includes(runner) && args[0] === "test") ||
+      (runner === "npm" && args[0] === "run" && args[1] === "test")) {
+    return { runner, silent: false };
+  }
+}
 const INTERCEPTOR_RE = /\binterceptor\b|Capture\.sh|Interceptor\/Tools/i;
 const NAV_RE = /\b(open|navigate|goto)\b/i;
 const INTERACT_RE = /\b(click|type|fill|submit|act\b|keys)\b/i; // NOT eval — eval is a read, not an interaction (FN-A)
@@ -156,62 +192,212 @@ const ERROR_MARKERS = /\bHTTP[/ ]?\d(\.\d)?\s+[45]\d\d\b|\b(internal server erro
 // number like "250 records" (FN-C).
 const HTTP_SUCCESS = /\bHTTP[/ ]?\d(\.\d)?\s+[23]\d\d\b|set-cookie|location:\s*\//i;
 
-/** True when result text signals a test actually passed (n>0 pass, 0 fail / exit 0). */
-export function testResultPassed(text: string): boolean {
-  if (/\b(\d+)\s+fail(ed|ing|ures?)?\b/i.test(text)) {
-    const f = text.match(/\b(\d+)\s+fail/i);
-    if (f && Number(f[1]) > 0) return false;
-  }
-  if (/\b0\s+pass\b/i.test(text)) return false;
-  return /\b([1-9]\d*)\s+pass\b/i.test(text) || /\bexit(\s+code)?\s+0\b/i.test(text) || /\ball\s+(tests?\s+)?(pass|green)/i.test(text);
+/** A positive test count in the verifier's report. The shell result is checked independently. */
+export function testResultPassed(text: string, runner = "bun"): boolean {
+  if (/\b[1-9]\d*\s+fail(?:ed|ing|ures?)?\b/i.test(text) || /\b0\s+pass(?:ed)?\b/i.test(text)) return false;
+  const bunSummary = /^\s*[1-9]\d*\s+pass\b/m;
+  const suiteSummary = /^(?:[ \t]*Tests:?[ \t]*|[ \t]*=+[ \t]*|test result: ok\.[ \t]*|ok[ \t]+\|[ \t]*|[ \t]*)[1-9]\d*[ \t]+passed\b/m;
+  if (runner === "go") return /^ok[ \t]+\S+/m.test(text);
+  if (runner === "bun") return bunSummary.test(text);
+  return suiteSummary.test(text) || (runner === "npm" && bunSummary.test(text));
 }
 
-interface RawEntry { type?: string; role?: string; message?: any; content?: any; toolUseResult?: any; timestamp?: string; }
+interface RawEntry { type?: string; role?: string; message?: any; content?: any; toolUseResult?: any; timestamp?: string; [k: string]: any }
+
+// ── the turn boundary: one owner for "where did this run, and this prompt, begin" ──
+//
+// Each run-opening row carries a turnPosition with promptIndex and turnIndex. An interactive prompt
+// advances both. A headless SDK prompt, notification, peer message or system wake only advances turnIndex.
+// Ignore repeated marks on compaction summaries. A Stop gate uses the last run mark for changes, exemptions
+// and dedupe, and the last caller prompt mark for evidence such as reads, ISA writes and commits.
+// The row-shape rule survives only as a fallback for a transcript in which no row carries turnPosition at all.
+
+/** Which slice a reader means: the model run this Stop ends, or everything since the prompt that run answers. */
+export type TurnScope = "run" | "prompt";
+
+/** Text the harness or a hook authored, never the principal. A typed prompt that merely starts with `[` or `<` is still his. */
+const SYSTEM_TEXT = /^(?:<(?:task-notification|system-reminder|local-command-[a-z]+|command-(?:name|message|args)|user-prompt-submit-hook|bash-(?:input|stdout|stderr)|agent-message|teammate-message|cross-session-message)\b|\[SYSTEM NOTIFICATION|\[Request interrupted)/i;
+/** Plain-text hand-backs the harness writes into the prompt slot. Anchored at the start and case-sensitive, so a typed prompt that quotes one later is still his. */
+const HANDBACK_TEXT = /^(?:Another Claude session sent a message|\[Subagent hand-back\]|Base directory for this skill:|Stop hook feedback:)/;
+/** Harness text that wakes the model for a new run with no prompt from the principal: a task notification or a peer's message. */
+const WAKE_TEXT = /^(?:<(?:task-notification|teammate-message|cross-session-message|agent-message)\b|Another Claude session sent a message|\[SYSTEM NOTIFICATION|\[Subagent hand-back\])/i;
+
+/** True when the text is harness- or hook-authored rather than the principal's words. Pure; prompt-shape re-exports it. */
+export function isInjected(text: string): boolean {
+  return SYSTEM_TEXT.test(text) || HANDBACK_TEXT.test(text);
+}
+
+type Mark = { promptIndex: number; turnIndex: number };
+
+/** The row's turnPosition when it is a live run opener: well formed, not a compaction summary's repeat, not a sidechain. */
+function markOf(e: RawEntry | null | undefined): Mark | null {
+  if (!e || typeof e !== "object" || e.type === "api-request-blob" || e.isCompactSummary === true || e.isSidechain === true) return null;
+  const tp = e.turnPosition;
+  if (!tp || typeof tp !== "object" || !Number.isInteger(tp.promptIndex) || !Number.isInteger(tp.turnIndex)) return null;
+  return { promptIndex: tp.promptIndex, turnIndex: tp.turnIndex };
+}
+
+/** A marked row the principal or a headless caller wrote: its origin says so, or it moved promptIndex past the mark before it. */
+function opensPrompt(e: RawEntry, m: Mark, prev: Mark | null): boolean {
+  if (e.turnOrigin === "human" || e.turnOrigin === "sdk") return true;
+  return prev !== null && m.promptIndex > prev.promptIndex;
+}
+
+/** Every text of a user row, trimmed and non-empty, in order. */
+function rowTexts(e: RawEntry): string[] {
+  const c = e.message?.content ?? e.content;
+  if (typeof c === "string") return c.trim() ? [c.trim()] : [];
+  if (!Array.isArray(c)) return [];
+  return c.filter((b: any) => b?.type === "text" && typeof b.text === "string" && b.text.trim()).map((b: any) => b.text.trim());
+}
 
 /**
- * Turn boundary: the LAST user/human message that is not purely a tool_result
- * carrier. One rule, one implementation — parseTurnEvents scopes its event list
- * with it and turnStartMs reads that same entry's clock, so the two can never
- * disagree about where the turn began. -1 when no entry opens a turn; callers that read that as
- * "from the start" say so themselves, so "the first entry opens the turn" (0) and "no opener"
- * can never be confused (review round 2).
+ * Fallback only (a transcript with no turnPosition anywhere: an old build, a hand-made fixture): does this row open a
+ * run (scope "run") or a prompt (scope "prompt")? A user-role row with text and no tool_result, written by neither the
+ * harness nor a hook. A task notification or peer message opens a run, never a prompt.
  */
-function findTurnStartIndex(parsed: { i: number; entry: RawEntry }[]): number {
-  for (let k = parsed.length - 1; k >= 0; k--) {
-    const e = parsed[k]!.entry;
-    const role = e.role ?? e.message?.role ?? e.type;
-    if (role === "user" || role === "human") {
-      const content = e.message?.content ?? e.content;
-      const isToolResultOnly = Array.isArray(content) && content.every((b: any) => b?.type === "tool_result");
-      const hasText = typeof content === "string" ? content.trim().length > 0
-        : Array.isArray(content) && content.some((b: any) => b?.type === "text" && b.text?.trim());
-      if (!isToolResultOnly && hasText) return k;
+function opensByShape(e: RawEntry | null, scope: TurnScope): boolean {
+  if (!e || typeof e !== "object" || e.type === "api-request-blob") return false;
+  if (e.isMeta === true || e.isCompactSummary === true || e.isSidechain === true || e.isVisibleInTranscriptOnly === true) return false;
+  const role = e.role ?? e.message?.role ?? e.type;
+  if (role !== "user" && role !== "human") return false;
+  const c = e.message?.content ?? e.content;
+  if (Array.isArray(c) && c.some((b: any) => b?.type === "tool_result")) return false;
+  const texts = rowTexts(e);
+  if (!texts.length) return false;
+  // Provenance the row states outranks its text: only a human or headless origin is a prompt.
+  const origin = typeof e.turnOrigin === "string" ? e.turnOrigin : typeof e.origin?.kind === "string" ? e.origin.kind : undefined;
+  const fromSystem = (origin !== undefined && origin !== "human" && origin !== "sdk") || e.promptSource === "system";
+  if (scope === "run" && (fromSystem || texts.some((t) => WAKE_TEXT.test(t)))) return true;
+  if (fromSystem) return false;
+  // A row that leads with a reminder and then carries the principal's words is his prompt.
+  return texts.some((t) => !isInjected(t));
+}
+
+/**
+ * Where the run or the prompt opens, as an index into `rows` (file order; null for a line that is not an entry), or
+ * -1 when nothing opens one. `whole`: the rows start at the top of the file. `certain` false means the answer could
+ * lie before these rows, so the caller reads the whole file and asks again. `marked`: the harness's turnPosition
+ * decided it, not the fallback.
+ */
+export function turnBoundary(rows: readonly (RawEntry | null)[], scope: TurnScope, whole = true): { index: number; certain: boolean; marked: boolean } {
+  const marked: number[] = [];
+  let anyMark = false;
+  for (let k = 0; k < rows.length; k++) {
+    const e = rows[k];
+    if (e && typeof e === "object" && e.turnPosition && typeof e.turnPosition === "object") anyMark = true;
+    if (markOf(e)) marked.push(k);
+  }
+  if (marked.length) {
+    if (scope === "run") return { index: marked[marked.length - 1]!, certain: true, marked: true };
+    for (let j = marked.length - 1; j >= 0; j--) {
+      const k = marked[j]!;
+      const prev = j > 0 ? markOf(rows[marked[j - 1]!]) : null;
+      if (opensPrompt(rows[k]!, markOf(rows[k])!, prev)) return { index: k, certain: true, marked: true };
     }
+    // No row here opened the prompt: from a tail it lies earlier; from the top of the file there is none (a session of
+    // wakes only), and the answer is "no opener", never a guess.
+    return whole ? { index: -1, certain: true, marked: true } : { index: -1, certain: false, marked: true };
   }
-  return -1;
+  if (!whole) return { index: -1, certain: false, marked: anyMark };
+  // Marked only by compaction summaries: no live opener in this file.
+  if (anyMark) return { index: -1, certain: true, marked: true };
+  for (let k = rows.length - 1; k >= 0; k--) if (opensByShape(rows[k] ?? null, scope)) return { index: k, certain: true, marked: false };
+  return { index: -1, certain: true, marked: false };
+}
+
+/** Epoch-ms of the opener: its own timestamp, else the first timestamped row after it (a harness row can carry none). */
+function openerMs(rows: readonly (RawEntry | null)[], index: number): number | null {
+  if (index < 0) return null;
+  for (let k = index; k < rows.length; k++) {
+    const ts = rows[k]?.timestamp;
+    if (typeof ts === "string") { const ms = Date.parse(ts); if (Number.isFinite(ms)) return ms; }
+  }
+  return null;
+}
+
+/** Where a run or prompt opens in one transcript file. `line` is 0-based in the whole file; null when unreadable or nothing opens one. */
+export interface TurnStart { line: number; ms: number | null; marked: boolean; uuid: string | null; promptId: string | null }
+
+function parseRows(text: string): (RawEntry | null)[] {
+  return text.split("\n").map((l) => {
+    const s = l.trim();
+    if (!s) return null;
+    try { const v = JSON.parse(s); return v && typeof v === "object" && !Array.isArray(v) ? (v as RawEntry) : null; } catch { return null; }
+  });
 }
 
 /**
- * Epoch-ms of the current turn's opening user message, or null when the
- * transcript is unreadable or that entry carries no usable timestamp.
- * Lets a gate compare a file's mtime against "did this change during the turn"
- * without caring which tool did the writing (public issue #1871, @lockyer-tech).
+ * For a caller that already holds the whole transcript as lines: the index of the line that opens the run or the
+ * prompt, or -1 when none does. The same rule as currentRun()/currentPrompt(), so no reader keeps a copy of its own.
  */
-export function turnStartMs(transcriptPath: string): number | null {
-  const raw = safeRead(transcriptPath);
-  if (!raw) return null;
-  const parsed: { i: number; entry: RawEntry }[] = [];
-  const lines = raw.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!.trim();
-    if (!line || (!line.includes("tool_use") && !line.includes("tool_result") && !line.includes('"user"') && !line.includes('"human"'))) continue;
-    try { parsed.push({ i, entry: JSON.parse(line) as RawEntry }); } catch { continue; }
+export function openingLine(lines: readonly string[], scope: TurnScope): number {
+  return turnBoundary(parseRows(lines.join("\n")), scope, true).index;
+}
+
+function turnStartOf(transcriptPath: string, scope: TurnScope): TurnStart | null {
+  const buf = readTranscriptBytes(transcriptPath);
+  if (!buf || buf.length === 0) return null;
+  let read = viewOf(buf);
+  let rows = parseRows(read.text);
+  let b = turnBoundary(rows, scope, !read.cut);
+  let offset = 0;
+  if (!b.certain) { read = viewOf(buf, true); rows = parseRows(read.text); b = turnBoundary(rows, scope, true); }
+  else if (read.cut) offset = countLines(buf.subarray(0, buf.length - CAP_BYTES));
+  if (b.index < 0) return null;
+  const e = rows[b.index]!;
+  return {
+    line: offset + b.index, ms: openerMs(rows, b.index), marked: b.marked,
+    uuid: typeof e.uuid === "string" ? e.uuid : null, promptId: typeof e.promptId === "string" ? e.promptId : null,
+  };
+}
+
+function countLines(b: Buffer): number {
+  let n = 0;
+  for (let i = b.indexOf(10); i !== -1; i = b.indexOf(10, i + 1)) n++;
+  return n;
+}
+
+/** A peer's message in the prompt slot: a teammate, another agent or another session talking to this one. */
+const PEER_TEXT = /^(?:<(?:teammate-message|cross-session-message|agent-message)\b|Another Claude session sent a message)/i;
+
+/**
+ * Whether a peer's message opened the run these rows end: true for a teammate, another agent or another session;
+ * false for the principal's prompt, a headless prompt, or a task notification (the finish of work he started);
+ * null when no row here opens a run. Only prompts and wakes carry the harness's mark, so the last marked row decides.
+ */
+export function wokenByPeer(rows: readonly (RawEntry | null)[]): boolean | null {
+  for (let k = rows.length - 1; k >= 0; k--) {
+    const e = rows[k];
+    if (!markOf(e)) continue;
+    const origin = typeof e!.turnOrigin === "string" ? e!.turnOrigin : typeof e!.origin?.kind === "string" ? e!.origin.kind : undefined;
+    if (origin === "human" || origin === "sdk") return false;
+    return e!.origin?.kind === "peer" || rowTexts(e!).some((t) => PEER_TEXT.test(t));
   }
-  if (parsed.length === 0) return null;
-  const ts = parsed[Math.max(0, findTurnStartIndex(parsed))]?.entry.timestamp;
-  if (!ts) return null;
-  const ms = Date.parse(ts);
-  return Number.isFinite(ms) ? ms : null;
+  return null;
+}
+
+/** wokenByPeer for the run a transcript file ends; null when the file is unreadable or holds no run opener. */
+export function runWokenByPeer(transcriptPath: string): boolean | null {
+  const buf = readTranscriptBytes(transcriptPath);
+  if (!buf || buf.length === 0) return null;
+  const read = viewOf(buf);
+  const got = wokenByPeer(parseRows(read.text));
+  return got !== null || !read.cut ? got : wokenByPeer(parseRows(viewOf(buf, true).text));
+}
+
+/** The run this Stop ends: its opening row. Use it for what a gate judges, its exemptions and its dedupe. */
+export function currentRun(transcriptPath: string): TurnStart | null { return turnStartOf(transcriptPath, "run"); }
+/** The prompt the current run answers: its opening row. Use it to credit work done since the principal asked. */
+export function currentPrompt(transcriptPath: string): TurnStart | null { return turnStartOf(transcriptPath, "prompt"); }
+
+/**
+ * Epoch-ms when the run (default) or the prompt opened, or null when the transcript is unreadable or nothing opens
+ * one. Lets a gate compare a file's mtime against "did this change during the turn" without caring which tool did
+ * the writing (public issue #1871, @lockyer-tech).
+ */
+export function turnStartMs(transcriptPath: string, scope: TurnScope = "run"): number | null {
+  return turnStartOf(transcriptPath, scope)?.ms ?? null;
 }
 
 /**
@@ -233,21 +419,28 @@ interface Scan {
    * results (final review: an assistant-authored block answered a call); `line` lets the reader
    * require the result to come after its call.
    */
-  results: Map<string, { text: string; isError: boolean; line: number }>;
+  results: Map<string, PairedResult>;
   /** Line indexes that are not a JSON object (strict mode reads every line, not just the prefiltered ones). */
   malformed: number[];
+}
+
+interface PairedResult {
+  text: string;
+  isError: boolean;
+  line: number;
+  shellSucceeded: boolean;
 }
 
 /** Every transcript entry in a view, with the tool results by id and (strict) the lines that are not entries. */
 function scanLines(read: TranscriptView, strict: boolean): Scan {
   const lines = read.text.split("\n");
-  const results = new Map<string, { text: string; isError: boolean; line: number }>();
+  const results = new Map<string, PairedResult>();
   const parsed: { i: number; entry: RawEntry }[] = [];
   const malformed: number[] = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!.trim();
     if (!line) continue;
-    const relevant = line.includes("tool_use") || line.includes("tool_result") || line.includes('"user"') || line.includes('"human"');
+    const relevant = line.includes("tool_use") || line.includes("tool_result") || line.includes('"user"') || line.includes('"human"') || line.includes('"turnPosition"');
     if (!relevant && !strict) continue;
     let entry: RawEntry;
     try {
@@ -259,14 +452,34 @@ function scanLines(read: TranscriptView, strict: boolean): Scan {
       continue;
     }
     if (!relevant) continue;
+    // An api-request-blob row is the harness's copy of what it sent the API (reminders, earlier turns' calls): never a
+    // call, result or run opener in this transcript.
+    if (entry.type === "api-request-blob") continue;
     parsed.push({ i, entry });
     const content = entry.message?.content ?? entry.content;
     if (Array.isArray(content) && userCarried(entry)) {
       for (const b of content) {
         if (b?.type === "tool_result" && b.tool_use_id) {
-          const text = typeof b.content === "string" ? b.content
+          let text = typeof b.content === "string" ? b.content
             : Array.isArray(b.content) ? b.content.map((c: any) => c?.text ?? "").join(" ") : "";
-          results.set(b.tool_use_id, { text: String(text).slice(0, 4000), isError: b.is_error === true, line: i });
+          // A call made from inside a script (the REPL tool) records an empty tool_result and keeps the command's real
+          // output in the entry's toolUseResult. Read the tail of each stream for the verifier summary.
+          // Only use this fallback for virtual entries with a single empty result.
+          const tur = entry.toolUseResult;
+          const single = content.filter((c: any) => c?.type === "tool_result").length === 1;
+          const empty = typeof b.content === "string" ? b.content.trim() === "" : Array.isArray(b.content) && b.content.length === 0;
+          if (empty && single && (entry as { isVirtual?: unknown }).isVirtual === true && tur && typeof tur === "object" && !Array.isArray(tur)
+            && (typeof tur.stdout === "string" || typeof tur.stderr === "string")) {
+            const out = typeof tur.stdout === "string" ? tur.stdout.slice(-2800) : "";
+            const err = typeof tur.stderr === "string" ? tur.stderr.slice(-1100) : "";
+            text = [out, err].filter((s) => s.length > 0).join("\n");
+          }
+          const isError = b.is_error === true || (single && tur?.interrupted === true);
+          const exitCode = single ? tur?.exit_code ?? tur?.exitCode : undefined;
+          // Claude's tool_result omits is_error for successful results, and some harnesses also supply a numeric status.
+          const shellSucceeded = !isError && (exitCode === undefined || exitCode === 0) &&
+            !(single && (tur?.backgroundTaskId || tur?.backgroundedByUser));
+          results.set(b.tool_use_id, { text: String(text).slice(0, 4000), isError, line: i, shellSucceeded });
         }
       }
     }
@@ -275,7 +488,7 @@ function scanLines(read: TranscriptView, strict: boolean): Scan {
 }
 
 /**
- * Parse the CURRENT TURN (everything after the last user/human message) into an
+ * Parse the current run (default) or prompt (opts.scope; see turnBoundary) into an
  * ordered event list. Returns [] when the transcript cannot be read and skips a
  * line it cannot parse (the caller fails open), unless `strict` is set: then the
  * turn must be knowable, and a missing, unreadable or non-file transcript, or a
@@ -284,14 +497,15 @@ function scanLines(read: TranscriptView, strict: boolean): Scan {
  * that must fail closed reads the turn through this one call, never a reader of
  * its own. A malformed line in an earlier turn, or the cut-off first line of a
  * tail read, does not count. An empty but readable file is still []. When the
- * 8 MiB tail holds no turn opener, strict mode reads the whole transcript so the
- * turn is never cut short; the default mode keeps the tail.
+ * opener lies before the 8 MiB tail, both modes read the whole transcript so the
+ * turn is never cut short.
  */
 export function parseTurnEvents(
   transcriptPath: string,
-  opts?: { sessionWindow?: boolean; strict?: boolean },
+  opts?: { sessionWindow?: boolean; strict?: boolean; scope?: TurnScope },
 ): TxEvent[] {
   const strict = opts?.strict === true;
+  const scope: TurnScope = opts?.scope ?? "run";
   const buf = readTranscriptBytes(transcriptPath);
   if (buf === null) {
     if (strict) throw new TranscriptUnreadableError(String(transcriptPath));
@@ -301,20 +515,20 @@ export function parseTurnEvents(
 
   let read = viewOf(buf);
   let { parsed, results, malformed } = scanLines(read, strict);
-  // Turn boundary: last user/human message that is NOT purely a tool_result carrier.
+  // Turn boundary: turnBoundary() above (the run by default; the caller names the scope).
   // `sessionWindow` keeps turnStart at 0 so the whole transcript counts as evidence.
   // Needed by VerificationGate's T5: a probe of the public repo three turns ago is
   // real evidence for a publicity claim now, and turn-scoping it would block honest
   // multi-turn work. The 8MB tail cap already bounds the scan.
-  if (strict && read.cut && findTurnStartIndex(parsed) < 0) {
-    // The tail holds no opener, so the current turn began before it and part of the turn would be
-    // lost (review round 2: a deploy followed by an 8 MiB tool result read as []). Strict mode reads
-    // the whole transcript back to the opener instead, in the session window too (final review: the
-    // window began at the tail and dropped the turn's deploy); the default mode keeps its tail.
+  let bound = turnBoundary(parsed.map((p) => p.entry), scope, !read.cut);
+  // Read the whole transcript when the tail cannot establish the turn boundary.
+  // Strict mode also does this when a session window has no opener in the tail.
+  if (read.cut && (!bound.certain || (strict && opts?.sessionWindow && bound.index < 0))) {
     read = viewOf(buf, true);
     ({ parsed, results, malformed } = scanLines(read, strict));
+    bound = turnBoundary(parsed.map((p) => p.entry), scope, true);
   }
-  const opener = opts?.sessionWindow ? -1 : findTurnStartIndex(parsed);
+  const opener = opts?.sessionWindow ? -1 : bound.index;
   const turnStart = Math.max(0, opener);
   if (strict && malformed.length) {
     // The turn opens at its user message's line. With no opener anywhere (or the session window),
@@ -346,16 +560,23 @@ export function parseTurnEvents(
       const res = paired && paired.line > parsed[k]!.i ? paired : undefined;
       const resultText = res?.text ?? "";
       const isErrorFlag = res?.isError === true || (resultText ? ERROR_MARKERS.test(resultText) : false);
-      const push = (kind: EventKind, target: string, isCode = false) =>
-        events.push({ seq: seq++, kind, tool: name, target, resultText, isError: isErrorFlag, isToolError: res?.isError === true, isCode, hasResult: res !== undefined, ...(name === "Bash" ? { command: String(input.command ?? "") } : {}) });
+      const callId = typeof b.id === "string" && /^(?:toolu_|repl_)[A-Za-z0-9_-]{1,96}$/.test(b.id) ? b.id : undefined;
+      const push = (kind: EventKind, target: string, isCode = false, verifier?: TxEvent["verifier"]) =>
+        events.push({ seq: seq++, kind, tool: name, target, resultText, isError: isErrorFlag, isToolError: res?.isError === true, isCode, hasResult: res !== undefined, ...(callId ? { callId } : {}), ...(name === "Bash" ? { command: String(input.command ?? "") } : {}), ...(verifier ? { verifier } : {}) });
 
       if (name === "Edit" || name === "MultiEdit" || name === "Write" || name === "NotebookEdit") {
         const p = String(input.file_path ?? input.notebook_path ?? "");
-        const isCode = !!p && !/\.(md|markdown|txt)$|\/MEMORY\/|\/ISA\.md$|ISA\.md$/i.test(p);
+        // Exempt probes in the harness's resolved scratchpad. A repository directory of the same name
+        // or a path that leaves the scratchpad is still subject to the gate.
+        const norm = p ? posixNormalize(p) : "";
+        const sessionScratch = /^\/(?:private\/)?tmp\/claude-\d+\/[^/]+\/[^/]+\/scratchpad\//.test(norm);
+        const isCode = !!p && !sessionScratch && !/\.(md|markdown|txt)$|\/MEMORY\/|\/ISA\.md$|ISA\.md$/i.test(p);
         push("edit", p, isCode);
       } else if (name === "Bash") {
         const cmd = String(input.command ?? "");
-        if (DEPLOY_RE.test(cmd)) push("deploy", extractHost(cmd));
+        const verifier = verifierInvocation(cmd);
+        if (verifier) push("test-run", cmd.slice(0, 120), false, { ...verifier, succeeded: res?.shellSucceeded === true && input.run_in_background !== true });
+        else if (DEPLOY_RE.test(cmd)) push("deploy", extractHost(cmd));
         else if (INTERCEPTOR_RE.test(cmd)) {
           // Capture-first: a `screenshot --type full` must read as a capture, not
           // an interaction; a capture saved to `navigate.png` must not read as nav.
@@ -363,8 +584,7 @@ export function parseTurnEvents(
           else if (INTERACT_RE.test(cmd)) push("interceptor-interact", extractHost(cmd));
           else if (NAV_RE.test(cmd)) push("interceptor-nav", extractHost(cmd));
           else push("interceptor-nav", extractHost(cmd));
-        } else if (TEST_RE.test(cmd) && !/--dry-run/.test(cmd)) push("test-run", cmd.slice(0, 120));
-        else if (PROBE_RE.test(cmd)) push("probe", extractHost(cmd));
+        } else if (PROBE_RE.test(cmd)) push("probe", extractHost(cmd));
         // Fallback: a plain command's failure must still be visible evidence.
         // Kept long because ISAFoldGate matches PROD_MUTATION_RES against this
         // text — at 120 chars a real `cd … && wrangler d1 execute … --remote
@@ -425,7 +645,7 @@ export function probedAfterDeploy(ev: TxEvent[], host?: string): boolean {
  *  (a) an interceptor interaction (click/type/eval/submit) with a nav or capture, OR
  *  (b) a probe/round-trip whose result shows a success marker (2xx/3xx, Set-Cookie,
  *      redirect to an app path) and is NOT an error.
- * A lone capture is a render, never flow evidence — this is the Apple-500 catch.
+ * A capture shows what rendered. A successful interaction or probe establishes that the flow worked.
  */
 export function flowExercised(ev: TxEvent[]): boolean {
   const after = lastCodeMutationSeq(ev);
@@ -449,13 +669,7 @@ export function pixelViewed(ev: TxEvent[]): boolean {
   return captured && read;
 }
 
-/** A test ran after the last code edit and its result shows a pass. */
-// Verifiers whose SUCCESS is silence: a clean `tsc --noEmit`/`bash -n` prints
-// nothing and exits 0, so pass-text matching can never see them (2026-08-17,
-// found by live probe during the T4 promotion — the block fired on a
-// tsc-verified claim). Empty output + no error flag = pass, for these only.
-const SILENT_OK_RE = /\btsc\b|--noEmit|typecheck|bash\s+-n\b|bun\s+build\b/i;
-
+/** A verifier succeeded after the last mutation. Type and syntax checks need no test count. */
 export function testPassedAfterEdit(ev: TxEvent[]): boolean {
   const after = lastCodeMutationSeq(ev);
   return ev.some(
@@ -464,9 +678,22 @@ export function testPassedAfterEdit(ev: TxEvent[]): boolean {
       e.kind === "test-run" &&
       !e.isError &&
       answered(e) &&
-      (testResultPassed(e.resultText) ||
-        (SILENT_OK_RE.test(e.target) && !e.isToolError && e.resultText.trim() === "")),
+      e.verifier?.succeeded === true &&
+      (e.verifier.silent || testResultPassed(e.resultText, e.verifier.runner)),
   );
+}
+
+// A runner named anywhere in a shell line that verifierInvocation refused (piped, chained, redirected, wrapped).
+const RUNNER_HINT = /(?:^|[\s;&|(])(?:bun\s+test|bunx?\s+(?:--bun\s+)?(?:tsc|vitest|jest)\b|vitest\b|jest\b|pytest\b|npm\s+(?:run\s+)?test|go\s+test|cargo\s+test|deno\s+test|tsc\b|bash\s+-n\b|bun\s+build\b)/;
+
+/**
+ * Identify the first refused verifier after the last code mutation. Pipelines cannot verify an edit
+ * because they report the last command's exit status.
+ */
+export function refusedVerifierAfterEdit(ev: TxEvent[]): string | null {
+  const after = lastCodeMutationSeq(ev);
+  const hit = ev.find((e) => e.seq > after && e.kind === "command" && RUNNER_HINT.test(e.target));
+  return hit ? hit.target.replace(/\s+/g, " ").slice(0, 100) : null;
 }
 
 /** Evidence lives only inside a spawned agent's result text (pass-but-log). */
@@ -485,17 +712,8 @@ export function evidenceViaAgent(ev: TxEvent[], patt: RegExp): boolean {
 }
 
 /**
- * Media-modality evidence (improvement pass #4, 2026-08-20).
- *
- * A claim about a VIDEO or AUDIO artifact closes on evidence of that artifact,
- * not of its text shadow. The burned instance: a reported framing defect in a
- * clip was answered by verifying the transcript, and the video shipped with the
- * defect. A transcript read, a caption check, or an editor-state read are all
- * the wrong modality for "the video looks right".
- *
- * Two things count: a frame image that was Read (the pixel path T3 already
- * models), or a direct probe of the media file itself (ffprobe/ffmpeg/exiftool,
- * or a media-duration/dimension read).
+ * Media evidence must match the claim. A frame or direct media probe can verify a video or audio
+ * artifact. A transcript or caption check can only verify the corresponding text.
  */
 const MEDIA_PROBE = /\b(ffprobe|ffmpeg\s+-i|exiftool|mediainfo)\b/i;
 
@@ -503,4 +721,147 @@ export function mediaInspected(ev: TxEvent[]): boolean {
   const framed = ev.some((e) => e.kind === "read-image" && !e.isError && answered(e));
   const probed = ev.some((e) => MEDIA_PROBE.test(e.target) && !e.isError && answered(e));
   return framed || probed;
+}
+
+
+// ── tool calls with their full results (moved here from ISAFoldGate, 2026-12-05) ──
+
+/** One tool call, paired with its result by id. */
+export interface ToolCall {
+  id: string;
+  name: string;
+  input: Record<string, any>;
+  /** A tool_result for this call exists. An unanswered call is not evidence that anything ran. */
+  answered: boolean;
+  /** Answered and not an error. */
+  ok: boolean;
+  /** The full result text (parseTurnEvents keeps only its first 4,000 characters). */
+  resultText: string;
+  /** The call was made inside a subagent's sidechain, not by this session. */
+  sidechain: boolean;
+  /** Epoch-ms timestamp of the transcript entry that made the call; null when it carries none. */
+  ts: number | null;
+  /** Arrival position of this call's result among all results paired in scope (0 first); -1 when unanswered. */
+  resultOrder: number;
+  /** The working directory the transcript recorded on the entry that made the call; null when it carries none. */
+  cwd?: string | null;
+  /** Epoch-ms timestamp of the entry that carried the result; null when unanswered or it carries none. */
+  resultTs: number | null;
+}
+
+/** A strict read refuses any malformed line in scope; a lenient one skips it and counts it in `malformed`. */
+export type CallsRead = { ok: true; calls: ToolCall[]; malformed: number; /** Run or prompt scope: when its opener was written (epoch ms); null when unknown or session scope. */ openedMs: number | null } | { ok: false; reason: string };
+
+function resultTextOf(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.map((c: any) => (typeof c?.text === "string" ? c.text : "")).join("\n");
+  return "";
+}
+
+/**
+ * The entry is written by `role` as the harness writes it: every role field it carries (`type`, `role`,
+ * `message.role`) names that role, and it carries at least one. `human` names the user, and `type: "message"` is
+ * the neutral envelope that names no role (S038). An api-request-blob row names no writer, so it carries nothing.
+ */
+function writtenBy(e: Record<string, any>, role: "assistant" | "user"): boolean {
+  const named = [e.type === "message" ? null : e.type, e.role, e.message?.role]
+    .filter((v): v is string => typeof v === "string")
+    .map((v) => (v === "human" ? "user" : v));
+  return named.length > 0 && named.every((v) => v === role);
+}
+
+function entryMs(e: Record<string, any>): number | null {
+  const ms = typeof e.timestamp === "string" ? Date.parse(e.timestamp) : NaN;
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Tool calls of the current run ("run"), of everything since the prompt ("prompt"), or of the whole session
+ * ("session"), each paired with its result by id. parseTurnEvents is the judge of the turn's events; this reports
+ * what it does not: a MultiEdit call and a result's full text. It refuses what strict parseTurnEvents refuses: a
+ * transcript that is missing, unreadable or not a regular file, and a line in scope that is not a JSON object (the
+ * cut-off first line of a tail read excepted). Session scope reads the whole file; run and prompt scope read the
+ * 8 MiB tail and go back to the whole file whenever the opener is earlier.
+ */
+export function transcriptToolCalls(path: unknown, scope: TurnScope | "session", opts: { lenient?: boolean } = {}): CallsRead {
+  if (typeof path !== "string" || !path) return { ok: false, reason: "no transcript path was given" };
+  let buf: Buffer;
+  try {
+    if (!statSync(path).isFile()) return { ok: false, reason: "the transcript is not a regular file" };
+    buf = readFileSync(path);
+  } catch {
+    return { ok: false, reason: "the transcript could not be read" };
+  }
+  const rowsOf = (text: string) => {
+    const rows: { line: number; entry: Record<string, any> | null }[] = [];
+    const lines = text.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const s = lines[i]!.trim();
+      if (!s) continue;
+      let entry: Record<string, any> | null = null;
+      try {
+        const v = JSON.parse(s);
+        entry = v && typeof v === "object" && !Array.isArray(v) ? v : null;
+      } catch { entry = null; }
+      rows.push({ line: i + 1, entry });
+    }
+    return rows;
+  };
+  let rows: { line: number; entry: Record<string, any> | null }[];
+  let start = 0;
+  let openedMs: number | null = null;
+  if (scope === "session") {
+    rows = rowsOf(buf.toString("utf-8"));
+  } else {
+    const cut = buf.length > CAP_BYTES;
+    if (cut) {
+      const tail = buf.subarray(buf.length - CAP_BYTES).toString("utf-8");
+      rows = rowsOf(tail.slice(tail.indexOf("\n") + 1));
+    } else rows = rowsOf(buf.toString("utf-8"));
+    let b = turnBoundary(rows.map((r) => r.entry as RawEntry | null), scope, !cut);
+    // The opener lies before the tail (one result can be larger than the cap): read the whole file back to it.
+    if (!b.certain) { rows = rowsOf(buf.toString("utf-8")); b = turnBoundary(rows.map((r) => r.entry as RawEntry | null), scope, true); }
+    start = Math.max(0, b.index);
+    openedMs = openerMs(rows.map((r) => r.entry as RawEntry | null), b.index);
+  }
+  const calls: ToolCall[] = [];
+  const byId = new Map<string, ToolCall>();
+  let arrived = 0;
+  let malformed = 0;
+  const where = scope === "session" ? "session" : scope === "run" ? "current run" : "current prompt";
+  for (let k = start; k < rows.length; k++) {
+    const r = rows[k]!;
+    if (!r.entry) {
+      if (!opts.lenient) return { ok: false, reason: `a line of the ${where} is not a valid transcript entry (line ${r.line})` };
+      malformed++;
+      continue;
+    }
+    const content = r.entry.message?.content ?? r.entry.content;
+    if (!Array.isArray(content)) continue;
+    for (const b of content) {
+      if (b?.type === "tool_use" && typeof b.id === "string" && typeof b.name === "string") {
+        if (!writtenBy(r.entry, "assistant")) continue; // only the assistant makes a call
+        if (byId.has(b.id)) continue; // a transcript can repeat an entry; one call per id
+        const c: ToolCall = {
+          id: b.id, name: b.name, input: b.input && typeof b.input === "object" ? b.input : {},
+          answered: false, ok: false, resultText: "", sidechain: r.entry.isSidechain === true,
+          ts: entryMs(r.entry), resultOrder: -1, resultTs: null,
+          cwd: typeof r.entry.cwd === "string" ? r.entry.cwd : null,
+        };
+        calls.push(c);
+        byId.set(b.id, c);
+      } else if (b?.type === "tool_result" && typeof b.tool_use_id === "string") {
+        const c = byId.get(b.tool_use_id);
+        if (!c || c.answered) continue;
+        // Only a user entry carries a result, and only from the same side of a sidechain as its call.
+        if (!writtenBy(r.entry, "user") || (r.entry.isSidechain === true) !== c.sidechain) continue;
+        c.answered = true;
+        c.ok = b.is_error !== true;
+        c.resultText = resultTextOf(b.content);
+        c.resultOrder = arrived++;
+        c.resultTs = entryMs(r.entry);
+      }
+    }
+  }
+  return { ok: true, calls, malformed, openedMs };
 }

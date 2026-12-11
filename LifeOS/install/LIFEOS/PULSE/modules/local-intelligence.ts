@@ -21,19 +21,30 @@ import { homedir } from "node:os"
 import { randomUUID } from "node:crypto"
 import { existsSync } from "node:fs"
 import { PRIVATE_SKILL_NAMES } from "../../TOOLS/CodeDataBoundary.ts"
+import { dayKey } from "../../TOOLS/lib/Timezone"
+import { callerRefusedResponse, moduleCallerRefusal } from "../lib/module-caller.ts"
 
 const HOME = process.env.HOME ?? homedir()
 const MODULE_NAME = "local-intelligence"
 
-// Primary path: user-scoped customizations directory (OPERATIONAL_PREFERENCES § Model selection).
+// Primary path: user-scoped customizations directory (PREFERENCES § Model selection).
 // Fallback path: legacy MEMORY/DATA path (used when customizations file absent).
-const CUSTOMIZATIONS_DIR = join(HOME, ".claude", "LIFEOS", "USER", "CUSTOMIZATIONS", "SKILLS", PRIVATE_SKILL_NAMES.localintelligence)
 const LEGACY_DATA_DIR = join(HOME, ".claude", "LIFEOS", "MEMORY", "DATA", "LocalIntelligence")
+// With no skill in the local-intelligence role (USER/CONFIG/private-skills.json), the digest is read from the legacy
+// path only and nothing can refresh it.
+const SKILL = PRIVATE_SKILL_NAMES.localintelligence
+const CUSTOMIZATIONS_DIR = SKILL ? join(HOME, ".claude", "LIFEOS", "USER", "CUSTOMIZATIONS", "SKILLS", SKILL) : LEGACY_DATA_DIR
 const LATEST_PATH = join(CUSTOMIZATIONS_DIR, "latest.json")
 const LEGACY_LATEST_PATH = join(LEGACY_DATA_DIR, "latest.json")
 const DATA_DIR = CUSTOMIZATIONS_DIR  // alias for existing references in this file
 const RUNS_DIR = join(CUSTOMIZATIONS_DIR, "runs")
-const REFRESH_SCRIPT = join(HOME, ".claude", "skills", PRIVATE_SKILL_NAMES.localintelligence, "Tools", "Refresh.ts")
+const REFRESH_SCRIPT = SKILL ? join(HOME, ".claude", "skills", SKILL, "Tools", "Refresh.ts") : null
+
+const NO_SKILL_REASON = "Local intelligence is not set up on this machine: it needs the local-intelligence skill and your town in its settings, so there is nothing to refresh yet."
+const FIRST_DIGEST_REASON = "No local digest has been made yet. Refresh now to make the first one."
+
+/** True when the skill that builds the digest is installed on this machine. */
+function refreshAvailable(): boolean { return REFRESH_SCRIPT !== null && existsSync(REFRESH_SCRIPT) }
 
 async function readLatest(): Promise<string | null> {
   try { return await readFile(LATEST_PATH, "utf8") } catch {}
@@ -105,16 +116,10 @@ async function readLatestMeta(): Promise<void> {
 }
 
 async function spawnRefresh(): Promise<string> {
+  if (REFRESH_SCRIPT === null) throw new Error(NO_SKILL_REASON)
   const runId = `${new Date().toISOString().replace(/[:.]/g, "-")}_${randomUUID().slice(0, 8)}`
   const logPath = join(RUNS_DIR, `${runId}.log`)
   const out = await Bun.file(logPath).writer()
-  if (!existsSync(REFRESH_SCRIPT)) {
-    // The local-intelligence skill is optional; without it there is nothing to run.
-    out.write("[exit] skipped: the local-intelligence skill is not installed\n")
-    await out.end()
-    await writeFile(logPath + ".started", new Date().toISOString())
-    return runId
-  }
   const child = spawn("bun", ["run", REFRESH_SCRIPT, "--fill"], {
     stdio: ["ignore", "pipe", "pipe"],
     env: process.env,
@@ -149,6 +154,20 @@ interface HistoryItem {
   summary?: string; digest_date: string
 }
 
+/** First day of an N-day history window, as the principal's local day (public issue #2851). */
+export function historyCutoff(days: number, now = Date.now()): string {
+  return dayKey(now - (days - 1) * 86_400_000)!
+}
+
+/** True when any dated digest exists, in or out of a range window. */
+async function hasAnyDigest(): Promise<boolean> {
+  try {
+    return (await readdir(LEGACY_DATA_DIR)).some((f) => /^\d{4}-\d{2}-\d{2}_.*_digest\.json$/.test(f))
+  } catch {
+    return false
+  }
+}
+
 async function buildHistory(range: string): Promise<Response> {
   const days = RANGE_DAYS[range]
   if (!days) {
@@ -156,7 +175,7 @@ async function buildHistory(range: string): Promise<Response> {
   }
   // (days - 1): the window is "today plus N-1 prior calendar days" — a full
   // N*24h subtraction spans N+1 calendar dates and renders as "8/7 days".
-  const cutoff = new Date(Date.now() - (days - 1) * 86_400_000).toISOString().slice(0, 10)
+  const cutoff = historyCutoff(days)
 
   let files: string[] = []
   try {
@@ -206,7 +225,11 @@ async function buildHistory(range: string): Promise<Response> {
     }
   }
 
+  // No dated digest and no latest digest: local intelligence was never set up here, which the page draws as such
+  // (Pulse ISA F67). A digest made and then aged out of the window is set up, with nothing in this range.
+  const neverMade = !(await hasAnyDigest()) && (await readLatest()) === null
   return Response.json({
+    ...(neverMade ? { configured: false, reason: refreshAvailable() ? FIRST_DIGEST_REASON : NO_SKILL_REASON } : {}),
     range,
     window_days: days,
     days_covered: daysCovered,
@@ -218,7 +241,17 @@ async function buildHistory(range: string): Promise<Response> {
   }, { headers: { "Cache-Control": "no-cache" } })
 }
 
-export async function handleRequest(req: Request, pathname: string): Promise<Response | null> {
+/**
+ * Every route here answers only the callers pulse.ts admits, checked again at this door
+ * (lib/module-caller.ts): a process on this Mac or one of the principal's tailnet devices with the
+ * principal's identity, a loopback or own Host, and no cross-site browser origin on the refresh
+ * POST, which starts a child process. `peerAddress` is the socket's remote address; with LAN
+ * access on, a request whose address is unknown is refused.
+ */
+export async function handleRequest(req: Request, pathname: string, peerAddress?: string | null): Promise<Response | null> {
+  if (pathname !== "/api/local-intelligence" && !pathname.startsWith("/api/local-intelligence/")) return null
+  const refusal = moduleCallerRefusal(req, peerAddress)
+  if (refusal) return callerRefusedResponse(refusal)
   if (req.method === "GET" && pathname === "/api/local-intelligence/history") {
     const range = new URL(req.url).searchParams.get("range") ?? "week"
     return buildHistory(range)
@@ -230,12 +263,11 @@ export async function handleRequest(req: Request, pathname: string): Promise<Res
         headers: { "Content-Type": "application/json", "Cache-Control": "no-cache" },
       })
     }
-    return Response.json(
-      { error: "not_yet_generated", hint: "POST /api/local-intelligence/refresh to kick off a run" },
-      { status: 404 }
-    )
+    // No digest yet is a digest that was never made, not a failure: the page invites the first refresh.
+    return Response.json({ configured: false, reason: refreshAvailable() ? FIRST_DIGEST_REASON : NO_SKILL_REASON })
   }
   if (req.method === "POST" && pathname === "/api/local-intelligence/refresh") {
+    if (!refreshAvailable()) return Response.json({ configured: false, reason: NO_SKILL_REASON }, { status: 503 })
     const runId = await spawnRefresh()
     return Response.json({ status: "started", run_id: runId }, { status: 202 })
   }

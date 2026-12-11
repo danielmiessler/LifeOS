@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.22
+ * @version 1.0.3.28
  * MemoryTypes — frozen type registry for LifeOS's unified memory subsystem.
  *
  * LifeOS autonomic memory subsystem, F12.
@@ -39,7 +39,9 @@
 import { resolve as pathResolve, join as pathJoin, dirname as pathDirname, basename as pathBasename } from "node:path";
 import { homedir } from "node:os";
 import { existsSync, realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { getClaudeDir } from "./Paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat — aliased resolve sites missed by the 09-03 sweep
+import { KNOWLEDGE_RELATIONS } from "./KnowledgeSchema"; // public issue #2827, @Luo0oo — one relation vocabulary
 
 // ── Paths ──
 
@@ -66,7 +68,7 @@ export const WRITINGSTYLE_PATH = pathJoin(LIFEOS_DIR, "USER", "PRINCIPAL", "WRIT
 export const RESUME_PATH = pathJoin(LIFEOS_DIR, "USER", "PRINCIPAL", "RESUME.md");
 export const DEFINITIONS_PATH = pathJoin(LIFEOS_DIR, "USER", "DEFINITIONS.md");
 export const CANONICAL_CONTENT_PATH = pathJoin(LIFEOS_DIR, "USER", "CANONICAL_CONTENT.md");
-export const OPERATIONAL_PREFERENCES_PATH = pathJoin(LIFEOS_DIR, "USER", "CONFIG", "OPERATIONAL_PREFERENCES.md");
+export const PREFERENCES_PATH = pathJoin(LIFEOS_DIR, "USER", "CONFIG", "PREFERENCES.md");
 export const PROJECTS_PATH = pathJoin(LIFEOS_DIR, "USER", "PROJECTS.md");
 export const CONTACTS_PATH = pathJoin(LIFEOS_DIR, "USER", "CONTACTS.md");
 
@@ -126,36 +128,33 @@ export interface IdeaItem {
   content: string;
   source_session?: string;
   confidence?: number;
+  valid_from?: string;
+  valid_until?: string;
   /** Typed cross-links into the KNOWLEDGE graph (same convention as KnowledgeItem). */
   related?: RelatedLink[];
 }
 
 /**
  * Typed cross-link between two knowledge notes. Mirrors the convention
- * already in use across LIFEOS/MEMORY/KNOWLEDGE/ — the 8 supported relationship
+ * already in use across LIFEOS/MEMORY/KNOWLEDGE/ — the supported relationship
  * types form the graph the reasoning layer traverses. New knowledge items
  * SHOULD ship with at least one `related:` link; the reviewer is instructed
  * to populate this from conversation context.
+ *
+ * The vocabulary is derived from KnowledgeSchema's RELATION_VOCAB, the one
+ * source; a hand-copied list here fell behind it and rejected `derived-from`
+ * links (public issue #2827, @Luo0oo). Ties (funded, paid, employs…) are left out: a link here carries
+ * only slug and type, and a tie needs its date and source, so ties are written only by
+ * `KnowledgeGraph.ts tie` (2026-11-25).
  */
-export type RelatedLinkType =
-  | "supports"
-  | "contradicts"
-  | "extends"
-  | "part-of"
-  | "instance-of"
-  | "caused-by"
-  | "preceded-by"
-  | "related";
+export type RelatedLinkType = (typeof KNOWLEDGE_RELATIONS)[number];
 
 export interface RelatedLink {
   slug: string;
   type: RelatedLinkType;
 }
 
-export const ALL_RELATED_TYPES: readonly RelatedLinkType[] = Object.freeze([
-  "supports", "contradicts", "extends", "part-of",
-  "instance-of", "caused-by", "preceded-by", "related",
-] as const);
+export const ALL_RELATED_TYPES: readonly RelatedLinkType[] = Object.freeze([...KNOWLEDGE_RELATIONS]);
 
 export interface KnowledgeItem {
   type: "knowledge";
@@ -164,6 +163,8 @@ export interface KnowledgeItem {
   content: string;
   source_session?: string;
   confidence?: number;
+  valid_from?: string;
+  valid_until?: string;
   /**
    * Typed cross-links into the existing KNOWLEDGE graph. Empty array is
    * valid but discouraged — the reviewer should populate at least one link
@@ -190,7 +191,7 @@ export type ProposalTargetKind =
   | "definition"          // DEFINITIONS.md
   | "canonical-content"   // CANONICAL_CONTENT.md
   | "resume"              // RESUME.md
-  | "operational-rule"    // CONFIG/OPERATIONAL_PREFERENCES.md
+  | "operational-rule"    // CONFIG/PREFERENCES.md
   | "projects"            // PROJECTS.md (Tier B; propose first-time additions)
   | "contacts";           // CONTACTS.md (Tier B; propose first-time additions)
 
@@ -210,13 +211,13 @@ export const PROPOSAL_KIND_TO_FILES: Readonly<Record<ProposalTargetKind, readonl
   definition:           Object.freeze([DEFINITIONS_PATH]),
   "canonical-content":  Object.freeze([CANONICAL_CONTENT_PATH]),
   resume:               Object.freeze([RESUME_PATH]),
-  "operational-rule":   Object.freeze([OPERATIONAL_PREFERENCES_PATH]),
+  "operational-rule":   Object.freeze([PREFERENCES_PATH]),
   projects:             Object.freeze([PROJECTS_PATH]),
   contacts:             Object.freeze([CONTACTS_PATH]),
 });
 
 /**
- * Kinds whose destination file is @-imported by CLAUDE.md and therefore paid for
+ * Kinds whose destination file is loaded at startup (StartupContext.ts) and therefore paid for
  * on EVERY turn. Proposals for these pass the ProposalScope gate in
  * MemorySystem.add() — a skill- or project-scoped rule is diverted to the
  * Upgrades store instead of being appended to always-on context.
@@ -231,8 +232,7 @@ export const ALWAYS_LOADED_KINDS: ReadonlySet<ProposalTargetKind> = Object.freez
 
 /**
  * The reviewer emits target_file as free text and sometimes writes `~/…`
- * instead of the expanded home path (2026-08-10 run failure: a valid DA_IDENTITY
- * proposal was rejected for the tilde alone). Expand it before any allowlist
+ * instead of the expanded home path. Expand it before any allowlist
  * comparison; the allowlist itself stays absolute.
  */
 /** Every allowlisted target across every kind — the gate's whole vocabulary. */
@@ -246,9 +246,7 @@ export function normalizeProposalTargetFile(targetFile: string): string {
   }
   // A repo-relative path ("LIFEOS/USER/.../DA_IDENTITY.md") names a real
   // allowlisted file but never matched the absolute allowlist, so the reviewer's
-  // proposal was rejected as "not an allowed target" (2026-08-19: a DA_IDENTITY
-  // proposal died this way while the self-test passed, because the test only
-  // ever supplied the ~-prefixed form). Resolve it against the repo root so both
+  // proposal was rejected. Resolve it against the repo root so both
   // spellings compare equal. LEXICAL here: the allowlist stores the
   // ~/.claude/LIFEOS/USER/... spelling, and USER is a symlink, so dereferencing
   // would rewrite the path out of the allowlist (pinProposalTargetFile does the
@@ -310,8 +308,11 @@ export function inferProposalKind(targetFile: string): ProposalTargetKind {
  * unchanged (the caller validates the kind separately).
  */
 export function pinProposalTargetFile(kind: ProposalTargetKind, suppliedTargetFile: string): string | null {
+  // An inherited Object property ("constructor", "toString") is not a kind
+  // (public issue #2500, @drpaulobernardy).
+  if (!Object.hasOwn(PROPOSAL_KIND_TO_FILES, kind)) return null;
   const allowed = PROPOSAL_KIND_TO_FILES[kind];
-  // Default-deny for an unknown/unmapped kind (Astra review 2026-08-10, INFO #1):
+  // Default-deny for an unknown/unmapped kind:
   // PROPOSAL_KIND_TO_FILES is exhaustive over ProposalTargetKind and every entry
   // is non-empty, so this branch is only reachable via a runtime string that
   // isn't a real kind (e.g. a hand-written queue row). Passing its supplied path
@@ -374,7 +375,16 @@ const SLUG_RE = /[^a-z0-9]+/g;
 // against a copy of this body, so reverting the NFKD fix here left them green.
 export function slugify(s: string): string {
   // Strip diacritics first so "ação" → "acao", not "a-o" (public issue #2131, @drpaulobernardy).
-  return s.trim().toLowerCase().normalize("NFKD").replace(/\p{M}/gu, "").replace(SLUG_RE, "-").replace(/^-+|-+$/g, "").slice(0, 64) || "untitled";
+  const name = s.trim().toLowerCase().normalize("NFC");
+  const folded = name.normalize("NFKD").replace(/\p{M}/gu, "");
+  const slug = folded.replace(SLUG_RE, "-").replace(/^-+|-+$/g, "");
+  if (!/(?=[^\x00-\x7f])[\p{L}\p{N}]/u.test(folded)) return slug.slice(0, 64) || "untitled";
+
+  // Keep the slug usable in links without discarding letters the ASCII fold cannot represent.
+  // The double hyphen reserves a suffix namespace the plain slug cannot produce.
+  const suffix = createHash("sha256").update(name).digest("hex").slice(0, 32);
+  const stem = slug.slice(0, 30).replace(/-$/, "") || "name";
+  return `${stem}--${suffix}`;
 }
 
 function entityTypeToSubdir(et: EntityType): string {
@@ -571,14 +581,14 @@ function smokeTest(): number {
     PROPOSAL_KIND_TO_FILES.identity.includes(PRINCIPAL_IDENTITY_PATH) &&
     PROPOSAL_KIND_TO_FILES.identity.includes(DA_IDENTITY_PATH));
   check("style → WRITINGSTYLE only", PROPOSAL_KIND_TO_FILES.style.length === 1 && PROPOSAL_KIND_TO_FILES.style[0] === WRITINGSTYLE_PATH);
-  check("operational-rule → OPERATIONAL_PREFERENCES only", PROPOSAL_KIND_TO_FILES["operational-rule"][0] === OPERATIONAL_PREFERENCES_PATH);
+  check("operational-rule → PREFERENCES only", PROPOSAL_KIND_TO_FILES["operational-rule"][0] === PREFERENCES_PATH);
 
   // 14. Reverse inference: target_file → kind
   check("infer: PRINCIPAL_IDENTITY → identity",   inferProposalKind(PRINCIPAL_IDENTITY_PATH) === "identity");
   check("infer: DA_IDENTITY → identity",          inferProposalKind(DA_IDENTITY_PATH) === "identity");
   check("infer: WRITINGSTYLE → style",            inferProposalKind(WRITINGSTYLE_PATH) === "style");
   check("infer: DEFINITIONS → definition",        inferProposalKind(DEFINITIONS_PATH) === "definition");
-  check("infer: OPERATIONAL_PREFERENCES → operational-rule", inferProposalKind(OPERATIONAL_PREFERENCES_PATH) === "operational-rule");
+  check("infer: PREFERENCES → operational-rule", inferProposalKind(PREFERENCES_PATH) === "operational-rule");
   check("infer: PROJECTS → projects",             inferProposalKind(PROJECTS_PATH) === "projects");
   check("infer: CONTACTS → contacts",             inferProposalKind(CONTACTS_PATH) === "contacts");
   check("infer: unknown path defaults to identity (legacy compat)",
@@ -608,7 +618,7 @@ pinProposalTargetFile("identity", "~/.claude/evil.md") === null); // Test fixtur
   check("pin: LIFEOS-relative traversal still rejected",
     pinProposalTargetFile("identity", "USER/../../etc/passwd") === null);
   check("infer: LIFEOS-relative target infers its kind",
-    inferProposalKind("USER/CONFIG/OPERATIONAL_PREFERENCES.md") === "operational-rule");
+    inferProposalKind("USER/CONFIG/PREFERENCES.md") === "operational-rule");
   {
     let realUser: string | null = null;
     try { realUser = realpathSync(pathJoin(LIFEOS_DIR, "USER")); } catch { /* no USER dir on this machine: the two checks below are moot */ }
@@ -623,7 +633,7 @@ pinProposalTargetFile("identity", "~/.claude/evil.md") === null); // Test fixtur
   // 14b. pinProposalTargetFile — single-file kinds pin (supplied path ignored),
   //      identity validates within its set, out-of-set identity → null (reject).
   check("pin: operational-rule ignores a hallucinated path → canonical",
-    pinProposalTargetFile("operational-rule", "/opt/hallucinated/LifeOS/USER/CONFIG/OPERATIONAL_PREFERENCES.md") === OPERATIONAL_PREFERENCES_PATH);
+    pinProposalTargetFile("operational-rule", "/opt/hallucinated/LifeOS/USER/CONFIG/PREFERENCES.md") === PREFERENCES_PATH);
   check("pin: style ignores any supplied path → canonical",
     pinProposalTargetFile("style", "/tmp/whatever.md") === WRITINGSTYLE_PATH);
   check("pin: identity keeps an in-set path (PRINCIPAL_IDENTITY)",

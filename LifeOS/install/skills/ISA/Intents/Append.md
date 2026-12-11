@@ -16,7 +16,7 @@ Canonical writer for the three append-only sections of an ISA, `## Decisions`, `
 
 ## Anti-criteria
 
-- Never creates a `## Changelog` section: the ISA carries no changelog section, and `git log -- <isa-path>` is the authoritative change record.
+- Never creates a `## Changelog` section: the ISA carries no changelog section, and `git log -- <isa-path>` is the authoritative change history.
 - Never writes a partial entry: when validation fails, nothing is written and the missing piece is surfaced, because silently writing partial entries defeats the point of Append.
 - Never lets free-form prose ("we changed our minds about X") stand in for the four-piece C/R/L structure, and never writes a half-entry such as `conjectured` + `criterion now` without the refutation evidence in between.
 - Never retains a paragraph of quoted output in `## Verification`, and never writes a Verification entry for an ISC ID that isn't in `## Criteria` or `## Features`.
@@ -30,9 +30,6 @@ Canonical writer for the three append-only sections of an ISA, `## Decisions`, `
 - Algorithm at LEARN when understanding evolved: `Skill("ISA", "append learning to <isa-path>: <conjecture> / <refutation> / <learning> / <criterion-now>")`
 - Algorithm at EXECUTE/VERIFY when an ISC passes: `Skill("ISA", "append verification to <isa-path>: <ISC-N> <evidence>")`
 - User directly when adding an entry by hand.
-
-Every Decisions, C/R/L and Verification entry passes through Append, except the `bunker pass` Verification stubs `IsaFold.ts` writes from Bunker's pass verdicts.
-> The Bunker CLI is maintainer-private and not in the public release; run code rows with `bun test ./<path>` and suite rows with `bun skills/Assay/Tools/EvalRunner.ts`.
 
 ## Safety gates
 

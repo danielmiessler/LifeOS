@@ -5,12 +5,11 @@
  * (AskPin.hook.ts, maintainer-side and not shipped), and VerificationGate holds a done-claiming reply against
  * them at Stop. This file owns the three pure pieces: extracting the asks,
  * deciding whether a reply claims done, and the code-visible coverage checks.
- * Judgment (did the evidence actually fulfil the ask?) lives in
- * DoneCheckJudge.hook.ts (maintainer-side, not shipped) on Glance, in shadow. Whether a code-found drop is
- * really a drop is the judge veto in VerificationGate, which can only lift a block.
+ * DoneCheckJudge.hook.ts (maintainer-side, not shipped) gives optional shadow judgment of whether evidence
+ * fulfils an ask. VerificationGate's judge veto can only lift a block.
  *
  */
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import { createHash } from "node:crypto";
 import { invariant } from "../../LIFEOS/TOOLS/Invariant";
@@ -26,9 +25,31 @@ export type PinFile = {
   satisfied: boolean;
   /** Key of the reply that satisfied the pins, so the judge checks that reply and no later one. */
   satisfiedBy?: string;
-  /** Judged misses from the last reply, shown once at the next prompt (shadow). */
+  /** Judged misses from the last reply, shown once at the next prompt. Only an earned caller's misses are stored here. */
   judgedMisses?: { ask: string; at: string }[];
+  /** The judge's whole-request answer for the last done reply, waiting for the principal's next real prompt to label it. */
+  pending?: PendingJudgment;
 };
+
+/** One shadow answer the next prompt will label: `turn`, `model` and `value` are exactly what the Assay ledger line holds. */
+export type PendingJudgment = { turn: string; at: string; model: string; question: string; value: number };
+
+/** One labelled outcome, in the comparison shape Assay's report joins on session and turn (`jev_value` and `keyword_verdict` are that ledger's stored field names). */
+export type OutcomeLine = { timestamp: string; caller: string; session: string; turn: string; question: string; model: string; jev_value: number; keyword_verdict: boolean };
+
+export const OUTCOMES_LEDGER = "done-check-outcomes.jsonl";
+
+export function outcomesPath(env: NodeJS.ProcessEnv = process.env): string {
+  return env.DONECHECK_OUTCOMES ?? join(getLifeosDir(), "MEMORY", "OBSERVABILITY", OUTCOMES_LEDGER);
+}
+
+/** Append one outcome. The ledger holds no prompt or reply text: ids, the judge's number and the yes or no. */
+export function appendOutcome(line: OutcomeLine, env: NodeJS.ProcessEnv = process.env): void {
+  invariant(SESSION_ID_RE.test(line.session) && line.turn.length > 0 && Number.isFinite(line.jev_value) && typeof line.keyword_verdict === "boolean", "ask-pins: malformed outcome line");
+  const p = outcomesPath(env);
+  if (!existsSync(dirname(p))) mkdirSync(dirname(p), { recursive: true });
+  appendFileSync(p, JSON.stringify(line) + "\n", { encoding: "utf8", mode: 0o600 });
+}
 
 const STOP = new Set(("the a an and or but to of in on for with this that these those it its is are be was were " +
   "can could should would will just also then than into from about make sure please need want lets let our your " +
@@ -139,14 +160,14 @@ export function extractAsks(prompt: string): Ask[] {
   for (const s of prose.split(/(?<=[.!?])\s+/)) {
     const t = s.trim();
     if (t.length < 8 || isQuestion(t)) continue;
-    // A sentence that sets a rule is pinned whole as a constraint, and its other clauses still count as asks:
-    // "restyle the buttons, and also fix the tax rounding, oh and don't change the cart logic" (round 6, 2026-10-08).
+    // Pin a rule-setting sentence in full as a constraint. Also extract any
+    // action requests in its other clauses so the constraint does not hide them.
     const rule = CONSTRAINT.test(t) || !!languageRule(t);
     if (rule) push("constraint", t);
     for (const c of t.replace(/[.!?]+$/, "").split(CLAUSE_JOIN).map((c) => c.trim())) {
       if (c.length < 5 || (rule && CONSTRAINT.test(c))) continue;
       // "make sure it works", "keep the API stable", "ensure five fingers": a bar the work must meet, judged, never a
-      // separate deliverable a reply has to name (acceptance round 5, 2026-10-08).
+      // separate deliverable a reply has to name.
       if (QUALITY.test(c)) push("constraint", c);
       else if (isImperative(c) && !CONVERSATIONAL.test(c)) clauses.push(c);
     }
@@ -169,8 +190,8 @@ export function continuationRest(prompt: string): string | null {
 }
 export function isContinuation(prompt: string): boolean {
   const rest = continuationRest(prompt);
-  // "yes, do the first one only" narrows the request: the principal changed the scope, so the old asks no longer stand.
-  // "ok what's the status of the docs one?" is a new question, not a go-ahead (acceptance round 4, 2026-10-08).
+  // Treat a change of scope or a follow-up question as a new request so it
+  // cannot carry over approval for earlier asks.
   return rest !== null && rest.split(/\s+/).filter(Boolean).length <= 12 && !isQuestion(rest) && !/\b(?:only|just|skip|instead|except|don'?t|never|not)\b/i.test(rest);
 }
 
@@ -180,12 +201,11 @@ const NO_CHANGE_TEXT = /^(?:[-*•\s]*)(?:none|nothing|n\/a|no\s+(?:changes?|edi
 
 /** Phrases that only ever mean "some of the work is not finished", or an OPEN section. A reply carrying one is not a
  * done claim, so its pins stay open for the next "y". Any other honest wording ("two done, one remains") reaches the
- * judge veto in VerificationGate instead of growing this list (BLE pass after acceptance round 6, 2026-10-08). */
+ * judge veto in VerificationGate. */
 const NOT_DONE = /\b(?:not\s+(?:yet|done|finished|started)|still\s+working|in\s+progress|haven'?t\s+(?:finished|done|started)|did\s*n[o']t\s+(?:do|get\s+to|finish|start)|could\s*n[o']t|ran\s+out\s+of|out\s+of\s+time|held\s+(?:back|off)|still\s+to\s+do|left\s+for\s+later|needs?\s+your\s+(?:call|decision|input|approval|go-?ahead))\b|❓\s*OPEN:|^\s*(?:open|remaining|not\s+done)\s*:/im;
 
-/** A reply claims done when it reports work (a CHANGE section that is not "none"), or says so in prose in a turn that
- * did work, and it does not say the work is partial. A prose "done" in a turn that changed nothing is a plan or an
- * answer ("Plan is done. Want me to start?"), never a done claim (acceptance round 5, 2026-10-08). */
+/** A reply claims completion when it reports work in CHANGE or says the work is done in a turn that did work.
+ * Wording that says the work is partial overrides either signal. */
 export function claimsDone(reply: string, _asks: Ask[] = [], opts: { didWork?: boolean } = {}): boolean {
   const change = reply.match(/🔧\s*CHANGE:([\s\S]*?)(?=✅|❓|🗣️|$)/)?.[1]?.trim();
   const reportsWork = change !== undefined && change.length > 0 && !NO_CHANGE_TEXT.test(change);
@@ -240,7 +260,7 @@ export function bashWrittenPaths(command: string): string[] {
 
 /** "only": every source file written must be in the language. "never": none may be. "new": the thing being built is in
  * the language ("write the converter in Python"), so a new file in another language breaks it but editing existing
- * glue does not (acceptance round 5, 2026-10-08). */
+ * glue does not. */
 export type LanguageRule = { lang: string; mode: "only" | "never" | "new" };
 
 /** The language rule a sentence sets: "Java only", "only in Rust", "must be in Java", "write it in Go please" (only), or
@@ -296,8 +316,7 @@ export function pinDir(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /**
- * A session id is a bare token before it becomes a file name (hooks audit aa #3,
- * 2026-10-13). The old replace() kept traversal out but let two ids collide on
+ * Validate the session ID as a bare token. Replacing invalid characters could make two IDs collide on
  * one file; an id that fails this pins and reads nothing.
  */
 export const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -344,7 +363,10 @@ export function writePins(dir: string, pins: PinFile): void {
   invariant(Array.isArray(pins.asks) && pins.asks.every((a) => a.id && (a.kind === "item" || a.kind === "constraint") && typeof a.text === "string"), "ask-pins: malformed ask");
   const p = pinPath(dir, pins.session);
   if (!existsSync(dirname(p))) mkdirSync(dirname(p), { recursive: true, mode: PIN_DIR_MODE });
-  if (!repairedDirs.has(dirname(p))) { repairPinModes(dirname(p)); repairedDirs.add(dirname(p)); }
+  // Loose pin files only exist where the directory itself was created loose, so the full sweep
+  // scans the pins only then. A 0700 directory costs one stat and writes below use mode 0600.
+  const d = dirname(p);
+  if (!repairedDirs.has(d)) { if ((statSync(d).mode & 0o077) !== 0) repairPinModes(d); repairedDirs.add(d); }
   const tmp = `${p}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(pins), { mode: PIN_FILE_MODE });
   chmodSync(tmp, PIN_FILE_MODE);

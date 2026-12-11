@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.5
+ * @version 1.0.0.7
  * Overage.ts — the emergency API lane's state of record: what it cost, what is left, is it on.
  *
  * WHY: both top lanes ride a subscription — Astra through `codex exec`
@@ -9,12 +9,12 @@
  * that decision: every billed call lands in one ledger, one summary answers "how much this
  * month, how much is left", and one arm state answers "is it on right now".
  *
- * POLICY (OPERATIONAL_PREFERENCES § Model selection, emergency API lane):
+ * POLICY (PREFERENCES § Model selection, emergency API lane):
  *   - Ask each time. The caller arms only after the principal says yes; this file cannot see
  *     that yes. What it enforces is the channel: an arm is refused unless the environment
  *     looks like an interactive terminal (a declared channel or terminal identity), which
  *     keeps scheduled and headless spawns out but is not proof of approval.
- *   - $1,000 a month across both vendors. At the ceiling the lane refuses even while armed.
+ *   - A configured monthly ceiling applies across both vendors; a missing ceiling keeps billed failover off. At the ceiling the lane refuses even while armed.
  *   - Failover only. This is for a capped window, never a cheaper road for routine work.
  *
  * FILES (all under MEMORY/OBSERVABILITY/):
@@ -45,8 +45,8 @@ export function statePath(): string { return process.env.LIFEOS_OVERAGE_STATE ||
 export function summaryPath(): string { return process.env.LIFEOS_OVERAGE_SUMMARY || join(OBS_DIR, "overage-summary.json"); }
 function configPath(): string { return process.env.LIFEOS_OVERAGE_CONFIG || lifeosPath("USER", "CONFIG", "overage.json"); }
 
-/** Fallback monthly ceiling across BOTH vendors, used only when USER/CONFIG/overage.json sets no `ceilingUsd` (principal, 2026-09-20). */
-export const DEFAULT_CEILING_USD = 1000;
+/** An unconfigured installation cannot bill through the emergency lane. */
+export const DEFAULT_CEILING_USD = 0;
 /** How long one arm lasts with no explicit --minutes. An arm is a session decision, not a setting. */
 export const DEFAULT_ARM_MINUTES = 240;
 
@@ -295,6 +295,7 @@ export function arm(opts: { sessionId?: string; reason?: string; minutes?: numbe
   const s = summary(now);
   if (s.configError) return { ok: false, state: { armed: false }, error: `${s.configError} — the monthly ceiling cannot be established, so the lane stays off until USER/CONFIG/overage.json is repaired` };
   if (s.malformedRows > 0) return { ok: false, state: { armed: false }, error: `the overage ledger has ${s.malformedRows} malformed row(s) — month-to-date spend cannot be established, so the lane stays off until the ledger is repaired` };
+  if (s.ceilingUsd === 0) return { ok: false, state: { armed: false }, error: "Set ceilingUsd in USER/CONFIG/overage.json before arming the emergency lane" };
   if (s.remainingUsd <= 0) return { ok: false, state: { armed: false }, error: `month-to-date overage is $${s.spentUsd.toFixed(2)} against a $${s.ceilingUsd} ceiling — raise the ceiling in USER/CONFIG/overage.json or wait for the month to roll` };
   const minutes = Number.isFinite(opts.minutes) && (opts.minutes as number) > 0 ? (opts.minutes as number) : DEFAULT_ARM_MINUTES;
   const state: ArmState = { armed: true, sessionId: opts.sessionId, reason: opts.reason, armedAt: now, expiresAt: now + Math.round(minutes * 60) };
@@ -406,8 +407,7 @@ function flag(argv: string[], name: string): string | undefined {
 
 /**
  * Dollars for a human. A sub-cent amount keeps four decimals: a real billed call must never
- * read as "$0.00", which is indistinguishable from nothing having billed at all (2026-09-20,
- * the first live Astra probe cost $0.00037 and the first draft printed it as $0.00).
+ * read as "$0.00", which is indistinguishable from a call that incurred no charge.
  */
 export function money(n: number): string {
   if (n >= 100) return `$${Math.round(n).toLocaleString("en-US")}`;

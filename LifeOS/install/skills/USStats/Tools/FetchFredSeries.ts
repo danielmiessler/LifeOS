@@ -14,6 +14,7 @@
  *   FRED_API_KEY - Required API key from https://fred.stlouisfed.org/docs/api/api_key.html
  */
 
+import "../../../LIFEOS/TOOLS/LoadSecrets.ts"; // keys from .env, not the shell (injection-defense ISC-7)
 import { parseArgs } from "util";
 
 // Core economic series for US-Common-Metrics

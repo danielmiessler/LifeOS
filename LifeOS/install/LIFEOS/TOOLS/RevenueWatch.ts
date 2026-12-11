@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.2.1
+ * @version 1.0.2.2
  * 1.2.0: real MRR, net of live discounts (comps, coupons), is the headline; list MRR is kept
  *   beside it, because list prices overstate what is actually billed. An item is also capped at
  *   its share of the subscription's latest invoice, since a one-off comp leaves no live discount
@@ -44,7 +44,7 @@ export type Config = {
 export type Product = { id: string; name: string; metadata?: Record<string, string> };
 /** A discount as it bears on recurring revenue. `end` is unix seconds, null for none. */
 export type Disc = { percent_off: number | null; amount_off: number | null; duration: string; end: number | null };
-export type Item = { account: string; product: string; unit_amount: number | null; quantity: number; interval: string | null; interval_count: number; discounts?: Disc[];
+export type Item = { account: string; product: string; /** The Stripe subscription the item belongs to, so a reader can count subscriptions, not items. */ sub?: string; unit_amount: number | null; quantity: number; interval: string | null; interval_count: number; discounts?: Disc[];
   /** This item's share of the subscription's latest invoice total, in cents; undefined when unknown. */
   last_charged?: number;
   /** The price's ISO currency as Stripe gives it (lowercase); undefined is read as usd. */
@@ -173,7 +173,7 @@ export async function pull(get: Get, cfg: Config, now: Date) {
             return x && j < subDiscs.length && x.amount_off ? { ...x, amount_off: x.amount_off * frac } : x;
           }).filter((d): d is Disc => d !== null);
           unreadableDiscounts += raw.length - discounts.length;
-          items.push({ account: a.name, product: typeof p.product === "string" ? p.product : p.product?.id, unit_amount: typeof p.unit_amount === "number" ? p.unit_amount : null, quantity: it.quantity ?? 1, interval: p.recurring?.interval ?? null, interval_count: p.recurring?.interval_count ?? 1, discounts, ...(typeof p.currency === "string" ? { currency: p.currency } : {}), ...(share !== undefined ? { last_charged: share } : {}) });
+          items.push({ account: a.name, sub: s.id, product: typeof p.product === "string" ? p.product : p.product?.id, unit_amount: typeof p.unit_amount === "number" ? p.unit_amount : null, quantity: it.quantity ?? 1, interval: p.recurring?.interval ?? null, interval_count: p.recurring?.interval_count ?? 1, discounts, ...(typeof p.currency === "string" ? { currency: p.currency } : {}), ...(share !== undefined ? { last_charged: share } : {}) });
         }
       }
       for (const status of ["past_due", "unpaid"]) failed += (await listAll(get, a.name, "subscriptions", { status })).length;
@@ -258,7 +258,7 @@ export function changes(prev: Snapshot | null, next: Snapshot): Array<{ ref: str
   if (prev && fresh.length) out.push({ ref: `disputes:${fresh.sort().join(",")}`, state: "new", severity: "high", title: fresh.length === 1 ? "A new Stripe dispute was opened" : `${fresh.length} new Stripe disputes were opened`, summary: `${next.disputes_7d} dispute(s) opened in the last 7 days. Respond in Stripe before the deadline. Details: bun LIFEOS/TOOLS/RevenueWatch.ts --print` });
   // Falling behind from the baseline is news; reaching on-track from it is not.
   const paceQuiet = next.last_pace_event && Date.parse(next.updated) - Date.parse(next.last_pace_event) < 7 * DAY;
-  if (prev && !paceQuiet && prev.pace !== next.pace && !(prev.pace === "baseline" && next.pace === "on-track")) out.push({ ref: "pace", state: next.pace, severity: "medium", title: next.pace === "off-track" ? "Qualified MRR fell behind pace for the year-end target" : "Qualified MRR is back on pace for the year-end target", summary: `Qualified recurring revenue moved from ${prev.pace} to ${next.pace} against the straight line to the target date. Details: bun LIFEOS/TOOLS/RevenueWatch.ts --print` });
+  if (prev && !paceQuiet && prev.pace !== next.pace && !(prev.pace === "baseline" && next.pace === "on-track")) out.push({ ref: "pace", state: next.pace, severity: "medium", title: next.pace === "off-track" ? "Qualified MRR fell behind pace for its target" : "Qualified MRR is back on pace for its target", summary: `Qualified recurring revenue moved from ${prev.pace} to ${next.pace} against the straight line to the target date. Details: bun LIFEOS/TOOLS/RevenueWatch.ts --print` });
   return out;
 }
 

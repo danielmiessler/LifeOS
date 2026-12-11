@@ -79,6 +79,19 @@ export function fleetAuth(yaml: string): { subdomain: string; token: string } | 
   return subdomain && token && /^[a-z0-9-]+$/.test(subdomain) ? { subdomain, token } : null;
 }
 
+/** A Cloudflare worker name or workers.dev subdomain: one lowercase DNS label. */
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/**
+ * The one host a runner's outbox is read from (ISC-600). The fleet token goes with every request to it, so a runner
+ * or subdomain that is not a single DNS label (a dot, a slash, a colon, an `@`) is refused before any request is
+ * built: `example.net/path` on the command line once made the host `wf-example.net`.
+ */
+export function runnerBase(runner: string, subdomain: string): string {
+  if (!DNS_LABEL_RE.test(runner) || !DNS_LABEL_RE.test(subdomain)) throw new Error(`not a runner name: ${JSON.stringify(runner).slice(0, 80)}`);
+  return `https://${runner}.${subdomain}.workers.dev`;
+}
+
 /** True when `name` is a valid workflow name with a `<name>.workflow.yaml` in the definitions home. */
 export function definitionExists(name: string, home: string = definitionsDir()): boolean {
   return NAME_RE.test(name) && existsSync(pathForName(name, home));
@@ -122,7 +135,7 @@ if (import.meta.main) {
   for (const name of targets) {
     const runner = deploys.get(name)?.runner ?? `wf-${name}`;
     try {
-      results.push({ name, ...(await drain({ base: `https://${runner}.${auth.subdomain}.workers.dev`, token: auth.token, ledger })) });
+      results.push({ name, ...(await drain({ base: runnerBase(runner, auth.subdomain), token: auth.token, ledger })) });
     } catch (e) {
       results.push({ name, error: e instanceof Error ? e.message : String(e) });
     }

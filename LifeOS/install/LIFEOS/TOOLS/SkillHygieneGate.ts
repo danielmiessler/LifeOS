@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.6.0
+ * @version 1.0.7.1
  */
 // SkillHygieneGate.ts — deterministic code/data-separation gate for the skills tree.
 //
@@ -15,7 +15,7 @@
 // construction. Private skills reference LIFEOS/USER/ paths freely — that's the
 // pattern, not a violation (the deny-list contains no LIFEOS/USER path patterns).
 //
-// Allowlist: LIFEOS/TOOLS/skill-hygiene-allowlist.json — file or dir-prefix entries,
+// Allowlist: LIFEOS/USER/CONFIG/skill-hygiene-allowlist.json (install-local) — file or dir-prefix entries,
 // each with a reason. Entries are reviewed additions, never a bulk escape hatch.
 // PATTERN_ALLOWLIST_FILES from hooks/lib/containment-zones.ts is honored too (those
 // files embed patterns in order to detect them).
@@ -39,12 +39,18 @@
 // pre-flight. Report-only by design — this tool never modifies a file.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { vendorSkillDirs } from "./lib/VendorSkills";
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync, mkdtempSync, rmSync, realpathSync } from "node:fs";
+import { join, relative, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { PATTERN_ALLOWLIST_FILES } from "../../hooks/lib/containment-zones";
 import { confinedPath } from "./lib/Boundary";
 import { getClaudeDir, lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+
+/** The directory git should run in for a skills directory: its real parent, following a slot's symlink. */
+export function gitRootFor(skillsDir: string): string {
+  try { return dirname(realpathSync(skillsDir)); } catch { return dirname(skillsDir); }
+}
 
 const args = process.argv.slice(2);
 const jsonOutput = args.includes("--json");
@@ -56,22 +62,17 @@ const declaredNoGit = args.includes("--no-git");
 
 const CLAUDE_DIR = rootArg ?? getClaudeDir();
 const SKILLS_DIR = join(CLAUDE_DIR, "skills");
+/**
+ * The checkout git runs in: the real home of skills/, so a session slot (CLAUDE_CONFIG_DIR pointing at a directory of
+ * symlinks into the install) still reaches the repository.
+ */
+const GIT_ROOT = gitRootFor(SKILLS_DIR);
+const VENDOR_SKILLS: readonly string[] = vendorSkillDirs(SKILLS_DIR);
 const DENY_LIST_PATH = lifeosPath("USER", "SECURITY", "DENY_LIST.txt");
-// Allowlist lives in the USER tree: every entry names a private `_*` skill path,
-// and one entry (the customer skill) contains a deny-listed token — so the file is
-// install-local, must be release-excluded, and SystemFileGuard must permit it to
-// hold identity strings. All three hold only under LIFEOS/USER/.
+// The allowlist can contain private skill paths and identity strings. Keep it in USER so it stays out of releases.
 const ALLOWLIST_PATH = join(CLAUDE_DIR, "LIFEOS", "USER", "CONFIG", "skill-hygiene-allowlist.json");
-// Bare-name patterns (v1.3.0, 2026-08-28 skill-separation audit): the deny-list
-// deliberately omits the principal's plain full name (it is sanctioned public
-// attribution in shipped README/Fabric content, so listing it there would flood
-// the release gates). Inside skills/ though, a plain-name literal is exactly the
-// class this gate exists to catch — a default arg value carrying the principal's
-// name passed the gate CLEAN while violating publishable-clean. This file is a
-// gate-scoped pattern set: identity DATA, USER-resident, never shipped; consumed
-// ONLY here, so release-gate behavior is untouched. Allowlist entries with
-// scope:"names" suppress ONLY this class (attribution-by-design files), never
-// deny-list hits — a blanket dir allowlist would weaken the existing control.
+// Skill-specific name patterns catch identity literals in code defaults while allowing public attribution elsewhere.
+// Allowlist entries scoped to "names" suppress only name matches. Deny-list hits still apply.
 const NAME_PATTERNS_PATH = lifeosPath("USER", "SECURITY", "SkillNamePatterns.txt");
 
 // Machine-local runtime dirs — never shipped (containment zone skill-runtime-data),
@@ -96,12 +97,8 @@ function fail(msg: string): never {
 type DenyCoverage = "present" | "absent";
 
 function loadDenyPatterns(): { patterns: string[]; coverage: DenyCoverage } {
-  // The deny-list is identity DATA and lives under LIFEOS/USER/ (2026-07-25
-  // relocation — it was inside private maintenance tooling, reached across the boundary by
-  // this public tool). USER/ is rebuilt from templates at release, so on a tree
-  // with no personal data the file is legitimately absent: there is nothing to
-  // deny yet. The generic checks still run; the verdict says identity coverage is
-  // unverified (exit 2) unless --no-deny-list declares the install has none.
+  // The deny-list is installer data. On an install without it, the generic checks still run and identity coverage
+  // is unverified (exit 2) unless --no-deny-list declares that the install has no identity patterns.
   let patterns: string[] = [];
   let coverage: DenyCoverage = "present";
   if (!existsSync(DENY_LIST_PATH)) {
@@ -134,10 +131,8 @@ function loadDenyPatterns(): { patterns: string[]; coverage: DenyCoverage } {
   // Release scrub patterns (LIFEOS/USER/SECURITY/PublicScrubPatterns.txt) are the
   // OTHER half of release-clean: PublicPushGate scans pushes against them, so a
   // skill that only passed the deny-list could still be blocked at push time.
-  // Folding them in here keeps "skill-clean ≡ release-clean" true by construction
-  // (2026-08-24: a new skill passed this gate, then needed a separate scrub grep
-  // to call it release-safe — one gate must answer both). Absent file = additive
-  // set not present on this install; the deny-list scan above still ran.
+  // Apply both sets here so the skill check catches the same patterns before push.
+  // The deny-list scan still runs when the optional scrub patterns file is absent.
   const scrubPath = lifeosPath("USER", "SECURITY", "PublicScrubPatterns.txt");
   if (existsSync(scrubPath)) {
     const scrub = readFileSync(scrubPath, "utf8")
@@ -184,13 +179,13 @@ function loadNamePatterns(): string[] {
 
 // The ripgrep flags that decide WHICH files the content scan reads. The scan and the symlink check both take
 // them from here, so the set the symlink check trusts is the set ripgrep actually walks (S104).
-// The skill include MUST precede the excludes: ripgrep applies -g in order, last match wins, so a positive
-// `_SKILL/**` after `!**/node_modules/**` would re-include the skill's on-disk deps (the 2026-07-23 --skill
-// broadcast skill false-positive).
+// Put the skill glob before the excludes: ripgrep uses the last matching glob, so a later include would re-include dependencies.
 function scanSetArgs(only: string | null): string[] {
   const a = ["--hidden", "--no-ignore"];
   if (only) a.push("-g", `${only}/**`);
   for (const g of EXCLUDE_GLOBS) a.push("-g", g);
+  // Vendor-owned skill dirs (gitignored, in no repo, never shipped) are their owner's; the gate holds our skills.
+  for (const d of VENDOR_SKILLS) a.push("-g", `!/${d}/**`);
   return a;
 }
 
@@ -253,7 +248,7 @@ export function gitFailureIsDeclaredSkip(stderr: string, declaredTree: boolean):
 function gitTracked(pathspec: string, flags: string[] = []): string | null {
   if (declaredNoGit) { gitChecks = "skipped-declared"; return null; }
   try {
-    return execFileSync("git", ["-C", CLAUDE_DIR, "ls-files", ...flags, "--", pathspec], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] });
+    return execFileSync("git", ["-C", GIT_ROOT, "ls-files", ...flags, "--", pathspec], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] });
   } catch (e: any) {
     const stderr = String(e?.stderr ?? "");
     if (gitFailureIsDeclaredSkip(stderr, rootArg !== null)) { gitChecks = "skipped-declared"; return null; }
@@ -295,10 +290,17 @@ function trackedSymlinkPaths(): Set<string> | null {
   return set;
 }
 
+// The installer payload under skills/LifeOS/install/ mirrors the whole tree, so its worker configs and migrations are
+// LIFEOS/ code, not a skill's backend. Only this class skips it; the deny-list, name-literal and symlink scans still
+// cover the payload. public issue #2686, @glitchking1337
+export function shippedBackendFiles(tracked: readonly string[]): string[] {
+  return backendPackageFiles(tracked.filter(p => !p.startsWith("skills/LifeOS/install/")));
+}
+
 function shippedBackendViolations(): Violation[] {
   const out = gitTracked(skillFilter ? `skills/${skillFilter}/` : "skills/");
   if (out === null) return [];
-  return backendPackageFiles(out.split("\n").filter(Boolean)).map(f => ({
+  return shippedBackendFiles(out.split("\n").filter(Boolean)).map(f => ({
     file: f.replace(/^skills\//, ""), line: 1, pattern: "shipped-backend",
     excerpt: "deployable backend inside a skill: describe it in Setup.md, keep the package under LIFEOS/USER/CUSTOMIZATIONS/SKILLS/<Name>/",
   }));
@@ -362,7 +364,7 @@ export function unscannedSymlinks(dirArg: string, only: string | null, tracked: 
 
 // ── Frontmatter allowlist ──────────────────────────────────────────────────────────────
 // Every skill runs the same way: inline, through the Skill tool, in the conversation that
-// invoked it (principal, 2026-10-11: no "strange stuff" in skills). So SKILL.md frontmatter
+// invoked it. So SKILL.md frontmatter
 // carries only keys that DESCRIBE the skill. Any other top-level key fails — context,
 // background, disable-model-invocation, allowed-tools, effort, model, user-invocable, hooks,
 // and whatever the harness adds next — because the class is "not on the allowlist", never a
@@ -423,9 +425,9 @@ export function skillFrontmatterProblems(text: string): FrontmatterProblem[] {
   // The line scan above reads only column-0 keys, but YAML takes a uniformly indented block or a flow
   // mapping as the same top-level mapping, so `  context: fork` passed while the harness read it
   //. The parsed mapping is the authority when the block parses.
-  // Many live skills carry an unquoted description with ": " in it, which strict YAML rejects and the
-  // harness reads anyway (measured 2026-10-14: 26 of 162), so a parse failure is not itself a problem;
-  // the keys are then the lines at the block's own minimum indentation, which an indented block cannot hide from,
+  // A block strict YAML rejects is a problem of its own (below; 2026-11-06, public issue #2467, after 26 of 162
+  // live skills had shipped an unquoted description with ": " in it, measured 2026-10-14). Its keys are still
+  // judged: they are then the lines at the block's own minimum indentation, which an indented block cannot hide from,
   // and disallowed-tools takes the value YAML gives its own lines (keyValueAt), so a comment or a quoted `#` reads
   // exactly as the parser reads it (S103).
   const seen = new Set(problems.map((p) => p.key));
@@ -455,6 +457,9 @@ export function skillFrontmatterProblems(text: string): FrontmatterProblem[] {
       : `${READ_ONLY_KEY} is kept only to hold a skill read-only, so it must deny ${READ_ONLY_TOOLS.join(" and ")}` });
   }
   if (parseFailed) {
+    // The harness reads such a block anyway, but every other YAML reader (skill indexes, cross-harness projections,
+    // linters) rejects or skips it, so it fails here; the keys are still judged below (public issue #2467, @mj-deving).
+    problems.push({ line: 1, key: "frontmatter", reason: "the frontmatter is not valid YAML (most often an unquoted value holding \": \"): quote the value so every YAML parser reads it" });
     if (!Number.isFinite(indent)) return problems;
     // No prototype: `constructor`, `toString` or `__proto__` as a key is an own entry like any other, never
     // mistaken for one already present (final review, :447).
@@ -485,7 +490,7 @@ export function skillFrontmatterProblems(text: string): FrontmatterProblem[] {
 
 /** Frontmatter problems across the skills in scope, as gate violations (file relative to skills/). */
 function frontmatterViolations(): Violation[] {
-  const dirs = skillFilter ? [skillFilter] : readdirSync(SKILLS_DIR);
+  const dirs = skillFilter ? [skillFilter] : readdirSync(SKILLS_DIR).filter((d) => !VENDOR_SKILLS.includes(d));
   const out: Violation[] = [];
   for (const dir of dirs) {
     const skillMd = join(SKILLS_DIR, dir, "SKILL.md");
@@ -527,6 +532,11 @@ try {
   rmSync(tmp, { recursive: true, force: true });
 }
 
+// An allowlist entry for a missing path stays a violation until the obsolete exemption is removed.
+const staleAllow: Violation[] = allow
+  .filter((a) => !skillFilter || a.path.startsWith(`skills/${skillFilter}/`))
+  .filter((a) => !existsSync(join(CLAUDE_DIR, a.path)))
+  .map((a) => ({ file: a.path.replace(/^skills\//, ""), line: 0, pattern: "stale-allowlist", excerpt: `allowlist entry ${a.path} names a path that no longer exists; remove it from skill-hygiene-allowlist.json` }));
 const fmViolations = frontmatterViolations();
 const backendViolations = shippedBackendViolations();
 const symlinkViolations = unscannedSymlinks(SKILLS_DIR, skillFilter, trackedSymlinkPaths());
@@ -536,8 +546,9 @@ const violations = [
   ...fmViolations, // never allowlisted
   ...backendViolations, // never allowlisted
   ...symlinkViolations, // never allowlisted
+  ...staleAllow, // never allowlisted
 ];
-const allowedCount = raw.length + rawNames.length + fmViolations.length + backendViolations.length + symlinkViolations.length - violations.length;
+const allowedCount = raw.length + rawNames.length + fmViolations.length + backendViolations.length + symlinkViolations.length + staleAllow.length - violations.length;
 
 const bySkill = new Map<string, Violation[]>();
 for (const v of violations) {

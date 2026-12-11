@@ -6,7 +6,7 @@ A numbered, N-line story explanation of a blog post, article, or any content, wr
 
 ## Ideal State
 
-- The output is exactly N numbered lines under the `📖 STORY EXPLANATION:` header, where N is the first number in the request (default 8, min 3, max 50; `/cse3` → 3, `/cse 24` → 24, `/cse` → 8), and a second number makes every line exactly that many words.
+- The output is exactly N numbered lines under the `📖 STORY EXPLANATION:` header, where N is the first number in the request (default 8, min 3, max 50; "CSE3" → 3, "CSE 24" → 24, "CSE" → 8), and a second number makes every line exactly that many words.
 - Every line meets the embedded Story Explanation Prompt's Requirements and Formatting (Tool contract).
 - Across its lines the explanation states every key concept of the source, the core story, context and background, the main arguments or themes, the author's intent and message, and the "so what" and implications, each traceable to the source, in readable, accessible language with no unexplained jargon.
 
@@ -17,13 +17,13 @@ A numbered, N-line story explanation of a blog post, article, or any content, wr
 
 ## Inputs
 
-**Format:** `/cse [LINES] [WORDS] [content]` (the argument form; an install may add line-count shortcut commands (3 lines, 8 lines) that invoke this skill with `CSE [N] — <args>`)
+**Format:** `CSE [LINES] [WORDS] [content]` (the argument form; an install may add line-count shortcut commands (3 lines, 8 lines) that invoke this skill with `CSE [N] — <args>`)
 
 **Examples:**
-- `/cse leaky abstraction` → 8 lines, 8-16 words each (defaults)
-- `/cse 3 leaky abstraction` → 3 lines, 8-16 words each
-- `/cse 8 8 leaky abstraction` → 8 lines, exactly 8 words each
-- `/cse 24 10 https://example.com` → 24 lines, exactly 10 words each
+- `CSE leaky abstraction` → 8 lines, 8-16 words each (defaults)
+- `CSE 3 leaky abstraction` → 3 lines, 8-16 words each
+- `CSE 8 8 leaky abstraction` → 8 lines, exactly 8 words each
+- `CSE 24 10 https://example.com` → 24 lines, exactly 10 words each
 
 **Argument Parsing:**
 1. **First number** = line count (default: 8, min: 3, max: 50)
@@ -152,11 +152,11 @@ The prompt's format exactly: the `📖 STORY EXPLANATION:` header, then N number
 
 ## Examples
 
-**Command forms** (the `/cse NUMBER` forms are also written without the space):
+**Text forms** (the `CSE NUMBER` forms are also written without the space):
 ```
-/cse3 leaky abstraction
-/cse 24 https://example.com/article
-/cse24 https://example.com/article
+CSE3 leaky abstraction
+CSE 24 https://example.com/article
+CSE24 https://example.com/article
 ```
 
 Or provide content and say:

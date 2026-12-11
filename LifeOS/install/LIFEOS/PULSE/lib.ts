@@ -11,7 +11,10 @@ import { existsSync } from "fs"
 import { rename } from "fs/promises"
 import { modelForEffort } from "../TOOLS/models.ts"
 import { PULSE_BASE } from "./endpoint"
+import { claudeChildEnv } from "../TOOLS/lib/ClaudeChildEnv"
+import { withModelSlot } from "../TOOLS/ModelSlots"
 import { homedir } from "node:os";
+import { getLifeosDir, lifeosPath } from "../TOOLS/Paths"
 
 export { PULSE_BASE }
 
@@ -31,9 +34,10 @@ export interface Job {
   output: OutputTarget | OutputTarget[]
   enabled: boolean
   /**
-   * Optional per-job execution timeout in ms (script jobs). Defaults to the
-   * spawnScript 60s when absent. Long-running gathers (e.g. AI-assisted
-   * local-intelligence refresh) need minutes, not seconds.
+   * Optional per-job execution timeout in ms. Defaults to the spawnScript 60s
+   * for a script job and the spawnClaude 300s for a claude job when absent.
+   * Long-running gathers (e.g. AI-assisted local-intelligence refresh) need
+   * minutes, not seconds.
    */
   timeout_ms?: number
   /**
@@ -75,16 +79,15 @@ export interface DaemonConfig {
 // written here is automatically stripped from shadow releases. That's the
 // structural privacy lever — no separate scrub policy needed.
 
-export const USER_CRON_PATH = join(
-  homedir(),
-  ".claude", "LIFEOS", "USER", "CONFIG", "PULSE.user.toml",
-)
+export const USER_CRON_PATH = lifeosPath("USER", "CONFIG", "PULSE.user.toml")
 
 export interface JobState {
   lastRun: number
   lastResult: "ok" | "error"
   consecutiveFailures: number
 }
+
+export type CronDisablementReason = "invalid-schedule" | "missing-script" | "runtime-schedule-error"
 
 export interface DaemonState {
   /** Written every run-loop pass (≤ MAX_SLEEP_MS apart); readers treat its age as loop liveness. */
@@ -96,6 +99,8 @@ export interface DaemonState {
    *  disabled jobs (#1768), so state-only readers need this to ignore a disabled
    *  job's leftover failure counter (public issue #2204, @bak3r). */
   enabledJobs?: string[]
+  /** Scheduler disablements detected in this boot. */
+  disabledJobs?: Array<{ name: string; reason: CronDisablementReason }>
 }
 
 // ── Env Var Resolution ──
@@ -417,9 +422,12 @@ export function isDue(schedule: string, now: Date, lastRun?: number): boolean {
 export async function readState(path: string): Promise<DaemonState> {
   try {
     const file = Bun.file(path)
-    if (await file.exists()) return await file.json() as DaemonState
+    if (await file.exists()) {
+      const state = await file.json() as DaemonState
+      return { ...state, disabledJobs: state.disabledJobs ?? [] }
+    }
   } catch {}
-  return { version: 1, jobs: {}, startedAt: Date.now() }
+  return { version: 1, jobs: {}, startedAt: Date.now(), disabledJobs: [] }
 }
 
 // Every caller shared one `<path>.tmp`, which is only atomic while the writes
@@ -473,13 +481,8 @@ async function dispatchSingle(output: string, target: OutputTarget, jobName: str
     switch (target) {
       // Scheduled jobs do not speak. A cron tick has no session to answer
       // back to, so voiced output interrupts whatever the operator is doing
-      // with something they cannot reply to. Suppressed by default here, at
-      // the one choke point every job's output passes through: the earlier
-      // round of fixes added `voice_enabled: false` to individual cadence
-      // TOOLS and never touched this dispatcher, so `output = "voice"` in a
-      // job config kept reaching the VoiceServer (a scheduled morning job
-      // spoke aloud every day). The content still reaches the log.
-      // Opt back in per-install with PULSE_CRON_VOICE=1.
+      // with something they cannot reply to. The dispatcher writes the content to the log instead.
+      // Enable scheduled voice per install with PULSE_CRON_VOICE=1.
       case "voice": {
         if (process.env.PULSE_CRON_VOICE !== "1") {
           log("info", `Voice dispatch suppressed for ${jobName}: scheduled jobs do not speak (set PULSE_CRON_VOICE=1 to allow)`, {
@@ -581,7 +584,7 @@ const BASH_PATH =
   Bun.which("bash") ??
   "/bin/bash"
 
-// Drain a child's pipes and await exit under a hard deadline (public issue
+// Drain a child's pipes and await exit under an awake-time deadline (public issue
 // #1546, @jacobo-ortiz). A bare `await new Response(proc.stdout).text()` after
 // SIGTERM can hang forever: a grandchild that inherited the pipe keeps it open,
 // or a SIGTERM-immune child never exits — and Pulse's sequential cron loop
@@ -589,25 +592,57 @@ const BASH_PATH =
 // timeoutMs, SIGKILL at +10s, and a rejecting deadline at +20s that unblocks
 // the loop even if a third process still holds the pipe.
 type CollectedProc = { stdout: string; stderr: string; exitCode: number; timedOut: boolean }
+type ProcClock = {
+  now: () => number
+  setInterval: (tick: () => void, ms: number) => () => void
+}
+const procClock: ProcClock = {
+  now: Date.now,
+  setInterval: (tick, ms) => {
+    const timer = setInterval(tick, ms)
+    return () => clearInterval(timer)
+  },
+}
+
 export async function collectProc(
   proc: { stdout: ReadableStream<Uint8Array>; stderr: ReadableStream<Uint8Array>; exited: Promise<number>; kill: (sig?: number | NodeJS.Signals) => void },
   timeoutMs: number,
+  clock: ProcClock = procClock,
 ): Promise<CollectedProc> {
+  // Keep the timer's 1 ms minimum and its fallback for invalid delays.
+  const budgetMs = timeoutMs >= 1 && timeoutMs <= 2_147_483_647 ? Math.trunc(timeoutMs) : 1
+  const tickMs = Math.min(1_000, budgetMs)
+  let lastTick = clock.now()
+  let awakeMs = 0
   let timedOut = false
-  const termTimer = setTimeout(() => { timedOut = true; try { proc.kill("SIGTERM") } catch { /* already gone */ } }, timeoutMs)
-  const killTimer = setTimeout(() => { try { proc.kill("SIGKILL") } catch { /* already gone */ } }, timeoutMs + 10_000)
-  let deadlineTimer: ReturnType<typeof setTimeout> | undefined
-  const deadline = new Promise<never>((_, reject) => {
-    deadlineTimer = setTimeout(() => reject(new Error(`pipe drain deadline exceeded (${timeoutMs + 20_000}ms) — a child or grandchild is holding stdout/stderr open`)), timeoutMs + 20_000)
-  })
+  let killed = false
+  const deadline = Promise.withResolvers<never>()
+  const stop = clock.setInterval(() => {
+    const now = clock.now()
+    const gapMs = Math.max(0, now - lastTick)
+    lastTick = now
+    // Credit one tick on wake so repeated long gaps still advance the deadline.
+    awakeMs += gapMs > 5_000 ? tickMs : gapMs
+    if (!timedOut && awakeMs >= budgetMs) {
+      timedOut = true
+      try { proc.kill("SIGTERM") } catch { /* already gone */ }
+    }
+    if (!killed && awakeMs >= budgetMs + 10_000) {
+      killed = true
+      try { proc.kill("SIGKILL") } catch { /* already gone */ }
+    }
+    if (awakeMs >= budgetMs + 20_000) {
+      deadline.reject(new Error(`pipe drain deadline exceeded (${budgetMs + 20_000}ms) — a child or grandchild is holding stdout/stderr open`))
+    }
+  }, tickMs)
   try {
     const [stdout, stderr, exitCode] = await Promise.race([
       Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]),
-      deadline,
+      deadline.promise,
     ])
     return { stdout, stderr, exitCode, timedOut }
   } finally {
-    clearTimeout(termTimer); clearTimeout(killTimer); if (deadlineTimer) clearTimeout(deadlineTimer)
+    stop()
   }
 }
 
@@ -615,7 +650,7 @@ export async function spawnScript(command: string, timeoutMs = 60_000): Promise<
   const proc = Bun.spawn([BASH_PATH, "-c", command], {
     stdout: "pipe",
     stderr: "pipe",
-    cwd: join(homedir(), ".claude", "LIFEOS", "PULSE"),
+    cwd: join(getLifeosDir(), "PULSE"),
     env: { ...process.env },
   })
 
@@ -628,60 +663,62 @@ export async function spawnScript(command: string, timeoutMs = 60_000): Promise<
 }
 
 export async function spawnClaude(prompt: string, opts: { model: string; timeoutMs?: number }): Promise<string> {
-  // BILLING: Use subscription via OAuth, NOT API key. Two requirements:
-  //   1. Remove --bare flag — `--bare` forces ANTHROPIC_API_KEY auth and skips
-  //      OAuth/keychain entirely. That was the root cause of an unexpected Haiku
-  //      line item on the Anthropic invoice (heartbeat + tasks + memory
-  //      consolidation all used --bare, all billed API).
-  //   2. Strip ANTHROPIC_API_KEY from env — bun auto-loads ~/.claude/.env, and if the
-  //      key is present `claude` CLI prefers it over subscription even without
-  //      --bare. Mirrors LIFEOS/TOOLS/Inference.ts:114.
+  // Use subscription OAuth. Omit --bare so the CLI can read OAuth credentials, and strip API and auth tokens
+  // from the environment so they cannot take precedence over the subscription. See LIFEOS/TOOLS/Inference.ts.
   // Flag set mirrors Inference.ts: --tools '' and --safe-mode keep the
   // subprocess lightweight (no hooks, no CLAUDE.md auto-discovery), so we still
   // get the cost-reduction benefit --bare was intended to provide.
   // public PR #2120, @pai-scaffolde: replace --setting-sources '' with --safe-mode
+  // --no-session-persistence: a cron call's transcript is nobody's to read.
   const args = [
     "--print",
     "--model", opts.model,
     "--tools", "",
     "--output-format", "text",
     "--safe-mode",
+    "--no-session-persistence",
     "--system-prompt", "",
   ]
   const claudePath = Bun.which("claude") ?? join(homedir(), ".local", "bin", "claude")
 
-  const env: Record<string, string> = { ...process.env, HOME: homedir() } as Record<string, string>
-  // Strip BOTH keys — Anthropic's precedence chain ranks ANTHROPIC_API_KEY and
-  // ANTHROPIC_AUTH_TOKEN above CLAUDE_CODE_OAUTH_TOKEN, so either one in env
-  // silently overrides OAuth. Mirrors LIFEOS/TOOLS/Inference.ts:116-117.
-  delete env.ANTHROPIC_API_KEY
-  delete env.ANTHROPIC_AUTH_TOKEN
-  // Headless subprocess: never the desktop voice channel (2026-08-14 leak).
-  // Unset AND `desktop` collapse to headless (public issue #1975, @emarcelcom).
-  env.LIFEOS_NOTIFICATION_CHANNEL = !env.LIFEOS_NOTIFICATION_CHANNEL || env.LIFEOS_NOTIFICATION_CHANNEL === "desktop"
-    ? "headless"
-    : env.LIFEOS_NOTIFICATION_CHANNEL
-
-  const proc = Bun.spawn([claudePath, ...args], {
-    stdin: new Blob([prompt]),
-    stdout: "pipe",
-    stderr: "pipe",
-    env,
-  })
+  // One rule for every headless claude child (public issue #2525, @drpaulobernardy): keys, base URL, nested guard, voice channel.
+  const env = claudeChildEnv({ ...process.env, HOME: homedir() }) as Record<string, string>
 
   const timeoutMs = opts.timeoutMs ?? 300_000
-  const { stdout: output, stderr, exitCode, timedOut } = await collectProc(proc, timeoutMs)
+  // One machine-wide ceiling on model processes (ModelSlots); the timeout runs from the start of the call, not the wait for a slot.
+  const { stdout: output, stderr, exitCode, timedOut } = await withModelSlot(`claude ${opts.model}`, async () => {
+    const proc = Bun.spawn([claudePath, ...args], {
+      stdin: new Blob([prompt]),
+      stdout: "pipe",
+      stderr: "pipe",
+      env,
+    })
+    return collectProc(proc, timeoutMs)
+  })
 
   if (timedOut) throw new Error(`claude timed out after ${timeoutMs}ms: ${stderr.slice(0, 200)}`)
   if (exitCode !== 0) {
     throw new Error(`claude exited ${exitCode}: ${stderr.slice(0, 200)}`)
   }
 
-  return output.trim()
+  // An empty reply is a failed call, never an answer: isSentinel treats "" as nothing to report, which would log a
+  // success and reset the failure count for a model that said nothing.
+  const reply = output.trim()
+  if (!reply) throw new Error(`claude returned an empty reply: ${stderr.slice(0, 200)}`)
+  return reply
+}
+
+/** Runs one cron job and returns its output. A job's own timeout_ms bounds either kind. */
+export async function runJob(
+  job: Pick<Job, "type" | "command" | "prompt" | "model" | "timeout_ms">,
+  run: { claude: typeof spawnClaude; script: typeof spawnScript } = { claude: spawnClaude, script: spawnScript },
+): Promise<string> {
+  if (job.type === "claude") return run.claude(job.prompt!, { model: job.model ?? "sonnet", timeoutMs: job.timeout_ms })
+  return run.script(job.command!, job.timeout_ms)
 }
 
 // ported from public PR #1748, @elhoim
-export { MODULE_DEFAULTS, resolveModules } from "./lib/modules"
+export { MODULE_DEFAULTS, moduleReadSwitchedOff, resolveModules, withBackendAvailability } from "./lib/modules"
 
 /**
  * LAN body bound. Pulse raises Bun's request-body cap to 16 GB so a local share upload can
@@ -694,11 +731,9 @@ export { MODULE_DEFAULTS, resolveModules } from "./lib/modules"
  */
 export const LAN_BODY_LIMIT = 128 * 1024 * 1024;
 
-export function isLoopbackPeer(address: string | null | undefined): boolean {
-  if (!address) return true; // no socket address (unix socket, in-process request) — local
-  const a = address.trim().toLowerCase().replace(/^::ffff:/, "");
-  return a === "::1" || /^127(?:\.\d{1,3}){3}$/.test(a);
-}
+// One copy, in lib/host-guard.ts beside the LAN caller gate that also reads it.
+import { isLoopbackPeer } from "./lib/host-guard.ts";
+export { isLoopbackPeer };
 
 export function isOversizeLanBody(req: Request, peerAddress: string | null | undefined): boolean {
   if (isLoopbackPeer(peerAddress)) return false;

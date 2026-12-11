@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1
+ * @version 1.0.0.5
  * LiveSessions — the harness-agnostic registry of interactive sessions.
  *
  * One file per session under MEMORY/STATE/live-sessions/<id>.json, written at
@@ -13,12 +13,14 @@
  * and under which pid, and composes that harness's own resume command.
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, constants as FS, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { invariant } from './Invariant';
-import { getLifeosDir, lifeosPath } from './Paths';
+import { getClaudeDir, getLifeosDir, lifeosPath } from './Paths';
+import { writeFileNoFollow } from './lib/NoFollowWrite';
+import { windowsOwnerOnly } from './lib/WindowsAcl';
 
 export type Harness = 'claude' | 'codex';
 export const HARNESSES: readonly Harness[] = ['claude', 'codex'] as const;
@@ -33,7 +35,13 @@ export interface LiveSession {
   pid: number | null;
   startedAt: string;
   kitty: KittyRef | null;
+  /** The Rex pane (block id) the session ran in. Its status mark outlives the pane, so restore can read what it last showed. */
+  rex?: string | null;
+  /** When `Sessions.ts restore` reopened this session. The reopened session's own SessionStart rewrites the entry and drops it. */
+  restoredAt?: string;
 }
+
+export const REX_BLOCK_RE = /^block:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export type PsArgs = (pid: number) => { ppid: number; args: string } | null;
 export type PidProbe = (pid: number) => boolean;
@@ -76,31 +84,62 @@ function entryPath(sessionId: string, dir: string): string {
   return join(dir, `${sessionId}.json`);
 }
 
+function privateRegistry(dir: string, create = false): boolean {
+  if (create) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const st = lstatSync(dir, { throwIfNoEntry: false });
+  if (!st) return false;
+  invariant(st.isDirectory(), 'the session registry is a real directory');
+  if (process.platform === 'win32') {
+    const acl = windowsOwnerOnly(dir);
+    invariant(acl.ok, `the session registry is owner-only: ${acl.reason}`);
+    return true;
+  }
+  const uid = process.getuid?.();
+  invariant(st.uid === uid, 'the session registry belongs to the current user');
+  if ((st.mode & 0o777) !== 0o700) {
+    const fd = openSync(dir, FS.O_RDONLY | FS.O_DIRECTORY | FS.O_NOFOLLOW);
+    try {
+      invariant(fstatSync(fd).uid === uid, 'the session registry belongs to the current user');
+      fchmodSync(fd, 0o700);
+    } finally {
+      closeSync(fd);
+    }
+  }
+  return true;
+}
+
 export function registerSession(entry: LiveSession, dir: string = registryDir()): string {
   invariant(HARNESSES.includes(entry.harness), `known harness: ${entry.harness}`);
   invariant(entry.cwd.startsWith('/'), `absolute cwd: ${entry.cwd}`);
   invariant(entry.pid === null || (Number.isInteger(entry.pid) && entry.pid > 1), `pid is null or a real process id: ${entry.pid}`);
   invariant(!Number.isNaN(Date.parse(entry.startedAt)), `startedAt parses: ${entry.startedAt}`);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  invariant(entry.rex == null || REX_BLOCK_RE.test(entry.rex), `rex is null or a block id: ${entry.rex}`);
+  invariant(entry.restoredAt === undefined || !Number.isNaN(Date.parse(entry.restoredAt)), `restoredAt parses: ${entry.restoredAt}`);
   const path = entryPath(entry.sessionId, dir);
-  writeFileSync(path, JSON.stringify(entry, null, 2) + '\n', 'utf-8');
+  privateRegistry(dir, true);
+  writeFileNoFollow(path, JSON.stringify(entry, null, 2) + '\n', { root: dir, mode: 0o600 });
   return path;
 }
 
 export function unregisterSession(sessionId: string, dir: string = registryDir()): boolean {
   const path = entryPath(sessionId, dir);
-  if (!existsSync(path)) return false;
-  unlinkSync(path);
-  return true;
+  if (!privateRegistry(dir)) return false;
+  try {
+    unlinkSync(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
 }
 
 export function readSessions(dir: string = registryDir()): LiveSession[] {
-  if (!existsSync(dir)) return [];
+  if (!privateRegistry(dir)) return [];
   const out: LiveSession[] = [];
-  for (const f of readdirSync(dir)) {
-    if (!f.endsWith('.json')) continue;
+  for (const f of readdirSync(dir, { withFileTypes: true })) {
+    if (!f.isFile() || !f.name.endsWith('.json')) continue;
     try {
-      const e = JSON.parse(readFileSync(join(dir, f), 'utf-8')) as LiveSession;
+      const e = JSON.parse(readFileSync(join(dir, f.name), 'utf-8')) as LiveSession;
       if (e && typeof e.sessionId === 'string' && HARNESSES.includes(e.harness) && typeof e.cwd === 'string') out.push(e);
     } catch { /* a torn write is not a session */ }
   }
@@ -108,6 +147,23 @@ export function readSessions(dir: string = registryDir()): LiveSession[] {
 }
 
 export const defaultPidProbe: PidProbe = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+/** Retain dead sessions as restorable for a limited time so readers do not scan stale entries indefinitely. */
+export const RESTORE_KEEP_DAYS = 7;
+/**
+ * Removes every entry whose session is dead and started more than `keepDays` ago; a recent dead one stays, since a killed
+ * terminal leaves exactly that and `Sessions.ts restore` reads it. Returns the ids removed. Cheap enough for SessionStart.
+ */
+export function pruneSessions(dir: string = registryDir(), keepDays: number = RESTORE_KEEP_DAYS, now: number = Date.now(), alive: (e: LiveSession) => boolean = (e) => isAlive(e)): string[] {
+  invariant(keepDays >= 1, "a dead session stays restorable for at least a day");
+  const cutoff = now - keepDays * 86_400_000, removed: string[] = [];
+  for (const e of readSessions(dir)) {
+    const started = Date.parse(e.startedAt);
+    if (!Number.isFinite(started) || started > cutoff || alive(e)) continue;
+    if (unregisterSession(e.sessionId, dir)) removed.push(e.sessionId);
+  }
+  return removed;
+}
 
 /**
  * Alive means the recorded pid exists AND still runs the recorded harness.
@@ -121,12 +177,141 @@ export function isAlive(entry: LiveSession, probe: PidProbe = defaultPidProbe, p
   return !!row && argsMatchHarness(row.args, entry.harness);
 }
 
-/** The harness's own resume argv, run from entry.cwd. */
-export function resumeCommand(entry: LiveSession, lifeosDir: string = getLifeosDir()): string[] {
+// ───────────── which sessions are running right now (the one answer every surface reads) ─────────────
+
+/** One running process: its pid, its argv, and when it started (epoch ms). */
+export interface ProcRow { pid: number; args: string; startMs: number }
+export type ProcSnapshot = () => ProcRow[];
+
+/** `ps` etime ([[dd-]hh:]mm:ss) as milliseconds. */
+export function parseEtime(s: string): number {
+  const m = s.trim().match(/^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/);
+  if (!m) return 0;
+  return ((Number(m[1] ?? 0) * 24 + Number(m[2] ?? 0)) * 3600 + Number(m[3]) * 60 + Number(m[4])) * 1000;
+}
+
+/** Every process on the machine, in one `ps` call. */
+export const defaultProcSnapshot: ProcSnapshot = () => {
+  try {
+    const now = Date.now();
+    const out = execFileSync('ps', ['-axo', 'pid=,etime=,args='], { encoding: 'utf-8', timeout: 3000, maxBuffer: 16 * 1024 * 1024 });
+    const rows: ProcRow[] = [];
+    for (const line of out.split('\n')) {
+      const m = line.match(/^\s*(\d+)\s+(\S+)\s+(.*)$/);
+      if (m) rows.push({ pid: Number(m[1]), args: m[3]!, startMs: now - parseEtime(m[2]!) });
+    }
+    return rows;
+  } catch { return []; }
+};
+
+/** Claude Code's own per-process registry: `sessions/<pid>.json` under its config root, holding that process's session id. */
+export function harnessRegistryDir(): string { return join(getClaudeDir(), 'sessions'); }
+
+export interface AliveOpts {
+  /** Our registry (default MEMORY/STATE/live-sessions). */
+  dir?: string;
+  /** Claude Code's per-process registry (default ~/.claude/sessions). */
+  harnessDir?: string;
+  procs?: ProcSnapshot;
+}
+
+let aliveCache: { key: string; at: number; ids: Set<string> } | null = null;
+const ALIVE_CACHE_MS = 2000;
+
+/**
+ * The ids of every session whose harness process is running now. This is the one answer to "is this session live"
+ * (Agents ISA ISC-87): Pulse's work board, the Native tab and the Team tab all read it, and none of them guesses
+ * from how recently a row was touched. One `ps` snapshot decides which claude and codex processes run; each running
+ * process then names its session from the harness's own registry (Claude Code's `<pid>.json`) and from ours, and when
+ * the two disagree (a `/clear` or a resume in the same process) the session that started latest is the live one.
+ * A pid that is gone, or now runs something else, holds no session. Cached two seconds, since Pulse polls.
+ */
+export function aliveSessionIds(opts: AliveOpts = {}): Set<string> {
+  const dir = opts.dir ?? registryDir();
+  const harnessDir = opts.harnessDir ?? harnessRegistryDir();
+  const key = `${dir}\u0000${harnessDir}`;
+  if (!opts.procs && aliveCache && aliveCache.key === key && Date.now() - aliveCache.at < ALIVE_CACHE_MS) return new Set(aliveCache.ids);
+
+  const running = new Map<number, { harness: Harness; startMs: number }>();
+  for (const p of (opts.procs ?? defaultProcSnapshot)()) {
+    const harness = HARNESSES.find((h) => argsMatchHarness(p.args, h));
+    if (harness) running.set(p.pid, { harness, startMs: p.startMs });
+  }
+  // Per running pid, the newest session that names it.
+  const best = new Map<number, { sessionId: string; at: number }>();
+  const offer = (pid: number, sessionId: string, at: number) => {
+    const cur = best.get(pid);
+    if (!cur || at > cur.at) best.set(pid, { sessionId, at });
+  };
+
+  for (const [pid, proc] of running) {
+    if (proc.harness !== 'claude') continue;
+    try {
+      const j = JSON.parse(readFileSync(join(harnessDir, `${pid}.json`), 'utf-8')) as { sessionId?: unknown; startedAt?: unknown };
+      if (typeof j.sessionId === 'string' && j.sessionId.length > 0) offer(pid, j.sessionId, typeof j.startedAt === 'number' ? j.startedAt : proc.startMs);
+    } catch { /* no harness file for this process */ }
+  }
+
+  if (running.size > 0 && privateRegistry(dir)) {
+    // An entry is written at SessionStart, after its process began, so anything older than the oldest running
+    // harness cannot name a running one; the stat keeps a poll from parsing a thousand dead entries.
+    const oldest = Math.min(...[...running.values()].map((r) => r.startMs)) - 60_000;
+    for (const f of readdirSync(dir, { withFileTypes: true })) {
+      if (!f.isFile() || !f.name.endsWith('.json')) continue;
+      const path = join(dir, f.name);
+      try {
+        if (statSync(path).mtimeMs < oldest) continue;
+        const e = JSON.parse(readFileSync(path, 'utf-8')) as LiveSession;
+        if (!e || typeof e.sessionId !== 'string' || e.pid === null || typeof e.pid !== 'number') continue;
+        const proc = running.get(e.pid);
+        if (!proc || proc.harness !== e.harness) continue;
+        const at = Date.parse(e.startedAt);
+        offer(e.pid, e.sessionId, Number.isFinite(at) ? at : 0);
+      } catch { /* a torn write is not a session */ }
+    }
+  }
+
+  const ids = new Set([...best.values()].map((b) => b.sessionId));
+  if (!opts.procs) aliveCache = { key, at: Date.now(), ids: new Set(ids) };
+  return ids;
+}
+
+function real(p: string): string { try { return realpathSync(p); } catch { return p; } }
+
+/**
+ * The harness's own resume argv, run from entry.cwd. The launcher moves to the config root unless told to stay,
+ * and Claude finds a session only from the directory it ran in, so a session recorded anywhere else resumes with
+ * the launcher's local flag. `firstPromptFile` is a prompt the launcher reads once, deletes and submits.
+ */
+export function resumeCommand(entry: LiveSession, lifeosDir: string = getLifeosDir(), firstPromptFile?: string): string[] {
   switch (entry.harness) {
-    case 'claude': return ['bun', join(lifeosDir, 'TOOLS', 'lifeos.ts'), '-r', entry.sessionId];
+    case 'claude': {
+      const local = real(entry.cwd) !== dirname(real(lifeosDir));
+      // The real tree, never a SubRouter slot's folder of links, which is rebuilt under a running tab.
+      return ['bun', join(real(lifeosDir), 'TOOLS', 'lifeos.ts'), ...(local ? ['-l'] : []), '-r', entry.sessionId, ...(firstPromptFile ? ['--first-prompt-file', firstPromptFile] : [])];
+    }
     case 'codex': return ['codex', 'resume', entry.sessionId];
   }
+}
+
+/** Stamps a session as reopened, creating the entry for one the registry no longer held. */
+export function markRestored(entry: LiveSession, dir: string = registryDir(), at: string = new Date().toISOString()): string {
+  const { sessionId, harness, cwd, pid, startedAt, kitty, rex } = entry;
+  return registerSession({ sessionId, harness, cwd, pid, startedAt, kitty, rex: rex ?? null, restoredAt: at }, dir);
+}
+
+/** Takes the stamp back after a launch that failed: the entry returns to what it was, or goes when restore had created it. */
+export function unmarkRestored(entry: LiveSession, wasRegistered: boolean, dir: string = registryDir()): void {
+  if (!wasRegistered) { unregisterSession(entry.sessionId, dir); return; }
+  const { sessionId, harness, cwd, pid, startedAt, kitty, rex } = entry;
+  registerSession({ sessionId, harness, cwd, pid, startedAt, kitty, rex: rex ?? null }, dir);
+}
+
+/** rex argv that opens the resume in a new tab of a Rex session, without taking focus. `session` is a session id or a pane's block id, which names the session that holds it; null leaves the choice to Rex. */
+export function rexLaunchArgs(session: string | null, entry: LiveSession, argv: string[], title: string): string[] {
+  invariant(argv.length > 0, 'a command to launch');
+  const label = title.replace(/^-+/, '').trim() || 'restored';
+  return ['rex', 'window', 'new', ...(session ? ['-s', session] : []), label, '-c', entry.cwd, '--focus=false', '--json', '--', ...argv];
 }
 
 /** kitty remote-control argv that opens the resume in a new tab at the session's cwd. */

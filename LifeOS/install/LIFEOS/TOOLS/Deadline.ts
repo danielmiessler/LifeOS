@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.0 (2026-10-20: the tree is walked with pgrep, which still runs where ps is refused;
+ * @version 1.0.1.0 (2026-10-20: the tree is walked with pgrep, which still runs where ps is refused;
  *   whatever the command leaves running when it exits is stopped then instead of escaping the deadline)
  * Deadline.ts — run a command, and kill everything it started when its time is up.
  *
@@ -99,7 +99,7 @@ async function main(argv: string[]): Promise<number> {
     sweep = (async () => {
       const roots = [child.pid!, ...orphaned()];
       const tree = [...descendants(...roots), ...roots];
-      console.error(`deadline: ${argv[0]} passed; stopping ${tree.length} process(es) started by: ${command.join(" ").slice(0, 160)}`);
+      console.error(`deadline: ${argv[0]} passed; stopping ${tree.length} process(es) started by ${command[0]}`);
       await stop(tree);
     })();
   }, ms);
@@ -111,7 +111,7 @@ async function main(argv: string[]): Promise<number> {
   }
   const code: number = await new Promise((resolve) => {
     child.on("exit", (c, s) => resolve(c ?? 128 + ((s && constants.signals[s]) || 1)));
-    child.on("error", (e) => { console.error(`deadline: could not start ${command[0]}: ${e.message}`); resolve(127); });
+    child.on("error", (e: NodeJS.ErrnoException) => { console.error(`deadline: could not start ${command[0]} (${e.code ?? "spawn error"})`); resolve(127); });
   });
   clearTimeout(timer);
   if (sweep !== null) {
@@ -122,7 +122,7 @@ async function main(argv: string[]): Promise<number> {
   const left = orphaned();
   if (left.length > 0) {
     const tree = [...descendants(...left), ...left];
-    console.error(`deadline: the command exited and left ${tree.length} process(es) running; stopping them: ${command.join(" ").slice(0, 160)}`);
+    console.error(`deadline: ${command[0]} exited and left ${tree.length} process(es) running; stopping them`);
     await stop(tree);
   }
   return code;

@@ -1,26 +1,30 @@
-# LifeOS Pulse Configuration
-# Copy this file to PULSE.toml and customize for your setup
+# LifeOS Pulse configuration: a minimal example of the real schema.
+#
+# PULSE.toml, beside this file, is the shipped configuration. Your own changes belong in
+# LIFEOS/USER/CONFIG/PULSE.user.toml, which is merged over it by name and survives an upgrade.
+# Every key below is one pulse.ts reads.
 
-[pulse]
+# The port the dashboard and API listen on. Pulse binds loopback only; opening it to the
+# LAN takes LIFEOS_PULSE_BIND_ALL=1.
 port = 31337
-host = "localhost"
 
+# One switch per surface. Delete a line to take its default; false turns the surface off
+# and leaves its tab out of the dashboard. A surface whose backend is not installed is off
+# whatever its line says.
 [modules]
-# Enable/disable modules by setting to true/false
-hooks = true
-observability = true
-
-# Example custom module — create your own in modules/
-# my_module = true
+telos = true
+work = true
+syslog = false
 
 [voice]
 enabled = false
-# Speaks on Fish Audio: FISH_API_KEY in .env, fish_reference_id under [da.voices.main] in LIFEOS_CONFIG.toml.
 
-[notifications]
-enabled = true
-
-[checks]
-# Health check interval in seconds
-interval = 300
-# Add your custom checks in checks/
+# A cron job. type = "script" runs the command and costs nothing; type = "claude" spawns
+# claude --print and costs tokens. output is one of voice, ntfy, email, log.
+[[job]]
+name = "example-job"
+schedule = "0 7 * * *"
+type = "script"
+command = "bun run checks/health.ts"
+output = "log"
+enabled = false

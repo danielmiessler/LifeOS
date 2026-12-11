@@ -2,7 +2,7 @@
  * Broadcast - Configuration Loading
  *
  * Loads credentials from:
- * 1. the LifeOS env file (`$LIFEOS_CONFIG_DIR/.env`, else `~/.claude/.env`): the X OAuth 1.0a
+ * 1. the LifeOS env file resolved by getEnvPath(): the X OAuth 1.0a
  *    fallback keys. X posting itself runs on the X skill's OAuth 2.0 token store.
  * 2. ~/.broadcast/credentials.json (LinkedIn, Bluesky, Instagram)
  */
@@ -14,7 +14,7 @@ import type { Credentials, TwitterCredentials, BlueskyCredentials, LinkedInCrede
 import { hasOAuth2Store } from '../../X/Tools/x-client';
 import { getEnvPath } from '../../../LIFEOS/TOOLS/Paths';
 
-const CLAUDE_ENV_PATH = process.env.LIFEOS_CONFIG_DIR ? join(process.env.LIFEOS_CONFIG_DIR, '.env') : getEnvPath();
+const CLAUDE_ENV_PATH = getEnvPath();
 const BROADCAST_CREDS_PATH = join(homedir(), '.broadcast', 'credentials.json');
 
 /**
@@ -86,18 +86,20 @@ function loadBroadcastCredentials(): Partial<Credentials> {
  * Save credentials to ~/.broadcast/credentials.json
  */
 export function saveCredentials(creds: Partial<Credentials>): void {
-  const { mkdirSync, writeFileSync } = require('fs');
+  const { mkdirSync, writeFileSync, chmodSync } = require('fs');
   const dir = join(homedir(), '.broadcast');
 
   if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
 
   // Load existing and merge
   const existing = loadBroadcastCredentials();
   const merged = { ...existing, ...creds };
 
-  writeFileSync(BROADCAST_CREDS_PATH, JSON.stringify(merged, null, 2));
+  writeFileSync(BROADCAST_CREDS_PATH, JSON.stringify(merged, null, 2), { mode: 0o600 });
+  chmodSync(BROADCAST_CREDS_PATH, 0o600); // also tightens a file an older version wrote 0644
+  chmodSync(dir, 0o700);
 }
 
 /**

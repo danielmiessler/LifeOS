@@ -32,7 +32,7 @@
  * MEMORY/OBSERVABILITY/assay-usecase-bakeoff.jsonl.
  *
  * Usage:
- *   bun LIFEOS/ASSAY/UseCaseBakeoff.ts run [--types text,image,video] [--engines clef-omni,clef,...] [--limit N] [--corpus PATH] [--json]
+ *   bun LIFEOS/ASSAY/UseCaseBakeoff.ts run [--types text,image,video] [--engines clef-omni,clef,...] [--limit N] [--corpus PATH] [--asset-root DIR] [--json]
  *   bun LIFEOS/ASSAY/UseCaseBakeoff.ts report [--file PATH]     score a recorded raw file (latest by default)
  *   bun LIFEOS/ASSAY/UseCaseBakeoff.ts history                  one line per past run
  *
@@ -41,7 +41,8 @@
  */
 
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, extname, join } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
+import { confinedPath } from "../TOOLS/lib/Boundary";
 import { tmpdir } from "node:os";
 import { CALIBRATION_CALLER } from "./Calibrate";
 import { ask } from "./Assay";
@@ -134,9 +135,15 @@ export function assertCase(c: unknown): asserts c is CorpusCase {
   invariant(typeof r.public === "boolean", `UseCaseBakeoff: corpus case ${id} public must be a boolean`);
 }
 
-export function loadCorpus(path: string = CORPUS_PATH): CorpusCase[] {
+export function loadCorpus(path: string = CORPUS_PATH, assetRoot?: string): CorpusCase[] {
   const cases = readCorpus(path);
-  for (const c of cases) assertCase(c);
+  for (const c of cases) {
+    assertCase(c);
+    if (resolve(path) === resolve(CORPUS_PATH) && !assetRoot) continue;
+    const artifact = confinedPath(assetRoot ?? dirname(resolve(path)), c.artifact);
+    invariant(artifact, `UseCaseBakeoff: artifact for ${c.id} is outside the approved corpus directory`);
+    c.artifact = artifact;
+  }
   invariant(new Set(cases.map((c) => c.id)).size === cases.length, "UseCaseBakeoff: corpus case ids must be unique");
   return cases;
 }
@@ -697,7 +704,7 @@ function caseMeta(c: CorpusCase): CaseMeta {
 
 // ── CLI ─────────────────────────────────────────────────────────────────────
 
-export type RunArgs = { types: CaseType[]; engines: Engine[]; limit?: number; corpus?: string; json: boolean };
+export type RunArgs = { types: CaseType[]; engines: Engine[]; limit?: number; corpus?: string; assetRoot?: string; json: boolean };
 
 export function parseRunArgs(argv: string[]): RunArgs {
   const value = (flag: string) => { const i = argv.indexOf(flag); return i < 0 ? undefined : argv[i + 1]; };
@@ -713,11 +720,11 @@ export function parseRunArgs(argv: string[]): RunArgs {
   const rawLimit = value("--limit");
   const limit = rawLimit === undefined ? undefined : Number(rawLimit);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) throw new Error(`UseCaseBakeoff: --limit must be a positive integer`);
-  return { types: types as CaseType[], engines, limit, corpus: value("--corpus"), json: argv.includes("--json") };
+  return { types: types as CaseType[], engines, limit, corpus: value("--corpus"), ...(value("--asset-root") ? { assetRoot: value("--asset-root") } : {}), json: argv.includes("--json") };
 }
 
 async function runCommand(args: RunArgs): Promise<number> {
-  const cases = selectCases(loadCorpus(args.corpus), args.types, args.limit);
+  const cases = selectCases(loadCorpus(args.corpus, args.assetRoot), args.types, args.limit);
   if (!cases.length) throw new Error("UseCaseBakeoff: no cases of the requested types in the corpus");
   const ts = new Date().toISOString();
   const run_id = `${ts.slice(0, 19).replace(/:/g, "")}Z`;
@@ -777,7 +784,7 @@ export async function main(argv: string[]): Promise<number> {
     }
     return 0;
   }
-  console.log("usage: bun LIFEOS/ASSAY/UseCaseBakeoff.ts run [--types text,image,video] [--engines clef-omni,clef,clef-flash,opus] [--limit N] [--corpus PATH] [--json] | report [--file PATH] | history");
+  console.log("usage: bun LIFEOS/ASSAY/UseCaseBakeoff.ts run [--types text,image,video] [--engines clef-omni,clef,clef-flash,opus] [--limit N] [--corpus PATH] [--asset-root DIR] [--json] | report [--file PATH] | history");
   return cmd ? 1 : 0;
 }
 

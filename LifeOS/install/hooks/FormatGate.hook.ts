@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 /**
- * @version 1.4.3
- * FormatGate.hook.ts — deterministic Stop-hook teeth for the LifeOS output
- * format (system prompt § Output Format).
+ * @version 1.0.4.7
+ * FormatGate.hook.ts — deterministic Stop-hook check (flag-only, never blocks) for the LifeOS output
+ * format (constitution § Output Format) (public issue #2725, @drpaulobernardy).
  *
  * WHY (2026-07-11): the unified output format has a voice/layout nudge
  * (DriftReminder, UserPromptSubmit) but that fires one turn LATE and has no
@@ -13,7 +13,8 @@
  *   3. When a <lifeos-memory-delta> arrived this turn, a `🧠 MEMORY:` line exists.
  *   3b. When a <lifeos-system-delta> arrived this turn, a `⚙️ SYSTEM:` line exists.
  *   4. No more than 2 em-dashes in prose (code/blockquote stripped).
- *   5. A blank line between bullets at the same level (2026-10-26).
+ *   5. A blank line between bullets at the same level (2026-10-26), except in a session whose terminal draws it.
+ *   6. The first line's state mark (✅ ❓ ❌ ⏳) agrees with the ❓ OPEN section (2026-12-04, rich-format ISC-259).
  *
  * FLAG-ONLY (2026-09-21, hook minimization, principal-ratified): the gate never
  * blocks. It ran observation-only from 07-12 to 08-17, then blocked on the third
@@ -32,10 +33,13 @@
 
 import { readHookInput, parseTranscriptFromInput } from "./lib/hook-io";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { openingLine } from "./lib/transcript-evidence";
 import { dirname, join } from "path";
 import { getLifeosDir } from "./lib/paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { hookDrawn } from "./lib/function-hooks";
-import { EM_DASH_MAX, packedBulletPairs } from "./lib/format-caps"; // public issue #2166, @IvanLeontev-stack
+import { listGapsDrawn } from "./DriftReminder.hook";
+import { EM_DASH_MAX, packedBulletPairs, asksOutsideOpen } from "./lib/format-caps";
+import { answerState } from "./lib/answer-state-core"; // public issue #2166, @IvanLeontev-stack
 import { stripVoiceTags } from "../LIFEOS/TOOLS/VoiceTags";
 import { recordGateRun } from "../LIFEOS/TOOLS/GateReach";
 
@@ -49,28 +53,28 @@ const LIFEOS_DIR = getLifeosDir();
 const OBS_PATH = join(LIFEOS_DIR, "MEMORY", "OBSERVABILITY", "format-gate.jsonl");
 
 export interface FormatViolation {
-  code: "no-closer" | "closer-too-long" | "missing-memory-line" | "missing-system-line" | "too-many-emdashes" | "da-placeholder" | "open-item-length" | "agents-line" | "packed-bullets";
+  code: "no-closer" | "closer-too-long" | "missing-memory-line" | "missing-system-line" | "too-many-emdashes" | "da-placeholder" | "open-item-length" | "agents-line" | "packed-bullets" | "state-mismatch" | "ask-outside-open";
   detail: string;
 }
 
 /**
- * The 🗣️ closer is spoken verbatim by Fish (VoiceCompletion → VoiceServer).
+ * The 🗣️ closer is spoken verbatim by ElevenLabs (VoiceCompletion → VoiceServer).
  * A long spoken line is dead air, so the text after the
  * `🗣️ <DA>:` prefix is capped. Doctrine home: DA_IDENTITY.md § "The 🗣️ closer".
  */
 export const CLOSER_MAX_CHARS = 110;
 
 /**
- * ❓ OPEN items are 4–8 words each. Doctrine home: system
+ * ❓ OPEN items are 4–12 words each. See the system
  * prompt § Output Format. Words are whitespace-separated tokens after the
  * `N.` marker and markdown emphasis are stripped.
  */
 export const OPEN_ITEM_MIN_WORDS = 4;
-export const OPEN_ITEM_MAX_WORDS = 8;
+export const OPEN_ITEM_MAX_WORDS = 12;
 
 /**
  * The 🤖 AGENTS field is one line of at most this many characters, label included, so agent activity stays
- * compact (2026-10-11). Doctrine home: system prompt § Output Format.
+ * compact (2026-10-11). Doctrine home: constitution § Output Format.
  */
 export const AGENTS_LINE_MAX_CHARS = 120;
 
@@ -153,8 +157,10 @@ const TAG_PREFIXES = ["lifeos-", "pai-"] as const;
 
 function deltaThisTurn(rawTranscript: string, suffix: string): boolean {
   if (!rawTranscript) return false;
-  const lastUser = rawTranscript.lastIndexOf('"role":"user"');
-  const region = lastUser >= 0 ? rawTranscript.slice(lastUser) : rawTranscript.slice(-8000);
+  // Scan the run this Stop ends via the shared turn reader, which recognizes reminder and hook rows.
+  const lines = rawTranscript.split("\n");
+  const opener = openingLine(lines, "run");
+  const region = opener >= 0 ? lines.slice(opener).join("\n") : rawTranscript; // no opener: the whole transcript, never a guess
   return TAG_PREFIXES.some((p) => region.includes(p + suffix));
 }
 
@@ -164,7 +170,7 @@ function deltaThisTurn(rawTranscript: string, suffix: string): boolean {
  */
 export function checkFormat(
   message: string,
-  opts: { memoryDelta: boolean; systemDelta?: boolean; hookDrawn?: boolean },
+  opts: { memoryDelta: boolean; systemDelta?: boolean; hookDrawn?: boolean; listGapsDrawn?: boolean },
 ): FormatViolation | null {
   const lines = visibleLines(message);
   if (lines.length === 0) return null; // nothing to gate — fail open
@@ -181,7 +187,7 @@ export function checkFormat(
   }
   // Spoken-length cap: measure only the text after the `🗣️ <name>:` prefix,
   // since that is exactly what extractVoiceCompletion hands to the voice server.
-  // Drama 3 tags in the closer are performed, never spoken, so they never count (2026-10-14).
+  // Audio tags in the closer ([sigh], [annoyed, under breath]) are performed, never spoken, so they never count.
   const spoken = stripVoiceTags(lines[lines.length - 1].replace(/^🗣️\s*[^:]{0,24}:\s*/u, "").trim());
   if (spoken.length > CLOSER_MAX_CHARS) {
     return { code: "closer-too-long", detail: `closer is ${spoken.length} chars spoken aloud (cap ${CLOSER_MAX_CHARS})` };
@@ -190,6 +196,9 @@ export function checkFormat(
   if (badOpen !== undefined) {
     return { code: "open-item-length", detail: `an ❓ OPEN item is ${badOpen} words (allowed ${OPEN_ITEM_MIN_WORDS}–${OPEN_ITEM_MAX_WORDS})` };
   }
+  // Asks belong in ❓ OPEN, where the tab light and the pick colour read them (rich-format ISA F18, 2026-12-05).
+  const strayAsks = asksOutsideOpen(message);
+  if (strayAsks > 0) return { code: "ask-outside-open", detail: `${strayAsks} ask line(s) above ❓ OPEN; put each ask in ❓ OPEN` };
   const agents = agentsLineProblem(message);
   if (agents) return { code: "agents-line", detail: agents };
   if (opts.memoryDelta && !MEMORY_LINE.test(message)) {
@@ -202,10 +211,16 @@ export function checkFormat(
   if (emdashes > EM_DASH_MAX) {
     return { code: "too-many-emdashes", detail: `${emdashes} em-dashes in prose (max ${EM_DASH_MAX})` };
   }
-  const packed = packedBulletPairs(message);
+  // Where the terminal draws the blank row between list items (the rich-format mod, interaction-upgrade ISC-6), a
+  // list typed tight is what the session's prompt asks for. Everywhere else the blank line is still the model's to type.
+  const packed = opts.listGapsDrawn ? 0 : packedBulletPairs(message);
   if (packed > 0) {
     return { code: "packed-bullets", detail: `${packed} bullets with no blank line before them` };
   }
+  // The first line's state mark and the answer's own sections are one reading (answer-state-core, rich-format F17).
+  // A first line that contradicts them is the false green the tab light and the drawn state row would otherwise correct silently.
+  const mismatch = answerState(message).mismatch;
+  if (mismatch) return { code: "state-mismatch", detail: mismatch };
   return null;
 }
 
@@ -240,7 +255,7 @@ export async function run(
 
     const parsed = await parseTranscriptFromInput(input);
     // The format contract governs the FINAL message only — mid-turn narration
-    // between tool calls is expected and legitimate (system prompt § Output
+    // between tool calls is expected and legitimate (constitution § Output
     // Format), so gate lastMessage, never the concatenated currentResponseText.
     const message = (parsed.lastMessage || "").trim();
     if (!message) return null;
@@ -248,10 +263,10 @@ export async function run(
     const drawn = hookDrawn(input.session_id);
     const memoryDelta = memoryDeltaThisTurn(parsed.raw) && !drawn;
     const systemDelta = systemDeltaThisTurn(parsed.raw) && !drawn;
-    const violation = checkFormat(message, { memoryDelta, systemDelta, hookDrawn: drawn });
+    const violation = checkFormat(message, { memoryDelta, systemDelta, hookDrawn: drawn, listGapsDrawn: listGapsDrawn(input.session_id) });
 
-    // Flag-only since 2026-09-21: a finished answer is never held over its frame.
-    // The flag feeds DriftReminder and the format-gate log.
+    // Report format violations to DriftReminder and the format-gate log without
+    // holding a finished answer.
     if (violation) {
       appendObs({ session_id: input.session_id ?? "unknown", decision: "flag", code: violation.code, detail: violation.detail });
       return null;

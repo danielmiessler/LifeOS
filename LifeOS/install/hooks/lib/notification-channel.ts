@@ -1,5 +1,5 @@
 /**
- * @version 1.3.5
+ * @version 1.0.3.9
  * notification-channel.ts — Channel isolation for desktop VoiceServer.
  *
  * The Pulse VoiceServer at localhost:31337/notify is the DESKTOP voice channel.
@@ -19,9 +19,9 @@
  * 'remote_channel:<channel>' so the leak is observable in either direction.
  */
 
-import { existsSync, mkdirSync, appendFileSync } from 'fs';
 import { lifeosPath } from './paths';
 import { getISOTimestamp } from './time';
+import { appendPrivateRecord } from './event-capture';
 
 export type NotificationChannel = 'desktop' | 'imessage' | string;
 
@@ -58,10 +58,13 @@ export function getNotificationChannel(): NotificationChannel {
   // GUI front doors launch Claude through the SDK with no TERM at all, but they
   // are a human sitting at a screen, not a cron job. macOS stamps the parent
   // app's bundle id into __CFBundleIdentifier; a known interactive front door
-  // counts as terminal identity. (T3 Code, 2026-09-11: every voice hook was
-  // skipping with remote_channel:headless.)
+  // counts as terminal identity, so bridge-launched sessions can still use voice hooks.
   const bundle = env.__CFBundleIdentifier ?? '';
   if (INTERACTIVE_FRONT_DOOR_BUNDLES.has(bundle)) return 'desktop';
+  // public issue #2459, @jdrolls: on Linux T3 Code sets no bundle id. Its server exports T3CODE_HOME into the
+  // provider env and launches the SDK entrypoint; require both so a headless SDK job carrying neither stays
+  // headless (headless spawners also set LIFEOS_NOTIFICATION_CHANNEL explicitly, which wins above).
+  if (env.CLAUDE_CODE_ENTRYPOINT === 'sdk-ts' && (env.T3CODE_HOME ?? '').length > 0) return 'desktop';
   return 'headless';
 }
 
@@ -74,8 +77,8 @@ export function isDesktopChannel(): boolean {
 }
 
 /**
- * Append a skipped-voice event to voice-events.jsonl. Caller passes the
- * hook label and the message it would have voiced, plus the session id.
+ * Append delivery metadata for a skipped voice line. The message is used
+ * to count characters.
  * Best-effort — silent failure on FS error so a logging glitch never blocks
  * the host hook from completing.
  */
@@ -83,6 +86,8 @@ export function logSkippedVoice(opts: {
   hookLabel: string;
   message: string;
   sessionId?: string;
+  /** Why the line was not spoken, when the channel is not the reason (voice policy: `policy:quiet`). */
+  reason?: string;
 }): void {
   try {
     const channel = getNotificationChannel();
@@ -91,14 +96,11 @@ export function logSkippedVoice(opts: {
       session_id: opts.sessionId ?? 'unknown',
       event_type: 'skipped' as const,
       hook: opts.hookLabel,
-      reason: `remote_channel:${channel}`,
-      message: opts.message,
+      reason: opts.reason ?? `remote_channel:${channel}`,
       character_count: opts.message.length,
-      voice_engine: 'fish' as const,
+      voice_engine: 'elevenlabs' as const,
     };
-    const dir = lifeosPath('MEMORY', 'VOICE');
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-    appendFileSync(VOICE_LOG_PATH, JSON.stringify(event) + '\n');
+    appendPrivateRecord(VOICE_LOG_PATH, event);
   } catch {
     // Silent — observability must not break host hooks.
   }

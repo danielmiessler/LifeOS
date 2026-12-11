@@ -1,5 +1,5 @@
 /**
- * @version 1.1.2
+ * @version 1.0.1.4
  * Shared Time Utilities
  *
  * Consistent timestamp generation across the hook system.
@@ -44,9 +44,8 @@ export function getPSTTimestamp(): string {
 /**
  * Get date only: "YYYY-MM-DD"
  */
-export function getPSTDate(): string {
+export function getPSTDate(date: Date = new Date()): string { // public PR #2368, @0ut5ider: optional instant, default now
   const timezone = getTimezone();
-  const date = new Date();
   const localDate = new Date(date.toLocaleString('en-US', { timeZone: timezone }));
 
   const year = localDate.getFullYear();
@@ -67,26 +66,21 @@ export function getYearMonth(): string {
  * Get ISO8601 timestamp with timezone offset
  */
 export function getISOTimestamp(): string {
-  const timezone = getTimezone();
-  const date = new Date();
-  const localDate = new Date(date.toLocaleString('en-US', { timeZone: timezone }));
-
-  const year = localDate.getFullYear();
-  const month = String(localDate.getMonth() + 1).padStart(2, '0');
-  const day = String(localDate.getDate()).padStart(2, '0');
-  const hours = String(localDate.getHours()).padStart(2, '0');
-  const minutes = String(localDate.getMinutes()).padStart(2, '0');
-  const seconds = String(localDate.getSeconds()).padStart(2, '0');
-
-  // Calculate offset from UTC
-  const utcDate = new Date(date.toLocaleString('en-US', { timeZone: 'UTC' }));
-  const diffMs = localDate.getTime() - utcDate.getTime();
-  const diffHours = Math.floor(Math.abs(diffMs) / (1000 * 60 * 60));
-  const diffMins = Math.floor((Math.abs(diffMs) % (1000 * 60 * 60)) / (1000 * 60));
-  const sign = diffMs >= 0 ? '+' : '-';
-  const offset = `${sign}${String(diffHours).padStart(2, '0')}:${String(diffMins).padStart(2, '0')}`;
-
-  return `${year}-${month}-${day}T${hours}:${minutes}:${seconds}${offset}`;
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: getTimezone(),
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+    timeZoneName: 'longOffset',
+  }).formatToParts(new Date());
+  const { year, month, day, hour, minute, second, timeZoneName } =
+    Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  const offset = timeZoneName.slice(3, 9) || '+00:00';
+  return `${year.padStart(4, '0')}-${month}-${day}T${hour}:${minute}:${second}${offset}`;
 }
 
 /**

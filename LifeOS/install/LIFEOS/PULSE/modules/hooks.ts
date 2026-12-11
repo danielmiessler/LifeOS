@@ -40,17 +40,6 @@ export function startHooks(config: HooksConfig): void {
 
 // ── Route Handler ──
 
-export function handleHooksRequest(req: Request, pathname: string): Response | null {
-  if (req.method !== "POST") return null
-
-  try {
-    // Synchronous parsing isn't possible with Request — return a promise-wrapping response
-    return null // Handled by async version below
-  } catch {
-    return null
-  }
-}
-
 export async function handleHooksRequestAsync(req: Request, pathname: string): Promise<Response | null> {
   if (req.method !== "POST") return null
 

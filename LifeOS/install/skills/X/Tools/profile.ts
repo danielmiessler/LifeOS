@@ -63,8 +63,14 @@ if (!username) {
   process.exit(0);
 }
 
+const handle = username.replace(/^@/, "");
+if (!/^\w{1,15}$/.test(handle)) {
+  console.error(`Invalid X username: ${handle}`);
+  process.exit(2);
+}
+
 try {
-  await lookupProfile(username.replace(/^@/, ""), tweetCount);
+  await lookupProfile(handle, tweetCount);
 } catch (err: any) {
   console.error(`\n${err.message}`);
   process.exit(1);

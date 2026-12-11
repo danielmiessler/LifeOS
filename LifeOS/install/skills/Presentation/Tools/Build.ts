@@ -12,7 +12,7 @@
  * Exit codes: 0 ok · 1 script fails the format contract · 2 usage or file error.
  * Format contract: Presentation/ScriptFormat.md.
  */
-import { existsSync, mkdirSync, cpSync, renameSync, readFileSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, cpSync, renameSync, readFileSync, realpathSync, statSync, writeFileSync } from "fs";
 import { resolve, dirname, join, relative, isAbsolute, sep } from "path";
 
 export type Slide = {
@@ -75,10 +75,42 @@ export function validate(slides: Slide[]): Problem[] {
   return out;
 }
 
+const REVEAL_CDN = "https://cdn.jsdelivr.net/npm/reveal.js@5.2.1/";
+const REVEAL_INTEGRITY: Record<string, string> = {
+  "dist/reveal.js": "sha384-rZIIVPQD/+U9IL3I62KrBHuVtPgYv+xdXvER5RBiVQRszJEJfLKRrcrZwI7fhcHT",
+  "plugin/notes/notes.js": "sha384-zaxVZlTGBPySa6IWC61g+1BgKaWp4jQ7Qcm/TrxRPMAziaAmE0ZbNGwRAGI2vmkk",
+};
+
+function pinRevealAssets(html: string): string {
+  const packagePath = (url: string) => url.match(/^(?:https?:)?\/\/(?:cdn\.jsdelivr\.net\/npm|unpkg\.com)\/reveal\.js(?:@[^/]+)?\/([^?#]+)(?:[?#].*)?$/i)?.[1];
+  const unversioned = (url: string) => /\/reveal\.js(?:@latest)?\//i.test(url);
+  return new HTMLRewriter()
+    .on("script[src]", { element(tag) {
+      const src = tag.getAttribute("src")!;
+      const path = packagePath(src);
+      if (!path) return;
+      if (!Object.hasOwn(REVEAL_INTEGRITY, path)) {
+        if (unversioned(src)) tag.setAttribute("src", REVEAL_CDN + path);
+        return;
+      }
+      tag.setAttribute("src", REVEAL_CDN + path);
+      tag.removeAttribute("integrity");
+      tag.removeAttribute("crossorigin");
+      tag.setAttribute("integrity", REVEAL_INTEGRITY[path]!);
+      tag.setAttribute("crossorigin", "anonymous");
+    } })
+    .on("link[href]", { element(tag) {
+      const href = tag.getAttribute("href")!;
+      const path = packagePath(href);
+      if (path && unversioned(href)) tag.setAttribute("href", REVEAL_CDN + path);
+    } })
+    .transform(html);
+}
+
 const SHELL = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Lecture</title>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.2.1/dist/reveal.css">
+<link rel="stylesheet" href="${REVEAL_CDN}dist/reveal.css">
 <style>
 :root{--ground:#FFFFFF;--ink:#0F172A;--accent:#2563EB;--muted:#475569}
 .reveal{background:var(--ground);color:var(--ink);font-family:Georgia,serif}
@@ -97,52 +129,58 @@ const SHELL = `<!doctype html>
 <!-- SLIDES:START -->
 <!-- SLIDES:END -->
 </div></div>
-<script src="https://cdn.jsdelivr.net/npm/reveal.js@5.2.1/dist/reveal.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/reveal.js@5.2.1/plugin/notes/notes.js"></script>
+<script src="${REVEAL_CDN}dist/reveal.js" integrity="${REVEAL_INTEGRITY["dist/reveal.js"]}" crossorigin="anonymous"></script>
+<script src="${REVEAL_CDN}plugin/notes/notes.js" integrity="${REVEAL_INTEGRITY["plugin/notes/notes.js"]}" crossorigin="anonymous"></script>
 <script>Reveal.initialize({width:1280,height:720,hash:true,slideNumber:'c/t',transition:'fade',plugins:[RevealNotes]});</script>
 </body></html>
 `;
 
+const HTML_ENTITIES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+const escapeHtml = (text = ""): string => text.replace(/[&<>"']/g, (char) => HTML_ENTITIES[char]!);
+
 function art(src: string, alt: string, scriptDir: string): string {
   if (src.startsWith("inline:")) {
-    const p = resolve(scriptDir, src.slice(7));
-    if (!existsSync(p)) throw new Error(`inline art not found: ${p}`);
-    return readFileSync(p, "utf8");
+    const path = src.slice(7);
+    const file = resolveDeckFile(scriptDir, path);
+    if (!file || !file.toLowerCase().endsWith(".svg")) throw new Error("inline art must be an SVG in the script directory");
+    // SVG in image mode retains its drawing while scripts and event handlers are disabled.
+    src = `data:image/svg+xml;base64,${readFileSync(file).toString("base64")}`;
   }
-  return `<img src="${src}" alt="${alt}">`;
+  return `<img src="${escapeHtml(src)}" alt="${escapeHtml(alt)}">`;
 }
 
 export function render(s: Slide, scriptDir = "."): string {
-  const notes = `      <aside class="notes">\n${s.read.map(r => `        <p style="margin:0 0 1em">${r}</p>`).join("\n")}\n      </aside>`;
-  const band = `      <h3>${s.f.TITLE ?? ""}</h3>\n      <p class="sub">${s.f.SUB ?? ""}</p>`;
-  const list = (xs: string[], pad = "        ") => `${pad}<ul>\n${xs.map(x => `${pad}  <li>${x}</li>`).join("\n")}\n${pad}</ul>`;
+  const title = escapeHtml(s.f.TITLE), sub = escapeHtml(s.f.SUB), cite = escapeHtml(s.f.CITE);
+  const notes = `      <aside class="notes">\n${s.read.map(r => `        <p style="margin:0 0 1em">${escapeHtml(r)}</p>`).join("\n")}\n      </aside>`;
+  const band = `      <h3>${title}</h3>\n      <p class="sub">${sub}</p>`;
+  const list = (xs: string[], pad = "        ") => `${pad}<ul>\n${xs.map(x => `${pad}  <li>${escapeHtml(x)}</li>`).join("\n")}\n${pad}</ul>`;
   const wrap = (cls: string, inner: string) => `    <section class="${cls}">\n${inner}\n${notes}\n    </section>`;
   switch (s.f.TYPE) {
     case "title":
-      return wrap("slide-title", `      <div class="panel">\n        <h1>${s.f.TITLE ?? ""}</h1>\n        <p class="subtitle">${s.f.SUB ?? ""}</p>\n        <p class="byline">${s.f.BYLINE ?? ""}</p>\n      </div>`);
+      return wrap("slide-title", `      <div class="panel">\n        <h1>${title}</h1>\n        <p class="subtitle">${sub}</p>\n        <p class="byline">${escapeHtml(s.f.BYLINE)}</p>\n      </div>`);
     case "statement":
-      return wrap("slide-statement", `      <div class="v">\n        <hr class="rule">\n        <h2>${s.f.TITLE ?? ""}</h2>\n        <p class="followup">${s.f.SUB ?? ""}</p>\n      </div>`);
+      return wrap("slide-statement", `      <div class="v">\n        <hr class="rule">\n        <h2>${title}</h2>\n        <p class="followup">${sub}</p>\n      </div>`);
     case "section":
-      return wrap("slide-section", `      <div class="v">\n        <p class="section-number">${s.f.SUB ?? ""}</p>\n        <h2>${s.f.TITLE ?? ""}</h2>\n      </div>`);
+      return wrap("slide-section", `      <div class="v">\n        <p class="section-number">${sub}</p>\n        <h2>${title}</h2>\n      </div>`);
     case "bullets":
       return wrap("slide-bullets slide-banded", `${band}\n      <div class="v">\n${list(s.bullets)}\n      </div>`);
     case "two-col": {
       const [lh, ...lb] = s.L; const [rh, ...rb] = s.R;
-      return wrap("slide-two slide-banded", `${band}\n      <div class="v"><div class="cols">\n        <div class="col"><h4>${lh ?? ""}</h4>\n${list(lb, "          ")}</div>\n        <div class="col"><h4>${rh ?? ""}</h4>\n${list(rb, "          ")}</div>\n      </div></div>`);
+      return wrap("slide-two slide-banded", `${band}\n      <div class="v"><div class="cols">\n        <div class="col"><h4>${escapeHtml(lh)}</h4>\n${list(lb, "          ")}</div>\n        <div class="col"><h4>${escapeHtml(rh)}</h4>\n${list(rb, "          ")}</div>\n      </div></div>`);
     }
     case "art":
     case "video": {
       const media = s.f.TYPE === "video"
-        ? `<video src="${s.f.VIDEO}" data-autoplay muted loop playsinline></video>`
+        ? `<video src="${escapeHtml(s.f.VIDEO)}" data-autoplay muted loop playsinline></video>`
         : art(s.f.IMG, s.name, scriptDir);
       const text = s.bullets.length ? `        <div class="text">\n${list(s.bullets, "          ")}\n        </div>\n` : "";
-      const source = s.f.CITE ? `\n      <cite class="source">${s.f.CITE}</cite>` : "";
+      const source = cite ? `\n      <cite class="source">${cite}</cite>` : "";
       return wrap("slide-art slide-banded", `${band}\n      <div class="v"><div class="split">\n${text}        <div class="art">${media}</div>\n      </div></div>${source}`);
     }
     case "quote":
-      return wrap("slide-quote slide-banded", `${band}\n      <div class="v">\n        <blockquote><p>${s.bullets[0] ?? s.f.SUB ?? ""}</p><cite>${s.f.CITE ?? ""}</cite></blockquote>\n      </div>`);
+      return wrap("slide-quote slide-banded", `${band}\n      <div class="v">\n        <blockquote><p>${escapeHtml(s.bullets[0] ?? s.f.SUB)}</p><cite>${cite}</cite></blockquote>\n      </div>`);
     case "close":
-      return wrap("slide-close", `      <div class="v">\n        <hr class="rule">\n        <h2>${s.f.TITLE ?? ""}</h2>\n        <p class="contact">${s.f.CONTACT ?? ""}</p>\n      </div>`);
+      return wrap("slide-close", `      <div class="v">\n        <hr class="rule">\n        <h2>${title}</h2>\n        <p class="contact">${escapeHtml(s.f.CONTACT)}</p>\n      </div>`);
   }
   throw new Error(`unknown TYPE on slide ${s.n}`);
 }
@@ -161,10 +199,10 @@ function writeDeck(slides: Slide[], deckDir: string, template: string | undefine
   const html = readFileSync(deckPath, "utf8");
   if (!/<!-- SLIDES:START -->[\s\S]*<!-- SLIDES:END -->/.test(html))
     throw new Error(`${deckPath} has no <!-- SLIDES:START --> / <!-- SLIDES:END --> markers`);
-  const body = slides.map(s => `    <!-- ${s.n} · ${s.f.TYPE} — ${s.name} -->\n${render(s, scriptDir)}`).join("\n\n");
+  const body = slides.map(s => `    <!-- ${s.n} · ${s.f.TYPE} — ${escapeHtml(s.name)} -->\n${render(s, scriptDir)}`).join("\n\n");
   const next = html.replace(/<!-- SLIDES:START -->[\s\S]*<!-- SLIDES:END -->/, () => `<!-- SLIDES:START -->\n\n${body}\n\n<!-- SLIDES:END -->`);
   const tmp = `${deckPath}.tmp`;
-  writeFileSync(tmp, next);
+  writeFileSync(tmp, pinRevealAssets(next));
   renameSync(tmp, deckPath);
 }
 
@@ -178,6 +216,18 @@ function report(slides: Slide[], problems: Problem[]) {
 export function within(root: string, file: string): boolean {
   const rel = relative(root, file);
   return rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
+}
+
+/** Resolve an existing regular file within the root, including filesystem link resolution. */
+export function resolveDeckFile(root: string, path: string): string | null {
+  const candidate = resolve(root, path);
+  if (!within(root, candidate)) return null;
+  try {
+    const file = realpathSync(candidate);
+    return within(realpathSync(root), file) && statSync(file).isFile() ? file : null;
+  } catch {
+    return null;
+  }
 }
 
 function selfTest(): number {
@@ -227,11 +277,16 @@ if (import.meta.main) {
   if (has("serve")) {
     const root = resolve(flag("deck") ?? ".");
     const port = Number(flag("port") ?? 7350);
-    Bun.serve({ port, hostname: "127.0.0.1", fetch(req) {
-      const p = decodeURIComponent(new URL(req.url).pathname);
-      const file = resolve(root, "." + (p === "/" ? "/deck.html" : p));
-      if (!within(root, file)) return new Response("forbidden", { status: 403 });
-      return existsSync(file) ? new Response(Bun.file(file)) : new Response("not found", { status: 404 });
+    Bun.serve({ port, hostname: "127.0.0.1", fetch(req, server) {
+      const host = req.headers.get("host")?.toLowerCase();
+      if (host !== `127.0.0.1:${server.port}` && host !== `localhost:${server.port}`) {
+        return new Response("forbidden", { status: 403 });
+      }
+      let path: string;
+      try { path = decodeURIComponent(new URL(req.url).pathname); }
+      catch { return new Response("bad path", { status: 400 }); }
+      const file = resolveDeckFile(root, path === "/" ? "deck.html" : `.${path}`);
+      return file ? new Response(Bun.file(file)) : new Response("not found", { status: 404 });
     } });
     console.log(`serving ${root} at http://127.0.0.1:${port}/  (F fullscreen · S speaker view)`);
   } else {

@@ -41,7 +41,7 @@ A square, transparent-background charcoal gestural sketch for a sales narrative 
 ART_DIR=<working dir outside Downloads>   # e.g. scratchpad/art/<slug>; SKILL.md § Output staging
 bun run ~/.claude/skills/Art/Tools/Generate.ts \
   --intent=SalesVisual \
-  --model nano-banana-pro \
+  --model nano-banana \
   --prompt "[YOUR PROMPT]" \
   --size 2K \
   --aspect-ratio 1:1 \

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.11
+ * @version 1.0.3.13
  * MutationTier — four-tier autonomic-mutation boundary classifier.
  *
  * LifeOS autonomic memory subsystem, F8.
@@ -81,7 +81,7 @@ const SANCTIONED_ROOTS = ["LIFEOS/USER", "LIFEOS/MEMORY"];
 /** System destinations no allowlist entry may ever resolve to, whatever link it travels through. */
 const PROTECTED_DESTINATIONS = [
   "hooks", "settings.json", "settings.local.json", "CLAUDE.md", ".env", "agents", "commands", "skills",
-  "Plugins", "LIFEOS/TOOLS", "LIFEOS/LIFEOS_SYSTEM_PROMPT.md",
+  "Plugins", "LIFEOS/TOOLS", "LIFEOS/CONSTITUTION.md",
 ];
 const within = (c: string, dir: string): boolean => c === dir || c.startsWith(dir + sep);
 
@@ -283,9 +283,9 @@ function smokeTest(): number {
       why: "CLAUDE.md is code-doctrine, untouchable",
     },
     {
-      path: pathResolve(CLAUDE_ROOT, "LIFEOS/LIFEOS_SYSTEM_PROMPT.md"),
+      path: pathResolve(CLAUDE_ROOT, "LIFEOS/CONSTITUTION.md"),
       expected: "D",
-      why: "LIFEOS_SYSTEM_PROMPT.md is constitutional, untouchable",
+      why: "CONSTITUTION.md is constitutional, untouchable",
     },
     {
       path: pathResolve(CLAUDE_ROOT, "LIFEOS/ALGORITHM/v6.9.0.md"),

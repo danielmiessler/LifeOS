@@ -1,6 +1,6 @@
 # RichFormat Setup
 
-RichFormat is a Claude Code function-hooks plugin. Its manifest (name `rich-format`, the `enabled` option, default on) lives in the marketplace file at the config root, `<configRoot>/.claude-plugin/marketplace.json`, not in this folder. When that file is present, install with `/plugin marketplace add <configRoot>` and `/plugin install rich-format@lifeos-local`, then run `/reload-plugins` in any open session. Without that marketplace file the plugin has no manifest, `options.enabled` is never set and the mod draws nothing, so check that `/plugin` lists `rich-format` as enabled.
+RichFormat is a Claude Code function-hooks plugin. The release writes its manifest (name `rich-format`, the `enabled` option, default on) to `.claude-plugin/plugin.json` in this folder, so Claude Code loads it from the skills folder with nothing to install. After a first install or an update, run `/reload-plugins` in any open session and check that `/plugin` lists `rich-format` as enabled. If you keep your mods in a folder marketplace instead, the manifest lives in that marketplace's entry rather than in this folder: install with `/plugin marketplace add <folder>` and `/plugin install rich-format@<marketplace>`, and disable the skills-folder copy so the mod does not load twice. With no manifest from either place the mod draws nothing.
 
 ## Terminal font
 

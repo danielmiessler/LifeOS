@@ -8,7 +8,7 @@ Operate the persistent risk register — add, list, update, review, close — vi
 - Every risk carries a `review_by` date and a `scope` naming whose data is at risk and who owns the mitigation; a product the business sells is the business's scope even when the operator built it.
 - Every open High or Critical row carries a `--telos-ref Rn` naming its parent life risk in TELOS, so a failure here reads one level up as that `Rn` going red (`References/Continuous.md` § Two tiers).
 - A review leaves each due risk checked (still valid? mitigated? accept?), its status updated and its `review_by` pushed forward, and surfaces any Critical/High with no owner or no mitigation.
-- An accepted risk stays visible in the register with `--status accepted` and a rationale in `--notes`.
+- An accepted risk stays visible in the register with `--status accepted` and a rationale in `--notes`, listed in the view's own `## Accepted` section, which is always present, empty or not.
 - The report names what changed (added/updated/closed IDs), the current Critical/High count from `stats`, and anything overdue that still needs a decision.
 
 ## Anti-criteria

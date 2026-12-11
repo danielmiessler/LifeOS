@@ -70,13 +70,25 @@ export interface WorkQueueDeps {
   captures: () => Promise<Capture[]>;
 }
 
-async function run(argv: string[]): Promise<string> {
-  const p = Bun.spawn(argv, { stdout: "pipe", stderr: "ignore", stdin: "ignore" });
-  const timer = setTimeout(() => p.kill(), 30_000);
-  const out = await new Response(p.stdout).text();
+/** The most of a source command's stderr a failure message quotes: the last line, cut. */
+const REASON_CHARS = 160;
+
+/**
+ * Run one source command and return its stdout. A command that exits non-zero, or runs past `timeoutMs`, is an expected
+ * outcome (the network is down, the service answered 5xx or hung), so it throws an ordinary Error naming the command and
+ * the last stderr line. The refresher files that as a failed job and the last good cache stays. An InvariantViolation
+ * here would fail the whole refresh run, which reads only caches and so has nothing wrong with it.
+ */
+export async function run(label: string, argv: string[], timeoutMs = 30_000): Promise<string> {
+  const p = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; p.kill(); }, timeoutMs);
+  const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
   clearTimeout(timer);
-  invariant((await p.exited) === 0, `${argv[1] ?? argv[0]} exited non-zero`);
-  return out;
+  const code = await p.exited;
+  if (code === 0) return out;
+  const last = err.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).at(-1)?.slice(0, REASON_CHARS);
+  throw new Error(timedOut ? `${label} timed out after ${timeoutMs / 1000}s` : `${label} exited ${code}${last ? `: ${last}` : ""}`);
 }
 
 /** The amber CLI is the one worker under the Workers dir that carries cli/amber.ts; the dir name is per-instance, so it is found, not spelled. */
@@ -106,11 +118,11 @@ export function liveDeps(root: string): WorkQueueDeps {
       const repo = loadWorkConfig().repo ?? "";
       // The Work system is optional: an install without a work repo is expected, not a broken state.
       if (repo === "") throw new NoWorkRepo();
-      return JSON.parse(await run([gh, "issue", "list", "--repo", repo, "--state", "open", "--limit", "1000", "--json", "number,title,createdAt,labels"])) as Issue[];
+      return JSON.parse(await run("gh issue list", [gh, "issue", "list", "--repo", repo, "--state", "open", "--limit", "1000", "--json", "number,title,createdAt,labels"])) as Issue[];
     },
     captures: async () => {
       if (!existsSync(amber)) return [];
-      const j = JSON.parse(await run([process.execPath, amber, "list", "--limit", "300", "--json"])) as { captures?: Capture[] } | Capture[];
+      const j = JSON.parse(await run("amber list", [process.execPath, amber, "list", "--limit", "300", "--json"])) as { captures?: Capture[] } | Capture[];
       return Array.isArray(j) ? j : j.captures ?? [];
     },
   };

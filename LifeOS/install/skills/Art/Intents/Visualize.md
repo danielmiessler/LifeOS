@@ -4,7 +4,7 @@
 
 **Contents:** Ideal State · Anti-criteria · Inputs · Tool contract · Output format · Examples · References
 
-One adaptive visualization image whose form (single-mode, hybrid composition or multi-panel infographic) is chosen from the content and generated with Nano Banana Pro. Inside Art this is the catch-all image when no specialized intent fits; a request that says "visualize" belongs to the Visualize skill, which may call this intent for its image.
+One adaptive visualization image whose form (single-mode, hybrid composition or multi-panel infographic) is chosen from the content and generated with Nano Banana. Inside Art this is the catch-all image when no specialized intent fits; a request that says "visualize" belongs to the Visualize skill, which may call this intent for its image.
 
 ## Ideal State
 
@@ -18,7 +18,7 @@ One adaptive visualization image whose form (single-mode, hybrid composition or 
 - The background is Light Cream #F5E6D3 unless the user explicitly requested white, and the title and subtitle are left-justified, never centered.
 - Color is strategic, not on every element: black for structure, Indigo #2B4C7E for critical insights, key data points and the title (10-20%), Green #3A7D44 for secondary data and supporting elements (5-10%), Charcoal #2D2D2D for all text, in flat colors with no gradients or shadows.
 - Any people in the image follow the figure treatment (SKILL.md Gotchas: `PREFERENCES.md` § Character design when set, else a varied cast whose appearance the prompt names), and the prompt says so.
-- The image was generated through Generate.ts with the model, size and aspect-ratio flags the request maps to (nano-banana-pro at 2K by default).
+- The image was generated through Generate.ts with the model, size and aspect-ratio flags the request maps to (nano-banana at 2K by default).
 
 ## Anti-criteria
 
@@ -54,10 +54,12 @@ Content of any shape where the best visual form is not obvious: often several di
 
 | User Says | Flag |
 |-----------|------|
-| (default), "best", "high quality" | `--model nano-banana-pro` (best quality + text rendering) |
-| "fast", "quick", "draft" | `--model nano-banana` (faster, slightly lower quality) |
+| (default) | `--model nano-banana` |
+| "best", "high quality", a label-dense image | `--thinking high` (slower, and the thinking is billed) |
+| "fast", "quick", "draft" | `--size 1K --thinking minimal` (seconds; upscale the winner with `--upscale`) |
+| labels that must stay editable text | `--svg` (a layered SVG beside its preview) |
 | "flux", "stylistic variety" | `--model flux` |
-| "draft", "preview" / (default), "standard" / "high res", "print", "large" | `--size 1K` / `--size 2K` / `--size 4K` (nano-banana-pro only). `flux` and `nano-banana` take the aspect ratio as `--size` instead (`--size 16:9`) and no resolution tier; `References/Models.md` lists the valid values per model, and the wrong form fails validation. |
+| "draft", "preview" / (default), "standard" / "high res", "print", "large" | `--size 1K` / `--size 2K` / `--size 4K` (`8K` on nano-banana only). `flux` takes the aspect ratio as `--size` instead (`--size 16:9`) and no resolution tier; `References/Models.md` lists the valid values per model, and the wrong form fails validation. |
 | "square", "social" | `--aspect-ratio 1:1` |
 | "wide", "slide", "presentation" | `--aspect-ratio 16:9` |
 | "portrait", "mobile" | `--aspect-ratio 9:16` |
@@ -215,7 +217,7 @@ ELEMENT SPECIFICATIONS:
 #### Prompt Template
 
 ```
-[VISUALIZATION TYPE] in editorial infographic style optimized for Nano Banana Pro.
+[VISUALIZATION TYPE] in editorial infographic style optimized for Nano Banana.
 
 OVERALL CONCEPT: "[What this visualization communicates]"
 
@@ -312,7 +314,7 @@ COLOR USAGE (Strategic, not overwhelming):
 - Charcoal (#2D2D2D): [All text labels and annotations]
 - Background: Light Cream #F5E6D3 (DEFAULT — white only if explicitly requested)
 
-CRITICAL REQUIREMENTS FOR NANO BANANA PRO:
+CRITICAL REQUIREMENTS FOR NANO BANANA:
 - Exceptional text rendering required (multiple labels, clean typography)
 - Data precision where needed (accurate chart rendering)
 - Hand-drawn editorial quality where appropriate

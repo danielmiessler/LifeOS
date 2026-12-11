@@ -10,6 +10,7 @@ Confirms the direction before a new project or a changed direction is built: the
 - Their answer is in the ISA's `## Articulation Log` as a `restate` block, verbatim, including a plain "yes", in the shape under Output format.
 - Any correction is in the ladder the same turn: L3, L2, and L1 are re-read together and still agree, criteria the correction implies are added or changed, and the corrected L3 and L2 are shown once more for a yes.
 - A correction that changes the destination (not just the wording) gets a `refined:` row in `## Decisions`.
+- On a project ISA in a repo that deploys through the code review, the principal's yes also ratifies the ladder: the restate ends with the `Ratify <sha8>` line `bun LIFEOS/TOOLS/Review.ts ratify <isa-path> ladder` prints, so the review reads the new direction as decided and never asks for a waiver on it (predeploy-review ISC-74). It is printed after the ladder is final, since a later edit to the ladder needs a new line.
 - After a correction, the drift check (`bun LIFEOS/TOOLS/IsaLadder.ts drift <isa-path>`) confirms the criteria still point where the corrected ladder does.
 
 ## Anti-criteria
@@ -30,7 +31,7 @@ Confirms the direction before a new project or a changed direction is built: the
 - **Whenever L3 changes structurally** (a `refined:` row in Decisions that changes the destination, not the wording).
 - **When the drift check returns `divergent`**, after the fix, so the principal sees the corrected direction.
 - **When the principal asks:** `Skill("ISA", "restate <isa-path>")`, "restate this", "what do you think I want?", "say it back to me".
-- Skip it on trivial task ISAs, where the one-line L3 already sits in the conversation, and when the principal says `proceed` or "just build it" (log a `Decisions` row naming the skip).
+- Skip it on trivial task ISAs, where the one-line L3 already sits in the conversation, and when the principal says `proceed` or "just build it" (log a dated `Decisions` row containing the words `restate skipped` and their words, e.g. `- 2026-11-03: restate skipped — <principal>: "just build it"`). On a project or system ISA created from 2026-11-03, ISAGate H12 blocks once work starts until a clean-yes restate or that exact row exists.
 
 ## Gotchas
 
@@ -53,6 +54,8 @@ Here's what I understand you want:
 - <L2 bullet 4>
 
 Is that right? Anything missing, wrong, or pointed the wrong way?
+
+<the Ratify line, on a project ISA that deploys through the code review>
 ```
 
 On a task ISA without L2, show L3 alone.

@@ -12,7 +12,7 @@
  *                     summary itself is not a read row and gets no outcome)
  * Research, prepare and background come only from the advocate's judgment (Advocate.ts), which
  * runs in shadow until {{PRINCIPAL_NAME}} promotes it (Q-7), so the floor never produces them.
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 import { invariant } from "../TOOLS/Invariant";
 import type { Decision } from "./Route";

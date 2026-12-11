@@ -1,13 +1,13 @@
 ---
 provenance: template
-version: 1.0.0
+version: 1.0.0.0
 ---
 
 # STATE — the short-form current-state journal
 
 Where your one-line state check-ins land ("M4", "S2 slept badly", "W" after a
 workout). Written by `LIFEOS/TOOLS/State.ts`, read by the statusline, Pulse
-(health board and affirmation streak), the interview skill, and Hermes.
+(health board and affirmation streak), and the interview skill.
 
 | File | What it is |
 |------|------------|

@@ -1105,6 +1105,12 @@ export class AuditPage {
     return this.eval<T>(`(${seek}__veAudit.${method}(${args.map((a) => JSON.stringify(a)).join(", ")}))`);
   }
 
+  /** The whole frame as PNG bytes, as painted now (Preview.ts writes these). */
+  async cdpPng(): Promise<Buffer> {
+    const res = await this.cdp.send("Page.captureScreenshot", { format: "png", clip: { x: 0, y: 0, width: FRAME.w, height: FRAME.h, scale: 1 }, captureBeyondViewport: false, fromSurface: true }, this.sessionId);
+    return Buffer.from(String(res.data), "base64");
+  }
+
   async screenshot(clip: Rect): Promise<Bitmap> {
     const c = { x: Math.max(0, Math.floor(clip.x0)), y: Math.max(0, Math.floor(clip.y0)) };
     const w = Math.min(FRAME.w, Math.ceil(clip.x1)) - c.x, h = Math.min(FRAME.h, Math.ceil(clip.y1)) - c.y;
@@ -1872,7 +1878,7 @@ export function checkGitFonts(repos: string[] = forbiddenRunRoots()): CheckRepor
 const AUDIT_SUFFIX = "--audit";
 
 /** Remove a directory this tool created, only inside `root` (symlinks dereferenced before the boundary check). */
-function removeOwned(dir: string, root: string, suffix: string): void {
+export function removeOwned(dir: string, root: string, suffix: string): void {
   if (!existsSync(dir)) return;
   const real = realpathSync(dir), realRoot = realpathSync(root);
   invariant(real.startsWith(realRoot + sep) && real.endsWith(suffix), `refusing to remove ${real}: not an audit directory under ${realRoot}`);
@@ -1885,7 +1891,7 @@ const clone = (src: string, dst: string) => copyFileSync(src, dst, fsc.COPYFILE_
  * Copy what staging reads (run.json, Script.json under the audit slug, the timeline and audio, Assets, Source) into a
  * temp run, so stageRun writes public/runs/<slug>--audit and never touches the stage a render of the real run may be reading.
  */
-function copyRunForAudit(runDir: string, script: Script): string {
+export function copyRunForAudit(runDir: string, script: Script): string {
   const tmp = mkdtempSync(join(tmpdir(), "ve-audit-run-"));
   const p = runPaths(runDir), q = runPaths(tmp);
   const slug = `${script.slug}${AUDIT_SUFFIX}`;
@@ -1906,7 +1912,7 @@ function copyRunForAudit(runDir: string, script: Script): string {
 }
 
 /** Stage and compose a run dir through the skill's own functions; returns the project entry and a cleanup. */
-async function composeForAudit(runDir: string): Promise<{ entry: string; cleanup: () => void }> {
+export async function composeForAudit(runDir: string): Promise<{ entry: string; cleanup: () => void }> {
   const slug = readJson<Script>(runPaths(runDir).script).slug;
   invariant(slug.endsWith(AUDIT_SUFFIX) || slug === TYPES_SLUG, `refusing to stage ${slug}: the audit stages only its own copies (…${AUDIT_SUFFIX}, ${TYPES_SLUG})`);
   const runsDir = join(publicDir(), "runs");
@@ -1955,6 +1961,13 @@ export function synthesizeTypesRun(dir: string, types: string[]): void {
     screenshot: { type: "screenshot", url: "https://example.com/screenshot" },
     scroll: { type: "scroll", url: "https://example.com/scroll" },
     zoom: { type: "zoom", url: "https://example.com/zoom", selector: "main" },
+    tree: { type: "tree", items: [{ name: "recipes", depth: 0, dir: true }, { name: "SKILL.md", depth: 1, key: true, note: "required" }, { name: "references", depth: 1, dir: true }] },
+    editor: { type: "editor", file: "SKILL.md", lines: ["---", "name: recipes", "description: Plans the week of meals.", "---", "", "# Recipes"] },
+    terminal: { type: "terminal", title: "A fresh chat", turns: [{ from: "you", lines: ["plan dinners for the week"] }, { from: "skill", lines: ["using skill: recipes"] }, { from: "ai", lines: ["Here is a plan for seven dinners."] }], skills: { names: ["recipes", "budget"], lit: 0 } },
+    stack: { type: "stack", skills: ["recipes", "budget", "travel", "notes"], lit: 1, tag: "names only at startup", stages: [{ caption: "At startup" }, { caption: "When it matches", panel: "full instructions" }] },
+    sort: { type: "sort", note: { title: "Notes", items: ["buy flour", "who books the venue"] }, summary: { title: "Summary", sections: [{ label: "Action items", items: [{ from: 0, text: "buy flour" }] }, { label: "Open questions", items: [{ from: 1, text: "venue has no owner", flag: true }] }] } },
+    fanout: { type: "fanout", banner: "One folder", center: "recipes", targets: [{ label: "The app" }, { label: "The terminal" }] },
+    grow: { type: "grow", file: "SKILL.md", lines: ["# Recipes", "- Plan seven dinners"], adds: [{ text: "- No nuts" }, { text: "- Shop on Sunday" }], models: [{ label: "Model A" }, { label: "Model B" }] },
   };
   // It opens and closes on the page: the closing read beat covers the end-screen window, so every insert starts before it.
   const order = ["read", ...types.filter((t) => t !== "read"), "read"];

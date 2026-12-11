@@ -15,7 +15,7 @@
 
 import Handlebars from 'handlebars';
 import { parse as parseYaml } from 'yaml';
-import { readFileSync, writeFileSync, existsSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
 import { resolve, dirname, basename } from 'path';
 import { parseArgs } from 'util';
 
@@ -54,7 +54,11 @@ Handlebars.registerHelper('join', (arr: string[], separator: string) => {
 });
 
 // Check if value equals another
-Handlebars.registerHelper('eq', (a: unknown, b: unknown) => a === b);
+// public issue #2974, @IvanLeontev-stack: works inline, {{#if (eq a b)}}, and as a block, {{#eq a b}}...{{else}}...{{/eq}}.
+Handlebars.registerHelper('eq', function (this: unknown, a: unknown, b: unknown, options?: Handlebars.HelperOptions) {
+  if (typeof options?.fn === 'function') return a === b ? options.fn(this) : options.inverse(this);
+  return a === b;
+});
 
 // Check if value is greater than
 Handlebars.registerHelper('gt', (a: number, b: number) => a > b);
@@ -236,6 +240,7 @@ export function renderTemplate(first: RenderOptions | string, second?: Record<st
 
   if (options.outputPath) {
     const outputFullPath = resolveTemplatePath(options.outputPath);
+    mkdirSync(dirname(outputFullPath), { recursive: true });
     writeFileSync(outputFullPath, rendered);
     console.log(`✓ Rendered to: ${outputFullPath}`);
   }

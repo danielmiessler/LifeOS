@@ -56,6 +56,8 @@ export interface Question {
    *  feed on its own output. The question still
    *  ticks and still shows on the Socrates board; it just never becomes an entry. */
   route?: "achilles" | "none";
+  /** How a failure reads on the phone (Alert.ts): the check's name and a template over {instance}, {value}, {value:days}. */
+  alert?: { name: string; says?: string };
 }
 
 const SECRET_SHAPES =

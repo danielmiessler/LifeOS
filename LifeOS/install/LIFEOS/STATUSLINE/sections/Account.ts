@@ -14,7 +14,8 @@ export function renderAccount(state: State): string {
   if (state.geometry.phone) return "";
   const pay = payment(state);
   const home = state.env.HOME || homedir();
-  const email = string(object(object(readJson(join(home, ".claude.json"))).oauthAccount).emailAddress);
+  // A SubRouter slot session's identity lives in its own config home (CLAUDE_CONFIG_DIR), not ~/.claude.json.
+  const email = string(object(object(readJson(join(state.env.CLAUDE_CONFIG_DIR || home, ".claude.json"))).oauthAccount).emailAddress);
   const codex = codexView(state);
   // Obfuscation (OBS running, or `ob`) keeps both addresses off the screen.
   const hidden = obfuscation({ env: state.env, now: state.nowMs }).on;

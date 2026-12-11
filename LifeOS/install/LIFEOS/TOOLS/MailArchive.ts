@@ -1,10 +1,9 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0
+ * @version 1.0.0.2
  */
 // Sweep one or more mailboxes for a topic, archive every attachment durably, and
-// extract text so the result is searchable. Built for the house-document archive
-// but topic-agnostic: the queries come from a config file, nothing is hardcoded.
+// extract text so the result is searchable. The config supplies the search queries.
 //
 //   MailArchive.ts sweep   --config <path>   # query -> message metadata -> manifest
 //   MailArchive.ts fetch   --config <path>   # download attachments named in the manifest
@@ -20,9 +19,10 @@
 // Attachments dedupe by sha256; the manifest records every message that carried a copy.
 
 import { spawnSync } from "node:child_process";
-import { mkdirSync, existsSync, readFileSync, writeFileSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { createHash } from "node:crypto";
+import { closeSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { withKernelLock } from "./lib/LedgerCore";
 
 const GMAIL = join(import.meta.dir, "gmail.ts");
 
@@ -37,6 +37,7 @@ type Config = {
   maxPerQuery?: number;
   skipSenders?: string[];
 };
+type Archive = Config & { root: string; owner: number };
 
 function readConfig(path: string): Config {
   const cfg = JSON.parse(readFileSync(path, "utf8")) as Config;
@@ -46,45 +47,107 @@ function readConfig(path: string): Config {
   return cfg;
 }
 
-function manifestPath(cfg: Config) { return join(cfg.store, "manifest.json"); }
+function openArchive(cfg: Config, create: boolean): Archive {
+  const owner = process.getuid?.();
+  if (owner === undefined) throw new Error("archive requires POSIX filesystem permissions");
+  const store = resolve(cfg.store);
+  if (create) mkdirSync(store, { recursive: true, mode: 0o700 });
+  const st = lstatSync(store, { throwIfNoEntry: false });
+  if (!st && !create) return { ...cfg, store, root: store, owner };
+  if (!st?.isDirectory() || st.uid !== owner || (st.mode & 0o077) !== 0) {
+    throw new Error("archive root must be an owner-only directory");
+  }
+  return { ...cfg, store, root: realpathSync(store), owner };
+}
 
-function loadManifest(cfg: Config): Manifest {
-  const p = manifestPath(cfg);
-  if (existsSync(p)) return JSON.parse(readFileSync(p, "utf8")) as Manifest;
+function within(path: string): boolean {
+  return path !== "" && path !== ".." && !path.startsWith(".." + sep) && !isAbsolute(path);
+}
+
+// Accept paths stored by older manifests under the configured name of the root.
+// Walk the physical path without following links, including the final component.
+function archivePath(cfg: Archive, path: string, kind: "file" | "directory" = "file"): string {
+  if (path.split(/[\\/]/).includes("..")) throw new Error("archive path contains a parent step");
+  let rel = relative(cfg.root, resolve(path));
+  if (!within(rel)) rel = relative(cfg.store, resolve(path));
+  if (!within(rel)) throw new Error("path is outside the archive root");
+  const parts = rel.split(sep);
+  let current = cfg.root;
+  for (const [i, part] of parts.entries()) {
+    current = join(current, part);
+    const st = lstatSync(current, { throwIfNoEntry: false });
+    if (!st) continue;
+    const file = i === parts.length - 1 && kind === "file";
+    if (st.uid !== cfg.owner || (file ? !st.isFile() || st.nlink !== 1 : !st.isDirectory()) || realpathSync(current) !== current) {
+      throw new Error("archive path must be owned and must not contain links");
+    }
+  }
+  return current;
+}
+
+function syncDirectory(path: string) {
+  const fd = openSync(path, "r");
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+function writePrivate(cfg: Archive, path: string, data: string | Uint8Array) {
+  const dest = archivePath(cfg, path);
+  const temp = join(dirname(dest), ".write-" + randomUUID());
+  const fd = openSync(temp, "wx", 0o600);
+  try {
+    try {
+      writeFileSync(fd, data);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, dest);
+    syncDirectory(dirname(dest));
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
+function loadManifest(cfg: Archive): Manifest {
+  const p = archivePath(cfg, join(cfg.root, "manifest.json"));
+  if (lstatSync(p, { throwIfNoEntry: false })) return JSON.parse(readFileSync(p, "utf8")) as Manifest;
   return { generated: new Date().toISOString(), store: cfg.store, messages: {}, blobs: {} };
 }
 
-function saveManifest(cfg: Config, m: Manifest) {
+function saveManifest(cfg: Archive, m: Manifest) {
   m.generated = new Date().toISOString();
-  mkdirSync(cfg.store, { recursive: true });
-  writeFileSync(manifestPath(cfg), JSON.stringify(m, null, 2));
+  writePrivate(cfg, join(cfg.root, "manifest.json"), JSON.stringify(m, null, 2));
 }
 
 // gmail.ts is the one mailbox path in LifeOS; never reimplement the API client here.
 function gmail(account: string | null, args: string[], timeoutMs = 120_000) {
   const argv = account ? ["--account", account, ...args] : args;
   const r = spawnSync("bun", [GMAIL, ...argv], { encoding: "utf8", timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 });
-  if (r.status !== 0) return { ok: false as const, out: (r.stderr || r.stdout || "").slice(0, 400) };
+  if (r.status !== 0) return { ok: false as const };
   return { ok: true as const, out: r.stdout ?? "" };
 }
 
-function sweep(cfg: Config) {
+function sweep(cfg: Archive) {
   const man = loadManifest(cfg);
   const max = cfg.maxPerQuery ?? 500;
   const skip = (cfg.skipSenders ?? []).map(s => s.toLowerCase());
-  let added = 0, seen = 0;
+  let added = 0, seen = 0, failedQueries = 0, failedMessages = 0;
 
   for (const account of cfg.accounts) {
     const label = account ?? "default";
     for (const q of cfg.queries) {
       const r = gmail(account, ["list", q, String(max)], 300_000);
-      if (!r.ok) { console.error(`  ! ${label} | ${q} -> ${r.out}`); continue; }
+      if (!r.ok) {
+        failedQueries++;
+        console.error(`  ! ${label} | ${q} -> query failed`);
+        continue;
+      }
       let n = 0;
       for (const line of r.out.split("\n")) {
         if (!line.trim()) continue;
         let m: any;
-        try { m = JSON.parse(line); } catch { continue; }
-        if (!m?.id) continue;
+        try { m = JSON.parse(line); } catch { failedMessages++; continue; }
+        if (!m || typeof m.id !== "string" || !m.id || "error" in m) { failedMessages++; continue; }
         seen++; n++;
         const from = (m.from ?? "").toLowerCase();
         if (skip.some(s => from.includes(s))) continue;
@@ -103,71 +166,96 @@ function sweep(cfg: Config) {
     }
   }
   saveManifest(cfg, man);
-  console.log(`sweep: ${seen} rows, ${added} new messages, ${Object.keys(man.messages).length} total`);
+  console.log(`sweep: ${seen} rows, ${added} new messages, ${Object.keys(man.messages).length} total, ${failedQueries} failed queries, ${failedMessages} failed messages`);
+  if (failedQueries || failedMessages) process.exitCode = 1;
 }
 
-// Attachments are fetched per message into raw/<account>/<id>/ and deduped by content
+// Attachments are fetched into a private temporary directory and deduped by content
 // hash, so the same disclosure PDF forwarded five times costs one copy on disk.
-function fetchAttachments(cfg: Config) {
+function fetchAttachments(cfg: Archive) {
   const man = loadManifest(cfg);
   const keys = Object.keys(man.messages).filter(k => man.messages[k].attachments.length === 0);
+  const blobs = archivePath(cfg, join(cfg.root, "blobs"), "directory");
+  mkdirSync(blobs, { recursive: true, mode: 0o700 });
+  syncDirectory(cfg.root);
   let done = 0, files = 0, dupes = 0, failed = 0;
 
   for (const key of keys) {
     const rec = man.messages[key];
-    const outdir = join(cfg.store, "raw", rec.account, rec.id);
-    mkdirSync(outdir, { recursive: true });
-    const r = gmail(rec.account === "default" ? null : rec.account, ["attach", rec.id, outdir], 180_000);
-    done++;
-    if (!r.ok) { failed++; continue; }
-    let names: string[] = [];
-    try { names = readdirSync(outdir); } catch { names = []; }
-    for (const name of names) {
-      const p = join(outdir, name);
-      let st; try { st = statSync(p); } catch { continue; }
-      if (!st.isFile() || st.size === 0) continue;
-      const buf = readFileSync(p);
-      const sha = createHash("sha256").update(buf).digest("hex");
-      if (man.blobs[sha] && man.blobs[sha] !== p) dupes++;
-      else man.blobs[sha] = p;
-      rec.attachments.push({ filename: name, path: p, bytes: st.size, sha256: sha });
-      files++;
+    if (!/^[A-Za-z0-9_][A-Za-z0-9_.@+-]*$/.test(rec.account) || !/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(rec.id)) {
+      throw new Error("invalid archive account or message ID");
     }
-    if (done % 25 === 0) { saveManifest(cfg, man); console.log(`  ...${done}/${keys.length} messages, ${files} files`); }
+    const outdir = mkdtempSync(join(cfg.root, ".download-"));
+    done++;
+    let cleanup = true;
+    try {
+      const r = gmail(rec.account === "default" ? null : rec.account, ["attach", rec.id, outdir], 180_000);
+      if (!r.ok) { failed++; continue; }
+      const attachments: Attachment[] = [];
+      for (const name of readdirSync(outdir)) {
+        const buf = readFileSync(archivePath(cfg, join(outdir, name)));
+        const sha = createHash("sha256").update(buf).digest("hex");
+        const path = archivePath(cfg, man.blobs[sha] ?? join(blobs, sha));
+        if (lstatSync(path, { throwIfNoEntry: false })) {
+          const actual = createHash("sha256").update(readFileSync(path)).digest("hex");
+          if (actual !== sha) throw new Error("stored attachment hash does not match the download");
+          dupes++;
+        } else {
+          writePrivate(cfg, path, buf);
+        }
+        man.blobs[sha] = path;
+        attachments.push({ filename: name, path, bytes: buf.length, sha256: sha });
+      }
+      rec.attachments = attachments;
+      if (attachments.length) {
+        cleanup = false;
+        saveManifest(cfg, man);
+        cleanup = true;
+      }
+      files += attachments.length;
+    } finally {
+      if (cleanup) rmSync(outdir, { recursive: true, force: true });
+    }
+    if (done % 25 === 0) console.log(`  ...${done}/${keys.length} messages, ${files} files`);
   }
-  saveManifest(cfg, man);
+  if (files === 0) saveManifest(cfg, man);
   console.log(`fetch: ${done} messages, ${files} files, ${dupes} duplicate blobs, ${failed} failures`);
+  if (failed) process.exitCode = 1;
 }
 
 // A PDF that yields almost no text is a scan. Flag it rather than guessing at OCR here;
 // the OCR pass is a separate, slower job.
 const TEXT_MIN = 200;
 
-function extract(cfg: Config) {
+function extract(cfg: Archive) {
   const man = loadManifest(cfg);
   let converted = 0, scans = 0, skipped = 0;
   for (const key of Object.keys(man.messages)) {
     for (const a of man.messages[key].attachments) {
-      if (a.textPath && existsSync(a.textPath)) { skipped++; continue; }
+      const input = archivePath(cfg, a.path);
+      if (a.textPath && lstatSync(archivePath(cfg, a.textPath), { throwIfNoEntry: false })) { skipped++; continue; }
       const lower = a.filename.toLowerCase();
-      const txt = `${a.path}.txt`;
+      // A shared blob can be named with different extensions by different senders.
+      const format = extname(lower);
+      const txt = `${input}${extname(input).toLowerCase() === format ? "" : format}.txt`;
       if (lower.endsWith(".pdf")) {
-        spawnSync("pdftotext", ["-layout", a.path, txt], { timeout: 120_000 });
-        if (existsSync(txt)) {
-          const body = readFileSync(txt, "utf8").replace(/DocuSign Envelope ID:[^\n]*/g, "").trim();
+        const r = spawnSync("pdftotext", ["-layout", input, "-"], { encoding: "utf8", timeout: 120_000, maxBuffer: 64 * 1024 * 1024 });
+        if (r.status === 0) {
+          writePrivate(cfg, txt, r.stdout);
+          const body = r.stdout.replace(/DocuSign Envelope ID:[^\n]*/g, "").trim();
           a.textPath = txt;
           if (body.length < TEXT_MIN) { a.needsOcr = true; scans++; } else converted++;
         }
       } else if (lower.endsWith(".docx") || lower.endsWith(".xlsx") || lower.endsWith(".pptx")) {
         const inner = lower.endsWith(".docx") ? "word/document.xml"
           : lower.endsWith(".xlsx") ? "xl/sharedStrings.xml" : "ppt/slides/slide1.xml";
-        const r = spawnSync("unzip", ["-p", a.path, inner], { encoding: "utf8", timeout: 60_000, maxBuffer: 64 * 1024 * 1024 });
+        const r = spawnSync("unzip", ["-p", input, inner], { encoding: "utf8", timeout: 60_000, maxBuffer: 64 * 1024 * 1024 });
         if (r.status === 0 && r.stdout) {
           const body = r.stdout.replace(/<\/(t|a:t)>/g, "\n").replace(/<[^>]*>/g, "").replace(/\n{2,}/g, "\n");
-          writeFileSync(txt, body); a.textPath = txt; converted++;
+          writePrivate(cfg, txt, body); a.textPath = txt; converted++;
         }
       } else if (lower.endsWith(".txt") || lower.endsWith(".csv") || lower.endsWith(".ics")) {
-        a.textPath = a.path; converted++;
+        a.textPath = input; converted++;
       }
     }
   }
@@ -175,7 +263,7 @@ function extract(cfg: Config) {
   console.log(`extract: ${converted} converted, ${scans} need OCR, ${skipped} already done`);
 }
 
-function index(cfg: Config) {
+function index(cfg: Archive) {
   const man = loadManifest(cfg);
   const rows = Object.values(man.messages)
     .filter(m => m.attachments.length > 0)
@@ -190,12 +278,12 @@ function index(cfg: Config) {
     const d = (Date.parse(m.date) ? new Date(m.date).toISOString().slice(0, 10) : m.date).slice(0, 10);
     lines.push(`| ${d} | ${m.from.replace(/\|/g, "/").slice(0, 44)} | ${m.subject.replace(/\|/g, "/").slice(0, 70)} | ${files} |`);
   }
-  const p = join(cfg.store, "INDEX.md");
-  writeFileSync(p, lines.join("\n") + "\n");
+  const p = join(cfg.root, "INDEX.md");
+  writePrivate(cfg, p, lines.join("\n") + "\n");
   console.log(`index: ${p} (${rows.length} rows)`);
 }
 
-function status(cfg: Config) {
+function status(cfg: Archive) {
   const man = loadManifest(cfg);
   const msgs = Object.values(man.messages);
   const atts = msgs.flatMap(m => m.attachments);
@@ -215,10 +303,14 @@ function status(cfg: Config) {
 const [cmd] = process.argv.slice(2);
 const ci = process.argv.indexOf("--config");
 if (ci === -1) { console.error("usage: MailArchive.ts sweep|fetch|extract|index|status --config <path>"); process.exit(2); }
-const cfg = readConfig(process.argv[ci + 1]);
-if (cmd === "sweep") sweep(cfg);
-else if (cmd === "fetch") fetchAttachments(cfg);
-else if (cmd === "extract") extract(cfg);
-else if (cmd === "index") index(cfg);
-else if (cmd === "status") status(cfg);
-else { console.error(`unknown command: ${cmd}`); process.exit(2); }
+const commands = new Map([["sweep", sweep], ["fetch", fetchAttachments], ["extract", extract], ["index", index], ["status", status]]);
+const action = commands.get(cmd);
+if (!action) { console.error(`unknown command: ${cmd}`); process.exit(2); }
+// Gmail creates its downloads itself. Its new files inherit this mask.
+process.umask(process.umask() | 0o077);
+const cfg = openArchive(readConfig(process.argv[ci + 1]), cmd !== "status");
+if (cmd === "status") action(cfg);
+else {
+  const result = withKernelLock(archivePath(cfg, join(cfg.root, ".archive.lock")), () => action(cfg));
+  if (!result.ok) throw new Error(result.message);
+}

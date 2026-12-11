@@ -1,8 +1,8 @@
 /**
  * ProofKinds — the one answer to "what kind is this file, and can Proof measure it?".
  *
- * Proof (skills/Assay/Tools/Proof.ts) re-exports kindFromPath from here; the hand-off gate (hooks/ProofGate.hook.ts, maintainer-side, not shipped) (maintainer-side; not in the public release)
- * and the output recorder (hooks/OutputRecord.hook.ts, maintainer-side, not shipped) import from here. There is no second extension list anywhere. (maintainer-side; not in the public release)
+ * Proof (skills/Assay/Tools/Proof.ts) re-exports kindFromPath from here; the output recorder
+ * (hooks/OutputRecord.hook.ts, maintainer-side, not shipped) imports from here. There is no second extension list anywhere. (maintainer-side; not in the public release)
  *
  * Two questions, two tables:
  *   - KIND_EXTS: which extensions belong to which ProofKind. Proof's kindFromPath reads it.
@@ -25,7 +25,7 @@
  * Unknown types (2026-09-30): any regular file outside every list above is kind "other" (outputKind, outputKindByName). It is
  * recorded in the output ledger and has no Proof method; the kind only chooses how a file is proofed, never whether it is an output.
  *
- * @version 1.1.0
+ * @version 1.0.1.0
  */
 import { statSync } from "node:fs";
 import { extname } from "node:path";

@@ -2,12 +2,12 @@
 metadata:
   short-description: "Back up, restore, and sync shell, editor, and terminal dotfiles with a private repository, with secret scanning before pushes."
 name: Dotfiles
-version: 1.1.26
+version: 1.0.2.3
 evals:
   manual:
     reason: "GitHub's real visibility answer and a restore onto a live home directory need the real private repository and machine; exercising them as a test could overwrite live state."
     falsifier: "The requested file differs after restore, the remote privacy or secret scan fails, or the sync changes an unselected configuration file."
-description: "Manage ~/.zshrc and a chosen set of ~/.config/ directories (you name them in Config.md) against a private GitHub dotfiles repo. Intents: Push (verify private remote, scan secrets), Pull (clone/diff), Sync, Restore (timestamped backup), Status, Backup (local timestamped copy). Security scan blocks .env, secrets, tokens before push. NEVER commits to public repos. USE WHEN dotfiles, push/pull/sync dotfiles, zshrc, restore config, backup config, new machine setup. NOT FOR app configs unrelated to shell/editor/terminal."
+description: "Manage ~/.zshrc and a chosen set of ~/.config/ directories (you name them in Config.md) against a private GitHub dotfiles repo. Intents: Push (verify private remote, scan secrets), Pull (clone/diff), Sync, Restore (timestamped backup), Status, Backup (local timestamped copy). Security scan blocks .env, secrets, tokens before push. NEVER commits to public repos. USE WHEN dotfiles, push/pull/sync dotfiles, zshrc, restore config, backup config, new machine setup. NOT FOR app configs unrelated to shell/editor/terminal, or provisioning a whole new Mac in one command (a separate provisioning tool)."
 ---
 
 # System Dotfiles Management Skill
@@ -86,13 +86,13 @@ done
 
 ### Backup copy — Backup, and Restore before it overwrites
 
-Sets `$timestamp` and `$backup_dir`, copies `~/.zshrc` and the `DOTFILES_CONFIG_DIRS` directories, and leaves secret files out. It sets `$backup_ok` to `1` only when every copy succeeded; Restore overwrites nothing unless `$backup_ok` is `1`.
+Sets `$timestamp` and a fresh `$backup_dir` that no earlier backup uses (two backups in the same second each get their own), copies `~/.zshrc` and the `DOTFILES_CONFIG_DIRS` directories, and leaves secret files out. It sets `$backup_ok` to `1` only when every copy succeeded; Restore overwrites nothing unless `$backup_ok` is `1`.
 
 ```bash
 timestamp=$(date +%Y%m%d_%H%M%S)
-backup_dir=$DOTFILES_BACKUPS/$timestamp
 backup_ok=1
-mkdir -p "$backup_dir/.config" || backup_ok=0
+mkdir -p "$DOTFILES_BACKUPS" && backup_dir=$(mktemp -d "$DOTFILES_BACKUPS/$timestamp.XXXXXX") || { backup_dir=""; backup_ok=0; }
+[ -n "$backup_dir" ] && mkdir -p "$backup_dir/.config" || backup_ok=0
 if [ -f ~/.zshrc ]; then
     if cp ~/.zshrc "$backup_dir/.zshrc"; then echo "✅ Backed up .zshrc"; else echo "❌ .zshrc backup failed"; backup_ok=0; fi
 fi
@@ -119,7 +119,7 @@ The one rollback recipe; Restore and Backup point here. It overwrites local file
 
 ```bash
 ls -lt "$DOTFILES_BACKUPS"/
-backup=$DOTFILES_BACKUPS/YYYYMMDD_HHMMSS   # the chosen timestamp
+backup=$DOTFILES_BACKUPS/YYYYMMDD_HHMMSS.xxxxxx   # the chosen backup directory
 [ -d "$backup" ] || { echo "STOP: no backup at $backup"; exit 1; }
 ```
 
@@ -129,12 +129,14 @@ backup=$DOTFILES_BACKUPS/YYYYMMDD_HHMMSS   # the chosen timestamp
 
 ```bash
 [ "$backup_ok" = 1 ] || { echo "STOP: the fresh backup is incomplete; nothing restored"; exit 1; }
-[ -f "$backup/.zshrc" ] && cp "$backup/.zshrc" ~/.zshrc
+[ "$backup" != "$backup_dir" ] || { echo "STOP: the source and the fresh backup are the same directory"; exit 1; }
+restore_ok=1
+if [ -f "$backup/.zshrc" ]; then cp "$backup/.zshrc" ~/.zshrc || restore_ok=0; fi
 # Only the configured directories: the fresh backup covers those and nothing else.
 for dir in $(printf '%s' "$DOTFILES_CONFIG_DIRS"); do
-    [ -d "$backup/.config/$dir" ] && cp -R "$backup/.config/$dir" ~/.config/
+    if [ -d "$backup/.config/$dir" ]; then cp -R "$backup/.config/$dir" ~/.config/ || restore_ok=0; fi
 done
-echo "Rolled back from $backup; previous files saved at $backup_dir"
+if [ "$restore_ok" = 1 ]; then echo "Rolled back from $backup; previous files saved at $backup_dir"; else echo "❌ Rollback INCOMPLETE: a copy failed. Your previous files are intact at $backup_dir"; fi
 ```
 
 Reloading in the agent's shell changes nothing for the user. Tell them to run `exec zsh` (or `source ~/.zshrc`) in their own terminal.

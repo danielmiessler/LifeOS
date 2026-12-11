@@ -43,7 +43,7 @@ Discover and update paid speaking opportunities by monitoring speaker pages, con
 
 ## Tool contract
 
-**The researcher fleet runs through `workflows/ResearchFanout.js`** (Router ISA F8): `Workflow({name: "ResearchFanout", args: {question, researchers: [{key, prompt, agentType}], tier, stakes: "public"}})`, with the researchers this intent names as the `researchers` list. The tier follows Algorithm § Routing: 3 for three or four researchers, 4 for five or more. The script fails open on a deadline, merges the findings into sourced claims, and keeps every source it could not check; the report is written from what it returns.
+**The researcher fleet runs through `workflows/ResearchFanout.js`** (Router ISA F8): `Workflow({name: "ResearchFanout", args: {question, researchers: [{key, prompt, agentType}], tier, stakes: "public"}})`, with the researchers this intent names as the `researchers` list. The tier follows WorkflowsSystem.md § Width tiers: 3 for three or four researchers, 4 for five or more. The script fails open on a deadline, merges the findings into sourced claims, and keeps every source it could not check; the report is written from what it returns.
 
 Run from `~/.claude` after updating the list:
 
@@ -68,6 +68,7 @@ Full usage: `Tools/CheckOpportunities.help.md`.
 - The opportunities list (SKILL.md § Data & Config): the existing entries and its Last Updated date.
 - Config.md (SKILL.md § Data & Config): topics, fee range, excluded events, and the speaker pages, conferences, bureaus and extra aggregators to check, with `## Highest-yield source` checked first.
 - `Sources.md`: what each kind of source yields, the generic CFP aggregators, and how often to check each.
+- The scout ledger (SKILL.md § Data & Config), when present: events the scheduled scout has already found, each still owing its pay, booker and deadline check before it goes on the list.
 - A monitored speaker appearing at an event means it probably pays.
 
 ## References

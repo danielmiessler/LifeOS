@@ -21,7 +21,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 import { join, resolve } from "node:path";
 import { lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { checkSymlinkContract, initConfigRootRepo, linkMemory, refuseDevInstallWrites, setupUserSeparation } from "./InstallEngine";
+import { checkSymlinkContract, grantDataHome, initConfigRootRepo, linkMemory, refuseDevInstallWrites, setupUserSeparation } from "./InstallEngine";
 
 /** Canonical on-disk path, or null when the path does not exist. */
 function realPath(p: string): string | null {
@@ -83,10 +83,14 @@ function main(): void {
       // and repair only that leg rather than reporting a pass it has not earned.
       // An install linked by an older release still gets the config-root repo and its
       // .env / credentials ignore rules on --apply (idempotent; never on a dry run).
+      // The data home grant ran only inside setupUserSeparation, so an upgrade of an install that was already linked
+      // never got it; --apply grants it here too (idempotent: rules already present are not added again).
+      // public issue #2787, @hkbockster
       const before = checkSymlinkContract(configRoot, configDir);
       if (before.passed) {
         const configRepo = apply ? initConfigRootRepo(configRoot) : undefined;
-        console.log(JSON.stringify({ ok: true, action: "already-linked", target: linkDst, copied: 0, ...(configRepo ? { configRepo } : {}), contract: before }, null, 2));
+        const grant = apply ? grantDataHome(configRoot, linkDst) : undefined;
+        console.log(JSON.stringify({ ok: true, action: "already-linked", target: linkDst, copied: 0, ...(configRepo ? { configRepo } : {}), ...(grant ? { grant } : {}), contract: before }, null, 2));
         process.exit(0);
       }
       if (!apply) {
@@ -95,9 +99,10 @@ function main(): void {
       }
       const memory = linkMemory(configRoot, configDir);
       const configRepo = initConfigRootRepo(configRoot);
+      const grant = grantDataHome(configRoot, linkDst);
       const contract = checkSymlinkContract(configRoot, configDir);
       const ok = contract.passed && !memory.error;
-      console.log(JSON.stringify({ ok, written: true, action: "already-linked", target: linkDst, copied: 0, memory, configRepo, contract }, null, 2));
+      console.log(JSON.stringify({ ok, written: true, action: "already-linked", target: linkDst, copied: 0, memory, configRepo, grant, contract }, null, 2));
       process.exit(ok ? 0 : 1);
     }
     // Not a symlink, yet the same directory: configDir reaches back inside the

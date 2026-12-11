@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1
+ * @version 1.0.0.1
  * RungBurn.ts — main-loop vs sidechain token split, by model (2026-08-18).
  *
  * Answers one question: what fraction of subscription burn is the MAIN LOOP

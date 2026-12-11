@@ -21,7 +21,8 @@ export class Frame {
     this.finished = true;
     const { cache, geometry: g } = this.state;
     if (!complete) return cache.text(this.name) || this.raw;
-    const maxLines = g.lines > 12 ? g.lines - 8 : 0;
+    // Sections already left to fit the budget (Width.fitRows); a header taller than the budget is cut here.
+    const maxLines = Number.isFinite(g.budget) ? g.budget : 0;
     // Emoji from any section or cached line become coloured symbols first, so the clip and the centering below see the
     // text that is drawn. The swap keeps every width (Glyphs.ts).
     const drawn = glyphify(this.raw);

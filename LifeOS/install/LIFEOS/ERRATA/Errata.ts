@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Errata.ts — CLI front door to the Errata ledger.
  *
  *   bun LIFEOS/ERRATA/Errata.ts add|list|show|stats|enrich|triage|daily|weekly|report|backfill|rotate|validate|audit|by-model
@@ -23,14 +23,15 @@ import { main as evalMain } from "./Eval";
 import { act, dailyV4 } from "./Act";
 import { formatLanded, landedImpacts } from "./Landed";
 import { errataReport, summarize } from "./Report";
-import { complaintRows, falsePasses, fileAssayMissUpgrades, formatImpact, formatMisses, impact, loadSources, retireCandidates, skillRows, skillRowsMarkdown } from "./OutputJoin";
+import { isUnconfiguredCaller } from "./Unconfigured";
+import { applyAssayMiss, attributeComplaints, cachedAttributions, complaintRows, draftedOutputIds, draftMisses, falsePasses, fileAssayMissUpgrades, formatImpact, formatLandResult, landBlocker, controlOutputs, landMisses, formatLinkShare, formatMisses, impact, linkShare, loadSources, retireCandidates, skillRows, skillRowsMarkdown } from "./OutputJoin";
 
 type DailyDependencies = {
   mine?: (store: ErrataStore, opts: { limitFiles?: number }) => ReturnType<typeof mine>;
   enrich?: (store: ErrataStore) => Promise<EnrichResult>;
   label?: (store: ErrataStore, opts: LabelOptions) => ReturnType<typeof label>;
   triage?: typeof triage;
-  /** Errata v4 detection over new exchanges (ISC-51); shadow, so it never changes the exit code. */
+  /** Errata v4 detection over new exchanges (ISC-51); shadow, so only an engine outage changes the exit code (#2789). */
   v4?: () => Promise<unknown>;
   /** Errata's daily state: roll-up event, landed-fix check, state file (Report.ts). */
   report?: (store: ErrataStore) => unknown;
@@ -39,9 +40,19 @@ type DailyDependencies = {
 type WeeklyDependencies = {
   propose?: typeof propose;
   report?: typeof report;
-  /** Errata v4 M7b: rules, coverage, clusters, recommendations (never filed here) and the v4 report. */
+  /** Errata v4 M7b: rules, coverage, clusters, recommendations and the v4 report. Replaces the whole stage when given. */
   v4?: () => Promise<unknown>;
+  /** The v4 pass itself (Act.ts act); the stage calls it with filing on. */
+  act?: typeof act;
 };
+
+/** A caller with no registry row is "not configured": the stage is skipped, never failed (Unconfigured.ts; #2543, #2462). */
+export { isUnconfiguredCaller };
+
+function skippedStage(stage: string, error: unknown): { skipped: string } {
+  const message = error instanceof Error ? error.message : String(error);
+  return { skipped: `${stage}: ${message.replace(/^INVARIANT VIOLATION:\s*/, "")} (not configured; see Setup/Glance.md)` };
+}
 
 function stageError(stage: string, error: unknown): { error: string } {
   const message = error instanceof Error ? error.message : String(error);
@@ -60,6 +71,15 @@ function stageSink(o: RunOutput): { say: (stage: string, value: unknown) => void
   };
 }
 
+/** The v4 stages (detect, diagnose) whose engine calls errored on at least half of a nonzero candidate set (#2789). */
+function v4Outages(result: unknown): string[] {
+  const r = (result ?? {}) as Record<string, { candidates?: unknown; errors?: unknown } | undefined>;
+  return (["detect", "diagnose"] as const).flatMap((stage) => {
+    const c = r[stage]?.candidates, e = r[stage]?.errors;
+    return typeof c === "number" && typeof e === "number" && c > 0 && e * 2 >= c ? [`v4 ${stage}: ${e} errors of ${c}`] : [];
+  });
+}
+
 /** Scheduled work is deliberately fault-isolated: later stages always get a turn. */
 export async function daily(
   store: ErrataStore,
@@ -75,7 +95,7 @@ export async function daily(
   const { say, done } = stageSink(out);
   // Mining runs first so a failure the principal never complained about is in the
   // ledger before the label stage reads it. Regex only, no model calls: an
-  // incremental sweep measured 2 s over 331 changed transcripts (2026-09-20).
+  // incremental sweep skips unchanged transcripts.
   if (mineLimit > 0) {
     try {
       const result = await (deps.mine ?? mine)(store, { limitFiles: mineLimit });
@@ -104,8 +124,12 @@ export async function daily(
     say("label", result);
     if (result.errors) { failures++; failed.push(`label: ${result.errors} errors of ${result.candidates}`); }
   } catch (error) {
-    failures++; failed.push(`label threw: ${String((error as Error)?.message ?? error).slice(0, 160)}`);
-    say("label", stageError("daily label", error));
+    if (isUnconfiguredCaller(error)) {
+      say("label", skippedStage("daily label", error));
+    } else {
+      failures++; failed.push(`label threw: ${String((error as Error)?.message ?? error).slice(0, 160)}`);
+      say("label", stageError("daily label", error));
+    }
   }
   try {
     const result = (deps.triage ?? triage)(store, { includeBackfill: false, file: false });
@@ -123,30 +147,71 @@ export async function daily(
     failures++; failed.push(`report threw: ${String((error as Error)?.message ?? error).slice(0, 160)}`);
     say("report", stageError("daily report", error));
   }
-  // v4 runs last and in shadow: it reads the ledger, never writes it, and its failure never
-  // changes the exit code or delays the v3 stages above (ISC-49, ISC-51).
+  // v4 runs last and in shadow: it reads the ledger, never writes it, and a thrown error or a few failed calls never
+  // change the exit code or delay the v3 stages above (ISC-49, ISC-51). An engine outage does: a v4 stage whose calls
+  // failed on at least half its candidates fails the run, so the Vigil event fires (public issue #2789, @gjaworski86;
+  // PR #2804, @isihussain, as reference).
   try {
-    say("v4", await (deps.v4 ?? (() => dailyV4()))());
+    const result = await (deps.v4 ?? (() => dailyV4()))();
+    say("v4", result);
+    const outages = v4Outages(result);
+    if (outages.length) { failures++; failed.push(...outages); }
   } catch (error) {
-    say("v4", stageError("daily v4", error));
+    say("v4", isUnconfiguredCaller(error) ? skippedStage("daily v4", error) : stageError("daily v4", error));
   }
   if (failed.length) console.error(`[errata daily] failed stages: ${failed.join("; ")}`);
   done(failed);
   return failures ? 1 : 0;
 }
 
-export async function weekly(store: ErrataStore, deps: WeeklyDependencies = {}, out: RunOutput = {}): Promise<number> {
+/**
+ * The weekly run ends inside its scheduled step budget (errata-weekly.workflow.yaml, 900 s) with a minute to spare.
+ * A slow model lane can let serial proposal calls overrun the step, so the runner kills the process and the run
+ * loses the report, the v4 pass and every stage name. Each stage has its
+ * own share of the budget and reports what it did not reach.
+ */
+export const WEEKLY_BUDGET_MS = 14 * 60_000;
+/** Proposals get most of it, asked three at a time; the report is local and fast; v4 takes what is left. */
+export const WEEKLY_PROPOSE_BUDGET_MS = 8 * 60_000;
+export const WEEKLY_PROPOSE_CONCURRENCY = 3;
+
+/** Resolves to the operation, or rejects naming the stage once its share of the budget is spent. */
+async function within<T>(operation: () => Promise<T>, budgetMs: number, stage: string): Promise<T> {
+  if (budgetMs <= 0) throw new Error(`${stage} not started: the weekly ${WEEKLY_BUDGET_MS}ms budget was spent`);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation(),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${stage} stopped at its ${budgetMs}ms share of the weekly budget`)), budgetMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function weekly(store: ErrataStore, deps: WeeklyDependencies = {}, out: RunOutput = {}, budgetMs = WEEKLY_BUDGET_MS): Promise<number> {
+  const startedAt = Date.now();
+  const left = () => budgetMs - (Date.now() - startedAt);
   let failures = 0;
   // The scheduled job keeps only stderr, so the failing stage is named there; stdout carries the full results.
   const failed: string[] = [];
   const { say, done } = stageSink(out);
   try {
-    const result = await (deps.propose ?? propose)(store, { top: 15, serviceTier: "flex" });
+    const proposeBudgetMs = Math.min(WEEKLY_PROPOSE_BUDGET_MS, left());
+    const result = await within(
+      () => (deps.propose ?? propose)(store, { top: 15, serviceTier: "flex", budgetMs: proposeBudgetMs, concurrency: WEEKLY_PROPOSE_CONCURRENCY }),
+      // propose stops itself at its budget; the outer bound only catches a call that ignores its own timeout.
+      proposeBudgetMs + 30_000, "weekly propose",
+    );
     say("propose", { clusters: result.length, errors: result.filter((row) => "error" in row).length });
     if (result.some((row) => "error" in row)) { failures++; failed.push(`propose: ${result.filter((row) => "error" in row).length} cluster errors`); }
   } catch (error) {
-    failures++; failed.push(`propose threw: ${String((error as Error)?.message ?? error).slice(0, 160)}`);
-    say("propose", stageError("weekly propose", error));
+    if (isUnconfiguredCaller(error)) {
+      say("propose", skippedStage("weekly propose", error));
+    } else {
+      failures++; failed.push(`propose threw: ${String((error as Error)?.message ?? error).slice(0, 160)}`);
+      say("propose", stageError("weekly propose", error));
+    }
   }
   try {
     say("report", { path: (deps.report ?? report)(store) });
@@ -154,11 +219,13 @@ export async function weekly(store: ErrataStore, deps: WeeklyDependencies = {}, 
     failures++; failed.push(`report threw: ${String((error as Error)?.message ?? error).slice(0, 160)}`);
     say("report", stageError("weekly report", error));
   }
-  // Same isolation as daily: v4 is shadow and never files to Upgrades from the schedule.
+  // The v4 pass files its surviving recommendations to Upgrades (source errata, inside that source's budget), each
+  // record listing the errata it answers (Errata ISA ISC-242, ISC-243). Same isolation as daily: a v4 fault is logged
+  // in its stage and never changes the weekly exit code or the v3 result.
   try {
-    say("v4", await (deps.v4 ?? (() => act({ file: false })))());
+    say("v4", await within(deps.v4 ?? (() => (deps.act ?? act)({ file: true })), left(), "weekly v4"));
   } catch (error) {
-    say("v4", stageError("weekly v4", error));
+    say("v4", isUnconfiguredCaller(error) ? skippedStage("weekly v4", error) : stageError("weekly v4", error));
   }
   if (failed.length) console.error(`[errata weekly] failed stages: ${failed.join("; ")}`);
   done(failed);
@@ -271,7 +338,7 @@ function argAll(args: string[], flag: string): string[] {
 }
 
 function usage(): never {
-  console.error("usage: Errata.ts add|list|show|stats|enrich|triage [--include-backfill]|daily [--limit N] [--mine-limit N] [--skip-mine] [--json]|weekly [--json]|report [--json] [--dry-run]|backfill|mine [--root DIR] [--limit-files N] [--dry-run]|rotate --before YYYY-MM|validate [--json]|by-model [--since YYYY-MM-DD] [--json]|skills [--since YYYY-MM-DD] [--json]|misses [--json] [--file-upgrades]|impact --skill <Name> --since YYYY-MM-DD [--days N] [--json]|impact --landed [--days N] [--json]|audit label|human [--count N]|propose|report|calibrate-labels|calibrate|status [--top N --exemplars K --sample N --seed N --ids-file FILE --limit N --dry-run --check-gate --level low|medium|high|max (calibrate-labels/propose default: max)]|exchanges [--root DIR] [--full] [--dry-run]|v4 detect|diagnose [--limit N] [--chunk N] [--dry-run]|v4 report|v4 rules build|show|search|v4 cover|cluster [--dry-run]|v4 recommend|act [--top N] [--file]|eval sample|brief|agreement|score [--check] [--offline]");
+  console.error("usage: Errata.ts add|list|show|stats|enrich|triage [--include-backfill]|daily [--limit N] [--mine-limit N] [--skip-mine] [--json]|weekly [--json]|report [--json] [--dry-run]|backfill|mine [--root DIR] [--limit-files N] [--dry-run]|rotate --before YYYY-MM|validate [--json]|by-model [--since YYYY-MM-DD] [--json]|skills [--since YYYY-MM-DD] [--json]|links [--since YYYY-MM-DD] [--json]|misses [--json] [--attribute] [--land] [--file-upgrades] [--no-attribute] [--apply <upgrade id>]|impact --skill <Name> --since YYYY-MM-DD [--days N] [--json]|impact --landed [--days N] [--json]|audit label|human [--count N]|propose|report|calibrate-labels|calibrate|status [--top N --exemplars K --sample N --seed N --ids-file FILE --limit N --dry-run --check-gate --level low|medium|high|max (calibrate-labels/propose default: max)]|exchanges [--root DIR] [--full] [--dry-run]|v4 detect|diagnose [--limit N] [--chunk N] [--dry-run]|v4 report|v4 rules build|show|search|v4 cover|cluster [--dry-run]|v4 recommend|act [--top N] [--file]|eval sample|brief|agreement|score [--check] [--offline]");
   process.exit(2);
 }
 
@@ -457,16 +524,52 @@ export async function main(): Promise<void> {
     case "skills": {
       const since = argVal(args, "--since");
       if (since !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(since)) { console.error("skills --since must be YYYY-MM-DD"); process.exit(2); }
-      const rows = skillRows(complaintRows(store), loadSources(), since ? { since: new Date(`${since}T00:00:00Z`) } : {});
+      const src = loadSources();
+      const all = complaintRows(store);
+      // Cache-only attribution: the report asks no engine and counts false passes the way `misses` does.
+      const rows = skillRows(all, src, since ? { since: new Date(`${since}T00:00:00Z`) } : {}, cachedAttributions(all, src));
       console.log(json ? JSON.stringify(rows, null, 2) : skillRowsMarkdown(rows) || "no outputs in the output ledger");
       process.exit(0);
     }
+    case "links": {
+      // assay-everywhere ISC-50 to ISC-52: how often complaints carry their outputs, per capture source, and how often outputs join a receipt.
+      const since = argVal(args, "--since");
+      if (since !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(since)) { console.error("links --since must be YYYY-MM-DD"); process.exit(2); }
+      const r = linkShare(complaintRows(store), loadSources(), since ? { since: new Date(`${since}T00:00:00Z`) } : {});
+      console.log(json ? JSON.stringify(r, null, 2) : formatLinkShare(r));
+      process.exit(0);
+    }
     case "misses": {
+      // --apply <id>: land an accepted assay-miss proposal's draft as a standing check (assay-everywhere ISC-49).
+      const applyId = argVal(args, "--apply");
+      if (applyId !== undefined) {
+        const r = await applyAssayMiss(applyId);
+        console.log(json ? JSON.stringify(r, null, 2) : "landed" in r ? `landed ${r.id}: ${r.landed}` : `not landed ${r.id}: ${"reason" in r ? r.reason : ""}`);
+        process.exit(r.ok ? 0 : 1);
+      }
       const src = loadSources();
       const rows = complaintRows(store);
-      const fp = falsePasses(rows, src);
+      // Each complaint is attributed to the one output whose content it is about (ISC-44); --no-attribute keeps the old single-output rule.
+      // Asking the engine is opt-in (--attribute, or --file-upgrades for the daily run); a plain read answers from the cache.
+      const land = args.includes("--land");
+      const ask = args.includes("--attribute") || args.includes("--file-upgrades") || land;
+      const attribution = args.includes("--no-attribute") ? undefined : await attributeComplaints(rows, src, { cacheOnly: !ask });
+      let fp = falsePasses(rows, src, {}, attribution);
       const retire = retireCandidates(rows, src);
-      // --file-upgrades: one Upgrades item (source "assay-miss") per false pass, deduped by output id. Without it nothing is written.
+      // --file-upgrades: draft each miss's check through Assay's compiler (ISC-46), then one Upgrades item (source "assay-miss")
+      // per false pass, deduped by output id. Without it nothing is written beyond the attribution cache.
+      if (args.includes("--file-upgrades")) { const done = draftedOutputIds(); fp = await draftMisses(fp, undefined, (f) => done.has(f.output_id)); }
+      // --land (the daily run, assay-everywhere ISC-81): draft what has no landed check yet, then land each draft that fires on its own output as a shadow check.
+      if (land) {
+        const cased = new Set<string>();
+        for (const checks of src.standing.values()) for (const c of checks) if (c.case) { cased.add(c.case.output_id); cased.add(c.case.erratum_id); }
+        // Nothing is compiled for a miss that could not land anyway (no skill, bytes gone), so a daily run stays cheap.
+        fp = await draftMisses(fp, undefined, (f) => cased.has(f.output_id) || cased.has(f.erratum_id) || landBlocker(f) !== null);
+        const complained = new Set(rows.flatMap((e) => e.context?.output_ids ?? []));
+        const landed = await landMisses(fp, src, { controls: (f) => controlOutputs(f, src, complained) });
+        console.log(json ? JSON.stringify({ false_passes: fp.length, ...landed }, null, 2) : formatLandResult(landed));
+        process.exit(0);
+      }
       const filed = args.includes("--file-upgrades") ? fileAssayMissUpgrades(fp) : null;
       console.log(json ? JSON.stringify({ false_passes: fp, retire_candidates: retire, ...(filed ? { upgrades: filed } : {}) }, null, 2) : formatMisses(fp, retire) + (filed ? `\nupgrades filed: ${filed.filed} new, ${filed.duplicates} already filed, ${filed.refused} refused` : ""));
       process.exit(0);

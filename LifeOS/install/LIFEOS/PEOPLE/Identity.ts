@@ -71,10 +71,11 @@ export function canonicalId(id: string, ix: Index): string {
 // ── scrubbing ───────────────────────────────────────────────────────────────────────────────────────────────────
 
 const EMAIL = /[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+\.\p{L}{2,}/gu;
-const PHONE = /\+?\d[\d\s().-]{5,}\d/g;
+// Every dash and space a number is written with: hyphen, non-breaking hyphen, figure, en and em dash, minus, slash, dot.
+const PHONE = /\+?\d[\d\s().\/\u00a0\u2010-\u2015\u2212-]{5,}\d/g;
 /** A calendar date (ISO, optionally with a time and zone, or day.month.year): digits a note may carry that are not a
  *  number to hide. Year 1900–2099, month 01–12, day 01–31, so a phone written with dashes is not taken for one. */
-const DATE = /\b(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?:[T ][0-2]\d:[0-5]\d(?::[0-5]\d)?(?:\.\d+)?(?:Z|[+-][0-2]\d:?[0-5]\d)?)?(?!\d)|\b(?:0?[1-9]|[12]\d|3[01])\.(?:0?[1-9]|1[0-2])\.(?:19|20)\d{2}(?!\d)/g;
+const DATE = /\b(?:19|20)\d{2}[ \t]?[–—-][ \t]?(?:19|20)\d{2}(?![\d-])|\b(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?:[T ][0-2]\d:[0-5]\d(?::[0-5]\d)?(?:\.\d+)?(?:Z|[+-][0-2]\d:?[0-5]\d)?)?(?!\d)|\b(?:0?[1-9]|[12]\d|3[01])\.(?:0?[1-9]|1[0-2])\.(?:19|20)\d{2}(?!\d)/g;
 /** A placeholder for a protected date: control characters around letters, so the phone pattern cannot reach into it. */
 const token = (i: number): string => { let s = ""; let n = i; do { s = String.fromCharCode(97 + (n % 26)) + s; n = Math.floor(n / 26) - 1; } while (n >= 0); return `\u0001${s}\u0002`; };
 const TOKEN = /\u0001([a-z]+)\u0002/g;
@@ -172,7 +173,7 @@ export function identify(raw: string): Person | undefined {
 
 // ── what reaches the record ─────────────────────────────────────────────────────────────────────────────────────
 
-/** The id as a STATVS row may hold it (Relay ISC-427). A People id keyed by an address (`email:<addr>`) would put the
+/** The id as a Replay row may hold it (Relay ISC-427). A People id keyed by an address (`email:<addr>`) would put the
  *  address on the record, so such an id is written as a hash of itself: stable, joinable by hashing, and carrying no
  *  address. */
 export function recordableId(id: string): string {

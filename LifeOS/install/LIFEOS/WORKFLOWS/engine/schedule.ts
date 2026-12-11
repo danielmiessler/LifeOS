@@ -51,8 +51,7 @@ export function labelFor(name: string): string {
 
 /**
  * The zone launchd fires in: the system zone behind /etc/localtime (WORKFLOWS ISA ISC-297). Never the process's own
- * zone, which follows TZ: LifeOS shells export TZ for wherever the principal is while the Mac's clock, and launchd,
- * stay on the system zone (a job installed from a shell exporting a different TZ fired hours early until reinstalled).
+ * zone, which follows TZ. An invoking shell may have a different time zone from the system clock used by launchd.
  * When the link cannot be read, a child with TZ removed reports the system zone; when that fails too, compiling stops,
  * because the process's own zone is exactly the wrong answer this exists to avoid.
  */
@@ -241,12 +240,10 @@ export function nextFire(trigger: TriggerV2, name: string, now: Date, lastStart:
   switch (trigger.type) {
     case "schedule":
       return nextScheduledAt(v1ScheduleProbe(trigger.cron, zoneOf(trigger)), now);
-    case "interval": {
-      const period = trigger.minutes * 60_000;
-      let due = Number.isFinite(lastStart) ? lastStart + period : now.getTime() + period;
-      while (due <= now.getTime()) due += period;
-      return new Date(due);
-    }
+    case "interval":
+      // The dispatcher's own clock (epoch-grid multiples), not last start + period, which named times the lane never
+      // fires; lastStart no longer moves an interval (public issue #2788, @cristbc; PR #2799, @isihussain).
+      return occurrencesBetween(trigger, now, new Date(now.getTime() + trigger.minutes * 60_000))[0]?.at ?? null;
     case "once":
       return Date.parse(trigger.at) > now.getTime() && !isOnceConsumed(dir, name, trigger.at) ? new Date(trigger.at) : null;
     default:

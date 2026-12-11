@@ -1,5 +1,5 @@
 ---
-version: 1.1.4
+version: 1.0.1.7
 ---
 
 # Socrates — the standing-question ledger
@@ -11,10 +11,8 @@ version: 1.1.4
 > pass, fail, or unknown, and unknown is shown as loudly as fail. A question
 > nothing can answer yet stays in the ledger as `unanswerable`, because a named
 > blind spot is worth more than a forgotten one.
-> ISA (state of record): `LIFEOS/SOCRATES/ISA.md` (maintainer-side; the ISA does not ship). Design of record: the
-> maintainer's private design notes (2026-08-26), summarized in this document.
 
-**Alerting:** Socrates results are emitted into Vigil (`../Vigil/VigilSystem.md`); its direct security email continues until Vigil ISA ISC-144 moves it (Vigil has run in `decider_mode` enforce since 2026-10-08, and `Router.ts` here still sends the security email).
+**Alerting:** Socrates results are emitted into Vigil (`../Vigil/VigilSystem.md`); its direct security email continues until Vigil ISA ISC-144 moves it.
 
 ## The loop
 
@@ -43,12 +41,11 @@ one ledger, one answer store, one board.
 | Registry | `LIFEOS/SOCRATES/Registry.ts` | loads `LIFEOS/USER/SOCRATES/questions/*.json`; invariants refuse malformed rows, duplicate ids, credential-shaped strings. Ships with zero real questions; `seeds/template.json` is the generic starter |
 | Store | `LIFEOS/SOCRATES/Store.ts` | plain-text answer store under `~/.local/state/lifeos/socrates/` (outside both repos): `runs.jsonl` + monthly `answers-YYYY-MM.jsonl` are truth, `latest.json` is the derived fold (tmp+rename), `snapshot.json` is the redacted Pulse read surface. One writer at a time via an mkdir lock |
 | Findings journal | `LIFEOS/USER/SOCRATES/findings.jsonl` | append-only `open` / `resolve` / `route` events, inside the USER git repo so history is the audit trail |
-| Adapters | `LIFEOS/SOCRATES/adapters/` | `workflows-scanner` · `atlas` · `achilles` · `ownership` · `finance` · `services` · `launchd-path` (per LaunchAgent, every command the entry script spawns resolves on the plist's own PATH; fails only for a name that exists on the login PATH and not the plist's, the exit-127-under-launchd class) · `backups` (the nightly backup log closing banner + the newest offsite manifest under 48h; the restore drill stays `untouched`, 2026-09-15) · `bunker` · `secrets` · `state` · `ulwork` · `evals` (judged eval suites running without an earned calibration record, from `EvalCensus.ts`) · `router` (off-carrier rate of heavy sessions, from `RouteAudit.ts`) · `vigil` (is the Vigil tick alive) · `telos-risks` (the TELOS risk register: overdue reviews, unwatched risks, broken links; see Relationship to neighbours) · `threatmodel` (risk-register health: overdue reviews, unowned High/Critical, data stores newer than the sensitive-data map — the register-as-questions loop, 2026-09-04) · `usage` (automatic spend: reads UsageAggregator's nightly `automatic` sub-rollup — sessions the LoadContext hook registered with a non-desktop channel — and passes when the last 7 complete days average under the ref's $/day ceiling; unknown while the rollup is stale or no session has been classified, 2026-09-07) — versioned, contract-tested; an error or missing prerequisite yields `unknown`, never `pass`, never a dropped row |
+| Adapters | `LIFEOS/SOCRATES/adapters/` | `workflows-scanner` · `atlas` · `achilles` · `ownership` · `finance` · `services` · `launchd-path` (per LaunchAgent, every command the entry script spawns resolves on the plist's own PATH; fails only for a name that exists on the login PATH and not the plist's, the exit-127-under-launchd class) · `backups` (the nightly backup log closing banner + the newest offsite manifest under 48h; the restore drill stays `untouched`, 2026-09-15) · `secrets` · `state` · `ulwork` · `evals` (judged eval suites running without an earned calibration record, from `EvalCensus.ts`) · `vigil` (is the Vigil tick alive) · `plans` (does the configured calendar contain each plan the operator agreed to by text in the last day: reads the `plan-decision` rows Vigil's plans path wrote to Replay and checks each settled plan's start against the calendar; unknown when the calendar read fails) · `promises` (does every dated promise {{PRINCIPAL_NAME}} made by text in the last 7 days have an open or closed commitment: reads the advocate's `advocate-decision` rows in Replay and the promise handler's commitment ledger, and checks each issue with `gh`; fails on a detected promise with no commitment; unknown when an issue cannot be read) · `telos-risks` (the TELOS risk register: overdue reviews, unwatched risks, broken links; see Relationship to neighbours) · `threatmodel` (risk-register health: overdue reviews, unowned High/Critical, data stores newer than the sensitive-data map — the register-as-questions loop, 2026-09-04) · `usage` (automatic spend: reads UsageAggregator's nightly `automatic` sub-rollup — sessions the LoadContext hook registered with a non-desktop channel — and passes when the last 7 complete days average under the ref's $/day ceiling; unknown while the rollup is stale or no session has been classified, 2026-09-07) — versioned, contract-tested; an error or missing prerequisite yields `unknown`, never `pass`, never a dropped row |
 | Router | `LIFEOS/SOCRATES/Router.ts` | the v1 action slice: a finding that keeps failing becomes an Achilles entry and a work-repo ticket; propose-only, never remediates |
-| Scheduled tick | `com.lifeos.socrates` (`InstallSocrates.ts`) | hourly launchd job with `LIFEOS_NOTIFICATION_CHANNEL=headless`: run due adapters, apply answers, route persisting findings, export the snapshot |
+| Scheduled tick | the `socrates` Workflow (`LIFEOS/USER/WORKFLOWS/socrates.workflow.yaml`, hourly), or the launchd job `com.lifeos.socrates` (`InstallSocrates.ts`) where no Workflow definition exists | hourly, with `LIFEOS_NOTIFICATION_CHANNEL=headless`: run due adapters, apply answers, route persisting findings, export the snapshot |
 | Pulse module | `LIFEOS/PULSE/modules/socrates.ts` | GET `/api/socrates` from the snapshot + registry only (code holds zero data) |
 | Pulse page | `Observability/src/app/socrates/page.tsx` | per-domain pass/fail/unknown tiles, open findings with routed pills, the unanswerable panel, a staleness banner when the snapshot is older than 2× the shortest cadence |
-> The Bunker CLI is maintainer-private and not in the public release; run code rows with `bun test ./<path>` and suite rows with `bun skills/Assay/Tools/EvalRunner.ts`.
 
 ## The question object
 
@@ -95,6 +92,7 @@ append-heavy state).
 
 - **Achilles** holds concrete weaknesses with a lifecycle; Socrates asks the standing questions whose failures become Achilles entries.
 - **Atlas** is current state of everything owned; the `atlas` adapter reads its redacted snapshot.
-- **Bunker** is the application harness; the `bunker` adapter reads its site-health status.
-- **ThreatModel** holds standing estate risks; a question may carry a `risk_ref` that Achilles receives on routing.
-- **TELOS** is the ideal-state side; Socrates only ever reads. Its `## Risks (RN)` section is the principal's life risk register (the ten scenarios that could take them off their path, each with prevent/detect/respond state), and the `telos-risks` adapter watches it the way `threatmodel` watches the estate register: `overdue-review`, `unwatched` (detect `none` or `unknown` and no link to an active question), `broken-links` (a link token that no longer resolves). Parser: `LIFEOS/TOOLS/TelosRisks.ts`.
+- **Bunker** is the application harness.
+- **ThreatModel** holds standing estate risks; a question may carry a `risk_ref` that Achilles receives on routing. The `threatmodel` adapter reads that register through Cassandra's `Estate.ts`, so a malformed register answers `unknown` with the reason.
+- **TELOS** is the ideal-state side; Socrates only ever reads. Its `## Risks (RN)` section holds the words of the principal's life risks (the ten scenarios that could take them off their path, each with prevent/detect/respond state).
+- **Cassandra** (`../Cassandra/CassandraSystem.md`) is the one reader of both risk registers, and the `telos-risks` adapter takes its answers from it: `overdue-review`, `unwatched` (a risk whose detect leg Cassandra does not show as covered, is not `outside`, and has no watcher), `broken-links` (Cassandra's `validate`). In the other direction, an active question a risk links is what earns that risk's detect leg in Cassandra.

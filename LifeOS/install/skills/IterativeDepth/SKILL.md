@@ -6,7 +6,7 @@ evals:
     falsifier: "the reviewer finds the passes repeat one lens, miss a material edge case, or produce unsupported criteria"
 metadata:
   short-description: "Explore a problem through multiple analytical lenses to uncover requirements and edge cases. Use ApertureOscillation for tactical/strategic zoom."
-version: 1.2.1
+version: 1.0.2.1
 description: "Structured multi-angle exploration running 2-8 sequential passes over the same problem, each through a different scientific lens, to surface hidden requirements and edge cases invisible from one angle; each pass yields new ISC criteria. USE WHEN iterative depth, explore deeper, multi-angle analysis, surface hidden requirements, blind spot check, what am I missing. NOT FOR scope/zoom analysis (use ApertureOscillation)."
 ---
 

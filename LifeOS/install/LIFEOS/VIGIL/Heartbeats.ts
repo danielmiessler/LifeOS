@@ -1,4 +1,4 @@
-/** Vigil heartbeat report: the tick's own freshness plus every heartbeat a subsystem writes under `heartbeats/`. Read-only, additive (Workflows ISC-122). @version 0.1.0 */
+/** Vigil heartbeat report: the tick's own freshness plus every heartbeat a subsystem writes under `heartbeats/`. Read-only, additive (Workflows ISC-122). @version 0.0.1.0 */
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { readJson } from "./State";

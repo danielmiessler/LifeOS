@@ -1,11 +1,11 @@
 ---
 provenance: template
-version: 1.1.1
+version: 1.0.1.1
 ---
 
 # MUSIC — your music taste corpus
 
-One file lives here: `MusicReference.md`. The music skill reads it before it recommends tracks, builds playlists, or looks for adjacent artists. If you run the Hermes heartbeat's artist scan, it reads the starred rows too.
+One file lives here: `MusicReference.md`. The music skill reads it before it recommends tracks, builds playlists, or looks for adjacent artists. If you run the artist-scan agent job, it reads the starred rows too.
 
 ## What goes in it
 

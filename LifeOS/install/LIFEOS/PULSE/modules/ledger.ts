@@ -8,7 +8,7 @@
  *   integrity — MEMORY/STATE/integrity/last-run.json + last-pass.json
  *   drift     — MEMORY/STATE/version-drift-nag.json
  *
- * Route: GET /api/ledger → { generated_at, versions, registry, deploys, integrity, drift, errors }
+ * Route: GET /api/ledger → { generated_at, versions, registry, deploys, integrity, drift, errors? }; `configured: false` with a `reason` when nothing has been recorded yet
  *
  * Canonical doc: LIFEOS/DOCUMENTATION/Ledger/LedgerSystem.md. Nothing
  * principal-specific lives here; all paths resolve under the install home.
@@ -16,6 +16,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { VERSION_SRC } from "../../TOOLS/Version"; // four-level Major.Minor.Feature.Patch; legacy three-level still reads
 
 const HOME = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
 const LIFEOS_DIR = join(HOME, "LIFEOS");
@@ -69,7 +70,7 @@ function readJsonl(path: string, lastN: number): any[] {
 function frontmatterVersion(path: string): string | null {
   const raw = readText(path);
   if (!raw) return null;
-  const m = raw.match(/^version:\s*["']?(\d+\.\d+\.\d+)["']?\s*$/m);
+  const m = raw.match(new RegExp(String.raw`^version:\s*["']?(${VERSION_SRC})["']?\s*$`, "m"));
   return m ? m[1] : null;
 }
 
@@ -79,9 +80,11 @@ function compose(): any {
   const versions = {
     lifeos: readText(join(LIFEOS_DIR, "VERSION")),
     algorithm: readText(join(LIFEOS_DIR, "ALGORITHM", "LATEST")),
-    system_prompt: frontmatterVersion(join(LIFEOS_DIR, "LIFEOS_SYSTEM_PROMPT.md")),
+    system_prompt: frontmatterVersion(join(LIFEOS_DIR, "CONSTITUTION.md")),
   };
-  if (!versions.lifeos) errors.push("VERSION unreadable");
+  // A file that is absent was never written here: that is an empty state, not a fault. Only a file that exists and cannot be read is an error.
+  const unreadable = (path: string, name: string) => { if (existsSync(path) && readText(path) === null) errors.push(`${name} unreadable`); };
+  unreadable(join(LIFEOS_DIR, "VERSION"), "VERSION");
 
   let registry: any = null;
   const idx = readJson(join(SYSTEMUPDATES, "index.json"));
@@ -102,7 +105,7 @@ function compose(): any {
           }))
         : [],
     };
-  } else {
+  } else if (existsSync(join(SYSTEMUPDATES, "index.json"))) {
     errors.push("SYSTEMUPDATES/index.json unreadable");
   }
 
@@ -119,6 +122,10 @@ function compose(): any {
   const driftNag = readJson(join(STATE_DIR, "version-drift-nag.json"));
   const drift = driftNag ? { ts: driftNag.ts, count: driftNag.count, tag: driftNag.tag } : null;
 
+  // The versions ship with every install, so they are never something this install recorded (Pulse ISA F67): nothing
+  // recorded means no update registry, no deploy, no integrity run and no drift note. A registry that exists with no
+  // updates in it is set up and empty.
+  const nothingRecorded = !registry && deploys.length === 0 && !lastRun && !driftNag;
   return {
     generated_at: new Date().toISOString(),
     versions,
@@ -126,7 +133,8 @@ function compose(): any {
     deploys,
     integrity,
     drift,
-    errors,
+    ...(nothingRecorded ? { configured: false, reason: "Nothing has been recorded yet. System updates, deploys and integrity runs appear here as they happen." } : {}),
+    ...(errors.length ? { errors } : {}),
   };
 }
 

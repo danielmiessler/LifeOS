@@ -11,6 +11,8 @@ Records a user workflow in the isolated test profile and exports it as a replaya
 - The saved plan's markers are handled before replay: every `# TODO` comment marking a masked password field has had its value substituted manually; every `# ref eN (no accessible name)` fallback is flagged as fragile, with a suggestion to add accessible names to the UI; the commented network cues showing which API calls each action triggered are kept.
 - Before any recording, export or generated script left this machine, it was scrubbed by hand for card numbers, CVCs and expiries the extension's partial masking records in clear, and any real value was replaced.
 
+- A flow that should keep being checked was saved as a journey with `Tools/Journey.ts save` and an `--expect` text: the script is pinned to the test context, checks each named element exactly before clicking it, stops on the first error and ends on the expected text, so it replays with no model and fails when the page no longer matches.
+
 ## Anti-criteria
 
 - Never falls back to the Default profile when the preflight gate exits non-zero: recording in the operator's main profile would capture their real session events and credentials.
@@ -35,7 +37,7 @@ interceptor monitor start --instruction "<FLOW_DESCRIPTION>" --context "$INTERCE
 # Walk the flow with interceptor commands, or by hand in Chrome — the monitor captures real user actions too
 interceptor act e5 --context "$INTERCEPTOR_TEST_CONTEXT_ID"                    # Click a button
 interceptor act e12 "user@example.com" --context "$INTERCEPTOR_TEST_CONTEXT_ID"  # Type into a field
-interceptor act e8 --keys "Enter" --context "$INTERCEPTOR_TEST_CONTEXT_ID"     # Press Enter
+interceptor act e8 --keys "Enter" --context "$INTERCEPTOR_TEST_CONTEXT_ID"     # Focus e8, then send Enter (2.1.8). A synthetic Enter never submits a form: use `act e12 "user@example.com" --submit` to type and submit
 
 interceptor monitor stop --context "$INTERCEPTOR_TEST_CONTEXT_ID"    # session summary: events, mutations, network requests, duration
 interceptor monitor list --context "$INTERCEPTOR_TEST_CONTEXT_ID"    # find the session ID
@@ -49,4 +51,25 @@ The `--plan` export uses semantic selectors (`role:name` format), which survive 
 
 - Recordings are stored in JSONL format at the interceptor events path. Use `interceptor monitor export <sid> --json` for raw data.
 - Session recordings persist across interceptor restarts but are per-machine (not synced).
-- For live observation during recording: `interceptor monitor tail` streams events in real time.
+- For live observation during recording: `interceptor monitor tail [--session <sid>] [--raw]` streams events in real time.
+- `monitor stop`, `pause` and `resume` act on the active session and take no sid in 2.1.8; the session id is needed for `export <sid>` and `tail --session <sid>`.
+- `monitor start` records the active interceptor-group tab, so open the start page first (the first command above does). Add `--capture page-comm` to include WebSocket, Beacon and BroadcastChannel events, and `--reload` to capture from page start.
+
+### Save as a journey
+
+A journey is the strict replay form of a recording, run as an ordinary Test Strategy row (`bash journeys/<name>.sh`), so Bunker replays it after each deploy and in its daily page sweep. Help: `Tools/Journey.help.md`.
+
+```bash
+bun "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/Interceptor/Tools/Journey.ts" save --session <SESSION_ID> --name <flow-name> --expect "<text the end page shows>" --out <project>/journeys
+```
+
+#### Intent-to-Flag Mapping
+
+| Want | Flag |
+|------|------|
+| Save from a monitor session | `--session <sid>` |
+| Save from an exported plan file | `--from <plan.sh>` |
+| The page text that proves the flow worked | `--expect "<text>"` (required) |
+| Where the script goes | `--out <dir>` (default `journeys`) |
+
+Interceptor fuzzy-matches element names: `click "link:Nope Not Here"` clicked the only link on example.com and exited 0 (2026-11-24), which is why the journey checks the exact name with `find` (score 100) before each click.

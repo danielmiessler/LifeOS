@@ -3,11 +3,11 @@
  * Maestro front door — the `claude` Maestro launches.
  *
  * Maestro execs the claude binary directly, so the `k` launcher never runs and
- * a Maestro agent would come up without the LifeOS system prompt and with
+ * a Maestro agent would come up without the LifeOS constitution and with
  * permissions skipped. Set this file as Maestro's Claude Code custom path
  * (Settings → Providers → Claude Code) and every spawn mirrors lifeos.ts:
  *
- *   - LIFEOS_SYSTEM_PROMPT.md is attached. Maestro's own inline
+ *   - CONSTITUTION.md is attached. Maestro's own inline
  *     --append-system-prompt text is folded in AFTER ours, in one temp file,
  *     so claude only ever sees a single system-prompt flag.
  *   - --dangerously-skip-permissions is dropped. Permissions come from
@@ -24,7 +24,7 @@ import { join } from "path";
 
 const HOME = homedir();
 const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR ?? join(HOME, ".claude");
-const SYSTEM_PROMPT = join(CLAUDE_DIR, "LIFEOS", "LIFEOS_SYSTEM_PROMPT.md");
+const SYSTEM_PROMPT = join(CLAUDE_DIR, "LIFEOS", "CONSTITUTION.md");
 const REAL_CLAUDE = process.env.MAESTRO_REAL_CLAUDE ?? join(HOME, ".local", "bin", "claude");
 const DROPPED = new Set(["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"]);
 

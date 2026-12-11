@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Nightly.ts — build, label and trigger in order, then one Vigil event with the counts, quiet runs included.
  * Run by the evidence-nightly workflow. A failed step still emits (severity medium) and exits 1.
  *

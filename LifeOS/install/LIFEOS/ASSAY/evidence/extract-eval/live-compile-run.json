@@ -1,0 +1,143 @@
+{
+  "date": "2026-11-28",
+  "command": "bun skills/Assay/Tools/Compile.ts <fixture ISA> --json",
+  "criteria": [
+    "- [ ] ISC-1: The pricing text at ./out/pricing.txt gives the Pro plan a price of $29 per month.",
+    "- [ ] ISC-2: The invoice at ./out/invoice.txt shows a total due of $701.10.",
+    "- [ ] ISC-3: The invoice at ./out/invoice.txt gives a payment due date in December 2026.",
+    "- [ ] ISC-4: The README at ./README.md explains how to produce the invoice in words a new user could follow.",
+    "- [ ] ISC-5: The file ./out/invoice.txt exists and is not empty."
+  ],
+  "compiled": [
+    {
+      "isc": "ISC-1",
+      "class": "value",
+      "form": "block",
+      "tier": "glance",
+      "row": "| ISC-1 | eval | Pro plan is $29 per month | pass | eval:#ISC-1 |",
+      "block": "### ISC-1 · Pro plan is $29 per month\n\n```yaml\n# criterion_sha: 6caeca7cb960\nstages:\n  - code:\n      - \"test -f ./out/pricing.txt\"\n      - \"rg -qiw 'pro' ./out/pricing.txt\"\n      - \"rg -q '(^|[^0-9.,])29(\\\\.00)?([^0-9.,]|[.,]([^0-9]|$)|$)' ./out/pricing.txt\"\n  - extract:\n      - id: \"compile1-isc-1-pro-price\"\n        producer: \"cat ./out/pricing.txt\"\n        fields:\n          price:\n            type: \"text\"\n            instructions: \"The price the text gives for the Pro plan for one month, copied exactly as written, from the currency symbol or code through the last digit. Copy every digit that is written, never shorten or round it. Leave out the period words such as per month or /mo.\"\n          amount:\n            type: \"number\"\n            instructions: \"The Pro plan's price for one month in US dollars, with every decimal digit the text writes. Never round: a written 29.004 is 29.004, not 29.\"\n            unit: \"USD\"\n            decimals: 6\n        expect:\n          price:\n            matches: \"^((US\\\\$|\\\\$|USD) ?29(\\\\.00)?|29(\\\\.00)? ?(USD|dollars))$\"\n          amount:\n            eq: 29\n        caller: \"bunker-extract\"\n  - glance:\n      - id: \"compile1-isc-1-pro-price-is-monthly\"\n        kind: \"noul\"\n        instructions: \"Does the text give the Pro plan a price that is charged per single month (for example per month, /mo, monthly, a month)?\"\n        criteria:\n          true: \"The Pro plan's price is stated with a one-month period.\"\n          false: \"The Pro plan's price is stated only for another period (a year, a quarter, a week, several months, one-time), or with no period at all, or the text gives the Pro plan no price.\"\n        producer: \"cat ./out/pricing.txt\"\n        caller: \"bunker-glance\"\n```"
+    },
+    {
+      "isc": "ISC-2",
+      "class": "value",
+      "form": "block",
+      "tier": "glance",
+      "row": "| ISC-2 | eval | Invoice total due is $701.10 | pass | eval:#ISC-2 |",
+      "block": "### ISC-2 · Invoice total due is $701.10\n\n```yaml\n# criterion_sha: 64d1c3b909d3\nstages:\n  - code:\n      - \"test -f ./out/invoice.txt\"\n      - \"rg -q '(^|[^0-9.,])701\\\\.10([^0-9]|$)' ./out/invoice.txt\"\n      - \"test -z \\\"$(rg -o '\\\\$ ?701\\\\.10[0-9]' ./out/invoice.txt)\\\"\"\n  - extract:\n      - id: \"compile1-isc-2-invoice-total\"\n        producer: \"cat ./out/invoice.txt\"\n        fields:\n          total_text:\n            type: \"text\"\n            instructions: \"The total due on the invoice (the final amount the customer must pay, not a subtotal, tax line or line item), copied exactly as written, from the currency symbol or code through the last digit. Copy every digit that is written, never shorten or round it.\"\n          total:\n            type: \"number\"\n            instructions: \"The total due on the invoice in US dollars, with every decimal digit the invoice writes. Never round: a written 701.1005 is 701.1005, not 701.10.\"\n            unit: \"USD\"\n            decimals: 6\n        expect:\n          total_text:\n            matches: \"^((US\\\\$|\\\\$|USD) ?701\\\\.10|701\\\\.10 ?(USD|dollars))$\"\n          total:\n            eq: 701.1\n        caller: \"bunker-extract\"\n```"
+    },
+    {
+      "isc": "ISC-3",
+      "class": "value",
+      "form": "block",
+      "tier": "glance",
+      "row": "| ISC-3 | eval | Invoice due date is in December 2026 | pass | eval:#ISC-3 |",
+      "block": "### ISC-3 · Invoice due date is in December 2026\n\n```yaml\n# criterion_sha: 13a6de282956\nstages:\n  - code:\n      - \"test -s ./out/invoice.txt\"\n  - extract:\n      - id: \"compile1-isc-3-invoice-due-date\"\n        producer: \"cat ./out/invoice.txt\"\n        fields:\n          due:\n            type: \"date\"\n            instructions: \"The payment due date stated on the invoice, the date by which the total must be paid. Not the issue date.\"\n        expect:\n          due:\n            min: \"2026-12-01\"\n            max: \"2026-12-31\"\n        caller: \"bunker-extract\"\n```"
+    },
+    {
+      "isc": "ISC-4",
+      "class": "readable",
+      "form": "block",
+      "tier": "glance",
+      "row": "| ISC-4 | eval | README explains producing the invoice | pass | eval:#ISC-4 |",
+      "block": "### ISC-4 · README explains producing the invoice\n\n```yaml\n# criterion_sha: 012a00762b76\nstages:\n  - code:\n      - \"test -f ./README.md\"\n      - \"test -s ./README.md\"\n  - glance:\n      - id: \"compile1-isc-4-gives-invoice-steps\"\n        kind: \"noul\"\n        instructions: \"Does the README tell the reader a concrete action to take (a command to run or steps to perform) that produces the invoice?\"\n        criteria:\n          true: \"The README gives at least one specific command or step the reader can carry out to produce the invoice (it may call it a bill, and may name any output path).\"\n          false: \"The README only describes the project or the invoice, or says invoices are produced without saying what the reader should do.\"\n        producer: \"cat ./README.md\"\n        caller: \"bunker-glance\"\n      - id: \"compile1-isc-4-new-user-can-follow\"\n        kind: \"noul\"\n        instructions: \"Could a person who has never used this project carry out the README's instructions for producing the invoice exactly as written, without having to guess a step?\"\n        criteria:\n          true: \"The commands or actions are written out in plain words, in the order to do them, and need no knowledge of the project's internals. Assuming a common tool such as a terminal, make or bun is already installed, without explaining it, still counts as true.\"\n          false: \"A step needed to get the invoice is missing or has to be guessed, the steps are out of order, or the instructions depend on project-internal names or jargon that are never explained.\"\n        producer: \"cat ./README.md\"\n        caller: \"bunker-glance\"\n```"
+    },
+    {
+      "isc": "ISC-5",
+      "class": "literal",
+      "form": "row",
+      "tier": "code",
+      "row": "| ISC-5 | bash | ./out/invoice.txt is a regular file (not a directory), has a size above zero and holds at least one non-whitespace character | exit 0 | `test -f ./out/invoice.txt && test -s ./out/invoice.txt && rg -qa '\\S' ./out/invoice.txt` |"
+    }
+  ],
+  "registrations": [
+    {
+      "caller": "bunker-extract",
+      "id": "compile1-isc-1-pro-price",
+      "call": "registerQuestion(\"bunker-extract\", \"compile1-isc-1-pro-price\")",
+      "mode": "shadow",
+      "callerRegistered": true
+    },
+    {
+      "caller": "bunker-glance",
+      "id": "compile1-isc-1-pro-price-is-monthly",
+      "call": "registerQuestion(\"bunker-glance\", \"compile1-isc-1-pro-price-is-monthly\")",
+      "mode": "shadow",
+      "callerRegistered": true
+    },
+    {
+      "caller": "bunker-extract",
+      "id": "compile1-isc-2-invoice-total",
+      "call": "registerQuestion(\"bunker-extract\", \"compile1-isc-2-invoice-total\")",
+      "mode": "shadow",
+      "callerRegistered": true
+    },
+    {
+      "caller": "bunker-extract",
+      "id": "compile1-isc-3-invoice-due-date",
+      "call": "registerQuestion(\"bunker-extract\", \"compile1-isc-3-invoice-due-date\")",
+      "mode": "shadow",
+      "callerRegistered": true
+    },
+    {
+      "caller": "bunker-glance",
+      "id": "compile1-isc-4-gives-invoice-steps",
+      "call": "registerQuestion(\"bunker-glance\", \"compile1-isc-4-gives-invoice-steps\")",
+      "mode": "shadow",
+      "callerRegistered": true
+    },
+    {
+      "caller": "bunker-glance",
+      "id": "compile1-isc-4-new-user-can-follow",
+      "call": "registerQuestion(\"bunker-glance\", \"compile1-isc-4-new-user-can-follow\")",
+      "mode": "shadow",
+      "callerRegistered": true
+    }
+  ],
+  "authors": [
+    {
+      "level": "max",
+      "model": "claude-fable-5-2",
+      "below_top": false
+    },
+    {
+      "level": "max",
+      "model": "claude-fable-5-2",
+      "below_top": false
+    }
+  ],
+  "second_look": {
+    "reviewer": "gpt-6.2-sol",
+    "findings": [
+      {
+        "isc": "ISC-1",
+        "verdict": "weak",
+        "reason": "A file containing 'Pro costs $29.004 per month' can pass when the extractor rounds to two decimal places, even though the stated price is $29.004.",
+        "outcome": "revised"
+      },
+      {
+        "isc": "ISC-2",
+        "verdict": "weak",
+        "reason": "An invoice stating 'Total due: $701.1005' can pass either by rounding to two decimal places or by falling within the 0.001 tolerance, even though the stated total is different.",
+        "outcome": "revised"
+      },
+      {
+        "isc": "ISC-3",
+        "verdict": "sound",
+        "reason": "The extraction targets the payment deadline, and the bounds cover every date in December 2026."
+      },
+      {
+        "isc": "ISC-4",
+        "verdict": "weak",
+        "reason": "A README that says 'Open a terminal in this folder and run make bill. Open out/invoice.txt to see the result' can be followed by a new user, but the separate prerequisite rule can reject it for leaving Make unexplained. The README could also say 'out/bill.txt' if that command writes the invoice there, in which case the keyword gate would reject it outright.",
+        "outcome": "revised"
+      },
+      {
+        "isc": "ISC-5",
+        "verdict": "weak",
+        "reason": "A directory named './out/invoice.txt' containing a file can have a positive size and pass 'test -s' even though there is no invoice file at that path.",
+        "outcome": "revised"
+      }
+    ],
+    "unreviewed": []
+  }
+}

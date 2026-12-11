@@ -21,7 +21,7 @@ A verified, attributed, theme-tagged aphorism written into the aphorism database
 
 - No exact duplicate is ever created in the database.
 - An update that adds context to an existing quote never changes its themes or attribution unless the user asked for that change.
-- No new section (a new category or author collection) and no new theme category is created without proposing it to the user first. An approved theme category is recorded in PREFERENCES.md § Approved categories (SKILL.md § Taxonomy) before any entry uses it.
+- No new section (a new category or author collection) and no new theme category is created without proposing it to the user first. An approved theme category is recorded in the `## Approved categories` section of PREFERENCES.md (SKILL.md § Taxonomy) before any entry uses it.
 - A quote research shows to be misattributed is never written under the false attribution: the user chooses between adding it as 'Unknown' with a note about the misattribution, skipping it, or researching similar authentic quotes. An author that cannot be verified is recorded as 'Unknown' or 'Disputed' with the note, never asserted.
 
 ## Inputs

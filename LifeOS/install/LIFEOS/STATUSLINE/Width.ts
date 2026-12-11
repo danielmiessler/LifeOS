@@ -8,6 +8,8 @@ export interface Geometry {
   density: Density;
   tier: Tier;
   phone: boolean;
+  /** Rows the status line may use: the pane's lines less a reserve for the conversation and prompt; Infinity when LINES is unset. */
+  budget: number;
   /** Left padding that centers the content block in the pane; 0 when left-aligned. */
   margin: number;
   /** Lines are centered at every size (block in the pane, each line in the block); LIFEOS_STATUSLINE_ALIGN=left turns it off. */
@@ -38,14 +40,62 @@ export function geometry(env: Record<string, string | undefined>, cachedWidth: s
   // Claude Code draws the status line 2 cells in from each pane edge and ends any longer line with "…" (measured at
   // COLUMNS=100: 96 cells show, the 97th is cut), so the usable width is the pane less CHROME.
   const content = Math.max(10, cap > 0 ? Math.min(width - CHROME, cap) : width - CHROME);
-  // The full layout is about 28 rows at any width, so a phone pane kept only a few rows for the conversation and the
-  // prompt (principal directive, 2026-10-20). A pane under 60 columns or under 30 lines gets the
-  // three-row phone layout; LIFEOS_STATUSLINE_COMPACT=0 or 1 forces either.
-  const phone = env.LIFEOS_STATUSLINE_COMPACT === "1" || (env.LIFEOS_STATUSLINE_COMPACT !== "0" && ((columns > 0 && columns < 60) || (lines > 0 && lines < 30)));
-  // Every layout is centered, the phone one included (principal directive, 2026-10-24).
+  // Width picks the shape and height picks how much, so a small phone display still shows as many rows as fit.
+  // A pane under 80 columns gets the phone set of rows (Term on the iPhone draws sessions at 78 columns); LIFEOS_STATUSLINE_COMPACT=0 or 1 forces either.
+  // A short pane of any width keeps its layout and drops rows to fit the budget (Render.ts), so it no longer falls to two lines.
+  const phone = env.LIFEOS_STATUSLINE_COMPACT === "1" || (env.LIFEOS_STATUSLINE_COMPACT !== "0" && columns > 0 && columns < 80);
+  const budget = rowBudget(lines, phone);
+  // Every layout is centered, the phone one included.
   const centered = env.LIFEOS_STATUSLINE_ALIGN !== "left";
   const margin = centered ? Math.max(0, Math.trunc((width - CHROME - content) / 2)) : 0;
-  return { columns, lines, width, content, density, tier, phone, margin, centered, stamp: `${env.COLUMNS || "0"}x${env.LINES || "0"}` };
+  return { columns, lines, width, content, density, tier, phone, budget, margin, centered, stamp: `${env.COLUMNS || "0"}x${env.LINES || "0"}` };
+}
+
+/**
+ * The pane's lines less a reserve for the conversation and the prompt: max(8, 35%) of them, 70% on a phone, whose
+ * conversation is already narrow (Moshi in herdr on the iPhone is about 45x35, which leaves the status line 10 rows). At least 3 rows; Infinity when unknown.
+ */
+export function rowBudget(lines: number, phone = false): number {
+  return lines > 0 ? Math.max(3, lines - Math.max(8, Math.round(lines * (phone ? 0.7 : 0.35)))) : Infinity;
+}
+
+/** A line of only rule characters: what separates rows, so two touching after a dropped section say nothing. */
+const RULE = /^[─┄┈\s]+$/;
+const plainOf = (line: string): string => line.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+
+/**
+ * The frame's sections cut to `budget` rows: whole sections leave, lowest priority first, until the rows fit, then runs of
+ * rule lines left touching collapse to one; with `rules` false (the phone) every rule line goes, since a row there is too
+ * dear to spend on a divider. Order is kept; a section with no priority never leaves.
+ */
+export function fitRows(parts: readonly { priority?: number; text: string; alt?: string | (() => string) }[], budget: number, rules = true): string {
+  const kept = parts.map((p) => p.text);
+  const order = parts.map((p, i) => ({ i, p: p.priority })).filter((x) => x.p !== undefined && kept[x.i]).sort((a, b) => a.p! - b.p! || b.i - a.i);
+  const total = (): number => collapse(kept.join(""), rules).split("\n").length - 1;
+  const dropped: number[] = [];
+  // A row with a shorter form tries it before it leaves.
+  // A function form is built only when it is needed, so a pane with room never pays for it.
+  const alts = new Map<number, string>();
+  const altOf = (i: number): string => { const a = parts[i]!.alt; if (typeof a !== "function") return a ?? ""; if (!alts.has(i)) alts.set(i, a()); return alts.get(i)!; };
+  const shorter = (i: number): boolean => { const alt = altOf(i); if (!alt || kept[i] === alt) return false; kept[i] = alt; return total() <= budget; };
+  let shrank = false;
+  for (const { i } of order) { if (total() <= budget) break; if (shorter(i)) { shrank = true; break; } kept[i] = ""; dropped.push(i); }
+  // A tall row that had to leave (or shrink) may free room for shorter, lower ones dropped before it: those come back, highest first.
+  for (const i of (shrank ? dropped : dropped.slice(0, -1)).reverse()) { kept[i] = parts[i]!.text; if (total() > budget && !shorter(i)) kept[i] = ""; }
+  return collapse(kept.join(""), rules);
+}
+
+function collapse(text: string, rules: boolean): string {
+  const out: string[] = [];
+  for (const line of text.split("\n")) {
+    const rule = line !== "" && RULE.test(plainOf(line));
+    const prev = out.length ? out[out.length - 1]! : "";
+    if (rule && (!rules || (prev !== "" && RULE.test(plainOf(prev))))) continue;
+    out.push(line);
+  }
+  // A frame never opens on a rule.
+  while (out.length > 1 && out[0] !== "" && RULE.test(plainOf(out[0]!))) out.shift();
+  return out.join("\n");
 }
 
 export function label(density: Density, full: string, short: string, glyph: string): string {

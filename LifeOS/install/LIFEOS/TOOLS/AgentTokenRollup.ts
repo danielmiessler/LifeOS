@@ -1,14 +1,10 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1
- * AgentTokenRollup.ts — per-agent token accounting for a session (2026-07-22).
+ * @version 1.0.0.3
+ * AgentTokenRollup.ts — per-agent token accounting for a session.
  *
- * Closes the observability gap the 3-week execution audit named: subagent-events.jsonl
- * logs model + duration per dispatch but NOT tokens, so large general-purpose fan-outs
- * (34 agents in 180s on 2026-07-20; 31 on 07-16) can't be judged for waste — only
- * pattern-matched as suspicious. This reads the harness's own subagent transcripts
- * (projects/<slug>/subagents/agent-*.jsonl), which carry a real `usage` block per
- * assistant message, and sums tokens per agent + a session total.
+ * Dispatch records contain the model and duration. This reads usage from the harness's subagent transcripts
+ * (projects/<slug>/subagents/agent-*.jsonl) to report per-agent and session token totals.
  *
  * Read-only. Telemetry, not governance — no classifier, no threshold, no block. It
  * makes fan-out cost VISIBLE so judgment can be checked against data; it never gates.
@@ -19,8 +15,9 @@
  *   bun AgentTokenRollup.ts --json          # machine-readable
  */
 
-import { readdirSync, existsSync, statSync } from 'fs';
+import { readdirSync, existsSync, statSync, readFileSync } from 'fs';
 import { join } from 'path';
+import { makeUsageLedger, type UsageLedger } from './lib/UsageLedger';
 import { getClaudeDir } from './Paths'; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
 const PROJECTS = join(getClaudeDir(), 'projects');
@@ -63,28 +60,48 @@ function findSubagentsDir(sessionId?: string): { dir: string; session: string } 
   return candidates[0] ? { dir: candidates[0].dir, session: candidates[0].session } : null;
 }
 
-function rollupAgent(path: string, agentId: string): AgentTotal {
+/** Every agent-*.jsonl below dir at any depth: subagents/ and subagents/workflows/<wf>/ (public issue #2594, @xmasyx). */
+export function agentTranscripts(dir: string): string[] {
+  const out: string[] = [];
+  const walk = (d: string): void => {
+    let names: string[];
+    try { names = readdirSync(d); } catch { return; }
+    for (const name of names) {
+      const full = join(d, name);
+      let isDir = false;
+      try { isDir = statSync(full).isDirectory(); } catch { continue; }
+      if (isDir) walk(full);
+      else if (name.startsWith('agent-') && name.endsWith('.jsonl')) out.push(full);
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+/** One agent's tokens. A reply written as several lines counts once (high-water mark per request, shared ledger across the session's files). */
+export function rollupAgent(path: string, agentId: string, led: UsageLedger = makeUsageLedger()): AgentTotal {
   const t: AgentTotal = { agent: agentId, model: 'unknown', messages: 0, input: 0, output: 0, cache_read: 0, cache_creation: 0, billable: 0 };
   let text = '';
-  try { text = require('fs').readFileSync(path, 'utf-8'); } catch { return t; }
+  try { text = readFileSync(path, 'utf-8'); } catch { return t; }
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
-    let rec: { message?: { model?: string; usage?: Usage } };
+    let rec: { requestId?: string; message?: { model?: string; usage?: Usage } };
     try { rec = JSON.parse(line); } catch { continue; }
     const u = rec.message?.usage;
     if (!u) continue;
-    t.messages += 1;
+    const o = rec as Record<string, unknown>;
+    if (led.firstRecord(o)) t.messages += 1;
     if (rec.message?.model) t.model = rec.message.model;
-    t.input += u.input_tokens ?? 0;
-    t.output += u.output_tokens ?? 0;
-    t.cache_read += u.cache_read_input_tokens ?? 0;
-    t.cache_creation += u.cache_creation_input_tokens ?? 0;
+    t.input += led.delta(o, 'input', u.input_tokens ?? 0);
+    t.output += led.delta(o, 'output', u.output_tokens ?? 0);
+    t.cache_read += led.delta(o, 'cache_read', u.cache_read_input_tokens ?? 0);
+    t.cache_creation += led.delta(o, 'cache_creation', u.cache_creation_input_tokens ?? 0);
   }
   t.billable = t.input + t.output + t.cache_creation;
   return t;
 }
 
-function main() {
+export function main() {
   const args = process.argv.slice(2);
   const asJson = args.includes('--json');
   const sessionArg = args.find(a => !a.startsWith('--'));
@@ -95,9 +112,9 @@ function main() {
     process.exit(1);
   }
 
-  const files = readdirSync(found.dir).filter(f => f.startsWith('agent-') && f.endsWith('.jsonl'));
-  const totals = files
-    .map(f => rollupAgent(join(found.dir, f), f.replace(/^agent-|\.jsonl$/g, '')))
+  const led = makeUsageLedger();
+  const totals = agentTranscripts(found.dir)
+    .map(f => rollupAgent(f, (f.split('/').pop() ?? f).replace(/^agent-|\.jsonl$/g, ''), led))
     .filter(t => t.messages > 0)
     .sort((a, b) => b.billable - a.billable);
 
@@ -125,4 +142,4 @@ function main() {
   console.log(`  (billable = input + output + cache-creation; ${k(sum.cache_read)} cache-read discounted, not counted)\n`);
 }
 
-main();
+if (import.meta.main) main();

@@ -19,7 +19,7 @@
 
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { activePatterns, measure, BANDED_METRICS, PATTERN_NAMES, UnknownPatternError, type VoiceVector } from "./VoiceMetrics.ts";
-import { loadWritingConfig, WritingConfigMissing, type VoiceRules } from "./WritingConfig.ts";
+import { loadWritingConfig, WritingConfigInvalid, WritingConfigMissing, type VoiceRules } from "./WritingConfig.ts";
 
 export interface Band { p10: number; p50: number; p90: number; min: number; max: number }
 export interface VoiceProfile {
@@ -190,6 +190,10 @@ if (import.meta.main) {
   try {
     rules = loadWritingConfig().voiceRules;
   } catch (e) {
+    if (e instanceof WritingConfigInvalid) {
+      console.error(`BuildVoiceProfile: invalid config — ${e.message}`);
+      process.exit(2);
+    }
     if (!(e instanceof WritingConfigMissing)) throw e;
   }
 

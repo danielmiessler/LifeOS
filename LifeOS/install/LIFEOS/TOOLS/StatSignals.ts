@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1
+ * @version 1.0.0.3
  */
 // Normalize env path vars Claude Code may inject unexpanded (LifeOS#1404).
 for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -12,8 +12,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  * StatSignals.ts — deterministic, keyless statistical AI-text signals.
  *
  * Implements the "real, measurable (but imperfect)" and "weak/folklore" keyless
- * signals from the 2026-08-12 watermarking research (survey grounding:
- * arXiv:2310.15264). Every signal is a FEATURE with an honesty tier, never a
+ * signals from the watermarking literature (arXiv:2310.15264). Every signal is a FEATURE with an honesty tier, never a
  * verdict: the same research's core finding is that no keyless statistic is a
  * reliable per-document AI detector, and paraphrase degrades all of them.
  *
@@ -62,8 +61,12 @@ const FUNCTION_WORDS = new Set([
   "before", "after", "above", "below", "between", "while", "because",
 ]);
 
+const WORD_CHAR = "[\\p{L}\\p{M}0-9_]";
+const WORD_BOUNDARY = `(?:(?<!${WORD_CHAR})(?=${WORD_CHAR})|(?<=${WORD_CHAR})(?!${WORD_CHAR}))`;
+const WORD_RE = new RegExp(`${WORD_BOUNDARY}[\\p{L}\\p{M}']+${WORD_BOUNDARY}`, "gu");
+
 function words(text: string): string[] {
-  return text.toLowerCase().match(/\b[\p{L}']+\b/gu) ?? [];
+  return text.toLowerCase().match(WORD_RE) ?? [];
 }
 
 function shannonEntropy(tokens: string[]): number {

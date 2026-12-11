@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.6.14
+ * @version 1.0.7.4
  * CreateUpdate - Create new system update files with the new schema
  *
  * Usage:
@@ -26,7 +26,7 @@ import { assertSafeDestination, UnsafeDestinationError, writeFileNoFollow } from
 import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
 // LIFEOS_DIR already IS .../LIFEOS — fallback must match UpdateIndex.ts, else the
-// two tools fork the registry in a bare environment (found 2026-07-19 Ledger unification).
+// two tools fork the registry in a bare environment.
 const LIFEOS_DIR = getLifeosDir();
 const UPDATES_DIR = join(LIFEOS_DIR, "MEMORY/SYSTEMUPDATES");
 const INDEX_PATH = join(UPDATES_DIR, "INDEX.md");
@@ -98,6 +98,17 @@ function kebabCase(str: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
+/** A double-quoted YAML scalar: backslash and double quote escaped. Callers refuse line breaks first. public issue #2657, @rain77-work */
+export function yamlQuoted(s: string): string {
+  invariant(!hasLineBreak(s), "a frontmatter value contains a line break");
+  return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+/** A line break in a frontmatter value would start a new key (a forged `upgrade_id:`); such values are refused. */
+export function hasLineBreak(s: unknown): boolean {
+  return typeof s === "string" && /[\r\n\u2028\u2029\u0085]/.test(s);
+}
+
 function generateTimestamp(): string {
   const now = new Date();
   return now.toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -161,7 +172,7 @@ async function prependToIndex(
 ): Promise<void> {
   // Entry line format is shared with the seeded file below. The invariant sits
   // OUTSIDE the fail-soft try so a violation fails loud instead of becoming a
-  // warning (OPERATIONAL_PREFERENCES § Code invariants).
+  // warning (PREFERENCES § Code invariants).
   invariant(/^\d{4}-\d{2}-\d{2}/.test(timestamp), `ledger timestamp is not ISO-dated: ${timestamp}`);
   const newEntry = `${timestamp} | ${title} | ${significance} | ${changeType}`;
   try {
@@ -281,6 +292,7 @@ interface ContentOptions {
   integrity_work: IntegrityWork;
   narrative?: NarrativeData;           // Legacy format
   verbose_narrative?: VerboseNarrative; // New verbose format
+  escape_replay?: string;              // EscapeReplay.formatSection: recorded escapes replayed against this change
 }
 
 function generateContent(options: ContentOptions): string {
@@ -298,35 +310,37 @@ function generateContent(options: ContentOptions): string {
     integrity_work,
     narrative,
     verbose_narrative,
+    escape_replay,
   } = options;
 
   // Use verbose narrative if available, otherwise fall back to legacy
   const vn = verbose_narrative;
   const n = narrative;
 
-  // Build YAML frontmatter
+  // Build YAML frontmatter. Free-text values are double-quoted YAML scalars with `\` and `"` escaped, so a quote
+  // cannot end the value early; line breaks are refused before this point. public issue #2657, @rain77-work
   const frontmatter = [
     "---",
     `id: "${id}"`,
     `timestamp: "${timestamp}"`,
-    `title: "${title}"`,
+    `title: ${yamlQuoted(title)}`,
     `significance: "${significance}"`,
     `change_type: "${change_type}"`,
-    ...(version ? [`version: "${version}"`] : []),
-    ...(upgrade_id ? [`upgrade_id: "${upgrade_id}"`] : []),
+    ...(version ? [`version: ${yamlQuoted(version)}`] : []),
+    ...(upgrade_id ? [`upgrade_id: ${yamlQuoted(upgrade_id)}`] : []),
     "files_affected:",
   ];
 
   if (files.length > 0) {
     for (const file of files) {
-      frontmatter.push(`  - "${file}"`);
+      frontmatter.push(`  - ${yamlQuoted(file)}`);
     }
   } else {
     frontmatter.push('  - "path/to/file"');
   }
 
   const confidence = vn?.confidence || n?.confidence || 'medium';
-  frontmatter.push(`inference_confidence: "${confidence}"`);
+  frontmatter.push(`inference_confidence: ${yamlQuoted(confidence)}`);
   frontmatter.push("---");
 
   // Significance badge
@@ -414,20 +428,8 @@ ${expected_improvement || '*New behavior matches the changes made below.*'}`;
     changesSection += '\n- *No files recorded*';
   }
 
-  // Add integrity info if meaningful
-  if (integrity_work.references_found > 0 || integrity_work.locations_checked.length > 0) {
-    changesSection += `
-
-### Integrity Check
-- **References Found:** ${integrity_work.references_found}
-- **References Updated:** ${integrity_work.references_updated}`;
-    if (integrity_work.locations_checked.length > 0) {
-      changesSection += `\n- **Locations Checked:** ${integrity_work.locations_checked.slice(0, 5).map(l => `\`${l}\``).join(', ')}`;
-      if (integrity_work.locations_checked.length > 5) {
-        changesSection += ` and ${integrity_work.locations_checked.length - 5} more`;
-      }
-    }
-  }
+  // No "Integrity Check" section: nothing computes references found/updated, and a
+  // stored number nobody computed reads as a verification. public issue #2507, @drpaulobernardy
 
   // === GOING FORWARD ===
   let goingForwardSection = "";
@@ -498,7 +500,7 @@ ${goingForwardSection}
 ${verificationSection}
 
 ---
-
+${escape_replay ? `\n${escape_replay}\n\n---\n` : ""}
 **Confidence:** ${confidence.charAt(0).toUpperCase() + confidence.slice(1)}
 **Auto-generated:** Yes
 `;
@@ -552,12 +554,37 @@ async function readStdin(): Promise<string | null> {
   });
 }
 
+/**
+ * The plan or no-proof reason an --upgrade-id close carries, checked against the record before anything is written
+ * (Review ISA ISC-270). A record already applied or verified is only linked, so it needs neither.
+ */
+export async function planRefusalFor(upgradeId: string, given: { plan?: import("./Upgrades").ProofPlan; no_proof?: string }, argv: string[]): Promise<{ error?: string; given: { plan?: import("./Upgrades").ProofPlan; no_proof?: string } }> {
+  const U = await import("./Upgrades");
+  const r = U.getUpgrade(upgradeId);
+  if (!r || r.status === "applied" || r.status === "verified") return { given: {} };
+  let g = given;
+  if (argv.length) {
+    const resolve = (rev: string) => { const p = Bun.spawnSync(["git", "-C", join(import.meta.dir, "..", ".."), "rev-parse", "--verify", `${rev}^{commit}`]); return p.exitCode === 0 ? p.stdout.toString().trim() : null; };
+    const fromArgs = U.planFromArgs(argv, r, resolve);
+    if (fromArgs.error) return { error: fromArgs.error, given: {} };
+    g = fromArgs;
+  }
+  if (g.plan !== undefined && g.no_proof !== undefined) return { error: `${U.PLAN_REQUIRED}: give a plan or a no-proof reason, not both`, given: {} };
+  if (g.plan === undefined && g.no_proof === undefined) return { error: `${U.PLAN_REQUIRED}: ${U.PLAN_HOW}`, given: {} };
+  const why = g.plan !== undefined ? U.proofPlanRefusal(g.plan, r) : U.noProofRefusal(g.no_proof);
+  return why ? { error: `${U.PLAN_REQUIRED}: ${why}`, given: {} } : { given: g };
+}
+
 interface StdinInput {
   title: string;
   significance?: SignificanceLabel;
   change_type?: ChangeType;
   version?: string;
   upgrade_id?: string;
+  /** With upgrade_id: what the record's proof needs (Review ISA ISC-270), or why none applies. */
+  proof_plan?: import("./Upgrades").ProofPlan;
+  no_proof?: string;
+  category?: string;                   // set by the bumpers: skill | system-prompt | algorithm | …
   purpose?: string;
   expected_improvement?: string;
   files?: string[];
@@ -583,6 +610,12 @@ async function main() {
       version: { type: "string" },
       timestamp: { type: "string" },
       "upgrade-id": { type: "string" },
+      miss: { type: "string" },
+      "proof-test": { type: "string" },
+      "proof-name": { type: "string" },
+      "pre-fix": { type: "string" },
+      fixed: { type: "string" },
+      "no-proof": { type: "string" },
       stdin: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
@@ -602,7 +635,10 @@ async function main() {
     console.log("  --files, -f         Comma-separated list of affected files");
     console.log("  --timestamp         Timestamp override (ISO format)");
     // --upgrade-id was parsed but never listed here. public issue #2250, @mj-deving
-    console.log("  --upgrade-id        Link this update to an Upgrades queue item");
+    console.log("  --upgrade-id        Link this update to an Upgrades queue item (marks it applied)");
+    console.log("  With --upgrade-id, record what its proof needs (Review ISA ISC-270), one of:");
+    console.log("    --miss <answer> --proof-test <file> --proof-name <case carrying the miss> --pre-fix <commit> [--fixed <commit>]");
+    console.log("    --no-proof \"<why no proof applies>\"");
     console.log("  --stdin             Accept full input as JSON via stdin");
     console.log("  --help, -h          Show this help");
     console.log("");
@@ -616,12 +652,15 @@ async function main() {
   let changeType: ChangeType;
   let version: string | undefined;
   let upgradeId: string | undefined;
+  let planIn: { plan?: import("./Upgrades").ProofPlan; no_proof?: string } = {};
+  let planArgv: string[] = [];
   let purpose: string;
   let expectedImprovement: string;
   let files: string[];
   let integrityWork: IntegrityWork;
   let narrative: NarrativeData | undefined;
   let verboseNarrative: VerboseNarrative | undefined;
+  let category: string | undefined;
 
   // Check for stdin input mode
   if (values.stdin) {
@@ -643,12 +682,14 @@ async function main() {
       changeType = (input.change_type || "skill_update") as ChangeType;
       version = input.version;
       upgradeId = input.upgrade_id;
+      planIn = { ...(input.proof_plan !== undefined ? { plan: input.proof_plan } : {}), ...(input.no_proof !== undefined ? { no_proof: input.no_proof } : {}) };
       purpose = input.purpose || "System maintenance";
       expectedImprovement = input.expected_improvement || "Improved system behavior";
       files = input.files || [];
       integrityWork = input.integrity_work || { references_found: 0, references_updated: 0, locations_checked: [] };
       narrative = input.narrative;
       verboseNarrative = input.verbose_narrative;
+      category = input.category;
     } catch (e) {
       console.error("Error: Invalid JSON input:", e);
       process.exit(1);
@@ -665,6 +706,7 @@ async function main() {
     changeType = (values["change-type"] as ChangeType) || "skill_update";
     version = values.version;
     upgradeId = values["upgrade-id"];
+    for (const k of ["miss", "proof-test", "proof-name", "pre-fix", "fixed", "no-proof"] as const) { const v = values[k]; if (typeof v === "string") planArgv.push(`--${k}`, v); }
     purpose = values.purpose || "System maintenance";
     expectedImprovement = values.improvement || "Improved system behavior";
     files = values.files ? values.files.split(",").map(f => f.trim()) : [];
@@ -679,6 +721,32 @@ async function main() {
     console.error(`Error: ${titleValidation.error}`);
     console.error("Title must be 4-8 descriptive words, not generic.");
     process.exit(1);
+  }
+
+  // Frontmatter values are one line each: a line break would forge a key. public issue #2657, @rain77-work
+  if (hasLineBreak(title) || hasLineBreak(version) || (version !== undefined && typeof version !== "string")
+    || hasLineBreak(verboseNarrative?.confidence) || hasLineBreak(narrative?.confidence)) {
+    console.error("Error: title, version and confidence must be single-line strings");
+    process.exit(1);
+  }
+  if (!Array.isArray(files) || files.some((f) => typeof f !== "string" || hasLineBreak(f))) {
+    console.error("Error: files must be single-line strings");
+    process.exit(1);
+  }
+
+  // An --upgrade-id must name a record the Upgrades store holds, checked before anything is written, so the entry
+  // never carries a tie to nothing. public issue #2657, @rain77-work
+  if (upgradeId != null) {
+    const { getUpgrade } = await import("./Upgrades");
+    if (typeof upgradeId !== "string" || !getUpgrade(upgradeId)) {
+      console.error(`Error: --upgrade-id ${JSON.stringify(upgradeId)} names no record in the Upgrades store; nothing was written`);
+      process.exit(1);
+    }
+    // A record this entry moves to applied must say what its proof needs, checked before anything is written, so a
+    // refused close never leaves a Ledger entry behind (Review ISA ISC-270).
+    const refusal = await planRefusalFor(upgradeId, planIn, planArgv);
+    if (refusal.error) { console.error(`Error: Upgrades record ${upgradeId}: ${refusal.error}; nothing was written`); process.exit(1); }
+    planIn = refusal.given;
   }
 
   // Validate significance
@@ -711,6 +779,17 @@ async function main() {
   const dirPath = confinedUpdateDir(UPDATES_DIR, year, month);
   await mkdir(dirPath, { recursive: true });
 
+  // Recorded escapes replayed against any reviewer or doctrine surface this change touches (EscapeReplay.ts,
+  // anthropic-adoptions F2). Part of recording the change, never a separate stage: a replay it cannot finish is
+  // written into the entry as owed, and an error here never un-books the entry.
+  let escapeReplay = "";
+  try {
+    const { replayForEntry, formatSection } = await import("./EscapeReplay");
+    escapeReplay = formatSection(await replayForEntry({ files, category, title, version }));
+  } catch (e) {
+    console.error(`EscapeReplay failed (entry still recorded): ${e}`);
+  }
+
   // Generate content
   const content = generateContent({
     id,
@@ -726,6 +805,7 @@ async function main() {
     integrity_work: integrityWork,
     narrative,
     verbose_narrative: verboseNarrative,
+    escape_replay: escapeReplay,
   });
 
   // Write file: the directory is confined above; the final name is refused when it is a symlink or other
@@ -751,9 +831,13 @@ async function main() {
   // applied-only; the pending half lives in LIFEOS/MEMORY/UPGRADES/.
   if (upgradeId) {
     try {
-      const { setStatus } = await import("./Upgrades");
-      const res = setStatus(upgradeId, "applied", { ledger_id: id, note: `implemented by ledger entry ${id}` });
-      console.log(res.ok ? `Upgrade record ${upgradeId} → applied (ledger: ${id})` : `Upgrade backlink failed: ${res.reason}`);
+      const { getUpgrade, linkLedger, setStatus } = await import("./Upgrades");
+      // A record already applied or verified is linked without a move, so a verified record can still be tied to
+      // its entry. public issue #2657, @rain77-work
+      const status = getUpgrade(upgradeId)?.status;
+      const linkOnly = status === "applied" || status === "verified";
+      const res = linkOnly ? linkLedger(upgradeId, id) : setStatus(upgradeId, "applied", { ledger_id: id, note: `implemented by ledger entry ${id}`, ...planIn });
+      console.log(res.ok ? `Upgrade record ${upgradeId} → ${linkOnly ? `${status}, linked` : "applied"} (ledger: ${id})` : `Upgrade backlink failed: ${res.reason}`);
     } catch (e) {
       console.warn(`Upgrade backlink error (non-fatal): ${e}`);
     }

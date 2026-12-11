@@ -110,7 +110,7 @@ curl https://arbol-f-your-flow.YOUR-SUBDOMAIN.workers.dev/health
 
 # Manual trigger (requires auth)
 curl -X POST https://arbol-f-your-flow.YOUR-SUBDOMAIN.workers.dev/trigger \
-  -H "Authorization: Bearer YOUR_TOKEN"
+  -H "Authorization: Bearer $WORKFLOWS_TOKEN"
 ```
 
 ## Authentication

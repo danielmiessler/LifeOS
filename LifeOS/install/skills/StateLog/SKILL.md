@@ -4,7 +4,7 @@ metadata:
 name: StateLog
 evals:
   suites: [state-shorthand]
-version: 1.2.2
+version: 1.0.2.4
 description: State journaling from shorthand like M4, H2, CF5 (H overall, M mood, E energy, S sleep, R relationships, F financial, C creativity, CF creative freedom, W workout, K walk, A affirmation) on 1-5, with freshness resets. USE WHEN a message is only dimension shorthand (M4, e4 cf3, W, K, A), log my state, log my mood, state check-in, how am I tracking, just worked out, went for a walk, did my affirmations. NOT FOR life-goal percentages (use `Telos`), health imports, macOS stats (Vitals).
 ---
 
@@ -35,7 +35,7 @@ Two keystrokes to a durable journal entry. The user sends `M2` on any channel; i
 
 ## The grammar
 
-`<Letter><Digit 1-5>` plus optional note (`M2 slept badly`). Bare `W` or `K` resets that freshness counter.
+`<Letter><Digit 1-5>` plus optional note (`M2 slept badly`). Bare `W` resets that freshness counter. A walk is `K` alongside another entry (`K M4`) or "went for a walk"; a message that is only `k` or `K` is a stray Claude Code launch keystroke and is never logged.
 
 | Letter | Dimension | Kind |
 |--------|-----------|------|
@@ -55,7 +55,7 @@ Scale (star-rating semantics, higher is better): 1 really bad · 2 bad · 3 fine
 
 ## Data & Config
 
-What each dimension means to the user, where the creativity pair's framing comes from, the affirmation practice file, and the workout signal source: `<configRoot>/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/StateLog/Config.md` (configRoot is `$CLAUDE_CONFIG_DIR` when set, else `~/.claude`). First-time setup is in [Setup.md](Setup.md). Read it when discussing the creativity pair, logging an `A`, or deciding whether an event counts as a workout signal. Logging itself works without it; when Config.md is missing, say so once, point the user at `Setup.md`, skip the streak bump and signal resets, and still log the entry. The letters and 1-5 scale are the tool's defaults in `State.ts`; Config.md only records what they mean to the user.
+What each dimension means to the user, where the creativity pair's framing comes from, the affirmation practice file, and the workout signal source: `<configRoot>/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/StateLog/Config.md` (configRoot is `$CLAUDE_CONFIG_DIR` when set, else `~/.claude`). First-time setup is in [Setup.md](Setup.md). Read it when discussing the creativity pair, logging an `A`, or deciding whether an event counts as a workout signal. Logging itself works without it; when Config.md is missing, say so once, point the user at `Setup.md`, skip the signal resets, and still log the entry. The letters and 1-5 scale are the tool's defaults in `State.ts`; Config.md only records what they mean to the user.
 
 ## Tool contract
 
@@ -77,7 +77,7 @@ Data: `LIFEOS/USER/STATE/log.jsonl` (append-only) + `current.json` (derived). Th
 ## Gotchas
 
 - A bare rating letter with no digit (`M`) is an error, not a default — only W/K/A accept bare-letter resets.
-- Bare `A` = "did today's affirmation reps". Config.md names the practice file (`Affirmation practice file`); on an `A` entry, also bump the streak line in that file's Active section. With no practice file configured, log the `A` and touch nothing else.
+- Bare `A` = "did today's affirmation reps". Config.md names the practice file (`Affirmation practice file`); `State.ts` keeps the `Streak:` line in that file itself (a view of the log: consecutive local days with an `A` entry), on every `A` log and on `rebuild`, so the Pulse check-in path is covered too. Never edit the streak by hand. With no practice file configured, log the `A` and touch nothing else.
 - `--source` records where an entry came from, for later correlation: `manual` (default), `interview`, `signal`. `reset W|K` stamps `signal` itself, so an entry inferred from an event ("just worked out") goes through `reset` (Intents/Log.md), never through `log` with a hand-passed source.
 - Freshness is per-dimension, three tiers (fresh/aging/stale) with windows declared in `State.ts` `DIMENSIONS`: mood and energy decay in hours, relationships and financial in days. `State.ts current` computes each tier; a stale dimension is the prompt to log, not an error.
 - Entries are case-insensitive, and a message may carry several at once (`e4 cf3` = energy 4, creative freedom 3). A message that is nothing but shorthand routes here silently.

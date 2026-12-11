@@ -8,21 +8,21 @@
  * the per-source cap, the 72h story hold and quiet hours. Then every text Vigil itself sent in
  * the window is checked: had the added texts been there, would the budget have been spent
  * before it, so it would have been held? That count is `displaced`, and the pass condition is
- * at most one added text in any rolling 24 hours and nothing displaced.
+ * no more added texts in any rolling 24 hours than the source's own daily cap (one when it has none) and nothing displaced.
  *
  * The added events are synthetic and worst-case: `perDay` high events from the source in each
  * 24 hours, spaced evenly. Nothing here writes: no cursor, no outbox line, no ledger line.
  *
- * @version 1.0.0
+ * A source on its own text lane (Route.ts separateLane) is counted the way the tick counts it: outside the budget (ISC-592).
+ *
+ * @version 1.0.2.0
  */
 import { existsSync, readFileSync } from "node:fs";
-import { route, ceilingExempt, fixedJob, storyKeyOf, type SentStory } from "./Route";
+import { route, ceilingExempt, fixedJob, separateLane, separateSendRows, sourceTextCap, storyKeyOf, SAME_SEND_MS, type SentStory } from "./Route";
 import type { VigilPolicy } from "./Policy";
 import type { VigilEvent } from "./Schema";
 
 const DAY = 86_400_000;
-/** The router's own send and the ledger row Relay writes for it are stamped a moment apart; the one row this close to a send is that send. */
-const SAME_SEND_MS = 2_000;
 
 export type SentText = { ts: string; source: string };
 /** One text Vigil sent: when, the event it was about (null when the outbox no longer holds it), and its story key. */
@@ -51,27 +51,29 @@ export function injectedEvents(source: string, now: Date, days: number, perDay: 
 /** Pure: the replay over the given ledger, Vigil's sends and the added events. */
 export function replayWith(o: { now: Date; days: number; cap: number; policy: VigilPolicy; ledger: SentText[]; ledgerFound?: boolean; vigilSent: VigilSent[]; injected: VigilEvent[]; quietAt: (ts: string) => boolean }): ReplayReport {
   const from = o.now.getTime() - o.days * DAY, inWindow = (ts: string) => { const t = Date.parse(ts); return t >= from && t <= o.now.getTime(); };
-  const ledger = o.ledger.filter((x) => Number.isFinite(Date.parse(x.ts)));
+  // ISC-538: a send on a separate text lane is outside the budget, so its own ledger row leaves the count, the same rule as the tick (Tick.ts laneSends).
+  const valid = o.ledger.filter((x) => Number.isFinite(Date.parse(x.ts))), laneSends = o.vigilSent.filter((s) => separateLane(o.policy, s.event?.source)).map((s) => s.ts);
+  const drop = separateSendRows(valid.map((x) => x.ts), laneSends), ledger = valid.filter((_, i) => !drop.has(i));
   const realStories: SentStory[] = o.vigilSent.map((s) => ({ key: s.key, ts: s.ts, ...(s.event ? { severity: s.event.severity, source: s.event.source } : {}) }));
   const deltaSent: string[] = [], deltaStories: SentStory[] = [], held: Record<string, number> = {};
-  const source = o.injected[0]?.source ?? "";
+  const source = o.injected[0]?.source ?? "", separate = separateLane(o.policy, source);
   for (const e of [...o.injected].filter((x) => inWindow(x.ts)).sort((a, b) => a.ts.localeCompare(b.ts))) {
     const at = Date.parse(e.ts), before = (ts: string) => Date.parse(ts) <= at;
-    const budget = { cap: o.cap, texts: [...ledger.filter((x) => before(x.ts)).map((x) => x.ts), ...deltaSent], source: "ledger" as const };
+    const budget = { cap: o.cap, texts: [...ledger.filter((x) => before(x.ts)).map((x) => x.ts), ...(separate ? [] : deltaSent)], source: "ledger" as const };
     const [d] = route([e], { policy: o.policy, recentTexts: [], now: new Date(at), sentStories: [...realStories.filter((s) => before(s.ts)), ...deltaStories], quiet: o.quietAt(e.ts), budget });
     if (d?.action === "text") { deltaSent.push(e.ts); deltaStories.push({ key: storyKeyOf(e), ts: e.ts, severity: e.severity, source: e.source }); }
     else { const why = d ? (d.action === "held" ? d.reason : `${d.action}: ${d.reason}`) : "dropped"; held[why] = (held[why] ?? 0) + 1; }
   }
   // Which of Vigil's own sends were budget-bound, and which of those the added texts would have pushed past the budget.
   const sends = o.vigilSent.filter((s) => inWindow(s.ts));
-  const bound = sends.filter((s) => s.event && s.event.severity !== "critical" && !ceilingExempt(s.event, o.policy) && !fixedJob(s.event));
+  const bound = sends.filter((s) => s.event && s.event.severity !== "critical" && !ceilingExempt(s.event, o.policy) && !separateLane(o.policy, s.event.source) && !fixedJob(s.event));
   const displaced: ReplayReport["displaced"] = [];
   for (const s of bound) {
     const t = Date.parse(s.ts), lo = t - DAY;
     // The send's own ledger row is the one row nearest it within SAME_SEND_MS; every other row before it counts, however close.
     let own = -1, ownGap = Infinity; ledger.forEach((x, i) => { const g = Math.abs(Date.parse(x.ts) - t); if (g <= SAME_SEND_MS && g < ownGap) { own = i; ownGap = g; } });
     const usedBefore = ledger.filter((x, i) => { const u = Date.parse(x.ts); return i !== own && u >= lo && u < t; }).length;
-    const added = deltaSent.filter((ts) => { const u = Date.parse(ts); return u >= lo && u < t; }).length;
+    const added = separate ? 0 : deltaSent.filter((ts) => { const u = Date.parse(ts); return u >= lo && u < t; }).length;
     if (usedBefore < o.cap && usedBefore + added >= o.cap) displaced.push({ ts: s.ts, source: s.event!.source, key: s.key });
   }
   const per_day: Record<string, number> = {};
@@ -82,7 +84,7 @@ export function replayWith(o: { now: Date; days: number; cap: number; policy: Vi
     window: { from: new Date(from).toISOString(), to: o.now.toISOString() }, days: o.days, cap: o.cap, source,
     ledger_found: o.ledgerFound !== false, unjoined_sends: sends.filter((s) => !s.event).length, ledger_texts: ledger.filter((x) => inWindow(x.ts)).length, vigil_texts: sends.length, budget_bound: bound.length,
     injected: o.injected.length, delta_texts: deltaSent.length, delta_held: held, per_day, max_per_day, max_rolling_24h,
-    displaced, pass: o.ledgerFound !== false && sends.every((s) => s.event) && max_rolling_24h <= 1 && displaced.length === 0,
+    displaced, pass: o.ledgerFound !== false && sends.every((s) => s.event) && max_rolling_24h <= (sourceTextCap(o.policy, source) ?? 1) && displaced.length === 0,
   };
 }
 

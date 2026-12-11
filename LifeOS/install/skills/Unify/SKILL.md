@@ -2,7 +2,7 @@
 name: Unify
 metadata:
   short-description: "Checks whether a set of systems, rules, skills, or goals work in harmony, finds where they conflict, and recommends ranked changes without editing."
-version: 1.0.1
+version: 1.0.0.4
 description: Harmony analysis across any set of inputs (systems, rules, skills, goals, documents, plans), defaulting to all of LifeOS and its subcomponents when none are named. Extracts each input's core principles and ultimate aim, maps where they reinforce, pull in productive tension, duplicate, or work against each other, runs FirstPrinciples, Superior and SystemsThinking (plus other thinking skills as fit) to find the real conflicts, and recommends ranked changes that bring the whole into unity. Read-only; recommends, never edits. USE WHEN unify, harmonize, harmony check, are these in harmony, are these working against each other, do these conflict, where do these contradict, coherence check, unify LifeOS, is LifeOS coherent, are my systems fighting each other, alignment across components, bring these into unity. NOT FOR attacking one plan (RedTeam), feedback loops of one system (SystemsThinking), trimming prompt rules (BitterLessonEngineering), climbing one target (HillClimb), editing personal goals (use Telos).
 evals:
   deterministic:
@@ -42,8 +42,8 @@ Read `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Unify/Config.md` for the default LifeOS 
 ## Gotchas
 
 - **Analysis means read-only.** Unify recommends; it never edits an input, even an obviously broken one. Doctrine and identity changes, and anything a self-initiated analysis proposes, stay recommendations until the principal says yes (self-initiated or scheduled analysis loops recommend, and never change the system on their own).
-- **Routing-table entries are not sources.** CLAUDE.md describes every subsystem in one line, and that line is often stale or marketing-shaped. Characterizing a component from it produces confident wrong findings; read its system doc or ISA.
-- **Vocabulary collisions look like conflicts (2026-10-08, first full LifeOS run).** Two components using one word for different things (or two words for one thing) is drift, not opposed aims; that run's "spec" and "claim" findings were renames. Name it as drift; the fix is a rename, not a redesign.
+- **Routing-table entries are not sources.** The Constitution's § Context map describes every subsystem in one line, and that line is often stale or marketing-shaped. Characterizing a component from it produces confident wrong findings; read its system doc or ISA.
+- **Check for vocabulary drift before resolving a conflict.** Different names for one concept, or one name for different concepts, can often be resolved by clarifying the names.
 - **Long agent hand-backs get cut off.** Brief each reader to write its full report to one scratchpad file and hand back only the path. If a reader is blocked mid-report, don't route the content around the block; name it in the report as a coverage gap.
 
 ## Examples

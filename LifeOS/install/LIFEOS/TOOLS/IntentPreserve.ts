@@ -3,7 +3,7 @@
  * IntentPreserve — proves an intent migration lost no tool contract.
  *
  * Usage (run from the repo root, e.g. ~/.claude):
- *   bun LIFEOS/TOOLS/IntentPreserve.ts [--base <git-rev>] [--allow <file>] [--json] <path...>
+ *   bun LIFEOS/TOOLS/IntentPreserve.ts [--base <git-rev> | --snapshot <dir>] [--allow <file>] [--json] <path...>
  *
  * For every `.md` file under <path...> that differs from --base (default HEAD),
  * deleted files included, the BASE version is mined for tokens:
@@ -21,16 +21,18 @@
  *
  * Exempt automatically: whole fenced blocks containing the legacy voice curl,
  * any token or line naming `localhost:31337/notify`, and "Running the **X** intent
- * in the **Y** skill" lines (both retired by the IntentVoice hook).
+ * in the **Y** skill" lines (both retired; nothing announces intents aloud).
  *
  * --allow <file> takes TSV lines `<repo-relative path>\t<token>\t<reason>`; the
  * reason must be at least 8 characters. Blank lines and `#` comments are ignored.
+ * An installed skill absent from Git needs a pre-edit snapshot with the same
+ * repository-relative Markdown paths (e.g. skills/<Skill>/SKILL.md).
  *
  * Exit codes: 0 every token preserved, 1 a token is missing, 2 git could not run
  * (not a repository, unknown base) or a skill root resolves outside the repository,
  * 64 usage error. Read-only: writes nothing.
  *
- * @version 1.0.2
+ * @version 1.0.0.4
  */
 
 import { execFileSync, spawnSync } from 'child_process';
@@ -247,11 +249,49 @@ function realish(abs: string): string {
   return join(realpathSync(cur), ...tail);
 }
 
-export interface PreserveOptions { cwd: string; base: string; paths: string[]; allow: AllowEntry[] }
+export interface PreserveOptions { cwd: string; base: string; snapshot?: string; paths: string[]; allow: AllowEntry[] }
+
+function markdownPaths(output: string): string[] {
+  return output.split('\0').filter(f => f.endsWith('.md') && !skipped(f));
+}
+
+function requireCoverage(files: string[], scopes: readonly string[]): void {
+  for (const scope of scopes) {
+    if (!files.some(file => scope === '.' || file === scope || file.startsWith(scope + '/'))) {
+      throw new GitError(`no Markdown baseline for ${scope}; provide a pre-edit snapshot with --snapshot <dir>`);
+    }
+  }
+}
+
+function readSnapshot(snapshotRoot: string, realRoot: string, specs: string[]): Map<string, string> {
+  const files = new Set<string>();
+  for (const spec of specs) {
+    const candidate = confinedPath(snapshotRoot, spec);
+    if (candidate === null) throw new BoundaryError(`snapshot scope ${spec} resolves outside the snapshot`);
+    if (!existsSync(candidate)) continue;
+    const st = statSync(candidate);
+    if (st.isDirectory()) {
+      for (const file of mdFilesUnder(join(snapshotRoot, spec))) {
+        const rel = relative(snapshotRoot, file).split(sep).join('/');
+        if (!skipped(rel)) files.add(rel);
+      }
+    } else if (st.isFile() && spec.endsWith('.md') && !skipped(spec)) files.add(spec);
+  }
+  const snapshotText = new Map<string, string>();
+  for (const file of files) {
+    const skillRoot = confinedPath(realRoot, skillDirOf(file));
+    if (skillRoot === null || snapshotRoot === skillRoot || snapshotRoot.startsWith(skillRoot + sep)) {
+      throw new BoundaryError(`snapshot must sit outside the working directory for ${skillDirOf(file)}`);
+    }
+    const from = confinedPath(snapshotRoot, file);
+    if (from === null) throw new BoundaryError(`snapshot file ${file} resolves outside the snapshot`);
+    snapshotText.set(file, readFileSync(from, 'utf8'));
+  }
+  return snapshotText;
+}
 
 export function checkPreserve(opts: PreserveOptions): PreserveResult {
   const root = git(opts.cwd, ['rev-parse', '--show-toplevel']).trim();
-  git(root, ['rev-parse', '--verify', '--quiet', `${opts.base}^{commit}`]);
   // A path need not exist on disk: a deleted file or directory is still a valid pathspec against base.
   const realRoot = realpathSync(root);
   const specs = opts.paths.map(p => {
@@ -260,10 +300,42 @@ export function checkPreserve(opts: PreserveOptions): PreserveResult {
     if (rel.startsWith('..')) throw new UsageError(`path outside the repository: ${p}`);
     return rel.split(sep).join('/') || '.';
   });
-  const changed = git(root, ['diff', '--name-only', '--no-renames', '-z', opts.base, '--', ...specs])
-    .split('\0')
-    .filter(f => f.endsWith('.md') && !skipped(f));
-  const baseText = showAtBase(root, opts.base, changed);
+  const coverage = new Set(specs);
+  // A broad skills path must not silently certify an installed skill that has
+  // never had a baseline, even when neighboring skills were tracked.
+  if (specs.includes('.') || specs.includes('skills')) {
+    const skillsRoot = confinedPath(realRoot, 'skills');
+    if (skillsRoot && existsSync(skillsRoot)) {
+      for (const entry of readdirSync(skillsRoot)) {
+        const skill = `skills/${entry}`;
+        const marker = confinedPath(realRoot, `${skill}/SKILL.md`);
+        if (marker && existsSync(marker) && statSync(marker).isFile()) coverage.add(skill);
+      }
+    }
+  }
+
+  let baseText: Map<string, string | null>;
+  let base = opts.base;
+  if (opts.snapshot !== undefined) {
+    let snapshotRoot: string;
+    try { snapshotRoot = realpathSync(resolve(opts.cwd, opts.snapshot)); }
+    catch { throw new BoundaryError(`snapshot directory unavailable: ${opts.snapshot}`); }
+    if (!statSync(snapshotRoot).isDirectory()) throw new BoundaryError(`snapshot is not a directory: ${opts.snapshot}`);
+    base = snapshotRoot;
+    const snapshot = readSnapshot(snapshotRoot, realRoot, specs);
+    requireCoverage([...snapshot.keys()], [...coverage]);
+    baseText = new Map([...snapshot].filter(([file, text]) => {
+      const current = confinedPath(realRoot, file);
+      if (current === null) throw new BoundaryError(`working file ${file} resolves outside the repository`);
+      return !existsSync(current) || !statSync(current).isFile() || readFileSync(current, 'utf8') !== text;
+    }));
+  } else {
+    const commit = git(root, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${opts.base}^{commit}`]).trim();
+    const tracked = markdownPaths(git(root, ['--literal-pathspecs', 'ls-tree', '-r', '--name-only', '-z', commit, '--', ...specs]));
+    requireCoverage(tracked, [...coverage]);
+    const changed = markdownPaths(git(root, ['--literal-pathspecs', 'diff', '--name-only', '--no-renames', '-z', commit, '--', ...specs]));
+    baseText = showAtBase(root, commit, changed);
+  }
 
   const allowKey = (path: string, token: string) => path + '\0' + token;
   const allow = new Set(opts.allow.map(a => allowKey(a.path, a.token)));
@@ -286,8 +358,7 @@ export function checkPreserve(opts: PreserveOptions): PreserveResult {
   let tokens = 0;
   let allowed = 0;
   let files = 0;
-  for (const rel of changed) {
-    const text = baseText.get(rel);
+  for (const [rel, text] of baseText) {
     if (text == null) continue; // new at the working tree: nothing existed to lose
     files++;
     const hay = union(skillDirOf(rel));
@@ -300,36 +371,41 @@ export function checkPreserve(opts: PreserveOptions): PreserveResult {
     }
   }
   return {
-    base: opts.base,
+    base,
     checked: { files, skills: unionCache.size, tokens },
     exempted: { allow: allowed },
     missing,
   };
 }
 
-const USAGE = `Usage: bun LIFEOS/TOOLS/IntentPreserve.ts [--base <git-rev>] [--allow <file>] [--json] <path...>
+const USAGE = `Usage: bun LIFEOS/TOOLS/IntentPreserve.ts [--base <git-rev> | --snapshot <dir>] [--allow <file>] [--json] <path...>
   --base <rev>    compare against this revision (default HEAD)
+  --snapshot <dir>  compare against pre-edit Markdown at repository-relative paths in this directory
   --allow <file>  TSV lines: <repo-relative path>\\t<token>\\t<reason (>= ${MIN_REASON} chars)>
   --json          print the result as JSON
-Exit: 0 all preserved, 1 tokens missing, 2 git error or a skill root outside the repo, 64 usage error`;
+Exit: 0 all preserved, 1 tokens missing, 2 baseline unavailable or file outside its root, 64 usage error`;
 
-function parseArgs(argv: string[]): { base: string; allowFile: string | null; json: boolean; paths: string[] } {
-  let base = 'HEAD';
+function parseArgs(argv: string[]): { base: string; snapshot?: string; allowFile: string | null; json: boolean; paths: string[] } {
+  let base: string | undefined;
+  let snapshot: string | undefined;
   let allowFile: string | null = null;
   let json = false;
   const paths: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--base' || a === '--allow') {
+    if (a === '--base' || a === '--snapshot' || a === '--allow') {
       const v = argv[++i];
       if (!v || v.startsWith('--')) throw new UsageError(`${a} needs a value`);
-      if (a === '--base') base = v; else allowFile = v;
+      if (a === '--base') base = v;
+      else if (a === '--snapshot') snapshot = v;
+      else allowFile = v;
     } else if (a === '--json') json = true;
     else if (a.startsWith('--')) throw new UsageError(`unknown flag: ${a}`);
     else paths.push(a);
   }
   if (paths.length === 0) throw new UsageError('at least one path is required');
-  return { base, allowFile, json, paths };
+  if (base !== undefined && snapshot !== undefined) throw new UsageError('choose either --base or --snapshot');
+  return { base: base ?? 'HEAD', snapshot, allowFile, json, paths };
 }
 
 function main(argv: string[]): number {
@@ -348,7 +424,7 @@ function main(argv: string[]): number {
   }
   let result: PreserveResult;
   try {
-    result = checkPreserve({ cwd: process.cwd(), base: args.base, paths: args.paths, allow });
+    result = checkPreserve({ cwd: process.cwd(), base: args.base, snapshot: args.snapshot, paths: args.paths, allow });
   } catch (e) {
     if (e instanceof UsageError) { console.error(`IntentPreserve: ${e.message}`); return 64; }
     if (e instanceof GitError || e instanceof BoundaryError) { console.error(`IntentPreserve: ${e.message}`); return 2; }

@@ -20,7 +20,7 @@ Paths are under your config root (`$CLAUDE_CONFIG_DIR`, else `~/.claude`).
 | `Fonts/` | The `.woff2` files your `fontFaces` name, for faces you hold a license for. WriteReport copies them to the report's `public/Fonts/`. File names must match each `src` exactly, case included, or the deployed report falls back to the next family in the stack. |
 | `PREFERENCES.md` § Report design | Names which face plays which role, in prose, for the model writing the report. |
 
-The installer puts a filled `PREFERENCES.md` example at `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Telos/PREFERENCES.md` (`ScaffoldUser.ts --apply` copies any missing starter file into place and never overwrites one you have edited). To make `ReportTheme.ts`, copy `skills/Telos/ReportTemplate/theme.ts` whole and change the values; keep it self-contained (no import from `./theme`; copy the interfaces along if you want the types), because it replaces `theme.ts` and cannot import from it. A font entry on made-up values:
+The installer puts a filled example at `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Telos/PREFERENCES.example.md`, which no skill reads; copy it to `PREFERENCES.md` to use it (`ScaffoldUser.ts --apply` copies any missing starter file into place and never overwrites one you have edited). To make `ReportTheme.ts`, copy `skills/Telos/ReportTemplate/theme.ts` whole and change the values; keep it self-contained (no import from `./theme`; copy the interfaces along if you want the types), because it replaces `theme.ts` and cannot import from it. A font entry on made-up values:
 
 ```ts
 fonts: { display: ["Example Display", "system-ui", "sans-serif"], /* heading, body, accent, sans */ },

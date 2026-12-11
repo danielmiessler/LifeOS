@@ -37,6 +37,7 @@ import { addLabel, earnedStatus, type EarnedStatus } from "./LabelStore.ts";
 import { loadRegistry, thresholdRows, type CallerRegistry } from "../../ASSAY/Assay.ts";
 import { evalJudgeVendors } from "../../ROUTER/EvalRoute.ts";
 import { resolveVisionJudge, type VisionRubricConfig } from './VisionJudgeConfig.ts';
+import { resolveMotionSeats, type MotionSeat } from '../../ASSAY/MotionSeats.ts';
 
 /** The registry caller whose `agreement` and `kappa` threshold rows are the two floors an earned calibration record clears. */
 export const FLOORS_CALLER = "judge-calibration";
@@ -90,6 +91,8 @@ export interface CalEntry {
   label: Label;
   /** Image calibration evidence must name the resolved suite case and local artifact. */
   image?: { case_id: string; artifact: string; reference?: string };
+  /** Video calibration evidence (Assay ISA F-motion, ISC-468): the resolved video-suite case and the local clip it names. */
+  video?: { case_id: string; artifact: string; reference?: string };
   note?: string;
   /** Filled by the mining step of the Calibrate intent: which side moved after the disagreement, and why. */
   moved?: MovedSide;
@@ -124,8 +127,15 @@ export type CalibrationState = 'earned' | 'provisional' | 'proxy';
 export function calibrationCheckId(suite: string): string { return `calibration:${suite}`; }
 
 /** The one earned definition for a calibration suite's judge: LabelStore.earnedStatus over its principal labels. */
-export function calibrationEarned(suite: string, opts: { path?: string; callersPath?: string } = {}): EarnedStatus {
-  return earnedStatus({ check_id: calibrationCheckId(suite) }, opts);
+export function calibrationEarned(suite: string, opts: { path?: string; callersPath?: string; dir?: string } = {}): EarnedStatus {
+  return earnedForCalibration(suite, readRecord(suite, opts.dir), opts);
+}
+
+function earnedForCalibration(suite: string, record: CalibrationRecord | null, opts: { path?: string; callersPath?: string } = {}): EarnedStatus {
+  return earnedStatus({
+    check_id: calibrationCheckId(suite),
+    calibration: { chain: record?.chain_hash ?? "", run: record?.label_run_hash ?? "" },
+  }, opts);
 }
 
 export function calibrationState(record: Pick<CalibrationRecord, 'label_basis' | 'human_validated' | 'earned' | 'state'>): CalibrationState {
@@ -154,6 +164,8 @@ export interface CalibrationRecord {
   judge_model_id: string;
   chain: ChainLink[];
   chain_hash: string;
+  /** Identifies the exact scored observations this record certifies within its judge chain. */
+  label_run_hash?: string;
   /** Hash of every judged assertion in the suite the runner resolves, not just the labeled subset. */
   suite_rubric_hash?: string;
   /** Hash of suite-level judge configuration (`judge_level` / `judge_model`). */
@@ -161,11 +173,15 @@ export interface CalibrationRecord {
   /** Whether the principal labels include every distinct judged assertion in that resolved suite. */
   coverage_ok?: boolean;
   /** The modality executed to create this record. Text records predate this optional binding. */
-  modality?: "text" | "image";
+  modality?: "text" | "image" | "video";
   /** Current local artifact bytes plus case/reference bindings for image calibration. */
   image_evidence_hash?: string;
   /** Vision-rubric, blind-description, and text-judge prompt/program binding. */
   image_pipeline_hash?: string;
+  /** Video calibration: each clip's bytes plus its case, assertion and reference binding (ISC-468). */
+  video_evidence_hash?: string;
+  /** Video calibration: the motion panel's seats, prompts and every program that cuts evidence or calls a seat. */
+  video_pipeline_hash?: string;
   rubric_hash: string;
   /** Hash of the judge system prompts (JudgePrompts.ts) the record was scored under; a prompt edit is a judge change. */
   judge_prompt_hash?: string;
@@ -231,15 +247,17 @@ export function validCalibrationEntries(entries: CalEntry[]): boolean {
     const common = e && (e.label === 'pass' || e.label === 'fail') && e.assert && typeof e.assert.type === 'string';
     if (!common) return false;
     let evidence: string;
-    if (e.image) {
-      if (typeof e.image.case_id !== 'string' || !e.image.case_id.trim() || typeof e.image.artifact !== 'string' || !e.image.artifact.trim()) return false;
-      try { evidence = createHash('sha256').update(readFileSync(imagePath(e.image.artifact))).digest('hex'); }
+    if (e.image && e.video) return false;
+    const media = e.image ?? e.video;
+    if (media) {
+      if (typeof media.case_id !== 'string' || !media.case_id.trim() || typeof media.artifact !== 'string' || !media.artifact.trim()) return false;
+      try { evidence = createHash('sha256').update(readFileSync(imagePath(media.artifact))).digest('hex'); }
       catch { return false; }
     } else {
       if (typeof e.output !== 'string' || !e.output.trim()) return false;
       evidence = e.output.trim();
     }
-    const key = stableJson([e.image ? 'image' : 'text', evidence, e.assert, e.image?.reference ?? '']);
+    const key = stableJson([e.image ? 'image' : e.video ? 'video' : 'text', evidence, e.assert, media?.reference ?? '']);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -350,11 +368,16 @@ export function rubricHashOf(entries: { assert: CalEntry["assert"] }[]): string 
 
 export interface ResolvedSuiteDefinition {
   path: string;
-  modality?: 'text' | 'image';
+  modality?: 'text' | 'image' | 'video';
   judge_level?: unknown;
   judge_model?: unknown;
   judged_assertions: CalEntry["assert"][];
   image_cases?: { id: string; image: string; reference?: string; assert: CalEntry["assert"][] }[];
+  /** Video suites (Assay ISA F-motion): each case's clip, and the seats that watch it. */
+  video_cases?: { id: string; video: string; reference?: string; assert: CalEntry["assert"][] }[];
+  video_seats?: MotionSeat[];
+  public_material?: boolean;
+  allow_identity?: boolean;
   suite_rubric_hash: string;
   judge_config_hash: string;
 }
@@ -375,9 +398,28 @@ export function resolveSuiteDefinition(suite: string, dirs = defaultSuiteDirs())
             cases?: { id?: unknown; image?: unknown; reference?: unknown; assert?: CalEntry["assert"][] }[];
             judge_level?: unknown;
             judge_model?: unknown;
+            modality?: unknown;
+            seats?: unknown;
+            public_material?: unknown;
+            allow_identity?: unknown;
           };
           if (!Array.isArray(parsed.cases)) return null;
           const judged_assertions = parsed.cases.flatMap((c) => c.assert ?? []).filter((a) => isJudgedAssertType(a.type));
+          const videoCases = (parsed.cases as { id?: unknown; video?: unknown; reference?: unknown; assert?: CalEntry["assert"][] }[]);
+          if (parsed.modality === 'video' || videoCases.some((c) => typeof c.video === 'string')) {
+            const video_seats = resolveMotionSeats(parsed.seats);
+            if (!video_seats) return null;
+            const video_cases = videoCases.flatMap((c) => typeof c.video === "string" && typeof c.id === "string"
+              ? [{ id: c.id, video: c.video, reference: typeof c.reference === "string" ? c.reference : undefined, assert: c.assert ?? [] }]
+              : []);
+            const videoBinding = video_cases.map((c) => ({ id: c.id, video: c.video, reference: c.reference ?? null, assert: c.assert }));
+            return {
+              path, modality: 'video', judge_level: parsed.judge_level, judge_model: parsed.judge_model, judged_assertions,
+              suite_rubric_hash: sha(stableJson(videoBinding)),
+              judge_config_hash: sha(stableJson({ judge_level: parsed.judge_level ?? null, judge_model: parsed.judge_model ?? null, motion_seats: video_seats, public_material: parsed.public_material === true })),
+              video_cases, video_seats, public_material: parsed.public_material === true, allow_identity: parsed.allow_identity === true,
+            };
+          }
           const image_cases = parsed.cases.flatMap((c) => typeof c.image === "string" && typeof c.id === "string"
             ? [{ id: c.id, image: c.image, reference: typeof c.reference === "string" ? c.reference : undefined, assert: c.assert ?? [] }]
             : []);
@@ -402,6 +444,24 @@ export function resolveSuiteDefinition(suite: string, dirs = defaultSuiteDirs())
 
 /** Each distinct criterion needs positive and negative labels; another criterion cannot supply its balance. */
 export function coversSuiteAssertions(entries: CalEntry[], suite: ResolvedSuiteDefinition): boolean {
+  if (suite.modality === "video") {
+    const cases = suite.video_cases ?? [];
+    const targets = new Map<string, { assertion: CalEntry["assert"]; reference: string }>();
+    for (const c of cases) for (const assertion of c.assert.filter((a) => isJudgedAssertType(a.type))) {
+      const reference = effectiveImageReference(c.reference, assertion);
+      targets.set(`${assertionKey(assertion)}|${reference}`, { assertion, reference });
+    }
+    const matchesResolvedCase = (e: CalEntry): boolean => !!e.video && !e.image && cases.some((c) => {
+      const assertion = c.assert.find((a) => assertionKey(a) === assertionKey(e.assert));
+      return e.video!.case_id === c.id && !!assertion && (e.video!.reference ?? "") === effectiveImageReference(c.reference, assertion)
+        && sameImageArtifact(e.video!.artifact, c.video, suite.path);
+    });
+    return entries.every(matchesResolvedCase) && [...targets.values()].every(({ assertion, reference }) => {
+      const matching = entries.filter((e) => e.video && assertionKey(e.assert) === assertionKey(assertion)
+        && (e.video.reference ?? "") === reference && matchesResolvedCase(e));
+      return countsOk(perRungCounts(matching));
+    });
+  }
   if (suite.modality === "image") {
     const targets = new Map<string, { assertion: CalEntry["assert"]; reference: string }>();
     for (const c of suite.image_cases ?? []) for (const assertion of c.assert.filter((a) => isJudgedAssertType(a.type))) {
@@ -457,10 +517,48 @@ export function imagePipelineHash(suite?: string, config?: VisionRubricConfig): 
   catch { return null; }
 }
 
+/** Video calibration evidence (ISC-468): each clip's exact bytes with its case, assertion and reference; a missing clip certifies nothing. */
+export function videoEvidenceHashOf(entries: CalEntry[]): string | null {
+  try {
+    const evidence = entries.map((e) => {
+      if (!e.video || e.image) throw new Error("non-video entry in video calibration set");
+      const artifact = imagePath(e.video.artifact);
+      return { case_id: e.video.case_id, artifact, bytes: createHash("sha256").update(readFileSync(artifact)).digest("hex"), reference: e.video.reference ?? "", assert: e.assert };
+    });
+    return sha(stableJson(["video", evidence]));
+  } catch { return null; }
+}
+
+/** The motion programs a video verdict depends on: the evidence cutter, the seats, the transports and the rubric prompt. */
+const MOTION_PIPELINE_FILES = [
+  ['LIFEOS', 'ASSAY', 'MotionJudge.ts'], ['LIFEOS', 'ASSAY', 'MotionSeats.ts'], ['LIFEOS', 'ASSAY', 'FrameTiming.ts'], ['LIFEOS', 'ASSAY', 'MotionSuite.ts'], ['LIFEOS', 'ASSAY', 'VideoJudge.ts'],
+  ['LIFEOS', 'TOOLS', 'lib', 'AgyCall.ts'], ['LIFEOS', 'TOOLS', 'Inference.ts'],
+  ['skills', 'Assay', 'Tools', 'VisionJudge.ts'], ['skills', 'Assay', 'Tools', 'OpenAIVision.ts'], ['skills', 'Assay', 'Tools', 'AnthropicVision.ts'], ['skills', 'Assay', 'Tools', 'ImageEvalRunner.ts'],
+];
+/** Bind every executable part of the motion panel and its seats, so a changed cutter, prompt or transport makes the record stale. */
+export function videoPipelineHash(seats: readonly MotionSeat[]): string | null {
+  try { return sha(`${JUDGE_PROMPT_HASH}|${stableJson([...seats])}|${MOTION_PIPELINE_FILES.map((p) => readFileSync(join(getClaudeDir(), ...p), 'utf8')).join('|')}`); }
+  catch { return null; }
+}
+
+/** The motion panel's evaluator chain: one link per seat, on the model that seat runs (Google on the plan, OpenAI and Anthropic as on the image panel). */
+export function videoJudgeChain(level: EffortLevel, seats: readonly MotionSeat[], model: (v: Vendor, l: EffortLevel) => string = modelFor): ChainLink[] {
+  return seats.map((seat) => seat === 'google' ? { vendor: 'google' as const, level, model: CROSS_VENDOR.gemini }
+    : seat === 'openai' ? { vendor: 'openai' as const, level: 'medium' as const, model: model('openai', 'medium') }
+    : { vendor: 'anthropic' as const, level: 'high' as const, model: model('anthropic', 'high') });
+}
+
 // ── scoring and staleness ───────────────────────────────────────────────────
 
 /** `available:false` means no judgment was produced; it must never be scored as a failed label. */
 export interface Verdict { passed: boolean; reason: string; available?: boolean }
+
+type ScoredLabels = { suite: string; entries: CalEntry[]; verdicts: Verdict[]; chain_hash: string };
+
+function labelRunHash(input: ScoredLabels): string {
+  return sha(stableJson([input.suite, input.chain_hash, calibrationLabelsHash(input.entries),
+    input.verdicts.map((v) => v.available === false ? null : v.passed)]));
+}
 
 /**
  * The one writer path from a calibration run into LabelStore, idempotent by id (re-scoring the same label under the same
@@ -468,8 +566,9 @@ export interface Verdict { passed: boolean; reason: string; available?: boolean 
  * verdict earnedStatus counts) and, for text entries, the artifact pass/fail ground truth. A principal attestation lands as
  * source "principal"; any other attester lands as "proxy" and can never earn.
  */
-export function recordCalibrationLabels(input: { suite: string; entries: CalEntry[]; verdicts: Verdict[]; chain_hash: string }, opts: { path?: string } = {}): number {
+export function recordCalibrationLabels(input: ScoredLabels, opts: { path?: string } = {}): number {
   invariant(input.entries.length === input.verdicts.length, 'calibration labels need one verdict per entry');
+  const run = labelRunHash(input);
   let written = 0;
   input.entries.forEach((e, i) => {
     const v = input.verdicts[i]!;
@@ -477,11 +576,14 @@ export function recordCalibrationLabels(input: { suite: string; entries: CalEntr
     const source = principalAttested(e) ? 'principal' as const : 'proxy' as const;
     const by = e.attested_by || e.label_source?.labeler || e.label_source?.kind || 'unattested';
     const judge: Label = v.passed ? 'pass' : 'fail';
-    const evidence = e.image ? `image:${e.image.case_id}:${e.image.artifact}:${e.image.reference ?? ''}` : `text:${(e.output ?? '').trim()}`;
+    const evidence = e.image ? `image:${e.image.case_id}:${e.image.artifact}:${e.image.reference ?? ''}` : e.video ? `video:${e.video.case_id}:${e.video.artifact}:${e.video.reference ?? ''}` : `text:${(e.output ?? '').trim()}`;
     const key = sha(stableJson([input.suite, evidence, e.assert, e.label, source]));
-    addLabel({ id: `cal-check-${key}-${sha(input.chain_hash + judge)}`, source, kind: 'check', check_id: calibrationCheckId(input.suite), verdict: judge === e.label ? 'right' : 'wrong', truth: e.label, by, note: `calibration #${i}: label ${e.label}, judge ${judge}` }, opts);
+    const example = sha(stableJson([evidence, e.assert]));
+    addLabel({ id: `cal-check-${example}-${run}`, source, kind: 'check', check_id: calibrationCheckId(input.suite),
+      calibration_run: run, calibration_chain: input.chain_hash,
+      verdict: judge === e.label ? 'right' : 'wrong', truth: e.label, by, note: `calibration #${i}: label ${e.label}, judge ${judge}` }, opts);
     written++;
-    if (!e.image && e.output?.trim()) {
+    if (!e.image && !e.video && e.output?.trim()) {
       addLabel({ id: `cal-artifact-${key}`, source, kind: 'artifact', artifact_sha256: createHash('sha256').update(e.output).digest('hex'), check_id: calibrationCheckId(input.suite), verdict: e.label, by }, opts);
     }
   });
@@ -498,9 +600,11 @@ export function scoreCalibration(input: {
   ts?: string;
   judge_prompt_hash?: string;
   suite_definition?: ResolvedSuiteDefinition;
-  modality?: "text" | "image";
+  modality?: "text" | "image" | "video";
   image_evidence_hash?: string;
   image_pipeline_hash?: string;
+  video_evidence_hash?: string;
+  video_pipeline_hash?: string;
   /** Default true: feed LabelStore (recordCalibrationLabels). Pass false only for a dry measurement. */
   record_labels?: boolean;
 }): CalibrationRecord {
@@ -516,9 +620,11 @@ export function scoreCalibration(input: {
   const counts_ok = countsOk(per_rung);
   const coverage_ok = input.suite_definition ? coversSuiteAssertions(entries, input.suite_definition) : undefined;
   const imageBindingOk = input.modality !== "image" || (!!input.image_evidence_hash && !!input.image_pipeline_hash);
+  const videoBindingOk = input.modality !== "video" || (!!input.video_evidence_hash && !!input.video_pipeline_hash);
   const floors = calibrationFloors();
-  const clears = agreement >= floors.agreement && kappa >= floors.kappa && counts_ok && (coverage_ok ?? true) && imageBindingOk;
-  if (input.record_labels !== false) recordCalibrationLabels({ suite, entries, verdicts, chain_hash: chainHashOf(chain) });
+  const clears = agreement >= floors.agreement && kappa >= floors.kappa && counts_ok && (coverage_ok ?? true) && imageBindingOk && videoBindingOk;
+  const scored = { suite, entries, verdicts, chain_hash: chainHashOf(chain) };
+  if (input.record_labels !== false) recordCalibrationLabels(scored);
   const disagreements: Disagreement[] = [];
   pairs.forEach((p, i) => {
     if (p.label === p.judge) return;
@@ -541,13 +647,15 @@ export function scoreCalibration(input: {
     earned: entries.every(principalAttested) && clears,
     judge_model_id: chain[0]?.model ?? "",
     chain,
-    chain_hash: chainHashOf(chain),
+    chain_hash: scored.chain_hash,
+    label_run_hash: labelRunHash(scored),
     suite_rubric_hash: input.suite_definition?.suite_rubric_hash,
     judge_config_hash: input.suite_definition?.judge_config_hash,
     coverage_ok,
     modality: input.modality,
     image_evidence_hash: input.image_evidence_hash,
     image_pipeline_hash: input.image_pipeline_hash,
+    ...(input.modality === "video" ? { video_evidence_hash: input.video_evidence_hash, video_pipeline_hash: input.video_pipeline_hash } : {}),
     rubric_hash: rubricHashOf(entries),
     judge_prompt_hash: input.judge_prompt_hash ?? JUDGE_PROMPT_HASH,
     labels_ts: input.labels_ts,
@@ -558,7 +666,7 @@ export function scoreCalibration(input: {
 }
 
 /** Why a record no longer describes the judge that would run today. Empty = fresh. */
-export function stalenessOf(record: CalibrationRecord, now: { chain_hash: string; rubric_hash: string; labels_ts: string; labels_hash?: string; judge_prompt_hash?: string; suite_rubric_hash?: string; judge_config_hash?: string; image_evidence_hash?: string | null; image_pipeline_hash?: string | null }): string[] {
+export function stalenessOf(record: CalibrationRecord, now: { chain_hash: string; rubric_hash: string; labels_ts: string; labels_hash?: string; judge_prompt_hash?: string; suite_rubric_hash?: string; judge_config_hash?: string; image_evidence_hash?: string | null; image_pipeline_hash?: string | null; video_evidence_hash?: string | null; video_pipeline_hash?: string | null }): string[] {
   const out: string[] = [];
   if (now.labels_hash && record.labels_hash !== now.labels_hash) out.push('calibration label contents changed');
   const promptNow = now.judge_prompt_hash ?? JUDGE_PROMPT_HASH;
@@ -574,6 +682,12 @@ export function stalenessOf(record: CalibrationRecord, now: { chain_hash: string
     else if (record.image_evidence_hash !== now.image_evidence_hash) out.push("image artifact, case, assertion, or reference changed since calibration");
     if (!record.image_pipeline_hash || !now.image_pipeline_hash) out.push("image judge pipeline binding unavailable");
     else if (record.image_pipeline_hash !== now.image_pipeline_hash) out.push("image judge pipeline changed since calibration");
+  }
+  if (record.modality === "video") {
+    if (!record.video_evidence_hash || !now.video_evidence_hash) out.push("video calibration evidence unavailable");
+    else if (record.video_evidence_hash !== now.video_evidence_hash) out.push("video artifact, case, assertion, or reference changed since calibration");
+    if (!record.video_pipeline_hash || !now.video_pipeline_hash) out.push("video judge pipeline binding unavailable");
+    else if (record.video_pipeline_hash !== now.video_pipeline_hash) out.push("video judge pipeline changed since calibration");
   }
   if (Date.parse(now.labels_ts) > Date.parse(record.labels_ts) + 1000) out.push(`labels edited since calibration (${now.labels_ts})`);
   return out;
@@ -607,11 +721,12 @@ export function calibrationStatus(suite: string, opts: {
 } = {}): CalibrationStatus {
   const dir = opts.dir ?? calibrationDir();
   const record = readRecord(suite, dir);
-  const labels = opts.labelKey ? earnedStatus({ check_id: opts.labelKey }) : calibrationEarned(suite);
+  const labels = opts.labelKey ? earnedStatus({ check_id: opts.labelKey }) : earnedForCalibration(suite, record);
   const none = (reason: string): CalibrationStatus => ({ state: record && calibrationState(record) === 'proxy' ? 'proxy' : 'provisional', level: "high", calibrated: false, earned: false, stale: [], reason, record });
-  const labelReason = labels.agreement === null ? `no principal labels (need ${labels.min_labels})`
+  const labelReason = labels.agreement === null ? labels.reason ?? `no principal labels (need ${labels.min_labels})`
     : labels.n < labels.min_labels ? `${labels.n} principal labels, need ${labels.min_labels}`
-    : labels.reason ?? `agreement ${(labels.agreement * 100).toFixed(0)}% below ${labels.bar * 100}%`;
+    : labels.agreement < labels.bar ? `agreement ${(labels.agreement * 100).toFixed(0)}% below ${labels.bar * 100}%`
+    : labels.reason;
   // Labels are keyed by suite, and the record is what binds them to one judge chain (model, prompt, rubric). With no record,
   // labels could carry over from a judge that was since swapped, so nothing reads earned until a calibration run writes one.
   if (!record) return none(labels.n > 0 ? `no calibration record binds these labels to a judge chain; ${labels.earned ? "labels would pass" : labelReason}` : "no calibration record");
@@ -627,22 +742,26 @@ export function calibrationStatus(suite: string, opts: {
   const suiteDefinition = resolveSuiteDefinition(suite, opts.suiteDirs);
   if (!suiteDefinition) return none("suite definition unavailable");
   const image = suiteDefinition.modality === "image";
+  const video = suiteDefinition.modality === "video";
   if (image && (record.modality !== "image" || !record.image_evidence_hash || !record.image_pipeline_hash)) return none("calibration record lacks image pipeline bindings (re-run Calibrate.ts)");
-  if (!image && suiteDefinition.judged_assertions.some((a) => !['llm-rubric', 'not-llm-rubric', 'llm-assert', 'not-llm-assert'].includes(a.type))) return none("calibration does not yet execute this suite's judge modality");
+  if (video && (record.modality !== "video" || !record.video_evidence_hash || !record.video_pipeline_hash)) return none("calibration record lacks video pipeline bindings (re-run Calibrate.ts)");
+  if (!video && record.modality === "video") return none("a video calibration record cannot certify a text or image suite");
+  if (!image && !video && suiteDefinition.judged_assertions.some((a) => !['llm-rubric', 'not-llm-rubric', 'llm-assert', 'not-llm-assert'].includes(a.type))) return none("calibration does not yet execute this suite's judge modality");
   if (suiteDefinition.judge_model != null) return none("explicit judge_model requires calibration of that execution path");
   if (suiteDefinition.judge_level != null && suiteDefinition.judge_level !== record.judge_level) return none("judge configuration changed: executing judge level differs from calibration");
   const vendors = opts.vendors ?? resolveVendors();
   const stale = stalenessOf(record, {
-    chain_hash: chainHashOf(image ? imageJudgeChain(record.judge_level, suiteDefinition.judged_assertions, vendors, opts.model, suite) : judgeChain(record.judge_level, vendors, opts.model)),
+    chain_hash: chainHashOf(video ? videoJudgeChain(record.judge_level, suiteDefinition.video_seats ?? [], opts.model) : image ? imageJudgeChain(record.judge_level, suiteDefinition.judged_assertions, vendors, opts.model, suite) : judgeChain(record.judge_level, vendors, opts.model)),
     rubric_hash: rubricHashOf(set.set.entries),
     labels_ts: set.labels_ts,
     suite_rubric_hash: suiteDefinition.suite_rubric_hash,
     judge_config_hash: suiteDefinition.judge_config_hash,
     ...(image ? { image_evidence_hash: imageEvidenceHashOf(set.set.entries), image_pipeline_hash: imagePipelineHash(suite) } : {}),
+    ...(video ? { video_evidence_hash: videoEvidenceHashOf(set.set.entries), video_pipeline_hash: videoPipelineHash(suiteDefinition.video_seats ?? []) } : {}),
   });
   if (stale.length) return { state: 'provisional', level: "high", calibrated: false, earned: false, stale, reason: `stale: ${stale.join("; ")}`, record };
   if (!coversSuiteAssertions(set.set.entries, suiteDefinition)) return none('calibration labels do not cover every judged assertion with positive and negative examples');
-  if (!labels.earned) return { state: 'provisional', level: "high", calibrated: false, earned: false, stale: [], reason: labelReason, record };
+  if (!labels.earned) return { state: 'provisional', level: "high", calibrated: false, earned: false, stale: [], reason: labelReason ?? "calibration labels did not earn", record };
   return { state: 'earned', level: record.judge_level, calibrated: true, earned: true, stale: [], reason: "earned", record };
 }
 

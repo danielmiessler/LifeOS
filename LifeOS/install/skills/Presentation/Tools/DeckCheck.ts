@@ -13,8 +13,8 @@
  *   - every <video> carries data-autoplay, muted and loop, so reveal.js starts it on slide entry;
  *   - every <img src> exists in the deck directory.
  * The live check opens the served deck in the Interceptor browser, steps through every slide, measures each
- * picture and text block in slide coordinates, and flags thumbnails, overflow, pictures over text, large
- * empty bands and pictures shown far above their pixel size. Lecture-mode Keynote decks use Layout.ts instead.
+ * picture and text block in slide coordinates, and flags thumbnails, overflow, overlaps, large empty bands
+ * and pictures shown far above their pixel size. Lecture-mode Keynote decks use Layout.ts instead.
  *
  * Exit codes: 0 clean (warnings allowed) · 2 usage · 4 a slide needs fixing.
  */
@@ -68,7 +68,7 @@ export function staticIssues(secs: DeckSection[], things: RealThing[], exists: (
 // ── live layout ─────────────────────────────────────────────────────────────
 
 export type Box = { x: number; y: number; w: number; h: number };
-export type Measured = { n: number; w: number; h: number; media: (Box & { natural: [number, number] })[]; texts: Box[] };
+export type Measured = { n: number; w: number; h: number; media: (Box & { natural: [number, number] })[]; texts: Box[]; textRuns?: Box[][] };
 
 /** Runs in the page (Interceptor eval --main): steps through every slide and measures it in slide units. */
 export const MEASURE_JS = `(async () => {
@@ -83,9 +83,23 @@ export const MEASURE_JS = `(async () => {
     const media = [...s.querySelectorAll("img,svg,video,canvas")].filter(e => visible(e) && !e.parentElement.closest("svg"))
       .map(e => Object.assign(rel(e.getBoundingClientRect()), { natural: [e.naturalWidth || e.videoWidth || 0, e.naturalHeight || e.videoHeight || 0] }))
       .filter(b => b.w > 40 && b.h > 40);
-    const texts = [...s.querySelectorAll("h1,h2,h3,h4,h5,p,li,blockquote,figcaption,td,th")].filter(e => visible(e) && e.innerText.trim())
-      .map(e => rel(e.getBoundingClientRect()));
-    out.push({ n: i + 1, w: cfg.width, h: cfg.height, media, texts });
+    const textBlocks = [...s.querySelectorAll("h1,h2,h3,h4,h5,p,li,blockquote,figcaption,td,th")].filter(e => visible(e) && e.innerText.trim());
+    const texts = textBlocks.map(e => rel(e.getBoundingClientRect()));
+    const groups = new Map(textBlocks.map(e => [e, []]));
+    const walker = document.createTreeWalker(s, NodeFilter.SHOW_TEXT), range = document.createRange();
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = node.textContent, parent = node.parentElement;
+      if (!text.trim() || !parent || parent.closest("aside.notes") || getComputedStyle(parent).visibility !== "visible") continue;
+      let owner = parent;
+      while (owner && owner !== s && !groups.has(owner)) owner = owner.parentElement;
+      const group = groups.get(owner);
+      if (!group) continue;
+      range.setStart(node, text.length - text.trimStart().length);
+      range.setEnd(node, text.trimEnd().length);
+      for (const rect of range.getClientRects()) if (rect.width > 0 && rect.height > 0) group.push(rel(rect));
+    }
+    const textRuns = [...groups.values()].filter(group => group.length);
+    out.push({ n: i + 1, w: cfg.width, h: cfg.height, media, texts, textRuns });
   }
   R.slide(0, 0);
   return JSON.stringify(out);
@@ -99,6 +113,9 @@ export function liveIssues(m: Measured): Issue[] {
   const all = [...m.media, ...m.texts];
   if (!all.length) { add("fix", "the slide is empty"); return out; }
   for (const b of all) if (b.x < -2 || b.y < -2 || b.x + b.w > m.w + 2 || b.y + b.h > m.h + 2) { add("fix", "content runs off the slide"); break; }
+  const groups = m.textRuns ?? [];
+  if (groups.some((group, i) => groups.some((other, j) =>
+    j > i && group.some(a => other.some(b => overlaps(a, b)))))) add("warn", "text overlaps text");
   const backdrop = (b: Box) => b.w * b.h > 0.9 * m.w * m.h;
   const pics = m.media.filter(b => !backdrop(b));
   if (!pics.length) return out;
@@ -196,7 +213,18 @@ function selfTest(): number {
   t("overflow is flagged", liveIssues({ ...good, texts: [...good.texts, { x: 80, y: 650, w: 600, h: 120 }] }).some(i => /runs off/.test(i.text)));
   t("a soft picture warns", liveIssues({ ...good, media: [{ ...good.media[0], natural: [300, 225] }] }).some(i => i.level === "warn"));
   t("a full backdrop is not judged as a thumbnail or overlap", liveIssues({ ...base, media: [{ x: 0, y: 0, w: 1280, h: 720, natural: [1920, 1080] }], texts: [{ x: 80, y: 300, w: 900, h: 90 }] }).length === 0);
-  t("the [id] → verb trace line is stripped", parseEvalOutput("[8e83c00e] → eval\n[{\"n\":2,\"w\":1280,\"h\":720,\"media\":[],\"texts\":[]}]")[0].n === 2);
+  const textOnly = { ...base, media: [], texts: [{ x: 80, y: 60, w: 1000, h: 115 }, { x: 80, y: 130, w: 1000, h: 50 }] };
+  const titleRuns = [{ x: 80, y: 60, w: 600, h: 45 }, { x: 80, y: 110, w: 550, h: 45 }];
+  const subtitleRun = { x: 80, y: 132, w: 450, h: 30 };
+  const collision = { ...textOnly, textRuns: [titleRuns, [subtitleRun, { ...subtitleRun, x: 540 }]] };
+  const overlapIssues = liveIssues(collision);
+  t("overlapping title and subtitle runs produce one warning on a text-only slide",
+    overlapIssues.length === 1 && overlapIssues[0].level === "warn" && /text overlaps text/.test(overlapIssues[0].text));
+  const disjoint = { ...textOnly, textRuns: [titleRuns, [{ ...subtitleRun, y: 163 }]] };
+  t("disjoint text runs pass even when their element boxes intersect", liveIssues(disjoint).length === 0);
+  const inline = { ...textOnly, texts: [textOnly.texts[0]], textRuns: [[...titleRuns, subtitleRun]] };
+  t("overlapping inline runs within one text block pass", liveIssues(inline).length === 0);
+  t("the [id] → verb trace line is stripped", parseEvalOutput("[abcd1234] → eval\n[{\"n\":2,\"w\":1280,\"h\":720,\"media\":[],\"texts\":[]}]")[0].n === 2);
   t("interceptor eval output is unwrapped", parseEvalOutput(`{"value":"[{\\"n\\":1,\\"w\\":1280,\\"h\\":720,\\"media\\":[],\\"texts\\":[]}]"}`)[0].n === 1);
   console.log(fail ? `${fail} failed` : "all passed");
   return fail ? 1 : 0;

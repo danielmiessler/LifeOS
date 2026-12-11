@@ -2,7 +2,7 @@
 last_updated: 2026-10-16T00:00:00.000Z
 last_updated_by: da
 convention: lifeos-freshness-v1
-version: 1.4.2
+version: 1.0.4.6
 ---
 
 # Hill Climbing — the one loop LifeOS runs
@@ -65,17 +65,20 @@ Every catch becomes one more standing check, never a longer prompt. When the pri
 
 This is how the criteria get sharper without anyone writing rules by hand. The hill's shape is learned from real misses.
 
-A miss is fixed on evidence, never on a guess. STATVS, the record of everything that happened, lets a miss be rebuilt from the record and what its rows point to, then replayed with the fix in place. A guard fix counts when the replayed call now comes out differently; a prompt or behavior fix counts only on a controlled replay with a pass rate, and until that exists its proof is owed (`../Statvs/StatvsSystem.md` § A record, not a state machine).
+A miss is fixed on evidence, never on a guess. Replay, the record of everything that happened, lets a miss be rebuilt from the record and what its rows point to, then replayed with the fix in place. A guard fix counts when the replayed call now comes out differently; a prompt or behavior fix counts only on a controlled replay with a pass rate, and until that exists its proof is owed (`../Replay/ReplaySystem.md` § A record, not a state machine).
 
 ## 9. Gates are few and only read
 
-There are four places an output crosses into the world: handing it to the principal, sending or publishing it, deploying it, and closing an ISA. A gate sits at each one.
+There are four places an output crosses into the world: handing it to the principal, sending or publishing it, deploying it, and closing an ISA. A gate sits at each one, and every crossing it sees leaves one line in the output ledger with what the gate decided.
 
 Gates never run judges. A gate looks up the receipt for the exact bytes crossing and applies one rule:
 
-- No receipt, a receipt for different bytes, a failed code check or an earned "no" stops the output.
+- A failed code check or an earned "no" stops the output, and so does a stale receipt (one for different bytes).
 - An unearned flag lets it through, and the flag is shown and recorded.
+- A receipt on which no ideal-state check passed (only the always-on safety scan or a presence check such as `non-empty`, which says the bytes exist) reads `unmeasured`, never pass. It is admitted with that said out loud, and refused only for a public or unlisted video.
 - If evaluation was unavailable, that is said out loud and recorded. It is never read as a pass.
+
+A file a gated tool hands over without a receipt is stopped, but a file that lands by another path (a shell copy, a script) is recorded afterwards as "landed outside the gate" and labelled, not stopped. A file type Proof has no method for is admitted labelled "unproofed". A push or deploy with no Review receipt goes out labelled. A label is a recorded gap to close, never a pass.
 
 Sends are stricter. The check lives inside each send tool, so it holds for scheduled jobs and other agents too, and the tool re-runs the code checks on the exact bytes it is about to transmit rather than trusting a stored receipt. A gate error blocks the send, because a blocked send costs a retry and a wrong send cannot be taken back. Only the principal's own prompt can release a blocked send, and every release is logged and audited.
 
@@ -114,10 +117,8 @@ Sections 2 to 12 show the loop on one output. The same loop runs at every level 
 | Level | The ideal state lives in | Climbed by | Measured and watched by |
 |---|---|---|---|
 | Life | TELOS: goals and ideal-state rows | Projects, Workflows, nudges to the principal | `ideal-reconcile`, Vigil |
-| Project | The project's ISA | The Development skill and Algorithm runs | Assay rows via `bunker test`, Bunker's post-deploy probes, Vigil |
 | Task | The task's ISA | One Algorithm run | Assay, the ISA gates |
 | Output | The ask, or the skill's standing checks | The skill that made it | Assay's receipt, judgment layer |
-> The Bunker CLI is maintainer-private and not in the public release; run code rows with `bun test ./<path>` and suite rows with `bun skills/Assay/Tools/EvalRunner.ts`.
 
 The machinery is the same at every level: write the ideal state down, measure the gap, move, check. What differs is depth and clock speed. An output climbs in seconds, a project over weeks, a life over years. A step at one level is only worth taking if it moves the level above. A passing output that serves no task, or a finished project that serves no TELOS target, is a well-verified climb of the wrong hill.
 
@@ -137,11 +138,13 @@ The top level is the one the principal actually lives on, and it is the DA's sta
 | The principal acts (health, art, relationships, practice) | Less friction and a prompt at the right moment ("when X, I do Y"), a proposed calendar block; never a nag |
 | Other people act (revenue, audience, customers) | Leading indicators watched daily, and campaigns drafted for the principal's yes (outbound is always an ask) |
 
-**Workflows are the hands, Vigil is the nervous system.** Workflows do the work and the measuring on a clock (OPERATIONAL_PREFERENCES § Workflows: anything that runs on time is a Workflow). Vigil hears every result and decides whether the principal needs to know: a target that went off pace, a pursuit that stopped running, a new target with nothing pursuing it. It speaks on a change of state, never on every run. Act on leading indicators and watch the lagging ones: revenue lags, pipeline and publishing cadence lead.
+**Workflows are the hands, Vigil is the nervous system.** Workflows do the work and the measuring on a clock (PREFERENCES § Workflows: anything that runs on time is a Workflow). Vigil hears every result and decides whether the principal needs to know: a target that went off pace, a pursuit that stopped running, a new target with nothing pursuing it. It speaks on a change of state, never on every run. Act on leading indicators and watch the lagging ones: revenue lags, pipeline and publishing cadence lead.
 
 **A new target gets an answer, not a question.** When the principal adds or changes a target in conversation, the DA proposes in that same turn how to make it happen: what will measure it, what will move it, who moves it, and the first move, ready for one "y". A target added by hand is picked up by the daily loop the next morning.
 
 **Attention is the scarce resource.** The principal's attention and their own behaviour are the two things the system cannot buy more of. Every generator of recommendations shares one budget, proposals expire when ignored, and the system never changes itself on a schedule: scheduled loops recommend, the principal's yes starts the work, and what they ask for in conversation lands.
+
+**The Loop is this level as one system** (`../Loop/LoopSystem.md`, partly built; Pulse's `/state` page shows its lanes and what ran in each). It takes over the reconcile, recommend and wants machinery described below, adds standing conditions and rate targets ("at least 3 a week", read at every horizon from today to the year) beside dated targets, and compares at three speeds, so a gap due within the hour can reach the principal in time.
 
 **What runs today.** Every ideal-state row carries a stable id (`— id: IS-0007`), and every TELOS goal gets one from the loop's own registry, so the loop never edits declared TELOS content; the only TELOS bytes a loop writes are the fenced AUTOMATED regions under Current State and Ideal State, rendered projections of measured state and of the principal's own stated wants. A row says what moves it with `— pursuit: <owner>:<workflow|isa>/<name>` (owner is system, principal or others) or `— pursuit: none:<reason>`; a Workflow or ISA says what it moves with `serves: IS-0007`. `ideal-reconcile` runs daily in code: it measures every row with a `measure:` binding, marks every target and goal pursued (a linked workflow ran within twice its period, or a linked ISA is open), stalled, unpursued or declined, and tells Vigil only when one flips. `ideal-recommend` proposes new rows, measurements and pursuits, unpursued and new targets first, each keyed to a real id and waiting for a yes. The session chip shows the pursued count. A Stop hook asks the judgment layer, in shadow, whether a turn that changed an ideal-state file proposed how to pursue it. `bun LIFEOS/IDEALSTATE/IdealState.ts pursuit` shows the graph (`LIFEOS/IDEALSTATE/`).
 
@@ -152,5 +155,5 @@ The top level is the one the principal actually lives on, and it is the DA's sta
 - **Concept:** this doc. The why is in `LifeOsThesis.md`.
 - **Front door:** the HillClimb skill (`skills/HillClimb/SKILL.md`): Survey ranks hills from Errata, Assay and Upgrades; one intent per target type climbs a skill, workflow, eval, ISA, prompt or rule, metric, or a single miss; Ideate draws and recombines a population of experiment ideas for any climb (`Tools/Population.ts`), and `References/Experiments.md` says what a well-framed experiment is; Loop iterates any target in full Algorithm passes with the principal reviewing each pass; Verify closes the loop on the complaint rate. Its climb ledger is `LIFEOS/MEMORY/STATE/HillClimb/`.
 - **Feeds me:** `../ISA/ISASystem.md` (the hill), `../Algorithm/AlgorithmSystem.md` (one run's climb), TELOS for the long gaps.
-- **I feed:** `../Assay/AssaySystem.md` (the altimeter), `../Assay/Records.md` (run lines, output lines, receipts, labels), `../Assay/AssaySystem.md` § Judgment layer (the fast sense), `../Errata/ErrataSystem.md` (the pain signal), `../Upgrades/UpgradesSystem.md` (the action queue), `../Vigil/VigilSystem.md` (gate errors and escapes), `../Bunker/BunkerSystem.md` (the row engine and post-deploy ISA probes), `../Testing/TestingDoctrine.md`.
+- **I feed:** `../Assay/AssaySystem.md` (the altimeter), `../Assay/Records.md` (run lines, output lines, receipts, labels), `../Assay/AssaySystem.md` § Judgment layer (the fast sense), `../Errata/ErrataSystem.md` (the pain signal), `../Upgrades/UpgradesSystem.md` (the action queue), `../Vigil/VigilSystem.md` (gate errors and escapes), `../Testing/TestingDoctrine.md`.
 - **Philosophy:** `../../RULES/Philosophy.md` § Verification Is the Mechanism, § Ideal-State Prompting.

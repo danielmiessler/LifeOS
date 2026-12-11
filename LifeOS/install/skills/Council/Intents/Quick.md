@@ -1,78 +1,51 @@
 # Quick
 
-A fast single-round council perspective check, for sanity checks and quick feedback.
+A fast council check: one blind round, so three independent positions on a question with no cross-examination.
 
 ## Ideal State
 
-- The output opens with the Quick Council header and gives every member's immediate take from one single parallel round: a key concern, insight, or recommendation, direct and specific, at 30-50 words max.
-- A Quick Summary closes the check with the consensus (do they generally agree, and on what), any red flags raised, and a recommendation of Proceed, Reconsider, or Need full debate.
-- When the quick check reveals significant disagreement or complex trade-offs, the output recommends escalating to a full 3-round council debate.
+- The deliverable opens with a call of Proceed, Reconsider or Need full debate, and the reason for it in a sentence.
+- The verdict carries the same fields as a full council (recommended path, where the members agree, where they split, the strongest objection standing, what would change it), each read from the three blind positions.
+- Every member's position came from one single parallel round in which no member saw another's answer, each named by the model that ran.
+- When options were given, agreement is stated from the choices the tool tallied; when none were, the verdict says agreement was read from the positions and not measured.
+- When the positions differ in substance, or a member's own weakest point is one the others did not answer, the call is Need full debate.
+- Every lab that was asked and did not answer is named on a Missing line with the reason; a council in which every lab answered carries no Missing line.
 
 ## Anti-criteria
 
 - Quick never turns into a full debate: it stays a single round, and complex decisions escalate to DEBATE instead.
+- No persona, role or stance assigned to a member, and no brief that differs from one member to another; a member is identified only by its letter and the model that ran.
+- No claim that the members agree when the tool's map says consensus was not measured or is no.
+
+## Evals
+
+- compiled: Assay checks every output against the Ideal State and Anti-criteria above.
 
 ## Inputs
 
-- Topic or question to evaluate
-- Optional: Custom council members
-
-## Output format
-
-```markdown
-## Quick Council: [Topic]
-
-**Council Members:** [List member names with one-line roles]
-**Mode:** Single round (fast perspectives)
-```
-
-```markdown
-### Perspectives
-
-**[Agent 1 Name] ([traits]):**
-[Brief take]
-
-**[Agent 2 Name] ([traits]):**
-[Brief take]
-
-**[Agent 3 Name] ([traits]):**
-[Brief take]
-
-**[Agent 4 Name] ([traits]):**
-[Brief take]
-
-### Quick Summary
-
-**Consensus:** [Do they generally agree? On what?]
-**Concerns:** [Any red flags raised?]
-**Recommendation:** [Proceed / Reconsider / Need full debate]
-```
-
-### When to Escalate
-
-If the quick check reveals significant disagreement or complex trade-offs, recommend:
-
-```
-This topic has enough complexity for a full council debate.
-Run: "Council: [topic]" for 3-round structured discussion.
-```
+- The question to check, stated neutrally
+- Optional: the options, which let the tool measure agreement in one round
+- Optional: the file being checked (a design, a plan, a diff)
 
 ## Tool contract
 
-All four members run in parallel, one direct call each at `--level medium`, split across vendors (`CouncilMembers.md` § Launch). Total time is 15-30 seconds for the single parallel round.
-
-**Each member's prompt is its brief plus:**
+```bash
+bun ${LIFEOS_SKILL_DIR}/Tools/Council.ts run --question "<the question>" --depth quick \
+  [--option "<option>"]... [--context <file>]... [--out <dir>]
+bun ${LIFEOS_SKILL_DIR}/Tools/Council.ts check <dir>/council.json --verdict <dir>/verdict.md
 ```
-QUICK COUNCIL CHECK
 
-Topic: [The topic]
+One round, all members in parallel. Exit codes and the other flags are the same as `Intents/Debate.md` § Tool contract. On a pass `check` writes `council.md` and, beside it, `council.html`, the page a reader is handed.
 
-[Relevant context for the topic]
+## Output format
 
-Give your immediate take from your specialized perspective:
-- Key concern, insight, or recommendation
-- 30-50 words max
-- Be direct and specific
+`OutputFormat.md`, with the `**Call:**` line directly under the header.
 
-This is a quick sanity check, not a full debate.
+### When to Escalate
+
+When the call is Need full debate, the answer ends with:
+
+```
+This topic has enough complexity for a full council debate.
+Run: "Council: [topic]" for cross-examination across the three labs.
 ```

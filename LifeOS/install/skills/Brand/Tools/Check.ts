@@ -7,13 +7,17 @@
  *
  * Reads `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Brand/Surfaces.md`. There are no built-in surfaces:
  * a missing file, a missing required section, or an inventory row with no update mechanism or
- * gate exits 1 and points at Setup.md. The BrandUpdate and UpdateIdeasPage intents run this first.
+ * gate exits 1 and points at Setup.md. When a "## Site pages" section is present it is validated too
+ * (columns, a closed class list, a truth source on every living row, $SITE_CONTENT set). The
+ * BrandUpdate, UpdateIdeasPage and UpdateSite intents run this first.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { getClaudeDir } from "../../../LIFEOS/TOOLS/Paths.ts";
+import { parsePages } from "./SiteDrift.ts";
 
 const ROOT = getClaudeDir();
-const SURFACES = `${ROOT}/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Brand/Surfaces.md`;
+const surfacesArg = process.argv.indexOf("--surfaces");
+const SURFACES = surfacesArg >= 0 ? process.argv[surfacesArg + 1] : `${ROOT}/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Brand/Surfaces.md`;
 const SETUP = "skills/Brand/Setup.md";
 const json = process.argv.includes("--json");
 
@@ -72,11 +76,18 @@ const ideas = section("Ideas page");
 const missingVars = ideas ? ["$BLOG_FEED", "$IDEAS_SRC", "$IDEAS_URL", "$BLOG_REPO"].filter((v) => !vars.get(v)) : [];
 for (const v of missingVars) problems.push(`"## Ideas page" is present but "## Variables" has no value for ${v}`);
 
-const report = { ok: problems.length === 0, file: SURFACES, surfaces: data.length, ideasPage: !!ideas, problems };
+// Site pages (only checked when the section exists): the UpdateSite intent's registry.
+const sitePages = section("Site pages");
+if (sitePages) {
+  problems.push(...parsePages(md).problems);
+  for (const v of ["$BLOG_REPO", "$BLOG_URL", "$SITE_CONTENT"]) if (!vars.get(v)) problems.push(`"## Site pages" is present but "## Variables" has no value for ${v}`);
+}
+
+const report = { ok: problems.length === 0, file: SURFACES, surfaces: data.length, ideasPage: !!ideas, sitePages: !!sitePages, problems };
 if (json) console.log(JSON.stringify(report));
 else if (problems.length) {
   console.error(`Brand config problems in ${SURFACES}:\n- ${problems.join("\n- ")}\nSee ${SETUP}.`);
 } else {
-  console.log(`OK: ${data.length} surfaces in ${SURFACES}${ideas ? "; ideas page configured" : "; no ideas page section"}`);
+  console.log(`OK: ${data.length} surfaces in ${SURFACES}${ideas ? "; ideas page configured" : "; no ideas page section"}${sitePages ? "; site pages configured" : "; no site pages section"}`);
 }
 process.exit(problems.length ? 1 : 0);

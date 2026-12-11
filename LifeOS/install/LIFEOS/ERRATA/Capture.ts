@@ -1,5 +1,5 @@
 /**
- * @version 1.1.0
+ * @version 1.0.1.0
  * Capture.ts — build a hook-captured erratum from the session transcript.
  *
  * Called by SatisfactionCapture on a low rating, an explicit correction, or a
@@ -7,16 +7,20 @@
  * last-response cache) for the response that drew the complaint, the ask that
  * preceded it, and the last few tool calls. Deterministic; no inference.
  */
+import { createHash } from "crypto";
 import { existsSync, readFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 import { getClaudeDir } from "../TOOLS/Paths";
+import { invariant } from "../TOOLS/Invariant";
 import { CROSS_VENDOR, CURRENT, resolveCarrierId, type ClaudeTier } from "../TOOLS/models";
 import { roster, type AgentRoute } from "../ROUTER/Router";
-import { readOutputLines } from "../TOOLS/lib/OutputLedger";
-import { addLabel } from "../TOOLS/lib/LabelStore";
+import { readOutputLines, type OutputLine } from "../TOOLS/lib/OutputLedger";
+import { addLabel, readLabels, type Label, type LabelInput } from "../TOOLS/lib/LabelStore";
 import { draftFalsePassForErratum } from "../TOOLS/FalsePassDraft";
-import { textRequest } from "../TOOLS/DeliveredContext";
+import { askText, textOf } from "../TOOLS/lib/SessionAsk";
+// The one ask rule, shared with Proof (assay-everywhere ISC-56); re-exported for existing importers.
+export { askText };
 import { ErrataStore, responseHash } from "./Store";
 import type { DispatchSummary, Erratum, ErratumLinks, Kind, ToolCallSummary } from "./Schema";
 
@@ -26,16 +30,20 @@ interface TranscriptRead {
   requested: string | null;
   /** Timestamp of the user entry the ask came from: the previous typed prompt, the lower bound for output_ids. */
   requested_ts: string | null;
+  /** When present, the filing prompt ends the judged exchange, even if the row lacked a timestamp. */
+  filing_prompt_ts?: string | null;
   tool_calls: ToolCallSummary[];
   model: string | null;
   cwd: string | null;
-  /** Every Agent / Worker.ts dispatch from the judged prompt to the end of the transcript. */
+  /** Every Agent / Worker.ts dispatch in the judged exchange. */
   dispatches: DispatchSummary[];
 }
 
 export interface TranscriptOptions {
   /** Agent roster dir for route lookup; defaults to <claudeDir>/agents. Tests point it at a fixture. */
   agentsDir?: string;
+  /** The recorder can exclude its own prompt and everything after it. */
+  isFilingPrompt?: (prompt: string) => boolean;
 }
 
 /** Home-relative path so a ledger row never carries the OS username (audit note 2). */
@@ -44,44 +52,10 @@ export function tildePath(p: string): string {
   return p.startsWith(h) ? "~" + p.slice(h.length) : p;
 }
 
-function textOf(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((c: any) => (typeof c === "string" ? c : c?.type === "text" && c?.text ? c.text : ""))
-      .filter(Boolean).join("\n").trim();
-  }
-  return "";
-}
-
 function toolSummary(block: any): ToolCallSummary {
   const input = block?.input ?? {};
   const pick = input.command ?? input.file_path ?? input.pattern ?? input.prompt ?? input.description ?? "";
   return { name: String(block?.name ?? "?"), summary: String(pick).slice(0, 160) };
-}
-
-/**
- * Prompt sources a person or a caller sent. The router's typedText keeps typed/queued/suggestion_accepted for
- * interactive sessions; "sdk" is the prompt a headless or Relay session was given. Anything else ("system") the
- * harness made. Kept local so the per-prompt hook does not load the router's front door (Assay, Inference).
- */
-const ASK_SOURCES = new Set(["typed", "queued", "suggestion_accepted", "sdk"]);
-
-/**
- * The ask a user row carries, or null when the row is not one (ISC-22). Not the ask: tool results, harness-made rows
- * (isMeta, which is how a skill body is injected; sidechains; a promptSource outside ASK_SOURCES), relay turns
- * (absence review A-7) and skill bodies by their text. A delivered-context frame yields only its current request.
- */
-export function askText(e: any): string | null {
-  if (e?.isMeta || e?.isSidechain) return null;
-  if (typeof e?.promptSource === "string" && !ASK_SOURCES.has(e.promptSource)) return null;
-  const raw = e?.message?.content;
-  if (Array.isArray(raw) && raw.some((b: any) => b?.type === "tool_result")) return null;
-  const text = textRequest(typeof raw === "string" ? raw : textOf(raw)).trim();
-  if (!text) return null;
-  if (/<(task-notification|teammate-message|system-reminder|cross-session-message|agent-message)/.test(text) || /^\[SYSTEM NOTIFICATION/.test(text)) return null;
-  if (/^Base directory for this skill:/.test(text)) return null;
-  return text;
 }
 
 /** Walk the transcript backwards: last text-bearing assistant message, the user prompt before it, the last three tool calls. */
@@ -90,11 +64,27 @@ export function readTranscript(transcriptPath: string | undefined, opts: Transcr
   if (!transcriptPath || !existsSync(transcriptPath)) return out;
   let lines: string[];
   try { lines = readFileSync(transcriptPath, "utf8").trim().split("\n"); } catch { return out; }
+  let end = lines.length;
+  if (opts.isFilingPrompt) {
+    for (let i = end - 1; i >= 0; i--) {
+      let e: any;
+      try { e = JSON.parse(lines[i]); } catch { continue; }
+      const text = e?.type === "user" ? askText(e) : null;
+      if (!text) continue;
+      if (opts.isFilingPrompt(text)) {
+        end = i;
+        out.filing_prompt_ts = typeof e.timestamp === "string" ? e.timestamp : null;
+      }
+      break;
+    }
+  }
+  const cutOffFiling = end < lines.length;
   let sawResponse = false;
   let requestedAt = -1;
-  for (let i = lines.length - 1; i >= 0 && (out.requested === null || out.tool_calls.length < 3); i--) {
+  for (let i = end - 1; i >= 0 && (out.requested === null || out.tool_calls.length < 3); i--) {
     let e: any;
     try { e = JSON.parse(lines[i]); } catch { continue; }
+    if (cutOffFiling && e?.isSidechain) continue;
     if (!out.cwd && typeof e?.cwd === "string") out.cwd = tildePath(e.cwd);
     if (e?.type === "assistant" && e?.message?.content) {
       // "<synthetic>" marks a harness-made message (API error, interrupt), not a model: skip it so the real one is found.
@@ -107,20 +97,29 @@ export function readTranscript(transcriptPath: string | undefined, opts: Transcr
         const text = textOf(e.message.content);
         if (text) { out.response_preview = text; out.response_hash = responseHash(text); sawResponse = true; }
       }
-    } else if (e?.type === "user" && sawResponse && out.requested === null) {
+    } else if (e?.type === "user" && (sawResponse || cutOffFiling) && out.requested === null) {
       const text = askText(e);
-      if (text) { out.requested = text; requestedAt = i; out.requested_ts = typeof e?.timestamp === "string" ? e.timestamp : null; }
+      if (text) {
+        out.requested = text; requestedAt = i; out.requested_ts = typeof e?.timestamp === "string" ? e.timestamp : null;
+        if (cutOffFiling) break;
+      }
     }
   }
   // The loop above stops early; dispatches need the whole judged span, so they get their own forward pass.
   // No real prompt found means no judged turn to attribute: leave dispatches empty rather than guess a span.
-  if (requestedAt >= 0) out.dispatches = collectDispatches(lines, requestedAt + 1, opts.agentsDir ?? join(getClaudeDir(), "agents"));
+  if (requestedAt >= 0) out.dispatches = collectDispatches(lines, requestedAt + 1, end, opts.agentsDir ?? join(getClaudeDir(), "agents"));
+  else if (cutOffFiling) {
+    out.response_preview = null;
+    out.response_hash = null;
+    out.tool_calls = [];
+    out.model = null;
+  }
   return out;
 }
 
 // luna and terra stay in the match on purpose: this parses OLD transcripts, where Worker.ts still took those names (retired 2026-10-07).
 // An unresolved lane yields model null below, so history still reads and nothing live depends on the two names.
-const WORKER_RE = /\bbun\s+(?:run\s+)?\S*Worker\.ts\s+(luna|terra|sol|astra)\b/g;
+const WORKER_RE = /\bbun\s+(?:run\s+)?\S*Worker\.ts\s+(luna|terra|sol|astra|neon|carbon|argon)\b/g;
 const HEREDOC_RE = /<<-?\s*['"]?(\w+)['"]?[^\n]*\n([\s\S]*?)(?:\n\s*\1\s*(?:\n|$)|$)/;
 
 function vendorOf(model: string | null): DispatchSummary["vendor"] {
@@ -156,8 +155,8 @@ function agentModel(input: any, route: AgentRoute | undefined, carrier: string |
   return route.lane && route.lane in CURRENT ? CURRENT[route.lane as ClaudeTier] : null;
 }
 
-/** Forward pass over lines[from..]: every non-sidechain Agent call and Worker.ts leg. The roster is read at most once, and only if an Agent call exists. */
-function collectDispatches(lines: string[], from: number, agentsDir: string): DispatchSummary[] {
+/** Forward pass over the judged span: every non-sidechain Agent call and Worker.ts leg. The roster is read at most once, and only if an Agent call exists. */
+function collectDispatches(lines: string[], from: number, end: number, agentsDir: string): DispatchSummary[] {
   const out: DispatchSummary[] = [];
   let routes: Map<string, AgentRoute> | null = null;
   const routeFor = (agent: string): AgentRoute | undefined => {
@@ -166,7 +165,7 @@ function collectDispatches(lines: string[], from: number, agentsDir: string): Di
     }
     return routes.get(agent);
   };
-  for (let i = from; i < lines.length; i++) {
+  for (let i = from; i < end; i++) {
     let e: any;
     try { e = JSON.parse(lines[i]); } catch { continue; }
     if (e?.isSidechain === true || e?.type !== "assistant" || !Array.isArray(e?.message?.content)) continue;
@@ -203,18 +202,24 @@ export const OUTPUT_FALLBACK_WINDOW_MS = 30 * 60 * 1000;
  * assay-everywhere S10: the output-ledger lines for this session since the previous typed prompt, oldest first, at most
  * MAX_OUTPUT_IDS (the newest, nearest the complaint). With no prompt time (no transcript), falls back to the session's
  * latest turn; when no line carries a turn (tool outputs the delivery backstop recorded outside a skill run, Errata ISA
- * F-STATVS), to the session's lines from the last OUTPUT_FALLBACK_WINDOW_MS before `now`. So a complaint about a file a
- * tool delivered links it whichever way the output was recorded. A missing or unreadable ledger, no session, or nothing
+ * F-Replay), to the session's lines from the last OUTPUT_FALLBACK_WINDOW_MS before `now`. So a complaint about a file a
+ * tool delivered links it whichever way the output was recorded. A filing prompt requires both timestamps and excludes
+ * receipts at or after that prompt. A missing or unreadable ledger, no session, or nothing
  * delivered is an empty list, never an error.
  */
-export function outputIdsSince(sessionId: string | null | undefined, sinceTs: string | null | undefined, dir?: string, now: number = Date.now()): string[] {
+export function outputIdsSince(sessionId: string | null | undefined, sinceTs: string | null | undefined, dir?: string, now: number = Date.now(), beforeTs?: string | null): string[] {
   try {
     if (!sessionId) return [];
+    const since = sinceTs ? Date.parse(sinceTs) : NaN;
+    const before = beforeTs ? Date.parse(beforeTs) : NaN;
+    if (beforeTs !== undefined && (!Number.isFinite(since) || !Number.isFinite(before))) return [];
     const mine = readOutputLines(dir).filter((l) => l?.session_id === sessionId && typeof l.output_id === "string" && Number.isFinite(Date.parse(l.ts)));
     mine.sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
     let picked = mine;
-    const since = sinceTs ? Date.parse(sinceTs) : NaN;
-    if (Number.isFinite(since)) picked = mine.filter((l) => Date.parse(l.ts) >= since);
+    if (Number.isFinite(since)) picked = mine.filter((l) => {
+      const t = Date.parse(l.ts);
+      return t >= since && (beforeTs === undefined || t < before);
+    });
     else {
       const turn = [...mine].reverse().find((l) => l.turn)?.turn;
       picked = turn ? mine.filter((l) => l.turn === turn) : mine.filter((l) => { const t = Date.parse(l.ts); return t <= now && now - t <= OUTPUT_FALLBACK_WINDOW_MS; });
@@ -223,9 +228,20 @@ export function outputIdsSince(sessionId: string | null | undefined, sinceTs: st
   } catch { return []; }
 }
 
-/** Erratum kinds that are a verdict on the outputs they cite: negative kinds read as fail, praise as pass. Requests and questions are no verdict. */
-export function reactionVerdict(kind: Kind): "pass" | "fail" | null {
-  if (kind === "praise") return "pass";
+/** The lowest explicit rating that reads as acceptance of the outputs it cites (Errata ISC-80). */
+export const ACCEPT_RATING = 7;
+/** The highest explicit rating that can never read as acceptance, whatever kind the row carries (Errata ISC-81). */
+export const REJECT_RATING = 4;
+
+/**
+ * The verdict an erratum gives the outputs it cites. A rating the principal typed decides first: ACCEPT_RATING or more is a
+ * pass whatever the row's kind. Then the kind: praise is a pass (unless a rating of REJECT_RATING or less sits on it),
+ * negative kinds are a fail. Requests and questions are no verdict.
+ */
+export function reactionVerdict(kind: Kind, rating?: number | null): "pass" | "fail" | null {
+  const r = typeof rating === "number" && Number.isFinite(rating) ? rating : null;
+  if (r !== null && r >= ACCEPT_RATING) return "pass";
+  if (kind === "praise") return r !== null && r <= REJECT_RATING ? null : "pass";
   if (kind === "complaint" || kind === "bug" || kind === "correction" || kind === "incident") return "fail";
   return null;
 }
@@ -236,9 +252,9 @@ export function reactionVerdict(kind: Kind): "pass" | "fail" | null {
  * principal right/wrong labels only). Fail-open: a missing ledger line or a label error skips that output and never
  * throws. Returns the number of labels written.
  */
-export function writeReactionLabels(e: { id: string; kind: Kind; context?: { output_ids?: string[] } }, dir?: string): number {
+export function writeReactionLabels(e: { id: string; kind: Kind; rating?: number | null; context?: { output_ids?: string[] } }, dir?: string): number {
   try {
-    const verdict = reactionVerdict(e.kind);
+    const verdict = reactionVerdict(e.kind, e.rating);
     const ids = e.context?.output_ids;
     if (!verdict || !ids?.length) return 0;
     const lines = new Map(readOutputLines(dir).map((l) => [l.output_id, l]));
@@ -253,6 +269,111 @@ export function writeReactionLabels(e: { id: string; kind: Kind; context?: { out
     }
     return n;
   } catch { return 0; }
+}
+
+// ── Acceptance (Errata ISC-80, ISC-81) ──────────────────────────────────────────────────────────────────────────────────
+//
+// A complaint reaches the join as erratum → output-ledger line → sha256 → principal "fail" reaction label. Acceptance takes
+// the same path to a "pass" reaction label. Ratings and praise ride writeReactionLabels above, at capture. The two acts
+// that are not errata, a publish and a bare ship "y", are read from the records that already hold them (the output ledger
+// and the turn-outcome ledger) by LabelJoin.ts backfill (maintainer-side; not in the public release), which then joins
+// every label to its receipt.
+
+/** The two acceptance acts that are not errata. */
+export type AcceptanceSignal = "publish" | "ship-yes";
+
+/** A bare go-ahead the principal types to accept what the last turn delivered: y, yes, si, d (the shortcuts), ship it. */
+export const SHIP_YES = /^\/?(?:y|yes|si|d|ship it)[.!]*$/i;
+
+/** The turn-outcome fields acceptance reads: one record per turn, `ts` stamped when that turn ended (TurnOutcome hook). */
+export type TurnLike = { turn: string; session: string; ts: string; prompt_excerpt: string };
+
+/** The stable id of one acceptance label: a rerun, or the same act read twice, never appends twice. */
+export function acceptanceLabelId(signal: AcceptanceSignal, outputId: string): string {
+  return `accept-${createHash("sha256").update(`${signal}\u0000${outputId}`).digest("hex").slice(0, 32)}`;
+}
+
+/** A line the principal could have judged: delivered (not blocked) and carrying the sha256 the label joins on. */
+function delivered(l: OutputLine): boolean {
+  return typeof l?.sha256 === "string" && /^[0-9a-f]{64}$/.test(l.sha256) && l.decision !== "blocked" && Number.isFinite(Date.parse(l.ts));
+}
+
+/**
+ * Outputs a bare ship "y" accepted, each with the time of that "y": every delivered line of the session whose ts falls in
+ * the turn before the "y" (after the record of the turn before that, at or before the record that ended it). With no
+ * earlier record, the window is OUTPUT_FALLBACK_WINDOW_MS before the delivering turn ended. A "y" that is the session's
+ * first record answered nothing recorded and accepts nothing. Pure.
+ */
+export function shipYesOutputs(turns: readonly TurnLike[], outputs: readonly OutputLine[]): Array<{ line: OutputLine; at: string }> {
+  const bySession = new Map<string, TurnLike[]>();
+  for (const t of turns) {
+    if (typeof t?.session !== "string" || !t.session || !Number.isFinite(Date.parse(t.ts)) || typeof t.prompt_excerpt !== "string") continue;
+    (bySession.get(t.session) ?? bySession.set(t.session, []).get(t.session)!).push(t);
+  }
+  const outsBySession = new Map<string, OutputLine[]>();
+  for (const l of outputs) if (delivered(l)) (outsBySession.get(l.session_id) ?? outsBySession.set(l.session_id, []).get(l.session_id)!).push(l);
+  const out: Array<{ line: OutputLine; at: string }> = [];
+  for (const [session, list] of bySession) {
+    const lines = outsBySession.get(session);
+    if (!lines?.length) continue;
+    list.sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
+    for (let i = 1; i < list.length; i++) {
+      if (!SHIP_YES.test(list[i]!.prompt_excerpt.trim())) continue;
+      const end = Date.parse(list[i - 1]!.ts);
+      const start = i >= 2 ? Date.parse(list[i - 2]!.ts) : end - OUTPUT_FALLBACK_WINDOW_MS;
+      for (const line of lines) {
+        const t = Date.parse(line.ts);
+        if (t > start && t <= end) out.push({ line, at: list[i]!.ts });
+      }
+    }
+  }
+  return out;
+}
+
+/** A publish the principal let out: a delivered line at the publish boundary. A pushed diff is code, not an artifact he judged. */
+export function isAcceptedPublish(l: OutputLine): boolean {
+  return delivered(l) && l.boundary === "publish" && l.kind !== "diff";
+}
+
+/**
+ * Every acceptance label the two records yield, one per (signal, output): a principal "pass" reaction on the output's bytes
+ * and receipt, timed at the act. Bytes that already carry a principal fail (a reaction or an artifact label) get none: an
+ * explicit rejection outranks an implicit acceptance (ISC-81). Labels whose id is already in `labels` are left out. Pure.
+ */
+export function acceptanceLabels(input: { outputs: readonly OutputLine[]; turns: readonly TurnLike[]; labels: readonly Label[] }): Array<LabelInput & { id: string }> {
+  const have = new Set(input.labels.map((l) => l.id));
+  const rejected = new Set(input.labels.filter((l) => l.source === "principal" && l.verdict === "fail" && (l.kind === "reaction" || l.kind === "artifact") && l.artifact_sha256).map((l) => l.artifact_sha256!));
+  const acts: Array<{ signal: AcceptanceSignal; line: OutputLine; at: string }> = [
+    ...input.outputs.filter(isAcceptedPublish).map((line) => ({ signal: "publish" as const, line, at: line.ts })),
+    ...shipYesOutputs(input.turns, input.outputs).map(({ line, at }) => ({ signal: "ship-yes" as const, line, at })),
+  ];
+  const out = new Map<string, LabelInput & { id: string }>();
+  for (const { signal, line, at } of acts) {
+    if (rejected.has(line.sha256)) continue;
+    const id = acceptanceLabelId(signal, line.output_id);
+    if (have.has(id) || out.has(id)) continue;
+    out.set(id, { id, ts: at, source: "principal", kind: "reaction", artifact_sha256: line.sha256, ...(line.receipt_id ? { receipt_id: line.receipt_id } : {}), verdict: "pass", note: `accept:${signal}:${line.output_id}`, by: "principal" });
+  }
+  return [...out.values()];
+}
+
+/**
+ * Append acceptance labels (append-only, idempotent by id). Each is asserted to be a principal pass reaction whose id
+ * derives from its signal and output before it lands. Returns how many were new.
+ */
+export function writeAcceptanceLabels(labels: ReadonlyArray<LabelInput & { id: string }>, opts: { path?: string } = {}): number {
+  let written = 0;
+  const before = new Set(readLabels({ path: opts.path }).map((l) => l.id));
+  for (const l of labels) {
+    const m = /^accept:(publish|ship-yes):(.+)$/.exec(l.note ?? "");
+    invariant(!!m && l.id === acceptanceLabelId(m[1] as AcceptanceSignal, m[2]!), `acceptance label ${l.id} id must derive from its signal and output`);
+    invariant(l.source === "principal" && l.kind === "reaction" && l.verdict === "pass" && !!l.artifact_sha256, `acceptance label ${l.id} must be a principal pass reaction on an artifact sha256`);
+    if (before.has(l.id)) continue;
+    addLabel(l, { path: opts.path });
+    before.add(l.id);
+    written++;
+  }
+  return written;
 }
 
 /** ISA slug the session is climbing, from the work registry; null when none. */

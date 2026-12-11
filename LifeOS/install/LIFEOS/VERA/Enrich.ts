@@ -22,6 +22,7 @@
  * - nothing personal; every row survives being shown to the subject
  */
 
+import { rowsFrom } from "./EnrichRows.ts";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -114,8 +115,8 @@ async function processDoc(person: string, path: string, level: InferenceLevel, b
     timeout: 180_000,
   });
   if (!res.success) throw new Error(`inference failed on ${slug}: ${res.error}`);
-  const parsed = (res.parsed ?? JSON.parse(res.output)) as { rows?: Extracted[] };
-  const candidates = Array.isArray(parsed.rows) ? parsed.rows : [];
+  const parsed: unknown = res.parsed ?? JSON.parse(res.output);
+  const candidates = rowsFrom<Extracted>(parsed, slug);
   const existing = new Set(readLedger(person).map((r) => r.id));
   let added = 0;
   for (const c of candidates) {

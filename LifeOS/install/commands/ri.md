@@ -1,8 +1,8 @@
 ---
 name: ri
-description: Read it — read content aloud in the DA's Fish voice. A URL, a file, pasted text, or bare "ri" for the last thing the DA wrote. Shortcut for the ReadIt skill. Bare "ri" means the same thing.
+description: Read it — read content aloud in the DA's ElevenLabs voice. A URL, a file, pasted text, or bare "ri" for the last thing the DA wrote. Shortcut for the ReadIt skill. Bare "ri" means the same thing.
 argument-hint: "[url | file | text | stop | pause | resume | status]"
-version: 1.0.2
+version: 1.0.0.2
 ---
 
 # ri — Read it

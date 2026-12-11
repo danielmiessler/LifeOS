@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.4.7
+ * @version 1.0.4.7
  * DASchedule — CLI for managing DA scheduled tasks
  *
  * Usage:

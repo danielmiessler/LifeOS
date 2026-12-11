@@ -28,7 +28,8 @@
  *   evals-empty              a `## Evals` section with no bullet
  *   evals-unknown-entry      an `## Evals` bullet that is not `compiled`, `library: <name>` or `suite: <name>`
  *   evals-missing-suite      an `## Evals` bullet names a library (skills/Assay/Libraries/<name>.yaml) or a
- *                            suite (skills/Assay/Suites/**\/<name>.yaml) that does not exist
+ *                            suite (skills/Assay/Suites/**\/<name>.yaml, or the same under the user Assay
+ *                            Suites folder, USER/CUSTOMIZATIONS/SKILLS/Assay/Suites) that does not exist
  *   ideal-state-uncompilable no Ideal State bullet Assay can compile into a check (a claim of 3+ words):
  *                            an ERROR for an intent born with `## Evals` (every scaffold since 2026-10-24),
  *                            a WARN for older intents, so no existing intent starts failing
@@ -62,7 +63,7 @@
  * Exit codes: 0 clean (warnings allowed), 1 any error (or any warning with --strict),
  * 64 usage error. Read-only: writes nothing.
  *
- * @version 1.4.0
+ * @version 1.0.4.0
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
@@ -81,6 +82,7 @@ import {
 } from './lib/IntentSections';
 import { checkContents, contextFiles, type ContextFile } from './SkillContents';
 import { SUMMARY_MAX_CHARS, skillMetadata } from '../CODEX/SkillCatalog';
+import { assayUserDir } from './Paths';
 
 export interface Issue { rule: string; line: number; msg: string }
 export interface FileReport { path: string; kind: 'intent' | 'skill' | 'context'; errors: Issue[]; warnings: Issue[] }
@@ -117,9 +119,9 @@ function annotate(text: string): Line[] {
 function legacyIssues(lines: Line[], sections: { title: string; line: number }[]): Issue[] {
   const issues: Issue[] = [];
   const curl = lines.find(l => VOICE_CURL.test(l.text));
-  if (curl) issues.push({ rule: 'voice-curl', line: curl.no, msg: 'legacy voice curl (localhost:31337/notify); the IntentVoice hook announces intents now' });
+  if (curl) issues.push({ rule: 'voice-curl', line: curl.no, msg: 'legacy voice curl (localhost:31337/notify); nothing announces intents aloud' });
   const running = lines.find(l => RUNNING_LINE.test(l.text));
-  if (running) issues.push({ rule: 'running-line', line: running.no, msg: '"Running the X intent in the Y skill" line; the IntentVoice hook announces intents now' });
+  if (running) issues.push({ rule: 'running-line', line: running.no, msg: '"Running the X intent in the Y skill" line; nothing announces intents aloud' });
   for (const s of sections) {
     if (DONE_SECTION.test(s.title)) {
       issues.push({ rule: 'done-heading', line: s.line, msg: `"## ${s.title}" is retired; done is "## Ideal State" + "## Anti-criteria"` });
@@ -128,11 +130,11 @@ function legacyIssues(lines: Line[], sections: { title: string; line: number }[]
   return issues;
 }
 
-/** The retired `## Voice Notification` block, in an intent or a SKILL.md: the IntentVoice hook announces intents now. */
+/** The retired `## Voice Notification` block, in an intent or a SKILL.md: nothing announces intents aloud. */
 function voiceSectionIssues(sections: { title: string; line: number }[]): Issue[] {
   return sections
     .filter(s => VOICE_SECTION.test(s.title))
-    .map(s => ({ rule: 'voice-section', line: s.line, msg: `"## ${s.title}" is retired; the IntentVoice hook announces intents now` }));
+    .map(s => ({ rule: 'voice-section', line: s.line, msg: `"## ${s.title}" is retired; nothing announces intents aloud` }));
 }
 
 /** Numbered lists of ≥5 items outside fences and outside Tool contract / Output format. */
@@ -169,10 +171,14 @@ function numberedListWarnings(lines: Line[]): Issue[] {
 /** The Assay eval sets an `## Evals` bullet may name: shared libraries and suites, by file name (suites also by Dir/name). */
 export interface EvalCatalog { library: Set<string>; suite: Set<string> }
 export const ASSAY_SKILL_DIR = resolve(import.meta.dir, '..', '..', 'skills', 'Assay');
+// EvalRunner resolves a suite from the user's Assay Suites folder first, so a suite there is as nameable as a skill one;
+// libraries stay skill-only (public issue #2840, @drpaulobernardy).
+export const ASSAY_USER_SUITES = join(assayUserDir(resolve(import.meta.dir, '..')), 'Suites');
 let cachedCatalog: EvalCatalog | null = null;
 /** Read once per process, and only when some file carries `## Evals`, so a lint of intents without one pays nothing. */
-export function assayEvalCatalog(dir: string = ASSAY_SKILL_DIR): EvalCatalog {
-  if (dir === ASSAY_SKILL_DIR && cachedCatalog) return cachedCatalog;
+export function assayEvalCatalog(dir: string = ASSAY_SKILL_DIR, userSuites: string = ASSAY_USER_SUITES): EvalCatalog {
+  const isDefault = dir === ASSAY_SKILL_DIR && userSuites === ASSAY_USER_SUITES;
+  if (isDefault && cachedCatalog) return cachedCatalog;
   const yamlNames = (d: string) => { try { return readdirSync(d).filter(f => /\.ya?ml$/.test(f)); } catch { return []; } };
   const library = new Set(yamlNames(join(dir, 'Libraries')).map(f => f.replace(/\.ya?ml$/, '')));
   const suite = new Set<string>();
@@ -189,8 +195,9 @@ export function assayEvalCatalog(dir: string = ASSAY_SKILL_DIR): EvalCatalog {
     }
   };
   walk(join(dir, 'Suites'), '');
+  walk(userSuites, '');
   const out = { library, suite };
-  if (dir === ASSAY_SKILL_DIR) cachedCatalog = out;
+  if (isDefault) cachedCatalog = out;
   return out;
 }
 
@@ -217,7 +224,7 @@ function evalIssues(parsed: ParsedIntent, catalog: () => EvalCatalog): { errors:
     if (e.kind === 'unknown') {
       errors.push({ rule: 'evals-unknown-entry', line: evalsAt.line, msg: `"## Evals" bullet "${e.text.slice(0, 80)}" is not "compiled", "library: <name>" or "suite: <name>"` });
     } else if (e.kind !== 'compiled' && !catalog()[e.kind].has(e.name)) {
-      const where = e.kind === 'library' ? 'skills/Assay/Libraries/' : 'skills/Assay/Suites/';
+      const where = e.kind === 'library' ? 'skills/Assay/Libraries/' : 'skills/Assay/Suites/ or the user Assay Suites folder';
       errors.push({ rule: 'evals-missing-suite', line: evalsAt.line, msg: `"## Evals" names ${e.kind} "${e.name}", which does not exist under ${where}` });
     }
   }

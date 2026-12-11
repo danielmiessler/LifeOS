@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.3
+ * @version 1.0.1.0
  * NotifyPrincipal — send a short SMS to the PRINCIPAL, and no one else, ever.
  *
  * The destination is not a parameter. It is read from `TWILIO_TO_NUMBER` in the
@@ -9,7 +9,7 @@
  * point: any caller — including an agent session that has read untrusted
  * content — can at worst deliver a message to the principal himself, which is
  * reporting, not exfiltration. This is what makes the tool safe to invoke from
- * a Hermes sidecar session where arbitrary-destination senders are refused.
+ * a channel session where arbitrary-destination senders are refused.
  *
  * Credentials are read and used in this process's memory and never echoed;
  * the command line that invokes this tool carries no secret and no path to one.
@@ -22,7 +22,8 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
-import { append } from "../STATVS/index.ts";
+import { append } from "../REPLAY/index.ts";
+import { machineryIn } from "./TextFormat.ts";
 
 const CLAUDE_DIR = getClaudeDir();
 const ENV_FILE = join(CLAUDE_DIR, ".env");
@@ -64,6 +65,15 @@ async function main(): Promise<number> {
   if (!message) {
     console.error("usage: NotifyPrincipal.ts [--type success|warning|error|info|update|security] <message>");
     return 2;
+  }
+
+  // PREFERENCES § Urgent notifications → Relay: the principal's phone only carries plain words. A message showing code or
+  // machinery is refused before any credential is read (exit 4, the same code Relay's send.ts uses), and recorded.
+  const spans = machineryIn(message);
+  if (spans.length) {
+    console.error(`NOT PLAIN: this message shows code or machinery (${spans.slice(0, 3).map((s) => JSON.stringify(s.slice(0, 60))).join(", ")}). Nothing was sent. Say the outcome in plain words.`);
+    recordAlert({ type, text: "", ok: false, sid: null, error: `held: not plain words (${spans.length} span${spans.length === 1 ? "" : "s"})` });
+    return 4;
   }
 
   const env = loadEnv();
@@ -133,7 +143,7 @@ async function main(): Promise<number> {
   return 1;
 }
 
-/** Relay F33 ISC-416: one STATVS row per alert text, with its words and what Twilio said. Never throws. */
+/** Relay F33 ISC-416: one Replay row per alert text, with its words and what Twilio said. Never throws. */
 export function recordAlert(
   r: { type: string; text: string; ok: boolean; sid: string | null; error: string | null },
   write: (row: { writer: string; stream: string; class: "personal"; data: Record<string, unknown> }) => unknown = (row) => append(row),

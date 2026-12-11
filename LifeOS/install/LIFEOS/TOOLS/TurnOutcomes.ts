@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1
+ * @version 1.0.0.2
  * TurnOutcomes.ts — K1/K2: one durable record per substantive turn, and the era it ran in.
  *
  * The denominator the harness never had. Every other stream logs behavior or unhappiness; this one
@@ -20,14 +20,16 @@ export interface TurnRecord {
   work_kind: WorkKind | null; work_kind_source: "derived";
   route: { lane: string | null; level: string | null; binding: boolean; source: string | null } | null;
   fidelity: "pass" | "inline" | "hold" | "unresolved" | null;
-  tool_calls: number; outcome: Outcome | null; outcome_resolved_ts: string | null;
+  tool_calls: number | null; outcome: Outcome | null; outcome_resolved_ts: string | null;
   era: { carrier: string | null; system_prompt: string | null; algorithm: string | null; router: string | null };
   /** Transcript size in bytes at turn end. The next turn counts tool_use blocks from here. */
   transcript_bytes?: number;
+  /** Present when the turn exceeded the scan cap and its tool activity is unknown. */
+  transcript_scan_truncated?: true;
   /** Which detector produced a "corrected" outcome, so the label's precision can be audited later. */
   correction_signal?: "signals" | "reformulation" | null;
   /** Whether this turn actually sent work off the carrier (Agent tool or a Worker.ts run). */
-  delegated?: boolean;
+  delegated?: boolean | null;
 }
 
 /** Parse a bounded suffix of the ledger. The hook path never reads the whole file. */
@@ -73,7 +75,7 @@ export function appendTurn(rec: TurnRecord, path = turnOutcomesPath()): void {
   invariant(/^[A-Za-z0-9_-]{1,128}:\d+$/.test(rec.turn), "turn key is malformed");
   invariant(rec.session.trim().length > 0, "session is required");
   invariant(!Number.isNaN(Date.parse(rec.ts)), "turn timestamp must parse");
-  invariant(Number.isInteger(rec.tool_calls) && rec.tool_calls >= 0, "tool_calls must be a non-negative integer");
+  invariant(rec.tool_calls === null || (Number.isInteger(rec.tool_calls) && rec.tool_calls >= 0), "tool_calls must be null or a non-negative integer");
   invariant(rec.outcome === null || ["corrected", "re-asked", "accepted", "abandoned"].includes(rec.outcome), "outcome is invalid");
   mkdirSync(dirname(path), { recursive: true });
   appendFileSync(path, `${JSON.stringify(rec)}\n`, "utf8");
@@ -166,14 +168,15 @@ export function classifyOutcome(nextPrompt: string, prevPrompt: string): "correc
  * boundary: each record stores the transcript size at its end, so the next turn reads only what
  * was appended since. Bounded by maxBytes so a long turn can never make the Stop hook expensive.
  */
-export function toolsSince(transcriptPath: string, from: number, maxBytes = 4 * 1024 * 1024): { tools: string[]; calls: number; delegated: boolean; bytes: number } {
-  const empty = { tools: [] as string[], calls: 0, delegated: false, bytes: 0 };
+export function toolsSince(transcriptPath: string, from: number, maxBytes = 4 * 1024 * 1024): { tools: string[]; calls: number; delegated: boolean; bytes: number; truncated: boolean } {
+  const empty = { tools: [] as string[], calls: 0, delegated: false, bytes: 0, truncated: false };
   try {
     if (!transcriptPath || !existsSync(transcriptPath)) return empty;
     const size = Bun.file(transcriptPath).size;
     const start = Math.max(0, Math.min(from, size));
+    const truncated = size - start > maxBytes;
     const length = Math.min(size - start, maxBytes);
-    if (length <= 0) return { ...empty, bytes: size };
+    if (length <= 0) return { ...empty, bytes: size, truncated };
     const fd = openSync(transcriptPath, "r");
     try {
       const buffer = Buffer.alloc(length);
@@ -187,7 +190,7 @@ export function toolsSince(transcriptPath: string, from: number, maxBytes = 4 * 
       // cannot be joined to an outcome a week on. Both dispatch paths count — the Agent tool, and a
       // Worker.ts run, which is a Bash call and so invisible to the tool-name scan.
       const delegated = tools.has("Agent") || /TOOLS\/Worker\.ts/.test(text);
-      return { tools: [...tools], calls, delegated, bytes: size };
+      return { tools: [...tools], calls, delegated, bytes: size, truncated };
     } finally { closeSync(fd); }
   } catch { return empty; }
 }

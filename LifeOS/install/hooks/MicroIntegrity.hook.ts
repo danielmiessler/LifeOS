@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.4
+ * @version 1.0.0.8
  * MicroIntegrity.hook.ts — per-turn doc sync (Stop, async)
  *
  * After a turn that wrote files in ~/.claude or the USER tree, finds the docs that name those files and brings
@@ -14,12 +14,12 @@
  * FAST EXIT: the model, commit and redaction modules load only after the turn is known to have touched something.
  * Core: hooks/lib/micro-integrity.ts
  */
-import { realpathSync } from "fs";
+import { readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { readHookInput } from "./lib/hook-io";
 import { isDesktopChannel } from "./lib/notification-channel";
-import { getClaudeDir, lifeosPath } from "./lib/paths";
-import { transcriptToolCalls } from "./ISAFoldGate.hook";
+import { lifeosPath, systemTreeDir } from "./lib/paths";
+import { transcriptToolCalls } from "./lib/transcript-evidence";
 import { callsSince, microIntegrity, makeInfer, readCursor, withLock, writeCursor, writeState, SESSION_ID } from "./lib/micro-integrity";
 
 async function main(): Promise<void> {
@@ -27,7 +27,7 @@ async function main(): Promise<void> {
   const input = await readHookInput();
   const session = input?.session_id;
   if (!input || typeof session !== "string" || !SESSION_ID.test(session)) return;
-  const claude = realpathSync(getClaudeDir());
+  const claude = systemTreeDir(); // the system tree rather than a SubRouter slot
   let user: string;
   try { user = realpathSync(join(claude, "LIFEOS", "USER")); } catch { user = join(claude, "LIFEOS", "USER"); }
   const stateDir = process.env.LIFEOS_MICRO_INTEGRITY_DIR || lifeosPath("MEMORY", "STATE", "micro-integrity");
@@ -37,25 +37,41 @@ async function main(): Promise<void> {
     // Everything since the previous run, so edits made before a mid-turn message are checked too. Inside the lock, so
     // two runs never read or move the cursor at once.
     const cursor = readCursor(stateDir, session);
-    const read = transcriptToolCalls(input.transcript_path, cursor ? "session" : "turn", { lenient: true });
+    const retryPath = join(stateDir, `${session}.retry`);
+    let retryFrom = "";
+    if (!cursor) {
+      try { retryFrom = readFileSync(retryPath, "utf8"); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    }
+    const read = transcriptToolCalls(input.transcript_path, cursor || retryFrom ? "session" : "run", { lenient: true }); // run: the files this run touched are what it checks
     if (!read.ok) return "nothing";
-    const calls = cursor ? callsSince(read.calls, cursor) : read.calls;
+    const firstPending = retryFrom ? read.calls.findIndex(call => call.id === retryFrom) : 0;
+    const calls = cursor ? callsSince(read.calls, cursor) : read.calls.slice(Math.max(0, firstPending));
     try {
+      if (!cursor && !retryFrom && calls[0]) {
+        // The first attempt starts at the current turn. Remember where it began so
+        // a later user message cannot hide these calls before a successful check.
+        writeFileSync(retryPath + ".tmp", calls[0].id, { mode: 0o600 });
+        renameSync(retryPath + ".tmp", retryPath);
+      }
       const [{ inference }, { commitOwn }, { redact }] = await Promise.all([
         import("../LIFEOS/TOOLS/Inference"), import("../LIFEOS/TOOLS/CommitOwn"), import("../LIFEOS/TOOLS/lib/Boundary"),
       ]);
-      return await microIntegrity(session, calls, {
+      const check = await microIntegrity(session, calls, {
         roots: { claude, user },
         stateDir,
         infer: makeInfer(inference),
         commit: (paths, message, repo) => commitOwn(paths, [message], repo),
-      }, redact) ?? "nothing";
+      }, redact);
+      if (check?.state !== "error") {
+        writeCursor(stateDir, session, calls);
+        rmSync(retryPath, { force: true });
+      }
+      return check ?? "nothing";
     } catch (err) {
       // A crash must not leave the chip saying "running".
       fail(String(err).slice(0, 200));
       throw err;
-    } finally {
-      writeCursor(stateDir, session, read.calls);
     }
   });
   // The previous run in this session held the lock past the wait: say so rather than drop the turn silently.

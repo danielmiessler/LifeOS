@@ -1,9 +1,7 @@
 // FaceBox.swift — locate faces in a still using Apple's Vision framework.
 //
-// Why this exists (2026-08-19): sponsored thumbnails place two people side by side, and the two
-// source photos are never framed alike — one is a studio headshot, the other a webcam grab. Scaling
-// either by its bounding box puts the heads at wildly different sizes. Scaling by the FACE puts
-// them at the same size, which is what the principal's hand-made references do.
+// When combining portraits with different framing, scale each image by its detected face size
+// to make the faces appear at the same scale.
 //
 // Emits JSON on stdout, one object per face, largest first. All values are fractions of the image,
 // origin TOP-LEFT (Vision's own origin is bottom-left; converted here so callers never have to).

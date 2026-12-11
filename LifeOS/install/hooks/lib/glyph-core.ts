@@ -14,8 +14,7 @@
  *
  * Width parity is the whole contract. An emoji takes two cells; a glyph plus a space takes two, and kitty draws a
  * private-use glyph followed by a space across both cells. Every glyph sits below U+1F000, because `pictographCells`
- * counts everything from U+1F000 as two cells. The symbols are checked against both machines' Hack Nerd Font builds;
- * the desktop's is older, so Font Awesome's water waves (U+EF30) is out and the tide is a plain `≋`.
+ * counts everything from U+1F000 as two cells. Use a plain `≋` tide glyph for compatibility with older Nerd Fonts.
  */
 const RESET = "\x1b[0m";
 
@@ -40,6 +39,9 @@ export const GLYPHS = {
   money: g(0xf0d6, "#9ece6a"), card: g(0xf09d, "#7aa2f7"), pool: g(0xf074, "#2ac3de"), api: g(0xf1e6, "#ff9e64"),
   bolt: g(0xf0e7, "#e0af68"), locked: g(0xf05e, "#f7768e"),
   session: g(0xf120, "#7dcfff"), state: g(0xf21e, "#73daca"), models: g(0xf2db, "#bb9af7"), context: g(0xf1c0, "#7aa2f7"),
+  // The Fleet header: a desktop monitor in the Fleet cyan. The emoji itself
+  // needs a variation selector, which Rex draws one cell wide, so the font symbol is what makes it draw at full size.
+  fleet: g(0xf108, "#7dcfff"),
   // The state row: smile, lightning bolt, paint brush, and a gauge for Oura's 0-100 readiness score. Energy is the bolt
   // in orange, apart from ultracode's amber one (the battery and the open circle did not read).
   // The work-queue row: tasks list, rocket for project ideas, fire for P0/P1, play for active work, inbox for Synapse.
@@ -51,10 +53,10 @@ export const GLYPHS = {
   verify: g(0xf058, "#22c55e"), open: g(0xf059, "#eab308"), agents: g(0xf0c0, "#bb9af7"), closer: g(0xf075, "#3B82F6"),
   spoken: g(0xf130, "#bb9af7"), failed: g(0xf057, "#ef4444"), dotGreen: g(0xf111, "#22c55e"), dotYellow: g(0xf111, "#eab308"),
   dotRed: g(0xf111, "#ef4444"), pending: g(0xf252, "#FFB000"), system: g(0xf013, "#9aa5ce"), secret: g(0xf023, "#f7768e"),
-  // The docs chip (MicroIntegrity): a document page drawn in its mark's colour (principal directive, 2026-10-24): orange with a pen while
+  // The docs chip (MicroIntegrity): a document page drawn in its mark's colour: orange with a pen while
   // docs are being written, green with a check when they are in line, red with a cross when a mismatch is left unaddressed.
   doc: g(0xf15c, "#7dcfff"), pen: g(0xf040, "#f97316"), check: g(0xf00c, "#22c55e"), cross: g(0xf00d, "#ef4444"),
-  // The doctrine mark (ISA 20261025-doctrine-mark): a judge's gavel, drawn with the docs marks above (principal directive, 2026-10-25; was a balance scale, which did not read as doctrine).
+  // The doctrine mark (ISA 20261025-doctrine-mark): a judge's gavel, drawn with the docs marks above.
   doctrine: g(0xf0e3, "#bb9af7"),
 } as const satisfies Record<string, Glyph>;
 
@@ -72,7 +74,7 @@ const EMOJI: Record<string, GlyphName> = {
   "🌡": "thermo", "🌊": "tide", "🌌": "galaxy", "🌠": "meteor", "💨": "wind", "🧲": "magnet",
   "🌑": "moonNew", "🌒": "moonWaxCrescent", "🌓": "moonFirstQuarter", "🌔": "moonWaxGibbous", "🌕": "moonFull",
   "🌖": "moonWanGibbous", "🌗": "moonThirdQuarter", "🌘": "moonWanCrescent",
-  "🌐": "globe", "💵": "money", "💳": "card", "♻": "pool", "📊": "api", "⚡": "bolt", "⛔": "locked",
+  "🌐": "globe", "💵": "money", "💳": "card", "♻": "pool", "📊": "api", "⚡": "bolt", "⛔": "locked", "🖥": "fleet",
   "🎯": "lead", "💡": "insight", "⚠": "caution", "🔧": "change", "✅": "verify", "❓": "open", "🤖": "agents",
   "🗣": "closer", "🎙": "spoken", "❌": "failed", "🟢": "dotGreen", "🟡": "dotYellow", "🔴": "dotRed", "⏳": "pending",
   "⚙": "system", "🔒": "secret",

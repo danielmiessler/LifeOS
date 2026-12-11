@@ -2,13 +2,13 @@
 
 **Contents:** Ideal State · Anti-criteria · Inputs · Safety gates · Tool contract · Output format · References
 
-Runs a Fabric pattern natively from local storage: the model reads the pattern's system.md and applies it to the content, with the fabric CLI used only for YouTube transcripts and blocked URLs.
+Runs a Fabric pattern natively from local storage. The fabric CLI only retrieves YouTube transcripts and pages that native fetching cannot extract.
 
 ## Ideal State
 
 - The pattern applied is the one the request named explicitly, or otherwise the one the selection table and its keyword rule map the request's wording to.
 - When that pattern is in § Ported patterns, its intent runs instead and the upstream system.md is never used as the prompt; this intent applies only to patterns with no port.
-- Except for YouTube (`fabric -y`) and blocked-URL (`fabric -u`) runs, the output is the local `Patterns/<name>/system.md` applied by the model directly to the provided content, following its STEPS and OUTPUT INSTRUCTIONS; the fabric CLI ran only in those two cases: a YouTube URL, or a URL whose native fetch failed.
+- The model applies the selected ported intent or local `Patterns/<name>/system.md` to the input regardless of how it was retrieved. The fabric CLI only fetches the source text in the two cases below.
 - The returned output preserves the format the pattern's OUTPUT INSTRUCTIONS specify.
 - When a summarize-family pattern runs on a URL or on raw text of 200 characters or more and a harvest/knowledge-ingestion skill is installed, harvest ran on the same input in the background, and its result block (KNOWLEDGE path or duplicate status, or its error as a warning block) is surfaced alongside the summary.
 - A missing pattern or missing content is answered with the matching Error Handling message.
@@ -126,6 +126,7 @@ Read the pattern's system.md file:
 
 ```bash
 PATTERN_NAME="[selected_pattern]"
+case "$PATTERN_NAME" in ""|*[!A-Za-z0-9_-]*) echo "Invalid pattern name: $PATTERN_NAME"; exit 1;; esac   # names are [A-Za-z0-9_-]; never a path
 CONFIG_ROOT="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 PATTERN_PATH="$CONFIG_ROOT/skills/Fabric/Patterns/$PATTERN_NAME/system.md"
 LOCAL_PATH="$CONFIG_ROOT/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Fabric/Patterns/$PATTERN_NAME/system.md"
@@ -152,17 +153,19 @@ go install github.com/danielmiessler/fabric/cmd/fabric@latest
 
 **YouTube URLs:**
 ```bash
-fabric -y "YOUTUBE_URL" -p [pattern_name]
+fabric -y "YOUTUBE_URL"
 ```
 The `-y` flag extracts the transcript automatically.
 
 **URLs the native fetch cannot extract (heavy client-side rendering):**
 ```bash
-fabric -u "URL" -p [pattern_name]
+fabric -u "URL"
 ```
 Use when native URL fetching returns no usable page content. A site that blocks automated access (CAPTCHA, bot challenge, robots or terms refusal) is respected and not retried through another path.
 
-**Trigger:** When the selected pattern is a member of the **summarize-family** and the input is either a URL or text ≥200 characters, fire the knowledge-ingestion (harvest) skill on the same input as a side-effect of the summary, only if that skill is installed. Two outputs from one action: the summary in chat, the KNOWLEDGE note on disk.
+Pass the fetched text to the selected ported intent. For patterns without a port, read the selected `system.md` and apply it to that text in the current session.
+
+**Trigger:** When the selected pattern is a member of the **summarize-family** and the input is either a URL or text ≥200 characters, fire the knowledge-ingestion (harvest) skill on the same input as a side-effect of the summary, only if that skill is installed and configured (a `harvest_api_base` in its Config.md, or `HARVEST_API_BASE` set). Two outputs from one action: the summary in chat, the KNOWLEDGE note on disk.
 
 **Summarize-family patterns** (extend as new ones land):
 
@@ -175,7 +178,7 @@ Use when native URL fetching returns no usable page content. A site that blocks 
 - `summarize_debate`
 - `youtube_summary`
 
-**Invocation** — invoke the harvest/knowledge-ingestion skill on the same input, run in the background so it does not block the summary. Its CLI handles source detection (URL / YouTube / text), body fetch, classification, and note-writing, so the writer is never re-implemented here. Skip this step silently if no such skill is installed.
+**Invocation** — invoke the harvest/knowledge-ingestion skill on the same input, run in the background so it does not block the summary. Its CLI handles source detection (URL / YouTube / text), body fetch, classification, and note-writing, so the writer is never re-implemented here. Skip this step silently if no such skill is installed and configured.
 
 **Input-type gate:**
 

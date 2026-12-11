@@ -7,7 +7,7 @@
   Runs `socrates tick` hourly: answers every due standing question through the
   adapters and exports the redacted Pulse snapshot. Headless by contract —
   LIFEOS_NOTIFICATION_CHANNEL=headless silences every voice-firing hook
-  (OPERATIONAL_PREFERENCES § Background work: no terminal, no voice).
+  (PREFERENCES § Background work: no terminal, no voice).
   Template stays clean of principal-specific paths so it ships publicly.
 -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

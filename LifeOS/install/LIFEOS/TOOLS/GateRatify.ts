@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.0
+ * @version 1.0.1.2
  * 1.1.0 (2026-10-13, LOSIntegrity security rank 18): spending a row is part of the check.
  *   isRatified() returns a row only after its consume marker is durably appended and this
  *   caller won the spend (the first consume for that row in file order), so a failed write
@@ -35,7 +35,7 @@ export interface RatificationRow {
   ts: string;
   hook: string;   // basename, e.g. "FormatGate.hook.ts"
   reason: string;
-  /** "consume" rows mark an authorization as spent (single-use, Astra P-note 2026-08-17). */
+  /** "consume" rows mark an authorization as spent. */
   type?: "ratify" | "consume";
   consumed_ref?: string; // ts of the ratify row this consume spends
   /** Unique per spend attempt; the first consume row for a ref, in file order, is the spend that won. */
@@ -90,8 +90,8 @@ function spend(row: RatificationRow): boolean {
 
 /**
  * Take an unexpired, UNSPENT ratification row for this hook file, spending it in the same step.
- * Single-use (2026-08-17, Max second-look finding: one row must never authorize unlimited
- * removals for 24h). The row comes back only after its consume marker is persisted and this
+ * Consuming the row prevents one approval from authorizing multiple removals. Return the row only after its
+ * consume marker has been persisted and this
  * caller won the spend, so an authorization never outlives a failed write (LOSIntegrity rank 18,
  * 2026-10-13: the old fail-open append left the row reusable for its whole TTL, and the guard
  * that calls this fails open on a throw). A write failure returns null: not authorized.

@@ -4,14 +4,17 @@
 // lead emoji gets its origin's emoji and a miss line in the format-miss ledger; nothing is ever blocked for its shape.
 // Every send is proofed by SendGate immediately before the transmit. A message to the principal's own line is a hand-off
 // (a real secret still blocks); a message to any other number is an outward send.
+// A text to the principal's own line that shows code or machinery (TextFormat machineryIn) is never transmitted: it is
+// held, recorded in the plain-words ledger and raised to Vigil for its sender's owner, and send.ts exits 4 (NOT PLAIN).
 import { appendFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 import { formatBlocked, gatedTransmit, isOwnLine, type GateDeps } from "../../TOOLS/lib/SendGate.ts";
 import { remoteLinks } from "./remote-links.ts";
-import { isCard, leadEmoji, originEmoji, prepCard, stripMarkup } from "../../TOOLS/TextFormat.ts";
+import { isCard, leadEmoji, machineryIn, originEmoji, plainName, prepCard, stripMarkup } from "../../TOOLS/TextFormat.ts";
 import { lifeosPath } from "../../TOOLS/Paths.ts";
+import { invariant } from "../../TOOLS/Invariant.ts";
 
 const mimeTypes: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".heic": "image/heic", ".webp": "image/webp" };
 
@@ -25,17 +28,65 @@ export type RelaySendDeps = {
   ownNumbers?: string[];
   /** Test seam: the format-miss ledger. Under NODE_ENV=test with none given, nothing is written. */
   missLog?: string;
+  /** Test seam: the plain-words ledger, one line per own-line text held for machinery. Under NODE_ENV=test with none given, nothing is written. */
+  plainLog?: string;
+  /** Test seam: the notice to Vigil for a held text's owner; the default is record.ts raise (skipped under NODE_ENV=test). */
+  raiseHeld?: (o: { origin: string; spans: string[] }) => void | Promise<void>;
   /** Test seam: the local-URL rewrite for own-line texts; the default asks Tailscale for this Mac's address. */
   remoteLinks?: (text: string) => string;
   /** Test seam: the interruption ledger writer; the default is TOOLS/Interruptions (skipped under NODE_ENV=test). */
   recordInterruption?: (r: { kind: "text"; source: string; summary: string }) => void;
   /** Test seam: whether a non-principal recipient is Ring 1 (ISC-433); the default is ringTrust. */
   recipientTrust?: (to: string) => Promise<Trust>;
+  /** Test seam: People's introduction check (ISC-527); the default is `introCheck` in LIFEOS/PEOPLE/Card.ts. */
+  introCheck?: (body: string, to: string[]) => { ok: true } | { ok: false; reason: string };
+  /** Test seam: a group's current members, read for the introduction check (ISC-527); the default reads Linq. */
+  groupMembers?: (chatId: string) => Promise<string[]>;
 };
 
 export type Trust = { trusted: boolean; why: string };
 /** The reason a held send gives, and the exit code main() uses for it (ISC-433). */
 export const NEEDS_YES = "NEEDS YES";
+/** The reason an own-line text that shows code or machinery is refused (exit 4). A sender must not retry it on another channel. */
+export const NOT_PLAIN = "NOT PLAIN";
+/** One line per own-line text held for machinery: when, which origin, and the spans that held it (never the whole text). */
+export const plainHoldPath = (): string => lifeosPath("MEMORY", "STATE", "relay", "plain-holds.jsonl");
+/** Spans kept per held text in the ledger, and the characters kept per span. */
+const HELD_SPANS = 8, HELD_SPAN_CHARS = 80;
+
+/**
+ * The principal's own line only ever carries plain words (PREFERENCES § Urgent notifications → Relay). Every sender, present and
+ * future, reaches his line through this one function, so the check sits here rather than in each template: a text machineryIn
+ * flags is not transmitted, its spans go to the plain-words ledger, and one Vigil notice per origin per hour (low, so it lands on
+ * the dashboard and in the digest, never as a text) tells the sender's owner to write it in plain words. Null when the text is plain.
+ */
+export async function holdForMachinery(o: { body: string; origin: string }, deps: Pick<RelaySendDeps, "plainLog" | "raiseHeld"> = {}): Promise<{ spans: string[]; message: string } | null> {
+  const spans = machineryIn(o.body);
+  if (!spans.length) return null;
+  // Relay F20 ISC-257: anything secret-shaped is redacted before a span is written or echoed.
+  const { redactSecrets } = await import("./thread.ts");
+  const kept = spans.slice(0, HELD_SPANS).map((s) => redactSecrets(s.replace(/\s+/g, " ")).slice(0, HELD_SPAN_CHARS));
+  try {
+    const path = deps.plainLog ?? (process.env.NODE_ENV === "test" ? undefined : plainHoldPath());
+    if (path) { mkdirSync(dirname(path), { recursive: true }); appendFileSync(path, JSON.stringify({ ts: new Date().toISOString(), origin: o.origin, spans: kept, chars: o.body.length }) + "\n"); }
+  } catch { /* the ledger is a record; the text is held either way */ }
+  try { await (deps.raiseHeld ?? (process.env.NODE_ENV === "test" ? undefined : defaultRaiseHeld))?.({ origin: o.origin, spans: kept }); }
+  catch { /* the notice is a record; the text is held either way */ }
+  return { spans: kept, message: `${NOT_PLAIN}: this text to the principal shows code or machinery (${kept.slice(0, 3).map((s) => JSON.stringify(s)).join(", ")}). Nothing was sent. Say the outcome in plain words: no paths, commands, flags, ids, hashes or exit codes.` };
+}
+
+/** Thrown inside the gated transmit so nothing is sent and the gate discards its record of the text. */
+class PlainWordsHold extends Error {}
+
+async function defaultRaiseHeld(o: { origin: string; spans: string[] }): Promise<void> {
+  const { raise } = await import("./record.ts");
+  // A live session sees the refusal and rewrites; any other sender's alert would otherwise vanish, so its notice is one that
+  // reaches him, at most once a day per sender.
+  const live = o.origin === "requested";
+  raise(live ? "low" : "high", "An alert for you was held",
+    `${plainName(o.origin)} had something to tell you, but it came out as code or system names, so I held it. Ask me and I will tell you what it was.`,
+    `relay:not-plain:${o.origin}:${new Date().toISOString().slice(0, live ? 13 : 10)}`);
+}
 
 /**
  * Relay F36 ISC-433: a text to anyone but the principal goes out only when everyone receiving it is Ring 0 or 1. A
@@ -229,13 +280,30 @@ export async function relaySend(o: RelaySendOpts, deps: RelaySendDeps = {}): Pro
       return { ok: false, message: `${NEEDS_YES}: ${trust.why}. Nothing was sent. Ask the principal with the exact words, then rerun with --approved.` };
     }
   }
+  // ISC-527: the DA never opens by introducing itself to someone who already knows it. People owns the answer; a
+  // group is judged by its current members, and members that cannot be read leave the text to the guard above.
+  if (!toPrincipal && o.body) {
+    const group = o.to.match(/^chat:([0-9a-f-]{36})$/i)?.[1];
+    const members = group ? await (deps.groupMembers ?? groupMembers)(group).catch(() => [] as string[]) : [o.to];
+    // The principal's own line reads every text; it never makes an introduction owed or not.
+    const readers = members.filter((h) => !isOwnLine(h, deps.ownNumbers ? { numbers: deps.ownNumbers } : {}));
+    const verdict = (deps.introCheck ?? (await import("../../PEOPLE/Card.ts")).introCheck)(o.body, readers);
+    if (!verdict.ok) return { ok: false, message: verdict.reason };
+  }
   const transmit = deps.transmit ?? (configuredTransport() === "linq" ? linqTransmit : photonTransmit);
   // Shaped once, before the gate: the body the gate proofs is the body transmit sends (ISC-158). Another number's text is passed as given (ISC-135).
   const shaped = toPrincipal ? shapeOwnText({ body: (deps.remoteLinks ?? remoteLinks)(o.body), md: o.md === true, origin: o.origin ?? "unknown" }, deps.missLog) : { body: o.body, md: o.md === true };
+  // Plain words or nothing on the own line: checked on the exact body transmit would send, after SendGate has had its say (a real
+  // secret is still its block, with its ledger line) and before any connection opens; a held text is discarded from the gate's record.
+  let held: { spans: string[]; message: string } | null = null;
   const sent = await gatedTransmit(
     // An image-only send proofs its stand-in line, the same text the conversation record carries.
     { channel: "imessage", destination: "send", body: shaped.body || `[image: ${imageName}]`, recipientClass: "imessage", attachments: imagePath ? [imagePath] : undefined, toPrincipal },
     async (g) => {
+      if (toPrincipal && shaped.body) {
+        held = await holdForMachinery({ body: shaped.body, origin: o.origin ?? "unknown" }, deps);
+        if (held) throw new PlainWordsHold(held.message);
+      }
       // The bytes sent are the bytes proofed: re-read the image after the gate and compare to the gate's hash.
       let imageBuffer: Buffer | undefined;
       if (imagePath) {
@@ -246,7 +314,16 @@ export async function relaySend(o: RelaySendOpts, deps: RelaySendDeps = {}): Pro
       return transmit({ to: o.to, body: shaped.body, imageName, imageBuffer, mimeType, md: shaped.md, origin: o.origin ?? "unknown" });
     },
     deps.gate,
-  );
+  ).catch((e: unknown) => { if (e instanceof PlainWordsHold) return null; throw e; });
+  if (sent === null) {
+    const h = held as { spans: string[]; message: string } | null;
+    invariant(h !== null, "a plain-words hold carries its spans");
+    try {
+      const { recordEvent } = await import("./record.ts");
+      recordEvent("lib:relay", "send_held", { via: "send", origin: o.origin ?? "unknown", ...sendTarget(o.to, true, () => "unknown"), why: "not plain words", spans: h.spans });
+    } catch { /* the record never changes a send */ }
+    return { ok: false, message: h.message };
+  }
   // Relay F21 ISC-285: every text this tool sends, or the gate holds, is on the record with its words.
   try {
     const { recordEvent } = await import("./record.ts");
@@ -276,7 +353,7 @@ async function main(): Promise<void> {
   catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(2); }
   if (!r.ok) {
     console.error(r.message);
-    process.exit(r.message.startsWith("SEND BLOCKED") ? 1 : r.message.startsWith(NEEDS_YES) ? 3 : 2);
+    process.exit(r.message.startsWith("SEND BLOCKED") ? 1 : r.message.startsWith(NEEDS_YES) ? 3 : r.message.startsWith(NOT_PLAIN) ? 4 : 2);
   }
   for (const f of r.flags) console.error(f);
   console.log(JSON.stringify(r.out));

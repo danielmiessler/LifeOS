@@ -29,15 +29,17 @@
  * at the cut) and balanced accuracy, the answering model and the ground truth into the
  * errata-coverage row, which stays shadow.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { join, resolve } from "node:path";
+import { loadLifeosConfig } from "../TOOLS/LifeosConfig";
+import { basename, join, resolve } from "node:path";
 import { yesAt, defaultCallersPath, defaultLogPath, loadRegistry, registerQuestion, validateCallers } from "../ASSAY/Assay";
 import { balancedAccuracy, recommendBalanced, type SweepPoint } from "../ASSAY/Report";
 import { invariant } from "../TOOLS/Invariant";
-import { kappa } from "../ROUTER/LaneConsensus";
+import { kappa } from "./Agreement";
 import { seededShuffle } from "./Audit";
-import { v4Dir } from "./Exchanges";
+import { v4Dir, type Exchange } from "./Exchanges";
+import { scrub } from "./Triage4";
 import { ACT_CALLER, SAME_ROOT_CAUSE, missingActQuestions, ruleCoversQuestion, withActCalibration, type ActCalibration, type CalibratedId } from "./ActQuestions";
 import { coveragePath, coverageState, validCoverageRow, type CoverageRow, type Failure } from "./Coverage";
 import { loadPairRows, pairKey, pairState } from "./Cluster";
@@ -467,12 +469,12 @@ const GROUND_TRUTH = (id: CalibratedId): { source: string; join_key: string } =>
  * registerQuestion: parse the raw file, validate through loadRegistry, change only this caller's
  * row, validate again, then write a temp file and rename it over. The row stays shadow.
  */
-export function writeCalibration(cals: ActCalibration[], model: string, date: string, callersPath = defaultCallersPath()): void {
+export function writeCalibration(cals: ActCalibration[], model: string, date: string, callersPath = defaultCallersPath(), groundTruth: (id: CalibratedId) => { source: string; join_key: string } = GROUND_TRUTH): void {
   const raw = JSON.parse(readFileSync(callersPath, "utf8")) as Record<string, unknown>;
   const { callers } = loadRegistry(callersPath);
   const row = callers[ACT_CALLER];
   invariant(row, `${ACT_CALLER} is not registered`);
-  const next = withActCalibration(row, cals, model, date, GROUND_TRUTH);
+  const next = withActCalibration(row, cals, model, date, groundTruth);
   callers[ACT_CALLER] = next;
   validateCallers(callers);
   invariant(next.mode === "shadow", `${ACT_CALLER} left shadow during calibration`);
@@ -542,3 +544,184 @@ export function registerActQuestions(callersPath = defaultCallersPath()): string
   return missing;
 }
 
+
+// ── The addresses cut on the principal's labels (Errata ISA F10, ISC-71..73) ──
+//
+// `rec_addresses` asks whether a written recommendation would have prevented most of its exemplar failures.
+// Its cut was set on the previous judgment engine; ISC-70 made it a flag until it is measured on the engine answering now. The truth
+// here is the principal's own 0–10 score on the Calibrate review page (target REC_TARGET), a score at or
+// above the target's likeAt counting as yes. `drawRec` writes one blind markdown file per drawn
+// recommendation (the change and the exemplar messages the judge saw, scrubbed the same way, nothing of
+// the judge's answer), and the join back to the stored answer lives in eval/calib-meta-rec.json.
+
+export const REC_N = 20;
+/** Fewer principal labels than this and no cut is written. */
+export const REC_MIN_LABELS = 15;
+export const REC_TARGET = "errata-rec-addresses";
+/** The exemplars the judge saw: Recommend.checkDrafts sends the first five. */
+export const REC_EXEMPLARS = 5;
+/** Optional installation-specific start day for a comparable set of recommendation judgments. */
+function recommendationFirstDay(): string {
+  try {
+    const config = loadLifeosConfig().integrations.errata;
+    if (config && typeof config === "object" && "recommendationCalibrationFirstDay" in config) {
+      const day = config.recommendationCalibrationFirstDay;
+      if (typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day)) return day;
+    }
+  } catch { /* calibration can use the full record without user config */ }
+  return "";
+}
+export const recInputDir = (dir = v4Dir()): string => join(calibDir(dir), "rec");
+export const recMetaPath = (dir = v4Dir()): string => join(dir, "eval", "calib-meta-rec.json");
+
+type StoredRec = { title: string; target: string; change: string; exemplar_ids: string[]; checks?: { addresses?: number } | null };
+/** `hash` names the recommendation (sha of title and change); never `key`, which secret scanners read as a credential. */
+export type RecMetaRow = { hash: string; p: number; bin: number; day: string; file: string; title: string };
+export type RecMeta = { seed: number; created: string; first_day: string; target: number; population: number[]; drawn: number[]; rows: Record<string, RecMetaRow> };
+
+const DAY_LIST = /^recommendations(-dropped)?-(\d{4}-\d{2}-\d{2})\.jsonl$/;
+
+/** Distinct stored recommendations with an addresses answer from `firstDay` on, the newest copy of each. */
+export function storedRecs(dir = v4Dir(), firstDay = recommendationFirstDay()): (StoredRec & { key: string; p: number; day: string })[] {
+  const out = new Map<string, StoredRec & { key: string; p: number; day: string }>();
+  if (!existsSync(dir)) return [];
+  const lists = readdirSync(dir)
+    .flatMap((f) => { const m = DAY_LIST.exec(f); return m && m[2]! >= firstDay ? [{ f, day: m[2]! }] : []; })
+    .sort((a, b) => a.day.localeCompare(b.day) || a.f.localeCompare(b.f));
+  for (const { f, day } of lists) {
+    for (const r of readJsonl<StoredRec>(join(dir, f))) {
+      const p = r?.checks?.addresses;
+      if (typeof p !== "number" || !Number.isFinite(p) || typeof r.change !== "string" || !Array.isArray(r.exemplar_ids)) continue;
+      const key = sha(`${r.title}\n${r.change}`).slice(0, 16);
+      out.set(key, { ...r, key, p, day });
+    }
+  }
+  return [...out.values()];
+}
+
+/** Pure: the blind markdown the principal labels: the change and its exemplar messages, nothing of the judge's answer. */
+export function recLabelText(r: Pick<StoredRec, "title" | "target" | "change">, examples: string[]): string {
+  // The question and the scale live once, on the review page's header (the target's `question`), not on every card.
+  return [
+    "## The change",
+    "",
+    `**${r.title}** · \`${r.target}\``,
+    "",
+    r.change.trim(),
+    "",
+    `## The moments (${examples.length} messages where you were unhappy with the assistant)`,
+    "",
+    ...examples.map((e, i) => `${i + 1}. ${e}`),
+    "",
+  ].join("\n");
+}
+
+export type DrawRecOptions = { dir?: string; exchanges: Pick<Exchange, "id" | "prompt" | "session">[]; seed?: number; n?: number; force?: boolean; now?: Date; firstDay?: string };
+
+/** Draw the principal's labeling set for `rec_addresses`. Refuses to overwrite a drawn set without `force`. */
+export function drawRec(opts: DrawRecOptions): { dir: string; meta: string; files: number; population: number[]; drawn: number[] } {
+  const dir = opts.dir ?? v4Dir();
+  const seed = opts.seed ?? DEFAULT_SEED;
+  const n = opts.n ?? REC_N;
+  invariant(Number.isInteger(seed) && Number.isInteger(n) && n > 0, "seed and n must be integers, n positive");
+  const out = recInputDir(dir), metaPath = recMetaPath(dir);
+  if (existsSync(metaPath) && !opts.force) throw new Error(`${metaPath} already holds a drawn set; the principal may have started labeling. Pass --force to redraw.`);
+  const byId = new Map(opts.exchanges.map((e) => [e.id, e]));
+  const firstDay = opts.firstDay ?? recommendationFirstDay();
+  const pool = storedRecs(dir, firstDay).flatMap((r) => {
+    const ex = r.exemplar_ids.map((id) => byId.get(id)).filter((e): e is NonNullable<typeof e> => !!e).slice(0, REC_EXEMPLARS);
+    return ex.length ? [{ ...r, sessions: [] as string[], exchanges: [] as string[], examples: ex.map((e) => scrub(e.prompt, e.session).replace(/\s+/g, " ").trim()) }] : [];
+  });
+  const d = drawStratified(pool, n, seed);
+  invariant(d.rows.length === n, `rec draw found ${d.rows.length}/${n} stored recommendations${firstDay ? ` from ${firstDay} on` : ""} (population ${pool.length})`);
+  const recId = (k: string): string => `A-${sha(`${seed}~${k}`).slice(0, 12)}`;
+  const rows: Record<string, RecMetaRow> = {};
+  const files: { file: string; body: string }[] = [];
+  // Files are numbered in a shuffle, never bin order, so a file's position says nothing of the judge's answer.
+  seededShuffle(d.rows, seed + 5).forEach((r, i) => {
+    const id = recId(r.key);
+    const file = `${String(i + 1).padStart(2, "0")}-${id}.md`;
+    const body = recLabelText(r, r.examples);
+    invariant(!/X-[0-9a-f]{16}/.test(body), `${file} leaks an exchange id`);
+    invariant(!body.includes(process.env.HOME || "\u0000"), `${file} carries a home path`);
+    invariant(!body.includes(String(r.p)), `${file} carries the stored answer`);
+    files.push({ file, body });
+    rows[id] = { hash: r.key, p: r.p, bin: binOf(r.p), day: r.day, file, title: r.title };
+  });
+  invariant(Object.keys(rows).length === n, "rec meta ids must be unique");
+  for (const p of [out, metaPath]) invariant(resolve(p).startsWith(resolve(dir)), "calibration files must land under the v4 dir");
+  rmSync(out, { recursive: true, force: true });
+  mkdirSync(out, { recursive: true });
+  for (const f of files) writeAtomic(join(out, f.file), f.body);
+  const meta: RecMeta = { seed, created: (opts.now ?? new Date()).toISOString(), first_day: firstDay, target: n, population: d.population, drawn: d.drawn, rows };
+  writeAtomic(metaPath, JSON.stringify(meta, null, 1) + "\n");
+  return { dir: out, meta: metaPath, files: n, population: d.population, drawn: d.drawn };
+}
+
+/** The Calibrate label fields this module reads; label_source is how ISC-72 tells a principal's submit. */
+export type PrincipalLabel = { source_path: string; score?: number; labeled_at?: string; label_source?: { kind?: string; via?: string } };
+
+/**
+ * Pure: the principal's latest label per drawn row (joined by file name), yes when the score is at or
+ * above likeAt. A label not submitted by the principal through the review page is skipped and named.
+ */
+export function recTruth(meta: RecMeta, labels: PrincipalLabel[], likeAt: number): { truth: Map<string, boolean>; problems: string[] } {
+  const byFile = new Map(Object.entries(meta.rows).map(([id, r]) => [r.file, id]));
+  const latest = new Map<string, PrincipalLabel>();
+  const problems: string[] = [];
+  for (const l of labels) {
+    const name = basename(l.source_path ?? "");
+    const id = byFile.get(name);
+    if (!id) continue;
+    if (l.label_source?.kind !== "principal" || l.label_source?.via !== "calibrate-review-page") { problems.push(`${name}: label not from the principal's review page, skipped`); continue; }
+    if (typeof l.score !== "number" || !Number.isFinite(l.score)) { problems.push(`${name}: label has no score, skipped`); continue; }
+    const prev = latest.get(id);
+    if (!prev || String(l.labeled_at ?? "") >= String(prev.labeled_at ?? "")) latest.set(id, l);
+  }
+  return { truth: new Map([...latest].map(([id, l]) => [id, (l.score as number) >= likeAt])), problems };
+}
+
+export type RecCalibration = ActCalibration & { positives: number; unweighted_cut: number | null; model: string | null };
+
+/** Pure: the balanced-accuracy cut for rec_addresses from the principal's truth, bins reweighted to the stored answers. Null when either class is empty. */
+export function calibrateRecCut(meta: RecMeta, truth: Map<string, boolean>): RecCalibration | null {
+  const weights = binWeights({ target: meta.target, population: meta.population, drawn: meta.drawn, rows: {} });
+  const scored: Scored[] = [...truth].map(([id, t]) => {
+    const m = meta.rows[id];
+    invariant(m, `labeled id ${id} is not in the rec draw`);
+    return { p: m.p, truth: t, w: weights[m.bin]! };
+  });
+  const pos = scored.filter((s) => s.truth).length;
+  if (!pos || pos === scored.length) return null;
+  const pts = weightedSweep(scored);
+  const cut = recommendBalanced(pts);
+  if (cut === null) return null;
+  const at = pts.find((p) => p.threshold === cut)!;
+  const flatCut = recommendBalanced(weightedSweep(scored.map((s) => ({ ...s, w: 1 }))));
+  return { id: "rec_addresses", value: cut, samples: scored.length, agreement: at.rate, balanced: balancedAccuracy(at), positives: pos, unweighted_cut: flatCut, model: null };
+}
+
+const REC_GROUND_TRUTH = (): { source: string; join_key: string } => ({
+  source: `the principal's 0–10 scores on the Calibrate review page (target ${REC_TARGET}), at or above the target's likeAt counted yes, bins reweighted to the eligible stored answers`,
+  join_key: "label source_path file name → stored answer in ERRATA/v4/eval/calib-meta-rec.json (local join key; never sent with the state)",
+});
+
+export type CalibrateRecResult = { ok: boolean; problems: string[]; labeled: number; calibration: RecCalibration | null; written: boolean };
+
+/** Read the principal's labels, pick the cut, write it into the errata-coverage row unless `dryRun`. */
+export function calibrateRec(opts: { dir?: string; labels: PrincipalLabel[]; likeAt: number; dryRun?: boolean; callersPath?: string; now?: Date; logPath?: string }): CalibrateRecResult {
+  const dir = opts.dir ?? v4Dir();
+  const metaPath = recMetaPath(dir);
+  const fail = (problems: string[], labeled = 0, calibration: RecCalibration | null = null): CalibrateRecResult => ({ ok: false, problems, labeled, calibration, written: false });
+  if (!existsSync(metaPath)) return fail([`no rec draw at ${metaPath}; run \`calib draw-rec\` first`]);
+  const meta = JSON.parse(readFileSync(metaPath, "utf8")) as RecMeta;
+  const { truth, problems } = recTruth(meta, opts.labels, opts.likeAt);
+  if (truth.size < REC_MIN_LABELS) return fail([...problems, `${truth.size} of ${meta.target} drawn rows carry the principal's label; ${REC_MIN_LABELS} are needed`], truth.size);
+  const c = calibrateRecCut(meta, truth);
+  if (!c) return fail([...problems, "the principal's labels are all one class; no cut can be chosen"], truth.size);
+  const model = ledgerModel("rec_addresses", opts.logPath);
+  if (!model) return fail([...problems, "no answering model found for rec_addresses in the Assay ledger"], truth.size, c);
+  const cal = { ...c, model };
+  if (!opts.dryRun) writeCalibration([cal], model, (opts.now ?? new Date()).toISOString().slice(0, 10), opts.callersPath, REC_GROUND_TRUTH);
+  return { ok: true, problems, labeled: truth.size, calibration: cal, written: !opts.dryRun };
+}

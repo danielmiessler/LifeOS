@@ -1,6 +1,6 @@
 {
   "name": "broadcast",
-  "version": "1.7.3",
+  "version": "1.7.12",
   "type": "module",
   "description": "Multi-platform social media posting CLI",
   "main": "src/index.ts",

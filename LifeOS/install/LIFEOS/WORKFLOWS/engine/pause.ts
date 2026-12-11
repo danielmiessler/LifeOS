@@ -28,13 +28,26 @@ export function isGloballyPaused(ledger: string = ledgerPath()): boolean {
 }
 
 /** Turns the global pause on or off. Writes through a temp file and a rename, so a reader never sees half a file. */
-export function setGlobalPause(on: boolean, ledger: string = ledgerPath()): void {
+/** What the global pause waits on, when it is on and says so (ISC-1391); null otherwise. */
+export function globalPauseNote(ledger: string = ledgerPath()): { at: string; until: string | null } | null {
+  const path = pausePath(ledger);
+  if (!existsSync(path)) return null;
+  try {
+    const s = JSON.parse(readFileSync(path, "utf8")) as { paused?: unknown; at?: unknown; until?: unknown };
+    if (s.paused !== true) return null;
+    return { at: typeof s.at === "string" ? s.at : "", until: typeof s.until === "string" && s.until.trim() ? s.until : null };
+  } catch {
+    return null;
+  }
+}
+
+export function setGlobalPause(on: boolean, ledger: string = ledgerPath(), until?: string): void {
   invariant(typeof on === "boolean", "The global pause is on or off");
   invariant(ledger.endsWith(".jsonl"), `Ledger path must be a .jsonl file: ${ledger}`);
   const path = pausePath(ledger);
   ensureInside(dirname(ledger), path, "Pause state");
   mkdirSync(dirname(path), { recursive: true });
-  const state = { paused: on, at: new Date().toISOString() };
+  const state = { paused: on, at: new Date().toISOString(), ...(on && until?.trim() ? { until: until.trim() } : {}) };
   invariant(Number.isFinite(Date.parse(state.at)), "The pause state carries a timestamp");
   writeFileAtomic(path, `${JSON.stringify(state)}\n`);
 }

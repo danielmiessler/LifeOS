@@ -1,9 +1,8 @@
 # HyperFrames seam
 
-The `Video` and `VideoEssay` integrations are optional and are NOT in the public release payload. HyperFrames also serves the shipped StoryFilm and HyperFrames skills on their own.
+HyperFrames also serves the shipped StoryFilm and HyperFrames skills on their own.
 
-The one path every LifeOS video skill renders through: Video Cards, VideoEssay (essay, voice, thumbnail), StoryFilm, and the HyperFrames skill (one-off animations). No skill owns it because all four use it. It runs a pinned HyperFrames CLI (`HYPERFRAMES_VERSION` in `constants.ts`, currently 0.8.71) through `bun x`, sandboxed so nothing leaves the machine, and it refuses to hand back a video it has not checked.
-
+No skill owns it because all four use it. It runs a pinned HyperFrames CLI (`HYPERFRAMES_VERSION` in `constants.ts`, currently 0.10.15) through `bun x`, sandboxed so nothing leaves the machine, and it refuses to hand back a video it has not checked.
 
 ## Library
 
@@ -34,16 +33,42 @@ Exit codes: 0 done, 1 the work failed (a blocking eval result included), 2 usage
 
 ## Eval: every final encode runs the Assay video eval set
 
-The CLI `render` runs the Assay video eval set (`skills/Assay/Tools/VideoEval.ts`, through `skills/VideoEssay/Tools/Run.ts eval`) on every final encode by default when that runner is installed (principal directive, 2026-10-24). The decision is made before any frame renders, by `decideEval()`:
+The CLI `render` runs the Assay video eval set (`skills/Assay/Tools/VideoEval.ts`, through `skills/VideoEssay/Tools/Run.ts eval`) on every final encode by default when that runner is installed. The decision is made before any frame renders, by `decideEval()`:
 
 - A final encode is an mp4 at any quality but `draft`. A `--quality draft` mp4 is a preview, and a mov or webm is an overlay or intermediate composited into something else; those are not evaluated unless `--eval` asks. GIFs and frame captures never come through `render`: Art builds its GIFs from an mp4 it renders through the library call, and stills come from `snapshot`.
 - The intent comes from `--eval <intent.md>`; a relative path tries the working directory, then `~/.claude`. Without the flag, the project's record is used: `<project>/intent.json`, written `{"intent": "skills/HyperFrames/Intents/SystemFilm.md"}`, the path absolute, `~/`-rooted, or relative to `~/.claude`. `recordIntent()` writes it; `SystemFilm.ts` always records its own intent, and `Scaffold.ts --intent <intent.md>` records the one you name. `--eval` wins over the record.
 - `--no-eval "<reason>"` skips the set on any render. The reason is required; an empty one, or one that is another flag, exits 2. The reason prints as `[hyperframes:eval] not run (--no-eval): <reason>` on stderr, is appended to `--log`, and rides in the JSON as `"eval": {"skipped": "<reason>", "source": "--no-eval"}`. A non-final render records `"source": "not-final"` and why.
-- On an install without the eval runner (`skills/VideoEssay/Tools/Run.ts`; VideoEssay is not in the public release), a final encode renders without the set instead of being refused, whether or not the project records an intent. Stderr says `[hyperframes:eval] not run (not-installed): the eval runner is not installed at <path> ...`, and the JSON carries `"eval": {"skipped": "<reason>", "source": "not-installed"}`. An explicit `--eval` is still refused (exit 2) there, because the set it asks for cannot run.
+- On an install without the eval runner (`skills/VideoEssay/Tools/Run.ts`, for example on an install that removed VideoEssay), a final encode renders without the set instead of being refused, whether or not the project records an intent. Stderr says `[hyperframes:eval] not run (not-installed): the eval runner is not installed at <path> ...`, and the JSON carries `"eval": {"skipped": "<reason>", "source": "not-installed"}`. An explicit `--eval` is still refused (exit 2) there, because the set it asks for cannot run.
 - With the runner installed, a final encode with no `--eval`, no record and no `--no-eval` exits 2 before rendering, with a message naming all three. So do both flags at once, a malformed `intent.json`, and an intent whose `## Evals` does not name `video-eval` or has a switch-off without its reason (`evalIntentProblem()`).
 - The set runs after validation. Its log goes to stderr so stdout stays one JSON line; the JSON carries `"eval": {exit, ms, report, intent, source}`, the report is `<out>.eval/video-eval.json`, and any non-zero eval exit makes `render` exit 1.
 
-The library `render()` does not run the set: the pipelines that call it for a final encode run it themselves (VideoEssay `Run.ts`'s `eval` stage, StoryFilm `Run.ts`'s verify stage), and the other library callers make intermediates (Video Cards overlays, Art's GIF source mp4). Delivery is gated again on the receipt (`skills/ArtDirection/Tools/Deliver.ts`, `LIFEOS/TOOLS/YouTubeUpload.ts`).
+The library `render()` does not run the set: the pipelines that call it for a final encode run it themselves (VideoEssay `Run.ts`'s `eval` stage, StoryFilm `Run.ts`'s verify stage), and the other library callers make intermediates. Delivery is gated again on the receipt (`skills/ArtDirection/Tools/Deliver.ts`, `LIFEOS/TOOLS/YouTubeUpload.ts`).
+
+## Versions: every render is one you can go back to
+
+Every `render` keeps the composition it came from as a version, then writes its Replay render row naming that version (ISA.md F1). A version is the exact composition files (the set `compositionFiles` walks: everything but dot entries, `node_modules`, `Out/`, `out/`, `renders/`, `*.eval/` and video, gif and log files), each kept once by content. A new version is a new render in the same folder, never a copied `-v2` folder or a renamed output.
+
+The store is `$LIFEOS_VIDEO_VERSIONS_DIR`, default `~/VideoVersions`, and is refused inside any git repo or the config tree (realpath checked). Under `bun test` with no store set, a temp store is used. Plain files, readable without the tool:
+
+- `pieces/<sha[0:2]>/<sha256>`: a file's bytes, cloned with APFS clonefile, so unchanged blocks are shared with the project.
+- `manifests/<digest>.json`: `{"digest", "files": [[path, sha256, bytes], …]}`. The digest is the render row's `composition_digest`, the same value `compositionDigest` always computed (`digestOfPairs`).
+- `saves.jsonl`: checkpoints kept without a render, `{ts, project, digest, note}`.
+
+A project's versions are computed from its render rows (`quality.ts rendersOfComposition`) plus its saves, numbered v1..vN by when each state first appeared. A version spec is `vN`, `now` or a digest prefix of 6+ hex characters.
+
+```bash
+bun HyperFrames.ts versions list    --project <dir> [--json]                       # v1..vN: time, digest, kept, renders/saves, output, note
+bun HyperFrames.ts versions diff    --project <dir> <a> <b> [--patch <path>] [--json]   # files changed/added/removed; --patch: unified diff of one text file
+bun HyperFrames.ts versions save    --project <dir> [--note "<why>"] [--json]       # keep the current state without rendering
+bun HyperFrames.ts versions restore --project <dir> <version> [--from <other dir>] [--path <rel> ...] [--exact] [--json]
+```
+
+- `restore` keeps the current state first (a save noted "before restore of …"), so it never loses work. Without `--path` it writes every file of the version and reports files the version lacks; `--exact` removes those. `--from` takes the version from another project, such as an older copied folder. A version with any piece missing restores nothing.
+- Exit codes: 0 done, 1 a version or piece is not kept (named on stderr), 2 usage.
+- After each render the seam prints one `[hyperframes:isa]` line when the project has more than one version and no `ISA.md` (a file, or a symlink to its governing ISA); the render JSON carries `version`, `versions` and `isa`.
+- Keeping a version never fails a render: a store that cannot be written logs one `[hyperframes:versions]` line, and the row then digests the composition itself.
+- Video clips inside a composition are not kept (they are outside `compositionFiles`, so the digest stays put); keep a clip that cannot be rebuilt somewhere else.
+- The pipelines' own caches (StoryFilm paintings and narration, VideoEssay takes, the release film's per-feature visuals) still decide what to rebuild; versions only remember what each render used.
 
 ## What `render` does, in order
 
@@ -69,9 +94,7 @@ The library `render()` does not run the set: the pipelines that call it for a fi
 
 ## GPU: a canary before any Chrome frame is trusted
 
-On 2026-09-24 every render and snapshot on one Mac came out black, including a project that had rendered correctly two hours earlier. The cause was the GPU, not the seam or the compositions. From 18:26 the kernel logged `IOGPUSysMemory::retainCPUWireMapping … failed to map memory for CPU wire mapping` and `AGXk: map block failed for cpu` on every composited frame. Hardware (ANGLE Metal) compositing in headless Chrome then returned fully transparent screenshots (RGBA 0,0,0,0). That reproduced outside the seam and outside the sandbox, with a plain CDP screenshot of a one-box page. The same page under SwiftShader rendered correctly. Killing every stray `chrome-headless-shell` did not clear it.
-
-HyperFrames did not notice. Its own GPU probe reads only the WebGL renderer string, which still said "ANGLE Metal Renderer: Apple <chip>", so it chose hardware and exited 0. `hyperframes check` also drives Chrome in that mode, and it crashed or hung with `Page.captureScreenshot: Target closed`.
+Hardware GPU compositing can return transparent screenshots that encode as black. The WebGL renderer string can still report a Metal renderer, so checking it alone does not establish that Chrome can capture a frame.
 
 The seam now asks the GPU directly. `gpu.ts` opens a one-colour page (rgb 255,0,128) in the pinned Chrome, sandboxed, with HyperFrames' own macOS hardware flags. It takes one DevTools screenshot and requires 98% of pixels to be that colour, fully opaque. The answer is cached per process.
 
@@ -83,7 +106,7 @@ The mode reaches HyperFrames as `PRODUCER_BROWSER_GPU_MODE`, so `extraEnv` may n
 
 Blank-frame checks back the canary up. A GPU that fails some other way still cannot ship a black video or a transparent still.
 
-The earlier session also left headless Chrome trees running under launchd for hours. `runProcess` now kills the child's whole process tree on a timeout. A HyperFrames process that exits by itself can still leave its browser behind; that case is not handled here.
+On timeout, `runProcess` kills the child's whole process tree so headless Chrome cannot remain running. A HyperFrames process that exits by itself can still leave its browser behind.
 
 ## Network: what we found and how it is blocked
 
@@ -108,6 +131,18 @@ The sandbox is macOS only. On other platforms the seam throws instead of renderi
 
 The probe's Chrome runs with `--no-sandbox`. Chrome's own sandbox cannot start inside `sandbox-exec`: with it on, renderers hung and `Runtime.enable` never answered. The Seatbelt profile is the boundary instead, and the probe only ever loads our own local file.
 
+## Audio: no Chrome the seam starts opens a host audio device
+
+A hung macOS audio device can block Chrome's main thread in CoreAudio and cause `check` to time out waiting for navigation. HyperFrames disables `AudioServiceOutOfProcess` and allows autoplay, so the composition's AudioContext can open the default device on that thread. `--disable-audio-output` avoids opening the device.
+
+Renders never use Chrome's audio output: puppeteer already passes `--mute-audio`. The seam keeps every Chrome off the audio stack:
+
+- `sandboxed()` adds `CHROME_NO_AUDIO_ARGS` (`--disable-audio-output`, `--disable-audio-input`) to any Chrome argv, beside the keychain flags.
+- The CLI builds its own Chrome argv and has no extra-args switch, so `ensureInstalled()` writes a shim, `ensureChromeShim()`, under the seam cache: a `/bin/sh` script whose one command `exec`s the pinned `chrome-headless-shell` with those flags first. `exec` keeps the pid, so a kill reaches Chrome. The shim keeps the real basename, because the CLI picks BeginFrame capture by the name `chrome-headless-shell`.
+- `runHyperFrames` points every command except `--version` and `browser` at the shim through `HYPERFRAMES_BROWSER_PATH` and `PRODUCER_HEADLESS_SHELL_PATH`, set after the caller's `extraEnv` so a caller cannot route around it.
+
+With the flags, AudioContext still runs on Chrome's fake sink (state `running`, its clock advancing at 48 kHz), so a composition that waits on audio time does not stall.
+
 ## Contract for the per-skill ports
 
 - **Composition.** `index.html` has a root with `data-composition-id`, `data-width`, `data-height`, and `data-duration`. Give the root `data-fps` or pass `fps`.
@@ -119,7 +154,7 @@ The probe's Chrome runs with `--no-sandbox`. Chrome's own sandbox cannot start i
 - **Fonts.**
   - Never start a font stack with a generic family. The pinned compiler prepends Inter to any such stack (and any `--*` custom property holding one) on the render path only, so snapshots keep the generic face while the MP4 is set in Inter (measured 2026-10-24, cli.js normalizeSystemFontPrimaryFamilies). Preflight `font-generic-primary` refuses a mono or serif generic first and warns on sans.
   - `roleFaces(role)` gives any composition a real face: the install's house roles from `TypeRoles.json` (with the role's case), or, without them, the compiler's own bundled OFL face (JetBrains Mono for `code`, Inter otherwise) extracted from the pinned package on disk to the seam cache. `bundledFaces(pkg, family, weights)` reaches any other embedded face (EB Garamond, IBM Plex Mono…). Nothing is fetched.
-  - Build the faces from the skill's USER config. Video uses `facesFromFamilies(CardFonts.json)`. VideoEssay uses `facesFromRoles(Config.json.fonts, role => …)`.
+  - Build the faces from the skill's USER config. VideoEssay uses `facesFromRoles(Config.json.fonts, role => …)`.
   - `embedFonts()` validates every face and throws `FontEmbedError` naming each missing or non-font file. `injectFonts(html, fonts)` inserts the faces and the gate.
   - End the timeline script with `registerAfterFonts(id, "tl")` instead of a direct assignment. The timeline then registers only after every face has loaded, and HyperFrames captures nothing before registration.
   - A face that fails to load leaves the timeline unregistered, and the probe reports `font-load`. `document.fonts.ready` alone is not enough, because it ignores faces not yet used in layout.
@@ -128,7 +163,7 @@ The probe's Chrome runs with `--no-sandbox`. Chrome's own sandbox cannot start i
   - Never decode audio in the page.
   - Frame `i` is audio time `i/fps` of the file; add the composition offset yourself.
 - **Variables.** Pass them to `render({ variables })`. They go through `--variables-file` with `--strict-variables`, and the probe shims `window.__hyperframes.getVariables()` with the same values.
-- **Workers.** The default is `autoWorkers(duration)`: 1 under 20 s (see measurements), otherwise a third of the cores capped at 8, with `HF_CAPTURE_PARALLEL_STREAM` on. Frame ranges are captured across the workers and stitched into one encode. Every video system (HyperFrames, VideoEssay, StoryFilm, the video skill's cards) renders through this seam, so this one default is how they all parallelize (principal directive, 2026-10-16). A caller may still pass `workers` to pin a count.
+- **Workers.** The default is `autoWorkers(duration)`: 1 under 20 s (see measurements), otherwise a third of the cores capped at 8, with `HF_CAPTURE_PARALLEL_STREAM` on. Frame ranges are captured across the workers and stitched into one encode. Every video system renders through this seam, so this one default is how they all parallelize. A caller may still pass `workers` to pin a count.
 - **Capture.** `render()` forces screenshot capture by default (§ Capture modes). Opt out only with `extraEnv: { PRODUCER_FORCE_SCREENSHOT: "false" }` and a proven frame-parity check under load.
 
 ## Gotchas (from the HyperFrames docs, enforced where a rule can see them)
@@ -162,27 +197,15 @@ How Presence.tsx maps. `S = bands.spectrum.values[frame]`, where `frame` counts 
 - **Voice badges:** `stripLevels(S, bars, 4)` is a pure function over the same array. Move it into the port as is. The BadgeB meters stay derived from `stripLevels(S, 10, 4)`.
 - **Silence:** a fully silent 30 s neighbourhood made Remotion divide by zero, giving NaN levels. The seam emits 0, which gives flat bars.
 
-## Capture modes: drawelement drops frames under load
+## Capture modes
 
-With one worker HyperFrames captures by streaming draw-element. On a loaded machine that path ships **stale frames**: a captured frame shows the page as it was a few frames earlier, the render exits 0, and every seam check passes, because the file is valid and it moves. Measured 2026-09-24 during a card-render port: six simultaneous 8 s renders of one card on a heavily loaded machine. Per-frame SSIM against the Remotion baseline found stale frames in 5 of 6 renders (worst frame SSIM 0.81). With `PRODUCER_FORCE_SCREENSHOT=true` the same six renders had 0 stale frames, and the wall time was about the same (20.9 s against 17.7 s). A render alone on an idle machine showed no stale frames in either mode.
+Draw-element capture can return stale frames under load while the encode remains valid. The seam defaults to screenshot capture to keep each frame current.
 
-Pass the switch per render with `render({ extraEnv: { PRODUCER_FORCE_SCREENSHOT: "true" } })`. `extraEnv` accepts `HF_*` and `PRODUCER_*` keys only and reaches only the render process. Since 2026-09-24 it is the seam default for every consumer, because a stale frame passes every check the seam has. `{ PRODUCER_FORCE_SCREENSHOT: "false" }` opts back into draw-element.
+Pass the switch per render with `render({ extraEnv: { PRODUCER_FORCE_SCREENSHOT: "true" } })`. `extraEnv` accepts `HF_*` and `PRODUCER_*` keys only and reaches only the render process. `{ PRODUCER_FORCE_SCREENSHOT: "false" }` opts back into draw-element.
 
-## Workers on a 24-core Apple Silicon Mac
+## Choosing a worker count
 
-These numbers are from 2026-09-24. The composition was 1080p30, 10 s, 24 animated rounded boxes with shadows. It was rendered sandboxed at `standard` quality through `render()`, one run per setting; the one-off benchmark script was not kept, so rerun by rendering any comparable composition with each setting. "Disk" is the drop in free space on the temp volume sampled every 200 ms. Other sessions were writing to the same disk, so treat it as approximate.
-
-| Workers | Capture | Streaming | HyperFrames render time | Wall time | Peak disk |
-|---|---|---|---|---|---|
-| 1 | drawelement | yes | 8.6 s | 10.5 s | ~17 MB |
-| 2 | screenshot | no (spools to disk) | 10.9 s | 13.0 s | ~54 MB |
-| 2, `HF_CAPTURE_PARALLEL_STREAM=true` | screenshot | yes | 9.3 s | 11.1 s | ~21 MB |
-| 4 | screenshot | no (spools to disk) | 7.3 s | 9.1 s | ~65 MB |
-| 4, `HF_CAPTURE_PARALLEL_STREAM=true` | screenshot | yes | 6.9 s | 8.7 s | ~12 MB |
-
-Two workers are slower than one: leaving draw-element capture costs more than the second Chrome gains. Four workers are about 15% faster. At this length the spool is tens of MB of screenshots, not the 25 GB per minute raw-RGBA figure the docs give for the disk path.
-
-Since 2026-10-16 the default is `autoWorkers` (§ Workers above): short renders keep 1, long ones split. The seam passes `extraEnv` only for `HF_*` and `PRODUCER_*` switches.
+A single worker can use draw-element capture. Parallel workers use screenshot capture, which trades capture overhead for concurrent rendering and can spool frames to disk. Compare wall time and peak temp-space use with a representative composition before overriding `autoWorkers`. The default keeps short renders on one worker and splits long renders. The seam passes `extraEnv` only for `HF_*` and `PRODUCER_*` switches.
 
 ## Files
 
@@ -196,6 +219,5 @@ Since 2026-10-16 the default is `autoWorkers` (§ Workers above): short renders 
 - `gpu.ts`: the GPU canary and the mode decision.
 - `audio.ts`: audio bands.
 - `fonts.ts`: font embedding, the gate, `roleFaces` and `bundledFaces`.
-- Maintainer-side fixtures (not in the public release): `motion`, `never-registers` (passes lint and check, never registers at runtime), `declared-still` (registered, moves nothing), and `typo-target`.
 
-The maintainer-side test suite is not in the public release. Its unit and audio tests are fast; its render tests make real sandboxed renders in about 75 s.
+Its unit and audio tests are fast; its render tests make real sandboxed renders in about 75 s.

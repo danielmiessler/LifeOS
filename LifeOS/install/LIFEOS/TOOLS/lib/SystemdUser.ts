@@ -33,6 +33,7 @@
  *   StartInterval N + RunAtLoad   → .timer  OnBootSec=2min, OnUnitActiveSec=N,
  *                                           plus OnCalendar when N divides an hour
  *   StartCalendarInterval H:M     → .timer  OnCalendar=*-*-* H:M:00
+ *   StartCalendarInterval W H:M   → .timer  OnCalendar=W *-*-* H:M:00   (W = Mon..Sun; public issue #2517, @drpaulobernardy)
  *   KeepAlive + ThrottleInterval  → .service Restart=always, RestartSec=N
  *   WatchPaths [dirs]             → .path   PathModified= per directory
  *
@@ -49,9 +50,10 @@
  * ported from public PR #1698, @elhoim
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { homedir } from "node:os";
+import { defaultClaudeDir, durableClaudeDirFor, expandPathFrom, isSlotHome, slotsRootFor } from "../Paths";
 
 declare const Bun: { spawn: (cmd: string[], opts?: any) => any };
 
@@ -60,11 +62,14 @@ export const UNIT_DIR = join(HOME, ".config", "systemd", "user");
 
 /* ── Schedules, one per launchd shape ───────────────────────────────────── */
 
+export const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] as const;
+export type Weekday = (typeof WEEKDAYS)[number];
+
 export type Schedule =
   /** launchd StartInterval — every N seconds, plus a run shortly after boot. */
   | { kind: "interval"; seconds: number }
-  /** launchd StartCalendarInterval — daily at a wall-clock time. */
-  | { kind: "calendar"; hour: number; minute: number }
+  /** launchd StartCalendarInterval — daily at a wall-clock time, or weekly on `weekday`. */
+  | { kind: "calendar"; hour: number; minute: number; weekday?: Weekday }
   /** launchd KeepAlive — a long-running process systemd should keep alive. */
   | { kind: "daemon"; restartSec: number }
   /** launchd WatchPaths — re-run when any of these directories changes. */
@@ -88,6 +93,14 @@ export interface UnitSpec {
   /** Extra Environment= entries. */
   environment?: Record<string, string>;
   schedule: Schedule;
+  /** KillMode= for a daemon. "process" stops only the main process on a
+   *  restart and leaves its children running: the systemd form of launchd's
+   *  AbandonProcessGroup, for a supervisor whose runs must outlive its own
+   *  restart (the Workflows dispatcher). Absent, nothing is rendered, so every
+   *  other unit stays byte-identical.
+   *
+   *  public issue #2460, @jdrolls; public PR #2491, @m8ryx */
+  killMode?: "process";
 }
 
 /* ── Unit rendering ─────────────────────────────────────────────────────── */
@@ -113,6 +126,54 @@ function esc(v: string): string {
   return v.replace(/%/g, "%%");
 }
 
+function quoteWord(value: string): string {
+  return /[\s'"\\]/.test(value) ? `"${value.replace(/["\\]/g, "\\$&")}"` : value;
+}
+
+function environmentLine(key: string, value: string): string {
+  return `Environment=${quoteWord(`${esc(key)}=${esc(value)}`)}`;
+}
+
+/** Apply the scheduler's install-root rules without importing the service registry or its hook dependencies. */
+export function installRootEnv(env = process.env, home = HOME): Record<string, string> {
+  const defaultRoot = defaultClaudeDir(home);
+  const defaults = { CLAUDE_CONFIG_DIR: defaultRoot, LIFEOS_DIR: join(defaultRoot, "LIFEOS") };
+  const slots = slotsRootFor(env, home);
+  const roots: Record<string, string> = {};
+  for (const key of ["CLAUDE_CONFIG_DIR", "LIFEOS_DIR"] as const) {
+    let value = env[key];
+    if (!value) continue;
+    if (isSlotHome(expandPathFrom(value, home), slots)) {
+      if (key === "LIFEOS_DIR") continue; // The durable config root supplies LIFEOS.
+      value = durableClaudeDirFor({ ...env, CLAUDE_PLUGIN_ROOT: undefined }, home);
+    }
+    if (expandPathFrom(value, home).replace(/\/+$/, "") !== defaults[key]) roots[key] = value;
+  }
+  return roots;
+}
+
+/** Fill the shipped Atlas and WorkSweep services, preserving the template's unit settings. */
+export function renderServiceTemplate(template: string, substitute: (text: string) => string, env = process.env, home = HOME): string {
+  const rootLines = Object.entries(installRootEnv(env, home)).map(([key, value]) => environmentLine(key, value));
+  return template.split("\n").flatMap((line) => {
+    if (line === "[Service]") return [line, ...rootLines];
+    if (line.startsWith("ExecStart=")) {
+      const command = line.slice("ExecStart=".length).replace(/\S+/g, (arg) => {
+        const value = substitute(arg);
+        return value === arg ? arg : quoteWord(esc(value).replace(/\$/g, () => "$$"));
+      });
+      return [`ExecStart=${command}`];
+    }
+    const assignment = /^Environment=(\w+)=(.*)$/.exec(line);
+    if (assignment) {
+      const value = substitute(assignment[2]!);
+      if (value !== assignment[2]) return [environmentLine(assignment[1]!, value)];
+    }
+    const value = substitute(line);
+    return [value === line ? line : esc(value)];
+  }).join("\n");
+}
+
 /** The label is reused verbatim as the unit-file basename (`<label>.service`)
  *  and joined under UNIT_DIR. Constrain it so a value like `../../foo` cannot
  *  traverse out of ~/.config/systemd/user when written. */
@@ -126,31 +187,57 @@ function assertValidLabel(label: string): void {
 }
 
 function execLine(argv: string[]): string {
-  // Quote any argument containing whitespace; systemd splits on it otherwise.
-  // Quote first, escape second: escaping only ever inserts `%`, never quotes,
-  // so a `%` inside a quoted argument still ends up doubled.
-  return argv.map((a) => (/\s/.test(a) ? `"${a}"` : a)).map(esc).join(" ");
+  return argv.map((arg) => quoteWord(esc(arg).replace(/\$/g, () => "$$"))).join(" ");
 }
 
-export function renderService(spec: UnitSpec): string {
+/** A watch-triggered oneshot starts once per change event, so a burst of saves
+ *  (an editor writing several files, a git checkout) exceeds systemd's default
+ *  of 5 starts in 10 s; systemd then fails the service and the .path unit with
+ *  it, and the watch is dead until restarted. The launchd analogue is the
+ *  plist's ThrottleInterval of 30 s. The burst stays finite so a real trigger
+ *  loop still stops. Watch services only; every other schedule kind renders
+ *  exactly as before.
+ *
+ *  public issue #2355, @MatiasBarboza */
+const WATCH_START_LIMIT = ["StartLimitIntervalSec=10", "StartLimitBurst=30"];
+
+/** NetworkManager's wait-online tool, when this machine has it. */
+export const NM_ONLINE = "/usr/bin/nm-online";
+
+/**
+ * `nmOnline` is the nm-online path to wait on, or null for none; by default it is NM_ONLINE when that file exists.
+ *
+ * A calendar timer is Persistent=true, so a run missed while the machine was off fires as soon as the user manager
+ * starts at boot, before NetworkManager connects, and a network job fails. A user unit cannot order itself after the
+ * system network-online.target, so a calendar unit waits for the network first: at once when it is up, up to 60 s at
+ * boot, and the leading "-" lets a timeout fall through to the job, which then fails as before. Interval units (an
+ * offline job every few minutes would wait 60 s each run), daemons and watch units, and machines without
+ * NetworkManager, render unchanged. Public issue #2785, @drpaulobernardy.
+ */
+export function renderService(spec: UnitSpec, opts: { nmOnline?: string | null; env?: NodeJS.ProcessEnv; home?: string } = {}): string {
   assertValidLabel(spec.label);
   const daemon = spec.schedule.kind === "daemon";
+  const nmOnline = opts.nmOnline === undefined ? (existsSync(NM_ONLINE) ? NM_ONLINE : null) : opts.nmOnline;
   const lines = [
     "# Generated by LifeOS lib/SystemdUser.ts — do not edit; re-run the installer.",
     "[Unit]",
     `Description=${esc(spec.description)}`,
+    ...(spec.schedule.kind === "watch" ? WATCH_START_LIMIT : []),
     "",
     "[Service]",
     `Type=${daemon ? "simple" : "oneshot"}`,
+    ...(spec.schedule.kind === "calendar" && nmOnline ? [`ExecStartPre=-${esc(nmOnline)} -q -t 60`] : []),
     `ExecStart=${execLine(spec.exec)}`,
     // Append rather than truncate, so the log reads like the launchd one.
     `StandardOutput=append:${esc(spec.logPath)}`,
     `StandardError=append:${esc(spec.errLogPath ?? spec.logPath)}`,
   ];
   if (spec.workingDirectory) lines.push(`WorkingDirectory=${esc(spec.workingDirectory)}`);
-  for (const [k, v] of Object.entries(spec.environment ?? {})) lines.push(`Environment=${esc(k)}=${esc(v)}`);
+  const environment = { ...installRootEnv(opts.env, opts.home), ...spec.environment };
+  for (const [key, value] of Object.entries(environment)) lines.push(environmentLine(key, value));
   if (spec.schedule.kind === "daemon") {
     lines.push("Restart=always", `RestartSec=${spec.schedule.restartSec}`);
+    if (spec.killMode) lines.push(`KillMode=${spec.killMode}`);
   }
   // A daemon is installed directly and so needs an install section; oneshot
   // units are started by their .timer or .path and must NOT have one, or
@@ -198,7 +285,11 @@ export function renderTimer(spec: UnitSpec): string | null {
     const calendar = intervalCalendar(s.seconds);
     if (calendar) lines.push(`OnCalendar=${calendar}`, "Persistent=true");
   } else {
-    lines.push(`OnCalendar=*-*-* ${String(s.hour).padStart(2, "0")}:${String(s.minute).padStart(2, "0")}:00`, "Persistent=true");
+    if (s.weekday !== undefined && !(WEEKDAYS as readonly string[]).includes(s.weekday)) {
+      throw new Error(`SystemdUser: weekday must be one of ${WEEKDAYS.join(", ")}, got ${JSON.stringify(s.weekday)}`);
+    }
+    const day = s.weekday ? `${s.weekday} ` : "";
+    lines.push(`OnCalendar=${day}*-*-* ${String(s.hour).padStart(2, "0")}:${String(s.minute).padStart(2, "0")}:00`, "Persistent=true");
   }
   lines.push("", "[Install]", "WantedBy=timers.target");
   return lines.join("\n") + "\n";
@@ -382,7 +473,14 @@ export async function install(spec: UnitSpec, log: (m: string) => void): Promise
 /** Disable the primary unit and delete every file this spec created. */
 export async function uninstall(spec: UnitSpec, log: (m: string) => void): Promise<boolean> {
   const unit = primaryUnit(spec);
-  await systemctl(["disable", "--now", unit]);
+  const disabled = await systemctl(["disable", "--now", unit]);
+  if (!disabled.ok) {
+    const state = await systemctl(["show", "--property=LoadState", "--property=ActiveState", unit]);
+    const properties = new Set(state.out.trim().split(/\r?\n/));
+    if (!state.ok || !properties.has("LoadState=not-found") || !properties.has("ActiveState=inactive")) {
+      throw new Error(`could not disable and stop ${unit}: ${disabled.err.trim() || disabled.out.trim() || "systemctl failed"}`);
+    }
+  }
   for (const [name] of unitFiles(spec)) {
     const target = join(UNIT_DIR, name);
     if (existsSync(target)) {
@@ -390,7 +488,8 @@ export async function uninstall(spec: UnitSpec, log: (m: string) => void): Promi
       log(`removed ${target}`);
     }
   }
-  await systemctl(["daemon-reload"]);
+  const reload = await systemctl(["daemon-reload"]);
+  if (!reload.ok) throw new Error(`systemd daemon-reload failed after removing ${unit}: ${reload.err.trim() || reload.out.trim() || "systemctl failed"}`);
   log(`systemd unit removed — ${unit}`);
   return true;
 }
@@ -425,15 +524,4 @@ export function isLinux(): boolean {
   return process.platform === "linux";
 }
 
-/** Read a plist template's log path so the systemd unit logs to the same file.
- *  Falls back to the caller's default when the template can't be read. */
-export function logPathFromPlist(templatePath: string, fallback: string): string {
-  try {
-    const xml = readFileSync(templatePath, "utf-8");
-    const m = xml.match(/<key>StandardOutPath<\/key>\s*<string>([^<]+)<\/string>/);
-    if (!m) return fallback;
-    return m[1].replace(/\{\{HOME\}\}/g, HOME);
-  } catch {
-    return fallback;
-  }
-}
+// logPathFromPlist (read a plist template's log path) was removed: nothing called it. public issue #2724, @drpaulobernardy

@@ -1,0 +1,32 @@
+# proposal-gc: the nightly bounded clean-up of applied memory proposals as a workflow, a starter for moving the stock
+# Pulse cron of the same name into Workflows (public issue #2685, @glitchking1337). Ships paused, because the Pulse cron
+# still runs it; an enabled copy would run the work twice.
+# To move it: turn the Pulse job off in LIFEOS/USER/CONFIG/PULSE.user.toml (a [[job]] with name = "proposal-gc",
+# its schedule and enabled = false), then: bun LIFEOS/WORKFLOWS/workflow.ts resume proposal-gc
+# Validate: bun LIFEOS/WORKFLOWS/workflow.ts validate proposal-gc
+version: 2
+name: proposal-gc
+description: "Nightly at 03:45, after memory consolidation, remove applied proposals already folded into the always-loaded context files, bounded and fail-silent (the Pulse cron of the same name, as a workflow)."
+runs_on: local
+destination: the always-loaded context files' proposal sections
+enabled: false
+paused:
+  since: "2026-12-07T00:00:00Z"
+  until: "by design: shipped off; switch it on with workflow resume proposal-gc when you want it"
+triggers:
+  - type: manual
+  - type: schedule
+    cron: "45 3 * * *"
+    timezone: principal
+    missed_run: once
+steps:
+  run:
+    kind: command
+    description: "ProposalGC --auto, headless; the step reports {ok}."
+    side_effects: [ read, write ]
+    timeout_ms: 120000
+    env: [ LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; l="${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}"; cd "$l/PULSE" && bun run "$l/TOOLS/ProposalGC.ts" --auto 1>&2 && echo ''{"ok":true}''' ]
+    output: { type: object, required: [ ok ], properties: { ok: { type: boolean } } }
+concurrency: 1
+result: { $ref: steps.run.output }

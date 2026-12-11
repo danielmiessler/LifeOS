@@ -16,9 +16,7 @@ export function cloudflareConfigView(raw: string): { name?: string; triggers: { 
   return { ...(name ? { name } : {}), triggers: { crons } };
 }
 
-/** readdirSync that retries a signal-interrupted scandir. Inside Pulse, a child exiting
- *  mid-scan surfaced as `EINTR: interrupted system call, scandir` on every request and
- *  blanked the whole inventory (2026-09-29). */
+/** Retry a signal-interrupted directory scan so a transient interruption cannot empty the inventory. */
 export function readdirRetry(path: string, read: (p: string) => string[] = readdirSync, attempts = 5): string[] {
   for (let i = 1; ; i++) {
     try { return read(path); } catch (e) {

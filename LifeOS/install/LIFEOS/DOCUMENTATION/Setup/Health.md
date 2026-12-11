@@ -1,5 +1,5 @@
 ---
-version: 1.0.0
+version: 1.0.0.1
 ---
 
 # Health
@@ -26,7 +26,7 @@ bun LIFEOS/TOOLS/AppleHealthImport.ts <path-to-export.zip> --days-out
 
 `--days N` sets the summary window (default 90 days), `--days-out` also writes the per-day history, and `--dry-run` prints the markdown without writing anything. Exports can be several gigabytes; the tool streams them, so it stays small in memory.
 
-**Apple Health, every day.** Two routes feed `HealthSync` after that: an iPhone Shortcut that saves one JSON file to iCloud Drive, or the Health Auto Export app posting to a small Worker you deploy. `LIFEOS/USER/HEALTH/SHORTCUT_SETUP.md` has the exact file path, the JSON fields, and the steps for both. HealthSync uses the Worker route when both `HEALTH_INGEST_URL` and `HEALTH_DRAIN_TOKEN` are set, and the file route otherwise.
+**Apple Health, every day.** Two routes feed `HealthSync` after that: an iPhone Shortcut that saves one JSON file to iCloud Drive, or the Health Auto Export app posting to a small Worker you deploy. `LIFEOS/USER/HEALTH/SHORTCUT_SETUP.md` has the exact file path, the JSON fields, and the steps for both. HealthSync uses the Worker route when both `HEALTH_INGEST_URL` and `HEALTH_DRAIN_TOKEN` are set, and the file route otherwise. Off macOS the file route does not exist (it needs iCloud Drive), so the Worker route is the only one: with `HEALTH_INGEST_URL` or `HEALTH_DRAIN_TOKEN` unset, `HealthSync.ts status` reports `apple: needs HEALTH_INGEST_URL` (or the token) instead of waiting. On a headless Linux host, `auth oura` prints the authorization URL instead of opening a browser; forward the callback port first with `ssh -L 8474:localhost:8474 <host>`.
 
 **Oura.** Create an app in the Oura developer portal and register `http://localhost:8474/callback` as its redirect address. Put the client id and secret in `.env` (next section), then run `bun LIFEOS/TOOLS/HealthSync.ts auth oura`. A browser opens for consent and the tokens are saved for you.
 

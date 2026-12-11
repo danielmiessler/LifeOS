@@ -1,6 +1,6 @@
 ---
 provenance: template
-version: 1.0.0
+version: 1.0.0.0
 ---
 
 # Cloudflare — Config
@@ -21,8 +21,4 @@ Facts about your own Cloudflare account. The skill body reads this file; no code
 
 ## Optional commands
 
-Leave a line out when you have no such tool; the skill then reports the step as not configured.
-
-new_zone_sweep: bun ~/tools/apply-zone-baseline.ts
-dev_url_check: the nightly result in ~/tools/check-dev-urls.log
-scanner_registration: add the hostname to ~/tools/scan-targets.json, then run bun ~/tools/scan-targets.ts --reload
+Set `new_zone_sweep` to the command that applies zone defaults, `dev_url_check` to the location of the latest check result, and `scanner_registration` to the steps for registering a hostname. Omit any key for a tool you do not use.

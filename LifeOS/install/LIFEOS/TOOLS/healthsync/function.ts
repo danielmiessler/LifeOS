@@ -2,7 +2,7 @@
  * Function Health source module.
  *
  * FRAGILE-API: reverse-engineered, NO official public API. Endpoints from
- * daveremy/function-health-mcp docs/api-reference.md, verified 2026-06-11.
+ * daveremy/function-health-mcp docs/api-reference.md.
  * Firebase-backed member API; the `fe-app-version` header matters. Labs change
  * ~2x/year so this pulls at most once per 24h. On breakage, fall back to
  * manual export ingest and re-research.

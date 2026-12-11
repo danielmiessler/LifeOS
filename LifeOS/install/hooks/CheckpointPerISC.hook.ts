@@ -1,21 +1,23 @@
 #!/usr/bin/env bun
 /**
- * @version 1.2.2
+ * @version 1.0.2.8
  * CheckpointPerISC.hook.ts — auto git commit on every ISC `[ ]`->`[x]` transition
  *
- * TRIGGER: PostToolUse (Write, Edit) on ISA.md (or legacy PRD.md) under
- * MEMORY/WORK/<slug>/.
+ * TRIGGER: PostToolUse (Write, Edit, MultiEdit, via PostToolObserver) on any file named ISA.md (or legacy PRD.md):
+ * a MEMORY/WORK/<slug>/ ISA or a project ISA (public issue #2725, @drpaulobernardy).
  *
  * For each newly-checked ISC, iterates through the allowlist of opted-in repos
  * (~/.claude/checkpoint-repos.txt per spec) and creates one git commit per
- * repo that has uncommitted changes. Commit subject:
+ * repo in which the ISA itself has uncommitted changes. The commit holds that ISA
+ * file only (ISC-236), never another new, modified or staged file. Commit subject:
  *   "<ISC-id> (<slug>): <sanitized description>"
  *
- * Idempotent via sidecar state file: MEMORY/WORK/<slug>/.checkpoint-state.json.
+ * Idempotent via sidecar state file: MEMORY/WORK/<slug>/.checkpoint-state.json for an ISA under MEMORY/WORK,
+ * else MEMORY/STATE/checkpoints/<slug>.checkpoint-state.json (public issue #2725, @drpaulobernardy).
  * Allowlist is empty by default; repos must be opted in explicitly by the principal.
  *
- * Fails closed: any error path logs to stderr and emits `{continue:true}` with
- * exit 0 — never crashes the session, never commits without an allowlist,
+ * Fails closed: any error path logs to stderr and emits nothing (run() returns null) with
+ * exit 0 (public issue #2725, @drpaulobernardy) — never crashes the session, never commits without an allowlist,
  * never executes any destructive git op (no working-tree reset/revert/checkout/
  * branch -D/clean -fd/push --force; the one reset is index-only, for paths it
  * just committed that nobody had staged).
@@ -29,7 +31,7 @@ import { parseFrontmatter, parseCriteriaList, ARTIFACT_FILENAME, LEGACY_ARTIFACT
 import { isForeignToSystemRepo, looksLikePersonalTranscript } from '../LIFEOS/TOOLS/lib/ForeignDataCheck';
 import { GUARDED } from '../LIFEOS/TOOLS/LayerOneCount';
 import { invariant, InvariantViolation } from '../LIFEOS/TOOLS/Invariant';
-import { getClaudeDir, lifeosPath } from './lib/paths'; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { getClaudeDir, lifeosPath, systemTreeDir } from './lib/paths'; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
 // Allowlist path: top of ~/.claude per spec. One absolute repo path per line;
 // '#' comments and blank
@@ -82,10 +84,9 @@ function loadState(stateFile: string): CheckpointState {
 }
 
 /**
- * Write the sidecar through a temp file and rename (2026-10-13 audit, finding 9). A
- * plain writeFileSync follows a symlink planted at the sidecar path and writes
- * wherever it points; rename replaces the link itself. The directory is checked
- * by realpath against the allowed root first, never by lexical prefix.
+ * Write the sidecar through a temp file and rename. Renaming replaces any link
+ * at the sidecar path, while a plain writeFileSync would follow it. Check the
+ * directory against the allowed root using its real path first.
  */
 export function saveState(stateFile: string, state: CheckpointState, allowedRoot: string): void {
   try {
@@ -130,11 +131,9 @@ const PATHSPEC_CHUNK = 500;
  * Dirty paths in `repo`, repo-relative, among `candidates` only. Handles rename entries
  * ("R  old -> new") and git's quoted form for paths with unusual bytes.
  *
- * Speed (2026-10-09): the old form ran a whole-tree `git status` twice per repo per ISC. On
- * the USER data repo (22k tracked files, large untracked trees) each run cost 0.8-1.3s, so an
- * Edit that closed an ISC took 2s+ and sometimes tens of seconds under load. The only paths a
- * checkpoint can ever stage are the ISA, its sidecar and what this session wrote, so git is
- * asked about exactly those (literal pathspecs); the staged set is unchanged.
+ * Limiting status to candidate paths avoids a full-tree scan. The only path a
+ * checkpoint can ever stage is the ISA whose criterion flipped (ISC-236), so git is asked about
+ * exactly that one (literal pathspec).
  */
 function dirtyPaths(repo: string, candidates: string[]): string[] {
   const paths: string[] = [];
@@ -170,7 +169,7 @@ function dirtyPathsChunk(repo: string, candidates: string[]): string[] {
  * `git add -A` cannot be used here. ~/.claude runs concurrent sessions, so a whole-tree
  * stage silently adopts another session's in-flight work and buries it under an unrelated
  * subject — which also destroys the provenance the Algorithm depends on, since
- * `git log -- <path>` is the authoritative change record. Residual: a file another session
+ * `git log -- <path>` is the authoritative change history. Residual: a file another session
  * dirties mid-run still has a fresh mtime and can be swept; this closes the common case,
  * not every case.
  */
@@ -181,7 +180,9 @@ function runTouchedPaths(repo: string, startedMs: number, candidates: string[]):
   });
 }
 
-const SYSTEM_REPO = getClaudeDir();
+// Resolve the physical system tree so checkpoints from SubRouter slots still
+// receive the system-repo leak scan. A slot resolves to its own directory.
+const SYSTEM_REPO = systemTreeDir();
 
 function isSystemRepo(repo: string): boolean {
   try { return realpathSync(repo) === realpathSync(SYSTEM_REPO); }
@@ -189,9 +190,7 @@ function isSystemRepo(repo: string): boolean {
 }
 
 /**
- * Foreign-data boundary (2026-08-11 lifelog incident): a concurrent session's
- * relative-write bug put personal transcripts at LIFEOS/Users/<name>/... inside
- * ~/.claude, and THIS hook's checkpoint commit is what git-tracked them. In the
+ * A checkpoint can accidentally stage foreign data from an unrelated write. In the
  * system repo, a path that is foreign by shape (absolute-fs mirror, personal
  * filename signature) or by content (transcript structure) is NEVER staged —
  * skipped loudly on stderr, present in the next `git status` for a human.
@@ -208,8 +207,7 @@ export function filterForeignPaths(repo: string, paths: string[]): string[] {
       console.error(`[CheckpointPerISC] BOUNDARY: refusing to stage foreign path ${rel} — ${fc.reason}`);
       return false;
     }
-    // Every candidate is inspected by content, whatever its extension (2026-10-13 audit,
-    // finding 7): a transcript saved as notes.md or log.txt is the same personal data.
+    // Inspect every candidate's contents because a renamed transcript still contains personal data.
     if (looksLikePersonalTranscript(join(repo, rel))) {
       console.error(`[CheckpointPerISC] BOUNDARY: refusing to stage ${rel} — personal transcript content signature (transcript[] with speaker + spoken_at/text)`);
       return false;
@@ -219,11 +217,9 @@ export function filterForeignPaths(repo: string, paths: string[]): string[] {
 }
 
 /**
- * Layer-one surfaces never ride a checkpoint (2026-09-18). This hook commits with
- * --no-verify, so the commit-msg guard that holds layer-one rule counts monotone never
- * sees its commits: checkpoint 1a50af6b3 carried an unverified PreToolGuard change, deleted
- * lines included, under an unrelated criterion subject. In the system repo the four guarded
- * files are left dirty for a human-authored commit that runs the guard.
+ * Checkpoints use --no-verify, which bypasses the commit-msg guard that prevents
+ * reductions in layer-one rule counts. In the system repo, leave the guarded
+ * files dirty for a human-authored commit that runs the guard.
  */
 export function filterGuardedPaths(repo: string, paths: string[]): string[] {
   if (!isSystemRepo(repo)) return paths;
@@ -236,50 +232,21 @@ export function filterGuardedPaths(repo: string, paths: string[]): string[] {
 }
 
 /**
- * Paths THIS SESSION wrote, read from its own transcript (Write/Edit/NotebookEdit
- * tool_use blocks). The mtime heuristic in runTouchedPaths cannot tell two
- * concurrent sessions apart — on 2026-08-31 eight retrofit agents in one tree
- * had their ISAs and unrelated dirty files swept under each other's criterion
- * subjects. The transcript is the exact record of what this session authored;
- * intersecting with it closes the sweep. Bash-driven file edits are invisible
- * here by design (they are banned as an edit lane). Returns null when the
- * transcript is unreadable so the caller can fail SAFE (ISA-only), never open.
+ * Repo-relative form of the one path a checkpoint in `repo` may ask git about: the ISA whose criterion flipped.
+ *
+ * ISC-236 (F16): a checkpoint commits only that ISA so unrelated edits stay
+ * available for their author's commit. The sidecar is not committed either: it is
+ * written after the commit, so a checkpoint could only carry the previous state, and under
+ * MEMORY/WORK it is gitignored. Empty when the ISA is outside the repo.
  */
-export function sessionTouchedPaths(transcriptPath: string | undefined): Set<string> | null {
-  if (!transcriptPath || !existsSync(transcriptPath)) return null;
-  const out = new Set<string>();
-  try {
-    for (const line of readFileSync(transcriptPath, 'utf-8').split('\n')) {
-      if (!line.includes('"file_path"')) continue;
-      let entry: any;
-      try { entry = JSON.parse(line); } catch { continue; }
-      const blocks = entry?.message?.content;
-      if (!Array.isArray(blocks)) continue;
-      for (const b of blocks) {
-        if (b?.type !== 'tool_use') continue;
-        if (!['Write', 'Edit', 'NotebookEdit', 'MultiEdit'].includes(b.name)) continue;
-        const fp = b.input?.file_path ?? b.input?.notebook_path;
-        if (typeof fp === 'string') {
-          try { out.add(realpathSync(fp)); } catch { out.add(fp); }
-        }
-      }
-    }
-  } catch { return null; }
-  return out;
-}
-
-/** Repo-relative form of every path a checkpoint in `repo` could stage: the ISA, its sidecar, and this session's writes. */
-export function candidatePaths(repo: string, isaPath: string, sidecar: string, mine: Set<string> | null): string[] {
+export function candidatePaths(repo: string, isaPath: string): string[] {
   let realRepo = repo;
   try { realRepo = realpathSync(repo); } catch { /* keep the given form */ }
-  const out = new Set<string>();
-  for (const p of [isaPath, sidecar, ...(mine ?? [])]) {
-    for (const base of new Set([realRepo, repo])) {
-      const rel = relative(base, p);
-      if (rel && rel !== '..' && !rel.startsWith('..' + '/') && !isAbsolute(rel)) { out.add(rel); break; }
-    }
+  for (const base of new Set([realRepo, repo])) {
+    const rel = relative(base, isaPath);
+    if (rel && rel !== '..' && !rel.startsWith('..' + '/') && !isAbsolute(rel)) return [rel];
   }
-  return [...out];
+  return [];
 }
 
 function gitIn(repo: string, args: string[], env: NodeJS.ProcessEnv): string {
@@ -326,7 +293,22 @@ function treeEntries(repo: string, commit: string | null, paths: string[]): Map<
   return out;
 }
 
-export function commitSnapshot(repo: string, subject: string, paths: string[]): string | null {
+/**
+ * Run the leak scan on the snapshot because `commit-tree` and `update-ref` bypass git hooks. In the system repo every snapshot goes through the scan's own judge (StagedLeakScan.judgeStaged, the same
+ * verdict pre-commit gives, install-rendered identity spans included) and a refused path is left dirty for its
+ * author's commit, which runs the scan. Other repos have no SYSTEM files, so nothing there is judged. Loaded lazily:
+ * the hook only pays for it when it commits.
+ */
+export type LeakJudge = (rel: string, content: string) => boolean;
+export function systemLeakJudge(repo: string): LeakJudge {
+  if (!isSystemRepo(repo)) return () => false;
+  const { judgeStaged, installRenderSpans } = require('../LIFEOS/TOOLS/githooks/StagedLeakScan') as typeof import('../LIFEOS/TOOLS/githooks/StagedLeakScan');
+  const top = realpathSync(repo);
+  const rendered = installRenderSpans(top);
+  return (rel, content) => judgeStaged(top, rel, content, rendered).block;
+}
+
+export function commitSnapshot(repo: string, subject: string, paths: string[], leakJudge?: LeakJudge): string | null {
   let head: string | null = null;
   try { head = gitRun(repo, ['rev-parse', '--verify', '--quiet', 'HEAD']).trim() || null; } catch { head = null; }
   const snapDir = mkdtempSync(join(tmpdir(), 'ckpt-snap-'));
@@ -353,6 +335,15 @@ export function commitSnapshot(repo: string, subject: string, paths: string[]): 
         console.error(`[CheckpointPerISC] BOUNDARY: refusing to stage ${rel} — personal transcript content signature in the committed bytes`);
         continue;
       }
+      if (st.isFile() && !bytes.includes(0)) {
+        // Fail closed: a judge that cannot load or run leaves the path for a commit that runs the scan itself.
+        let refused: boolean;
+        try { leakJudge ??= systemLeakJudge(repo); refused = leakJudge(rel, bytes.toString('utf8')); } catch { refused = true; }
+        if (refused) {
+          console.error(`[CheckpointPerISC] LEAK SCAN: leaving ${rel} uncommitted; the leak scan refuses its bytes (or could not run), so commit it yourself after moving the identifying text into a USER file`);
+          continue;
+        }
+      }
       const sha = gitIn(repo, ['hash-object', '-w', '--no-filters', '--', snap], env).trim();
       invariant(/^[0-9a-f]{40,64}$/.test(sha), `git hash-object returned no object id for ${rel}`);
       gitIn(repo, ['update-index', '--add', '--cacheinfo', `${mode},${sha},${rel}`], env);
@@ -376,26 +367,23 @@ export function commitSnapshot(repo: string, subject: string, paths: string[]): 
   }
 }
 
-export function commitInRepo(repo: string, iscId: string, slug: string, description: string, startedMs: number, isaPath: string, mine: Set<string> | null): string | null {
+/**
+ * Commit one criterion's checkpoint in one repo. Three outcomes, kept apart so main can tell them apart
+ * (public PR #2363, @0ut5ider):
+ *   - a commit SHA: the checkpoint landed;
+ *   - '': nothing to commit (this session touched nothing here, or the tree is unchanged), which is success;
+ *   - null: the commit FAILED (git error, a lost compare-and-swap against a peer commit), so the criterion
+ *     must not be recorded and the next fire retries it.
+ */
+export function commitInRepo(repo: string, iscId: string, slug: string, description: string, startedMs: number, isaPath: string): string | null {
   try {
-    const sidecar = join(dirname(isaPath), '.checkpoint-state.json');
-    const touched = runTouchedPaths(repo, startedMs, candidatePaths(repo, isaPath, sidecar, mine));
-    const isMine = (rel: string): boolean => {
-      const abs = join(repo, rel);
-      let real = abs;
-      try { real = realpathSync(abs); } catch { /* deleted — keep the join form */ }
-      if (real === isaPath || abs === isaPath || real === sidecar || abs === sidecar) return true;
-      if (mine === null) return false; // no transcript → ISA + sidecar only, never the tree
-      return mine.has(real) || mine.has(abs);
-    };
-    const skipped = touched.filter((rel) => !isMine(rel));
-    if (skipped.length) console.error(`[CheckpointPerISC] leaving ${skipped.length} path(s) another session touched: ${skipped.slice(0, 5).join(', ')}${skipped.length > 5 ? ', …' : ''}`);
-    const paths = filterGuardedPaths(repo, filterForeignPaths(repo, touched.filter(isMine)));
-    if (paths.length === 0) return null;
+    // The ISA is the only candidate (ISC-236); git is never asked about, and so never stages, anything else.
+    const paths = filterGuardedPaths(repo, filterForeignPaths(repo, runTouchedPaths(repo, startedMs, candidatePaths(repo, isaPath))));
+    if (paths.length === 0) return '';
     // iscId already has the canonical "ISC-<N>" form (or "ISC-<N>-A-<M>" for
     // anti-criteria) per parseCriteriaList — use it verbatim, do not re-prefix.
     const subject = `${iscId} (${slug}): ${sanitizeMessage(description)}`;
-    return commitSnapshot(repo, subject, paths);
+    return commitSnapshot(repo, subject, paths) ?? '';
   } catch (err: unknown) {
     const e = err as { stderr?: { toString?: () => string }; message?: string };
     const detail = e?.stderr?.toString?.() || e?.message || String(err);
@@ -428,11 +416,10 @@ async function main(input: any) {
   const slug = basename(slugDir);
   // Skill-homed ISAs (skills/<Name>/ISA.md) keep their sidecar OUT of the skill
   // dir — skill trees must stay publishable-clean and the sidecar carries
-  // absolute paths + SHAs, which trips SkillHygieneGate (found 2026-08-11,
-  // interview-evidence upgrade). Everything else keeps the beside-the-ISA path.
+  // absolute paths + SHAs, which trips SkillHygieneGate. Everything else keeps the beside-the-ISA path.
   // Checkpoint state files for anything NOT under MEMORY/WORK go to MEMORY/STATE/checkpoints/
-  // Realpath on both sides: a lexical prefix would let a symlinked slug dir under
-  // MEMORY/WORK steer the sidecar write out of the tree (2026-10-13 audit, finding 9).
+  // Resolve both paths to keep sidecar writes inside MEMORY/WORK. A symlinked
+  // slug directory can share the lexical prefix while pointing outside the tree.
   const workDir = lifeosPath('MEMORY', 'WORK');
   let realSlugDir = slugDir;
   let realWorkDir = workDir;
@@ -471,11 +458,10 @@ async function main(input: any) {
     return;
   }
 
-  // One transcript read per run, not one per criterion per repo.
-  let mine: Set<string> | null | undefined;
-  const sessionPaths = (): Set<string> | null => (mine === undefined ? (mine = sessionTouchedPaths(input?.transcript_path)) : mine);
-
   for (const isc of newlyChecked) {
+    // A criterion is recorded only after every commit for it succeeded (ISA ISC-5). A failed commit
+    // leaves it out of committed_iscs so the next fire retries it (public PR #2363, @0ut5ider).
+    let failed = false;
     for (const repo of allowlist) {
       if (!existsSync(repo)) {
         console.error(`[CheckpointPerISC] repo not found: ${repo}`);
@@ -485,10 +471,11 @@ async function main(input: any) {
         console.error(`[CheckpointPerISC] not a git repo: ${repo}`);
         continue;
       }
-      const sha = commitInRepo(repo, isc.id, slug, isc.description, startedMs, realpathSync(filePath), sessionPaths());
-      if (sha) state.last_commit_sha[repo] = sha;
+      const sha = commitInRepo(repo, isc.id, slug, isc.description, startedMs, realpathSync(filePath));
+      if (sha === null) { failed = true; continue; }
+      if (sha) state.last_commit_sha[repo] = sha; // '' = nothing to commit: success, no SHA to record
     }
-    state.committed_iscs.push(isc.id);
+    if (!failed) state.committed_iscs.push(isc.id);
   }
 
   saveState(stateFile, state, isInWorkDir ? realWorkDir : stateDir);

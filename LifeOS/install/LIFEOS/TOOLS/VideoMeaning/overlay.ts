@@ -7,7 +7,7 @@
  *    on-card text is the speaker's exact words; a cut-down line is that speaker's
  *    words with some removed, never reworded. Deterministic, no model.
  *  - Live demos: a stretch where the speaker is already showing the thing on
- *    screen is never covered (the Video election test: his own screen wins).
+ *    screen stays visible so viewers can follow the demonstration.
  *  - Map attribution: a speaker-labelled MeaningMap records who makes each claim,
  *    and the record is checked against the transcript before the map is accepted.
  *
@@ -34,8 +34,7 @@ export const BACKCHANNEL_MAX_WORDS = 3;
 /**
  * Each speaker's turns: consecutive blocks by the same speaker, merged, so a quote
  * may run across a paragraph break. A backchannel from someone else does not end
- * the turn, and its words stay out of the turn's text: "they are the ones, like,
- * [Yeah] guiding" is still one sentence of the person who said it.
+ * the turn. For example, in "The wheel [Mm-hm] turns freely," only the first speaker’s words belong to it.
  */
 export function speakerTurns(doc: SourceDoc): Turn[] {
   const out: Turn[] = [];

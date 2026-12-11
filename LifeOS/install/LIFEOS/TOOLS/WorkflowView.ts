@@ -16,11 +16,11 @@
  *
  * Run state comes only from the harness: a task-notification row decides (`completed` reads `finished`, any
  * other status reads as itself); with no row the run's completion record decides by the same rule; with
- * neither the run reads `running`. Nothing is guessed from idle time (2026-10-11: native /workflows owns stalls).
+ * neither the run reads `running`. Native /workflows detects stalled runs.
  */
 
-import { existsSync, closeSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, closeSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { getClaudeDir } from "./Paths";
 
 // ── types ───────────────────────────────────────────────────────────────────
@@ -296,6 +296,23 @@ function readJson(path: string): unknown { try { return JSON.parse(readFileSync(
 interface IsaRead { slug: string | null; ticked: Set<string>; total: number; texts: Map<string, string> }
 /** A criterion line: `- [x] ISC-4: text` or `- [ ] C1 text`. The id is any letters-then-number token (or an `ISC-` word). */
 const CRITERION_RE = /^\s*[-*+]\s+\[([ xX])\]\s+(ISC-[\w-]+|[A-Za-z]{1,8}-?\d[\w-]*)(?=[:\s]|$)[:\s]*(.*)$/gm;
+function resolveIsaPath(root: string, arg: string): string | null {
+  const inside = (base: string, candidate: string) => {
+    const rel = relative(base, candidate);
+    return rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
+  };
+  const path = resolve(root, arg);
+  if (!inside(root, path)) return null;
+  try {
+    const real = realpathSync(path);
+    if (inside(realpathSync(root), real)) return real;
+    const work = join(root, "LIFEOS", "MEMORY", "WORK");
+    // A standard installation can link MEMORY to its private data tree.
+    if (inside(work, path) && inside(realpathSync(work), real)) return real;
+  } catch { /* missing or unreadable */ }
+  return null;
+}
+
 function readIsa(path: string | null): IsaRead | null {
   if (!path) return null;
   let text = "";
@@ -417,8 +434,8 @@ export function readWorkflowView(opts: ReadOptions): Model {
 
     // ISA binding: only the launch args' `isa` path links a run to its ISA (F4).
     const argIsa = args ? str(args.isa) : null;
-    const argIsaPath = argIsa ? (argIsa.startsWith("/") ? argIsa : join(root, argIsa)) : null;
-    const argRead = argIsaPath ? readIsa(argIsaPath) : null;
+    const argIsaPath = argIsa ? resolve(root, argIsa) : null;
+    const argRead = argIsaPath ? readIsa(resolveIsaPath(root, argIsaPath)) : null;
     const argsLinked = !!argIsa && !!argRead;
     // A lane's `feature` is a Feature id (`F<n>`); any other string is dropped, so a lane id is never free text.
     const argLaneSpecs = argsLinked && args && Array.isArray(args.lanes)

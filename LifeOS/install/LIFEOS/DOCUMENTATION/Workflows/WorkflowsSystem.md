@@ -1,12 +1,11 @@
 ---
-version: 2.4.0
+version: 2.0.5.6
 ---
 
 # Workflows — deterministic work, defined once, run locally or in the cloud
 
 > Workflows is the one LifeOS system for work that follows known steps. A workflow is a typed graph of steps: each step is done by code, a model, a judgment-layer question, an agent, or a human, and data moves between steps only through declared, schema-checked mappings. The same definition format covers work that runs on this machine and work that runs on Cloudflare. Workflows also keeps the inventory of every piece of work LifeOS already runs, wherever it runs, and draws it on Pulse `/workflows`.
->
-> State of record: `LIFEOS/WORKFLOWS/ISA.md` (maintainer-side; not in the release). This doc replaces the earlier separate cloud-execution doc: that layer is now the Workflows engine and its cloud runtime.
+>This doc replaces the earlier separate cloud-execution doc: that layer is now the Workflows engine and its cloud runtime.
 
 ## Contents
 
@@ -52,9 +51,27 @@ Each step names its executor, and there are five:
 
 Over time steps should move toward code: a human step becomes a judgment, a model step becomes a rule. The executor mix shown on the Pulse page is how that drift is measured.
 
+## Width tiers
+
+Moved here from the Constitution on 2026-11-10, when routing became {{PRINCIPAL_NAME}}'s preference. How wide a run goes is sized by counting its separable parts: pieces of the run that do not wait on each other and can each be checked on their own.
+
+| Tier | Separable parts in this run | Shape |
+|---|---|---|
+| 1 | one | Inline, no Workflow; the part's check runs |
+| 2 | two, or a few small ones in one place | Inline, no Workflow; each part's check reruns |
+| 3 | three or four | A Workflow, one lane per part, each lane's check rerun by the script, one merged pass |
+| 4 | five or more, independent | Parallel lanes with per-lane deadlines and retries, each lane's check rerun by the script |
+| 5 | a large slice, or claims about real people or companies | Many lanes with deadlines, multi-lens adversarial verification, a completeness critic, resumable |
+
+- The tier comes from the work asked for, never from the size of what it touches, and is named in one line before the work starts.
+- Stakes raise the floor: output asserting facts about a real person or company is tier 5 however few its parts; deploys, secrets and auth keep the Sonnet floor (Preferences § Routing).
+- Saved scripts (`workflows/ResearchFanout.js`, `CriticPanel.js`, `Analyze.js`) take `tier` in their args and never hard-code it.
+- A skill run the principal asked for may run as a Workflow at tier 3 or above, as may `dw`, `uc`, the `p` levels and a time suffix; `y` alone never starts one, and no scheduled or self-initiated loop does.
+- Speed is part of quality: a fast single-synthesis job stays inline even when it touches many files, and code that already fans out stays code.
+
 ## Rigid moves, free work
 
-A workflow is an SOP made executable, and an SOP has two parts that want opposite things (principal directive, 2026-10-16). Workflows gives each part what it needs.
+A workflow is an SOP made executable, and an SOP has two parts that want opposite things. Workflows gives each part what it needs.
 
 - **The moves are rigid.** The stages work passes through, the moves allowed between them (rework back to an earlier stage included), what must be proven before work moves on, who must approve, and what may never happen. That is a state machine: the engine enforces it, and a move the definition does not allow is refused, never left to a model's judgment.
 - **The work is free.** Inside each stage, the work is stated as an ideal state with exit criteria, the way an ISA states done, never as a list of steps. The agent, model, person or code doing the stage reaches it its own way, so a smarter executor makes the stage better without anyone rewriting it.
@@ -67,9 +84,24 @@ Every line of an SOP sorts three ways:
 
 A line whose purpose is authority, accountability, an external commitment or irreversibility stays rigid however capable the executor; an auditor-mandated control is a move guard that cites its authority. Of BLE's four keep-classes, safety gates are move guards, output contracts are exit criteria, and tool contracts and verified gotchas are facts handed to the work, so the machine never absorbs what should stay free.
 
-The engine's moves are to be written to STATVS (F26 ISC-292), so a run's history rebuilds from the record and a changed SOP is replayed against recorded runs to show what it would have caught or blocked before it ships (`../Statvs/StatvsSystem.md` § A record, not a state machine). No workflow move reaches STATVS yet.
+### The DNA: every workflow is a state graph
 
-**What exists today and what does not.** The side-effect rule below, typed outputs and human steps are machine parts already. The format is still an acyclic graph whose steps finish when their output matches a schema, so it cannot yet express a rework loop or a stage's exit criteria. Both are the build in the Workflows ISA's F26.
+The split above is built into what a workflow is, so every definition is a state graph, and through GENERA a state engine, and is Bitter-Lesson sound by construction, not by audit. Four genes:
+
+1. **State first.** A workflow declares the typed state it carries. A workflow that tends something long-lived (a follow-up, a watch, or a release) names the GENERA kind it moves, and that kind's state map is its state engine: a move off the map is refused and recorded. Every run is itself a `run` RES, so even a one-node job is a state engine.
+2. **Nodes are outcomes.** A node declares what it reads, what it produces and when it is done (`done_when`, its exit criteria). Who does it (`by:` code, model, agent, judgment or a person) is a swappable detail, so a smarter executor reaches the same outcome without the graph changing.
+3. **Order is derived, never written.** A node runs once every field it reads exists. A node with an outbound, money or deploy effect waits for its approval automatically. Nobody writes the order, so nobody can write a method into it. Branches read state; a loop is a node whose `done_when` fails and reruns up to its `tries`, then parks for a person. A model's verdict can fail or park a node but never stands in for an approval.
+4. **The record is the state.** Every node finish, state change, refusal and approval is a Replay row, committed with the change it records. A run's state, its resume point after a crash, a pause for a person and a replay of a past run all come from folding those rows. State kept anywhere else is invisible to the engine, so a workflow keeps none.
+
+A one-action job stays one node that produces `{ok}`; simple work carries no extra weight.
+
+**Two clocks.** On the run clock a workflow follows its definition exactly, so runs are predictable, recorded and replayable; inside an AI node the work stays free. On the rewrite clock BLE changes the definition: when a model pin moves or a workflow's misses cross its threshold, each node is tried with a simpler executor, and adjacent nodes merged, against the same `done_when` on recorded runs through Assay, and what holds becomes a proposal that lands on the principal's yes. The graph makes runs measurable; BLE uses those measurements to strip what a smarter model no longer needs.
+
+**The claim is a number.** `workflow validate --dna` reports, per definition, whether it is a state graph and BLE: no hand-written order, every node with `produces` and `done_when`, no model call hidden in a command, every effect declared, no private state. "The whole system is state-graph compatible and BLE" is said only when that report reads zero.
+
+**Model checking the moves.** A state graph says which moves one run may make; the engine refuses an illegal one. Two legal moves colliding, such as the cloud clock and the Mac both starting the same occurrence, is checked by a model: the Workflows ISA carries a `## Model` of the occurrence claim, and Assay walks every ordering of it. Its first run found a race in `claimOccurrence` that no test had (ISC-338). Once the v3 runner exists, models of v3 definitions read their moves from the definition instead of restating them.
+
+**What exists today and what does not.** Typed outputs, `when:` branches, human steps, the side-effect rule and GENERA's `run`, `followup` and `release` kinds already exist. Format v3 (state, nodes, derived order, `moves:`, `done_when`, `tries`), the record-as-state engine, the v2-to-v3 compiler and the `--dna` report are the build in the Workflows ISA's F26 (the v3 parser and validator exist in `engine/format-v3.ts`, ISC-328, but `parseDefinitionText` still accepts only v1 and v2 and the runner does not run v3); v2 keeps running unchanged until each family's v3 runs match it.
 
 ## The parts at a glance
 
@@ -78,10 +110,10 @@ The engine's moves are to be written to STATVS (F26 ISC-292), so a run's history
 | Action | One unit of work with a JSON Schema input and output contract | System examples: `LIFEOS/WORKFLOWS/v1/Actions/`. Personal actions: `LIFEOS/USER/CUSTOMIZATIONS/WORKFLOWS/ACTIONS/` |
 | Definition | A `<name>.workflow.yaml` file in format v2 (or v1) | `LIFEOS/USER/WORKFLOWS/` |
 | Engine | Parser, validator, graph runner, schema checker | `LIFEOS/WORKFLOWS/engine/` on top of the v1 engine in `LIFEOS/WORKFLOWS/v1/Workflows/` |
-| CLI | `workflow` with 23 commands (§ The CLI) | `bun LIFEOS/WORKFLOWS/workflow.ts` |
+| CLI | `workflow` with 24 commands (§ The CLI) | `bun LIFEOS/WORKFLOWS/workflow.ts` |
 | Run ledger | One JSONL line per run, keyed so an occurrence runs once | `LIFEOS/MEMORY/STATE/workflows/runs.jsonl` |
 | Inventory | Every piece of work LifeOS runs, reconciled declared vs installed vs ran | `bun LIFEOS/WORKFLOWS/Workflows.ts`, Pulse `/workflows` |
-| Cloud fleet | Action, pipeline and flow Workers on Cloudflare | `LIFEOS/USER/CUSTOMIZATIONS/WORKFLOWS/` (private user tree; not in the release) |
+| Cloud fleet | Action, pipeline and flow Workers on Cloudflare | `LIFEOS/USER/CUSTOMIZATIONS/WORKFLOWS/` |
 
 ## Actions and their contracts
 
@@ -211,7 +243,9 @@ A definition is one YAML file, `LIFEOS/USER/WORKFLOWS/<name>.workflow.yaml`. The
 | `max_concurrent_runs` | no | Runs of this workflow allowed at once, 1 to 10. Default 1. |
 | `queue_size` | no | Runs allowed to wait for a slot, 0 to 10000. Default 0. |
 | `enabled` | no | `false` pauses the whole workflow. Absent means enabled. |
-| `alert` | no | `critical`, `high` or `normal` (default): the severity of the Vigil event a failed run raises. |
+| `paused` | no | `{since, until}`: when the pause began (ISO with offset) and what ends it: a condition, a YYYY-MM-DD date, or "by design: ...". Written by `workflow pause --until` (the Pulse page writes a default only when there is no note), kept by `Watch.ts sync`, removed by `resume`, and allowed only while `enabled` is `false`. |
+| `alert` | no | `critical`, `high` or `normal` (default). `critical` texts on the first failed run. `high` and `normal` send one failed run to the digest; a workflow that keeps failing texts once per streak, raised by the dispatcher's scheduling pass (and the cloud puller for cloud runs). A refused or dropped occurrence carries the level as written, so `high` texts it. |
+| `under_load` | no | `wait` (default) or `run`. While the Mac is over its limit (fifteen minutes of load at twice the core count, the kernel's memory pressure at warning or worse, or the memory compressor's segments at half their limit) the dispatcher starts no scheduled run of a `wait` workflow, a light one included: a run whose workflow skips missed runs is skipped after 15 minutes held, and one that catches up stays queued and starts when the Mac recovers, a second apart. `run` marks essential work, which is also exempt from the light limit. One-shot (`once`) occurrences, event runs, follow-on runs and runs started by hand are never held. Vigil gets one event an hour while runs wait. |
 | `budget_usd_month` | no | Monthly spend ceiling in US dollars. |
 | `secrets` | no | Secret names (never values) the workflow needs. A local workflow is invalid while one is absent from the local env. |
 | `evaluate` | no | `{criteria, lane, sample_rate, min_runs?}`: a sample of runs is scored against a criteria file. |
@@ -242,7 +276,7 @@ A definition is one YAML file, `LIFEOS/USER/WORKFLOWS/<name>.workflow.yaml`. The
 | `idempotent` | `true` marks a step safe to repeat. A step with `retries` and an `outbound`, `money` or `deploy` effect must declare it. |
 | `domains` | Knowledge domains this step reads. |
 | `resources` | What the step needs: `d1:<name>`, `queue:<name>`, `do:<class>`, `r2:<bucket>` or a secret name. A cloud-only resource fails validation on a `runs_on: local` workflow. |
-| `authority` | One host authority name, or a list, that stands in for a human ancestor. It counts only when the definition is parsed for a host that registers every name (the embedded runner). |
+| `authority` | One host authority name, or a list, that stands in for a human ancestor. It counts only when the definition is parsed for a host that registers every name (the embedded runner), or, on this machine, when every name is a `standing:` grant that covers the step (§ Standing approvals). |
 
 ### Fields by kind
 
@@ -385,6 +419,8 @@ Anything that reaches outside needs a human decision upstream. The validator enf
 
 The rule lives in the format, so the CLI, the page and any future authoring surface all get it from the same validator.
 
+**Standing approvals.** When the principal says yes once to a recurring effect ("publish the sample catalog each Friday"), the gated step names `authority: standing:<name>` instead of waiting on a `human` step, and the grant lives in `USER/CUSTOMIZATIONS/WORKFLOWS/standing-approvals.json`: its name, the workflows it covers, the effects it covers (`outbound` and `deploy` only, never `money`), `granted_by: principal`, his own words, the day granted and an expiry at most 366 days later (`engine/standing.ts`). A grant covers only a `runs_on: local` definition whose file sits in the definitions home (a same-named file elsewhere gets nothing), and is checked when a definition loads and again before every attempt of the step, so removing or letting it expire stops the next run even mid-way; a missing, malformed or expired grant covers nothing, and a step with a human approval upstream still waits for that human. Each run that uses one records it in the run's warnings ("ran on standing approval … without asking"). Only the principal gives a grant: an agent writes one only from his yes in the same conversation, quoting it. The cloud and embedded runners never read the file, so a standing name there fails as an unknown authority.
+
 A command step's `argv` is also checked against known send, deploy and payment shapes (`git push`, `gh release` or merge, a `deploy` script or subcommand, Cloudflare deploy and secret changes, package publish, `gmail.ts send`, Relay send, an HTTP write by `curl`, `dd-cli order`, and similar; `EFFECT_SIGNATURES` in `engine/format.ts`). A step that runs one must declare the matching effect, or validation fails with `undeclared-side-effect`. This is a lint, not an authorization: a program hidden behind a variable or a downloaded script is taken at its declared word.
 
 ## Triggers
@@ -403,7 +439,7 @@ A command step's `argv` is also checked against known send, deploy and payment s
 
 An `after:` link on `succeeded` is typed. The upstream workflow's `output` schema must fit this workflow's `input` schema, or validation fails naming both. A `failed` or `completed` link carries no typed output and is classed `runtime`.
 
-Triggers are parsed, validated, and reported by `workflow next`, which says when each time trigger would next fire. Every local time trigger is evaluated by one launchd job, `com.lifeos.workflows-dispatcher`, which runs `dispatcher.ts serve` under `KeepAlive`: each minute it fires every due `schedule`, `interval` and `once` occurrence with the catch-up, grace and once rules above, starts `after:` and `event` workflows with the upstream output as typed input, queues a trigger that arrives while its workflow is running, and keeps the runs it starts as its own children. No workflow has a launchd job of its own (ISA ISC-311). `bun LIFEOS/WORKFLOWS/engine/schedule-install.ts install <name>` checks that the workflow's schedule compiles on this host (every command resolves on the job's `PATH`; the calendar is read in the system zone behind `/etc/localtime`, never the installing shell's `TZ`), removes any leftover `com.lifeos.wf.<name>` job, and installs the dispatcher if it is missing or out of date. The dispatcher plist carries the install-root variables (`CLAUDE_CONFIG_DIR`, `LIFEOS_DIR`) of the process that installed it when they differ from the default root, so its runs find their own tree. `schedule-install.ts drift` lists any leftover per-workflow job, and `drift --fix` removes it. `dispatcher.ts fire <name>` evaluates one workflow's triggers by hand.
+Triggers are parsed, validated, and reported by `workflow next`, which says when each time trigger would next fire. Every local time trigger is evaluated by one launchd job, `com.lifeos.workflows-dispatcher`, which runs `dispatcher.ts serve` under `KeepAlive`: each minute it fires every due `schedule`, `interval` and `once` occurrence with the catch-up, grace and once rules above, except that a scheduled fire of a workflow on an alarming failure streak is held and skipped (the first probe run goes through 5 minutes after the last failure and each failed probe doubles the wait, up to six hours, or one hour for a watch; a success, a definition change or `workflow resume <name>` lifts the hold) (each recurring start is held after its due time by a fixed offset taken from the workflow's name, so workflows due the same minute start apart: an `interval`, or a cron that fires at least hourly, lands anywhere in the first 90% of its period, up to an hour, so hourly work spreads across the hour; a cron that fires less often keeps its author's clock time to within five minutes; a `once` start is never held; `engine/stagger.ts` holds the rule), starts `after:` and `event` workflows with the upstream output as typed input, queues a trigger that arrives while its workflow is running, keeps the runs it starts as its own children, and closes a run past its deadline whose runner is gone as `stopped` (a run whose runner is still alive is left for the running-work watch). No workflow has a launchd job of its own (ISA ISC-311). `bun LIFEOS/WORKFLOWS/engine/schedule-install.ts install <name>` checks that the workflow's schedule compiles on this host (every command resolves on the job's `PATH`; the calendar is read in the system zone behind `/etc/localtime`, never the installing shell's `TZ`), removes any leftover `com.lifeos.wf.<name>` job, and installs the dispatcher if it is missing or out of date. The dispatcher plist carries the install-root variables (`CLAUDE_CONFIG_DIR`, `LIFEOS_DIR`) of the process that installed it when they differ from the default root, except that a SubRouter slot home (one session's temporary config home) is replaced by the install its `LIFEOS` link leads to, or left out when that is the default root or the slot is gone, so its runs find their own tree. Off macOS the same one dispatcher is installed by the same commands through one platform switch (`schedulerFor`, ISA ISC-343): on Linux it is the systemd user service `com.lifeos.workflows-dispatcher.service` (`engine/dispatcher-systemd.ts`: `Restart=always` with `RestartSec=30`, so `serve`'s clean exit on an engine change brings it back, and `KillMode=process`, so a restart leaves its runs alone; logs under `$XDG_STATE_HOME/lifeos/logs`; the unit stops at logout unless linger is on, as Pulse does), and on Windows it is the Task Scheduler task `\LifeOS\com.lifeos.workflows-dispatcher` (`engine/dispatcher-wintask.ts`: started at logon under `conhost --headless`, its `host` command sets the environment, appends to `%LOCALAPPDATA%\lifeos\logs` and starts `serve` again 30 s after any exit). Neither platform ever gets a per-workflow job. `schedule-install.ts drift` lists any leftover per-workflow job, and `drift --fix` removes it. `dispatcher.ts fire <name>` evaluates one workflow's triggers by hand.
 
 ## Where a workflow runs: local and cloud
 
@@ -415,13 +451,13 @@ Workflows is execution infrastructure, so a reboot, a sleeping lid or a CPU spik
 |---|---|
 | Every schedule, interval and one-off time | Cloudflare (cron triggers); the Mac keeps no timers of its own |
 | Each run's state, checkpoints, retries and timeouts | Cloudflare (a durable Workflows instance per run) |
-| The record of every run, Mac steps included | Cloudflare (STATVS); the local ledger becomes a view |
+| The record of every run, Mac steps included | Cloudflare (Replay); the local ledger becomes a view |
 | Steps that need nothing from the Mac | Cloudflare |
 | Steps that need the Mac | The Mac's one long-lived worker, which leases them from a cloud queue |
 
 A step says what it needs from the Mac from a closed list of five needs, each written with the prefix `mac.`: `files`, `app:<name>`, `lan` (the home network), `subscription:<lane>` and `browser`. A step that names none runs on Cloudflare, so placement follows from the steps and is never chosen by habit. When the Mac is away or busy, its steps wait in the queue up to their `max_wait` and then fail with a Vigil event. Every step carries an idempotency key, so a step delivered twice does its effect once. State that only lives in Mac files moves to Cloudflare first, because a file location is not a reason to need the Mac.
 
-Until that lands, the description below is how the system runs today. The first move (ISA ISC-312) landed on 2026-10-24: every local time trigger is evaluated by the one dispatcher job, and the per-workflow `com.lifeos.wf.<name>` launchd jobs are gone. Those jobs caused the 2026-10-24 disk incident: 178 timers started a process about every 1.3 seconds, each start rewrote macOS's background-items store, and `dasd` answered each change by writing to a temporary database, about 5 GB a minute.
+One dispatcher evaluates every local time trigger (ISA ISC-312). Sharing the timer avoids repeated process startup and background-items updates from one launchd job per workflow.
 
 The second move, the cloud clock (ISA ISC-316, ISC-318, ISC-319), moves time off the Mac before any work moves:
 
@@ -430,9 +466,9 @@ The second move, the cloud clock (ISA ISC-316, ISC-318, ISC-319), moves time off
 - Each dispatcher pass sends the time triggers when they change, leases what is queued, and hands each run to the local queue through `submit`. A lease not closed in 5 minutes goes back to the queue, and one leased 5 times fails with a text.
 - When the Mac stops checking in for 10 minutes, the Worker texts the principal through Twilio, since Relay runs on the Mac. It texts again when the Mac is back.
 - When the cloud does not answer for 10 minutes, the dispatcher runs its own clock from the last answer and raises a high Vigil event. The ledger's occurrence keys stop the two clocks from running one recent occurrence twice.
-- The Mac decides which `once` triggers already ran, because the cloud cannot know what the Mac fired before it was connected and the ledger's duplicate check reads only its recent tail. A `once` the Mac has marked consumed is refused when the cloud offers it, and one the Mac runs is marked consumed as soon as it is submitted (2026-10-24: an Oct 21 reminder ran a second time on the first cloud tick).
+- The Mac decides which `once` triggers already ran, because the cloud cannot know what the Mac fired before it was connected and the ledger's duplicate check reads only its recent tail. A `once` the Mac has marked consumed is refused when the cloud offers it, and one the Mac runs is marked consumed as soon as it is submitted.
 
-`bun LIFEOS/WORKFLOWS/clock/deploy.ts build|deploy|secrets|connect <url>` builds and ships the Worker, sets its secrets (the bearer token lives in the login Keychain under `lifeos-workflows-clock`), and points the dispatcher at it through `USER/CONFIG/workflows-clock.json`. Until that file exists, the dispatcher keeps its own clock. The Worker went live and this Mac connected on 2026-10-24, so this Mac's time triggers now come from the cloud and the local clock is the fallback.
+`bun LIFEOS/WORKFLOWS/clock/deploy.ts build|deploy|secrets|connect <url>` builds and ships the Worker, sets its secrets (the bearer token lives in the login Keychain under `lifeos-workflows-clock`), and points the dispatcher at it through `USER/CONFIG/workflows-clock.json` (written by `connect`; not shipped). Until that file exists, the dispatcher keeps its own clock. Once connected, the installation receives time triggers from the cloud and uses the local clock as a fallback.
 
 ### Today
 
@@ -469,10 +505,10 @@ How the fleet runs today:
 - **Shared modules** in the fleet's `Shared/` directory give every Worker the same auth check, action-Worker factory (request parsing, auth, errors, a stable `{success, action, output}` envelope), and model provider clients.
 - **Queues** split a large job into a producer flow (cron: poll sources, dedupe, `sendBatch` at most 100 messages) and a consumer flow (queue handler: process one batch, `ack` or `retry` per message). Each side gets its own subrequest budget. Dedupe happens on both sides.
 - **Loop gate** is a pattern for flows that need a result to pass a bar: the flow re-calls its pipeline until an exit condition on the output holds, always with a `maxIterations` cap. Pipelines never loop themselves.
-- **Shared resources**: D1 databases, KV namespaces, R2 buckets and queues are bound into Workers by binding name. Several are shared with production applications outside the fleet, so they are treated as other systems' contracts.
+- **Shared resources**: D1 databases, KV namespaces, R2 buckets and queues are bound into Workers by binding name. Treat a binding shared with another application as an interface contract.
 - **Cost**: frequent crons multiply model calls. A five-minute flow with 30 items a run is about 8,640 model calls a day. Longer intervals, dedupe, quality filtering and cheaper lanes are the levers.
 
-The typed engine has a cloud adapter already. `cloudActionRegistry()` maps each step's `uses` to a service binding with optional schemas, and `createWorkflowWorker()` wraps a parsed definition in a Worker with an authenticated `POST /run` (`{input}` for manual work, `{event, input}` for events) and a scheduled handler that, run every minute by the Worker's own cron, fires only on the minutes the definition's cron matches in its timezone. `bun Workflows/verify-cloud.ts <workerd>` in `LIFEOS/WORKFLOWS/v1/` bundles it and runs a synthetic service-binding and timezone probe inside Cloudflare's runtime with the network disabled. One production pipeline already runs a typed v1 definition inside its Worker, from a bundled copy of the engine in the fleet's `Shared/WorkflowRuntime/`.
+The typed engine has a cloud adapter already. `cloudActionRegistry()` maps each step's `uses` to a service binding with optional schemas, and `createWorkflowWorker()` wraps a parsed definition in a Worker with an authenticated `POST /run` (`{input}` for manual work, `{event, input}` for events) and a scheduled handler that, run every minute by the Worker's own cron, fires only on the minutes the definition's cron matches in its timezone. `bun Workflows/verify-cloud.ts <workerd>` in `LIFEOS/WORKFLOWS/v1/` bundles it and runs a synthetic service-binding and timezone probe inside Cloudflare's runtime with the network disabled.
 
 For `runs_on: cloud` the pieces are built: a runner Worker per workflow from the current engine source (`cloud/build.ts`, deployed only through `workflow deploy`), secret-name checks at save time, resource declarations (`resources:` on a step) that make validation refuse `runs_on: local` for a workflow whose steps or actions need a cloud-only resource, and the ledger path: a Workflows cloud runner is built per scheduled workflow, and the `pull-cloud-runs` workflow pulls cloud run records into the local ledger every 15 minutes. A cloud runner runs `action` steps only.
 
@@ -510,30 +546,31 @@ Legacy pipelines still run through `bun lib/pipeline-runner.ts run <P_NAME>` in 
 | `graph <name\|path>` | Steps with executors, and every connection with its class | no |
 | `next <name\|path> [--at ISO]` | When each time trigger would next fire | no |
 | `run <name\|path> [--input JSON] [--dry-run] [--occurrence KEY] [--trigger KIND]` | Run locally; one ledger line per run; a repeated occurrence key is refused; `--trigger` records what started it (the dispatcher passes it); refused while the fleet is paused | yes |
-| `pause (<name> \| --all)` | Set `enabled: false` so the dispatcher stops starting it; `--all` is the global pause: nothing new starts until `resume --all` | no |
-| `resume (<name> \| --all)` | Set `enabled: true` so the dispatcher starts it on schedule again; `--all` lifts the global pause | no |
+| `pause (<name> \| --all) --until "<what ends the pause>"` | Set `enabled: false` so the dispatcher stops starting it, with a `paused: {since, until}` note of what ends the pause. `--until` is required: a condition (a ruling, a fix) is named in every session's open loops from the moment of the pause until it is resumed; a leading YYYY-MM-DD is quiet until that day in the principal's zone; a leading "by design" is a workflow shipped off and is never listed. A re-pause keeps the first `since`. `--all` is the global pause: nothing new starts until `resume --all`, and each session's start names it and its `until` | no |
+| `resume (<name> \| --all)` | Set `enabled: true` and remove the pause note so the dispatcher starts it on schedule again; `--all` lifts the global pause | no |
 | `link <upstream> <downstream> [--status S]` | Add an `after:` trigger to the downstream; refuses a type mismatch and names both schemas | no |
-| `schedule <name> [--cron EXPR --tz TZ] [--every N] [--at ISO] [--in DURATION] [--remove TRIGGER]` | Add, replace or remove a time trigger; writes triggers only, and nothing when the result is invalid | no |
+| `schedule <name> [--cron EXPR --tz TZ [--crowd-ok REASON]] [--every N] [--at ISO] [--in DURATION] [--remove TRIGGER]` | Add, replace or remove a time trigger; writes triggers only, and nothing when the result is invalid. A local `--cron` time with another local start within 5 minutes is refused with the neighbors and the nearest quiet minutes; `--crowd-ok` keeps it with a reason | no |
 | `set <name> runs_on <local\|cloud>` | Move between local and cloud; refuses when a cloud-only resource or trigger forbids the target | no |
 | `rename <old> <new>` | Rename the file and `name`, and repoint every `after:` trigger and `workflow` step that named it | no |
 | `runs [<name>] [--active] [--status S] [--since T] [--limit N]` | Ledger runs filtered by `--status` and `--since`; with `--active`, in-flight runs and queued occurrences | no |
 | `stop <run-id>` | Stop an in-flight local run: ledger status `stopped`, unfinished steps `skipped` | no |
 | `test <name>` | Run against the sidecar `<name>.fixtures.yaml`; outbound, money, deploy, model, agent and human steps are stubbed; exit 0 only when every fixture matches | yes |
 | `emit <event> [--input JSON]` | Record a named event file for the dispatcher to hand to every enabled workflow with a matching `event:` trigger | no |
-| `deploy <name> [--confirm <name>] [--allow-dirty <reason>] [--waive-blockers <reason>]` | Deploy a cloud workflow's runner through the gated script `cloud/deploy.ts` and nothing else: read-only preflight first (action Workers, state namespace, secret names), refused on any failure before a build or an upload; then build, then the fleet's sanctioned deploy path. Needs `--confirm <name>` and env `WORKFLOWS_DEPLOY_APPROVED=<name>`. `--allow-dirty <reason>` (uncommitted files only) and `--waive-blockers <reason>` (model blockers or a reviewer outage) pass the matching code-review waiver to the Cloudflare deploy helper, which records it; an empty reason is refused before any build, and `--accept` is retired | no |
+| `deploy <name> [--confirm <name>] [--allow-dirty <reason>] [--waive-blockers <reason>] [--appeal <why>]` | Deploy a cloud workflow's runner through the gated script `cloud/deploy.ts` and nothing else: read-only preflight first (action Workers, state namespace, secret names), refused on any failure before a build or an upload; then build, then the fleet's sanctioned deploy path. Needs `--confirm <name>` and env `WORKFLOWS_DEPLOY_APPROVED=<name>`. `--allow-dirty <reason>` (uncommitted files only) and `--waive-blockers <reason>` (model blockers or a reviewer outage) pass the matching code-review waiver to the Cloudflare deploy helper, which records it; an empty reason is refused before any build, and `--accept` is retired. `--appeal <why>`, under a live ship approval, sends a blocked review's findings and this rebuttal to a lab that wrote neither | no |
 | `show <name>` | Print the definition's text and content hash; an editor passes the hash back as `--base-hash` so a stale copy is refused | no |
 | `step <add\|set\|remove\|connect\|disconnect> <name> <id\|from> [<to>] [--kind K] [--fields JSON] [--needs a,b] [--base-hash H]` | Edit steps: add one (`--kind`, `--fields JSON`, `--needs a,b`), set or clear fields, remove one nothing depends on, or make one step run after another; validates first, refuses cycles and stale copies; the Canvas tab's editor calls the same functions | no |
 | `put <name> --file PATH\|- [--base-hash H]` | Replace the whole text after validating it; the name cannot change; rechecks its schedule when triggers or `enabled` changed | no |
 | `remove <name> [--base-hash H]` | Delete a definition only when no other definition names it in an `after:` trigger or a workflow step; removes any leftover per-workflow launchd job first; the page's Undo of New calls the same function | no |
 | `contracts [<name>]` | List each action the v2 definitions use with its input and output contract specificity; exit 1 when any contract is no narrower than `{type: object}` | no |
+| `spread [<name>]` | Where the week's local starts fall by minute of day: the busiest minutes and their workflows, or for one workflow each start with another local start within 5 minutes and the quietest minutes near it. `validate` warns `schedule-crowded` on the same check | no |
 
 `run --dry-run` validates the definition and the input and prints the plan. It starts nothing and writes nothing.
 
 Every command that changes a definition (`new`, `pause`, `resume`, `link`, `schedule`, `set`, `rename`) goes through `engine/definitions.ts`, the one writer. It edits the parsed YAML so comments survive, validates the result, and writes only a valid one, through a temp file and a rename, after resolving symlinks against the definitions home. The Pulse page calls the same module. `check`: `bun LIFEOS/WORKFLOWS/engine/doc-cli-check.ts` fails when the table above and `help --json` differ.
 
-Saving a `runs_on: cloud` definition (`set <name> runs_on cloud`, `new`, or any edit) checks the runner's secret names when Cloudflare credentials are present and refuses on a missing name; with no credentials the save goes through and records "unverified: no Cloudflare credentials" as a warning. Names only, never values. `rename` also appends `{from, to, at}` to `renames.jsonl` beside the ledger, so the inventory shows the old runs under the new name while the ledger itself stays append-only. On a first `deploy` the secrets cannot exist before the runner does, so they are reported as pending, not refused. On an install with Vigil (NOT in the public release payload), `bun LIFEOS/VIGIL/Vigil.ts heartbeat --json` lists every heartbeat, including `workflows-dispatcher` with its last beat and a stale flag (older than five minutes).
+Saving a `runs_on: cloud` definition (`set <name> runs_on cloud`, `new`, or any edit) checks the runner's secret names when Cloudflare credentials are present and refuses on a missing name; with no credentials the save goes through and records "unverified: no Cloudflare credentials" as a warning. Names only, never values. `rename` also appends `{from, to, at}` to `renames.jsonl` beside the ledger, so the inventory shows the old runs under the new name while the ledger itself stays append-only. On a first `deploy` the secrets cannot exist before the runner does, so they are reported as pending, not refused.
 
-`new --template` takes one of `scheduled`, `event`, `after-chain` (needs `--after <upstream>`), `human-approval` or `model-typed`; each validates as written. `test` reads fixtures from `<name>.fixtures.yaml` beside the definition (a `fixtures:` list of `name`, `input`, `steps` stub values by step id, and an `expect` block with `status`, `output`, `steps`, `error_contains`) and runs against a throwaway ledger. `emit` writes `events/<time>-<id>.event.json` beside the ledger; the dispatcher consumes it.
+`new --template` takes one of `scheduled`, `event`, `after-chain` (needs `--after <upstream>`), `human-approval` or `model-typed`; each validates as written. `test` reads fixtures from `<name>.fixtures.yaml` beside the definition (a `fixtures:` list of `name`, `input`, `steps` stub values by step id, and an `expect` block with `status`, `output`, `steps`, `error_contains`) and runs against a throwaway ledger. `emit` writes `<id>.json` into the dispatcher's own `events/` folder (`dispatcher/events/` beside the ledger, one writer in `engine/events.ts`); the dispatcher consumes it and moves it to `done/`.
 
 | Environment variable | Overrides |
 |---|---|
@@ -582,7 +619,7 @@ LifeOS runs work in many places: launchd services, scheduled agent jobs, Pulse c
 
 Every piece of work becomes one record (`LIFEOS/WORKFLOWS/types.ts`):
 
-- **Where it lives**: its runtime (`launchd`, `agent-job`, `pulse-cron`, `cloud`, `project-cron`, `skill`, or `workflow` for a typed definition) and the file that defines it. Every Worker in the cloud fleet (action, pipeline, flow or app) is its own `cloud` record, whatever starts it.
+- **Where it lives**: its runtime (`launchd`, `systemd` on Linux, `agent-job`, `pulse-cron`, `cloud`, `project-cron`, `skill`, or `workflow` for a typed definition) and the file that defines it. Every Worker in the cloud fleet (action, pipeline, flow or app) is its own `cloud` record, whatever starts it.
 - **What starts it**: a schedule, a daemon, or on demand, with the expected gap between runs.
 - **Whether it is really there**: declared, installed (loaded, on disk, absent, deployed), and the evidence of its last run. For typed workflows the evidence comes from the run ledger: last run, status and count.
 - **What it is linked to**: an `after:` link appears in both workflows' `linked` lists.
@@ -633,7 +670,7 @@ The Canvas tab draws `after:` links and sub-workflow steps as edges between work
 
 ## Deploying cloud Workers
 
-Cloud Workers deploy only through the fleet's gated deploy script, never a bare `cf deploy`. That script, `deploy.sh`, lives in your own `USER/CUSTOMIZATIONS/WORKFLOWS/` tree and is not in the public release payload; a public install deploys a cloud workflow with `workflow deploy <name>` (`LIFEOS/WORKFLOWS/cloud/deploy.ts`). The script runs a preflight first (typecheck, the full test suite, and a prompt-integrity check) and refuses to deploy when any of them fails. A deploy of a production Worker is a change to production, so it happens only with the principal's explicit go-ahead.
+Cloud Workers deploy only through the fleet's gated deploy script, never a bare `cf deploy`. A public install deploys a cloud workflow with `workflow deploy <name>` (`LIFEOS/WORKFLOWS/cloud/deploy.ts`). The script runs a preflight first (typecheck, the full test suite, and a prompt-integrity check) and refuses to deploy when any of them fails. A deploy of a production Worker is a change to production, so it happens only with the principal's explicit go-ahead.
 
 ```bash
 cd ~/.claude/LIFEOS/USER/CUSTOMIZATIONS/WORKFLOWS
@@ -677,9 +714,7 @@ The argument is the directory name under `Workers/` (`_A_YOUR_ACTION`), not the 
 
 ## Moving the existing cloud fleet in
 
-The move finished on 2026-09-30. Every flow and pipeline has a definition in `LIFEOS/USER/WORKFLOWS/`, and the section below records the method it followed.
-
-The fleet predates the typed format, and it runs production work that other applications depend on, including a shared application database, shared KV namespaces, and a content pipeline that feeds a live site every few minutes. Moving it into Workflows follows the existing-system upgrade rule: inventory first, keep the working path until the replacement is proven, and cut over one flow at a time. The full plan is the maintainer's migration ISA (maintainer-side; not in the release). Its method:
+Store the typed definitions in `LIFEOS/USER/WORKFLOWS/`. Inventory existing dependencies, prove the replacement before switching, and cut over one workflow at a time.
 
 1. **Map every dependency.** Every resource the fleet touches is listed with each consumer, how it is used, and what would break it (a rename, an interface change, a move, a schema change). The live Cloudflare account is reconciled against source, so a Worker deployed without source, or source never deployed, is named and decided before anything moves.
 2. **Wrap before rewrite.** A flow's orchestration moves first: it becomes a Workflows definition whose steps call the same deployed action Workers through service bindings. The work each step does stays byte-identical; only scheduling and wiring change. Action code changes later, one action at a time, and only additively.
@@ -689,14 +724,14 @@ The fleet predates the typed format, and it runs production work that other appl
 6. **Prove parity with numbers.** A parity tool diffs a shadow window against production per item and per rate distribution and prints pass or fail against a stated threshold. A green health check is not parity.
 7. **Rehearse the rollback.** Each flow's rollback is one command that re-enables the old Worker's cron and disables the new runner's, rehearsed once in shadow before the cutover.
 8. **Keep contracts additive.** Typing a shared action must not break a caller that has not migrated, so shared contracts add fields and never require new ones, and they are tested against replays of real inputs before any enforcement.
-9. **Cut over in waves, lowest blast radius first.** Dead code and stateless leaves, then personal flows, then pipelines, then signal fetchers, then the monitoring and security planes (dual-run so heartbeats never gap), then flows that hold a single-owner credential (exactly one refresh owner at every instant), and the production content pipeline last. Each cutover needs a baseline, a shadow parity pass, a rehearsed rollback, the principal's go-ahead, and 24 hours inside threshold with every consumer probe green.
+9. **Cut over in waves, lowest blast radius first.** Start with stateless workflows. Dual-run monitoring through cutover to preserve coverage, keep exactly one owner for credential refresh, and migrate the workflows with the most dependents last.
 10. **Rename last.** Names are bound in configs, extensions, CLIs, hooks and docs. Nothing with a live binding or an external client is renamed until every consumer has been updated and re-probed.
 
 Workers that are applications rather than workflows (a website, a webhook receiver, a data-ingest endpoint) stay Workers. They are registered in the inventory as app endpoints with their consumers and are not migrated.
 
 ## Names that keep the old name
 
-The fleet's old name, Arbol, was renamed out of the current system on 2026-09-30. An install that ran the old fleet renames its Workers in place on Cloudflare to the `wf` prefix, keeping ids, bindings and secrets. The fleet source lives in `LIFEOS/USER/CUSTOMIZATIONS/WORKFLOWS/`, and the old directory name survives only as a symlink to it until every consumer is repointed. The old-to-new name map prints with `bun ~/.config/LIFEOS/USER/Workflows/migration/name-map.ts` (maintainer-side; not in the public release).
+Installations upgrading from Arbol can rename their Workers to the `wf` prefix while keeping the existing IDs, bindings and credentials. Store any custom source under `LIFEOS/USER/CUSTOMIZATIONS/WORKFLOWS/`.
 
 Everything local carries the new name. A few identifiers keep the old one because an external system binds them or an old record stores them.
 
@@ -714,7 +749,7 @@ The fleet CLI's registration file (name to Worker, local or cloud mode) is `~/.c
 
 - **Services.ts** stays the launchd registry for the legacy services until each one moves into a definition (§ The inventory and the Pulse pages: nothing runs outside Workflows). Workflows reads it; local schedules need no plist of their own, since the one `com.lifeos.workflows-dispatcher` job evaluates them and `engine/schedule-install.ts` only checks the schedule and installs that job.
 - **`/assistant`'s scheduled view** shares the inventory's parsers, so the two cannot disagree.
-- **The ideal state.** Workflows are the hands of the life climb (`../LifeOs/HillClimbing.md` § 13): the recurring work and measurement that move a TELOS target run here, and Vigil watches them. A definition names the target it moves with a root `serves: IS-0007` (one id or a list), which the ideal-state pursuit graph reads.
+- **The ideal state.** Workflows run the recurring work and measurements that advance TELOS targets (`../LifeOs/HillClimbing.md` § 13), and Vigil watches them. The ideal-state pursuit graph reads the root `serves` field, which accepts one target ID or a list. For example, `serves: IS-1000` points to an invented target.
 - **Vigil** stays the alerting layer. Workflows is where it can read expected cadences, and the run ledger is a source it can read.
 - **Assay's judgment layer** is the `judgment` executor. Steps moving from model to judgment to code show up in the executor mix.
 - **Bunker** is the harness every shipped app runs in; the fleet's security scanner is its Security plane.
@@ -729,17 +764,17 @@ The fleet CLI's registration file (name to Worker, local or cloud mode) is `~/.c
 | Inventory of every runtime, reconciliation, `/ic` gate, Pulse `/workflows` | Built |
 | Format v2: fields, step kinds, triggers, connection classes, `after:` typing, side-effect rule | Built |
 | v1 compatibility (every repo v1 definition gets the same verdict) | Built |
-| CLI: all 23 commands in § The CLI | Built |
+| CLI: all 24 commands in § The CLI | Built |
 | Local runner for all seven step kinds; run ledger with occurrence dedupe | Built |
 | Typed definitions in the inventory, with ledger evidence and `after:` links | Built |
 | Resource declarations gating `runs_on` (`resources:`, cloud-only-resource validation) | Built |
 | Local scheduling by one launchd job, `com.lifeos.workflows-dispatcher` (`engine/dispatcher.ts serve`, `engine/schedule-install.ts` checks a schedule and installs that job; no per-workflow plist, ISC-311/312); `after:`/`event` dispatch (`engine/dispatcher.ts`); `timezone: principal` schedules | Built |
-| Cloud clock: `wf-clock` Worker holds the time triggers and a run queue, the dispatcher leases runs from it and falls back to its own clock when the cloud is silent for 10 minutes (`clock/`, `engine/clock.ts`, `engine/cloud-clock.ts`; ISC-316, 318, 319) | Built and live 2026-10-24 |
-| Cloudflare as control plane with the Mac as one leased worker (ISA F27: durable run state, STATVS as the record, `mac.*` step needs) | Next: § Direction |
+| Cloud clock: `wf-clock` Worker holds the time triggers and a run queue, the dispatcher leases runs from it and falls back to its own clock when the cloud is silent for 10 minutes (`clock/`, `engine/clock.ts`, `engine/cloud-clock.ts`; ISC-316, 318, 319) | Built |
+| Cloudflare as control plane with the Mac as one leased worker (ISA F27: durable run state, Replay as the record, `mac.*` step needs) | Next: § Direction |
 | Queued triggers (`engine/queue.ts`); one catch-up (`engine/schedule.ts`) | Built |
 | `human` step execution (`engine/human.ts`, `human-queue.ts`, `human-notify.ts`) | Built |
 | `model`, `agent`, `judgment` and `workflow` step execution (`engine/steps/`, `engine/runner.ts`) | Built |
 | Canvas: edges, connection colours, scheduled tab, activity payloads, linking through the validator | Built (Pulse `/workflows` Canvas, Scheduled and Activity tabs) |
 | Cloud runner built from engine source; secret checks; cloud runs into the ledger | Built: runners named `wf-<workflow-id>`, cloud runs pulled into the ledger every 15 minutes |
-| Fleet migration, flow by flow, content pipeline last | Cut over 2026-09-30: every flow and pipeline has a Workflows definition and scheduled jobs run on cloud runners. |
-| One name: the fleet's Worker names and paths renamed | Done 2026-09-30; the identifiers in § Names that keep the old name remain |
+| Migration of existing scheduled workloads | Move each definition and verify its configured runner before cutover |
+| One name: the fleet's Worker names and paths renamed | Supported, with the compatibility identifiers listed in § Names that keep the old name |

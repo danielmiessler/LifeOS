@@ -7,7 +7,7 @@
  *
  * It only reads, and each source is read through the code that already owns it; there is no store of its own:
  *
- *   Text task         the STATVS `relay` stream (bridge/record.ts): a principal `text_in` with no `outcome` yet
+ *   Text task         the Replay `relay` stream (bridge/record.ts): a principal `text_in` with no `outcome` yet
  *   Workflow runs     the run ledger's claim markers (WORKFLOWS/engine/ledger.ts readClaims)
  *   Watches           the watch kit's list (WATCHES/lib/bytext.ts listWatches), last run from the run ledger
  *   Follow-ups        the followup-* workflow definitions and their checkOn, as HeadsUp's followup gate reads them
@@ -32,8 +32,8 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
-import { credentialRefusal, scan, urlRefusal } from "../../STATVS/index.ts";
-import { recordRows, type RecordRead, type RecordRow } from "../../STATVS/lib/cloudRead.ts";
+import { credentialRefusal, scan, urlRefusal } from "../../REPLAY/index.ts";
+import { recordRows, type RecordRead, type RecordRow } from "../../REPLAY/lib/cloudRead.ts";
 import { principalTimezone } from "../../TOOLS/lib/Timezone.ts";
 import { readClaims, readLedger, type Claim, type LedgerRecord } from "../../WORKFLOWS/engine/ledger.ts";
 import { artifactsRoot, ledgerPath } from "../../WORKFLOWS/engine/paths.ts";
@@ -76,7 +76,8 @@ export const SECTION_ORDER: readonly { key: SectionKey; title: string }[] = [
 
 // ── Scrubbing ─────────────────────────────────────────────────────────────────
 
-const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+// Unicode letters and digits, so an address like josé@example.com is masked whole (public issue #2866, @drpaulobernardy).
+const EMAIL = /[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+\.\p{L}{2,}/gu;
 const PHONE = /(?<![\w-])\+?(?:1[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}(?![\w-])/g;
 /** An international number: a plus, a country code, then digit groups joined by spaces, dots, dashes or brackets. */
 const INTL_PHONE = /(?<![\w-])\+\d[\d\s().-]{7,}\d/g;
@@ -134,8 +135,8 @@ export function replyProof(text: string): string | null {
 // ── Sources ───────────────────────────────────────────────────────────────────
 
 export interface LiveOptions {
-  /** STATVS directory; default the live record (or STATVS_DIR). */
-  statvsDir?: string;
+  /** Replay directory; default the live record (or STATVS_DIR). */
+  replayDir?: string;
   /** The relay rows, already read: the CLI reads them from the cloud first (relayRows), since a source reads synchronously. */
   relay?: RecordRead;
   /** Run ledger file; default WORKFLOWS ledgerPath() (or LIFEOS_WORKFLOWS_LEDGER). */
@@ -150,11 +151,11 @@ const dataOf = (r: RecordRow): Record<string, unknown> => (r.data && typeof r.da
 /** Text turns from the relay stream: running ones, and principal turns that ended in the window. */
 export function textTurnsSource(opts: LiveOptions = {}): Source {
   return {
-    name: "text turns (STATVS relay)",
+    name: "text turns (Replay relay)",
     fills: ["text", "finished"],
     read: (ctx) => {
       const from = new Date(ctx.now.getTime() - TEXT_RUNNING_WINDOW_MS).toISOString().slice(0, 10);
-      const res = opts.relay ?? { rows: scan({ streams: ["relay"], classes: ["personal"], fromDate: from, ...(opts.statvsDir ? { dir: opts.statvsDir } : {}) }).rows, problems: [], from: "local" as const };
+      const res = opts.relay ?? { rows: scan({ streams: ["relay"], classes: ["personal"], fromDate: from, ...(opts.replayDir ? { dir: opts.replayDir } : {}) }).rows, problems: [], from: "local" as const };
       const rows = res.rows.filter((r) => r.stream === "relay");
       const ins = new Map<string, RecordRow>(), outcomes = new Map<string, RecordRow>(), outs = new Map<string, string[]>();
       for (const r of rows) {
@@ -191,7 +192,7 @@ export function textTurnsSource(opts: LiveOptions = {}): Source {
   };
 }
 
-/** The relay rows the text turns source folds, from the cloud record plus this machine's unshipped rows (STATVS migration ISA ISC-179). */
+/** The relay rows the text turns source folds, from the cloud record plus this machine's unshipped rows (Replay migration ISA ISC-179). */
 export const relayRows = (now = new Date()): Promise<RecordRead> =>
   recordRows({ streams: ["relay"], classes: ["personal"], fromDate: new Date(now.getTime() - TEXT_RUNNING_WINDOW_MS).toISOString().slice(0, 10) });
 
@@ -283,6 +284,8 @@ function listWatchesSync(): WatchRowLike[] {
 }
 /** Loads the watch kit's list function (it is ESM-only from here, so the CLI loads it before reading). */
 export async function loadWatchKit(): Promise<void> {
+  // The watch kit is private: on a public install the watches source reports it missing instead of failing the import.
+  if (!existsSync(join(import.meta.dir, "../../WATCHES/lib/bytext.ts"))) throw new Error("watch kit not installed");
   watchModule = (await import("../../WATCHES/lib/bytext.ts")) as unknown as { listWatches: () => WatchRowLike[] };
 }
 
@@ -363,7 +366,7 @@ export function liveSources(opts: LiveOptions = {}): Source[] {
 // ── Assembly ──────────────────────────────────────────────────────────────────
 
 /**
- * A pointer is judged the way STATVS judges a stored path (credentialRefusal with slugs): a uuid or slug segment in a
+ * A pointer is judged the way Replay judges a stored path (credentialRefusal with slugs): a uuid or slug segment in a
  * path is fine, a token is not. It stays outside maskLine, whose code mask would corrupt a run id or commit.
  */
 export function safeProof(p: string | null | undefined): string {
@@ -373,7 +376,7 @@ export function safeProof(p: string | null | undefined): string {
 }
 
 /**
- * True when a link carries a share token: STATVS's own url check (a 32+ character path segment that is not
+ * True when a link carries a share token: Replay's own url check (a 32+ character path segment that is not
  * slug-shaped), or a shorter high-entropy run in the path or a query value. A readable slug (`42-fix-login-page`) or a
  * run id (uuid groups of 12 or fewer) passes; a 16+ character run mixing letters and digits, or a 20+ character run
  * that flips from lower to upper case three times, is a token.

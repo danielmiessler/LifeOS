@@ -1,6 +1,6 @@
 ---
 provenance: template
-version: 1.0.0
+version: 1.0.0.0
 ---
 
 # WORKFLOWS/Shared — code shared across your Workers

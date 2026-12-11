@@ -140,7 +140,7 @@ export const WORKFLOW_EXAMPLE = 'wf_8c2d41 Development Modify T4: 9 of 11 lanes 
 export const WORKFLOW_FENCE_TEXT = [
   'This terminal also draws a compact workflow card. When a final answer reports on a workflow run launched in this session, put a fenced code block whose info string is `workflow` holding one line: the run id (`wf_…`, exactly as the Workflow tool result gave it), a space, then a plain summary of where the run stands. The terminal swaps the block for a short coloured card (the run, its agent counts and ISA progress, any lane that needs attention, and one count of the rest) drawn from the run\'s own data. The stored text stays the one plain line, which is what text, iMessage and voice channels read.',
   '',
-  '- The card opens the answer: directly under the `◆` line, above the 🎯 line, so where the run stands is the first thing read (principal, 2026-10-11).',
+  '- The card opens the answer: directly under the `◆` line, above the first line, so where the run stands is the first thing read.',
   '- One line per block and one block per run you report on; never type the tree yourself.',
   '- Final answers only: an interim note between tool calls carries no card, and no answer lists lanes or agents the card already shows.',
   '- Use only a run id a tool gave you; an unknown or mistyped id shows the line as plain code.',

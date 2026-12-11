@@ -18,7 +18,9 @@ import { workflowsConfigPath } from "../../../LIFEOS/TOOLS/WorkflowsConfig";
 import { watchFile, watchYoutube } from "../../../LIFEOS/TOOLS/GeminiWatch";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant";
 import { claudeDirFor } from "../../../LIFEOS/TOOLS/Paths";
-import { writeEvent } from "../../../LIFEOS/STATVS/index.ts";
+import { writeEvent } from "../../../LIFEOS/REPLAY/index.ts";
+import { checkThreads } from "../../../LIFEOS/TOOLS/CpuBudget.ts";
+import { CROSS_VENDOR } from "../../../LIFEOS/TOOLS/models";
 
 const HOME = (process.env.HOME ?? process.env.USERPROFILE ?? os.homedir());  // USERPROFILE covers Windows hosts with no HOME
 const WORKFLOWS_CONFIG_PATH = workflowsConfigPath(HOME);
@@ -35,6 +37,11 @@ export function parseHarvestApiBase(configText: string): string | undefined {
   const m = configText.match(/^[ \t]*harvest_api_base:[ \t]*([^\s]*)/im);
   const value = m?.[1];
   if (!value || !/^https?:\/\/\S+$/i.test(value)) return undefined;
+  // public issue #2902, @drpaulobernardy: the shipped placeholder (example.com/.org/.net and any subdomain) is unset
+  try {
+    const host = new URL(value).hostname.toLowerCase().replace(/\.$/, "");
+    if (/(^|\.)example\.(com|org|net)$/.test(host)) return undefined;
+  } catch { return undefined; }
   return value.replace(/\/+$/, "");
 }
 function resolveHarvestApiBase(): string {
@@ -51,7 +58,15 @@ function resolveHarvestApiBase(): string {
 // main() resolves it before anything else, so a CLI run still stops at start-up.
 let harvestApiBaseCache: string | undefined;
 export function harvestApiBase(): string {
-  harvestApiBaseCache ??= resolveHarvestApiBase();
+  if (harvestApiBaseCache === undefined) {
+    const base = resolveHarvestApiBase();
+    const endpoint = new URL(base);
+    const local = endpoint.hostname === "127.0.0.1" || endpoint.hostname === "[::1]";
+    if (endpoint.protocol !== "https:" && !(local && endpoint.protocol === "http:")) {
+      throw new Error("HARVEST_API_BASE must use HTTPS for remote endpoints.");
+    }
+    harvestApiBaseCache = base;
+  }
   return harvestApiBaseCache;
 }
 const EXECUTOR_PATH = path.join(CONFIG_ROOT, "LIFEOS", "TOOLS", "HarvestExecutor.ts");
@@ -67,7 +82,7 @@ const MIN_AUDIO_TRANSCRIPT_BYTES = 80;
 // Local transcription runs on mlx-whisper (Apple Silicon): a three-hour stream
 // transcribes in about a minute. The openai `whisper` CLI is the fallback when
 // mlx_whisper is not installed; it takes its own model names, hence two settings.
-const MLX_WHISPER_MODEL = process.env.HARVEST_MLX_WHISPER_MODEL ?? "mlx-community/whisper-large-v3-turbo";
+export const MLX_WHISPER_MODEL = process.env.HARVEST_MLX_WHISPER_MODEL ?? CROSS_VENDOR.localTranscribeVoice;
 const WHISPER_MODEL = process.env.HARVEST_WHISPER_MODEL ?? "small";
 // Every fetch says what it is. HARVEST_USER_AGENT overrides it for an install
 // that needs a different declared client name.
@@ -156,7 +171,7 @@ export function classifierFailure(resp: ClassifyResponse, item: HarvestItem): st
   return null;
 }
 
-/** One event per day of failures (STATVS writes it, Vigil routes it), so a dead classifier texts once instead of per capture. */
+/** One event per day of failures (Replay writes it, Vigil routes it), so a dead classifier texts once instead of per capture. */
 function alertClassifierFailure(itemId: number, reason: string): void {
   const now = new Date().toISOString();
   const r = writeEvent({
@@ -238,6 +253,10 @@ function xStatusId(url: URL): string | null {
 
 function detectType(input: string, override?: string): SourceType {
   if (override && SOURCE_TYPES.includes(override as SourceType)) {
+    // --type text on a real file means "read this file as text", never "file the path
+    // string as the body": that stub passed every check (2026-12-09, a synthesis.md
+    // filed as its own path). Same rule as Synapse ISC-22 below.
+    if (override === "text" && localPathOf(input)) return "textfile";
     return override as SourceType;
   }
   const trimmed = input.trim();
@@ -349,8 +368,15 @@ async function fetchImageBody(input: string): Promise<{ title: string; body: str
   return { ...(await fetchImageFromFile(file)), digest: fileDigest(file) };
 }
 
+/** tesseract's argv. HARVEST_OCR_LANGS (opt-in, e.g. "eng+deu") adds -l; unset keeps the default language. Throws on a malformed value. */
+export function tesseractArgs(file: string, env: Record<string, string | undefined> = process.env): string[] {
+  const langs = env.HARVEST_OCR_LANGS?.trim(); // public PR #2900 / #2899, @hjbrandt
+  if (langs && !/^[A-Za-z_]+(?:\+[A-Za-z_]+)*$/.test(langs)) throw new Error(`HARVEST_OCR_LANGS "${langs}" is not valid: use tesseract language codes joined by +, e.g. eng+deu`);
+  return [file, "stdout", "--psm", "3", ...(langs ? ["-l", langs] : [])];
+}
+
 async function fetchImageFromFile(file: string): Promise<{ title: string; body: string }> {
-  const ocr = runTool("tesseract", [file, "stdout", "--psm", "3"], 120_000).replace(/\s+/g, " ").trim();
+  const ocr = runTool("tesseract", tesseractArgs(file), 120_000).replace(/\s+/g, " ").trim();
   const described = await describeImage(file);
   const parts: string[] = [];
   if (described) parts.push(`DESCRIPTION:\n${described}`);
@@ -363,15 +389,16 @@ async function fetchImageFromFile(file: string): Promise<{ title: string; body: 
   return { title: title.slice(0, 240), body };
 }
 
+type DescribeInference = (o: Record<string, unknown>) => Promise<{ success: boolean; output: string; error?: string }>;
+
 /**
- * Vision description via the leveled inference utility. Skipped inside a nested
- * Claude Code session — CLAUDECODE blocks the subprocess (OPERATIONAL_PREFERENCES),
- * so OCR alone carries the capture rather than the whole harvest failing.
+ * Vision description via the leveled inference utility. Inference.ts strips the nested-session guard from the child's
+ * environment, so this runs inside a Claude Code session too. When the call fails, OCR alone carries the capture
+ * rather than the whole harvest failing, and the failure is logged.
  */
-async function describeImage(file: string): Promise<string | null> {
-  if (process.env.CLAUDECODE) return null;
+export async function describeImage(file: string, infer?: DescribeInference): Promise<string | null> {
   try {
-    const { inference } = await import(path.join(CONFIG_ROOT, "LIFEOS", "TOOLS", "Inference.ts"));
+    const inference: DescribeInference = infer ?? (await import(path.join(CONFIG_ROOT, "LIFEOS", "TOOLS", "Inference.ts"))).inference;
     // Only the anthropic (claude CLI, subscription) lane takes imagePaths; the openai lanes refuse them.
     const out = await inference({
       systemPrompt: "You describe images for a personal knowledge archive.",
@@ -381,6 +408,7 @@ async function describeImage(file: string): Promise<string | null> {
       vendor: "anthropic",
       allowVendorFallback: false,
       imagePaths: [file],
+      persistSession: false,
       timeout: 90_000,
     });
     if (!out.success) {
@@ -422,7 +450,7 @@ function transcribeLocal(file: string): string {
     if (mlx) {
       runTool(mlx, [file, "--model", MLX_WHISPER_MODEL, "--output-format", "txt", "--output-dir", outDir, "--verbose", "False"], 900_000);
     } else {
-      runTool("whisper", [file, "--model", WHISPER_MODEL, "--output_format", "txt", "--output_dir", outDir, "--verbose", "False"], 900_000);
+      runTool("whisper", [file, "--threads", String(checkThreads()), "--model", WHISPER_MODEL, "--output_format", "txt", "--output_dir", outDir, "--verbose", "False"], 900_000);
     }
     const txt = fs.readdirSync(outDir).find((f) => f.endsWith(".txt"));
     if (!txt) throw new Error("whisper produced no transcript file");
@@ -480,8 +508,7 @@ async function fetchArticleBody(url: string): Promise<{ title: string; body: str
     const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
     // Backreference to the OPENING quote — a naive [^"']+ class stops at an
     // apostrophe inside a double-quoted value, truncating
-    // content="I'm Worried About X" down to "I" (same bug found live in the
-    // LinkedIn adapter on 2026-08-19).
+    // Keep escaped apostrophes within the title instead of cutting off the value.
     const ogTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=(["'])(.*?)\1/i);
     const title = (ogTitle?.[2] ?? titleMatch?.[1] ?? url).replace(/\s+/g, " ").trim().slice(0, 240);
     let body = stripHtml(html);
@@ -633,7 +660,7 @@ export function xPostTitle(post: string, url: string): string {
   return label(`X post ${url.match(/status\/(\d+)/)?.[1] ?? url}`);
 }
 
-// X reads go through the X read tool (OPERATIONAL_PREFERENCES § X reads). When the
+// X reads go through the X read tool (PREFERENCES § X reads). When the
 // post carries a video, the video is the source and the post is someone's framing of
 // it (§ Video-bearing content): download it and run a Gemini watch pass on the file.
 // A failed video watch fails the capture rather than filing the framing alone.
@@ -763,6 +790,7 @@ async function postToWorkflows(
   try {
     const res = await fetch(`${harvestApiBase()}/ingest-and-classify`, {
       method: "POST",
+      redirect: "error",
       signal: ac.signal,
       headers: {
         "Content-Type": "application/json",

@@ -68,15 +68,15 @@ Then, once credits are in, score a few hundred words you wrote yourself. This is
 bun ~/.claude/LIFEOS/TOOLS/PangramScore.ts --file ~/some-writing-of-yours.md
 ```
 
-Expected output shape:
+Invented example of the output shape:
 
 ```
-Headline:   ...
-Verdict:    ...
-AI:         12.4%
-AI-assisted:0.0%
-Human:      87.6%
-Segments:   0 AI / 0 assisted / 7 human
+Headline:   Mixed authorship signals
+Verdict:    Mixed
+AI:         20.0%
+AI-assisted:10.0%
+Human:      70.0%
+Segments:   2 AI / 1 assisted / 7 human
 
 → Lower AI% = reads more human.
 ```

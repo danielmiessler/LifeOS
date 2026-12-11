@@ -3,7 +3,8 @@
  *
  * Reads ONLY from USER/CONDUIT (no capture here — capture is the launchd job). Routes:
  *   GET  /api/conduit/today         → today's live deterministic record
- *   GET  /api/conduit/recent        → last N daily records (?days=7)
+ *   GET  /api/conduit/recent        → { records: last N daily records } (?days=7)
+ *   Each GET adds configured:false and a reason while Conduit has never captured anything (Pulse ISA F67).
  *   GET  /api/conduit/insight       → latest cached content-type read
  *   POST /api/conduit/insight/build → run the hourly insight job now (public PR #1647, @elhoim)
  *   GET  /api/conduit/status        → module health
@@ -13,7 +14,7 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { join } from "node:path"
 import { loadConfig } from "../Conduit/config.ts"
-import { DAILY_DIR, INSIGHTS_DIR, dailyPathsFor, insightPathFor } from "../Conduit/paths.ts"
+import { DAILY_DIR, EVENTS_DIR, INSIGHTS_DIR, dailyPathsFor, insightPathFor } from "../Conduit/paths.ts"
 import { buildDailyRecord } from "../Conduit/rollup.ts"
 import { buildSourcesReport } from "../Conduit/sources.ts"
 import { localDate, readDayEvents } from "../Conduit/store.ts"
@@ -52,6 +53,31 @@ export function health(): { status: string; details?: Record<string, unknown> } 
   }
 }
 
+/** The plain-words reason a Conduit that never captured anything answers with (Pulse ISA F67). */
+export const NEVER_CAPTURED_REASON =
+  "Conduit has not captured anything on this install yet: its capture service is not running, so there is no day to show."
+
+/** True when a directory holds at least one file with this suffix; an absent or unreadable directory holds none. */
+function holds(dir: string, suffix: string): boolean {
+  try {
+    return readdirSync(dir).some((f) => f.endsWith(suffix))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Never set up (Pulse ISA F67, ISC-1327): no raw event file and no rolled-up day exist, so capture has never run here.
+ * The first GET writing the default config.json does not count, and neither does a quiet day: a capture that ran on any
+ * day left an event file or a daily record behind, and that install stays its own.
+ */
+export function neverCaptured(dirs: { events: string; daily: string } = { events: EVENTS_DIR, daily: DAILY_DIR }): boolean {
+  return !holds(dirs.events, ".jsonl") && !holds(dirs.daily, ".json")
+}
+
+/** Beside the existing body, never replacing it: the unset flag and its reason while Conduit never captured. */
+const unset = (): Record<string, unknown> => (neverCaptured() ? { configured: false, reason: NEVER_CAPTURED_REASON } : {})
+
 /** Build today's record live from today's events (never persists). */
 function todayRecord(): DailyRecord {
   const date = localDate(new Date())
@@ -78,7 +104,7 @@ function recentRecords(days: number): DailyRecord[] {
   return out
 }
 
-const EMPTY_INSIGHT_NARRATIVE = "No hourly read yet — the insight job runs on the hour."
+const EMPTY_INSIGHT_NARRATIVE = "No read of what is flowing in yet. Press run now to make one."
 
 /** Most-recent insight file basename-date (YYYY-MM-DD), or null. */
 function latestInsightDate(): string | null {
@@ -124,12 +150,13 @@ export function todayRecordPublic(): DailyRecord {
 
 export async function handleRequest(req: Request, pathname: string): Promise<Response | null> {
   const sub = pathname.replace(/^\/api\/conduit/, "") || "/"
-  if (sub === "/" || sub === "/today") return Response.json(todayRecord())
+  if (sub === "/" || sub === "/today") return Response.json({ ...todayRecord(), ...unset() })
   if (sub === "/recent") {
+    // An object, not a bare list, so a never-captured answer can carry configured:false beside its records.
     const days = Math.max(1, Math.min(90, Number(new URL(req.url).searchParams.get("days")) || 7))
-    return Response.json(recentRecords(days))
+    return Response.json({ records: recentRecords(days), ...unset() })
   }
-  if (sub === "/sources") return Response.json(buildSourcesReport())
+  if (sub === "/sources") return Response.json({ ...buildSourcesReport(), ...unset() })
   // On-demand insight run. The dashboard's empty state used to print a command for
   // the operator to paste; this is the button behind it. public PR #1647, @elhoim
   //
@@ -154,7 +181,7 @@ export async function handleRequest(req: Request, pathname: string): Promise<Res
     })()
     return Response.json({ building: true }, { status: 202 })
   }
-  if (sub === "/insight") return Response.json({ ...(todayInsight() as object), building: state.building })
+  if (sub === "/insight") return Response.json({ ...(todayInsight() as object), building: state.building, ...unset() })
   if (sub === "/status" || sub === "/health") return Response.json(health())
   return null // fall through to other routers
 }

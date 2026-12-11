@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Project.ts — the evidence projector CLI.
  *
  *   bun LIFEOS/EVIDENCE/Project.ts build [--since YYYY-MM-DD]
@@ -22,6 +22,7 @@
  * build again. Overrides for tests and dry runs: --db, --projects, --router, --errata-dir.
  * No network access of any kind.
  */
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "path";
 import { getClaudeDir } from "../TOOLS/Paths";
 import { build, openDb } from "./Store";
@@ -30,8 +31,26 @@ import { byModel, bySkill, compliance, experiment, outcomes, type Report, type C
 import { label, type LabelSummary } from "./Label";
 import { MAX_PER_RUN, trigger } from "./Trigger";
 
-/** 2026-07-01 (was 2026-09-19): the Errata v4 gold and holdout exchanges start 2026-07-03, and the label eval needs their turns. */
-export const DEFAULT_SINCE = "2026-07-01";
+/** Start a new index at the beginning of the supported transcript history. */
+export const DEFAULT_SINCE = "1970-01-01";
+
+function defaultSince(claude: string, db: string): string {
+  const config = join(claude, "LIFEOS", "USER", "CONFIG", "evidence.json");
+  try {
+    const since: unknown = JSON.parse(readFileSync(config, "utf8"))?.since;
+    if (typeof since === "string" && /^\d{4}-\d{2}-\d{2}$/.test(since) && Number.isFinite(Date.parse(since))) return since;
+  } catch { /* A missing or invalid config leaves the install's index default in effect. */ }
+  if (!existsSync(db)) return DEFAULT_SINCE;
+  const handle = openDb(db, { readonly: true });
+  try {
+    const saved = handle.query("SELECT value FROM meta WHERE key = 'since'").get() as { value: string } | null;
+    return saved?.value ?? DEFAULT_SINCE;
+  } catch {
+    return DEFAULT_SINCE;
+  } finally {
+    handle.close();
+  }
+}
 
 const USAGE = `usage:
   bun LIFEOS/EVIDENCE/Project.ts build [--since YYYY-MM-DD]
@@ -130,7 +149,7 @@ export function main(argv: string[]): number {
   const claude = getClaudeDir();
   const db = strFlag(f, "db") ?? join(claude, "LIFEOS/MEMORY/EVIDENCE/evidence.sqlite");
   if (cmd === "build") {
-    const since = strFlag(f, "since") ?? DEFAULT_SINCE;
+    const since = strFlag(f, "since") ?? defaultSince(claude, db);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(since)) { console.error(`--since must be YYYY-MM-DD\n${USAGE}`); return 2; }
     const summary = build({
       db, since,

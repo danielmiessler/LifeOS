@@ -40,7 +40,7 @@
  *             (built / failed_build) instead of dropping them. --void renames a generation nothing was read from.
  *
  * Exit codes: 0 ok or diverse · 1 narrow or collapsed · 2 usage or runtime error.
- * @version 1.4.0
+ * @version 1.0.4.0
  */
 
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -48,7 +48,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { dirname, join, relative } from "node:path";
 import { tmpdir } from "node:os";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
-import { KINDS, MIN_KINDS, ledgerDir, loadClimb, loadExperiments, loadReads, normHyp, normOrigin } from "./HillClimb.ts";
+import { KINDS, MIN_KINDS, configRoot, ledgerDir, loadClimb, loadExperiments, loadReads, normHyp, normOrigin } from "./HillClimb.ts";
 
 // ── seeded randomness ────────────────────────────────────────────────────────
 
@@ -111,6 +111,15 @@ export const OPERATORS = [
 
 export const VENDORS = ["openai", "anthropic"] as const;
 
+/**
+ * Where a slot's raw material comes from, beside its band, vendor and persona (2026-11-07). misses is the target's
+ * own train failures; the rest bring outside ideas in: Cortex notes, a real person's note, a conversation episode,
+ * an open Upgrades technique nobody tested, and what won or nearly won on another climb. The climb's keep rate by
+ * source says which ones earn keeps.
+ */
+export const SOURCES = ["misses", "knowledge", "person", "conversation", "graveyard", "transplant"] as const;
+export type Source = (typeof SOURCES)[number];
+
 /** The retired Ideate mode's presets, as the band mix of the slots beyond one per band. Every band still appears at n >= 3. */
 export const PRESETS: Record<string, Record<Band, number>> = {
   explore: { contemplate: 1 / 3, daydream: 1 / 3, dream: 1 / 3 },
@@ -128,9 +137,13 @@ export interface Slot {
   /** `persona/band/vendor`: what a proposal from this slot names as its origin. */
   slot: number; origin: string; persona: string; band: Band; vendor: string; wildcard: boolean;
   far_domains: string[]; operator: string; reads: string; reach: string; tail: number | null; cases: string[] | null;
+  /** Where this slot's raw material comes from (SOURCES), drawn from its own stream. */
+  source: Source;
+  /** With roster --material: the material drawn for this slot's source. */
+  material?: Material;
 }
 /** Everything a roster depends on. The same seed with these same inputs replays the same roster, and nothing else does. */
-export interface ReplayInputs { seed: string; n: number; preset: string; vendors: string[]; cases: string[] | null; used_domains: string[]; single_vendor: string | null }
+export interface ReplayInputs { seed: string; n: number; preset: string; vendors: string[]; cases: string[] | null; used_domains: string[]; single_vendor: string | null; sources: Source[] }
 export interface Roster {
   seed: string; n: number; preset: string; slots: Slot[]; bands: Band[]; vendors: string[]; domains: string[];
   single_vendor: string | null; replay: ReplayInputs & { argv: string[] };
@@ -152,7 +165,7 @@ export const MIN_VENDORS = 2;
  * across the roster while the pool lasts, so a roster asking for three or more far domains gets at least three.
  * The preset sets the band mix of the whole roster as far as those guarantees allow.
  */
-export function drawRoster(o: { n: number; seed: string; preset?: string; vendors?: readonly string[]; cases?: string[] | null; usedDomains?: Set<string>; singleVendor?: string | null }): Roster {
+export function drawRoster(o: { n: number; seed: string; preset?: string; vendors?: readonly string[]; cases?: string[] | null; usedDomains?: Set<string>; singleVendor?: string | null; sources?: readonly string[] }): Roster {
   if (!Number.isInteger(o.n) || o.n < 1 || o.n > 40) throw new Error(`--n must be an integer 1..40 (got ${o.n})`);
   const preset = o.preset ?? "explore";
   const mix = PRESETS[preset];
@@ -161,6 +174,7 @@ export function drawRoster(o: { n: number; seed: string; preset?: string; vendor
   if (vendors.length === 0) throw new Error("--vendors is empty");
   const single = o.singleVendor?.trim() || null;
   if (o.n >= 2 && vendors.length < MIN_VENDORS && !single) throw new Error(`a roster of ${o.n} needs at least ${MIN_VENDORS} vendors (got ${vendors.join(", ")}); pass --single-vendor "<reason>" to run on one`);
+  const sources = sourceList(o.sources);
   const sub = (k: string) => rng(`${o.seed}:${k}`);
   const rBands = sub("bands"), rPersona = sub("personas"), rVendor = sub("vendors"), rDomain = sub("domains"), rOp = sub("operators"), rCases = sub("cases");
   const B = BANDS.length, V = vendors.length;
@@ -216,22 +230,30 @@ export function drawRoster(o: { n: number; seed: string; preset?: string; vendor
     if (wildcard) far.push(takeDomain(far, (d) => !used.has(d)));
     while (far.length < spec.far_domains) far.push(takeDomain(far));
     const cases = o.cases && o.cases.length ? shuffle(o.cases, rCases).slice(0, Math.max(1, Math.round(o.cases.length * spec.case_share))).sort() : null;
-    return { slot: i + 1, origin: `${persona}/${band}/${vendor}`, persona, band, vendor, wildcard, far_domains: far, operator: OPERATORS[Math.floor(rOp() * OPERATORS.length)], reads: spec.reads, reach: spec.reach, tail: spec.tail, cases };
+    return { slot: i + 1, origin: `${persona}/${band}/${vendor}`, persona, band, vendor, wildcard, far_domains: far, operator: OPERATORS[Math.floor(rOp() * OPERATORS.length)], reads: spec.reads, reach: spec.reach, tail: spec.tail, cases, source: "misses" as Source };
   });
+  // Sources from their own stream: a shuffled cycle, so n >= sources gives every one; misses is always on a slot.
+  const rSource = sub("sources");
+  const cycle = shuffle(sources, rSource);
+  slots.forEach((x, i) => { x.source = cycle[i % cycle.length]; });
+  if (!slots.some((x) => x.source === "misses")) slots[Math.floor(rSource() * slots.length)].source = "misses";
 
   const domains = [...new Set(slots.flatMap((x) => x.far_domains))];
   const demand = slots.reduce((t, x) => t + BAND_SPEC[x.band].far_domains, 0);
   invariant(slots.length === o.n, "roster size must equal n");
+  invariant(slots.some((x) => x.source === "misses"), "every roster keeps a slot on the target's own misses");
+  invariant(o.n < sources.length || new Set(slots.map((x) => x.source)).size === sources.length, "a roster at least as large as its sources draws every source");
   invariant(o.n < B || new Set(slots.map((x) => x.band)).size === B, "a roster of three or more spans every band");
   invariant(o.n < 2 || V < 2 || new Set(slots.map((x) => x.vendor)).size >= MIN_VENDORS, "a roster of two or more spans at least two vendors");
   invariant(domains.length >= Math.min(demand, MIN_DOMAINS, DOMAINS.length), `a roster asking for ${demand} far domains draws at least ${Math.min(demand, MIN_DOMAINS)} distinct ones`);
   if (o.n >= B * V) for (const b of BANDS) for (const v of vendors) invariant(slots.some((x) => x.band === b && x.vendor === v), `band ${b} x vendor ${v} missing from a roster of ${o.n}`);
 
-  const replay: ReplayInputs = { seed: o.seed, n: o.n, preset, vendors, cases: o.cases && o.cases.length ? [...o.cases] : null, used_domains: [...used].sort(), single_vendor: single };
+  const replay: ReplayInputs = { seed: o.seed, n: o.n, preset, vendors, cases: o.cases && o.cases.length ? [...o.cases] : null, used_domains: [...used].sort(), single_vendor: single, sources };
   const argv = ["roster", "--seed", o.seed, "--n", String(o.n), "--preset", preset, "--vendors", vendors.join(",")];
   if (replay.cases) argv.push("--cases", replay.cases.join(","));
   if (replay.used_domains.length) argv.push("--used-domains", replay.used_domains.join(","));
   if (single) argv.push("--single-vendor", single);
+  argv.push("--sources", sources.join(","));
   return { seed: o.seed, n: o.n, preset, slots, bands: [...new Set(bands)], vendors: [...new Set(slots.map((x) => x.vendor))], domains, single_vendor: single, replay: { ...replay, argv } };
 }
 
@@ -310,7 +332,7 @@ export interface GenerationResult {
 }
 
 /** The part of a roster a generation is checked against: every slot's origin, band and vendor. */
-export interface RecordedRoster { seed: string; bands: Band[]; vendors: string[]; slots: Array<{ slot: number; origin: string; band: Band; vendor: string }> }
+export interface RecordedRoster { seed: string; bands: Band[]; vendors: string[]; slots: Array<{ slot: number; origin: string; band: Band; vendor: string; source?: Source | null }> }
 /** Which bands and vendors a generation's proposers covered, which roster ones they missed, and origins not on the roster. */
 export interface ProposerSpan { bands: Band[]; vendors: string[]; missing_bands: Band[]; missing_vendors: string[]; off_roster_origins: string[] }
 
@@ -381,6 +403,102 @@ export function judgeGeneration(props: readonly Proposal[], earlier: readonly st
   return { generation, at: new Date().toISOString(), roster_seed: rosterSeed, threshold, proposals: out, kinds, rephrasings, verdict, reason };
 }
 
+// ── raw material from outside the target (sources) ───────────────────────────
+
+/** The enabled sources: all of SOURCES by default; misses is always kept; an unknown name is refused. */
+export function sourceList(v?: readonly string[] | null): Source[] {
+  const want = v && v.length ? [...new Set(v.map((x) => x.trim()).filter(Boolean))] : [...SOURCES];
+  const bad = want.filter((x) => !(SOURCES as readonly string[]).includes(x));
+  if (bad.length) throw new Error(`unknown source ${bad.join(", ")}; sources are ${SOURCES.join("|")}`);
+  return [...new Set(["misses", ...want])] as Source[];
+}
+
+export interface MaterialItem { ref: string; title: string; text: string }
+export interface Material { source: Source; seed: string; items: MaterialItem[]; empty?: string }
+
+/** Memory root the outside sources read from: $HILLCLIMB_MEMORY_DIR, else <configRoot>/LIFEOS/MEMORY. */
+export const memoryDir = (): string => process.env.HILLCLIMB_MEMORY_DIR ?? join(configRoot(), "LIFEOS/MEMORY");
+const TEXT_CAP = 900;
+
+function mdFiles(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  const out: string[] = [];
+  const walk = (d: string) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      if (e.name.startsWith("_") || e.name.startsWith(".") || e.name === "REJECTED" || e.name === "README.md") continue;
+      const p = join(d, e.name);
+      if (e.isDirectory()) walk(p); else if (e.name.endsWith(".md")) out.push(p);
+    }
+  };
+  walk(dir);
+  return out.sort();
+}
+/** Title and body of a markdown note: frontmatter title, else the first heading, else the file name. */
+function readNote(path: string): { title: string; body: string; front: string } {
+  const raw = readFileSync(path, "utf-8");
+  const m = raw.match(/^---\n([\s\S]*?)\n---\n?/);
+  const front = m ? m[1] : "";
+  const body = (m ? raw.slice(m[0].length) : raw).trim();
+  const t = front.match(/^title:\s*"?(.*?)"?\s*$/m)?.[1] ?? body.match(/^#\s+(.+)$/m)?.[1] ?? path.split("/").pop()!.replace(/\.md$/, "");
+  return { title: t.trim(), body, front };
+}
+const section = (body: string, name: string): string => body.match(new RegExp(`^## ${name}\\s*\\n([\\s\\S]*?)(?=^## |$(?![\\s\\S]))`, "m"))?.[1]?.trim() ?? "";
+const clip = (t: string) => (t.length > TEXT_CAP ? t.slice(0, TEXT_CAP).trimEnd() + " …" : t);
+
+/**
+ * Real raw material for one source, drawn uniformly with a printed seed. Nothing is invented: a store with nothing
+ * to give comes back with no items and an empty reason. misses has no store here; its material is the slot's cases.
+ */
+export function drawMaterial(source: Source, o: { k?: number; seed: string; climb?: string | null }): Material {
+  if (!(SOURCES as readonly string[]).includes(source)) throw new Error(`unknown source ${source}; sources are ${SOURCES.join("|")}`);
+  const k = o.k ?? (source === "person" ? 1 : 2);
+  if (!Number.isInteger(k) || k < 1) throw new Error(`--k must be a positive integer (got ${k})`);
+  const mem = memoryDir();
+  const rnd = rng(`${o.seed}:material:${source}`);
+  const fromNotes = (files: string[], why: string, map: (p: string) => MaterialItem | null): Material => {
+    const items: MaterialItem[] = [];
+    for (const p of shuffle(files, rnd)) { if (items.length >= k) break; const it = map(p); if (it) items.push(it); }
+    return items.length ? { source, seed: o.seed, items } : { source, seed: o.seed, items, empty: why };
+  };
+  const note = (p: string): MaterialItem => { const n = readNote(p); return { ref: relative(mem, p), title: n.title, text: clip(n.body) }; };
+  switch (source) {
+    case "misses":
+      return { source, seed: o.seed, items: [], empty: "misses is the slot's own train misses (roster --cases), not a store" };
+    case "knowledge":
+      return fromNotes(["Ideas", "Research", "Companies", "Blogs", "Books"].flatMap((d) => mdFiles(join(mem, "KNOWLEDGE", d))), "no Cortex notes under KNOWLEDGE/", note);
+    case "person":
+      return fromNotes(mdFiles(join(mem, "KNOWLEDGE/People")), "no People notes under KNOWLEDGE/People", note);
+    case "conversation":
+      return fromNotes(mdFiles(join(mem, "MEMENTO/episodes")), "no Memento episodes under MEMENTO/episodes", note);
+    case "graveyard":
+      return fromNotes(mdFiles(join(mem, "UPGRADES/records")), "no open Upgrades records (recommended, proposed or accepted)", (p) => {
+        const n = readNote(p);
+        const status = n.front.match(/^status:\s*(\S+)/m)?.[1] ?? "";
+        if (!["recommended", "proposed", "accepted"].includes(status)) return null;
+        const claim = section(n.body, "Claim") || n.title;
+        return { ref: relative(mem, p), title: claim.split("\n")[0].slice(0, 200), text: clip([claim, section(n.body, "Recommendation")].filter(Boolean).join("\n\n")) };
+      });
+    case "transplant": {
+      const root = ledgerDir();
+      const rows: MaterialItem[] = [];
+      for (const id of existsSync(root) ? readdirSync(root).sort() : []) {
+        if (id === o.climb) continue;
+        const f = join(root, id, "experiments.jsonl");
+        if (!existsSync(f)) continue;
+        for (const l of readFileSync(f, "utf-8").split("\n").filter(Boolean)) {
+          let e: { n?: number; hypothesis?: string; kept?: boolean; outcome?: string; archive?: unknown };
+          try { e = JSON.parse(l); } catch { continue; }
+          if (!e.hypothesis) continue;
+          if (e.kept || e.outcome === "kept") rows.push({ ref: `${id}#${e.n}`, title: `kept on ${id}`, text: clip(e.hypothesis) });
+          else if (e.archive) rows.push({ ref: `${id}#${e.n}`, title: `near-miss on ${id}`, text: clip(e.hypothesis) });
+        }
+      }
+      const items = shuffle(rows, rnd).slice(0, k);
+      return items.length ? { source, seed: o.seed, items } : { source, seed: o.seed, items, empty: "no other climb has a kept or archived experiment yet" };
+    }
+  }
+}
+
 // ── climb-scoped storage ─────────────────────────────────────────────────────
 
 /** The climb's ideate directory, realpath-confined inside the climb's own ledger directory. */
@@ -424,7 +542,7 @@ export function rosterFor(id: string, g: number, seed: string | null = null): Re
     .filter((r) => seed === null || r.seed === seed);
   const r = rows.at(-1);
   if (!r) return null;
-  const slots = (r.slots ?? []).map((x) => ({ slot: x.slot, origin: x.origin ?? `${x.persona}/${x.band}/${x.vendor}`, band: x.band, vendor: x.vendor }));
+  const slots = (r.slots ?? []).map((x) => ({ slot: x.slot, origin: x.origin ?? `${x.persona}/${x.band}/${x.vendor}`, band: x.band, vendor: x.vendor, source: x.source ?? null }));
   return { seed: r.seed, bands: BANDS.filter((b) => slots.some((x) => x.band === b)), vendors: [...new Set(slots.map((x) => x.vendor))].sort(), slots };
 }
 
@@ -574,10 +692,17 @@ export function main(argv: string[]): number {
         const used = new Set([...(climb ? usedDomains(climb) : []), ...usedFlag]);
         const single = a.includes("--single-vendor") ? flag(a, "--single-vendor") : undefined;
         if (a.includes("--single-vendor") && (!single || single.startsWith("--"))) throw new Error('--single-vendor needs a reason: --single-vendor "<why one vendor is enough here>"');
-        const r = drawRoster({ n: num(a, "--n") ?? 6, seed, preset: flag(a, "--preset"), vendors, cases, usedDomains: used, singleVendor: single ?? null });
+        const sources = flag(a, "--sources")?.split(",").map((s) => s.trim()).filter(Boolean);
+        const r = drawRoster({ n: num(a, "--n") ?? 6, seed, preset: flag(a, "--preset"), vendors, cases, usedDomains: used, singleVendor: single ?? null, sources });
+        // --material: each slot's raw material, drawn from its source with a seed of its own, recorded with the draw.
+        if (a.includes("--material")) for (const x of r.slots) x.material = drawMaterial(x.source, { seed: `${seed}:slot${x.slot}`, climb: climb ?? null });
         // The draw is the roster for the next generation: Population.ts generation checks its proposals against it.
         if (climb) appendFileSync(join(ideateDir(climb), "draws.jsonl"), JSON.stringify({ at: new Date().toISOString(), generation: gNext, ...r }) + "\n");
         print(climb ? { generation: gNext, ...r } : r); return 0;
+      }
+      case "material": {
+        const src = flag(a, "--source"); if (!src) throw new Error("material needs --source " + SOURCES.join("|"));
+        print(drawMaterial(src as Source, { k: num(a, "--k"), seed: flag(a, "--seed") ?? freshSeed(), climb: flag(a, "--climb") ?? null })); return 0;
       }
       case "pick": {
         const seed = flag(a, "--seed") ?? freshSeed();
@@ -617,7 +742,7 @@ export function main(argv: string[]): number {
         print(r); return r.verdict === "diverse" ? 0 : 1;
       }
       default:
-        console.error("usage: Population.ts roster | pick | pairs | allot | generation  (see the file header)");
+        console.error("usage: Population.ts roster | material | pick | pairs | allot | generation  (see the file header)");
         return 2;
     }
   } catch (e) {

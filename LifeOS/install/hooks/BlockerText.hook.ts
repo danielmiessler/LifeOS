@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0
- * BlockerText.hook.ts — texts {{PRINCIPAL_NAME}} when a session is held on a critical blocker while he is away (Vigil ISA F19).
+ * @version 1.0.0.1
+ * BlockerText.hook.ts — texts the operator when a critical blocker holds a session while they are away (Vigil ISA F19).
  *
  * TRIGGER: Notification (a `permission_prompt` is a gate holding a tool call) and Stop (a 🚨 item under ❓ OPEN), both
  * async, so it never delays or changes a turn. Logic and tests: lib/blocker-text.ts.
@@ -13,15 +13,17 @@
  *
  * SAFETY: silent in headless and texting sessions; fails open on every error.
  */
-import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { readHookInput, parseTranscriptFromInput } from "./lib/hook-io";
 import { getLifeosDir } from "./lib/paths";
-import { writeStatvsEvent } from "./lib/handoff-state";
+import { writeReplayEvent } from "./lib/handoff-state";
 import { blockerFromNotification, criticalOpenItems, handle, report, type Blocker, type Mode } from "./lib/blocker-text";
 import { getDAName } from "./lib/identity";
+import { appendPrivateRecord } from "./lib/event-capture";
+import type { JobEmit } from "../LIFEOS/VIGIL/Vigil";
 
 const LIFEOS_DIR = getLifeosDir();
 const LOG_PATH = join(LIFEOS_DIR, "MEMORY", "OBSERVABILITY", "blocker-text.jsonl");
@@ -43,24 +45,27 @@ function loadSeen(): Record<string, number> {
   return Object.fromEntries(Object.entries(readJson<Record<string, number>>(STATE_PATH, {})).filter(([, t]) => now - t < SEEN_TTL_MS));
 }
 
-function append(path: string, row: Record<string, unknown>): void {
-  mkdirSync(dirname(path), { recursive: true });
-  appendFileSync(path, JSON.stringify(row) + "\n", "utf8");
-}
-
-function emitLive(text: string, key: string): void {
+function emitLive(text: string, key: string): JobEmit["outcome"] {
   const dir = mkdtempSync(join(tmpdir(), "blocker-text-"));
   try {
     const file = join(dir, "text.txt");
     writeFileSync(file, text, { mode: 0o600 });
-    execFileSync("bun", [VIGIL, "emit", "--text-file", file, "--source", "blocker-text", "--class", "decision", "--key", key, "--now"], { stdio: "ignore", timeout: 60_000 });
+    const result = spawnSync("bun", [VIGIL, "emit", "--text-file", file, "--source", "blocker-text", "--class", "decision", "--key", key, "--now"], {
+      stdio: ["ignore", "pipe", "ignore"], encoding: "utf8", timeout: 60_000,
+    });
+    if (result.status !== 0) return "failed";
+    try {
+      const outcome: unknown = JSON.parse(result.stdout).outcome;
+      if (outcome === "sent" || outcome === "queued" || outcome === "held" || outcome === "claimed" || outcome === "not-sent-shadow") return outcome;
+    } catch { /* No usable delivery result. */ }
+    return "failed";
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
 function credentialRefusal(text: string): string | null {
-  const { credentialRefusal: refuse } = require("../LIFEOS/STATVS/lib/refuse") as { credentialRefusal: (t: string) => string | null };
+  const { credentialRefusal: refuse } = require("../LIFEOS/REPLAY/lib/refuse") as { credentialRefusal: (t: string) => string | null };
   return refuse(text);
 }
 
@@ -71,7 +76,7 @@ async function main(): Promise<void> {
     const rows = existsSync(LOG_PATH) ? readFileSync(LOG_PATH, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return {}; } }) : [];
     const r = { mode: mode(), ...report(rows, days) };
     console.log(JSON.stringify(r));
-    // --emit: the dry-run check-in workflow texts {{PRINCIPAL_NAME}} the count through Vigil (ISC-488).
+    // --emit: the dry-run check-in workflow texts the operator the count through Vigil (ISC-488).
     if (process.argv.includes("--emit")) {
       const text = `Blocker texts, ${r.days}-day ${r.mode}: ${r.total} would have gone out (${r.permission} approvals held, ${r.critical} critical decisions), about ${r.perDay} a day. Say "live" to ${getDAName()} to switch them on.`;
       const dir = mkdtempSync(join(tmpdir(), "blocker-text-"));
@@ -111,14 +116,13 @@ async function main(): Promise<void> {
     credentialRefusal,
     seen: (k) => k in seen,
     markSeen: (k) => { seen[k] = Date.now(); mkdirSync(dirname(STATE_PATH), { recursive: true }); writeFileSync(STATE_PATH, JSON.stringify(seen)); },
-    writeEvent: (e) => writeStatvsEvent(e),
-    log: (row) => append(LOG_PATH, row),
+    writeEvent: (e) => writeReplayEvent(e),
+    log: (row) => appendPrivateRecord(LOG_PATH, row),
     emitLive,
   });
 }
 
 if (import.meta.main) {
-  // Fail open, but never silently: a crash is a log line, so a broken hook shows up in the report (2026-10-26: a require()
-  // of Location.ts threw on every call and nothing noticed).
-  main().catch((e) => { try { append(LOG_PATH, { ts: new Date().toISOString(), outcome: "error", reason: e instanceof Error ? e.message : String(e) }); } catch { /* best effort */ } }).finally(() => process.exit(0));
+  // Fail open, but never silently: a crash is a log line, so a broken hook shows up in the report.
+  main().catch(() => { try { appendPrivateRecord(LOG_PATH, { ts: new Date().toISOString(), outcome: "error" }); } catch { /* best effort */ } }).finally(() => process.exit(0));
 }

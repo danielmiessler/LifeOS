@@ -8,8 +8,8 @@ Verifies a deployment in real Chrome with a four-probe evidence bundle (DOM read
 
 - The URL list holds one real URL for every route or template type the site serves (home, list, each detail/content type such as post, essay, product or profile, and any error or auth page changed) plus every page the change touched, taken from the site's route table or sitemap, and the report names the list.
 - For every URL in the list, all four probes ran and were captured: A the DOM read, B console errors from an injected collector read back after the page was exercised, C network failures, D a `Tools/Capture.sh` screenshot that was read.
-- Every screenshot was judged as a whole page at its width, top of the viewport included: overlapping, clipped or misplaced layout (cards over the header, overlapping text, a cut-off top) fails that URL even when the requested content is present, and an anomaly in the capture counts as a page failure until a second capture (`Capture.sh --full` or `VerifyViewport.ts shot`) shows the page without it (principal, 2026-10-07: on a product page, cards covered the header in the agent's own capture, it was called a screenshot quirk, and it shipped as verified).
-- Probe E (`VerifyViewport.ts`) ran when the change involves layout at different widths, animation, transitions, lazy-loaded or remote images, scroll reveals, or any claim that depends on the page's own observers; Probe F (`SocialCard.ts`) ran on every shareable public page, a page is skipped only when it is not shareable (login wall, API host, noindex), and the report says so.
+- Every screenshot was judged as a whole page at its width, top of the viewport included: overlapping, clipped or misplaced layout (cards over the header, overlapping text, a cut-off top) fails that URL even when the requested content is present, and an anomaly in the capture counts as a page failure until a second capture (`Capture.sh --full` or `Viewport.ts shot`) shows the page without it (for example, cards covering the header in the agent's own capture, called a screenshot quirk, and shipped as verified).
+- Probe E (`Viewport.ts`) ran when the change involves layout at different widths, animation, transitions, lazy-loaded or remote images, scroll reveals, or any claim that depends on the page's own observers; Probe F (`SocialCard.ts`) ran on every shareable public page, a page is skipped only when it is not shareable (login wall, API host, noindex), and the report says so.
 - The ISC is marked `[x]` only when all four probes are captured and clean (or noise-only under the noise rules) for every URL in the list, plus Probe E and Probe F where they apply, citing DOM content, console, network and screenshot path per URL and the E and F results.
 - Once the evidence bundle was captured, `CleanupTabs.sh` closed the tabs this verification opened.
 
@@ -37,6 +37,8 @@ Per URL in the list:
 
 The run starts with the shared preflight in SKILL.md § Gotchas; a non-zero exit ends it with the gate's message surfaced verbatim. `Tools/EnsureTestProfile.sh` auto-launches a closed test window (exit 5/6) and only succeeds after the pinned-UUID match and Default-deny pass; call `Tools/PreflightIsolation.sh` directly when you want the gate with no auto-launch.
 
+Each Bash call loads the preferences again and requires a nonempty test context before invoking Interceptor.
+
 If the page **requires the operator's signed-in session** (verification of their own authenticated tooling), say so explicitly and route to their main profile via `--context <main-id>` after confirming with `interceptor contexts` — never silently.
 
 ## Tool contract
@@ -46,7 +48,8 @@ If the page **requires the operator's signed-in session** (verification of their
 Steps 1 through 7 run once per URL in the list, not once per deploy. Take the list from the site's route table or sitemap, never from memory.
 
 ```bash
-interceptor open "<DEPLOY_URL>" --context "$INTERCEPTOR_TEST_CONTEXT_ID"
+source "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Interceptor/preferences.env" &&
+  interceptor open "<DEPLOY_URL>" --context "${INTERCEPTOR_TEST_CONTEXT_ID:?}"
 ```
 
 Navigates, waits for DOM stability, returns the element tree + visible text in one call. Pass the pinned UUID from `preferences.env`, never the literal `interceptor-test`: that friendly name does not resolve on this machine until set in the extension popup. Local dev URLs carry the scheme: `http://localhost:PORT`, never bare `localhost:PORT`.
@@ -54,13 +57,15 @@ Navigates, waits for DOM stability, returns the element tree + visible text in o
 For pages that load slowly (heavy SPAs, SSR hydration):
 
 ```bash
-interceptor open "<DEPLOY_URL>" --context "$INTERCEPTOR_TEST_CONTEXT_ID" --timeout 10000
+source "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Interceptor/preferences.env" &&
+  interceptor open "<DEPLOY_URL>" --context "${INTERCEPTOR_TEST_CONTEXT_ID:?}" --timeout 10000
 ```
 
 ### 2. Probe A — DOM read (content check)
 
 ```bash
-interceptor read --markdown --context "$INTERCEPTOR_TEST_CONTEXT_ID"
+source "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Interceptor/preferences.env" &&
+  interceptor read --markdown --context "${INTERCEPTOR_TEST_CONTEXT_ID:?}"
 ```
 
 The shipped heading/copy/component is present; no error banners, no blank areas that should have content, no "404"/"500"/"not found" in visible text.
@@ -71,13 +76,14 @@ There is no pre-installed error collector. `window.__interceptor_errors` does no
 
 ```bash
 # 3a. Install the collector (after the page is loaded)
-interceptor eval "window.__errs=[];window.addEventListener('error',e=>window.__errs.push({m:e.message,s:(e.error&&e.error.stack||'').slice(0,300)}));window.addEventListener('unhandledrejection',e=>window.__errs.push({m:String(e.reason).slice(0,300)}));(function(o){console.error=function(){window.__errs.push({c:[...arguments].map(String).join(' ').slice(0,300)});return o.apply(console,arguments)}})(console.error);'installed'" --main --context "$INTERCEPTOR_TEST_CONTEXT_ID"
+source "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Interceptor/preferences.env" &&
+  interceptor eval "window.__errs=[];window.addEventListener('error',e=>window.__errs.push({m:e.message,s:(e.error&&e.error.stack||'').slice(0,300)}));window.addEventListener('unhandledrejection',e=>window.__errs.push({m:String(e.reason).slice(0,300)}));(function(o){console.error=function(){window.__errs.push({c:[...arguments].map(String).join(' ').slice(0,300)});return o.apply(console,arguments)}})(console.error);'installed'" --main --context "${INTERCEPTOR_TEST_CONTEXT_ID:?}" &&
 
 # 3b. Exercise the page — click the main nav, trigger the changed feature, or wait for lazy loads
-interceptor wait-stable --context "$INTERCEPTOR_TEST_CONTEXT_ID"
+  interceptor wait-stable --context "${INTERCEPTOR_TEST_CONTEXT_ID:?}" &&
 
 # 3c. Read back
-interceptor eval "JSON.stringify(window.__errs||[])" --main --context "$INTERCEPTOR_TEST_CONTEXT_ID"
+  interceptor eval "JSON.stringify(window.__errs||[])" --main --context "${INTERCEPTOR_TEST_CONTEXT_ID:?}"
 ```
 
 **Gotcha:** a reload wipes the collector and the errors, so install after load and capture forward from the next action. Errors that fired during initial load are catchable only via Probe A symptoms (blank areas) and Probe C (failed requests). Installing the collector on `about:blank` first and then navigating is not supported.
@@ -87,7 +93,8 @@ interceptor eval "JSON.stringify(window.__errs||[])" --main --context "$INTERCEP
 ### 4. Probe C — network failures
 
 ```bash
-interceptor net log --context "$INTERCEPTOR_TEST_CONTEXT_ID" --limit 100
+source "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Interceptor/preferences.env" &&
+  interceptor net log --context "${INTERCEPTOR_TEST_CONTEXT_ID:?}" --limit 100
 ```
 
 Fail on 404s on same-origin JS/CSS chunks (missing build artifacts), 4xx/5xx on same-origin API endpoints, and CORS errors on resources you control. Third-party 4xx (trackers, ads) is noted, not failing.
@@ -96,7 +103,7 @@ Fail on 404s on same-origin JS/CSS chunks (missing build artifacts), 4xx/5xx on 
 
 ```bash
 bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/Interceptor/Tools/Capture.sh" "<DEPLOY_URL>"
-# long pages:
+# long pages (add --settle on a page that reveals sections as you scroll, or they come out empty):
 bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/Interceptor/Tools/Capture.sh" "<DEPLOY_URL>" --full
 ```
 
@@ -104,16 +111,30 @@ bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/Interceptor/Tools/Capture.sh" "
 
 **Flow gallery (multi-step flows).** One end-state screenshot proves the last page rendered, not the screens before it, so a broken state mid-flow (a failed validation, an empty intermediate step, a wrong redirect) goes unseen. For signup, checkout, vote or onboarding, run `Capture.sh` at each step and keep the shots ordered with a step label (`01-landing`, `02-form-filled`, `03-confirm`, …), then read them in sequence. This extends Probe D; it does not replace probes A–C. Bugs that exist only in motion (animation, transition, flicker) go to `ScrubFlow`; a gallery of stills cannot see a stutter.
 
-### 6. Probe E — rendering lifecycle and viewport (VerifyViewport)
+### 6. Probe E — rendering lifecycle and viewport (Viewport.ts)
 
-The standard test profile can sit behind another window, where Chrome suspends `requestAnimationFrame`, `ResizeObserver` and transitions and the other probes report a confident "nothing happened". `VerifyViewport.ts` runs a separate always-rendering Chrome and fails (non-zero) if the lifecycle is not live:
+The standard test profile can sit behind another window, where Chrome suspends `requestAnimationFrame`, `ResizeObserver` and transitions and the other probes report a confident "nothing happened". `Viewport.ts` opens a tab in the pinned test profile's one window (never a window of its own; the window never takes focus, and changes size only in a run on a Fleet machine, where a phone width makes the Fleet machine's headless window taller until the run puts it back), loads the page at an exact CSS width (390 included) by zooming the tab, keeps the tab rendering with `interceptor tab keepalive`, puts back the window's showing tab and the zoom on exit, and fails (non-zero) if the lifecycle is not live. IntersectionObserver, ResizeObserver and `--pixel` need the test window uncovered on a lit, unlocked display:
 
 ```bash
-bun "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/Interceptor/Tools/VerifyViewport.ts" probe "<DEPLOY_URL>" --widths 1440,390 --expr '<js that returns the fact you claim>'
-bun "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/Interceptor/Tools/VerifyViewport.ts" shot "<DEPLOY_URL>" --width 390 --out <path>
+bun "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/Interceptor/Tools/Viewport.ts" probe "<DEPLOY_URL>" --widths devices --expr '<js that returns the fact you claim>'
+bun "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/Interceptor/Tools/Viewport.ts" shot "<DEPLOY_URL>" --out <path>
 ```
 
-A remote-image or animation claim made without this probe is unverified. It drives public pages only; authenticated pages stay on the extension-driven profile.
+With no `--width`, `shot` covers every screen the principal reads on (`INTERCEPTOR_VIEWPORT_DEVICES`: the desktop and each of the phone's widths), and lays the touch ones out as a touch screen, so a layout claim is checked where it will actually be seen. A layout that fits is proven by measurement (`probe --widths devices` returning what sticks out past its container), since a DOM-render shot can misdraw small text.
+
+A remote-image or animation claim made without this probe is unverified. A run on this machine uses the same test profile as every other probe, so a page signed in there is reachable too. A run sent to a Fleet machine (`--host`, `INTERCEPTOR_VIEWPORT_HOST`, or by default an unattended run, `LIFEOS_NOTIFICATION_CHANNEL=headless`, on an install with a Fleet roster) uses that machine's test browser instead; `INTERCEPTOR_VIEWPORT_HOST=local` keeps it here, which a `file://` page in an unattended run needs.
+
+### Intent-to-Flag Mapping
+
+| Claim | Flags |
+|-------|-------|
+| Layout or a fact on every screen the principal reads on | `probe <url> --widths devices --expr <js>` |
+| How the page looks on every screen the principal reads on | `shot <url> --out <path>` (one file per device; add `--full` for the whole page, `--before <js>` to open or scroll to the part) |
+| How the page looks at one width | `shot <url> --width 390 --out <path>` (a device name works too) |
+| Canvas, video or form state as painted | `shot <url> --width W --out <path> --pixel` |
+| The lifecycle is live before anything else | `check` |
+
+Exit 4 means the asked width never took or the lifecycle is not live: the run's window is not laying out (covered, asleep, or off every display). That is a deferred check, never a pass.
 
 ### 7. Probe F — social card (public pages)
 
@@ -136,4 +157,4 @@ Keeps the active tab and only ever touches the pinned test context. Pass `--keep
 
 ## Gotchas
 
-- **Content/archive sites: verify the content pages, not just the shell.** An SPA answers 200 with the full shell for every path, and list/tab views render from metadata — so a homepage pixel plus tab reads can all pass while every detail page ships raw code. *(2026-07-15: a content site's homepage was pixel-verified clean while all 21 essay pages shipped as tag soup.)* The sweep must open at least one page of every route/template type (especially detail/content pages) in the real browser, and content sites additionally run a deterministic render gate over the full built payload before any done-claim. The gate is a build-time script in the site's own repo that fails on escaped tags, raw markdown artifacts, relative URLs, and missing paragraph structure.
+- **Content/archive sites: verify the content pages, not just the shell.** An SPA answers 200 with the full shell for every path, and list/tab views render from metadata — so a homepage pixel plus tab reads can all pass while every detail page ships raw code. The sweep must open at least one page of every route/template type (especially detail/content pages) in the real browser, and content sites additionally run a deterministic render gate over the full built payload before any done-claim. The gate is a build-time script in the site's own repo that fails on escaped tags, raw markdown artifacts, relative URLs, and missing paragraph structure.

@@ -4,7 +4,7 @@ import {GhosttyTerminalSurface} from './ghostty/surface';
 import {ghosttyTheme} from './ghostty-theme';
 import {terminalKeyDecision} from './terminal-keys';
 import type {TerminalInfo} from './terminals';
-import {pages,nativeCommands,filterCommands,type Command} from './commands';
+import {pages,nativeCommands,filterCommands,enabledPages,pageEnabled,type Command,type ModuleMap} from './commands';
 import {pageIcon} from './page-icons';
 import {openTerminalLink} from './terminal-links';
 import {TerminalOutput} from './terminal-output';
@@ -55,6 +55,15 @@ function button(label:string,action:()=>void){const b=document.createElement('bu
 pages.forEach(p=>{const b=button('',()=>attempt(()=>select(p.id)));b.dataset.id=p.id;b.append(pageIcon(p.id),Object.assign(document.createElement('span'),{textContent:p.title}),Object.assign(document.createElement('kbd'),{textContent:p.shortcut||''}));$('pages').append(b);});
 $('pages-back').onclick=()=>$('pages').scrollBy({left:-Math.max(240,$('pages').clientWidth*.7),behavior:'instant'});
 $('pages-next').onclick=()=>$('pages').scrollBy({left:Math.max(240,$('pages').clientWidth*.7),behavior:'instant'});
+// Switched-off PULSE.toml modules lose their tab, palette entry and ⌘-number route, as in the web header.
+// Fail-open: until the first good read (or if Pulse never answers) every page shows; a failed later read keeps the last map.
+let modules:ModuleMap|null=null;
+const pageOff=(id:string)=>{const p=pages.find(x=>x.id===id);return !!p&&!pageEnabled(p,modules);};
+async function refreshModules(){
+  const next=await api.call('modules').catch(()=>null);if(next)modules=next;
+  document.querySelectorAll<HTMLButtonElement>('#pages [data-id]').forEach(b=>{b.hidden=pageOff(b.dataset.id!);});pageScrollState();
+  if(pageOff(selected))await select('/');
+}
 function pageScrollState(){$<HTMLButtonElement>('pages-back').disabled=$('pages').scrollLeft<1;$<HTMLButtonElement>('pages-next').disabled=$('pages').scrollLeft+$('pages').clientWidth>=$('pages').scrollWidth-1;}
 $('pages').addEventListener('scroll',pageScrollState);new ResizeObserver(pageScrollState).observe($('pages'));
 function mark(){document.querySelectorAll<HTMLButtonElement>('[data-id]').forEach(b=>{b.classList.toggle('active',b.dataset.id===selected);b.setAttribute('aria-current',b.dataset.id===selected?'page':'false');});}
@@ -181,7 +190,7 @@ $<HTMLDialogElement>('rename-dialog').addEventListener('close',()=>{const id=ren
 api.on('terminal:data',({id,data})=>{const p=panes.get(id);if(p)p.output.enqueue(data);else api.ack(id,data.length);});
 api.on('terminal:exit',({id})=>{const p=panes.get(id);if(p)p.attached=false;attempt(refresh);});
 api.on('workspace:cycle',(delta:number)=>{const ids=sessions.map(s=>s.id);if(!ids.length)return;const i=ids.indexOf(selected);attempt(()=>select(ids[i<0?(delta>0?0:ids.length-1):(i+delta+ids.length)%ids.length]));});
-api.on('workspace:new',(args)=>attempt(()=>create(args)));api.on('workspace:page',(path:string)=>attempt(()=>select(path)));
+api.on('workspace:new',(args)=>attempt(()=>create(args)));api.on('workspace:page',(path:string)=>{if(!pageOff(path))attempt(()=>select(path));});
 api.on('workspace:zoom',(delta:number)=>{zoom=delta===0?0:Math.max(9-appearance.fontSize,Math.min(40-appearance.fontSize,zoom+Math.sign(delta)));localStorage.setItem('terminalZoomDelta',String(zoom));for(const p of panes.values())p.ready.then(s=>s.setFont(terminalFont())).catch(()=>{});});
 api.on('workspace:focus',()=>(document.querySelector<HTMLButtonElement>('aside .active')||document.querySelector<HTMLButtonElement>('#sessions button')||$('new')).focus());
 api.on('workspace:route',(path:string)=>{if(selected.startsWith('/')){selected=path;localStorage.setItem('selected',path);mark();}});
@@ -209,7 +218,7 @@ function commandCatalog():Command[]{
       {id:'rename',label:'Rename current session',group:'Actions',detail:current.title,run:()=>rename()},
       {id:'end',label:'End current session…',group:'Actions',detail:'Asks before ending the shell and its programs',run:()=>endSelected()},
     ]:[]),
-    ...pages.map(p=>({id:'page:'+p.id,label:'Go to '+p.title,group:'Pages',shortcut:p.shortcut,run:()=>select(p.id)})),
+    ...enabledPages(pages,modules).map(p=>({id:'page:'+p.id,label:'Go to '+p.title,group:'Pages',shortcut:p.shortcut,run:()=>select(p.id)})),
     ...sessions.map(s=>({id:s.id,label:s.title,group:'Sessions',detail:`${s.command} · ${s.directory}`,run:async()=>{await refresh();if(!sessions.some(item=>item.id===s.id))throw new Error('That session has ended.');await select(s.id);}})),
     ...nativeCommands.filter(c=>!['back','forward'].includes(c.id)||selected.startsWith('/')).map(c=>({...c,group:'View',run:async()=>{await api.call('native-command',{id:c.id});}})),
     {id:'focus',label:'Focus sessions sidebar',group:'Actions',shortcut:'⌘B',run:()=>{(document.querySelector<HTMLButtonElement>('#sessions .active')||$('new')).focus();}},
@@ -282,5 +291,6 @@ commandDialog.addEventListener('keydown',e=>{
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();if(commandMatches.length){commandIndex=(commandIndex+(e.key==='ArrowDown'?1:-1)+commandMatches.length)%commandMatches.length;highlightCommand();}}
   else if(e.key==='Enter'){e.preventDefault();attempt(runCommand);}
 });
-attempt(async()=>{await refresh();await select(selected);});
+attempt(async()=>{await refresh();await select(selected);await refreshModules();});
 setInterval(()=>attempt(refresh),1000);
+setInterval(()=>attempt(refreshModules),60000);

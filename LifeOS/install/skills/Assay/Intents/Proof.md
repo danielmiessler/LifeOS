@@ -34,6 +34,7 @@ The rest of Assay tests a skill: its code and prompts, on fixture cases. Proof t
 bun ${LIFEOS_SKILL_DIR}/Tools/Proof.ts plan --brief BRIEF.md [--brief FACTS.md] [--plan STORYBOARD.md] --kind video --out proof.json --json   # --json prints the checks file
 
 # 1b. Or skip the brief file: compile from the ask text (`-` reads stdin). `plan --ask` only warms the cache; --out is optional.
+#     The compile is built on the top model (AssaySystem.md § Built slow, run fast), so start it as soon as the ask is known: the later run then makes no model call.
 bun ${LIFEOS_SKILL_DIR}/Tools/Proof.ts plan --ask ASK.txt --kind text [--out proof.json] [--json]
 
 # 1c. Preview the checks an intent's Ideal State and Anti-criteria compile to (no model).
@@ -63,6 +64,7 @@ bun ${LIFEOS_SKILL_DIR}/Tools/Proof.ts dismiss --artifact film.mp4 --check <id> 
 # 4. The principal caught something Proof missed: add it as a standing check for that artifact kind (or for one skill).
 bun ${LIFEOS_SKILL_DIR}/Tools/Proof.ts miss --kind video --check '<json>' --note "<what they caught>"
 bun ${LIFEOS_SKILL_DIR}/Tools/Proof.ts miss --skill <Name> [--kind video] --check '<json>' --note "<what they caught>"
+# Errata's daily miss loop does this itself for text outputs: it proves a draft with `Proof.ts fires` (no receipt written) and lands it with --shadow --case, so it only ever flags.
 ```
 
 Exit codes: 0 pass · 1 code-tier failure · 2 a check could not be measured · 64 usage. Check types, the `proof.json` schema, the receipt fields and the `--intent` contract (precedence, must-not checks, auto-resolution from `MEMORY/OBSERVABILITY/tool-activity.jsonl`) are in `Tools/Proof.help.md`.
@@ -71,12 +73,12 @@ Exit codes: 0 pass · 1 code-tier failure · 2 a check could not be measured · 
 
 **Constraints.** The Anti-criteria are the rules; these are their mechanics.
 
-- Only code and earned checks block. The `proof` caller is in shadow until the principal's labels calibrate it, so its answers are flags with their probability: shown when the artifact is handed over and recorded on the receipt. An unsure answer is its own flag (principal, 2026-09-30).
+- Only code and earned checks block. The `proof` caller is in shadow until the principal's labels calibrate it, so its answers are flags with their probability: shown when the artifact is handed over and recorded on the receipt. An unsure answer is its own flag.
 - A builder hands back the receipt path. "I checked the stills" is not a receipt.
 - `data-textfit="cover-ok"` needs `data-annotates` or `data-textfit-reason`, and every opt-out is listed in the receipt.
 - Artifact state goes only to local tools, the judgment layer, the Anthropic inference lane and, for the default layout class's judged questions, the VisionJudge OpenAI + Anthropic panel.
 
-**Delivery.** The receipt is bound to the artifact's bytes (`LIFEOS/TOOLS/lib/ProofReceipt.ts`). `ProofGate` (maintainer-side; not in the public release) refuses to `open` fresh media without a fresh passing receipt. It also refuses any delivery without one: a copy or move into `~/Downloads` or `~/Desktop`, a Write or Edit there, and an Artifact publish, whatever the file's age. A file of a kind Proof cannot measure today (a slide deck, a keynote, a spreadsheet) is delivered with an `UNPROOFED` line the DA must say; text, a bare page, a PDF and a word-processor document are measurable for their text. `Deliver.ts` refuses to hand it over too. Which kinds count as measurable is one table, `LIFEOS/TOOLS/lib/ProofKinds.ts`; a kind Proof learns is gated everywhere once that table says so. After a delivery succeeds, `OutputRecord` writes one output-ledger line describing the bytes that landed.
+**Delivery.** The receipt is bound to the artifact's bytes (`LIFEOS/TOOLS/lib/ProofReceipt.ts`). A file of a kind Proof cannot measure today (a slide deck, a keynote, a spreadsheet) is delivered with an `UNPROOFED` line the DA must say; text, a bare page, a PDF and a word-processor document are measurable for their text. `Deliver.ts` refuses to hand it over too. Which kinds count as measurable is one table, `LIFEOS/TOOLS/lib/ProofKinds.ts`; a kind Proof learns is gated everywhere once that table says so.
 
 **Text outputs: counts and safety are code.** For text, a page and a document, Proof extracts the text and runs text checks (details in `Tools/Proof.help.md`). Three things hold whatever the brief says:
 
@@ -88,11 +90,10 @@ Exit codes: 0 pass · 1 code-tier failure · 2 a check could not be measured · 
 
 ## Gotchas
 
-- **OCR and row-start sampling false-failed every film in a film series (2026-10-09).** Large condensed type and wrapped lines went unread, a row's text was looked for only at its start + 0.5 s, and a yearly price marked optional in the brief was compiled as required: dozens of code fails per film, and every one checked by hand was false. Film text checks now read the composition's DOM, search the whole row, and flag a missing optional fact (ISC-14).
-- **Default layout checks false-failed two good films (2026-10-10).** A fresh paused timeline seeked to 0 rendered nothing, so the t=0 frame stacked every scene; thin bars were tested against ink clipped out of view; an example in a brief (`a word card ("EVERY DAY.")`) compiled as a banned word; counts read OCR noise. The producer now forces the render at t, crossings count only painted ink, quoted examples become a judged question, and visual counts read the page words frame by frame.
-- **A plan can silently drop the brief's most important fact (2026-09-29).** A storyboard described the final beat as "the real pricing/CTA plate". The brief's plan price never appeared, and the film ended centred on a pricier tier. Plan-check exists for this, so run it before building.
-- **An opt-out hid the only relevant gate (2026-09-29).** Highlight rings marked `cover-ok` were exempt from TextFit, and every one sat visibly off its number. `mark-crosses-text` needs no declaration, and `mark-encloses` checks declared targets.
-- **A check that fails every deliberate overlay gets the declaration removed (2026-10-09).** `mark-crosses-text` failed each strike-through bar, so a builder dropped `data-mark`, and bars sitting well below the cap middle went unmeasured until the principal saw them. A strike is now `data-mark="strike"`: `mark-strikes` measures it in the page after fonts load, and `mark-crosses-text` exempts its own word only. Any thin bar crossing text ink with no `data-mark` fails `mark-undeclared`, so dropping the declaration no longer hides it.
+- **Check text from the composition.** Read the DOM across the full time span of each row, and flag a missing optional fact (ISC-14).
+- **Force the first render before reading layout.** A paused timeline can leave every scene stacked at time zero. Measure visible ink and distinguish example text from requirements.
+- **Check that the plan keeps the key facts.** Use plan-check before building, especially when a storyboard summarizes detailed instructions into a short beat.
+- **Declare marks to measure them.** Use `data-mark="strike"` for a strike. `mark-strikes` measures it after fonts load, and `mark-crosses-text` exempts only its own word. An undeclared thin bar crossing ink fails `mark-undeclared`.
 - **Contact-sheet review at thumbnail scale misses 20 px misalignment.** A ring off by 20 px reads fine at 1/6 scale. Crops at full resolution are the review surface.
 - **An intent bullet the artifact cannot show reads as unsure.** A bullet about something invisible in the output (a step taken, a file written elsewhere) cannot be answered from the artifact; the judgment layer comes back unsure, which is a flag. Sharpen the bullet into an observable outcome, or dismiss the flag with the reason.
 

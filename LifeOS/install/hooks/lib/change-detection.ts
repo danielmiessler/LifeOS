@@ -1,5 +1,5 @@
 /**
- * @version 1.7.11
+ * @version 1.0.7.14
  * change-detection.ts - Utilities for detecting LifeOS system changes
  *
  * Parses transcripts for file modification tool_use blocks and categorizes
@@ -7,8 +7,9 @@
  */
 
 import { readFileSync, existsSync } from 'fs';
-import { join, relative, basename } from 'path';
+import { join, basename, type PlatformPath } from 'path';
 import { getLifeosDir, getClaudeDir } from './paths';
+import { isWithin, nativePath, rootRelativeKey } from './portable-path';
 
 // ============================================================================
 // Types
@@ -188,12 +189,13 @@ export function parseToolUseBlocks(transcriptPath: string): FileChange[] {
  * changes (public issue #1797, @Steffen025).
  */
 function isUnderDir(p: string, root: string): boolean {
-  return p === root || p.startsWith(root + '/');
+  // isWithin, not `root + '/'`, which matched no Windows path (public PR #2573, @JuckZ).
+  return isWithin(p, root);
 }
 
 function normalizeToRelativePath(absolutePath: string): string {
   if (isUnderDir(absolutePath, LIFEOS_DIR)) {
-    return relative(LIFEOS_DIR, absolutePath);
+    return rootRelativeKey(LIFEOS_DIR, absolutePath) ?? absolutePath;
   }
   return absolutePath;
 }
@@ -202,12 +204,13 @@ function normalizeToRelativePath(absolutePath: string): string {
  * Create a FileChange object with categorization.
  */
 function createFileChange(tool: 'Write' | 'Edit', path: string): FileChange {
+  const slashPath = path.split(nativePath.sep).join('/');
   return {
     tool,
     path,
     category: categorizeChange(path),
-    isPhilosophical: isPhilosophicalPath(path),
-    isStructural: isStructuralPath(path),
+    isPhilosophical: isPhilosophicalPath(slashPath),
+    isStructural: isStructuralPath(slashPath),
   };
 }
 
@@ -218,7 +221,8 @@ function createFileChange(tool: 'Write' | 'Edit', path: string): FileChange {
 /**
  * Categorize a file path by its location in the LifeOS system.
  */
-export function categorizeChange(path: string): ChangeCategory | null {
+export function categorizeChange(filePath: string, paths: PlatformPath = nativePath): ChangeCategory | null {
+  const path = filePath.split(paths.sep).join('/');
   // Check exclusions first
   for (const excluded of EXCLUDED_PATHS) {
     if (path.includes(excluded)) {
@@ -232,11 +236,10 @@ export function categorizeChange(path: string): ChangeCategory | null {
   // edit. That silently emptied the `category !== null` filter in
   // isSignificantChange() and shouldDocumentChanges(), and the integrity and
   // documentation pipelines never fired for hook or skill work, which is most
-  // system work. Measured on a live transcript: 9 file changes, 6 of them
-  // hooks, all categorized null and reported "not significant".
-  const absolutePath = path.startsWith('/') ? path : join(CLAUDE_DIR, path);
+  // system work. Classify hook changes explicitly so the summary counts them.
+  const absolutePath = paths.isAbsolute(filePath) ? filePath : paths.join(CLAUDE_DIR, filePath);
   // Path-boundary test, not string prefix (public issue #1797, @Steffen025).
-  if (!isUnderDir(absolutePath, CLAUDE_DIR) && !isUnderDir(absolutePath, LIFEOS_DIR)) {
+  if (!isWithin(absolutePath, CLAUDE_DIR, paths) && !isWithin(absolutePath, LIFEOS_DIR, paths)) {
     return null;
   }
 
@@ -320,7 +323,7 @@ export function isSignificantChange(changes: FileChange[]): boolean {
  * UPDATED: Lower thresholds for more granular, frequent documentation.
  * Philosophy: File system is cheap, more signal is valuable.
  */
-export function shouldDocumentChanges(changes: FileChange[]): boolean {
+export function shouldDocumentChanges(changes: FileChange[], paths: PlatformPath = nativePath): boolean {
   const systemChanges = changes.filter(c => c.category !== null);
 
   // No changes to document
@@ -347,7 +350,7 @@ export function shouldDocumentChanges(changes: FileChange[]): boolean {
   if (newFiles.length > 0) return true;
 
   // Document any tool file changes (.ts in Tools/)
-  if (systemChanges.some(c => c.path.includes('/Tools/') && c.path.endsWith('.ts'))) {
+  if (systemChanges.some(c => c.path.split(paths.sep).join('/').includes('/Tools/') && c.path.endsWith('.ts'))) {
     return true;
   }
 
@@ -517,8 +520,8 @@ export function inferChangeType(changes: FileChange[]): ChangeType {
 /**
  * Generate a descriptive 4-8 word title based on the changes.
  */
-export function generateDescriptiveTitle(changes: FileChange[]): string {
-  const paths = changes.map(c => c.path);
+export function generateDescriptiveTitle(changes: FileChange[], pathApi: PlatformPath = nativePath): string {
+  const paths = changes.map(c => c.path.split(pathApi.sep).join('/'));
 
   // Extract skill names
   const skillNames = new Set<string>();

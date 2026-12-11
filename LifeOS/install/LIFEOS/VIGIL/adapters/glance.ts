@@ -1,6 +1,6 @@
-/** Assay judgment-layer outage alert starts and clears, keyed by caller: the alert line is parsed into its rate, counts and floor, so a moving rate never reads as an outage clearing and restarting. @version 0.3.0 */
+/** Assay judgment-layer outage alert starts and clears, keyed by caller: the alert line is parsed into its rate, counts and floor, so a moving rate never reads as an outage clearing and restarting. @version 0.0.3.0 */
 import { lifeosPath } from "../../TOOLS/Paths";
-import { join } from "node:path"; import type { VigilEvent } from "../../STATVS/lib/refuse"; import { clip, clock, event, requireSource, withCursor } from "./common";
+import { join } from "node:path"; import type { VigilEvent } from "../../REPLAY/lib/refuse"; import { clip, clock, event, requireSource, withCursor } from "./common";
 export type Alert = { caller: string; rate: string; errors: number; calls: number; floor: string };
 /** `alerts` holds caller names; `detail` the parsed line per caller. A cursor from before 0.3.0 holds whole lines, which parse back to callers. */
 export type Snapshot = { alerts: string[]; at: string; detail?: Record<string, Alert> };

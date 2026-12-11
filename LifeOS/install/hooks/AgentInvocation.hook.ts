@@ -1,22 +1,18 @@
 #!/usr/bin/env bun
 /**
- * @version 1.8.1
+ * @version 1.0.8.5
  * AgentInvocation.hook.ts — Agent (Task) subagent lifecycle tracker.
  *
  * v1.6.0 (2026-08-11, /algo pass #2 NP7): an omitted `model` used to log the
- * literal string "inherited", which made the dispatch tier mix uncomputable —
- * 21 of the ~180 dispatches since 08-01 were black holes. Now an inherited
- * dispatch resolves to the session's live carrier via ModelDriftGuard's
+ * literal string "inherited", so its dispatch tier was unknown. An inherited dispatch resolves to
+ * the session's live carrier via ModelDriftGuard's
  * liveModel() (transcript tail, sidechain rows skipped) and logs it with
  * level "session-inherited". When the transcript can't answer (first turn,
  * nested agent-in-agent spawns whose rows are all sidechain), the record
  * honestly keeps "inherited" — never a guess. Observation only, unchanged.
  *
  * v1.5.3 (2026-07-24): MODEL-CHECK ADVISORY REMOVED. v1.5.0 emitted a
- * PreToolUse advisory whenever a dispatch carried no model, citing the rule
- * "every Agent dispatch sets model explicitly." That rule is RETIRED
- * (OPERATIONAL_PREFERENCES § Model selection, 2026-07-11, restated 2026-07-24): the
- * saved /model value is the single dial, an omitted `model` INHERITS it, and
+ * PreToolUse advisory. An omitted model now inherits the session's saved /model choice, and
  * that inheritance IS the intended carrier — naming a model is what rots. The
  * same rule scopes this hook to observe-and-log with no injection, and stdout
  * from a PreToolUse hook is injection, so the advisory violated both halves.
@@ -25,17 +21,13 @@
  * v1.4.0 (2026-07-13): background/mailbox spawns detected at PostToolUse. The
  * harness's async Agent spawns return "Spawned successfully" immediately, so
  * PostToolUse fires at spawn time — the old code logged subagent_stop with
- * duration 0 and deleted the start record, making background agents invisible
- * to the statusline ACTIVE ladder (the principal caught this live: an Opus dispatch
- * showed nothing). Now: a spawn-ack response logs subagent_spawned_async and
+ * duration 0 and removed the start record. A spawn acknowledgment logs subagent_spawned_async and
  * removes the start record; liveness for background agents comes from the
  * harness's own subagents/agent-*.jsonl transcript mtime (statusline reads it
  * directly — no hook bookkeeping can go stale).
  *
  * Claude Code's built-in SubagentStart/SubagentStop payloads do NOT include
- * subagent_type / description / prompt reliably — the prior tracker wrote
- * "unknown" for 5844 of 5846 historical events. This hook captures the data
- * at PreToolUse:Agent / PostToolUse:Agent where tool_input and tool_response
+ * subagent_type, description, and prompt should be taken from PreToolUse and PostToolUse where tool_input and tool_response
  * are present, and writes proper events to subagent-events.jsonl.
  *
  * THIS HOOK OBSERVES ONLY — it resolves and logs which model a dispatch carries
@@ -66,6 +58,7 @@ import { liveModel } from './ModelDriftGuard.hook';
 import { hookDrawn } from './lib/function-hooks';
 import { appendPrivateLine } from './lib/event-capture';
 import { invariant } from '../LIFEOS/TOOLS/Invariant';
+import { readStdinText } from './lib/hook-stdin';
 
 interface AgentToolInput {
   subagent_type?: string;
@@ -168,16 +161,6 @@ export function repairModes(obsDir: string): string[] {
   return changed;
 }
 
-async function readStdin(): Promise<string> {
-  return new Promise((resolve) => {
-    let data = '';
-    const timer = setTimeout(() => resolve(data), 2000);
-    process.stdin.on('data', (c) => { data += c.toString(); });
-    process.stdin.on('end', () => { clearTimeout(timer); resolve(data); });
-    process.stdin.on('error', () => { clearTimeout(timer); resolve(data); });
-  });
-}
-
 function correlationKey(sessionId: string, description: string): string {
   return `${sessionId}::${description}`;
 }
@@ -246,10 +229,7 @@ export function run(data: ToolHookInput, obsDir: string = OBS_DIR): null {
       console.error(`[AgentInvocation] START: ${subagentType} (${dispatch.level} → ${dispatch.model}) — ${description.slice(0, 48)}`);
 
       // Observe and log only — no advisory, no classifier, no tier rubric.
-      // The saved /model value is the single dial; a dispatch that omits
-      // `model` inherits it, which is the intended carrier (OPERATIONAL_PREFERENCES
-      // § Model selection, 2026-07-11). The former explicit-model advisory
-      // that lived here was removed when that rule was retired.
+      // A dispatch that omits `model` inherits the saved /model selection.
     } else {
       const starts = readStarts(STARTS_FILE);
       const startRec = Object.hasOwn(starts, key) ? starts[key] : undefined;
@@ -268,7 +248,7 @@ export function run(data: ToolHookInput, obsDir: string = OBS_DIR): null {
         ? data.tool_response
         : JSON.stringify(data.tool_response ?? '');
       // `Async agent launched successfully` is the current harness wording for a background Agent (2026-09-10: it was
-      // being logged as a stop at launch, so RouteTrail read every background dispatch as ∅ the moment it started).
+      // being logged as a stop at launch, so the route trail read every background dispatch as ∅ the moment it started).
       const isAsyncSpawn = /Spawned successfully|Async agent launched|running and will receive instructions via mailbox/i.test(respStr);
 
       const event = {
@@ -290,7 +270,8 @@ export function run(data: ToolHookInput, obsDir: string = OBS_DIR): null {
 }
 
 if (import.meta.main) {
-  const raw = await readStdin();
+  // Stop reading past the cap instead of checking after the full read (public issue #2867, @drpaulobernardy).
+  const raw = await readStdinText(2000, MAX_STDIN_BYTES);
   if (raw.trim() && raw.length <= MAX_STDIN_BYTES) { try { run(JSON.parse(raw) as ToolHookInput); } catch { /* never block */ } }
   process.exit(0);
 }

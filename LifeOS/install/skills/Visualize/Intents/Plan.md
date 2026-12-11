@@ -53,4 +53,4 @@ Exit 1 prints every refusal. `--out-dir`, `--no-html` and `--width` behave as in
 
 ## Gotchas
 
-- **A plan quote must be verbatim, including the plan's own symbols.** Order sheets write sizes like `22"×18"` with a multiplication sign. The matcher normalizes case, whitespace and curly quotes, but not `x` versus `×`, so copy the quote from the file. (2026-09-24)
+- **Copy plan quotes verbatim from the file.** A dimension such as `20"×30"` uses a multiplication sign. The matcher normalizes case, whitespace and curly quotes, while `x` and `×` remain distinct.

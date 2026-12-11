@@ -47,8 +47,3 @@ One `###` section per thinker named in PREFERENCES.md § Key thinkers.
 ## Newsletter Usage History
 
 *Track which aphorisms have been used in which newsletters to avoid repetition*
-
----
-
-## Last Updated
-2026-10-13

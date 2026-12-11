@@ -363,7 +363,7 @@ export function workflowEdges(defs: Definition[]): WorkflowEdge[] {
 // The canonical derivation lives in LIFEOS/WORKFLOWS/health.ts; the page imports it rather than keeping a copy.
 export { DEF_HEALTH_META, RECENT_MS, deriveHealth, type DefHealth, type HealthInput } from "../../../../../../WORKFLOWS/health";
 import { DEF_HEALTH_META, type DefHealth } from "../../../../../../WORKFLOWS/health";
-import { principalTz } from "../principal-tz";
+import { principalTz } from "@/lib/principal-tz";
 import { fmtClock, fmtDateParts } from "@/lib/time";
 
 /* ── Time and schedule text (ISC-107) ─────────────────────────────────── */
@@ -489,36 +489,4 @@ export function filterDefinitions(defs: Definition[], health: Map<string, DefHea
   return defs
     .filter((d) => defMatches(d, q) && passesHealth(health.get(d.name) ?? "quiet", f))
     .sort((a, b) => DEF_HEALTH_META[health.get(a.name) ?? "quiet"].order - DEF_HEALTH_META[health.get(b.name) ?? "quiet"].order || a.name.localeCompare(b.name));
-}
-
-/* ── Activity search and filter (ISC-104) ─────────────────────────────── */
-
-export type RunStatus = "succeeded" | "failed" | "stopped" | "timed_out" | "abandoned";
-export const RUN_STATUSES: readonly RunStatus[] = ["succeeded", "failed", "stopped", "timed_out", "abandoned"];
-
-export interface RunRow { recordId: string; status: string; trigger: string | null; detail: string | null; events: string[] }
-
-/** Maps the activity feed's status vocabulary onto the ledger's. */
-export function runStatusOf(status: string): RunStatus | null {
-  switch (status) {
-    case "ok": case "succeeded": return "succeeded";
-    case "error": case "failed": return "failed";
-    case "stopped": case "skipped": return "stopped";
-    case "timed_out": return "timed_out";
-    case "incomplete": case "abandoned": return "abandoned";
-    default: return null;
-  }
-}
-
-export function filterRuns<T extends RunRow>(rows: T[], q: string, statuses: ReadonlySet<RunStatus>, trigger: string | null): T[] {
-  const needle = q.trim().toLowerCase();
-  return rows.filter((r) => {
-    if (statuses.size > 0) {
-      const s = runStatusOf(r.status);
-      if (!s || !statuses.has(s)) return false;
-    }
-    if (trigger && r.trigger !== trigger) return false;
-    if (!needle) return true;
-    return [r.recordId, r.detail ?? "", ...r.events].join("\n").toLowerCase().includes(needle);
-  });
 }

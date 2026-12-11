@@ -13,6 +13,7 @@
  *   EIA_API_KEY - Required for energy data
  */
 
+import "../../../LIFEOS/TOOLS/LoadSecrets.ts"; // keys from .env, not the shell (injection-defense ISC-7)
 import { parseArgs } from "util";
 
 // ============================================================================

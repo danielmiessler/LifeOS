@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { ANTI_HEADING_RE, BRIDGE_HEADING_RE, CRITERIA_HEADING_RE, FEATURES_HEADING_RE } from "./IsaSections";
 
 export interface IsaClaim {
   id: string;
@@ -10,6 +11,8 @@ export interface IsaClaim {
   source: "checkbox" | "prose" | "table";
   /** Set only on a `[container]` criterion that has nested child criteria (returned with includeParents only). */
   container?: true;
+  /** Set only on a `[DROPPED — see Decisions]` tombstone: still a claim (its id stays bound), never counted as work. */
+  dropped?: true;
 }
 export interface IsaClaimDiagnostic { code: string; line: number; message: string }
 export interface IsaClaimsResult {
@@ -19,17 +22,40 @@ export interface IsaClaimsResult {
   revision: string;
 }
 
-// Byte-mirrors hooks/lib/isa-utils.ts CRITERIA_HEADING_RE; no hook graph dependency.
-export const CLAIMS_HEADING_RE =
-  /^(?:##\s+(?:ISC\s+)?Criteria\b[^\n]*|##\s+Claims\b[^\n]*|##\s+IDEAL\s+STATE\s+CRITERIA\b[^\n]*|###\s+Criteria\b[^\n]*|##\s+Features\b[^\n]*)$/im;
+// The criteria, bridge, anti and Features heading regexes are generated once from SECTION_ALIASES in ./IsaSections, a
+// leaf module, so no hook graph dependency; these names stay exported for TeamRecord, CompileSplit and isa-utils.
+// `## Bridge Criteria` (ISAFormat row 12) is a separate H2 after the criteria section, counted like criteria
+// (public issue #2186, @Bowlerjim). public issue #2527, PR #2691, @drpaulobernardy
+export const CLAIMS_HEADING_RE = CRITERIA_HEADING_RE;
+export { ANTI_HEADING_RE, BRIDGE_HEADING_RE, FEATURES_HEADING_RE };
 
-// `## Bridge Criteria` (ISAFormat row 12): cross-ISA integration ISCs, a separate
-// H2 after the criteria section. Counted like criteria; the primary heading regex
-// above stays byte-pinned, so this is its own pattern. public issue #2186, @Bowlerjim
-export const BRIDGE_HEADING_RE = /^##\s+Bridge\s+Criteria\b[^\n]*$/im;
+// `## Features` (v2.16): its criteria are the checkboxes in its `### F<n>` blocks, plus any table row keyed by an ISC
+// id. A row keyed by an F-id or any other non-ISC word (`| F1 | Dataset | ISC-1, ISC-2 | done |`, `| delete-ui | ISC-7 |`)
+// is the feature pointer table v2.16 retired, and naming an ISC in a later cell never makes it a criterion: counting
+// those would count pointer rows as criteria and inflate an ISA's total. The header plays no part, so no real criterion can hide
+// behind an unusual one (`| ID | Requirement |`, `| ISC | Criteria |`, or a headerless table).
+const ISC_KEY = /^ISC-/;
 
-// The anti section heading: `## Anti-criteria` (current) or `## Anti-claims` (legacy).
-export const ANTI_HEADING_RE = /^##\s+Anti-(?:criteria|claims)\b/i;
+// One asterisk, backtick or whitespace character (exactly the set \s matches), tested one UTF-16 unit at a time.
+const CELL_MARK = /[*`\s]/;
+
+/**
+ * `cell` without the asterisks, backticks and whitespace at either end; nothing else changes. Linear: the regex replace
+ * /^[*`\s]+|[*`\s]+$/g it stands in for backtracked quadratically on a long interior run of those characters (a
+ * 40,000-space first cell took about 850 ms to parse). public issue #2969
+ */
+export function trimCellMarks(cell: string): string {
+  let start = 0, end = cell.length;
+  while (start < end && CELL_MARK.test(cell[start]!)) start++;
+  while (end > start && CELL_MARK.test(cell[end - 1]!)) end--;
+  return cell.slice(start, end);
+}
+
+/** The criterion a `## Features` table row defines: its first cell, when that cell is an ISC id; null for a pointer row. */
+function featureRowClaim(firstCell: string): IsaClaimText | null {
+  const parsed = claimText(trimCellMarks(firstCell)); // linear trim, public issue #2969
+  return parsed && ISC_KEY.test(parsed.id) ? parsed : null;
+}
 
 export function isaBody(text: string): string {
   return text.replace(/^---\r?\n[\s\S]*?\r?\n---[^\S\r\n]*(?:\r?\n|$)/, "");
@@ -88,6 +114,10 @@ export function claimText(value: string): IsaClaimText | null {
   return { id, body, anti: anti || /^A\d/.test(id) || /^Anti:/i.test(body) || /^\s*\(anti\)\s*:/i.test(rest) };
 }
 
+// A drop keeps its id as a tombstone, `ISC-N: [DROPPED — see Decisions]` (ISAFormat § ID-Stability Rule). It stays
+// in `claims` so every gate keeps seeing the id; progress (claimsProgress) counts it neither as done nor as open.
+export const TOMBSTONE_BODY_RE = /^\[DROPPED\b/i;
+
 // A split keeps its parent as `ISC-2: [container] <text>` with nested children
 // ISC-2.1, ISC-2.2 (ISAFormat § The ID-stability rule). The container is
 // verified through its children, so it is not a criterion of its own.
@@ -124,10 +154,14 @@ export function parseIsaClaimsText(text: string, opts?: { path?: string; include
   const time = creationEraMs(fm);
   const claims: IsaClaim[] = [];
   const diagnostics: IsaClaimDiagnostic[] = [];
-  const seen = new Map<string, number>();
   const lines = isaBody(text).split(/\r?\n/);
+  // Ids a checkbox defines (parents and containers included), and the ISC-keyed Features table rows: a row whose id a
+  // checkbox defines is a reference to that criterion.
+  const checkboxIds = new Set<string>();
+  const featureRows = new Set<IsaClaim>();
   let active = false;
   let antiSection = false;
+  let featuresSection = false;
   let fence: { char: string; size: number } | null = null;
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i]!;
@@ -138,9 +172,9 @@ export function parseIsaClaimsText(text: string, opts?: { path?: string; include
     }
     if (fenceMatch) { fence = { char: fenceMatch[1]![0]!, size: fenceMatch[1]!.length }; continue; }
     if (CLAIMS_HEADING_RE.test(raw) || BRIDGE_HEADING_RE.test(raw) || ANTI_HEADING_RE.test(raw)) {
-      active = true; antiSection = ANTI_HEADING_RE.test(raw); continue;
+      active = true; antiSection = ANTI_HEADING_RE.test(raw); featuresSection = FEATURES_HEADING_RE.test(raw); continue;
     }
-    if (/^#{1,2}\s|^---\s*$/.test(raw)) { active = false; continue; }
+    if (/^#{1,2}\s|^---\s*$/.test(raw)) { active = false; featuresSection = false; continue; }
     if (!active) continue;
     const checkbox = raw.match(CHECKBOX);
     const bullet = raw.match(BULLET);
@@ -151,26 +185,98 @@ export function parseIsaClaimsText(text: string, opts?: { path?: string; include
       let next = i + 1;
       while (next < lines.length && !lines[next]!.trim()) next++;
       const child = lines[next]?.match(CHECKBOX);
-      if (child && child[1]!.length > checkbox[1]!.length) continue;
+      if (child && child[1]!.length > checkbox[1]!.length) {
+        const parent = claimText(raw.slice(checkbox[0].length));
+        if (parent) checkboxIds.add(parent.id);
+        continue;
+      }
     }
     const cells = table ? raw.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map(c => c.trim()) : [];
-    const parsed = table ? cells.map(claimText).find(Boolean) : claimText(checkbox ? raw.slice(checkbox[0].length) : bullet![1]!);
+    const parsed = table ? (featuresSection ? featureRowClaim(cells[0] ?? "") : cells.map(claimText).find(Boolean)) : claimText(checkbox ? raw.slice(checkbox[0].length) : bullet![1]!);
     if (!parsed) {
+      // A Features pointer row names ISC ids by design; it is not a criterion that failed to parse.
+      if (table && featuresSection) continue;
       if (CLAIM_LIKE.test(raw)) diagnostics.push({ code: "unparsed-claim-like-line", line: i + 1, message: `Criterion-like line ${i + 1} could not be parsed${opts?.path ? ` in ${opts.path}` : ""}.` });
       continue;
     }
     // A [container] with children is verified through them: never a criterion of its own.
     const container = !table && CONTAINER_RE.test(parsed.body) && hasNestedCriterion(lines, i);
+    if (checkbox) checkboxIds.add(parsed.id);
     if (container && !opts?.includeParents) continue;
     // Only an explicit checkbox x or a whole status cell closes a criterion.
     const status = table
       ? (cells.some(c => /^(?:\[x\]|passed|closed|complete|done|✅)$/i.test(c)) ? "completed" : "open")
       : checkbox?.[2] === "~" ? "partial" : checkbox?.[2]?.toLowerCase() === "x" ? "completed" : "open";
     const checked = status === "completed";
-    claims.push({ id: parsed.id, checked, status, anti: antiSection || parsed.anti, line: i + 1, source: table ? "table" : checkbox ? "checkbox" : "prose", ...(container ? { container: true as const } : {}) });
-    const previous = seen.get(parsed.id);
-    if (previous !== undefined) diagnostics.push({ code: "duplicate-claim-id", line: i + 1, message: `Duplicate criterion id ${parsed.id} at lines ${previous} and ${i + 1}.` });
-    else seen.set(parsed.id, i + 1);
+    const dropped = TOMBSTONE_BODY_RE.test(parsed.body);
+    const claim: IsaClaim = { id: parsed.id, checked, status, anti: antiSection || parsed.anti, line: i + 1, source: table ? "table" : checkbox ? "checkbox" : "prose", ...(container ? { container: true as const } : {}), ...(dropped ? { dropped: true as const } : {}) };
+    claims.push(claim);
+    if (table && featuresSection) featureRows.add(claim);
   }
-  return { claims, diagnostics, era: time !== null && time >= ASSERT_ADOPTION_MS ? "current" : "legacy", revision: isaRevision(text) };
+  const kept = claims.filter((c) => !(featureRows.has(c) && checkboxIds.has(c.id)));
+  const seen = new Map<string, number>();
+  for (const c of kept) {
+    const previous = seen.get(c.id);
+    if (previous !== undefined) diagnostics.push({ code: "duplicate-claim-id", line: c.line, message: `Duplicate criterion id ${c.id} at lines ${previous} and ${c.line}.` });
+    else seen.set(c.id, c.line);
+  }
+  diagnostics.sort((a, b) => a.line - b.line);
+  return { claims: kept, diagnostics, era: time !== null && time >= ASSERT_ADOPTION_MS ? "current" : "legacy", revision: isaRevision(text) };
+}
+
+// ── Progress (the one criteria count) ────────────────────────────────────────
+/**
+ * Done and total over the criteria still in play: every claim except a tombstone. This is the count the registry
+ * row, ISASync, WorkReconcile, HookBridge and the Work board show, so a list built from the same claims has the
+ * same length as the denominator.
+ */
+export function claimsProgress(claims: readonly IsaClaim[]): { done: number; total: number } {
+  const live = claims.filter((c) => !c.dropped);
+  return { done: live.filter((c) => c.checked).length, total: live.length };
+}
+
+/** `done/total` from the ISA's checkboxes, or null when no criterion parses (the caller decides the fallback). */
+export function claimsProgressText(text: string): string | null {
+  const { claims } = parseIsaClaimsText(text);
+  if (claims.length === 0) return null;
+  const { done, total } = claimsProgress(claims);
+  return `${done}/${total}`;
+}
+
+// ── Compound criteria (the one atomicity detector) ───────────────────────────
+// A criterion that joins two assertions is two criteria wearing one id. This is
+// the only implementation: `IsaCheck.ts bar` (compound-criterion, a Development
+// gate) and ISAGate's advisory A3 `bundled-claim` both call it. Code spans are
+// removed first, because `a && b` inside backticks is an identifier or command,
+// not the criterion's grammar; parentheticals are removed too, because an
+// enumeration ("(ISC / fog / oos)") is one set. A parenthetical evidence note adds no criterion.
+const COMPOUND_JOINERS: { re: RegExp; why: string }[] = [
+  { re: /\s(and|as well as|plus)\s/i, why: "joins two things with 'and'" },
+  { re: /;\s*\S/, why: "two clauses split by a semicolon" },
+  { re: /,\s*(then|also)\s/i, why: "chains a second step" },
+];
+
+/**
+ * Each "(" through the next ")" becomes "X", the same as `replace(/\([^)]*\)/g, "X")`, in one pass. The regex rescanned
+ * to the end from every unmatched "(", which is quadratic on hostile text; once no ")" follows, nothing later can match.
+ */
+function dropParentheticals(s: string): string {
+  let out = "";
+  let i = 0;
+  while (i < s.length) {
+    const open = s.indexOf("(", i);
+    if (open < 0) break;
+    const close = s.indexOf(")", open + 1);
+    if (close < 0) break;
+    out += s.slice(i, open) + "X";
+    i = close + 1;
+  }
+  return out + s.slice(i);
+}
+
+/** Why the criterion text reads as two assertions, or null when it reads as one. */
+export function compoundReason(text: string): string | null {
+  const prose = dropParentheticals(text.replace(/`[^`]*`/g, "X")).replace(/^Anti:\s*/i, "");
+  for (const j of COMPOUND_JOINERS) if (j.re.test(prose)) return j.why;
+  return null;
 }

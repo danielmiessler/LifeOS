@@ -1,5 +1,5 @@
 /**
- * @version 1.6.0
+ * @version 1.0.6.0
  * Centralized Path Resolution — re-export shim.
  *
  * The resolver moved to LIFEOS/TOOLS/Paths.ts on 2026-09-03 so that

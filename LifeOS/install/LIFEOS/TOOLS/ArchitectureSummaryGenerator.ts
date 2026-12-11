@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.4.56
+ * @version 1.0.4.60
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -25,6 +25,7 @@ import { parseArgs } from "util";
 import * as fs from "fs";
 import * as path from "path";
 import { homedir } from "node:os";
+import { ANY_VERSION_RE, VERSION_SRC, compareVersions } from "./Version"; // four-level Major.Minor.Feature.Patch; legacy three-level still reads
 import { getClaudeDir, getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
@@ -50,15 +51,9 @@ const CLAUDE_MD = path.join(getClaudeDir(), "CLAUDE.md");
 // Version detection (source-of-truth lookups — no hardcoded versions)
 // ============================================================================
 
-/** Compare semver strings: returns positive if a > b, negative if a < b */
+/** Compare LifeOS versions (four-level, legacy three-level read as M.0.F.P): positive if a > b, negative if a < b */
 function compareSemver(a: string, b: string): number {
-  const pa = a.split(".").map(Number);
-  const pb = b.split(".").map(Number);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const diff = (pa[i] || 0) - (pb[i] || 0);
-    if (diff !== 0) return diff;
-  }
-  return 0;
+  return compareVersions(a, b);
 }
 
 /** Detect the current Algorithm version by finding the highest vX.Y.Z.md in ALGORITHM/ */
@@ -68,28 +63,28 @@ function detectAlgorithmVersion(): string {
   const latestPath = path.join(ALGORITHM_DIR, "LATEST");
   if (fs.existsSync(latestPath)) {
     const v = fs.readFileSync(latestPath, "utf-8").trim();
-    if (/^\d+\.\d+\.\d+$/.test(v)) return v;
+    if (ANY_VERSION_RE.test(v)) return v;
   }
   if (!fs.existsSync(ALGORITHM_DIR)) return "unknown";
   const versions = fs
     .readdirSync(ALGORITHM_DIR)
-    .map(f => f.match(/^v(\d+\.\d+\.\d+)\.md$/)?.[1])
+    .map(f => f.match(new RegExp(String.raw`^v(${VERSION_SRC})\.md$`))?.[1])
     .filter((v): v is string => Boolean(v))
     .sort(compareSemver);
   return versions[versions.length - 1] ?? "unknown";
 }
 
-/** Detect the system prompt's component version from its frontmatter `version:` line —
+/** Detect the constitution's component version from its frontmatter `version:` line —
  *  the marker BumpSystemPromptVersion.ts owns (a versioning component line). Scoped to the
  *  leading `---` block so a `version:` in the body can't match. */
 function detectSystemPromptVersion(): string {
-  const spPath = path.join(LIFEOS_DIR, "LIFEOS_SYSTEM_PROMPT.md");
+  const spPath = path.join(LIFEOS_DIR, "CONSTITUTION.md");
   if (!fs.existsSync(spPath)) return "unknown";
   const lines = fs.readFileSync(spPath, "utf-8").split("\n");
   if (lines[0]?.trim() !== "---") return "unknown";
   for (let i = 1; i < lines.length; i++) {
     if (lines[i]?.trim() === "---") break;
-    const m = lines[i]?.match(/^version:\s*(\d+\.\d+\.\d+)\s*$/);
+    const m = lines[i]?.match(new RegExp(String.raw`^version:\s*(${VERSION_SRC})\s*$`));
     if (m) return m[1]!;
   }
   return "unknown";
@@ -114,7 +109,7 @@ function detectLifeosVersion(): string {
   const VERSION_FILE = path.join(LIFEOS_DIR, "VERSION");
   if (fs.existsSync(VERSION_FILE)) {
     const v = fs.readFileSync(VERSION_FILE, "utf-8").trim();
-    if (/^\d+\.\d+\.\d+$/.test(v)) return v;
+    if (ANY_VERSION_RE.test(v)) return v;
   }
   if (!fs.existsSync(CLAUDE_MD)) return "unknown";
   const content = fs.readFileSync(CLAUDE_MD, "utf-8");
@@ -128,7 +123,7 @@ function detectLifeosVersion(): string {
 // v7.0.0 BLE cut: extractSections/extractSubsystems/extractPrinciples deleted.
 // Subsystem Reference duplicated CLAUDE.md (both always resident); Founding
 // Principles + section list live in the master doc (pull); Instruction
-// Hierarchy duplicated the system prompt § Context Hierarchy.
+// Hierarchy duplicated the constitution § Context Hierarchy.
 
 /** Extract the Pipeline Topology section from the architecture doc */
 function extractTopology(content: string): string | null {
@@ -152,17 +147,17 @@ function extractTopology(content: string): string | null {
 // pipeline falls back to a truncated master-doc cell and warns on stderr so
 // the map gets updated rather than silently drifting.
 const PIPELINE_ROUTER: Record<string, { what: string; doc: string }> = {
-  "Security": { what: "Constitutional security protocol, native denylist, safety-classifier hooks; deployed estate scanned hourly server-side by the Workflows scanner = the Bunker Security plane", doc: "Security/README.md" },
+  "Security": { what: "Constitutional security protocol, native denylist, git pre-commit/pre-push hooks and a subagent Seatbelt; deployed estate scanned hourly server-side by the Workflows scanner = the Bunker Security plane", doc: "Security/README.md" },
   "Algorithm": { what: "Outcome-driven ISA execution — articulate done, hill-climb, close criteria on tool evidence", doc: "Algorithm/AlgorithmSystem.md" },
   "Cortex (Memory)": { what: "Cortex, the memory system — autonomic capture, tiered curation, and retrieval across hot-layer, KNOWLEDGE, LEARNING", doc: "Memory/MemorySystem.md" },
-  "Router": { what: "Who runs what, on which model, at what effort — agents named for their model, lanes in one registry, spoken levels as aliases, the route trail beside every dispatch; `bun LIFEOS/ROUTER/Router.ts`", doc: "Router/RouterSystem.md" },
+  "Router": { what: "Which model each agent runs — agents named for their model, lanes in one registry, spoken levels as aliases; `bun LIFEOS/ROUTER/Router.ts`", doc: "Router/RouterSystem.md" },
   "Hooks": { what: "Deterministic enforcement and context injection at Claude Code events", doc: "Hooks/HookSystem.md" },
   "Observability": { what: "Tool activity and failures appended to JSONL, read by Pulse", doc: "Observability/ObservabilitySystem.md" },
   "Pulse": { what: "The Life Dashboard server on :31337 — voice, work kanban, wiki, iMessage/Siri", doc: "Pulse/PulseSystem.md" },
   "Work System": { what: "Four capture surfaces feeding private GitHub Issues as system of record", doc: "Work/WorkSystem.md" },
   "Skills": { what: "Domain capabilities: SKILL.md + intents + deterministic tools", doc: "Skills/SkillSystem.md" },
-  "Config": { what: "settings.json, CLAUDE.md, system prompt; release tooling stages public artifacts", doc: "Config/ConfigSystem.md" },
-  "Notifications": { what: "Voice notifications via Pulse to Fish Audio, logged to VOICE events", doc: "Notifications/NotificationSystem.md" },
+  "Config": { what: "settings.json, the Constitution and Preferences startup files; release tooling stages public artifacts", doc: "Config/ConfigSystem.md" },
+  "Notifications": { what: "Voice notifications via Pulse to ElevenLabs, logged to VOICE events", doc: "Notifications/NotificationSystem.md" },
   "Doc Integrity": { what: "SessionEnd-hook cross-reference checks; regenerates this summary from the master doc", doc: "Hooks/HookSystem.md" },
   "Bunker": { what: "Universal application harness — app state-of-record bunker.isa.md; Pulse /bunker tab; Security plane IS the Workflows infra-security scanner (server-side, hourly); reference implementation is private — the release ships the concept doc", doc: "Bunker/BunkerSystem.md" },
   "Atlas": { what: "Graph-based asset management — the current state of everything owned; `atlas` CLI (owns/blast/unregistered), Pulse /atlas", doc: "Atlas/AtlasSystem.md" },
@@ -247,15 +242,14 @@ function generate(): string {
     "",
     `**Current versions:** LifeOS ${lifeosVersion} | Algorithm v${algorithmVersion} | System Prompt v${systemPromptVersion} | Cortex (Memory) v${memoryVersion}`,
     "",
-    "Doc routing lives in CLAUDE.md; founding principles + full section map in the master doc.",
+    "Doc routing lives in the Constitution § Context map; founding principles + full section map in the master doc.",
     "",
-    // BLE 2026-08-23: the per-pipeline router table duplicated CLAUDE.md's System Docs routing
-    // (same 13 docs, glossed twice in every turn's context) — one pointer line replaces it.
-    ...(topology ? ["Pipeline wiring: master doc § Pipeline Topology; per-system doc routing lives in CLAUDE.md § LifeOS System Docs.", ""] : []),
+    // Point to the canonical routing map so the summary does not duplicate it.
+    ...(topology ? ["Pipeline wiring: master doc § Pipeline Topology; per-system doc routing lives in the Constitution § Context map.", ""] : []),
     "## Cross-References",
     "",
     "- Full architecture: `LIFEOS/DOCUMENTATION/LifeosSystemArchitecture.md`",
-    `- Algorithm spec: \`LIFEOS/ALGORITHM/v${algorithmVersion}.md\``,
+    `- Algorithm: \`LIFEOS/CONSTITUTION.md\` § The Algorithm and § A run is complete when (v${algorithmVersion})`,
     "- ISA format: `LIFEOS/DOCUMENTATION/ISA/ISAFormat.md`",
     "- Config system: `LIFEOS/DOCUMENTATION/Config/ConfigSystem.md`",
     "",
@@ -311,7 +305,7 @@ function cmdCheck(): void {
     archContent = archContent.slice(0, decisionsIndex);
   }
   const current = detectAlgorithmVersion();
-  const cited = [...archContent.matchAll(/(?:Algorithm\s+v|ALGORITHM\/v)(\d+\.\d+\.\d+)/gi)].map(m => m[1]);
+  const cited = [...archContent.matchAll(new RegExp(String.raw`(?:Algorithm\s+v|ALGORITHM\/v)(${VERSION_SRC})`, "gi"))].map(m => m[1]);
   const stale = cited.filter(v => compareSemver(v, current) < 0);
   if (stale.length > 0) {
     console.log(`STALE: LifeosSystemArchitecture.md references older Algorithm version(s) ${[...new Set(stale)].join(", ")} — current is v${current}`);

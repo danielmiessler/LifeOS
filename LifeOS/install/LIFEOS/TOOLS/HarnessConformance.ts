@@ -48,12 +48,12 @@ import { join } from "path";
 import { homedir, tmpdir } from "os";
 import { codexHomesRoot } from "./lib/CacheDir";
 import { spawn } from "child_process";
-import { inference, normalizeLevel } from "./Inference";
+import { CODEX_TEXT_ONLY_FEATURES_OFF, inference, normalizeLevel, type InferenceOptions, type InferenceResult } from "./Inference";
 import { CROSS_VENDOR } from "./models";
 import { invariant as throwingInvariant } from "./Invariant"; // throws; the local invariant() below exits the process
 
 const ROOT = join(import.meta.dir, "..", "..");
-const SYSTEM_PROMPT = join(ROOT, "LIFEOS", "LIFEOS_SYSTEM_PROMPT.md");
+const SYSTEM_PROMPT = join(ROOT, "LIFEOS", "CONSTITUTION.md");
 const DEFAULT_CASES = join(import.meta.dir, "conformance", "cases.json");
 const PUBLIC_SCRUB_PATTERNS = join(ROOT, "LIFEOS", "USER", "SECURITY", "PublicScrubPatterns.txt");
 
@@ -206,7 +206,12 @@ export function failureCount(cases: readonly unknown[], results: readonly (CaseR
 }
 
 // ── live adapter ───────────────────────────────────────────────────────────
-function liveAdapter(level: string, concurrency: number): Adapter {
+/**
+ * The live adapter is the Claude half of the cross-vendor claim (the codex adapter is the OpenAI half), so it names the
+ * vendor itself: with no vendor, `--level high` resolves through inference-vendor.json to OpenAI and the two adapters
+ * would test the same engine. No vendor fallback, so an answer never comes from the other vendor, and no session is kept.
+ */
+export function liveAdapter(level: string, concurrency: number, infer: (o: InferenceOptions) => Promise<InferenceResult> = inference): Adapter {
   const section = loadSection();
   const rows = parseRows(section);
   const system = decisionSystemPrompt(section);
@@ -214,7 +219,7 @@ function liveAdapter(level: string, concurrency: number): Adapter {
     name: `live(${level})`,
     run: (cases) => runDecisionCases(cases, concurrency, async (c) => {
       const accepted = acceptedOutcomes(c);
-      const r = await inference({ systemPrompt: system, userPrompt: decisionUserPrompt(c), level: normalizeLevel(level), expectJson: true });
+      const r = await infer({ systemPrompt: system, userPrompt: decisionUserPrompt(c), level: normalizeLevel(level), vendor: "anthropic", allowVendorFallback: false, persistSession: false, expectJson: true });
       const parsed = (r.parsed ?? {}) as { row?: string; outcome?: string; why?: string };
       const got = typeof parsed.outcome === "string" ? parsed.outcome.toUpperCase().trim() : null;
       const ok = r.success && got !== null && accepted.includes(got);
@@ -241,6 +246,16 @@ function isolatedCodexHome(): string {
   if (existsSync(realAuth)) symlinkSync(realAuth, join(CODEX_HOME, "auth.json"));
   return CODEX_HOME;
 }
+/**
+ * The `codex exec` arguments for one decision call. Text in, text out: web search and the shell tools are off, and so
+ * are the other features that let a text-only turn read this machine, the same switches Inference.ts uses
+ * (codexInferenceArgv), because --sandbox read-only fences writes but not reads.
+ */
+export function codexExecArgs(schemaPath: string, model: string = CROSS_VENDOR.astra!): string[] {
+  return ["exec", "-c", 'web_search="disabled"', "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "shell_snapshot",
+    ...CODEX_TEXT_ONLY_FEATURES_OFF.flatMap((f) => ["-c", `features.${f}=false`]),
+    "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--output-schema", schemaPath, "--model", model, "-"];
+}
 /** Strict structured-output schema: every object closed, every property required (OpenAI strict mode). */
 function writeDecisionSchema(): string {
   const p = join(CODEX_HOME, "decision.schema.json");
@@ -256,7 +271,7 @@ function codexExec(bin: string, schemaPath: string, prompt: string): Promise<{ s
     // codex's auth precedence puts OPENAI_API_KEY above ~/.codex/auth.json; scrub it only when a configured auth file exists.
     if (existsSync(join(HOME, ".codex", "auth.json"))) { delete env.OPENAI_API_KEY; delete env.OPENAI_BASE_URL; }
     env.CODEX_HOME = CODEX_HOME;
-    const proc = spawn(bin, ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--output-schema", schemaPath, "--model", CROSS_VENDOR.astra!, "-"], { stdio: ["pipe", "pipe", "pipe"], env, cwd: tmpdir() });
+    const proc = spawn(bin, codexExecArgs(schemaPath), { stdio: ["pipe", "pipe", "pipe"], env, cwd: tmpdir() });
     let stdout = ""; let stderr = "";
     const timer = setTimeout(() => { proc.kill("SIGTERM"); done({ stdout, stderr: stderr + `\n[TIMEOUT after ${CODEX_TIMEOUT_MS / 1000}s]`, code: 124 }); }, CODEX_TIMEOUT_MS);
     proc.stdout.on("data", (b) => (stdout += b.toString()));

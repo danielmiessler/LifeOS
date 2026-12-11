@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.9.4
+ * @version 1.0.9.13
  * ============================================================================
  * INFERENCE - Unified inference tool with four run levels
  * ============================================================================
@@ -33,15 +33,15 @@
  *                                  any other name hard-errors.
  *   --json                         Expect and parse JSON response
  *   --timeout <ms>                 Custom timeout (default varies by level)
- *   --vendor <openai|anthropic|anthropic-api>  Vendor override (see VENDOR below)
+ *   --vendor <openai|anthropic|anthropic-api|google>  Vendor override (see VENDOR below)
  *   --no-fallback                              Fail instead of falling back to another vendor (allowVendorFallback:false); use it where each answer must come from the vendor named
  *
  * DEFAULTS BY LEVEL (models resolve via models.ts EFFORT_MODEL — edit the
  * mapping there on a lineup change; never hardcode model names here):
- *   low:      haiku-tier,  timeout=15s,  effort=high   (effort uniformly high 2026-07-06)
+ *   low:      haiku-tier,  timeout=15s,  effort=high
  *   medium:   sonnet-tier, timeout=30s,  effort=high
  *   high:     opus-tier,   timeout=90s,  effort=high
- *   max:      fable-tier,  timeout=120s, effort=high   (ceiling — was xhigh, flattened 2026-07-06)
+ *   max:      fable-tier,  timeout=120s, effort=high   (effort ceiling)
  *
  * BILLING: Uses Claude CLI with subscription (not API key)
  * CACHE: Uses --exclude-dynamic-system-prompt-sections for cross-invocation prompt cache hits
@@ -49,29 +49,38 @@
  */
 
 import { spawn, spawnSync } from "child_process";
-import { appendFileSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from "fs";
-import { dirname, join, resolve as resolvePath } from "path";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "fs";
+import { join, resolve as resolvePath, win32 as winPath } from "path";
 import { homedir, tmpdir } from "os";
 import { randomUUID } from "crypto";
-import { modelForEffort, pinnedModelForEffort, parseClaudeId, EFFORT_MODEL, UNIFORM_HARNESS_EFFORT, CROSS_VENDOR, OPENAI_LANE_EFFORT, anthropicApiLane, type EffortLevel, type HarnessEffort } from './models';
+import { modelForEffort, pinnedModelForEffort, parseClaudeId, resolveCarrierId, EFFORT_MODEL, UNIFORM_HARNESS_EFFORT, CROSS_VENDOR, STRONGEST, OPENAI_LANE_EFFORT, anthropicApiLane, type EffortLevel, type HarnessEffort } from './models';
 import { DEFAULT_MAX_TOKENS, KEY_NAME, emptyUsage, addUsage, loadAnthropicApiKey, postMessages, recordAnthropicUsage, refusalError, textOf } from './AnthropicApi';
 import { recordModelUse } from "./lib/ModelUse";
+import { claudeChildEnv } from "./lib/ClaudeChildEnv";
+import { codexChildEnv } from "./lib/CodexChildEnv";
+import { codexHomesRoot } from "./lib/CacheDir";
+import { withModelSlot } from "./ModelSlots";
+import { findRollout, observedModelOf, threadIdFromText } from "./CodexObserved";
 import { lifeosPath, getEnvPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { readFileSync } from "fs";
 
 /**
- * VENDOR (1.8.0, 2026-09-07 — OPERATIONAL_PREFERENCES § Model selection: unattended and helper
+ * VENDOR (1.8.0, 2026-09-07 — PREFERENCES § Model selection: unattended and helper
  * inference off the Anthropic subscription). `openai` runs every level (Luna, Sol, Astra) through `codex exec` on the
  * ChatGPT subscription and never touches an API key (2026-10-12, SUBSCRIPTION_ONLY_LEVELS).
  * `anthropic` is the claude CLI on the subscription, unchanged. `anthropic-api` (1.9.0, 2026-10-07, HAI-5) is
  * the Anthropic Messages API, pay per token on ANTHROPIC_API_KEY_LIFEOS: low → CURRENT.haiku, medium →
  * CURRENT.sonnet (models.ts anthropicApiLane); high and max fail. It never falls back to the subscription,
- * whatever the config's `fallback` says. Resolution order:
+ * whatever the config's `fallback` says. `google` (2026-11-15) is the Gemini API on GOOGLE_API_KEY through
+ * GeminiSearch.ts's transport with search grounding off: high and max → the registry's strongest Google model
+ * (models.ts STRONGEST.google), low and medium → CROSS_VENDOR.gemini. Pay per token, so it never falls back and
+ * nothing falls back onto it; it is the third lineage for callers that need answers from separate labs (Council).
+ * Resolution order:
  * options.vendor / --vendor → LIFEOS_INFERENCE_VENDOR → LIFEOS/USER/CONFIG/inference-vendor.json
  * `default` → anthropic. That file's `fallback` names the vendor tried when the default fails.
  */
-export type InferenceVendor = 'openai' | 'anthropic' | 'anthropic-api';
-const VENDORS: readonly InferenceVendor[] = ['openai', 'anthropic', 'anthropic-api'];
+export type InferenceVendor = 'openai' | 'anthropic' | 'anthropic-api' | 'google';
+const VENDORS: readonly InferenceVendor[] = ['openai', 'anthropic', 'anthropic-api', 'google'];
 type VendorConfig = { default: InferenceVendor; fallback?: InferenceVendor; byLevel?: Partial<Record<EffortLevel, InferenceVendor>> };
 let vendorConfig: VendorConfig | null = null;
 export function loadVendorConfig(): VendorConfig {
@@ -107,15 +116,48 @@ export function loadOpenAiKey(): string | undefined {
 }
 
 /**
- * Resolve the claude binary explicitly. launchd jobs run with a minimal PATH
- * that lacks ~/.local/bin, which made every scheduled caller (amber route,
- * conduit insight) fail silently with ENOENT.
+ * Resolve the claude binary explicitly. launchd jobs can have a minimal PATH without the directory containing the CLI.
  */
 export function resolveClaudeBin(): string {  // exported for algorithm.ts (PR #1460, author asdf8675309)
   const fromPath = typeof Bun !== "undefined" ? Bun.which("claude") : null;
   if (fromPath) return fromPath;
   const fallback = join(homedir(), ".local", "bin", "claude");
-  return existsSync(fallback) ? fallback : "claude";
+  if (existsSync(fallback)) return fallback;
+  // Windows native installer puts claude.exe here (public issue #2057, @cammcd)
+  const winFallback = join(homedir(), ".local", "bin", "claude.exe");
+  return process.platform === "win32" && existsSync(winFallback) ? winFallback : "claude";
+}
+
+/**
+ * How to launch the claude CLI without a shell. On Windows npm installs `claude.cmd`,
+ * a cmd-shim that Node/Bun cannot spawn directly (EINVAL), and `shell: true` would
+ * push the system prompt (an argv item) through cmd.exe. Instead read the shim, find the
+ * real target it launches, and spawn that: an `.exe` directly, a `.js` through `node`.
+ * Non-win32 platforms and any non-.cmd/.bat bin pass through byte-identical.
+ * public issue #2057, @cammcd (the reporter's shell:true patch deliberately not taken)
+ */
+export function claudeSpawnTarget(
+  bin: string,
+  platform: NodeJS.Platform = process.platform,
+  readShim: (path: string) => string = (p) => readFileSync(p, 'utf8'),
+  exists: (path: string) => boolean = existsSync,
+): { cmd: string; prefixArgs: string[] } {
+  if (platform !== 'win32' || !/\.(?:cmd|bat)$/i.test(bin)) return { cmd: bin, prefixArgs: [] };
+  let text: string;
+  try { text = readShim(bin); } catch (e) {
+    throw new Error(`claude: cannot read the cmd shim ${bin}: ${(e as Error).message}`);
+  }
+  // npm shim line: "%_prog%"  "%dp0%\node_modules\...\cli.js" %*  (the node.exe probe is not the target)
+  const targets = [...text.matchAll(/"%dp0%\\([^"%\r\n]+)"/gi)]
+    .map((m) => m[1])
+    .filter((rel) => !/^node(?:\.exe)?$/i.test(rel));
+  const rel = targets[targets.length - 1];
+  if (!rel) throw new Error(`claude: cannot find the launch target in the cmd shim ${bin}`);
+  const target = winPath.join(winPath.dirname(bin), rel);
+  if (!exists(target)) throw new Error(`claude: cmd shim ${bin} points at ${target}, which does not exist`);
+  if (/\.exe$/i.test(target)) return { cmd: target, prefixArgs: [] };
+  if (/\.[cm]?js$/i.test(target)) return { cmd: 'node', prefixArgs: [target] };
+  throw new Error(`claude: unsupported launch target ${target} in the cmd shim ${bin}`);
 }
 
 /**
@@ -144,6 +186,44 @@ export function systemPromptSpillBytes(platform: NodeJS.Platform = process.platf
  * at either step resolves to its last `type:"result"` element (else its last
  * object). Returns null when nothing parses to an object.
  */
+/** A deadline-killed call whose CLI streamed output in the last STREAM_FRESH_MS, with no retry after it: the model was still producing. */
+export const DEADLINE_STREAMING = "(streaming:";
+/** A deadline-killed call whose CLI had gone quiet or was retrying the API: the transport stalled, whatever the model. */
+export const DEADLINE_STALLED = "(stalled:";
+/** How recent the last streamed output must be for a deadline hit to count as the model still producing. */
+export const STREAM_FRESH_MS = 60_000;
+
+/**
+ * Reads a claude stream-json stdout as it arrives: when output last streamed (any `stream_event`: text, thinking or tool
+ * input) and each `system/api_retry` the CLI sent (code.claude.com headless docs, "Handle API retries").
+ */
+export function streamWatch(startedAt: number, now: () => number = Date.now) {
+  let carry = "", lastOutputAt: number | null = null;
+  const retries: { at: number; error: string; status: number | null }[] = [];
+  return {
+    feed(chunk: string): void {
+      const lines = (carry + chunk).split("\n");
+      carry = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line.includes('"stream_event"')) { lastOutputAt = now(); continue; }
+        if (!line.includes('"api_retry"')) continue;
+        try {
+          const e = JSON.parse(line) as { subtype?: string; error?: string; error_status?: number | null };
+          if (e.subtype === "api_retry") retries.push({ at: now(), error: String(e.error ?? "unknown"), status: e.error_status ?? null });
+        } catch { /* a partial or foreign line carries no retry */ }
+      }
+    },
+    /** The words a deadline error carries: streaming when output arrived in the last STREAM_FRESH_MS and no retry followed it. */
+    verdict(killedAt = now()): string {
+      const since = lastOutputAt ?? startedAt, after = retries.filter((r) => r.at >= since);
+      if (lastOutputAt !== null && killedAt - lastOutputAt <= STREAM_FRESH_MS && after.length === 0)
+        return `${DEADLINE_STREAMING} last output ${Math.round((killedAt - lastOutputAt) / 1000)} s before the deadline)`;
+      const why = after.length ? `; ${after.length} CLI retr${after.length === 1 ? "y" : "ies"}: ${[...new Set(after.map((r) => r.status ? `${r.error} ${r.status}` : r.error))].join(", ")}` : "";
+      return `${DEADLINE_STALLED} ${lastOutputAt === null ? "no output streamed" : `no output for ${Math.round((killedAt - lastOutputAt) / 1000)} s`}${why})`;
+    },
+  };
+}
+
 export function parseClaudeEnvelope(stdout: string): Record<string, unknown> | null {
   const asObject = (v: unknown): Record<string, unknown> | null => {
     if (Array.isArray(v)) {
@@ -214,9 +294,9 @@ export interface InferenceOptions {
   level?: InferenceLevel;
   expectJson?: boolean;
   timeout?: number;
-  /** Optional image file paths. PNG, JPEG, GIF and WebP up to INLINE_IMAGE_MAX_BYTES are attached as
-   * inline image blocks (stream-json input), so the model always sees them; any other file falls back to
-   * an @-reference with the Read tool enabled (see claudePromptInput). Routes through subscription. */
+  /** Optional image file paths, every one attached as an inline image block (stream-json input) with no tool enabled.
+   * PNG, JPEG, GIF and WebP up to INLINE_IMAGE_MAX_BYTES go as they are; any other file is converted to a JPEG that
+   * fits (shrinkImageForInline), or the call fails with an ImageInputError reason. Routes through subscription. */
   imagePaths?: string[];
   /** Optional cap (ms) for the max→high fallback attempt. Set it when a max-level caller
    * runs under a hook ceiling, so the top-rung attempt plus its fallback both fit inside
@@ -229,7 +309,7 @@ export interface InferenceOptions {
   effort?: HarnessEffort;
   /** Vendor override for this call (default: resolveVendor()). */
   vendor?: InferenceVendor;
-  /** Explicit Claude model id for the anthropic lane, overriding the level's tier (the eval subject, the carrier, via LIFEOS/ROUTER/EvalRoute.ts). The level still sets timeout and effort. */
+  /** Explicit model id overriding the level's model: a Claude id on the anthropic lane (the eval subject, the carrier, via LIFEOS/ROUTER/EvalRoute.ts), a Google id on the google lane (a Council seat that names its Google model). A lane ignores an id from another lab. The level still sets timeout and effort. */
   model?: string;
   /** Set false where a caller requires a specific vendor and must fail rather than silently switch. */
   allowVendorFallback?: boolean;
@@ -237,12 +317,23 @@ export interface InferenceOptions {
   maxAttempts?: number;
   /** JSON Schema for `expectJson` on the anthropic-api lane: sent as output_config.format so the answer is schema-valid JSON. Without it the text is parsed. Ignored by the other lanes. */
   jsonSchema?: Record<string, unknown>;
-  /** OpenAI `service_tier`. `flex` halves the token price for jobs nobody is waiting on; a 400 naming service_tier drops the tier once and retries at default price (OPERATIONAL_PREFERENCES § Model selection). Ignored on the anthropic lane. */
+  /** OpenAI `service_tier`. `flex` halves the token price for jobs nobody is waiting on; a 400 naming service_tier drops the tier once and retries at default price (PREFERENCES § Model selection). Ignored on the anthropic lane. */
   serviceTier?: "flex";
   /** Set false for calls whose transcript nobody reads (Tex thread compactions): the claude CLI lane then passes
    * `--no-session-persistence`, so the call writes no Claude Code transcript (Tex ISA ISC-236). Omitted, the CLI
    * keeps its own default. Ignored by the other lanes, which never write a transcript. */
   persistSession?: boolean;
+  /** Claude CLI lane only: read the reply as stream-json with partial messages, so a call killed at its timeout says in its
+   * error whether output was still arriving or the CLI had stalled or was retrying (DEADLINE_STREAMING / DEADLINE_STALLED).
+   * A benchmark scores a deadline hit as the model's only when the model was still producing (Gauntlet, 2026-11-12). */
+  streamEvidence?: boolean;
+  /** Claude CLI lane only: every stdout chunk as it arrives, for a caller that must see what a long call was producing
+   * (Gauntlet ISC-479: what Opus streams through a 10-minute Ship call). Read-only; the reply is parsed as before. */
+  streamTap?: (chunk: string) => void;
+  /** Claude CLI lane with streamEvidence only: given the reply text streamed so far, the index to end the reply at, or null
+   * to keep going. On an index the child is stopped and the call succeeds with the text up to it, as a native tool API
+   * stops at its first tool call (Gauntlet ISC-479: Opus ran 218k characters past its first call until a 10-minute kill). */
+  stopAt?: (text: string) => number | null;
   /** Cancels the call. A call aborted before it starts never runs; a running claude or codex child is killed and the call
    * fails with `aborted`, and no fallback attempt follows. The pay-per-token API lanes are only checked before they start. */
   signal?: AbortSignal;
@@ -279,8 +370,10 @@ export interface InferenceResult {
   error?: string;
   latencyMs: number;
   level: InferenceLevel;
-  /** Which vendor produced the answer (openai | anthropic | anthropic-api). */
+  /** Which vendor produced the answer (openai | anthropic | anthropic-api | google). */
   vendor?: InferenceVendor;
+  /** The model sent to the OpenAI route. */
+  requestedModel?: string;
   /** The model that ACTUALLY generated the answer, read back from the claude
    * JSON envelope's `modelUsage` map (the key with the most output tokens).
    * undefined when modelUsage is absent (older CLI / error envelopes). This is
@@ -301,7 +394,7 @@ export interface InferenceResult {
 // REASONING-EFFORT axis (the CLI `--effort` flag), resolved through
 // models.ts UNIFORM_HARNESS_EFFORT — the one source of truth for the model-rung
 // → reasoning-effort mapping. Reasoning ceiling is `high` (max also resolves to
-// high, 2026-07-06). These are two distinct axes; see THREE LEVEL AXES in models.ts.
+// high). These are two distinct axes; see THREE LEVEL AXES in models.ts.
 const LEVEL_CONFIG: Record<InferenceLevel, { model: string; defaultTimeout: number; effort: HarnessEffort }> = {
   // Low is Haiku on the subscription, not the EFFORT_MODEL low rung (2026-10-12).
   low: { model: 'haiku', defaultTimeout: 15000, effort: UNIFORM_HARNESS_EFFORT },
@@ -325,8 +418,7 @@ const LEVEL_CONFIG: Record<InferenceLevel, { model: string; defaultTimeout: numb
  *
  * How the answer model is identified: Claude Code fires a background haiku pass
  * (conversation title / summary) on every turn that SHARES this envelope and can
- * carry MORE input AND output tokens than a short answer (observed: haiku 528 in
- * / 11 out vs the fable answer 179 in / 13 out). So we FILTER haiku first (unless
+ * have token counts comparable to a short answer. So we FILTER haiku first (unless
  * haiku was requested), then take the highest-OUTPUT model among the rest as the
  * author. Presence alone is not enough — a mid-run fallback (a small fable
  * safety-classifier pass, then opus authoring the answer) leaves BOTH in the
@@ -355,6 +447,19 @@ export function verifyExecutedModel(modelUsage: unknown, expectedTier: string): 
   return { executed, downgraded };
 }
 
+/** The tier a call should run on: a pinned model's own tier, whether it is pinned
+ * by full id or by tier alias ("fable", "opus[1m]"), else the level's default.
+ * An alias used to fall through to EFFORT_MODEL[level] and log a false downgrade
+ * (public issue #2748, @IvanLeontev-stack). */
+export function expectedTierFor(pinnedModel: string | undefined, level: InferenceLevel): string {
+  const pinnedTier = pinnedModel ? parseClaudeId(resolveCarrierId(pinnedModel) ?? pinnedModel)?.tier : null;
+  if (pinnedTier) return pinnedTier;
+  // The level's own model, not the EFFORT_MODEL rung: low asks for Haiku while that table's low rung is Sonnet, and
+  // reading the table logged every low call as a downgrade.
+  const asked = LEVEL_CONFIG[level].model;
+  return parseClaudeId(resolveCarrierId(asked) ?? asked)?.tier ?? EFFORT_MODEL[level];
+}
+
 /** Append a model-verification record. The system NEVER claims a model ran
  * without this proof — a `max` (Fable) call that silently executes Opus is the
  * exact drift this catches and makes auditable. Logging must never break inference. */
@@ -367,13 +472,15 @@ function logModelVerification(entry: Record<string, unknown>): void {
 }
 
 /**
- * Image input for the claude CLI. An `@path` mention in a `--print` stdin prompt is NOT expanded into an
- * attachment: the model sees the path as text and reaches the pixels only if it chooses to call Read. At
- * low effort it sometimes skips that call and answers blind (a stream-json capture showed 1 of 3 identical spawns with no Read call and no image block, answering
- * IMAGE_UNAVAILABLE). So every image the Messages API accepts inline goes in as a base64 image block
- * through `--input-format stream-json`, attached on every call with no tool step. Only a file the API
- * cannot take inline (an unrecognised format such as HEIC, or over the inline byte cap) keeps the Read
- * path, where the CLI's Read tool converts and downsizes it.
+ * Image input for the claude CLI. File mentions are switched off for every headless child (ClaudeChildEnv,
+ * GHSA-3vv7-x96m-jjhp), so an `@path` in the prompt stays text, and a model that had to call Read to see an image
+ * sometimes skipped the call at low effort and answered blind. So every image goes in as a base64 image block through
+ * `--input-format stream-json`, attached on every call, and the child runs with no tools at all (`--tools ""`).
+ * A file the API cannot take as it is (a format such as HEIC or TIFF, or over the inline byte cap) is converted to a
+ * JPEG that fits before the call (shrinkImageForInline: macOS `sips`, else ImageMagick); when no converter is present
+ * or the result still does not fit, the call is refused with an ImageInputError. No image is ever handed to the model
+ * as a path to read: the CLI's Read tool is not confined by the working folder or by path allow rules, so a grant for
+ * one image's folder would let injected prompt text read every file beside it (release review b342d54a, 5dfa6043).
  */
 export type InlineImageMediaType = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
 /** Raw-byte cap for an inline image: its base64 form must stay under the Messages API's 5 MB image limit. */
@@ -391,19 +498,124 @@ export function sniffImageMediaType(bytes: Uint8Array): InlineImageMediaType | n
   return null;
 }
 
-/** Split image paths into inline attachments and Read-path fallbacks. Throws when a file cannot be read. */
+/** Split image paths into files the API takes inline as they are and files that need converting first
+ *  (`viaRead`, the name its preflight callers read; nothing in it is read through a tool). Throws when a file cannot be read. */
 export function planImageInput(paths: string[], read: (p: string) => Uint8Array = (p) => readFileSync(p)): ImageInputPlan {
   const plan: ImageInputPlan = { inline: [], viaRead: [] };
   for (const p of paths) {
     const bytes = read(p);
-    const media = sniffImageMediaType(bytes);
-    if (media && bytes.length > 0 && bytes.length <= INLINE_IMAGE_MAX_BYTES) {
-      plan.inline.push({ path: p, media_type: media, data: Buffer.from(bytes).toString('base64') });
-    } else {
-      plan.viaRead.push(p);
-    }
+    const inline = asInline(p, bytes);
+    if (inline) plan.inline.push(inline);
+    else plan.viaRead.push(p);
   }
   return plan;
+}
+
+/** The bytes as an inline image, or null when the API would not take them as they are. Pure. */
+function asInline(path: string, bytes: Uint8Array): InlineImage | null {
+  const media = sniffImageMediaType(bytes);
+  if (!media || bytes.length === 0 || bytes.length > INLINE_IMAGE_MAX_BYTES) return null;
+  return { path, media_type: media, data: Buffer.from(bytes).toString('base64') };
+}
+
+/** Why an image could not be made to fit inline. A typed failure the caller turns into a refused call. */
+export type ImageInputFailure = 'no-converter' | 'convert-failed' | 'too-large';
+export class ImageInputError extends Error {
+  constructor(readonly kind: ImageInputFailure, readonly path: string, detail: string) {
+    super(`${path}: ${detail}`);
+    this.name = 'ImageInputError';
+  }
+}
+
+/** An image converter on this machine: macOS `sips` (always present there), or ImageMagick. */
+export type ImageConverter = { tool: 'sips' | 'magick' | 'convert'; bin: string };
+
+/** The converter to use, or null when none is installed. sips on macOS; ImageMagick (v7 `magick`, v6 `convert`) elsewhere,
+ *  never Windows' unrelated `convert.exe`. Pure given its lookups. */
+export function findImageConverter(
+  platform: string = process.platform,
+  which: (name: string) => string | null = (n) => Bun.which(n),
+  exists: (p: string) => boolean = existsSync,
+): ImageConverter | null {
+  if (platform === 'darwin' && exists('/usr/bin/sips')) return { tool: 'sips', bin: '/usr/bin/sips' };
+  const magick = which('magick');
+  if (magick) return { tool: 'magick', bin: magick };
+  const convert = platform === 'win32' ? null : which('convert');
+  return convert ? { tool: 'convert', bin: convert } : null;
+}
+
+/** Longest-side sizes tried in turn until the JPEG fits; 1568 is the size the API itself scales a large image to. */
+export const SHRINK_SIDES = [2048, 1568, 1024, 768, 512] as const;
+
+/** The argv that writes `input` as a JPEG no larger than `side` on its longest edge. The input is an absolute path, so
+ *  ImageMagick never reads a leading "coder:" prefix from it; `[0]` takes the first frame. Pure. */
+export function converterArgv(c: ImageConverter, input: string, output: string, side: number): string[] {
+  if (c.tool === 'sips') return [c.bin, '-s', 'format', 'jpeg', '-s', 'formatOptions', '85', '-Z', String(side), input, '--out', output];
+  return [c.bin, ...(c.tool === 'magick' ? ['convert'] : []), `${input}[0]`, '-auto-orient', '-resize', `${side}x${side}>`, '-quality', '85', `jpeg:${output}`];
+}
+
+type RunConverter = (argv: string[]) => { status: number | null; stdout: string; stderr: string };
+const runConverterSync: RunConverter = (argv) => {
+  const r = spawnSync(argv[0]!, argv.slice(1), { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] });
+  return { status: r.error ? null : r.status, stdout: r.stdout ?? '', stderr: r.error ? r.error.message : (r.stderr ?? '') };
+};
+
+/** The sides to try for an image whose longest edge is `longest` (unknown: all of them). sips -Z enlarges a smaller
+ *  image, so no side above the image's own is tried; the image's own size comes first when it is under the top step. Pure. */
+export function shrinkSides(longest: number | null): number[] {
+  if (longest === null || !Number.isFinite(longest) || longest <= 0) return [...SHRINK_SIDES];
+  return [...new Set([Math.min(longest, SHRINK_SIDES[0]), ...SHRINK_SIDES.filter((s) => s < longest)])];
+}
+
+/**
+ * Converts one image the API cannot take as it is into a JPEG that fits the inline cap, stepping down SHRINK_SIDES until it
+ * does. The JPEG is written in a private temp folder that is removed before this returns. Throws ImageInputError when no
+ * converter is installed, the converter fails, or even the smallest step is over the cap.
+ */
+export function shrinkImageForInline(
+  path: string,
+  deps: { converter?: ImageConverter | null; run?: RunConverter; read?: (p: string) => Uint8Array } = {},
+): InlineImage {
+  const converter = deps.converter === undefined ? findImageConverter() : deps.converter;
+  if (!converter) throw new ImageInputError('no-converter', path, 'not a PNG, JPEG, GIF or WebP within the inline limit, and no image converter (sips or ImageMagick) is installed to make it one');
+  const run = deps.run ?? runConverterSync;
+  const read = deps.read ?? ((p: string) => readFileSync(p));
+  const input = resolvePath(path);
+  let longest: number | null = null;
+  if (converter.tool === 'sips') {
+    const probe = run([converter.bin, '-g', 'pixelWidth', '-g', 'pixelHeight', input]);
+    const dims = [...probe.stdout.matchAll(/pixel(?:Width|Height):\s*(\d+)/g)].map((m) => Number(m[1]));
+    if (probe.status !== 0 || dims.length !== 2) throw new ImageInputError('convert-failed', path, `sips could not read the image (${probe.stderr.trim().slice(0, 160) || `exit ${probe.status}`})`);
+    longest = Math.max(...dims);
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'lifeos-inline-image-'));
+  try {
+    const output = join(dir, 'image.jpg');
+    let last = 0;
+    for (const side of shrinkSides(longest)) {
+      const r = run(converterArgv(converter, input, output, side));
+      if (r.status !== 0 || !existsSync(output)) throw new ImageInputError('convert-failed', path, `${converter.tool} could not convert the image (${r.stderr.trim().slice(0, 160) || `exit ${r.status}`})`);
+      const bytes = read(output);
+      const inline = asInline(path, bytes);
+      if (inline) return inline;
+      if (sniffImageMediaType(bytes) !== 'image/jpeg') throw new ImageInputError('convert-failed', path, `${converter.tool} did not write a JPEG`);
+      last = bytes.length;
+      unlinkSync(output);
+    }
+    throw new ImageInputError('too-large', path, `still ${last} bytes at ${SHRINK_SIDES.at(-1)}px, over the ${INLINE_IMAGE_MAX_BYTES}-byte inline limit`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Every image as an inline block, in the order given: as it is when the API takes it, else converted to fit.
+ *  Throws the read error for an unreadable file and ImageInputError for one that cannot be made to fit. */
+export function inlineImages(
+  paths: string[],
+  read: (p: string) => Uint8Array = (p) => readFileSync(p),
+  shrink: (p: string) => InlineImage = (p) => shrinkImageForInline(p),
+): InlineImage[] {
+  return paths.map((p) => asInline(p, read(p)) ?? shrink(p));
 }
 
 /** One stream-json user message: the inline images first, then the prompt text. */
@@ -417,32 +629,29 @@ export function streamJsonUserMessage(images: InlineImage[], text: string): stri
 
 /**
  * The CLI arguments and stdin payload for one claude spawn's prompt and images. Pure, so the image
- * attachment contract is testable without spawning the CLI.
+ * attachment contract is testable without spawning the CLI. The child never has a tool: images ride inline.
  */
-export function claudePromptInput(userPrompt: string, plan: ImageInputPlan | null): { args: string[]; stdin: string } {
-  const viaRead = plan?.viaRead ?? [];
-  const inline = plan?.inline ?? [];
-  const text0 = viaRead.length ? `${viaRead.map((p) => `@${p}`).join('\n')}\n\n${userPrompt}` : userPrompt;
+export function claudePromptInput(userPrompt: string, images: InlineImage[]): { args: string[]; stdin: string } {
   // #1158: `claude --print` parses a leading-slash prompt ("/interview") as a CLI slash command →
   // "Unknown command: /X" → downstream JSON-parse failure. Prefix such prompts so they reach the model as text.
-  const text = /^\s*\//.test(text0) ? `User message: ${text0}` : text0;
+  const text = /^\s*\//.test(userPrompt) ? `User message: ${userPrompt}` : userPrompt;
   const args = [
-    // Read only when a file must go through it; otherwise no tools at all.
-    ...(viaRead.length ? ['--allowedTools', 'Read'] : ['--tools', '']),
-    // Headless Read reaches only the cwd and granted dirs; an image anywhere else
-    // silently fails to attach and the model answers blind (motion-pilot F9, 2026-10-04).
-    ...[...new Set(viaRead.map((p) => dirname(resolvePath(p))))].flatMap((d) => ['--add-dir', d]),
+    '--tools', '',
     // stream-json input needs stream-json output, and print-mode stream-json output needs --verbose;
     // parseClaudeEnvelope takes the trailing `type:"result"` line, which carries the same envelope fields.
-    ...(inline.length ? ['--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'] : ['--output-format', 'json']),
+    ...(images.length ? ['--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'] : ['--output-format', 'json']),
   ];
-  return { args, stdin: inline.length ? streamJsonUserMessage(inline, text) : text };
+  return { args, stdin: images.length ? streamJsonUserMessage(images, text) : text };
 }
 
 /**
  * Run inference with configurable level
  */
+// Every claude CLI child holds one machine-wide model slot (ModelSlots.ts), so no caller's fan-out can peg the machine.
 async function inferenceAttempt(options: InferenceOptions, modelOverride?: string): Promise<InferenceResult> {
+  return withModelSlot(`claude ${modelOverride ?? options.level ?? ""}`.trim(), () => claudeCliAttempt(options, modelOverride));
+}
+async function claudeCliAttempt(options: InferenceOptions, modelOverride?: string): Promise<InferenceResult> {
   const level = normalizeLevel(options.level);
   const config = LEVEL_CONFIG[level];
   const startTime = Date.now();
@@ -452,47 +661,23 @@ async function inferenceAttempt(options: InferenceOptions, modelOverride?: strin
   return new Promise((resolve) => {
     // Unset CLAUDECODE so nested `claude` invocations don't trigger the
     // nested-session guard (hooks run inside Claude Code's environment).
-    const env = { ...process.env };
-    delete env.CLAUDECODE;
+    // BILLING and nesting: subscription only, no nested-session guard, no local-proxy base URL, never the desktop
+    // voice channel, USER filled for a launchd-style environment. One rule for every headless claude child:
+    // lib/ClaudeChildEnv.ts (public issue #2525, @drpaulobernardy).
+    const env = claudeChildEnv(process.env, { fillUser: true });
 
-    // BILLING: Always use subscription. Anthropic's credential precedence chain
-    // (https://code.claude.com/docs/en/authentication#authentication-precedence)
-    // puts BOTH ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN above CLAUDE_CODE_OAUTH_TOKEN,
-    // so either one in env will silently override OAuth. Bun auto-loads ~/.claude/.env
-    // into child processes, and some MCP/plugin setups export ANTHROPIC_AUTH_TOKEN —
-    // either path leaks subscription work onto API-key billing. Scrub both.
-    delete env.ANTHROPIC_API_KEY;
-    delete env.ANTHROPIC_AUTH_TOKEN;
-    // Headless subprocess: never the desktop voice channel, even when spawned
-    // from a terminal session whose TERM the child would inherit. Explicit
-    // channels (imessage, ...) pass through. (2026-08-14 scheduled voice leak.)
-    // `desktop` collapses too: the parent may carry the desktop channel from a
-    // terminal session, and a headless child must never inherit voice
-    // (public issue #1975, @emarcelcom).
-    env.LIFEOS_NOTIFICATION_CHANNEL = !env.LIFEOS_NOTIFICATION_CHANNEL || env.LIFEOS_NOTIFICATION_CHANNEL === 'desktop'
-      ? 'headless'
-      : env.LIFEOS_NOTIFICATION_CHANNEL;
-    // Also scrub ANTHROPIC_BASE_URL: a local proxy (e.g. a LiteLLM gateway) would
-    // still be targeted after the child loses its credentials above, so every
-    // nested call fails auth (401) and retries until timeout. Force real Anthropic API.
-    delete env.ANTHROPIC_BASE_URL;
-    // The CLI finds its subscription login in the macOS Keychain by USER. A workflow step or launchd job may hand the
-    // child only PATH and HOME, and then every call answers "Not logged in" (a scheduled judge call
-    // can fail this way on its first run).
-    // os.userInfo() reports "unknown" when USER is unset under bun, so ask the system for the uid's name.
-    if (!env.USER) env.USER = spawnSync("id", ["-un"], { encoding: "utf8" }).stdout.trim() || undefined;
-
-    let imagePlan: ImageInputPlan | null = null;
+    let images: InlineImage[] = [];
     if (options.imagePaths && options.imagePaths.length > 0) {
       try {
-        imagePlan = planImageInput(options.imagePaths);
+        images = inlineImages(options.imagePaths);
       } catch (e) {
-        // A missing or unreadable image must fail the call, never reach the model as a blind prompt.
-        resolve({ success: false, output: '', error: `image unreadable: ${e instanceof Error ? e.message : String(e)}`, latencyMs: Date.now() - startTime, level });
+        // A missing, unreadable or unconvertible image fails the call, never reaches the model as a blind prompt.
+        const what = e instanceof ImageInputError ? `image not usable inline (${e.kind})` : 'image unreadable';
+        resolve({ success: false, output: '', error: `${what}: ${e instanceof Error ? e.message : String(e)}`, latencyMs: Date.now() - startTime, level });
         return;
       }
     }
-    const promptInput = claudePromptInput(options.userPrompt, imagePlan);
+    const promptInput = claudePromptInput(options.userPrompt, images);
 
     // Large system prompts must not ride argv (public issue #1534, @christauff):
     // Linux's per-arg MAX_ARG_STRLEN (~128 KiB) kills the exec with E2BIG, and
@@ -529,29 +714,59 @@ async function inferenceAttempt(options: InferenceOptions, modelOverride?: strin
       '--strict-mcp-config',
       // Pin verbose off so a user-level `verbose:true` cannot switch the envelope
       // to the streamed-array shape (public PR #1976, @Drizzt321)
-      '--settings', '{"verbose":false}',
+      '--settings', options.streamEvidence ? '{"verbose":true}' : '{"verbose":false}',
       ...(options.persistSession === false ? ['--no-session-persistence'] : []),
       ...systemPromptArgs,
     ];
 
+    if (options.streamEvidence) {
+      // stream-json output needs --verbose in print mode; partial messages make each delta a line we can time.
+      const at = args.indexOf('--output-format');
+      if (at >= 0 && args[at + 1] === 'json') args.splice(at, 2, '--output-format', 'stream-json', '--verbose');
+      if (!args.includes('--verbose')) args.push('--verbose');
+      args.push('--include-partial-messages');
+    }
+    const watch = options.streamEvidence ? streamWatch(startTime) : null;
+    // stopAt: the reply's text as it streams, and the model the CLI says it runs (system/init), so a stopped call still names it.
+    let streamed = '', streamCarry = '', initModel: string | undefined, stopped = false;
     let stdout = '';
     let stderr = '';
 
-    // public issue #2057 (@cammcd) is NOT ported: a shell:true spawn of claude.cmd would
-    // put the system prompt (an argv item) through cmd.exe. Needs a shell-free path.
-    const claudeBin = resolveClaudeBin();
-    const proc = spawn(claudeBin, args, {
+    // public issue #2057, @cammcd: shell-free launch of npm's claude.cmd on Windows (see claudeSpawnTarget)
+    const spawnTarget = claudeSpawnTarget(resolveClaudeBin());
+    const proc = spawn(spawnTarget.cmd, [...spawnTarget.prefixArgs, ...args], {
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
     // Write prompt via stdin to avoid ARG_MAX limits on large inputs. The #1158
     // leading-slash guard lives in claudePromptInput so it covers every caller.
+    // A child that dies before reading its prompt (killed on a timeout, an abort or an overloaded machine) closes the
+    // pipe, and an unhandled EPIPE on this stream crashed the caller's exit code although the 'close' handler below
+    // already reports the failed call (stdin errors are handled here to keep the caller alive).
+    proc.stdin.on('error', (e: NodeJS.ErrnoException) => { if (e.code !== 'EPIPE') stderr += `stdin: ${e.message}\n`; });
     proc.stdin.write(promptInput.stdin);
     proc.stdin.end();
 
     proc.stdout.on('data', (data) => {
-      stdout += data.toString();
+      const chunk = data.toString();
+      stdout += chunk;
+      watch?.feed(chunk);
+      try { options.streamTap?.(chunk); } catch { /* a tap never breaks the call */ }
+      if (!options.stopAt || !options.streamEvidence || stopped) return;
+      const lines = (streamCarry + chunk).split('\n');
+      streamCarry = lines.pop() ?? '';
+      for (const line of lines) {
+        if (line.includes('"text_delta"')) { try { streamed += String(JSON.parse(line).event?.delta?.text ?? ''); } catch { /* partial */ } }
+        else if (initModel === undefined && line.includes('"init"')) { try { const e = JSON.parse(line); if (e.type === 'system' && e.subtype === 'init' && typeof e.model === 'string') initModel = e.model; } catch { /* partial */ } }
+      }
+      const cut = options.stopAt(streamed);
+      if (cut === null) return;
+      stopped = true;
+      clearTimeout(timeoutId);
+      proc.kill('SIGTERM');
+      cleanupSystemPromptFile();
+      resolve({ success: true, output: streamed.slice(0, cut), latencyMs: Date.now() - startTime, level, ...(initModel ? { executedModel: initModel } : {}) });
     });
 
     proc.stderr.on('data', (data) => {
@@ -565,7 +780,7 @@ async function inferenceAttempt(options: InferenceOptions, modelOverride?: strin
       resolve({
         success: false,
         output: '',
-        error: `Timeout after ${timeout}ms`,
+        error: `Timeout after ${timeout}ms${watch ? ` ${watch.verdict()}` : ''}`,
         latencyMs: Date.now() - startTime,
         level,
       });
@@ -582,6 +797,7 @@ async function inferenceAttempt(options: InferenceOptions, modelOverride?: strin
 
     proc.on('close', (code) => {
       clearTimeout(timeoutId);
+      if (stopped) return;
       options.signal?.removeEventListener('abort', onAbort);
       cleanupSystemPromptFile();
       if (options.signal?.aborted) return;
@@ -631,11 +847,11 @@ async function inferenceAttempt(options: InferenceOptions, modelOverride?: strin
       // any silent downgrade. A `max` call that runs Opus instead of Fable is
       // caught HERE instead of being reported as Fable. Logged for max (Fable
       // audit trail) and for any downgrade at any level.
-      const expectedTier = (!modelOverride && options.model ? parseClaudeId(options.model)?.tier : null) ?? EFFORT_MODEL[level];
+      const expectedTier = expectedTierFor(modelOverride ? undefined : options.model, level);
       const { executed: executedModel, downgraded: modelDowngraded } = verifyExecutedModel(envelope.modelUsage, expectedTier);
       const usage = claudeEnvelopeUsage(envelope);
       // The ladder lights the model that answered; the subprocess transcript is not this session's, so nothing double counts.
-      if (executedModel) recordModelUse(executedModel, Number((envelope.modelUsage as Record<string, { outputTokens?: number }> | undefined)?.[executedModel]?.outputTokens ?? 0));
+      if (executedModel) recordModelUse(executedModel, Number((envelope.modelUsage as Record<string, { outputTokens?: number }> | undefined)?.[executedModel]?.outputTokens ?? 0), process.env, options.effort ?? config.effort);
       if (executedModel && (modelDowngraded || level === 'max')) {
         logModelVerification({ level, requested: model, expected_tier: expectedTier, executed: executedModel, downgraded: !!modelDowngraded, latency_ms: latencyMs });
       }
@@ -787,25 +1003,48 @@ function parseLooseJson(output: string): unknown {
 /** Every OpenAI level runs through codex on the ChatGPT subscription; LifeOS holds no OpenAI API key (2026-10-12). */
 export const SUBSCRIPTION_ONLY_LEVELS: ReadonlySet<EffortLevel> = new Set<EffortLevel>(["low", "medium", "high", "max"]);
 
-/** The `codex exec` argv for one subscription call: read-only, no tools needed, answer written to `finalFile`. */
+/**
+ * The `codex exec` argv for one subscription call: read-only, no tools needed, answer written to `finalFile`.
+ * Text in, text out: the shell tools and web search are off, because --sandbox read-only fences writes but not
+ * reads (the flags Gauntlet Bench already passes; public issue #2649, @rain77-work). Approval is pinned to never, the
+ * documented headless value, so no run waits on a human it cannot reach (Harness model usage ISA ISC-11). No `--ephemeral`: the run's
+ * session log is how the lane proves which model answered (Router R422), and the isolated home it lands in is
+ * removed when the call ends.
+ */
 export function codexInferenceArgv(codex: string, model: string, finalFile: string, cwd: string, images: string[] = [], effort?: string): string[] {
-  return [codex, "exec", "--model", model, ...(effort ? ["-c", `model_reasoning_effort=${effort}`] : []), "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--cd", cwd, "-o", finalFile, ...images.flatMap((i) => ["-i", i]), "-"];
+  return [codex, "exec", "--model", model, ...(effort ? ["-c", `model_reasoning_effort=${effort}`] : []),
+    "-c", 'approval_policy="never"', "-c", 'web_search="disabled"', "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "shell_snapshot",
+    ...CODEX_TEXT_ONLY_FEATURES_OFF.flatMap((f) => ["-c", `features.${f}=false`]),
+    "--sandbox", "read-only", "--skip-git-repo-check", "--json", "--cd", cwd, "-o", finalFile, ...images.flatMap((i) => ["-i", i]), "-"];
 }
+
+/**
+ * The other codex features that hand a text-only turn a way to read this machine or carry text off it: the ChatGPT
+ * apps and plugin connectors, the local browser and computer-use tools (the screen), code mode, image generation,
+ * sub-agents, and view_image (a local image by path; `-i` attachments do not need it). Turning these features off keeps text-only turns from discovering unrelated tools. Set through
+ * `-c features.<name>=false`, which an older codex that lacks a name ignores, where `--disable <name>` exits
+ * "Unknown feature flag". public issue #2649, @rain77-work
+ */
+export const CODEX_TEXT_ONLY_FEATURES_OFF = [
+  "apps", "plugins", "remote_plugin", "browser_use", "browser_use_external", "in_app_browser", "computer_use",
+  "code_mode_host", "image_generation", "multi_agent", "multi_agent_v2", "view_image",
+] as const;
 
 /**
  * Whether a codex auth.json is a ChatGPT subscription login. `codex login --with-api-key` writes the same file with
  * an API key and no tokens, and codex then bills the API, so the file existing proves nothing. An `auth_mode`, when
  * present, must be a ChatGPT mode; without one, the file must hold ChatGPT tokens and no API key.
  */
-export function codexSubscriptionAuth(text: string): { ok: true } | { ok: false; error: string } {
+export function codexSubscriptionAuth(text: string, source = "~/.codex/auth.json"): { ok: true } | { ok: false; error: string } {
   let j: Record<string, unknown>;
-  try { j = JSON.parse(text) as Record<string, unknown>; } catch { return { ok: false, error: "~/.codex/auth.json is not valid JSON" }; }
+  try { j = JSON.parse(text) as Record<string, unknown>; } catch { return { ok: false, error: `${source} is not valid JSON` }; }
+  if (!j || typeof j !== "object" || Array.isArray(j)) return { ok: false, error: `${source} does not contain a Codex login` };
   const tokens = j.tokens as Record<string, unknown> | null | undefined;
   const hasTokens = !!tokens && typeof tokens === "object" && typeof tokens.access_token === "string" && tokens.access_token.length > 0;
   const mode = typeof j.auth_mode === "string" ? j.auth_mode : undefined;
   const hasKey = typeof j.OPENAI_API_KEY === "string" && j.OPENAI_API_KEY.length > 0;
   if (mode !== undefined ? /^chatgpt/i.test(mode) && hasTokens : hasTokens && !hasKey) return { ok: true };
-  return { ok: false, error: "~/.codex/auth.json is not a ChatGPT subscription login (API-key auth); run `codex login` with ChatGPT; an API key is never used" };
+  return { ok: false, error: `${source} is not a ChatGPT subscription login (API-key auth); run codex login with ChatGPT for this account; an API key is never used` };
 }
 
 /**
@@ -813,26 +1052,46 @@ export function codexSubscriptionAuth(text: string): { ok: true } | { ok: false;
  * OpenAI API key stripped from the child, images attached with -i. No subscription login means an error,
  * never a fallback onto an API key. Shared by the high/max Inference lanes and the OpenAI vision judge.
  */
-export async function runCodexOnSubscription(prompt: string, model: string, timeoutMs: number, images: string[] = [], effort?: string, signal?: AbortSignal): Promise<{ ok: true; output: string } | { ok: false; error: string }> {
+/** Output tokens across a codex --json event stream: the sum of every turn.completed usage (R202). Pure. */
+export function codexStreamOutputTokens(text: string): number {
+  let total = 0;
+  for (const line of text.split("\n")) {
+    if (!line.includes("turn.completed")) continue;
+    try { const e = JSON.parse(line) as { type?: string; usage?: { output_tokens?: number } }; if (e.type === "turn.completed") total += Number(e.usage?.output_tokens ?? 0) || 0; } catch { /* a torn line */ }
+  }
+  return total;
+}
+
+export async function runCodexOnSubscription(prompt: string, model: string, timeoutMs: number, images: string[] = [], effort?: string, signal?: AbortSignal): Promise<{ ok: true; output: string; observedModel?: string } | { ok: false; error: string }> {
+  return withModelSlot(`codex ${model}`, () => codexSubscriptionRun(prompt, model, timeoutMs, images, effort, signal));
+}
+async function codexSubscriptionRun(prompt: string, model: string, timeoutMs: number, images: string[], effort: string | undefined, signal: AbortSignal | undefined): Promise<{ ok: true; output: string; observedModel?: string } | { ok: false; error: string }> {
   if (signal?.aborted) return { ok: false, error: ABORTED };
   const codex = Bun.which("codex") ?? join(homedir(), ".bun", "bin", "codex");
   if (!existsSync(codex)) return { ok: false, error: "codex CLI not found" };
-  const auth = join(homedir(), ".codex", "auth.json");
-  if (!existsSync(auth)) return { ok: false, error: "no ChatGPT subscription login (~/.codex/auth.json); an API key is never used" };
-  const login = codexSubscriptionAuth(readFileSync(auth, "utf8"));
+  const selectedHome = process.env.CODEX_HOME;
+  const auth = join(selectedHome ? resolvePath(selectedHome) : join(homedir(), ".codex"), "auth.json");
+  let authText: string;
+  try { authText = readFileSync(auth, "utf8"); }
+  catch { return { ok: false, error: `cannot read a ChatGPT subscription login at ${auth}; run codex login for this account; an API key is never used` }; }
+  const login = codexSubscriptionAuth(authText, auth);
   if (!login.ok) return login;
-  const { symlinkSync, rmSync } = await import("fs");
-  const home = join(homedir(), ".cache", "lifeos-codex-homes", `inference-${process.pid}-${randomUUID().slice(0, 8)}`);
+  const { buildIsolatedHome, newIsolatedHomePath, removeIsolatedHome } = await import("../ASSAY/AgenticJudge");
+  const home = newIsolatedHomePath("inference", codexHomesRoot());
   const work = join(home, "work");
-  mkdirSync(work, { recursive: true, mode: 0o700 });
   try {
+    await buildIsolatedHome(home, auth);
+    mkdirSync(work, { recursive: true, mode: 0o700 });
     await Bun.write(join(home, "config.toml"), "");
-    symlinkSync(auth, join(home, "auth.json"));
     const finalFile = join(home, "final.txt");
-    const env: Record<string, string | undefined> = { ...process.env, CODEX_HOME: home };
-    for (const k of Object.keys(env)) if (k.startsWith("OPENAI_API_KEY") || k === "OPENAI_BASE_URL") delete env[k];
-    const proc = Bun.spawn(codexInferenceArgv(codex, model, finalFile, work, images.map((i) => resolvePath(i)), effort), { stdin: new Blob([prompt]), stdout: "ignore", stderr: "pipe", env });
-    const timer = setTimeout(() => proc.kill(), timeoutMs);
+    // An allowlist, not a copy of the parent: codex's shell can read what it inherits (GHSA-c8vr-g5rg-3g85, @Steffen025).
+    // The subscription login is required above, so the OpenAI key variables never pass.
+    const env = codexChildEnv(process.env, { home, authConfigured: true });
+    const proc = Bun.spawn(codexInferenceArgv(codex, model, finalFile, work, images.map((i) => resolvePath(i)), effort), { stdin: new Blob([prompt]), stdout: "pipe", stderr: "pipe", env });
+    const events = new Response(proc.stdout).text(); // drained alongside the run so a full pipe never stalls codex
+    // A timer kill is reported as the timeout it is, never as the provider exit 143 (Gauntlet, 2026-11-13).
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; proc.kill(); }, timeoutMs);
     const onAbort = () => proc.kill();
     signal?.addEventListener("abort", onAbort, { once: true });
     const code = await proc.exited;
@@ -840,30 +1099,38 @@ export async function runCodexOnSubscription(prompt: string, model: string, time
     signal?.removeEventListener("abort", onAbort);
     if (signal?.aborted) return { ok: false, error: ABORTED };
     const output = existsSync(finalFile) ? readFileSync(finalFile, "utf8").trim() : "";
+    // The ladder lights this model with the effort it ran at; until 2026-11-01 this path recorded nothing (R202).
+    const eventText = await events.catch(() => "");
+    recordModelUse(model, codexStreamOutputTokens(eventText), process.env, effort);
+    if (timedOut) return { ok: false, error: `Timeout after ${timeoutMs}ms` };
     if (code !== 0 || !output) return { ok: false, error: code !== 0 ? `exit ${code}: ${(await new Response(proc.stderr).text()).trim().slice(-300)}` : "empty answer" };
-    return { ok: true, output };
+    // The model codex itself logged for this thread (Router R422); read before the home is removed, never the id asked for.
+    const threadId = threadIdFromText(eventText);
+    const rollout = threadId ? findRollout(home, threadId) : null;
+    const observedModel = rollout ? observedModelOf(rollout) ?? undefined : undefined;
+    return { ok: true, output, ...(observedModel ? { observedModel } : {}) };
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    await removeIsolatedHome(home);
   }
 }
 
 /**
- * High and max run Sol and Astra through `codex exec` on the ChatGPT subscription, never the pay-per-token API
- * (the API lane once billed for models the subscription already covers). No
- * subscription login means a failed call, never a fallback onto an API key.
+ * High and max use `codex exec` with the ChatGPT subscription. The call requires a subscription login.
  */
 async function openAiCodexAttempt(options: InferenceOptions, level: EffortLevel, model: string, timeout: number): Promise<InferenceResult> {
   const startTime = Date.now();
-  if (options.imagePaths && options.imagePaths.length > 0) return { success: false, output: "", error: "openai-codex: does not take imagePaths", latencyMs: 0, level, vendor: "openai" };
+  const request = { level, vendor: "openai" as const, requestedModel: model };
+  if (options.imagePaths && options.imagePaths.length > 0) return { ...request, success: false, output: "", error: "openai-codex: does not take imagePaths", latencyMs: 0 };
   const prompt = `${options.systemPrompt}\n\n---\n\n${options.userPrompt}${options.expectJson ? "\n\nRespond with JSON only — no prose, no code fences." : ""}`;
   const r = await runCodexOnSubscription(prompt, model, timeout, [], OPENAI_LANE_EFFORT[level], options.signal);
   const latencyMs = Date.now() - startTime;
-  if (!r.ok) return { success: false, output: "", error: `openai-codex: ${r.error}`, latencyMs, level, vendor: "openai" };
+  if (!r.ok) return { ...request, success: false, output: "", error: `openai-codex: ${r.error}`, latencyMs };
+  const answer = { ...request, output: r.output, latencyMs, ...(r.observedModel ? { executedModel: r.observedModel } : {}) };
   if (options.expectJson) {
     const parsed = parseLooseJson(r.output);
-    return parsed === null ? { success: false, output: r.output, error: "Failed to parse JSON response", latencyMs, level, vendor: "openai", executedModel: model } : { success: true, output: r.output, parsed, latencyMs, level, vendor: "openai", executedModel: model };
+    return parsed === null ? { ...answer, success: false, error: "Failed to parse JSON response" } : { ...answer, success: true, parsed };
   }
-  return { success: true, output: r.output, latencyMs, level, vendor: "openai", executedModel: model };
+  return { ...answer, success: true };
 }
 
 /** The slowest a codex turn's default deadline may be set: `codex exec` spends seconds starting before it answers. */
@@ -908,12 +1175,14 @@ async function openAiAttempt(options: InferenceOptions): Promise<InferenceResult
       const output = text.trim();
       const latencyMs = Date.now() - startTime;
       try { appendFileSync(join(lifeosPath('MEMORY', 'OBSERVABILITY'), 'openai-usage.jsonl'), JSON.stringify({ ts: new Date().toISOString(), vendor: 'openai', model, job: 'inference', level, input: j.usage?.input_tokens ?? 0, output: j.usage?.output_tokens ?? 0, cached: j.usage?.input_tokens_details?.cached_tokens ?? 0, reasoning: j.usage?.output_tokens_details?.reasoning_tokens ?? 0, calls: 1 }) + '\n'); } catch { /* observability never breaks inference */ }
-      recordModelUse(j.model ?? model, Number(j.usage?.output_tokens ?? 0));
+      recordModelUse(j.model ?? model, Number(j.usage?.output_tokens ?? 0), process.env, OPENAI_LANE_EFFORT[level]);
+      const answer = { output, latencyMs, level, vendor: 'openai' as const, requestedModel: model,
+        ...(typeof j.model === 'string' && j.model ? { executedModel: j.model } : {}) };
       if (options.expectJson) {
         const parsed = parseLooseJson(output);
-        return parsed === null ? { success: false, output, error: 'Failed to parse JSON response', latencyMs, level, vendor: 'openai', executedModel: j.model ?? model } : { success: true, output, parsed, latencyMs, level, vendor: 'openai', executedModel: j.model ?? model };
+        return parsed === null ? { ...answer, success: false, error: 'Failed to parse JSON response' } : { ...answer, success: true, parsed };
       }
-      return { success: true, output, latencyMs, level, vendor: 'openai', executedModel: j.model ?? model };
+      return { ...answer, success: true };
     }
     last = j.error?.message ?? `HTTP ${res.status}`;
     if (tier && res.status === 400 && /service_tier/i.test(String(last))) { tier = undefined; continue; } // model rejects flex: retry once at default price, never onto the fallback vendor
@@ -950,9 +1219,10 @@ async function anthropicApiAttempt(options: InferenceOptions): Promise<Inference
   const usage = emptyUsage();
   addUsage(usage, r.body.usage);
   recordAnthropicUsage(lane.model, 'inference', level, usage);
-  recordModelUse(r.body.model || lane.model, Number(r.body.usage?.output_tokens ?? 0));
+  recordModelUse(r.body.model || lane.model, Number(r.body.usage?.output_tokens ?? 0), process.env, String(outputConfig.effort));
   const output = textOf(r.body.content);
-  const executedModel = r.body.model || lane.model;
+  // Only the model the API reported; the id asked for is never stood in for it (Router R422 class sweep).
+  const executedModel: string | undefined = r.body.model || undefined;
   const refusal = refusalError(r.body);
   if (refusal) return { ...fail(refusal, latencyMs, output), executedModel };
   if (r.body.stop_reason === 'max_tokens') return { ...fail(`max_tokens ${DEFAULT_MAX_TOKENS} reached before the answer finished`, latencyMs, output), executedModel };
@@ -965,6 +1235,56 @@ async function anthropicApiAttempt(options: InferenceOptions): Promise<Inference
     return { success: true, output, parsed, latencyMs, level, vendor: 'anthropic-api', executedModel };
   }
   return { success: true, output, latencyMs, level, vendor: 'anthropic-api', executedModel };
+}
+
+/** The Google model a level runs on: the registry's strongest Google model at high and max, the standard Gemini pin below. */
+export function googleModelForLevel(level: EffortLevel): string {
+  const key = level === 'high' || level === 'max' ? STRONGEST.google : 'gemini';
+  const id = CROSS_VENDOR[key];
+  if (!id) throw new Error(`[Inference] models.ts CROSS_VENDOR.${key} missing`);
+  return id;
+}
+const GOOGLE_DEFAULT_TIMEOUT_MS: Record<EffortLevel, number> = { low: 60_000, medium: 90_000, high: 300_000, max: 600_000 };
+
+/**
+ * Google lane. `executedModel` is the model version Google reported, and absent when the response names none: the id
+ * asked for never stands in for it (Router R422 class sweep). A truncated answer (finishReason MAX_TOKENS) is a failure, never a short success. `deps.fetch`
+ * is the transport a test replaces.
+ */
+export async function googleAttempt(options: InferenceOptions, deps: { fetch?: typeof fetch } = {}): Promise<InferenceResult> {
+  const level = normalizeLevel(options.level);
+  const started = Date.now();
+  const fail = (error: string, output = '', executedModel?: string): InferenceResult => ({ success: false, output, error: `google: ${error}`, latencyMs: Date.now() - started, level, vendor: 'google', ...(executedModel ? { executedModel } : {}) });
+  if (options.imagePaths && options.imagePaths.length > 0) return fail('lane does not take imagePaths');
+  let model: string;
+  // A Google id given by the caller is the model asked for; an id from another lab is not this lane's to run, so the level's model stands.
+  try { model = options.model?.startsWith('gemini-') ? options.model : googleModelForLevel(level); } catch (e) { return fail(e instanceof Error ? e.message : String(e)); }
+  let r: { text: string; modelVersion?: string; outputTokens: number; finishReason?: string };
+  try {
+    // Loaded on first use: the other lanes never pay for the Google client or its key read.
+    const { geminiText } = await import('./GeminiSearch');
+    r = await geminiText({
+      model,
+      system: `${options.systemPrompt}${options.expectJson ? '\n\nRespond with JSON only — no prose, no code fences.' : ''}`,
+      user: options.userPrompt,
+      // Google has one top model for both high and max; both ask it to think at its highest setting.
+      ...(level === 'high' || level === 'max' ? { thinkingLevel: 'high' } : {}),
+      timeoutMs: options.timeout ?? GOOGLE_DEFAULT_TIMEOUT_MS[level],
+      signal: options.signal,
+      fetch: deps.fetch,
+    });
+  } catch (e) {
+    return fail(options.signal?.aborted ? ABORTED : (e instanceof Error ? e.message : String(e)));
+  }
+  const executedModel = r.modelVersion;
+  if (r.finishReason === 'MAX_TOKENS') return fail('output token cap reached before the answer finished', r.text, executedModel);
+  if (!r.text) return fail(`response carried no text${r.finishReason ? ` (finishReason ${r.finishReason})` : ''}`, '', executedModel);
+  if (options.expectJson) {
+    const parsed = parseLooseJson(r.text);
+    if (parsed === null) return fail('Failed to parse JSON response', r.text, executedModel);
+    return { success: true, output: r.text, parsed, latencyMs: Date.now() - started, level, vendor: 'google', executedModel };
+  }
+  return { success: true, output: r.text, latencyMs: Date.now() - started, level, vendor: 'google', executedModel };
 }
 
 // Liveness-lane kill switch (20260908-universal-eval-reeval ISC-42). The deploy
@@ -988,6 +1308,7 @@ export async function inference(options: InferenceOptions): Promise<InferenceRes
   if (options.signal?.aborted) return { success: false, output: "", latencyMs: 0, level, error: ABORTED, vendor };
   // Pay-per-token by design: no fallback, least of all onto the subscription.
   if (vendor === 'anthropic-api') return anthropicApiAttempt({ ...options, level });
+  if (vendor === 'google') return googleAttempt({ ...options, level });
   if (vendor === 'openai') {
     const r = await openAiAttempt({ ...options, level });
     const fb = loadVendorConfig().fallback;
@@ -1074,7 +1395,7 @@ async function main() {
   }
 
   if (positionalArgs.length < 2) {
-    console.error('Usage: bun Inference.ts [--level low|medium|high|max] [--vendor openai|anthropic|anthropic-api] [--no-fallback] [--json] [--timeout <ms>] [--image <path>]... <system_prompt> <user_prompt>');
+    console.error('Usage: bun Inference.ts [--level low|medium|high|max] [--vendor openai|anthropic|anthropic-api|google] [--no-fallback] [--json] [--timeout <ms>] [--image <path>]... <system_prompt> <user_prompt>');
     process.exit(1);
   }
 
@@ -1095,7 +1416,9 @@ async function main() {
   // the clean answer). Proof of what RAN, so a Fable request that degraded to Opus
   // is never silently reported as Fable.
   if (result.executedModel) {
-    console.error(`[model] vendor=${result.vendor ?? '?'} requested=${level} → executed=${result.executedModel}${result.modelDowngraded ? '  ⚠️ DOWNGRADED from requested tier' : ''}`);
+    console.error(`[model] vendor=${result.vendor ?? '?'} requested=${result.requestedModel ?? level} → executed=${result.executedModel}${result.modelDowngraded ? '  ⚠️ DOWNGRADED from requested tier' : ''}`);
+  } else if (result.requestedModel) {
+    console.error(`[model] vendor=${result.vendor ?? '?'} requested=${result.requestedModel}`);
   }
 
   if (result.success) {

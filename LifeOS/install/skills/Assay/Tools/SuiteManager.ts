@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { assayUserDir, getClaudeDir } from '../../../LIFEOS/TOOLS/Paths.ts';
 import { parse as parseYaml } from 'yaml';
 import { isModelAssert, isJudgedAssert, evaluateDeterministic, type Assertion } from './Assertions.ts';
+import { resolveMotionSeats } from '../../../LIFEOS/ASSAY/MotionSeats.ts';
 
 /**
  * ISC-38 (eval re-evaluation ISA): a judged suite proves its judge is
@@ -27,11 +28,13 @@ import { isModelAssert, isJudgedAssert, evaluateDeterministic, type Assertion } 
  * that fails its own deterministic asserts is not adversarial, it is just wrong.
  * Pure over the parsed suite; the runner never needs a model call to validate.
  */
-export type SuiteModality = 'text' | 'image';
+export type SuiteModality = 'text' | 'image' | 'video';
 interface SuiteCase {
   id?: string;
   prompt?: string;
   image?: string;
+  /** Video lane (Assay ISA F-motion): the clip the motion panel watches. */
+  video?: string;
   expect?: string;
   assert?: Assertion[];
   adversarial_output?: string;
@@ -39,6 +42,10 @@ interface SuiteCase {
 }
 interface ValidatableSuite {
   requires_context?: string[];
+  /** Declared lane; a video suite says `modality: video`. */
+  modality?: unknown;
+  /** Video lane: the seats that watch each clip (MotionSeats.ts); none named means all of them. */
+  seats?: unknown;
   name?: string;
   trials?: number;
   pass_threshold?: number;
@@ -56,6 +63,8 @@ const IMAGE_ASSERTS = new Set([
   'dimensions', 'min-width', 'min-height', 'aspect', 'format', 'max-bytes', 'luminance-max', 'luminance-min',
   'ocr-contains', 'ocr-word-ratio', 'vision-rubric', 'meaning-ladder',
 ]);
+/** A video case is judged by the motion panel and timed by frame-timing (FrameTiming.ts); no check reads a still of it. */
+const VIDEO_ASSERTS = new Set(['vision-rubric', 'frame-timing']);
 const SCORE_ASSERTS = new Set(['llm-rubric', 'llm-assert', 'vision-rubric', 'meaning-ladder', 'luminance-max', 'luminance-min', 'ocr-word-ratio']);
 const LENGTH_ASSERTS = new Set(['max-length', 'min-length', 'min-width', 'min-height', 'max-bytes']);
 
@@ -72,8 +81,14 @@ function score(value: unknown): boolean {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 1;
 }
 
-function inferModality(cases: SuiteCase[], explicit?: SuiteModality): SuiteModality {
+function declaredModality(suite: ValidatableSuite): SuiteModality | undefined {
+  return suite.modality === 'video' || suite.modality === 'image' || suite.modality === 'text' ? suite.modality : undefined;
+}
+
+function inferModality(cases: SuiteCase[], explicit?: SuiteModality, declared?: SuiteModality): SuiteModality {
   if (explicit) return explicit;
+  if (declared) return declared;
+  if (cases.some((c) => typeof c.video === 'string')) return 'video';
   return cases.some((c) => typeof c.image === 'string') ? 'image' : 'text';
 }
 
@@ -91,13 +106,20 @@ export function validateSuite(suite: ValidatableSuite, modality?: SuiteModality)
   }
   const errors: string[] = [];
   if (suite.requires_context !== undefined && (!Array.isArray(suite.requires_context) || !suite.requires_context.length || suite.requires_context.some(key => typeof key !== 'string' || !key.trim()))) errors.push('requires_context must name nonempty harness context receipts');
-  const resolvedModality = inferModality(cases, modality);
+  const declared = declaredModality(suite);
+  if (suite.modality !== undefined && !declared) errors.push(`suite ${name}: modality must be text, image or video`);
+  const resolvedModality = inferModality(cases, modality, declared);
+  if (declared && declared !== resolvedModality) errors.push(`suite ${name} declares modality ${declared} but runs on the ${resolvedModality} runner`);
+  if (suite.seats !== undefined) {
+    if (resolvedModality !== 'video') errors.push(`suite ${name}: seats apply only to a video suite`);
+    else if (!resolveMotionSeats(suite.seats)) errors.push(`suite ${name}: seats must be a non-empty list of distinct seats (google, openai, anthropic)`);
+  }
   if (!Array.isArray(suite.cases) || cases.length === 0) errors.push(`suite ${name} must contain at least one case`);
   if (suite.trials !== undefined && !positiveInteger(suite.trials)) errors.push(`suite ${name}: trials must be a positive integer`);
   if (suite.subject_timeout_ms !== undefined && !positiveInteger(suite.subject_timeout_ms)) errors.push(`suite ${name}: subject_timeout_ms must be a positive integer`);
   if (suite.pass_threshold !== undefined && !score(suite.pass_threshold)) errors.push(`suite ${name}: pass_threshold must be a finite number in (0, 1]`);
 
-  const supported = resolvedModality === 'text' ? TEXT_ASSERTS : IMAGE_ASSERTS;
+  const supported = resolvedModality === 'text' ? TEXT_ASSERTS : resolvedModality === 'video' ? VIDEO_ASSERTS : IMAGE_ASSERTS;
   for (const c of cases) {
     const id = c.id ?? '?';
     if (!Array.isArray(c.assert) || c.assert.length === 0) errors.push(`case ${id}: assert must contain at least one assertion`);
@@ -105,7 +127,15 @@ export function validateSuite(suite: ValidatableSuite, modality?: SuiteModality)
       if (typeof c.prompt !== 'string' || !c.prompt.trim()) errors.push(`case ${id}: text suite cases need a non-empty prompt`);
       if (c.image !== undefined) errors.push(`case ${id}: text suite cases must not declare image`);
       if (c.expect !== undefined) errors.push(`case ${id}: text suite cases must not declare expect`);
+      if (c.video !== undefined) errors.push(`case ${id}: text suite cases must not declare video`);
+    } else if (resolvedModality === 'video') {
+      if (typeof c.video !== 'string' || !c.video.trim()) errors.push(`case ${id}: video suite cases need a non-empty video`);
+      if (c.image !== undefined) errors.push(`case ${id}: video suite cases must not declare image (a still is never the evidence for motion)`);
+      if (c.prompt !== undefined) errors.push(`case ${id}: video suite cases must not declare prompt`);
+      if (c.adversarial_output !== undefined) errors.push(`case ${id}: video suite cases must not declare adversarial_output`);
+      if (c.expect !== undefined && c.expect !== 'pass' && c.expect !== 'fail') errors.push(`case ${id}: video expect must be pass or fail`);
     } else {
+      if (c.video !== undefined) errors.push(`case ${id}: image suite cases must not declare video (a clip runs on the video runner)`);
       if (typeof c.image !== 'string' || !c.image.trim()) errors.push(`case ${id}: image suite cases need a non-empty image`);
       if (c.prompt !== undefined) errors.push(`case ${id}: image suite cases must not declare prompt`);
       if (c.adversarial_output !== undefined) errors.push(`case ${id}: image suite cases must not declare adversarial_output`);
@@ -141,7 +171,7 @@ export function validateSuite(suite: ValidatableSuite, modality?: SuiteModality)
     // Image lane: the fixture is a whole case (`expect: fail`) — an unrelated image that passes the deterministic
     // image asserts and must fail the judged ones; the runner checks both halves when it runs.
     const hasJudged = (c.assert ?? []).some((a) => isJudgedAssert(a.type));
-    if (resolvedModality === 'image') {
+    if (resolvedModality === 'image' || resolvedModality === 'video') {
       if (c.expect !== 'fail') continue;
       if (hasJudged) adversarial_cases.push(c.id ?? '?');
       else errors.push(`case ${c.id ?? '?'}: \`expect: fail\` on a case with no judged assert — nothing can catch it, so it would be missed every run`);
@@ -154,7 +184,9 @@ export function validateSuite(suite: ValidatableSuite, modality?: SuiteModality)
     if (failing.length) errors.push(`case ${c.id ?? '?'}: adversarial_output fails its own deterministic asserts (${failing.map((a) => a.type).join(', ')}) — not adversarial, just wrong`);
     else adversarial_cases.push(c.id ?? '?');
   }
-  if (adversarial_cases.length === 0) errors.push(resolvedModality === 'image'
+  if (adversarial_cases.length === 0) errors.push(resolvedModality === 'video'
+    ? `judged video suite ${name} has no adversarial fixture: add a case with \`expect: fail\` — a clip the motion panel must reject`
+    : resolvedModality === 'image'
     ? `judged image suite ${name} has no adversarial fixture: add a case with \`expect: fail\` — an unrelated image that passes the deterministic asserts and only the judge can catch`
     : `judged suite ${name} has no adversarial fixture: add \`adversarial_output:\` to at least one case — an output that passes every deterministic assert and only the judge can catch`);
   return { name, modality: resolvedModality, judged, ok: errors.length === 0, errors, adversarial_cases };

@@ -21,7 +21,7 @@
  *   clearance voice only: at every word midpoint the highlighted sentence lies wholly outside the badge box
  *   speech    whisper transcript of the rendered audio vs the script narration, WER ≤ 0.08
  *   loudness  integrated loudness −16 ± 2 LUFS (ebur128); voice mode −14 ± 1 LUFS and true peak ≤ −0.5 dBTP
- *   pii       VideoPiiGate report → Out/pii.json (findings are for the user; never auto-fail)
+ *   pii       Explicit --check pii only: uploads the video for a VideoPiiGate report → Out/pii.json (findings are for the user; never auto-fail)
  *   encode    the encoder's own record in the stream: x264 rate control CRF at or below ENCODE_CRF_MAX (text needs a low QP)
  *   readscale voice only: the reading camera never enlarges page pixels (read scale ≤ READ.maxScale)
  */
@@ -42,6 +42,7 @@ import { badgeSignalRect, DEFAULT_BADGE, isBadgeVariant, READ, VOICE_LAYOUT, typ
 import type { EssayProps as StagedProps } from "./CompositionTypes.ts";
 import { markRectsOnFrame, readCamera, readFrameAt, readLayout } from "./ReadCamera.ts";
 import { presenterConfig } from "./Setup.ts";
+import { checkThreads } from "../../../LIFEOS/TOOLS/CpuBudget.ts";
 
 /**
  * The nine signal bars only: the bottom band of the 200 px presence circle (bars x 1733–1827, baseline y 1016,
@@ -256,8 +257,33 @@ export async function reviewSheets(video: string, tl: Timeline, dir: string, opt
   return [contact, strip, wave, spec];
 }
 
-/** The least share of its source's edge detail a shown image may keep; the blurry 2026-10-24 render kept 67%. */
+/** Minimum fraction of source edge detail a shown image must retain. */
 export const DETAIL_MIN = 0.85;
+
+/** The raster formats the detail check reads a downloaded source as. */
+export type RasterFormat = "png" | "jpeg" | "webp" | "gif";
+
+/** A downloaded image's format by its magic bytes, or null for anything else (SVG, MVG, MSL, text, an unknown coder). */
+export function rasterFormat(bytes: Uint8Array): RasterFormat | null {
+  const at = (i: number, ...want: number[]): boolean => want.every((b, k) => bytes[i + k] === b);
+  if (at(0, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return "png";
+  if (at(0, 0xff, 0xd8, 0xff)) return "jpeg";
+  if (at(0, 0x52, 0x49, 0x46, 0x46) && at(8, 0x57, 0x45, 0x42, 0x50)) return "webp";
+  if (at(0, 0x47, 0x49, 0x46, 0x38) && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61) return "gif";
+  return null;
+}
+
+/**
+ * Where a downloaded detail source is written and the argument ImageMagick reads it by: the file carries its format's
+ * extension and the argument pins the coder (`png:/…/.detail-b1.png`), so ImageMagick never chooses a coder from
+ * the bytes of a remote file. Null when the bytes are not PNG, JPEG, WebP or GIF.
+ */
+export function pinnedSource(dir: string, id: string, bytes: Uint8Array): { path: string; arg: string } | null {
+  const format = rasterFormat(bytes);
+  if (!format) return null;
+  const path = join(dir, `.detail-${id}.${format}`);
+  return { path, arg: `${format}:${path}` };
+}
 
 async function extractFrame(video: string, t: number, out: string, scaleWidth?: number): Promise<void> {
   // Frames come back in composition pixels (WIDTH wide) whatever the output scale, so every geometric check holds.
@@ -318,9 +344,7 @@ export async function verify(runDir: string, opts: { only?: string; whisperModel
     checks.push({ name: "frames", ok: n === tl.beats.length, detail: `${n} beat frames + ${c} chapter frames in Out/frames/` });
   }
   if (want("detail")) {
-    // A shown image keeps the detail of its source (principal directive, 2026-10-24: the first explainer went out "massively blurry"
-    // and no check measured it). Each screenshot of an image file is read back at full output size, cropped to the image
-    // on screen, and its edge energy (Laplacian standard deviation) compared with the original resized to the same width.
+    // Compare the image's on-screen edge energy with the original resized to the same width.
     const rows: string[] = [];
     let worst = Infinity;
     for (const b of script.beats) {
@@ -337,12 +361,14 @@ export async function verify(runDir: string, opts: { only?: string; whisperModel
       const lap = async (args: string[]) => Number((await sh(["magick", ...args, "-colorspace", "gray", "-morphology", "Convolve", "Laplacian:0", "-format", "%[fx:standard_deviation]", "info:"])).out.trim());
       const shown = await lap([frame, "-crop", `${w - 2 * inset}x${hgt - 2 * inset}+${x + inset}+${y + inset}`, "+repage"]);
       // The source is the original file at its URL, not the captured asset, so a lossy capture step fails here too.
-      const original = join(paths.out, `.detail-${b.id}.src`);
       const res = await fetch(v.url, { signal: AbortSignal.timeout(60_000) });
       if (!res.ok) { rows.push(`${b.id}: source ${res.status}`); worst = 0; rmSync(frame, { force: true }); continue; }
-      await Bun.write(original, new Uint8Array(await res.arrayBuffer()));
-      const source = await lap([original, "-resize", `${w}x`]);
-      rmSync(original, { force: true });
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const original = pinnedSource(paths.out, b.id, bytes);
+      if (!original) { rows.push(`${b.id}: source is not a PNG, JPEG, WebP or GIF image`); worst = 0; rmSync(frame, { force: true }); continue; }
+      await Bun.write(original.path, bytes);
+      const source = await lap([original.arg, "-resize", `${w}x`]);
+      rmSync(original.path, { force: true });
       rmSync(frame, { force: true });
       const ratio = source > 0 ? shown / source : 0;
       worst = Math.min(worst, ratio);
@@ -358,7 +384,7 @@ export async function verify(runDir: string, opts: { only?: string; whisperModel
     checks.push({ name: "sheet", ok, detail: files.map((f, i) => `${f.split("/").pop()} ${sizes[i]}`).join(", ") });
   }
   if (want("type")) {
-    // The house type system (principal directive, 2026-10-24). An install with no
+    // The house type system. An install with no
     // TypeRoles.json has no house system to hold, and the check says so instead of passing.
     const path = houseTypeRolesPath();
     if (!existsSync(path)) checks.push({ name: "type", ok: true, detail: `skipped: no house type system at ${path}` });
@@ -415,7 +441,7 @@ export async function verify(runDir: string, opts: { only?: string; whisperModel
     await sh(["ffmpeg", "-y", "-v", "error", "-i", paths.video, "-vn", "-ar", "16000", "-ac", "1", wav]);
     const model = opts.whisperModel ?? "base.en";
     const outDir = ensureDir(join(paths.out, "whisper"));
-    await sh(["whisper", wav, "--model", model, "--language", "en", "--output_format", "txt", "--output_dir", outDir, "--fp16", "False", "--verbose", "False"]);
+    await sh(["whisper", wav, "--threads", String(checkThreads()), "--model", model, "--language", "en", "--output_format", "txt", "--output_dir", outDir, "--fp16", "False", "--verbose", "False"]);
     const hyp = readFileSync(join(outDir, "rendered-audio.txt"), "utf8");
     const ref = script.beats.map((b) => b.narration).join(" ");
     const wer = wordErrorRate(ref, hyp);
@@ -426,7 +452,7 @@ export async function verify(runDir: string, opts: { only?: string; whisperModel
     const r = await sh(["ffmpeg", "-v", "info", "-i", paths.video, "-vn", "-af", `ebur128=framelog=quiet${mode === "voice" ? ":peak=true" : ""}`, "-f", "null", "-"], { allowFail: true });
     checks.push(loudnessCheck(mode, r.err));
   }
-  if (want("pii")) {
+  if (opts.only === "pii") {
     const gate = join(getLifeosDir(), "TOOLS", "VideoPiiGate.ts");
     const report = join(paths.out, "pii.json");
     // A report left by an earlier run must never stand in for this one (a gate that exits non-zero without writing

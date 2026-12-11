@@ -1,16 +1,14 @@
 /**
  * rule-duplication — pure logic behind the /ic `rule-duplication` blocking check.
  *
- * Every rule has ONE home (2026-07-26 consolidation): any run of
+ * Every rule has one home: any run of
  * RULE_SHINGLE_WORDS identical words appearing in two different rule surfaces
  * is a duplicate — the fix is one full statement + a pointer, never a second
- * copy. Multi-homed rules drift into contradictions the Context Hierarchy
- * silently resolves against the newer rule (the 2026-07-26 role-routing
- * outranking incident).
+ * copy. Duplicate rules can drift into contradictions and leave the Context Hierarchy to resolve them.
  *
  * Lives in lib/ (not inline in IntegrityCheck.ts) because the orchestrator
  * executes its full check suite at import time — inert "exported for testing"
- * surfaces there are untestable (2026-07-26 review finding). Tests import THIS
+ * surfaces there are untestable. Tests import THIS
  * module: test/tools/rule-duplication.test.ts.
  */
 

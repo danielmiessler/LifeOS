@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Handoff — the advocate's hands (Vigil F16, STATVS migration design §3 Lane G).
+ * Handoff — the advocate's hands (Vigil F16, Replay migration design §3 Lane G).
  *
  * A research, prepare or background outcome is handed to Workflows as the event `vigil.<kind>`, with the
  * event id = the answered row id, so a re-run tick cannot start a second run (dispatcher emitEvent is
@@ -37,14 +37,14 @@
  *
  * 1.1.0: trifecta split (local reads and outbound tools never in one step, and an outbound step takes only the
  * workflow input), decision id required, record lookup required, recommendation words kept local by hash.
- * @version 1.1.0
+ * @version 1.0.1.0
  */
 import { invariant } from "../TOOLS/Invariant";
 import { CROSS_VENDOR } from "../TOOLS/models";
 import { GATED_EFFECTS, type DefinitionV2 } from "../WORKFLOWS/engine/format";
 import { definitionsDir } from "../WORKFLOWS/engine/paths";
 import { emitEvent, loadDefinitions } from "../WORKFLOWS/engine/dispatcher";
-import { append, writeEvent } from "../STATVS/index";
+import { append, writeEvent } from "../REPLAY/index";
 import { keepWords } from "./Decision";
 import type { Outcome } from "./Outcome";
 
@@ -61,7 +61,7 @@ export const OUTBOUND_TOOLS: readonly string[] = ["WebSearch", "WebFetch"];
 export const ADVOCATE_TOOLS: readonly string[] = [...LOCAL_READ_TOOLS, ...OUTBOUND_TOOLS];
 /** A decision row id: the record row the hand-off, the workflows and recordResult answer to. */
 export const DECISION_ID = /^s[0-9a-f]{24}$/;
-/** OPERATIONAL_PREFERENCES § Model selection: trusted vendors for private data, reasoning and audit. */
+/** PREFERENCES § Model selection: trusted vendors for private data, reasoning and audit. */
 export const TRUSTED_VENDORS: readonly string[] = ["anthropic", "openai", "google"];
 /** The ceiling an advocate result is written at, whatever the run asked for (Q-7, Vigil ISC-447). */
 export const ADVOCATE_SEVERITY_MAX = "medium";
@@ -90,8 +90,8 @@ export function subscriberRefusal(def: DefinitionV2, table: Record<string, strin
     if (step.kind === "workflow") return `${where} calls workflow ${step.workflow}, which the hand-off check cannot see through`;
     // A registered action runs a contract this check cannot read, and its effects are not declared on the step.
     if (step.kind === "action") return `${where} runs action ${step.uses}, whose effects the hand-off check cannot see`;
-    // Command steps pass on their declared side effects alone, and the definition parser guarantees those are
-    // honest: a command must declare them, and an argv that runs an outbound, money or deploy program must say so.
+    // Commands execute the installed definition. Check its declared effects and leave tool
+    // and sandbox checks to model-driven steps, which can choose tools at runtime.
     if (step.kind !== "agent" && step.kind !== "model") continue;
     const vendor = step.lane ? laneVendor(step.lane, table) : null;
     if (!vendor || !TRUSTED_VENDORS.includes(vendor)) return `${where} lane ${step.lane ?? "(none)"} is not a trusted-vendor lane`;
@@ -179,7 +179,7 @@ export type HandoffResult = { outcome: Outcome; handoff: HandoffRecord };
 export interface HandoffDeps {
   mode: "shadow" | "enforce";
   defsDir?: string;
-  /** Looks a record row up by id, for the depth check (STATVS rowById). Required: without it the hand-off is refused. */
+  /** Looks a record row up by id, for the depth check (Replay rowById). Required: without it the hand-off is refused. */
   lookup: (id: string) => ChainRow | null;
   /** The Workflows event door; defaults to dispatcher emitEvent with the id. */
   emit?: (name: string, input: unknown, id: string) => string;
@@ -211,7 +211,7 @@ export function handOff(kind: HandoffKind, row: ChainRow & { decision: string },
   return { outcome: kind, handoff: { event, id, emitted: true } };
 }
 
-// ── The advocate run's result, back into STATVS ─────────────────────────────
+// ── The advocate run's result, back into Replay ─────────────────────────────
 
 export type AdvocateRecommendation = { change: string; why: string; target?: string };
 export type AdvocateResult = {

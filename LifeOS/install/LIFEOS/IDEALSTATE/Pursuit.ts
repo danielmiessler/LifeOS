@@ -4,11 +4,16 @@
  * A row is linked to a mechanism two ways: its own `— pursuit:` suffix, or a
  * Workflow or ISA that names it with `serves:`. A link is live when its workflow
  * is installed, enabled and ran within twice its period (or has no period), or
- * when its ISA is still open. From that each row is:
+ * when its ISA is still open.
  *
- *   pursued    at least one live link
- *   stalled    links exist, none live
- *   unpursued  no links at all
+ * A watch (a `watch-*` workflow, the same polling-job class vigil-emit's
+ * isWatchWorkflow names) is listed among the links, flagged `watch: true`, but it
+ * only observes: it is a sensor, never the mechanism that moves the row. So the
+ * state is read from the acting links alone (Loop ISA ISC-62):
+ *
+ *   pursued    at least one live acting link (a workflow, job or ISA that acts)
+ *   stalled    acting links exist, none live
+ *   unpursued  no acting links (a row only a watch reads is unpursued)
  *   declined   `pursuit: none:<reason>`, deliberately not pursued
  *
  * Read-only: this module never writes. Reconcile records its result.
@@ -16,7 +21,9 @@
  * Overrides (tests, other installs): IDEALSTATE_INVENTORY_FILE (inventory JSON in
  * place of `Workflows.ts list --json`), IDEALSTATE_ISA_DIR (one dir of <slug>/ISA.md).
  *
- * @version 1.0.0
+ * @version 1.0.1.0
+ *
+ * 1.0.1.0: a watch alone never makes a row pursued.
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -29,7 +36,7 @@ export type WorkflowInfo = { name: string; enabled: boolean; installed?: string;
 export type IsaInfo = { slug: string; path: string; phase: string; serves: string[] };
 export type PursuitSources = { workflows: () => WorkflowInfo[]; isas: () => IsaInfo[] };
 export type PursuitState = "pursued" | "stalled" | "unpursued" | "declined";
-export type Link = { via: "suffix" | "serves"; kind: "workflow" | "isa"; name: string; owner?: Owner; live: boolean; why: string };
+export type Link = { via: "suffix" | "serves"; kind: "workflow" | "isa"; name: string; owner?: Owner; live: boolean; why: string; watch?: true };
 export type PursuitRow = {
   id: string; file: string; section: string; type: Row["type"]; status?: Row["status"];
   state: PursuitState; sensed: boolean; links: Link[]; reason?: string; issues?: string[];
@@ -39,10 +46,13 @@ export type PursuitSummary = { targets: Tally; goals: Tally };
 
 /** Done is whatever ascent.ts says is done; these are the ways an ISA stops without finishing. */
 const STOPPED_PHASES = new Set(["abandoned", "closed", "cancelled", "dropped", "archived"]);
-const isaClosed = (phase: string): boolean => phaseBracket(phase) === "cairn" || STOPPED_PHASES.has(phase);
+export const isaClosed = (phase: string): boolean => phaseBracket(phase) === "cairn" || STOPPED_PHASES.has(phase);
 /** An unscheduled or custom-cron workflow counts as moving something only if it ran this recently. */
 export const UNSCHEDULED_FRESH_DAYS = 45;
 const RUNNING_INSTALLS = new Set(["loaded", "deployed"]);
+/** A watch is a polling job that reads and reports; it senses a row, it does not move it. Mirrors WORKFLOWS/engine/vigil-emit.ts isWatchWorkflow. */
+export const isWatch = (kind: Link["kind"], name: string): boolean => kind === "workflow" && name.startsWith("watch-");
+const flag = (kind: Link["kind"], name: string): { watch?: true } => (isWatch(kind, name) ? { watch: true } : {});
 
 // ── sources ────────────────────────────────────────────────────────────────
 
@@ -91,7 +101,7 @@ export function liveWorkflows(): WorkflowInfo[] {
   return out;
 }
 
-function isaDirs(): string[] {
+export function isaDirs(): string[] {
   if (process.env.IDEALSTATE_ISA_DIR) return [process.env.IDEALSTATE_ISA_DIR];
   return [lifeosPath("MEMORY", "WORK"), lifeosPath()];
 }
@@ -143,21 +153,24 @@ export function evaluate(rows: Row[], src: { workflows: WorkflowInfo[]; isas: Is
   const wf = new Map(src.workflows.map((w) => [w.name, w]));
   const isaBySlug = new Map(src.isas.map((i) => [i.slug, i]));
   const findIsa = (name: string) => isaBySlug.get(name) ?? src.isas.find((i) => i.path.endsWith(`/${name}/ISA.md`) || i.path.endsWith(`/${name}`));
+  // A goal has no measure of its own; it is sensed when a target that names it with `goal:` read this run (Loop ISA ISC-63.1).
+  const goalsSensed = new Set(rows.filter((r) => r.type === "target" && r.goal && sensed.has(rowRef(r))).map((r) => r.goal!));
   return rows.map((r) => {
     const id = rowRef(r);
     const links: Link[] = [];
     if (r.pursuit && !("none" in r.pursuit)) {
       const p = r.pursuit;
       const l = p.kind === "workflow" ? workflowLive(wf.get(p.name), now) : isaLive(findIsa(p.name));
-      links.push({ via: "suffix", kind: p.kind, name: p.name, owner: p.owner, ...l });
+      links.push({ via: "suffix", kind: p.kind, name: p.name, owner: p.owner, ...l, ...flag(p.kind, p.name) });
     }
     if (r.id) {
-      for (const w of src.workflows) if (w.serves.includes(r.id)) links.push({ via: "serves", kind: "workflow", name: w.name, ...workflowLive(w, now) });
+      for (const w of src.workflows) if (w.serves.includes(r.id)) links.push({ via: "serves", kind: "workflow", name: w.name, ...workflowLive(w, now), ...flag("workflow", w.name) });
       for (const i of src.isas) if (i.serves.includes(r.id)) links.push({ via: "serves", kind: "isa", name: i.slug, ...isaLive(i) });
     }
     const declined = r.pursuit && "none" in r.pursuit ? r.pursuit.none : undefined;
-    const state: PursuitState = links.some((l) => l.live) ? "pursued" : links.length ? "stalled" : declined ? "declined" : "unpursued";
-    return { id, file: r.file, section: r.section, type: r.type, ...(r.status ? { status: r.status } : {}), state, sensed: sensed.has(id), links, ...(declined ? { reason: declined } : {}), ...(r.issues ? { issues: r.issues } : {}) };
+    const acting = links.filter((l) => !l.watch);
+    const state: PursuitState = acting.some((l) => l.live) ? "pursued" : acting.length ? "stalled" : declined ? "declined" : "unpursued";
+    return { id, file: r.file, section: r.section, type: r.type, ...(r.status ? { status: r.status } : {}), state, sensed: sensed.has(id) || (r.type === "goal" && goalsSensed.has(id)), links, ...(declined ? { reason: declined } : {}), ...(r.issues ? { issues: r.issues } : {}) };
   });
 }
 

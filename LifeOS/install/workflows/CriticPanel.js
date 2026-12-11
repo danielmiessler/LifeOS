@@ -5,10 +5,13 @@
 // the dedup and the skeptic pass are code. The critics and skeptics only read; the main session decides and makes
 // every fix, because it is the only writer of the artifact.
 //
-// Tier (Algorithm § Routing) decides the check: below tier 5 one skeptic per
+// Tier (WorkflowsSystem.md § Width tiers) decides the check: below tier 5 one skeptic per
 // finding, at tier 5 three with a majority. Tier 4 and up retries a critic that timed out or died, once.
 //
-// Invoked as Workflow({name: "CriticPanel", args: {artifact: {what, path?, text?}, critics: [{key, prompt, agentType?, model?}], tier}})
+// Invoked as Workflow({name: "CriticPanel", args: {artifact: {what, path?, text?}, critics: [{key, prompt, agentType?, model?}], tier, thinking?}})
+// `thinking` is the thinking-lane alias, the output of `bun LIFEOS/TOOLS/models.ts thinking` (fable while the Fable budget has room,
+// else opus). A script cannot import models.ts, so the caller passes it; a critic's own model or agentType wins over it, and with
+// no `thinking` the panel runs on opus, the closed-budget value, never on a Fable room it cannot see.
 
 export const meta = {
   name: 'CriticPanel',
@@ -31,6 +34,7 @@ const critics = Array.isArray(input.critics) ? input.critics : []
 const tier = Math.max(3, Math.min(5, Number(input.tier) || 3))
 const VOTES = tier >= 5 ? 3 : 1
 const DEADLINE_MS = Number(input.deadlineMs) || 8 * 60 * 1000
+const THINKING = String(input.thinking || 'fable')
 const RANK = { critical: 0, high: 1, medium: 2, low: 3 }
 
 if (!artifact.what || (!artifact.path && !artifact.text) || !critics.length) {
@@ -71,7 +75,7 @@ const critiqueOne = (c) => withDeadline(agent(
 The artifact: ${artifact.what}. ${where}
 
 Done looks like: every real problem you find through your lens, each located, evidenced from the artifact and given a fix. Return no findings rather than weak ones. Read only: never edit, write or run anything that changes a file.`,
-  { label: `critic:${c.key}`, phase: 'Critique', schema: FINDINGS, ...(c.agentType ? { agentType: c.agentType } : {}), ...(c.model ? { model: c.model } : {}) },
+  { label: `critic:${c.key}`, phase: 'Critique', schema: FINDINGS, ...(c.agentType ? { agentType: c.agentType } : { model: c.model || THINKING }) },
 ), c.key)
 
 phase('Critique')
@@ -114,7 +118,7 @@ const judged = await pipeline(findings, (f) => parallel(Array.from({ length: VOT
 Refute it when the artifact does not say what the finding claims, the problem is a matter of taste, the fix would break something the artifact needs, or the evidence is misread. Default to refuted when you cannot confirm it from the artifact. Read only: never edit, write or run anything that changes a file.
 
 Finding (JSON): ${JSON.stringify(f)}`,
-  { label: `verify:${f.id}.${v}`, phase: 'Verify', schema: VERDICT, effort: 'high' },
+  { label: `verify:${f.id}.${v}`, phase: 'Verify', schema: VERDICT, effort: 'high', model: THINKING },
 ))).then((votes) => ({ f, votes: votes.filter(Boolean) })))
 
 const survived = [], refuted = []
@@ -126,4 +130,18 @@ for (const j of judged.filter(Boolean)) {
 }
 survived.sort((a, b) => RANK[a.severity] - RANK[b.severity])
 log(`${survived.length} of ${findings.length} findings upheld`)
-return { artifact: artifact.what, tier, survived, refuted, silent, raw: findings.length }
+
+// Overlap (Router R385): per critic its upheld findings, per pair how many both raised and the capture-recapture estimate
+// of how many exist (Chapman's form). A script cannot import Stats.ts, so the one formula is inlined here;
+// Stats.ts captureRecapture is the same formula and its tests hold the hand values.
+const answered = critics.filter((_, i) => !failed(got[i])).map((c) => c.key)
+const perCritic = Object.fromEntries(answered.map((k) => [k, survived.filter((f) => f.critics.includes(k)).length]))
+const r1 = (x) => Math.round(x * 10) / 10
+const pairs = []
+for (let i = 0; i < answered.length; i++) for (let j = i + 1; j < answered.length; j++) {
+  const a = answered[i], b = answered[j], n1 = perCritic[a], n2 = perCritic[b]
+  const shared = survived.filter((f) => f.critics.includes(a) && f.critics.includes(b)).length
+  const estimate = ((n1 + 1) * (n2 + 1)) / (shared + 1) - 1
+  pairs.push({ a, b, n1, n2, shared, found: n1 + n2 - shared, estimate: r1(estimate), missed: r1(Math.max(0, estimate - (n1 + n2 - shared))) })
+}
+return { artifact: artifact.what, tier, survived, refuted, silent, raw: findings.length, overlap: { perCritic, pairs } }

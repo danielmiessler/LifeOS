@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.2.6
+ * @version 1.0.2.8
  * MemoryRestore — recover a hot-layer memory file from the per-write snapshot
  * ring that MemoryWriter maintains. set-overwrite has a whole-file blast radius;
  * this is the individual-write undo that git (commit-granularity) can't give.
@@ -16,7 +16,7 @@
 import { readdirSync, readFileSync, existsSync, mkdirSync, lstatSync, realpathSync } from "node:fs";
 import { resolve as pathResolve, dirname } from "node:path";
 import { parseMemoryContent, restoreContent } from "./MemoryWriter";
-import { getClaudeDir } from "./Paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat — aliased resolve sites missed by the 09-03 sweep
+import { getClaudeDir } from "./Paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat — aliased path resolution requires the shared config root
 
 const CLAUDE_ROOT = getClaudeDir();
 const SNAPSHOT_DIR = pathResolve(CLAUDE_ROOT, "LIFEOS/MEMORY/OBSERVABILITY/memory-snapshots");

@@ -14,20 +14,26 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { Spectrum, markdown, text, typing } from "spectrum-ts";
 import { imessage } from "spectrum-ts/providers/imessage";
-import { admit, askDA, confirmIsOpen, forgetSession, heldSummary, ingestAttachment, invariant, loadConfig, loadEnv, log, pinnedAllowFrom, safeHistoryText, serviceRatchet, STATE, CONFIG } from "./session.ts";
+import * as textLock from "./textlock.ts";
+const textLockArmed = await textLock.armed();
+import { admit, askDA, confirmIsOpen, forgetSession, heldDisplay, ingestAttachment, invariant, loadConfig, loadEnv, log, pinnedAllowFrom, safeHistoryText, serviceRatchet, STATE, CONFIG } from "./session.ts";
 import type { IncomingMessage, MessageSpace } from "./handler.ts";
-import { auditFact, LinqClient, linqVoiceClient, mapEvent } from "./linq.ts";
+import { auditFact, LinqClient, linqVoiceClient, mapEvent, placeReaction, threadIdFor } from "./linq.ts";
 import { InboxLink } from "./inbox-link.ts";
+import { deliverPendingReplies, InboxPump, restartWhenIdle } from "./inbox-pump.ts";
 import { bridgeToken } from "../worker/deploy.ts";
-import { callTranscript, callTurn } from "./call-turns.ts";
+import { callEnded, callPointer, callTurn } from "./call-turns.ts";
+import { existingRecord, newRecord, savedText, seedConversation, writeRecord } from "./call-record.ts";
+import { principalTimezone } from "../../TOOLS/lib/Timezone.ts";
 import { countBridges, HEALTH_PROMPT, HEALTH_SENDER, startHealthCheck, writeHealthEvent } from "./health.ts";
 import { synthesizeSpeech } from "./voice.ts";
 import { remoteLinks } from "./remote-links.ts";
 import { CONVERSATIONS, ConversationStore } from "./conversation.ts";
 import { syncContactChannels } from "./contacts-sync.ts";
-import { handleMessage } from "./handler.ts";
+import { GROUP_SENDER, handleMessage, invalidateGroupContext } from "./handler.ts";
 import { closeLostTurns, followGuardLog, useWorkerSinks } from "./record.ts";
 import { routeWorkflowTapback, spawnResume } from "./workflow-tapback.ts";
+import { routeNudge, runNudge } from "./nudge.ts";
 import { chatReply, groupChatReply, namesDA } from "./chat.ts";
 import { identify } from "./identity.ts";
 import { loadValidRings, ringOfHandle } from "../../RINGS/policy.ts";
@@ -44,6 +50,11 @@ import { PrincipalThread, PrincipalThreadHandle, THREAD_ROOT, resolvePrincipalTh
 import { inferenceSummarizer } from "./compactor.ts";
 import { exitWhenOrphaned } from "./orphan.ts";
 import { relaySend } from "./send.ts";
+import { applyCallFact, callKey } from "./call-active.ts";
+import { InvariantViolation } from "../../TOOLS/Invariant.ts";
+import { workCardTurn } from "./work-card.ts";
+import { openContext as openWorkContext } from "../../WORK/lib/work.ts";
+import { OriginStore as WorkOriginStore } from "../../WORK/Notify.ts";
 
 /** Relay F31: the principal's own number, where a reply from someone {{DA_NAME}} texted is forwarded. */
 function ownNumber(): string | undefined { return cfg.allowFrom.find(n => /^\+\d{8,15}$/.test(n)); }
@@ -69,12 +80,12 @@ if (transport === "photon" && cfg.projectId === cfg.prodProjectId) {
 }
 
 mkdirSync(STATE, { recursive: true });
-log("bridge_starting", { transport, ...(transport === "photon" ? { projectId: cfg.projectId.slice(0, 8) } : {}), pid: process.pid, tools: "full", guard: "TextingGuard", allowFromCount: cfg.allowFrom.length, chatFromCount: cfg.chatFrom.length, countersign: !!cfg.countersignSha256, tap: !!cfg.approve?.enabled, allowFromPin: pinnedAllowFrom().state });
+log("bridge_starting", { transport, ...(transport === "photon" ? { projectId: cfg.projectId.slice(0, 8) } : {}), pid: process.pid, tools: "full", guard: "TextingGuard", allowFromCount: cfg.allowFrom.length, chatFromCount: cfg.chatFrom.length, countersign: !!cfg.countersignSha256, textLock: textLockArmed.ok, ...(textLockArmed.why ? { textLockOff: textLockArmed.why } : {}), tap: !!cfg.approve?.enabled, allowFromPin: pinnedAllowFrom().state });
 // Relay F25: a restart that kills RelayHost must not leave this bridge running beside the new one.
 exitWhenOrphaned(log);
 
-// Relay F21: STATVS writes run on a worker thread (ISC-282); texts cut off by the last stop get their outcome
-// (ISC-283); guard decisions reach STATVS through the bridge, since the guard hook imports only its core (ISC-270).
+// Relay F21: Replay writes run on a worker thread (ISC-282); texts cut off by the last stop get their outcome
+// (ISC-283); guard decisions reach Replay through the bridge, since the guard hook imports only its core (ISC-270).
 useWorkerSinks();
 closeLostTurns();
 followGuardLog();
@@ -105,8 +116,11 @@ if (principal) {
 process.on("exit", () => principalMemory.close());
 const ratchet = serviceRatchet();
 // Relay F26: one real turn through this process's own spawn path, two minutes after start and then hourly.
-startHealthCheck({
+// Relay F38: the Linq transport adds an authenticated read to each check and fails health on the first refused call.
+let linqAuth: (() => Promise<{ ok: true } | { ok: false; status: number; error?: string }>) | undefined;
+const health = startHealthCheck({
   ask: () => { forgetSession(HEALTH_SENDER); return askDA(HEALTH_SENDER, HEALTH_PROMPT, cfg); },
+  auth: () => linqAuth ? linqAuth() : Promise.resolve({ ok: true as const }),
   bridges: countBridges, emit: writeHealthEvent, log,
 });
 
@@ -123,11 +137,12 @@ interface TransportOps {
 }
 
 // Never await a task here: the loop must keep receiving so a follow-up, a "stop", or a second
-// thread is seen while a long task runs (F8 ISC-77). handleMessage serializes per thread itself.
-function dispatch(space: MessageSpace, message: IncomingMessage, ops: TransportOps): void {
-  void handleMessage(space, message, {
+// thread is seen while a long task runs (F8 ISC-77). handleMessage serializes per thread itself. The returned promise
+// settles when the turn does and never rejects; the Linq inbox acks its event then (Relay F51 ISC-528).
+function dispatch(space: MessageSpace, message: IncomingMessage, ops: TransportOps): Promise<void> {
+  return handleMessage(space, message, {
       store: conversations, allowFrom: cfg.allowFrom, chatFrom: cfg.chatFrom,
-      admit: (sender, body) => admit(sender, body, cfg, Date.now(), space.id),
+      admit: (sender, body, opts) => admit(sender, body, cfg, Date.now(), space.id, opts),
       ask: (sender, prompt, context) => askDA(sender, prompt, cfg, { ...context, memory: principalMemory.forTurn(sender, context.thread) }),
       chat: (_sender, history, body, who) => chatReply(who, history, body),
       groupChat: (history, body, people) => groupChatReply(history, body, people),
@@ -139,10 +154,36 @@ function dispatch(space: MessageSpace, message: IncomingMessage, ops: TransportO
       attachment: ingestAttachment,
       confirmOpen: sender => confirmIsOpen(sender, cfg),
       serviceRatchet: ratchet,
-      heldAction: sender => heldSummary(sender, cfg),
-      safeHistoryText: body => safeHistoryText(body, cfg),
+      heldAction: sender => heldDisplay(sender, cfg),
+      safeHistoryText: body => safeHistoryText(body, cfg) && !textLock.passphraseIn(body, textLock.loadPassphrase()),
+      // Relay F46: the text line locks on a screened injection, gibberish or second voice; the call passphrase reopens it.
+      ...(textLockArmed.ok ? { lock: {
+        locked: sender => textLock.isLocked(sender),
+        silent: sender => !!textLock.lockState(sender).silent,
+        isPassphrase: text => textLock.passphraseIn(text, textLock.loadPassphrase()),
+        attempt: (sender, text) => textLock.attempt(sender, text, textLock.loadPassphrase()),
+        screen: (text, recent) => textLock.screen(text, recent),
+        lockNow: (sender, reason) => textLock.lockNow(sender, reason),
+        inGrace: sender => textLock.inGrace(sender),
+        // ISC-498.1: "run" lets a text through when the screen is out for a reason the text cannot cause; absent, it locks.
+        outageRuns: (cfg as { screenOutage?: unknown }).screenOutage === "run",
+      } } : {}),
       sweep: () => { principalMemory.sweep(conversations); },
+      // Work ISA F6/F4: board asks and replies to board notices (the handler gates this to the principal's own thread).
+      workCard: (_sender, thread, text, o) => workCardTurn({ ctx: openWorkContext(), origins: new WorkOriginStore() }, { thread, text, swipeReply: o.swipeReply }),
       workflowTapback: (sender, thread, content) => routeWorkflowTapback(sender, thread, content, conversations, { resume: runId => spawnResume(runId, log) }),
+      // Vigil ISA F28: the nudge runs beside the thread (it waits up to 5 minutes for the pane to answer) and texts its own result.
+      nudge: (sender, thread, content, replyTo) => {
+        const r = routeNudge(sender, thread, content, replyTo, conversations);
+        if (!r.handled) return { handled: false };
+        void runNudge(r.row, { log, notify: async (text) => {
+          const to = ownNumber();
+          if (!to) throw new Error("no own number to report the nudge to");
+          const sent = await relaySend({ to, body: text, origin: "nudge" });
+          if (!sent.ok) throw new Error(sent.message.slice(0, 200));
+        } });
+        return { handled: true, log: r.log };
+      },
       ...(ops.hydrate ? { hydrate: ops.hydrate } : {}),
       send: ops.send,
       remoteLinks,
@@ -169,15 +210,35 @@ if (transport === "linq") {
   invariant(!!env.LINQ_API_KEY, "LINQ_API_KEY missing from ~/.claude/.env");
   invariant(!!token, "the Tex bridge token is missing from the Keychain (bun LIFEOS/RELAY/worker/deploy.ts secrets)");
   invariant(typeof linqCfg.inboxUrl === "string" && /^wss:\/\//.test(linqCfg.inboxUrl), "linq.inboxUrl must be the Worker's wss:// /bridge URL");
-  const linq = new LinqClient({ apiKey: env.LINQ_API_KEY });
-  const link = new InboxLink({ url: linqCfg.inboxUrl, token, log }).start();
+  const linq = new LinqClient({
+    apiKey: env.LINQ_API_KEY,
+    onAuthError: (status, where) => { log("linq_auth_refused", { status, where }); void health.fail(`the send key was refused (Linq ${status} on ${where})`); },
+  });
+  linqAuth = () => linq.authCheck();
+  // Relay F51 ISC-530: each connect sends the replies a failed send or a dead process left in `.pending`.
+  const link = new InboxLink({
+    url: linqCfg.inboxUrl, token, log,
+    onConnected: () => {
+      // Legacy pending group replies have no verified recipient roster for replay.
+      for (const p of conversations.pendingReplies().replies) {
+        if (p.sender === GROUP_SENDER) conversations.finishReply(p.sender, p.thread, p.requestId);
+      }
+      void deliverPendingReplies(conversations, (chat, body, rich) => linq.sendText(chat, body, undefined, rich), log);
+    },
+  }).start();
   const principalNumber = cfg.ownChannels.numbers[0] ?? "";
-  for await (const event of link.events()) {
+  // Relay F51 ISC-528/529: an event is acked when every turn it started has settled, and a replay of one still
+  // running starts nothing.
+  const pump = new InboxPump({ link, log, handle: (event) => {
+    const turns: Promise<unknown>[] = [];
     try {
       // Relay F29: a request spoken on a call runs like a text on {{PRINCIPAL_NAME}}'s thread; its answer goes back to the call.
+      // Only the Worker's own call session emits call events: a Twilio-signed call from a listed number, after the spoken
+      // passphrase (worker/src/index.ts handoff). A Linq webhook never carries one (worker/src/classify.ts keeps only
+      // message, reaction and delivery facts), and this socket opens only with the bridge token. call-origin.test.ts.
       const turn = callTurn(event, principalNumber);
       if (turn) {
-        dispatch(turn.space, turn.message, {
+        turns.push(dispatch(turn.space, turn.message, {
           send: async (body) => {
             if (!link.send({ type: "call_result", call_id: turn.callId, text: body })) throw new Error("inbox not connected");
             return { id: `call-${crypto.randomUUID()}`, timestamp: new Date() };
@@ -186,21 +247,53 @@ if (transport === "linq") {
           react: async () => undefined,
           ack: async () => undefined,
           sendVoice: async () => undefined,
-        });
+        }));
       }
-      const transcript = callTranscript(event, principalNumber);
-      if (transcript) {
-        conversations.record(transcript.sender, transcript.thread, transcript.message);
-        principalMemory.sweep(conversations);
+      const ended = callEnded(event, principalNumber);
+      if (ended) {
         // Relay F33 ISC-414: the words go on the record; the passphrase is already a placeholder in them (call-core.ts).
-        log("call_transcript_recorded", { chars: transcript.message.text.length, text: transcript.message.text });
+        log("call_transcript_recorded", { chars: ended.transcript.length, text: ended.transcript });
+        // F40: the call is its own conversation. A replayed call.ended finds its record and makes nothing new.
+        if (existingRecord(ended.callId)) log("call_record_duplicate", { call: ended.callId });
+        else {
+          const rec = newRecord(ended.callId, ended.transcript, new Date(), principalTimezone());
+          writeRecord(rec);
+          conversations.record(ended.sender, ended.thread, callPointer(event.event_id, rec.when, rec.path));
+          principalMemory.sweep(conversations);
+          log("call_record_written", { call: ended.callId, file: rec.path });
+          // Tracked like a turn, so a restart waits for the call's conversation and its text (ISC-532).
+          turns.push(seedConversation(rec)
+            .then(async (done) => {
+              log("call_conversation_saved", { call: ended.callId, file: done.path, session: done.sessionId, title: done.title });
+              const sent = await relaySend({ to: principalNumber, body: savedText(done), md: true, origin: "call-record" });
+              if (!sent.ok) log("call_saved_text_failed", { call: ended.callId, message: sent.message.slice(0, 200) });
+            })
+            .catch((e) => log("call_conversation_failed", { call: ended.callId, file: rec.path, error: String(e).slice(0, 300) })));
+        }
       }
       const fact = auditFact(event);
       if (fact) log(fact.event, fact.data);
-      for (const { space, message } of mapEvent(event)) {
+      // F44: while a call is live the desktop voice stays silent, so a closer cannot reach the phone mic as {{PRINCIPAL_NAME}}.
+      if (fact) {
+        try {
+          const hold = applyCallFact(fact.event, fact.data, { createdAt: event.created_at });
+          if (hold) log("phone_call_hold", { call: callKey(fact.data.call), hold });
+        } catch (e) {
+          if (e instanceof InvariantViolation) throw e;
+          log("phone_call_hold_failed", { error: String(e).slice(0, 200) });
+        }
+      }
+      if (event.event_type === "participant.added" || event.event_type === "participant.removed") {
+        const chatId = event.data?.chat?.id ?? event.data?.chat_id;
+        if (typeof chatId === "string" && chatId) invalidateGroupContext(conversations, threadIdFor(chatId, true, ""));
+      }
+      for (const mapped of mapEvent(event)) turns.push(placeReaction(mapped, (chatId) => linq.isGroupChat(chatId)).then((placed) => {
+        // ACH-0835: a tapback lands on its own chat's thread; one whose chat Linq cannot name is dropped.
+        if (!placed) { log("reaction_dropped", { reason: "chat kind unknown" }); return; }
+        const { space, message } = placed;
         // A caption sent with a photo arrives as a second part (`<id>#1`); Linq tapbacks and receipts go to the message.
         const linqId = message.id.replace(/#\d+$/, "");
-        dispatch(space, message, {
+        return dispatch(space, message, {
           send: (body, rich) => linq.sendText(space.chatId, body, undefined, rich),
           ...(space.type === "group" ? { groupMembers: () => linq.chatMembers(space.chatId) } : {}),
           typing: state => linq.typing(space.chatId, state),
@@ -220,13 +313,22 @@ if (transport === "linq") {
             return sendNativeVoice(linqVoiceClient(linq) as Parameters<typeof sendNativeVoice>[0], space.chatId, buffer);
           },
         });
-      }
+      }));
     } catch (e) {
+      // The turns already started stay tracked, so the event is still acked only when they settle.
       log("loop_error", { error: String(e).slice(0, 500) });
     }
-    // The conversation store has claimed each message by now, so a replay after a crash is recognised as a duplicate.
-    link.ack(event.event_id);
-  }
+    return turns;
+  } });
+  // Relay F51 ISC-532: SIGUSR1 stops taking events, lets running turns finish and ack, then exits for launchd.
+  restartWhenIdle({
+    drain: () => pump.drain(), running: () => pump.running, log,
+    // The close frame and the last acks go out before the process ends.
+    exit: () => { link.stop(); setTimeout(() => process.exit(0), 500); },
+  });
+  await pump.run();
+  // Draining: the process ends from restartWhenIdle's exit once the running turns settle.
+  await new Promise<never>(() => {});
 }
 
 const app = await Spectrum({
@@ -235,9 +337,16 @@ const app = await Spectrum({
   providers: [imessage.config()],
 });
 log("stream_connected", {});
+// Relay F51 ISC-532 on Photon: the stream holds nothing while no bridge listens, so it keeps receiving while a restart
+// waits, and the bridge exits at the first moment no turn is running.
+const photonTurns = new Set<Promise<void>>();
+restartWhenIdle({
+  drain: async () => { while (photonTurns.size) await Promise.allSettled([...photonTurns]); },
+  running: () => photonTurns.size, log, exit: () => process.exit(0),
+});
 for await (const [space, message] of app.messages) {
   try {
-    dispatch(space, message, {
+    const turn = dispatch(space, message, {
       hydrate: (sender, thread, messageId) => hydrateConversation(providerClient(app, imessage(space).phone), conversations, sender, thread, messageId, body => safeHistoryText(body, cfg)),
       send: (body, rich) => space.send(rich ? markdown(body) : text(body)),
       typing: state => space.send(typing(state)),
@@ -250,8 +359,7 @@ for await (const [space, message] of app.messages) {
         const { buffer } = await synthesizeSpeech(body);
         return sendNativeVoice(remoteClient(app, imessage(space).phone), space.id, buffer);
       },
-      // 👀 tapback + read receipt at receipt (F8 ISC-78). The 👀 stays: iMessage notifies on every removed
-      // reaction, and the principal does not want those notifications (2026-10-08), so no undo is returned.
+      // Leave the 👀 tapback in place because iMessage sends a notification when a reaction is removed (F8 ISC-78).
       ack: async (m) => {
         const msg = message as typeof message & { react?: (e: string) => Promise<unknown> };
         if (m.id !== message.id || typeof msg.react !== "function") return undefined;
@@ -260,6 +368,8 @@ for await (const [space, message] of app.messages) {
         return undefined;
       },
     });
+    photonTurns.add(turn);
+    void turn.finally(() => photonTurns.delete(turn));
   } catch (e) {
     log("loop_error", { error: String(e).slice(0, 500) });
   }

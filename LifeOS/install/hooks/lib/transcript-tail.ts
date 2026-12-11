@@ -2,8 +2,8 @@
  * transcript-tail.ts — the last complete lines of a transcript, read from a bounded tail.
  *
  * Prompt-time readers want only the recent end of a session (the last reply, the last few turns), but session
- * transcripts reach tens of MB (93 MB seen 2026-10-16), and reading them whole on every prompt held prompts for
- * seconds (native-unblock ISC-18). A missing or unreadable file reads as no lines.
+ * transcripts can grow to tens of megabytes. Reading them in full adds unnecessary latency to prompts.
+ * A missing or unreadable file reads as no lines (native-unblock ISC-18).
  */
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 

@@ -8,7 +8,7 @@ Suggest new music that fits the user's taste, grounded in the corpus.
 - Recommendations follow the bias the corpus Taste Profile states, and still offer range across the poles unless the request narrows them.
 - Recommendations are split into two buckets, safe fits and stretches, and each rec gives one line of why tied to a specific corpus anchor.
 - Where a recommended track exists in several versions (studio, live, remaster) and the Taste Profile states a recording or production preference, the recommendation names the version that best fits it.
-- Every recommended artist or track exists as named and is credited to the right artist, confirmed by a fetched source or a Spotify search hit; one that could not be confirmed is marked unverified, never stated as fact.
+- Every recommended artist or track exists as named and is credited to the right artist, confirmed by a fetched source or an Apple Music catalog hit; one that could not be confirmed is marked unverified, never stated as fact.
 - The answer offers to add the keepers to the corpus via AddMusic, tagged 👂 until they confirm.
 
 ## Anti-criteria
@@ -27,4 +27,4 @@ For each rec, give **one line of why** tied to a specific corpus anchor ("like <
 
 ## Tool contract
 
-Existence check, when the Spotify skill is installed (otherwise a fetched web source): `bun skills/Spotify/Tools/Spotify.ts search --query "<artist> <track>" --type track` (or `--type artist` / `--type album`). Search needs the Spotify app keys (`SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`) but no user sign-in or refresh token.
+Existence check: `curl -s "https://itunes.apple.com/search?entity=song&limit=5&term=<artist>+<track>"` (or `entity=musicArtist` / `entity=album`): Apple's public catalog search, no key. A hit with the right artist confirms it; otherwise fetch another source.

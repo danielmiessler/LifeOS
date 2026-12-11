@@ -1,63 +1,44 @@
 # Council Members
 
-Council members are personas you write inline, tailored to the topic, then run as direct model calls split across vendors (§ Launch).
+A council member is one strong model from one lab, given the same brief as every other member. There are no personas to write: the tool builds the brief from the question, the options and the context files, and sends the same bytes to every seat (§ Launch).
 
-## Why inline briefs
+## Why one brief
 
-A model called with no persona has no stake in the topic and produces bland agreement. Council needs members who disagree on the merits. The friction comes from each member having a distinct role, expertise, and stance — which you supply in the brief.
+A model handed a persona performs it. Told it "believes push-first and will attack SSE", it argues that whether or not the evidence does, so the disagreement on the page was written before anyone had thought about the question. Several strong models from different labs, each asked honestly for its own conclusion, disagree only where the question is actually hard, and agree only where the evidence points one way. Both of those are worth knowing, and neither can be read off a transcript in which the parts were assigned.
 
-## How to Create Council Members
+The difference between members is their lineage: different training data, different habits, different blind spots. That is the only difference a council is built on, so it is the one the tool protects.
 
-### Choosing perspectives
+- **Same bytes.** One system prompt and one round-one prompt for every member; the run file records their hash and `check` refuses a run where a member's differs. The hash covers what Council sends; each lab's transport then adds its own fixed wrapping (the Google lane, for one, appends a JSON-only line), the same for every question.
+- **Blind first.** Round one is one prompt sent to every seat at once, so no member sees another's answer before it commits.
+- **Letters, not names.** In cross-examination members see each other as A, B and C. No prompt the tool writes names a lab or a model, so an argument is weighed for what it says and not for who said it. The transcript the reader gets names each member by the model that ran.
 
-Design the roles around the perspectives that create the most productive friction for this specific debate, not from a generic list.
+## The labs
 
-**Example — "Should we use WebSockets or SSE?"**
-- Real-time systems architect who defends push-first bidirectional transport
-- Frontend-DX advocate who wants the simplest thing that ships
-- Ops/reliability skeptic who distrusts long-lived connections
-- Industry researcher who weighs precedent and adoption data
+| Seat | Lab | Runs through |
+|---|---|---|
+| A | Anthropic | the `claude` login, on subscription |
+| B | OpenAI | the `codex` login, on subscription |
+| C | Google | the Antigravity plan login first; the Gemini API on `GOOGLE_API_KEY`, paid per token, when the plan cannot serve the call |
 
-**Example — "Is AI overhyped?"**
-- AI infrastructure builder who ships with these tools daily
-- Security practitioner skeptic who has seen the failure modes
-- Pragmatic engineer focused on real-world trade-offs
-- Evidence-based researcher who wants the numbers
+Each seat runs its lab's strongest model at the depth's level unless the skill's user config names another model for it: `seat_models` in `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Council/config.json` maps a lab to a registry key in `LIFEOS/TOOLS/models.ts` (`{ "seat_models": { "google": "<key>" } }`). It stays one seat per lab: a second model from a lab already seated would answer with that lab's habits twice, and the map would count the echo as agreement. A named seat is held to its model, so an answer from another model of the same lab is dropped and the lab named missing. The Anthropic and Google seats can be named; the OpenAI lane picks its model from the level alone.
 
-### The brief
+Three labs is the default and two is the floor. `--members anthropic,openai` leaves a lab out on purpose; a lab that fails during a run is named missing and the council goes on with the rest, as long as two labs remain.
 
-Each member gets 2–4 sentences: a name, their role/expertise, the stance they hold, and what they'll push on and attack. That paragraph is the whole persona.
+## Launch
 
-Example brief:
-> **Mara — real-time systems architect.** Believes push-first. Will defend WebSocket bidirectionality and attack SSE's connection-count limits and reconnection story. Speaks precisely, cites protocol behavior.
-
-### Launch: one direct call per member, split across vendors
-
-A council member is text in, text out: it needs no tools, and every round already carries the prior transcript in its prompt. Run each member as one `Inference.ts` call, all members of a round in parallel, and split the council across vendors so the members do not share one lineage's blind spots:
+The tool is the launch. Each member is one direct call through `LIFEOS/TOOLS/Inference.ts` on its own lab's vendor, all members of a round in parallel:
 
 ```bash
-bun ~/.claude/LIFEOS/TOOLS/Inference.ts --level <level> --vendor <openai|anthropic> --no-fallback --timeout 180000 \
-  "<member brief>" "<topic context + round instructions + prior transcript>"
+bun ${LIFEOS_SKILL_DIR}/Tools/Council.ts run --question "<the decision>" [--option "<option>"]... [--context <file>]... [--depth quick|full|deep]
 ```
 
-- **No fallback:** always pass `--no-fallback`. Without it an openai member that fails is answered by anthropic and the council quietly loses its second lineage. With it the call exits 1; report the missing member in the transcript and re-run it or proceed without it.
-- **Vendor:** alternate members between `openai` and `anthropic`. When the topic is judged by taste (naming, voice, visual or creative direction), give the majority to `anthropic`; when it is judged by correctness (does it work, is it true), give the majority to `openai`.
-- **Level:** `medium` for Quick, `high` for Debate, `max` when the principal asked for depth or the decision is expensive to get wrong. Levels resolve to models in `LIFEOS/TOOLS/models.ts`; never name a model here.
-- **Lookups:** a member who must fetch something live (a current number, a doc) is an `Agent` spawn instead, with the brief as its prompt and no `model:` pin, because the direct call has no tools.
+- **No fallback:** every call runs with vendor fallback off (the tool's equivalent of `--no-fallback`). Without it a lab that fails is answered by another and the council quietly loses a lineage. A member whose answer came from another lab is dropped and named, never retried and never kept.
+- **Depth:** `quick` runs each lab at level `high`; `full` and `deep` run each at `max`, its top model, and `deep` allows one more round (Google has one top model for both levels, so the level changes nothing there; a Claude member that ran below the tier asked for is marked in the transcript as having run below the level), for when the principal asked for depth or the decision is expensive to get wrong. Levels resolve to models in `LIFEOS/TOOLS/models.ts`; never name a model here.
+- **Lookups:** a member has no tools. Whatever it needs to know goes in a context file, read whole; a fact nobody has measured is a Research run before the council, never a guess inside it.
+- **The model that ran:** each member is recorded with the model its lab reported, and a member with no executed model is retried once and then named missing.
 
-The tool prints the model it executed on stderr. A member that did not run on the requested vendor is reported in the transcript, never silently kept. Do not send members to the Sol worker or the Haiku agents; those exist for code tasks.
+Council members use direct calls to deliver the requested brief without injecting the coordinating agent's full context.
 
-Paired probe, 2026-09-18: four member briefs on a Claude subagent and on one direct call. The direct call held persona, length and structure on all four, while one subagent member wrapped its answer in a report about itself and each cost about 100k tokens of injected context.
+## What a member is asked
 
-## Default Perspective Slots
-
-When the user doesn't specify members, cover these four perspectives — but write each one tailored to the topic, not as a generic role:
-
-| Slot | Purpose |
-|------|---------|
-| **Builder** | Has built things in this domain; argues from what actually ships |
-| **Skeptic** | Challenges assumptions, finds the flaws and failure modes |
-| **Pragmatist** | Implementation reality, cost, and trade-offs |
-| **Analyst** | Data, precedent, and external evidence |
-
-The slots are a starting guide. Adjust the mix to the topic — a pure design question may want two builders and a user advocate instead.
+Round one asks for a position, the reasoning that carries it, the strongest objection to its own position, what would change its mind, and a confidence. Each later round shows every member's current position and reasoning and the objections raised against this member last round, and asks for a stance toward every other member (agree, partial or disagree, with the strongest specific objection and anything conceded), then its position as it stands and whether it changed. The exact shapes are in `Tools/Council.help.md`.

@@ -4,7 +4,7 @@
  * Detects LifeOS system changes from the transcript and spawns background
  * IntegrityMaintenance.ts to update references and document changes.
  *
- * TRIGGER: SessionEnd hook (via IntegrityCheck.hook.ts)
+ * TRIGGER: SessionEnd hook (step system-integrity of SessionEndMaintenance.hook.ts; not the /ic check)
  *
  * SIDE EFFECTS:
  * - Spawns background IntegrityMaintenance.ts process

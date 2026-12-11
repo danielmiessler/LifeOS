@@ -1,5 +1,5 @@
 /**
- * @version 0.1.0
+ * @version 0.0.1.0
  *
  * People — shared type contract for the one local people system.
  * ISA: LIFEOS/PEOPLE/ISA.md (maintainer-side state of record, not in the release). Every module under LIFEOS/PEOPLE imports from here;
@@ -46,7 +46,7 @@ export const IDENTITY_FIELDS = [
 
 // ── provenance (ISC-6, ISC-7, ISC-7.1) ────────────────────────────────────────
 
-export type Source = "addressbook" | "email" | "calendar" | "curated" | "stripe" | "beehiiv" | "people-cli";
+export type Source = "addressbook" | "email" | "calendar" | "curated" | "stripe" | "beehiiv" | "people-cli" | "messages";
 
 export type FieldProvenance = { source: Source; at: string }; // at = ISO-8601
 
@@ -110,18 +110,21 @@ export type InteractionRollup = {
   total: number; // human interactions (automated excluded, ISC-40.1)
   automated: number;
   byKind: Partial<Record<InteractionKind, number>>;
+  /** Of `total`, the exchanges the principal sent or attended (direction out or both): what makes contact two-way (ISC-75). */
+  sent?: number;
+  /** The latest real interaction already in the past when the rollup was made: no automated mail, no future meeting (ISC-77). */
+  lastPast?: string;
   first?: string;
   last?: string;
 };
 
 // ── tick (ISC-26, ISC-27, ISC-38, ISC-39) ─────────────────────────────────────
 
-export type SourceName = "apple" | "gmail" | "calendar" | "stripe" | "beehiiv" | "merge";
+export type SourceName = "apple" | "gmail" | "calendar" | "messages" | "stripe" | "beehiiv" | "merge";
 /**
  * `blocked` is deliberately distinct from `failed`: a blocked source is waiting on a
  * human grant (a macOS TCC permission, a re-auth) and no amount of fixing code will
- * clear it, while `failed` is ours to repair. Collapsing the two cost 11 days of dark
- * Apple ingest in 2026-09, because a permission prompt read as just another error.
+ * clear it, while `failed` identifies an error the implementation or operator can repair.
  */
 export const SOURCE_STATUSES = ["ok", "failed", "skipped", "blocked"] as const;
 export type SourceStatus = (typeof SOURCE_STATUSES)[number];
@@ -136,14 +139,8 @@ export type TickRun = {
 /**
  * The ONLY shape that may leave the machine. Allowlist, never the record.
  *
- * It carries no personal VALUES, only business-domain identity and the shape of
- * the contact history. Two fields were removed on 2026-09-11 after an audit:
- * `role` was copied from `relationship`, a hand-written personal annotation
- * about how the principal knows someone, and per-interaction `subject` was the
- * literal subject line of private mail. Both were business-adjacent by
- * position and personal by content, which is the exact failure this projection
- * exists to prevent. An interaction is now a kind and a timestamp: enough to
- * answer "how often and through what channel", never what was said.
+ * It projects business-domain identities and contact timestamps. Relationship annotations and message subjects
+ * are private content and are omitted. Interaction kinds and times let consumers answer frequency and channel questions.
  */
 export type BusinessProjection = {
   name: string;

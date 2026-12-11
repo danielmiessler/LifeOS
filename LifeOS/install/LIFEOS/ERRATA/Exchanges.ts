@@ -7,22 +7,19 @@
  *
  * One exchange = one typed prompt plus what it reacted to: the tail of the assistant's reply since
  * the principal's previous ask, that previous ask, and the last three tool calls the assistant made
- * in that reply. The typed-prompt filter is the router's `typedText` (entrypoint "cli", promptSource
- * typed/queued/suggestion_accepted, no sidechain, no meta, no harness notice), imported so both
- * systems read one definition of "the principal typed this".
+ * in that reply. The typed-prompt filter is `typedText` below (entrypoint "cli", promptSource
+ * typed/queued/suggestion_accepted, no sidechain, no meta, no harness notice), the one definition of
+ * "the principal typed this" that ModelRetro.ts also reads.
  *
- * Transcripts are streamed in chunks: readline hung twice at 0% CPU on the 11 GB corpus (Mine.ts,
- * 2026-09-17). Unchanged files (same size and mtime) are skipped; a changed file is re-read from
+ * Transcripts are streamed in chunks to bound memory use. Unchanged files (same size and mtime) are skipped; a changed file is re-read from
  * the start because the context window needs its earlier rows, and ids dedupe the rest, so a rerun
  * appends zero. The id is a hash of the transcript row's uuid, which a resumed session copies
  * unchanged, so a prompt carried into a resumed session collapses onto its first sighting.
  *
  * `captured` joins each exchange to the existing ledger: same session id and either the same
  * prompt text (normalized) or an erratum stamped within CAPTURE_WINDOW_MS after the prompt and
- * before the session's next typed prompt. Mined rows carry the prompt's own timestamp (median
- * delta 0 s on the real ledger); hook rows land within 9 s; rating-backfill summaries within ~13 s.
- * A 90 s window matched a later prompt's complaint onto the one before it, hence 30 s plus the
- * next-prompt bound.
+ * before the session's next typed prompt. Mined rows carry the prompt timestamp. The window allows for delayed
+ * hook and backfill rows while the next-prompt bound prevents matching against the wrong turn.
  *
  * Output is private and lives only under LIFEOS/USER/ERRATA/v4/ (the USER repo).
  */
@@ -30,10 +27,37 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renam
 import { createHash } from "node:crypto";
 import { join, relative } from "node:path";
 import { invariant, InvariantViolation } from "../TOOLS/Invariant";
+import { redactSecrets } from "../TOOLS/FailureCapture";
 import { getClaudeDir } from "../TOOLS/Paths";
-import { contextTail, typedText } from "../ROUTER/RealPrompts";
 import { ERRATA_DIR, ErrataStore } from "./Store";
 import type { Erratum, ToolCallSummary } from "./Schema";
+
+const TYPED_SOURCES = new Set(["typed", "queued", "suggestion_accepted"]);
+
+/** The recent end of an assistant reply, normalized for prompt context. */
+export function contextTail(text: string, max = 800): string {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  return normalized.length > max ? `… ${normalized.slice(-max)}` : normalized;
+}
+
+/** The principal's own words: paste wrappers dropped wherever they sit, image placeholders removed. */
+function unwrapPasted(value: string): string {
+  return value.replace(/<\/?pasted_content\b[^>]*>/gi, " ").replace(/\[Image(?: #\d+|: [^\]]*)\]/g, " ").trim();
+}
+
+/** The text a principal typed on one transcript row, or null when the row is not such a prompt. A paste-wrapped prompt is dictation. */
+export function typedPrompt(r: Record<string, unknown>): { text: string; dictated?: true } | null {
+  if (r.type !== "user" || r.isMeta || r.isSidechain || r.entrypoint !== "cli" || !TYPED_SOURCES.has(String(r.promptSource))) return null;
+  const c = (r.message as { content?: unknown } | undefined)?.content;
+  const text = typeof c === "string" ? c : Array.isArray(c) ? c.filter((x: { type?: string }) => x?.type === "text").map((x: { text?: string }) => x.text ?? "").join("\n") : "";
+  const t = text.trim();
+  const dictated = /^<pasted_content\b/i.test(t);
+  const unwrapped = dictated ? unwrapPasted(t) : t;
+  if (!unwrapped || unwrapped.startsWith("<") || unwrapped.startsWith("[Request interrupted") || unwrapped.startsWith("Caveat:")) return null;
+  return dictated ? { text: unwrapped, dictated: true } : { text: unwrapped };
+}
+
+export function typedText(r: Record<string, unknown>): string | null { return typedPrompt(r)?.text ?? null; }
 
 export type Exchange = {
   id: string;
@@ -75,6 +99,12 @@ export function v4Dir(): string {
   return process.env.ERRATA_V4_DIR || join(ERRATA_DIR, "v4");
 }
 export const exchangesPath = (dir = v4Dir()): string => join(dir, "exchanges.jsonl");
+
+/** ISC-66: every free-text field through the shared redactor before the row is written; id, session and ts stay as they are. */
+export function redactExchange(e: Exchange): Exchange {
+  const tools = e.tools.map((t) => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, typeof v === "string" ? redactSecrets(v) : v])) as ToolCallSummary);
+  return { ...e, prompt: redactSecrets(e.prompt), reply_tail: redactSecrets(e.reply_tail), prior_ask: redactSecrets(e.prior_ask), tools };
+}
 const statePath = (dir: string): string => join(dir, "exchanges-state.json");
 const PROJECTS_ROOT = join(getClaudeDir(), "projects");
 
@@ -97,7 +127,8 @@ function textBlocks(content: unknown): string {
 function toolSummary(block: Record<string, unknown>): ToolCallSummary {
   const input = (block.input ?? {}) as Record<string, unknown>;
   const pick = input.command ?? input.file_path ?? input.pattern ?? input.url ?? input.description ?? input.prompt ?? "";
-  return { name: String(block.name ?? "?"), summary: String(pick).replace(/\s+/g, " ").trim().slice(0, TOOL_SUMMARY) };
+  // Redact before the cut (ISC-66): a secret clipped first leaves a fragment too short for the redactor's shapes.
+  return { name: redactSecrets(String(block.name ?? "?")), summary: redactSecrets(String(pick).replace(/\s+/g, " ").trim()).slice(0, TOOL_SUMMARY) };
 }
 
 export function clipHead(text: string, max: number): string {
@@ -125,8 +156,26 @@ export function captureIndex(errata: Erratum[]): CaptureIndex {
   return idx;
 }
 
-/** How an exchange joins the ledger: by identical text, by timestamp window, or not at all. Pure. */
-export function captureMatch(ex: Pick<Exchange, "session" | "ts" | "prompt">, idx: CaptureIndex, nextPromptMs = Infinity): "text" | "time" | null {
+/**
+ * Each exchange's next typed prompt in its own session, by exchange id; Infinity for a session's last prompt. The
+ * capture window stops before it, so an erratum the next prompt filed is never read as this one's. Pure.
+ */
+export function nextPromptTimes(exchanges: Pick<Exchange, "id" | "session" | "ts">[]): Map<string, number> {
+  const bySession = new Map<string, Pick<Exchange, "id" | "session" | "ts">[]>();
+  for (const e of exchanges) (bySession.get(e.session) ?? bySession.set(e.session, []).get(e.session)!).push(e);
+  const next = new Map<string, number>();
+  for (const list of bySession.values()) {
+    list.sort((a, b) => a.ts.localeCompare(b.ts));
+    list.forEach((e, i) => next.set(e.id, list[i + 1] ? Date.parse(list[i + 1]!.ts) : Infinity));
+  }
+  return next;
+}
+
+/**
+ * How an exchange joins the ledger: by identical text, by timestamp window, or not at all. `nextPromptMs` is required
+ * (Infinity when the session has no later prompt), so no caller can let the window run into the next prompt. Pure.
+ */
+export function captureMatch(ex: Pick<Exchange, "session" | "ts" | "prompt">, idx: CaptureIndex, nextPromptMs: number): "text" | "time" | null {
   const rows = idx.get(ex.session);
   if (!rows) return null;
   const key = captureKey(ex.prompt);
@@ -157,13 +206,15 @@ export function stepRow(r: Record<string, unknown>, w: Window): Omit<Exchange, "
   if (prompt === null) return null;
   const ts = typeof r.timestamp === "string" && Number.isFinite(Date.parse(r.timestamp)) ? new Date(r.timestamp).toISOString() : "";
   const session = typeof r.sessionId === "string" ? r.sessionId : "";
+  // The id hashes the raw text so it never moves; every stored text field is redacted whole, then clipped (ISC-66).
+  const safePrompt = redactSecrets(prompt);
   const ex = {
     id: exchangeId(r, prompt),
     ts,
     session,
-    prompt: prompt.length > MAX_PROMPT ? `${prompt.slice(0, MAX_PROMPT)} …` : prompt,
-    reply_tail: contextTail(w.replyParts.join("\n"), REPLY_TAIL),
-    prior_ask: clipHead(w.priorAsk, MAX_PRIOR),
+    prompt: safePrompt.length > MAX_PROMPT ? `${safePrompt.slice(0, MAX_PROMPT)} …` : safePrompt,
+    reply_tail: contextTail(redactSecrets(w.replyParts.join("\n")), REPLY_TAIL),
+    prior_ask: clipHead(redactSecrets(w.priorAsk), MAX_PRIOR),
     tools: [...w.tools],
   };
   w.replyParts = []; w.tools = []; w.priorAsk = prompt;
@@ -176,7 +227,7 @@ export async function exchangesOfFile(path: string): Promise<{ rows: Omit<Exchan
   const rows: Omit<Exchange, "captured">[] = [];
   let badLines = 0;
   const handle = (line: string): void => {
-    // Only user and assistant rows move the window; skip parsing the rest (most of 11 GB).
+    // Only user and assistant rows move the window; skip parsing other row types.
     if (!line.includes('"type":"user"') && !line.includes('"type":"assistant"')) return;
     let r: Record<string, unknown>;
     try { r = JSON.parse(line); } catch { badLines++; return; }
@@ -251,8 +302,9 @@ export async function extract(opts: ExtractOptions = {}): Promise<ExtractResult>
   if (!opts.dryRun) mkdirSync(dir, { recursive: true });
   const flush = (batch: Exchange[]): void => {
     if (opts.dryRun || !batch.length) return;
-    for (const e of batch) invariant(validExchange(e), `invalid exchange row ${e.id}`);
-    appendFileSync(exchangesPath(dir), batch.map((e) => JSON.stringify(e)).join("\n") + "\n");
+    const clean = batch.map(redactExchange);
+    for (const e of clean) invariant(validExchange(e), `invalid exchange row ${e.id}`);
+    appendFileSync(exchangesPath(dir), clean.map((e) => JSON.stringify(e)).join("\n") + "\n");
   };
   const saveState = (): void => {
     if (opts.dryRun) return;

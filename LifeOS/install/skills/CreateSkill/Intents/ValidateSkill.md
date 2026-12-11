@@ -22,7 +22,7 @@ A COMPLIANT or NON-COMPLIANT verdict on an existing skill, decided by code first
 ## Safety gates
 
 - **The spec-drift check is advisory.** An unreachable URL gets `⏳ skipped (unreachable)` and validation continues. Confirmed drift routes to the principal or an Upgrade-skill recommendation.
-- **The hygiene gate does not see bare first names.** Neither the deny-list nor the gate's name-literal set carries the principal's or the partner's legal first name bare (the deny-list carries the partner's nickname; checked 2026-10-10), so the report also covers a grep of the skill for the principal's and partner's first names (taken from the identity files) and flags any that are not a public citation or detection pattern, along with any hardcoded secret, API key, token or bearer credential (zero tolerance; env var names only).
+- **The hygiene gate does not see bare first names.** Neither the deny-list nor the gate's name-literal set carries the principal's or a household member's legal first name bare, so the report also covers a grep of the skill for those first names (taken from the identity files) and flags any that are not a public citation or detection pattern, along with any hardcoded secret, API key, token or bearer credential (zero tolerance; env var names only).
 
 ## Tool contract
 

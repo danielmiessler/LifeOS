@@ -63,12 +63,21 @@ export async function readOutbox(kv: KvLike, limit: number = MAX_PULL): Promise<
   return out;
 }
 
-/** Deletes acked keys. Only keys under the outbox prefix are accepted, so an ack can never delete the pause flag or an in-flight marker. */
+/**
+ * Deletes acked keys. Only keys under the outbox prefix are accepted, so an ack can never name the pause flag or another
+ * key. An acked record's run is on the local ledger, so its own in-flight marker (left when the runner's delete failed) is
+ * cleared first, derived from the key's run id: the sweep then never mistakes the acked run for one that died.
+ */
 export async function ackOutbox(kv: KvLike, keys: unknown): Promise<number> {
   if (!Array.isArray(keys) || keys.length > MAX_PULL || !keys.every(k => typeof k === "string" && k.startsWith(OUTBOX_PREFIX) && !k.includes(".."))) {
     throw new Error(`An ack is a list of at most ${MAX_PULL} outbox keys`);
   }
-  for (const key of keys as string[]) await kv.delete(key);
+  for (const key of keys as string[]) {
+    const runId = key.slice(key.lastIndexOf("/") + 1);
+    // The marker goes before the record, so a sweep that finds the record gone also finds the marker gone.
+    if (RUN_ID_RE.test(runId)) await kv.delete(`${INFLIGHT_PREFIX}${runId}`);
+    await kv.delete(key);
+  }
   return keys.length;
 }
 
@@ -101,11 +110,24 @@ export async function clearInflight(kv: KvLike, runId: string): Promise<void> {
   await kv.delete(`${INFLIGHT_PREFIX}${runId}`);
 }
 
-/** Up to `limit` in-flight markers. A value that no longer parses comes back as null so the sweep can drop it. */
-export async function readInflight(kv: KvLike, limit: number = MAX_PULL): Promise<Array<{ key: string; marker: InflightMarker | null }>> {
-  const listed = await kv.list({ prefix: INFLIGHT_PREFIX, limit: Math.max(1, Math.min(MAX_PULL, Math.floor(limit))) });
+/**
+ * Every in-flight marker, read page by page, so live markers listed first never hide expired ones behind them. A value
+ * that no longer parses comes back as null so the sweep can drop it.
+ */
+export async function readInflight(kv: KvLike): Promise<Array<{ key: string; marker: InflightMarker | null }>> {
   const out: Array<{ key: string; marker: InflightMarker | null }> = [];
-  for (const { name } of listed.keys) {
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await kv.list({ prefix: INFLIGHT_PREFIX, cursor });
+    await readMarkers(kv, page.keys, out);
+    if (page.list_complete) return out;
+    if (!page.cursor || page.cursor === cursor) throw new Error("The in-flight listing must provide a new cursor");
+    cursor = page.cursor;
+  }
+}
+
+async function readMarkers(kv: KvLike, keys: Array<{ name: string }>, out: Array<{ key: string; marker: InflightMarker | null }>): Promise<void> {
+  for (const { name } of keys) {
     const text = await kv.get(name);
     if (text === null) continue;
     try {
@@ -114,7 +136,6 @@ export async function readInflight(kv: KvLike, limit: number = MAX_PULL): Promis
       out.push({ key: name, marker: null });
     }
   }
-  return out;
 }
 
 /** The global pause (ISC-137): any non-empty value engages it. Read fresh before every run. */

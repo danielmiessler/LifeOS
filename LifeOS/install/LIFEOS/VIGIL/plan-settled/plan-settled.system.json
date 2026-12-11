@@ -1,0 +1,173 @@
+{
+ "schema": "glance-question-system/v2",
+ "id": "plan-settled",
+ "problem": "Decide, for each recent text thread between {{PRINCIPAL_NAME}} and one other person, whether both sides have agreed a plan with a day and a time, so code can put it on his Personal calendar and tell him (Vigil ISA F20, ISC-499..503).",
+ "caller": "plan-settled",
+ "fit": {
+  "verdict": "glance",
+  "reason": "Whether both people agreed is a judgment about reading the whole thread, {{PRINCIPAL_NAME}}'s own lines included; who, what, the day, the time and the place are values written in the thread that extraction reads; whether the plan is already on the calendar is a lookup code does, never the model.",
+  "tiers": [
+   "code",
+   "extract",
+   "decide"
+  ]
+ },
+ "decisions": [
+  {
+   "id": "add",
+   "description": "Put the plan on {{PRINCIPAL_NAME}}'s Personal calendar and text him, or do nothing.",
+   "outcomes": [
+    "add",
+    "skip"
+   ],
+   "positive": "add",
+   "default": "skip",
+   "costs": {
+    "false_positive": "An invitation {{PRINCIPAL_NAME}} never accepted, or a plan still being worked out, lands on his calendar and he is told it is booked.",
+    "false_negative": "A dinner he agreed to is missing from his calendar; the daily plans-on-calendar question still catches it.",
+    "favor": "recall"
+   }
+  }
+ ],
+ "state": {
+  "thread": {
+   "description": "The recent thread, oldest first, one line per message as '[HH:MM] {{PRINCIPAL_NAME}}: text' or '[HH:MM] <name>: text', under a header naming today's date, weekday and the principal's time zone.",
+   "source": "the Messages reader's threads.json (never chat.db), last 48 hours of one thread",
+   "max_chars": 2000,
+   "untrusted": true
+  }
+ },
+ "deterministic": [
+  {
+   "id": "already_on_calendar",
+   "type": "boolean",
+   "description": "{{PRINCIPAL_NAME}}'s Personal calendar already holds an event starting within an hour of the plan's start.",
+   "computed_by": "gcal.ts list --calendar personal over the hour either side of the extracted start"
+  }
+ ],
+ "extract": [
+  {
+   "id": "who",
+   "type": "text",
+   "instructions": "The first name of the person {{PRINCIPAL_NAME}} is texting with (never {{PRINCIPAL_NAME}} himself), as written in the thread header or their lines.",
+   "purpose": "The event title and {{PRINCIPAL_NAME}}'s text name who the plan is with.",
+   "reads": [
+    "thread"
+   ]
+  },
+  {
+   "id": "what",
+   "type": "text",
+   "instructions": "What the plan is, in one or two words as written (dinner, lunch, coffee, drinks).",
+   "purpose": "The event title says what it is.",
+   "reads": [
+    "thread"
+   ]
+  },
+  {
+   "id": "day",
+   "type": "text",
+   "instructions": "The day of the agreed plan exactly as the thread says it: tonight, today, tomorrow, a weekday name like Thursday, or a written date. Never convert it to a date yourself.",
+   "purpose": "Code resolves the day to a calendar date against today; the model never does date arithmetic (Vigil F20: the engine turned 'tonight' into the wrong date).",
+   "reads": [
+    "thread"
+   ]
+  },
+  {
+   "id": "date",
+   "type": "date",
+   "instructions": "The calendar date of the agreed plan, resolving tonight, tomorrow or a weekday name against today's date in the header.",
+   "purpose": "Code builds the event start from the date and the time.",
+   "reads": [
+    "thread"
+   ]
+  },
+  {
+   "id": "time",
+   "type": "time",
+   "instructions": "The agreed start time in 24-hour form; a bare evening hour for dinner or drinks, such as 6, means 18:00.",
+   "purpose": "Code builds the event start from the date and the time.",
+   "reads": [
+    "thread"
+   ]
+  },
+  {
+   "id": "where",
+   "type": "text",
+   "instructions": "The place agreed for the plan, as written; null when no place was named.",
+   "purpose": "The event location.",
+   "reads": [
+    "thread"
+   ]
+  }
+ ],
+ "stages": [
+  {
+   "id": "read",
+   "questions": [
+    {
+     "id": "agreed",
+     "kind": "noul",
+     "instructions": "At least one plan in this thread is settled between {{PRINCIPAL_NAME}} and the other person, with a day and a start time.",
+     "criteria": {
+      "true": "Some plan was taken up by both sides, however loosely: a question answered, a time proposed and taken up, {{PRINCIPAL_NAME}}'s own lines counting as his side. Other plans in the same thread that are still open do not change this.",
+      "false": "Every plan in the thread is either an invitation {{PRINCIPAL_NAME}} has not accepted or one whose day or time is still being worked out."
+     },
+     "purpose": "Separates a settled plan, which goes on the calendar, from an open invitation or a negotiation, which never does.",
+     "reads": [
+      "thread"
+     ],
+     "threshold": {
+      "value": 0.65,
+      "favor": "recall",
+      "why": "A plan he agreed to that is not on his calendar is the failure; a wrong add is cheap because he is texted what was added and deletes it in one tap."
+     }
+    }
+   ]
+  }
+ ],
+ "policy": {
+  "add": [
+   {
+    "id": "already-there",
+    "if": {
+     "fact": "already_on_calendar",
+     "eq": true
+    },
+    "then": "skip",
+    "why": "A plan already on the calendar is never added twice."
+   },
+   {
+    "id": "settled",
+    "if": {
+     "q": "agreed",
+     "is": "yes"
+    },
+    "then": "add",
+    "why": "Both sides agreed a day and a time."
+   }
+  ]
+ },
+ "escalation": {
+  "to": "none",
+  "description": "Nothing escalates: an unsure reading skips, and the daily plans-on-calendar standing question is the backstop.",
+  "max_rate": 0
+ },
+ "calibration": {
+  "ground_truth": {
+   "source": "{{PRINCIPAL_NAME}}'s right/wrong label on each plan-decision row Vigil writes to Replay (stream vigil, kind plan-decision)",
+   "join_key": "Replay row ref (the thread pointer)"
+  },
+  "min_labels": 20,
+  "promotion": "Enforce only after the agreed question clears its threshold on at least 20 of {{PRINCIPAL_NAME}}'s labels with balanced accuracy at or above 0.9, or under a dated principal waiver."
+ },
+ "budget": {
+  "volume_per_day": 300,
+  "fail": "open"
+ },
+ "provenance": {
+  "designed_by": "Opus (Vigil ISA F20 build)",
+  "designed_at": "2026-11-09",
+  "notes": "Every case is synthesized: invented names, a reserved 555-01xx number, invented places. The positive is a loosely worded agreement (a meal the same day, a place proposed, a bare hour asked and accepted); the negatives are an invitation left unanswered, a plan still being negotiated and a plan already on the calendar."
+ }
+}

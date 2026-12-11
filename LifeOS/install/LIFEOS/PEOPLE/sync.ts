@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 0.1.0
+ * @version 0.0.1.0
  *
  * People — sync.ts. The two operations a human commands against Apple Contacts:
  * `people add` (create a card and the local record in one motion) and

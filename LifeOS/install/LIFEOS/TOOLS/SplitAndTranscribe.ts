@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 /**
- * @version 1.5.0
+ * @version 1.0.5.2
  * split-and-transcribe.ts
  *
  * Helper to split large audio files and transcribe them
@@ -12,6 +12,7 @@ import { chmodSync, lstatSync, mkdtempSync, rmSync, readdirSync, statSync } from
 import { tmpdir } from "os";
 import { join, extname } from "path";
 import { invariant } from "./Invariant";
+import { hasPosixModes } from "../../hooks/lib/portable-path"; // public issue #2774, @AmanzioJW
 import OpenAI from "openai";
 import { createReadStream } from "fs";
 import { writeFile } from "fs/promises";
@@ -29,7 +30,8 @@ interface ChunkInfo {
 export function makeChunkDir(base: string = tmpdir()): string {
   const dir = mkdtempSync(join(base, "transcript-"));
   chmodSync(dir, 0o700);
-  invariant((lstatSync(dir).mode & 0o777) === 0o700, `chunk dir ${dir} is not owner-only`);
+  // Windows stat reports no POSIX mode bits, so the owner-only check holds where modes exist (public issue #2774, @AmanzioJW).
+  if (hasPosixModes()) invariant((lstatSync(dir).mode & 0o777) === 0o700, `chunk dir ${dir} is not owner-only`);
   return dir;
 }
 
@@ -210,7 +212,7 @@ if (import.meta.main) {
   const format = process.argv[3] || "txt";
 
   if (!filePath) {
-    console.error("Usage: bun split-and-transcribe.ts <file> [format]");
+    console.error("Usage: bun SplitAndTranscribe.ts <file> [format]");
     process.exit(1);
   }
 

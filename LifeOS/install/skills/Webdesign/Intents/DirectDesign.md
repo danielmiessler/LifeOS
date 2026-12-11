@@ -87,7 +87,7 @@ Skill("Interceptor", "open <local URL or file> and screenshot the rendered page"
 ## References
 
 `References/FrontendDesignPhilosophy.md` is the load-bearing source. It contains:
-- The current upstream doctrine (imported 2026-09-03): ground the design in the subject, the five calibration tells of AI-generated pages, the plan → review-against-brief → build → critique process, restraint, and writing-as-design
+- The current upstream doctrine: ground the design in the subject, the five calibration tells of AI-generated pages, the plan → review-against-brief → build → critique process, restraint, and writing-as-design
 - The retained register list and type-pair recipes (the AESTHETIC and TYPE lines draw on them)
 - Forbidden defaults, motion timing, and the done checklist
 - Install overrides: any standing override of upstream defaults (motion policy, default page ground) comes from `PREFERENCES.md` § Overrides of upstream; variety is checked against the last shipped sites by reading their CSS

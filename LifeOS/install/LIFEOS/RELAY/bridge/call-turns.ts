@@ -4,8 +4,8 @@
  * The Worker hands the bridge two kinds of call event over the inbox: `call.turn`, a request {{PRINCIPAL_NAME}} spoke after the
  * passphrase, and `call.ended`, the finished call's transcript. A turn becomes an ordinary handler message on his
  * direct thread, marked with the call service, so the request runs exactly like a text (full access, the guard, memory)
- * and its answer is sent back to the call instead of iMessage. A transcript is recorded on the same thread, so a later
- * text can refer to what was said on the phone.
+ * and its answer is sent back to the call instead of iMessage. A finished call becomes its own conversation
+ * (call-record.ts, F40); the thread keeps a pointer to its transcript file, so a later text can still open it.
  */
 import { invariant } from "../../TOOLS/Invariant.ts";
 import type { ConversationMessage } from "./conversation.ts";
@@ -25,14 +25,21 @@ export function callTurn(event: LinqEvent, principal: string): (Mapped & { callI
   };
 }
 
-export function callTranscript(event: LinqEvent, principal: string): { sender: string; thread: string; message: ConversationMessage } | null {
+/** A finished call's transcript, addressed to {{PRINCIPAL_NAME}}'s direct thread (Relay F29, F40). */
+export function callEnded(event: LinqEvent, principal: string): { callId: string; transcript: string; sender: string; thread: string } | null {
   if (event.event_type !== "call.ended") return null;
   const transcript = event.data?.transcript;
   if (typeof transcript !== "string" || !transcript.trim() || !principal) return null;
+  const callId = typeof event.data?.call_id === "string" && event.data.call_id ? event.data.call_id : event.event_id;
+  return { callId, transcript: transcript.trim(), sender: principal, thread: threadIdFor("", false, principal, "iMessage") };
+}
+
+/** F40: the text thread keeps a pointer to the call, never the call itself, so a later text can open the file. */
+export function callPointer(eventId: string, when: string, path: string): ConversationMessage {
   const message: ConversationMessage = {
-    id: event.event_id, timestamp: new Date().toISOString(), direction: "inbound", source: "principal",
-    text: `[Phone call with {{DA_NAME}}, transcript]\n${transcript.trim()}`,
+    id: eventId, timestamp: new Date().toISOString(), direction: "inbound", source: "principal",
+    text: `[Phone call with {{DA_NAME}}, ${when}. It is its own conversation; the full transcript is at ${path}]`,
   };
-  invariant(message.text.length > 0, "a call transcript record has text");
-  return { sender: principal, thread: threadIdFor("", false, principal, "iMessage"), message };
+  invariant(message.text.includes(path), "a call pointer names its transcript file");
+  return message;
 }

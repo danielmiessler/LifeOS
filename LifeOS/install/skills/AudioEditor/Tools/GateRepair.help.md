@@ -18,4 +18,4 @@ bun ${LIFEOS_SKILL_DIR}/Tools/GateRepair.ts <in-media> <out.mp4> --finalize [--a
 
 ## Provenance
 
-Built 2026-07-13 from a ticking incident: a capture-chain noise gate left hundreds of hard edges in one recording, leveling amplified them into audible ticks, and they reached published audio. Method details and false-positive gotchas: AudioEditor SKILL.md § Gotchas.
+A capture-chain noise gate can leave hard edges that leveling amplifies into audible ticks. Method details and false-positive gotchas: AudioEditor SKILL.md § Gotchas.

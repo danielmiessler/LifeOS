@@ -33,7 +33,7 @@ Publishing and verifying the rendered file:
 - Publish with the Artifact tool; reusing the same file path updates the existing artifact at its URL.
 - Render leg: serve the HTML file locally (`bunx serve`) and capture it through the Interceptor skill's sanctioned screenshot path, because the artifact URL 404s outside the owner's signed-in session (SKILL.md Gotchas). Publication leg: the Artifact `list` action.
 
-Block types: `prose`, `callout`, `quote` (id + badge + quote/text + note + source), `list` (bold lead-ins), `cut` (strikethrough + stamp — for disclosed rejections), `table`, `group` (era/category separators). Badges listed in the register's `badgeSolid` render filled; others outlined.
+Block types: `prose`, `callout`, `quote` (id + badge + quote/text + note + source), `list` (bold lead-ins), `cut` (strikethrough + stamp — for disclosed rejections), `table`, `group` (era/category separators), `prompt` (a titled card holding preformatted text with a Copy button, plus optional breaks, great and note lines). Badges listed in the register's `badgeSolid` render filled; others outlined.
 
 ### Register choice
 

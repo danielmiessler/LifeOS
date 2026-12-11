@@ -1,0 +1,112 @@
+{
+  "item": {
+    "item_id": "i_1001",
+    "name": "Pocket Melt",
+    "price": 6,
+    "orderability": [
+      "asap"
+    ],
+    "description": "A folded flatbread with lentils and melted cheese.",
+    "image_url": "https://example.com/menu/pocket-melt.jpg",
+    "category_id": "3001",
+    "category_name": "Wraps",
+    "extras": [
+      {
+        "title": "Filling",
+        "min_num_options": 1,
+        "max_num_options": 1,
+        "options": [
+          {
+            "option_id": "2001",
+            "name": "Roasted Lentils",
+            "is_default": true,
+            "price": 0
+          }
+        ]
+      },
+      {
+        "title": "Cheese",
+        "min_num_options": 1,
+        "max_num_options": 1,
+        "options": [
+          {
+            "option_id": "2002",
+            "name": "Mild Cheddar",
+            "is_default": true,
+            "price": 0
+          }
+        ]
+      },
+      {
+        "title": "Sauce",
+        "min_num_options": 1,
+        "max_num_options": 1,
+        "options": [
+          {
+            "option_id": "2003",
+            "name": "Tomato Salsa",
+            "is_default": true,
+            "price": 0
+          }
+        ]
+      },
+      {
+        "title": "Topping",
+        "min_num_options": 1,
+        "max_num_options": 1,
+        "options": [
+          {
+            "option_id": "2004",
+            "name": "Pickled Onion",
+            "is_default": true,
+            "price": 0
+          }
+        ]
+      },
+      {
+        "title": "Wrap",
+        "min_num_options": 1,
+        "max_num_options": 1,
+        "options": [
+          {
+            "option_id": "2005",
+            "name": "Flatbread",
+            "is_default": true,
+            "price": 0
+          }
+        ]
+      },
+      {
+        "title": "Side",
+        "min_num_options": 1,
+        "max_num_options": 1,
+        "options": [
+          {
+            "option_id": "2006",
+            "name": "Brown Rice",
+            "is_default": true,
+            "price": 0
+          }
+        ]
+      },
+      {
+        "title": "Optional dip",
+        "min_num_options": 0,
+        "max_num_options": 1,
+        "options": [
+          {
+            "option_id": "2007",
+            "name": "Yogurt Dip",
+            "is_default": true,
+            "price": 0
+          }
+        ]
+      }
+    ],
+    "is_orderable": true,
+    "has_modifiers": true,
+    "has_required_modifiers": true
+  },
+  "success": true,
+  "message": "Retrieved the sample menu item."
+}

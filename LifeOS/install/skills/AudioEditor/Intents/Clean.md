@@ -21,7 +21,7 @@ Clean, edit, and polish audio files by removing filler words, stutters, false st
 - Never modifies the audio on a `--preview` run.
 - Never treats a clean scan or a zero exit code as done: a tick-scanner can call a repair clean while a human hears a hole (the "Meter-clean ≠ ear-clean" gotcha in SKILL.md).
 - Never removes breaths outright; BreathTame ducks, never removes.
-- Never re-scans every export with GateScan: per-export GateScan checks are not part of the standard intents (routine checks retired 2026-07-15); gate checks run only when someone actually reports ticking/clicking.
+- Run GateScan when someone reports ticking or clicking.
 
 ## Inputs
 

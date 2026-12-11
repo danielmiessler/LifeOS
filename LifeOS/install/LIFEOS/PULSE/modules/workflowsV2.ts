@@ -33,6 +33,7 @@ const REFUSED_BY_RUNTIME: Record<Exclude<WorkflowRecord["runtime"], "launchd" | 
   cloud: "This runs on Cloudflare. There is no safe local trigger for it.",
   "project-cron": "This is a cron in a project's Cloudflare deploy. There is no safe local trigger for it.",
   workflow: "Typed workflows run from their CLI: bun LIFEOS/WORKFLOWS/workflow.ts run <name>.",
+  systemd: "Run Now starts launchd jobs. On Linux, start this unit from a terminal with systemctl --user start.",
 };
 
 /** Reason shown for any record the live endpoint does not list (skills). */
@@ -272,6 +273,7 @@ const EVIDENCE_NOTE: Record<WorkflowRecord["evidence"]["kind"], string> = {
   "state-file": "Last run from Pulse's job state, which keeps only the latest run.",
   "log-mtime": "Last run inferred from when its log last changed.",
   "launchd-exit": "Last exit code from launchd, which keeps only the latest run.",
+  "systemd-result": "Last result from systemd, which keeps only the latest run.",
   none: "",
 };
 
@@ -410,6 +412,95 @@ export function buildActivity(
   rows.sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || a.key.localeCompare(b.key));
   const cap = Math.max(0, Math.floor(limit));
   return { generatedAt: now.toISOString(), rows: rows.slice(0, cap), total: rows.length, truncated: rows.length > cap, logs, errors };
+}
+
+/* ── Activity counts (?since) ─────────────────────────────────────────── */
+
+export type StatusCounts = Record<ActivityStatus, number>;
+export const ACTIVITY_STATUSES: readonly ActivityStatus[] = ["ok", "error", "running", "incomplete", "skipped", "unknown"];
+export const emptyCounts = (): StatusCounts => ({ ok: 0, error: 0, running: 0, incomplete: 0, skipped: 0, unknown: 0 });
+
+/** A ledger record's status as an Activity status: the mapping ledgerRows applies, own keys only. */
+export function ledgerStatus(status: unknown): ActivityStatus {
+  return typeof status === "string" && Object.hasOwn(LEDGER_STATUS, status) ? LEDGER_STATUS[status] : "unknown";
+}
+
+export interface ActivityCountsResponse {
+  generatedAt: string;
+  /** Runs counted: every row the Activity list would hold whose `at` (its start) is at or after since, up to until. */
+  window: { since: string; until: string };
+  counts: StatusCounts;
+  total: number;
+  /** False when a source's readable history starts after since (named in `short`) or the ledger could not be read. */
+  complete: boolean;
+  short: Array<{ source: string; oldestAt: string | null }>;
+  errors: Array<{ source: string; message: string }>;
+}
+
+/** One agent job's run log, already parsed; `cut` when only its tail was read. */
+export type ParsedRunLog = { rows: ActivityRow[]; skippedLines: number; path: string; cut: boolean } | { error: string; path: string } | null;
+
+/**
+ * How many runs, by status, the Activity list holds since a time, without building the list. The
+ * rows counted are the ones buildActivity would produce with the whole ledger behind it: ledger runs
+ * (and in-flight claims) for typed workflows, per-run history for agent jobs, last evidence for
+ * every other record. `ledger.byRecord` holds the ledger and claim rows at or after since, per
+ * record. A typed workflow counts from the ledger, never its evidence, once it has any ledger
+ * history: rows in the window, or evidence the ledger itself recorded (sources/v2.ts evidenceOf).
+ */
+export function countActivity(
+  inv: Inventory,
+  runLogs: ReadonlyMap<string, ParsedRunLog>,
+  now: Date,
+  sinceMs: number,
+  ledger: { byRecord: ReadonlyMap<string, StatusCounts>; path: string } | null,
+): ActivityCountsResponse {
+  const counts = emptyCounts();
+  const short: ActivityCountsResponse["short"] = [];
+  const errors: ActivityCountsResponse["errors"] = [];
+  const addAll = (c: StatusCounts) => { for (const s of ACTIVITY_STATUSES) counts[s] += c[s]; };
+  if (!ledger) errors.push({ source: "workflow ledger", message: "The run ledger could not be read, so typed workflows count only their last evidence." });
+  const consumed = new Set<string>();
+  for (const r of inv.records) {
+    if (r.runtime === "workflow" && ledger) {
+      const fromLedger = ledger.byRecord.get(r.id);
+      if (fromLedger || (r.evidence.kind === "run-log" && (r.evidence.runs ?? 0) > 0)) {
+        if (fromLedger) addAll(fromLedger);
+        consumed.add(r.id);
+        continue;
+      }
+    }
+    if (r.runtime === "agent-job") {
+      const log = runLogs.get(r.id) ?? null;
+      if (log && "error" in log) errors.push({ source: log.path, message: log.error });
+      if (log && "rows" in log) {
+        if (log.rows.length > 0) {
+          let oldest = Number.POSITIVE_INFINITY;
+          for (const row of log.rows) {
+            const t = Date.parse(row.at);
+            if (t < oldest) oldest = t;
+            if (t >= sinceMs) counts[row.status]++;
+          }
+          if (log.cut && oldest > sinceMs) short.push({ source: log.path, oldestAt: new Date(oldest).toISOString() });
+          continue;
+        }
+        if (log.cut) short.push({ source: log.path, oldestAt: null });
+      }
+    }
+    const row = evidenceRow(r);
+    if (row && Date.parse(row.at) >= sinceMs) counts[row.status]++;
+  }
+  if (ledger) for (const [id, c] of ledger.byRecord) if (!consumed.has(id)) addAll(c);
+  const total = ACTIVITY_STATUSES.reduce((n, s) => n + counts[s], 0);
+  return {
+    generatedAt: now.toISOString(),
+    window: { since: new Date(sinceMs).toISOString(), until: now.toISOString() },
+    counts,
+    total,
+    complete: ledger !== null && short.length === 0,
+    short,
+    errors,
+  };
 }
 
 /* ── Step values (ISC-23) ─────────────────────────────────────────────── */
@@ -704,20 +795,20 @@ export function parseV2RunBody(b: unknown): BodyCheck<{ workflow: string; input:
   return { ok: true, value: { workflow: n.value, input: b.input === undefined ? {} : b.input } };
 }
 
-/** What a runs_on switch tells the page about deploying: moving to cloud never deploys; it waits for the principal's "y". */
+/** What a runs_on switch tells the page about deploying: moving to cloud never deploys; the deploy is a separate, explicit step. */
 export function deployState(runsOn: string, changed: boolean): { state: "none" | "awaiting-approval"; message: string } {
   if (runsOn !== "cloud") return { state: "none", message: "Runs locally; nothing to deploy." };
   return {
     state: "awaiting-approval",
-    message: changed ? 'Moved to cloud. The deploy is waiting for your "y"; nothing was deployed.' : 'Already on cloud. Any deploy still waits for your "y".',
+    message: changed ? 'Moved to cloud. Nothing was deployed; deploy it from the command line when you are ready.' : 'Already on cloud. Nothing deploys from this page; deploy from the command line.',
   };
 }
 
-/** After an F17 edit of a cloud workflow (ISC-165): the file changed, nothing deployed, the deploy waits for "y". */
+/** After an F17 edit of a cloud workflow (ISC-165): the file changed, nothing deployed, the deploy is a separate step. */
 export function editDeployState(runsOn: string, changed: boolean): { state: "none" | "awaiting-approval"; message: string } {
   if (runsOn !== "cloud") return { state: "none", message: "Runs locally; nothing to deploy." };
   return changed
-    ? { state: "awaiting-approval", message: 'Saved. This workflow runs on Cloudflare, so the change goes live only after a deploy, which waits for your "y". Nothing was deployed.' }
+    ? { state: "awaiting-approval", message: 'Saved. This workflow runs on Cloudflare, so the change goes live only after a deploy, which you run from the command line. Nothing was deployed.' }
     : { state: "none", message: "Nothing changed, so nothing waits to deploy." };
 }
 

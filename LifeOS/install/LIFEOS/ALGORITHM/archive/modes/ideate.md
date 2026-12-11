@@ -1,8 +1,5 @@
 ---
-status: RETIRED 2026-07-11 — historical doctrine. Modes/tiers were abolished with Algorithm v8 and system prompt v3.0.0 (one adaptive format). Kept as record only; nothing routes here.
-last_updated: 2026-05-13
-last_updated_by: da
-convention: lifeos-freshness-v1
+status: Retired by Algorithm v8 and system prompt v3.0.0, which use one adaptive format.
 mode: ideate
 ---
 
@@ -26,7 +23,7 @@ When triggered, OBSERVE sets `mode: ideate` in ISA frontmatter and loads this do
 ## Pulse surface
 
 - Tab: **Ideate**
-- Dashboard: `NoveltyDashboard` (`LIFEOS/PULSE/Observability/src/app/novelty/page.tsx` (not in the public release))
+- Dashboard: `NoveltyDashboard`
 - Filter: `algorithmStates.filter(s => s.mode === "ideate")`
 
 ## The Nine Phases
@@ -119,6 +116,7 @@ principal_stated_goal: "<verbatim if user stated one>"
 - **OBSERVE:** trigger detection, parameter resolution, ISA scaffold.
 - **THINK:** risks/premortem; for ideate, "what failure modes does the generative loop have?" — e.g., mode collapse, domain narrowness.
 - **PLAN:** scope strategy; for ideate, often `breadth-then-depth`.
+- **BUILD:** load `Skill("HillClimb", "Ideate")`, the ideation cycle that replaced the old Ideate skill.
 - **EXECUTE:** run cycles; Meta-Learner adjusts between cycles.
 - **VERIFY:** evaluate generated ideas against TEST scoring; check capability invocations met tier floors.
 - **LEARN:** route winning ideas to KNOWLEDGE; log meta-learner adjustments.

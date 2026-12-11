@@ -2,7 +2,7 @@
 name: statusline
 description: Switch the statusline on or off. It is the one always-visible status display. Bare "statusline" reports which is on.
 argument-hint: [on | off | status]
-version: 1.0.1
+version: 1.0.0.1
 ---
 
 # statusline — the always-visible status display, on or off

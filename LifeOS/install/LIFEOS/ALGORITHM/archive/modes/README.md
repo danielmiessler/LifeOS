@@ -1,14 +1,11 @@
 ---
-status: RETIRED 2026-07-11 — historical doctrine. Modes/tiers were abolished with Algorithm v8 and system prompt v3.0.0 (one adaptive format). Kept as record only; nothing routes here.
-last_updated: 2026-07-14T22:45:00Z
-last_updated_by: da
-convention: lifeos-freshness-v1
+status: Retired by Algorithm v8 and system prompt v3.0.0, which use one adaptive format.
 canonical: true
 ---
 
 # Algorithm Modes — Canonical Reference
 
-> **This is THE doc for "what modes existed."** Historical only. The Pulse mode-tab strip this doc describes was REMOVED 2026-07-14 (agents-dashboard redesign) — the agents page now renders Work + Activity tabs with lifecycle derived from run data, and no longer references this directory. Nothing routes here.
+> **This is THE doc for "what modes existed."** Historical only. The Pulse mode-tab strip this doc describes was removed in the agents dashboard redesign — the agents page now renders Work + Activity tabs with lifecycle derived from run data, and no longer references this directory. Nothing routes here.
 
 ---
 
@@ -109,7 +106,6 @@ E-level sets the tier; mode sets the execution pattern. Both can be set simultan
 
 - Pulse tab source of truth: `LIFEOS/PULSE/Observability/src/app/agents/page.tsx` lines 23-30
 - Dashboard components: `LIFEOS/PULSE/Observability/src/components/activity/{UnifiedWorkDashboard,OptimizeDashboard,LoopDashboard,NativeDashboard,NoveltyDashboard}.tsx`
-- Ladder page: `LIFEOS/PULSE/Observability/src/app/ladder/page.tsx` (not in the public release)
 - Loop skill: folded into HillClimb on 2026-10-09, now `~/.claude/skills/HillClimb/Intents/Loop.md`
 - Ideate skill: retired 2026-09-22, absorbed into BeCreative's evolve-ideas intent, which moved to HillClimb's Ideate intent (`skills/HillClimb/Intents/Ideate.md`) on 2026-10-11
 - Parameter schema: `../parameter-schema.md`

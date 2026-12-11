@@ -6,7 +6,7 @@ import {packager} from '@electron/packager';
 import {invariant} from '../../TOOLS/Invariant';
 import {BUNDLE_ID,DEFAULTS_BIN,pressAndHoldArgs} from './key-repeat';
 import {terminalFontFile} from './terminal-font';
-import {copyOptionalFonts} from './optional-fonts';
+import {copyOptionalFonts,bundledFontFiles,shippedFontFiles} from './optional-fonts';
 
 const root=import.meta.dir;
 // The upstream macOS prebuild is distributed without its executable bit.
@@ -33,9 +33,10 @@ const shippedIcon=join(root,'../Observability/public/lifeos-logo.png');
 if(!existsSync(join(assets,'icon.png')) && existsSync(shippedIcon))copyFileSync(shippedIcon,join(assets,'icon.png'));
 invariant(existsSync(join(assets,'icon.png')), 'supply the app icon with --icon <PNG>; the shipped dashboard logo is missing');
 const fonts=join(root,'../Observability/public/fonts');
-// The brand families are commercially licensed and are not in the public release: bundle whichever are installed, and the CSS font stacks fall back to system fonts for the rest.
-const bundledFonts=copyOptionalFonts(fonts,assets,{'concourse_t3_regular-webfont.woff':'body.woff','advocate_34_narr_reg.woff2':'display.woff2','concourse_t3_bold.otf':'body-bold.otf','triplicate_a_code_regular.woff2':'mono.woff2'});
-if(bundledFonts.length===0)console.warn('No brand fonts found; using system fonts.');
+// The brand families are commercially licensed and are not in the public release: bundle whichever are installed plus the two faces Pulse hosts (Jura and Geist Mono); the CSS font stacks fall back brand face, Pulse face, system font.
+const bundledFonts=copyOptionalFonts(fonts,assets,bundledFontFiles);
+for(const dest of Object.values(shippedFontFiles))invariant(bundledFonts.includes(dest),`the shipped face ${dest} is missing from Observability/public/fonts`);
+if(bundledFonts.length===Object.keys(shippedFontFiles).length)console.warn('No brand fonts found; using the Pulse faces.');
 // The terminal font is bundled when kitty.conf names a family whose regular file is installed; otherwise the terminal uses its fixed-width fallback stack.
 const kittyConf=join(homedir(),'.config/kitty/kitty.conf');
 const terminalFile=terminalFontFile(existsSync(kittyConf)?readFileSync(kittyConf,'utf8'):'',[join(homedir(),'Library/Fonts'),'/Library/Fonts']);

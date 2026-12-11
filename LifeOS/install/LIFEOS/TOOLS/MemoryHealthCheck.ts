@@ -1,11 +1,12 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.19
+ * @version 1.0.3.27
  * MemoryHealthCheck.ts — Autonomic memory subsystem health check.
  *
  * Detects regressions that would silently kill the autonomic memory loop:
  *   - hook code files missing on disk
- *   - hooks de-registered from settings.system.json (the source of truth)
+ *   - hooks de-registered while a layer declares them (settings.system.json, or the
+ *     installer manifest skills/LifeOS/install/hooks/hooks.json on a public install)
  *   - hooks de-registered from settings.json (the live runtime)
  *   - last reviewer run too stale (default 7 days)
  *   - review-state.json missing or unreadable
@@ -25,7 +26,8 @@
 import { existsSync, readFileSync, appendFileSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { invariant } from "./Invariant";
-import { parseMemoryContent, read as memoryRead, BEGIN_MARKER, END_MARKER } from "./MemoryWriter";
+import { isInstructionShaped } from "./InjectionShapes";
+import { parseMemoryContent, read as memoryRead, adoptBlockers, BEGIN_MARKER, END_MARKER } from "./MemoryWriter";
 import { assessCortexEvidence, collectCortexEvidence } from "./CortexHealth";
 import { atomicWriteJSON } from "../PULSE/lib/atomic-write";
 import { hookCommandScript } from "./LifeosUpgrade";
@@ -46,6 +48,10 @@ const OBS_DIR = join(CLAUDE, "LIFEOS/MEMORY/OBSERVABILITY");
 
 const SETTINGS_LIVE = join(CLAUDE, "settings.json");
 const SETTINGS_SYSTEM = join(CLAUDE, "settings.system.json");
+// Hooks are installer-owned on a public install (MergeSettings INSTALLER_OWNED_KEYS): the installer merges this
+// manifest into settings.json and settings.system.json carries no hooks key, so intent reads both layers.
+// Public issue #2689, @gjaworski86.
+const HOOKS_MANIFEST = join(CLAUDE, "skills/LifeOS/install/hooks/hooks.json");
 const REVIEW_STATE = join(OBS_DIR, "review-state.json");
 const HEALTH_LOG = join(OBS_DIR, "memory-health.jsonl");
 // Two artifacts, two names (public issue #1983, @spazbg): the reviewer writes one
@@ -73,9 +79,7 @@ const REQUIRED_HOOK_FILES = [
 ];
 
 // The registration check keys on what must literally appear in settings.
-// MemoryDeltaSurface's clobber protection (the 2026-06-06 5-day silent death,
-// 787f66ef7) transfers to MemoryTurnStart, which now carries the surface: a
-// clobbered MemoryTurnStart registration goes critical and nags in chat.
+// A missing MemoryTurnStart registration disables the memory delta surface, so the check reports it as critical.
 const REQUIRED_REGISTRATIONS = [
   "MemoryTurnStart.hook.ts",
   "MemoryReviewFire.hook.ts",
@@ -110,16 +114,6 @@ function add(id: string, severity: Severity, message: string, detail?: any) {
   findings.push({ id, severity, message, ...(detail !== undefined ? { detail } : {}) });
 }
 
-// CHECK 1: hook code files present on disk
-for (const h of REQUIRED_HOOK_FILES) {
-  const p = join(HOOKS_DIR, h);
-  if (!existsSync(p)) {
-    add(`hook-file-missing:${h}`, "critical", `Required hook file missing on disk: ${h}`, { path: p });
-  } else {
-    add(`hook-file-present:${h}`, "ok", `Hook file present: ${h}`);
-  }
-}
-
 // CHECK 2: tool files present on disk
 for (const t of REQUIRED_TOOLS) {
   const p = join(TOOLS_DIR, t);
@@ -137,11 +131,11 @@ for (const t of REQUIRED_TOOLS) {
 // skill-payload / public install legitimately registers hooks via another layer
 // — or omits the autonomic-memory loop entirely — so requiring the memory hooks
 // LITERALLY in settings.system.json produced a false CRITICAL on fresh installs
-// (#1402). Intent comes from settings.system.json; truth comes from the
-// effective settings.json:
+// (#1402). Intent comes from settings.system.json and the installer manifest
+// (#2689: on a public install hooks are installer-owned and only the manifest
+// declares them); truth comes from the effective settings.json:
 //   - present in the effective settings.json  -> OK, whatever layer set it.
-//   - intended (in system) but MISSING from live -> CRITICAL (real clobber — the
-//     2026-06-06 MemoryDeltaSurface regression this check exists to catch).
+//   - intended (in system) but MISSING from live -> CRITICAL (a required hook was dropped).
 //   - not intended AND absent from live -> WARN: this install does not run the
 //     autonomic memory loop (expected on a public skill install), never CRITICAL.
 // Registration is read from the PARSED hooks block, never by searching the raw text: a hook name that appears in a
@@ -188,7 +182,32 @@ function readHookRegistrations(filePath: string): Set<string> | null {
 }
 
 const systemHooks = readHookRegistrations(SETTINGS_SYSTEM);
+const setupPath = join(CLAUDE, ".lifeos-setup.json");
+function setupHookChoice(): boolean | undefined {
+  try {
+    const state = JSON.parse(readFileSync(setupPath, "utf8"));
+    if ((state?.status === "complete" || state?.status === "installing") && typeof state.choices?.hooks === "boolean") {
+      return state.choices.hooks;
+    }
+  } catch { /* Legacy installs may not have a setup receipt. */ }
+}
+const setupHooks = setupHookChoice();
+const manifestHooks = setupHooks === false ? null : readHookRegistrations(HOOKS_MANIFEST);
 const liveHooks = readHookRegistrations(SETTINGS_LIVE);
+const declaredBy = (hook: string) => setupHooks === false ? [] : [
+  ...(systemHooks?.has(hook) ? [SETTINGS_SYSTEM] : []),
+  ...(manifestHooks?.has(hook) ? [HOOKS_MANIFEST] : []),
+  ...(setupHooks === true ? [setupPath] : []),
+];
+
+// LoadMemory and MemoryDeltaSurface are runtime dependencies of MemoryTurnStart.
+for (const h of REQUIRED_HOOK_FILES) {
+  const registration = REQUIRED_REGISTRATIONS.includes(h) ? h : "MemoryTurnStart.hook.ts";
+  if (!liveHooks?.has(registration) && declaredBy(registration).length === 0) continue;
+  const p = join(HOOKS_DIR, h);
+  if (existsSync(p)) add(`hook-file-present:${h}`, "ok", `Hook file present: ${h}`);
+  else add(`hook-file-missing:${h}`, "critical", `Required hook file missing on disk: ${h}`, { path: p });
+}
 
 if (liveHooks === null) {
   add("settings-missing:settings.json", "critical",
@@ -197,14 +216,16 @@ if (liveHooks === null) {
 
 for (const h of REQUIRED_REGISTRATIONS) {
   const inLive = liveHooks?.has(h) ?? false;
-  const intended = systemHooks?.has(h) ?? false;
+  // The layers that declare the hook: settings.system.json (maintainer tree) and the installer manifest (public install).
+  const sources = declaredBy(h);
+  const intended = sources.length > 0;
   if (inLive) {
     add(`settings-hook-present:${h}`, "ok", `${h} registered in the effective settings.json.`);
   } else if (intended) {
     // Registered in the source layer but clobbered out of the live runtime.
     add(`settings-hook-missing:${h}`, "critical",
-        `${h} is in settings.system.json but NOT in the effective settings.json — de-registered from the live runtime. Regression source.`,
-        { system: SETTINGS_SYSTEM, live: SETTINGS_LIVE, hook: h });
+        `${h} is declared in ${sources.join(" and ")} but NOT in the effective settings.json — de-registered from the live runtime. Regression source.`,
+        { declaredBy: sources, live: SETTINGS_LIVE, hook: h });
   } else {
     // Not registered in any layer: this install does not run the autonomic
     // memory loop (expected on a public skill-payload install) — not a failure.
@@ -214,9 +235,8 @@ for (const h of REQUIRED_REGISTRATIONS) {
   }
 }
 
-// CHECK 3b: delta-surface liveness — curation writing while the chat surface
-// is dead is exactly the 5-day silent failure of 2026-06-06→11. The surface
-// hook touches a heartbeat file on every invocation; if the newest autonomic
+// CHECK 3b: delta-surface liveness. A healthy curator can keep writing while the chat surface is down.
+// The surface hook touches a heartbeat file on every invocation. If the newest autonomic
 // memory write is >24h newer than the heartbeat, the surface isn't running.
 {
   const HEARTBEAT_FILE = join(CLAUDE, "LIFEOS/MEMORY/STATE/delta-surface-heartbeat");
@@ -283,9 +303,34 @@ for (const h of REQUIRED_REGISTRATIONS) {
       }
     } else if (report.status === "critical") {
       const bad = report.files.filter((f) => f.status !== "ok" && f.status !== "byte-drift");
-      add("ledger-fold-drift", "critical",
-          `curated ⟺ folded violated: ${bad.map((f) => `${f.file}: ${f.status}${f.detail ? ` (${f.detail})` : ""}`).join("; ")} — record the edit with bun LIFEOS/TOOLS/CortexLedger.ts adopt (commit it first, or add --force to accept dropped entries)`,
-          { rows: report.rows });
+      // adopt refuses a drift that adds an entry the writer refuses or keeps a redacted one, so those files get
+      // their own finding naming the entries and the remedy that works (public issue #2756, @rain77-work).
+      const ledgerRoot = process.env.CORTEX_LEDGER_ROOT || getClaudeDir();
+      const quote = (es: string[]) => es.map((e) => JSON.stringify(e.slice(0, 80))).join(", ");
+      const adoptable = bad.filter((f) => {
+        if (f.status !== "entries-drift" && f.status !== "no-events") return true;        let blockers: { invalid: string[]; redacted: string[] };
+        try {
+          blockers = adoptBlockers(f.file, readFileSync(join(ledgerRoot, f.file), "utf-8"));
+        } catch {
+          return true;
+        }
+        if (blockers.invalid.length > 0) {
+          add(`ledger-drift-invalid:${f.file}`, "critical",
+              `${f.file}: the edit adds ${blockers.invalid.length} entr${blockers.invalid.length === 1 ? "y" : "ies"} the writer refuses (malformed, overlength or instruction-shaped), so adopt refuses it: ${quote(blockers.invalid)} — shorten or fix the entry, then bun LIFEOS/TOOLS/CortexLedger.ts adopt`,
+              { rows: report.rows, file: f.file, invalid: blockers.invalid });
+        }
+        if (blockers.redacted.length > 0) {
+          add(`ledger-drift-redacted:${f.file}`, "critical",
+              `${f.file}: the live file still holds ${blockers.redacted.length} redacted entr${blockers.redacted.length === 1 ? "y" : "ies"}, so adopt refuses it: ${quote(blockers.redacted)} — finish the redaction with bun LIFEOS/TOOLS/CortexLedger.ts fold --heal`,
+              { rows: report.rows, file: f.file, redacted: blockers.redacted });
+        }
+        return blockers.invalid.length === 0 && blockers.redacted.length === 0;
+      });
+      if (adoptable.length > 0) {
+        add("ledger-fold-drift", "critical",
+            `curated ⟺ folded violated: ${adoptable.map((f) => `${f.file}: ${f.status}${f.detail ? ` (${f.detail})` : ""}`).join("; ")} — record the edit with bun LIFEOS/TOOLS/CortexLedger.ts adopt (commit it first, or add --force to accept dropped entries)`,
+            { rows: report.rows });
+      }
     } else if (report.status === "warn") {
       add("ledger-byte-drift", "warn",
           "fold matches entries but not bytes (out-of-band frontmatter/body edit) — folds in at the next curation write.",
@@ -379,13 +424,18 @@ for (const [label, path] of [["principal", PRINCIPAL_MEM], ["da", DA_MEM]] as co
       );
     }
   } catch (e) {
-    add(`markers-unreadable:${label}`, "warn", `Could not read ${label} memory for marker check: ${(e as Error)?.message}`);
+    // public issue #2703, @drpaulobernardy: a file that exists but cannot be read (EACCES, EISDIR) loads as zero
+    // memories in LoadMemory, so this is the readability check: it must warn, never stay green.
+    add(`markers-unreadable:${label}`, "warn", `${label} memory exists but is unreadable, so sessions load zero ${label} memories: ${(e as Error)?.message}`);
   }
 }
 
 // CHECK 7.6: pending silent loss — entries on disk that read() excludes as invalid.
-// The reviewer's set-overwrite submits read()'s `entries`, so anything excluded here
-// is erased by the next write with no trace in any log. Surface it while it still exists.
+// The reviewer's set-overwrite submits read()'s `entries`. With a Cortex ledger head the
+// writer's drift check refuses that write (EDRIFT) until the file is fixed; before ledger
+// genesis the drift check is vacuous and the next write erases them with no trace. Either
+// way curation is stuck or lossy, so surface it while it still exists (public issue #2725,
+// @drpaulobernardy: the comment said only the silent erase).
 for (const [label, path] of [["principal", PRINCIPAL_MEM], ["da", DA_MEM]] as const) {
   if (!existsSync(path)) continue;
   try {
@@ -395,14 +445,14 @@ for (const [label, path] of [["principal", PRINCIPAL_MEM], ["da", DA_MEM]] as co
       add(
         `pending-silent-loss:${label}`,
         "warn",
-        `${label} memory has ${r.dropped_invalid.length} on-disk entr${r.dropped_invalid.length === 1 ? "y" : "ies"} that read() excludes as invalid — the next curation write erases them silently.`,
+        `${label} memory has ${r.dropped_invalid.length} on-disk entr${r.dropped_invalid.length === 1 ? "y" : "ies"} that read() excludes as invalid — the next curation write is refused until the file is fixed (or, before ledger genesis, erases them silently).`,
         { dropped: r.dropped_invalid },
       );
     }
   } catch { /* probe IO errors are recorded by CHECK 7.5, never crash the run */ }
 }
 
-// CHECK 8: cap-pressure — the exact failure class that sat silent for two weeks.
+// CHECK 8: cap-pressure.
 // A file AT cap can't accept new memory; near-cap means the next curation must
 // consolidate or it jams. (Eviction now works, so this is a warning not a freeze.)
 // Counts via the shared lenient parser: the old regex returned 0 on a corrupted
@@ -421,6 +471,25 @@ for (const [label, path] of [["principal", PRINCIPAL_MEM], ["da", DA_MEM]] as co
   // The CRITICAL signal is CHECK 9 (a reviewer actually dropping a fact on EAT_CAP).
   if (n >= 46) add(`cap-pressure:${label}`, "warn", `${label} memory at ${n}/48 — next curation must consolidate to make room.`, { count: n });
   else add(`cap-ok:${label}`, "ok", `${label} memory has headroom (${n}/48).`);
+}
+
+// CHECK 8.5: entries withheld at load (ISC-8). hooks/LoadMemory.hook.ts replaces any
+// hot-memory entry the shared isInstructionShaped filter flags with a placeholder, so a hand edit or sync
+// that bypassed the writer never reaches a prompt. The hook has no memory between sessions, so this check
+// counts the same entries from the same files with the same filter: the number here is what the hook is
+// withholding right now. Surfaced as `withheld_at_load` on the report whatever the count.
+const withheldAtLoad: { principal: number; da: number; total: number } = { principal: 0, da: 0, total: 0 };
+for (const [label, path] of [["principal", PRINCIPAL_MEM], ["da", DA_MEM]] as const) {
+  if (!existsSync(path)) continue;
+  try {
+    withheldAtLoad[label] = parseMemoryContent(readFileSync(path, "utf-8")).entries.filter((e) => isInstructionShaped(e)).length;
+  } catch { /* unreadable files are reported by CHECK 7.5; count stays 0 */ }
+}
+withheldAtLoad.total = withheldAtLoad.principal + withheldAtLoad.da;
+if (withheldAtLoad.total > 0) {
+  add("entries-withheld", "warn", `${withheldAtLoad.total} hot-memory entr${withheldAtLoad.total === 1 ? "y is" : "ies are"} withheld from every prompt because ${withheldAtLoad.total === 1 ? "it reads" : "they read"} as instructions (principal ${withheldAtLoad.principal}, da ${withheldAtLoad.da}) — review the file and remove or rewrite ${withheldAtLoad.total === 1 ? "it" : "them"}.`, { withheld: withheldAtLoad.total, principal: withheldAtLoad.principal, da: withheldAtLoad.da });
+} else {
+  add("entries-withheld-none", "ok", "No hot-memory entries withheld at load.");
 }
 
 // CHECK 9: reviewer failures — recent runs that errored or hit EAT_CAP. An
@@ -478,6 +547,7 @@ if (process.env.CORTEX_HEALTH_NO_WRITE !== "1" && existsSync(dirname(INDEX_POLIC
 // indicates the review loop is not losing data, but a high refusal rate suggests
 // edit/review races on the memory files. Counts rejections within 24h.
 let refusedWriteCount = 0;
+const refusedByCode: Record<string, number> = {};
 if (existsSync(MEMORY_WRITES_LOG)) {
   const nowMs = process.env.CORTEX_HEALTH_NOW ? Date.parse(process.env.CORTEX_HEALTH_NOW) : Date.now();
   const twentyFourHoursAgoMs = nowMs - 24 * 60 * 60 * 1000;
@@ -487,10 +557,16 @@ if (existsSync(MEMORY_WRITES_LOG)) {
       if (!line) continue;
       try {
         const row = JSON.parse(line);
-        if (row.rejected === true && (row.rejection_code === "ESTALE_BASE" || row.rejection_code === "ELOCK_HELD")) {
+        // Every refused write counts, whatever the guard (public issue #2502, @drpaulobernardy):
+        // MemoryWriter logs ESTALE_BASE, EDRIFT, EREDACTED, ESUSPECT_SHRINK and ESUSPECT_EROSION.
+        if (row.rejected === true) {
           const stamp = row.ts ?? row.timestamp; // ledger events carry `ts`
           const rowTimeMs = stamp ? Date.parse(stamp) : 0;
-          if (rowTimeMs >= twentyFourHoursAgoMs) refusedWriteCount++;
+          if (rowTimeMs >= twentyFourHoursAgoMs) {
+            refusedWriteCount++;
+            const code = String(row.rejection_code ?? "unknown");
+            refusedByCode[code] = (refusedByCode[code] ?? 0) + 1;
+          }
         }
       } catch {
         // skip malformed rows
@@ -501,7 +577,7 @@ if (existsSync(MEMORY_WRITES_LOG)) {
   }
 }
 if (refusedWriteCount > 0) {
-  add("refused-writes", "warn", `${refusedWriteCount} memory writes were refused (ESTALE_BASE/ELOCK_HELD) in the last 24h. Edit/review race detected on memory files.`, { refused_count: refusedWriteCount });
+  add("refused-writes", "warn", `${refusedWriteCount} memory writes were refused in the last 24h (${Object.entries(refusedByCode).map(([c, n]) => `${c}: ${n}`).join(", ")}).`, { refused_count: refusedWriteCount, by_code: refusedByCode });
 } else {
   add("refused-writes-none", "ok", "No refused memory writes in the last 24h.");
 }
@@ -521,6 +597,20 @@ const cortexEvidence = collectCortexEvidence({ root: CLAUDE, nowMs: process.env.
 }, indexManifest: process.env.CORTEX_INDEX_MANIFEST });
 const cortexAssessment = assessCortexEvidence(cortexEvidence);
 for (const finding of cortexAssessment.findings) add(finding.id, finding.severity, finding.message, finding.evidence);
+
+// PEOPLE — the people layer of memory (People ISA ISC-87): who each person is to the principal. Empty, without
+// two-way counts, or missing someone among the 25 he deals with most, it warns; the names that did not land are
+// detail, never a nag. A People install that cannot be read is a warn too, never silence.
+try {
+  const { coverage } = await import("../PEOPLE/Profiles");
+  const c = coverage();
+  const detail = { active: c.profiles.active, current: c.profiles.current, top25: c.top25, curated: { written: c.curated.written, landed: c.curated.landed } };
+  if (!c.twoWay || c.profiles.active === 0) add("people-map-empty", "warn", "The people map is empty or has no two-way counts yet: run `bun LIFEOS/PEOPLE/People.ts tick`.", detail);
+  else if (c.top25.known < c.top25.of) add("people-map-gap", "warn", `${c.top25.of - c.top25.known} of the ${c.top25.of} most-exchanged people have no relationship or current profile: \`bun LIFEOS/PEOPLE/People.ts profiles refresh\`.`, detail);
+  else add("people-map", "ok", `People map: ${c.profiles.current} of ${c.profiles.active} active people current, ${c.top25.known} of ${c.top25.of} most-exchanged covered.`, detail);
+} catch (e) {
+  add("people-map-unreadable", "warn", `The people map could not be read: ${(e as Error)?.message?.slice(0, 120) ?? e}`);
+}
 
 // SUMMARY
 const criticals = findings.filter(f => f.severity === "critical");
@@ -543,12 +633,17 @@ function actionFor(f: Finding): string | null {
   }
   if (id.startsWith("observability-over-budget:")) return `Find why ${id.slice("observability-over-budget:".length)} is growing`;
   if (id.startsWith("observability-")) return "Check the observability logs";
+  if (id === "entries-withheld") return "Memory entries withheld as instruction-shaped: review the memory file";
   if (id === "reviewer-eat-cap") return "Memory cap-jam: run a curation now";
   if (id.startsWith("reviewer-") || id.startsWith("state-") || id === "review-stale") return "Check the memory reviewer";
   if (id.startsWith("index-")) return "Rebuild the memory index";
   if (id === "delta-surface-dead") return "Memory delta hook is dead: check hooks";
   if (id === "ledger-fold-drift") return "Adopt memory edits: CortexLedger adopt";
+  if (id.startsWith("ledger-drift-invalid:")) return "Fix the refused memory entry, then CortexLedger adopt";
+  if (id.startsWith("ledger-drift-redacted:")) return "Finish the memory redaction: CortexLedger fold --heal";
   if (id === "ledger-unverified") return "Anchor the memory ledger: CortexLedger genesis";
+  if (id === "people-map-empty") return "Rebuild the people map: People.ts tick";
+  if (id === "people-map-gap") return "Refresh people profiles: People.ts profiles refresh";
   if (f.severity === "critical") return "Run a memory health check";
   return null; // internals-only warn — lives in the log and the 🩺 nag
 }
@@ -561,6 +656,7 @@ const report = {
   ts: new Date().toISOString(),
   overall,
   counts: { critical: criticals.length, warn: warns.length, ok: oks.length },
+  withheld_at_load: withheldAtLoad,
   actions,
   thresholds: cortexAssessment.thresholds,
   evidence: cortexEvidence,

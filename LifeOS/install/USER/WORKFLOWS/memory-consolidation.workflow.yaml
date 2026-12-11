@@ -1,0 +1,32 @@
+# memory-consolidation: the nightly session harvest and week of pattern synthesis as a workflow, a starter for moving the
+# stock Pulse cron of the same name into Workflows (public issue #2685, @glitchking1337). Ships paused, because the Pulse
+# cron still runs it; an enabled copy would run the work twice.
+# To move it: turn the Pulse job off in LIFEOS/USER/CONFIG/PULSE.user.toml (a [[job]] with name = "memory-consolidation",
+# its schedule and enabled = false), then: bun LIFEOS/WORKFLOWS/workflow.ts resume memory-consolidation
+# Validate: bun LIFEOS/WORKFLOWS/workflow.ts validate memory-consolidation
+version: 2
+name: memory-consolidation
+description: "Nightly at 03:00, harvest the 20 most recent sessions into learnings, then synthesize the week's patterns (the Pulse cron of the same name, as a workflow)."
+runs_on: local
+destination: MEMORY/LEARNING
+enabled: false
+paused:
+  since: "2026-12-07T00:00:00Z"
+  until: "by design: shipped off; switch it on with workflow resume memory-consolidation when you want it"
+triggers:
+  - type: manual
+  - type: schedule
+    cron: "0 3 * * *"
+    timezone: principal
+    missed_run: once
+steps:
+  run:
+    kind: command
+    description: "SessionHarvester --recent 20, then LearningPatternSynthesis --week, headless; the step reports {ok}."
+    side_effects: [ read, write ]
+    timeout_ms: 660000
+    env: [ LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; l="${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}"; cd "$l/PULSE" && { bun run "$l/TOOLS/SessionHarvester.ts" --recent 20 && bun run "$l/TOOLS/LearningPatternSynthesis.ts" --week; } 1>&2 && echo ''{"ok":true}''' ]
+    output: { type: object, required: [ ok ], properties: { ok: { type: boolean } } }
+concurrency: 1
+result: { $ref: steps.run.output }

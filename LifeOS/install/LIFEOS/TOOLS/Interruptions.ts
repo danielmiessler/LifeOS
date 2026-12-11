@@ -1,7 +1,8 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants, existsSync, fchmodSync, fstatSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { SECRET_VALUE_SHAPES } from "../../hooks/lib/egress-shapes";
+import { hasPosixModes } from "../../hooks/lib/portable-path";
 import { invariant } from "./Invariant";
+import { redact } from "./lib/Boundary";
 import { lifeosPath } from "./Paths";
 
 export type InterruptionKind = "voice" | "text";
@@ -12,16 +13,12 @@ function ledgerPath(): string {
   return process.env.LIFEOS_INTERRUPTIONS_LEDGER ?? lifeosPath("MEMORY", "OBSERVABILITY", "interruptions.jsonl");
 }
 
-function hasSecretShape(summary: string): boolean {
-  return SECRET_VALUE_SHAPES.some((shape) => { shape.lastIndex = 0; return shape.test(summary); });
-}
-
 /** Record an interruption. This observation path must never affect delivery. */
 export function record({ kind, source, summary }: { kind: InterruptionKind; source: string; summary: string }): void {
   try {
     const ts = new Date().toISOString();
     const row: Interruption = { ts, kind, source };
-    if (!hasSecretShape(summary)) row.summary = summary.slice(0, 120);
+    if (redact(summary) === summary) row.summary = summary.slice(0, 120);
     const line = JSON.stringify(row);
     invariant(kind === "voice" || kind === "text", "interruption kind must be voice or text");
     invariant(typeof source === "string" && source.length > 0, "interruption source must be non-empty");
@@ -29,7 +26,16 @@ export function record({ kind, source, summary }: { kind: InterruptionKind; sour
     invariant(!line.includes("\n"), "interruption ledger rows must be single-line JSONL");
     const path = ledgerPath();
     mkdirSync(dirname(path), { recursive: true });
-    appendFileSync(path, `${line}\n`);
+    const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+    try {
+      const stat = fstatSync(fd);
+      invariant(stat.isFile(), "interruption ledger is a regular file");
+      const permissions = stat.mode & 0o777;
+      if (hasPosixModes() && (permissions & ~0o600) !== 0) fchmodSync(fd, permissions & 0o600);
+      appendFileSync(fd, `${line}\n`);
+    } finally {
+      closeSync(fd);
+    }
   } catch {}
 }
 

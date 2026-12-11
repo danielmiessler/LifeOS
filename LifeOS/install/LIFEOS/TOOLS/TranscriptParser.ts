@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.6.8
+ * @version 1.0.6.9
  * TranscriptParser.ts - Claude transcript parsing utilities
  *
  * Shared library for extracting content from Claude Code transcript files.
@@ -18,6 +18,7 @@
  */
 
 import { readFileSync } from 'fs';
+import { openingLine } from '../../hooks/lib/transcript-evidence';
 import { getIdentity } from '../../hooks/lib/identity';
 
 const DA_IDENTITY = getIdentity();
@@ -124,7 +125,7 @@ export function parseLastAssistantMessage(transcriptContent: string): string {
 
 /**
  * Collect assistant text from the CURRENT response turn only.
- * A "turn" is everything after the last human message in the transcript.
+ * A "turn" is the current run: everything after the row that opened it (see openingLine).
  * This prevents voice/completion extraction from picking up stale lines
  * from previous turns when the Stop hook fires.
  *
@@ -138,29 +139,10 @@ export function collectCurrentResponseText(transcriptContent: string): string {
   // Claude Code transcript uses type='user' for both actual user prompts AND
   // tool_result entries (which are mid-response). Real user prompts have at
   // least one {type:'text'} content block. Tool results only have {type:'tool_result'}.
-  let lastHumanIndex = -1;
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].trim()) {
-      try {
-        const entry = JSON.parse(lines[i]) as any;
-        if (entry.type === 'human' || entry.type === 'user') {
-          const content = entry.message?.content;
-          // String content = real user message
-          if (typeof content === 'string') {
-            lastHumanIndex = i;
-          } else if (Array.isArray(content)) {
-            // Check for text blocks — indicates a real user prompt
-            const hasText = content.some((b: any) => b?.type === 'text' && b?.text?.trim());
-            if (hasText) {
-              lastHumanIndex = i;
-            }
-          }
-        }
-      } catch {
-        // Skip invalid JSON lines
-      }
-    }
-  }
+  // Scope (Upgrades c62f69): the run this Stop ends, found by the shared turn reader (the harness's turnPosition
+  // mark; a row-shape guess only for a transcript with no mark at all). Reminders, hook feedback and other harness
+  // rows are user-role too, and used to start the "turn" late.
+  const lastHumanIndex = openingLine(lines, 'run');
 
   // Collect only assistant text AFTER the last human message
   const textParts: string[] = [];

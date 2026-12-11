@@ -64,7 +64,7 @@ function mediaContent(part: LinqPart, fetcher: Fetch): Record<string, unknown> {
     read: async (): Promise<ArrayBuffer> => {
       const url = new URL(part.url ?? "");
       invariant(url.protocol === "https:" && url.hostname === LINQ_CDN, "attachment bytes come only from Linq's CDN");
-      const res = await fetcher(url.toString());
+      const res = await fetcher(url.toString(), { redirect: "error" });
       if (!res.ok) throw new Error(`attachment download ${res.status}`);
       return res.arrayBuffer();
     },
@@ -129,7 +129,8 @@ export function mapEvent(event: LinqEvent, fetcher: Fetch = fetch): Mapped[] {
     const emoji = d.reaction_type === "custom" ? d.custom_emoji : TAPBACK_EMOJI[d.reaction_type];
     if (!emoji) return [];
     const service = knownService(from.service ?? d.service);
-    // A reaction carries no is_group; a tapback that matters (yes/no) only ever answers {{PRINCIPAL_NAME}}'s direct chat.
+    // A reaction carries no is_group, so it is mapped as direct here and placeReaction moves it to its group's thread
+    // once the chat's kind is known (ACH-0835).
     const space = { id: threadIdFor(d.chat_id, false, from.handle, service), type: "direct", chatId: d.chat_id };
     return [{ space, message: {
       id: event.event_id, sender: { id: from.handle, service }, direction: "inbound", timestamp: at(d.reacted_at ?? event.created_at),
@@ -137,6 +138,21 @@ export function mapEvent(event: LinqEvent, fetcher: Fetch = fetch): Mapped[] {
     } }];
   }
   return [];
+}
+
+/**
+ * Achilles ACH-0835: a reaction carries no is_group, so before it is dispatched its chat is looked up. A tapback in a
+ * group chat stays on that group's thread so it cannot release a pending direct reply there.
+ * When Linq cannot determine the chat type, the tapback is dropped (null). Other events pass through without a lookup.
+ */
+export async function placeReaction(m: Mapped, isGroupChat: (chatId: string) => Promise<boolean>): Promise<Mapped | null> {
+  if (m.message.content?.type !== "reaction") return m;
+  let group: boolean;
+  try { group = await isGroupChat(m.space.chatId); } catch { return null; }
+  if (!group) return m;
+  const space = { id: threadIdFor(m.space.chatId, true, m.message.sender?.id ?? ""), type: "group", chatId: m.space.chatId };
+  const content = { ...m.message.content, target: { ...m.message.content.target, space: { id: space.id } } };
+  return { space, message: { ...m.message, content } };
 }
 
 /**
@@ -164,7 +180,12 @@ export function richText(md: string): { value: string; decorations: { range: [nu
  *  turn masked in its own text_out row (Tex F22 ISC-343) is never written here in the clear; the hash joins the two. */
 export interface LinqSendFact { op: string; chatId?: string; to?: string; messageId?: string; parts: string[]; chars: number; sha256?: string }
 
-export interface LinqClientOptions { apiKey: string; fetch?: Fetch; base?: string; record?: (fact: LinqSendFact) => void }
+export interface LinqClientOptions {
+  apiKey: string; fetch?: Fetch; base?: string; record?: (fact: LinqSendFact) => void;
+  /** Relay F38 (ISC-438): called on a 401, the one place every call passes, so a dead key is seen on the first refusal.
+   *  A 403 is left out: Linq can refuse one chat or capability (code 2008 "Recipient not allowed") with a working key. */
+  onAuthError?: (status: number, detail: string) => void;
+}
 
 /** Sends that put something in front of a person; each one is recorded however the client was made (Relay F33). */
 const SEND_PATH = /^\/(?:messages|chats\/[^/]+\/(?:messages|voicememo)|messages\/[^/]+\/reactions)$/;
@@ -184,7 +205,7 @@ function sendFact(path: string, body: any, response: any): LinqSendFact {
   };
 }
 
-const recordToStatvs = async (fact: LinqSendFact): Promise<void> => {
+const recordToReplay = async (fact: LinqSendFact): Promise<void> => {
   const { recordEvent } = await import("./record.ts");
   recordEvent("lib:relay", "linq_send", { ...fact });
 };
@@ -195,10 +216,28 @@ export class LinqClient {
   private readonly f: Fetch;
   private readonly base: string;
   private readonly record: (fact: LinqSendFact) => void | Promise<void>;
+  private readonly onAuthError?: (status: number, detail: string) => void;
   constructor(o: LinqClientOptions) {
     invariant(typeof o.apiKey === "string" && o.apiKey.length > 0, "Linq API key present");
     this.key = o.apiKey; this.f = o.fetch ?? fetch; this.base = o.base ?? LINQ_API;
-    this.record = o.record ?? recordToStatvs;
+    this.record = o.record ?? recordToReplay;
+    this.onAuthError = o.onAuthError;
+  }
+
+  /** Relay F38 (ISC-437): an authenticated read. Only 401 and 403 mean the key is refused; any other answer proves it works. */
+  async authCheck(timeoutMs = 15_000): Promise<{ ok: true } | { ok: false; status: number; error?: string }> {
+    // One retry on a network error or timeout, so a blip is not a "texting is broken" alert; a refusal is never retried.
+    let res: Response | undefined, lastError = "";
+    for (let attempt = 0; attempt < 2 && !res; attempt++) {
+      try { res = await this.f(`${this.base}/chats?limit=1`, { method: "GET", headers: { Authorization: `Bearer ${this.key}` }, signal: AbortSignal.timeout(timeoutMs) }); }
+      catch (error) { lastError = String(error).slice(0, 120); if (attempt === 0) await Bun.sleep(5_000); }
+    }
+    if (!res) return { ok: false, status: 0, error: `could not reach Linq: ${lastError}` };
+    if (res.status !== 401 && res.status !== 403) return { ok: true };
+    const text = await res.text().catch(() => "");
+    let error: string | undefined;
+    try { error = JSON.parse(text)?.error?.message; } catch { error = text.slice(0, 120) || undefined; }
+    return { ok: false, status: res.status, ...(error ? { error } : {}) };
   }
 
   private async call(method: string, path: string, body?: unknown): Promise<any> {
@@ -208,7 +247,11 @@ export class LinqClient {
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     const text = await res.text();
-    if (!res.ok) throw new Error(`Linq ${method} ${path.replace(/[0-9a-f-]{36}/gi, ":id")} ${res.status}: ${text.slice(0, 200)}`);
+    if (!res.ok) {
+      const where = `${method} ${path.replace(/[0-9a-f-]{36}/gi, ":id")}`;
+      if (res.status === 401 && this.onAuthError) { try { this.onAuthError(res.status, where); } catch { /* reporting never breaks the call */ } }
+      throw new Error(`Linq ${where} ${res.status}: ${text.slice(0, 200)}`);
+    }
     const parsed = text ? JSON.parse(text) : undefined;
     // Relay F33: every send that reached Linq is recorded here, the one place all sends pass, so no caller can skip it.
     if (method === "POST" && SEND_PATH.test(path)) {
@@ -254,6 +297,18 @@ export class LinqClient {
   }
 
   markRead(chatId: string): Promise<unknown> { return this.call("POST", `/chats/${chatId}/read`); }
+
+  /** ACH-0835: whether a chat is a group. Read from Linq once per chat (a chat never changes kind); throws when Linq cannot say. */
+  private readonly chatKinds = new Map<string, boolean>();
+  async isGroupChat(chatId: string): Promise<boolean> {
+    const known = this.chatKinds.get(chatId);
+    if (known !== undefined) return known;
+    const chat = await this.call("GET", `/chats/${chatId}`);
+    const group = typeof chat?.is_group === "boolean" ? chat.is_group : undefined;
+    if (group === undefined) throw new Error(`Linq did not say whether chat ${chatId} is a group`);
+    this.chatKinds.set(chatId, group);
+    return group;
+  }
 
   /** Relay F32: the handles still in a chat, our own line left out. Throws when Linq cannot say, so a caller fails closed. */
   async chatMembers(chatId: string): Promise<string[]> {

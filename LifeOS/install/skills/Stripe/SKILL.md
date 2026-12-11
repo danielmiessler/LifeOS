@@ -6,7 +6,7 @@ evals:
   manual:
     reason: "billing operations are account-bound financial actions; creating or altering Stripe state to test it is unsafe"
     falsifier: "the reviewed Stripe object, revenue figure, payment status, or approved mutation differs from the requested operation or provider record"
-version: 1.1.2
+version: 1.0.1.3
 description: "Runs Stripe billing operations via the Stripe SDK and, when configured, an admin dashboard's cached endpoints: products, prices, subscriptions, MRR and revenue, customers, payments, refunds, coupons, disputes. USE WHEN Stripe, subscriptions, billing, MRR, revenue, customers, invoices, refund, coupon, payment link, charges, subscriber count, earnings. NOT FOR newsletter-platform subscribers billed outside Stripe."
 ---
 

@@ -50,8 +50,7 @@ export interface AssessOptions {
 
 /**
  * Assess one person, then regenerate their Profile.md so the analysis is rendered.
- * A fresh analysis still re-renders the profile: an analysis.json that never reached
- * Profile.md is the failure this closes (ISC-28, 2026-10-12: 14 profiles were missing it).
+ * Re-render the profile even when the analysis is already fresh (ISC-28).
  */
 export async function assessPerson(slug: string, opts: AssessOptions): Promise<"done" | "fresh" | "skipped"> {
   const r = await assess(slug, opts.level, opts.force, opts.infer ?? inference);

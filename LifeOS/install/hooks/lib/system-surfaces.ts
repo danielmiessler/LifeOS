@@ -1,5 +1,5 @@
 /**
- * @version 1.0.3
+ * @version 1.0.0.5
  * system-surfaces.ts — which files ARE "the system", and how a turn's changes
  * to them render as one line.
  *
@@ -9,8 +9,7 @@
  * Doctrine: the ⚙️ SYSTEM line answers "did we change ourselves this turn, and
  * where" at a glance — the same job 🧠 MEMORY does for the autonomic memory
  * loop. Like that line, the STRING IS COMPUTED HERE and echoed verbatim by the
- * model; a model-computed status line failed compliance repeatedly in the
- * 2026-05-28 memory experiment and must never be reintroduced.
+ * model. Rendering the line in code makes it reliable across turns.
  *
  * Deliberately NOT surfaced: anything under LIFEOS/MEMORY/ that the autonomic
  * loop writes on its own. That is 🧠's territory, and duplicating it would turn
@@ -42,12 +41,12 @@ const TAIL_SURFACES: Array<{ tail: string; tier: SurfaceTier; label: string }> =
   { tail: "USER/PRINCIPAL/WRITINGSTYLE.md", tier: "identity", label: "WRITINGSTYLE" },
   { tail: "USER/DIGITAL_ASSISTANT/DA_IDENTITY.md", tier: "identity", label: "DA_IDENTITY" },
   { tail: "USER/DIGITAL_ASSISTANT/DA_MEMORY.md", tier: "identity", label: "DA_MEMORY" },
-  { tail: "USER/CONFIG/OPERATIONAL_PREFERENCES.md", tier: "identity", label: "OPERATIONAL_PREFERENCES" },
+  { tail: "USER/CONFIG/PREFERENCES.md", tier: "identity", label: "PREFERENCES" },
   { tail: "USER/TELOS/TELOS.md", tier: "identity", label: "TELOS" },
   { tail: "USER/PROJECTS.md", tier: "identity", label: "PROJECTS" },
   { tail: "USER/CONTACTS.md", tier: "identity", label: "CONTACTS" },
   { tail: "USER/GEAR.md", tier: "identity", label: "GEAR" },
-  { tail: "LIFEOS/LIFEOS_SYSTEM_PROMPT.md", tier: "doctrine", label: "SYSTEM_PROMPT" },
+  { tail: "LIFEOS/CONSTITUTION.md", tier: "doctrine", label: "SYSTEM_PROMPT" },
 ];
 
 const basename = (p: string): string => p.split("/").pop() ?? p;

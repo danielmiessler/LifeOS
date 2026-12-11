@@ -6,6 +6,8 @@ import Link from "next/link";
 import EmptyStateGuide from "@/components/EmptyStateGuide";
 import { Panel, PanelHeader, Pill, StatTile, type Dim } from "@/components/ui/chrome";
 import { ApiError, useApi } from "@/lib/api";
+import { own, sampleOf } from "@/lib/samples";
+import SampleMark from "@/components/SampleMark";
 import { fmtDateParts } from "@/lib/time";
 
 // Workflows → Cloud tab, lower band: the Cloudflare Worker source browser that
@@ -45,8 +47,6 @@ const TYPE_CONFIG = {
 type WorkerType = keyof typeof TYPE_CONFIG;
 const WORKER_TYPES: readonly WorkerType[] = ["action", "pipeline", "flow"];
 
-export const WORKER_PARAM = "name";
-
 // ── Security scan status strip (compact; links to the full Security view) ──
 // The security scan runs on the cloud workers, so its health shows here; full detail lives on /security.
 interface ScanSummary {
@@ -68,8 +68,10 @@ function relTimeShort(iso: string | null | undefined): string {
 const failureText = (e: unknown): string => (e instanceof ApiError ? `the API answered HTTP ${e.status}` : e instanceof Error ? e.message : String(e));
 
 export function SecurityScanStrip() {
-  const { data } = useApi<ScanSummary>("/api/security/attack-surface", { refetchInterval: 60_000 });
-  const scan = data?.scan;
+  const { data: answer } = useApi<ScanSummary>("/api/security/attack-surface", { refetchInterval: 60_000 });
+  // A scan never run answers the shipped sample (Pulse ISA F67). This strip has no room for its mark and links to
+  // /security, which draws it under one, so here the sample counts as no scan data (ISC-1326).
+  const scan = own(answer)?.scan;
   // "Clean" is an assurance: it needs a scan that reported counts. While loading, on a failed read, or before the
   // first scan, the strip says there is no scan data instead of claiming a clean surface.
   const counts = scan?.findingCounts;
@@ -82,7 +84,7 @@ export function SecurityScanStrip() {
 
   return (
     <Link href="/security" className="block group">
-      <Panel className="p-3 transition-colors hover:bg-[var(--surface-2)]">
+      <Panel className="pt-3" hover>
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-2">
             <Icon className={`w-4 h-4 ${!known ? "text-ink-3" : clean ? "text-ok" : "text-err"}`} />
@@ -91,7 +93,7 @@ export function SecurityScanStrip() {
           </div>
           <div className="flex items-center gap-4 text-xs text-ink-2">
             <span className="mono">{scan?.targetsScanned ?? "—"} targets</span>
-            <span>hourly · {relTimeShort(scan?.timestamp)}</span>
+            <span>{scan?.timestamp ? `hourly · ${relTimeShort(scan.timestamp)}` : "not configured"}</span>
             <span className="flex items-center gap-0.5 text-ink-3 group-hover:text-ink-1">details <ChevronRight className="w-3.5 h-3.5" /></span>
           </div>
         </div>
@@ -100,7 +102,11 @@ export function SecurityScanStrip() {
   );
 }
 
-function WorkerList({ list, onPick }: { list: WorkerList; onPick: (name: string) => void }) {
+/** Why a sample worker does not open: it has no files to show. */
+const SAMPLE_WORKER = "A sample worker: there are no files to open until you deploy your own.";
+
+/** `sampled`: the list is the shipped sample (Pulse ISA F67), so a worker is drawn but does not open; it has no files. */
+function WorkerList({ list, onPick, sampled = false }: { list: WorkerList; onPick: (name: string) => void; sampled?: boolean }) {
   const [filter, setFilter] = useState<WorkerType | null>(null);
   const grouped: Record<WorkerType, CloudWorker[]> = {
     action: list.workers.filter((w) => w.type === "action"),
@@ -146,22 +152,24 @@ function WorkerList({ list, onPick }: { list: WorkerList; onPick: (name: string)
           const Icon = cfg.icon;
           return (
             <div key={type} className="flex flex-col gap-3">
-              <h3 className="text-sm font-medium uppercase tracking-wider flex items-center gap-2 text-ink-3">
-                <Icon className="w-4 h-4" style={{ color: cfg.color }} />
+              <h3 className="halo-section pt-3 text-[17px] font-bold flex items-baseline gap-2 text-halo">
+                <Icon className="w-4 h-4 self-center" style={{ color: cfg.color }} />
                 {cfg.label}s
-                <span className="text-ink-3 text-[12px]">({grouped[type].length})</span>
+                <span className="ml-auto font-mono font-normal text-pewter text-[12px]">({grouped[type].length})</span>
               </h3>
-              <div className="flex flex-col gap-2">
+              <div className="flex flex-col">
                 {grouped[type].map((worker) => (
                   <button
                     key={worker.name}
                     type="button"
+                    disabled={sampled}
+                    title={sampled ? SAMPLE_WORKER : undefined}
                     onClick={() => onPick(worker.name)}
-                    className="flex items-center gap-2 bg-surface-2 border border-line-2 rounded-xl px-3.5 py-2.5 text-left transition-colors duration-200 hover:bg-surface-3 hover:border-line-3"
-                    style={{ borderLeft: `3px solid ${cfg.color}` }}
+                    className="flex items-center gap-2 min-w-0 border-b border-line-1 pl-3 pr-1 py-2 text-left transition-colors duration-200 hover:bg-surface-3 disabled:cursor-default"
+                    style={{ boxShadow: `inset 2px 0 0 ${cfg.color}` }}
                   >
                     <Icon className="w-3.5 h-3.5 shrink-0" style={{ color: cfg.color }} />
-                    <span className="mono truncate text-ink-1 text-[13px]">{worker.name.replace(/^_(A|P|F)_/, "")}</span>
+                    <span className="mono truncate text-ink-1 text-[13px]">{worker.name}</span>
                     <Pill dim={cfg.dim as Dim} className="ml-auto">
                       {cfg.label}
                     </Pill>
@@ -179,8 +187,8 @@ function WorkerList({ list, onPick }: { list: WorkerList; onPick: (name: string)
 function CodeBlock({ title, code, tall }: { title: string; code: string; tall?: boolean }) {
   return (
     <div className="flex flex-col gap-2">
-      <h3 className="text-xs font-medium uppercase tracking-wider text-ink-3">{title}</h3>
-      <Panel className="p-0 overflow-hidden">
+      <h3 className="font-mono text-[12.5px] text-pewter">{title}</h3>
+      <Panel variant="crystal" className="p-0 overflow-hidden">
         <pre
           className={`text-xs mono overflow-x-auto leading-relaxed p-4 text-ink-2${tall ? " max-h-[600px] overflow-y-auto" : ""}`}
           style={{ background: "var(--surface-1)", margin: 0 }}
@@ -222,7 +230,7 @@ function WorkerDetail({ name, onBack }: { name: string; onBack: () => void }) {
             <Icon className="w-5 h-5" style={{ color: cfg.color }} />
             <Pill dim={cfg.dim as Dim}>{cfg.label}</Pill>
           </div>
-          <h3 className="text-xl font-semibold tracking-tight mt-1 text-ink-1">{detail.name}</h3>
+          <h3 className="text-[24px] font-light mt-1 text-halo break-all">{detail.name}</h3>
           <p className="mt-0.5 text-ink-3 text-[13px]">
             {fmtDateParts(detail.lastModified, { month: "short", day: "numeric", year: "numeric" })}
           </p>
@@ -238,6 +246,8 @@ function WorkerDetail({ name, onBack }: { name: string; onBack: () => void }) {
 /** The worker source browser. `worker` is the open worker's name (from ?name=), or null for the list. */
 export function CloudWorkers({ worker, onPick }: { worker: string | null; onPick: (name: string | null) => void }) {
   const { data: list, error } = useApi<WorkerList>("/api/wiki/workers", { staleTime: 30_000 });
+  // A Workers folder never set up answers the shipped sample (Pulse ISA F67): its workers draw under the mark, and none opens.
+  const sample = sampleOf(list);
 
   return (
     <section aria-labelledby="wf-cloud-workers" className="wf-section">
@@ -245,13 +255,14 @@ export function CloudWorkers({ worker, onPick }: { worker: string | null; onPick
         icon={Cloud}
         title={<span id="wf-cloud-workers">Cloudflare Workers</span>}
         meta={list ? `${list.total} workers · actions, pipelines and flows` : undefined}
+        actions={sample ? <SampleMark sample={sample} /> : undefined}
       />
-      {worker ? (
+      {worker && !sample ? (
         <WorkerDetail name={worker} onBack={() => onPick(null)} />
       ) : error ? (
         <div className="text-sm text-ink-2">Could not load the worker list: {failureText(error)}</div>
       ) : list ? (
-        <WorkerList list={list} onPick={onPick} />
+        <WorkerList list={list} onPick={onPick} sampled={!!sample} />
       ) : (
         <div className="text-ink-3 text-sm">Loading workers…</div>
       )}

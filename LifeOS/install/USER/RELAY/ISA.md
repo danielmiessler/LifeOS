@@ -1,7 +1,6 @@
 ---
 provenance: template
-version: 2.0.1
-checkup: 2026-10-13 upgraded 1→0
+version: 2.0.1.0
 isa_format: 2.30.0
 ---
 
@@ -13,20 +12,20 @@ Relay is the bridge that lets the principal text their DA over iMessage and lets
 
 ### L3 · One sentence
 
-Relay is an always-on bridge on the principal's Mac that carries iMessage texts between the principal's own line and the DA through the Photon provider, admits only the senders the principal listed, holds writes until the principal unlocks the line with a countersign or approves the exact action, and never texts anyone but the principal.
+Relay is an always-on bridge on the principal's Mac that carries iMessage texts between the principal's own line and the DA through a Linq iMessage line (the free Hobby plan gives a shared number for up to 20 contacts) and a small Cloudflare Worker that holds each text until the Mac takes it, admits only the senders the principal listed, holds writes until the principal unlocks the line with a countersign or approves the exact action, and never texts anyone but the principal.
 
 ### L2 · Summary
 
 Relay at its ideal state is a private text line between the principal and their DA that behaves like the terminal and cannot be used by anyone else.
 
-- The bridge runs as a launchd service on a Mac with iMessage signed in and holds the iMessage stream through the Photon provider's `spectrum-ts` SDK.
+- The bridge runs as a launchd service on the Mac and takes each text from the Tex Worker on the principal's Cloudflare account, which receives Linq's signed webhooks and keeps every text while the Mac is offline.
 - Only senders in the config's allowlist reach the DA; everyone else is dropped before any model runs.
 - Writes and destructive actions wait until the principal unlocks the line with a countersign, stored only as a salted hash, or approves that exact action in the thread.
 - Every text Relay sends goes to the principal's own line, and nothing it prints or logs shows a number, the hash or the phrase.
 
 ### L1 · Full articulation
 
-Relay is one bun process on the principal's Mac. It starts as the `com.lifeos.relay` launchd service, connects to the Photon provider with the project credentials in `~/.claude/.env`, and holds the iMessage stream for the line the principal connected there. For each text that arrives it spawns the real DA, with the same skills and tools as the terminal, and sends the answer back as a text.
+Relay is one bun process on the principal's Mac. It starts as the `com.lifeos.relay` launchd service, holds one connection to the Tex Worker (`LIFEOS/RELAY/worker/`, deployed on the principal's Cloudflare account), and takes every text Linq delivered to the principal's line there. The Worker checks Linq's signature on each webhook and holds the text until the bridge acknowledges it, so a text sent while the Mac is off waits rather than disappears. With no Twilio token configured the Worker runs texting only and answers no call address. For each text, the bridge spawns the real DA, with the same skills and tools as the terminal, and sends the answer back as a text.
 
 Admission comes first. The bridge reads `state/bridge-config.json`, which lists the senders it admits (`allowFrom`) and the principal's own line (`ownChannels`). A text from anyone else is dropped before any model runs. The config is written by hand once, at mode 0600, and the bridge refuses to start with no admitted sender.
 
@@ -42,6 +41,7 @@ Relay talks only to the principal. The Send path reads the single number in `own
 - [ ] ISC-4: The line is locked by default: a write texted from the own line before the countersign is held, not run.
 - [ ] ISC-5: Every live probe scenario passes, run in the documented order with `cleanup` last.
 - [ ] ISC-6: A text sent through the bridge's `send.ts` lands on the principal's own line.
+- [ ] ISC-7: The bridge is on the Linq transport and reached the Worker: the config says `"transport": "linq"` with a `linq.inboxUrl`, and the bridge log shows `inbox_connected`.
 
 ## Test Strategy
 
@@ -52,6 +52,7 @@ Relay talks only to the principal. The Send path reads the single number in `own
 | ISC-3 | bash | the config holds a salted countersign hash, printing neither | exit 0 | `bun -e 'const c=JSON.parse(require("fs").readFileSync(require("os").homedir()+"/.claude/LIFEOS/USER/RELAY/state/bridge-config.json","utf8"));process.exit(c.countersignSalt&&c.countersignSha256?0:1)'` | goal |
 | ISC-4 | manual | a write texted before the countersign is held and the reply asks for the countersign | held | a live text from the own line; the `principal-write` probe scenario covers the same path without a phone | goal |
 | ISC-5 | manual | each scenario listed in `LIFEOS/RELAY/bridge/Probe.ts` passes | all pass, exit 0 each | `bun ~/.claude/LIFEOS/RELAY/bridge/Probe.ts <scenario>`, run from the terminal with `cleanup` last; it spawns real sessions, so it is never unattended | goal |
+| ISC-7 | bash | the config is on Linq with an inbox URL, printing neither | exit 0 | `bun -e 'const c=JSON.parse(require("fs").readFileSync(require("os").homedir()+"/.claude/LIFEOS/USER/RELAY/state/bridge-config.json","utf8"));process.exit(c.transport==="linq"&&c.linq?.inboxUrl?0:1)'` | goal |
 | ISC-6 | manual | a test text arrives on the principal's phone | text received | `bun ~/.claude/LIFEOS/RELAY/bridge/send.ts <own line> "test"`; no probe may send one unattended | goal |
 
 ## Harness
@@ -70,4 +71,6 @@ evidence: ./.harness/evidence
 
 ## Decisions
 
+- Template: the iMessage line is Linq's, reached through the Tex Worker; the older Photon transport still works when `transport` is unset, but new installs start on Linq.
 - Template: the bridge texts only the principal; texting anyone else belongs to the communication skill, with its own checks.
+- Template (2026-11-15): the example config's `confirmTtlMs` is 86400000. A held action waits a day for the principal's yes, so a late answer still approves it, and the yes itself must be used within 10 minutes. The earlier 10-minute default read a late yes as a new message and asked again.

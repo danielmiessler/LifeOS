@@ -17,7 +17,7 @@ bun Tools/RenderIdentity.ts --apply --strict    # render, and fail unless the id
 | `--config <file>` | Read identity from this LIFEOS_CONFIG.toml instead of the one under the config root. |
 | `--allow-dev` | Write into a maintainer dev install. Sandbox use only. |
 
-**Required tokens:** `{{LIFEOS_VERSION}}`, `{{PRINCIPAL_NAME}}`, `{{PRINCIPAL_FULL_NAME}}`, `{{DA_NAME}}`, `{{DA_FULL_NAME}}`. The voice ids are optional: they render when `[da.voices.main] fish_reference_id` or `voice_id` (or `secondary`) is set.
+**Required tokens:** `{{LIFEOS_VERSION}}`, `{{PRINCIPAL_NAME}}`, `{{PRINCIPAL_FULL_NAME}}`, `{{DA_NAME}}`, `{{DA_FULL_NAME}}`. The voice ids are optional: they render when `[da.voices.main] voice_id` (or `secondary`) is set.
 
 **What it walks:** `CLAUDE.md`, `settings.json`, `hooks/`, `skills/`, `agents/`, `commands/`, `workflows/`, `LIFEOS/` (the USER link is followed). It never enters `node_modules`, `.git`, `MEMORY`, the redistribution payload `skills/LifeOS/install/`, or the installer's own `skills/LifeOS/{Tools,Intents}`, and never touches `projects/` transcripts.
 

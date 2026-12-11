@@ -1,12 +1,4 @@
 #!/usr/bin/env bun
-// Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
-// in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
-for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
-  const __v = process.env[__k];
-  // public issue #1729, @umair-a11y — homedir() instead of "~"/"" (HOME is unset on Windows)
-  if (__v && /^\$\{?HOME\}?(\/|$)/.test(__v)) process.env[__k] = __v.replace(/^\$\{?HOME\}?/, process.env.HOME ?? homedir());
-}
-
 /**
  * SeedPulse — Interview final step. Seeds Pulse from the now-populated USER
  * tree by regenerating the derived artifacts Pulse reads
@@ -19,19 +11,16 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { refuseDevInstallWrites } from "./InstallEngine";
+import { assertInstallerPath, expandLeadingHome, installerStat } from "./lib/env-expand";
 
-// Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
-for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
-  const v = process.env[k];
-  if (v && /^\$\{?HOME\}?(\/|$)/.test(v)) process.env[k] = v.replace(/^\$\{?HOME\}?/, process.env.HOME ?? homedir());
-}
-
-
-const GENERATORS = ["GenerateTelosSummary.ts", "UpdateLifeosState.ts"];
+const OUTPUTS: Record<string, string> = {
+  "GenerateTelosSummary.ts": "PRINCIPAL_TELOS.md",
+  "UpdateLifeosState.ts": "LIFEOS_STATE.json",
+};
 
 function main(): void {
   const a = process.argv.slice(2);
@@ -40,8 +29,8 @@ function main(): void {
     return i >= 0 && a[i + 1] && !a[i + 1].startsWith("--") ? a[i + 1] : undefined;
   };
   const home = process.env.HOME || homedir(); // public issue #1729, @umair-a11y
-  const configRoot = get("--config-root") || process.env.CLAUDE_CONFIG_DIR || join(home, ".claude");
-  const configDir = get("--config-dir") || process.env.LIFEOS_CONFIG_DIR || join(home, ".config", "LIFEOS");
+  const configRoot = resolve(expandLeadingHome(get("--config-root") || process.env.CLAUDE_CONFIG_DIR || join(home, ".claude"), home));
+  const configDir = resolve(expandLeadingHome(get("--config-dir") || process.env.LIFEOS_CONFIG_DIR || join(home, ".config", "LIFEOS"), home));
   const apply = a.includes("--apply");
   const allowDev = a.includes("--allow-dev");
 
@@ -49,8 +38,8 @@ function main(): void {
   refuseDevInstallWrites(configRoot, [join(configRoot, "LIFEOS"), configDir], allowDev);
 
   const toolsDir = join(configRoot, "LIFEOS", "TOOLS");
-  const present = GENERATORS.filter((g) => existsSync(join(toolsDir, g)));
-  const missing = GENERATORS.filter((g) => !existsSync(join(toolsDir, g)));
+  const present = Object.keys(OUTPUTS).filter((g) => existsSync(join(toolsDir, g)));
+  const missing = Object.keys(OUTPUTS).filter((g) => !present.includes(g));
 
   if (!apply) {
     // Dry-run must ALSO fail LOUD when no generators are present: a Setup driver that
@@ -64,22 +53,29 @@ function main(): void {
 
   const ran: string[] = [];
   const failed: Array<{ tool: string; error: string }> = [];
+  const userDir = join(configRoot, "LIFEOS", "USER");
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    CLAUDE_CONFIG_DIR: configRoot,
+    LIFEOS_CONFIG_DIR: configDir,
+    LIFEOS_DIR: join(configRoot, "LIFEOS"),
+    LIFEOS_CONFIG_PATH: join(userDir, "CONFIG", "LIFEOS_CONFIG.toml"),
+  };
+  delete env.CLAUDE_PLUGIN_ROOT;
+  delete env.LIFEOS_SKILLS_DIR;
+  if (env.PROJECTS_DIR) env.PROJECTS_DIR = expandLeadingHome(env.PROJECTS_DIR, home);
   for (const g of present) {
     try {
+      const realUser = realpathSync(userDir);
+      const output = join(realUser, "TELOS", OUTPUTS[g]);
+      refuseDevInstallWrites(configRoot, [output], allowDev);
+      assertInstallerPath(output, realUser);
       execFileSync("bun", [join(toolsDir, g)], {
         stdio: "pipe",
-        env: {
-          ...process.env,
-          LIFEOS_CONFIG_DIR: configDir,
-          LIFEOS_DIR: join(configRoot, "LIFEOS"),
-          // GenerateTelosSummary resolves its TELOS dir via LifeosConfig.lifeosUserDir(),
-          // which reads LIFEOS_CONFIG_PATH (NOT LIFEOS_DIR). UpdateLifeosState resolves via
-          // LIFEOS_DIR. Pass BOTH so both generators target the same install root —
-          // otherwise a non-default config root mis-targets ~/.claude.
-          LIFEOS_CONFIG_PATH: join(configRoot, "LIFEOS", "USER", "CONFIG", "LIFEOS_CONFIG.toml"),
-        },
+        env,
         timeout: 60000,
       });
+      if (!installerStat(output)?.isFile()) throw new Error(`generator did not write ${output}`);
       ran.push(g);
     } catch (err) {
       failed.push({ tool: g, error: err instanceof Error ? err.message : String(err) });

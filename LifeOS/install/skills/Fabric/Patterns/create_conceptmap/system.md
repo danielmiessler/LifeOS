@@ -103,11 +103,15 @@ The goal is to generate a **fully functional conceptual map** that can be opened
 
 7. **Assemble the Complete HTML Structure**
 
+   Use only the Vis.js bundle supplied by the installer through a trusted local dependency. Inline the
+   supplied bundle and stylesheet when assembling the single HTML file. If the bundle is unavailable,
+   report that setup is required. Treat source text as data and escape it for its HTML or JSON context.
+   The document must make no network requests.
+
    ```html
    <head>
        <title>Mapa Conceitual — [TEMA DETECTADO DO ARQUIVO]</title>
-       <script src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
-       <link href="https://unpkg.com/vis-network/styles/vis-network.min.css" rel="stylesheet" />
+       <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
    </head>
    <body>
        <div id="map"></div>

@@ -10,28 +10,35 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 /**
  * generate - Image Generation CLI
  *
- * Generate branded images using Nano Banana Pro (default), Nano Banana, or Flux 1.1 Pro.
- * Nano Banana Pro (Gemini 3 Pro Image) is the default and the only model used for editorial
- * headers. The tool ships Google and Flux only (OpenAI image models were removed 2026-07-30); which vendors an
+ * Generate branded images with Nano Banana (the default; Nano Banana 3 today), Nano Banana Pro, or Flux. Model ids
+ * come from CROSS_VENDOR in models.ts, and what each model accepts comes from the manifest in ImageModels.ts, which
+ * also holds the one client for Google's image models. The tool ships Google and Flux only (OpenAI image models were removed 2026-07-30); which vendors an
  * install allows is a preference in the Art USER PREFERENCES.md § Vendors.
  *
  * Follows llcli pattern for deterministic, composable CLI design.
  *
  * Usage:
- *   generate --model nano-banana-pro --prompt "..." --size 16:9 --output /tmp/image.png
+ *   generate --model nano-banana --prompt "..." --size 2K --aspect-ratio 16:9 --output /tmp/image.png
  *
  * @see ~/.claude/skills/Art/SKILL.md
  */
 
 import Replicate from "replicate";
-import { GoogleGenAI } from "@google/genai";
 import { CROSS_VENDOR } from "../../../LIFEOS/TOOLS/models";
+import {
+  IMAGE_MODELS, IMAGE_MODEL_NAMES, DEFAULT_IMAGE_MODEL, isImageModel, checkImageRequest, alphaPromptConflicts, googleImage,
+  imageFormatOf, imageRunCostUsd, googleUploadFile, googleDeleteFile,
+  type ImageModelName, type ThinkingLevel, type GoogleImageInput, type GoogleVideoInput, type ImageBackground,
+} from "../../../LIFEOS/TOOLS/ImageModels";
 import { getClaudeDir } from "../../../LIFEOS/TOOLS/Paths";
 import { writeFile, readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
+import { lookup } from "node:dns/promises";
+import { isIP, type LookupFunction } from "node:net";
+import { request as httpsRequest } from "node:https";
 import { getDAName } from "../../../hooks/lib/identity";
 import { loadContract, verify, type IntentContract } from "../../../LIFEOS/TOOLS/IntentContract";
-import { existsSync as existsSyncFs, readFileSync } from "node:fs";
+import { existsSync as existsSyncFs, readFileSync, statSync, openSync, readSync, closeSync } from "node:fs";
 
 // ============================================================================
 // Install settings (USER extension)
@@ -178,9 +185,9 @@ async function loadEnv(): Promise<void> {
 // Types
 // ============================================================================
 
-type Model = "flux" | "nano-banana" | "nano-banana-pro";
+type Model = ImageModelName;
 type ReplicateSize = "1:1" | "16:9" | "3:2" | "2:3" | "3:4" | "4:3" | "4:5" | "5:4" | "9:16" | "21:9";
-type GeminiSize = "1K" | "2K" | "4K";
+type GeminiSize = "1K" | "2K" | "4K" | "8K";
 type Size = ReplicateSize | GeminiSize;
 
 interface CLIArgs {
@@ -191,9 +198,15 @@ interface CLIArgs {
   size: Size;
   output: string;
   creativeVariations?: number;
-  aspectRatio?: ReplicateSize; // For Gemini models (nano-banana-pro)
+  aspectRatio?: string; // For the Google models, whose --size is a resolution tier
   transparent?: boolean; // Enable transparent background
-  referenceImages?: string[]; // Reference image paths (Nano Banana Pro only) - up to 14 total
+  referenceImages?: string[]; // Reference image paths (Google models) - up to 14 total
+  thinking?: ThinkingLevel; // Nano Banana's thinking level: latency and cost against layout care
+  mask?: string; // Binary PNG mask: white is editable, black is preserved; the single --reference-image is the base
+  grounding?: boolean; // Let the model search the web before drawing
+  svg?: boolean; // Layered SVG with live text, plus its flattened PNG preview
+  matting?: "native" | "rembg"; // How a transparent ground is made; native where the model has it
+  nativeAlpha?: boolean; // Derived: this run asks the model itself for an RGBA image
   removeBg?: boolean; // Remove background after generation using local rembg
   addBg?: string; // Add background color (hex) to transparent image
   thumbnail?: boolean; // Generate additional thumbnail on ArtConfig.json thumbnailGround (listing thumbnail, not the social card)
@@ -202,6 +215,14 @@ interface CLIArgs {
   freeformConfirmed?: boolean; // Explicit opt-out of intent discipline — logged to stderr
   variant?: string; // ArtConfig.json variants.<name> layered over the base contract overrides
   signature?: boolean; // Stamp the required DA-name signature (auto-on for Essay/blog-header; --no-signature opts out)
+  videos?: string[]; // --video: public YouTube URLs or local video files, read as context (Nano Banana 3)
+  videoSources?: VideoSource[]; // Derived: --video values after their checks
+  videoStart?: number; // --video-start: clip window start in seconds, applied to every --video
+  videoEnd?: number; // --video-end: clip window end in seconds
+  continueId?: string; // --continue: a stored interaction to continue (previousInteractionId)
+  keep?: boolean; // --keep: store this interaction on the vendor's side so a later run can --continue it
+  imageSearch?: boolean; // --image-search: image search inside grounding
+  seed?: number; // --seed: fixes the sampling seed (Google models)
 }
 
 // ============================================================================
@@ -209,19 +230,15 @@ interface CLIArgs {
 // ============================================================================
 
 const DEFAULTS = {
-  model: "nano-banana-pro" as Model,
+  model: DEFAULT_IMAGE_MODEL as Model,
   size: "2K" as Size,
   // LIFEOS_DOWNLOADS_DIR overrides ~/Downloads when set (public PR #1535, @anikinsasha)
   output: `${process.env.LIFEOS_DOWNLOADS_DIR || `${process.env.HOME}/Downloads`}/generated-image.png`,
 };
 
-const REPLICATE_SIZES: ReplicateSize[] = ["1:1", "16:9", "3:2", "2:3", "3:4", "4:3", "4:5", "5:4", "9:16", "21:9"];
-// Essay/TechnicalDiagrams images must be landscape after trimming so they fill the post column (2026-09-27).
+// Essay/TechnicalDiagrams images must be landscape after trimming so they fill the post column.
 const MIN_PAGE_WIDTH_ASPECT = 1.4;
-const GEMINI_SIZES: GeminiSize[] = ["1K", "2K", "4K"];
 
-// Aspect ratio mapping for Gemini (used with image size like 2K)
-const GEMINI_ASPECT_RATIOS: ReplicateSize[] = ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"];
 
 // ============================================================================
 // Error Handling
@@ -250,66 +267,516 @@ function handleError(error: unknown): never {
   process.exit(1);
 }
 
-// ============================================================================
-// Image Format Detection
-// ============================================================================
-
 /**
- * Detect actual image format from magic bytes.
- * Prevents MIME type mismatch when API returns different format than requested.
+ * Save provider image data with the file extension its bytes call for. Every provider
+ * result (downloaded, blob or inline base64) passes through here before it is written or
+ * post-processed, so bytes that match no PNG, JPEG, WebP, GIF or HEIC/HEIF signature are
+ * refused here and never reach disk or ImageMagick. Returns the final path (it differs
+ * from the requested one when the bytes are another format than its extension says).
  */
-function detectImageFormat(data: Buffer | Uint8Array): { format: string; ext: string; mime: string } | null {
-  if (data.length < 12) return null;
-  if (data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47)
-    return { format: "png", ext: ".png", mime: "image/png" };
-  if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff)
-    return { format: "jpeg", ext: ".jpg", mime: "image/jpeg" };
-  if (data[0] === 0x52 && data[1] === 0x49 && data[2] === 0x46 && data[3] === 0x46 &&
-      data[8] === 0x57 && data[9] === 0x45 && data[10] === 0x42 && data[11] === 0x50)
-    return { format: "webp", ext: ".webp", mime: "image/webp" };
-  if (data[0] === 0x47 && data[1] === 0x49 && data[2] === 0x46)
-    return { format: "gif", ext: ".gif", mime: "image/gif" };
-  return null;
+/**
+ * A path beside `path`, with the file name's extension replaced by `suffix`. Only the file name counts, never a dot
+ * in a directory name, and a name with no extension gets the suffix appended, so the result is always a sibling.
+ */
+export function siblingPath(path: string, suffix: string): string {
+  const ext = extname(path);
+  return (ext ? path.slice(0, -ext.length) : path) + suffix;
 }
 
-/**
- * Save image data with correct file extension based on actual content format.
- * Returns the final path (may differ from requested if format mismatch detected).
- */
-async function saveImage(data: Buffer | Uint8Array | any, requestedPath: string): Promise<string> {
-  const buffer = data instanceof Buffer ? data : Buffer.from(data as any);
-  const detected = detectImageFormat(buffer);
-  if (detected) {
-    const requestedExt = extname(requestedPath).toLowerCase();
-    if (requestedExt && requestedExt !== detected.ext) {
-      const correctedPath = requestedPath.replace(/\.[^.]+$/, detected.ext);
-      console.warn(`⚠️ API returned ${detected.format.toUpperCase()} data (requested ${requestedExt.slice(1).toUpperCase()}). Saving as ${correctedPath}`);
-      await writeFile(correctedPath, buffer);
-      return correctedPath;
-    }
+export async function saveImage(data: Buffer | Uint8Array, requestedPath: string): Promise<string> {
+  const buffer = data instanceof Buffer ? data : Buffer.from(data);
+  const detected = imageFormatOf(buffer);
+  if (!detected) {
+    throw new CLIError(
+      `The image provider returned ${buffer.length} bytes that match no PNG, JPEG, WebP, GIF or HEIC signature; refusing to save or post-process them.`
+    );
+  }
+  const requestedExt = extname(requestedPath).toLowerCase();
+  if (requestedExt && requestedExt !== detected.ext) {
+    const correctedPath = siblingPath(requestedPath, detected.ext);
+    console.warn(`⚠️ API returned ${detected.format.toUpperCase()} data (requested ${requestedExt.slice(1).toUpperCase()}). Saving as ${correctedPath}`);
+    await writeFile(correctedPath, buffer);
+    return correctedPath;
   }
   await writeFile(requestedPath, buffer);
   return requestedPath;
 }
 
 /**
- * Detect MIME type from image file content (magic bytes), falling back to extension.
+ * MIME type of a reference image, decided from its bytes alone (magic bytes). The file
+ * extension is never trusted: a file whose contents are not a PNG, JPEG, WebP, GIF or
+ * HEIC/HEIF image is refused before anything is uploaded, whatever it is named.
  */
-async function detectMimeType(filePath: string): Promise<string> {
+export function referenceImageMime(data: Buffer | Uint8Array, filePath: string): string {
+  const detected = imageFormatOf(data);
+  if (!detected) {
+    throw new CLIError(
+      `Reference image ${filePath} is not an image (its bytes match no PNG, JPEG, WebP, GIF or HEIC signature); refusing to upload it.`
+    );
+  }
+  return detected.mime;
+}
+
+// ============================================================================
+// Video input and the other Nano Banana 3 request fields (shared with the video pipeline's generator)
+// ============================================================================
+
+/** The most videos one request carries. */
+export const MAX_VIDEOS = 10;
+/** The Files API takes a file up to 2 GB. */
+export const MAX_VIDEO_BYTES = 2 * 1024 ** 3;
+
+/** A checked --video value: a public YouTube link the model reads in place, or a local file to upload. */
+export type VideoSource = { kind: "youtube"; uri: string } | { kind: "file"; path: string; mimeType: string };
+
+const YOUTUBE_ID = /^[A-Za-z0-9_-]{11}$/;
+/** ftyp brands that mark a still image (HEIF family, AVIF), so an ISO-BMFF file with one is never taken for a video. */
+const IMAGE_FTYP_BRANDS = new Set(["heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1", "heif", "avif", "avis"]);
+
+/** True for a value written as a link (a scheme, or a bare www host) rather than a path. */
+function looksLikeUrl(value: string): boolean {
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(value) || /^www\./i.test(value);
+}
+
+/** The canonical link for a public YouTube video (watch?v=<id> or youtu.be/<id>), or null for anything else. Pure. */
+export function youtubeVideoUri(raw: string): string | null {
+  let url: URL;
   try {
-    const data = await readFile(filePath);
-    const detected = detectImageFormat(data);
-    if (detected) return detected.mime;
+    url = new URL(raw);
   } catch {
-    // Fall through to extension-based detection
+    return null;
   }
-  const ext = extname(filePath).toLowerCase();
-  switch (ext) {
-    case ".png": return "image/png";
-    case ".jpg": case ".jpeg": return "image/jpeg";
-    case ".webp": return "image/webp";
-    default: throw new CLIError(`Unsupported image format: ${ext}. Supported: .png, .jpg, .jpeg, .webp`);
+  if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
+  if (url.hostname === "www.youtube.com" && url.pathname === "/watch") {
+    const id = url.searchParams.get("v") ?? "";
+    return YOUTUBE_ID.test(id) ? `https://www.youtube.com/watch?v=${id}` : null;
   }
+  if (url.hostname === "youtu.be") {
+    const id = url.pathname.slice(1);
+    return YOUTUBE_ID.test(id) ? `https://youtu.be/${id}` : null;
+  }
+  return null;
+}
+
+/**
+ * The video MIME type a buffer's own bytes call for (never its file name), or null when they are not a video: an
+ * ISO-BMFF "ftyp" box whose brand is not a still-image brand, or the WebM/Matroska EBML header 1A 45 DF A3. Pure.
+ */
+export function videoMimeOf(data: Buffer | Uint8Array): string | null {
+  if (data.length < 12) return null;
+  if (data[0] === 0x1a && data[1] === 0x45 && data[2] === 0xdf && data[3] === 0xa3) return "video/webm";
+  if (data[4] === 0x66 && data[5] === 0x74 && data[6] === 0x79 && data[7] === 0x70) {
+    const brand = String.fromCharCode(data[8]!, data[9]!, data[10]!, data[11]!);
+    if (IMAGE_FTYP_BRANDS.has(brand)) return null;
+    if (brand === "qt  ") return "video/quicktime";
+    if (brand.startsWith("3gp")) return "video/3gpp";
+    // shortcut: an audio-only MP4 (M4A) also passes and the vendor refuses it at upload; sniff the tracks if that bites.
+    return "video/mp4";
+  }
+  return null;
+}
+
+/** The first bytes of a file, enough for videoMimeOf, without reading a multi-gigabyte video. */
+function fileHead(path: string): Buffer {
+  const fd = openSync(path, "r");
+  try {
+    const head = Buffer.alloc(32);
+    const n = readSync(fd, head, 0, head.length, 0);
+    return head.subarray(0, n);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Every problem with the --video values and the clip window, plus the sources that passed. Reads only file headers. */
+export function checkVideoInputs(values: string[], window: { start?: number; end?: number }): { problems: string[]; sources: VideoSource[] } {
+  const problems: string[] = [];
+  const sources: VideoSource[] = [];
+  if (values.length === 0) {
+    if (window.start !== undefined || window.end !== undefined) problems.push("--video-start and --video-end need at least one --video.");
+    return { problems, sources };
+  }
+  if (values.length > MAX_VIDEOS) problems.push(`Too many --video inputs: ${values.length}. Maximum is ${MAX_VIDEOS}.`);
+  if (window.start !== undefined && window.end !== undefined && window.end <= window.start) {
+    problems.push(`--video-end (${window.end}) must be after --video-start (${window.start}).`);
+  }
+  for (const value of values) {
+    if (looksLikeUrl(value)) {
+      const uri = youtubeVideoUri(value);
+      if (uri) sources.push({ kind: "youtube", uri });
+      else problems.push(`--video ${value}: only a public YouTube link is accepted (https://www.youtube.com/watch?v=<id> or https://youtu.be/<id>); download any other video and pass the file.`);
+      continue;
+    }
+    let size: number;
+    try {
+      const st = statSync(value);
+      if (!st.isFile()) { problems.push(`--video ${value}: not a file.`); continue; }
+      size = st.size;
+    } catch {
+      problems.push(`--video ${value}: file not found (a YouTube link must start with https://).`);
+      continue;
+    }
+    if (size > MAX_VIDEO_BYTES) { problems.push(`--video ${value}: ${size} bytes is over the 2 GB limit; cut it shorter first.`); continue; }
+    const mimeType = videoMimeOf(fileHead(value));
+    if (!mimeType) { problems.push(`--video ${value} is not a video (its bytes are not MP4/MOV or WebM/Matroska); refusing to upload it.`); continue; }
+    sources.push({ kind: "file", path: value, mimeType });
+  }
+  return { problems, sources };
+}
+
+/** A non-negative number of seconds from a flag value. */
+export function parseSeconds(flag: string, value: string): number {
+  if (!/^\d+(\.\d+)?$/.test(value)) throw new CLIError(`Invalid ${flag}: ${value}. Must be a non-negative number of seconds.`);
+  return Number(value);
+}
+
+/** The largest seed the vendor takes: the field is a signed 32-bit integer. */
+export const MAX_SEED = 2_147_483_647;
+
+/** A seed from a flag value: an integer from 0 to MAX_SEED. */
+export function parseSeed(value: string): number {
+  const seed = /^\d+$/.test(value) ? Number(value) : NaN;
+  if (!Number.isSafeInteger(seed) || seed > MAX_SEED) throw new CLIError(`Invalid seed: ${value}. Must be an integer from 0 to ${MAX_SEED}.`);
+  return seed;
+}
+
+/** An interaction id from --continue: one token, no spaces; the vendor decides whether it exists. */
+export function parseInteractionId(value: string): string {
+  if (/\s/.test(value) || value.length > 512) throw new CLIError("Invalid --continue: pass the interaction id printed by an earlier --keep run.");
+  return value;
+}
+
+/** What --seed needs beyond the manifest check: only Google's models take it. */
+export function seedProblem(model: ImageModelName, seed: number | undefined): string | null {
+  if (seed === undefined || IMAGE_MODELS[model].provider === "google") return null;
+  const having = IMAGE_MODEL_NAMES.filter((n) => IMAGE_MODELS[n].provider === "google").join(", ");
+  return `--seed is not supported with --model ${model}; use ${having}.`;
+}
+
+/** The vendor calls the video helpers make; injected so a test needs no network. */
+export interface VideoIo { upload: typeof googleUploadFile; remove: typeof googleDeleteFile }
+const GOOGLE_VIDEO_IO: VideoIo = { upload: googleUploadFile, remove: googleDeleteFile };
+
+/**
+ * Run `run` with the checked videos ready as model input. A local file is uploaded first and the vendor's copy is
+ * deleted in a finally block whether the request succeeded or not (the vendor keeps files 48 hours otherwise). A
+ * failed delete warns on stderr and never hides the request's own result or error.
+ */
+export async function withGoogleVideos<T>(
+  sources: VideoSource[], window: { start?: number; end?: number }, apiKey: string,
+  run: (videos: GoogleVideoInput[]) => Promise<T>, io: VideoIo = GOOGLE_VIDEO_IO,
+): Promise<T> {
+  const uploaded: string[] = [];
+  try {
+    const videos: GoogleVideoInput[] = [];
+    const clip = { ...(window.start !== undefined ? { startSeconds: window.start } : {}), ...(window.end !== undefined ? { endSeconds: window.end } : {}) };
+    for (const [i, source] of sources.entries()) {
+      if (source.kind === "youtube") {
+        videos.push({ uri: source.uri, ...clip });
+        continue;
+      }
+      console.log(`⬆️  Uploading video ${i + 1} of ${sources.length}...`);
+      const file = await io.upload(await readFile(source.path), source.mimeType, `video-input-${i + 1}`, apiKey);
+      uploaded.push(file.name);
+      videos.push({ uri: file.uri, mimeType: file.mimeType, ...clip });
+    }
+    return await run(videos);
+  } finally {
+    for (const name of uploaded) {
+      const gone = await io.remove(name, apiKey).catch(() => false);
+      if (!gone) console.warn(`⚠️ Could not delete the uploaded video ${name}; the vendor removes it within 48 hours.`);
+    }
+  }
+}
+
+/**
+ * Run every variation of one generation with the run's videos uploaded once and shared. All variations settle before
+ * the uploads are deleted, so a failed variation cannot end the process while a sibling's upload is still on the
+ * vendor's side; the first failure is then rethrown.
+ */
+export async function runVariations<T>(
+  count: number, sources: VideoSource[], window: { start?: number; end?: number }, apiKey: string,
+  one: (index: number, videos: GoogleVideoInput[]) => Promise<T>, io: VideoIo = GOOGLE_VIDEO_IO,
+): Promise<T[]> {
+  if (!Number.isInteger(count) || count < 1) throw new CLIError(`a run makes at least one image, got ${count}`);
+  return withGoogleVideos(sources, window, apiKey, async (videos) => {
+    // Each call starts inside a promise, so one that throws at once still lets the others finish before any upload is deleted.
+    const settled = await Promise.allSettled(Array.from({ length: count }, (_, i) => Promise.resolve().then(() => one(i + 1, videos))));
+    const failed = settled.find((s): s is PromiseRejectedResult => s.status === "rejected");
+    if (failed) throw failed.reason;
+    return settled.map((s) => (s as PromiseFulfilledResult<T>).value);
+  }, io);
+}
+
+/** What shapes a Google request's frame: the flags that name an aspect ratio or a ground, and --continue. */
+export interface FramingFlags { aspectRatio?: string; nativeAlpha?: boolean; transparent?: boolean; removeBg?: boolean; thumbnail?: boolean; continueId?: string }
+
+/**
+ * The aspect ratio and ground a request sends. A new run defaults to 16:9 and an opaque ground. A --continue turn
+ * sends neither unless a flag names one, so it keeps the earlier turn's shape and ground (an explicit "opaque" would
+ * flatten a transparent turn, vendor guide § background).
+ */
+export function googleFraming(model: ImageModelName, f: FramingFlags): { aspectRatio?: string; background?: ImageBackground } {
+  const spec = IMAGE_MODELS[model];
+  const continuing = f.continueId !== undefined;
+  const aspectRatio = f.aspectRatio ?? (spec.sizeKind === "resolution" && !continuing ? "16:9" : undefined);
+  if (!spec.features.nativeAlpha) return { aspectRatio };
+  const groundAsked = f.transparent === true || f.removeBg === true || f.thumbnail === true;
+  if (f.nativeAlpha) return { aspectRatio, background: "transparent" };
+  return continuing && !groundAsked ? { aspectRatio } : { aspectRatio, background: "opaque" };
+}
+
+// ============================================================================
+// Provider-URL download guard
+// ============================================================================
+
+const MAX_IMAGE_REDIRECTS = 3;
+const IMAGE_FETCH_TIMEOUT_MS = 120_000;
+const HOST_RESOLVE_TIMEOUT_MS = 10_000;
+
+/** Every address a hostname resolves to. Injected into fetchProviderImage so tests stay offline. */
+export type HostResolver = (host: string) => Promise<string[]>;
+
+/** The system resolver (getaddrinfo, as fetch uses), every A and AAAA answer, bounded by a timeout. */
+export const systemResolver: HostResolver = async (host) => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`DNS lookup timed out after ${HOST_RESOLVE_TIMEOUT_MS} ms`)), HOST_RESOLVE_TIMEOUT_MS);
+  });
+  try {
+    const answers = await Promise.race([lookup(host, { all: true, verbatim: true }), timeout]);
+    return answers.map((a) => a.address);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+function ipv4Blocked(ip: string): boolean {
+  const [a, b = NaN] = ip.split(".").map(Number);
+  return (
+    a === 0 ||                                  // 0.0.0.0/8 "this network"
+    a === 10 ||                                 // 10/8 private
+    a === 127 ||                                // loopback
+    (a === 100 && b >= 64 && b <= 127) ||       // 100.64/10 CGNAT
+    (a === 169 && b === 254) ||                 // link-local
+    (a === 172 && b >= 16 && b <= 31) ||        // 172.16/12 private
+    (a === 192 && b === 168)                    // 192.168/16 private
+  );
+}
+
+type Ipv6Groups = [number, number, number, number, number, number, number, number];
+
+function isIpv6Groups(groups: number[]): groups is Ipv6Groups {
+  return groups.length === 8 && groups.every((g) => Number.isInteger(g) && g >= 0 && g <= 0xffff);
+}
+
+/** Expand an IPv6 literal to its eight 16-bit groups; null when it does not parse. */
+function ipv6Groups(ip: string): Ipv6Groups | null {
+  let s = ip;
+  const tail: number[] = [];
+  const v4 = s.match(/^(.*:)(\d+\.\d+\.\d+\.\d+)$/);
+  if (v4) {
+    // The pattern guarantees both captures and four dotted parts.
+    const [, prefix = "", dotted = ""] = v4;
+    const [o0 = 0, o1 = 0, o2 = 0, o3 = 0] = dotted.split(".").map(Number);
+    tail.push((o0 << 8) | o1, (o2 << 8) | o3);
+    s = prefix.endsWith("::") ? prefix : prefix.slice(0, -1);
+  }
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const parse = (h: string) => (h ? h.split(":").map((g) => parseInt(g, 16)) : []);
+  const [first = "", second = ""] = halves;
+  const head = parse(first);
+  const rest = halves.length === 2 ? parse(second) : [];
+  const fill = 8 - head.length - rest.length - tail.length;
+  if (fill < 0 || (halves.length === 1 && fill !== 0)) return null;
+  const groups: number[] = [...head, ...Array<number>(fill).fill(0), ...rest, ...tail];
+  return isIpv6Groups(groups) ? groups : null;
+}
+
+function ipv6Blocked(ip: string): boolean {
+  const g = ipv6Groups(ip);
+  if (!g) return true; // an IPv6 literal we cannot read is never fetched
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = g;
+  if (g.every((x) => x === 0)) return true;                                   // ::
+  if (g.slice(0, 7).every((x) => x === 0) && g7 === 1) return true;           // ::1 loopback
+  if ((g0 & 0xfe00) === 0xfc00) return true;                                  // fc00::/7 unique local
+  if ((g0 & 0xffc0) === 0xfe80) return true;                                  // fe80::/10 link-local
+  const embeddedV4 = `${g6 >> 8}.${g6 & 0xff}.${g7 >> 8}.${g7 & 0xff}`;
+  // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d) carry an IPv4 address in the last 32 bits.
+  if (g.slice(0, 5).every((x) => x === 0) && (g5 === 0xffff || g5 === 0)) return ipv4Blocked(embeddedV4);
+  // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) carries one in the last 32 bits too.
+  if (g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return ipv4Blocked(embeddedV4);
+  return false;
+}
+
+/** True when a resolved IP address falls in a range imageUrlRefusal refuses; anything that is not an IP address is refused too. */
+export function resolvedAddressBlocked(address: string): boolean {
+  const family = isIP(address);
+  if (family === 4) return ipv4Blocked(address);
+  if (family === 6) return ipv6Blocked(address.replace(/%.*$/, ""));
+  return true;
+}
+
+/**
+ * Why a provider-returned image URL may not be fetched, or null when it may: only https,
+ * and never localhost or an IP literal in a private, loopback, link-local or CGNAT range.
+ */
+export function imageUrlRefusal(raw: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return "not a valid URL";
+  }
+  if (url.protocol !== "https:") return `scheme ${url.protocol} is not https`;
+  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  if (!host) return "no host";
+  if (host === "localhost" || host.endsWith(".localhost")) return `host ${host} is local`;
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return ipv4Blocked(host) ? `host ${host} is a private or local address` : null;
+  if (host.startsWith("[") && host.endsWith("]")) return ipv6Blocked(host.slice(1, -1)) ? `host ${host} is a private or local address` : null;
+  return null;
+}
+
+/** An address a hop was checked against; the connection for that hop goes to the checked addresses and nowhere else. */
+export interface PinnedAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+/**
+ * Opens one hop: connect only to an address in `pinned` (never empty, every one checked),
+ * never a fresh DNS answer, while TLS verifies the certificate against the URL's hostname
+ * and the Host header stays that hostname. Injected into fetchProviderImage so tests need
+ * no network.
+ */
+export type ImageConnector = (
+  url: string,
+  init: { redirect: "manual"; signal: AbortSignal; pinned: PinnedAddress[] }
+) => Promise<Response>;
+
+/**
+ * The addresses a URL's host may be fetched at, in resolver order, or why it may not:
+ * refused when the lookup fails, returns nothing, or returns ANY address in a refused
+ * range. IP literals were already judged by imageUrlRefusal and pin to themselves
+ * without a lookup.
+ */
+async function pinnedAddressesFor(raw: string, resolveHost: HostResolver): Promise<{ pinned: PinnedAddress[] } | { refusal: string }> {
+  const host = new URL(raw).hostname.toLowerCase().replace(/\.$/, "");
+  const literal = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  const literalFamily = isIP(literal);
+  if (literalFamily === 4 || literalFamily === 6) return { pinned: [{ address: literal, family: literalFamily }] };
+  let addresses: string[];
+  try {
+    addresses = await resolveHost(host);
+  } catch (err) {
+    return { refusal: `host ${host} did not resolve (${err instanceof Error ? err.message : String(err)})` };
+  }
+  if (addresses.length === 0) return { refusal: `host ${host} resolved to no address` };
+  const blocked = addresses.filter(resolvedAddressBlocked);
+  if (blocked.length) return { refusal: `host ${host} resolves to a private or local address (${blocked.join(", ")})` };
+  const pinned: PinnedAddress[] = [];
+  for (const address of addresses) {
+    // resolvedAddressBlocked refuses anything isIP rejects, so every survivor has a family.
+    const family = isIP(address);
+    if (family !== 4 && family !== 6) return { refusal: `host ${host} resolved to ${address}, which is not an IP address` };
+    pinned.push({ address, family });
+  }
+  return { pinned };
+}
+
+/**
+ * The production ImageConnector: node:https with a lookup override that answers every
+ * lookup with the checked addresses only (all of them for an `all` lookup, so Bun's
+ * connect can fall back from an unreachable IPv6 answer to IPv4; the first otherwise),
+ * so the socket goes where the check looked. `servername` (SNI and certificate
+ * verification) and the Host header stay the URL's hostname.
+ */
+export const pinnedHttpsConnector: ImageConnector = (raw, { signal, pinned }) =>
+  new Promise<Response>((resolvePromise, reject) => {
+    const url = new URL(raw);
+    if (url.protocol !== "https:") {
+      reject(new CLIError(`pinnedHttpsConnector only speaks https, not ${url.protocol}`));
+      return;
+    }
+    const [first] = pinned;
+    if (first === undefined) {
+      reject(new CLIError(`pinnedHttpsConnector was given no checked address for ${url.host}`));
+      return;
+    }
+    const hostname = url.hostname.startsWith("[") ? url.hostname.slice(1, -1) : url.hostname;
+    const lookup: LookupFunction = (_host, options, callback) => {
+      if (options.all) callback(null, pinned.map(({ address, family }) => ({ address, family })));
+      else callback(null, first.address, first.family);
+    };
+    const req = httpsRequest(
+      {
+        host: hostname,
+        port: url.port ? Number(url.port) : 443,
+        path: `${url.pathname}${url.search}`,
+        method: "GET",
+        // SNI may not carry an IP literal; for a literal, Node verifies the certificate against the IP itself.
+        ...(isIP(hostname) ? {} : { servername: hostname }),
+        headers: { host: url.host },
+        lookup,
+        signal,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("error", reject);
+        res.on("close", () => {
+          if (!res.complete) reject(new CLIError(`Provider image connection to ${url.host} closed before the response finished`));
+        });
+        res.on("end", () => {
+          const status = res.statusCode ?? 0;
+          const headers = new Headers();
+          for (const [name, value] of Object.entries(res.headers)) {
+            if (value === undefined) continue;
+            for (const v of Array.isArray(value) ? value : [value]) headers.append(name, v);
+          }
+          const nullBody = status === 204 || status === 205 || status === 304;
+          try {
+            resolvePromise(new Response(nullBody ? null : Buffer.concat(chunks), { status, headers }));
+          } catch (err) {
+            reject(err);
+          }
+        });
+      }
+    );
+    req.on("error", reject);
+    req.end();
+  });
+
+/**
+ * Download an image from a provider-returned URL. Every hop, the first and each redirect
+ * (followed by hand, at most MAX_IMAGE_REDIRECTS), must pass imageUrlRefusal and, for a
+ * hostname, resolve only to public addresses; the hop then connects only to the addresses
+ * that were checked (no second lookup a rebinding DNS answer could change). A non-2xx
+ * answer or a refused hop throws.
+ */
+export async function fetchProviderImage(
+  raw: string,
+  connect: ImageConnector = pinnedHttpsConnector,
+  resolveHost: HostResolver = systemResolver
+): Promise<Buffer> {
+  let current = raw;
+  for (let hop = 0; hop <= MAX_IMAGE_REDIRECTS; hop++) {
+    const refusal = imageUrlRefusal(current);
+    if (refusal) throw new CLIError(`Refusing to download the provider image from ${current}: ${refusal}`);
+    const target = await pinnedAddressesFor(current, resolveHost);
+    if ("refusal" in target) throw new CLIError(`Refusing to download the provider image from ${current}: ${target.refusal}`);
+    const resp = await connect(current, { redirect: "manual", signal: AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS), pinned: target.pinned });
+    if (resp.status >= 300 && resp.status < 400) {
+      const location = resp.headers.get("location");
+      if (!location) throw new CLIError(`Provider image URL ${current} redirected (${resp.status}) with no Location`);
+      current = new URL(location, current).href;
+      continue;
+    }
+    if (!resp.ok) throw new CLIError(`Provider image download failed: HTTP ${resp.status} from ${current}`);
+    return Buffer.from(await resp.arrayBuffer());
+  }
+  throw new CLIError(`Provider image URL ${raw} redirected more than ${MAX_IMAGE_REDIRECTS} times`);
 }
 
 // ============================================================================
@@ -323,9 +790,9 @@ function showHelp(): void {
   console.log(`
 generate - Image Generation CLI
 
-Generate branded images using Nano Banana Pro, Nano Banana, or Flux 1.1 Pro.
-Nano Banana Pro (Gemini 3 Pro Image) is the DEFAULT model and the only one used for editorial
-headers. OpenAI image models (gpt-image-1, gpt-image-2) and the dual-provider "compare" mode
+Generate branded images with Nano Banana (the default), Nano Banana Pro, or Flux.
+Which model id each name runs is in LIFEOS/TOOLS/models.ts, and what each accepts is in LIFEOS/TOOLS/ImageModels.ts.
+How to prompt each one: skills/Art/References/Models/. OpenAI image models and the dual-provider "compare" mode
 were removed 2026-07-30; the vendors an install allows are listed in the Art USER PREFERENCES.md § Vendors.
 
 USAGE:
@@ -337,21 +804,36 @@ REQUIRED:
 OPTIONS:
   --slug <slug>       Blog-post slug for intent contract artifacts
   --dry-run           Validate arguments and contracts; stop before credentials/API access
-  --model <model>            Model to use: nano-banana-pro (default), nano-banana, flux
-  --size <size>              Image size/aspect ratio (default varies by model)
-                             Gemini (nano-banana-pro): 1K, 2K, 4K (resolution) — DEFAULT 2K
-                             Replicate (flux, nano-banana): 1:1, 16:9, 3:2, 2:3, 3:4, 4:3, 4:5, 5:4, 9:16, 21:9
-  --aspect-ratio <ratio>     Aspect ratio for Gemini nano-banana-pro
-                             Options: 1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9 (default 16:9)
+  --model <model>            nano-banana (default), nano-banana-pro, flux
+  --size <size>              nano-banana: 1K, 2K, 4K, 8K (resolution) — DEFAULT 2K
+                             nano-banana-pro: 1K, 2K, 4K
+                             flux: the aspect ratio (1:1, 16:9, 3:2, 2:3, 3:4, 4:3, 4:5, 5:4, 9:16, 21:9)
+  --aspect-ratio <ratio>     Aspect ratio for nano-banana and nano-banana-pro (default 16:9)
+                             1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9; nano-banana adds 1:4, 4:1, 1:8, 8:1
+  --thinking <level>         nano-banana only: minimal (drafts, seconds), medium (default), high (dense layouts,
+                             many labels). Thought tokens are billed, so high roughly doubles the image's price
+  --grounding                Let the model search the web first (nano-banana, nano-banana-pro, flux): real places,
+                             current facts, named products. Off by default
+  --mask <png>               nano-banana only: edit inside a binary PNG mask (white editable, black preserved) of the
+                             same pixel size as the single --reference-image, which is the base image
+  --svg                      nano-banana only: return a layered SVG with live text beside its PNG preview
+  --video <url|file>         nano-banana only: read a video as context (public YouTube link or local video file, up to 2 GB); repeat up to 10 times
+  --video-start <seconds>    Start of the clip the model reads, applied to every --video
+  --video-end <seconds>      End of the clip the model reads, applied to every --video
+  --continue <id>            Continue an earlier run kept with --keep: its images and prompt are the context, so no --reference-image is needed;
+                             it keeps that run's aspect ratio and ground unless --aspect-ratio, --transparent, --remove-bg or --thumbnail is given
+  --keep                     Store this run on the vendor's side (55 days) and print "Interaction: <id>" for a later --continue
+  --image-search             nano-banana only: add image search to grounding (implies --grounding)
+  --seed <n>                 Fix the sampling seed, an integer from 0 to 2147483647 (nano-banana, nano-banana-pro)
+  --matting <native|rembg>   How a transparent ground is made. nano-banana returns its own RGBA image (native, the
+                             default there); rembg is the local cut, the only path on the other models
   --output <path>            Output file path (default: /tmp/generated-image.png)
-  --reference-image <path>   Reference image for style/character consistency (Nano Banana Pro only)
+  --reference-image <path>   Reference image for style/character consistency (nano-banana, nano-banana-pro)
                              Can specify MULTIPLE times for improved consistency
-                             Accepts: PNG, JPEG, WebP images
-                             API Limits: Up to 5 human refs, 6 object refs, 14 total max
-  --transparent              Enable transparent background (adds transparency instructions to prompt)
-                             Note: Not all models support transparency natively; may require post-processing
-  --remove-bg                Remove background after generation using local rembg
-                             Creates true transparency by removing the generated background
+                             Accepts: PNG, JPEG, WebP, GIF, HEIC images (decided from the file's bytes)
+                             Limits: 14 total. nano-banana 4 characters + 10 objects; nano-banana-pro 5 + 6 + 3 style
+  --transparent              Transparent ground. nano-banana makes it natively; elsewhere this only adds prompt text
+  --remove-bg                Transparent ground: native on nano-banana, a local rembg cut on the other models
   --add-bg <hex>             Add background color to a transparent image (e.g., "#F5F5F0")
                              Useful for creating listing thumbnails from transparent images
   --thumbnail                Generate BOTH transparent AND thumbnail versions for blog headers
@@ -359,6 +841,8 @@ OPTIONS:
                              Automatically enables --remove-bg
   --no-signature             Skip the "${getDAName()}" signature stamp (auto-on for Essay/--thumbnail headers)
   --signature                Force the "${getDAName()}" signature stamp on (bottom-right, SignPainter-HouseScript cursive)
+  --upscale <image>          Finishing mode: enlarge an existing image, keeping its composition
+                             [--size 2K|4K|8K] (default 4K) [--output <path>]; 8K needs an input of at least 2K
   --sign <png>               Finishing mode: stamp the signature on an existing image in place (ArtConfig.json signature), then exit
   --print-setting thumbnailGround
                              Finishing mode: print the configured listing-thumbnail ground (#rrggbb), then exit
@@ -368,45 +852,37 @@ OPTIONS:
   --help, -h                 Show this help message
 
 EXAMPLES:
-  # Generate blog header with Nano Banana Pro (16:9, 2K quality)
-  generate --model nano-banana-pro --prompt "Abstract house illustration..." --size 2K --aspect-ratio 16:9
+  # Blog header on the default model (16:9, 2K), transparent inline plus listing thumbnail
+  generate --intent=Essay --slug my-post --prompt "..." --size 2K --aspect-ratio 16:9 --thumbnail
 
-  # Generate high-res 4K image with Nano Banana Pro
-  generate --model nano-banana-pro --prompt "Editorial cover..." --size 4K --aspect-ratio 3:2
+  # A fast draft: 1K at minimal thinking returns in seconds
+  generate --prompt "..." --size 1K --thinking minimal
 
-  # Generate blog header with original Nano Banana (16:9)
-  generate --model nano-banana --prompt "Abstract house illustration..." --size 16:9
+  # A label-dense diagram: high thinking, or --svg for text that stays editable
+  generate --prompt "..." --thinking high
+  generate --prompt "..." --svg --output /tmp/diagram.png
 
-  # Generate square image with Flux
+  # Change one region and nothing else
+  generate --prompt "Replace the mug inside the masked area with..." --reference-image base.png --mask mask.png
+
+  # Enlarge a finished image
+  generate --upscale /tmp/header.png --size 4K
+
+  # Nano Banana Pro, for a series locked to style references
+  generate --model nano-banana-pro --prompt "..." --reference-image style.png --size 2K --aspect-ratio 16:9
+
+  # Square image with Flux
   generate --model flux --prompt "Minimal geometric art..." --size 1:1 --output /tmp/header.png
 
-  # Generate at full 4K
-  generate --model nano-banana-pro --prompt "Editorial cover..." --size 4K --aspect-ratio 3:2
-
-  # Generate 3 creative variations (for testing model variability)
-  generate --model nano-banana-pro --prompt "..." --creative-variations 3 --output /tmp/essay.png
-  # Outputs: /tmp/essay-v1.png, /tmp/essay-v2.png, /tmp/essay-v3.png
-
-  # Single reference image for style guidance (Nano Banana Pro only)
-  generate --model nano-banana-pro --prompt "Dark-themed illustration..." \\
-    --reference-image /tmp/style-reference.png --size 2K --aspect-ratio 16:9
-
-  # MULTIPLE reference images for character consistency (Nano Banana Pro only)
-  generate --model nano-banana-pro --prompt "Person from references at a party..." \\
-    --reference-image face1.jpg --reference-image face2.jpg --reference-image face3.jpg \\
-    --size 2K --aspect-ratio 16:9
+  # Three rolls of the same prompt
+  generate --prompt "..." --creative-variations 3 --output /tmp/essay.png
 
 NOTE: For true creative diversity with different prompts, use the creative intent which
 integrates the be-creative skill. CLI creative mode generates multiple images with the SAME prompt.
 
-MULTI-REFERENCE LIMITS (Gemini API):
-  - Up to 5 human reference images for character consistency
-  - Up to 6 object reference images
-  - Maximum 14 total reference images per request
-
 ENVIRONMENT VARIABLES:
-  GOOGLE_API_KEY       Required for nano-banana-pro (the default model)
-  REPLICATE_API_TOKEN  Required for flux and nano-banana models
+  GOOGLE_API_KEY       Required for nano-banana (the default model) and nano-banana-pro
+  REPLICATE_API_TOKEN  Required for flux
   REMBG_BIN            Optional override for rembg binary path (default: ~/.local/bin/rembg)
 
 ERROR CODES:
@@ -429,7 +905,7 @@ MORE INFO:
  * invocation OR explicitly opt out via --freeform-confirmed.
  *
  * Background: the Art skill's "ALWAYS RUN A NAMED INTENT" doctrine used
- * to live in markdown only and was silently ignored (principal's rule).
+ * to live in markdown only and was silently ignored.
  * This gate is the code substitute for that doctrine.
  *
  * Behavior:
@@ -583,6 +1059,22 @@ function parseArgs(argv: string[]): CLIArgs {
       parsed.removeBg = true;
       continue;
     }
+    if (key === "grounding") {
+      parsed.grounding = true;
+      continue;
+    }
+    if (key === "svg") {
+      parsed.svg = true;
+      continue;
+    }
+    if (key === "keep") {
+      parsed.keep = true;
+      continue;
+    }
+    if (key === "image-search") {
+      parsed.imageSearch = true;
+      continue;
+    }
     if (key === "thumbnail") {
       parsed.thumbnail = true;
       parsed.removeBg = true; // Thumbnail mode requires remove-bg
@@ -632,19 +1124,13 @@ function parseArgs(argv: string[]): CLIArgs {
         i++;
         break;
       case "model":
-        if (
-          value !== "flux" &&
-          value !== "nano-banana" &&
-          value !== "nano-banana-pro"
-        ) {
+        if (!isImageModel(value)) {
           if (value === "gpt-image-1" || value === "gpt-image-2" || value === "compare") {
             throw new CLIError(
-              `${value} was removed from Generate.ts (2026-07-30). Use --model nano-banana-pro (the default); the vendors this install allows are in ${ART_USER_DIR}/PREFERENCES.md § Vendors.`
+              `${value} was removed from Generate.ts (2026-07-30). Use --model ${DEFAULT_IMAGE_MODEL} (the default); the vendors this install allows are in ${ART_USER_DIR}/PREFERENCES.md § Vendors.`
             );
           }
-          throw new CLIError(
-            `Invalid model: ${value}. Must be: nano-banana-pro, nano-banana, or flux`
-          );
+          throw new CLIError(`Invalid model: ${value}. Must be: ${IMAGE_MODEL_NAMES.join(", ")}`);
         }
         parsed.model = value;
         i++; // Skip next arg (value)
@@ -658,8 +1144,41 @@ function parseArgs(argv: string[]): CLIArgs {
         i++; // Skip next arg (value)
         break;
       case "aspect-ratio":
-        parsed.aspectRatio = value as ReplicateSize;
+        parsed.aspectRatio = value;
         i++; // Skip next arg (value)
+        break;
+      case "thinking":
+        parsed.thinking = value as ThinkingLevel;
+        i++;
+        break;
+      case "mask":
+        parsed.mask = value;
+        i++;
+        break;
+      case "video":
+        (parsed.videos ??= []).push(value);
+        i++;
+        break;
+      case "video-start":
+        parsed.videoStart = parseSeconds("--video-start", value);
+        i++;
+        break;
+      case "video-end":
+        parsed.videoEnd = parseSeconds("--video-end", value);
+        i++;
+        break;
+      case "continue":
+        parsed.continueId = parseInteractionId(value);
+        i++;
+        break;
+      case "seed":
+        parsed.seed = parseSeed(value);
+        i++;
+        break;
+      case "matting":
+        if (value !== "native" && value !== "rembg") throw new CLIError(`Invalid matting: ${value}. Must be: native, rembg`);
+        parsed.matting = value;
+        i++;
         break;
       case "output":
         parsed.output = value;
@@ -716,7 +1235,7 @@ function parseArgs(argv: string[]): CLIArgs {
   }
 
   // ──────────────────────────────────────────────────────────────────────
-  // INTENT DISCIPLINE GATE (the load-bearing line; principal's rule)
+  // INTENT DISCIPLINE GATE (the load-bearing line)
   //
   // The Art skill's "ALWAYS RUN A NAMED INTENT" doctrine lives HERE, in code, because
   // stated in markdown alone it is silently ignored. Callers must name the intent that
@@ -724,46 +1243,39 @@ function parseArgs(argv: string[]): CLIArgs {
   // ──────────────────────────────────────────────────────────────────────
   enforceIntentDiscipline(parsed);
 
-  // Validate reference-image is only used with nano-banana-pro
-  if (parsed.referenceImages && parsed.referenceImages.length > 0 && parsed.model !== "nano-banana-pro") {
-    throw new CLIError("--reference-image is only supported with --model nano-banana-pro");
+  // Everything a model accepts lives in the manifest (LIFEOS/TOOLS/ImageModels.ts): sizes, aspect ratios,
+  // reference limits and features. A flag the model lacks is refused here, before any credential loads.
+  const spec = IMAGE_MODELS[parsed.model];
+  if (!parsed.size) parsed.size = spec.defaultSize as Size;
+  parsed.aspectRatio = googleFraming(parsed.model, parsed).aspectRatio;
+  // A transparent ground comes from the model itself where it can make one; --matting rembg keeps the local cut.
+  const wantsAlpha = parsed.removeBg === true || parsed.transparent === true;
+  if (parsed.matting === "native" && !spec.features.nativeAlpha) {
+    throw new CLIError(`--matting native is not supported with --model ${parsed.model}; it has no native transparency. Use ${IMAGE_MODEL_NAMES.filter((n) => IMAGE_MODELS[n].features.nativeAlpha).join(", ")}.`);
   }
-
-  // Validate reference image count (API limits: 5 human, 6 object, 14 total max)
-  if (parsed.referenceImages && parsed.referenceImages.length > 14) {
-    throw new CLIError(`Too many reference images: ${parsed.referenceImages.length}. Maximum is 14 total (5 human, 6 object)`);
-  }
-
-  // Set model-appropriate default size if not explicitly provided
-  if (!parsed.size) {
-    switch (parsed.model) {
-      case "nano-banana-pro":
-        parsed.size = "2K";
-        break;
-      default: // flux, nano-banana
-        parsed.size = "16:9";
-        break;
-    }
-  }
-
-  // Validate size based on model
-  if (parsed.model === "nano-banana-pro") {
-    if (!GEMINI_SIZES.includes(parsed.size as GeminiSize)) {
-      throw new CLIError(`Invalid size for nano-banana-pro: ${parsed.size}. Must be: ${GEMINI_SIZES.join(", ")}`);
-    }
-    // Validate aspect ratio if provided
-    if (parsed.aspectRatio && !GEMINI_ASPECT_RATIOS.includes(parsed.aspectRatio)) {
-      throw new CLIError(`Invalid aspect-ratio for nano-banana-pro: ${parsed.aspectRatio}. Must be: ${GEMINI_ASPECT_RATIOS.join(", ")}`);
-    }
-    // Default to 16:9 if not specified
-    if (!parsed.aspectRatio) {
-      parsed.aspectRatio = "16:9";
-    }
-  } else {
-    if (!REPLICATE_SIZES.includes(parsed.size as ReplicateSize)) {
-      throw new CLIError(`Invalid size for ${parsed.model}: ${parsed.size}. Must be: ${REPLICATE_SIZES.join(", ")}`);
-    }
-  }
+  parsed.nativeAlpha = wantsAlpha && spec.features.nativeAlpha && parsed.matting !== "rembg" && !parsed.svg;
+  // --matting rembg is a request for the local cut, so it cuts under --transparent too.
+  if (parsed.matting === "rembg" && parsed.transparent) parsed.removeBg = true;
+  const problems = checkImageRequest(parsed.model, {
+    size: parsed.size,
+    aspectRatio: parsed.aspectRatio,
+    referenceCount: parsed.referenceImages?.length ?? 0,
+    thinking: parsed.thinking,
+    mask: parsed.mask !== undefined,
+    svg: parsed.svg,
+    grounding: parsed.grounding || parsed.imageSearch,
+    videoInput: (parsed.videos?.length ?? 0) > 0,
+    multiTurn: parsed.continueId !== undefined || parsed.keep,
+    imageSearch: parsed.imageSearch,
+  });
+  const seedIssue = seedProblem(parsed.model, parsed.seed);
+  if (seedIssue) problems.push(seedIssue);
+  const videoCheck = checkVideoInputs(parsed.videos ?? [], { start: parsed.videoStart, end: parsed.videoEnd });
+  problems.push(...videoCheck.problems);
+  parsed.videoSources = videoCheck.sources;
+  if (parsed.svg && wantsAlpha) problems.push("--svg returns an SVG and its preview; it cannot be combined with --remove-bg, --thumbnail or --transparent.");
+  if (parsed.mask !== undefined && !existsSyncFs(parsed.mask)) problems.push(`--mask: file not found: ${parsed.mask}`);
+  if (problems.length) throw new CLIError(problems.join("\n"));
 
   return parsed as CLIArgs;
 }
@@ -781,7 +1293,7 @@ function enhancePromptForTransparency(prompt: string): string {
 // Background Removal
 // ============================================================================
 
-import { exec } from "node:child_process";
+import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
@@ -790,8 +1302,26 @@ for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
   if (v && /^\$\{?HOME\}?(\/|$)/.test(v)) process.env[k] = v.replace(/^\$\{?HOME\}?/, process.env.HOME ?? "~");
 }
 
+const execFileAsync = promisify(execFile);
+/** ImageMagick on a large image finishes in seconds; two minutes means it hung. */
+const IMAGE_TOOL_TIMEOUT_MS = 120_000;
 
-const execAsync = promisify(exec);
+/**
+ * Run an ImageMagick tool with an argument array, never a shell string: a path or
+ * config value is one argv entry, so `$(...)`, backticks and quotes in a file name stay
+ * part of the name (review 2026-10-29). Returns stdout.
+ */
+async function runImageTool(bin: "magick" | "identify", args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync(bin, args, { timeout: IMAGE_TOOL_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 });
+  return stdout.toString();
+}
+
+/**
+ * An image path as ImageMagick should see it: absolute, so a name that begins with
+ * `-` is never read as an option and a leading `|cmd`, `msl:` or other coder prefix is
+ * never read as a pipe or format (both are only recognised at the start of the argument).
+ */
+const imageArg = (p: string): string => resolve(p);
 
 // ============================================================================
 // Background Operations
@@ -806,10 +1336,8 @@ async function addBackgroundColor(inputPath: string, outputPath: string, hexColo
 
   // Use ImageMagick to composite the transparent image onto a colored background
   // -background sets the fill color, -flatten composites onto that background
-  const command = `magick "${inputPath}" -background "${hexColor}" -flatten "${outputPath}"`;
-
   try {
-    await execAsync(command);
+    await runImageTool("magick", [imageArg(inputPath), "-background", hexColor, "-flatten", imageArg(outputPath)]);
     console.log(`✅ Thumbnail saved to ${outputPath}`);
   } catch (error) {
     throw new CLIError(`Failed to add background color: ${error instanceof Error ? error.message : String(error)}`);
@@ -818,29 +1346,25 @@ async function addBackgroundColor(inputPath: string, outputPath: string, hexColo
 
 /**
  * Stamp the REQUIRED DA-name signature on a blog-header/essay image, in place.
- * Principal's rule: every essay/blog-header image
- * MUST be signed with the DA name (getDAName()), bottom-right, in a cursive human-signature hand
- * (ArtConfig.json "signature"; SignPainter-HouseScript by default) — small and integrated into the artwork, not a
- * caption floating in the corner. Formal calligraphy faces remain banned (the
- * install rejected list is in USER PREFERENCES.md § Signature). Stamped here, on the main output, BEFORE the
- * thumbnail is derived, so the signature lands on BOTH versions.
+ * Use the configured assistant name and cursive signature style from ArtConfig.json. A small mark
+ * inside the lower-right of the art reads as a signature. Stamp the main output before the thumbnail
+ * is derived so both versions carry it.
  * Pointsize scales with image width so it reads at any resolution.
  */
 async function stampDaSignature(imagePath: string): Promise<void> {
   // Trim to the artwork FIRST (rule: Intents/Essay.md § Full page width): after this trim
   // the canvas edge IS the art edge, so SouthEast lands inside the art, never in empty canvas.
   try {
-    await execAsync(`magick "${imagePath}" -fuzz 2% -trim +repage "${imagePath}"`);
+    await runImageTool("magick", [imageArg(imagePath), "-fuzz", "2%", "-trim", "+repage", imageArg(imagePath)]);
   } catch (error) {
     throw new CLIError(`Failed to trim before signing: ${error instanceof Error ? error.message : String(error)}`);
   }
 
-  // Derive pointsize from the image width (≈3% of width; 1024px → ~31pt —
-  // 2026-07-09: reduced from 4.5% so it reads as a painter's mark, not a label).
+  // Size the signature at about 3% of the image width so it stays small within the artwork.
   let pointsize = 31;
   let width = 1024;
   try {
-    const { stdout } = await execAsync(`identify -format "%w" "${imagePath}"`);
+    const stdout = await runImageTool("identify", ["-format", "%w", imageArg(imagePath)]);
     const w = parseInt(stdout.trim(), 10);
     if (Number.isFinite(w) && w > 0) {
       width = w;
@@ -859,13 +1383,14 @@ async function stampDaSignature(imagePath: string): Promise<void> {
   // ImageMagick resolves font names only from its own type registry, which often
   // lacks macOS system fonts; the file path works whether or not it is registered.
   const signatureFont = existsSyncFs(sig.fontFile) ? sig.fontFile : sig.fontName;
-  const command =
-    `magick "${imagePath}" -gravity SouthEast ` +
-    `-font "${signatureFont}" -pointsize ${pointsize} -fill "${sig.fill}" ` +
-    `-annotate 352x352+${dx}+${dy} "${getDAName()}" "${imagePath}"`;
+  const args = [
+    imageArg(imagePath), "-gravity", "SouthEast",
+    "-font", signatureFont, "-pointsize", String(pointsize), "-fill", sig.fill,
+    "-annotate", `352x352+${dx}+${dy}`, getDAName(), imageArg(imagePath),
+  ];
 
   try {
-    await execAsync(command);
+    await runImageTool("magick", args);
     console.log("✅ Signature stamped");
   } catch (error) {
     throw new CLIError(
@@ -874,6 +1399,9 @@ async function stampDaSignature(imagePath: string): Promise<void> {
     );
   }
 }
+
+/** rembg downloads its model on its first run, which can take minutes. */
+export const REMBG_TIMEOUT_MS = 600_000;
 
 async function removeBackground(imagePath: string): Promise<string> {
   const home = process.env.HOME;
@@ -892,20 +1420,25 @@ async function removeBackground(imagePath: string): Promise<string> {
   // rembg always emits PNG. Force the output path to .png so we don't end up
   // with PNG bytes inside a .jpg extension.
   const currentExt = extname(imagePath).toLowerCase();
-  const finalPath = currentExt === ".png" ? imagePath : imagePath.replace(/\.[^.]+$/, ".png");
+  const finalPath = currentExt === ".png" ? imagePath : siblingPath(imagePath, ".png");
 
   // rembg truncates output before reading input, so input == output corrupts
   // the file. Always write to a temp path, then rename.
-  const tempPath = finalPath.replace(/\.png$/, `.rembg-tmp.png`);
+  const tempPath = siblingPath(finalPath, ".rembg-tmp.png");
 
   const { spawn } = await import("node:child_process");
   await new Promise<void>((resolveFn, rejectFn) => {
     const proc = spawn(rembgBin, ["i", imagePath, tempPath], { stdio: ["ignore", "ignore", "pipe"] });
     let stderr = "";
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; proc.kill("SIGKILL"); }, REMBG_TIMEOUT_MS);
     proc.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
-    proc.on("error", (err) => rejectFn(new CLIError(`Failed to launch rembg: ${err.message}`)));
-    proc.on("close", (code) => {
+    proc.on("error", (err) => { clearTimeout(timer); rejectFn(new CLIError(`Failed to launch rembg: ${err.message}`)); });
+    proc.on("close", (code, signal) => {
+      clearTimeout(timer);
       if (code === 0) resolveFn();
+      else if (signal && timedOut) rejectFn(new CLIError(`rembg was stopped after ${REMBG_TIMEOUT_MS / 1000} s (${signal}); run it once by hand so it can download its model, then retry`));
+      else if (signal) rejectFn(new CLIError(`rembg was killed by ${signal}: ${stderr.trim() || "no output"}`));
       else rejectFn(new CLIError(`rembg exited ${code}: ${stderr.trim()}`));
     });
   });
@@ -921,7 +1454,7 @@ async function removeBackground(imagePath: string): Promise<string> {
 
   // Validate output is actually PNG with alpha
   const result = await readFile(finalPath);
-  const detected = detectImageFormat(result);
+  const detected = imageFormatOf(result);
   if (!detected || detected.format !== "png") {
     throw new CLIError(
       `rembg produced non-PNG output (got ${detected?.format ?? "unknown"}). Transparency requires PNG.`
@@ -936,167 +1469,175 @@ async function removeBackground(imagePath: string): Promise<string> {
 // Image Generation
 // ============================================================================
 
-async function generateWithFlux(prompt: string, size: ReplicateSize, output: string): Promise<string> {
+/**
+ * A Replicate client whose run() returns output URLs as plain strings. With the SDK's
+ * default FileOutput, each output URL is fetched through the SDK's own fetch the moment
+ * the FileOutput is built (a ReadableStream start()), before and around every check in
+ * fetchProviderImage; with strings, the only download is the guarded one.
+ */
+export function replicateClient(token: string): Replicate {
+  return new Replicate({ auth: token, useFileOutput: false });
+}
+
+/** Bytes of a base64 `data:` URL, decoded locally; saveImage still checks they are an image. */
+function dataUrlBytes(url: string): Buffer {
+  const m = url.match(/^data:[^,;]*(?:;[^,;]*)*;base64,(.*)$/s);
+  if (!m || m[1] === undefined) throw new CLIError("Replicate returned a data: URL that is not base64");
+  return Buffer.from(m[1], "base64");
+}
+
+/**
+ * Image bytes from one Replicate run() output. A URL, whether a string or a FileOutput's
+ * url(), always goes through `fetchImage` (fetchProviderImage): a FileOutput's blob() is
+ * never read, since that downloads with none of the guard's checks. A base64 `data:` URL
+ * is decoded locally, raw bytes pass through, and any other shape throws.
+ */
+export async function replicateOutputBytes(
+  raw: unknown,
+  fetchImage: (url: string) => Promise<Buffer> = (url) => fetchProviderImage(url)
+): Promise<Buffer> {
+  // A model may return its one image inside a list (Nano Banana 2.1 does at some sizes, 2026-12-04).
+  const result: unknown = Array.isArray(raw) ? raw[0] : raw;
+  let url: string | undefined;
+  if (typeof result === "string") url = result;
+  else if (result !== null && typeof result === "object" && typeof (result as { url?: unknown }).url === "function") {
+    url = String((result as { url: () => URL | string }).url());
+  }
+  if (url !== undefined) return url.startsWith("data:") ? dataUrlBytes(url) : fetchImage(url);
+  if (result instanceof Uint8Array) return Buffer.from(result);
+  throw new CLIError(`Replicate returned an output this code does not read (${result === null ? "null" : typeof result})`);
+}
+
+async function generateWithFlux(prompt: string, size: ReplicateSize, output: string, grounding = false): Promise<string> {
   const token = process.env.REPLICATE_API_TOKEN;
   if (!token) {
     throw new CLIError("Missing environment variable: REPLICATE_API_TOKEN");
   }
 
-  const replicate = new Replicate({ auth: token });
+  const replicate = replicateClient(token);
 
-  console.log("🎨 Generating with Flux 1.1 Pro...");
+  console.log(`🎨 Generating with Flux (${CROSS_VENDOR.fluxImage})...`);
 
-  const result = await replicate.run(CROSS_VENDOR.fluxImage as `${string}/${string}`, {
+  const raw = await replicate.run(CROSS_VENDOR.fluxImage as `${string}/${string}`, {
     input: {
       prompt,
       aspect_ratio: size,
       output_format: "png",
       output_quality: 95,
-      prompt_upsampling: false,
+      // Flux 3 researches the prompt on the web by default; off unless --grounding asks, so a run is self-contained.
+      grounding,
     },
   });
 
-  // Replicate SDK may return a FileOutput object with a url() method or toString()
-  let imageData: Buffer;
-  if (result && typeof (result as any).blob === "function") {
-    // FileOutput (Replicate SDK v1+) — has blob() method
-    const blob = await (result as any).blob();
-    imageData = Buffer.from(await blob.arrayBuffer());
-  } else if (result && typeof (result as any).url === "function") {
-    const url = (result as any).url().href ?? (result as any).url();
-    const resp = await fetch(url);
-    imageData = Buffer.from(await resp.arrayBuffer());
-  } else if (result && typeof (result as any).arrayBuffer === "function") {
-    imageData = Buffer.from(await (result as any).arrayBuffer());
-  } else if (typeof result === "string" && result.startsWith("http")) {
-    const resp = await fetch(result);
-    imageData = Buffer.from(await resp.arrayBuffer());
-  } else {
-    imageData = result as Buffer;
-  }
+  const imageData = await replicateOutputBytes(raw);
 
+  // An image is never a few bytes: a response shape this code missed must fail here, never save a broken file.
+  if (!imageData || imageData.length < 1024) throw new CLIError(`Replicate returned no image data (${imageData?.length ?? 0} bytes); the output shape was not recognized`);
   const finalPath = await saveImage(imageData, output);
   console.log(`✅ Image saved to ${finalPath}`);
   return finalPath;
 }
 
-async function generateWithNanoBanana(prompt: string, size: ReplicateSize, output: string): Promise<string> {
-  const token = process.env.REPLICATE_API_TOKEN;
-  if (!token) {
-    throw new CLIError("Missing environment variable: REPLICATE_API_TOKEN");
+/** Dollars a Google image run cost at list price: the image by size, plus thought tokens at the text rate. */
+function googleRunCost(model: Model, size: string, thoughtTokens: number, images: number): string {
+  const usd = imageRunCostUsd(model, size, thoughtTokens, images);
+  return usd === undefined ? "" : ` · about $${usd.toFixed(3)}`;
+}
+
+/**
+ * One image from a Google model (Nano Banana or Nano Banana Pro) through the shared client. Reference images ride as
+ * inputs; with --mask the single reference is the base image and the mask limits the edit to its white pixels. With
+ * --svg the model returns a layered SVG and its flattened preview, saved beside each other.
+ */
+async function generateWithGoogle(args: CLIArgs, prompt: string, output: string, videos: GoogleVideoInput[], apiKey: string): Promise<string> {
+  const spec = IMAGE_MODELS[args.model];
+  const framing = googleFraming(args.model, args);
+  const images: GoogleImageInput[] = [];
+  for (const referenceImage of args.referenceImages ?? []) {
+    const bytes = await readFile(referenceImage);
+    // MIME type from the file's bytes alone; a non-image is refused before upload
+    images.push({ bytes, mimeType: referenceImageMime(bytes, referenceImage), ...(args.mask ? { role: "base_image" as const } : {}) });
   }
+  if (args.mask) {
+    const bytes = await readFile(args.mask);
+    if (referenceImageMime(bytes, args.mask) !== "image/png") throw new CLIError(`--mask must be a PNG: ${args.mask}`);
+    images.push({ bytes, mimeType: "image/png", role: "mask" });
+  }
+  const thinking = spec.thinking.length ? args.thinking ?? spec.defaultThinking : undefined;
+  const notes = [
+    `${args.size} ${framing.aspectRatio ?? "aspect of the continued turn"}`,
+    thinking ? `thinking ${thinking}` : "",
+    args.nativeAlpha ? "transparent ground" : "",
+    images.length ? `${images.length} input image(s)` : "",
+    args.mask ? "mask edit" : "",
+    args.svg ? "layered SVG" : "",
+    args.grounding || args.imageSearch ? "search grounding" : "",
+    args.imageSearch ? "image search" : "",
+    videos.length ? `${videos.length} video input(s)` : "",
+    args.continueId ? "continuing an earlier interaction" : "",
+    args.seed !== undefined ? `seed ${args.seed}` : "",
+  ].filter(Boolean).join(", ");
+  console.log(`🍌 Generating with ${spec.label} (${CROSS_VENDOR[spec.lane]}): ${notes}...`);
 
-  const replicate = new Replicate({ auth: token });
-
-  console.log("🍌 Generating with Nano Banana...");
-
-  const result = await replicate.run(CROSS_VENDOR.nanoBananaImage as `${string}/${string}`, {
-    input: {
+  let result;
+  try {
+    // The videos were uploaded once for the whole run (runVariations), which deletes them when every request has ended.
+    result = await googleImage({
+      model: args.model,
       prompt,
-      aspect_ratio: size,
-      output_format: "png",
-    },
-  });
-
-  // Handle FileOutput from Replicate SDK v1+
-  let imageData: Buffer;
-  if (result && typeof (result as any).blob === "function") {
-    const blob = await (result as any).blob();
-    imageData = Buffer.from(await blob.arrayBuffer());
-  } else if (result && typeof (result as any).url === "function") {
-    const url = (result as any).url().href ?? (result as any).url();
-    const resp = await fetch(url);
-    imageData = Buffer.from(await resp.arrayBuffer());
-  } else if (typeof result === "string" && (result as string).startsWith("http")) {
-    const resp = await fetch(result as string);
-    imageData = Buffer.from(await resp.arrayBuffer());
-  } else {
-    imageData = result as Buffer;
+      images,
+      videos,
+      size: args.size,
+      aspectRatio: framing.aspectRatio,
+      background: framing.background,
+      mimeType: "image/png",
+      thinking,
+      task: args.svg ? "svg_layering" : undefined,
+      grounding: args.grounding || args.imageSearch,
+      imageSearch: args.imageSearch,
+      previousInteractionId: args.continueId,
+      store: args.keep === true,
+      seed: args.seed,
+      apiKey,
+    });
+  } catch (error) {
+    throw new CLIError(error instanceof Error ? error.message : String(error));
   }
-  const finalPath = await saveImage(imageData, output);
+  console.log(`   ${(result.ms / 1000).toFixed(0)} s, ${result.usage.thoughtTokens} thought tokens${googleRunCost(args.model, args.size, result.usage.thoughtTokens, 1)}`);
+  if (args.keep) {
+    if (result.interactionId) console.log(`Interaction: ${result.interactionId}`);
+    else console.warn("⚠️ --keep was set but the vendor returned no interaction id; a later --continue has nothing to continue.");
+  }
+
+  if (args.svg) {
+    const svg = result.images.find((i) => i.mimeType === "image/svg+xml");
+    const preview = result.images.find((i) => i.mimeType !== "image/svg+xml");
+    if (!svg) throw new CLIError(`${spec.label} returned no SVG for --svg`);
+    const svgPath = siblingPath(output, ".svg");
+    await writeFile(svgPath, svg.bytes);
+    console.log(`✅ Layered SVG saved to ${svgPath}`);
+    if (!preview) return svgPath;
+    const previewPath = await saveImage(preview.bytes, output);
+    console.log(`✅ Preview saved to ${previewPath}`);
+    return previewPath;
+  }
+  const finalPath = await saveImage(result.images[0]!.bytes, output);
   console.log(`✅ Image saved to ${finalPath}`);
   return finalPath;
 }
 
-async function generateWithNanoBananaPro(
-  prompt: string,
-  size: GeminiSize,
-  aspectRatio: ReplicateSize,
-  output: string,
-  referenceImages?: string[]
-): Promise<string> {
+/** One image from whichever model the run named; the videos are already uploaded for the run. */
+function generateOne(args: CLIArgs, prompt: string, output: string, videos: GoogleVideoInput[], apiKey: string): Promise<string> {
+  if (IMAGE_MODELS[args.model].provider === "google") return generateWithGoogle(args, prompt, output, videos, apiKey);
+  return generateWithFlux(prompt, args.size as ReplicateSize, output, args.grounding === true);
+}
+
+/** The Google key, for a run on a Google model; empty for a model that needs none. */
+function googleKeyFor(model: ImageModelName): string {
+  if (IMAGE_MODELS[model].provider !== "google") return "";
   const apiKey = process.env.GOOGLE_API_KEY;
-  if (!apiKey) {
-    throw new CLIError("Missing environment variable: GOOGLE_API_KEY");
-  }
-
-  const ai = new GoogleGenAI({ apiKey });
-
-  if (referenceImages && referenceImages.length > 0) {
-    console.log(`🍌✨ Generating with Nano Banana Pro (Gemini 3 Pro) at ${size} ${aspectRatio} with ${referenceImages.length} reference image(s)...`);
-  } else {
-    console.log(`🍌✨ Generating with Nano Banana Pro (Gemini 3 Pro) at ${size} ${aspectRatio}...`);
-  }
-
-  // Prepare content parts
-  const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
-
-  // Add all reference images if provided
-  if (referenceImages && referenceImages.length > 0) {
-    for (const referenceImage of referenceImages) {
-      // Read image file
-      const imageBuffer = await readFile(referenceImage);
-      const imageBase64 = imageBuffer.toString("base64");
-
-      // Detect MIME type from actual file content (magic bytes), not just extension
-      const mimeType = await detectMimeType(referenceImage);
-
-      parts.push({
-        inlineData: {
-          mimeType,
-          data: imageBase64,
-        },
-      });
-    }
-  }
-
-  // Add text prompt
-  parts.push({ text: prompt });
-
-  const response = await ai.models.generateContent({
-    model: CROSS_VENDOR.geminiImage,
-    contents: [{ parts }],
-    config: {
-      responseModalities: ["TEXT", "IMAGE"],
-      imageConfig: {
-        aspectRatio: aspectRatio,
-        imageSize: size,
-      },
-    },
-  });
-
-  // Extract image data from response
-  let imageData: string | undefined;
-
-  if (response.candidates && response.candidates.length > 0) {
-    const parts = response.candidates[0].content.parts;
-    for (const part of parts) {
-      // Check if this part contains inline image data
-      if (part.inlineData && part.inlineData.data) {
-        imageData = part.inlineData.data;
-        break;
-      }
-    }
-  }
-
-  if (!imageData) {
-    throw new CLIError("No image data returned from Gemini API");
-  }
-
-  const imageBuffer = Buffer.from(imageData, "base64");
-  const finalPath = await saveImage(imageBuffer, output);
-  console.log(`✅ Image saved to ${finalPath}`);
-  return finalPath;
+  if (!apiKey) throw new CLIError("Missing environment variable: GOOGLE_API_KEY");
+  return apiKey;
 }
 
 /**
@@ -1104,18 +1645,22 @@ async function generateWithNanoBananaPro(
  * background removal, --add-bg, the DA-name signature, the page-width check and
  * the listing thumbnail. Returns the final path (rembg may rename .jpg to .png).
  */
-async function postProcess(path: string, args: ReturnType<typeof parseArgs>): Promise<string> {
+export async function postProcess(path: string, args: Pick<CLIArgs, "svg" | "removeBg" | "nativeAlpha" | "addBg" | "thumbnail" | "intent" | "signature">): Promise<string> {
+  // An SVG run ends at the files the model returned: the SVG is the provider's markup and is never handed to an
+  // image tool, and its preview is a preview.
+  if (args.svg) return path;
   let out = path;
   // Remove background if requested (use actual output path)
   // May return a renamed path (e.g., .jpg → .png) since rembg returns PNG.
-  if (args.removeBg) {
+  // A run that asked the model for an RGBA image already has its transparent ground; only the matting path cuts.
+  if (args.removeBg && !args.nativeAlpha) {
     out = await removeBackground(out);
   }
 
   // Add background color if requested (standalone mode)
   if (args.addBg && !args.thumbnail) {
     // For standalone --add-bg, modify the image in place
-    const tempPath = out.replace(/\.[^.]+$/, "-temp.png");
+    const tempPath = siblingPath(out, "-temp.png");
     await addBackgroundColor(out, tempPath, args.addBg);
     // Replace original with the one with background
     const { rename } = await import("node:fs/promises");
@@ -1138,7 +1683,7 @@ async function postProcess(path: string, args: ReturnType<typeof parseArgs>): Pr
   // (Intents/Essay.md § Full page width). A trimmed result narrower than landscape shows up as
   // a thin figure with open space beside it, so it fails here and gets regenerated.
   if (pageWidthIntent) {
-    const { stdout } = await execAsync(`identify -format "%w %h" "${out}"`);
+    const stdout = await runImageTool("identify", ["-format", "%w %h", imageArg(out)]);
     const [w = 0, h = 1] = stdout.trim().split(" ").map(Number);
     if (w / h < MIN_PAGE_WIDTH_ASPECT) {
       throw new CLIError(
@@ -1151,7 +1696,7 @@ async function postProcess(path: string, args: ReturnType<typeof parseArgs>): Pr
 
   // Generate thumbnail with background color if requested (blog header mode)
   if (args.thumbnail) {
-    const thumbPath = out.replace(/\.[^.]+$/, "-thumb.png");
+    const thumbPath = siblingPath(out, "-thumb.png");
     // Listing-thumbnail ground: ArtConfig.json "thumbnailGround" (the destination page colour).
     await addBackgroundColor(out, thumbPath, artSetting("thumbnailGround"));
     console.log(`\n📸 Blog header mode: Created both versions`);
@@ -1166,6 +1711,45 @@ async function postProcess(path: string, args: ReturnType<typeof parseArgs>): Pr
 // ============================================================================
 
 /**
+ * --upscale <image> [--size 2K|4K|8K] [--output <path>]: enlarge an existing image on the default model, keeping its
+ * composition and aspect ratio. The model takes the image alone (a prompt is refused by the API), and 8K needs an
+ * input of at least 2K, so a smaller image goes to 2K first.
+ */
+async function runUpscale(input: string | undefined, rest: string[]): Promise<boolean> {
+  if (!input || input.startsWith("--")) throw new CLIError("--upscale takes the image to enlarge");
+  if (!existsSyncFs(input)) throw new CLIError(`--upscale: file not found: ${input}`);
+  let size = "4K";
+  let output = siblingPath(input, "-upscaled.png");
+  for (let i = 0; i < rest.length; i += 2) {
+    const value = rest[i + 1];
+    if (!value) throw new CLIError(`Missing value for flag: ${rest[i]}`);
+    if (rest[i] === "--size") size = value;
+    else if (rest[i] === "--output") output = value;
+    else throw new CLIError(`--upscale takes only --size and --output, got ${rest[i]}. It always runs on ${DEFAULT_IMAGE_MODEL}, the model that upscales.`);
+  }
+  const model = DEFAULT_IMAGE_MODEL;
+  const problems = checkImageRequest(model, { upscale: true });
+  if (!["2K", "4K", "8K"].includes(size)) problems.push(`Invalid size for --upscale: ${size}. Must be: 2K, 4K, 8K`);
+  if (problems.length) throw new CLIError(problems.join("\n"));
+  // The input's bytes are checked before any credential loads: a non-image is refused whatever it is named.
+  const bytes = await readFile(input);
+  const mimeType = referenceImageMime(bytes, input);
+  await loadEnv();
+  const apiKey = process.env.GOOGLE_API_KEY;
+  if (!apiKey) throw new CLIError("Missing environment variable: GOOGLE_API_KEY");
+  console.log(`🍌 Upscaling with ${IMAGE_MODELS[model].label} to ${size}...`);
+  let result;
+  try {
+    result = await googleImage({ model, images: [{ bytes, mimeType }], size, mimeType: "image/png", task: "upscale", apiKey });
+  } catch (error) {
+    throw new CLIError(error instanceof Error ? error.message : String(error));
+  }
+  const finalPath = await saveImage(result.images[0]!.bytes, output);
+  console.log(`✅ Upscaled image saved to ${finalPath}${googleRunCost(model, size, 0, 1)}`);
+  return true;
+}
+
+/**
  * Finishing modes for an image that did not come out of a full Generate.ts run (Essay.md Step 7):
  *   --sign <png>             stamp the DA-name signature in place, exactly as a generation run does
  *   --print-setting <key>    print the install's thumbnailGround (or another string setting) from ArtConfig.json
@@ -1174,6 +1758,7 @@ async function postProcess(path: string, args: ReturnType<typeof parseArgs>): Pr
  */
 async function runFinishingMode(argv: string[]): Promise<boolean> {
   const [mode, value, ...rest] = argv.slice(2);
+  if (mode === "--upscale") return runUpscale(value, rest);
   if (mode !== "--sign" && mode !== "--print-setting") return false;
   if (!value || rest.length) throw new CLIError(`${mode} takes exactly one argument`);
   if (mode === "--sign") {
@@ -1196,9 +1781,15 @@ async function main(): Promise<void> {
     const args = parseArgs(process.argv);
 
     // Enhance prompt for transparency if requested
-    const finalPrompt = args.transparent
+    const finalPrompt = args.transparent && !args.nativeAlpha
       ? enhancePromptForTransparency(args.prompt)
       : args.prompt;
+    if (args.nativeAlpha) {
+      const conflicts = alphaPromptConflicts(finalPrompt);
+      if (conflicts.length) {
+        console.error(`⚠️  This run asks the model for a transparent ground, and the prompt describes a background (${conflicts.map((c) => `"${c}"`).join(", ")}). That leaves fringes on the edges: describe only the subject, or write "isolated on a transparent background".`);
+      }
+    }
 
     const intentPath = args.intentFile
       ? args.intentFile.replace(/^~(?=\/)/, process.env.HOME ?? "~")
@@ -1207,19 +1798,22 @@ async function main(): Promise<void> {
     const result = verify(contract, { slug: args.slug ?? '', cwd: process.cwd(), promptText: finalPrompt });
     if (!result.ok) throw new CLIError(`Intent contract REFUSED:\n${result.failures.map(failure => `  - ${failure}`).join('\n')}`);
     if (args.dryRun) {
-      console.log(`[Generate] DRY RUN: argument/intent validation passed; ${contract ? 'intent contract passed' : 'no intent contract (legacy behavior)'}. No credentials loaded or image API called.`);
+      const framing = googleFraming(args.model, args);
+      console.log(`[Generate] DRY RUN: argument/intent validation passed; ${contract ? 'intent contract passed' : 'no intent contract (legacy behavior)'}. Model ${args.model} (${CROSS_VENDOR[IMAGE_MODELS[args.model].lane]}); transparent ground: ${args.nativeAlpha ? 'native' : args.removeBg ? 'rembg' : 'none'}; aspect ratio sent: ${framing.aspectRatio ?? 'none'}; background sent: ${framing.background ?? 'none'}. No credentials loaded or image API called.`);
       return;
     }
 
     // Only load credentials after every preflight gate has passed.
     await loadEnv();
 
-    if (args.transparent) {
+    if (args.transparent && !args.nativeAlpha) {
       console.log("🔲 Transparent background mode enabled");
-      console.log("💡 Note: Not all models support transparency natively; may require post-processing\n");
+      console.log("💡 Note: this model has no native transparency; the prompt asks for it and --remove-bg cuts it\n");
     }
 
     const n = args.creativeVariations && args.creativeVariations > 1 ? args.creativeVariations : 1;
+    const apiKey = googleKeyFor(args.model);
+    const window = { start: args.videoStart, end: args.videoEnd };
 
     // Single-model multi-image (creative-variations) path
     if (n > 1) {
@@ -1227,32 +1821,13 @@ async function main(): Promise<void> {
       console.log(`💡 Note: CLI mode uses same prompt for all variations (tests model variability)`);
       console.log(`   For true creative diversity, use the creative intent with be-creative skill\n`);
 
-      const basePath = args.output.replace(/\.[^.]+$/, "");
-
-      // Fan out in parallel
-      const promises: Promise<string>[] = [];
-      for (let i = 1; i <= n; i++) {
+      const basePath = siblingPath(args.output, "");
+      // In parallel, with each local video uploaded once for all of them and deleted after the last one ends.
+      const actualPaths = await runVariations(n, args.videoSources ?? [], window, apiKey, (i, videos) => {
         const varOutput = `${basePath}-v${i}.png`;
         console.log(`Variation ${i}/${n}: ${varOutput}`);
-
-        if (args.model === "flux") {
-          promises.push(generateWithFlux(finalPrompt, args.size as ReplicateSize, varOutput));
-        } else if (args.model === "nano-banana") {
-          promises.push(generateWithNanoBanana(finalPrompt, args.size as ReplicateSize, varOutput));
-        } else if (args.model === "nano-banana-pro") {
-          promises.push(
-            generateWithNanoBananaPro(
-              finalPrompt,
-              args.size as GeminiSize,
-              args.aspectRatio!,
-              varOutput,
-              args.referenceImages
-            )
-          );
-        }
-      }
-
-      const actualPaths = await Promise.all(promises);
+        return generateOne(args, finalPrompt, varOutput, videos, apiKey);
+      });
       const finished: string[] = [];
       for (const path of actualPaths) finished.push(await postProcess(path, args));
       console.log(`\n✅ Generated ${n} variations`);
@@ -1261,25 +1836,12 @@ async function main(): Promise<void> {
     }
 
     // Standard single image generation — track actual output path (may differ if format corrected)
-    let actualOutput: string = args.output;
-    if (args.model === "flux") {
-      actualOutput = await generateWithFlux(finalPrompt, args.size as ReplicateSize, args.output);
-    } else if (args.model === "nano-banana") {
-      actualOutput = await generateWithNanoBanana(finalPrompt, args.size as ReplicateSize, args.output);
-    } else if (args.model === "nano-banana-pro") {
-      actualOutput = await generateWithNanoBananaPro(
-        finalPrompt,
-        args.size as GeminiSize,
-        args.aspectRatio!,
-        args.output,
-        args.referenceImages
-      );
-    }
+    const [actualOutput] = await runVariations(1, args.videoSources ?? [], window, apiKey, (_, videos) => generateOne(args, finalPrompt, args.output, videos, apiKey));
 
-    await postProcess(actualOutput, args);
+    await postProcess(actualOutput!, args);
   } catch (error) {
     handleError(error);
   }
 }
 
-main();
+if (import.meta.main) main();

@@ -6,7 +6,7 @@ evals:
     falsifier: "the principal rejects a proposed correction as unsupported, stale, or wrongly scoped"
 metadata:
   short-description: "Refresh TELOS and current/ideal state through an evidence-grounded interview; ratify corrections and configure fresh installs. Use Telos for single edits."
-version: 1.2.4
+version: 1.0.2.11
 description: Refreshes TELOS and current-state claims against observed evidence (Oura, Conduit, git, expenses) and drafts corrections for ratification. USE WHEN /interview, resume interview, context check-in, telos check-in, what's stale, stale data, freshness check, update current state, update my current state, state sync, statusline says interview due, interview due, review TELOS, update ideal state, quarterly context refresh, fresh LifeOS install, configure DA name. NOT FOR single edits (Telos), bulk intake (Migrate), identity-only.
 ---
 
@@ -19,30 +19,36 @@ Interview reads your constitutional files — TELOS, identity, projects, system 
 - Every prompt argues from what is already on file and from observed data: the files are read first, and a claim is checked against evidence or named as unchecked, never replaced by a blank "what's your mission?".
 - Staleness is treated as a priority signal, not a failure: the conversation leads with the sharpest contradiction or the stalest item and asks "still right?".
 - Nothing in a claims file changes without the principal ratifying that specific edit, and every reviewed item leaves its freshness marker bumped, so the 🎤 chip clears only when the agenda is actually done.
-- A fresh install is configured end to end (identity, voice, credentials, first project, work repo) before any check-in runs.
+- A fresh install asks three questions before its first reply (what to call the user, what to call the assistant, what they want done first) and defers the rest of setup as a recorded state the scanner counts as settled; `/interview setup` configures it end to end (identity, voice, credentials, first project, work repo) before any check-in runs.
 
 ## Intent Routing
 
 | Intent | Trigger | File |
 |----------|---------|------|
 | **ContextCheckin** | default `/interview` on a populated system; "context check-in", "telos check-in", "what's stale", "how are we doing on…", "still on…", "review context" | `Intents/ContextCheckin.md` |
-| **Phase0Setup** | fresh install; `LIFEOS_CONFIG.toml` still holds the scaffold names (DA `Aria`, principal `Your Name`); PROJECTS sample-row only; `.env` missing required keys | `Intents/Phase0Setup.md` |
+| **Phase0Setup** | fresh install (first run: three questions, the rest deferred); `/interview setup` (the full six targets); `LIFEOS_CONFIG.toml` still holds the scaffold names (DA `Aria`, principal `Your Name`); PROJECTS sample-row only; `.env` missing required keys | `Intents/Phase0Setup.md` |
 | **TelosCheckin** *(deprecated stub)* | back-compat for explicit "telos checkin" routing | `Intents/TelosCheckin.md` (redirects to ContextCheckin) |
 
 | File | Read when |
 |------|-----------|
-| `ISA.md` | changing how the interview works: the skill's own ISA (evidence-grounded state freshness); `ISA.html` is its rendered page |
+| `ISA.md` | changing how the interview works: the skill's own ISA (evidence-grounded state freshness) |
 | `Setup.md` | first-time setup: the optional PREFERENCES.md key and a read-only proof |
 | `References/ContextCheckinExamples.md` | shaping a ContextCheckin opening or per-entry prompt and wanting a worked run (stale system prompt, all-fresh with an audit finding, a Goals walk with its bump) |
 
 **Routing decision (run before either intent):**
 
 ```bash
-bun ~/.claude/LIFEOS/TOOLS/InterviewScan.ts --json | jq '[.targets[] | select(.phase == 0 and .completeness_score < 80)] | length'
+(
+  set -o pipefail
+  bun "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS/TOOLS/InterviewScan.ts" --json |
+    bun -e 'const { targets } = await Bun.stdin.json(); console.log(targets.filter(t => t.phase === 0 && t.completeness_score < 80).length);'
+)
 ```
 
-- `> 0` → run **Phase0Setup** first, then ContextCheckin.
+- `> 0` on a fresh install (`USER/CONFIG/onboarding.json` absent) → run **Phase0Setup**'s first-run path: its three questions, then the first reply doing the third answer's work. ContextCheckin does not run on the first run; the deferred targets read as settled afterwards, so the next `/interview` routes to ContextCheckin.
+- `> 0` on a set-up install, or `/interview setup` → run **Phase0Setup**'s full setup, which hands to ContextCheckin when its targets are done.
 - `0` → run **ContextCheckin** directly.
+- Nonzero exit → use the scanner error to diagnose the probe before choosing an intent.
 
 ## Data & Config
 
@@ -64,7 +70,8 @@ User customizations live at `<configRoot>/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Inte
 
 - "/interview" on a populated system → routing probe via `InterviewScan.ts`, then ContextCheckin walking the stalest sections first ("G2 is 95 days old — still right?").
 - "what's stale?" → freshness summary from TelosFreshness, prioritized list, no edits unless approved.
-- Fresh install (DA name still the scaffold `Aria`, PROJECTS sample-row only) → Phase0Setup first, then ContextCheckin.
+- Fresh install (DA name still the scaffold `Aria`, no `onboarding.json`) → Phase0Setup's three questions, then the first reply; no ContextCheckin on the first run.
+- "/interview setup" → Phase0Setup's six targets and every other system, then ContextCheckin.
 
 ## Related
 

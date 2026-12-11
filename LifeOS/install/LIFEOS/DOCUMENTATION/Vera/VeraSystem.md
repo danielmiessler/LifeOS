@@ -1,13 +1,13 @@
 ---
-last_updated: 2026-10-21T00:00:00Z
+last_updated: 2026-11-25T19:00:00Z
 last_updated_by: da
 convention: lifeos-freshness-v1
-version: 1.0.8
+version: 1.0.1.1
 ---
 
-# Vera — Versioned Ideal-State Profiles of People
+# Vera — Versioned Ideal-State Profiles of People and Companies
 
-> From *verus*, truth. Vera holds a living, evidence-backed profile for each person in scope (public figures, and people who agreed to be profiled; see § Who may be profiled). The profile is the artifact, and every score is a projection queried from it, including a 1-100 VERA composite. Design of record: `LIFEOS/VERA/ISA.md` (maintainer-side; the ISA does not ship).
+> From *verus*, truth. Vera holds a living, evidence-backed profile for each person in scope (public figures, and people who agreed to be profiled; see § Who may be profiled) and for each company in Cortex that you choose to profile. The profile is the artifact, and every score is a projection queried from it, including a 1-100 VERA composite.
 
 ## Who may be profiled
 
@@ -23,23 +23,25 @@ Every source judgment ("who is this and how much should I weight them") deserves
 
 | Piece | Home | Role |
 |---|---|---|
-| Claim ledgers | `LIFEOS/USER/VERA/people/<slug>/claims.jsonl` | Restricted Data, git-versioned (git IS the version layer; a profile's history is `git log`) |
+| Claim ledgers | `LIFEOS/USER/VERA/people/<slug>/claims.jsonl`, `companies/<slug>/claims.jsonl` | Restricted Data, git-versioned (git IS the version layer; a profile's history is `git log`) |
 | Schema + store | `LIFEOS/VERA/Schema.ts`, `Store.ts` | Typed rows, invariant-gated writes, credential-shape refusal |
 | Scoring | `LIFEOS/VERA/Scoring.ts` | Leaf scores, composites, decay, display calibration — all computed at read time |
 | Profile view | `LIFEOS/VERA/Profile.ts` → `Profile.md` | Deterministic regeneration; analysis section; personal rows never render |
 | Analysis | `LIFEOS/VERA/Assess.ts` → `analysis.json` | One honest model-written paragraph + bullets per profile; explains the ledger, never scores it |
 | Corpus engine | `LIFEOS/VERA/Enrich.ts` | Document corpus → claim rows via one model pass per doc; checkpointed by content hash, idempotent |
 | Output record | `LIFEOS/VERA/Output.ts` → `people/<slug>/output.jsonl`, `channels.json` | Everything a person has published, one row per URL with its date source; counts, timelines and before/after rates computed over distinct works (cross-posts merged); rendered as the profile's Output section. Written by the optional receipts skill, if installed |
-| CLI | `bun LIFEOS/VERA/Vera.ts` | init · add · resolve · score · ask · profile · import-kb · ingest · export-pulse · list · stale (people whose analysis is missing or older than their ledger; exits 1 when any) |
+| CLI | `bun LIFEOS/VERA/Vera.ts` | init · add · resolve · supersede · score · ask · profile · import-kb · ingest · export-pulse · list · stale (people whose analysis is missing or older than their ledger; exits 1 when any) |
 | Pulse board | `/vera` (module `LIFEOS/PULSE/modules/vera.ts`) | Reads only the redacted snapshot; card score + full decomposition behind the click |
 
 ## The claim row
 
-Every row carries: statement, source, source_kind, happened (event date), recorded, axes[], kind, confidence, sensitivity — plus optional value, resolution, resolved, stated_p. Kinds are disjoint:
+Every row names its subject, a Cortex People slug in `person` or a Cortex Companies slug in `company` (exactly one), and carries: statement, source, source_kind, happened (event date), recorded, axes[], kind, confidence, sensitivity — plus optional value, resolution, resolved, stated_p, supersedes. A row that names an earlier row of the same ledger in `supersedes` replaces it: the earlier row stays in the ledger and in git, stops scoring, and the profile names it by id under Superseded without its statement (`vera add --supersedes <id>`, the field in an `ingest` row, or `vera supersede <slug> <new-id> <old-id>` for two rows already on record; a link to a row not in that ledger is refused). Kinds are disjoint:
 
 - **verifiable** — predictions/actions with checkable outcomes; resolve to true/false; only resolved rows feed accuracy leaves (Brier-style when a stated probability exists).
 - **judged** — model assessments of demonstrated craft; `value` is the assessed quality, `confidence` is how strongly the evidence supports it. Judged rows never enter an accuracy leaf.
 - **biographical** — context facts; a modest default value, confidence as weight.
+
+A company ledger is scored on the same axes; its profile has no Analysis or Output section yet, and the CLI's `add`, `resolve`, `score`, `ask` and `profile` take `--company`, `list --companies` lists them, and `import-kb --companies` bootstraps from Companies notes.
 
 `sensitivity: personal` excludes a row from every scoring path and every rendered or exported surface — the evidence store keeps everything, the scoring layer reads only what the queried axis justifies.
 

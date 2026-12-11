@@ -7,7 +7,7 @@
  * priced from models.ts) covers plan + overage, so plan-covered work W = C - B and the estimate
  * is 100 * (W + B) / W.
  *
- * @version 1.0.1
+ * @version 1.0.0.1
  */
 import { chmodSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";

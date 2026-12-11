@@ -13,6 +13,14 @@
 # surface. gitleaks still scans full git history for live secrets separately.
 path:^Releases/
 
+# Four-part LifeOS versions (Major.Minor.Feature.Patch) look like a 10.x.y.z address once the major
+# reaches 10: the VERSION file itself, and a version named as "LifeOS <V>" or "v<V>".
+path:(?:^|/)LIFEOS/VERSION$
+# The Algorithm's own four-part version, the same shape: its LATEST pointer and a version named as "Algorithm <V>".
+path:(?:^|/)LIFEOS/ALGORITHM/LATEST$
+path:(?:^|/)LIFEOS/ALGORITHM/v\d+\.\d+\.\d+\.\d+\.md$
+re:(?:LifeOS v?|Algorithm v?|\bv)\d+\.\d+\.\d+\.\d+
+
 # Lockfiles and vendored assets carry no authored secrets and produce noise.
 path:(?:^|/)bun\.lock$
 path:(?:^|/)package-lock\.json$
@@ -94,3 +102,9 @@ line:github.com/danielmiessler/dictation-pedal.git
 line:github.com/danielmiessler/fabric.git
 re:export const DEFAULT_REPO = "[A-Za-z0-9-]+/LifeOS";
 line:extwis-logo-miessler.png
+# Fabric pattern author credits (approved by the maintainer, 2026-12-11): the maintainer's name as credited author, exact strings only.
+line:Author Daniel Miessler February 24, 2024
+line:- **Author**: Daniel Miessler
+line:Co-created by Daniel Miessler and
+line:# @raycast.author Daniel Miessler
+line:By Daniel Miessler.

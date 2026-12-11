@@ -65,7 +65,7 @@ if _lifeos_free ha; then
   }
 fi
 
-# Helm splash — branded boot card on a new kitty instance (once per KITTY_PID).
-[[ -f ~/.config/kitty/splash.zsh ]] && source ~/.config/kitty/splash.zsh
+# Helm splash — the LifeOS launch card, in every new shell in Ghostty or kitty.
+[[ -f "$LIFEOS_DIR/DOCUMENTATION/Terminal/zsh/splash.zsh" ]] && source "$LIFEOS_DIR/DOCUMENTATION/Terminal/zsh/splash.zsh"
 
 unfunction _lifeos_free

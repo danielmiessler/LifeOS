@@ -25,10 +25,13 @@ import { getUpgrade, listUpgrades, type UpgradeRecord } from "../TOOLS/Upgrades"
 import { actCaller, cover, coverageTable, diagnosedFailures, formatLeaderboard, leaderboard, loadCoverage, type Failure } from "./Coverage";
 import type { ActCuts } from "./ActQuestions";
 import { bucketsOf, cluster, clustersFrom, loadPairs, type Cluster } from "./Cluster";
-import { FIX_TYPES, filedRates, formatRates, formatRecommendations, loadFiled, recheck, recommend, recommendationsPath, withHandFiled, type Recommendation } from "./Recommend";
+import { FIX_TYPES, filedRates, formatRates, formatRecommendations, loadFiled, recheck, recommend, recommendationConsentNeeded, recommendationsPath, withHandFiled, type Recommendation } from "./Recommend";
 import { buildRuleIndex, loadRuleIndex, main as rulesMain, retriever } from "./Rules";
-import { calibrate, checkBrief, draw, formatAgreement, loadTaskLabels, registerActQuestions, taskAgreement, TASKS, writeBrief, BRIEF_PATH } from "./CalibrateAct";
+import { calibrate, calibrateRec, checkBrief, draw, drawRec, formatAgreement, loadTaskLabels, registerActQuestions, taskAgreement, TASKS, writeBrief, BRIEF_PATH, REC_TARGET } from "./CalibrateAct";
+import { targetDir } from "../TOOLS/lib/CalibrateTaste";
+import { isUnconfiguredCaller } from "./Unconfigured";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 
 type Log = (s: string) => void;
 const stderr: Log = (s) => process.stderr.write(`${s}\n`);
@@ -69,7 +72,7 @@ export function m7bSections(dir = v4Dir(), now = new Date(), deps: { failures?: 
   return lines;
 }
 
-export type DailyV4Result = { extract?: unknown; detect?: unknown; diagnose?: unknown; errors: string[] };
+export type DailyV4Result = { extract?: unknown; detect?: unknown; diagnose?: unknown; errors: string[]; skipped?: string[] };
 export type DailyV4Deps = { extract?: typeof extract; detect?: typeof detect; diagnose?: typeof diagnose };
 /** Per-stage cap for the daily pass; a day's typed prompts are in the low hundreds. */
 export const DAILY_V4_LIMIT = 3000;
@@ -82,7 +85,12 @@ export const DAILY_V4_LIMIT = 3000;
 export async function dailyV4(deps: DailyV4Deps = {}, limit = DAILY_V4_LIMIT): Promise<DailyV4Result> {
   const out: DailyV4Result = { errors: [] };
   const run = async (name: "extract" | "detect" | "diagnose", fn: () => Promise<unknown>): Promise<void> => {
-    try { out[name] = await fn(); } catch (e) { out.errors.push(`${name}: ${e instanceof Error ? e.message : String(e)}`); }
+    try { out[name] = await fn(); } catch (e) {
+      const m = `${name}: ${e instanceof Error ? e.message : String(e)}`;
+      // A missing errata-triage row on a fresh install is "not configured", not an error (ISC-75; public issue #2862, @pana-ce).
+      if (isUnconfiguredCaller(e)) (out.skipped ??= []).push(`${m.replace(/INVARIANT VIOLATION:\s*/, "")} (not configured; see Setup/Glance.md)`);
+      else out.errors.push(m);
+    }
   };
   await run("extract", () => (deps.extract ?? extract)({}));
   await run("detect", async () => ({ ...(await (deps.detect ?? detect)({ limit, newFirst: true })), example: undefined }));
@@ -96,6 +104,11 @@ export type ActResult = { rules?: number; cover?: unknown; cluster?: unknown; re
 export async function act(opts: { dir?: string; file?: boolean; top?: number; log?: Log } = {}): Promise<ActResult> {
   const dir = opts.dir ?? v4Dir();
   const log = opts.log ?? stderr;
+  const consentNeeded = recommendationConsentNeeded();
+  if (consentNeeded) {
+    log(consentNeeded);
+    return { recommend: { consentNeeded }, errors: [] };
+  }
   const out: ActResult = { errors: [] };
   const step = async <T>(name: string, fn: () => Promise<T> | T): Promise<T | undefined> => {
     try { return await fn(); } catch (e) { const m = `${name}: ${e instanceof Error ? e.message : String(e)}`; out.errors.push(m); log(`act ${m}`); return undefined; }
@@ -115,7 +128,7 @@ export async function act(opts: { dir?: string; file?: boolean; top?: number; lo
         if (cl) out.cluster = { buckets: cl.buckets, split_buckets: cl.split_buckets, pairs_asked: cl.pairs_asked, errors: cl.errors, clusters: cl.clusters.length };
         if (cl) {
           const rec = await step("recommend", () => recommend({ dir, failures, clusters: cl.clusters, rules: r.byId, cuts, file: opts.file, top: opts.top, log }));
-          if (rec) out.recommend = { eligible: rec.eligible, considered: rec.considered, eligible_by_fix: rec.eligible_by_fix, considered_by_fix: rec.considered_by_fix, written: rec.written, survivors: rec.survivors.length, dropped: rec.dropped.length, filed: rec.filed };
+          if (rec) out.recommend = { eligible: rec.eligible, considered: rec.considered, eligible_by_fix: rec.eligible_by_fix, considered_by_fix: rec.considered_by_fix, written: rec.written, survivors: rec.survivors.length, dropped: rec.dropped.length, filed: rec.filed, consentNeeded: rec.consentNeeded };
         }
       }
     }
@@ -177,7 +190,25 @@ async function calibMain(args: string[]): Promise<number> {
     console.log(JSON.stringify({ ok: r.ok, written: r.written }));
     return r.ok ? 0 : 1;
   }
-  console.error("usage: Act.ts calib draw [--seed N] [--force] | brief [--check] | agreement | calibrate [--dry-run]");
+  if (sub === "draw-rec") {
+    const r = drawRec({ dir, exchanges: loadExchanges(dir), seed: num(rest, "--seed"), force: rest.includes("--force") });
+    console.log(JSON.stringify(r));
+    console.error(`next: bun skills/Calibrate/Tools/Calibrate.ts session --target ${REC_TARGET} --count ${r.files} --open`);
+    return 0;
+  }
+  if (sub === "calibrate-rec") {
+    const tdir = targetDir(REC_TARGET);
+    const cfg = JSON.parse(readFileSync(join(tdir, "target.json"), "utf8")) as { likeAt?: number };
+    const labelsPath = join(tdir, "labels.jsonl");
+    const labels = existsSync(labelsPath) ? readFileSync(labelsPath, "utf8").split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l)) : [];
+    const r = calibrateRec({ dir, labels, likeAt: cfg.likeAt ?? 7, dryRun: rest.includes("--dry-run") });
+    const c = r.calibration;
+    if (c) console.log(`rec_addresses    cut ${c.value.toFixed(2)}  balanced ${(c.balanced * 100).toFixed(1)}%  agreement ${(c.agreement * 100).toFixed(1)}%  n ${c.samples} (principal yes ${c.positives})  unweighted cut ${c.unweighted_cut ?? "n/a"}  model ${c.model ?? "?"}`);
+    for (const p of r.problems) console.error(p);
+    console.log(JSON.stringify({ ok: r.ok, labeled: r.labeled, written: r.written }));
+    return r.ok ? 0 : 1;
+  }
+  console.error("usage: Act.ts calib draw [--seed N] [--force] | brief [--check] | agreement | calibrate [--dry-run] | draw-rec [--seed N] [--force] | calibrate-rec [--dry-run]");
   return 2;
 }
 
@@ -194,6 +225,13 @@ export async function main(argv: string[]): Promise<number> {
   const [cmd, ...args] = argv;
   const dir = v4Dir();
   const dryRun = args.includes("--dry-run");
+  if ((cmd === "recommend" && !dryRun) || cmd === "recheck") {
+    const consentNeeded = recommendationConsentNeeded();
+    if (consentNeeded) {
+      console.log(JSON.stringify({ consentNeeded }));
+      return 0;
+    }
+  }
   if (cmd === "rules") return rulesMain(args);
   if (cmd === "cover") {
     const r = await cover({ dir, limit: num(args, "--limit"), dryRun });

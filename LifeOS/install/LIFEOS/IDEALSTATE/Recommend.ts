@@ -10,7 +10,7 @@
  * `acceptRec`, which runs on the principal's yes; a build recommendation stays a
  * brief until he asks for it to be built.
  *
- * @version 1.6.0
+ * @version 1.0.6.0
  *
  * 1.6.0: every store and ideal-state write holds the shared per-file locks from its read through its
  * write (review round 3). accept takes the store, the row's file and (for a new row) the id registry up

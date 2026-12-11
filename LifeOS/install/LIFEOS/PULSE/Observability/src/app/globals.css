@@ -1,30 +1,33 @@
-/* ── LifeOS Official Font System (Butterick) ──
- * Body sans:     concourse-t3 (replaces Share Tech Mono)
- * Display:       advocate-c14 (replaces Orbitron)
- * Narrow heads:  advocate-n34
- * Tab display:   advocate-c41
- * Caps labels:   heliotrope-caps
- * Serif text:    heliotrope-t3
- * Serif accent:  valkyrie-text
- * Monospace:     triplicate-a-code (replaces JetBrains Mono)
- * Serif body:    equity-text
- * Caps sans:     concourse-c3
+/* ── Pulse type: the Halo pair ──
+ * Words:   Jura        (public/fonts/Jura-0.woff2, variable 300–700)
+ * Numbers: Geist Mono  (public/fonts/GeistMono-0.woff2, variable 300–700)
+ * Both are hosted here; nothing is fetched from outside.
+ *
+ * The family names older pages still ask for (the Butterick set, Oxanium,
+ * Rajdhani, "Pulse UI", "Pulse Display") are re-declared below onto the same
+ * two files, so any straggler draws Jura or Geist Mono until its lane renames
+ * it. New code names only Jura / Geist Mono (Tailwind font-sans / font-mono,
+ * or var(--jura) / var(--mono)). See HALO-GUIDE.md.
  */
+@font-face { font-family: 'Jura'; src: url('/fonts/Jura-0.woff2') format('woff2'); font-weight: 300 700; font-style: normal; font-display: swap; }
+@font-face { font-family: 'Geist Mono'; src: url('/fonts/GeistMono-0.woff2') format('woff2'); font-weight: 300 700; font-style: normal; font-display: swap; }
 
-@font-face { font-family: 'concourse-t3'; src: url('/fonts/concourse_t3_regular-webfont.woff') format('woff'); font-display: swap; }
-@font-face { font-family: 'concourse-t3'; src: url('/fonts/concourse_t3_bold.otf') format('opentype'); font-weight: 700; font-display: swap; }
-@font-face { font-family: 'concourse-c3'; src: url('/fonts/concourse_c3_regular.woff') format('woff'); font-display: swap; }
-@font-face { font-family: 'advocate-c14'; src: url('/fonts/advocate_14_cond_reg.woff2') format('woff2'); font-display: swap; }
-@font-face { font-family: 'advocate-n34'; src: url('/fonts/advocate_34_narr_reg.woff2') format('woff2'); font-display: swap; }
-@font-face { font-family: 'advocate-c41'; src: url('/fonts/advocate_c41_tab_regular-webfont.woff') format('woff'); font-display: swap; }
-@font-face { font-family: 'heliotrope-caps'; src: url('/fonts/heliotrope_3_caps_regular.woff2') format('woff2'); font-display: swap; }
-@font-face { font-family: 'heliotrope-t3'; src: url('/fonts/heliotrope_3_regular.woff2') format('woff2'); font-display: swap; }
-@font-face { font-family: 'valkyrie-text'; src: url('/fonts/valkyrie_a_regular.woff2') format('woff2'); font-weight: normal; font-display: swap; size-adjust: 105%; }
-@font-face { font-family: 'valkyrie-text'; src: url('/fonts/valkyrie_a_bold.woff2') format('woff2'); font-weight: bold; font-display: swap; }
-@font-face { font-family: 'valkyrie-text'; src: url('/fonts/valkyrie_a_italic.woff2') format('woff2'); font-weight: normal; font-style: italic; font-display: swap; }
-@font-face { font-family: 'triplicate-a-code'; src: url('/fonts/triplicate_a_code_regular.woff2') format('woff2'); font-weight: normal; font-display: swap; }
-@font-face { font-family: 'triplicate-a-code'; src: url('/fonts/triplicate_a_code_bold.woff2') format('woff2'); font-weight: bold; font-display: swap; }
-@font-face { font-family: 'equity-text'; src: url('/fonts/equity_text_b_regular-webfont.woff') format('woff'); font-display: swap; size-adjust: 102%; }
+/* Legacy word faces → Jura */
+@font-face { font-family: 'concourse-t3'; src: url('/fonts/Jura-0.woff2') format('woff2'); font-weight: 300 700; font-display: swap; }
+@font-face { font-family: 'concourse-c3'; src: url('/fonts/Jura-0.woff2') format('woff2'); font-weight: 300 700; font-display: swap; }
+@font-face { font-family: 'advocate-c14'; src: url('/fonts/Jura-0.woff2') format('woff2'); font-weight: 300 700; font-display: swap; }
+@font-face { font-family: 'advocate-n34'; src: url('/fonts/Jura-0.woff2') format('woff2'); font-weight: 300 700; font-display: swap; }
+@font-face { font-family: 'advocate-c41'; src: url('/fonts/Jura-0.woff2') format('woff2'); font-weight: 300 700; font-display: swap; }
+@font-face { font-family: 'heliotrope-caps'; src: url('/fonts/Jura-0.woff2') format('woff2'); font-weight: 300 700; font-display: swap; }
+@font-face { font-family: 'heliotrope-t3'; src: url('/fonts/Jura-0.woff2') format('woff2'); font-weight: 300 700; font-display: swap; }
+@font-face { font-family: 'valkyrie-text'; src: url('/fonts/Jura-0.woff2') format('woff2'); font-weight: 300 700; font-display: swap; }
+@font-face { font-family: 'equity-text'; src: url('/fonts/Jura-0.woff2') format('woff2'); font-weight: 300 700; font-display: swap; }
+@font-face { font-family: 'Pulse UI'; src: url('/fonts/Jura-0.woff2') format('woff2'); font-weight: 300 900; font-display: swap; }
+@font-face { font-family: 'Pulse Display'; src: url('/fonts/Jura-0.woff2') format('woff2'); font-weight: 300 900; font-display: swap; }
+@font-face { font-family: 'Oxanium'; src: url('/fonts/Jura-0.woff2') format('woff2'); font-weight: 300 900; font-display: swap; }
+@font-face { font-family: 'Rajdhani'; src: url('/fonts/Jura-0.woff2') format('woff2'); font-weight: 300 900; font-display: swap; }
+/* Legacy number faces → Geist Mono */
+@font-face { font-family: 'triplicate-a-code'; src: url('/fonts/GeistMono-0.woff2') format('woff2'); font-weight: 300 700; font-display: swap; }
 
 @tailwind base;
 @tailwind components;
@@ -32,88 +35,91 @@
 
 @layer base {
   /* ══════════════════════════════════════════════════════════════
-     PULSE DESIGN TOKENS — the one palette (telos-v7 navy canon).
-     Every page and component consumes these; no page defines its own.
-     Raw tokens are hex; the shadcn/Tailwind vars below them are the
-     same colors as HSL triplets so bg-card/border-border/etc. resolve
-     to this palette everywhere. Chrome primitives live in
-     src/components/ui/chrome.tsx (PageShell/PageHeader/Panel/…).
+     PULSE DESIGN TOKENS — themed (ThemeISA HALO-11..14, 2026-11-17).
+     The palette roles (abyss … halo, hand, flare, warn, glow, series-1..8)
+     come from src/app/themes.css, generated from src/lib/themes.ts: ten
+     themes, each dark and light, Halo dark by default. Everything below is
+     DERIVED from those roles, so it follows whichever theme is picked.
+     Each colour has one job:
+       halo  = the instrument and primary text
+       hand  = now / current / the primary action, nothing else
+       flare = alarms and failures, nothing else
+     Chrome primitives: src/components/ui/chrome.tsx. Guide: HALO-GUIDE.md.
      ══════════════════════════════════════════════════════════════ */
-  :root, .dark {
-    --sans: 'concourse-t3', sans-serif;
-    --mono: 'triplicate-a-code', monospace;
-    --font-mono: 'triplicate-a-code', monospace;
-    /* Ground + surfaces — GLASS ERA (2026-08-17 redo).
-       Surfaces are translucent LIGHT, not paint: raw bg-surface-N consumers
-       get translucency over the aurora; the .glass classes below add the
-       full material (blur, edge light, depth shadow). Var names are the
-       stable API — values changed, consumers untouched. */
-    --ground: #050b17;        /* super dark blue night behind the bokeh scene */
-    --surface-1: #0a1528;  /* toolbars, table headers */
-    --surface-2: #0e1d33;   /* the card (smoke glass) */
-    --surface-3: #162c48;   /* hover / elevated */
-    /* Lines */
-    --line-1: #1b304d;      /* subtle hairline */
-    --line-2: #294567;      /* card border */
-    --line-3: #4b91d2;      /* hover border */
-    /* The floating sheet — the one big glass window the app lives in */
-    --sheet-bg: rgba(7,17,33,0.96);
-    --sheet-blur: 12px;
-    /* Ink */
-    --ink-1: #eff7ff;         /* primary text */
-    --ink-2: #b0c4dd;         /* muted text */
-    --ink-3: #829dbb;         /* faint labels */
-    /* Accent */
-    --accent-blue: #258bff;
-    --accent-soft: #80ccff;
-    /* Glass material knobs (single source for .glass + chrome kit) */
-    --glass-blur: 8px;
-    --glass-edge: rgba(113,185,255,0.12);
-    --glass-edge-hover: rgba(113,185,255,0.25);
-    --glass-shadow: 0 8px 24px rgba(0,5,15,0.18);
-    /* The warm note — the human counterweight in an otherwise cool field */
-    --ember: #E0A458;
-    /* Status */
-    --ok: #4ADE80;
-    --warn: #FBBF24;
-    --err: #F87171;
-    /* Life dimensions (canonical; telos theme variants may override locally) */
-    --health: #34D399;
-    --money: #E0A458;
-    --freedom: #7DD3FC;
-    --creative: #F87B7B;
-    --relationships: #B794F4;
-    --rhythms: #2DD4BF;
-    /* Legacy alias kept while stragglers migrate (was the neon set) */
-    --neon-blue: #3B82F6;
+  :root {
+    --jura: 'Jura', 'Segoe UI', system-ui, sans-serif;
+    --mono: 'Geist Mono', ui-monospace, 'SF Mono', monospace;
+    --font-mono: var(--mono);
+    --sans: var(--jura);
+    --pulse-display: var(--jura);
 
-    /* shadcn vars — harmonized HSL triplets (opaque fallbacks for direct
-       bg-card/bg-popover stragglers; the Card component itself is .glass) */
-    --background: 220.0 64.3% 5.5%;         /* --ground */
-    --foreground: 210.0 100.0% 96.9%;       /* --ink-1 */
-    --card: 215.7 56.9% 12.7%;
-    --card-foreground: 210.0 100.0% 96.9%;
-    --popover: 213.6 53.2% 18.4%;
-    --popover-foreground: 210.0 100.0% 96.9%;
-    --primary: 211.9 100.0% 57.3%;           /* #3B82F6 */
-    --primary-foreground: 210.0 100.0% 96.9%;
-    --secondary: 218.0 60.0% 9.8%;
-    --secondary-foreground: 210.0 100.0% 96.9%;
-    --muted: 218.0 60.0% 9.8%;
-    --muted-foreground: 213.3 39.8% 77.8%;  /* --ink-2 */
-    --accent: 213.6 53.2% 18.4%;
-    --accent-foreground: 210.0 100.0% 96.9%;
-    --destructive: 0 86% 71%;         /* #F87171 */
-    --destructive-foreground: 228 58% 4%;
-    --border: 212.9 43.1% 28.2%;
-    --input: 212.9 43.1% 28.2%;
-    --ring: 211.9 100.0% 57.3%;
-    --radius: 1rem;
-    --chart-1: 217 91% 60%;
-    --chart-2: 160 64% 52%;
-    --chart-3: 35 69% 61%;
-    --chart-4: 262 78% 77%;
-    --chart-5: 0 91% 73%;
+    /* Mode-level light: dark rooms are lit from within, light rooms from above. */
+    --rim: color-mix(in srgb, var(--glow) 26%, transparent);   /* the lit top edge of glass */
+    --shadow-ink: #000000;
+    --vignette: color-mix(in srgb, #000000 70%, transparent);
+    --room-field-strength: 0.55;
+    --glass-veil: color-mix(in srgb, var(--glow) 3%, transparent);
+    --header-bg: color-mix(in srgb, var(--abyss) 95%, transparent);
+    --raised-bg: color-mix(in srgb, var(--abyss) 97%, transparent);
+
+    --ground: var(--midnight);
+    --surface-1: color-mix(in srgb, var(--abyss) 62%, transparent);  /* sunken: table heads, toolbars, inputs */
+    /* The crystal: see-through, so the room shows behind every panel (HALO-35), with crisp edges and no veil (HALO-15). */
+    --surface-2: color-mix(in srgb, color-mix(in srgb, var(--navy) 42%, var(--abyss)) 55%, transparent);
+    --surface-3: color-mix(in srgb, var(--lapis) 38%, transparent);  /* hover / raised */
+
+    --line-1: color-mix(in srgb, var(--ash) 16%, transparent);   /* hairline */
+    --line-2: color-mix(in srgb, var(--ash) 26%, transparent);   /* rule, glass rim */
+    --line-3: color-mix(in srgb, var(--halo) 55%, transparent);  /* hover rim */
+
+    --sheet-bg: transparent;
+    --sheet-blur: 0px;
+
+    --ink-1: var(--halo);    /* primary text */
+    --ink-2: var(--ash);     /* muted text */
+    --ink-3: var(--pewter);  /* faint labels (dimmest text allowed) */
+
+    --accent-blue: var(--halo);
+    --accent-soft: var(--ash);
+
+    --glass-edge: var(--rim);
+    --glass-edge-hover: color-mix(in srgb, var(--halo) 30%, transparent);
+    --glass-shadow: 0 1px 0 color-mix(in srgb, var(--shadow-ink) 60%, transparent), 0 14px 32px -22px color-mix(in srgb, var(--shadow-ink) 90%, transparent);
+    /* A graph's own field (HALO-16): Cortex, the knowledge graph, Atlas and the risk map draw on this, never on the room. */
+    --field: color-mix(in srgb, var(--abyss) 70%, var(--midnight));
+
+    --ember: var(--halo);
+
+    /* Status: bone for ok, warn (the theme's lighter alarm) for warnings, flare for errors. */
+    --ok: var(--bone);
+    --err: var(--flare);
+
+    /* Life dimensions: steps on the theme's text ladder. */
+    --health: var(--halo);
+    --money: var(--bone);
+    --freedom: color-mix(in srgb, var(--bone) 50%, var(--ash));
+    --creative: var(--ash);
+    --relationships: color-mix(in srgb, var(--ash) 50%, var(--pewter));
+    --rhythms: var(--pewter);
+
+    --neon-blue: var(--halo);
+    --radius: 0.5rem;
+  }
+  html[data-mode="light"] {
+    --rim: color-mix(in srgb, #FFFFFF 92%, transparent);
+    --shadow-ink: color-mix(in srgb, var(--slate) 70%, var(--halo));
+    --vignette: transparent;
+    --room-field-strength: 0.4;
+    --glass-veil: transparent;
+    --header-bg: color-mix(in srgb, var(--abyss) 94%, transparent);
+    --raised-bg: color-mix(in srgb, var(--abyss) 98%, transparent);
+    --surface-1: color-mix(in srgb, var(--navy) 70%, transparent);
+    --surface-2: color-mix(in srgb, var(--abyss) 62%, transparent);
+    --surface-3: color-mix(in srgb, var(--lapis) 50%, transparent);
+    --line-1: color-mix(in srgb, var(--ash) 18%, transparent);
+    --line-2: color-mix(in srgb, var(--ash) 30%, transparent);
+    --glass-shadow: 0 1px 2px color-mix(in srgb, var(--shadow-ink) 14%, transparent), 0 10px 24px -16px color-mix(in srgb, var(--shadow-ink) 30%, transparent);
+    --field: var(--abyss);
   }
 }
 
@@ -124,65 +130,106 @@
   html, body {
     overflow-x: hidden; /* Prevent horizontal scroll on mobile */
   }
-  /* The ground lives on html ONLY. body stays transparent so the aurora
-     pseudo-layers (negative z-index) paint between ground and content —
-     an opaque body background would sit above them in paint order. */
+  /* The ground lives on html ONLY. body stays transparent so the room layers
+     (fixed pseudo-elements at negative z-index) paint between ground and
+     content. */
   html {
-    background: var(--ground);
+    background: var(--abyss);
+    color-scheme: dark;
+    --ht-horizon: min(88vh, calc(100vh - 128px));
   }
+  html[data-mode="light"] { color-scheme: light; }
   body {
     @apply text-foreground;
     background: transparent;
-    font-family: 'concourse-t3', 'Concourse T3', system-ui, sans-serif;
-    font-size: 17px;
+    font-family: var(--jura);
+    font-size: 16px;
+    font-weight: 500;
     line-height: 1.55;
+    letter-spacing: 0.01em;
     font-feature-settings: "rlig" 1, "calt" 1;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: geometricPrecision;
     text-shadow: none;
   }
 
-  /* HERO: blue drafting grid behind the instrument panels. */
+  /* THE ROOM (HALO-10, HALO-25): a deep ground and a vignette in CSS, and over
+     them one canvas that draws Tranquility: the Moon's horizon and surface under
+     Earth as it stands right now (components/theme/RoomField.tsx). Crisp on
+     purpose (HALO-15): no soft light bands, pools or columns. Every colour is a
+     theme role, so each theme gets its own room. */
   body::before {
     content: ""; position: fixed; inset: 0; z-index: -2; pointer-events: none;
-    background: radial-gradient(ellipse at 15% 0%, rgba(20,101,207,.16), transparent 55%),
-      linear-gradient(rgba(92,167,241,.035) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(92,167,241,.035) 1px, transparent 1px);
-    background-size: auto, 48px 48px, 48px 48px;
+    background:
+      radial-gradient(ellipse 120% 95% at 50% 46%, transparent 55%, var(--vignette) 100%),
+      linear-gradient(180deg, var(--midnight) 0%, color-mix(in srgb, var(--midnight) 50%, var(--abyss)) var(--ht-horizon), var(--abyss) 100%);
+    background-color: var(--abyss);
   }
-  body::after { content: none; }
+  /* THE BACKDROP is the room-field canvas; its rules follow this layer. */
   html::before { content: none; }
 
+  /* Headings: Jura. No caps, no lowercase tricks; size and weight do the work. */
   h1 {
-    font-family: 'advocate-n34', 'concourse-t3', sans-serif;
-    font-size: 2.65rem;
-    font-weight: 400;
-    letter-spacing: -0.015em;
-    color: var(--ink-1);
+    font-family: var(--jura);
+    font-size: 2rem;
+    line-height: 1.15;
+    font-weight: 300;
+    letter-spacing: 0.005em;
+    color: var(--halo);
     text-shadow: none;
   }
   h2 {
-    font-family: 'advocate-n34', sans-serif;
-    font-size: 1.6rem;
-    font-weight: 400;
-    letter-spacing: 0.08em;
-    text-transform: lowercase;
+    font-family: var(--jura);
+    font-size: 1.25rem;
+    line-height: 1.3;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    color: var(--halo);
   }
   h3 {
-    font-family: 'heliotrope-caps', sans-serif;
-    font-size: 1.3rem;
-    font-weight: 400;
-    letter-spacing: 0.06em;
-    text-transform: lowercase;
+    font-family: var(--jura);
+    font-size: 1.0625rem;
+    line-height: 1.35;
+    font-weight: 700;
+    letter-spacing: 0.01em;
   }
   h4, h5, h6 {
-    font-family: 'advocate-c14', sans-serif;
-    font-size: 1.15rem;
-    font-weight: 200;
-    letter-spacing: 0.05em;
-    text-transform: lowercase;
+    font-family: var(--jura);
+    font-size: 0.9375rem;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+  }
+  code, kbd, samp, pre {
+    font-family: var(--mono);
+  }
+  a:focus-visible, button:focus-visible, [role="button"]:focus-visible, [tabindex]:focus-visible {
+    outline: 1.5px solid var(--hand);
+    outline-offset: 2px;
+  }
+  ::selection {
+    background: color-mix(in srgb, var(--halo) 22%, transparent);
+    color: var(--halo);
   }
 }
 
-/* Custom scrollbar - thin & dark */
+/* THE BACKDROP: the room-field canvas (fixed, z-index -1), mounted after first paint by
+   components/theme/RoomField.tsx. It is quiet behind the instrument: --room-field-strength is how
+   much of it shows. The command palette's "Show the background" opens /background, which sets
+   data-room-page and shows the scene at full strength; that page's "See it alone" sets
+   data-room-reveal, which fades the instrument out too. Outside the Tailwind layers on purpose: a class
+   rule inside one is dropped from the build when no markup names the class, and the canvas is
+   made in script. */
+.room-field { opacity: 0; transition: opacity 900ms ease-out; }
+.room-field[data-on] { opacity: var(--room-field-strength); }
+html[data-room-reveal] body > :not(.room-field) { transition: opacity 600ms ease; }
+html[data-room-reveal="on"] body > :not(.room-field) { opacity: 0; pointer-events: none; }
+html[data-room-reveal="on"] .room-field[data-on],
+html[data-room-page] .room-field[data-on] { opacity: 1; }
+@media (prefers-reduced-motion: reduce) {
+  .room-field, html[data-room-reveal] body > :not(.room-field) { transition: none; }
+}
+
+/* Custom scrollbar - thin, in the instrument's light */
 ::-webkit-scrollbar {
   width: 4px;
   height: 4px;
@@ -193,12 +240,12 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: hsl(var(--muted-foreground) / 0.2);
+  background: color-mix(in srgb, var(--ash) 22%, transparent);
   border-radius: 2px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: hsl(var(--muted-foreground) / 0.4);
+  background: color-mix(in srgb, var(--ash) 42%, transparent);
 }
 
 /* Kanban — make horizontal scroll obvious so users see there's more */
@@ -207,143 +254,199 @@
   height: 10px;
 }
 .kanban-scroll::-webkit-scrollbar-track {
-  background: hsl(var(--muted-foreground) / 0.06);
+  background: color-mix(in srgb, var(--ash) 6%, transparent);
   border-radius: 6px;
 }
 .kanban-scroll::-webkit-scrollbar-thumb {
-  background: hsl(var(--muted-foreground) / 0.5);
+  background: color-mix(in srgb, var(--ash) 40%, transparent);
   border-radius: 6px;
   border: 2px solid transparent;
   background-clip: content-box;
 }
 .kanban-scroll::-webkit-scrollbar-thumb:hover {
-  background: hsl(var(--muted-foreground) / 0.8);
+  background: color-mix(in srgb, var(--ash) 65%, transparent);
   background-clip: content-box;
 }
 .kanban-scroll {
   scrollbar-width: auto;
-  scrollbar-color: hsl(var(--muted-foreground) / 0.5) transparent;
+  scrollbar-color: color-mix(in srgb, var(--ash) 40%, transparent) transparent;
 }
 
 /* ══════════════════════════════════════════════════════════════
-   GLASS MATERIAL — the one card treatment. Three tiers:
-   .glass         → the standard panel (chrome Panel, shadcn Card)
-   .glass-raised  → elevated surfaces (popovers, palette, modals)
+   GLASS — smoked, thin planes projected off the table, with a lit top
+   edge. It is for where a surface is truly needed (popovers, a panel that
+   must hold a dense table). The default section is NOT glass: it is a
+   hairline on the room (.halo-section).
+   .glass         → the crystal (Card, Panel variant="crystal")
+   .glass-raised  → popovers, palette, modals (denser, for legibility)
    .glass-sunken  → recessed wells (table heads, toolbars, inputs)
-   Consumed by chrome.tsx; pages never hand-roll their own material.
    ══════════════════════════════════════════════════════════════ */
+
+/* No backdrop blur on panels (HALO-15): a blurred grid behind a panel reads as
+   haze, so the crystal is near-opaque and sharp instead. Only floating layers
+   (popovers, the header) blur what passes under them, lightly and unsaturated. */
 .glass,
 .glass-raised,
 .glass-sunken {
-  background:
-    linear-gradient(160deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.02) 40%, transparent 72%),
-    var(--surface-2);
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.5);
-  backdrop-filter: blur(var(--glass-blur)) saturate(1.5);
-  border: 1px solid var(--line-2);
+  background: linear-gradient(180deg, var(--glass-veil) 0%, transparent 24%), var(--surface-2);
+  border: 1px solid var(--line-1);
+  border-top-color: var(--rim);
   box-shadow: inset 0 1px 0 var(--glass-edge), var(--glass-shadow);
 }
-
-/* The floating sheet — the ONE big frosted window the whole page lives in
-   (exemplar register: a glass object floating in a luminous room). */
-.glass-sheet {
-  background: var(--sheet-bg);
-  border: 1px solid var(--line-1);
-  box-shadow: var(--glass-shadow);
-}
-.pulse-page { counter-reset: pulse-section; }
-.pulse-section-header::before {
-  counter-increment: pulse-section;
-  content: counter(pulse-section, decimal-leading-zero);
-  font-family: 'triplicate-a-code', monospace;
-  font-size: 11px; font-variant-numeric: tabular-nums;
-  color: var(--accent-soft); border: 1px solid var(--line-2);
-  padding: 3px 6px; margin-right: 4px; border-radius: 3px;
-}
-.pulse-stat-value {
-  font-family: 'concourse-t3', sans-serif;
-  font-variant-numeric: tabular-nums; font-feature-settings: "tnum";
-  letter-spacing: -.04em; font-size: 36px; font-weight: 700;
-}
-.pulse-page-header { border-bottom: 1px solid var(--line-1); padding-bottom: 20px; }
-
-/* Silver KPI glass — the bright gradient strip tier from the exemplar. */
-.glass-silver {
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.30), rgba(255, 255, 255, 0.10) 55%, rgba(255, 255, 255, 0.06));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.6);
-  backdrop-filter: blur(var(--glass-blur)) saturate(1.6);
-  border: 1px solid rgba(255, 255, 255, 0.28);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), var(--glass-shadow);
-}
 .glass-raised {
-  background:
-    linear-gradient(160deg, rgba(255, 255, 255, 0.06), rgba(255, 255, 255, 0.012) 40%, transparent 75%),
-    var(--surface-3);
+  background: linear-gradient(180deg, var(--glass-veil) 0%, transparent 30%), var(--raised-bg);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  border: 1px solid var(--line-2);
+  border-top-color: var(--rim);
   box-shadow: inset 0 1px 0 var(--glass-edge-hover),
-    0 24px 64px rgba(2, 5, 16, 0.55), 0 64px 160px -48px rgba(2, 5, 16, 0.7);
+    0 30px 80px color-mix(in srgb, var(--shadow-ink) 60%, transparent);
 }
 .glass-sunken {
   background: var(--surface-1);
-  box-shadow: inset 0 1px 2px rgba(2, 5, 16, 0.35);
+  border-color: var(--line-1);
+  box-shadow: inset 0 1px 6px color-mix(in srgb, var(--shadow-ink) 30%, transparent);
 }
 
-/* Hover physics for interactive glass: lift + edge-light brighten. */
+/* Halo section: light and hairlines, not boxes. A rule of light that fades
+   out along its length, with one lit tick at its start. */
+.halo-section {
+  position: relative;
+  border-top: 1px solid transparent;
+  border-image: linear-gradient(90deg, color-mix(in srgb, var(--glow) 34%, transparent) 0%, color-mix(in srgb, var(--glow) 12%, transparent) 55%, transparent 100%) 1;
+  padding-top: 14px;
+}
+.halo-section::before {
+  content: "";
+  position: absolute;
+  left: 0; top: -1px;
+  width: 2px; height: 9px;
+  background: var(--halo);
+  opacity: 0.85;
+}
+
+/* The page sheet: retired. PageShell keeps the class; it draws nothing. */
+.glass-sheet {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+.pulse-page { counter-reset: pulse-section; }
+/* Section index: visual ordering only, mono pewter, no box. */
+.pulse-section-header::before {
+  counter-increment: pulse-section;
+  content: counter(pulse-section, decimal-leading-zero);
+  font-family: var(--mono);
+  font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums;
+  color: var(--pewter);
+  margin-right: 6px;
+}
+.pulse-stat-value {
+  font-family: var(--jura);
+  font-variant-numeric: tabular-nums; font-feature-settings: "tnum";
+  letter-spacing: -0.01em; font-size: 36px; font-weight: 300;
+  color: var(--halo);
+}
+.pulse-page-header {
+  border-bottom: 1px solid transparent;
+  border-image: linear-gradient(90deg, color-mix(in srgb, var(--glow) 26%, transparent), color-mix(in srgb, var(--glow) 8%, transparent) 60%, transparent) 1;
+  padding-bottom: 18px;
+}
+
+/* Formerly the bright KPI strip; the crystal at its brightest. */
+.glass-silver {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--halo) 6%, transparent) 0%, transparent 30%), var(--surface-3);
+  border: 1px solid var(--line-2);
+  border-top-color: var(--glass-edge-hover);
+  box-shadow: inset 0 1px 0 var(--glass-edge-hover), var(--glass-shadow);
+}
+
+/* Hover physics: the rim lights, nothing lifts. */
 .glass-hover {
-  transition: background-color 200ms ease-out, border-color 200ms ease-out,
-    box-shadow 250ms ease-out, transform 250ms cubic-bezier(0.16, 1, 0.3, 1);
+  transition: background-color 200ms ease-out, border-color 200ms ease-out, box-shadow 250ms ease-out;
 }
 .glass-hover:hover {
-  background:
-    linear-gradient(160deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.015) 40%, transparent 75%),
-    var(--surface-3);
-  border-color: var(--line-3);
+  background: linear-gradient(180deg, var(--glass-veil) 0%, transparent 40%), var(--surface-3);
+  border-color: var(--line-2);
+  border-top-color: var(--line-3);
   box-shadow: inset 0 1px 0 var(--glass-edge-hover), var(--glass-shadow);
-  transform: translateY(-1px);
+}
+.halo-section.glass-hover:hover {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--glow) 4%, transparent), transparent 70%);
+  border-image: linear-gradient(90deg, var(--line-3) 0%, color-mix(in srgb, var(--glow) 20%, transparent) 60%, transparent 100%) 1;
+  box-shadow: none;
+}
+
+/* The app header: the same smoked glass, with the table's hairline along its foot. */
+.pulse-app-header {
+  background: var(--header-bg);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  border-bottom: 1px solid transparent;
+  border-image: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--glow) 30%, transparent) 50%, transparent 100%) 1;
+  box-shadow: 0 12px 24px -20px color-mix(in srgb, var(--shadow-ink) 50%, transparent);
 }
 
 /* Page-enter: one orchestrated rise per navigation, applied by PageShell. */
-.page-enter {
-  animation: page-rise 480ms cubic-bezier(0.16, 1, 0.3, 1) both;
-}
-@keyframes page-rise {
-  from { opacity: 0; transform: translateY(10px); }
-  to   { opacity: 1; transform: translateY(0); }
-}
-@media(prefers-reduced-motion:reduce) { .page-enter { animation: none; } }
+/* No page-load entrance. A tab that is not painting never advances an animation, so the screenshot renderer sees its
+   first frame: a page that started at opacity 0 was blank (ISC-824), and one that started 10 px low overflowed <main>
+   by 10 px and drew a second scrollbar. A fade from a readable opacity would still dim every capture. PageShell keeps
+   the class as a hook; it draws nothing. */
+.page-enter { animation: none; }
 
-/* Soft technical glow for mono data values (StatTile and friends). */
+/* Cortex live deck: a new reading fades in (used through motion-safe: only). A fade, not a slide: a tab that is not
+   painting keeps the first frame, and a moved first frame adds scroll overflow there (ISC-824). */
+@keyframes cortexIn {
+  from { opacity: 0.6; }
+  to   { opacity: 1; }
+}
+
+/* Halo's one ambient motion (the flow) and the critical-only alarm pulse. */
+@keyframes halo-flow { to { stroke-dashoffset: -16; } }
+@keyframes halo-alarm { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+.halo-flow { fill: none; stroke: var(--hand); stroke-width: 3; stroke-dasharray: 2 6; animation: halo-flow 1.6s linear infinite; }
+.halo-alarm { animation: halo-alarm 3.6s ease-in-out infinite; }
+/* On a light ground a half-faded alarm drops below readable contrast, so it dims less. */
+@keyframes halo-alarm-light { 0%, 100% { opacity: 1; } 50% { opacity: 0.72; } }
+/* The Agents crown core breathes while anything works (ISC-916); still for reduced motion. */
+@keyframes crown-breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.68; } }
+.crown-breathe { animation: crown-breathe 4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .crown-breathe { animation: none; } }
+html[data-mode="light"] .halo-alarm { animation-name: halo-alarm-light; }
+
+/* Mono data values: no glow in Halo. */
 .data-glow {
   text-shadow: none;
 }
 
-/* Mono text */
+/* Mono text: numbers, times, counts, codes */
 .mono {
-  font-family: 'triplicate-a-code', monospace;
+  font-family: var(--mono);
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum", "zero";
 }
 
-/* Small uppercase metric label (legacy consumer; prefer PanelHeader/StatTile) */
+/* Field label (legacy consumer; prefer PanelHeader/StatTile). No caps eyebrows. */
 .metric-label {
-  font-size: 0.85rem;
-  font-weight: 500;
-  text-transform: uppercase;
-  letter-spacing: 0.1em;
+  font-family: var(--jura);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
   color: var(--ink-3);
 }
 
-/* Progress bar */
+/* Progress: a lead track with a halo value, hairline thin */
 .progress-bar {
   height: 3px;
-  background: var(--line-1);
-  border-radius: 2px;
+  background: var(--lead);
+  border-radius: 1px;
   overflow: hidden;
 }
 
 .progress-bar-fill {
   height: 100%;
-  border-radius: 2px;
+  border-radius: 1px;
+  background: var(--halo);
   transition: width 0.3s ease-out;
 }
 
@@ -351,13 +454,13 @@
 .skeleton {
   background: linear-gradient(
     90deg,
-    var(--surface-2) 0%,
-    var(--surface-3) 50%,
-    var(--surface-2) 100%
+    color-mix(in srgb, var(--navy) 35%, transparent) 0%,
+    color-mix(in srgb, var(--lapis) 35%, transparent) 50%,
+    color-mix(in srgb, var(--navy) 35%, transparent) 100%
   );
   background-size: 200% 100%;
   animation: skeleton-shimmer 1.5s ease-in-out infinite;
-  border-radius: 4px;
+  border-radius: 2px;
 }
 
 @keyframes skeleton-shimmer {
@@ -388,41 +491,51 @@
 /* Motion ships for everyone — no reduced-motion gate (standing LifeOS rule).
    All animation is CSS time-based, therefore frame-rate independent. */
 
-/* ── Observer Mode ─────────────────────────────────────────────────────────
-   The pre-paint script in layout.tsx + ObserverModeContext put
-   `observer-active` and `data-observer-scope` (full | fine | open) on <html>.
-   Route classification lives in src/lib/observer.ts — the one map. */
+/* ── Observer Mode (Pulse ISA F73) ─────────────────────────────────────────
+   Observer mode works on the data: while it is on, the daemon projects every answer and apiFetch fills what it withheld
+   with example data, so nothing is blurred and `data-sensitive` is inert (ISC-1450). The pre-paint script in layout.tsx
+   and ObserverModeContext set three classes on <html> (src/lib/observer.ts names them): observer-active (the switch),
+   observer-confirmed (answers carry X-Pulse-Observer: projected) and observer-cover. The cover hides the main pane
+   opaque, never blurred, while the switch is on and projection is unconfirmed (ISC-1452) or a flip reloads the page
+   (ISC-1442). Header and nav stay usable. */
 
-[data-sensitive] {
-  transition: filter 0.3s ease;
+html.observer-cover main > * {
+  visibility: hidden !important;
 }
 
-/* Element-level blur on mixed ("fine") pages. 7px makes body text unreadable;
-   4px did not. */
-html.observer-active [data-sensitive] {
-  filter: blur(7px) saturate(0.3);
-  user-select: none;
-  pointer-events: none;
-  position: relative;
-}
-
-/* Hero-scale text needs more. */
-html.observer-active [data-sensitive="strong"] {
-  filter: blur(14px) saturate(0.3);
-}
-
-html.observer-active [data-sensitive]::after {
-  content: "";
+html.observer-cover main::after {
+  content: "Observer mode \00B7  hiding private data";
   position: absolute;
   inset: 0;
-  background: rgba(30, 41, 59, 0.15);
-  border-radius: inherit;
-  pointer-events: none;
+  z-index: 45;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 30vh;
+  background: var(--abyss);
+  color: var(--pewter);
+  font-size: 13px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  pointer-events: auto;
 }
 
-/* Wholly-personal pages: blur the entire content pane. Header/nav stay usable. */
-html.observer-active[data-observer-scope="full"] main {
-  filter: blur(16px) saturate(0.25);
-  user-select: none;
-  pointer-events: none;
+/* ── The calm-sample scope (Pulse ISA F67, ISC-1324, ISC-1325) ──
+ * Sample data never wears alarm styling: inside a container that draws shipped sample content ([data-sampled], set by
+ * SampleMark, SampleChip and sampledScope()), the alarm and warning roles draw in calm accent tones, so an invented
+ * "critical" or "failing" row reads as a healthy example of what the page will hold. Every page colours alarms through
+ * these roles (text-flare, var(--warn), var(--err), the tone helpers' var() outputs, hsl(var(--destructive))), so one
+ * rule calms them all. Flare and warn stay apart (indigo and teal), keeping a sample's variety. A source the reader has
+ * set up never carries the attribute, so real alarms draw exactly as before (ISC-1331). The red and orange series slots
+ * are calmed too, so a sampled chart never shows a red bar. --err is re-pointed as well because it is resolved at :root.
+ * tests/sample-calm-scope.test.ts resolves these against every theme and fails on an alarm hue.
+ */
+[data-sampled]:not([data-sampled="false"]) {
+  --flare: color-mix(in srgb, var(--series-5) 50%, var(--series-2));
+  --warn: var(--series-6);
+  --err: color-mix(in srgb, var(--series-5) 50%, var(--series-2));
+  --bad: color-mix(in srgb, var(--series-5) 50%, var(--series-2));
+  --series-7: color-mix(in srgb, var(--series-2) 65%, var(--series-6));
+  --series-8: color-mix(in srgb, var(--series-6) 55%, var(--series-3));
+  --destructive: var(--chart-2);
 }

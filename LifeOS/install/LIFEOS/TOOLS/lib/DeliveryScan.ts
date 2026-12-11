@@ -21,7 +21,7 @@
  *
  * This module emits nothing: it returns what happened and the caller raises the one Vigil event.
  *
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 import { lstatSync as realLstat, readFileSync, readdirSync as realReaddir, realpathSync, statSync as realStat, type Stats } from "node:fs";
 import { homedir } from "node:os";
@@ -42,7 +42,7 @@ export const SCAN_MAX_ENTRIES = 20_000;
  * running out of that bound is not a fault. "full" is the reconciler's: every root, depth 8, 500,000 entries, overflow is a fault
  * the caller reports once.
  *
- * Full mode walks only the hand-off roots (HANDOFF_WALK_CHANNELS: Downloads and Desktop), each with its own entry budget, so one root can
+ * Full mode walks Downloads, Desktop and configured custom local roots, each with its own entry budget, so one root can
  * never starve the other and a cloud tree can never eat the budget. Every other root is never walked (a cloud placeholder listing can
  * trigger downloads and time out); the caller reaches those through paths and directories it names (`walkChannels` widens the walk for one
  * such named directory).
@@ -55,7 +55,7 @@ export const FULL_MAX_ENTRIES = 500_000;
 /** Channels the hot walk covers on its own; any other root is reached in hot mode only through a directory the call names. */
 export const HOT_CHANNELS: readonly string[] = ["downloads", "desktop"];
 /** Channels the full walk covers by default; every other root is never listed. */
-export const HANDOFF_WALK_CHANNELS: readonly string[] = HOT_CHANNELS;
+export const HANDOFF_WALK_CHANNELS: readonly string[] = [...HOT_CHANNELS, "custom"];
 
 /** Directory names never entered in hot or full mode: bundles and dependency trees hold thousands of files nobody delivered. */
 const SKIP_DIR_SUFFIXES = [".app", ".photoslibrary", ".bundle", ".framework"];
@@ -202,8 +202,8 @@ export function deliveryRoots(home: string = homedir(), opts: { configFile?: str
  *
  * Two call forms: `scanDelivery(roots, keep, limits)` and `scanDelivery({ mode, roots?, keep?, home?, ... })`.
  *
- * mode "full": the hand-off roots (Downloads, Desktop) only, each walked breadth first on its own budget of 500,000 entries, depth 8,
- * bundle and dependency directories skipped; no other root is ever listed.
+ * mode "full": Downloads, Desktop and configured custom local roots, each walked breadth first on its own budget of
+ * 500,000 entries and depth 8. Bundle and dependency directories are skipped. Cloud attribution uses activity records.
  * mode "hot": units in priority order: the directories the tool call names (bounded breadth-first walk, depth 3, 5,000 entries, same
  * skip list; running out of entries is not a fault, `units` says which were finished), then Desktop, then Downloads, each change-driven
  * (see ScanMode) and uncapped, so a huge Downloads is listed in full the moment it changes and costs one stat when it did not.

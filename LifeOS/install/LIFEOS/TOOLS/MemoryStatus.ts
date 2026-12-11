@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.2.7
+ * @version 1.0.2.8
  * MemoryStatus — read-only viewer for LifeOS's memory subsystem.
  *
  * F10 of the autonomic memory subsystem.
@@ -25,7 +25,7 @@
 
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { getDAName } from "../../hooks/lib/identity"
-import { getClaudeDir } from "./Paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat — aliased resolve sites missed by the 09-03 sweep
+import { getClaudeDir } from "./Paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat
 
 import { join as pathJoin, resolve as pathResolve } from "node:path";
 import {
@@ -63,7 +63,7 @@ interface ProposalQueueStats {
   pending: number;
   total_observed: number;
   most_recent_ids: string[];
-  /** P1 2026-05-25: count of pending proposals grouped by subtype. */
+  /** Count of pending proposals grouped by subtype. */
   pending_by_kind: Record<string, number>;
 }
 

@@ -2,7 +2,7 @@
 name: qf
 description: Quiz fundamentals — a graded quiz on the fundamentals of a project, work area or piece of infrastructure, weighted to past misses and recent changes, with every answer recorded. Shortcut for the Explain skill's QuizFundamentals intent. USE WHEN /qf, quiz me on the fundamentals of, test what I know about.
 argument-hint: "[area] [N questions]"
-version: 1.0.0
+version: 1.0.0.0
 ---
 
 # qf — Quiz fundamentals

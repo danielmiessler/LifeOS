@@ -30,7 +30,7 @@ The corpus spans schema generations; mine the improvement channel by era:
 |-----|---------|---------------------|
 | Legacy (pre-2026-07-11) | `reflection_q1/q2/q3` questions, `implied_sentiment`, `criteria_*` | Q2 primarily; Q1/Q3 secondary |
 | Interim schema 7/8 (2026-07-11 → 07-28) | operational telemetry only (`claims_total`, `within_budget`, `notes`, ...) | optional `notes` where present — the channel was dark here |
-| Schema 9 (2026-07-28 →) | Reflect.ts-gated; `within_budget`/`spend` DERIVED from spend-audit | **required `reflection` field** |
+| Schema 9 (2026-07-28 →) | Reflect.ts-gated; `within_budget` retired (always null), `spend` is dispatch telemetry only | **required `reflection` field** |
 
 Current-era entry (schema 9, authoritative shape in `LIFEOS/TOOLS/Reflect.ts`):
 
@@ -57,7 +57,7 @@ Current-era entry (schema 9, authoritative shape in `LIFEOS/TOOLS/Reflect.ts`):
 
 | Signal | Weight | Rationale |
 |--------|--------|-----------|
-| `within_budget: false` | HIGH | Measured over/underspend = structural issue (schema 9: derived from spend-audit, trustworthy) |
+| `within_budget: false`, schema 9 entries before 2026-09-21 only | HIGH | Measured over/underspend = structural issue, derived from the SpendAuditor verdict while that auditor ran. Retired since its cut: newer entries carry `null`, which is no signal either way |
 | joined Errata complaint with a rating <= 5 | HIGH | The user said the run went wrong (any era, joined by `context.session_id`) |
 | `context_sufficient: false` | BOOST | Run started without what it needed |
 | unclosed criteria (`claims_closed` short of the run's criterion set) | BOOST | Verification gap |

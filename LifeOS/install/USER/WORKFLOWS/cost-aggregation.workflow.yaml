@@ -1,0 +1,31 @@
+# cost-aggregation: the Pulse cost roll-up as a workflow, a starter for moving the stock Pulse cron of the same name into
+# Workflows (public issue #2685, @glitchking1337: a fresh install could not clear "runs outside Workflows" without writing
+# the definition itself). Ships paused, because the Pulse cron still runs it; an enabled copy would run the work twice.
+# To move it: turn the Pulse job off in LIFEOS/USER/CONFIG/PULSE.user.toml (a [[job]] with name = "cost-aggregation",
+# its schedule and enabled = false), then: bun LIFEOS/WORKFLOWS/workflow.ts resume cost-aggregation
+# Validate: bun LIFEOS/WORKFLOWS/workflow.ts validate cost-aggregation
+version: 2
+name: cost-aggregation
+description: "Every 15 minutes, roll the usage and cost telemetry up for the Pulse cost views (the Pulse cron of the same name, as a workflow)."
+runs_on: local
+destination: the Pulse cost aggregates
+enabled: false
+paused:
+  since: "2026-12-07T00:00:00Z"
+  until: "by design: shipped off; switch it on with workflow resume cost-aggregation when you want it"
+triggers:
+  - type: manual
+  - type: interval
+    minutes: 15
+    missed_run: skip
+steps:
+  run:
+    kind: command
+    description: "bun LIFEOS/PULSE/Performance/cost-aggregator.ts, headless; the step reports {ok}."
+    side_effects: [ read, write ]
+    timeout_ms: 120000
+    env: [ LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; cd "${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}/PULSE" && bun run Performance/cost-aggregator.ts 1>&2 && echo ''{"ok":true}''' ]
+    output: { type: object, required: [ ok ], properties: { ok: { type: boolean } } }
+concurrency: 1
+result: { $ref: steps.run.output }

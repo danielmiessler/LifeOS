@@ -1,6 +1,6 @@
-/** Errata new-entry adapter over the monthly ledger and the tenant ledger: each event carries the entry's kind, system, severity and id, never its words (complaints, praise and wants are the principal's own text, and the ledger is where they live). Single entries go to the Pulse feed; Errata's daily roll-up (ERRATA/Report.ts) is what reaches the digest. @version 0.5.0 */
+/** Errata new-entry adapter over the monthly ledger and the tenant ledger: each event carries the entry's kind, system, severity and id, never its words (complaints, praise and wants are the principal's own text, and the ledger is where they live). Single entries go to the Pulse feed; Errata's daily roll-up (ERRATA/Report.ts) is what reaches the digest. @version 0.0.5.0 */
 import { lifeosPath } from "../../TOOLS/Paths";
-import { existsSync, readFileSync } from "node:fs"; import { homedir } from "node:os"; import { basename, join } from "node:path"; import type { VigilEvent } from "../../STATVS/lib/refuse"; import { readJson, statePath } from "../../STATVS/lib/collectState"; import { clip, event, need, requireSource, withCursor } from "./common";
+import { existsSync, readFileSync } from "node:fs"; import { homedir } from "node:os"; import { basename, join } from "node:path"; import type { VigilEvent } from "../../REPLAY/lib/refuse"; import { readJson, statePath } from "../../REPLAY/lib/collectState"; import { clip, event, need, requireSource, withCursor } from "./common";
 /** `about` holds the title, summary, kind and severity of each line new to the cursor, computed in live(); absent on cursors written before 0.3.0. */
 /** `months` names the ledger files read; an id from a month the previous read did not cover is history, never news. */
 export type Snapshot = { ids: string[]; months?: string[]; about?: Record<string, { title: string; summary: string; kind?: string; severity?: VigilEvent["severity"] }> };
@@ -12,7 +12,7 @@ const SKIPPED_SOURCES: ReadonlySet<string> = new Set(["detected"]);
 const TENANT_SOURCES: ReadonlySet<string> = new Set(["customer", "user"]);
 type Line = { op?: string; id?: string; kind?: string; system?: string; source?: string; target?: string; channel?: string; frustration?: number | null; rating?: number | null; complaint?: string; enrichment?: { summary?: string; title?: string; how_upset?: number } | null; links?: { failure_dir?: string } };
 const GIST_MAX = 160;
-/** The raw health and money values Vigil refuses on a health or money event (STATVS/lib/refuse.ts validateEvent): withheld from a gist so no Errata event carries one. */
+/** The raw health and money values Vigil refuses on a health or money event (REPLAY/lib/refuse.ts validateEvent): withheld from a gist so no Errata event carries one. */
 const RAW_VALUE = /\$\s*\d[\d,]*(?:\.\d+)?|\b\d+(?:[.,]\d+)?\s*(?:bpm|ms|kg|lbs?|usd|eur|gbp)\b/gi;
 const withholdValues = (text: string): string => text.replace(RAW_VALUE, "[value]");
 /** A kind or system name as the ledger writes it (ERRATA/Schema.ts KINDS, SYSTEMS); anything else is not echoed into an event. */
@@ -20,8 +20,7 @@ const TOKEN = /^[a-z][a-z0-9_-]{0,39}$/i;
 const token = (v: string | undefined, fallback: string): string => (v && TOKEN.test(v) ? v : fallback);
 /**
  * A correction the enrichment judged at the top of the upset scale (how_upset 3) keeps its digest line; every other single entry
- * stays on Pulse at its kind's severity. The capture-time frustration signal is not used: it reads 3 on a third more corrections
- * than the enrichment does, and the digest is what this adapter must not flood.
+ * stays on Pulse at its kind's severity. Use the enrichment score to keep the digest focused on the highest-severity corrections.
  */
 export function severityOf(line: Pick<Line, "kind" | "frustration" | "enrichment">): VigilEvent["severity"] {
   const kind = line.kind ?? "complaint";

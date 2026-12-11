@@ -4,6 +4,7 @@ Gathers every signal about one app into one read-only bundle for the Checkup int
 
 ```
 bun Checkup.ts <repo> [--isa <path>] [--since 14d] [--name <alias>]... [--json]
+bun Checkup.ts models [--json]
 ```
 
 | Flag | Meaning |

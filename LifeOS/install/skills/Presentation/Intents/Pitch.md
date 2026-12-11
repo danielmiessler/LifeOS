@@ -2,7 +2,7 @@
 
 **Contents:** Ideal State · Anti-criteria · Inputs · Tool contract · Output format · Examples · References
 
-Product documentation turned into a sales pitch a buyer can retell: a first-person value story, talking points, an elevator pitch and a problem/solution/outcome summary, and, for a full package, a charcoal sketch carrying the same idea. Three modes, carried from the retired Sales skill (audit 2026-10-10): CreateNarrative (the pitch alone), CreateVisual (a sketch for an existing narrative or value proposition), and CreateSalesPackage (the whole pipeline).
+Product documentation turned into a sales pitch a buyer can retell: a first-person value story, talking points, an elevator pitch and a problem/solution/outcome summary, and, for a full package, a charcoal sketch carrying the same idea. Use CreateNarrative for the pitch, CreateVisual for a sketch based on an existing narrative, and CreateSalesPackage for both.
 
 ## Ideal State
 
@@ -41,7 +41,7 @@ Product documentation turned into a sales pitch a buyer can retell: a first-pers
 ```
 Skill("StoryExplanation") — 24-item length on the input content
 Skill("Art") — SalesVisual intent: Value Proposition Type table, Scene Construction Template, sales prompt template,
-               Generate.ts --intent=SalesVisual --model nano-banana-pro --size 2K --aspect-ratio 1:1 --remove-bg --signature
+               Generate.ts --intent=SalesVisual --model nano-banana --size 2K --aspect-ratio 1:1 --remove-bg --signature
 ```
 
 Generate.ts refuses a call that names no intent, and `--intent=Essay` loads the blog contract (post slug, `cse.md`, `composition.md`) a pitch does not have, so the sketch always runs through SalesVisual (2026-10-11).

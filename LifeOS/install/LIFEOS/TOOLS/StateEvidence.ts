@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.8
+ * @version 1.0.0.10
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -45,6 +45,7 @@ const CACHE_DIR = join(LIFEOS_DIR, "USER", "CACHE");
 export const EVIDENCE_CACHE_PATH = join(CACHE_DIR, "state-evidence.json");
 
 const OURA_DIR = join(LIFEOS_DIR, "USER", "HEALTH", "DATA", "oura");
+const APPLE_DIR = join(LIFEOS_DIR, "USER", "HEALTH", "DATA", "apple");
 const HEALTH_CURRENT = join(LIFEOS_DIR, "USER", "HEALTH", "current.json");
 const CONDUIT_DIR = join(LIFEOS_DIR, "USER", "CONDUIT", "daily");
 const WORK_STATE = join(LIFEOS_DIR, "MEMORY", "STATE", "work.json");
@@ -190,8 +191,7 @@ interface OuraDay {
 /**
  * True resting HR for a day: Oura's lowest_heart_rate from the raw sleep
  * periods (long_sleep preferred). Distinct from avg_sleep_hr — average HR
- * DURING sleep runs systematically higher than RHR, and conflating the two
- * was the apples-to-oranges Astra flagged (2026-08-11 review, finding 1).
+ * during sleep can run higher than resting heart rate. Compare each measurement against its own baseline.
  */
 function restingHr(m: OuraDay["metrics"]): number | null {
   const periods = m?.raw?.sleep ?? [];
@@ -204,14 +204,53 @@ function restingHr(m: OuraDay["metrics"]): number | null {
   return Math.min(...pool.map((p) => p.lowest_heart_rate as number));
 }
 
+/** One Apple Health day file (healthsync/store.ts, apple.ts): the same wrapper as an Oura
+ *  day but different metric keys, the ones Pulse's appleFill reads. */
+interface AppleDay {
+  metrics?: {
+    sleep_hours?: number | null;
+    steps?: number | null;
+    resting_hr?: number | null;
+    hrv_ms?: number | null;
+  };
+}
+
+/**
+ * Shape an Apple day like an Oura day so one aggregation serves both. Only the
+ * four keys Apple measures are mapped; efficiency, sleep HR, scores and readiness
+ * stay absent, so those aggregates are null rather than borrowed. Apple's HRV is
+ * SDNN and Oura's is rMSSD, so the two are never mixed: this runs only when Oura
+ * has no day files (public issue #2178, @jacobo-ortiz).
+ */
+function appleAsOuraDay(a: AppleDay): OuraDay {
+  const m = a.metrics ?? {};
+  const rhr = typeof m.resting_hr === "number" ? m.resting_hr : null;
+  return {
+    metrics: {
+      sleep_duration_h: m.sleep_hours ?? null,
+      steps: m.steps ?? null,
+      avg_sleep_hrv: m.hrv_ms ?? null,
+      ...(rhr !== null ? { raw: { sleep: [{ type: "long_sleep", lowest_heart_rate: rhr }] } } : {}),
+    },
+  };
+}
+
 interface HealthCurrent {
   sources?: Record<string, { status?: string; lastError?: string | null; note?: string; lastSuccess?: string | null }>;
 }
 
 export function gatherHealth(now: Date = new Date()): DomainEvidence {
-  const days = readDayFiles<OuraDay>(OURA_DIR);
+  const ouraDays = readDayFiles<OuraDay>(OURA_DIR);
+  const appleDays = readDayFiles<AppleDay>(APPLE_DIR);
+  // Oura wins whenever it has day files; Apple fills the metrics only on an
+  // install with no Oura (public issue #2178, @jacobo-ortiz).
+  const useApple = ouraDays.length === 0 && appleDays.length > 0;
+  const days: Array<{ day: string; data: OuraDay }> = useApple
+    ? appleDays.map((d) => ({ day: d.day, data: appleAsOuraDay(d.data) }))
+    : ouraDays;
   const sources: SourceStatus[] = [];
   const metrics: Record<string, MetricValue> = {};
+  metrics.health_metric_source = ouraDays.length ? "oura" : useApple ? "apple" : null;
 
   if (days.length === 0) {
     sources.push(unavailable("oura", "no oura day files"));
@@ -254,14 +293,17 @@ export function gatherHealth(now: Date = new Date()): DomainEvidence {
     metrics.newest_observation = days[days.length - 1].day;
     metrics.oldest_observation_30d = window30.length ? window30[0].day : null;
 
-    sources.push(liveness("oura", days[days.length - 1].day, 3, now));
+    sources.push(useApple ? unavailable("oura", "no oura day files") : liveness("oura", days[days.length - 1].day, 3, now));
   }
 
   const current = readJson<HealthCurrent>(HEALTH_CURRENT);
   for (const id of ["apple", "eightsleep", "function"]) {
     const entry = current?.sources?.[id];
     if (!entry) {
-      sources.push(unavailable(id, "not present in health current.json"));
+      // An Apple-only install (AppleHealthImport) has day files and no sync record.
+      sources.push(id === "apple" && appleDays.length
+        ? liveness("apple", appleDays[appleDays.length - 1].day, 3, now)
+        : unavailable(id, "not present in health current.json"));
       continue;
     }
     // Liveness comes from the sync record, the way oura gets it from its day
@@ -528,8 +570,7 @@ export function gatherMoney(now: Date = new Date()): DomainEvidence {
     sources.push(unavailable("stripe_mrr", "stripe-mrr.json missing — run LIFEOS/TOOLS/StripeMrrSnapshot.ts"));
   }
 
-  // Books (QBO retired 2026-08-15): a private statement parser (USER/FINANCES/Tools) parses
-  // the statement PDFs/exports the principal already downloads into cashflow.json.
+  // Read cashflow.json, a statement summary supplied by the install's books integration.
   // Statements arrive monthly, so liveness tolerates 45 days.
   interface Cashflow { updated?: string; latest?: { month: string; ending_balance: number } | null; bank_months?: unknown[] }
   const cf = readJson<Cashflow>(CASHFLOW);

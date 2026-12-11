@@ -24,7 +24,7 @@
 //
 // This module is pure and has no side effects beyond reading the filesystem. It parses no shell.
 
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -173,7 +173,36 @@ export function sandboxAvailable(): boolean {
 const SURFACE_ENTRIES = ["config", "config.worktree", "HEAD", "packed-refs", "commondir", "gitdir", "shallow"] as const;
 const SURFACE_DIRS = ["hooks", "refs", "logs", "info", "branches", "modules", "worktrees"] as const;
 
-function walkFiles(dir: string, acc: string[], budget = { n: 20000 }): void {
+/** Record the entry type and executable bits alongside the content of regular files. For a
+ * symlink, also record its destination and the type, mode and content Git sees through it. */
+function snapshotEntry(path: string, out: Map<string, string>): boolean {
+  let entry;
+  try {
+    entry = lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") out.set(path, "<unreadable>");
+    return false;
+  }
+  const typeAndExec = 0o170111;
+  const metadata = entry.mode & typeAndExec;
+  let link: string | null = null;
+  let targetMode: number | null = null;
+  let content: string | null = null;
+  let directory = false;
+  try {
+    link = entry.isSymbolicLink() ? readlinkSync(path) : null;
+    const target = link === null ? entry : statSync(path, { throwIfNoEntry: false });
+    targetMode = target ? target.mode & typeAndExec : null;
+    directory = target?.isDirectory() ?? false;
+    if (target?.isFile()) content = createHash("sha256").update(readFileSync(path)).digest("hex");
+  } catch {
+    content = "<unreadable>";
+  }
+  out.set(path, JSON.stringify([metadata, link, targetMode, content]));
+  return directory;
+}
+
+function walkSurface(dir: string, out: Map<string, string>, budget = { n: 20000 }): void {
   let ents: string[];
   try {
     ents = readdirSync(dir);
@@ -183,66 +212,30 @@ function walkFiles(dir: string, acc: string[], budget = { n: 20000 }): void {
   for (const name of ents) {
     if (budget.n-- <= 0) return;
     const p = join(dir, name);
-    let st;
-    try {
-      st = statSync(p);
-    } catch {
-      acc.push(p + "\0<unstat>");
-      continue;
-    }
-    if (st.isDirectory()) walkFiles(p, acc, budget);
-    else acc.push(p);
+    if (snapshotEntry(p, out)) walkSurface(p, out, budget);
   }
 }
 
 /**
- * A content hash of each private tree's integrity surface. Compare the map from before a subagent
+ * A snapshot of each private tree's integrity surface. Compare the map from before a subagent
  * Bash command with the map from after: any added, removed or changed key is an unauthorized change.
  * Pure read; never writes, never restores.
  */
 export function hashIntegritySurface(gitdirs: string[]): Map<string, string> {
   const out = new Map<string, string>();
   for (const g of gitdirs) {
-    // A worktree's `.git` pointer file (gitDirs returns it beside the dirs): its own bytes are the surface.
-    let isFile = false;
-    try {
-      isFile = statSync(g).isFile();
-    } catch {
-      /* gone or unreadable: the entries below record nothing, and diffSurface sees the key vanish */
-    }
-    if (isFile) {
-      try {
-        out.set(g, createHash("sha256").update(readFileSync(g)).digest("hex"));
-      } catch {
-        out.set(g, "<unreadable>");
-      }
-      continue;
-    }
-    for (const e of SURFACE_ENTRIES) {
-      const p = join(g, e);
-      try {
-        if (existsSync(p)) out.set(p, createHash("sha256").update(readFileSync(p)).digest("hex"));
-      } catch {
-        out.set(p, "<unreadable>");
-      }
-    }
+    // gitDirs also returns a worktree's .git pointer file, which has no children.
+    if (!snapshotEntry(g, out)) continue;
+    for (const e of SURFACE_ENTRIES) snapshotEntry(join(g, e), out);
     for (const d of SURFACE_DIRS) {
       const base = join(g, d);
-      const files: string[] = [];
-      walkFiles(base, files);
-      for (const f of files.sort()) {
-        try {
-          out.set(f, createHash("sha256").update(readFileSync(f)).digest("hex"));
-        } catch {
-          out.set(f, "<unreadable>");
-        }
-      }
+      if (snapshotEntry(base, out)) walkSurface(base, out);
     }
   }
   return out;
 }
 
-/** Paths that differ between two surface snapshots (added, removed, or content-changed). */
+/** Paths that differ between two surface snapshots. */
 export function diffSurface(before: Map<string, string>, after: Map<string, string>): string[] {
   const changed: string[] = [];
   for (const [p, h] of after) if (before.get(p) !== h) changed.push(p);

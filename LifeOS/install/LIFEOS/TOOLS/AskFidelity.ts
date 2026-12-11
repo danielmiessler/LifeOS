@@ -6,11 +6,7 @@
  * skipped with a stated reason, or surfaced, and that one line lands in
  * MEMORY/OBSERVABILITY/ask-fidelity.jsonl — "any ✗ blocks complete".
  *
- * Until 2026-07-24 there was no writer on disk. Rows were hand-authored freehand,
- * so the 2026-07-24 audit found about half the in-window rows with `all_met` AND
- * `slug` null, two incompatible schemas (`session_id`+`verdict` vs `session`+`all_met`),
- * and almost no `false` rows ever. A gate that cannot record a ✗ has no
- * teeth. This tool is that missing instrument.
+ * Use one writer and schema for every outcome so the gate can distinguish failures from missing data.
  *
  * Design rules, each answering a specific way the freehand rows failed:
  *   - `all_met` is DERIVED from the asks, never accepted as input. No row can
@@ -39,7 +35,7 @@
  *
  *   bun AskFidelity.ts --check   # report corpus health, write nothing
  *
- * @version 1.0.5
+ * @version 1.0.0.7
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
@@ -52,7 +48,6 @@ const LOG_PATH = join(LIFEOS_DIR, "MEMORY", "OBSERVABILITY", "ask-fidelity.jsonl
 
 const BLOCKING = "unmet";
 const STATUSES = ["met", "skipped", "surfaced", BLOCKING] as const;
-type Status = (typeof STATUSES)[number];
 
 interface Ask {
   ask: string;
@@ -70,24 +65,22 @@ interface Row {
   emitter: string;
 }
 
-/** Split "ask text:status — reason" on the LAST colon so ask text may contain colons. */
+/** A status delimiter is a colon followed by a complete status word. */
 function parseAsk(raw: string): Ask {
-  const idx = raw.lastIndexOf(":");
-  if (idx === -1) {
+  const delimiters = [...raw.matchAll(new RegExp(`:\\s*(${STATUSES.join("|")})(?=$|[\\s:—-])`, "gi"))];
+  if (delimiters.length > 1) throw new Error("--ask is ambiguous: found more than one status delimiter");
+  const delimiter = delimiters[0];
+  if (!delimiter) {
     throw new Error(`--ask "${raw}" has no ":<status>" — expected one of ${STATUSES.join(", ")}`);
   }
+  const idx = delimiter.index!;
   const ask = raw.slice(0, idx).trim();
   const status = raw.slice(idx + 1).trim();
   if (!ask) throw new Error(`--ask "${raw}" has empty ask text`);
-  if (!status) throw new Error(`--ask "${raw}" has empty status`);
-
-  const head = status.split(/[\s:—-]/)[0].toLowerCase();
-  if (!STATUSES.includes(head as Status)) {
-    throw new Error(`--ask "${raw}": status must start with one of ${STATUSES.join(", ")} (got "${head}")`);
-  }
+  const head = delimiter[1]!.toLowerCase();
   // skipped/surfaced are only honest with a reason attached — criterion 10 says
   // "skipped with a stated reason", so an unexplained skip is an unmet ask.
-  if ((head === "skipped" || head === "surfaced") && status.length <= head.length + 2) {
+  if ((head === "skipped" || head === "surfaced") && !status.slice(head.length).replace(/^[\s:—-]+/, "")) {
     throw new Error(`--ask "${raw}": "${head}" requires a stated reason (e.g. "${head} — principal deferred it")`);
   }
   return { ask, status };

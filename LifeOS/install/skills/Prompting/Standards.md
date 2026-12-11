@@ -1076,7 +1076,7 @@ presets:
 Renders an order that an orchestrator or a toolchain requires, never an order of thinking. Under § Ideal-State Prompting a numbered list of reasoning moves is choreography and is cut; an order survives only as a tool contract (build, then deploy, then probe) or as the shape of a multi-agent run the orchestrator drives. `Templates/Primitives/Structure.hbs` renders that shape from data, and each phase is written as the output it hands on, so the agents running it are told what each stage delivers, not how to think.
 
 **Use Cases:**
-- Rounds of a multi-agent debate (Council's 3-round DEBATE): what each round must produce before the next starts
+- Rounds of a multi-agent debate (Council's DEBATE): what each round must produce before the next starts
 - A deploy or release pipeline whose gates the tools themselves order
 
 **Example:**

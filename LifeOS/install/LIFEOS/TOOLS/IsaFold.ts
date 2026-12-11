@@ -11,7 +11,8 @@
  *   - appends one `- ISC-N: bunker pass <date> <ref|no-ref>` line per newly ticked criterion to
  *     `## Verification` (when missing, the section is created before `## Remaining Work` or
  *     `## Articulation Log`, ISAFormat's fixed order, or at the end when the ISA has neither);
- *   - sets frontmatter `progress:` to the true count (countCriteria) and `updated:`;
+ *   - sets frontmatter `progress:` to the shared count (IsaClaims claimsProgress; countCriteria only when no
+ *     criterion carries an id) and `updated:`;
  *   - after the write, mirrors the new frontmatter to work.json via syncToWorkJson, because a Bash-driven
  *     write bypasses the ISASync hook and Pulse progress would go stale. Skipped on --dry-run; a sync
  *     failure is reported (`workSync`) and never undoes the ISA write. Tests inject `syncWork` instead.
@@ -23,13 +24,14 @@
  *
  * Exit codes: 0 applied (or nothing to do), 2 refused (bad input, ISA mismatch, unknown ISC).
  *
- * @version 1.1.1
+ * @version 1.0.1.3
  */
-import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync, unlinkSync } from "node:fs";
-import { dirname, basename, join, resolve } from "node:path";
-import { parseIsaClaimsText, isaBody } from "./lib/IsaClaims";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { resolve } from "node:path";
+import { parseIsaClaimsText, isaBody, claimsProgress } from "./lib/IsaClaims";
 import { countCriteria, writeFrontmatterField, parseFrontmatter, syncToWorkJson } from "../../hooks/lib/isa-utils";
 import { invariant } from "./Invariant";
+import { atomicWrite } from "./lib/Boundary";
 
 export type Verdict = "pass" | "fail" | "unresolved";
 const VERDICTS: ReadonlySet<string> = new Set(["pass", "fail", "unresolved"]);
@@ -152,7 +154,11 @@ export function foldText(text: string, verdicts: Record<string, Verdict>, opts: 
   const entries = ticked.map((id) => `- ${id}: bunker pass ${opts.date} ${opts.ref ?? "no-ref"}`);
   let content = appendVerification(lines, entries).join("\n");
 
-  const progress = countCriteria(content);
+  // The shared count (one criteria count, 2026-11-17): every criteria section, a [DROPPED] tombstone left out.
+  // countCriteria read only the first section; it stays only for an ISA whose boxes carry no ids.
+  const claims = parseIsaClaimsText(content).claims;
+  const shared = claimsProgress(claims);
+  const progress = claims.length > 0 ? { checked: shared.done, total: shared.total } : countCriteria(content);
   const fm = parseFrontmatter(content);
   const progressValue = `${progress.checked}/${progress.total}`;
   const progressStale = fm !== null && fm.progress !== progressValue;
@@ -186,17 +192,6 @@ export function assertFoldInvariants(before: string, outcome: FoldOutcome): void
   invariant(after0 >= before0, `checked count went down (${before0} → ${after0})`);
   for (const id of outcome.ticked) {
     invariant(outcome.content.includes(`- ${id}: bunker pass `), `verification line for ${id} missing`);
-  }
-}
-
-function atomicWrite(path: string, content: string): void {
-  const tmp = join(dirname(path), `.${basename(path)}.isafold-${process.pid}-${Date.now()}.tmp`);
-  try {
-    writeFileSync(tmp, content, { flag: "wx" });
-    renameSync(tmp, path);
-  } catch (err) {
-    try { unlinkSync(tmp); } catch { /* tmp never created or already renamed */ }
-    throw err;
   }
 }
 
@@ -238,7 +233,7 @@ export function applyFold(isaPath: string, result: BunkerResult, opts: { ref: st
   if (outcome.changed && !opts.dryRun) {
     assertFoldInvariants(before, outcome);
     invariant(readFileSync(isaReal, "utf8") === before, `ISA changed on disk while folding: ${isaReal}`);
-    atomicWrite(isaReal, outcome.content);
+    atomicWrite(isaReal, outcome.content, { mode: statSync(isaReal).mode & 0o777 });
     wrote = true;
   }
   let workSync: WorkSyncOutcome = { status: "skipped", reason: opts.dryRun ? "dry run" : "ISA unchanged" };

@@ -48,14 +48,14 @@ Aspect ratio by use case (`--aspect-ratio`):
 ART_DIR=<working dir outside Downloads>   # e.g. scratchpad/art/<slug>; SKILL.md § Output staging
 bun run ~/.claude/skills/Art/Tools/Generate.ts \
   --intent=Stats \
-  --model nano-banana-pro \
+  --model nano-banana \
   --prompt "[YOUR PROMPT]" \
   --size 2K \
   --aspect-ratio 1:1 \
   --output "$ART_DIR"/stat-card.png
 ```
 
-nano-banana-pro is the default and only model for this intent. It renders numbers clearly within the editorial aesthetic.
+nano-banana is the default and only model for this intent. It renders numbers clearly within the editorial aesthetic.
 
 Look at the image with the Read tool and compare the rendered number to the Step 1 statistic character by character before judging it. Open it for the principal only after the quality loop in SKILL.md passes:
 ```bash

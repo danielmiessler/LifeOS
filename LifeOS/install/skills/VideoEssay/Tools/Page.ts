@@ -14,8 +14,8 @@
 import type { EssayProps, Timeline } from "./CompositionTypes.ts";
 import { CARD_TIMES, cardSeconds, GAP, MOTION, progress, SWAP, type SpokenWord } from "./Motion.ts";
 import { badgeVoiceFor, presence, type Spectrum } from "./PagePresence.ts";
-import { beatInsert, canvasMeasure, css, darkenL, enterStyle, exitStyle, FILL_FRAME, h, insertCues, insertHold, pageLayer, placeBlock, readableOn, text, typeStyle, type CodeToken, type Env, type Insert, type Part } from "./PageVisuals.ts";
-import { CODE_GROUND_DARKEN, DEFAULT_BADGE, DEFAULT_BADGE_COPY, DEFAULT_PALETTE, FACES, family, FRAME, TYPE, type Ink, type StagedFace } from "./Theme.ts";
+import { beatInsert, canvasMeasure, css, darkenL, enterStyle, exitStyle, FILL_FRAME, h, insertCues, insertHold, pageLayer, placeBlock, readableOn, svg, text, typeStyle, type CodeToken, type Env, type Insert, type Part } from "./PageVisuals.ts";
+import { CODE_GROUND_DARKEN, DEFAULT_BADGE, DEFAULT_BADGE_COPY, DEFAULT_PALETTE, DISCLAIMER, FACES, family, FRAME, OPTICAL, TYPE, type Ink, type StagedFace } from "./Theme.ts";
 
 /** What Compose.ts stages beyond the Build props: build-time syntax tokens for code beats. */
 export type PageProps = EssayProps & { codeTokens?: Record<string, CodeToken[][]> };
@@ -211,6 +211,44 @@ function chapterCard(ink: Ink, index: number, title: string, chapters: { start: 
   };
 }
 
+// ---------- disclaimer card ----------
+
+/**
+ * How long the disclaimer card holds (seconds from frame 0): Theme DISCLAIMER.hold, cut short only when the whole
+ * composition is shorter, so the card still exits before the last frame.
+ */
+export const disclaimerHold = (totalSeconds: number): number => Math.max(0, Math.min(DISCLAIMER.hold, totalSeconds - MOTION.exit));
+
+/**
+ * The disclaimer card (Style.md § Disclaimer card): the run's own paper over the whole frame, a drawn green check
+ * (an SVG disc and stroke, never a font glyph) and the configured words under it, centred on the optical centre. It is
+ * whole on frame 0 with no entrance, holds until `hold`, then its block leaves on the exit curve and the paper goes with
+ * the exit's last frame; the page under it comes back by the ink swap (its window is in `mount`). It is drawn above every
+ * beat and below the progress line and the badge, and it moves no timing: `update` takes composition seconds.
+ */
+export function disclaimerCard(ink: Ink, words: string, hold: number): Part {
+  const D = DISCLAIMER;
+  const mark = svg("svg", { width: D.mark, height: D.mark, viewBox: `0 0 ${D.box} ${D.box}`, style: "display: block; flex-shrink: 0" },
+    svg("circle", { cx: D.box / 2, cy: D.box / 2, r: D.box / 2, fill: D.ground }),
+    svg("polyline", { points: D.check.map(([x, y]) => `${x},${y}`).join(" "), fill: "none", stroke: D.tick, "stroke-width": D.stroke, "stroke-linecap": "round", "stroke-linejoin": "round" }));
+  mark.setAttribute("data-ve-disclaimer-check", "");
+  const line = h("div", { fontFamily: family("sansBold"), fontWeight: FACES.sansBold.weight, fontStyle: FACES.sansBold.style, fontSynthesis: "none", fontKerning: "normal", fontSize: D.size, lineHeight: D.leading, color: ink.ink, textAlign: "center", maxWidth: D.measure, textWrap: "balance", marginTop: D.gap }, words);
+  line.setAttribute("data-ve-disclaimer-text", "");
+  // Text over the beat it opens is deliberate, as on a chapter card; HyperFrames' overlap audit needs the flag on the text block.
+  line.setAttribute("data-layout-allow-overlap", "");
+  const block = h("div", { position: "absolute", left: 0, top: 0, width: FRAME.w, height: 2 * OPTICAL.y, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center" }, mark, line);
+  const el = h("div", { ...FILL_FRAME, background: ink.ground }, block);
+  el.setAttribute("data-ve-disclaimer", "");
+  return {
+    el,
+    update(t) {
+      const on = t < hold + MOTION.exit;
+      css(el, { display: on ? "block" : "none" });
+      if (on) css(block, t >= hold ? exitStyle(t, hold) : { opacity: 1, transform: "none", visibility: "visible" });
+    },
+  };
+}
+
 function captions(timeline: Timeline, ink: Ink, fps: number): Part {
   const el = h("div", { position: "absolute", bottom: 60, left: 0, right: 0, textAlign: "center", ...typeStyle("sentence", ink.ink, { fontSize: 44 }) });
   return {
@@ -290,10 +328,14 @@ export function mount(root: HTMLElement, props: PageProps, spectrum: Spectrum, f
     parts.push({ el, from, frames, insert, b: seconds, tail: 0, card, cardExit: CARD_TIMES.exit, pageHost: el });
   }
   const caps = props.captions ? captions(props.timeline, ink, fps) : undefined;
+  // The disclaimer card overlays the opening on a voice run whose narrator has one; the page holds no ink under it.
+  const hold = disclaimerHold(total / fps);
+  const disclaimer = voice && props.disclaimer ? disclaimerCard(ink, props.disclaimer, hold) : undefined;
+  const cardWindow: InkWindow | undefined = disclaimer ? { a: 0, b: hold } : undefined;
   const progressLine = h("div", { position: "absolute", left: 0, bottom: 0, height: 4, background: props.accent });
   progressLine.setAttribute("data-ve-furniture", "");
   const badge = presence({ fps, spectrum, label: props.daLabel, accent: props.accent, dark: palette.darkInk, variant: voice ? "voice" : "essay", badge: props.badge ?? DEFAULT_BADGE, copy: props.badgeCopy ?? DEFAULT_BADGE_COPY, voice: badgeVoiceFor(props.narrator, props.reader, props.daLabel, props.possessive) });
-  root.append(...[caps?.el, progressLine, badge.el].filter((x): x is HTMLElement => !!x));
+  root.append(...[caps?.el, disclaimer?.el, progressLine, badge.el].filter((x): x is HTMLElement => !!x));
   // Lay every insert and card out on its rendered strings, each while it is displayed, then plan its exit.
   for (const [k, p] of parts.entries()) {
     css(p.el, { display: "block" });
@@ -329,12 +371,18 @@ export function mount(root: HTMLElement, props: PageProps, spectrum: Spectrum, f
     if (p.card) windows.push({ a: p.from / fps, b: p.from / fps + p.cardExit });
     if (p.insert) windows.push({ a: p.from / fps + p.insert.first, b: p.from / fps + p.b });
   }
+  // The page holds no ink under the disclaimer card and returns by the swap after it.
+  const pageWindows = cardWindow ? [...windows, cardWindow] : windows;
   // A beat that shows the page settles once the page is fully back: after the swap from whatever ink held the frame as
-  // it opened (the previous beat's insert, or its own chapter card), never at 0 while that ink is still leaving.
+  // it opened (the previous beat's insert, its own chapter card, or the disclaimer card), never at 0 while that ink is
+  // still leaving. A beat the disclaimer card covers to its end settles as if the card were not there: the page under the
+  // card is the page that beat shows, only unseen.
+  const cardBack = cardWindow ? cardWindow.b + SWAP + MOTION.enterLine : 0;
   for (const p of parts) {
     if (!p.marker) continue;
     const start = p.from / fps, seconds = p.frames / fps;
-    const back = Math.max(0, ...windows.filter((w) => w.a < start + seconds && w.b + SWAP + MOTION.enterLine > start).map((w) => w.b + SWAP + MOTION.enterLine - start));
+    const held = cardBack < start + seconds ? pageWindows : windows;
+    const back = Math.max(0, ...held.filter((w) => w.a < start + seconds && w.b + SWAP + MOTION.enterLine > start).map((w) => w.b + SWAP + MOTION.enterLine - start));
     p.marker.dataset.veSettle = Math.min(seconds, Math.ceil(back * fps - 1e-6) / fps).toFixed(3);
   }
   let lastFrame = -1;
@@ -356,8 +404,9 @@ export function mount(root: HTMLElement, props: PageProps, spectrum: Spectrum, f
       }
       if (p.card) { const cardOn = local < p.cardExit + MOTION.exit; css(p.card.el, { display: cardOn ? "block" : "none" }); if (cardOn) p.card.update(local, p.cardExit); }
     }
-    page?.update(t, pageInk(windows, t));
+    page?.update(t, pageInk(pageWindows, t));
     caps?.update(frame);
+    disclaimer?.update(t);
     css(progressLine, { width: `${(frame / total) * 100}%` });
     badge.update(frame);
   };

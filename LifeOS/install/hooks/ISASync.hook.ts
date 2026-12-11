@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.6.4
+ * @version 1.0.6.12
  * ISASync.hook.ts — ISA → work.json sync via PostToolUse
  *
  * TRIGGER: PostToolUse (Write, Edit, MultiEdit, Read)
@@ -21,14 +21,14 @@
  * v1.5.0 (hook-fed phase strip): on any write whose DERIVED ascent state
  * changed for this session, emit a `<lifeos-ascent-delta>` block carrying the
  * exact response-format phase strip, computed from the same deriveAscent()
- * every dashboard surface reads. The model echoes it verbatim and never
- * computes its own — same contract as the 🧠 MEMORY and ⚙️ SYSTEM lines
- * (SystemChangeSurface: "a model-computed status line failed compliance
- * repeatedly in the 2026-05-28 experiment; never go back"). Found 2026-08-11:
- * the response strip said 🧗 Ascending while the board derived 🥾 Traverse,
- * because the strip was the last derived-state line the model self-computed.
- * No ISA write → no block → no strip: an unregistered run can no longer
- * claim a state the board doesn't show.
+ * every dashboard surface reads. The model echoes it verbatim, as it does
+ * for the 🧠 MEMORY and ⚙️ SYSTEM lines. A shared source keeps the response
+ * and dashboard in sync. Without an ISA write, the hook emits no strip, so
+ * an unregistered run cannot report a phase absent from the board.
+ *
+ * v1.7.0 (derived progress): `progress:` is counted from the checkboxes on every
+ * write (derivedProgress), never trusted from the hand-kept frontmatter value; drift is logged
+ * to OBSERVABILITY/isa-progress-mismatch.jsonl. The file is not rewritten.
  *
  * v1.6.0 (herdr sidebar): the same derived state also reports `isa=<done>/<total>`
  * and `phase=<ascent label>` to the herdr workspace this pane owns, so the
@@ -36,9 +36,9 @@
  * progress moves without the phase moving. Subagents never report.
  */
 
-import { readFileSync, existsSync } from 'fs';
+import { readFileSync, existsSync, mkdirSync, appendFileSync } from 'fs';
 import { spawn } from 'child_process';
-import { join } from 'path';
+import { basename, join, type PlatformPath } from 'path';
 import {
   parseFrontmatter,
   syncToWorkJson,
@@ -47,51 +47,129 @@ import {
   ARTIFACT_FILENAME,
   LEGACY_ARTIFACT_FILENAME,
 } from './lib/isa-utils';
+import { claimsProgressText } from '../LIFEOS/TOOLS/lib/IsaClaims';
 import { setAscentTab } from './lib/tab-setter';
 import { isaProgressLabel, reportHerdrMetadata } from './lib/herdr-tabs';
+import { rexIsaProgress } from './lib/rex-status';
 import { projectSessionIdentity } from './lib/session-identity';
 import { deriveAscent, ascentTag } from '../LIFEOS/TOOLS/ascent';
 import { isSubagentContext } from './lib/subagent';
 import { lifeosPath } from './lib/paths'; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { nativePath } from './lib/portable-path';
 import { hookDrawn } from './lib/function-hooks';
 import { randomUUID } from 'crypto';
 import { invariant, InvariantViolation } from '../LIFEOS/TOOLS/Invariant';
 
+/**
+ * `progress:` from the checkboxes, at write time (20261110-al-changes, criterion 13).
+ * Deriving progress from the checked boxes keeps the registry, ascent state,
+ * and terminal rows in sync when a box changes. The canonical IsaClaims parser used by
+ * ISAGate and the Test Strategy gates reads every criterion section, so open criteria
+ * in later sections still count. A [DROPPED] tombstone counts neither as done nor as open
+ * (claimsProgress), so an ISA whose live criteria are all ticked reads N/N. When no
+ * criterion parses the hand-kept value stands (a fraction) or reads 0/0; nothing is
+ * derived from an empty parse. Pure, a few milliseconds on the largest ISA, and unable to throw: any
+ * failure returns the hand-kept value, because the sync must never break on a
+ * progress label.
+ */
+export function derivedProgress(content: string, handKept: unknown): string {
+  const hand = typeof handKept === 'string' && /^\s*\d+\s*\/\s*\d+\s*$/.test(handKept) ? handKept.replace(/\s+/g, '') : '';
+  try {
+    return claimsProgressText(content) ?? (hand || '0/0');
+  } catch {
+    return hand || '0/0';
+  }
+}
+
+/** Record that the hand-kept progress disagreed with the checkboxes (same sink syncToWorkJson uses). */
+function logProgressDrift(slug: unknown, isaPath: string, hand: unknown, derived: string): void {
+  try {
+    const h = String(hand ?? '').replace(/\s+/g, '');
+    if (!/^\d+\/\d+$/.test(h) || h === derived) return;
+    mkdirSync(lifeosPath('MEMORY', 'OBSERVABILITY'), { recursive: true });
+    appendFileSync(
+      lifeosPath('MEMORY', 'OBSERVABILITY', 'isa-progress-mismatch.jsonl'),
+      JSON.stringify({ ts: new Date().toISOString(), slug, isa: isaPath, frontmatter: h, body: derived, derived: true }) + '\n',
+    );
+  } catch { /* logging must never break the sync */ }
+}
+
 /** Sync an ISA write to work.json; returns the hook-fed phase strip when the derived state changed. */
-export async function run(input: any): Promise<string | null> {
+export async function run(input: any, paths: PlatformPath = nativePath): Promise<string | null> {
   let strip: string | null = null;
-  try { strip = await main(input); } catch (err) { console.error('[ISASync]', err); }
+  try { strip = await main(input, paths); } catch (err) { console.error('[ISASync]', err); }
   let echo: string | null = null;
   try { echo = await testStrategyEcho(input); } catch { /* the echo must never break sync */ }
   return [strip, echo].filter(Boolean).join('\n') || null;
 }
 
+const SAFE_CRITERION_ID = /^(?:ISC-)?[A-Z]{0,4}-?\d{1,6}(?:\.\d{1,6}){0,2}$/;
+const DIAGNOSTICS = [
+  ["unknown severity", "UNKNOWN_SEVERITY (unknown severity)"],
+  ["unknown tier", "UNKNOWN_TIER (unknown execution tier)"],
+  ["bad cadence", "INVALID_CADENCE (invalid cadence)"],
+  ["unescaped pipe", "UNESCAPED_PIPE (escape a pipe inside a cell)"],
+  ["too few columns", "MISSING_COLUMNS (too few columns)"],
+  ["no ISC id", "MISSING_ID_OR_CHECK (criterion ID or check missing)"],
+  ["probe deploys", "DEPLOY_IN_CHECK (check attempts a deploy)"],
+  ["inference on the liveness lane", "MODEL_ON_LIVENESS (model check on the liveness lane)"],
+  ["invalid glance pointer", "INVALID_GLANCE_POINTER (invalid glance pointer)"],
+  ["unfailable bun -e", "UNFAILABLE_CHECK (check cannot report failure)"],
+  ["eval ref", "INVALID_EVAL_REF (invalid eval reference)"],
+  ["Evals block", "INVALID_EVAL_BLOCK (invalid Evals block)"],
+  ["glance stage", "INVALID_GLANCE_STAGE (invalid glance stage)"],
+  ['type "grep"', 'type "grep" (NONCANONICAL_TYPE)'],
+  ["type ", "NONCANONICAL_TYPE (use a supported probe type)"],
+] as const;
+
+function strategyReason(reason: string): string {
+  if (/^the \w[\w-]* row's tool cell .* is prose, not a command; the row is invalid/.test(reason)) {
+    return "PROSE_TOOL_CELL (prose in tool cell)";
+  }
+  return DIAGNOSTICS.find(([prefix]) => reason.startsWith(prefix))?.[1] ?? "INVALID_STRATEGY (review the row)";
+}
+
 /**
- * Write-time echo of the Test Strategy parse (20260924-eval-intake-and-close-gate
- * ISC-7). Authors never saw their rows rejected: 28% of the estate's rows were
- * dropped at parse time and nobody was told. After an Edit/Write of an ISA, any
- * row the parser dropped or read differently from how it was written is named
- * back to the author in the same turn. Clean tables produce nothing.
+ * After an ISA edit, report rows the Test Strategy parser dropped or interpreted differently so the author can
+ * correct them in the same turn (Eval Intake and Close Gate ISC-7). Clean tables produce nothing.
  */
 export async function testStrategyEcho(input: any): Promise<string | null> {
   const toolName = String(input?.tool_name || '');
   if (!['Edit', 'Write', 'MultiEdit'].includes(toolName)) return null;
   const filePath = String(input?.tool_input?.file_path || '');
-  if (!filePath.endsWith(ARTIFACT_FILENAME) || !existsSync(filePath)) return null;
-  const { parseTestStrategyDiagnostic } = await import('../LIFEOS/TOOLS/lib/IsaTestStrategy');
-  const { dropped, repaired = [] } = parseTestStrategyDiagnostic(filePath);
-  if (!dropped.length && !repaired.length) return null;
+  if (basename(filePath) !== ARTIFACT_FILENAME || !existsSync(filePath)) return null;
+  const { parseTestStrategyText, orphanRows, splitRow } = await import('../LIFEOS/TOOLS/lib/IsaTestStrategy');
+  const source = readFileSync(filePath, 'utf8');
+  const { dropped, repaired = [] } = parseTestStrategyText(source, filePath);
+  // A row whose ISC cell names no criterion (`1–5`, `6`, `ISC-1, ISC-2`) parses clean and covers nothing (public issue #2473).
+  const orphans = orphanRows(filePath);
+  if (!dropped.length && !repaired.length && !orphans.length) return null;
   const MAX = 8;
-  const lines = [`Test Strategy in ${filePath.replace(process.env.HOME || '~', '~')}: ${dropped.length} row(s) dropped (never run, never counted), ${repaired.length} read differently from how they are written.`];
-  for (const d of dropped.slice(0, MAX)) lines.push(`  ✗ dropped — ${d.reason}: ${d.raw.slice(0, 120)}`);
+  const sourceLines = source.split('\n').map((line) => line.trim());
+  const heading = sourceLines.findIndex((line) => /^##\s+Test Strategy\s*$/i.test(line));
+  const location = (line: number) => line >= 0 ? `${ARTIFACT_FILENAME}:${line + 1}` : ARTIFACT_FILENAME;
+  const lines = [`Test Strategy in ${location(heading)}: ${dropped.length} row(s) dropped (never run, never counted), ${repaired.length} read differently from how they are written${orphans.length ? `, ${orphans.length} name no criterion (they cover nothing)` : ''}.`];
+  for (const d of dropped.slice(0, MAX)) {
+    const line = sourceLines.indexOf(d.raw, Math.max(0, heading));
+    const id = d.raw.startsWith('|') ? splitRow(d.raw)[0] ?? '' : '';
+    lines.push(`  ✗ ${location(line >= 0 ? line : heading)}${SAFE_CRITERION_ID.test(id) ? ` ${id}` : ''} — ${strategyReason(d.reason)}`);
+  }
   if (dropped.length > MAX) lines.push(`  … ${dropped.length - MAX} more dropped`);
-  for (const r of repaired.slice(0, MAX)) lines.push(`  ~ ${r.isc || '(no id)'} — ${r.reason}`);
+  for (const r of repaired.slice(0, MAX)) {
+    lines.push(`  ~ ${location(heading)} ${SAFE_CRITERION_ID.test(r.isc) ? r.isc : '(no id)'} — ${strategyReason(r.reason)}`);
+  }
   if (repaired.length > MAX) lines.push(`  … ${repaired.length - MAX} more read differently`);
+  for (const orphan of orphans.slice(0, MAX)) {
+    const range = /^(\d{1,6})[–-](\d{1,6})$/.exec(orphan);
+    const id = SAFE_CRITERION_ID.test(orphan) ? orphan : range ? `"${range[1]}–${range[2]}"` : '(no id)';
+    lines.push(`  ✗ ${location(heading)} ${id} — ORPHAN_ROW (names no criterion). Write one exact criterion ID per row.`);
+  }
+  if (orphans.length > MAX) lines.push(`  … ${orphans.length - MAX} more name no criterion`);
   lines.push('Fix these rows in the ISA so the table says what actually runs.');
   return lines.join('\n');
 }
 
-async function main(input: any): Promise<string | null> {
+async function main(input: any, paths: PlatformPath): Promise<string | null> {
   const toolInput = input.tool_input || {};
   const toolName = (input.tool_name || '') as string;
   // Trigger for ISA.md (or legacy PRD.md) anywhere — the Algorithm sanctions
@@ -102,22 +180,19 @@ async function main(input: any): Promise<string | null> {
   // (The per-tool-call liveness heartbeat lives in EventLogger.hook.ts, which
   // fires on every PostToolUse — one home, 2026-07-15 consolidation.)
   const filePath = toolInput.file_path || '';
-  const isISA = filePath.endsWith('/' + ARTIFACT_FILENAME) || filePath.endsWith(ARTIFACT_FILENAME);
-  const isLegacyPRD = filePath.endsWith('/' + LEGACY_ARTIFACT_FILENAME) || filePath.endsWith(LEGACY_ARTIFACT_FILENAME);
-  if (!isISA && !isLegacyPRD) return null;
-  const isWorkISA = filePath.includes('MEMORY/WORK/');
+  const slashPath = filePath.split(paths.sep).join('/');
+  const filename = slashPath.split('/').at(-1);
+  if (filename !== ARTIFACT_FILENAME && filename !== LEGACY_ARTIFACT_FILENAME) return null;
+  const slugMatch = slashPath.match(/MEMORY\/WORK\/([^/]+)\//);
 
   // v6.9.0: Read trigger — bump heartbeat on the slug, rebind UUID, debounced.
   // No file write-back, no rewind. Read alone never mutates the ISA.
   if (toolName === 'Read') {
-    const slugMatch = filePath.match(/MEMORY\/WORK\/([^/]+)\//);
     if (slugMatch) {
       bumpLastToolActivityBySlug(slugMatch[1], input.session_id);
       // public PR #2130, @pai-scaffolde: refresh the body hash on Read of an ISA
-      if (isISA || isLegacyPRD) {
-        const { refreshBodyHashBySlug } = await import('./lib/isa-utils');
-        refreshBodyHashBySlug(slugMatch[1]);
-      }
+      const { refreshBodyHashBySlug } = await import('./lib/isa-utils');
+      refreshBodyHashBySlug(slugMatch[1]);
     }
     return null;
   }
@@ -132,23 +207,25 @@ async function main(input: any): Promise<string | null> {
   const fm = parseFrontmatter(content);
   if (!fm) return null;
 
-  // The slug IS the directory name — derive it when frontmatter omits it.
-  // syncToWorkJson keys the registry by fm.slug and silently no-ops without
-  // one, so every minimal/hand-written ISA (sanctioned by Algorithm criterion 2)
-  // was invisible to the board: tracked runs rendered as "NO ISA" sessions
-  // (found 2026-07-22 — both of this session's ISAs never registered).
+  // Use the directory name when frontmatter omits a slug. The work registry needs that key to show the ISA
+  // on the board (Algorithm criterion 2).
   if (!fm.slug) {
-    if (isWorkISA) {
-      const slugFromPath = filePath.match(/MEMORY\/WORK\/([^/]+)\//);
-      if (slugFromPath) fm.slug = slugFromPath[1];
+    if (slashPath.includes('MEMORY/WORK/')) {
+      if (slugMatch) fm.slug = slugMatch[1];
     } else {
       // Project ISA (<project>/ISA.md): the slug is the project directory name,
       // prefixed to avoid colliding with a same-named WORK slug
       // (public issue #1807, @mhaisham).
-      const dirMatch = filePath.match(/([^/]+)\/[^/]+$/);
+      const dirMatch = slashPath.match(/([^/]+)\/[^/]+$/);
       if (dirMatch) fm.slug = 'project-' + dirMatch[1].toLowerCase();
     }
   }
+
+  // Progress is derived from the checkboxes here, once, so the registry row, the ascent
+  // state, the herdr label and the Rex row all read one number (criterion 13).
+  const handKeptProgress = fm.progress;
+  fm.progress = derivedProgress(content, handKeptProgress);
+  logProgressDrift(fm.slug, isaPath, handKeptProgress, fm.progress);
 
   // Check existing phase before sync to detect phase changes
   const newPhase = (fm.phase || '').toUpperCase();
@@ -206,20 +283,14 @@ async function main(input: any): Promise<string | null> {
     } catch (err) {
       console.error('[ISASync] herdr report failed:', err);
     }
+    // Rex: the same bar as an extra status line under the session. No-op outside Rex.
+    try { rexIsaProgress(done, total, typeof fm.name === 'string' ? fm.name : ''); } catch (err) { console.error('[ISASync] rex report failed:', err); }
   }
 
-  // Repaint the tab when the run's declared phase changes.
-  //
-  // The old gate was an explicit phase allowlist that had to be extended by hand
-  // every time the vocabulary moved — and wasn't, twice (2026-07-22, 2026-07-27),
-  // so tab colors silently stopped firing mid-run. `deriveAscent` resolves any
-  // phase value, current or retired, through the one table; an unknown value
-  // falls back to a real state instead of being dropped on the floor.
-  //
-  // A derived-state change repaints too. Progress reaching n/n turns the run to 🪨 Cairn
-  // with no phase edit, and the phase gate alone left the herdr row showing 🧗 on an
-  // 11/11 run whose phase token said cairn (2026-10-13). One file per session records the
-  // state last painted, so an unchanged state never repaints.
+  // Repaint when the derived state changes. `deriveAscent` uses the shared phase
+  // table for current and retired labels and supplies a fallback for unknown labels.
+  // Completing every criterion can turn the run to 🪨 Cairn without a phase edit.
+  // Each session records the last state painted to avoid redundant updates.
   const sid = String(input.session_id || '').replace(/[^\w-]/g, '');
   const paintedFile = sid ? lifeosPath('MEMORY', 'STATE', 'ascent-tab', `${sid}.txt`) : '';
   let painted = '';
@@ -270,22 +341,8 @@ async function main(input: any): Promise<string | null> {
   }
 
   // ─────────── HTML Mirror trigger 1 (v6.5.0 ISA HTML Mirror) ───────────
-  // Fire ISARender ONLY on transition to `complete`. Per-phase changes during
-  // active work do NOT fire renders — user-stated constraint:
-  //   "lots of phase changes as it's being written; we don't want to be
-  //    constantly remaking the HTML file."
-  if (newPhase === 'COMPLETE' && oldPhase !== 'COMPLETE' && fm.slug) {
-    try {
-      const isaRender = lifeosPath('TOOLS', 'ISARender.ts');
-      const proc = spawn('bun', [isaRender, isaPath], {
-        detached: true,
-        stdio: 'ignore',
-      });
-      proc.unref();
-    } catch (err) {
-      console.error('[ISASync] ISARender spawn failed:', err);
-    }
-  }
+  // Render on transition to `complete` to avoid rebuilding HTML for intermediate phase changes.
+  if (newPhase === 'COMPLETE' && oldPhase !== 'COMPLETE' && fm.slug) queueCompletionRender(isaPath, input.session_id);
 
   // ─────────── HTML Mirror trigger 2 — session state tracking ───────────
   // Record this edit so ISARenderOnStop.hook.ts can decide whether to render
@@ -297,6 +354,36 @@ async function main(input: any): Promise<string | null> {
   }
 
   return stripDelta;
+}
+
+/**
+ * Start ISARender detached for an ISA that just completed, and log the spawn as queued, never as
+ * rendered: ISARender writes its own ok/failed row (public issue #2865, @drpaulobernardy).
+ */
+export function queueCompletionRender(
+  isaPath: string,
+  sessionId: unknown,
+  isaRender = lifeosPath('TOOLS', 'ISARender.ts'),
+  logDir = lifeosPath('MEMORY', 'OBSERVABILITY'),
+): void {
+  const queued: string[] = [];
+  const skipped: string[] = [];
+  try {
+    const proc = spawn('bun', [isaRender, isaPath], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    proc.unref();
+    queued.push(isaPath);
+  } catch (err) {
+    console.error('[ISASync] ISARender spawn failed:', err);
+    skipped.push(`${isaPath}:spawn-failed`);
+  }
+  try {
+    mkdirSync(logDir, { recursive: true });
+    appendFileSync(join(logDir, 'isa-render.jsonl'),
+      JSON.stringify({ ts: new Date().toISOString(), session_id: sessionId, source: 'ISASync', queued, skipped }) + '\n');
+  } catch { /* observability is best-effort */ }
 }
 
 /** Same token shape ISARenderOnStop.claimQueue accepts; anything else never becomes a path. */
@@ -335,7 +422,13 @@ export function queueRenderEdit(
       try {
         const prior = JSON.parse(readFileSync(stateFile, 'utf-8')).edited_isas;
         if (Array.isArray(prior)) edited = prior.filter((e: unknown): e is string => typeof e === 'string');
-      } catch { /* corrupt queue = start fresh */ }
+      } catch (e) {
+        // public issue #2706, @drpaulobernardy: an unreadable queue is moved aside, not silently dropped, so the
+        // pending renders it held can be recovered. One stderr line, then start a fresh queue.
+        const aside = `${stateFile}.corrupt-${Date.now()}`;
+        try { renameSync(stateFile, aside); } catch { /* the atomic rename below replaces it anyway */ }
+        console.error(`[ISASync] render queue unparseable (${(e as Error)?.message || 'error'}); moved aside to ${aside}`);
+      }
     }
     if (!edited.includes(isaPath)) edited.push(isaPath);
     const tmp = join(realDir, `.${sessionId}.${process.pid}.${randomUUID()}.tmp`);

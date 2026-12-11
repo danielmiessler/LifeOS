@@ -41,7 +41,7 @@ The source is `/release-notes` or the latest CHANGELOG; each significant feature
 
 ## Tool contract
 
-**The researcher fleet runs through `workflows/ResearchFanout.js`** (Router ISA F8): `Workflow({name: "ResearchFanout", args: {question, researchers: [{key, prompt, agentType}], tier, stakes: "public"}})`, with the researchers this intent names as the `researchers` list. The tier follows Algorithm § Routing: 3 for three or four researchers, 4 for five or more. The script fails open on a deadline, merges the findings into sourced claims, and keeps every source it could not check; the report is written from what it returns.
+**The researcher fleet runs through `workflows/ResearchFanout.js`** (Router ISA F8): `Workflow({name: "ResearchFanout", args: {question, researchers: [{key, prompt, agentType}], tier, stakes: "public"}})`, with the researchers this intent names as the `researchers` list. The tier follows WorkflowsSystem.md § Width tiers: 3 for three or four researchers, 4 for five or more. The script fails open on a deadline, merges the findings into sourced claims, and keeps every source it could not check; the report is written from what it returns.
 
 The four lanes run as parallel agents (`subagent_type=general-purpose`), each with its own sources and return:
 

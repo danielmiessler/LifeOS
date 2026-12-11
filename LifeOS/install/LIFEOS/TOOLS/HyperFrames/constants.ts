@@ -1,7 +1,7 @@
 /**
  * HyperFrames seam — pinned versions and the fixed locations everything else reads.
  *
- * One version constant for the whole install. Optional Video Cards and VideoEssay consumers are NOT in the public release payload.
+ * One version constant for the whole install. The Video Cards consumer is maintainer-side and NOT in the public release payload; VideoEssay ships.
  * StoryFilm and the HyperFrames skill also render through this seam, so a bump happens here
  * once, after the render tests pass on the new version.
  */
@@ -9,7 +9,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 /** The HyperFrames CLI version every invocation runs (`bun x hyperframes@<this>`). */
-export const HYPERFRAMES_VERSION = "0.8.71";
+export const HYPERFRAMES_VERSION = "0.10.15";
 
 /**
  * GSAP, served to compositions from a local file so the compiler never inlines it from a CDN.

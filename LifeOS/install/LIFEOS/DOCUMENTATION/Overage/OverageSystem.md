@@ -1,10 +1,10 @@
 ---
-last_updated: 2026-09-20
+last_updated: 2026-11-12
 last_updated_by: da
 last_reviewed: 2026-09-20
 last_reviewed_by: da
 convention: lifeos-freshness-v1
-version: 1.0.4
+version: 1.0.0.7
 ---
 
 # Overage — the emergency API lane and its readout
@@ -16,7 +16,7 @@ version: 1.0.4
 The rule is plain:
 
 - **Ask each time.** An arm belongs to one session, records the reason, and expires. Only an interactive session may arm it; unattended or headless arming is refused.
-- **One monthly ceiling across both vendors.** The default ceiling is **$1,000 per month**, enforced before a call can bill. The lane refuses at the ceiling, even if an arm is still present.
+- **One monthly ceiling across both vendors.** The default ceiling is **$1,000 per month** when `LIFEOS/USER/CONFIG/overage.json` is missing or sets no `ceilingUsd` (the principal sets another there), enforced before a call can bill. A release install ships that file with `ceilingUsd: 0`, which keeps the lane closed until the principal sets a positive number (`LIFEOS/DOCUMENTATION/Setup/Overage.md`). The lane refuses at the ceiling, even if an arm is still present. It also fails closed: an `overage.json` that cannot be read, or whose `ceilingUsd` is not a positive number, sets the ceiling to zero, and a ledger with a malformed row stops arming and billing until it is repaired.
 - **Failover only.** This is the emergency road around a capped subscription window, never a cheaper road for routine work. Routine work stays on the subscription lanes and the normal work ladder.
 - **No unattended arming.** A scheduled or headless process cannot turn the lane on, and a call without the current session's arm cannot bill.
 
@@ -37,11 +37,11 @@ The two top lanes remain Astra and Fable. `ApiLane.ts` reads keys through the no
 
 ### Statusline money line
 
-The status line's money row (`LIFEOS/TOOLS/StatusLineMoney.ts`, drawn by `LIFEOS/STATUSLINE/Render.ts` through the `money` section (`LIFEOS/STATUSLINE/registry/Bottom.ts` registers `LIFEOS/STATUSLINE/sections/Money.ts`); `LIFEOS/LIFEOS_StatusLine.sh` is only the entry point) reads the derived summary cache and never touches the network. Its month group shows an `API Lane` entry with the month's emergency API spend against the ceiling whenever anything has billed or the lane is armed. While the lane is armed the entry ends in an orange `(Armed)` and the head of the row reads `Paying · Emergency API Lane Armed`, with the arm's expiry time. Anthropic's extra-usage credits pool is a separate `Credits` entry on the same row.
+The status line's money row (`LIFEOS/TOOLS/StatusLineMoney.ts`, drawn by `LIFEOS/STATUSLINE/Render.ts` through the `money` section (`LIFEOS/STATUSLINE/registry/Bottom.ts` registers `LIFEOS/STATUSLINE/sections/Money.ts`); `LIFEOS/LIFEOS_StatusLine.sh` is only the entry point) reads the derived summary cache and never touches the network. The row draws only while this session is paying or locked; a subscription session draws no row, whatever the month has spent. Its month group shows an `API lane` entry with the month's emergency API spend against the ceiling whenever anything has billed or the lane is armed. While the lane is armed the entry ends in an orange `(armed)` and the head of the row reads `⚡ Paying · Emergency API lane armed`, followed by `until HH:MM` (the arm's expiry time). Anthropic's extra-usage credits pool is a separate `Credits` entry on the same row.
 
 ### Pulse
 
-The Pulse usage page has an overage section with month-to-date dollars by vendor, the ceiling and recent billed calls. Its read-only endpoint is `GET /api/usage/overage`, implemented in `LIFEOS/PULSE/modules/usage.ts`; it returns the overage summary shape with `month`, `ceilingUsd`, `spentUsd`, `remainingUsd`, vendor rollups, arm state, recent calls and update time.
+The Pulse usage page has an overage section with month-to-date dollars by vendor, the ceiling and recent billed calls. Its read-only endpoint is `GET /api/usage/overage`, implemented in `LIFEOS/PULSE/modules/usage.ts`; it returns the overage summary shape with `month`, `ceilingUsd`, `spentUsd`, `remainingUsd`, vendor rollups, arm state, recent calls, update time, and `ceilingUnreadable` when overage.json gave no usable ceiling.
 
 ### CLI
 

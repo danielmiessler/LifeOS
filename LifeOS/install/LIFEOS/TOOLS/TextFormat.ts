@@ -1,10 +1,10 @@
 /**
- * @version 1.4.2
+ * @version 1.1.0.3
  * TextFormat.ts — the one place model output is shaped for a text message.
  *
  * Two consumers: AgentJob.ts (scheduled-job deliveries) and the Photon texting
  * bridge (replies to the principal). Both were sending raw model output to
- * iMessage; the 2026-08-31 screenshot showed status prose followed by a bare
+ * iMessage; an early screenshot showed status prose followed by a bare
  * `[SILENT]` line, and markdown bold/headers rendering as literal asterisks.
  *
  *   isSilent(result)      → true when the run has nothing to say. Exact match,
@@ -16,9 +16,9 @@
  *   formatForRichText(result) → (1.3.0) the same scrub, but bold/italic/strike/inline code and
  *                            bullets are KEPT as CommonMark for spectrum-ts markdown(), which the
  *                            iMessage provider renders as styled text. Headers become bold lines,
- *                            tables flatten, code fences drop their fences. Principal, 2026-09-04:
- *                            "use some emojis and basic text decoration… looks like it's coming
- *                            out of an agent, and not just raw text."
+ *                            tables flatten, code fences drop their fences.
+ *   machineryIn(text)    → (1.1.0) every span of code or machinery in a text meant for the principal; [] for prose.
+ *   plainName(id)        → (1.1.0) a system identifier said as words, for senders with no display name.
  */
 
 const SILENT = "[SILENT]";
@@ -26,7 +26,7 @@ const SILENT = "[SILENT]";
 import { stripVoiceTags } from "./VoiceTags";
 
 /** A line is the silence token when, stripped of markdown emphasis and trailing punctuation, it is [SILENT] in any case —
- *  or starts with it ("[SILENT] — nothing to report"). Astra 2026-09-04: the exact-line check let dressed-up tokens through. */
+ *  or starts with it ("[SILENT] — nothing to report"). The exact-line check once let dressed-up tokens through. */
 function isSilentLine(line: string): boolean {
   const l = line.trim().replace(/^[*_`\s]+|[*_`\s.!]+$/g, "");
   return /^\[silent\]$/i.test(l) || /^\[silent\]\s*[—–:-]/i.test(l);
@@ -103,10 +103,10 @@ export function formatForRichText(result: string): string {
 // link alone on its last line. textCard() is the one renderer; send.ts adds a lead emoji to anything that arrives
 // without one and logs the miss. Title and body are caller text and are escaped so a * or _ cannot restyle the card.
 
-/** The ten icons the principal confirmed, then the ones inferred for ratification (down, switch, weather, judge, default). */
+/** Default icons for text cards. */
 export const CARD_EMOJI = {
   critical: "🚨", fire: "🔥", mail: "📬", money: "💸", calendar: "📅", security: "🛡️", scheduler: "⏰", recovered: "✅", news: "📰", workflow: "⚙️",
-  down: "🔴", switch: "🔁", weather: "🌺", judge: "🧪", default: "💬",
+  down: "🔴", switch: "🔁", weather: "🌺", judge: "🧪", sale: "🎉", default: "💬",
 } as const;
 export type CardKind = keyof typeof CARD_EMOJI;
 export const DEFAULT_CARD_EMOJI: string = CARD_EMOJI.default;
@@ -185,10 +185,8 @@ export function textCard(i: CardInput): string {
   return render(title, body);
 }
 
-// ── Delivery verdict (1.2.0, 2026-09-03) ─────────────────────────────────────
-// The [SILENT] contract is prose, and on 2026-09-03 two lifelog-capture ticks
-// texted 671- and 1,023-char status essays ("No calendar commitments this
-// cycle… state file is verified… queued for retry…") with no token at all.
+// ── Delivery verdict ────────────────────────────────────────────────────────
+// A routine tick can return status prose without a delivery token.
 // A routine tick that took no action has nothing to say, whatever it wrote.
 // Two deterministic teeth, applied before any text leaves for a phone:
 //   1. status prose — a result matching the no-action vocabulary is silent;
@@ -221,4 +219,199 @@ export function deliveryVerdict(result: string, maxChars: number = DEFAULT_TEXT_
   if (STATUS_PROSE_RE.test(text)) return { deliver: false, reason: "status-prose", text };
   if (text.length > maxChars) return { deliver: false, reason: "over-cap", text };
   return { deliver: true, text };
+}
+
+// ── Machinery ───────────────────────────────────────────────────────────────
+// Relay texts use readable status messages. send.ts checks outbound texts with machineryIn, and the bridge checks replies with it. It is pure
+// (no IO, no clock) and linear in the text, so a caller can run it on every outbound message.
+
+/** Words that join English compounds ("step-by-step", "end-to-end"); a lowercase hyphenated token with none of them reads as an identifier. */
+const JOINERS: ReadonlySet<string> = new Set(["a", "an", "the", "of", "to", "by", "in", "on", "and", "or", "for", "at", "as", "with", "from", "up", "down", "out", "off", "over", "per", "vs", "de", "la", "le", "en", "et"]);
+/** Commands that are never prose, whatever follows them. */
+const ALWAYS_COMMANDS: ReadonlySet<string> = new Set(["bun", "bunx", "npm", "npx", "pnpm", "yarn", "deno", "node", "python", "python3", "pip", "pip3", "sudo", "launchctl", "wrangler", "kubectl", "systemctl", "brew", "curl", "wget", "rg", "jq", "chmod", "chown", "rsync", "scp", "ssh"]);
+/** Commands that are also English words: code only when a code-shaped argument follows. */
+const SOMETIMES_COMMANDS: ReadonlySet<string> = new Set(["git", "gh", "cf", "cd", "ls", "cat", "grep", "tail", "head", "sed", "awk", "bash", "zsh", "sh", "docker", "make", "open", "kill"]);
+const GIT_VERBS = /^(?:push|pull|commit|status|diff|log|checkout|stash|reset|add|clone|fetch|rebase|merge|show|rev-parse|branch|restore|revert|tag|cherry-pick|worktree|blame)$/;
+const GH_VERBS = /^(?:issue|pr|repo|api|run|workflow|auth|release|gist|secret|search)$/;
+const BUN_VERBS = /^(?:run|test|x|install|add|build|-e|create|link)$/;
+const FILE_EXT = "ts|tsx|mts|cts|js|mjs|cjs|jsx|json|jsonl|ya?ml|toml|md|mdx|sh|zsh|bash|py|rb|go|rs|swift|plist|env|lock|log|txt|csv|tsv|sql|db|sqlite|html?|css|diff|patch|ini|conf|cfg|xml|jpe?g|png|gif|webp|heic|mp4|mov|wav|mp3|m4a|pdf|zip|tgz|tar|gz|wasm|bin|sock|pid|tmp";
+/** A token shaped like an argument to a command: a flag, a path, a file, a variable or a redirect. */
+const CODE_ARG = new RegExp("^(?:-{1,2}[\\w-]|[~./$]|\\S*\\/|\\S+\\.(?:" + FILE_EXT + ")\\b|\\S*=|[<>|&])", "i");
+
+type MachineryRule = { re: RegExp; keep?: (m: RegExpExecArray) => boolean };
+const MACHINERY_RULES: readonly MachineryRule[] = [
+  { re: /\x60{3}[\s\S]*?\x60{3}/g },                                                            // fenced code
+  { re: /\x60[^\x60\n]+\x60/g },                                                                 // inline code
+  { re: /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi },                // uuid
+  { re: /\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,64}\b/gi },                              // hex hash or commit id
+  { re: /\b(?:sha(?:1|224|256|384|512)|md5|base64)\b/gi },                                       // hash names
+  { re: /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?/g },        // ISO timestamp
+  { re: /(?<![\w:])T?\d{2}:\d{2}:\d{2}\.\d{1,6}Z?\b/g },                                         // log clock with fractions
+  { re: /\b[A-Z]{2,6}-\d{3,}(?:-[\w-]+)?\b/g, keep: (m) => !/^(?:CVE|CWE|RFC|ISO|PEP|EIP|BIP|GPT|RTX|GTX|KB|AB|SB|HR|NCT)-/.test(m[0]) }, // internal ids: ABC-1234; public id families (a CVE in security news) stay
+  { re: /\bISC-\d+(?:\.\d+)?\b/g },                                                              // ISA criteria
+  { re: /\b[A-Z]-0\d{2,}\b/g },                                                                   // zero-padded ids: R-017
+  { re: /\bexit(?:ed)?\s+(?:with\s+)?(?:code|status)\s*[=:]?\s*-?\d+\b|\bexit(?:ed)?\s*[=:]\s*-?\d+\b|\bexit(?:ed|s)\s+(?:with\s+)?-?\d+\b/gi }, // exit codes ("Take exit 12" is a road)
+  { re: /\b[1-5]xx\b/gi },                                                                         // status classes
+  { re: /\b(?:HTTP|status|errno|error code)\s*[:=]?\s*[1-5]\d\d\b/gi },                           // HTTP status
+  { re: /\b[A-Z][A-Za-z]*(?:Error|Exception)\b/g },                                              // TypeError
+  { re: /\bE(?:NOENT|ACCES|PERM|CONNREFUSED|CONNRESET|TIMEDOUT|ADDRINUSE|EXIST|NOTDIR|ISDIR|PIPE|AGAIN|NOTFOUND|NOTEMPTY|MFILE)\b/g },
+  { re: /\[[a-z][a-z0-9_-]*\]/g },                                                                // log tags: [security]
+  { re: /<[a-z][\w-]*>/g },                                                                       // placeholders: <id>
+  { re: /(?:^|[\s("'])((?:~|\.{1,2})?\/(?:[\w.@-]+\/)*[\w.@-]+\/?)/gm, keep: (m) => !/^\/\d+$/.test(m[1]!) }, // absolute and home paths
+  { re: /(?:^|[\s("'])(~\/?)(?=[\s)"',;]|$)/gm },                                                 // a bare home path
+  { re: /\b[A-Za-z_][\w.@-]*\/[\w.@-]+\/[\w.@\/-]*/g, keep: (m) => /[._]/.test(m[0]) || /(?:^|\/)[A-Z_]{3,}(?:\/|$)/.test(m[0]) }, // relative paths with two or more slashes
+  { re: new RegExp("\\b[\\w.@-]+\\/[\\w.@\\/-]*\\.(?:" + FILE_EXT + ")\\b", "gi") },                   // relative file paths: scripts/ship.sh
+  { re: /\b[A-Z][A-Z_]{2,}\/[A-Za-z_][\w.-]*/g },                                                 // config-root folders: LIFEOS/TOOLS
+  { re: new RegExp("(?<![\\w/.-])[\\w@-]+(?:\\.[\\w-]+)*\\.(?:" + FILE_EXT + ")\\b", "gi"), keep: (m) => !/^[A-Z][a-z]+\.js$/.test(m[0]) }, // file names; Next.js stays a product
+  { re: /(?:^|\s)(\.(?:env|git|claude|config|ssh)\w*)\b/gm },                                     // dot folders and files
+  { re: /(?:^|\s)(--[a-z][\w-]*)/gm },                                                             // long flags
+  { re: /(?:^|\s)(-[a-zA-Z]{1,2})(?=\s|$)/gm },                                                    // short flags
+  { re: /\s(?:2>&1|&&|\|\||\|\s*(?:tail|head|grep|rg|jq|sort|wc|xargs|tee|less|sed|awk)\b)/g },   // pipes and redirects
+  { re: /\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b/g },                                                       // env names: NODE_ENV
+  { re: /\b[a-z][a-z0-9]*_[a-z0-9_]+\b/g },                                                       // snake_case
+  { re: /\b[a-z]{2,}[a-z0-9]*[A-Z][a-z0-9]+[A-Za-z0-9]*\b/g },                                   // camelCase (iPhone and macOS stay)
+  { re: /\b[A-Za-z_][\w.]*\((?:\)|[^()\n]*[:*\/=,."'$][^()\n]*\))/g },                           // call syntax: Bash(x:*), foo()
+  { re: /\b(?:com|org|net|io|dev|app)\.[a-z0-9-]+\.(?:[a-z0-9.-]*[a-z0-9]\b|\*)/g },             // reverse-DNS labels, wildcards too
+  { re: /\b[a-z][\w-]*:[a-z][\w.-]*[a-z0-9]\b/g },                                                 // prefixed ids: heartbeat:x, workflow:y
+  { re: /\bv\d+(?:\.\d+)+\b/g },                                                                   // v0.0.18.4
+  { re: /(?<![\d.])\d+\.\d+\.\d+(?:\.\d+)*(?![\d.]*\d)/g },                                        // 0.0.7.2, 10.0.0.1
+  { re: /\b[a-z][a-z0-9]*(?:-[a-z0-9]+)+\b/g, keep: (m) => {                                      // kebab identifiers
+    const parts = m[0].split("-");
+    if (parts.some((p) => /[a-z]/.test(p) && /\d/.test(p))) return true;
+    return parts.length >= 3 && !parts.some((p) => JOINERS.has(p));
+  } },
+];
+
+/** Prose with markdown escapes and bold markers removed and every web link blanked: a link is never machinery. */
+function machineryProse(text: string): string {
+  return text.replace(/\\([\\\x60*_{}\[\]()#+\-.!~>|<])/g, "$1").replace(/\*\*/g, "").replace(/\[([^\]\n]+)\]\(https?:\/\/[^\s)]+\)/gi, "$1").replace(/\bhttps?:\/\/[^\s)>\]]+/gi, " ");
+}
+
+/** English compounds that can open a clause in lowercase ("re-running", "follow-up"): a prefix or a particle half. */
+const PREFIXES: ReadonlySet<string> = new Set(["re", "co", "pre", "non", "self", "ex", "anti", "multi", "sub", "post", "semi", "mid", "well", "half", "all", "one", "two", "low", "high", "full", "part", "long", "short", "over", "under", "cross", "double", "single"]);
+const PARTICLES: ReadonlySet<string> = new Set(["up", "in", "out", "on", "off", "down", "over", "back", "by", "only", "based", "like", "free", "wide", "time", "day", "ish"]);
+// The sentence-head check uses the same JOINERS rule as the mid-sentence one: an English compound of three or more
+// parts joins its words with one (back-to-back, state-of-the-art); job ids never do.
+const identifierHead = (word: string): boolean => {
+  if (/[_.\d]/.test(word)) return true;
+  const parts = word.split("-");
+  if (parts.length > 2 && parts.slice(1, -1).some((p) => JOINERS.has(p))) return false;
+  return parts.length > 1 && !(parts.length === 2 && (PREFIXES.has(parts[0]!) || PARTICLES.has(parts[1]!)));
+};
+
+/** The first word of a sentence, and the word after a "Label: " lead-in, is never a lowercase identifier in English. */
+function sentenceHeads(prose: string): string[] {
+  const out: string[] = [];
+  for (const line of prose.split("\n")) {
+    for (const sentence of line.split(/(?<=[.!?])\s+(?=\S)/)) {
+      const s = sentence.replace(/^[\s\p{Extended_Pictographic}\u{FE0F}\u{200D}•·*>#+\-–—\d.)(]*/u, "");
+      const lead = s.match(/^([a-z][\w.-]*[a-z0-9])(?=[\s,:;)]|$)/);
+      if (lead && identifierHead(lead[1]!)) out.push(lead[1]!);
+      const label = s.match(/^[A-Z][^:\n]{0,40}:\s+([a-z][\w.-]*[a-z0-9])(?=[\s,:;)]|$)/);
+      if (label && identifierHead(label[1]!)) out.push(label[1]!);
+    }
+  }
+  return out;
+}
+
+/** A command word followed by what makes it a command line; the span runs to the end of the clause. */
+function commandSpans(prose: string): string[] {
+  const out: string[] = [];
+  for (const m of prose.matchAll(/(?<![\w./-])([a-z][a-z0-9]*)(?=[ \t]+(\S+))/g)) {
+    const cmd = m[1]!, arg = m[2]!;
+    const code = ALWAYS_COMMANDS.has(cmd)
+      ? CODE_ARG.test(arg) || (/^[a-z][\w-]*$/.test(arg) && (cmd !== "bun" || BUN_VERBS.test(arg)))
+      : SOMETIMES_COMMANDS.has(cmd) && (CODE_ARG.test(arg) || (cmd === "git" && GIT_VERBS.test(arg)) || (cmd === "gh" && GH_VERBS.test(arg)));
+    if (code) out.push(prose.slice(m.index).match(/^[^\n;)\]]*?(?=\.(?:\s|$)|[\n;)\]]|$)/)![0].trim());
+  }
+  return out;
+}
+
+/**
+ * Every span of code or machinery in a text meant for the principal: inline code, commands, file paths and names,
+ * flags, hashes and uuids, exit codes, error strings, internal ids (ISC-12, ABC-1234), job and service
+ * identifiers (heartbeat:com.lifeos.socrates, workflows-baseline-snapshot) and version ids. Ordinary prose, names,
+ * links, clock times, money, dates and product names give []. Spans come back in rule order, each once.
+ */
+export function machineryIn(text: string): string[] {
+  if (!text) return [];
+  const prose = machineryProse(text);
+  const found: string[] = [];
+  for (const rule of MACHINERY_RULES) {
+    for (const m of prose.matchAll(rule.re)) {
+      if (rule.keep && !rule.keep(m)) continue;
+      const span = (m[1] ?? m[0]).trim();
+      if (span) found.push(span);
+    }
+  }
+  found.push(...commandSpans(prose), ...sentenceHeads(prose));
+  return [...new Set(found)];
+}
+
+/**
+ * A system identifier said as words, for a sender that has no display name for it: a scheme prefix and a reverse-DNS
+ * label are dropped, hyphens and underscores become spaces, hash-like parts go, and the first word is capitalised
+ * (heartbeat:com.lifeos.socrates → Socrates, preview-abc123-stage → Preview stage). An id with no word left reads
+ * "A background job".
+ */
+export function plainName(id: string): string {
+  let s = id.trim().replace(/^[a-z][\w-]*:(?=\S)/i, "");
+  if (/^(?:com|org|net|io|dev|app)\.[\w-]+\./i.test(s)) s = s.split(".").at(-1)!;
+  // A hash-like part (hex with digits, or digits between letters) goes; a name with a trailing number (shop2) stays.
+  const hashy = (w: string): boolean => /\d/.test(w) && /[a-z]/i.test(w) && (/^[0-9a-f]+$/i.test(w) || /[a-z]\d+[a-z]/i.test(w) || /^\d/.test(w));
+  const words = s.split(/[-_.\s/]+|(?<=[a-z])(?=[A-Z][a-z])/).filter((w) => w && !hashy(w));
+  if (!words.length) return "A background job";
+  const joined = words.map((w) => (/[A-Z]/.test(w.slice(1)) ? w : w.toLowerCase())).join(" ");
+  return joined.charAt(0).toUpperCase() + joined.slice(1);
+}
+
+/** Words a lowercase clause can open on and still have its subject: articles, determiners and pronouns. */
+const SUBJECT_STARTS: ReadonlySet<string> = new Set(["a", "an", "the", "this", "that", "these", "those", "some", "any", "every", "each", "no", "one", "your", "my", "our", "his", "her", "their", "its", "it", "you", "we", "they", "someone", "anyone", "something", "anything"]);
+/** Words a clause never ends on once it is cut short. */
+const DANGLING: ReadonlySet<string> = new Set(["a", "an", "the", "of", "to", "by", "in", "on", "and", "or", "for", "at", "as", "with", "from", "through", "via", "into", "onto", "that", "which", "is", "are", "was", "its", "their", "my", "your", "can", "could", "may", "be"]);
+
+/**
+ * A sender's own wording made plain for the phone, or null when too little is left: every machinery span is cut, a lead-in
+ * that was only machinery ("ABC-1234 — ", "job-name: ") goes, the clause stops before the first span left inside it, a
+ * dangling joiner is dropped and the cut is marked with …, and the result is held to max characters on a word boundary.
+ * Null when fewer than minWords words survive. Never returns text machineryIn flags.
+ */
+export function plainClause(text: string, max = 120, minWords = 4): string | null {
+  let s = machineryProse(text).replace(/\s+/g, " ").trim();
+  let cut = false;
+  let subjectCut = false;
+  for (let guard = 0; guard < 8; guard++) {
+    const spans = machineryIn(s);
+    if (!spans.length) break;
+    const at = Math.min(...spans.map((span) => { const i = s.indexOf(span); return i < 0 ? Infinity : i; }));
+    if (!Number.isFinite(at)) { s = ""; break; }
+    const span = spans.find((x) => s.indexOf(x) === at)!;
+    const head = s.slice(0, at).replace(/[\s:—–\-(,;/]+$/, "");
+    if (head.trim().split(/\s+/).filter(Boolean).length < minWords) {
+      // A lead-in: drop the span and its separators, keep the words around it.
+      const rest = s.slice(at + span.length).replace(/^[\s:—–\-),;.\x60]+/, "");
+      if (!head.trim()) subjectCut = true;
+      s = head.trim() ? head + " " + rest : rest;
+    } else { s = head; cut = true; }
+  }
+  s = s.replace(/\(\s*\)|\x60+/g, "").replace(/\s+([,.;:!?])/g, "$1").replace(/\s+/g, " ").trim().replace(/…$/, "");
+  if (s.length > max) { s = s.slice(0, max).replace(/\s+\S*$/, ""); cut = true; }
+  if (cut) { const w = s.split(" "); while (w.length > 1 && DANGLING.has(w[w.length - 1]!.toLowerCase().replace(/[^\w']/g, ""))) w.pop(); s = w.join(" ").replace(/[\s,;:—–/-]+$/, "") + "…"; }
+  if (s.split(/\s+/).filter((w) => /\w/.test(w)).length < minWords || machineryIn(s).length) return null;
+  // A clause whose subject was the machinery ("Bash(x:*) allows …") has none left: a lowercase verb is not a sentence.
+  if (subjectCut && /^[a-z]/.test(s) && !SUBJECT_STARTS.has(s.split(/\s+/)[0]!.replace(/[^\w']/g, ""))) return null;
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+/**
+ * The assistant speaks in the first person in its texts.
+ * Rewrites phrases such as "wrote to the assistant" and "the assistant's inbox" to "wrote to me" and "my inbox".
+ * Leave subjects alone because changing them to "I" can also require changing the verb.
+ */
+export function firstPerson(text: string, name: string): string {
+  if (!name.trim()) return text;
+  const n = name.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return text
+    .replace(new RegExp(`\\b${n}(?:'|’)s\\b`, "g"), "my")
+    .replace(new RegExp(`\\b(to|for|asked|emailed|texted|messaged|told|cc'd|copied|from|with|by) ${n}\\b`, "gi"), (_m, w: string) => `${w} me`);
 }

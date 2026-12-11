@@ -151,7 +151,7 @@ All Workers require Bearer token authentication:
 
 ```bash
 curl -X POST https://arbol-a-your-action.YOUR-SUBDOMAIN.workers.dev/ \
-  -H "Authorization: Bearer YOUR_TOKEN" \
+  -H "Authorization: Bearer $WORKFLOWS_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"content": "Your text here", "title": "Optional title"}'
 ```
@@ -189,7 +189,7 @@ bash deploy.sh --secrets
 
 ### Architecture
 
-- **LLM actions** (label, write) — Cloudflare Workers using `createActionWorker` factory, call Anthropic API
+- **LLM actions** (label, write) — Cloudflare Workers using `createActionWorker` factory, call the Anthropic API (default) or the OpenAI API
 - **Shell actions** (extract) — Cloudflare Sandbox SDK, Docker container with yt-dlp
 - **Custom actions** (send-email) — Cloudflare Workers with custom logic, no LLM (e.g., the Cloudflare Email Routing `send_email` binding)
 - **Pipelines** — Workers with service bindings that chain action Workers internally

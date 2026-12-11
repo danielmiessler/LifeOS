@@ -120,8 +120,7 @@ export async function ocrText(file: string): Promise<string> {
 /**
  * OCR with the signature corner blanked (`signatureMask()`). A cursive
  * signature stamp reads as a non-word to tesseract, and that one non-word
- * alone zeroes the word ratio of an otherwise text-free image (2026-09-24:
- * signed images failed the gate until the corner was masked).
+ * can zero the word ratio of an otherwise text-free image. Mask the declared signature region first.
  */
 export async function ocrTextUnsigned(file: string): Promise<string> {
   const mask = signatureMask();

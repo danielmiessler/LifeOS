@@ -51,7 +51,7 @@ const expand = (p: string) => p.replace(/^~(?=\/|$)/, HOME);
 const tilde = (p: string) => p.replace(HOME, "~").replace(/\/$/, "");
 const safeReal = (p: string) => { try { return realpathSync(p); } catch { return p; } };
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-// Bounded: a git read under the iCloud-backed ~/Projects can block forever in a launchd job (2026-10-01).
+// Bound Git calls so unavailable storage cannot block the collector indefinitely.
 const sh = (cmd: string[], env?: Record<string, string>) => Bun.spawnSync(cmd, { env: { ...process.env, ...env }, timeout: 120_000 });
 
 function loadConfig(): Config {
@@ -59,8 +59,8 @@ function loadConfig(): Config {
   const defaults: Config = {
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     since: `${new Date().getFullYear()}-01-01`,
-    roots: ["~/Projects"], repos: [claude, tilde(safeReal(lifeosPath("USER")))],
-    exclude_dirs: ["OLD-archived", "-bak$"], exclude_paths: [],
+    roots: [], repos: [],
+    exclude_dirs: [], exclude_paths: [],
     authors: [sh(["git", "config", "--global", "user.name"]).stdout.toString().trim()].filter(Boolean),
     exclude_subjects: [],
     categories: [{ name: "System", match: `^${escapeRe(claude)}$` }], default_category: "Projects",
@@ -83,18 +83,34 @@ const noteUnreadable = (path: string, error: unknown) => {
   console.error(`[ShippingVelocity] unreadable: ${tilde(path)} — ${first}`);
 };
 
-/** A real repo has a .git file (worktree/submodule pointer) or a .git dir holding HEAD. An empty leftover .git dir (logs/refs only) is not a repo and is skipped, not reported unreadable. */
+/**
+ * A real repo is what git itself would open: a .git dir holding HEAD and an object store, or a .git file
+ * (worktree/submodule pointer) whose `gitdir:` target exists and holds HEAD. Anything else is a leftover,
+ * skipped and not reported unreadable: an empty .git dir (logs/refs only), a .git dir with no objects, or a
+ * worktree pointer whose main repo moved away.
+ */
 function isRepo(dir: string): boolean {
   const git = join(dir, ".git");
   if (!existsRetry(git)) return false;
-  return existsRetry(join(git, "HEAD")) || statSync(git).isFile();
+  if (statSync(git).isFile()) {
+    const pointer = readFileSync(git, "utf-8").match(/^gitdir:\s*(.+?)\s*$/m);
+    if (!pointer) return false;
+    const target = pointer[1].startsWith("/") ? pointer[1] : join(dir, pointer[1]);
+    return existsRetry(join(target, "HEAD"));
+  }
+  return existsRetry(join(git, "HEAD")) && existsRetry(join(git, "objects"));
 }
 
+/**
+ * De-duplicate by real path so symlinked roots and explicitly listed repos cannot double-count
+ * commits or errors. The first spelling seen keeps its cache ID.
+ */
 function discoverRepos(cfg: Config): string[] {
-  const out = new Set<string>();
-  for (const r of cfg.repos) { const p = expand(r); try { if (isRepo(p)) out.add(p); } catch (error) { noteUnreadable(p, error); } }
+  const out = new Map<string, string>(); // real path → first spelling seen
+  const add = (dir: string) => { const real = safeReal(dir); if (!out.has(real)) out.set(real, dir); };
+  for (const r of cfg.repos) { const p = expand(r); try { if (isRepo(p)) add(p); } catch (error) { noteUnreadable(p, error); } }
   const excludeDirs = cfg.exclude_dirs.map((s) => new RegExp(s));
-  const excludePaths = new Set(cfg.exclude_paths.map(expand));
+  const excludePaths = new Set(cfg.exclude_paths.map(expand).map(safeReal));
   for (const root of cfg.roots.map(expand)) {
     let names: string[];
     try {
@@ -104,12 +120,12 @@ function discoverRepos(cfg: Config): string[] {
     for (const name of names) {
       const dir = join(root, name);
       try {
-        if (!isRepo(dir) || excludeDirs.some((re) => re.test(name)) || excludePaths.has(dir)) continue;
+        if (!isRepo(dir) || excludeDirs.some((re) => re.test(name)) || excludePaths.has(safeReal(dir))) continue;
       } catch (error) { noteUnreadable(dir, error); continue; }
-      out.add(dir);
+      add(dir);
     }
   }
-  return [...out];
+  return [...out.values()];
 }
 
 /** `| **Name** ... | \`~/path\` ...` rows → exact path → name. PROJECTS.md = live, PROJECTS_RETIRED.md = retired. */
@@ -288,8 +304,12 @@ for (const dir of repos) {
   const tg = tagRun.stdout.toString().trim();
   for (const line of tg.split("\n")) {
     const [tag, day] = line.split("\t"); if (!tag || !day || day < cfg.since) continue;
+    // Four-level Major.Minor.Feature.Patch (patch > 0 is a patch; M.0.0.0 is a major; any other x.x.x.0 is a feature step or a named minor),
+    // or a legacy three-level Major.Feature.Patch tag.
+    const sv4 = tag.match(/^v?(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
     const sv = tag.match(/^v?(\d+)\.(\d+)\.(\d+)$/);
-    const kind = !sv ? "other" : sv[2] === "0" && sv[3] === "0" ? "major" : sv[3] === "0" ? "feature" : "patch";
+    const kind = sv4 ? (sv4[4] !== "0" ? "patch" : sv4[2] === "0" && sv4[3] === "0" ? "major" : "feature")
+      : !sv ? "other" : sv[2] === "0" && sv[3] === "0" ? "major" : sv[3] === "0" ? "feature" : "patch";
     tags.push({ repo: id, tag, day, kind });
   }
 }

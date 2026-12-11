@@ -7,36 +7,30 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 }
 
 /**
- * @version 2.2.4
+ * @version 2.0.2.8
  * TRIGGER: UserPromptSubmit
  * ModelDriftGuard — warn when the model serving this session is not the configured one.
  *
  * WHAT IT DOES: compares the model actually serving this session against the one
  * `settings.json` configures, and warns when they differ.
  *
- * WHY: on 2026-07-31 a session ran below its configured model for its
- * entire length and nothing noticed — not a hook, not a gate, not `/ic`. A full
- * subsystem analysis shipped on the wrong carrier, and the only detection in the
- * end was the principal getting angry twice. `fallbackModel` keeps that path live, and
- * the serving model is precisely the thing the loop cannot observe about itself.
+ * A fallback can serve an entire session below its configured model. The loop cannot inspect its
+ * own serving model, so this guard compares the observed model to the configured one.
  *
  * What it does NOT do: change the model, or judge what class of work is running.
- * A hook cannot set the main loop's carrier, and classifying a prompt as
- * needing more intelligence is not deterministically detectable — ~20 attempts
- * proved it. It reports one measured gap between two files and stops.
+ * The hook reports the measured difference between the configured and observed model.
  *
  * Performance: hot-path hook. Reads a tail of the transcript, no LLM calls.
  * Failure mode: any error logs to stderr and exits 0, never blocking prompts.
  */
 
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync } from "node:fs";
-import { hookCovers } from "./lib/function-hooks";
+import { composerCovers } from "./lib/function-hooks";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { getClaudeDir, getLifeosDir } from "./lib/paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
-// Terminal telemetry only. Headless spawns (the texting bridge, scheduled jobs) must never receive these
-// notes — on 2026-09-04 a model-drift warning and a memory-freshness line were relayed into an iMessage reply.
+// Keep telemetry in the terminal so scheduled runs and messaging bridges do not relay it as reply text.
 export const HEADLESS = !!(process.env.LIFEOS_TEXTING_SESSION || process.env.LIFEOS_NOTIFICATION_CHANNEL === "headless");
 if (import.meta.main && HEADLESS) process.exit(0);
 
@@ -206,7 +200,7 @@ function triggerRegistrySync(model: string | null | undefined): void {
     mkdirSync(join(LIFEOS_DIR, "MEMORY", "STATE"), { recursive: true });
     appendFileSync(SYNC_STAMP, `${new Date().toISOString()} served=${model}\n`);
     log({ event: "registry-behind", model, registry: current });
-    const child = Bun.spawn(["bun", join(LIFEOS_DIR, "TOOLS", "ModelSync.ts"), "--sync"], { stdout: "ignore", stderr: "ignore", stdin: "ignore" });
+    const child = Bun.spawn(["bun", join(LIFEOS_DIR, "TOOLS", "ModelSync.ts"), "--sync"], { stdout: "ignore", stderr: "ignore", stdin: "ignore", detached: true }); // public issue #2988, @jppattn-lgtm
     child.unref();
   } catch { /* never worth failing a prompt over */ }
 }
@@ -229,9 +223,8 @@ export function run(rawInput: Record<string, unknown>): string | null {
     const live = rungOf(model);
     const gap = rungGap(configured, live);
 
-    // The one thing worth saying: the model actually serving this session is not
-    // the one configured for it. That is silent drift — `fallbackModel` makes it a
-    // live path — and it is the only rung fact the loop cannot observe about itself.
+    // The global setting is a default. An explicit session selection or a
+    // fallback can both produce a different live tier.
     if (configured && live && gap !== 0) {
       log({ event: "drift", configured, live, model, gap });
       // Name-free by construction: the release sanitizer rewrites the principal's
@@ -240,10 +233,7 @@ export function run(rawInput: Record<string, unknown>): string | null {
       // @waveman2020-sudo; literal kept out of this comment per the
       // self-referential-redaction rule — the Doctor placeholder probe scans
       // this file).
-      out =
-        `⚠️ MODEL DRIFT: this session is running '${model}' (${live}), not the configured ` +
-          `'${configured}'. Nothing was asked for this — treat it as drift. Judgment-class work ` +
-          `does not belong on a carrier you did not choose.`;
+      out = `⚠️ MODEL SELECTION: This session is using '${model}' (${live}). The default in settings.json is '${configured}'.`;
     } else {
       log({ event: live ? "as-configured" : "unverified", configured, live, model });
     }
@@ -259,7 +249,7 @@ if (import.meta.main) {
   let parsed: Record<string, unknown> = {};
   try { parsed = raw.trim() ? JSON.parse(raw) : {}; } catch { /* empty */ }
   // Armed session: runs once inside HookBridge prompt-context, fed $.session.model().
-  if (hookCovers(typeof parsed.session_id === "string" ? parsed.session_id : "", "prompt-context")) process.exit(0);
+  if (composerCovers(typeof parsed.session_id === "string" ? parsed.session_id : "", "ModelDriftGuard")) process.exit(0);
   const line = run(parsed);
   if (line) emit(line);
   process.exit(0);

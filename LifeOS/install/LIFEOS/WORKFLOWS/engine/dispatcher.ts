@@ -12,24 +12,30 @@
  * It starts a run only by spawning `bun workflow.ts run ...` as an argv, so it
  * never imports the runner. Every spawn sets LIFEOS_NOTIFICATION_CHANNEL=headless.
  * Nothing detaches: `tick` and `fire` await the children they started; `serve` keeps its children as tracked
- * promises inside its own long-lived process, so launchd sees exactly one job (incident 2026-10-24: one launchd
- * job per workflow, ~2,750 starts an hour, made macOS's dasd write ~5 GB a minute).
+ * promises inside its own long-lived process. A single launchd job avoids the scheduling and logging
+ * overhead of starting a job for each workflow.
  */
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { invariant } from "../../TOOLS/Invariant.ts";
 import { loadDefinitionFile, type DefinitionV2, type TriggerV2 } from "./format.ts";
-import { readLedger, readLedgerSlice, writeFileAtomic, type LedgerRecord } from "./ledger.ts";
+import { admit, readMachine, type MachineState } from "./admission.ts";
+import { ClaimView, readLedger, readLedgerSlice, writeFileAtomic, type LedgerRecord } from "./ledger.ts";
 import { isGloballyPaused } from "./pause.ts";
 import { artifactsRoot, DEFINITION_SUFFIX, definitionsDir, ledgerPath, pathForName } from "./paths.ts";
 import { activeKeysIn, appendDropped, ClaimSnapshotReader, decide, occurrenceId, readQueue, withQueueLock, writeQueue, type ClaimSnapshot, type Job, type JobTrigger } from "./queue.ts";
 import {
-  HEADLESS_CHANNEL, isOnceConsumed, markOnceConsumed, occurrencesBetween, planCatchUp, readScheduleState, scheduleStateDir, setLastEvaluated, type TimeTrigger,
+  graceMinutes, HEADLESS_CHANNEL, isOnceConsumed, markOnceConsumed, occurrencesBetween, ON_TIME_MS, planCatchUp, readScheduleState, scheduleStateDir, setLastEvaluated, type TimeTrigger,
 } from "./schedule.ts";
 import { readStepValues } from "./store.ts";
+import { runDeadlineMs } from "./deadline.ts";
+import { latestStartMs, SPREAD_MAX_MS, startOffsetMs } from "./stagger.ts";
 import { FALLBACK_AFTER_MS, LEASE_MAX, TICK_STALE_MS, configuredClock, readClockState, syncIfChanged, writeClockState, type ClockClient, type Outcome } from "./cloud-clock.ts";
-import { checkHeartbeat, droppedEvent, emitOnce, refusedEvent, runEvent, writeHeartbeat } from "./vigil-emit.ts";
+import { checkHeartbeat, droppedEvent, emitFailureStreaks, emitOnce, overLimitEvent, refusedEvent, runEvent, waitedEvent, writeHeartbeat } from "./vigil-emit.ts";
+import { closeDeadRuns } from "./workflow-ops.ts";
+import { dispatcherStateDir, holdScheduledFire } from "./failing-hold.ts";
+import { recordEvent } from "./events.ts";
 
 export interface SpawnResult {
   code: number | null;
@@ -53,10 +59,36 @@ export interface DispatchDeps {
   ledgerOffset?: number;
   /** The cloud clock (ISC-318); absent, the dispatcher keeps its own clock as in wave 0. Only `serve` sets it. */
   clock?: ClockClient | null;
+  /** ISC-322: the most a clock-time cron's start is held (recurring work spreads wider, ISC-340). Absent, nothing is held (fire, tick); `serve` sets SPREAD_MAX_MS. */
+  spreadMs?: number;
+  /** serve: the definitions the last pass loaded, which the held-start wakes between passes reuse. */
+  defs?: Map<string, Loaded>;
+  /** serve: when this process last scanned the ledger for failure streaks (ISC-598). */
+  streakScannedAt?: number;
+  /** ISC-610: reads the Mac's free memory and load, at most once per drain pass; absent, the real probe. */
+  machine?: () => MachineState;
+  /** ISC-609: how many ready jobs the last drain pass held for admission; a run that finishes drains again while this is above zero. */
+  admissionHeld?: number;
+  /** ISC-611: the waits already raised to Vigil by this process, so a long wait costs one outbox read, not one a minute. */
+  waitNoted?: Set<string>;
+}
+
+/** How often a scheduling pass looks for failure streaks; a streak alerts once, so this only bounds how late it can be. */
+export const STREAK_SCAN_MS = 5 * 60_000;
+
+/**
+ * ISC-326: a scheduled run never competes with interactive work. On macOS it starts under a utility QoS clamp and
+ * nice 10, elsewhere under nice 10; both exec the run in place (same pid, so the timeout kill still lands) and every
+ * child the run starts inherits them.
+ */
+export function belowInteractive(argv: string[], platform: NodeJS.Platform = process.platform, has: (p: string) => boolean = existsSync): string[] {
+  const nice = has("/usr/bin/nice") ? ["/usr/bin/nice", "-n", "10"] : [];
+  if (platform === "darwin" && has("/usr/sbin/taskpolicy")) return ["/usr/sbin/taskpolicy", "-c", "utility", ...nice, ...argv];
+  return [...nice, ...argv];
 }
 
 async function defaultSpawn(argv: string[], env: Record<string, string>, timeoutMs: number): Promise<SpawnResult> {
-  const proc = Bun.spawn(argv, { env, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+  const proc = Bun.spawn(belowInteractive(argv), { env, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
   const timer = setTimeout(() => proc.kill(), timeoutMs);
   try {
     const [stdout] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
@@ -71,7 +103,7 @@ export function defaultDeps(overrides: Partial<DispatchDeps> = {}): DispatchDeps
   return {
     ledger,
     defsDir: definitionsDir(),
-    stateDir: join(dirname(ledger), "dispatcher"),
+    stateDir: dispatcherStateDir(ledger),
     now: () => new Date(),
     cli: join(import.meta.dir, "..", "workflow.ts"),
     bun: process.execPath,
@@ -98,9 +130,11 @@ export function runArgv(deps: DispatchDeps, job: Job): string[] {
 
 /* ── Definitions ────────────────────────────────────────────────────────── */
 
-interface Loaded {
+export interface Loaded {
   def: DefinitionV2;
   path: string;
+  /** sha256 of the definition file, as the runner writes it into `definition_hash` (ISC-348: an edit re-arms a hold). */
+  hash?: string;
 }
 
 export function loadDefinitions(defsDir: string): Map<string, Loaded> {
@@ -109,8 +143,8 @@ export function loadDefinitions(defsDir: string): Map<string, Loaded> {
   for (const file of readdirSync(defsDir).filter(f => f.endsWith(DEFINITION_SUFFIX))) {
     const path = join(defsDir, file);
     try {
-      const { def } = loadDefinitionFile(path);
-      out.set(def.name, { def, path });
+      const { def, hash } = loadDefinitionFile(path);
+      out.set(def.name, { def, path, hash });
     } catch {
       /* an invalid definition never dispatches; `workflow validate` reports it */
     }
@@ -119,6 +153,41 @@ export function loadDefinitions(defsDir: string): Map<string, Loaded> {
 }
 
 const enabled = (t: { enabled?: boolean }) => t.enabled !== false;
+
+/* ── Staggered starts (ISC-322) ─────────────────────────────────────────── */
+
+// How far each start is held lives in stagger.ts (ISC-340), which `workflow spread` reads too.
+export { SPREAD_MAX_MS, startOffsetMs };
+/** Held starts that come due together (a pass that ran long, a hold that elapsed before its run was leased) start this far apart. */
+export const START_GAP_MS = 1_000;
+/** ISC-1399: a job the over-limit hold is holding is looked at again after this long, and counts its wait from then. */
+export const OVER_RECHECK_MS = 60_000;
+
+/**
+ * When a scheduled run may start, or undefined to start it now. A `once` trigger is never held (a reminder for 09:00
+ * means 09:00), and a catch-up is held from now rather than from its old due time.
+ */
+export function heldUntil(deps: DispatchDeps, name: string, trigger: TimeTrigger | undefined, occurrenceKey: string): string | undefined {
+  if (!deps.spreadMs || !trigger || trigger.type === "once") return undefined;
+  const due = Date.parse(occurrenceKey.slice(occurrenceKey.indexOf(":") + 1));
+  if (!Number.isFinite(due)) return undefined;
+  const now = deps.now().getTime();
+  const base = now - due > ON_TIME_MS ? now : due;
+  // Cap the hold so the job starts before its next occurrence.
+  const held = Math.min(base + startOffsetMs(name, trigger, new Date(due), deps.spreadMs), Math.max(now, latestStartMs(trigger, due, now)));
+  // Kept even when already past, so a start whose hold elapsed is still paced with the others that came due with it.
+  return new Date(held).toISOString();
+}
+
+/** The earliest held start still in the future, if any. */
+function nextHeldStart(deps: DispatchDeps, now: number): number | undefined {
+  let next: number | undefined;
+  for (const j of readQueue(deps.stateDir)) {
+    const at = j.not_before ? Date.parse(j.not_before) : NaN;
+    if (at > now && (next === undefined || at < next)) next = at;
+  }
+  return next;
+}
 
 /* ── Submit, drain ──────────────────────────────────────────────────────── */
 
@@ -135,18 +204,20 @@ function activeCount(deps: DispatchDeps, workflow: string, claimed: Set<string>,
   return keys.size;
 }
 
-export type SubmitResult = "start" | "queue" | "drop" | "duplicate" | "unknown-workflow";
+export type SubmitResult = "start" | "queue" | "drop" | "duplicate" | "unknown-workflow" | "held";
 
 /**
  * Decides one arriving occurrence against max_concurrent_runs and queue_size (ISC-26, ISC-124).
  * Claims and the ledger are parsed before the queue lock; under it each is
  * read once more, and only what changed since is opened or parsed.
+ * A scheduled fire of a workflow on an alarming failure streak is held instead, unless a probe is due (ISC-348).
  */
 export async function submit(deps: DispatchDeps, defs: Map<string, Loaded>, job: Omit<Job, "id" | "enqueued_at" | "state">, opts: { skipWhenFull?: string } = {}): Promise<SubmitResult> {
   const entry = defs.get(job.workflow);
   if (!entry || !enabled(entry.def)) return "unknown-workflow";
   const now = deps.now();
-  const reader = new ClaimSnapshotReader(deps.ledger);
+  const scheduled = job.trigger === "schedule";
+  const reader = new ClaimSnapshotReader(deps.ledger, scheduled ? job.workflow : undefined);
   reader.read();
   return withQueueLock(deps.stateDir, () => {
     const queue = readQueue(deps.stateDir);
@@ -157,6 +228,7 @@ export async function submit(deps: DispatchDeps, defs: Map<string, Loaded>, job:
       || snapshot.finished.has(occurrenceId(job.workflow, job.occurrence_key))
       || claimed.has(job.occurrence_key);
     if (known) return "duplicate";
+    if (scheduled && holdScheduledFire({ stateDir: deps.stateDir, scheduleDir: scheduleStateDir(deps.ledger), runs: snapshot.runs, workflow: job.workflow, hash: entry.hash, occurrenceKey: job.occurrence_key, now })) return "held";
     const decision = decide({
       running: activeCount(deps, job.workflow, claimed, queue),
       queued: queue.filter(j => j.workflow === job.workflow && j.state === "waiting").length,
@@ -168,6 +240,13 @@ export async function submit(deps: DispatchDeps, defs: Map<string, Loaded>, job:
       // run either (launchd does not), so this is the recorded skip it always was, not a dropped run with an alert.
       mkdirSync(opts.skipWhenFull, { recursive: true });
       appendFileSync(join(opts.skipWhenFull, "skipped.jsonl"), `${JSON.stringify({ schema: 1, workflow: job.workflow, trigger: "schedule", occurrence_key: job.occurrence_key, at: now.toISOString(), reason: "still_running", recorded_at: now.toISOString() })}\n`);
+      return "drop";
+    }
+    if (decision === "drop" && scheduled && queue.some(j => j.workflow === job.workflow && j.over_limit_since !== undefined)) {
+      // ISC-1403: its one run is waiting for the Mac to recover, so this occurrence is a recorded skip, not a dropped run with an alert.
+      const dir = scheduleStateDir(deps.ledger);
+      mkdirSync(dir, { recursive: true });
+      appendFileSync(join(dir, "skipped.jsonl"), `${JSON.stringify({ schema: 1, workflow: job.workflow, trigger: "schedule", occurrence_key: job.occurrence_key, at: now.toISOString(), reason: "machine_over_limit", recorded_at: now.toISOString() })}\n`);
       return "drop";
     }
     if (decision === "drop") {
@@ -196,7 +275,8 @@ function parseReport(stdout: string): { run_id?: string; refused?: string; error
 /** Starts one cleared job by spawning the CLI, then emits its single Vigil event once the ledger line exists (ISC-141, 143). */
 async function runJob(deps: DispatchDeps, defs: Map<string, Loaded>, job: Job): Promise<void> {
   const entry = defs.get(job.workflow)!;
-  const timeout = (entry.def.deadline_ms ?? 1_800_000) + 60_000;
+  // The run's own budget, the same one the runner holds its claim to; a fixed 30 min killed longer runs before their ledger line (ISC-321).
+  const timeout = runDeadlineMs(entry.def) + 60_000;
   const before = existsSync(deps.ledger) ? statSync(deps.ledger).size : 0;
   let result: SpawnResult;
   try {
@@ -209,13 +289,26 @@ async function runJob(deps: DispatchDeps, defs: Map<string, Loaded>, job: Job): 
   const record = readLedgerSlice(deps.ledger, before).records.find(mine) ?? readLedger(deps.ledger).records.find(mine);
   const now = deps.now();
   if (record) {
-    emitOnce(runEvent(record, entry.def.alert, job.trigger, now));
+    // Record successful runs in the ledger and store. The outbox only needs events that Vigil routes (ISC-141).
+    if (record.status !== "succeeded") emitOnce(runEvent(record, entry.def.alert, job.trigger, now));
   } else if (report.refused !== "duplicate-occurrence") {
     emitOnce(refusedEvent(job.workflow, job.occurrence_key, report.refused ?? `exit ${result.code}, no ledger line`, entry.def.alert, job.trigger, now));
   }
 }
 
-/** Promotes waiting jobs into free slots, starts every ready job concurrently, and repeats until nothing more can start. */
+/** The workflow of every run going on the Mac: the ones this process started and every live claim, a hand-started run or one that outlived a dispatcher restart included. */
+function runningWorkflows(deps: DispatchDeps, now: Date): string[] {
+  const out: string[] = [];
+  for (const k of deps.inflight) out.push(k.split("\x00")[0]);
+  for (const claim of new ClaimView(deps.ledger).read()) {
+    if (deps.inflight.has(flightKey(claim.workflow, claim.occurrence_key))) continue;
+    const deadline = claim.deadline_at ? Date.parse(claim.deadline_at) : Date.parse(claim.at) + 30 * 60_000;
+    if (Number.isFinite(deadline) && deadline > now.getTime()) out.push(claim.workflow);
+  }
+  return out;
+}
+
+/** Promotes waiting jobs into free slots, admits ready jobs by kind of work (ISC-609), starts them concurrently, and repeats until nothing more can start. */
 export async function drain(deps: DispatchDeps, defs: Map<string, Loaded>, opts: { wait?: boolean } = {}): Promise<number> {
   // ISC-123: while the fleet is paused nothing starts; queued jobs stay queued until `workflow resume --all`.
   if (isGloballyPaused(deps.ledger)) return 0;
@@ -237,14 +330,68 @@ export async function drain(deps: DispatchDeps, defs: Map<string, Loaded>, opts:
         if (!claimedBy.has(job.workflow)) claimedBy.set(job.workflow, activeKeysIn(snapshot, job.workflow, now));
         if (activeCount(deps, job.workflow, claimedBy.get(job.workflow)!, queue) < entry.def.max_concurrent_runs) job.state = "ready";
       }
-      const ready = queue.filter(j => j.state === "ready" && defs.has(j.workflow));
-      writeQueue(deps.stateDir, queue.filter(j => !ready.includes(j)));
+      const held = (j: Job) => j.not_before !== undefined && Date.parse(j.not_before) > now.getTime();
+      let ready = queue.filter(j => j.state === "ready" && defs.has(j.workflow) && !held(j));
+      // ISC-609..612: a job the Mac cannot take yet stays in the queue as ready, unchanged, and the next pass asks again.
+      let overdue: ReturnType<typeof admit>["overdue"] = [];
+      let dropped: Job[] = [];
+      let over: ReturnType<typeof admit>["over"] = null;
+      if (ready.length) {
+        const asked = ready;
+        const admission = admit({
+          ready, running: runningWorkflows(deps, now), now: now.getTime(),
+          policy: workflow => {
+            const d = defs.get(workflow)?.def;
+            return d ? { resource: d.resource, alert: d.alert, underLoad: d.under_load, missedRun: d.triggers.some(t => enabled(t) && (t.type === "schedule" || t.type === "interval") && t.missed_run === "once") ? "once" : "skip" } : undefined;
+          },
+          machine: deps.machine ?? readMachine,
+        });
+        ready = admission.start;
+        overdue = admission.overdue;
+        dropped = admission.dropped;
+        over = admission.over;
+        deps.admissionHeld = admission.held.length;
+        // ISC-1398/1399: a job the limit holds is marked with when that began and looked at again in a minute, so its
+        // wait is counted from its release and recovery raises no wait alarm; a job no longer held loses the mark.
+        const overHeld = new Set(admission.held.filter(h => h.reason === "over").map(h => h.job));
+        for (const j of asked) {
+          if (overHeld.has(j)) { j.over_limit_since ??= now.toISOString(); j.not_before = new Date(now.getTime() + OVER_RECHECK_MS).toISOString(); }
+          else delete j.over_limit_since;
+        }
+        if (dropped.length) {
+          const dir = scheduleStateDir(deps.ledger);
+          mkdirSync(dir, { recursive: true });
+          for (const j of dropped) appendFileSync(join(dir, "skipped.jsonl"), `${JSON.stringify({ schema: 1, workflow: j.workflow, trigger: "schedule", occurrence_key: j.occurrence_key, at: now.toISOString(), reason: "machine_over_limit", recorded_at: now.toISOString() })}\n`);
+        }
+      } else deps.admissionHeld = 0;
+      // ISC-322: of the held starts now due, only the earliest starts; the rest move a gap apart and stay queued on disk.
+      const due = ready.filter(j => j.not_before !== undefined).sort((a, b) => Date.parse(a.not_before!) - Date.parse(b.not_before!));
+      due.slice(1).forEach((j, i) => { j.not_before = new Date(now.getTime() + (i + 1) * START_GAP_MS).toISOString(); });
+      if (due.length > 1) ready = ready.filter(j => j.not_before === undefined || j === due[0]);
+      invariant(ready.every(j => j.state === "ready" && queue.includes(j)), "Only a ready job from the queue starts, and every job admission held stays queued");
+      writeQueue(deps.stateDir, queue.filter(j => !ready.includes(j) && !dropped.includes(j)));
       for (const j of ready) deps.inflight.add(flightKey(j.workflow, j.occurrence_key));
-      return ready;
+      return { ready, overdue, over, dropped: dropped.length, waiting: queue.filter(j => j.over_limit_since !== undefined && !dropped.includes(j)).length };
     });
-    if (!batch.length) return started;
-    started += batch.length;
-    const runs = batch.map(job => runJob(deps, defs, job).catch(e => console.error(`dispatcher: ${job.workflow} ${job.occurrence_key}: ${e instanceof Error ? e.message : String(e)}`)));
+    // ISC-1400: one Vigil event an hour while the limit holds scheduled runs; a failed notice never stops the pass.
+    if (batch.over && (batch.waiting || batch.dropped)) {
+      try { emitOnce(overLimitEvent(batch.waiting, batch.dropped, batch.over, deps.now())); }
+      catch (e) { console.error(`dispatcher: over-limit event: ${e instanceof Error ? e.message : String(e)}`); }
+    }
+    // ISC-611: one Vigil event for each job that waited past its limit; a failed notice never stops the pass.
+    for (const o of batch.overdue) {
+      const noted = (deps.waitNoted ??= new Set<string>());
+      const id = flightKey(o.job.workflow, o.job.occurrence_key);
+      if (noted.has(id)) continue;
+      try { emitOnce(waitedEvent(o.job.workflow, o.job.occurrence_key, o.waited_ms, o.reason, defs.get(o.job.workflow)?.def.resource ?? "light", o.job.trigger, deps.now())); noted.add(id); }
+      catch (e) { console.error(`dispatcher: wait event for ${o.job.workflow}: ${e instanceof Error ? e.message : String(e)}`); }
+    }
+    if (!batch.ready.length) return started;
+    started += batch.ready.length;
+    const runs = batch.ready.map(job => runJob(deps, defs, job)
+      .catch(e => console.error(`dispatcher: ${job.workflow} ${job.occurrence_key}: ${e instanceof Error ? e.message : String(e)}`))
+      // serve: a freed slot is used at once, not at the next minute, while a ready job is being held for admission.
+      .then(() => (opts.wait === false && deps.admissionHeld ? drain(deps, deps.defs ?? defs, { wait: false }).then(() => undefined, e => console.error(`dispatcher: drain after a finished run: ${e instanceof Error ? e.message : String(e)}`)) : undefined)));
     // serve: the runs stay tracked by deps.inflight until they finish; the next pass promotes waiting jobs into freed slots.
     if (opts.wait === false) continue;
     await Promise.all(runs);
@@ -273,8 +420,11 @@ export function upstreamInput(deps: DispatchDeps, defs: Map<string, Loaded>, rec
 
 const afterMatches = (t: Extract<TriggerV2, { type: "after" }>, status: string) => (t.status === "completed" ? status === "succeeded" || status === "failed" : t.status === status);
 
+/** What became of one dispatched occurrence: submit's answer, or `refused` when a cloud lease named no local time trigger. */
+export type DispatchResult = SubmitResult | "refused";
+
 export interface TickSummary {
-  dispatched: Array<{ workflow: string; occurrence_key: string; trigger: JobTrigger; result: SubmitResult }>;
+  dispatched: Array<{ workflow: string; occurrence_key: string; trigger: JobTrigger; result: DispatchResult }>;
   started: number;
   seeded: boolean;
   /** true when the global pause held this tick back. */
@@ -284,6 +434,7 @@ export interface TickSummary {
 export async function tick(deps: DispatchDeps = defaultDeps(), opts: { schedules?: boolean; wait?: boolean } = {}): Promise<TickSummary> {
   mkdirSync(deps.stateDir, { recursive: true });
   const defs = loadDefinitions(deps.defsDir);
+  deps.defs = defs;
   const dispatched: TickSummary["dispatched"] = [];
   const say = (where: string, e: unknown) => console.error(`dispatcher: ${where}: ${e instanceof Error ? e.message : String(e)}`);
   // ISC-123: a paused fleet starts nothing. The after: cursor and the event inbox are left untouched, so both are picked up on resume.
@@ -292,6 +443,22 @@ export async function tick(deps: DispatchDeps = defaultDeps(), opts: { schedules
     if (opts.schedules && deps.clock) await deps.clock.lease(0).catch(e => say("clock heartbeat", e));
     writeHeartbeat(deps.now());
     return { dispatched, started: 0, seeded: false, paused: true };
+  }
+
+  // Running-work watch M5: the ledger's owner closes runs past their deadline whose runner died, so nothing reads them as
+  // running and only a truly hung run (runner alive) is left for the watch to report. Once per scheduling pass.
+  if (opts.schedules) {
+    try { const dead = closeDeadRuns(deps.ledger, deps.now()); if (dead.closed.length) console.error(`dispatcher: closed ${dead.closed.length} dead run(s)`); for (const e of dead.errors) say("dead run", e); }
+    catch (e) { say("dead runs", e); }
+  }
+
+  // ISC-598: a workflow that keeps failing raises its one streak text from here, so the text never rests on the cloud puller
+  // job alone (a puller that is broken or held would silence every streak). Only runs of workflows that still have a
+  // definition count, as in the puller; emitOnce and streaks-seen keep it to one event per streak whichever side raises it.
+  if (opts.schedules && (deps.streakScannedAt === undefined || deps.now().getTime() - deps.streakScannedAt >= STREAK_SCAN_MS)) {
+    deps.streakScannedAt = deps.now().getTime();
+    try { emitFailureStreaks(readLedger(deps.ledger).records.filter(r => defs.has(r.workflow)), deps.now()); }
+    catch (e) { say("failure streaks", e); }
   }
 
   // ISC-312: the one Mac clock, first in the pass so nothing earlier can starve it. Every enabled local workflow's time
@@ -318,8 +485,8 @@ export async function tick(deps: DispatchDeps = defaultDeps(), opts: { schedules
 
   let first = false;
   try {
-    // A long-lived serve reads only the lines appended since its last pass; re-parsing the 16 MB tail every minute held
-    // about 1 GB resident (measured 2026-10-24). tick and a first pass read the tail, as before.
+    // Read the tail on the first pass and in tick mode. A running dispatcher reads only newly appended lines
+    // to keep memory and parsing work bounded.
     const slice = readLedgerSlice(deps.ledger, deps.ledgerOffset);
     if (deps.ledgerOffset !== undefined || opts.schedules) deps.ledgerOffset = slice.end;
     const records = slice.records.filter(r => (r.status as string) !== "dropped");
@@ -384,12 +551,61 @@ export async function tick(deps: DispatchDeps = defaultDeps(), opts: { schedules
   return { dispatched, started, seeded: first };
 }
 
-const SUBMIT_OUTCOME: Record<SubmitResult, Outcome> = { start: "submitted", queue: "submitted", duplicate: "duplicate", drop: "skipped", "unknown-workflow": "refused" };
+const SUBMIT_OUTCOME: Record<DispatchResult, Outcome> = { start: "submitted", queue: "submitted", duplicate: "duplicate", drop: "skipped", held: "skipped", "unknown-workflow": "refused", refused: "refused" };
+
+/* ── What a cloud lease may start ───────────────────────────────────────── */
+
+/** The oldest occurrence a lease may start when its trigger sets no grace_minutes: the cloud clock's own MAX_WAIT_MS (clock/core.ts). */
+export const LEASE_MAX_AGE_MS = 7 * 86_400_000;
+const NOT_ENABLED = "not an enabled workflow on this Mac";
+const TIME_KINDS: ReadonlySet<string> = new Set(["schedule", "interval", "once"]);
+
+export type LeaseMatch = { ok: true; workflow: string; key: string; due: Date; triggers: TimeTrigger[] } | { ok: false; reason: string };
+
+/**
+ * The cloud clock is a clock, never an authority: a run it leases may start only when this Mac's own definition
+ * schedules that exact occurrence. The workflow must be enabled and local, and the occurrence key must be one an
+ * enabled time trigger of it yields under the same clock math the cloud runs (engine/clock.ts), so the match is exact:
+ * `once:<at>` names the trigger's own `at`, and a schedule or interval key is the canonical instant that trigger
+ * produces. Returns every trigger that yields it; the caller checks the instant's age with `onTimeTrigger`.
+ */
+export function leasedRunMatch(defs: Map<string, Loaded>, run: { workflow?: unknown; occurrence_key?: unknown }): LeaseMatch {
+  const { workflow, occurrence_key: key } = run;
+  if (typeof workflow !== "string" || typeof key !== "string") return { ok: false, reason: "the lease names no workflow or occurrence" };
+  const def = defs.get(workflow)?.def;
+  if (!def || !enabled(def)) return { ok: false, reason: NOT_ENABLED };
+  if (def.runs_on !== "local") return { ok: false, reason: `runs_on is ${def.runs_on}, not local` };
+  const colon = key.indexOf(":");
+  const kind = colon > 0 ? key.slice(0, colon) : "";
+  const at = key.slice(colon + 1);
+  const due = Date.parse(at);
+  const noMatch = { ok: false as const, reason: `no enabled time trigger of ${workflow} on this Mac produces ${key}` };
+  if (!TIME_KINDS.has(kind) || !Number.isFinite(due)) return noMatch;
+  const triggers = def.triggers.filter((t): t is TimeTrigger => enabled(t) && t.type === kind).filter(t =>
+    t.type === "once" ? t.at === at : occurrencesBetween(t, new Date(due - 1), new Date(due)).some(o => o.key === key));
+  return triggers.length ? { ok: true, workflow, key, due: new Date(due), triggers } : noMatch;
+}
+
+/**
+ * The matched trigger whose window still holds the occurrence, or why none does: never more than ON_TIME_MS ahead of
+ * this Mac's clock (the skew the dispatcher already calls on time), and never older than the trigger's grace_minutes,
+ * or LEASE_MAX_AGE_MS when it sets none. The cloud's own catch-up rules decided the rest before it queued the run.
+ */
+export function onTimeTrigger(match: Extract<LeaseMatch, { ok: true }>, now: Date): { ok: true; trigger: TimeTrigger } | { ok: false; reason: string } {
+  const age = now.getTime() - match.due.getTime();
+  if (age < -ON_TIME_MS) return { ok: false, reason: `${match.key} is not due until ${match.due.toISOString()}` };
+  const limit = (t: TimeTrigger) => Math.min(LEASE_MAX_AGE_MS, (graceMinutes(t) ?? Infinity) * 60_000);
+  const trigger = match.triggers.find(t => age <= limit(t));
+  if (trigger) return { ok: true, trigger };
+  const graced = match.triggers.some(t => graceMinutes(t) !== undefined && graceMinutes(t)! * 60_000 < LEASE_MAX_AGE_MS);
+  return { ok: false, reason: `${match.key} is ${Math.round(age / 60_000)} minutes old, past ${graced ? "its trigger's grace_minutes" : "the 7-day limit"}` };
+}
 
 /**
  * One pass against the cloud clock: sync the schedule set when it changed, lease what the cloud queued, hand each run to
  * the local queue and report the outcome. Returns `local: true` (with the floor to start from) only when the cloud has
- * not answered for FALLBACK_AFTER_MS.
+ * not answered for FALLBACK_AFTER_MS. A leased run that no enabled local time trigger produced is refused, reported to
+ * the cloud and raised to Vigil, and never reaches the queue.
  */
 async function cloudSchedules(deps: DispatchDeps, defs: Map<string, Loaded>, dispatched: TickSummary["dispatched"], say: (where: string, e: unknown) => void): Promise<{ local: boolean; since?: Date }> {
   const client = deps.clock!;
@@ -403,27 +619,55 @@ async function cloudSchedules(deps: DispatchDeps, defs: Map<string, Loaded>, dis
     });
     const { runs, last_tick } = await client.lease(LEASE_MAX);
     for (const run of runs) {
-      const def = defs.get(run.workflow)?.def;
-      const kind = run.occurrence_key.slice(0, run.occurrence_key.indexOf(":"));
-      const triggers = (def?.triggers ?? []).filter(t => enabled(t) && t.type === kind) as TimeTrigger[];
-      // The Mac is the authority on which once triggers already ran: the cloud cannot know what this Mac fired before it
-      // was connected, and the ledger's duplicate check reads only its recent tail (2026-10-24: an Oct 21 reminder re-ran).
-      const onceAt = kind === "once" ? run.occurrence_key.slice("once:".length) : undefined;
-      let result: SubmitResult;
+      if (!run || typeof run !== "object") {
+        say("clock lease", new Error("a leased row is not an object; skipped"));
+        continue;
+      }
+      // Checked before anything reads state by the run's name: only a loaded definition's name reaches a path.
+      const match = leasedRunMatch(defs, run);
+      let result: DispatchResult;
+      let refusal: string | undefined;
       try {
-        result = onceAt !== undefined && isOnceConsumed(dir, run.workflow, onceAt)
-          ? "duplicate"
-          : await submit(deps, defs, { workflow: run.workflow, occurrence_key: run.occurrence_key, trigger: "schedule" }, triggers.some(t => t.missed_run === "once") ? {} : { skipWhenFull: dir });
+        if (!match.ok) {
+          result = match.reason === NOT_ENABLED ? "unknown-workflow" : "refused";
+          refusal = match.reason;
+        } else {
+          // The Mac is the authority on which once triggers already ran: the cloud cannot know what this Mac fired before it
+          // was connected, and the ledger's duplicate check reads only its recent tail.
+          const onceAt = match.key.startsWith("once:") ? match.key.slice("once:".length) : undefined;
+          const timely = onceAt !== undefined && isOnceConsumed(dir, match.workflow, onceAt) ? undefined : onTimeTrigger(match, now);
+          if (!timely) {
+            result = "duplicate";
+          } else if (!timely.ok) {
+            result = "refused";
+            refusal = timely.reason;
+          } else {
+            const trigger = timely.trigger;
+            result = await submit(deps, defs, { workflow: match.workflow, occurrence_key: match.key, trigger: "schedule", not_before: heldUntil(deps, match.workflow, trigger, match.key) }, trigger.missed_run === "once" ? {} : { skipWhenFull: dir });
+            if (onceAt !== undefined) {
+              invariant(trigger.type === "once" && trigger.at === onceAt, `${match.workflow}: only a once trigger this Mac defines is consumed (${onceAt})`);
+              // Consumed once submitted, so a later fallback cannot fire it again.
+              markOnceConsumed(dir, match.workflow, onceAt);
+            }
+          }
+        }
       } catch (e) {
         say(`clock run ${run.id}`, e);
         continue; // the lease lapses and the cloud offers it again
       }
-      // Consumed once submitted, so a later fallback cannot fire it again.
-      if (onceAt !== undefined) markOnceConsumed(dir, run.workflow, onceAt);
-      dispatched.push({ workflow: run.workflow, occurrence_key: run.occurrence_key, trigger: "schedule", result });
+      const workflow = String(run.workflow).slice(0, 200), key = String(run.occurrence_key).slice(0, 200);
+      if (result === "refused") {
+        say(`clock run ${run.id}`, new Error(`refused ${workflow} ${key}: ${refusal}`));
+        // A loaded definition's own name and alert when the lease names one; a malformed lease is the dispatcher's to report.
+        const known = typeof run.workflow === "string" ? defs.get(run.workflow)?.def : undefined;
+        try {
+          emitOnce(refusedEvent(known?.name ?? "workflows-dispatcher", `clock:${key}`, `the cloud clock leased ${workflow} ${key}, and ${refusal}`, known?.alert ?? "normal", "schedule", now));
+        } catch { /* the log line above stands */ }
+      }
+      dispatched.push({ workflow, occurrence_key: key, trigger: "schedule", result });
       // One failed report must not strand the runs after it; an unreported lease lapses and comes back as a duplicate.
       try {
-        await client.complete(run.id, SUBMIT_OUTCOME[result], result === "unknown-workflow" ? "not an enabled workflow on this Mac" : result);
+        await client.complete(run.id, SUBMIT_OUTCOME[result], refusal ?? result);
       } catch (e) {
         say(`clock complete ${run.id}`, e);
       }
@@ -474,7 +718,7 @@ function engineMtime(): number {
 
 /**
  * The one long-lived Workflows job on the Mac (ISC-312). Each pass runs just after a minute boundary, so a cron minute
- * fires on time; a pass that throws is logged and the loop goes on. When the engine source changes it returns, and
+ * fires on time; between passes it wakes for each held start (ISC-322); a pass that throws is logged and the loop goes on. When the engine source changes it returns, and
  * launchd (KeepAlive) starts the new code; runs in flight survive, since the plist sets AbandonProcessGroup.
  */
 export async function serve(deps: DispatchDeps = defaultDeps(), opts: { passes?: number; sleep?: (ms: number) => Promise<void>; codeVersion?: () => number } = {}): Promise<number> {
@@ -494,34 +738,36 @@ export async function serve(deps: DispatchDeps = defaultDeps(), opts: { passes?:
       console.error("dispatcher: engine source changed; exiting so launchd starts the new code");
       return passes;
     }
-    const now = deps.now().getTime();
-    await sleep(60_000 - (now % 60_000) + 1_000);
+    const after = deps.now().getTime();
+    const nextPass = after + 60_000 - (after % 60_000) + 1_000;
+    for (;;) {
+      const now = deps.now().getTime();
+      const wake = Math.min(nextPass, nextHeldStart(deps, now) ?? Infinity);
+      await sleep(Math.max(0, wake - now));
+      if (wake >= nextPass) break;
+      try {
+        await drain(deps, deps.defs ?? loadDefinitions(deps.defsDir), { wait: false });
+      } catch (e) {
+        console.error(`dispatcher: held start failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
   }
 }
 
-/** A caller-chosen event id: one path segment, so it can name the inbox file. */
-const EVENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 /**
  * Records a named event for the next tick to dispatch (ISC-71's door).
  *
- * With an `id` the call is idempotent by that id (STATVS migration design Lane G): the event is written
+ * With an `id` the call is idempotent by that id (Replay migration design Lane G): the event is written
  * once, and a second call with the same id, waiting in the inbox or already dispatched into `done/`,
  * writes nothing and returns the id. Vigil hands off with id = the answered row id, so a re-run tick
  * cannot start a second run. Without an id a fresh UUID is used, as before. The legacy call shape
  * `emitEvent(name, input, deps)` still works.
  */
 export function emitEvent(name: string, input: unknown, idOrDeps?: string | DispatchDeps, maybeDeps?: DispatchDeps): string {
-  invariant(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(name), `"${name}" is not an event name`);
   const given = typeof idOrDeps === "string" ? idOrDeps : undefined;
   const deps = (typeof idOrDeps === "object" && idOrDeps ? idOrDeps : maybeDeps) ?? defaultDeps();
-  if (given !== undefined) invariant(EVENT_ID_RE.test(given), `"${given}" is not an event id`);
-  const id = given ?? randomUUID();
-  const dir = join(deps.stateDir, "events");
-  if (given !== undefined && (existsSync(join(dir, `${id}.json`)) || existsSync(join(dir, "done", `${id}.json`)))) return id;
-  mkdirSync(dir, { recursive: true });
-  writeFileAtomic(join(dir, `${id}.json`), `${JSON.stringify({ id, name, ...(input !== undefined ? { input } : {}), at: deps.now().toISOString() })}\n`);
-  return id;
+  return recordEvent(deps.stateDir, name, input, { ...(given !== undefined ? { id: given } : {}), now: deps.now() }).id;
 }
 
 /* ── The scheduled entrypoint (ISC-27, 116, 117) ────────────────────────── */
@@ -581,11 +827,11 @@ export async function fireDue(name: string, defs: Map<string, Loaded>, deps: Dis
     if (t.type === "once") markOnceConsumed(dir, name, t.at);
     if (!plan.run) continue;
     summary.ran.push(plan.run.key);
-    summary.results.push(await submit(deps, defs, { workflow: name, occurrence_key: plan.run.key, trigger: "schedule" }, trigger.missed_run === "once" ? {} : { skipWhenFull: dir }));
+    summary.results.push(await submit(deps, defs, { workflow: name, occurrence_key: plan.run.key, trigger: "schedule", not_before: heldUntil(deps, name, trigger, plan.run.key) }, trigger.missed_run === "once" ? {} : { skipWhenFull: dir }));
     moved = true;
   }
-  // Written when an occurrence was decided, or hourly: a minute-by-minute write for every workflow was ~240k writes a day,
-  // and the next pass reaches the same answer from the older value, since nothing fell between them.
+  // Write the cursor after deciding an occurrence or once an hour. With no occurrence in between, the
+  // next pass reaches the same result from the older cursor.
   if (moved || !state.last_evaluated || now.getTime() - Date.parse(state.last_evaluated) >= 3_600_000) setLastEvaluated(dir, name, now);
   return summary;
 }
@@ -605,7 +851,7 @@ export async function main(argv: string[]): Promise<number> {
       out(await tick());
       return 0;
     case "serve":
-      await serve(defaultDeps({ clock: configuredClock() }));
+      await serve(defaultDeps({ clock: configuredClock(), spreadMs: SPREAD_MAX_MS }));
       return 0;
     case "event": {
       if (!rest[0]) throw new Error("usage: dispatcher.ts event <name> [--input JSON] [--id ID]");

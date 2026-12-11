@@ -1,4 +1,3 @@
-#!/usr/bin/env bun
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
 for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -7,40 +6,34 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 }
 
 /**
- * @version 1.5.17
- * WorkCompletionLearning.hook.ts - Extract Learnings from Completed Work (SessionEnd)
+ * @version 1.0.6.2
+ * WorkCompletionLearning.hook.ts - Extract Learnings from Completed Work (SessionEnd step)
  *
  * PURPOSE:
- * Bridges the WORK/ system to the LEARNING/ system. When a session ends with
- * significant work completed, this hook captures the work metadata (files changed,
- * tools used, ideal state criteria) and creates a learning file for future reference.
- * This ensures insights compound over time rather than being lost.
+ * Bridges the WORK/ system to the LEARNING/ system. When a session ends having
+ * closed at least one criterion of its ISA, this step writes a learning file
+ * (title, duration, criteria closed, phase at close) for future reference.
  *
- * TRIGGER: SessionEnd
+ * TRIGGER: SessionEnd — a step of SessionEndMaintenance.hook.ts, which imports
+ * run() (as captureWorkLearning) and runs it first. This file is a module, not a registered
+ * hook (2026-11-09, FUNCTIONHOOKS ISA ISC-240).
  *
  * INPUT:
- * - stdin: Hook input JSON (session_id, transcript_path)
+ * - sessionId: the SessionEnd payload's session_id (undefined when absent)
  * - Files: MEMORY/STATE/work.json (canonical session registry), MEMORY/WORK/<slug>/ISA.md (or legacy PRD.md / META.yaml)
  *
  * OUTPUT:
- * - stdout: None
  * - stderr: Status messages
- * - exit(0): Always (non-blocking)
  *
  * SIDE EFFECTS:
- * - Creates: MEMORY/LEARNING/<category>/<YYYY-MM>/<datetime>_work_<slug>.md
- * - Reads: Current work state and work directory metadata
+ * - Creates: MEMORY/LEARNING/<category>/<YYYY-MM>/<start-date>_<session-hash>_work_<slug>.md
  *
- * INTER-HOOK RELATIONSHIPS:
- * - COORDINATES WITH: SessionCleanup (both run at SessionEnd)
- * - MUST RUN BEFORE: SessionCleanup (captures before state is cleared)
- * - MUST RUN AFTER: Stop handlers (captures completed work)
+ * ORDER:
+ * - Runs before SessionCleanup's step, which closes the session's work.json rows.
  *
  * SIGNIFICANT WORK CRITERIA:
- * A learning is only captured if:
- * - Files were changed, OR
- * - Multiple items exist in work directory, OR
- * - Work was manually created (source: MANUAL)
+ * A learning is captured only when the ISA's criteria section (or legacy ISC.json)
+ * shows at least one closed criterion.
  *
  * LEARNING CATEGORIES:
  * - ALGORITHM: Insights about process/approach improvement
@@ -48,20 +41,19 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  * (Determined by getLearningCategory utility)
  *
  * ERROR HANDLING:
- * - No active work: Silent exit
- * - Missing META.yaml: Silent exit
- * - Write failures: Logged to stderr, silent exit
+ * - No active work, or no ISA / META.yaml: returns after one stderr line
+ * - An existing learning file is never overwritten
+ * - Anything unexpected throws to the caller, which isolates the step
  *
- * PERFORMANCE:
- * - Non-blocking: Yes (fire-and-forget at session end)
- * - Typical execution: <100ms
+ * PERFORMANCE: <100ms (registry read, one ISA read, at most one file write)
  */
 
 import { writeFileSync, existsSync, readFileSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import { getISOTimestamp, getPSTDate } from './lib/time';
-import { getLearningCategory } from './lib/learning-utils';
+import { getLearningCategory, learningFilename } from './lib/learning-utils';
 import { findArtifactPath, findActiveSessionByUUID } from './lib/isa-utils';
+import { stripPrivateContent } from '../LIFEOS/TOOLS/CaptureEnvelope'; // public issue #2654, @drpaulobernardy
 import { getLifeosDir } from "./lib/paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
@@ -80,10 +72,8 @@ const LEARNING_DIR = join(MEMORY_DIR, 'LEARNING');
  * What an ISA's frontmatter actually carries. The previous shape was inherited
  * from the pre-v4 META.yaml era and asked for `lineage` and `source`, which no
  * ISA has ever written — so `files_changed.length` was always 0, `source` was
- * always undefined, and the significance test below could never be true. The
- * bridge's own output proves it: 37 learning files, every one dated 2026-03-20,
- * nothing since. Fields here are the ones ISAFormat.md defines and real ISAs
- * on disk contain.
+ * always undefined, preventing the significance test from passing. Use the fields
+ * defined in ISAFormat.md so the hook can capture completed work.
  */
 interface WorkMeta {
   title: string;
@@ -166,12 +156,18 @@ function parseYaml(content: string): WorkMeta {
   return meta as WorkMeta;
 }
 
-function getMonthDir(category: 'SYSTEM' | 'ALGORITHM'): string {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
+// The session's start instant: created_at when it parses, the current time otherwise.
+// public PR #2368, @0ut5ider
+function originDate(workMeta: WorkMeta): Date {
+  const d = workMeta.created_at ? new Date(workMeta.created_at) : null;
+  return d && !isNaN(d.getTime()) ? d : new Date();
+}
 
-  const monthDir = join(LEARNING_DIR, category, `${year}-${month}`);
+function getMonthDir(category: 'SYSTEM' | 'ALGORITHM', origin: Date = new Date()): string {
+  // Month directory follows the same principal-timezone start date as the filename.
+  const yearMonth = getPSTDate(origin).substring(0, 7);
+
+  const monthDir = join(LEARNING_DIR, category, yearMonth);
 
   if (!existsSync(monthDir)) {
     mkdirSync(monthDir, { recursive: true });
@@ -180,18 +176,18 @@ function getMonthDir(category: 'SYSTEM' | 'ALGORITHM'): string {
   return monthDir;
 }
 
-function writeLearning(workMeta: WorkMeta, idealContent: string, closed: number, total: number): void {
-  const category = getLearningCategory(workMeta.title);
-  const monthDir = getMonthDir(category);
+function writeLearning(workMeta: WorkMeta, idealContent: string, closed: number, total: number, slug: string): void {
+  // public issue #2654, @drpaulobernardy: <private> spans never reach MEMORY/LEARNING. The filename keeps the
+  // original workMeta so its identity stays stable; only the written text and category see the stripped copies.
+  const safeTitle = stripPrivateContent(workMeta.title ?? '').trim() || '(private)';
+  idealContent = stripPrivateContent(idealContent ?? '');
+  const category = getLearningCategory(safeTitle);
+  const origin = originDate(workMeta);
+  const monthDir = getMonthDir(category, origin);
 
-  const dateStr = getPSTDate();
-  const timeStr = new Date().toISOString().split('T')[1].slice(0, 5).replace(':', '');
-  const titleSlug = workMeta.title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .slice(0, 30);
-
-  const filename = `${dateStr}_${timeStr}_work_${titleSlug}.md`;
+  // Stable name from session start + identity, so a resume does not double-write and
+  // same-title sessions ending in the same minute do not collide (public PR #2368, @0ut5ider).
+  const filename = learningFilename(workMeta, slug, origin);
   const filepath = join(monthDir, filename);
 
   // Don't overwrite existing learnings
@@ -217,7 +213,7 @@ function writeLearning(workMeta: WorkMeta, idealContent: string, closed: number,
 
   const content = `# Work Completion Learning
 
-**Title:** ${workMeta.title}
+**Title:** ${safeTitle}
 **Duration:** ${duration}
 **Category:** ${category}
 **Session:** ${workMeta.session_id}
@@ -245,132 +241,132 @@ record is git: \`git log -- <isa-path>\`.*
   console.error(`[WorkCompletionLearning] Created learning: ${filename}`);
 }
 
-async function main() {
+/**
+ * Pre-ISA sessions keep their criteria in ISC.json. The counts come from its
+ * `satisfaction` block so a legacy session that closed work is captured like an
+ * ISA one; a read failure is reported, not folded into "No criteria closed"
+ * (public issue #2514, @drpaulobernardy).
+ */
+export function readLegacyIsc(iscPath: string): { idealContent: string; closedClaims: number; totalClaims: number } {
+  const out = { idealContent: '', closedClaims: 0, totalClaims: 0 };
+  if (!existsSync(iscPath)) return out;
   try {
-    // Read input from stdin with timeout — SessionEnd hooks may receive
-    // empty or slow stdin. Proceed regardless since state is read from disk.
-    let sessionId: string | undefined;
-    try {
-      const input = await Promise.race([
-        Bun.stdin.text(),
-        new Promise<string>((_, reject) => setTimeout(() => reject(new Error('timeout')), 3000))
-      ]);
-      if (input && input.trim()) {
-        const parsed = JSON.parse(input);
-        sessionId = parsed.session_id;
-      }
-    } catch {
-      // Timeout or parse error — proceed without session_id
+    const iscData = JSON.parse(readFileSync(iscPath, 'utf-8'));
+    if (iscData.current?.criteria?.length > 0) {
+      out.idealContent = '**Criteria:**\n' + iscData.current.criteria.map((c: string) => `- ${c}`).join('\n');
     }
-    // Resolve the active work-session row for this hook UUID against
-    // MEMORY/STATE/work.json (the canonical registry — replaces the
-    // never-written `current-work.json` lookup).
-    const active = sessionId ? findActiveSessionByUUID(sessionId) : null;
-    if (!active) {
-      if (sessionId) {
-        console.error(`[WorkCompletionLearning] No active work session for sessionId=${sessionId}`);
-      } else {
-        console.error('[WorkCompletionLearning] No session_id from hook input — nothing to capture');
-      }
-      process.exit(0);
+    const s = iscData.satisfaction;
+    if (s) {
+      out.idealContent += `\n\n**Satisfaction:** ${s.satisfied}/${s.total} satisfied, ${s.partial} partial, ${s.failed} failed`;
+      const closed = Number(s.satisfied);
+      const total = Number(s.total);
+      out.closedClaims = Number.isFinite(closed) && closed > 0 ? closed : 0;
+      out.totalClaims = Number.isFinite(total) && total > 0 ? total : 0;
     }
-    const slug = active.slug;
-
-    // Read work directory metadata — from ISA.md frontmatter (v4.1+),
-    // legacy PRD.md frontmatter (v4.0), or META.yaml (pre-v4.0)
-    const workPath = join(WORK_DIR, slug);
-    const isaPath = findArtifactPath(slug);
-    const metaPath = join(workPath, 'META.yaml');
-
-    let workMeta: any = {};
-    if (isaPath) {
-      // v4.0+: Read from ISA.md / PRD.md frontmatter
-      const isaContent = readFileSync(isaPath, 'utf-8');
-      const fmMatch = isaContent.match(/^---\n([\s\S]*?)\n---/);
-      if (fmMatch) {
-        workMeta = parseYaml(fmMatch[1]);
-      }
-    } else if (existsSync(metaPath)) {
-      // Legacy: Read from META.yaml
-      const metaContent = readFileSync(metaPath, 'utf-8');
-      workMeta = parseYaml(metaContent);
-    } else {
-      console.error('[WorkCompletionLearning] No ISA.md / PRD.md / META.yaml found');
-      process.exit(0);
-    }
-
-    // Update completed_at if not set
-    if (!workMeta.completed_at) {
-      workMeta.completed_at = getISOTimestamp();
-    }
-
-    // Extract criterion counts from the ISA's criteria section, or ISC.json (legacy).
-    // The heading vocabulary is `## Criteria` today; `## Claims` / `## ISC
-    // Criteria` are legacy spellings that ISAFormat.md still parses. The old
-    // regex here matched neither `Claims` nor `ISC Criteria`, so it missed the
-    // current convention outright — the same read-a-field-that-isn't-written
-    // defect as the frontmatter above, in the same file.
-    let idealContent = '';
-    let closedClaims = 0;
-    let totalClaims = 0;
-    if (isaPath) {
-      try {
-        const isaContent = readFileSync(isaPath, 'utf-8');
-        const iscMatch = isaContent.match(/## (?:Claims|ISC Criteria|IDEAL STATE CRITERIA|Criteria)[\s\S]*?(?=\n## |$)/);
-        if (iscMatch) {
-          closedClaims = (iscMatch[0].match(/- \[x\]/gi) || []).length;
-          const unchecked = (iscMatch[0].match(/- \[ \]/g) || []).length;
-          totalClaims = closedClaims + unchecked;
-          if (totalClaims > 0) {
-            idealContent = `**Criteria:** ${closedClaims}/${totalClaims} closed`;
-          }
-        }
-      } catch { /* ignore */ }
-    } else {
-      const iscPath = join(workPath, 'ISC.json');
-      if (existsSync(iscPath)) {
-        try {
-          const iscData = JSON.parse(readFileSync(iscPath, 'utf-8'));
-          if (iscData.current?.criteria?.length > 0) {
-            idealContent = '**Criteria:**\n' + iscData.current.criteria.map((c: string) => `- ${c}`).join('\n');
-          }
-          if (iscData.satisfaction) {
-            const s = iscData.satisfaction;
-            idealContent += `\n\n**Satisfaction:** ${s.satisfied}/${s.total} satisfied, ${s.partial} partial, ${s.failed} failed`;
-          }
-        } catch { /* ignore */ }
-      }
-    }
-
-    // Identity comes from the registry row when the ISA omits it — `title` and
-    // `session_id` were never ISA frontmatter fields either, so every learning
-    // file used to render "**Session:** undefined".
-    workMeta.title = workMeta.title || workMeta.task || active.session?.task || slug;
-    workMeta.session_id = workMeta.session_id || sessionId || 'unknown';
-    workMeta.created_at = workMeta.created_at || workMeta.started;
-
-    // Significance is "the run closed at least one criterion" — the one durable
-    // signal an ISA actually records. The previous test asked for a files-changed
-    // count and a MANUAL source that no ISA has ever carried, so it was false on
-    // every session and the WORK->LEARNING bridge wrote nothing for four months.
-    const hasSignificantWork = closedClaims > 0;
-
-    // Significance alone decides. The old effort gate keyed on "e1 | standard |
-    // low" — retired tier names that collide with the harness's LIVE
-    // CLAUDE_EFFORT dial, so a low-effort session silently skipped capture
-    // (Forge cross-vendor audit, 2026-07-24).
-    if (hasSignificantWork) {
-      writeLearning(workMeta, idealContent, closedClaims, totalClaims);
-    } else {
-      console.error('[WorkCompletionLearning] No criteria closed this session, skipping learning capture');
-    }
-
-    process.exit(0);
-  } catch (error) {
-    // Silent failure - don't disrupt workflow
-    console.error(`[WorkCompletionLearning] Error: ${error}`);
-    process.exit(0);
+  } catch (e) {
+    console.error(`[WorkCompletionLearning] could not read ${iscPath}: ${e}`);
   }
+  return out;
 }
 
-main();
+/**
+ * The SessionEnd step: write a learning file for the session's ISA when the run closed
+ * at least one criterion. SessionEndMaintenance.hook.ts calls it first, before
+ * SessionCleanup closes the session's rows. Throws only on an unexpected failure; the
+ * caller isolates it so the steps after it still run.
+ */
+export function run(sessionId: string | undefined): void {
+  // Resolve the active work-session row for this hook UUID against
+  // MEMORY/STATE/work.json (the canonical registry — replaces the
+  // never-written `current-work.json` lookup).
+  const active = sessionId ? findActiveSessionByUUID(sessionId) : null;
+  if (!active) {
+    if (sessionId) {
+      console.error(`[WorkCompletionLearning] No active work session for sessionId=${sessionId}`);
+    } else {
+      console.error('[WorkCompletionLearning] No session_id from hook input — nothing to capture');
+    }
+    return;
+  }
+  const slug = active.slug;
+
+  // Read work directory metadata — from ISA.md frontmatter (v4.1+),
+  // legacy PRD.md frontmatter (v4.0), or META.yaml (pre-v4.0)
+  const workPath = join(WORK_DIR, slug);
+  const isaPath = findArtifactPath(slug);
+  const metaPath = join(workPath, 'META.yaml');
+
+  let workMeta: any = {};
+  if (isaPath) {
+    // v4.0+: Read from ISA.md / PRD.md frontmatter
+    const isaContent = readFileSync(isaPath, 'utf-8');
+    const fmMatch = isaContent.match(/^---\n([\s\S]*?)\n---/);
+    if (fmMatch) {
+      workMeta = parseYaml(fmMatch[1]);
+    }
+  } else if (existsSync(metaPath)) {
+    // Legacy: Read from META.yaml
+    const metaContent = readFileSync(metaPath, 'utf-8');
+    workMeta = parseYaml(metaContent);
+  } else {
+    console.error('[WorkCompletionLearning] No ISA.md / PRD.md / META.yaml found');
+    return;
+  }
+
+  // Update completed_at if not set
+  if (!workMeta.completed_at) {
+    workMeta.completed_at = getISOTimestamp();
+  }
+
+  // Extract criterion counts from the ISA's criteria section, or ISC.json (legacy).
+  // The heading vocabulary is `## Criteria` today; `## Claims` / `## ISC
+  // Criteria` are legacy spellings that ISAFormat.md still parses. The old
+  // regex here matched neither `Claims` nor `ISC Criteria`, so it missed the
+  // current convention outright — the same read-a-field-that-isn't-written
+  // defect as the frontmatter above, in the same file.
+  let idealContent = '';
+  let closedClaims = 0;
+  let totalClaims = 0;
+  if (isaPath) {
+    try {
+      const isaContent = readFileSync(isaPath, 'utf-8');
+      const iscMatch = isaContent.match(/## (?:Claims|ISC Criteria|IDEAL STATE CRITERIA|Criteria)[\s\S]*?(?=\n## |$)/);
+      if (iscMatch) {
+        closedClaims = (iscMatch[0].match(/- \[x\]/gi) || []).length;
+        const unchecked = (iscMatch[0].match(/- \[ \]/g) || []).length;
+        totalClaims = closedClaims + unchecked;
+        if (totalClaims > 0) {
+          idealContent = `**Criteria:** ${closedClaims}/${totalClaims} closed`;
+        }
+      }
+    } catch (e) {
+      // A failed read must not read as "No criteria closed" (public issue #2514, @drpaulobernardy).
+      console.error(`[WorkCompletionLearning] could not read ${isaPath}: ${e}`);
+    }
+  } else {
+    const legacy = readLegacyIsc(join(workPath, 'ISC.json'));
+    idealContent = legacy.idealContent;
+    closedClaims = legacy.closedClaims;
+    totalClaims = legacy.totalClaims;
+  }
+
+  // Identity comes from the registry row when the ISA omits it — `title` and
+  // `session_id` were never ISA frontmatter fields either, so every learning
+  // file used to render "**Session:** undefined".
+  workMeta.title = workMeta.title || workMeta.task || active.session?.task || slug;
+  workMeta.session_id = workMeta.session_id || sessionId || 'unknown';
+  workMeta.created_at = workMeta.created_at || workMeta.started || active.session?.started; // public PR #2368, @0ut5ider
+
+  // Significance is "the run closed at least one criterion" — the one durable
+  // signal an ISA actually records. The previous test asked for a files-changed
+  // count and a MANUAL source that the ISA format does not supply.
+  const hasSignificantWork = closedClaims > 0;
+
+  // Significance depends on closed claims. CLAUDE_EFFORT affects the model's
+  // budget and does not determine whether completed work is worth recording.
+  if (hasSignificantWork) {
+    writeLearning(workMeta, idealContent, closedClaims, totalClaims, slug);
+  } else {
+    console.error('[WorkCompletionLearning] No criteria closed this session, skipping learning capture');
+  }
+}

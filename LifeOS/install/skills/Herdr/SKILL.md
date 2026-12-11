@@ -2,8 +2,8 @@
 name: Herdr
 metadata:
   short-description: "Operates the herdr terminal workspace manager for coding agents, explains and edits the local herdr setup, and checks it against upstream."
-version: 1.1.1
-description: Operates herdr, the terminal workspace manager for coding agents, through its CLI and socket API, explains and edits the local herdr setup (config.toml key mirror, shell wrapper, terminal passthrough maps, sidebar naming, agent-state integrations), and checks the install against upstream. USE WHEN herdr, herder, herd, herdr command, herdr pane, herdr tab, herdr workspace, herdr worktree, start an agent in a pane, prompt the agent in the other pane, read that pane, what are my other agents doing, herdr config, herdr keybinding, herdr sidebar, herdr integration, herdr docs, update herdr, is herdr up to date, herdr remote, herdr machine. NOT FOR in-harness subagents (Agent or Workflow), the Helm terminal itself outside herdr (Helm docs), the Hermes sidecar (Hermes).
+version: 1.0.1.5
+description: Operates herdr, the terminal workspace manager for coding agents, through its CLI and socket API, explains and edits the local herdr setup (config.toml key mirror, shell wrapper, terminal passthrough maps, sidebar naming, agent-state integrations), and checks the install against upstream. USE WHEN herdr, herder, herd, herdr command, herdr pane, herdr tab, herdr workspace, herdr worktree, start an agent in a pane, prompt the agent in the other pane, read that pane, what are my other agents doing, herdr config, herdr keybinding, herdr sidebar, herdr integration, herdr docs, update herdr, is herdr up to date, herdr remote, herdr machine. NOT FOR in-harness subagents (Agent or Workflow), the Helm terminal itself outside herdr (Helm docs).
 evals:
   deterministic:
     - command: "bun skills/Herdr/Tools/Freshness.ts --json --offline"
@@ -78,7 +78,7 @@ Freshness baseline and the last accepted copy of herdr's skill text: `LIFEOS/USE
 - `herdr --default-config` is an incomplete key list: it shows only example `theme.custom` colour tokens, and it lists `ui.accent` after the commented `[ui.sidebar.spaces]` header. The exact list is the config reference JSON at the installed version tag, which `Tools/Freshness.ts` uses when online. `herdr server reload-config` can return zero diagnostics for a config the default-config check flagged.
 - Theme and sidebar-layout keys are read from the client's `config.toml`, never from the server's. When a client attaches from another machine (a `herdr remote-client-bridge` process whose parent is an `sshd-session`), edits on this machine and `herdr server reload-config` change nothing on that client's screen, even though the reload reports `applied`. Identify the client machine before changing a colour.
 - No key or mouse gesture resizes the sidebar; `toggle_sidebar` only collapses it (per the config reference). Width is `ui.sidebar_width` and `ui.sidebar_max_width` plus `herdr server reload-config`.
-- The Helm rows in the Configure and Update intents (the kitty passthrough map and the shell wrapper) apply only when the Helm terminal is installed (`LIFEOS/DOCUMENTATION/Terminal/Helm.md`); without it, skip them.
+- The Helm rows in the Configure and Update intents (the Ghostty unbinds, or on kitty the passthrough map and the shell wrapper) apply only when Helm is installed on Ghostty or kitty (`LIFEOS/DOCUMENTATION/Terminal/Helm.md`); Helm on Rex runs no herdr, and without Helm, skip them.
 - Herdr is AGPL. Use it as an unmodified installed binary; never vendor or fork its source into this tree.
 
 ## Examples

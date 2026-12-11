@@ -1,5 +1,5 @@
 ---
-version: 2.4.6
+version: 2.0.4.8
 ---
 
 # Terminal Tab State System
@@ -8,14 +8,14 @@ version: 2.4.6
 
 Every Kitty tab shows two orthogonal signals in one glyph plus one colour, both drawn from the ONE ascent table (`LIFEOS/TOOLS/ascent.ts`):
 
-- **The tab COLOR is the run's ascent state** — the same staging the Pulse phase list uses (principal directive, 2026-08-12). Traverse is gray (off-scheme — no ISA), then the arc escalates blue → green: marking → ascending → anchoring → camped → cairn. Tabs wear the dark register of each hue (`tabBg`); Pulse wears the brights (`color`). Same table row, two registers.
-- **The title carries exactly ONE glyph** (principal directive, 2026-08-19). `tabGlyph()` in `ascent.ts` picks it, in precedence order: `⏳` when a question or approval is pending, because "you are the blocker" outranks everything and the tab COLOR still carries the state; `⚡` for work with no ISA behind it; otherwise the run's own ascent icon (`📐 🧗 ⚓ ⛺ 🪨`). Done and quiet get no glyph of their own — 🪨 already means the cairn is set and ⛺ already means camped. `TAB_ACTIVITY` still names the four activities; it just no longer paints a second slot.
+- **The tab COLOR is the run's ascent state** — the same staging the Pulse phase list uses. Traverse is gray (off-scheme — no ISA), then the arc escalates blue → green: marking → ascending → anchoring → camped → cairn. Tabs wear the dark register of each hue (`tabBg`); Pulse wears the brights (`color`). Same table row, two registers.
+- **The title carries exactly ONE glyph**. `tabGlyph()` in `ascent.ts` picks it, in precedence order: `⏳` when a question or approval is pending, because "you are the blocker" outranks everything and the tab COLOR still carries the state; `⚡` for work with no ISA behind it; otherwise the run's own ascent icon (`📐 🧗 ⚓ ⛺ 🪨`). Done and quiet get no glyph of their own — 🪨 already means the cairn is set and ⛺ already means camped. `TAB_ACTIVITY` still names the four activities; it just no longer paints a second slot.
 
-- **The text leads with the session, not the activity** (2026-08-19: a tab reading just `posture` doesn't say which session it belongs to). The session label — the first three words of the session name, verbatim — sits in front of a pipe.
+- **The text leads with the session, not the activity**. The session label — the first three words of the session name, verbatim — sits in front of a pipe.
 
 Title shape: `{glyph} {SESSION LABEL} | {description}` — e.g. `🧗 TAB TITLES | Fixing tab colors.`, `⏳ TAB TITLES | APPROVE: Bash git push…`, `🪨 TAB TITLES | Fixed tab colors`. Sessions with no name yet fall back to the bare description. The label comes from `getSessionShortLabel` and is composed in `composeAscentTitle`, so every stamp path gets it; no caller builds its own prefix.
 
-**Where the label comes from (2026-09-16):** it is the first three words of the canonical session name, upper-cased, with only punctuation-only tokens dropped (`shortenNameToLabel`). The name is the work.json row's `sessionName`, which is what the Pulse agent dashboard shows, so the three words on the tab, the status line's `LABEL · FULL NAME`, and the Pulse row are the same words (principal directive, 2026-09-16). "Rebuild Shadow Release Workflow" reads `REBUILD SHADOW RELEASE`; the leading verb stays because the label must read as the name. The earlier design (2026-08-19 to 2026-09-16) had the namer author a separate 1-2 word subject label and fell back to a verb-stripped, generic-word-stripped slice; both are retired because a curated label could drift from the name it stood for. The namer's `tab_label` field is gone from its prompts; the store (`MEMORY/STATE/session-labels.json`) remains, written only by `resolveLabel` from the name.
+**Where the label comes from:** it is the first three words of the canonical session name, upper-cased, with only punctuation-only tokens dropped (`shortenNameToLabel`). The name is the work.json row's `sessionName`, which is what the Pulse agent dashboard shows, so the three words on the tab, the status line's `LABEL · FULL NAME`, and the Pulse row are the same words. "Organize Sample Photo Archive" reads `ORGANIZE SAMPLE PHOTO`; the leading verb stays because the label must read as the name. The earlier design had the namer author a separate 1-2 word subject label and fell back to a verb-stripped, generic-word-stripped slice; both are retired because a curated label could drift from the name it stood for. The namer's `tab_label` field is gone from its prompts; the store (`MEMORY/STATE/session-labels.json`) remains, written only by `resolveLabel` from the name.
 
 **One name, one state, both from work.json (2026-09-07).** The tab and the Pulse board both derive from the work.json row now — `getSessionShortLabel` reads the row's `sessionName` (via `resolveSessionRow`/`readCanonicalName`) before the first-prompt stores, and the tab color is the row's derived ascent. Before this, the tab drew its name from the frozen `session-labels.json`/`session-names.json` while Pulse drew from `sessionName`, so the instant a session became an ISA or was renamed the two disagreed (a climbing ISA showed its first-prompt name and `⚡`/`🪨` on the tab while Pulse showed the ISA name and `🧗`). The authored `tab_label` still wins, but only while every one of its words still appears in the canonical name (`authoredFitsCanonical`); once the name moves on, the label is stale and the tab re-slices the canonical name. `SessionRename` clears the stale label so a manual rename flows to the tab too.
 
@@ -139,13 +139,20 @@ Herdr is the fourth backend (`hooks/lib/herdr-tabs.ts`, 2026-09-18). Inside herd
 
 Two surfaces also report herdr's **sidebar tokens** — display-only values herdr renders inside a row, drawn only while something reports them. `hooks/ISASync.hook.ts` sends `isa` (the ISA's `done/total`) and `phase` (the derived ascent label, lower-cased, off the one ASCENT table) to the workspace the pane owns, so the spaces rows carry the run's progress; it reports on every ISA sync, because progress moves without the phase moving, and subagents never report. `LIFEOS/LIFEOS_StatusLine.sh` sends `model` (short model name plus the live effort level), `ctx` (the context percentage as digits, which the row colours by threshold) and the assistant's name as the pane's display agent, so the agents rows name the assistant instead of the launched binary; it spawns only when one of those values changes or the last successful report is over five minutes old, runs detached, and sets a ten-minute token TTL so a live session's row never expires while a dead session's row clears itself. The `doing` token (the live action of each tool call) was sent by `PreToolGuard` and went away with it on 2026-10-24; nothing reports it now, and the turn hooks clear it. The tab painter sends `session` only for a second session sharing a workspace, whose name appears on no space row. All of them go through `reportHerdrMetadata()` in `hooks/lib/herdr-tabs.ts`, which builds an argv array rather than a shell string, restricts token names to herdr's own `[a-z][a-z0-9_]*`, strips control characters, and caps values. The space rows also carry a one-line work state, with exactly one of seven tokens set at a time (`st_working`, `st_bg`, `st_done`, `st_failed`, or a wait tier `wait_new`, `wait`, `wait_late`). The turn hooks start and clear it. A wait, meaning blocked on an approval, asking a question, or finished with open items or a go-ahead question, reads like `⏳ needs you 6m` and turns amber after 5 minutes and red after 15. A herdr row only changes when something reports, so the statusline refresher runs `herdrWaitRefresh` once a minute (`LIFEOS/STATUSLINE/producers/Herdr.ts`, through `refreshHerdrWaits` in `hooks/lib/herdr-tabs.ts`). It moves the minutes, elapsed time and colour for each waiting or working pane, reports only labels that changed, and drops a wait older than 24 hours. Which tokens appear and where they sit in a row is the user's herdr config: LifeOS reports values and never edits the layout.
 
-The Kitty backend requires remote control enabled:
+Kitty tab automation requires an explicit local opt-in. Create an owner-only socket directory before enabling it.
 
-```bash
-# kitty.conf
-allow_remote_control yes
-listen_on unix:/tmp/kitty
+```sh
+mkdir -p "$HOME/.config/kitty/control"
+chmod 700 "$HOME/.config/kitty/control"
 ```
+
+```conf
+# Local kitty.conf
+allow_remote_control socket-only
+listen_on unix:${HOME}/.config/kitty/control/kitty
+```
+
+Restart Kitty so it exports the socket address in `KITTY_LISTEN_ON` for its child processes.
 
 ## Implementation Details
 
@@ -174,7 +181,7 @@ Tab painting was consolidated into one hook, `TabState.hook.ts`, on 2026-07-10 �
 
 ### Color Constants
 
-ALL run-state colors and glyphs live in `LIFEOS/TOOLS/ascent.ts` — `ASCENT[state].tabBg/tabFg` (dark register) and `color` (Pulse brights), plus `TAB_ACTIVITY` for the ⚡/⏳/✅/💤 glyphs. Never restate the hex values in a consumer or in docs; `hooks/TabTitleComposition.test.ts` (not in the public release) pins the staging. `hooks/lib/tab-constants.ts` keeps only `ACTIVE_TAB_BG` (#002B80), the idle entry, and retired legacy entries for stale state files.
+ALL run-state colors and glyphs live in `LIFEOS/TOOLS/ascent.ts` — `ASCENT[state].tabBg/tabFg` (dark register) and `color` (Pulse brights), plus `TAB_ACTIVITY` for the ⚡/⏳/✅/💤 glyphs. Never restate the hex values in a consumer or in docs. `hooks/lib/tab-constants.ts` keeps only `ACTIVE_TAB_BG` (#002B80), the idle entry, and retired legacy entries for stale state files.
 
 **Key Point:** `active_bg` is always set to `#002B80` (dark blue). State colors are applied to `inactive_bg` only.
 

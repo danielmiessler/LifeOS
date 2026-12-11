@@ -9,7 +9,7 @@ bun ~/.claude/skills/Art/Tools/EvalRound.ts \
   --brief <Brief.json> \
   --question "Which image would make a stranger feel this essay's argument: <one sentence>?" \
   --out <round dir> \
-  [--incumbent <last round's winner>] [--generator nano-banana-pro] [--timeout 105] [--concurrency 16] [--critique-repeats 3] \
+  [--incumbent <last round's winner>] [--generator nano-banana] [--timeout 105] [--concurrency 16] [--critique-repeats 3] \
   [--min-width 1200] [--word-ratio 0.6] [--allow-identity] [--json]
 ```
 

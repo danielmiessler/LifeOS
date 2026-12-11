@@ -5,3 +5,5 @@
 # holds equal to this file; Fast.test.ts runs a parity case for every line.
 MEMORY/STATE/micro-integrity/<session>.json
 MEMORY/STATE/doctrine-mark/<session>.json
+MEMORY/STATE/fleet/use/<session>.wake
+MEMORY/STATE/router-mode.json

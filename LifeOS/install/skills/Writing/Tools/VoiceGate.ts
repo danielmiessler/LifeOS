@@ -20,7 +20,7 @@
 import { join } from "node:path";
 import { measure, BANDED_METRICS, UnknownPatternError, type VoiceVector } from "./VoiceMetrics.ts";
 import { resolveRules, UncountedRuleError, type ResolvedRules, type VoiceProfile } from "./BuildVoiceProfile.ts";
-import { CONFIG_PATH, SETUP_PATH, loadOrExit, loadWritingConfig, WritingConfigMissing, type WritingConfig } from "./WritingConfig.ts";
+import { CONFIG_PATH, SETUP_PATH, loadOrExit, loadWritingConfig, WritingConfigInvalid, WritingConfigMissing, type WritingConfig } from "./WritingConfig.ts";
 
 /**
  * Metrics whose collapse defines the failure this gate exists to catch:
@@ -233,7 +233,15 @@ if (import.meta.main) {
   const explicitProfile = arg("--profile");
   let cfg: WritingConfig | undefined;
   if (explicitProfile) {
-    try { cfg = loadWritingConfig(); } catch (e) { if (!(e instanceof WritingConfigMissing)) throw e; }
+    try {
+      cfg = loadWritingConfig();
+    } catch (e) {
+      if (e instanceof WritingConfigInvalid) {
+        console.error(`VoiceGate: invalid config — ${e.message}`);
+        process.exit(2);
+      }
+      if (!(e instanceof WritingConfigMissing)) throw e;
+    }
   } else {
     cfg = loadOrExit("VoiceGate");
   }

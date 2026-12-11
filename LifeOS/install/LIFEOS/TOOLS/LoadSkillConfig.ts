@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 /**
- * @version 1.5.11
+ * @version 1.0.5.11
  * LoadSkillConfig - Shared utility for loading skill configurations with user customizations
  *
  * Skills call this to load their JSON/YAML configs, which automatically merges

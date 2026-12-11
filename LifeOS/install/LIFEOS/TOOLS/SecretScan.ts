@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.9.0
+ * @version 1.0.9.1
  * 1.9.0 (2026-10-14): --verbose no longer prints Redacted or
  *   ExtraData. Human output and --json share one allowlist (safeFinding): file, line, detector,
  *   decoder, verified. ExtraData carries credential material and personal account metadata.

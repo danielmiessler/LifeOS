@@ -11,8 +11,9 @@ export const NOTICE_EVERY_MS = 60 * 60_000;
 export const NOTICE_RETRY_MS = 60_000;
 /** How long an event id is remembered after its ack, so a late Linq retry is still recognised as a duplicate. */
 export const SEEN_KEEP_MS = 2 * 24 * 60 * 60_000;
-/** The offline notice, in the assistant's name (names.ts supplies the plain wording when the binding is absent). */
-export const offlineNotice = (da: string): string => `${da}'s Mac is offline right now. Your message is queued, and I'll answer as soon as it's back.`;
+/** The offline notice, said the way an assistant would, with no machinery in it (F47 ISC-508). The name stays a
+ *  parameter so every caller and the names.ts binding keep working. */
+export const offlineNotice = (_da: string): string => "Got your message. I can't get to it right this minute, and I'll answer as soon as I can.";
 
 /** `noticed`: an offline notice already told {{PRINCIPAL_NAME}} this text is queued, so it never earns another. */
 export interface HeldEvent { eventId: string; body: string; principal: boolean; chatId: string | null; receivedAt: number; noticed?: boolean }

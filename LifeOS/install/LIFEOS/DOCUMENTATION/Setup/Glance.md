@@ -1,5 +1,5 @@
 ---
-version: 1.0.2
+version: 1.0.0.2
 ---
 
 # Assay's judgment layer
@@ -20,8 +20,7 @@ The judgment layer is careful by design. Every caller starts in shadow mode: its
 { "defaults": { "min_labels": 10, "provisional_threshold": 0.85 } }
 ```
 
-`min_labels` is how many human labels a question needs before it can earn authority. `provisional_threshold` is the starting cut for a newly registered question. Every other top-level name is a caller, with its mode (`shadow` or `enforce`), thresholds per question, daily budget and the source of its ground-truth labels. You rarely write these by hand: the Assay skill's CreateQuestions intent designs a question set for a decision and emits a shadow registry row for you to add, and `bunker miss` registers new questions from judged misses.
-> The Bunker CLI is maintainer-private and not in the public release; run code rows with `bun test ./<path>` and suite rows with `bun skills/Assay/Tools/EvalRunner.ts`.
+`min_labels` is how many human labels a question needs before it can earn authority. `provisional_threshold` is the starting cut for a newly registered question. Every other top-level name is a caller, with its mode (`shadow` or `enforce`), thresholds per question, daily budget and the source of its ground-truth labels.
 
 ## Accounts and secrets
 

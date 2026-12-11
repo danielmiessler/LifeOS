@@ -1,401 +1,59 @@
 "use client";
-
-// HERO: selecting a section tints the whole view in that section's dim color —
-// the date rails, group headers, and list markers shift with it.
-
-import { useState } from "react";
+// /local: what is happening in the principal's town (Pulse ISA F44, ISC-887..889; ISC-811 for the facts it keeps).
+// The views are in LocalViews.tsx and the rules in localData.ts; this page reads GET /api/local-intelligence and its
+// /history route, runs the refresh, and lays the views out: today and its sources, the last 30 days and the year,
+// then every section by range.
+import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { MapPin } from "lucide-react";
 import { ApiError, apiQuery, apiSend, invalidateApi, useApi } from "@/lib/api";
-import {
-  Building2,
-  Shield,
-  Briefcase,
-  Users,
-  ScrollText,
-  Vote,
-  Gavel,
-  Newspaper,
-  LayoutGrid,
-  RefreshCw,
-  AlertCircle,
-  AlertTriangle,
-  type LucideIcon,
-} from "lucide-react";
-import { PageShell, PageHeader, Panel, Pill, TabBar, EmptyState, dimStyle, type Dim, type TabSpec } from "@/components/ui/chrome";
+import { PageShell, PageHeader, TabBar, type TabSpec } from "@/components/ui/chrome";
+import { FeedContext, FeedFailed, plainError } from "@/app/today/sections";
 import { fmtDateParts } from "@/lib/time";
+import SampleMark, { sampledScope } from "@/components/SampleMark";
+import { notSetUp, own, sampleOf, type SampleTag } from "@/lib/samples";
+import { RANGES, SECTION_KEYS, cardRows, cleanDigest, sampleWindow, dayBins, digestSummary, feedNotes, refreshFailureWords, type History, type HistoryItem, type Item, type Range, type SectionKey } from "./localData";
+import {
+  LocalHeaderStats,
+  LocalLoading,
+  NotYetMade,
+  RecentLanes,
+  RefreshButton,
+  SectionCard,
+  SectionDetail,
+  SectionPicker,
+  LocalSampleContext,
+  SourcesPanel,
+  StaleNote,
+  TodayHero,
+  YearGrid,
+  type SectionTab,
+} from "./LocalViews";
 
-type SourceStatus = "ok" | "unavailable" | "empty";
-type Item = { title: string; source: string; url: string; date: string; summary?: string };
-type FetchResult = { items: Item[]; source_status: SourceStatus; errors?: string[] };
-
-interface Digest {
-  meta: {
-    city: string;
-    state: string;
-    county?: string;
-    zip?: string;
-    generated_at: string;
-    sources_used: string[];
-    sources_failed: string[];
-    errors: string[];
-  };
-  construction: FetchResult;
-  crime: FetchResult;
-  business: FetchResult;
-  officials: FetchResult;
-  legislation: FetchResult;
-  elections: FetchResult;
-  arrests: FetchResult;
-  news: FetchResult;
-}
-
-type SectionKey =
-  | "construction"
-  | "crime"
-  | "business"
-  | "officials"
-  | "legislation"
-  | "elections"
-  | "arrests"
-  | "news";
-
-type HistoryItem = Item & { digest_date: string };
-
-interface History {
-  range: string;
-  window_days: number;
-  days_covered: number;
-  first_date: string | null;
-  last_date: string | null;
-  city: string | null;
-  state: string | null;
-  sections: Record<SectionKey, { items: HistoryItem[]; days_with_data: number }>;
-}
-
-type Range = "day" | "week" | "month" | "year";
-type SectionTab = "all" | SectionKey;
-
-const RANGES: { id: Range; label: string }[] = [
-  { id: "day", label: "Day" },
-  { id: "week", label: "Week" },
-  { id: "month", label: "Month" },
-  { id: "year", label: "Year" },
-];
-
-interface SectionDef {
-  key: SectionKey;
-  label: string;
-  icon: LucideIcon;
-  dim: Dim;
-  emptyHint: string;
-}
-
-const SECTIONS: SectionDef[] = [
-  { key: "construction", label: "Construction", icon: Building2, dim: "money", emptyHint: "No new construction permits in this window." },
-  { key: "crime", label: "Crime", icon: Shield, dim: "err", emptyHint: "No new crime stats in this window." },
-  { key: "business", label: "New Business", icon: Briefcase, dim: "ok", emptyHint: "No new business openings in this window." },
-  { key: "officials", label: "Officials", icon: Users, dim: "blue", emptyHint: "No officials news in this window." },
-  { key: "legislation", label: "Legislation", icon: ScrollText, dim: "relationships", emptyHint: "No pending or enacted laws in this window." },
-  { key: "elections", label: "Elections", icon: Vote, dim: "freedom", emptyHint: "No upcoming elections." },
-  { key: "arrests", label: "Arrests", icon: Gavel, dim: "warn", emptyHint: "No new arrests reported in this window." },
-  { key: "news", label: "Local News", icon: Newspaper, dim: "rhythms", emptyHint: "No local news in this window." },
-];
-
-const SECTION_BY_KEY = Object.fromEntries(SECTIONS.map((s) => [s.key, s])) as Record<SectionKey, SectionDef>;
-
-const STALE_AFTER_MS = 36 * 3600 * 1000;
-// The refresh includes an AI research pass for sections the fetchers can't
-// cover — allow minutes, not seconds, before giving up on the poll.
+// The refresh includes an AI research pass for sections the fetchers can't cover: allow minutes, not seconds, before giving up on the poll.
 const REFRESH_POLL_MS = 6 * 60_000;
 const DIGEST_PATH = "/api/local-intelligence";
+const HISTORY_PATH = "/api/local-intelligence/history?range=";
+const CARD_ROWS = 2;
+const RANGE_TABS: TabSpec<Range>[] = RANGES.map((r) => ({ id: r.id, label: r.label }));
+
+/**
+ * The region a shipped sample draws in (Pulse ISA F67): `data-sampled` calms the alarm tones inside it, so an invented
+ * digest never reads as a fault. It adds no box of its own, and the reader's own digest is drawn with no wrapper at all.
+ */
+function SampledScope({ sample, children }: { sample: SampleTag | null; children: React.ReactNode }) {
+  if (!sample) return <>{children}</>;
+  return (
+    <LocalSampleContext.Provider value={sample}>
+      <div {...sampledScope(sample)} className="contents">{children}</div>
+    </LocalSampleContext.Provider>
+  );
+}
 
 function fmtRangeDate(s: string | null, windowDays: number): string {
   if (!s) return "—";
-  // Windows that can span a year boundary need the year or the strip reads
-  // backwards ("Jul 18 – Jul 17"). A day key has no zone: noon UTC keeps the day fixed.
-  return fmtDateParts(`${s}T12:00:00Z`, {
-    month: "short",
-    day: "numeric",
-    ...(windowDays > 31 ? { year: "numeric" } : {}),
-  }, s);
-}
-
-function shortDate(s: string): string {
-  return fmtDateParts(s.length === 10 ? `${s}T12:00:00Z` : s, { month: "short", day: "numeric" }, s);
-}
-
-function relativeTime(iso: string): string {
-  if (!iso) return "";
-  const t = new Date(iso).getTime();
-  if (!Number.isFinite(t)) return "";
-  const ago = Math.floor((Date.now() - t) / 1000);
-  // Future-dated items (bid deadlines, upcoming elections) get the absolute
-  // date — a negative "-521489s ago" is a bug, not information.
-  if (ago < 0) return shortDate(iso);
-  if (ago < 60) return `${ago}s ago`;
-  if (ago < 3600) return `${Math.floor(ago / 60)}m ago`;
-  if (ago < 86400) return `${Math.floor(ago / 3600)}h ago`;
-  if (ago < 86400 * 30) return `${Math.floor(ago / 86400)}d ago`;
-  if (ago < 86400 * 365) return `${Math.floor(ago / (86400 * 30))}mo ago`;
-  return `${Math.floor(ago / (86400 * 365))}y ago`;
-}
-
-/* ── Segmented time picker — deliberately NOT a pill row, so "when" reads as a
-   different control class than the section "what" tabs below it. ── */
-function TimePicker({ value, onChange }: { value: Range; onChange: (r: Range) => void }) {
-  return (
-    <div className="inline-flex rounded-md border border-line-2 overflow-hidden">
-      {RANGES.map((r, i) => {
-        const active = r.id === value;
-        return (
-          <button
-            key={r.id}
-            type="button"
-            onClick={() => onChange(r.id)}
-            className={`px-3.5 py-1.5 text-[13px] transition-colors ${
-              i > 0 ? "border-l border-line-2" : ""
-            } ${active ? "font-semibold" : "font-medium text-ink-3 hover:text-ink-2"}`}
-            style={
-              active
-                ? {
-                    color: "var(--ink-1)",
-                    background: "color-mix(in srgb, var(--accent-soft) 22%, transparent)",
-                    boxShadow: "inset 0 -2px 0 var(--accent-soft)",
-                  }
-                : undefined
-            }
-          >
-            {r.label}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
-function RefreshButton({ refreshing, onClick }: { refreshing: boolean; onClick: () => void }) {
-  return (
-    <button
-      onClick={onClick}
-      disabled={refreshing}
-      className="inline-flex items-center gap-2 rounded-md border border-line-2 hover:border-line-3 disabled:opacity-50 px-3 py-1.5 text-sm text-ink-2 transition-colors"
-    >
-      <RefreshCw className={refreshing ? "w-4 h-4 animate-spin" : "w-4 h-4"} />
-      {refreshing ? "Researching…" : "Refresh now"}
-    </button>
-  );
-}
-
-function ItemRow({
-  item,
-  dim,
-  showAbsoluteDates,
-}: {
-  item: Item | HistoryItem;
-  dim: Dim;
-  showAbsoluteDates: boolean;
-}) {
-  const when = item.date || (item as HistoryItem).digest_date || "";
-  return (
-    <li className="group">
-      <a
-        href={item.url}
-        target="_blank"
-        rel="noreferrer"
-        className="block border-l-2 pl-3.5 -ml-0.5 transition-colors"
-        style={{ borderColor: `color-mix(in srgb, ${dimColor(dim)} 45%, transparent)` }}
-      >
-        <div className="text-[14px] font-medium text-ink-1 leading-snug group-hover:text-[color:var(--accent-soft)] transition-colors">
-          {item.title}
-        </div>
-        {item.summary ? (
-          <p className="mt-1 text-[13px] text-ink-2 leading-relaxed">{item.summary}</p>
-        ) : null}
-        <div className="mt-1.5 text-[12px] uppercase tracking-[0.15em] text-ink-3 mono tabular-nums flex items-center gap-2">
-          <span className="truncate max-w-[60%]">{item.source}</span>
-          {when ? (
-            <>
-              <span className="text-ink-3">·</span>
-              <span>{showAbsoluteDates ? shortDate(when) : relativeTime(when)}</span>
-            </>
-          ) : null}
-        </div>
-      </a>
-    </li>
-  );
-}
-
-function dimColor(dim: Dim): string {
-  // dimStyle returns { color } for active pills — reuse that as the section hue.
-  return (dimStyle(dim, true) as { color?: string }).color ?? "var(--ink-3)";
-}
-
-/* ── Compact card used in the All grid ── */
-function SectionCard({
-  section,
-  items,
-  status,
-  emptyText,
-  showAbsoluteDates,
-  daysWithData,
-  onOpen,
-}: {
-  section: SectionDef;
-  items: (Item | HistoryItem)[];
-  status?: SourceStatus;
-  emptyText: string;
-  showAbsoluteDates: boolean;
-  daysWithData?: number;
-  onOpen: () => void;
-}) {
-  const Icon = section.icon;
-  const dotColor =
-    status === "ok" ? "var(--ok)" : status === "empty" ? "var(--ink-3)" : status ? "var(--warn)" : "var(--ink-3)";
-  return (
-    <Panel as="section" hover className="flex flex-col">
-      <header className="flex items-center justify-between mb-4">
-        <button type="button" onClick={onOpen} className="cursor-pointer" title={`Open ${section.label}`}>
-          <Pill dim={section.dim}>
-            <Icon className="w-3.5 h-3.5" />
-            <span className="uppercase tracking-[0.16em] font-semibold">{section.label}</span>
-          </Pill>
-        </button>
-        <div className="flex items-center gap-2 text-[12px] uppercase tracking-wider text-ink-3 mono tabular-nums">
-          {items.length > 0 ? <span>{items.length}</span> : null}
-          {daysWithData != null && daysWithData > 0 ? <span>· {daysWithData}d</span> : null}
-          {status ? (
-            <div className="flex items-center gap-1.5">
-              <span className="w-1.5 h-1.5 rounded-full" style={{ background: dotColor }} />
-              <span>{status}</span>
-            </div>
-          ) : null}
-        </div>
-      </header>
-
-      {items.length === 0 ? (
-        <p className="text-sm text-ink-2 italic">
-          {status === "unavailable" ? "Source unavailable for this city." : emptyText}
-        </p>
-      ) : (
-        <ul className="space-y-3.5 flex-1">
-          {items.slice(0, 5).map((item, i) => (
-            <li key={i} className="group">
-              <a href={item.url} target="_blank" rel="noreferrer" className="block">
-                <div className="text-[14px] font-medium text-ink-1 leading-snug group-hover:text-[color:var(--accent-soft)] transition-colors line-clamp-2">
-                  {item.title}
-                </div>
-                {item.summary && item.summary.toLowerCase() !== item.title.toLowerCase() ? (
-                  <p className="mt-1 text-[13px] text-ink-2 leading-relaxed line-clamp-2">{item.summary}</p>
-                ) : null}
-                <div className="mt-1 text-[12px] uppercase tracking-[0.15em] text-ink-3 mono tabular-nums flex items-center gap-2">
-                  <span className="truncate max-w-[60%]">{item.source}</span>
-                  {(item.date || (item as HistoryItem).digest_date) ? (
-                    <>
-                      <span className="text-ink-3">·</span>
-                      <span>
-                        {showAbsoluteDates
-                          ? shortDate(item.date || (item as HistoryItem).digest_date)
-                          : relativeTime(item.date || (item as HistoryItem).digest_date)}
-                      </span>
-                    </>
-                  ) : null}
-                </div>
-              </a>
-            </li>
-          ))}
-          {items.length > 5 ? (
-            <li>
-              <button
-                type="button"
-                onClick={onOpen}
-                className="text-[12px] uppercase tracking-[0.15em] mono text-ink-3 hover:text-ink-2 transition-colors"
-              >
-                +{items.length - 5} more →
-              </button>
-            </li>
-          ) : null}
-        </ul>
-      )}
-    </Panel>
-  );
-}
-
-/* ── Expanded single-section view — items grouped by date for range views ── */
-function SectionDetail({
-  section,
-  items,
-  status,
-  range,
-}: {
-  section: SectionDef;
-  items: (Item | HistoryItem)[];
-  status?: SourceStatus;
-  range: Range;
-}) {
-  const Icon = section.icon;
-  const hue = dimColor(section.dim);
-  if (items.length === 0) {
-    return (
-      <Panel>
-        <EmptyState
-          icon={Icon}
-          title={status === "unavailable" ? "Source unavailable for this city." : section.emptyHint}
-        />
-      </Panel>
-    );
-  }
-
-  if (range === "day") {
-    return (
-      <Panel as="section">
-        <ul className="space-y-5">
-          {items.map((item, i) => (
-            <ItemRow key={i} item={item} dim={section.dim} showAbsoluteDates={false} />
-          ))}
-        </ul>
-      </Panel>
-    );
-  }
-
-  // Range views: group by the date the item entered the digest history.
-  // Render cap keeps a year of dense data (hundreds of incidents) scrollable.
-  const RENDER_CAP = 120;
-  const capped = items.slice(0, RENDER_CAP);
-  const overflow = items.length - capped.length;
-  const groups = new Map<string, (Item | HistoryItem)[]>();
-  for (const it of capped) {
-    const d = (it as HistoryItem).digest_date || it.date || "undated";
-    if (!groups.has(d)) groups.set(d, []);
-    groups.get(d)!.push(it);
-  }
-  const ordered = [...groups.entries()].sort((a, b) => (a[0] < b[0] ? 1 : -1));
-
-  return (
-    <Panel as="section">
-      <div className="space-y-7">
-        {overflow > 0 ? (
-          <p className="text-[12px] uppercase tracking-[0.15em] text-ink-3 mono">
-            showing newest {capped.length} of {items.length} items
-          </p>
-        ) : null}
-        {ordered.map(([date, group]) => (
-          <div key={date}>
-            <div
-              className="text-[12px] uppercase tracking-[0.2em] mono mb-3.5 pb-1.5 border-b"
-              style={{ color: hue, borderColor: `color-mix(in srgb, ${hue} 25%, transparent)` }}
-            >
-              {date === "undated" ? "Undated" : shortDate(date)}
-            </div>
-            <ul className="space-y-5">
-              {group.map((item, i) => (
-                <ItemRow key={i} item={item} dim={section.dim} showAbsoluteDates={range !== "week"} />
-              ))}
-            </ul>
-          </div>
-        ))}
-      </div>
-    </Panel>
-  );
+  // Windows that can span a year boundary need the year or the strip reads backwards ("Jul 18 – Jul 17"). A day key has no zone: noon UTC keeps the day fixed.
+  return fmtDateParts(s + "T12:00:00Z", { month: "short", day: "numeric", ...(windowDays > 31 ? { year: "numeric" } : {}) }, s);
 }
 
 export default function LocalPage() {
@@ -403,36 +61,44 @@ export default function LocalPage() {
   const [range, setRange] = useState<Range>("day");
   const [section, setSection] = useState<SectionTab>("all");
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshNote, setRefreshNote] = useState<string | null>(null);
+  const now = Date.now();
 
   // The digest loads once and on tab focus; a failed refetch keeps the last good digest on screen.
-  const digestQuery = useApi<Digest>(DIGEST_PATH, { retry: false });
-  const digest = digestQuery.data ?? null;
-  const qErr = digestQuery.error;
-  const error: string | null = digest
-    ? null
-    : qErr
-      ? qErr instanceof ApiError
-        ? qErr.status === 404
-          ? "not-yet-generated"
-          : `http_${qErr.status}`
-        : qErr.message
-      : null;
-
-  // History is additive — the Day view still works without it, so a failed history read shows nothing.
-  const histQuery = useApi<History>(range === "day" ? null : `/api/local-intelligence/history?range=${range}`, { retry: false });
+  const digestQuery = useApi<unknown>(DIGEST_PATH, { retry: false });
+  // A machine with no digest answers { configured: false, reason }; that is the "not made yet" state, never a digest to clean.
+  // With the shipped sample over it (Pulse ISA F67) it is drawn as a digest under the sample's mark.
+  const unconfigured = notSetUp(digestQuery.data) ? (digestQuery.data as { reason?: unknown }) : null;
+  const sample = sampleOf(digestQuery.data);
+  const digest = useMemo(() => (unconfigured ? null : cleanDigest(digestQuery.data)), [digestQuery.data, unconfigured]);
+  // History is additive: today's view works without it, and a failed read draws a plain failed-feed card where it would show.
+  const monthQuery = useApi<History>(HISTORY_PATH + "month", { retry: false });
+  const yearQuery = useApi<History>(HISTORY_PATH + "year", { retry: false });
+  const rangeQuery = useApi<History>(range === "day" ? null : HISTORY_PATH + range, { retry: false });
+  // The sample's history is one year for every range; each view keeps only its own window.
+  const month = sampleWindow(monthQuery.data ?? null, "month", now, !!sampleOf(monthQuery.data));
+  const year = sampleWindow(yearQuery.data ?? null, "year", now, !!sampleOf(yearQuery.data));
+  const hist = range === "day" ? null : sampleWindow(rangeQuery.data ?? null, range, now, !!sampleOf(rangeQuery.data));
 
   const refreshNow = async () => {
     setRefreshing(true);
+    setRefreshNote(null);
     try {
-      await apiSend(`${DIGEST_PATH}/refresh`, "POST").catch(() => {});
+      try {
+        await apiSend(DIGEST_PATH + "/refresh", "POST");
+      } catch (e) {
+        setRefreshNote(refreshFailureWords(e instanceof ApiError ? e.body : ""));
+        return;
+      }
       const start = Date.now();
       while (Date.now() - start < REFRESH_POLL_MS) {
         await new Promise((r) => setTimeout(r, 5000));
         try {
-          const j = await queryClient.fetchQuery({ ...apiQuery<Digest>(DIGEST_PATH), staleTime: 0 });
-          if (!digest || j.meta.generated_at !== digest.meta.generated_at) {
-            // fetchQuery already wrote the new digest into the cache
-            void invalidateApi(queryClient, "/api/local-intelligence/history"); // today's digest changed, drop the range caches
+          // A sample is never a new digest: only the reader's own answer ends the wait, and any one does while a sample shows.
+          const j = own<{ meta?: { generated_at?: string } }>(await queryClient.fetchQuery({ ...apiQuery<{ meta?: { generated_at?: string } }>(DIGEST_PATH), staleTime: 0 }));
+          if (j?.meta?.generated_at && (!digest || sample || j.meta.generated_at !== digest.meta.generated_at)) {
+            // fetchQuery already wrote the new digest into the cache; today's digest changed, so drop the range caches.
+            void invalidateApi(queryClient, "/api/local-intelligence/history");
             break;
           }
         } catch {
@@ -444,160 +110,128 @@ export default function LocalPage() {
     }
   };
 
-  if (error === "not-yet-generated") {
+  const refreshButton = <RefreshButton refreshing={refreshing} onClick={refreshNow} />;
+  const qErr = digestQuery.error;
+  const notMade = !digest && !qErr && unconfigured !== null;
+  const notMadeReason = typeof unconfigured?.reason === "string" ? unconfigured.reason : undefined;
+  const header = (subtitle: string, actions?: React.ReactNode) => <PageHeader icon={MapPin} title="Local" subtitle={subtitle} actions={actions} />;
+
+  if (notMade) {
     return (
       <PageShell>
-        <PageHeader title="Local" subtitle="Civic intelligence digest for your hometown." />
-        <Panel className="flex items-start gap-3">
-          <AlertCircle className="w-5 h-5 text-warn mt-0.5 shrink-0" />
-          <div>
-            <p className="font-medium text-ink-1">No digest generated yet.</p>
-            <p className="text-sm text-ink-2 mt-1">
-              The first refresh hasn&apos;t completed. Click below to run it now or wait for the daily 6 a.m. job.
-            </p>
-            <div className="mt-4">
-              <RefreshButton refreshing={refreshing} onClick={refreshNow} />
-            </div>
-          </div>
-        </Panel>
+        {header("Civic intelligence digest for your hometown.")}
+        <NotYetMade action={refreshButton} reason={notMadeReason} note={refreshNote} />
       </PageShell>
     );
   }
-
-  if (error) {
+  if (!digest && qErr) {
     return (
       <PageShell>
-        <PageHeader title="Local" subtitle="Civic intelligence digest for your hometown." />
-        <Panel className="text-sm text-err" style={{ borderColor: "var(--err)" }}>
-          Error loading digest: {error}
-        </Panel>
+        {header("Civic intelligence digest for your hometown.", refreshButton)}
+        <FeedContext.Provider value={{ onRetry: () => void digestQuery.refetch(), retrying: digestQuery.isFetching, checkedAt: digestQuery.errorUpdatedAt ? new Date(digestQuery.errorUpdatedAt).toISOString() : null }}>
+          <FeedFailed feed="Today's local digest" still="Nothing on this page can be drawn until it reads; Refresh now asks for a new one." detail={plainError(qErr instanceof ApiError ? "The digest answered " + qErr.status : qErr.message) || undefined} />
+        </FeedContext.Provider>
       </PageShell>
     );
   }
-
   if (!digest) {
     return (
       <PageShell>
-        <PageHeader title="Local" subtitle="Civic intelligence digest for your hometown." />
-        <EmptyState title="Loading…" />
+        {header("Civic intelligence digest for your hometown.")}
+        <LocalLoading />
       </PageShell>
     );
   }
 
-  const { meta } = digest;
-  const totalSources = meta.sources_used.length + meta.sources_failed.length;
-  const generatedMs = new Date(meta.generated_at).getTime();
-  const isStale = Number.isFinite(generatedMs) && Date.now() - generatedMs > STALE_AFTER_MS;
-  const hist = range === "day" ? null : histQuery.data;
-
-  const itemsFor = (key: SectionKey): (Item | HistoryItem)[] =>
-    range === "day" ? digest[key].items : (hist?.sections?.[key]?.items ?? []);
-  const statusFor = (key: SectionKey): SourceStatus | undefined =>
-    range === "day" ? digest[key].source_status : undefined;
-
-  const totalItems = SECTIONS.reduce((a, s) => a + itemsFor(s.key).length, 0);
-
-  const sectionTabs: TabSpec<SectionTab>[] = [
-    { id: "all", label: "All", icon: LayoutGrid, dim: "blue", hint: totalItems || undefined },
-    ...SECTIONS.map((s) => ({
-      id: s.key as SectionTab,
-      label: s.label,
-      icon: s.icon,
-      dim: s.dim,
-      hint: itemsFor(s.key).length || undefined,
-    })),
-  ];
-
+  const summary = digestSummary(digest, now);
+  const notes = feedNotes(digest.meta.errors);
+  const todayKey = digest.meta.generated_at.slice(0, 10);
+  const itemsFor = (k: SectionKey): (Item | HistoryItem)[] => (range === "day" ? digest[k].items : hist?.sections?.[k]?.items ?? []);
+  const counts = Object.fromEntries(SECTION_KEYS.map((k) => [k, itemsFor(k).length])) as Record<SectionKey, number>;
+  const totalItems = SECTION_KEYS.reduce((a, k) => a + counts[k], 0);
+  const rangeLoading = range !== "day" && !hist && rangeQuery.isLoading;
   const coverage =
     range === "day"
-      ? `${totalItems} items today`
+      ? totalItems + " items today"
       : hist
-        ? `${fmtRangeDate(hist.first_date, hist.window_days)} – ${fmtRangeDate(hist.last_date, hist.window_days)} · ${totalItems} items · ${hist.days_covered}/${hist.window_days} days covered`
-        : "loading…";
+        ? fmtRangeDate(hist.first_date, hist.window_days) + " – " + fmtRangeDate(hist.last_date, hist.window_days) + " · " + totalItems + " items · " + hist.days_covered + "/" + hist.window_days + " days covered"
+        : rangeQuery.error ? "this window could not be read" : "loading…";
+  const historyFailed = (q: { error: unknown; refetch: () => unknown; isFetching: boolean; errorUpdatedAt: number }, what: string) =>
+    q.error ? (
+      <FeedContext.Provider value={{ onRetry: () => void q.refetch(), retrying: q.isFetching, checkedAt: q.errorUpdatedAt ? new Date(q.errorUpdatedAt).toISOString() : null }}>
+        <FeedFailed feed={what} still="Today's digest above is unaffected." detail={plainError(q.error instanceof Error ? q.error.message : String(q.error)) || undefined} />
+      </FeedContext.Provider>
+    ) : undefined;
+  const open = (k: SectionKey) => setSection(k);
+  const openKey: SectionKey | null = section === "all" ? null : section;
 
   return (
     <PageShell>
-      <PageHeader
-        title="Local"
-        subtitle={`${meta.city}, ${meta.state} — civic intelligence digest.`}
-        actions={
-          <>
-            <div className="flex items-center gap-2 text-[12px] uppercase tracking-[0.15em] text-ink-3 mono">
-              {meta.zip ? <span>{meta.zip}</span> : null}
-              {meta.county ? (
-                <>
-                  <span className="text-ink-3">·</span>
-                  <span>{meta.county} County</span>
-                </>
-              ) : null}
-              <span className="text-ink-3">·</span>
-              <span>refreshed {relativeTime(meta.generated_at)}</span>
-              <span className="text-ink-3">·</span>
-              <span className="text-ink-2">
-                {meta.sources_used.length}/{totalSources} sources
-              </span>
-            </div>
-            <RefreshButton refreshing={refreshing} onClick={refreshNow} />
-          </>
-        }
-      />
+      {header(digest.meta.city + (digest.meta.state ? ", " + digest.meta.state : "") + " — civic intelligence digest.", <>{sample && <SampleMark sample={sample} />}<LocalHeaderStats digest={digest} now={now} />{refreshButton}</>)}
+      {refreshNote && <p role="status" className="text-[13.5px] text-ash">{refreshNote}</p>}
+      {summary.stale && <StaleNote digest={digest} now={now} />}
 
-      {isStale ? (
-        <Panel className="flex items-center gap-3 py-3" style={{ borderColor: "var(--warn)" }}>
-          <AlertTriangle className="w-4 h-4 text-warn shrink-0" />
-          <p className="text-sm text-ink-2">
-            This digest is <span className="text-ink-1 font-medium">{relativeTime(meta.generated_at)}</span> old —
-            the daily 6 a.m. job may not be landing. Check the Assistant tab&apos;s cron panel or refresh now.
-          </p>
-        </Panel>
-      ) : null}
-
-      {/* WHEN — segmented control, visually distinct from the section pills */}
-      <div className="flex items-center justify-between flex-wrap gap-3">
-        <TimePicker value={range} onChange={setRange} />
-        <span className="text-[12px] uppercase tracking-[0.15em] text-ink-3 mono tabular-nums">{coverage}</span>
+      <SampledScope sample={sample}>
+      {/* The answer first: what today's digest holds, and whether its sources answered */}
+      <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)] gap-6 items-stretch">
+        <TodayHero digest={digest} now={now} onOpen={open} />
+        <SourcesPanel digest={digest} now={now} />
       </div>
 
-      {/* WHAT — section pill tabs */}
-      <TabBar tabs={sectionTabs} active={section} onChange={setSection} />
+      {/* When it happened: the month as lanes, the year as a grid */}
+      <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] gap-6 items-stretch">
+        <RecentLanes month={month} now={now} onOpen={open} failed={historyFailed(monthQuery, "The last month of digests")} />
+        <YearGrid year={year} now={now} failed={historyFailed(yearQuery, "The year of digests")} />
+      </div>
 
-      {section === "all" ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
-          {SECTIONS.map((s) => (
-            <SectionCard
-              key={s.key}
-              section={s}
-              items={itemsFor(s.key)}
-              status={statusFor(s.key)}
-              emptyText={range !== "day" && !hist ? "Loading history…" : s.emptyHint}
-              showAbsoluteDates={range === "month" || range === "year"}
-              daysWithData={range === "day" ? undefined : hist?.sections?.[s.key]?.days_with_data}
-              onOpen={() => setSection(s.key)}
-            />
-          ))}
-        </div>
-      ) : (
-        <SectionDetail
-          section={SECTION_BY_KEY[section]}
-          items={itemsFor(section)}
-          status={statusFor(section)}
-          range={range}
+      {/* Every section, by range */}
+      <section data-region="browse" className="flex flex-col gap-4 min-w-0">
+        <TabBar
+          tabs={RANGE_TABS}
+          active={range}
+          onChange={setRange}
+          // The browse band carries its own small Sample mark, so the sample stays named after scrolling past the top (Pulse ISA F67).
+          right={<span className="flex items-center gap-3 min-w-0">{sample && <SampleMark sample={sample} compact />}<span className="hidden sm:inline font-mono text-[12.5px] text-pewter tabular-nums">{coverage}</span></span>}
         />
-      )}
-
-      {/* Errors (day view only — history views aggregate many runs) */}
-      {range === "day" && section === "all" && meta.errors.length > 0 ? (
-        <details className="text-xs text-ink-3 mono">
-          <summary className="cursor-pointer hover:text-ink-2 uppercase tracking-[0.18em]">
-            {meta.errors.length} source error{meta.errors.length === 1 ? "" : "s"}
-          </summary>
-          <ul className="mt-3 space-y-1 pl-4">
-            {meta.errors.map((e, i) => (
-              <li key={i}>{e}</li>
-            ))}
-          </ul>
-        </details>
-      ) : null}
+        <p className="sm:hidden font-mono text-[12.5px] text-pewter">{coverage}</p>
+        <SectionPicker active={section} counts={counts} total={totalItems} onChange={setSection} />
+        {openKey === null ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-6 items-stretch">
+            {SECTION_KEYS.map((k) => {
+              const earlier = (month?.sections?.[k]?.items ?? []).filter((it) => it.digest_date !== todayKey);
+              const items = itemsFor(k);
+              return (
+                <SectionCard
+                  key={k}
+                  k={k}
+                  rows={range === "day" ? cardRows(digest[k].items, earlier, CARD_ROWS) : cardRows(items, [], CARD_ROWS)}
+                  count={items.length}
+                  range={range}
+                  status={range === "day" ? digest[k].source_status : undefined}
+                  daysWithData={range === "day" ? undefined : hist?.sections?.[k]?.days_with_data}
+                  spark={dayBins(month?.sections?.[k]?.items ?? digest[k].items, 30, now)}
+                  loading={rangeLoading}
+                  now={now}
+                  onOpen={() => open(k)}
+                />
+              );
+            })}
+          </div>
+        ) : (
+          <SectionDetail
+            key={openKey + range}
+            k={openKey}
+            items={itemsFor(openKey)}
+            range={range}
+            status={range === "day" ? digest[openKey].source_status : undefined}
+            daysWithData={range === "day" ? undefined : hist?.sections?.[openKey]?.days_with_data}
+            month={month}
+            notes={notes.filter((n) => n.section === openKey)}
+            now={now}
+          />
+        )}
+      </section>
+      </SampledScope>
     </PageShell>
   );
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.8
+ * @version 1.0.3.8
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).

@@ -10,7 +10,7 @@ import { PRIVATE_SKILL_NAMES } from "../TOOLS/CodeDataBoundary.ts";
  * journal. `unknown` never routes: an error is not a weakness, it is the
  * board's job to show it loudly.
  *
- * Flap guard (one flapping monitor once opened a finding many times a day): a finding routes only
+ * To suppress flapping alerts, a finding routes only
  * after it has failed ROUTE_AFTER[cadence] consecutive ticks, never more than
  * MAX_ROUTES_PER_TICK per tick, and the same (question, instance) is not sent
  * out again within REROUTE_COOLDOWN_MS of its last routing.
@@ -31,6 +31,8 @@ import { join } from "node:path";
 import { normalizeRouted, type Store, type FindingRecord, type Routed } from "./Store";
 import type { Question } from "./Registry";
 import { renderEmail, esc, T } from "../TOOLS/EmailTemplate.ts";
+import { redactIssuePayload, redactWorkContent } from "../TOOLS/lib/WorkRedact";
+import { alertText } from "./Alert";
 
 const CLAUDE = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
 const ACHILLES = join(CLAUDE, "LIFEOS/TOOLS/Achilles.ts");
@@ -111,10 +113,19 @@ export interface RouterDeps {
 }
 
 export const sourceRef = (f: FindingRecord) => `socrates:${f.question_id}|${f.instance_key}#${f.id}`;
-const marker = (f: FindingRecord) => `<!-- achilles:${sourceRef(f)} -->`;
+const marker = (id: string) => `<!-- achilles:${id} -->`;
 
+/** A finding's title in full: the question id, its instance and its text, never cut. */
+function fullTitle(f: FindingRecord, q: Question): string {
+  return `${q.id}${f.instance_key ? ` ${f.instance_key}` : ""} — ${q.text}`;
+}
+
+/**
+ * The finding's title for Achilles and the email: redacted whole by the issue boundary's redactor, then cut to 140. A cut
+ * made first could split a secret below the redactor's length floors, so its head would leave as plain text (ISC-34).
+ */
 export function achillesTitle(f: FindingRecord, q: Question): string {
-  return `${q.id}${f.instance_key ? ` ${f.instance_key}` : ""} — ${q.text}`.slice(0, 140);
+  return redactWorkContent(fullTitle(f, q)).text.slice(0, 140);
 }
 
 function registerAchilles(plan: RoutePlan, d: RouterDeps): string | null {
@@ -141,14 +152,13 @@ function registerAchilles(plan: RoutePlan, d: RouterDeps): string | null {
 function createTicket(plan: RoutePlan, achillesId: string, d: RouterDeps): number | null {
   if (!d.repo) { d.log("no work repo configured — ticket skipped"); return null; }
   const { finding: f, question: q } = plan;
-  const search = d.run(["gh", "issue", "list", "--repo", d.repo, "--search", `"${sourceRef(f)}" in:body`, "--state", "all", "--json", "number", "--limit", "1"]);
+  const search = d.run(["gh", "issue", "list", "--repo", d.repo, "--search", `"${achillesId}" in:body`, "--state", "all", "--json", "number", "--limit", "1"]);
   try {
     const found = JSON.parse(search.out || "[]") as Array<{ number: number }>;
     if (found[0]?.number) return found[0].number;
   } catch { /* fall through to create */ }
   const labels = ["Status:queued", d.agentLabel, "Type:problem", PRIORITY_BY_SEVERITY[q.severity], ...(q.domain === "security" ? ["security"] : [])];
-  const title = `[Socrates] ${achillesTitle(f, q)}`.replace(/"/g, "'").slice(0, 100);
-  const body = [
+  const text = [
     `## Socrates finding — Achilles ${achillesId}`,
     `Standing question **${q.id}** (${q.domain}/${q.severity}, ${q.cadence}) has been failing since ${f.first_seen.slice(0, 16)}Z — ${f.seen_count} consecutive ticks.`,
     "",
@@ -159,8 +169,11 @@ function createTicket(plan: RoutePlan, achillesId: string, d: RouterDeps): numbe
     `- Registry: \`bun LIFEOS/TOOLS/Achilles.ts show ${achillesId}\` · closes itself when the question passes again`,
     "",
     "_Registered by the Socrates router (propose-default: this asks, it does not remediate)._",
-    marker(f),
   ].filter((l) => l !== "").join("\n");
+  // The marker uses the same registry ID as the lookup. Redact the full title before cutting it (ISC-33, ISC-34).
+  const red = redactIssuePayload(`[Socrates] ${fullTitle(f, q)}`.replace(/"/g, "'"), text);
+  const title = red.title.slice(0, 100);
+  const body = `${red.body}\n${marker(achillesId)}`;
   const r = d.run(["gh", "issue", "create", "--repo", d.repo, "--title", title, "--label", labels.join(","), "--body", body]);
   const num = Number(r.out.match(/\/issues\/(\d+)/)?.[1]);
   if (r.code !== 0 || !num) { d.log(`issue create failed for ${sourceRef(f)}: ${r.err.slice(0, 200)}`); return null; }
@@ -170,25 +183,23 @@ function createTicket(plan: RoutePlan, achillesId: string, d: RouterDeps): numbe
 function sendEmail(plan: RoutePlan, achillesId: string, issue: number | null, d: RouterDeps): boolean {
   if (!d.emailTo) return false;
   const { finding: f, question: q } = plan;
-  const subject = `[Socrates] ${q.severity.toUpperCase()} security finding: ${achillesTitle(f, q).slice(0, 60)}`;
-  const rows: Array<[string, string]> = [
-    ["Question", esc(q.text)],
-    ["Ideal", esc(q.ideal)],
-    ...(f.instance_key ? [["Instance", `<span style="font-family:${T.mono};font-size:14px">${esc(f.instance_key)}</span>`] as [string, string]] : []),
-    ...(f.last_value != null ? [["Last value", esc(String(f.last_value))] as [string, string]] : []),
-    ["Achilles", esc(achillesId)],
-  ];
+  // Match the text alert layout: a check name in the title and the observed and expected state in the body.
+  const said = alertText(q, f.instance_key ?? null, f.last_value != null ? String(f.last_value) : null);
+  const emoji = q.severity === "critical" || q.severity === "high" ? "🚨" : "⚠️";
+  const title = redactWorkContent(said.title).text;
+  const subject = `${emoji} ${title.replace(/[\r\n\u2028\u2029]+/g, " ")}`;
+  const rows: Array<[string, string]> = [];
   const ticketUrl = issue && d.repo ? `https://github.com/${d.repo}/issues/${issue}` : null;
   const body = renderEmail({
     system: "Socrates",
     badge: q.severity.toUpperCase(),
     accent: q.severity === "critical" || q.severity === "high" ? T.red : T.amber,
-    title: achillesTitle(f, q),
-    subtitle: `${q.id} failing for ${f.seen_count} consecutive ${q.cadence} ticks — registered in Achilles`,
+    title,
+    subtitle: redactWorkContent(said.body).text,
     rows,
-    note: "Nothing has been changed. Reply or open the ticket to decide what to do. Closes itself when the question passes again.",
+    note: "Nothing has been changed yet. This clears on its own once it is fixed.",
     ...(ticketUrl ? { cta: { label: `Open issue #${issue}`, url: ticketUrl } } : {}),
-    footer: "Socrates router · propose-default: this asks, it does not remediate.",
+    footer: "Socrates",
   });
   // The body names the finding (question, instance key, values, the ticket URL): a private,
   // owner-only temp file, removed after the send, never a fixed name in the shared /tmp

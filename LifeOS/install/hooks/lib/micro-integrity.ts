@@ -10,11 +10,12 @@
  * Every git and rg call is execFile-style (an argument array, no shell). The model sees diffs and doc excerpts only
  * after redact(); secret values never leave.
  */
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, appendFileSync, renameSync } from "fs";
+import { closeSync, existsSync, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, appendFileSync, renameSync } from "fs";
 import { basename, dirname, join, relative, sep } from "path";
-import { createHash } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { invariant } from "../../LIFEOS/TOOLS/Invariant";
-import type { ToolCall } from "../ISAFoldGate.hook";
+import { redact as redactPrompt } from "../../LIFEOS/TOOLS/lib/Boundary";
+import type { ToolCall } from "./transcript-evidence";
 
 export type DocState = "running" | "synced" | "clean" | "flag" | "error";
 export interface Roots { claude: string; user: string }
@@ -41,16 +42,17 @@ const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 /** Repo-relative paths that are records or machine state, never documentation sources or doc targets. */
 const EXCLUDED = /^(?:MEMORY|LIFEOS\/MEMORY|LIFEOS\/USER|Plugins|plugins|projects|file-history|todos|shell-snapshots|statsig|cache|node_modules|\.git)\/|\.(?:jsonl|log|lock)$|ISA\.html$/;
 /** ISAs are kept in sync by the session that owns them (IsaCodeSyncGate); changelogs, versioned snapshots (ALGORITHM/v6.20.0.md) and test fixtures are history or data: never considered. */
-const SKIPPED = /(?:^|\/)(?:ISA|CHANGELOG)\.md$|(?:^|\/)v\d+\.\d+\.\d+\.md$|(?:^|\/)(?:fixtures|__fixtures__|tests?)\//i;
+const SKIPPED = /(?:^|\/)(?:ISA|CHANGELOG)\.md$|(?:^|\/)v\d+\.\d+\.\d+(?:\.\d+)?\.md$|(?:^|\/)(?:fixtures|__fixtures__|tests?)\//i;
 /** Code whose behaviour prose describes. A changed config or data file, or a test, rarely makes a doc false; its rename or deletion still counts. */
 const CODE = /\.(?:ts|tsx|js|mjs|cjs|sh|rs|swift|go)$/;
 export const isCode = (rel: string): boolean => CODE.test(rel) && !/\.(?:test|spec)\.[a-z]+$/.test(rel);
 /** A doc naming at least this many of a new file's neighbours lists that folder. */
 const LISTS_FOLDER = 3;
-/** Doctrine, identity, routing and agent-definition files: a drift there is {{PRINCIPAL_NAME}}'s to fix, so it becomes a flag. Case-insensitive, so OPERATIONAL_PREFERENCES.md counts. */
-const PROTECTED_NAMES = /(?:^|\/)(?:LIFEOS_SYSTEM_PROMPT\.md|CLAUDE\.md|OPERATIONAL_?PREFERENCES[^/]*\.md|DA_IDENTITY\.md|PROJECTS(?:_RETIRED)?\.md)$/i;
+/** Doctrine, identity, routing and agent-definition files: a drift there is {{PRINCIPAL_NAME}}'s to fix, so it becomes a flag. Case-insensitive; the preferences file is matched with its CONFIG/ folder so a skill PREFERENCES.md is not doctrine. */
+const PROTECTED_NAMES = /(?:^|\/)(?:CONSTITUTION\.md|CLAUDE\.md|CONFIG\/(?:OPERATIONAL_)?PREFERENCES\.md|DA_IDENTITY\.md|PROJECTS(?:_RETIRED)?\.md)$/i;
 /** Agent definitions live in the root `agents/` folder; `LIFEOS/DOCUMENTATION/Agents/` is ordinary docs. */
 const PROTECTED_DIRS = /(?:^|\/)(?:PRINCIPAL|TELOS|DIGITAL_ASSISTANT|ALGORITHM)\/|^agents\//;
+const INSTRUCTION_DIRS = /^(?:skills|commands|workflows)\/|(?:^|\/)CUSTOMIZATIONS\//i;
 /** Basenames too common to identify one file. */
 const GENERIC = new Set(["index.ts", "types.ts", "README.md", "SKILL.md", "ISA.md", "Config.md", "config.ts", "utils.ts", "package.json", "tsconfig.json", "settings.json", "settings.system.json", "CLAUDE.md", "bun.lock", "bun.lockb", ".gitignore"]);
 /** USER-tree folders that hold docs about code; the rest of the USER tree is personal data. */
@@ -62,6 +64,29 @@ const real = (p: string): string => { try { return realpathSync(p); } catch { re
 const sha = (s: string): string => createHash("sha256").update(s).digest("hex");
 const readOr = (p: string): string | null => { try { return readFileSync(p, "utf8"); } catch { return null; } };
 const esc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function replaceDocument(path: string, text: string, maxMode = 0o777): number {
+  const original = lstatSync(path);
+  invariant(original.isFile(), "MicroIntegrity can only replace regular files");
+  const mode = original.mode & 0o777;
+  const tmp = join(dirname(path), `.micro-${randomUUID()}.tmp`);
+  const fd = openSync(tmp, "wx", 0o600);
+  let renamed = false;
+  try {
+    try {
+      writeFileSync(fd, text);
+      fchmodSync(fd, mode & maxMode);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, path);
+    renamed = true;
+    return mode;
+  } finally {
+    if (!renamed) rmSync(tmp, { force: true });
+  }
+}
 
 function run(cmd: string, args: string[], cwd: string): { code: number; out: string } {
   const r = Bun.spawnSync([cmd, ...args], { cwd, stdout: "pipe", stderr: "pipe", env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } });
@@ -165,7 +190,7 @@ export function touchedFromCalls(calls: ToolCall[], roots: Roots, turnStartMs: n
 /** The strings that identify a change in prose, and why a doc naming them matters. */
 export function needlesFor(ch: Change, roots: Roots, unique: (repo: string, base: string) => boolean = () => true): { needle: string; note: string }[] {
   const out: { needle: string; note: string }[] = [];
-  // A bare file name stands for one file only when no other tracked file in its tree shares it (two Ultracode.ts exist).
+  // A bare file name resolves only if it is unique in the tracked tree.
   const distinctive = (b: string) => b.length >= 8 && b.includes(".") && !GENERIC.has(b) && unique(ch.repo, b);
   if (ch.kind === "R" && ch.from) {
     for (const s of spellings({ repo: ch.repo, rel: ch.from }, roots)) out.push({ needle: s, note: `renamed to ${ch.rel}` });
@@ -333,7 +358,7 @@ export async function withLock<T>(dir: string, session: string, fn: () => Promis
 }
 
 /** The whole check for one turn. Returns the final state, or null when the turn wrote nothing in scope. */
-export async function microIntegrity(session: string, calls: ToolCall[], deps: RunDeps, redact: (s: string) => string = (s) => s): Promise<StateFile | null> {
+export async function microIntegrity(session: string, calls: ToolCall[], deps: RunDeps, redact: (s: string) => string = redactPrompt): Promise<StateFile | null> {
   const now = deps.now ?? Date.now;
   const t0 = now();
   const turnStart = Math.min(...calls.map((c) => c.ts ?? t0), t0);
@@ -344,24 +369,26 @@ export async function microIntegrity(session: string, calls: ToolCall[], deps: R
   const flags: Flag[] = [];
   const skipped: Flag[] = [];
   /** Every doc this run wrote: its repo, its text before the run, and the bytes this run last wrote. */
-  const written = new Map<string, { repo: string; label: string; original: string; sha: string }>();
+  const written = new Map<string, { repo: string; label: string; original: string; mode: number; sha: string }>();
   const considered: string[] = [];
   let failure: string | null = null;
   const docInfo = (abs: string) => {
     const loc = locate(abs, deps.roots);
-    return loc ? { ...loc, label: loc.repo === deps.roots.user ? `LIFEOS/USER/${loc.rel}` : loc.rel } : null;
+    return loc ? {
+      ...loc,
+      label: loc.repo === deps.roots.user ? `LIFEOS/USER/${loc.rel}` : loc.rel,
+      protected: isProtected(loc.rel) || INSTRUCTION_DIRS.test(loc.rel),
+    } : null;
   };
   /** Write a doc only when it is unprotected Markdown, unchanged since read, and (on this run's first write) clean against HEAD. */
-  const write = (abs: string, info: { repo: string; rel: string; label: string }, before: string, next: string): boolean => {
-    invariant(abs.endsWith(".md") && !isProtected(info.rel), `MicroIntegrity may only write unprotected Markdown, got ${info.rel}`);
+  const write = (abs: string, info: NonNullable<ReturnType<typeof docInfo>>, before: string, next: string): boolean => {
+    invariant(abs.endsWith(".md") && !info.protected, `MicroIntegrity may only write unprotected Markdown, got ${info.rel}`);
     const current = readOr(abs);
     if (current === null || current !== before) return false;
     if (!written.has(abs) && !cleanNow(info.repo, info.rel)) { skipped.push({ doc: info.label, reason: "has uncommitted changes" }); return false; }
-    const tmp = `${abs}.micro-${process.pid}`;
-    writeFileSync(tmp, next);
-    renameSync(tmp, abs);
     const prior = written.get(abs);
-    written.set(abs, { repo: info.repo, label: info.label, original: prior?.original ?? before, sha: sha(next) });
+    const mode = replaceDocument(abs, next, prior?.mode);
+    written.set(abs, { repo: info.repo, label: info.label, original: prior?.original ?? before, mode: prior?.mode ?? mode, sha: sha(next) });
     return true;
   };
 
@@ -401,7 +428,7 @@ export async function microIntegrity(session: string, calls: ToolCall[], deps: R
       for (const [abs, found] of hits) {
         const info = docInfo(abs);
         if (!info || !olds.some((o) => found.has(o))) continue;
-        if (isProtected(info.rel)) { flags.push({ doc: info.label, reason: `names ${olds[0]}, renamed to ${news[0]}` }); continue; }
+        if (info.protected) { flags.push({ doc: info.label, reason: `names ${olds[0]}, renamed to ${news[0]}` }); continue; }
         if (dirty.has(abs)) { skipped.push({ doc: info.label, reason: "has uncommitted changes" }); continue; }
         const text = readOr(abs);
         if (text === null) continue;
@@ -413,7 +440,10 @@ export async function microIntegrity(session: string, calls: ToolCall[], deps: R
 
     // Pass 2: one model call over the docs that name what changed.
     const renamedOnly = new Set(touched.changes.filter((c) => c.kind === "R").flatMap((c) => spellings({ repo: c.repo, rel: c.from! }, deps.roots)));
-    const eligible = [...hits].filter(([abs, found]) => !touched.editedThisTurn.has(abs) && [...found].some((n) => !renamedOnly.has(n)));
+    // A doc in the turn's own commits is the turn's own update even when Bash wrote it rather than an edit tool. Sent
+    // beside a diff from before the turn, the model would apply the same change a second time.
+    const changedThisTurn = new Set(touched.changes.map((c) => c.abs));
+    const eligible = [...hits].filter(([abs, found]) => !touched.editedThisTurn.has(abs) && !changedThisTurn.has(abs) && [...found].some((n) => !renamedOnly.has(n)));
     for (const [abs] of eligible.filter(([abs]) => dirty.has(abs))) skipped.push({ doc: docInfo(abs)?.label ?? abs, reason: "has uncommitted changes" });
     const ranked = eligible.filter(([abs]) => !dirty.has(abs))
       // Docs that name a changed file outrank docs that only list its folder.
@@ -421,7 +451,7 @@ export async function microIntegrity(session: string, calls: ToolCall[], deps: R
     if (ranked.length > MAX_DOCS) flags.push({ doc: `${ranked.length - MAX_DOCS} more docs`, reason: `${ranked.length} docs name this turn's files and one pass covers ${MAX_DOCS}; run /ud for the rest` });
     const candidates = ranked.slice(0, MAX_DOCS);
     if (candidates.length) {
-      const docs = new Map<string, { abs: string; rel: string; repo: string; label: string; text: string; excerpt: string }>();
+      const docs = new Map<string, NonNullable<ReturnType<typeof docInfo>> & { abs: string; text: string; excerpt: string }>();
       const parts: string[] = [];
       for (const [abs, found] of candidates) {
         const info = docInfo(abs);
@@ -431,7 +461,7 @@ export async function microIntegrity(session: string, calls: ToolCall[], deps: R
         docs.set(info.label, { abs, ...info, text, excerpt: ex });
         considered.push(info.label);
         const why = [...found].map((n) => `${n} (${notes.get(n) ?? "changed"})`).join(", ");
-        parts.push(`### Doc: ${info.label}\nNames: ${why}${isProtected(info.rel) ? "\n(protected: propose edits, a person applies them)" : ""}\n\`\`\`\n${ex}\n\`\`\``);
+        parts.push(`### Doc: ${info.label}\nNames: ${why}${info.protected ? "\n(protected: propose edits, a person applies them)" : ""}\n\`\`\`\n${ex}\n\`\`\``);
       }
       let diffBudget = MAX_TOTAL_DIFF_LINES;
       const diffs: string[] = [];
@@ -453,7 +483,7 @@ export async function microIntegrity(session: string, calls: ToolCall[], deps: R
         if (!d || !d.abs.endsWith(".md")) continue;
         // The old text must come from what the model was shown, and the edit must stay small.
         if (!d.excerpt.includes(e.old) || e.new.length > MAX_EDIT_NEW || e.new.length > e.old.length + MAX_EDIT_GROWTH) continue;
-        if (isProtected(d.rel)) { flags.push({ doc: e.doc, reason: e.why ?? `"${e.old.slice(0, 60)}" no longer matches the code` }); continue; }
+        if (d.protected) { flags.push({ doc: e.doc, reason: e.why ?? `"${e.old.slice(0, 60)}" no longer matches the code` }); continue; }
         const text = readOr(d.abs);
         if (text === null || text.split(e.old).length !== 2) continue;
         // The doc must still be what was read, or what this run itself wrote since.
@@ -476,7 +506,11 @@ export async function microIntegrity(session: string, calls: ToolCall[], deps: R
     try { r = deps.commit(mine.map(([a]) => a), `Docs: sync with ${area} (MicroIntegrity)`, repo); } catch (err) { r = { ok: false, error: String(err).slice(0, 200) }; }
     if (r.ok) { committed.push(...mine.map(([, w]) => w.label)); continue; }
     failure = `commit failed: ${r.error ?? "unknown"}`;
-    for (const [abs, w] of mine) if (sha(readOr(abs) ?? "") === w.sha) writeFileSync(abs, w.original);
+    for (const [abs, w] of mine) {
+      if (sha(readOr(abs) ?? "") !== w.sha) continue;
+      try { replaceDocument(abs, w.original, w.mode); }
+      catch { flags.push({ doc: w.label, reason: "could not restore the original document" }); }
+    }
   }
 
   const state: DocState = failure ? "error" : flags.length ? "flag" : committed.length ? "synced" : "clean";

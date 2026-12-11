@@ -9,7 +9,7 @@
  *   - an append opens the destination O_APPEND | O_NOFOLLOW, so a symlink there fails with ELOOP instead of writing.
  * When `root` is given, the destination's directory must resolve (realpathSync) inside the real root first.
  */
-import { closeSync, constants as FS, lstatSync, openSync, realpathSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, constants as FS, fchmodSync, fstatSync, lstatSync, openSync, realpathSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, join, sep } from "node:path";
 
@@ -52,15 +52,28 @@ export function writeFileNoFollow(target: string, content: string | Uint8Array, 
   const real = assertSafeDestination(target, opts.root);
   const tmp = join(dirname(real), `.${basename(real)}.${process.pid}.${randomUUID()}.tmp`);
   const fd = openSync(tmp, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | FS.O_NOFOLLOW, opts.mode ?? 0o644);
-  try { writeSync(fd, content); } catch (e) { closeSync(fd); try { unlinkSync(tmp); } catch { /* already gone */ } throw e; }
+  try { writeSync(fd, typeof content === "string" ? Buffer.from(content) : content); } catch (e) { closeSync(fd); try { unlinkSync(tmp); } catch { /* already gone */ } throw e; }
   closeSync(fd);
   try { renameSync(tmp, real); } catch (e) { try { unlinkSync(tmp); } catch { /* already gone */ } throw e; }
 }
 
 /** Open `target` for appending without following a symlink at it. The caller closes the descriptor. */
-export function openAppendNoFollow(target: string, opts: { root?: string; mode?: number } = {}): number {
+export function openAppendNoFollow(target: string, opts: { root?: string; mode?: number; read?: boolean } = {}): number {
   const real = assertSafeDestination(target, opts.root);
-  return openSync(real, FS.O_WRONLY | FS.O_APPEND | FS.O_CREAT | FS.O_NOFOLLOW, opts.mode ?? 0o644);
+  const fd = openSync(real, (opts.read ? FS.O_RDWR : FS.O_WRONLY) | FS.O_APPEND | FS.O_CREAT | FS.O_NOFOLLOW | FS.O_NONBLOCK, opts.mode ?? 0o644);
+  try {
+    if (!fstatSync(fd).isFile()) throw new UnsafeDestinationError(`destination is not a regular file: ${target}`);
+    return fd;
+  } catch (e) { closeSync(fd); throw e; }
+}
+
+/** Open an owner-only append descriptor and tighten a file left by an older writer. */
+export function openPrivateAppend(target: string, opts: { root: string; read?: boolean }): number {
+  const fd = openAppendNoFollow(target, { ...opts, mode: 0o600 });
+  try {
+    fchmodSync(fd, 0o600);
+    return fd;
+  } catch (e) { closeSync(fd); throw e; }
 }
 
 /** Append `text` to `target` without following a symlink at it. */

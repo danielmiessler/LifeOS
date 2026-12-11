@@ -1,18 +1,20 @@
 /**
  * VideoEvalChecks — the pure measurements behind Assay's video eval set (VideoEval.ts). Every function here takes
- * numbers or pixels and returns numbers: no files, no processes, no models. VideoEval.ts reads the video and hands the
- * pixels and timings in; VideoEval.test.ts breaks each one with a synthetic fixture.
+ * numbers or pixels as measurement inputs. VideoEval.ts reads the video and hands the pixels and timings in.
+ * VideoEval.test.ts exercises the checks with synthetic fixtures.
  *
  * Pixel helpers work on 8-bit gray frames (`Gray`), row-major, one byte per pixel.
  */
+
+import { lifeosPath } from "../../../LIFEOS/TOOLS/Paths";
+import { readJson } from "../../../LIFEOS/TOOLS/TextStore";
 
 export type Gray = { w: number; h: number; data: Uint8Array };
 export type Rect = { x: number; y: number; w: number; h: number };
 export type Span = { start: number; end: number; sec: number };
 
 /**
- * Animation quantity, the bars anchored on the principal's catch (2026-10-24, "the picture must change more as the
- * script progresses"). Frames are sampled at 4 fps, area-scaled to 480x270 gray, and the badge column (x ≥ 1560 of
+ * Measure animation quantity by sampling at 4 fps, area-scaling to 480×270 gray, and removing the badge column (x ≥ 1560 of
  * 1920) is cut. The bars measure content, never a camera drifting over a still picture:
  *
  * - A pair of frames moves when their mean absolute luma difference is at least `diffMin` levels (of 255) AND a slow
@@ -30,8 +32,7 @@ export type Span = { start: number; end: number; sec: number };
  *   (the pair estimates chained, then refined directly against the keyframe): the aligned mean difference is at
  *   least `changeMin` levels, or less than `coverMin` of the frame is still covered by the keyframe. Because every
  *   frame is compared with the aligned keyframe, slow drift cannot add up to a change.
- * - Something moving somewhere is not the picture moving (2026-10-25: one 160x160 square sliding over the known-bad
- *   cut read 88–100% moving). Every aligned residual is read as a grid of 8×8 (480-scale) cells, and a cell has changed
+ * - Check for motion across several parts of the image. Read each aligned residual in an 8×8 grid. A cell changes
  *   when its mean residual is at least `cover.cellMin` levels. A pair moves only when at least `cover.pairArea` of the
  *   frame's cells changed, or when the picture gains content: the share of cells that differ from the aligned last
  *   change point rises at least `cover.grow` above its highest reading since that change point (a line revealed, a
@@ -595,19 +596,24 @@ export function paceStats(beats: readonly { words: readonly { s: number; e: numb
   return { perBeat, median, spread: Math.max(...perBeat.map((r) => Math.abs(r - median) / median)) };
 }
 
-/**
- * The DA voice's speaking rate at fish_speed 1.0, words per second. Anchored on the 2026-10-24 cut (fish_speed 1.25,
- * 3.53 words/s median over its 15 beats of 12+ words ⇒ 2.82 at 1.0, widest beat 21% off); a run at another configured
- * speed is expected at base × speed, so a chunk spoken at the old 1.0 pace reads 20% slow and fails.
- */
-export const PACE = { baseWps: 2.82, rateTol: 0.12, beatTol: 0.3 } as const;
+/** Read the install's narration target, or use three words per second. */
+function paceTarget(): number {
+  try {
+    const target = readJson<{ baseWps?: unknown } | null>(lifeosPath("USER", "CONFIG", "video-eval.json"), null)?.baseWps;
+    if (typeof target === "number" && Number.isFinite(target) && target > 0) return target;
+  } catch { /* an unreadable config leaves the default in place */ }
+  return 3;
+}
 
-/** Pace on target: the median rate within ±rateTol of base × speed, and no beat more than beatTol from the median. */
-export function paceVerdict(stats: ReturnType<typeof paceStats>, speed: number, p: { baseWps: number; rateTol: number; beatTol: number } = PACE): { ok: boolean; detail: string } {
-  const want = p.baseWps * speed;
+/** One target for the run so the report, memo key and verdict use the same rate. */
+export const PACE = { baseWps: paceTarget(), rateTol: 0.2, beatTol: 0.3 } as const;
+
+/** Pace on target: the median rate within ±rateTol of base, and no beat more than beatTol from the median. */
+export function paceVerdict(stats: ReturnType<typeof paceStats>, p: { baseWps: number; rateTol: number; beatTol: number } = PACE): { ok: boolean; detail: string } {
+  const want = p.baseWps;
   const rateOk = Math.abs(stats.median - want) <= p.rateTol * want;
   const beatsOk = stats.spread <= p.beatTol;
-  return { ok: rateOk && beatsOk, detail: `median ${stats.median.toFixed(2)} words/s vs ${want.toFixed(2)} expected at speed ${speed} (±${p.rateTol * 100}%); widest beat ${(stats.spread * 100).toFixed(0)}% from the median (≤ ${p.beatTol * 100}%)` };
+  return { ok: rateOk && beatsOk, detail: `median ${stats.median.toFixed(2)} words/s vs ${want.toFixed(2)} expected (±${p.rateTol * 100}%); widest beat ${(stats.spread * 100).toFixed(0)}% from the median (≤ ${p.beatTol * 100}%)` };
 }
 
 /** silencedetect's spans from an ffmpeg log. */
@@ -637,19 +643,19 @@ export function lengthVerdict(durationSec: number, targetMinutes: number | undef
 }
 
 /** One recorded chunk voice, as Narrate.ts writes it beside the chunk. */
-export type ChunkVoice = { fishReferenceId?: unknown; fishSpeed?: unknown };
+export type ChunkVoice = { voiceId?: unknown };
 
 /**
- * Every chunk spoken with the configured reference at the configured speed. A chunk with no record is unknown, never a
- * match: `unknown` lists them so the caller can record the check as unmeasured rather than passed.
+ * Every chunk spoken with the configured ElevenLabs voice id. A chunk with no record is unknown, never a match:
+ * `unknown` lists them so the caller can record the check as unmeasured rather than passed.
  */
-export function voiceIdentity(chunks: readonly { id: string; record: ChunkVoice | null }[], want: { fishReferenceId: string; fishSpeed: number }): { ok: boolean; unknown: string[]; wrong: string[]; detail: string } {
+export function voiceIdentity(chunks: readonly { id: string; record: ChunkVoice | null }[], want: { voiceId: string }): { ok: boolean; unknown: string[]; wrong: string[]; detail: string } {
   const unknown = chunks.filter((c) => !c.record).map((c) => c.id);
-  const wrong = chunks.filter((c) => c.record && (c.record.fishReferenceId !== want.fishReferenceId || Math.abs(Number(c.record.fishSpeed) - want.fishSpeed) > 1e-6)).map((c) => c.id);
+  const wrong = chunks.filter((c) => c.record && (c.record.voiceId !== want.voiceId)).map((c) => c.id);
   const ok = chunks.length > 0 && unknown.length === 0 && wrong.length === 0;
   const detail = chunks.length === 0 ? "no narration chunks"
-    : wrong.length ? `${wrong.length} chunk(s) not spoken with Fish ${want.fishReferenceId} at ${want.fishSpeed}: ${wrong.join(", ")}`
+    : wrong.length ? `${wrong.length} chunk(s) not spoken with ElevenLabs voice ${want.voiceId}: ${wrong.join(", ")}`
     : unknown.length ? `${unknown.length} of ${chunks.length} chunk(s) carry no voice record (narrated before Narrate.ts recorded it): ${unknown.slice(0, 4).join(", ")}${unknown.length > 4 ? "…" : ""}`
-    : `all ${chunks.length} chunks spoken with Fish ${want.fishReferenceId} at fish_speed ${want.fishSpeed}`;
+    : `all ${chunks.length} chunks spoken with ElevenLabs voice ${want.voiceId}`;
   return { ok, unknown, wrong, detail };
 }

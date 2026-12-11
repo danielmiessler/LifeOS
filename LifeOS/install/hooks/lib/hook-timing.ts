@@ -1,5 +1,5 @@
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * hook-timing.ts — per-module wall-time telemetry for the event dispatchers.
  *
  * Until 2026-09-03 the only signal of a slow hook was the harness discarding

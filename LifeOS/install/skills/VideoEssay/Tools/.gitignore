@@ -1,3 +1,4 @@
 node_modules/
 public
-bun.lock
+# Ship the lockfile beside the manifest (public PR #2402, @andife).
+!bun.lock

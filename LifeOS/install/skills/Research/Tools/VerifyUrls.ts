@@ -16,9 +16,14 @@
 // or metadata destination is refused before anything is sent, on the first request and on every redirect hop.
 // A refused URL is DEAD and is never fetched another way.
 
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { safeFetch, SafeFetchRefusal, type SafeFetchOptions } from "../../../LIFEOS/TOOLS/lib/SafeFetch.ts";
+import { resolveSecUserAgent, secConfigPath } from "./OsintLookup.ts";
 
-export type Verdict = "SUPPORTED" | "UNSUPPORTED" | "DEAD";
+// UNREADABLE-PDF: the URL answered with a PDF whose text could not be extracted (no pdftotext, or it failed). Never SUPPORTED.
+export type Verdict = "SUPPORTED" | "UNSUPPORTED" | "DEAD" | "UNREADABLE-PDF";
 
 export interface Fetched {
   requestedUrl: string;
@@ -27,6 +32,64 @@ export interface Fetched {
   body: string;
   /** Why SafeFetch would not send the request (a non-public destination, a bad scheme, an unresolvable host). */
   refused?: string;
+  /** The response was a PDF; body holds its extracted text, not HTML. */
+  pdf?: boolean;
+  /** The response was a PDF whose text could not be extracted; the reason. */
+  unreadable?: string;
+}
+
+const DEFAULT_USER_AGENT = "LifeOS-Research/1.0 (citation link checker)";
+
+/** sec.gov and its subdomains refuse any client without a declared contact User-Agent (SEC fair-access policy). */
+export function isSecHost(url: string): boolean {
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    return h === "sec.gov" || h.endsWith(".sec.gov");
+  } catch {
+    return false;
+  }
+}
+
+/** The User-Agent for a URL: the declared SEC contact for sec.gov (from OsintLookup's reader), else the generic one. */
+export function userAgentFor(url: string, env: Record<string, string | undefined>, configText: string | null): { ok: true; userAgent: string } | { ok: false; reason: string } {
+  if (!isSecHost(url)) return { ok: true, userAgent: DEFAULT_USER_AGENT };
+  const ua = resolveSecUserAgent(env, configText);
+  return ua.ok ? { ok: true, userAgent: ua.userAgent } : { ok: false, reason: `SEC requires a declared contact User-Agent: ${ua.reason}` };
+}
+
+function secConfigText(env: Record<string, string | undefined>): string | null {
+  const p = secConfigPath(env);
+  return existsSync(p) ? readFileSync(p, "utf8") : null;
+}
+
+const PDF_MAGIC = "%PDF-";
+/** A PDF by its declared type or by its first bytes (servers often send PDFs as octet-stream). */
+export function isPdf(contentType: string | null, bytes: Uint8Array): boolean {
+  if (contentType && /application\/pdf/i.test(contentType)) return true;
+  return new TextDecoder().decode(bytes.subarray(0, PDF_MAGIC.length)) === PDF_MAGIC;
+}
+
+/** A PDF's text through pdftotext (argument array, no shell, 30 s cap); the reason when it cannot be read. */
+export async function pdfToText(bytes: Uint8Array, pdftotext = "pdftotext"): Promise<{ text: string } | { unreadable: string }> {
+  const dir = mkdtempSync(join(tmpdir(), "verifyurls-pdf-"));
+  try {
+    const path = join(dir, "doc.pdf");
+    writeFileSync(path, bytes);
+    let proc: ReturnType<typeof Bun.spawn>;
+    try {
+      proc = Bun.spawn([pdftotext, "-q", path, "-"], { stdout: "pipe", stderr: "pipe" });
+    } catch (e) {
+      return { unreadable: `pdftotext not available (${(e as Error).message})` };
+    }
+    const timer = setTimeout(() => proc.kill(), 30_000);
+    const [text, code] = await Promise.all([new Response(proc.stdout as ReadableStream).text(), proc.exited]);
+    clearTimeout(timer);
+    if (code !== 0) return { unreadable: `pdftotext exited ${code}` };
+    if (!text.trim()) return { unreadable: "pdftotext found no text (a scanned or image-only PDF)" };
+    return { text };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 // Phrases that mark a not-found page. They are tested only where a soft 404 announces itself (the title,
@@ -156,6 +219,12 @@ export function judge(f: Fetched, phrase?: string): { verdict: Verdict; reason: 
   if (f.status < 200 || f.status >= 300) return { verdict: "DEAD", reason: `status ${f.status}` };
   if (!isHomepage(f.requestedUrl) && isHomepage(f.finalUrl))
     return { verdict: "DEAD", reason: `redirected to homepage ${f.finalUrl}` };
+  if (f.unreadable) return { verdict: "UNREADABLE-PDF", reason: `PDF text not extracted: ${f.unreadable}` };
+  if (f.pdf) {
+    if (!phrase) return { verdict: "UNSUPPORTED", reason: "no key phrase given; read the PDF" };
+    if (squash(f.body).includes(squash(phrase))) return { verdict: "SUPPORTED", reason: "phrase found in the PDF text" };
+    return { verdict: "UNSUPPORTED", reason: `phrase "${phrase}" absent from the PDF text; read it` };
+  }
   const dead = deadReason(f.body);
   if (dead) return { verdict: "DEAD", reason: `not-found or login page: ${dead}` };
   if (!phrase) return { verdict: "UNSUPPORTED", reason: "no key phrase given; read the page" };
@@ -163,9 +232,9 @@ export function judge(f: Fetched, phrase?: string): { verdict: Verdict; reason: 
   return { verdict: "UNSUPPORTED", reason: `phrase "${phrase}" absent; read the page` };
 }
 
-/** Whether a verdict fails the run: DEAD always; UNSUPPORTED only when a key phrase was given to check. */
+/** Whether a verdict fails the run: DEAD always; UNSUPPORTED and UNREADABLE-PDF only when a key phrase was given to check. */
 export function failsRun(verdict: Verdict, phrase?: string): boolean {
-  return verdict === "DEAD" || (verdict === "UNSUPPORTED" && Boolean(phrase));
+  return verdict === "DEAD" || ((verdict === "UNSUPPORTED" || verdict === "UNREADABLE-PDF") && Boolean(phrase));
 }
 
 export function retiredTemplateLines(text: string): number[] {
@@ -188,15 +257,23 @@ export function parsePairs(text: string): { url: string; phrase?: string }[] {
     });
 }
 
-/** One cited URL through SafeFetch (public destinations only, every redirect hop re-checked). `opts` is a test seam. */
-export async function fetchPage(url: string, opts: SafeFetchOptions = {}): Promise<Fetched> {
+/** Test seams for fetchPage: SafeFetch's options, the environment and config text for the SEC contact, the pdftotext binary. */
+export interface FetchSeams { env?: Record<string, string | undefined>; secConfig?: string | null; pdftotext?: string; fetcher?: typeof safeFetch }
+
+/** One cited URL through SafeFetch (public destinations only, every redirect hop re-checked). A PDF answer is read as text. */
+export async function fetchPage(url: string, opts: SafeFetchOptions = {}, seams: FetchSeams = {}): Promise<Fetched> {
+  const env = seams.env ?? process.env;
+  const ua = userAgentFor(url, env, seams.secConfig !== undefined ? seams.secConfig : isSecHost(url) ? secConfigText(env) : null);
+  if (!ua.ok) return { requestedUrl: url, finalUrl: url, status: 0, body: "", refused: ua.reason };
   try {
-    const res = await safeFetch(
-      url,
-      { redirect: "follow", headers: { "User-Agent": "LifeOS-Research/1.0 (citation link checker)" } },
-      { timeoutMs: 20_000, ...opts },
-    );
-    return { requestedUrl: url, finalUrl: res.url || url, status: res.status, body: await res.text() };
+    const res = await (seams.fetcher ?? safeFetch)(url, { redirect: "follow", headers: { "User-Agent": ua.userAgent } }, { timeoutMs: 20_000, ...opts });
+    const base = { requestedUrl: url, finalUrl: res.url || url, status: res.status };
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (res.status >= 200 && res.status < 300 && isPdf(res.headers.get("content-type"), bytes)) {
+      const r = await pdfToText(bytes, seams.pdftotext);
+      return "text" in r ? { ...base, body: r.text, pdf: true } : { ...base, body: "", pdf: true, unreadable: r.unreadable };
+    }
+    return { ...base, body: new TextDecoder().decode(bytes) };
   } catch (e) {
     if (e instanceof SafeFetchRefusal) return { requestedUrl: url, finalUrl: url, status: 0, body: "", refused: e.reason };
     return { requestedUrl: url, finalUrl: url, status: 0, body: String(e) };

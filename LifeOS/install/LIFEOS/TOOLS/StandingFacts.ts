@@ -2,33 +2,27 @@
 /**
  * StandingFacts — keeps the standing-facts card honest and fed.
  *
- * @version 1.0.4
+ * @version 1.0.0.5
  *
- * Two failures from improvement pass #4 (2026-08-20) live here:
+ * Commands for maintaining the standing-facts card:
  *
  *   `check`      — the card is prose injected on every turn, so a line that
- *                  goes stale is worse than no line at all. "Main loop is
- *                  pinned to fable" was true when the card was written and
- *                  false soon after, when the carrier changed.
+ *                  goes stale is worse than no line at all. A model setting can change after the card is written.
  *                  This compares the card's model claims against settings.json.
  *
- *   `candidates` — the card is hand-curated with no feeder, so capability
- *                  incidents landed soon after it shipped for facts it did
- *                  not carry. Two feeds: `capability-incidents.jsonl` (its
+ *   `candidates` — propose missing capability facts from two feeds:
+ *                  `capability-incidents.jsonl` (its
  *                  `should`/`actual` pair IS the missing fact) and the FAILURES
  *                  corrections whose slug has the wrong-path shape
- *                  ("used-browser-automation-instead-of-existing-discord-
- *                  webhook-capability"). The second feed matters more than the
- *                  first: the observability log turned out to be almost entirely
- *                  `zero-capability-inline` underspend rows, while every
- *                  card-shaped miss lived in the FAILURES corpus.
+ *                  such as `used-web-search-instead-of-existing-record-lookup`.
+ *                  The log measures usage; corrections describe missed capabilities.
  *
  * Read-only. Proposes; never edits the card.
  */
 
 import { existsSync, readFileSync } from "node:fs";
 import { resolve as pathResolve } from "node:path";
-import { getClaudeDir } from "./Paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat — aliased resolve sites missed by the 09-03 sweep
+import { getClaudeDir } from "./Paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat — aliased path resolution requires the shared config root
 
 const CLAUDE_ROOT = getClaudeDir();
 const CARD = pathResolve(CLAUDE_ROOT, "LIFEOS/USER/CONFIG/STANDING_FACTS.md");

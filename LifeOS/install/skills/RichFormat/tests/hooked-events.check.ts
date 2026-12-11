@@ -1,21 +1,37 @@
-// ISC-20: the mod hooks exactly prompt.compose and classic.MessageDisplay, and never ui.render:
-// a ui.render hook on a finished answer printed every answer twice (2026-10-09). Exit 0 on equality, 1 otherwise.
+// ISC-20: the mod hooks exactly prompt.compose, classic.MessageDisplay and one ui.render, matched to
+// AssistantMessage in the fullscreen layout. Redrawing a finished answer can duplicate it on the main screen,
+// so any other ui.render matcher, or none, fails here.
+// Exit 0 on equality, 1 otherwise.
 // Run from the mod folder: `bun ./tests/hooked-events.check.ts`.
 
-const EXPECTED = ['classic.MessageDisplay', 'prompt.compose']
+import { stageMod, unstage } from './stage'
+
+const EXPECTED = [
+  'classic.MessageDisplay',
+  'prompt.compose',
+  'ui.render{component=AssistantMessage, viewport has {isFullscreen=true}}',
+]
 const TIMEOUT_MS = 60_000
 
-const dir = new URL('..', import.meta.url).pathname
-const proc = Bun.spawn(['claude', 'plugin', 'validate', '--json', dir], {
-  stdout: 'pipe',
-  stderr: 'pipe',
-  timeout: TIMEOUT_MS,
-})
-const [stdout, stderr, code] = await Promise.all([
-  new Response(proc.stdout).text(),
-  new Response(proc.stderr).text(),
-  proc.exited,
-])
+// Validated on the staged copy: in place there is no manifest and validate exits 1 (tests/stage.ts).
+const dir = stageMod()
+let stdout = ''
+let stderr = ''
+let code: number | null = null
+try {
+  const proc = Bun.spawn(['claude', 'plugin', 'validate', '--json', dir], {
+    stdout: 'pipe',
+    stderr: 'pipe',
+    timeout: TIMEOUT_MS,
+  })
+  ;[stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ])
+} finally {
+  unstage(dir)
+}
 
 function fail(message: string): never {
   console.error(`hooked-events: ${message}`)
@@ -36,7 +52,7 @@ try {
 type Content = { notes?: unknown }
 type Report = { success?: unknown; contents?: unknown }
 
-/** The events one module note names: `<module> hooks: a, b{matcher}, ...`, matchers dropped. */
+/** The hooks one module note names: `<module> hooks: a, b{matcher}, ...`, each with its matcher as written. */
 function eventsOf(note: string): string[] | null {
   const m = /^\S+ hooks: (.+)$/.exec(note)
   if (!m) return null
@@ -51,7 +67,7 @@ function eventsOf(note: string): string[] | null {
       current = ""
       continue
     }
-    if (depth === 0 && ch !== "}") current += ch
+    current += ch
   }
   names.push(current.trim())
   return names.filter(n => n !== "")
@@ -74,7 +90,7 @@ for (const c of r.contents as Content[]) {
 }
 if (modules === 0) fail("no module hooks note in the report")
 
-const got = [...new Set(hooked)].sort()
+const got = [...hooked].sort()
 const expected = [...EXPECTED].sort()
 if (JSON.stringify(got) !== JSON.stringify(expected)) {
   fail(`hooked ${JSON.stringify(got)}, expected ${JSON.stringify(expected)}`)

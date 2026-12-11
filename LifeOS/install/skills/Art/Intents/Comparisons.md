@@ -22,7 +22,7 @@
 - A corporate comparison chart look.
 - Gradients or photorealistic elements.
 - Cluttered or confusing visuals.
-- Same shape, different paint: two sides built from the same form and told apart only by colour. Essay's Opposite-Concept Asymmetry Gate records this exact failure, rejected in review on 2026-05-20, because symmetry collapses the contrast.
+- Same shape, different paint. Two sides built from the same form rely on colour alone and lose the contrast at thumbnail size. See Essay's Opposite-Concept Asymmetry Gate.
 - A group of figures that reads as one ethnicity by the model's default, or that breaks the figure treatment set in PREFERENCES.md.
 
 ## Inputs
@@ -49,14 +49,14 @@
 ```bash
 bun run ~/.claude/skills/Art/Tools/Generate.ts \
   --intent=Comparisons \
-  --model nano-banana-pro \
+  --model nano-banana \
   --prompt "[YOUR PROMPT]" \
   --size 2K \
   --aspect-ratio 16:9 \
   --output /path/to/comparison.png
 ```
 
-**Model Recommendation:** nano-banana-pro or flux (both work well for split compositions). For flux, swap the size flags for `--size 16:9` (no `--aspect-ratio`); `--size 2K` fails validation for flux (`References/Models.md`).
+**Model Recommendation:** nano-banana or flux (both work well for split compositions). For flux, swap the size flags for `--size 16:9` (no `--aspect-ratio`); `--size 2K` fails validation for flux (`References/Models.md`).
 
 ## Gotchas
 

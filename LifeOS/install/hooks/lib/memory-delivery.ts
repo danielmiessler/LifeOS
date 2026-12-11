@@ -1,14 +1,10 @@
 /**
- * @version 2.0.0
+ * @version 2.0.0.2
  * memory-delivery.ts — keep every UserPromptSubmit emission under the harness
  * inline ceiling.
  *
- * THE DEFECT (found 2026-09-03): the harness persists any hook stdout above
- * ~10 KB to a file and injects a 2 KB preview. The `<lifeos-memory>` hot layer
- * is ~18 KB, so since 2026-07-03 every injection (1,898 of 1,923 persisted hook
- * outputs) reached the model as a preview and a file path. Measured ceiling:
- * 10,000-byte tool outputs render inline, 10,629-byte hook outputs persist —
- * so the ceiling is in (10000, 10629]. EMISSION_CEILING sits well under it.
+ * The harness persists oversized hook output and injects only a preview. Keep chunks safely
+ * below the inline ceiling so the model receives their full text.
  *
  * MECHANISM: large blocks are queued per session and delivered in
  * line-bounded chunks over consecutive turns. Each turn's stdout is:
@@ -46,8 +42,9 @@ const bytes = (s: string): number => Buffer.byteLength(s, "utf8");
  * Split one `<tag>…</tag>` block into chunks of at most `maxBytes`, cutting on
  * line boundaries and re-wrapping each piece as `<tag part="k/N">…</tag>`.
  * A block that already fits is returned whole with no marker. A single line
- * longer than the budget is emitted alone (the ceiling is a soft target; one
- * oversize line is a data bug to fix at the source, not silently truncate).
+ * longer than the budget is cut into byte-bounded pieces, nothing dropped: kept
+ * whole, it made a chunk no turn could fit, and the queue stalled behind it for
+ * good (public issue #2821, @Luo0oo).
  */
 export function chunkBlock(block: string, maxBytes = CHUNK_BYTES): string[] {
   const m = /^\s*<([a-z][a-z0-9-]*)>\n?([\s\S]*?)\n?<\/\1>\s*$/.exec(block);
@@ -62,17 +59,34 @@ export function chunkBlock(block: string, maxBytes = CHUNK_BYTES): string[] {
 function splitLines(text: string, maxBytes: number): string[] {
   const out: string[] = [];
   let cur = "";
-  for (const line of text.split("\n")) {
-    const candidate = cur ? cur + "\n" + line : line;
-    if (bytes(candidate) > maxBytes && cur) {
-      out.push(cur);
-      cur = line;
-    } else {
-      cur = candidate;
+  for (const whole of text.split("\n")) {
+    for (const line of bytes(whole) > maxBytes ? cutLine(whole, maxBytes) : [whole]) {
+      const candidate = cur ? cur + "\n" + line : line;
+      if (bytes(candidate) > maxBytes && cur) {
+        out.push(cur);
+        cur = line;
+      } else {
+        cur = candidate;
+      }
     }
   }
   if (cur) out.push(cur);
   return out;
+}
+
+/** One over-long line as pieces of at most `maxBytes`, cut between code points (public issue #2821, @Luo0oo). */
+function cutLine(line: string, maxBytes: number): string[] {
+  const pieces: string[] = [];
+  let cur = "";
+  let used = 0;
+  for (const ch of line) {
+    const b = bytes(ch);
+    if (cur && used + b > maxBytes) { pieces.push(cur); cur = ""; used = 0; }
+    cur += ch;
+    used += b;
+  }
+  if (cur) pieces.push(cur);
+  return pieces;
 }
 
 /** Start a new delivery of `blocks` (each chunked); replaces any pending one. */
@@ -112,6 +126,7 @@ export function planEmission(
 ): EmissionPlan {
   const parts: string[] = required.filter(Boolean);
   let used = bytes(parts.join(""));
+  const requiredBytes = used;
   const dropped: string[] = [];
   for (const opt of optional.filter(Boolean)) {
     if (used + bytes(opt) <= ceiling) {
@@ -129,6 +144,13 @@ export function planEmission(
     parts.push(state.pending[i]!);
     used += bytes(state.pending[i]!);
     emittedCount++;
+  }
+  // A chunk that cannot fit even beside the required parts alone would hold the queue for good: every turn
+  // planned zero chunks behind it. Send it alone, over the ceiling, so the queue keeps moving (a chunk queued
+  // before lines were cut is the case left). public issue #2821, @Luo0oo
+  if (emittedCount === 0 && state.pending.length > 0 && requiredBytes + bytes(state.pending[0]!) > ceiling) {
+    parts.push(state.pending[0]!);
+    emittedCount = 1;
   }
 
   // ISC-14: Generate a new emissionId for this emission.

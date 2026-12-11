@@ -29,7 +29,7 @@ import { join } from "node:path";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { validateDirection, type Direction, type DirectionBeat, type InsertSpec, type MeaningMap, type Review } from "../../../LIFEOS/TOOLS/VideoMeaning/schema.ts";
 import { parseMarkdown } from "../../../LIFEOS/TOOLS/VideoMeaning/source.ts";
-import { argValue, hasFlag, readJson, resolveRunDir, runPaths, writeJson, type Post, type RunMeta, type Script, type Visual } from "./Lib.ts";
+import { argValue, hasFlag, readJson, resolveRunDir, runPaths, SCENE_TYPES, writeJson, type Post, type RunMeta, type Script, type Visual } from "./Lib.ts";
 import { planBeats, type Plan } from "./PlanBeats.ts";
 import type { AlignmentResult } from "./Align.ts";
 
@@ -185,7 +185,9 @@ export function directedVisualProblems(script: Script, dv: DirectedVisuals): str
       if ([...ps].every(p => span.has(p))) inside.push(i);
       else problems.push(`beat ${b.id} straddles the edge of directed insert ${d.id} (${d.paragraphs.join(", ")}); split it at the paragraph boundary`);
     });
-    if (!inside.some(i => same(script.beats[i].visual, d.visual))) problems.push(`directed insert ${d.id} (${d.visual.type} over ${d.paragraphs.join(", ")}) is carried by no beat: copy Meaning/Visuals.json's visual onto the beat whose sentence carries the claim`);
+    // A concept the meaning layer queued for animation is carried by its fallback, or by an animated scene that acts it out.
+    const acted = (d.via ?? "").startsWith("concept") && inside.some(i => SCENE_TYPES.has(script.beats[i].visual.type));
+    if (!acted && !inside.some(i => same(script.beats[i].visual, d.visual))) problems.push(`directed insert ${d.id} (${d.visual.type} over ${d.paragraphs.join(", ")}) is carried by no beat: copy Meaning/Visuals.json's visual onto the beat whose sentence carries the claim`);
   }
   return problems;
 }

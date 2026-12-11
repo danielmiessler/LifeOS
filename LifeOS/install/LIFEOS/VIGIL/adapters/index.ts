@@ -7,10 +7,10 @@
  * Every read is handed the kit (kit.ts): personal adapters take their engine helpers from it, since a relative import from USER would
  * resolve through the symlink's real path; the engine's own adapters ignore it. An install that lacks an adapter's file never registers
  * it, and an adapter whose source this install never had reports itself not installed (common.ts withCursor) rather than failing.
- * @version 1.0.0 — personal adapters discovered from USER; reads receive the kit. */
+ * @version 1.0.0.0 — personal adapters discovered from USER; reads receive the kit. */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { VigilEvent } from "../../STATVS/lib/refuse";
+import type { VigilEvent } from "../../REPLAY/lib/refuse";
 import { userAdapterDir } from "./common";
 import { kit as engineKit, type Kit } from "./kit";
 

@@ -3,8 +3,8 @@ import { fit } from "../Width";
 import { sessionForms } from "./Header";
 
 /**
- * The phone layout under the header: the session row and nothing else. Context, subscription and Codex usage stay off
- * the phone (principal directive, 2026-10-24); the header row carries the city.
+ * The phone layout's session row, unlabelled, under the header. The phone draws the header, this row, current state,
+ * context, models, cosmos and the quote; the subscription, money, WORK, INPUTS, version and load-fix rows stay off it.
  */
 export function renderPhone(state: State): string {
   if (!state.geometry.phone) return "";

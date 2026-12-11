@@ -1,17 +1,14 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.4
+ * @version 1.0.0.6
  * OrphanReaper.ts — kill dev servers and work processes that outlived the session that started them.
  *
  *   bun LIFEOS/TOOLS/OrphanReaper.ts            # dry run: print what would die, write nothing
  *   bun LIFEOS/TOOLS/OrphanReaper.ts --apply    # kill (TERM, then KILL after a grace period) and log
  *   bun LIFEOS/TOOLS/OrphanReaper.ts --json     # dry run as JSON
  *
- * WHY (2026-09-03): a `wrangler dev` tree from a session that ended three days
- * earlier sat at 92% CPU, and a `vitepress dev` bound to 0.0.0.0:5173 for
- * thirty hours at 74%. Both were re-parented to launchd (ppid 1) when their
- * session died, so nothing owned them and nothing was watching. The box ran at
- * load 15–20 until a hook timed out and someone looked.
+ * When a session exits, launchd adopts its remaining development processes. Without a cleanup
+ * pass, those processes can keep consuming CPU and holding ports indefinitely.
  *
  * WHAT COUNTS AS AN ORPHAN — every one of these must hold (lib: `isOrphanRoot`):
  *   - ppid == 1           re-parented to launchd; a live session's child has a real parent
@@ -19,11 +16,9 @@
  *   - command matches the dev-server pattern set below
  *   - age >= MIN_AGE_S    one hour
  *   - its working directory is not the working directory of any LIVE claude session
- *     (Astra HIGH-2, 2026-09-03: a server started from a Claude Code Bash call with
- *     nohup has ppid 1 and no tty by construction, so the first three clauses cannot
- *     tell it from a leak. The owning session shares its cwd; a leak's session is
- *     gone. A 13-minute-old wrangler dev under active rebuild was on the dry-run
- *     kill list before this clause existed.)
+ *     (A detached server can have ppid 1 and no tty while its session still owns it.
+ *     Comparing working directories protects work belonging to a live session.)
+ * Stale Interceptor test-profile tabs are reaped in the same pass (reapTabs, running-work watch ISC-32).
  * Descendants of a selected root (the node → workerd chain) die with it; they are
  * selected by ancestry only, never by their own command line.
  *
@@ -33,7 +28,8 @@
  * the record and Pulse/`/ic` can read it.
  */
 
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname } from "node:path";
 import { execFileSync } from "node:child_process";
 import { lifeosPath } from "./Paths";
@@ -239,6 +235,121 @@ export function appendLog(row: Record<string, unknown>, path = LOG_PATH): void {
   } catch { /* a missing log line is not worth failing the reap */ }
 }
 
+
+// ── Tabs (running-work watch ISC-32) ─────────────────────────────────────────
+// A tab in the Interceptor test profile can outlive the probe that opened it. A tab is
+// stale when it was already there on the previous pass (so a tab in use right now is never touched), is
+// neither the active nor a pinned tab, and either its opener has ended (a session group `s-<hash>` whose
+// session is no longer alive, or a Bunker probe group whose pid is gone) or it is one of three or more
+// copies of the same page in the same group, where every copy but the newest goes. Only Interceptor-managed
+// tabs are closed; an ungrouped tab could be one the principal opened, so copies of those are reported.
+
+export interface TabRow { id: number; url: string; active: boolean; pinned: boolean; managed: boolean; group: string | null }
+export interface TabOwners {
+  /** sha256(session id) prefixes, as Interceptor names session groups; null when liveness is unknown this pass. */
+  aliveSessionHashes: ReadonlySet<string> | null;
+  pidAlive: (pid: number) => boolean;
+}
+export type TabPick = { id: number; page: string; group: string | null; reason: "opener-ended" | "duplicate" };
+export interface TabPlan { close: TabPick[]; report: { page: string; count: number }[] }
+
+export const TAB_DUPLICATES = 3;
+export const TAB_SEEN_MIN_MS = 10 * 60_000;
+export const TAB_STATE_PATH = lifeosPath("MEMORY", "STATE", "orphan-reaper-tabs.json");
+
+/** Origin plus path: queries carry cache busters and sign-in tokens, so they neither split copies nor leave the machine. */
+export function pageOf(url: string): string {
+  try { const u = new URL(url); return `${u.origin}${u.pathname}`; } catch { return url.split(/[?#]/)[0] ?? url; }
+}
+
+/** The pure selection. `seen` holds the ids that were already open on the previous pass at least TAB_SEEN_MIN_MS ago. */
+export function selectStaleTabs(tabs: readonly TabRow[], seen: ReadonlySet<number>, owners: TabOwners): TabPlan {
+  const idle = tabs.filter((t) => !t.active && !t.pinned);
+  const close = new Map<number, TabPick>();
+  for (const t of idle) {
+    if (!t.managed || !seen.has(t.id) || !t.group) continue;
+    const s = /^s-([0-9a-f]{16})$/.exec(t.group);
+    const b = /^bunker-probe-(\d+)-\d+$/.exec(t.group);
+    const ended = s ? owners.aliveSessionHashes !== null && owners.aliveSessionHashes.size > 0 && !owners.aliveSessionHashes.has(s[1]!) : b ? !owners.pidAlive(Number(b[1])) : false;
+    if (ended) close.set(t.id, { id: t.id, page: pageOf(t.url), group: t.group, reason: "opener-ended" });
+  }
+  const copies = new Map<string, TabRow[]>();
+  for (const t of idle) { const k = JSON.stringify([t.group ?? "", pageOf(t.url)]); copies.set(k, [...(copies.get(k) ?? []), t]); }
+  const report: TabPlan["report"] = [];
+  for (const group of copies.values()) {
+    if (group.length < TAB_DUPLICATES) continue;
+    if (!group[0]!.managed) { report.push({ page: pageOf(group[0]!.url), count: group.length }); continue; }
+    const newest = Math.max(...group.map((t) => t.id));
+    for (const t of group) if (t.id !== newest && seen.has(t.id) && !close.has(t.id)) close.set(t.id, { id: t.id, page: pageOf(t.url), group: t.group, reason: "duplicate" });
+  }
+  return { close: [...close.values()], report };
+}
+
+/** The ids open on the previous pass long enough ago to count, and the state to save for the next one. */
+export function seenTabs(prev: Record<string, string>, tabs: readonly TabRow[], now: number): { seen: Set<number>; next: Record<string, string> } {
+  const seen = new Set<number>(), next: Record<string, string> = {};
+  for (const t of tabs) {
+    const first = prev[String(t.id)];
+    next[String(t.id)] = first ?? new Date(now).toISOString();
+    if (first && now - Date.parse(first) >= TAB_SEEN_MIN_MS) seen.add(t.id);
+  }
+  return { seen, next };
+}
+
+function testContext(): string | null {
+  try {
+    const prefs = readFileSync(lifeosPath("USER", "CUSTOMIZATIONS", "SKILLS", "Interceptor", "preferences.env"), "utf8");
+    return /INTERCEPTOR_TEST_CONTEXT_ID="?([^"\n]+)"?/.exec(prefs)?.[1] ?? null;
+  } catch { return null; }
+}
+
+/** Who is alive right now: every live session's group hash, from LiveSessions and from env-tagged processes. */
+export function liveTabOwners(): TabOwners {
+  const hash = (id: string) => createHash("sha256").update(id).digest("hex").slice(0, 16);
+  let ids: Set<string> | null = null;
+  try {
+    ids = new Set((require("./LiveSessions") as typeof import("./LiveSessions")).aliveSessionIds());
+    for (const p of sessionTree().readProcs()) if (p.session) ids.add(p.session);
+  } catch { ids = null; }
+  return { aliveSessionHashes: ids ? new Set([...ids].map(hash)) : null, pidAlive: (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } } };
+}
+
+/** One pass over the test profile. A read that fails is a blind pass: nothing closes and the state is kept. */
+export async function reapTabs(opts: { apply: boolean; now?: number; statePath?: string; owners?: TabOwners; interceptor?: string; context?: string | null }): Promise<TabPlan & { closed: number[]; blind?: string }> {
+  const now = opts.now ?? Date.now(), statePath = opts.statePath ?? TAB_STATE_PATH, bin = opts.interceptor ?? "interceptor";
+  const ctx = opts.context === undefined ? testContext() : opts.context;
+  if (!ctx) return { close: [], report: [], closed: [], blind: "no INTERCEPTOR_TEST_CONTEXT_ID" };
+  let tabs: TabRow[];
+  try {
+    const out = execFileSync(bin, ["tabs", "--context", ctx, "--json"], { encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "ignore"] });
+    const data = (JSON.parse(out) as { data?: TabRow[] }).data;
+    if (!Array.isArray(data)) throw new Error("no tab list");
+    tabs = data.map(({ id, url, active, pinned, managed, group }) => ({ id, url, active, pinned, managed, group }));
+  } catch (e) { return { close: [], report: [], closed: [], blind: `test profile unreadable: ${e instanceof Error ? e.message.slice(0, 120) : String(e)}` }; }
+  let prev: Record<string, string> = {};
+  try { prev = JSON.parse(readFileSync(statePath, "utf8")); } catch { /* first pass */ }
+  const { seen, next } = seenTabs(prev, tabs, now);
+  const plan = selectStaleTabs(tabs, seen, opts.owners ?? liveTabOwners());
+  const closed: number[] = [];
+  if (opts.apply) {
+    for (const p of plan.close) {
+      try { execFileSync(bin, ["tab", "close", String(p.id), "--context", ctx], { timeout: 20_000, stdio: "ignore" }); closed.push(p.id); delete next[String(p.id)]; } catch { /* left for the next pass */ }
+    }
+    try { mkdirSync(dirname(statePath), { recursive: true }); writeFileSync(statePath, JSON.stringify(next)); } catch { /* the next pass starts fresh */ }
+  }
+  return { ...plan, closed };
+}
+
+/** Closures go to the digest; copies of an ungrouped page are worth a look, once a day per page. */
+export function tabEvents(r: TabPlan & { closed: number[] }, write: (e: Record<string, unknown>) => unknown = (e) => (require("../REPLAY/lib/event") as typeof import("../REPLAY/lib/event")).writeEvent(e as any)): void {
+  const ts = new Date().toISOString(), day = ts.slice(0, 10);
+  if (r.closed.length) {
+    const pages = [...new Set(r.close.filter((p) => r.closed.includes(p.id)).map((p) => p.page))].slice(0, 5);
+    write({ source: "orphan-reaper", ts, kind: "infra", severity: "low", title: `Closed ${r.closed.length} stale test-browser tab${r.closed.length === 1 ? "" : "s"}`, summary: `Their opener had ended, or they were extra copies of one page: ${pages.join(", ")}. Nothing to do.`, ref: "orphan-reaper:tabs", url: null, privacy_class: "personal", dedup_key: `orphan-reaper:tabs:${ts}` });
+  }
+  for (const rep of r.report) write({ source: "orphan-reaper", ts, kind: "infra", severity: "medium", title: `${rep.count} copies of one page in the test browser`, summary: `${rep.count} ungrouped tabs show ${rep.page}. They are not Interceptor-managed, so they were left open; something keeps opening this page without closing it.`, ref: "orphan-reaper:tabs", url: null, privacy_class: "personal", dedup_key: `orphan-reaper:tab-copies:${rep.page}:${day}` });
+}
+
 // The CLI is a function, not top-level await: a module with top-level await cannot be require()d by in-process callers.
 async function main(): Promise<void> {
   const apply = process.argv.includes("--apply");
@@ -249,10 +360,8 @@ async function main(): Promise<void> {
   const own = liveClaudeOwnership();
   const sel = selectOrphans(procs.map(procRow), MIN_AGE_S, process.pid, { cwdOf, ownedCwds: own.cwds, ownershipKnown: own.known });
   if (!own.known) console.error("OrphanReaper: live-session ownership is unknown this run; pattern-matched servers are left alone.");
-  // Second class (2026-09-29, Session work tree ISA ISC-8): work processes carrying the env tag of a
-  // Claude session whose claude pid is gone, adopted by launchd. Catches what the pattern list misses
-  // (a `bun serve.ts` dev server ran eight days). Selection lives in SessionTree.ts, the one owner of
-  // session membership.
+  // Session work tree ISA ISC-8: SessionTree.ts also identifies tagged processes adopted by launchd
+  // after their owning session exits, including processes outside the pattern list.
   const picked = new Set([...sel.roots, ...sel.descendants].map((r) => r.pid));
   for (const d of deadSessionStragglers(procs)) {
     for (const pid of d.pids ?? []) {
@@ -275,6 +384,11 @@ async function main(): Promise<void> {
     console.log(`OrphanReaper: killed ${r.killed.length}${r.survived.length ? `, ${r.survived.length} survived (${r.survived.join(",")})` : ""}.`);
     if (r.survived.length) process.exit(1);
   }
+  const tabs = await reapTabs({ apply });
+  if (tabs.blind) console.error(`OrphanReaper: tabs skipped, ${tabs.blind}.`);
+  else if (json) console.log(JSON.stringify({ tabs }, null, 2));
+  else for (const p of tabs.close) console.log(`${apply && tabs.closed.includes(p.id) ? "CLOSE" : "would close"} tab ${p.id} (${p.reason}) ${p.page}`);
+  if (apply && !tabs.blind) tabEvents(tabs);
 }
 
 if (import.meta.main) void main();

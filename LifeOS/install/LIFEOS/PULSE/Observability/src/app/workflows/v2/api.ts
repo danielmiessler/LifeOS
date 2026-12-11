@@ -6,7 +6,7 @@
  * Server contract: LIFEOS/PULSE/modules/workflowsV2.ts.
  */
 
-import { ApiError, apiFetch, apiSend } from "@/lib/api";
+import { ApiError, apiFetch, apiSend, isObserverWithheld } from "@/lib/api";
 import type {
   ActivityResponse,
   ActivityStep,
@@ -36,6 +36,8 @@ export async function getJson(url: string): Promise<unknown> {
   try {
     return await apiFetch<unknown>(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   } catch (e) {
+    // Observer mode withheld it: the API was reached, and the caller decides what an absent answer means (Pulse ISA F73).
+    if (isObserverWithheld(e)) throw e;
     if (e instanceof SyntaxError) throw new Error("the API answered with something that is not JSON");
     throw new Unreachable(describeFailure(e));
   }

@@ -1,0 +1,8 @@
+{
+  "name": "lifeos-workflows",
+  "private": true,
+  "version": "1.0.5.1",
+  "releaseScope": [
+    "."
+  ]
+}

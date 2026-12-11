@@ -1,5 +1,5 @@
 /**
- * @version 1.0.2
+ * @version 1.0.0.3
  * events.ts — shared emitter and reader for the unified event log.
  *
  * HookSystem.md § Unified Event System has documented `appendEvent()` as the
@@ -108,7 +108,10 @@ export function appendEvent(event: BaseEvent, path: string = eventsPath()): void
     mkdirSync(dirname(path), { recursive: true });
     const record: EventRecord = {
       timestamp: eventTimestamp(),
-      session_id: process.env.CLAUDE_SESSION_ID || 'unknown',
+      // Claude Code exports CLAUDE_CODE_SESSION_ID to every hook process; CLAUDE_SESSION_ID
+      // is the older name the harness never sets. An event's own session_id still wins via
+      // the spread below. public issue #2329, @AntSentry
+      session_id: (process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDE_SESSION_ID || '').trim() || 'unknown',
       ...event,
     };
     appendFileSync(path, JSON.stringify(record) + '\n', 'utf-8');

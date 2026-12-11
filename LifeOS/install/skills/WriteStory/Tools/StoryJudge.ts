@@ -152,16 +152,30 @@ interface Lineup { pairs: number; judged: number; unavailable: number; counted: 
 export interface BlindResult { pairs: number; judged: number; unavailable: number; fell_short: number; shortfall_rate: number; max_shortfall: number; passed: boolean; rows: Array<{ draft: string; control: string; verdicts: string[]; fell_short: boolean; unavailable: boolean }> }
 export interface DetectResult { diagnostic: true; pairs: number; judged: number; unavailable: number; detected: number; detection_rate: number; rows: Array<{ draft: string; control: string; verdicts: string[]; detected: boolean; unavailable: boolean }> }
 
+function controlParagraphs(provided?: string[]): string[] {
+  const pool = provided ?? [];
+  if (provided === undefined) {
+    let path = CORPUS_DIR;
+    try {
+      const files = readdirSync(CORPUS_DIR).filter((f) => f.endsWith(".md") && !/^(Corpus|Exemplars)\.md$/.test(f));
+      for (const file of files) {
+        path = join(CORPUS_DIR, file);
+        pool.push(...paragraphs(readFileSync(path, "utf8")));
+      }
+    } catch (error) {
+      throw new Error(`could not read the fiction corpus at ${path}`, { cause: error });
+    }
+  }
+  if (pool.length === 0) throw new Error(`no story paragraphs of 40–220 words in the fiction corpus at ${CORPUS_DIR}`);
+  return pool;
+}
+
 /** One blind line-up. `against` is the winner pair (draft-first order, then control-first) that counts against the draft. */
 async function lineup(draftText: string, question: string, against: ["A" | "B", "A" | "B"], pairs: number, seed: number, opts: LineupOptions): Promise<Lineup> {
   const r = rng(seed);
   const mine = paragraphs(draftText);
   if (mine.length < 2) throw new Error("draft has too few paragraphs of 40–220 words for a line-up");
-  const pool: string[] = opts.pool ? [...opts.pool] : [];
-  if (!opts.pool) {
-    const files = readdirSync(CORPUS_DIR).filter((f) => f.endsWith(".md") && !/^(Corpus|Exemplars)\.md$/.test(f));
-    for (const f of files) pool.push(...paragraphs(readFileSync(`${CORPUS_DIR}/${f}`, "utf8")));
-  }
+  const pool = controlParagraphs(opts.pool);
   const judge = opts.judge ?? judgeTextPairwise;
   const pick = <T,>(xs: T[]) => xs[Math.floor(r() * xs.length)];
   const ask = async (x: string, y: string) => {
@@ -231,10 +245,16 @@ if (import.meta.main) {
   const diagnose = !argv.includes("--no-diagnose");
   const pairs = Number(arg("--pairs") ?? 8);
   const seed = Number(arg("--seed") ?? 7);
+  let pool: string[];
+  try { pool = controlParagraphs(); }
+  catch (error) {
+    console.error(`StoryJudge: not configured — ${(error as Error).message} (see WriteStory/Setup.md).`);
+    process.exit(2);
+  }
   const [res, rep, det] = await Promise.all([
-    blind(text, pairs, seed, Number(arg("--max-shortfall") ?? arg("--max-detect") ?? 0.6)),
+    blind(text, pairs, seed, Number(arg("--max-shortfall") ?? arg("--max-detect") ?? 0.6), { pool }),
     diagnose ? judgeStory(text, files[0], 0.7) : Promise.resolve(null),
-    argv.includes("--detect") ? detectRate(text, pairs, seed) : Promise.resolve(null),
+    argv.includes("--detect") ? detectRate(text, pairs, seed, { pool }) : Promise.resolve(null),
   ]);
   if (json) console.log(JSON.stringify({ blind: res, diagnosis: rep, ...(det ? { detection: det } : {}) }, null, 2));
   else {

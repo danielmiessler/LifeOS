@@ -15,7 +15,7 @@ A playlist assembled from the user's music corpus, optionally seasoned with fres
 
 - Never pads the playlist: a tight 12-track set beats a bloated 40.
 - Never presents a fresh recommendation as a corpus entry; corpus vs new is always flagged.
-- Never creates a Spotify playlist from this intent; that account action routes to the `Spotify` skill.
+- Never creates a playlist in a service Config.md's `Player:` line does not name; creating one in a named service routes to that service's skill.
 
 ## Output format
 
@@ -27,4 +27,4 @@ The frame: mood/use (focus, a drive, a workout, dinner, a party), length, listen
 
 ## Tool contract
 
-A Spotify playlist is an account action for the `Spotify` skill. No other streaming service has an integration here, so for those the pasted list is the deliverable.
+The player is Config.md's `Player:` line. Creating a playlist inside a service is an account action for that service's skill when one is installed; otherwise, and for players with no playlist API (Roon), the pasted list is the deliverable.

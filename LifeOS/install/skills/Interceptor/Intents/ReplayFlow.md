@@ -24,9 +24,13 @@ A recorded flow plan from `skills/Interceptor/Flows/` (or regenerated from a mon
 
 ## Safety gates
 
-Run the preflight in SKILL.md § Gotchas before any browser verb; a non-zero exit ends the run with its message surfaced verbatim. Every `interceptor` verb below, including the `batch` example, passes `--context "$INTERCEPTOR_TEST_CONTEXT_ID"`. Each Bash call is its own shell, so the variable is gone by the next call: every command below starts with `source …/preferences.env &&` on the same line, and the PreToolGuard denies a `--context "$INTERCEPTOR_TEST_CONTEXT_ID"` whose line does not source it first. Screenshots go through `Tools/Capture.sh`.
+Run the preflight in SKILL.md § Gotchas before any browser verb; a non-zero exit ends the run with its message surfaced verbatim. Every `interceptor` verb below, including the `batch` example, passes `--context "$INTERCEPTOR_TEST_CONTEXT_ID"`. Each Bash call is its own shell, so the variable is gone by the next call: every command below starts with `source …/preferences.env &&` on the same line. Nothing checks this (the PreToolGuard that used to was retired 2026-10-24): an unsourced variable expands to nothing and the verb runs without a context. Screenshots go through `Tools/Capture.sh`.
 
 ## Tool contract
+
+### Saved journeys
+
+A flow saved with `Tools/Journey.ts save` (RecordFlow) is a script that already does every step below strictly: `bash <project>/journeys/<name>.sh` exits 0 on pass, 1 when an element or the expected text is missing, and 3 when the test context is unavailable. Run it instead of stepping through a raw plan.
 
 ### Locate and open
 
@@ -57,7 +61,7 @@ source "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/In
 source "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Interceptor/preferences.env" && interceptor read --text-only --context "$INTERCEPTOR_TEST_CONTEXT_ID"
 
 # Optional: network contracts, when the plan carries `# correlated fetch` cues
-source "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Interceptor/preferences.env" && interceptor net log --json --context "$INTERCEPTOR_TEST_CONTEXT_ID"
+source "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Interceptor/preferences.env" && interceptor net log --json --since 5m --context "$INTERCEPTOR_TEST_CONTEXT_ID"   # failed/aborted requests show status 0 + the error
 
 # Final state: read the printed image path and compare it against the flow's expected end state
 bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/Interceptor/Tools/Capture.sh" --current
@@ -65,6 +69,7 @@ bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/Interceptor/Tools/Capture.sh" -
 
 - Semantic selectors (`role:name`) are more resilient than ref IDs (`e5`); prefer them in flow plans.
 - If a selector fails, use `interceptor find "<name>"` to locate the element under its new name.
+- A step that submits a form after typing is `act "textbox:Email" "user@example.com" --submit` in 2.1.8; a synthetic `keys "Enter"` never submits a form. `act` prints a `--- changes ---` block of plain lines (text and elements added, removed or changed), which is usually enough to confirm the step without a separate `read`.
 - Screenshots from replays can be compared against baseline screenshots for visual regression detection.
 
 ### Batch for known flows

@@ -17,7 +17,6 @@
  */
 
 import type { Assertion, AssertResult } from './Assertions.ts';
-import { existsSync, readFileSync } from 'node:fs';
 import { inference, type InferenceLevel } from '../../../LIFEOS/TOOLS/Inference.ts';
 import { judgeText, namedJudge } from '../../../LIFEOS/ASSAY/JudgeCall.ts';
 import { RUBRIC_SYSTEM, ASSERT_SYSTEM, PAIRWISE_SYSTEM, anchorBlock, referenceBlock, JUDGE_PROMPT_HASH } from '../../../LIFEOS/TOOLS/lib/JudgePrompts.ts';
@@ -48,7 +47,8 @@ const GLANCE_ENFORCE_HOLDOUT = 0.10;
 // throws a real HTTP 422 ("Input should be a valid list"). `Assertion.anchors`
 // is keyed 1-based ("1".."top", matching the model judge's own 1-based levels),
 // so it is re-indexed into a 0-based array here: array[i] = anchors[String(i+1)].
-//   bun -e 'import("./LIFEOS/ASSAY/Assay.ts").then(({ask}) => ask("t", {rubric:
+// Probe, run from this file's folder:
+//   bun -e 'import("../../../LIFEOS/ASSAY/Assay.ts").then(({ask}) => ask("t", {rubric:
 //     {type:"score", instructions:"i", criteria: {"1":"a"}}}, {caller:"probe"})
 //     .catch(e => console.log(e.message)))'
 export function rubricToScoreQuestion(a: Assertion): ScoreQuestion {
@@ -366,8 +366,7 @@ export interface TextPairwiseResult {
 }
 
 export async function judgeTextPairwise(a: string, b: string, question: string, opts: JudgeOptions = {}): Promise<TextPairwiseResult> {
-  const text = (c: string) => (existsSync(c) ? readFileSync(c, 'utf-8') : c);
-  const prompt = buildPairwisePrompt(text(a), text(b), question);
+  const prompt = buildPairwisePrompt(a, b, question);
   let glance: AssertResult['jev'];
   let glanceWinner: TextPairwiseResult['winner'] | undefined;
   try {
@@ -398,12 +397,11 @@ export async function judgeTextPairwise(a: string, b: string, question: string, 
  */
 export function namedPairwiseJudge(name: string): (a: string, b: string, question: string) => Promise<TextPairwiseResult> {
   const judge = namedJudge(name, PAIRWISE_SYSTEM);
-  const text = (c: string) => (existsSync(c) ? readFileSync(c, 'utf-8') : c);
   // Three attempts per verdict, as Panel.judgeOne does: one timeout or malformed reply must not void a whole calibration run.
   return async (a, b, question) => {
     let last = '';
     for (let attempt = 0; attempt < 3; attempt++) {
-      const res = await judge.ask(buildPairwisePrompt(text(a), text(b), question));
+      const res = await judge.ask(buildPairwisePrompt(a, b, question));
       if (!res.ok) { last = `error: ${res.error ?? 'no reply'}`; continue; }
       const j = extractJson(res.text) as { winner?: string; reason?: string } | null;
       const w = typeof j?.winner === 'string' ? j.winner.toUpperCase() : '';

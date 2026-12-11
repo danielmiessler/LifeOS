@@ -1,5 +1,5 @@
 {
-  "fetched": "2026-10-26T12:11:05.992Z",
+  "fetched": "2026-12-09T13:13:46.702Z",
   "source": "https://platform.claude.com/docs/en/about-claude/pricing.md",
   "models": {
     "claude-fable-5-1": {
@@ -161,6 +161,22 @@
       "cacheWrite1h": 0.2,
       "cacheRead": 0.01,
       "output": 0.5
+    },
+    "claude-fable-5-2": {
+      "displayName": "Claude Fable 5.2",
+      "input": 8,
+      "cacheWrite5m": 10,
+      "cacheWrite1h": 16,
+      "cacheRead": 0.2,
+      "output": 40
+    },
+    "claude-mythos-5-2": {
+      "displayName": "Claude Mythos 5.2",
+      "input": 8,
+      "cacheWrite5m": 10,
+      "cacheWrite1h": 16,
+      "cacheRead": 0.2,
+      "output": 40
     }
   }
 }

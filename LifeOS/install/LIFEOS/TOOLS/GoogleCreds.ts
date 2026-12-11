@@ -1,33 +1,42 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0
+ * @version 1.0.1.1
  * GoogleCreds.ts — the ONE Google OAuth credential resolver.
  *
- * WHY THIS EXISTS: the resolution chain is centralized for every
- * consumer. `TOOLS/gmail.ts` carried the full chain (account → env → TOML →
- * conventional); `PEOPLE/ledger.ts` carried a two-step subset (env →
- * conventional). The conventional path `credentials.json` does not exist on
- * this install — mailboxes are stored one file per domain — so the subset
- * worked interactively (where settings.json supplies the env var) and failed
- * under launchd (where it does not). People's Gmail ingest was dark from
- * 2026-09-11 to 2026-09-22 for exactly that reason, reporting ENOENT on a
- * path that exists nowhere.
+ * A shared resolver lets interactive tools and background jobs use the same
+ * account, environment, TOML and conventional-path lookup order.
  *
- * Two rules follow from that incident:
+ * The resolver follows two rules:
  *   1. One resolver. A consumer that needs Google credentials imports this.
  *   2. Failure names what it found. ENOENT on a synthesized path tells the
  *      reader nothing; the directory listing tells them everything.
  */
 
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { loadLifeosConfig, lifeosUserDir } from "./LifeosConfig";
 
 export type GoogleCreds = { client_id: string; client_secret: string; refresh_token: string };
 
 const GOOGLE_DIR = () => join(lifeosUserDir(), "CONFIG/CREDENTIALS/google");
 const expand = (p: string) => p.replace(/^\$HOME/, homedir()).replace(/^~/, homedir());
+
+/** A mailbox credential's name: letters, digits, dot, underscore, at and dash. Never a path, so no caller can aim the loader at a file of its own. */
+export function validAccountName(name: string): boolean {
+  return /^[A-Za-z0-9._@-]+$/.test(name) && !name.includes("..") && name !== "." && !name.startsWith("-");
+}
+
+/**
+ * Make a credential file readable by its owner only. Returns true when it had to change the mode. A refresh token
+ * that other accounts on the machine can read is a standing leak, and tightening on read fixes it without an outage.
+ */
+export function tightenCredentialFile(path: string): boolean {
+  const st = statSync(path);
+  if ((st.mode & 0o077) === 0) return false;
+  chmodSync(path, 0o600);
+  return true;
+}
 
 /** Files that live in the credentials dir but are not OAuth mailbox creds. */
 const NOT_A_MAILBOX = /^(client_secret|.*\.oauth)\.json$/;
@@ -70,8 +79,12 @@ export function resolveGoogleCredsPath(opts: { account?: string | null } = {}): 
   const dir = GOOGLE_DIR();
 
   if (opts.account) {
-    const p = join(dir, `${opts.account.replace(/\.json$/, "")}.json`);
+    const name = opts.account.replace(/\.json$/, "");
+    // The name arrives from a command line a job's model may have written, so it is a name and never a path.
+    if (!validAccountName(name)) throw new Error(`invalid account name ${JSON.stringify(opts.account)}: a mailbox name is letters, digits, dot, underscore, at and dash`);
+    const p = join(dir, `${name}.json`);
     if (!existsSync(p)) throw new Error(`no credential for account "${opts.account}": ${p}`);
+    if (!realpathSync(p).startsWith(realpathSync(dir) + sep)) throw new Error(`credential for account "${opts.account}" resolves outside the credentials directory`);
     return p;
   }
 
@@ -103,6 +116,7 @@ export function resolveGoogleCredsPath(opts: { account?: string | null } = {}): 
 /** Resolve and read. */
 export function loadGoogleCreds(opts: { account?: string | null } = {}): GoogleCreds {
   const path = resolveGoogleCredsPath(opts);
+  tightenCredentialFile(path);
   const parsed = JSON.parse(readFileSync(path, "utf8"));
   if (!isMailboxCred(parsed)) throw new Error(`${path} is not a mailbox credential (needs client_id, client_secret, refresh_token)`);
   return parsed;

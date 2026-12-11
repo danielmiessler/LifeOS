@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.6
+ * @version 1.0.3.9
  * InstallWorkSweep.ts — Materialize the WorkSweep scheduler unit(s) and bootstrap them.
  *
  *   bun ~/.claude/LIFEOS/TOOLS/InstallWorkSweep.ts             # install
@@ -26,12 +26,21 @@
 import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync } from "fs";
 import { join } from "path";
 import { homedir } from "node:os";
-import { lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { durableClaudeDir, getClaudeDir, lifeosDirFor, lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { installVerb } from "./lib/InstallVerb";
+import { withRootEnv } from "./lib/PlistRootEnv";
+import { renderServiceTemplate, systemctl } from "./lib/SystemdUser";
 
 declare const Bun: { spawn: (cmd: string[], opts?: any) => any };
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
+const CONFIG_ROOT = durableClaudeDir();
+// A direct install can have a standalone LIFEOS_DIR. A slot follows its durable config root.
+const LIFEOS_ROOT = lifeosDirFor(
+  CONFIG_ROOT === getClaudeDir() ? process.env : { CLAUDE_CONFIG_DIR: CONFIG_ROOT },
+  homedir(),
+);
+const ROOT_ENV = { ...process.env, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR || CONFIG_ROOT };
 const LABEL = "com.lifeos.worksweep";
 const IS_LINUX = process.platform === "linux";
 
@@ -73,10 +82,19 @@ async function run(cmd: string[]): Promise<{ ok: boolean; out: string; err: stri
 }
 
 function materialize(templatePath: string, bunPath: string, bunDir: string): string {
-  return readFileSync(templatePath, "utf-8")
-    .replace(/\{\{HOME\}\}/g, HOME)
-    .replace(/\{\{BUN\}\}/g, bunPath)
-    .replace(/\{\{BUN_DIR\}\}/g, bunDir);
+  const values: Record<string, string> = {
+    "{{HOME}}/.claude/LIFEOS": LIFEOS_ROOT,
+    "{{HOME}}/.claude": CONFIG_ROOT,
+    "{{HOME}}": HOME,
+    "{{BUN}}": bunPath,
+    "{{BUN_DIR}}": bunDir,
+  };
+  const substitute = (text: string) => text.replace(/\{\{HOME\}\}(?:\/\.claude(?:\/LIFEOS\b)?)?|\{\{BUN(?:_DIR)?\}\}/g, (token) => {
+    const value = values[token]!;
+    return templatePath === TEMPLATE_PATH ? value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") : value;
+  });
+  const template = readFileSync(templatePath, "utf-8");
+  return templatePath === SERVICE_TEMPLATE_PATH ? renderServiceTemplate(template, substitute, ROOT_ENV, HOME) : substitute(template);
 }
 
 async function launchctl(args: string[]): Promise<{ ok: boolean; out: string; err: string }> {
@@ -114,7 +132,7 @@ async function install(): Promise<void> {
     await launchctl(["bootout", `gui/${u}`, TARGET_PLIST]);
   }
 
-  writeFileSync(TARGET_PLIST, materialized);
+  writeFileSync(TARGET_PLIST, withRootEnv(materialized, ROOT_ENV, HOME)); // the install-root variables (public issue #2812, @ronaldomt)
   console.log(`[InstallWorkSweep] wrote ${TARGET_PLIST}`);
 
   const r = await launchctl(["bootstrap", `gui/${u}`, TARGET_PLIST]);
@@ -154,6 +172,14 @@ async function status(): Promise<void> {
 
 // ── linux (systemd --user) ──
 
+async function requireUserManager(): Promise<void> {
+  const state = await systemctl(["is-system-running"]);
+  // A reachable manager can report a nonzero status such as degraded or starting.
+  const reported = state.out.trim();
+  if (state.ok || /^(initializing|starting|degraded|maintenance|stopping)$/.test(reported)) return;
+  throw new Error(`systemd user manager is unavailable: ${state.err.trim() || reported || "no response from user bus"}`);
+}
+
 async function installLinux(): Promise<void> {
   if (!existsSync(SERVICE_TEMPLATE_PATH) || !existsSync(TIMER_TEMPLATE_PATH)) {
     console.error(`[InstallWorkSweep] template missing — expected ${SERVICE_TEMPLATE_PATH} and ${TIMER_TEMPLATE_PATH}`);
@@ -163,32 +189,40 @@ async function installLinux(): Promise<void> {
   const bunDir = bunPath.replace(/\/bun$/, "");
   console.log(`[InstallWorkSweep] detected bun at ${bunPath}`);
 
+  await requireUserManager();
   if (!existsSync(SYSTEMD_USER_DIR)) mkdirSync(SYSTEMD_USER_DIR, { recursive: true });
 
   // Idempotent teardown (ignore failures — first install has nothing to remove)
-  await run(["systemctl", "--user", "disable", "--now", TIMER_UNIT]);
+  await systemctl(["disable", "--now", TIMER_UNIT]);
 
   writeFileSync(TARGET_SERVICE, materialize(SERVICE_TEMPLATE_PATH, bunPath, bunDir));
   writeFileSync(TARGET_TIMER, materialize(TIMER_TEMPLATE_PATH, bunPath, bunDir));
   console.log(`[InstallWorkSweep] wrote ${TARGET_SERVICE}`);
   console.log(`[InstallWorkSweep] wrote ${TARGET_TIMER}`);
 
-  await run(["systemctl", "--user", "daemon-reload"]);
-  await run(["loginctl", "enable-linger", await username()]);
+  // Both results are checked, with SystemdUser.ts's wording (public issue #2873, @drpaulobernardy).
+  const reload = await systemctl(["daemon-reload"]);
+  if (!reload.ok) {
+    console.error(`[InstallWorkSweep] daemon-reload failed: ${reload.err.trim()}`);
+    process.exit(1);
+  }
+  const linger = await run(["loginctl", "enable-linger", await username()]);
+  if (!linger.ok) console.error(`[InstallWorkSweep] note: enable-linger failed (${linger.err.trim() || "no detail"}); units stop at logout`);
 
-  const r = await run(["systemctl", "--user", "enable", "--now", TIMER_UNIT]);
+  const r = await systemctl(["enable", "--now", TIMER_UNIT]);
   if (!r.ok) {
     console.error(`[InstallWorkSweep] enable --now failed: ${r.err.trim()}`);
     process.exit(1);
   }
   console.log(`[InstallWorkSweep] systemd timer enabled — ${TIMER_UNIT} active`);
 
-  const list = await run(["systemctl", "--user", "list-timers", TIMER_UNIT, "--no-pager"]);
+  const list = await systemctl(["list-timers", TIMER_UNIT, "--no-pager"]);
   if (list.ok) console.log(list.out.trim());
 }
 
 async function uninstallLinux(): Promise<void> {
-  await run(["systemctl", "--user", "disable", "--now", TIMER_UNIT]);
+  await requireUserManager();
+  await systemctl(["disable", "--now", TIMER_UNIT]);
   let removed = false;
   for (const f of [TARGET_SERVICE, TARGET_TIMER]) {
     if (existsSync(f)) {
@@ -196,13 +230,13 @@ async function uninstallLinux(): Promise<void> {
     }
   }
   if (!removed) console.log(`[InstallWorkSweep] no unit files found — nothing to do`);
-  await run(["systemctl", "--user", "daemon-reload"]);
+  await systemctl(["daemon-reload"]);
 }
 
 async function statusLinux(): Promise<void> {
-  const r = await run(["systemctl", "--user", "status", TIMER_UNIT, "--no-pager"]);
+  const r = await systemctl(["status", TIMER_UNIT, "--no-pager"]);
   console.log(r.out || r.err);
-  const list = await run(["systemctl", "--user", "list-timers", TIMER_UNIT, "--no-pager"]);
+  const list = await systemctl(["list-timers", TIMER_UNIT, "--no-pager"]);
   if (list.ok) console.log(list.out.trim());
   if (!r.ok) process.exit(1);
 }

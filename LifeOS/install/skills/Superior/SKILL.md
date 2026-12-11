@@ -1,6 +1,6 @@
 ---
 name: Superior
-version: 1.0.2
+version: 1.0.0.6
 evals:
   manual:
     reason: "whether the superior approach beats the one already planned is a judgment about the specific task"
@@ -15,6 +15,8 @@ description: "Thinking skill for big problems that swaps the solver: reads the s
 Every approach we take is shaped by the mind taking it: what it happens to know, what it has seen done before, what it assumes is expensive or impossible, how much effort it expects to spend. Superior holds the task fixed and replaces that mind. It asks how an intelligence far beyond ours would do this exact task — one that knows everything relevant including the current frontier, carries no habits or inherited conventions, invents no constraints, reasons cleanly from first principles, and cares only about the real goal behind the request. Then it measures the distance between that approach and the one we were about to take, and closes as much of it as reality allows.
 
 Superior is built for big problems: how a whole system is implemented, an architecture, a strategy, a multi-part build. On a one-function question the superior mind and ours give the same answer, so the pass earns nothing. The value appears at scale, where habits and invented limits compound across many decisions.
+
+The question itself is standing doctrine (Constitution § The One Loop, 2026-11-29): every design, plan and line of thinking asks it, briefly. This skill is the deep version, for bigger work or when the principal calls it.
 
 FirstPrinciples changes what we believe about the problem. Superior changes who is solving it. They pair well: Superior often surfaces a constraint we invented, and FirstPrinciples is the tool for proving it was invented.
 
@@ -54,9 +56,9 @@ User customizations, when present, live at `<configRoot>/LIFEOS/USER/CUSTOMIZATI
 
 ## Gotchas
 
-- **Scope is inferred, never defaulted (principal, 2026-10-09).** There are two failures. Run on the literal file or function named, and the superior approach matches ours with an empty gap table. Jump to "the whole system" by default, and the pass maps something nobody asked about. The first version of this rule made the second mistake. Reason from the ask to the level where the real goal lives, and say why in the scope line.
+- **Scope is inferred, never defaulted.** There are two failures. Run on the literal file or function named, and the superior approach matches ours with an empty gap table. Jump to "the whole system" by default, and the pass maps something nobody asked about. Reason from the ask to the level where the real goal lives, and say why in the scope line.
 - **Anchoring is the main failure (design-time, 2026-10-07).** Run inline after a plan already exists, the "superior" answer comes back as that plan with adjectives. Full mode exists for this: the agent sees the goal and the real constraints, never our draft.
-- **Full mode audits the facts in the brief, not just the plan (2026-10-07, first real run).** Asked how to reach a target figure, the blind agent first checked the baseline it was handed and found it overstated, because the tool reporting it had been built that same day. Hand it the sources behind every figure, not only the figures, so it can do that.
+- **Full mode audits the facts in the brief and the plan.** Give the independent reviewer the source behind each figure so it can verify the baseline before judging the proposed target.
 
 ## Examples
 

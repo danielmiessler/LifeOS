@@ -1,11 +1,11 @@
 /**
- * @version 1.3.0
+ * @version 1.0.3.5
  * egress-shapes.ts — the secret-VALUE shapes and sensitive-path rules, alone.
  *
- * PURE: no imports, no I/O. Extracted from egress-class-core.ts on 2026-09-05 so
- * the LifeOSHooks function-hook plugin can carry a byte-identical copy (a hooks
- * module cannot import anything outside its own folder — not even a symlink).
- * egress-class-core re-exports from here; the plugin's copy is held equal to
+ * PURE: no imports, no I/O. Extracted from egress-class-core.ts on 2026-09-05 (that file and
+ * the EgressClassGuard hook were deleted 2026-10-24) so the LifeOSHooks function-hook plugin
+ * can carry a byte-identical copy (a hooks module cannot import anything outside its own
+ * folder — not even a symlink). The plugin's copy is held equal to
  * this file by skills/LifeOSHooks/tests/parity.test.ts. Edit HERE, then run
  * `bun skills/LifeOSHooks/scripts/SyncCores.ts`.
  */
@@ -28,7 +28,7 @@ export const SECRET_VALUE_SHAPES: readonly RegExp[] = [
   /\bxox[baprs]-[A-Za-z0-9-]{10,}/,       // Slack
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,   // PEM private keys
   /\bAIza[0-9A-Za-z_-]{30,}/,             // Google API key
-  /Bearer\s+[A-Za-z0-9._-]{24,}/,         // bearer tokens
+  /Bearer\s+[A-Za-z0-9._~+\/=-]{24,}/,    // bearer tokens, the whole token68 alphabet (public issue #2861, @tbouquet)
   // Folded in from the redaction-only list on 2026-10-13: each is a live credential, so each refuses as well as redacts.
   /\bgithub_pat_[A-Za-z0-9_]{20,}/,                                 // GitHub fine-grained PAT
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,  // JWT
@@ -53,30 +53,31 @@ export const SECRET_VALUE_SHAPES: readonly RegExp[] = [
  * issue #1615, @JohnnyDisco7).
  * Most-sensitive match wins (RESTRICTED sub-paths beat the LIFEOS/USER CONFIDENTIAL default).
  * Every rule is case-insensitive: macOS volumes are case-insensitive, so lifeos/user/finances/ reads
- * the same file as LIFEOS/USER/FINANCES/, and a case variant must never drop a path to PUBLIC
- * (2026-10-13). */
+ * the same file as LIFEOS/USER/FINANCES/. Both spellings get the same classification. */
 export const PATH_CLASS_RULES: ReadonlyArray<{ re: RegExp; cls: EgressDataClass }> = [
   { re: /(?:^|[\s'"`\/=])\.env\b/i, cls: "RESTRICTED" },
   { re: /(?:LIFEOS|PAI)\/USER\/CONFIG\/CREDENTIALS\//i, cls: "RESTRICTED" },
-  // Customer-work anchor covers the SHIPPED scaffold names, not just this
-  // machine's CUSTOMERS/ dir — on a stock install CUSTOMERS/ never exists, so
-  // the old anchor was dead for every user (public issue #1615, @JohnnyDisco7).
+  // Apply the customer-work classification to the directories in the shipped
+  // scaffold too (public issue #1615, @JohnnyDisco7).
   { re: /(?:LIFEOS|PAI)\/USER\/WORK\/(?:CUSTOMERS|YOUR_COMPANIES|SAMPLE_CUSTOMER|SAMPLE_CONSULTING)\//i, cls: "RESTRICTED" },
-  { re: /skills\/_[a-z0-9]/i, cls: "CONFIDENTIAL" }, // any private (underscore-prefixed) skill dir, any case — generalized off a hardcoded customer prefix. Customer-RESTRICTED data is caught by USER/WORK/CUSTOMERS above + the release deny-list; on the capped GLM route (PUBLIC ceiling) CONFIDENTIAL blocks identically to RESTRICTED.
+  { re: /skills\/_[a-z0-9]/i, cls: "CONFIDENTIAL" }, // Private skill directories use an underscore prefix.
   { re: /(?:LIFEOS|PAI)\/USER\/(?:TELOS\/)?FINANCES\//i, cls: "RESTRICTED" }, // canonical USER/FINANCES since 2026-07-12; TELOS/ form kept as legacy alias — never weaken
   { re: /(?:LIFEOS|PAI)\/USER\/(?:TELOS\/)?HEALTH\//i, cls: "RESTRICTED" }, // health data home (was TELOS/HEALTH); previously only caught by the CONFIDENTIAL default
   { re: /(?:LIFEOS|PAI)\/USER\/CONTACTS\.md/i, cls: "RESTRICTED" },
   { re: /(?:LIFEOS|PAI)\/MEMORY\/KNOWLEDGE\/(?:People|Companies)\//i, cls: "CONFIDENTIAL" },
-  { re: /(?:LIFEOS|PAI)\/MEMORY\/(?:RELATIONSHIP|SECURITY)\//i, cls: "CONFIDENTIAL" },
+  { re: /(?:LIFEOS|PAI)\/MEMORY\/(?:MEMENTO|RELATIONSHIP|SECURITY)\//i, cls: "CONFIDENTIAL" },
   { re: /(?:LIFEOS|PAI)\/USER\//i, cls: "CONFIDENTIAL" }, // privacy-boundary default
   // Relative spellings (2026-10-14): a command run from the LifeOS tree names
   // `USER/FINANCES/x.md` or `../USER/HEALTH/…` with no install prefix. A `USER/` segment, or a leading `./` or
-  // `../`, anchors the relative form; a bare `FINANCES/x` relative to an unknown directory is classified through
-  // pathClassAt with the command's working directory.
-  { re: /(?:^|[\s'"`=(])(?:\.{1,2}\/)*(?:USER\/CONFIG\/CREDENTIALS\/|(?:\.{1,2}\/)+CONFIG\/CREDENTIALS\/)/i, cls: "RESTRICTED" },
-  { re: /(?:^|[\s'"`=(])(?:\.{1,2}\/)*(?:USER\/|(?=\.{1,2}\/))(?:\.{1,2}\/)*(?:TELOS\/)?(?:FINANCES|HEALTH)\//i, cls: "RESTRICTED" },
-  { re: /(?:^|[\s'"`=(])(?:\.{1,2}\/)*(?:USER\/|(?=\.{1,2}\/))(?:\.{1,2}\/)*CONTACTS\.md/i, cls: "RESTRICTED" },
-  { re: /(?:^|[\s'"`=(])(?:\.{1,2}\/)*(?:USER\/|(?=\.{1,2}\/))(?:\.{1,2}\/)*WORK\/(?:CUSTOMERS|YOUR_COMPANIES|SAMPLE_CUSTOMER|SAMPLE_CONSULTING)\//i, cls: "RESTRICTED" },
+  // `../`, anchors the relative form; a bare `FINANCES/x` with no anchor is left unclassified, since no caller
+  // passes a working directory (pathClassAt went with its last caller, 2026-12-03).
+  // One `./`/`../` run per alternative: dots, USER/, dots; or one or more dots and no USER/. The same strings
+  // match as before, when two unbounded runs side by side split a long `../../…` run at every point
+  // (public issue #2858, PR #2859, @tbouquet).
+  { re: /(?:^|[\s'"`=(])(?:(?:\.{1,2}\/)*USER\/CONFIG\/CREDENTIALS\/|(?:\.{1,2}\/)+CONFIG\/CREDENTIALS\/)/i, cls: "RESTRICTED" },
+  { re: /(?:^|[\s'"`=(])(?:(?:\.{1,2}\/)*USER\/(?:\.{1,2}\/)*|(?:\.{1,2}\/)+)(?:TELOS\/)?(?:FINANCES|HEALTH)\//i, cls: "RESTRICTED" },
+  { re: /(?:^|[\s'"`=(])(?:(?:\.{1,2}\/)*USER\/(?:\.{1,2}\/)*|(?:\.{1,2}\/)+)CONTACTS\.md/i, cls: "RESTRICTED" },
+  { re: /(?:^|[\s'"`=(])(?:(?:\.{1,2}\/)*USER\/(?:\.{1,2}\/)*|(?:\.{1,2}\/)+)WORK\/(?:CUSTOMERS|YOUR_COMPANIES|SAMPLE_CUSTOMER|SAMPLE_CONSULTING)\//i, cls: "RESTRICTED" },
 ];
 
 /** Redaction-only shapes: none. Until 2026-10-13 this held credential families that were scrubbed
@@ -97,8 +98,7 @@ export const SECRET_ASSIGNMENT = /(\b[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|P
 
 /** A bare key with no vendor prefix: 32+ letters and digits mixing upper case, lower case and digits.
  * Capture redaction only — kept out of REDACTION_EXTRA_SHAPES so Proof's output scan and the egress gate
- * do not change. 2026-10-11: a pasted bare API key (32 plain alphanumerics) passed every vendor shape into
- * captured records. Hex hashes lack upper case. */
+ * do not change. Match generic credential shapes as well as vendor-specific prefixes. */
 export const BARE_TOKEN = /\b(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{32,}\b/g;
 
 const REDACTION_MARK = "[REDACTED]";
@@ -123,8 +123,11 @@ export function redactSecretValues(text: string): string {
  * must be opaque: 16+ characters mixing letters and digits, not a path, a variable reference, or a reviewed
  * placeholder (`your_api_key_here`, `xxxx…`, `example…`, `changeme`, `<…>`, `[REDACTED]`).
  */
+// A label starts only where its character run starts (leading `-`s skipped, so the label is the one `\b` gave),
+// and it is never empty. `\b` also started at every `-` inside a run, each start scanning to the run's end; an
+// empty label never passes CREDENTIAL_LABEL (public issue #2858, PR #2859, @tbouquet).
 const LABELED_CREDENTIAL =
-  /\b([A-Za-z0-9_-]*)(\\?["'])?\s*[=:]\s*(?:\\?["'])?([A-Za-z0-9._/+~=-]{16,})/g;
+  /(?<![A-Za-z0-9_-])-*\b([A-Za-z0-9_-]+)(\\?["'])?\s*[=:]\s*(?:\\?["'])?([A-Za-z0-9._/+~=-]{16,})/g;
 const CREDENTIAL_LABEL = /(?:^|[_-])(?:api_?)?(?:key|token|secret|password|passwd|credentials?)$|^(?:key|token|secret|password|passwd|credentials?)(?:[_-]|$)/i;
 const PLACEHOLDER_VALUE = /^(?:x+|\*+|0+|\.+|-+)$|example|placeholder|your[_-]|changeme|redacted|dummy|sample|fake|insert|replace|todo/i;
 export const LABELED_CREDENTIAL_SOURCE = "labeled-credential";
@@ -146,35 +149,6 @@ export function firstSecretShape(text: string): string | null {
   for (const r of SECRET_VALUE_SHAPES) if (r.test(text)) return r.source;
   if (labeledCredential(text)) return LABELED_CREDENTIAL_SOURCE;
   return null;
-}
-
-/**
- * Path classification with relative references resolved against the command's working directory
- *. Pure and lexical: each relative path-shaped token is joined to `cwd` (`.` and `..`
- * folded) and the joined text is classified beside the original. The caller canonicalizes `cwd` (realpath)
- * before passing it; this module stays I/O-free for the plugin copy.
- */
-export function pathClassAt(text: string, cwd: string | undefined): { cls: EgressDataClass; source: string } | null {
-  if (!cwd || !cwd.startsWith("/")) return worstPathClass(text);
-  const joined: string[] = [];
-  const rels: string[] = [];
-  for (const m of text.matchAll(/(?:^|[\s'"`=(<>|;&])((?:\.{1,2}\/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\/[^\s'"`;&|<>()]*)/g)) rels.push(m[1]!);
-  // A bare name with no slash names a file in the working directory: `cat CONTACTS.md` run in USER, `cat x.md`
-  // run in USER/FINANCES. So does a bare glob, and `.` or `..` names the directory itself. The joined form only
-  // classifies when the directory is sensitive, so elsewhere these words stay unclassified.
-  for (const m of text.matchAll(/(?:^|[\s'"`=(<>|;&])([A-Za-z0-9_*?][A-Za-z0-9_.*?-]*\.[A-Za-z0-9_*?]{1,16}|\*|\.{1,2})(?=$|[\s'"`;&|<>()])/g)) {
-    const word = m[1]!;
-    rels.push(word === "*" || word === "." || word === ".." ? `${word}/` : word);
-  }
-  for (const rel of rels) {
-    const parts = cwd.split("/").filter(Boolean);
-    for (const seg of rel.split("/")) {
-      if (seg === "" || seg === ".") continue;
-      if (seg === "..") parts.pop(); else parts.push(seg);
-    }
-    joined.push("/" + parts.join("/") + (rel.endsWith("/") ? "/" : ""));
-  }
-  return worstPathClass(joined.length ? `${text}\n${joined.join("\n")}` : text);
 }
 
 /** The most sensitive path rule `text` references, or null. RESTRICTED beats CONFIDENTIAL. */

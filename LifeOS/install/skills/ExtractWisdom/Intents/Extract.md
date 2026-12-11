@@ -34,7 +34,7 @@ Dynamic, content-adaptive wisdom extracted from one content source: sections nam
 | Source | Method |
 |--------|--------|
 | YouTube URL | `fabric -y "URL"` to get the transcript; when `fabric -y` returns no transcript, `bun LIFEOS/TOOLS/GeminiWatch.ts "URL" --out <file>` has Gemini watch the video from its URL and return a near-verbatim transcript; a 429 is a rate limit to wait out, not a path to retry |
-| Article URL | Pull the raw HTML with `curl` (or `fetch`) and extract the body text in a `.ts` file or `bun -e`, skipping nav and footer chrome; when a plain fetch cannot render the page, BrightData may fetch it within that site's terms, and a site that refuses automated access is reported, not worked around |
+| Article URL | Pull the raw HTML with `curl` (or `fetch`) and extract the body text in a `.ts` file or `bun -e`, skipping nav and footer chrome; when a plain fetch cannot render the page, the fetch ladder in `skills/Research/Sources.md` § Fetching pages (Interceptor, then `treg.web.extract`) may read it within that site's terms, and a site that refuses automated access is reported, not worked around (`skills/Research/Rules.md` § Never) |
 | File path | Read the file directly |
 | Pasted text | Use directly |
 

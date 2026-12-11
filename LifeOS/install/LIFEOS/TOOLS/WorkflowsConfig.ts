@@ -13,7 +13,7 @@
  *
  * Read-only: nothing here writes state.
  *
- * @version 1.0.2
+ * @version 1.0.0.2
  */
 
 import { existsSync } from "node:fs";

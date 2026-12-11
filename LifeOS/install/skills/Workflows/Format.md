@@ -23,6 +23,8 @@ Working reference for writing a `<name>.workflow.yaml` definition. The authorita
 | `steps` | Map of step id to step. Required, at least one. |
 | `result` | Mapping built from `$ref`s: what the run returns. |
 | `output` | JSON Schema for `result`. Needed when another workflow links to this one with an `after` trigger. |
+| `enabled` | `false` pauses the whole workflow. Absent means enabled. Set it with `workflow pause` / `resume`, not by hand. |
+| `paused` | `{since, until}`, only while `enabled` is `false`: when the pause began (ISO with offset) and what ends it (a condition, a YYYY-MM-DD day or ISO time, or `by design: ...`). `workflow pause <name> --until "..."` writes it and `resume` removes it; open loops name every paused workflow waiting on something in each session. |
 
 ## Step kinds
 

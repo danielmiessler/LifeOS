@@ -8,6 +8,9 @@
  *   bun IsaCheck.ts acceptance <isa> [--since YYYY-MM-DD] [--json]
  *                                                the newest recorded acceptance verdict is pass or waived
  *   bun IsaCheck.ts conform <isa> [--json]       does the ISA meet the current template, and what is missing
+ *   bun IsaCheck.ts change <isa> --base <rev> [--head <rev>] [--json]
+ *                                                does the ISA's change over a commit range carry the change record
+ *                                                (ISASystem.md § The change record); head is the working tree when absent
  *   bun IsaCheck.ts stamp <isa> --verdict <word> --before <n> --after <m> [--json]
  *                                                Checkup's stamp: writes frontmatter `checkup:`, and
  *                                                `isa_format: <template>` only when conform is clean
@@ -23,15 +26,17 @@
  * Exit codes: 0 clean, 1 findings, 2 bad input. `conform`: 0 latest, 1 not.
  * `stamp`: 0 when the checkup was written.
  */
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { BARE_WORD_TOOL, coverageOf, parseTestStrategy, UNFAILABLE_BUN_E, type Probe } from "../../../LIFEOS/TOOLS/lib/IsaTestStrategy";
-import { claimText, isaBody, parseIsaClaimsText, stripBulletPrefix } from "../../../LIFEOS/TOOLS/lib/IsaClaims";
+import { claimText, compoundReason, isaBody, parseIsaClaimsText, stripBulletPrefix } from "../../../LIFEOS/TOOLS/lib/IsaClaims";
 import { CHECKUP_RE, conform, ISA_TEMPLATE_VERSION, type ConformResult } from "../../../LIFEOS/TOOLS/lib/IsaTemplate";
+import { changeRecord, errataHolds, recordGaps, type ChangeRecord } from "../../../LIFEOS/TOOLS/lib/IsaChangeRecord";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant";
 import { gateReport } from "../../../LIFEOS/TOOLS/ISAGate";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
 
 /** ISAGate's hard verdict on two versions of one ISA, compared in a scratch dir (gateReport reads a path). */
 export function gateUnchanged(before: string, after: string): boolean {
@@ -66,30 +71,15 @@ export function criteriaOf(isaText: string): Criterion[] {
   const out: Criterion[] = [];
   for (const c of parseIsaClaimsText(isaText).claims) {
     const line = lines[c.line - 1] ?? "";
-    if (/^\s*(?:[-*+]|\d+[.)])\s+\[-\]/.test(line) || /\[DROPPED\b/i.test(line)) continue;
+    // A tombstone is the ISAFormat shape `ID: [DROPPED — see Decisions]` (IsaClaims flags it); a criterion that only
+    // mentions the word stays live (ISC-121).
+    if (/^\s*(?:[-*+]|\d+[.)])\s+\[-\]/.test(line) || c.dropped) continue;
     const parsed = c.source === "table"
       ? line.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map((cell) => claimText(cell.trim())).find(Boolean)
       : claimText(stripBulletPrefix(line));
     out.push({ id: c.id, text: (parsed?.body ?? stripBulletPrefix(line)).trim() });
   }
   return out;
-}
-
-/**
- * Wording that joins two assertions. Code spans are removed first: `a && b`
- * inside backticks is an identifier or command, not the criterion's grammar.
- * Enumerations inside parentheses ("(ISC / fog / oos)") are one set, not two criteria.
- */
-const JOINERS: { re: RegExp; why: string }[] = [
-  { re: /\s(and|as well as|plus)\s/i, why: "joins two things with 'and'" },
-  { re: /;\s*\S/, why: "two clauses split by a semicolon" },
-  { re: /,\s*(then|also)\s/i, why: "chains a second step" },
-];
-
-export function compoundReason(text: string): string | null {
-  const prose = text.replace(/`[^`]*`/g, "X").replace(/\([^)]*\)/g, "X").replace(/^Anti:\s*/i, "");
-  for (const j of JOINERS) if (j.re.test(prose)) return j.why;
-  return null;
 }
 
 // A check command: something that exits non-zero when the criterion is false.
@@ -104,9 +94,25 @@ export function compoundProbe(p: Probe): boolean {
 
 export interface BarFinding {
   isc: string;
-  kind: "compound-criterion" | "compound-probe" | "no-row" | "vacuous-probe";
+  kind: "compound-criterion" | "compound-probe" | "no-row" | "vacuous-probe" | "banned-driver";
   why: string;
 }
+
+/** A row that runs Playwright or Puppeteer: an import of it, or the CLI. A row that only greps for the word (proving it absent) is not one. */
+const DRIVER_PKG = String.raw`(?:@playwright\/test|playwright(?:-core)?|puppeteer(?:-core)?)`;
+const DRIVER_IMPORT = new RegExp(String.raw`(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\(\s*)["'\`]${DRIVER_PKG}(?:\/[^"'\`]*)?["'\`]|\bfrom\s+playwright[\w.]*\s+import\b|\bimport\s+playwright\b`);
+const DRIVER_CLI = new RegExp(String.raw`^(?:\.\/node_modules\/\.bin\/)?(?:(?:npx|bunx|bun\s+x|bun\s+run|bun|pnpm(?:\s+(?:exec|dlx))?|yarn(?:\s+dlx)?|npm\s+exec)\s+(?:-{1,2}[\w-]+\s+)*)?${DRIVER_PKG}\b`);
+const SEARCH_PROGRAM = /^(?:rg|grep|egrep|fgrep|ag|git\s+grep)\b/;
+/** A row that runs Playwright or Puppeteer: an import of it, or its CLI, in any shell segment. A segment that only searches for the name (proving it absent) is not one. */
+export const BANNED_DRIVER = {
+  test(cmd: string): boolean {
+    return cmd.split(/;|&&|\|\||\|/).some((segment) => {
+      const s = segment.trim().replace(/^[!(]\s*|^\$\(\s*/g, "").trim();
+      if (SEARCH_PROGRAM.test(s)) return false;
+      return DRIVER_CLI.test(s) || DRIVER_IMPORT.test(s);
+    });
+  },
+};
 
 export function bar(isaPath: string): BarFinding[] {
   const text = readFileSync(isaPath, "utf8");
@@ -119,6 +125,7 @@ export function bar(isaPath: string): BarFinding[] {
     if (compoundProbe(p)) findings.push({ isc: p.isc, kind: "compound-probe", why: "one row runs two checks" });
     // A one-word tool cell runs as `bash -c <word>` and checks nothing; Bunker refuses to count it as a pass.
     if ((BARE_WORD_TOOL(p.tool, p.type) && !/^(true|false)$/.test(p.tool.trim())) || UNFAILABLE_BUN_E(p.tool)) findings.push({ isc: p.isc, kind: "vacuous-probe", why: `tool cell "${p.tool.trim()}" checks nothing; put the real command there` });
+    if (BANNED_DRIVER.test(p.tool)) findings.push({ isc: p.isc, kind: "banned-driver", why: "the row drives Playwright or Puppeteer, which LifeOS bans; drive the page through Interceptor instead: `bun ~/.claude/skills/Interceptor/Tools/Viewport.ts probe <url> --widths devices --expr '<js>'` piped to a check that exits non-zero (the probe itself exits 0 whatever the expression returns)" });
   }
   for (const id of coverageOf(isaPath).unprobed) findings.push({ isc: id, kind: "no-row", why: "no Test Strategy row" });
   return findings;
@@ -133,8 +140,7 @@ const WRITE_SHAPES: RegExp[] = [
   /\bfetch\([^)]*method\s*:\s*['"](POST|PUT|PATCH|DELETE)/i,
 ];
 const SQL_WRITE = /\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+(TABLE|DATABASE)|TRUNCATE|ALTER\s+TABLE)\b/i;
-// SQL is a write only when something runs it. Without a SQL runner, quoted SQL is a search pattern
-// (`rg -q 'DELETE FROM users' src/db.ts`): one app's ISA had 14 such greps flagged on 2026-10-10.
+// Treat quoted SQL as a search pattern unless a SQL runner executes it.
 const SQL_RUNNER = /\b(sqlite3|psql|mysql|d1\s+(?:query|execute)|--sql\b|--command\b|--execute\b|\.exec\(|\.prepare\()/i;
 const unquoted = (cmd: string) => cmd.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, " ");
 const sqlWrite = (cmd: string) => SQL_WRITE.test(SQL_RUNNER.test(cmd) ? cmd : unquoted(cmd));
@@ -145,8 +151,16 @@ const LOCAL_HOST = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|.*\.local|.*\.te
 // With no URL in the command, only loopback tokens and dotted host names carrying staging/preview count.
 const LOCAL_NO_URL = /(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\.local\b|\.test\b|[\w-]*\b(?:staging|preview)\b[\w-]*\.[a-z]{2,})/i;
 
+// A Cloudflare preview URL or a hidden version reached by the override header runs on the Worker's
+// production bindings, so apply production policy to them (Airlock ISA ISC-25).
+const CF_PRODUCTION_HOST = /\.(?:workers|pages)\.dev$/i;
+const CF_PRODUCTION_NO_URL = /[\w.-]+\.(?:workers|pages)\.dev\b|Cloudflare-Workers-Version-Overrides/i;
+
 function urlIsLocal(u: string): boolean {
-  try { return LOCAL_HOST.test(new URL(u).hostname); } catch { return false; }
+  try {
+    const host = new URL(u).hostname;
+    return !CF_PRODUCTION_HOST.test(host) && LOCAL_HOST.test(host);
+  } catch { return false; }
 }
 
 /**
@@ -160,8 +174,8 @@ export function writesToProduction(p: Probe): boolean {
   const cmd = p.tool;
   if (!WRITE_SHAPES.some((re) => re.test(cmd)) && !sqlWrite(cmd)) return false;
   const urls = cmd.match(/https?:\/\/[^\s'"`)]+/g) ?? [];
-  if (/--remote\b/.test(cmd)) return true;
-  if (!urls.length) return !LOCAL_NO_URL.test(cmd);
+  if (/--remote\b/.test(cmd) || /Cloudflare-Workers-Version-Overrides/i.test(cmd)) return true;
+  if (!urls.length) return CF_PRODUCTION_NO_URL.test(cmd) || !LOCAL_NO_URL.test(cmd);
   return urls.some((u) => !urlIsLocal(u));
 }
 
@@ -205,13 +219,39 @@ export function acceptanceLines(isaText: string): AcceptanceLine[] {
  * on the newest date a pass after a same-day fail (the usual fix round) counts. Undated lines and
  * verdicts such as pending or "not run" never pass. Read-only.
  */
-export function acceptance(isaText: string, since?: string): AcceptanceResult {
+// A capture cited on an acceptance line: an image, video or PDF path. Matched loosely, so a glob or an ellipsis inside a path still counts.
+const CAPTURE = /(?:^|[\s`(\[,"'<*=:])((?:~|\.{1,2})?\/?[^\s`()\[\]"'<>*=:]+?\.(?:png|jpe?g|webp|gif|mp4|webm|mov|pdf))(?=$|[\s`)\],.;:"'*>])/gi;
+const URL_LIKE = /\b[a-z][a-z0-9+.-]*:\/\/\S+|\bdata:\S+/gi;
+const TEMP_DIR = /^(?:\/private)?\/(?:tmp|var\/folders)\//;
+
+/**
+ * The captures a passing acceptance line cites that will not outlive the session: under a temp or
+ * scratchpad directory, or already gone. Keep captures in the ISA's Harness evidence folder.
+ */
+export function captureProblems(lineText: string, isaDir: string): string[] {
+  const out: string[] = [];
+  for (const m of lineText.replace(URL_LIKE, " ").matchAll(CAPTURE)) {
+    const raw = m[1]!;
+    const abs = raw.startsWith("~") ? resolve(homedir(), raw.slice(1).replace(/^\//, "")) : resolve(isaDir, raw);
+    let real = abs;
+    try { real = realpathSync(abs); } catch { /* missing: reported below */ }
+    if (TEMP_DIR.test(abs) || TEMP_DIR.test(real)) out.push(`${raw} is under a temp directory`);
+    else if (/[{*…]/.test(raw) || !existsSync(abs)) out.push(`${raw} does not exist`);
+  }
+  return out;
+}
+
+export function acceptance(isaText: string, since?: string, isaDir?: string): AcceptanceResult {
   const dated = acceptanceLines(isaText).filter((l) => l.date);
   if (!dated.length) return { ok: false, why: "no dated acceptance line in the ISA", newest: [] };
   const top = dated.map((l) => l.date as string).sort().at(-1) as string;
   const newest = dated.filter((l) => l.date === top);
   if (since && top < since) return { ok: false, why: `newest acceptance is ${top}, before ${since}`, newest };
   const pass = newest.some((l) => PASSING.has(l.verdict));
+  if (pass && isaDir) {
+    const problems = newest.filter((l) => l.verdict === "pass" || l.verdict === "passed").flatMap((l) => captureProblems(l.text, isaDir));
+    if (problems.length) return { ok: false, why: `${top} pass, but its captures will not last: ${problems.slice(0, 3).join("; ")}${problems.length > 3 ? ` and ${problems.length - 3} more` : ""}; save them in the Harness evidence folder`, newest };
+  }
   return { ok: pass, why: pass ? `${top} pass` : `${top} ${newest.map((l) => l.verdict).join(", ")}`, newest };
 }
 
@@ -290,7 +330,28 @@ export function stampIsa(isaPath: string, opts: StampOptions): StampResult {
   return { ok: true, checkup: value, wroteFormat: result.latest, removedStatusLines: removed, conform: result };
 }
 
-const USAGE = "usage: IsaCheck.ts bar <isa> [--json] | write-probes <isa> [--json] | acceptance <isa> [--since YYYY-MM-DD] [--json] | conform <isa> [--json] | stamp <isa> --verdict <word> --before <n> --after <m> [--json]";
+const USAGE = "usage: IsaCheck.ts bar <isa> [--json] | write-probes <isa> [--json] | acceptance <isa> [--since YYYY-MM-DD] [--json] | conform <isa> [--json] | change <isa> --base <rev> [--head <rev>] [--json] | stamp <isa> --verdict <word> --before <n> --after <m> [--json]";
+
+/**
+ * The change record of an ISA over a commit range, read by the finish gate's own reader (IsaCodeSyncGate rule 3), so
+ * a past change can be replayed: `before` is the ISA at `base`, `now` the ISA at `head` or on disk. It assumes
+ * the range changed code the ISA governs, which is the only time the gate asks. Null when git has no such version.
+ */
+export function changeOver(isaPath: string, base: string, head?: string): { record: ChangeRecord; gaps: string[]; pushed: boolean | null } | null {
+  const abs = realpathSync(isaPath);
+  const git = (args: string[]) => { const p = Bun.spawnSync(["git", "-C", dirname(abs), ...args], { stdout: "pipe", stderr: "pipe" }); return p.exitCode === 0 ? p.stdout.toString() : null; };
+  const top = git(["rev-parse", "--show-toplevel"])?.trim();
+  if (!top) return null;
+  const rel = abs.slice(realpathSync(top).length + 1);
+  const before = git(["show", `${base}:${rel}`]);
+  const now = head ? git(["show", `${head}:${rel}`]) : readFileSync(abs, "utf8");
+  if (before === null || now === null) return null;
+  const record = changeRecord(before, now);
+  // Finished means pushed (ISASystem.md § The change record): a head some remote branch holds. Null: no remote, or the working tree.
+  const remotes = head && git(["remote"])?.trim() ? git(["branch", "-r", "--contains", head]) : null;
+  const pushed = remotes === null ? null : remotes.trim().length > 0;
+  return { record, gaps: recordGaps(record, { errataHolds: (id) => errataHolds(id) }), pushed };
+}
 
 function printConform(r: ConformResult): void {
   console.log(`Latest template (${r.template}): ${r.latest ? "yes" : "no"}`);
@@ -299,6 +360,27 @@ function printConform(r: ConformResult): void {
 
 function main(argv: string[]): number {
   const json = argv.includes("--json");
+  if (argv[0] === "change") {
+    let isa = "", base = "", head = "";
+    for (let i = 1; i < argv.length; i++) {
+      const a = argv[i]!;
+      if (a === "--json") continue;
+      if (a === "--base") base = argv[++i] ?? "";
+      else if (a === "--head") head = argv[++i] ?? "";
+      else if (a.startsWith("--") || isa) { console.error(USAGE); return 2; }
+      else isa = a;
+    }
+    if (!isa || !base || !existsSync(isa)) { console.error(USAGE); return 2; }
+    const r = changeOver(isa, base, head || undefined);
+    if (!r) { console.error(`IsaCheck change: git has no ${isa} at ${base}${head ? ` or ${head}` : ""}`); return 2; }
+    if (json) console.log(JSON.stringify(r, null, 2));
+    else {
+      if (r.gaps.length === 0) console.log("change record: whole");
+      else for (const g of r.gaps) console.log(`change record: ${g}`);
+      console.log(`pushed: ${r.pushed === null ? "cannot say (no remote, or the working tree)" : r.pushed ? "yes" : "no"}`);
+    }
+    return r.gaps.length ? 1 : 0;
+  }
   if (argv[0] === "conform" || argv[0] === "stamp") {
     const sub = argv[0];
     const flags = new Map<string, string>();
@@ -337,7 +419,7 @@ function main(argv: string[]): number {
     return 2;
   }
   if (sub === "acceptance") {
-    const r = acceptance(readFileSync(isa, "utf8"), since);
+    const r = acceptance(readFileSync(isa, "utf8"), since, dirname(resolve(isa)));
     if (json) console.log(JSON.stringify(r, null, 2));
     else {
       console.log(r.ok ? `acceptance: ${r.why}` : `acceptance: not passed (${r.why})`);

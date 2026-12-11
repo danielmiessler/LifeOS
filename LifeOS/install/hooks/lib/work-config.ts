@@ -1,5 +1,5 @@
 /**
- * @version 1.4.19
+ * @version 1.0.4.23
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -11,24 +11,21 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 /**
  * work-config.ts — Single-source loader for the Work System repo binding.
  *
- * Repo identity comes from `LIFEOS/USER/WORK/work_repo.json` (privacy-attested
- * and periodically re-verified with gh by this loader).
+ * Repo identity comes from `LIFEOS/USER/WORK/work_repo.json`. Every enabled
+ * result requires a successful live GH privacy check.
  * Kanban columns + poll interval come from `LIFEOS/USER/WORK/config.yaml`
  * (UX defaults, not privacy-sensitive).
  *
  * Privacy contract:
  *   - work_repo.json missing                          → disabled, reason="missing"
- *   - no loader_verified attestation                  → loader must verify with gh
- *   - verified_at older than half-TTL (12h default)   → loader attempts gh re-verify
- *       - on success: writes back fresh verified_at, continues enabled
- *       - on failure with cache < full-TTL: continues enabled with reason note (grace)
- *       - on failure with cache >= full-TTL: disabled, reason="stale_unverified"
+ *   - live private result  → record the attestation and enable work routing
+ *   - live non-private result → record the revocation and disable work routing
+ *   - failed live check → disabled, reason="stale_unverified"
  *
- * The loader NEVER trusts a manually-edited verified_private. Only a separate
- * state record written after this loader's successful gh check permits cached use.
+ * Persisted verification is diagnostic history. It cannot authorize routing.
  *
  * Consumers:
- *   - the maintainer-side session-sync hook (not shipped) — SessionEnd capture
+ *   - an installer-provided SessionEnd hook for session capture
  *   - hooks/ReminderRouter.hook.ts — retired 2026-09-21; formerly handled UserPromptSubmit reminder/research routing
  *   - LIFEOS/PULSE/modules/work.ts    — kanban renderer
  *
@@ -39,6 +36,13 @@ import { join } from "path";
 import { atomicWriteText } from "../../LIFEOS/PULSE/lib/atomic-write";
 import { homedir } from "node:os";
 import { getLifeosDir } from "./paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { foldAccents } from "../../LIFEOS/TOOLS/lib/FoldText";
+
+// One key fold for PROJECT_PROPERTY, used at lookup and at store, so an accented map key
+// matches its project (public issue #2874, @drpaulobernardy; follow-up to #2261).
+export function projectKey(s: string): string {
+  return foldAccents(s).replace(/\s+/g, "");
+}
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -55,7 +59,7 @@ export const REPO_JSON_PATH = join(LIFEOS_DIR, "USER", "WORK", "work_repo.json")
 const VERIFICATION_STATE_PATH = join(LIFEOS_DIR, "MEMORY", "STATE", "work-repo-verification.json");
 const COLUMNS_YAML_PATH = join(LIFEOS_DIR, "USER", "WORK", "config.yaml");
 
-// Slimmed kanban — the maintainer asked for 5 lanes that map to how work actually moves.
+// Default lanes represent the stages and holds of a work item.
 const DEFAULT_COLUMNS = ["Queued", "Blocked", "In-Progress", "In-Review", "Complete"];
 const DEFAULT_POLL_SECONDS = 60;
 const REPO_REGEX = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
@@ -106,6 +110,7 @@ interface RepoJson {
 interface VerificationState {
   repo: string;
   verified_at: string;
+  visibility?: string;
 }
 
 export function loadWorkConfig(): WorkConfig {
@@ -118,8 +123,7 @@ export function loadWorkConfig(): WorkConfig {
   const projectProperty = (project: string | undefined): string => {
     if (!project) return "Property:internal";
     // Fold accents so "Educação" finds an ASCII map key (public issue #2261, @drpaulobernardy).
-    const key = project.normalize("NFD").replace(/\p{M}+/gu, "").toLowerCase().replace(/\s+/g, "");
-    return projectMap[key] ?? "Property:internal";
+    return projectMap[projectKey(project)] ?? "Property:internal";
   };
   const agentLabel = loadAgentLabel();
 
@@ -156,7 +160,8 @@ export function loadWorkConfig(): WorkConfig {
   }
   const verificationState = readVerificationState();
   const loaderVerified = verificationState?.repo === parsed.repo;
-  if (loaderVerified && parsed.privacy?.verified_private !== true) {
+  const hadPrivateAttestation = loaderVerified && (verificationState?.visibility === undefined || verificationState.visibility === "PRIVATE");
+  if (loaderVerified && (parsed.privacy?.verified_private === false || (hadPrivateAttestation && parsed.privacy?.verified_private !== true))) {
     return disabled(
       "not_private",
       `verified_private=false (last visibility: ${parsed.privacy?.visibility ?? "unknown"})`,
@@ -164,64 +169,34 @@ export function loadWorkConfig(): WorkConfig {
   }
 
   const ttlHours = Number.isFinite(parsed.privacy?.ttl_hours) ? parsed.privacy!.ttl_hours! : 24;
-  const halfTtlMs = (ttlHours / 2) * 3600 * 1000;
-  const fullTtlMs = ttlHours * 3600 * 1000;
   const verifiedAt = Date.parse(verificationState?.verified_at || "");
-  // Timestamps and booleans in work_repo.json are user input. Without separate
-  // state from a prior successful gh check, force first-load verification.
-  const ageMs = loaderVerified && Number.isFinite(verifiedAt) ? Date.now() - verifiedAt : Infinity;
+  const ageMs = hadPrivateAttestation && Number.isFinite(verifiedAt) ? Date.now() - verifiedAt : Infinity;
   const ageHours = Math.round((ageMs / 3600000) * 10) / 10;
 
-  let revalidatedThisLoad = false;
-
-  if (ageMs >= halfTtlMs) {
-    const result = revalidatePrivate(parsed.repo);
-    if (result.ok && result.isPrivate) {
-      // Write back fresh attestation. Best-effort; swallow write failures.
-      try {
-        const updated: RepoJson = {
-          ...parsed,
-          privacy: {
-            ...parsed.privacy,
-            verified_private: true,
-            verified_at: new Date().toISOString(),
-            visibility: result.visibility ?? "PRIVATE",
-            ttl_hours: ttlHours,
-            verification_command: parsed.privacy?.verification_command ??
-              `gh repo view ${parsed.repo} --json visibility,isPrivate`,
-          },
-        };
-        // The successful gh result is authoritative for this invocation even
-        // if either best-effort cache write fails.
-        parsed = updated;
-        // Atomic — a truncated repo.json disables work routing (public PR #1643, @elhoim)
-        // 0600 at create time — a chmod after rename leaves a 0644 window on
-        // every write and drops the prior mode (Astra review, 2026-07-29).
-        atomicWriteText(REPO_JSON_PATH, JSON.stringify(updated, null, 2) + "\n", 0o600);
-        atomicWriteText(VERIFICATION_STATE_PATH, JSON.stringify({
-          repo: parsed.repo,
-          verified_at: updated.privacy!.verified_at,
-        }, null, 2) + "\n", 0o600);
-        revalidatedThisLoad = true;
-      } catch {
-        // ok — re-verification still succeeded in-memory for this load
-        revalidatedThisLoad = true;
-      }
-    } else if (result.ok && !result.isPrivate) {
-      // Repo flipped to public — fail closed regardless of TTL.
-      return disabled(
-        "not_private",
-        `gh re-verify shows visibility=${result.visibility} — repo is no longer private`,
-      );
-    } else if (ageMs >= fullTtlMs) {
-      // Couldn't re-verify and cache exceeded full TTL — fail closed.
-      return disabled(
-        "stale_unverified",
-        `verified_at older than ${ttlHours}h and gh re-verify failed (${result.reason ?? "unknown"})`,
-      );
-    }
-    // else: gh failed but cache fresh; continue with cached state (grace period).
+  const result = revalidatePrivate(parsed.repo);
+  if (result.ok === false) {
+    return disabled("stale_unverified", `gh could not confirm that the repository is private (${result.reason})`);
   }
+  const record = { repo: parsed.repo, verified_at: new Date().toISOString(), visibility: result.visibility };
+  if (!result.isPrivate) {
+    try {
+      atomicWriteText(VERIFICATION_STATE_PATH, JSON.stringify(record, null, 2) + "\n", 0o600);
+    } catch { /* Live verification remains mandatory if history cannot be updated. */ }
+    return disabled("not_private", `gh reports visibility=${result.visibility} — the repository is not private`);
+  }
+
+  parsed.privacy = {
+    ...parsed.privacy,
+    verified_private: true,
+    verified_at: record.verified_at,
+    visibility: "PRIVATE",
+    ttl_hours: ttlHours,
+    verification_command: parsed.privacy?.verification_command ?? `gh repo view ${parsed.repo} --json visibility,isPrivate`,
+  };
+  try {
+    atomicWriteText(REPO_JSON_PATH, JSON.stringify(parsed, null, 2) + "\n", 0o600);
+    atomicWriteText(VERIFICATION_STATE_PATH, JSON.stringify(record, null, 2) + "\n", 0o600);
+  } catch { /* The successful live result still applies to this load. */ }
 
   return {
     enabled: true,
@@ -234,23 +209,20 @@ export function loadWorkConfig(): WorkConfig {
     captureGoals,
     projectProperty,
     privacy: {
-      verified_private: parsed.privacy!.verified_private,
-      verified_at: parsed.privacy!.verified_at ?? "",
-      visibility: parsed.privacy!.visibility ?? "unknown",
+      verified_private: true,
+      verified_at: record.verified_at,
+      visibility: "PRIVATE",
       ageHours,
-      revalidatedThisLoad,
+      revalidatedThisLoad: true,
     },
   };
 }
 
 // ── gh re-verification ──────────────────────────────────────────────────────
 
-interface RevalidateResult {
-  ok: boolean;
-  isPrivate?: boolean;
-  visibility?: string;
-  reason?: string;
-}
+type RevalidateResult =
+  | { ok: true; isPrivate: boolean; visibility: "PRIVATE" | "PUBLIC" | "INTERNAL" }
+  | { ok: false; reason: string };
 
 function readVerificationState(): VerificationState | null {
   try {
@@ -276,11 +248,13 @@ function revalidatePrivate(repo: string): RevalidateResult {
       ? new TextDecoder().decode(proc.stdout)
       : String(proc.stdout ?? "");
     const data = JSON.parse(out);
-    return {
-      ok: true,
-      isPrivate: data.isPrivate === true,
-      visibility: typeof data.visibility === "string" ? data.visibility : "unknown",
-    };
+    if (data?.visibility === "PUBLIC" || data?.visibility === "INTERNAL") {
+      return { ok: true, isPrivate: false, visibility: data.visibility };
+    }
+    if (data?.visibility === "PRIVATE" && data.isPrivate === true) {
+      return { ok: true, isPrivate: true, visibility: "PRIVATE" };
+    }
+    return { ok: false, reason: "missing or inconsistent visibility" };
   } catch (err) {
     return { ok: false, reason: `gh spawn failed: ${String(err)}` };
   }
@@ -368,8 +342,9 @@ function loadProjectPropertyMap(): Record<string, string> {
         if (/^\s*#/.test(line)) continue;
         const indent = line.match(/^(\s*)/)?.[1].length ?? 0;
         if (indent <= baseIndent) { inMap = false; continue; }
-        const m = line.match(/^\s+([A-Za-z0-9_\-]+):\s*(.+?)\s*$/);
-        if (m) out[m[1].toLowerCase()] = unquote(m[2]);
+        // Unicode key, folded like the lookup (public issue #2874, @drpaulobernardy).
+        const m = line.match(/^\s+([\p{L}\p{M}\p{N}_\-]+):\s*(.+?)\s*$/u);
+        if (m) out[projectKey(m[1])] = unquote(m[2]);
       }
     }
   } catch {

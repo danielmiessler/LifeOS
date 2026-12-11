@@ -28,7 +28,7 @@ function pickCenteringLine(telos: Telos): string | null {
   if (aphorisms.length === 0) return null;
   // Deterministic pick: index = sum of dimension IDs mod length. Same TELOS
   // shape ⇒ same pick. No Date.now / Math.random.
-  const sum = telos.dimensions.reduce((acc, d) => acc + d.id.length + Math.round(d.cur), 0);
+  const sum = telos.dimensions.reduce((acc, d) => acc + d.id.length + Math.round(d.cur ?? 0), 0);
   const idx = aphorisms.length === 0 ? 0 : sum % aphorisms.length;
   return aphorisms[idx] ?? null;
 }

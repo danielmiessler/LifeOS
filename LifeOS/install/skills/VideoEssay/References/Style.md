@@ -1,6 +1,6 @@
 # The video essay design system
 
-**Contents:** Faces · Type roles · Colour · Frame and layout · Inserts · Diagrams · Reading camera · Motion · Chapter card · Badge · Thumbnail
+**Contents:** Faces · Type roles · Colour · Frame and layout · Inserts · Diagrams · Reading camera · Motion · Chapter card · Disclaimer card · Badge · Thumbnail
 
 A voice-mode video is the blog post come alive. The reading camera sits on the real post column, and every insert is another page of the same publication: the same sampled paper, the configured faces in fixed roles, no browser chrome and no decoration. The page-to-insert cut changes the ink, never the paper. Essay mode runs the same system on a flat dark ground.
 
@@ -18,6 +18,8 @@ Every face is embedded from the file `Config.json` `fonts` maps its id to. Nothi
 | serifTabBold | body serif with tabular lining figures, bold | Essay Serif Tab | 700 normal |
 | figures | display face for large figures, semibold | Essay Figures | 600 normal |
 | sans | sans, regular | Essay Sans | 400 normal |
+| sansBold | sans, bold | Essay Sans | 700 normal |
+| caption | caption face for sources, attributions and edge labels | Essay Caption | 400 normal |
 | sansTab | sans with tabular figures | Essay Sans Tab | 400 normal |
 | caps | small-caps sans: lowercase source renders as small caps | Essay Small Caps | 400 normal |
 | kicker | condensed all-caps face with tabular figures | Essay Caps Tab | 400 normal |
@@ -27,33 +29,33 @@ Every face is embedded from the file `Config.json` `fonts` maps its id to. Nothi
 | quote | serif for quotations | Essay Quote | 400 normal |
 | mono | monospace for code | Essay Mono | 400 normal |
 
-The caps roles (`caps`, `kicker`, `kickerBold`, `display`, `cite`) expect caps faces: the composition lowercases source for the small-caps face and uppercases it for the all-caps faces (Type roles below). An ordinary face in those roles still renders, with the text in that case. Font files stay wherever you installed them. Setup validates the mapping and copies nothing; no font file is ever written into a git-tracked path.
+The type role sets the case of the source text before drawing it, as listed below. Font files stay wherever you installed them. Setup validates the mapping and copies nothing; no font file is ever written into a git-tracked path.
 
 ## Type roles
 
-Sizes are px at 1080p. Tracking is in em. A role marked lowercase or uppercase sets its source text in that case before the face draws it.
+Sizes are px at 1080p. Tracking is in em.
 
 | Role | Face | Size | Leading | Tracking | Features, case | Used for |
 |---|---|---|---|---|---|---|
-| title | serifBold | 119 | 1.05 | 0 | lnum | title insert, chapter title (a two-line title steps down to 88 before it takes a third line) |
-| subtitle | serifItalic | 56 | 1.25 | 0 | onum | title insert subtitle, secondary |
-| heading | display | 72 | 1.1 | 0 | lowercase | points heading (the post's h2 role) |
-| sentence | serif | 56 | 1.2 | 0 | onum | points, node labels, race lane labels |
-| sentenceBold | serifBold | 56 | 1.2 | 0 | onum | diagram sources and sinks |
-| claim | serif | 64 | 1.2 | 0 | onum | the stat claim |
-| compareText | serif | 64 | 1.2 | 0 | onum | text compare columns |
-| hero | figures | 340 | 0.9 | -0.01 | lnum tnum | the stat figure |
-| figure | figures | 150 | 0.9 | 0 | lnum tnum | compare and race figures |
-| tick | sansTab | 44 | 1 | 0 | tabular | data ticks, denominators, point numerals |
-| kicker | kicker | 40 | 1.1 | 0.1 | uppercase | chapter kicker, compare labels, race ends, capture source |
-| edge | caps | 44 | 1.05 | 0.05 | lowercase | diagram edge labels: the smallest size whose small-cap height (22 px) clears the label floor |
+| title | display | 132 | 1.02 | 0 | title case | title insert, chapter title (a two-line title steps down to 88 before it takes a third line) |
+| subtitle | sans | 54 | 1.25 | 0 | title case | title insert subtitle, secondary |
+| heading | display | 80 | 1.05 | 0 | title case | points heading (the post's h2 role) |
+| sentence | sans | 60 | 1.2 | 0 | title case | points, node labels, race lane labels |
+| sentenceBold | sansBold | 60 | 1.2 | 0 | title case | diagram sources and sinks |
+| claim | sans | 68 | 1.2 | 0 | title case | the stat claim |
+| compareText | sans | 68 | 1.2 | 0 | title case | text compare columns |
+| hero | display | 340 | 0.9 | -0.01 | lnum tnum, title case | the stat figure |
+| figure | display | 150 | 0.9 | 0 | lnum tnum, title case | compare and race figures |
+| tick | mono | 40 | 1 | 0 | uppercase | data ticks, denominators, point numerals |
+| kicker | caps | 40 | 1.1 | 0.12 | uppercase | chapter kicker, compare labels, race ends, capture source |
+| edge | caption | 46 | 1.05 | 0.04 | uppercase | diagram edge labels |
 | quote | quote | 67 | 1.3 | 0 | onum | quote text, measure 1100–1400 |
 | quoteSmall | quote | 56 | 1.3 | 0 | onum | a quote past four lines |
 | quoteGlyph | quote | 119 | 1 | 0 | | the “ glyph, the frame's accent |
-| cite | cite | 48 | 1.1 | 0 | lowercase | quote attribution |
-| source | caps | 44 | 1.05 | 0.05 | lowercase | capture card domain |
+| cite | caption | 46 | 1.1 | 0.04 | uppercase | quote attribution |
+| source | caption | 44 | 1.05 | 0.04 | uppercase | capture card domain |
 | code | mono | 44 | 1.45 | 0 | | code, at most 60 columns |
-| numeral | serifTabBold | 158 | 1 | 0 | lnum | chapter numeral, no leading zero |
+| numeral | display | 158 | 1 | 0 | title case | chapter numeral, no leading zero |
 
 The legibility floors: no insert text under 28 px, no stroke under 2 px. `DesignAudit.ts --check legibility` measures them on rendered frames.
 
@@ -110,11 +112,11 @@ Every type also meets the 55% width-or-height floor. Where the role sizes leave 
 - **title.** Title and subtitle, centred, no accent, no rule.
 - **race.** Labels right-aligned in x 116 to 516, 2 px tracks from x 556 to 1560, a lane every 120 px, at most 5 lanes. A 16 px dot travels each named lane in turn; gates are 2 by 32 ink ticks set across 0.92 of the track.
 - **code.** Paper-ground block, 4 px radius, 48 px padding, no border or window furniture. Lines past 60 columns wrap under themselves.
-- **capture card.** The capture flat at 1280 wide (76% of the grid) and at most 778 tall, a 2 px border, radius 4: the rule colour on paper, the muted ink on dark, where the rule would not show. The card's ground is the capture's own paper. At rest its text starts and ends on a paragraph boundary: the lines and pictures are read off the capture at build and grouped into paragraphs, a top edge that would cut a paragraph moves just above it (or, for a picture or a paragraph taller than the card, just below it), and the card is shortened to end just below the last paragraph it shows whole, padded by half the gap to the next (at most two x-heights). An edge fades over 48 px only when a single paragraph is taller than the card, and while the view moves both edges are 48 px fades. Its sides fade over the 32 px margin the text column is kept inside, so only what runs past the column (a wide nav row) meets a side. A page shown whole is shown at reading size: its body x-height 22 px, unless its text column would then run past the 32 px margins, in which case the column fits the card across (column, top and x-height are read off the capture's pixels at build). A zoom starts on the whole page and pushes once, over 900 ms, into its region, ending on the region and the text column together at the same reading size, never past 2.5 times the overview. The credit (kicker plus domain, tracked +6% and +5%, in secondary) sits flush with the card's left edge, 16 px under it.
+- **capture card.** The capture flat at 1280 wide (76% of the grid) and at most 778 tall, a 2 px border, radius 4: the rule colour on paper, the muted ink on dark, where the rule would not show. The card's ground is the capture's own paper. At rest its text starts and ends on a paragraph boundary: the lines and pictures are read off the capture at build and grouped into paragraphs, a top edge that would cut a paragraph moves just above it (or, for a picture or a paragraph taller than the card, just below it), and the card is shortened to end just below the last paragraph it shows whole, padded by half the gap to the next (at most two x-heights). An edge fades over 48 px only when a single paragraph is taller than the card, and while the view moves both edges are 48 px fades. Its sides fade over the 32 px margin the text column is kept inside, so only what runs past the column (a wide nav row) meets a side. A page shown whole is shown at reading size: its body x-height 22 px, unless its text column would then run past the 32 px margins, in which case the column fits the card across (column, top and x-height are read off the capture's pixels at build). A zoom starts on the whole page and pushes once, over 900 ms, into its region, ending on the region and the text column together at the same reading size, never past 2.5 times the overview. The credit (kicker plus domain, tracked +6% and +4%, in secondary) sits flush with the card's left edge, 16 px under it.
 
 ## Diagrams
 
-Layers by longest path, two barycentre sweeps, left to right. Columns are equal when every label fits them in three lines; otherwise each column takes the width its labels need and the slack is shared in proportion. Nodes are typographic: the label in the body serif at 56 px (bold for sources and sinks) over a 2 px shelf that runs the label's ink plus a 40 px tail (never past its column), 20 px under the last baseline (14 px cuts the descenders of a typical body serif). The sink's shelf turns 4 px accent when it arrives. Columns of two or more nodes spread from a 72 px gap up to 168 px until their ink is 410 px tall. Connectors are Béziers with controls at 0.45 of the run, leaving 14 px past the shelf, fanning ±12 px, arriving at ports 24 px apart, ending in 12 by 10 open chevrons 14 px short of the text. Edge labels are quieter than the nodes: the small-caps face at 44 px, +5%, secondary. One no wider than the 128 px gutter less 24 rides the line on a paper halo. A back edge's label sits 14 px under its run. Otherwise a label joins its target as one small-caps line 10 px above it, when it fits the column in one line and the target takes no more than two; any other label flies as a flag from a 2 px leader that rises out of its connector in the gutter before the target to a row above the graph (the first row 40 px over it). A graph with more than 4 nodes, more than 4 layers or any fit failure builds in states of at most 4 new nodes, each carrying the last state's new nodes as dimmed context moved by FLIP. A back edge runs 88 px under the graph.
+Layers by longest path, two barycentre sweeps, left to right. Columns are equal when every label fits them in three lines; otherwise each column takes the width its labels need and the slack is shared in proportion. Nodes are typographic: the label in the body sans at 60 px (bold for sources and sinks) over a 2 px shelf that runs the label's ink plus a 40 px tail (never past its column), 20 px under the last baseline (14 px cuts the descenders of a typical body serif). The sink's shelf turns 4 px accent when it arrives. Columns of two or more nodes spread from a 72 px gap up to 168 px until their ink is 410 px tall. Connectors are Béziers with controls at 0.45 of the run, leaving 14 px past the shelf, fanning ±12 px, arriving at ports 24 px apart, ending in 12 by 10 open chevrons 14 px short of the text. Edge labels are quieter than the nodes: the caption face at 46 px, uppercase, +4%, secondary. One no wider than the 128 px gutter less 24 rides the line on a paper halo. A back edge's label sits 14 px under its run. Otherwise a label joins its target as one uppercase line 10 px above it, when it fits the column in one line and the target takes no more than two; any other label flies as a flag from a 2 px leader that rises out of its connector in the gutter before the target to a row above the graph (the first row 40 px over it). A graph with more than 4 nodes, more than 4 layers or any fit failure builds in states of at most 4 new nodes, each carrying the last state's new nodes as dimmed context moved by FLIP. A back edge runs 88 px under the graph.
 
 ## Reading camera
 
@@ -141,6 +143,12 @@ Nothing starts more than 4 frames before its word. Unnamed list items stagger 90
 
 Centred on x 960 and y 508: the "chapter" kicker, 24 px, the numeral, 40 px, the title, 56 px, the chapter ruler. The ruler is a 2 px hairline from x 480 to 1440 with a 2 by 20 tick at each chapter's real start and the current chapter redrawn as a 4 px accent segment (never under 8 px wide). Timing: kicker and numeral at 0, the ruler draws from 0.2 s over 0.6 s, title lines at 0.5 s staggered 0.08 s, the accent at 0.8 s over 0.4 s, exit at 2.8 s, or later when the beat's insert is not due yet, so the card leaves just in time for the four bare frames before it. The card runs 3.03 s rather than 2.6 s: 2.6 s leaves only 1.2 s of hold after the last build, under its own 1.6 s minimum.
 
+## Disclaimer card
+
+A voice run whose narrator has `Config.json` `disclaimer.<narrator>` text opens on this card; a clone run always has one (`Theme.ts` `DISCLAIMER`, `Page.ts` `disclaimerCard`). It covers the frame in the run's own paper, whole on frame 0 with no entrance, and holds 4 s, overlapping the opening of the narration; then its block leaves on the exit curve (233 ms, falling 12 px) and the page comes back by the usual ink swap: 4 frames of bare paper, 333 ms in. It is an overlay, never a shift: the narration, word timings, highlight, camera and insert timing run underneath it unchanged, and a beat it opens on settles once the page is back (one it covers to its end settles as if it were not there). It sits above every beat and under the progress line, the badge and the channel mark.
+
+The mark is drawn, never a font glyph: an SVG disc 168 px across in `#15803D` with a `#FFFFFF` check through the points (27, 52), (44, 69), (74, 35) of a 100-unit square, stroke 10 units with round caps and joins. White on the disc is 5:1 and the disc on the default paper 4.4:1, so the mark clears the 3:1 graphics floor. The text sits 44 px under the mark in the bold sans (`sansBold`) at 80 px on 1.15 leading, in ink, centred and balanced inside a 1240 px measure, set exactly as configured (no case transform); the block centres on the optical centre (y 508). The configured text is at most 80 characters, so it sets in at most three lines and its widest line ends left of the badge keep-out.
+
 ## Badge
 
 The geometry is fixed. Every design draws in a 360 by 400 space scaled by 0.78 into the box x 1607, y 736, 281 by 312, anchored at the frame's bottom-right. The highlighted sentence keeps 28 px of air above the badge's top edge. `Verify.ts` crops the signal rects below; `PagePresence.ts` paints from the same numbers.
@@ -154,7 +162,7 @@ The geometry is fixed. Every design draws in a 360 by 400 space scaled by 0.78 i
 | e | light | 22, 294, 312, 38 | 18, 342, 316, 48 |
 | d-dark | dark | 30, 296, 300, 30 | 16, 334, 328, 48 |
 
-A clone run's credit is the plain label "AI VOICE CLONE" in the design's credit band (3 × 16 px tall), with no vendor name and no logo: narration is synthesized on Fish Audio, and the credit must never name a vendor that did not make the voice. Every design prints the badge copy from `Config.json` `badge` (defaults in `Theme.ts` `DEFAULT_BADGE_COPY`): `wordsLine` with the label in place of `{LABEL}` ("ALEX'S OWN WORDS"), and the claim `andNot` plus `struck`, the struck text crossed out by a red rule. A line longer than its design's band steps down in size until it fits; each line holds at most 24 characters. The strike tile (d, d-dark) sets its words in the condensed caps faces: the header band (`header`, default "VIDEO ESSAY") and the headline in `kickerBold`, `andNot` in `kicker`, `struck` in `kickerBold` struck by a 4 px red rule, the credit in the small-caps face fitted to its band. Waveform bars are 2 px. No drop shadow; a 1 px hairline outlines the tile. Essay mode's presence is the avatar in a flat 2 px accent ring with nine bars on a solid scrim; its label is set in the small-caps face at 22 px, +8%, in secondary, joined to the ring by a 28 px accent hairline. No glows or shadows.
+A clone run's credit is the plain text label "AI CLONE · ELEVENLABS" in the design's credit band (3 × 16 px tall), with no logo: narration is synthesized on ElevenLabs, and the credit names the vendor that made the voice. Every design prints the badge copy from `Config.json` `badge` (defaults in `Theme.ts` `DEFAULT_BADGE_COPY`): `wordsLine` with the label in place of `{LABEL}` ("ALEX'S OWN WORDS"), and the claim `andNot` plus `struck`, the struck text crossed out by a red rule. A line longer than its design's band steps down in size until it fits; each line holds at most 24 characters. The strike tile (d, d-dark) sets its words in the condensed caps faces: the header band (`header`, default "VIDEO ESSAY") and the headline in `kickerBold`, `andNot` in `kicker`, `struck` in `kickerBold` struck by a 4 px red rule, the credit in the small-caps face fitted to its band. Waveform bars are 2 px. No drop shadow; a 1 px hairline outlines the tile. Essay mode's presence is the avatar in a flat 2 px accent ring with nine bars on a solid scrim; its label is set in the small-caps face at 22 px, +8%, in secondary, joined to the ring by a 28 px accent hairline. No glows or shadows.
 
 ## Thumbnail
 

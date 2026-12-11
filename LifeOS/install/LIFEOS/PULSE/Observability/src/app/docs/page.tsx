@@ -5,6 +5,7 @@ import { useApi } from "@/lib/api";
 import { useSearchParams } from "next/navigation";
 import MarkdownRenderer from "@/components/wiki/MarkdownRenderer";
 import WikiMeta from "@/components/wiki/WikiMeta";
+import EmptyStateGuide from "@/components/EmptyStateGuide";
 import {
   BookOpen,
   Compass,
@@ -15,7 +16,8 @@ import {
 import Link from "next/link";
 import { wikiPageUrl } from "@/lib/wiki-links";
 import { fmtDateParts } from "@/lib/time";
-import { PageShell, PageHeader, Panel, StatTile, Pill } from "@/components/ui/chrome";
+import { PageShell, PageHeader, Panel, PanelHeader, StatTile, Pill } from "@/components/ui/chrome";
+import { docTitle, isStubDoc, sectionBlurb } from "./doc-titles";
 import type { LucideIcon } from "lucide-react";
 
 interface TreeNode {
@@ -58,13 +60,13 @@ interface PageDetail {
   group?: string;
 }
 
-// The card look, matching chrome Panel + hover, applied to Link elements.
-const CARD_CLASS =
-  "flex flex-col gap-2 bg-surface-2 border border-line-2 rounded-xl p-5 transition-colors duration-200 hover:bg-surface-3 hover:border-line-3";
+// A Halo entry: a hairline above, words on the room, the rule lights on hover. No box.
+const ENTRY_CLASS =
+  "group flex flex-col gap-1.5 min-w-0 border-t border-line-1 pt-3 pb-2 transition-colors duration-200 hover:border-line-3";
 
 const START_HERE_SLUGS = [
   {
-    slug: "PAISystemArchitecture",
+    slug: "LifeosSystemArchitecture",
     tagline: "The master architecture document — every subsystem in context",
   },
   {
@@ -77,11 +79,17 @@ const START_HERE_SLUGS = [
   },
 ];
 
-function qualityLabel(quality: number | null | undefined): string {
-  // null means the page has no rating; the scale is 1-10, the same one WikiMeta prints
-  // (public issue #2266, @rikitikitavi2012-debug).
-  if (quality == null) return "quality n/a";
-  return `quality ${quality}/10`;
+function qualityLabel(quality: number | null | undefined): string | null {
+  // null means the page has no rating, and an unrated page says nothing rather than a code on every row (Pulse ISA F67);
+  // the scale is 1-10, the same one WikiMeta prints (public issue #2266).
+  if (quality == null) return null;
+  return `rated ${quality}/10`;
+}
+
+/** A page's category in words ("system-doc" reads "System doc"). Pure. */
+function categoryWords(category: string): string {
+  const s = category.replace(/[-_]+/g, " ").trim();
+  return s ? s.charAt(0).toUpperCase() + s.slice(1).toLowerCase() : s;
 }
 
 function flattenTree(nodes: TreeNode[] | undefined): TreeNode[] {
@@ -94,16 +102,8 @@ function flattenTree(nodes: TreeNode[] | undefined): TreeNode[] {
   return out;
 }
 
-function SectionHeading({ icon: Icon, children }: { icon: LucideIcon; children: React.ReactNode }) {
-  return (
-    <h2
-      className="flex items-center gap-2 mb-4 text-[12px] font-semibold uppercase tracking-[0.12em] text-ink-3"
-      style={{ fontFamily: "'concourse-c3', 'concourse-t3', sans-serif" }}
-    >
-      <Icon className="w-4 h-4" />
-      {children}
-    </h2>
-  );
+function SectionHeading({ icon: Icon, children, meta }: { icon: LucideIcon; children: React.ReactNode; meta?: React.ReactNode }) {
+  return <PanelHeader title={children} icon={Icon} meta={meta} />;
 }
 
 function DocsLanding({ data }: { data: WikiIndex }) {
@@ -132,8 +132,12 @@ function DocsLanding({ data }: { data: WikiIndex }) {
     return [{ slug: entry.slug, tagline: entry.tagline, title: node.label, category: node.category }];
   });
 
+  // a moved stub holds a pointer, not documentation, so it never stands in the recent list
+  const recent = data.recentChanges.filter((p) => !isStubDoc(p.title));
+  const latest = data.recentChanges.map((p) => p.lastModified).filter((t) => Number.isFinite(Date.parse(t))).sort().pop() ?? null;
+
   return (
-    <div className="h-full overflow-y-auto">
+    <div className="min-w-0">
       <PageShell>
         <PageHeader
           title="Docs"
@@ -141,40 +145,55 @@ function DocsLanding({ data }: { data: WikiIndex }) {
           icon={BookOpen}
         />
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <StatTile icon={BookOpen} label="Documents" value={data.stats.totalSystem} dim="rhythms" />
-          <StatTile icon={Folder} label="Sections" value={groups.length} dim="relationships" />
-        </div>
+        {/* The answer first: how much documentation there is, in how many sections, and when it last changed. The tiles
+            sit on a panel, so they read as one instrument and not as numbers loose on the backdrop (Pulse ISA F67). */}
+        <Panel>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-10 gap-y-6">
+            <StatTile icon={BookOpen} label="Documents" value={data.stats.totalSystem} />
+            <StatTile icon={Folder} label="Sections" value={groups.length} />
+            {latest && <StatTile icon={Sparkles} label="Last updated" value={fmtDateParts(latest, { month: "short", day: "numeric" })} />}
+          </div>
+        </Panel>
+
+        {groups.length === 0 && (
+          <EmptyStateGuide
+            section="Docs"
+            description="The documentation for each LifeOS subsystem (architecture, the algorithm, reference) is listed here, grouped by section. It appears once the documentation folder has pages."
+            hideInterview
+            daPromptExample="check that my LifeOS documentation is installed"
+          />
+        )}
 
         {startHere.length > 0 && (
-          <div>
-            <SectionHeading icon={Sparkles}>Start Here</SectionHeading>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <Panel>
+            <SectionHeading icon={Sparkles} meta={startHere.length}>Start Here</SectionHeading>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-x-10 gap-y-4">
               {startHere.map((entry) => (
                 <Link
                   key={entry.slug}
                   href={wikiPageUrl(entry.category ?? "system-doc", entry.slug)}
-                  className={`${CARD_CLASS} group`}
+                  className={ENTRY_CLASS}
                 >
-                  <div className="text-base font-semibold text-ink-1">{entry.title}</div>
-                  <div className="text-[13px] leading-relaxed text-ink-3">{entry.tagline}</div>
-                  <div className="mt-auto flex items-center gap-2 pt-2">
-                    <Pill dim="creative">start here</Pill>
-                    <span className="flex items-center gap-1 text-[13px] uppercase tracking-[0.2em] text-dim-creative">
+                  <div className="text-[15.5px] font-bold text-halo">{entry.title}</div>
+                  <div className="text-[14px] leading-snug text-ash">{entry.tagline}</div>
+                  <div className="mt-auto flex items-center gap-3 pt-1.5">
+                    <Pill>start here</Pill>
+                    <span className="flex items-center gap-1 text-[13px] font-semibold text-ash group-hover:text-halo transition-colors">
                       Open
-                      <ArrowRight className="w-3 h-3 transition-transform group-hover:translate-x-0.5" />
+                      <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" strokeWidth={1.6} />
                     </span>
                   </div>
                 </Link>
               ))}
             </div>
-          </div>
+          </Panel>
         )}
 
         {groups.length > 0 && (
-          <div>
-            <SectionHeading icon={Compass}>Browse by Section</SectionHeading>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+          <Panel>
+            {/* no tick rule under the heading: every section was lit, so its ticks said nothing the count does not (F67) */}
+            <SectionHeading icon={Compass} meta={groups.length}>Browse by Section</SectionHeading>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-10 gap-y-2">
               {groups.map((group) => {
                 const firstChild = group.children?.find((c) => c.slug);
                 const href =
@@ -183,74 +202,76 @@ function DocsLanding({ data }: { data: WikiIndex }) {
                     : "#";
 
                 return (
-                  <Link key={group.label} href={href} className={CARD_CLASS}>
-                    <div className="flex items-center justify-between gap-2">
-                      <div
-                        className="text-[12px] font-semibold uppercase tracking-[0.12em] text-ink-3"
-                        style={{ fontFamily: "'concourse-c3', 'concourse-t3', sans-serif" }}
-                      >
+                  <Link key={group.label} href={href} className={ENTRY_CLASS}>
+                    <div className="flex items-baseline justify-between gap-3 min-w-0">
+                      <div className="text-[15px] font-bold text-halo truncate">
                         {group.label}
                       </div>
                       {group.count !== undefined && (
-                        <Pill dim="freedom" className="tabular-nums">
+                        <span className="font-mono text-[12.5px] text-pewter tabular-nums shrink-0">
                           {group.count}
-                        </Pill>
+                        </span>
                       )}
                     </div>
-                    <div className="text-[13px] text-ink-3 leading-relaxed line-clamp-2">
-                      {(group.children ?? [])
-                        .filter((c) => c.slug)
-                        .slice(0, 3)
-                        .map((c) => c.label)
-                        .join(" · ")}
-                      {(group.children?.length ?? 0) > 3 && " · …"}
+                    {/* the first documents in words; a section whose one document only repeats its name says how many it holds */}
+                    <div className="text-[13px] text-ash leading-snug line-clamp-2">
+                      {sectionBlurb(group.label, (group.children ?? []).filter((c) => c.slug).map((c) => c.label))
+                        ?? <span className="text-pewter">{(group.count ?? 1) === 1 ? "One document" : (group.count ?? 0) + " documents"}</span>}
                     </div>
                   </Link>
                 );
               })}
             </div>
-          </div>
+          </Panel>
         )}
 
-        {data.recentChanges.length > 0 && (
-          <div>
-            <SectionHeading icon={Sparkles}>Recently Updated</SectionHeading>
-            <Panel className="p-0">
-              <div className="divide-y divide-line-1">
-                {data.recentChanges.slice(0, 6).map((page, index) => (
-                  <Link
-                    key={page.slug}
-                    href={wikiPageUrl(page.category, page.slug)}
-                    className="flex items-center gap-4 px-5 py-3 hover:bg-surface-3 transition-colors"
-                  >
-                    <div className="mono text-ink-3 tabular-nums shrink-0" style={{ fontSize: 13 }}>
-                      {index + 1}
+        {recent.length > 0 && (
+          <Panel>
+            <SectionHeading icon={Sparkles} meta={Math.min(6, recent.length)}>Recently Updated</SectionHeading>
+            <div className="flex flex-col">
+              {recent.slice(0, 6).map((page, index) => (
+                <Link
+                  key={page.slug}
+                  href={wikiPageUrl(page.category, page.slug)}
+                  className="group flex items-center gap-4 py-2.5 border-b border-line-1 last:border-b-0 hover:border-line-3 transition-colors min-w-0"
+                >
+                  <span
+                    aria-hidden
+                    className="block w-[3px] h-[16px] rounded-[1px] shrink-0"
+                    style={index === 0 ? { background: "var(--halo)", boxShadow: "0 0 6px color-mix(in srgb, var(--halo) 45%, transparent)" } : { background: index < 3 ? "var(--ash)" : "var(--slate)", height: index < 3 ? 11 : 7 }}
+                  />
+                  <div className="font-mono text-[13px] text-pewter tabular-nums shrink-0 w-5">
+                    {index + 1}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    {/* a phone wraps the title instead of cutting it; from sm up it holds one line with its full text on hover */}
+                    <div title={docTitle(page.title)} className={`break-words sm:truncate ${index === 0 ? "text-[15.5px] font-bold text-halo" : "text-[15px] font-semibold text-bone"}`}>
+                      {docTitle(page.title)}
                     </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-ink-1" style={{ fontSize: 14 }}>
-                        {page.title}
-                      </div>
-                      <div className="text-ink-3" style={{ fontSize: 13 }}>
-                        {page.category} · {page.wordCount.toLocaleString()} words
-                      </div>
+                    <div className="text-[13px] font-semibold text-pewter break-words sm:truncate">
+                      {categoryWords(page.category)} · <span className="font-mono font-normal">{page.wordCount.toLocaleString()}</span> words
+                      {/* Phone: the date and any rating ride the sub-line so nothing sits on top of the title. */}
+                      <span className="sm:hidden"> · <span className="whitespace-nowrap">updated {fmtDateParts(page.lastModified, { month: "short", day: "numeric" })}</span>{qualityLabel(page.quality) ? " · " + qualityLabel(page.quality) : ""}</span>
                     </div>
-                    <div className="hidden sm:flex items-center gap-2 shrink-0">
-                      <Pill dim="rhythms">updated</Pill>
-                      <span className="text-ink-3 tabular-nums" style={{ fontSize: 12 }}>
-                        {fmtDateParts(page.lastModified, {
-                          month: "short",
-                          day: "numeric",
-                        })}
-                      </span>
-                    </div>
-                    <Pill dim="relationships" className="shrink-0">
+                  </div>
+                  <div className="hidden sm:flex items-center gap-3 shrink-0">
+                    <Pill>updated</Pill>
+                    <span className="font-mono text-[12.5px] text-ash tabular-nums">
+                      {fmtDateParts(page.lastModified, {
+                        month: "short",
+                        day: "numeric",
+                      })}
+                    </span>
+                  </div>
+                  {qualityLabel(page.quality) && (
+                    <span className="hidden sm:inline font-mono text-[12.5px] text-ash shrink-0 whitespace-nowrap">
                       {qualityLabel(page.quality)}
-                    </Pill>
-                  </Link>
-                ))}
-              </div>
-            </Panel>
-          </div>
+                    </span>
+                  )}
+                </Link>
+              ))}
+            </div>
+          </Panel>
         )}
       </PageShell>
     </div>
@@ -262,15 +283,18 @@ function DocsPageInner() {
   const docSlug = searchParams.get("doc");
   const isViewing = !!docSlug;
 
-  const { data: indexData } = useApi<WikiIndex>("/api/wiki", { staleTime: 30_000, enabled: !isViewing });
+  const { data: indexData, isError: indexError } = useApi<WikiIndex>("/api/wiki", { staleTime: 30_000, enabled: !isViewing });
 
-  const { data: docDetail } = useApi<PageDetail>(isViewing ? `/api/wiki/doc/${encodeURIComponent(docSlug)}` : null);
+  const { data: docDetail, isError: docError } = useApi<PageDetail>(isViewing ? `/api/wiki/doc/${encodeURIComponent(docSlug)}` : null);
 
   if (isViewing && docDetail) {
     return (
-      <div className="flex h-full">
+      // The document scrolls with the page (no viewport-height panes under the tall shell header).
+      // The meta column's own fixed height is released so it runs beside the body; below 1024 px
+      // the document and its meta stack: the 224 px column beside the body left a phone almost no reading width.
+      <div className="flex items-stretch [&>aside]:h-auto [&>aside]:overflow-visible max-lg:flex-col max-lg:[&>aside]:w-full max-lg:[&>aside]:border-l-0 max-lg:[&>aside]:border-t">
         {/* inline flex: `flex-1` here loses its grow to an unlayered CSS rule and collapses the body to width 0 — inline restores it */}
-        <div className="flex-1 overflow-y-auto p-6 max-w-4xl" style={{ flex: "1 1 auto", minWidth: 0 }}>
+        <div className="flex-1 p-4 sm:p-6 max-w-4xl" style={{ flex: "1 1 auto", minWidth: 0 }}>
           <MarkdownRenderer content={docDetail.content} />
         </div>
         <WikiMeta
@@ -291,9 +315,20 @@ function DocsPageInner() {
     return <DocsLanding data={indexData} />;
   }
 
+  if (isViewing ? docError : indexError) {
+    return (
+      <div className="flex items-center justify-center py-24 px-6 text-center">
+        <div className="text-[14px] font-semibold text-ash">
+          {isViewing ? "That document could not be opened." : "The documentation could not be read right now."}{" "}
+          {isViewing && <a href="/docs" className="underline underline-offset-4 hover:text-halo">Back to the docs</a>}
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="flex items-center justify-center h-full">
-      <div className="text-sm text-ink-3">Loading...</div>
+    <div className="flex items-center justify-center py-24">
+      <div className="text-[14px] font-semibold text-pewter">Loading...</div>
     </div>
   );
 }
@@ -302,8 +337,8 @@ export default function DocsPage() {
   return (
     <Suspense
       fallback={
-        <div className="flex items-center justify-center h-full">
-          <div className="text-sm text-ink-3">Loading...</div>
+        <div className="flex items-center justify-center py-24">
+          <div className="text-[14px] font-semibold text-pewter">Loading...</div>
         </div>
       }
     >

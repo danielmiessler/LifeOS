@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.5.9
+ * @version 1.0.5.10
  * Session Progress CLI
  *
  * Manages session continuity files for multi-session work.

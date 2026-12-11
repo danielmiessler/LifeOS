@@ -6,9 +6,7 @@
  *   bun ~/.claude/LIFEOS/PEOPLE/InstallPeople.ts --uninstall # remove
  *   bun ~/.claude/LIFEOS/PEOPLE/InstallPeople.ts --status    # check
  *
- * darwin-only for v0, the same shape as InstallSocrates.ts (Atlas's Linux systemd
- * pattern ports over when a Linux install needs it). Idempotent: install tears the
- * prior unit down before bootstrapping.
+ * The macOS installer uses the same launchd setup pattern as InstallSocrates.ts. Reinstalling replaces the previous unit.
  *
  * The job carries RunAtLoad=false, so installing it never itself rewrites the
  * people store. The installer prints the earliest possible next fire so the

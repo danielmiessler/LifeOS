@@ -1,21 +1,21 @@
 /**
- * record.ts — Relay's writes to STATVS (Relay ISA F21). Every bridge event, every text in and out with its words,
+ * record.ts — Relay's writes to Replay (Relay ISA F21). Every bridge event, every text in and out with its words,
  * every guard decision and one outcome per text land in the personal `relay` stream, and a text that goes wrong
  * raises one Vigil event. Own-channel values never enter a row: each becomes its role label, and when the config that
  * names them cannot be read nothing is written at all. Recording never throws, so a broken record cannot touch a
- * reply or a guard verdict (ISC-274); in the bridge the appends run on a worker thread, so a held STATVS lock never
+ * reply or a guard verdict (ISC-274); in the bridge the appends run on a worker thread, so a held Replay lock never
  * stalls a text (ISC-282).
  *
  * Writes reach the live record only from the live Relay state dir, or wherever STATVS_DIR points. Under `bun test`
  * the default state dir is a path that does not exist, so a test that never calls setStateForTest writes nothing and
  * never touches the live guard cursor (ISC-287).
- * @version 1.1.0
+ * @version 1.0.1.0
  */
 import { closeSync, existsSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { append, scan, writeEventOnce } from "../../STATVS/index.ts";
-import type { EventInput, StatvsInput } from "../../STATVS/index.ts";
+import { append, scan, writeEventOnce } from "../../REPLAY/index.ts";
+import type { EventInput, ReplayInput } from "../../REPLAY/index.ts";
 import { getClaudeDir } from "../../TOOLS/Paths.ts";
 
 export const STREAM = "relay";
@@ -25,7 +25,7 @@ export type Role = "principal" | "contact";
 
 // ── sinks ───────────────────────────────────────────────────────────────────────────────────────────────────────
 
-type Sinks = { append: (row: StatvsInput) => unknown; alert: (event: EventInput) => unknown };
+type Sinks = { append: (row: ReplayInput) => unknown; alert: (event: EventInput) => unknown };
 let sinks: Sinks = { append, alert: writeEventOnce };
 /** Tests swap the sinks to watch rows or to make the record fail; the returned function restores them. */
 export function setSinksForTest(next: Partial<Sinks>): () => void {
@@ -172,12 +172,12 @@ export const NOTICED: Record<string, [string, EventInput["severity"]]> = {
 };
 
 /** What stays of a refused row: its event, turn and the refusal, never the refused content (ISC-286). */
-export function refusalRow(row: StatvsInput, reason: string): StatvsInput {
+export function refusalRow(row: ReplayInput, reason: string): ReplayInput {
   const d = (row.data ?? {}) as Record<string, unknown>;
   return { ...row, data: { event: d.event, ...(d.turn ? { turn: d.turn } : {}), refused: reason.slice(0, 120) } };
 }
 
-/** One `relay` row. A row STATVS refuses (a credential-shaped field) is replaced by its refusal row. */
+/** One `relay` row. A row Replay refuses (a credential-shaped field) is replaced by its refusal row. */
 export function recordEvent(writer: Writer, event: string, data: Record<string, unknown> = {}, stateDir = defaultState): void {
   try {
     if (!enabled(stateDir)) return;
@@ -186,7 +186,7 @@ export function recordEvent(writer: Writer, event: string, data: Record<string, 
     const ts = typeof data.ts === "string" ? data.ts : new Date().toISOString();
     const body = scrub({ event, ...data }, m);
     if (leaks(body, m)) { console.error(`[relay-record] ${event}: an own-channel value survived scrubbing; row not written`); return; }
-    const row: StatvsInput = { writer, stream: STREAM, class: "personal", ts, data: body };
+    const row: ReplayInput = { writer, stream: STREAM, class: "personal", ts, data: body };
     const r = sinks.append(row) as { ok?: boolean; refused?: string } | undefined;
     if (r && r.ok === false && typeof r.refused === "string") sinks.append(refusalRow(row, r.refused));
     const noticed = NOTICED[event];
@@ -198,14 +198,15 @@ export function recordEvent(writer: Writer, event: string, data: Record<string, 
   }
 }
 
-/** One Vigil event through STATVS, once per dedup key. Scrubbed in full before anything is cut. */
-export function raise(severity: EventInput["severity"], title: string, summary: string, dedupKey: string, stateDir = defaultState, kind: EventInput["kind"] = "infra"): void {
+/** One Vigil event through Replay, once per dedup key. Scrubbed in full before anything is cut. */
+export function raise(severity: EventInput["severity"], title: string, summary: string, dedupKey: string, stateDir = defaultState, kind: EventInput["kind"] = "infra", opts: { test?: boolean } = {}): void {
   try {
     if (!enabled(stateDir)) return;
     const m = masksFor(stateDir);
     if (!m) return;
     const clean = scrub({ title, summary, dedupKey }, m);
-    const event = { source: "relay", ts: new Date().toISOString(), kind, severity, title: clean.title.slice(0, 140), summary: clean.summary.slice(0, 1000), privacy_class: "personal", dedup_key: clean.dedupKey } as EventInput;
+    // `meta` is only ever this literal: a hand-sent test says so (Aegis ISC-56 reads `meta.test` from relay alarms), and nothing outside reaches it.
+    const event = { source: "relay", ts: new Date().toISOString(), kind, severity, title: clean.title.slice(0, 140), summary: clean.summary.slice(0, 1000), privacy_class: "personal", dedup_key: clean.dedupKey, ...(opts.test === true ? { meta: { test: true } } : {}) } as EventInput;
     if (leaks(event, m)) return;
     sinks.alert(event);
   } catch (e) {
@@ -250,7 +251,7 @@ function copyLines(file: string, offset: number, stateDir: string): { offset: nu
 }
 
 /** Copies new guard.log lines into the record (ISC-270). The guard hook imports only its own core (ISC-171), so the
- *  bridge, which outlives every hook call, carries its decisions to STATVS. A cursor keeps the place across
+ *  bridge, which outlives every hook call, carries its decisions to Replay. A cursor keeps the place across
  *  restarts; with none it starts at the current end, so history stays in guard.log and nothing old is re-announced.
  *  After a rotation the rest of guard.log.1 is read before the new file (ISC-286). Never throws. */
 export function followGuardLog(stateDir = defaultState): number {

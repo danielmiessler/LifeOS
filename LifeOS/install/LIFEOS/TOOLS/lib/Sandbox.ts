@@ -1,31 +1,31 @@
 /**
  * Sandbox.ts — the one macOS (Seatbelt) confinement for running code LifeOS did not write and nobody has ratified.
  *
- * Two callers share it: the Achilles lander runs worker-made tests under it (AchillesRemediate.makeSandboxedSpawn),
- * and IscTier runs every unratified probe under it (a criterion's quoted command, a test file a criterion names, a
- * drafted producer), so criterion text can no longer execute code with write access before a person ratifies it.
+ * Its callers: the Achilles lander runs worker-made tests under it (AchillesRemediate.makeSandboxedSpawn), and Assay's
+ * model checker runs an ISA's model block under it (LIFEOS/ASSAY/Model.ts).
  *
  * The profile: the whole filesystem is readable except the credential stores (credentialReadDenies: keychains, ssh,
  * cloud and package-manager credentials, gh, netrc, git credentials, agent CLI auth files, browser profiles, every
  * .env and the config root's .env), writes land only in the scratch roots (the temp dirs) and never under the Bun
  * install (bunInstallRoots, denied after the scratch allow so no scratch root can re-open it), and the network
- * reaches only this machine unless the caller opens it for a fixed-shape fetch. Where the sandbox cannot be applied (not macOS, or sandbox-exec missing) nothing runs: the
+ * reaches only this machine, with no way to open it: an opt-in that gave a run the internet while the home stayed
+ * readable could send private files out, and no caller used it (rc review, 2026-12-07). Where the sandbox cannot be applied (not macOS, or sandbox-exec missing) nothing runs: the
  * result is SANDBOX_UNAVAILABLE_CODE, never an unconfined run.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { invariant } from "../Invariant";
-import { claudeDirFor } from "../Paths";
+import { claudeDirFor, expandPathFrom, lifeosDirFor } from "../Paths";
+import { loadLifeosConfig } from "../LifeosConfig";
+import { agyHome, signInFile } from "./AgyHome";
 
 export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 /** Exit code a refused run reports: the sandbox could not be applied, so nothing ran. */
 export const SANDBOX_UNAVAILABLE_CODE = 126;
 
 export interface SandboxProfileOptions {
-  /** Let the confined process reach remote hosts (a fixed-shape curl probe). Default: local only. */
-  network?: boolean;
   /** Directories no confined write may touch. Default: bunInstallRoots() for this process and home. */
   bunInstallRoots?: string[];
   /** The LifeOS config root whose .env is denied by name. Default: CLAUDE_CONFIG_DIR, else <home>/.claude. */
@@ -69,6 +69,8 @@ export function credentialReadDenies(home: string, configRoot: string = claudeDi
     ".ssh", ".aws", ".gnupg", ".config/gh", ".config/hub", ".config/gcloud", ".azure", ".kube", ".docker",
     ".password-store", ".config/op", ".gemini", ".codex", "Library/Keychains", "Library/Cookies",
     "Library/Containers/com.apple.Safari", "Library/Safari",
+    // the same stores where Linux keeps them (Fleet machines)
+    ".mozilla", ".config/google-chrome", ".config/chromium", ".config/BraveSoftware", ".config/microsoft-edge", ".config/vivaldi", ".local/share/keyrings",
   ].map((r) => join(home, r));
   subpath.push("/Library/Keychains", "/private/var/db/SystemKey");
   for (const b of ["Google/Chrome", "Google/Chrome Beta", "Google/Chrome Canary", "Chromium", "BraveSoftware", "Microsoft Edge", "Arc", "Vivaldi", "com.operasoftware.Opera", "Firefox", "zen"]) subpath.push(join(appSupport, b));
@@ -76,7 +78,26 @@ export function credentialReadDenies(home: string, configRoot: string = claudeDi
     ".netrc", ".git-credentials", ".config/git/credentials", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pypirc",
     ".cargo/credentials", ".cargo/credentials.toml", ".gem/credentials", ".terraform.d/credentials.tfrc.json",
   ].map((r) => join(home, r));
-  literal.push(join(configRoot, ".env"), join(configRoot, ".credentials.json"));
+  literal.push(join(configRoot, ".env"), join(configRoot, ".credentials.json"), join(configRoot, "credentials.env"));
+  const lifeos = lifeosCredentialReadDenies(home, configRoot);
+  return { subpath: [...new Set([...subpath.flatMap(withReal), ...lifeos.subpath])], literal: [...new Set([...literal.flatMap(withReal), ...lifeos.literal])] };
+}
+
+/** LifeOS's credential paths remain denied even when a worker profile opens its own home. */
+export function lifeosCredentialReadDenies(home: string, configRoot = claudeDirFor(process.env, home)): { subpath: string[]; literal: string[] } {
+  const user = join(lifeosDirFor({ ...process.env, CLAUDE_CONFIG_DIR: configRoot }, home), "USER");
+  const data = process.env.LIFEOS_CONFIG_DIR || join(home, ".config", "LIFEOS");
+  const subpath = [join(user, "CONFIG", "CREDENTIALS"), join(expandPathFrom(data, home), "USER", "CONFIG", "CREDENTIALS")];
+  // The Gemini workers' Antigravity sign-in: agy gets it on a one-shot pipe (lib/AgyHome.ts signedInLaunch), so no
+  // sandboxed process, agy's own tools included, ever needs to read the file (rc review, 2026-12-07).
+  const literal = [join(expandPathFrom(data, home), "credentials.env"), signInFile(agyHome(process.env, home))];
+  let configured: ReturnType<typeof loadLifeosConfig> | undefined;
+  try { configured = loadLifeosConfig({ path: process.env.LIFEOS_CONFIG_PATH ?? join(user, "CONFIG", "LIFEOS_CONFIG.toml") }); }
+  catch { /* no applicable install config */ }
+  if (configured?.paths.userDir) subpath.push(join(configured.paths.userDir, "CONFIG", "CREDENTIALS"));
+  for (const file of [process.env.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE, configured?.integrations.google?.credentialsFile]) {
+    if (file) literal.push(resolve(expandPathFrom(file, home)));
+  }
   return { subpath: [...new Set(subpath.flatMap(withReal))], literal: [...new Set(literal.flatMap(withReal))] };
 }
 
@@ -89,15 +110,14 @@ export function sandboxProfile(writableRoots: string[], home: string, opts: Sand
   const bun = opts.bunInstallRoots ?? bunInstallRoots({ home });
   invariant(bun.length > 0 && !bun.includes("/"), "the Bun install roots are named and never the filesystem root");
   const creds = credentialReadDenies(home, opts.configRoot);
-  const network = opts.network
-    ? ["(allow network*)"]
-    : [
-      "(deny network*)",
-      `(allow network* (local ip "localhost:*") (remote ip "localhost:*") (local ip "*:*"))`,
-      "(allow network* (remote unix-socket) (local unix-socket))",
-      `(deny network-outbound (remote ip "*:*"))`,
-      `(allow network-outbound (remote ip "localhost:*") (remote unix-socket))`,
-    ];
+  // This machine only: loopback and local sockets. Nothing off the machine, ever.
+  const network = [
+    "(deny network*)",
+    `(allow network* (local ip "localhost:*") (remote ip "localhost:*") (local ip "*:*"))`,
+    "(allow network* (remote unix-socket) (local unix-socket))",
+    `(deny network-outbound (remote ip "*:*"))`,
+    `(allow network-outbound (remote ip "localhost:*") (remote unix-socket))`,
+  ];
   return [
     "(version 1)",
     "(allow default)",
@@ -106,7 +126,7 @@ export function sandboxProfile(writableRoots: string[], home: string, opts: Sand
     `(allow file-write* ${["/dev", ...writableRoots].map((p) => `(subpath ${lit(p)})`).join(" ")})`,
     // After the allow: Seatbelt takes the last matching rule, so no scratch root can re-open the Bun install.
     `(deny file-write* ${bun.map((p) => `(subpath ${lit(p)})`).join(" ")})`,
-    `(deny file-read* ${creds.subpath.map((p) => `(subpath ${lit(p)})`).join(" ")} ${creds.literal.map((p) => `(literal ${lit(p)})`).join(" ")} (regex #"/\\.env($|\\.)"))`,
+    `(deny file-read* ${creds.subpath.map((p) => `(subpath ${lit(p)})`).join(" ")} ${creds.literal.map((p) => `(literal ${lit(p)})`).join(" ")} (regex #"/\\.env") (regex #"/credentials\\.env$"))`,
   ].join("\n");
 }
 
@@ -156,7 +176,7 @@ export function runSandboxed(argv: string[], o: SandboxRunOptions): SandboxRunRe
   const refused = sandboxUnavailable(o);
   if (refused) return { code: SANDBOX_UNAVAILABLE_CODE, out: "", err: refused, ran: false };
   const home = o.home ?? process.env.HOME ?? "";
-  const profile = sandboxProfile(scratchWriteRoots(home), home || "/nonexistent", { network: o.network, bunInstallRoots: o.bunInstallRoots ?? bunInstallRoots({ home: home || undefined }), configRoot: o.configRoot });
+  const profile = sandboxProfile(scratchWriteRoots(home), home || "/nonexistent", { bunInstallRoots: o.bunInstallRoots ?? bunInstallRoots({ home: home || undefined }), configRoot: o.configRoot });
   const cmd = [o.sandboxExec ?? SANDBOX_EXEC, "-p", profile, ...argv];
   const p = spawnSync(cmd[0]!, cmd.slice(1), {
     cwd: o.cwd, input: o.input, encoding: "utf8", env: o.env as NodeJS.ProcessEnv, maxBuffer: 64 * 1024 * 1024,

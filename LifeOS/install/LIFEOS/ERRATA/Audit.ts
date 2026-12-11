@@ -24,6 +24,8 @@ export const IDS = ["defect", "failure_class", "cost"] as const;
 type QuestionId = typeof IDS[number];
 const GATED_QUESTIONS = ["failure_class"] as const;
 const CALL_TIMEOUT_MS = 120_000;
+// Per-call bound for judgeMany, the value sibling callers use (Triage4.ts); the 120 s pool constant above is not a per-call value.
+const JUDGE_CALL_TIMEOUT_MS = 15_000;
 const MODEL_BATCH_CONCURRENCY = 8;
 
 async function runPool<T>(items: T[], width: number, work: (item: T) => Promise<void>): Promise<void> {
@@ -80,8 +82,8 @@ export const CLUSTER_OPTIONS: Record<"fix_home" | "fix_type", { type: "choice"; 
     type: "choice",
     instructions: "Choose one fix_home.",
     criteria: {
-      doctrine: "system prompt, Algorithm, ISA format: how every run thinks",
-      operational_rule: "CLAUDE.md or OPERATIONAL_PREFERENCES: a standing preference or procedure",
+      doctrine: "Constitution (including the Algorithm), ISA format: how every run thinks",
+      operational_rule: "PREFERENCES: a standing preference or procedure",
       hook: "a deterministic hook or guard that blocks or injects at the moment it would go wrong",
       skill: "a skill's SKILL.md, workflow or tool",
       tool_code: "a bug in LifeOS code: TOOLS, Pulse, services, the statusline",
@@ -470,7 +472,7 @@ export async function label(
   try {
     // One pool call. Its own calls have timeouts; this also bounds the complete pool.
     results = await withTimeout(
-      () => (opts.judgeMany ?? judgeMany)(items, questions, { caller: "errata-audit" }),
+      () => (opts.judgeMany ?? judgeMany)(items, questions, { caller: "errata-audit", timeoutMs: JUDGE_CALL_TIMEOUT_MS }), // public issue #2935, @IvanLeontev-stack
       timeoutMs * Math.max(1, Math.ceil(items.length / 32)),
       "Glance audit pool",
     );
@@ -919,6 +921,14 @@ export type ProposalRow = ClusterStats & {
 export interface ProposeOptions extends ModelOptions {
   top?: number;
   exemplars?: number;
+  /**
+   * Wall-clock budget for the whole stage. A cluster whose turn comes after it is spent is written as an error row
+   * naming the budget, and no attempt starts past it, so a slow model lane ends the stage on time instead of the
+   * scheduled step's timeout killing the run (errata-weekly, 2026-10-25: 15 serial max calls overran 900 s).
+   */
+  budgetMs?: number;
+  /** Clusters asked at once (default 1). Rows keep their ranked order whatever finishes first. */
+  concurrency?: number;
 }
 
 function nonempty(value: unknown): value is string {
@@ -978,10 +988,18 @@ export async function propose(store: ErrataStore, opts: ProposeOptions = {}): Pr
   invariant(Number.isInteger(exemplarLimit) && exemplarLimit > 0, "propose exemplars must be a positive integer");
   const timeoutMs = opts.timeoutMs ?? CALL_TIMEOUT_MS;
   invariant(Number.isFinite(timeoutMs) && timeoutMs > 0, "audit timeout must be positive");
+  const budgetMs = opts.budgetMs ?? Number.POSITIVE_INFINITY;
+  invariant(budgetMs > 0, "propose budget must be positive");
+  const concurrency = opts.concurrency ?? 1;
+  invariant(Number.isInteger(concurrency) && concurrency > 0, "propose concurrency must be a positive integer");
+  const startedAt = Date.now();
+  const remaining = () => budgetMs - (Date.now() - startedAt);
   const cfg = callerConfig();
   const entries = new Map(store.all().filter((entry) => entry.system === "lifeos").map((entry) => [entry.id, entry]));
-  const rows: ProposalRow[] = [];
-  for (const [failure_class, cluster] of rankedClusters(labelRows(), cfg).slice(0, top)) {
+  const ranked = rankedClusters(labelRows(), cfg).slice(0, top);
+  const rows: ProposalRow[] = new Array(ranked.length);
+  const proposeOne = async (index: number): Promise<void> => {
+    const [failure_class, cluster] = ranked[index]!;
     const exemplars = [...cluster].filter((row) => entries.has(row.id)).sort((a, b) =>
       Number(b.context_evidence === true) - Number(a.context_evidence === true)
       || Number(a.source === "backfill") - Number(b.source === "backfill")
@@ -989,8 +1007,12 @@ export async function propose(store: ErrataStore, opts: ProposeOptions = {}): Pr
     ).slice(0, exemplarLimit);
     const metadata = { failure_class, ...clusterStats(cluster, cfg), exemplar_ids: exemplars.map((row) => row.id) };
     if (!exemplars.length) {
-      rows.push({ ...metadata, error: "no matching LifeOS entries for cluster exemplars" });
-      continue;
+      rows[index] = { ...metadata, error: "no matching LifeOS entries for cluster exemplars" };
+      return;
+    }
+    if (remaining() <= 0) {
+      rows[index] = { ...metadata, error: `proposal ${failure_class} not attempted: the stage's ${budgetMs}ms budget was spent` };
+      return;
     }
     const request: InferenceOptions = {
       systemPrompt: [
@@ -1013,10 +1035,15 @@ export async function propose(store: ErrataStore, opts: ProposeOptions = {}): Pr
     };
     let proposal: Proposal | undefined;
     let lastError = "";
+    let attempts = 0;
     for (let attempt = 1; attempt <= 3; attempt++) {
+      const left = remaining();
+      if (left <= 0) { lastError = `${lastError ? `${lastError}; ` : ""}the stage's ${budgetMs}ms budget was spent`; break; }
+      const callTimeoutMs = Math.min(timeoutMs, left);
+      attempts = attempt;
       try {
         const result: unknown = await withTimeout(
-          () => (opts.infer ?? inference)(request), timeoutMs, `proposal ${failure_class} attempt ${attempt}`,
+          () => (opts.infer ?? inference)({ ...request, timeout: callTimeoutMs }), callTimeoutMs, `proposal ${failure_class} attempt ${attempt}`,
         );
         if (!record(result) || result.success !== true) {
           throw new Error(record(result) && nonempty(result.error) ? result.error : "unsuccessful inference response");
@@ -1029,11 +1056,15 @@ export async function propose(store: ErrataStore, opts: ProposeOptions = {}): Pr
         lastError = errorMessage(error);
       }
     }
-    rows.push(proposal ? { ...metadata, ...proposal } : {
-      ...metadata, error: `proposal ${failure_class} failed after 3 attempts: ${lastError}`,
-    });
-  }
-  invariant(rows.every(validProposalRow), "invalid proposal write");
+    rows[index] = proposal ? { ...metadata, ...proposal } : {
+      ...metadata, error: `proposal ${failure_class} failed after ${attempts} attempt${attempts === 1 ? "" : "s"}: ${lastError}`,
+    };
+  };
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(concurrency, ranked.length) }, async () => {
+    while (next < ranked.length) await proposeOne(next++);
+  }));
+  invariant(rows.filter(Boolean).length === ranked.length && rows.every(validProposalRow), "invalid proposal write");
   mkdirSync(auditDir(), { recursive: true });
   writeFileSync(join(auditDir(), `proposals-${TAXONOMY}.jsonl`), rows.map((row) => JSON.stringify(row) + "\n").join(""));
   return rows;

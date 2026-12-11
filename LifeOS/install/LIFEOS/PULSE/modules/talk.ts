@@ -1,7 +1,7 @@
 // modules/talk.ts — Talk: a live voice conversation beside a working Claude Code session.
 //
 // Talk is off and its voice side is gone (the page and agent it ran on were a third-party
-// conversational agent; it is rebuilt on Fish later, so GET /talk answers 410). What remains is the
+// conversational agent; it is rebuilt on ElevenLabs later, so GET /talk answers 410). What remains is the
 // session plumbing: what the principal settles out loud arrives here as POST /talk/handoff and
 // streams to the session's bridge (GET /talk/inbox, SSE), which submits it into the session. The
 // session's progress arrives as POST /talk/progress and streams to a page (GET /talk/events, SSE).
@@ -11,6 +11,7 @@
 
 import { readFileSync } from "node:fs"
 import { TALK_OFF_MESSAGE, talkEnabled } from "../../TOOLS/Talk"
+import { isLoopbackPeer } from "../lib/host-guard"
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/
 const MAX_TEXT = 4000
@@ -86,23 +87,22 @@ export function isaContext(isaText: string): string {
   ].filter(Boolean).join("\n\n")
 }
 
-// Same rule as gptlive.ts: a tunnel may forward a loopback Host, so a proxy header or a
-// non-loopback Host also marks the request as tunnel-origin.
+// Require the socket peer to be local, then reject proxy headers and non-loopback Host values.
 const PROXY_HEADERS = ["cf-connecting-ip", "cf-connecting-ipv6", "cf-ray", "cf-visitor", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded"]
 const LOOPBACK_HOST = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\]|::1)(:\d+)?$/
-export function isTunnelOrigin(req: Request): boolean {
+export function isTunnelOrigin(req: Request, peerAddress: string | null | undefined): boolean {
   const host = (req.headers.get("host") ?? "").trim().toLowerCase()
-  return host.endsWith(".internal") || PROXY_HEADERS.some((h) => req.headers.has(h)) || !LOOPBACK_HOST.test(host)
+  return !peerAddress || !isLoopbackPeer(peerAddress) || host.endsWith(".internal") || PROXY_HEADERS.some((h) => req.headers.has(h)) || !LOOPBACK_HOST.test(host)
 }
 
-export async function handleTalkRequest(req: Request, pathname: string): Promise<Response | null> {
+export async function handleTalkRequest(req: Request, pathname: string, peerAddress?: string | null): Promise<Response | null> {
   if (pathname !== "/talk" && !pathname.startsWith("/talk/")) return null
-  if (isTunnelOrigin(req)) return new Response("not found", { status: 404 })
+  if (isTunnelOrigin(req, peerAddress)) return new Response("not found", { status: 404 })
   if (!talkEnabled()) return new Response(TALK_OFF_MESSAGE, { status: 410, headers: { "Content-Type": "text/plain; charset=utf-8" } })
   const url = new URL(req.url)
   const session = url.searchParams.get("session") ?? ""
 
-  // The talk page was the third-party agent's client; with it gone there is no page to serve until Talk is rebuilt on Fish.
+  // The talk page was the third-party agent's client; with it gone there is no page to serve until Talk is rebuilt on ElevenLabs.
   if (pathname === "/talk" && req.method === "GET") return new Response(TALK_OFF_MESSAGE, { status: 410, headers: { "Content-Type": "text/plain; charset=utf-8" } })
 
   // Everything below is per session.

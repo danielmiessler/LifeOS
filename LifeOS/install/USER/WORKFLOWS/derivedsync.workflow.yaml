@@ -1,0 +1,19 @@
+version: 2
+name: derivedsync
+description: "Every five minutes, regenerate the files derived from your USER source files (the TELOS summary, the state file, the deny hashes) when a source changed. This is the macOS replacement for the com.lifeos.derivedsync launchd file watch (public issue #2322, @cristbc): that watch fired on every write to seven whole directories, about a hundred runs an hour on a busy install. DerivedSync hashes its sources, so a poll misses no edit; it picks one up within five minutes."
+runs_on: local
+triggers:
+  - type: manual
+  - type: interval
+    minutes: 5
+    missed_run: skip
+steps:
+  run:
+    kind: command
+    description: "Run DerivedSync once: it hashes the source files and rebuilds only what changed."
+    side_effects: [ read, write ]
+    timeout_ms: 3600000
+    env: [ VIGIL_STATE_DIR, LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    # System directories come first so a binary planted in a user-writable bin directory cannot shadow a system tool; bun is not a system tool and resolves from ~/.bun/bin or Homebrew (public issue #2322 follow-up, @cristbc).
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; cd "$HOME" && { bun "${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}/TOOLS/DerivedSync.ts"; } 1>&2 && echo ''{"ok":true}''' ]
+concurrency: 1

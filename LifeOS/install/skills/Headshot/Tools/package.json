@@ -1,0 +1,9 @@
+{
+  "name": "headshot-tools",
+  "private": true,
+  "type": "module",
+  "description": "Headshot CLI dependencies: the image model client Headshot.ts imports. Run bun install here; node_modules is gitignored. Added for public issue #2781, @jeroensangers (PR #2794, @isihussain, reference only).",
+  "dependencies": {
+    "@google/genai": "^1.40.0"
+  }
+}

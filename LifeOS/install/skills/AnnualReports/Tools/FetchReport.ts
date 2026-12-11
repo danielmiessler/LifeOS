@@ -12,11 +12,13 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from 
 import { join, basename } from 'path';
 import { parse as parseYaml } from 'yaml';
 import { lifeosPath } from '../../../LIFEOS/TOOLS/Paths.ts';
+import { guardedFetch } from '../../../LIFEOS/TOOLS/SocialCard.ts';
+import { safeFetch } from '../../../LIFEOS/TOOLS/lib/SafeFetch.ts';
 
 const CONFIG_PATH = lifeosPath('USER', 'CUSTOMIZATIONS', 'SKILLS', 'AnnualReports', 'Config.md');
 
 /**
- * The honest client identity for every request: it names this tool and, when the install sets
+ * The client identity for the selected catalog publisher. It names this tool and, when the install sets
  * `contact` in Config.md (first fenced yaml block), a contact address the site can reach.
  */
 export function userAgent(configPath: string = CONFIG_PATH): string {
@@ -103,11 +105,20 @@ function sanitizeFilename(name: string): string {
     .toLowerCase();
 }
 
-async function fetchReportPage(url: string): Promise<PageResult> {
+export async function fetchReportPage(url: string, fromCatalog = false): Promise<PageResult> {
   console.log(`📥 Fetching: ${url}`);
 
   try {
-    const response = await fetch(url, { headers: { 'User-Agent': userAgent() } });
+    const generic = { headers: { 'User-Agent': 'LifeOS-AnnualReports/1.0' } };
+    // A configured contact is for the chosen catalog publisher. Direct URLs and redirect targets get the tool name only.
+    let response = fromCatalog
+      ? await safeFetch(url, { headers: { 'User-Agent': userAgent() }, redirect: 'manual' })
+      : (await guardedFetch(url, generic)).res;
+    const location = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null;
+    if (fromCatalog && location) {
+      await response.body?.cancel();
+      response = (await guardedFetch(new URL(location, url).toString(), generic)).res;
+    }
 
     if (!response.ok) {
       return { ok: false, reason: `HTTP ${response.status} ${response.statusText}`.trim() };
@@ -261,7 +272,7 @@ async function main() {
     console.log(`📄 Found: ${report.vendor} - ${report.name}`);
     console.log(`   URL: ${report.url}\n`);
 
-    const page = await fetchReportPage(report.url);
+    const page = await fetchReportPage(report.url, true);
     if (!page.ok) failUnavailable(report.url, page.reason);
     const filepath = createSummaryFile(report, page.html);
 

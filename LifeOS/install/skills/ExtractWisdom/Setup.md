@@ -12,7 +12,7 @@ Nothing to write. Optional preferences go in `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/
 
 ## Accounts and secrets
 
-No account or `~/.claude/.env` key for the skill itself. For YouTube links, install the same two programs the Fabric skill uses: `fabric` (`go install github.com/danielmiessler/fabric/cmd/fabric@latest`) and `yt-dlp` on your PATH. The Fabric guide, `skills/Fabric/Setup.md`, covers both, including `fabric --setup`. Sites that block a plain fetch are escalated to the BrightData skill, which has its own setup.
+No account or `~/.claude/.env` key for the skill itself. For YouTube links, install the same two programs the Fabric skill uses: `fabric` (`go install github.com/danielmiessler/fabric/cmd/fabric@latest`) and `yt-dlp` on your PATH. The Fabric guide, `skills/Fabric/Setup.md`, covers both, including `fabric --setup`. Pages a plain fetch cannot render go up the fetch ladder in `skills/Research/Sources.md` § Fetching pages (Interceptor, then `treg.web.extract`), whose setup is `skills/Research/Setup.md`; a site that blocks automated access is reported, not worked around (`skills/Research/Rules.md` § Never).
 
 ## Prove it works
 

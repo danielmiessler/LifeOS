@@ -7,7 +7,7 @@
       "title": "Human title shown in Pulse and `Services.ts status`",
       "purpose": "One line on what it does",
       "category": "one of: pulse | sidecar | capture | sync | sweep | maintenance | jobs",
-      "optIn": "boolean — true for opt-in extras, false for default-on core",
+      "optIn": "boolean — true for opt-in extras, false for default-on core; a row that leaves it out is opt-in",
       "install": "shell command that installs and loads it; a `#`-prefixed string is a note, not runnable",
       "uninstall": "optional shell command that unloads and removes it"
     }

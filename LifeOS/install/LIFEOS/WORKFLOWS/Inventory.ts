@@ -1,8 +1,9 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { allServices, type Svc } from "../TOOLS/Services.ts";
 import { collectLaunchd } from "./sources/launchd.ts";
+import { collectSystemd, systemctlShow, unitFiles } from "./sources/systemd.ts";
 import { collectAgents, launchdHomeOf } from "./sources/agents.ts";
 import { collectPulse } from "./sources/pulse.ts";
 import { collectCloud } from "./sources/cloud.ts";
@@ -11,6 +12,7 @@ import { collectV2 } from "./sources/v2.ts";
 import { card } from "./sources/shared.ts";
 import { workflowStats } from "./sources/stats.ts";
 import { invariant } from "../TOOLS/Invariant.ts";
+import { getClaudeDir } from "../TOOLS/Paths.ts";
 import { definitionsDir, ledgerPath } from "./engine/paths.ts";
 import type { Inventory, WorkflowRecord, Finding, FindingKind, Runtime, Executor, WorkflowSnapshot } from "./types.ts";
 
@@ -18,7 +20,7 @@ import type { Inventory, WorkflowRecord, Finding, FindingKind, Runtime, Executor
 export { DEF_HEALTH_META, RECENT_MS, deriveHealth, type DefHealth, type HealthInput } from "./health.ts";
 
 const home = homedir();
-const root = join(home, ".claude");
+const root = getClaudeDir();
 export interface Sources {
   home: string; platform: NodeJS.Platform; launchAgents: string; launchctlList: string; registry: Svc[]; servicesConfig: string; agentJobs: string; agentRuns: string;
   /** `cloudFleet`: the Cloudflare Worker fleet root, holding `Workers/<dir>` and top-level Worker dirs. */
@@ -27,6 +29,8 @@ export interface Sources {
   skills: string; sops: string[]; overlay: string; baseline: string; now: Date;
   /** Workflows definitions home (`<name>.workflow.yaml`) and the run ledger its evidence comes from. */
   workflowDefs: string; workflowLedger: string;
+  /** Linux only: the systemd --user unit directory and `systemctl --user show` for the LifeOS units in it. */
+  systemdUnits?: string; systemctlShow?: string;
 }
 /**
  * Every skill customization's SOP directory (`<customizations>/<skill>/SOPs`), sorted. Discovered, never named:
@@ -38,6 +42,7 @@ export function sopDirs(customizations: string = join(root, "LIFEOS/USER/CUSTOMI
 }
 
 export function defaultSources(platform: NodeJS.Platform = process.platform): Sources {
+  const overlay = join(root, "LIFEOS/USER/CONFIG/workflows.json");
   let launchctlList = "";
   if (platform === "darwin") {
     try {
@@ -45,28 +50,31 @@ export function defaultSources(platform: NodeJS.Platform = process.platform): So
       if (result.exitCode === 0) launchctlList = result.stdout.toString();
     } catch { /* A failed live-state probe leaves an empty listing. */ }
   }
-  return { home, platform, launchAgents: join(home, "Library/LaunchAgents"), launchctlList, registry: allServices(), servicesConfig: join(root, "LIFEOS/USER/CONFIG/services.json"),
+  // public PR #2870, @MatiasBarboza: on Linux the registry's services are systemd --user units (SystemdUser UNIT_DIR).
+  const systemdUnits = join(home, ".config", "systemd", "user");
+  const linux = platform === "linux" ? { systemdUnits, systemctlShow: systemctlShow(unitFiles(systemdUnits)) } : {};
+  return { ...linux, home, platform, launchAgents: join(home, "Library/LaunchAgents"), launchctlList, registry: allServices(), servicesConfig: join(root, "LIFEOS/USER/CONFIG/services.json"),
     agentJobs: join(root, "LIFEOS/USER/CONFIG/agent-jobs.json"), agentRuns: join(root, "LIFEOS/USER/MEMORY/STATE/agent-jobs/runs.json"),
     pulseSystem: join(root, "LIFEOS/PULSE/PULSE.toml"), pulseUser: join(root, "LIFEOS/USER/CONFIG/PULSE.user.toml"), pulseState: join(root, "LIFEOS/PULSE/state/state.json"),
-    cloudFleet: join(root, "LIFEOS/USER/CUSTOMIZATIONS/WORKFLOWS"), projectRoots: [join(home, "Projects"), join(home, "LocalProjects"), ...lifeosSubsystems(root)],
+    cloudFleet: join(root, "LIFEOS/USER/CUSTOMIZATIONS/WORKFLOWS"), projectRoots: lifeosSubsystems(root),
     skills: join(root, "skills"), sops: sopDirs(),
-    overlay: join(root, "LIFEOS/USER/CONFIG/workflows.json"), baseline: join(root, "LIFEOS/USER/CONFIG/workflows-baseline.json"), now: new Date(),
+    overlay, baseline: join(root, "LIFEOS/USER/CONFIG/workflows-baseline.json"), now: new Date(),
     workflowDefs: definitionsDir(), workflowLedger: ledgerPath() };
 }
 /**
  * Every LifeOS subsystem directory (`LIFEOS/<NAME>`), scanned as a project root so a Worker it keeps in its own `worker/`
- * folder is inventoried with its crons. Before this, the Location and STATVS Workers' schedules ran unlisted (2026-10-18).
+ * folder is inventoried with its crons.
  */
 export function lifeosSubsystems(root: string): string[] {
   const base = join(root, "LIFEOS");
   try { return readdirSync(base, { withFileTypes: true }).filter((d) => d.isDirectory() && d.name !== "USER").map((d) => join(base, d.name)); } catch { return []; }
 }
-const RUNTIME_LABEL: Record<Runtime, string> = { launchd: "launchd", "agent-job": "agent job", "pulse-cron": "Pulse cron", cloud: "Cloudflare", "project-cron": "project cron", skill: "skill", workflow: "workflow" };
-const RUNTIME_NOUN: Record<Runtime, string> = { launchd: "launchd services", "agent-job": "agent jobs", "pulse-cron": "Pulse jobs", cloud: "Cloudflare Workers", "project-cron": "project-repo crons", skill: "skill intents", workflow: "typed workflows" };
+const RUNTIME_LABEL: Record<Runtime, string> = { launchd: "launchd", systemd: "systemd", "agent-job": "agent job", "pulse-cron": "Pulse cron", cloud: "Cloudflare", "project-cron": "project cron", skill: "skill", workflow: "workflow" };
+const RUNTIME_NOUN: Record<Runtime, string> = { launchd: "launchd services", systemd: "systemd units", "agent-job": "agent jobs", "pulse-cron": "Pulse jobs", cloud: "Cloudflare Workers", "project-cron": "project-repo crons", skill: "skill intents", workflow: "typed workflows" };
 const RUNTIMES: Runtime[] = ["launchd", "agent-job", "pulse-cron", "cloud", "project-cron", "skill", "workflow"];
 // "wf", "a", "f", "p" are the fleet's Worker-name prefix (`wf-f-…`), a live identifier until each flow migrates.
 const stop = new Set(["com", "lifeos", "job", "jobs", "da", "assistant", "life", "cron", "worker", "wf", "a", "f", "p"]);
-// Pure digits are record indexes (`Vector:1`), not words.
+// Ignore numeric record indexes when comparing workflow names.
 const tokens = (s: string): Set<string> => new Set(s.toLowerCase().split(/[^a-z0-9]+/).filter(t => t && !stop.has(t) && !/^\d+$/.test(t)));
 /** The Workflows clock itself: a launchd job by necessity, never migration debt. */
 export const WORKFLOWS_CLOCK_ID = "launchd:com.lifeos.workflows-dispatcher";
@@ -92,9 +100,22 @@ export function buildInventory(opts: Partial<Sources> = {}): Inventory {
   const error = (source: string, message: string): void => { errors.push({ source: shown(source), message: message.slice(0, 200) }); };
   if (s.platform !== "darwin") error("launchd", "Live launchd state is macOS-only.");
   const config = readJson(s.servicesConfig, error);
+  const inventoryConfig = readJson(s.overlay, error) ?? {};
+  const customRoots: unknown = inventoryConfig.projectRoots;
+  const projectRoots = [...new Set([
+    ...s.projectRoots,
+    ...(Array.isArray(customRoots) ? customRoots.flatMap((path: unknown) => {
+      if (typeof path !== "string" || !path.trim()) return [];
+      return [isAbsolute(path) ? path : resolve(s.home, path)];
+    }) : []),
+  ])];
   const declaredDeclines = (Array.isArray(config) ? config.find(row => Array.isArray(row?._declined))?._declined : undefined) ?? [];
   const declined = new Set<string>(declaredDeclines.filter((label: unknown): label is string => typeof label === "string"));
-  const launch = collectLaunchd(s.launchAgents, s.platform === "darwin" ? s.launchctlList : "", shown, error, s.registry, declined);
+  // public PR #2870, @MatiasBarboza; issue #2845, @selinium: on Linux a registry service is its systemd unit, so the
+  // systemd source owns the registry rows there and launchd lists none, and each service appears once. macOS is unchanged.
+  const linux = s.platform === "linux";
+  const launch = collectLaunchd(s.launchAgents, s.platform === "darwin" ? s.launchctlList : "", shown, error, linux ? [] : s.registry, declined);
+  const systemd = linux ? collectSystemd(s.systemdUnits ?? "", s.systemctlShow ?? "", shown, error, s.registry, declined) : [];
   const byLaunch = new Map(launch.records.map(r => [r.id, r]));
   const agents = collectAgents(s.agentJobs, s.agentRuns, byLaunch, shown, error);
   const connections = { checked: 0, runtime: 0, mismatch: 0 };
@@ -104,22 +125,23 @@ export function buildInventory(opts: Partial<Sources> = {}): Inventory {
   const wfPlist = (name: string): string => `launchd:com.lifeos.wf.${name}`;
   // A launchd job with no schedule of its own, named for a typed workflow (`com.lifeos.<x>` for workflow `<x>`, dots as
   // dashes), is that workflow's executor: the workflow decides when and starts it with `launchctl kickstart`. It exists
-  // because macOS checks Full Disk Access against the process launchd starts (2026-10-22: the messages reader read
-  // nothing when run as a child of the dispatcher). Given a schedule of its own, it is a second scheduler and stays listed.
+  // because macOS checks Full Disk Access against the process launchd starts. Given a schedule of its own,
+  // it is a second scheduler and stays listed.
   const typedNames = new Set(typed.map(w => w.name));
   const executors = launch.records.filter(r => r.trigger.kind === "on-demand" && r.name.startsWith("com.lifeos.") && typedNames.has(r.name.slice("com.lifeos.".length).replaceAll(".", "-"))).map(r => r.id);
   const absorbed = new Set([...agents.map(a => launchdHomeOf(a.name)), ...typed.map(w => wfPlist(w.name)), ...executors]);
   const records: WorkflowRecord[] = [
-    ...launch.records.filter(r => !absorbed.has(r.id)), ...agents,
+    ...launch.records.filter(r => !absorbed.has(r.id)), ...agents, ...systemd,
     ...collectPulse([s.pulseSystem, s.pulseUser], s.pulseState, shown, error),
-    ...collectCloud(s.cloudFleet, shown, error), ...collectProjects(s.projectRoots, shown, error),
+    ...collectCloud(s.cloudFleet, shown, error), ...collectProjects(projectRoots, shown, error),
     ...collectSkills(s.skills, shown, error), ...typed,
   ].sort((a, b) => a.id.localeCompare(b.id));
   // ISC-89: the installed plist's hash against the definition on disk. A plist with no hash key proves nothing either way.
   const drifted: Array<{ id: string; title: string }> = [];
   // ISC-312: the one dispatcher job evaluates every local time trigger, so a timed local workflow with no plist of its
   // own is installed exactly when that job is. A leftover per-workflow plist still wins below, so ISC-311 sees it.
-  const clock = byLaunch.get(WORKFLOWS_CLOCK_ID);
+  // On Linux the clock is the dispatcher's systemd --user service (ISC-343).
+  const clock = byLaunch.get(WORKFLOWS_CLOCK_ID) ?? systemd.find(r => r.name === WORKFLOWS_CLOCK_ID.slice("launchd:".length));
   for (const w of typed) {
     const plist = byLaunch.get(wfPlist(w.name));
     if (!plist) {
@@ -133,7 +155,7 @@ export function buildInventory(opts: Partial<Sources> = {}): Inventory {
     w.alsoInstalledAs = `${plist.name} · ${plist.definedIn}`;
     if (plist.compiledFrom && w.definitionHash && plist.compiledFrom !== w.definitionHash) drifted.push({ id: w.id, title: w.title });
   }
-  const overlay = readJson(s.overlay, error).cards ?? {};
+  const overlay = inventoryConfig.cards ?? {};
   for (const r of records) {
     const o = overlay[r.id];
     if (!o || typeof o !== "object") continue;
@@ -158,7 +180,8 @@ export function buildInventory(opts: Partial<Sources> = {}): Inventory {
     // Install state comes from launchd plists, which exist only on macOS; elsewhere absence proves nothing.
     if (s.platform === "darwin" && r.declared && r.installed === "absent" && r.enabled && (danglingJob || (!launch.optIn.has(r.id) && !homes.some(id => launch.optIn.has(id)))))
       add("missing", "high", [r.id], danglingJob ? `${r.title} is registered as a scheduled job, but its job definition no longer exists in agent-jobs.json.` : `${r.title} is declared but is not installed.`);
-    if (r.runtime === "launchd" && !r.declared && (r.installed === "loaded" || r.installed === "on-disk"))
+    // public issue #2677, @gjaworski86: the Workflows clock is a launchd job by necessity, never an orphan.
+    if (r.runtime === "launchd" && !r.declared && r.id !== WORKFLOWS_CLOCK_ID && (r.installed === "loaded" || r.installed === "on-disk"))
       add("orphan", "medium", [r.id], `${r.title} is installed without a declaration.`);
     if (r.trigger.kind === "schedule" && r.enabled && r.evidence.lastRunAt && r.trigger.periodMinutes) {
       const periods = (s.now.getTime() - Date.parse(r.evidence.lastRunAt)) / (r.trigger.periodMinutes * 60_000);
@@ -169,10 +192,8 @@ export function buildInventory(opts: Partial<Sources> = {}): Inventory {
   for (const d of drifted) add("drift", "medium", [d.id], `${d.title} is installed from an older definition than the file on disk; recompile its schedule.`);
   // ISC-38: every typed workflow names the SOP that governs it; one that does not is a gap.
   for (const r of records) if (r.runtime === "workflow" && !r.card.sop) add("no-sop", "low", [r.id], `${r.title} names no SOP.`);
-  // Nothing runs outside Workflows (principal directive, 2026-10-22). Every enabled job in a legacy runtime is migration debt
-  // until it is a typed definition; the dispatcher is exempt because it is the Workflows clock itself. A scheduled
-  // or event-started job is high. An always-on service (a server, a bridge, a menu-bar app) has no schedule to move:
-  // it stays a registered service, listed low so the inventory still shows it (principal directive, 2026-10-22).
+  // Flag enabled scheduled or event-started jobs that still need a typed definition. The dispatcher supplies
+  // the clock. Always-on services have no schedule to migrate, so list them as low-priority findings.
   for (const r of outsideWorkflows(records)) {
     const service = r.trigger.kind === "daemon";
     add("outside-workflows", service ? "low" : "high", [r.id], service
@@ -184,7 +205,7 @@ export function buildInventory(opts: Partial<Sources> = {}): Inventory {
     const a = scheduled[i], b = scheduled[j];
     if (a.runtime === b.runtime) continue;
     const at = tokens(a.name), bt = tokens(b.name);
-    // A one-word name (a repo like "Vector") is a subset of every job that mentions it, so the
+    // A one-word name is a subset of every job that mentions it, so the
     // smaller side needs two tokens unless the sets are equal.
     const within = (x: Set<string>, y: Set<string>) => [...x].every(t => y.has(t)) && (x.size >= 2 || x.size === y.size);
     if (at.size && bt.size && (within(at, bt) || within(bt, at))) {
@@ -198,7 +219,8 @@ export function buildInventory(opts: Partial<Sources> = {}): Inventory {
     const ids = scheduled.filter(r => r.runtime === runtime && r.evidence.kind === "none").map(r => r.id);
     if (ids.length) add("no-run-record", "low", ids, `${ids.length} scheduled ${RUNTIME_NOUN[runtime]} have no run record LifeOS can read.`);
   }
-  const byRuntime = Object.fromEntries(RUNTIMES.map(r => [r, records.filter(x => x.runtime === r).length])) as Record<Runtime, number>;
+  // systemd is counted on Linux only, so the macOS summary keeps exactly its keys.
+  const byRuntime = Object.fromEntries((linux ? [...RUNTIMES, "systemd" as const] : RUNTIMES).map(r => [r, records.filter(x => x.runtime === r).length])) as Record<Runtime, number>;
   // A skill intent's one synthesized step says only that the prose is followed; its
   // executor is unknown by construction, so counting it would inflate the mix.
   const counted = (r: WorkflowRecord, t: WorkflowRecord["card"]["steps"][number]): boolean => !(r.runtime === "skill" && r.trigger.kind === "on-demand" && t.executor === "unknown");

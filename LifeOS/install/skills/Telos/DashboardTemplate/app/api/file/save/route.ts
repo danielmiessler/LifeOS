@@ -66,7 +66,7 @@ export async function POST(request: Request) {
     // Hold the shared TELOS lock across the read, the check and the write, refuse
     // a hand edit of a machine-owned AUTOMATED region, and back up before writing.
     const target = realTarget
-    const locked = withTelosLock(target, () => {
+    const locked = withTelosLock(target, (): { changed: string[] } | { backup: string } => {
       const changed = changedAutomatedRegions(fs.readFileSync(target, 'utf-8'), content)
       if (changed.length > 0) return { changed }
       const backup = backupBeforeSave(baseDir, target)

@@ -1,5 +1,5 @@
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Label.ts — outcome labels for every human turn: labeling-function votes combined by Dawid–Skene.
  *
  * Each labeling function looks at one kind of evidence and votes 1 (bad), 0 (good) or abstains:
@@ -15,10 +15,9 @@
  *   approval       next prompt is a bare go-ahead (y, c, si, do it, ship it) -> good
  *   praise         next prompt praises with no negative signal -> good
  *
- * There is no "the next prompt moved on" function: it would be the exact complement of the others firing,
- * which breaks the independence the fit assumes, and on the live index it pulled the prior to 0.63
- * (2026-10-09). The last five read the next human prompt, so they are eligible only when one exists. A turn followed by
- * silence gets no vote from them and contributes no likelihood term at all: silence never counts as success.
+ * Treating "the next prompt moved on" as its own vote would duplicate the inverse of other votes and
+ * break the fit's independence assumption. The last five functions require a subsequent human prompt.
+ * With silence there is no vote or likelihood term for those functions.
  *
  * Dawid–Skene (1979): each function j has a confusion matrix π_j[y][v] over v in {0, 1, abstain}, fitted by
  * EM with every item where j is eligible. Abstaining while eligible is informative (the person spoke and did

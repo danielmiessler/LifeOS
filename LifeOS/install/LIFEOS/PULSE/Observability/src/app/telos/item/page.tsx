@@ -3,8 +3,9 @@
 import { Suspense } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
+import SampleMark from "@/components/SampleMark";
 import { useTelosData } from "../_v7/use-telos-data";
-import type { Telos } from "../_v7/data";
+import { fmtCur, type Telos } from "../_v7/data";
 
 // Per-item detail page. One static route (/telos/item) reads ?id=<ID> from the
 // query — static-export safe, no generateStaticParams needed. Reuses the same
@@ -34,7 +35,7 @@ function findItem(telos: Telos, id: string): ItemDetail | null {
       id,
       title: d.label,
       facts: [
-        { k: "current", v: String(d.cur) },
+        { k: "current", v: fmtCur(d.cur) },
         { k: "ideal", v: String(d.ideal) },
         { k: "velocity", v: `${d.velo}/mo` },
       ],
@@ -209,20 +210,29 @@ function titleFor(telos: Telos, id: string): string {
 function ItemView() {
   const sp = useSearchParams();
   const id = sp.get("id") ?? "";
-  const { telos } = useTelosData();
+  const { telos, error, sample } = useTelosData();
 
   const item = telos ? findItem(telos, id) : null;
 
   return (
-    <main className="telos-item">
+    // public issue #2361, @cristbc: the layout owns the one main landmark
+    // .tv7 scopes the TELOS sheet (styles.css) to this page.
+    <div className="tv7"><div className="telos-item">
       <nav className="telos-item-nav">
         <Link href="/telos" className="telos-item-back">← TELOS</Link>
+        {sample && <SampleMark sample={sample} />}
       </nav>
 
       {!item ? (
         <div className="telos-item-empty">
           <p>
-            No TELOS item with id <span className="mono">{id || "(none)"}</span>.
+            {telos ? (
+              <>No TELOS item with id <span className="mono">{id || "(none)"}</span>.</>
+            ) : error ? (
+              <>TELOS could not be read right now ({error}).</>
+            ) : (
+              "Loading…"
+            )}
           </p>
           <Link href="/telos" className="telos-item-back">Back to TELOS</Link>
         </div>
@@ -271,7 +281,7 @@ function ItemView() {
           )}
         </article>
       )}
-    </main>
+    </div></div>
   );
 }
 

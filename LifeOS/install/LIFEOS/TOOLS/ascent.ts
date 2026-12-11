@@ -1,5 +1,5 @@
 /**
- * @version 1.1.15
+ * @version 1.0.1.16
  * ascent.ts — the ONE table of Algorithm run states, their names, and their icons.
  *
  * Why this file exists: before 2026-07-27 the same concept was spelled four
@@ -85,15 +85,13 @@ export interface AscentMeta {
    * traverse is gray (off the
    * scheme — no ISA, no route), then marking #7aa2f7 blue → ascending #7dcfff
    * cyan → anchoring #73daca teal → cairn #34d399 emerald. Position in the
-   * climb IS the hue. CAMPED is deliberately OFF the ramp (#565f89 dim slate,
-   * ratified 2026-08-12): a run can camp at any point, so its color can't
-   * honestly encode progress — 💤 carries "paused", the slate just goes quiet.
+   * climb determines the hue. A run can camp at any point, so CAMPED uses
+   * dim slate (#565f89) and 💤 to show that it is paused.
    */
   color: string;
   /**
    * Kitty inactive-tab background — the SAME HUE as `color`, darkened for the
-   * tab bar (principal, 2026-08-12: tabs follow the phase-list staging, but the
-   * raw board brights were "too light in the tabs"). Same gradient, dark
+   * tab bar. Same gradient, dark
    * register: gray → blue → cyan → teal → sage → green. A test in
    * TabTitleComposition.test.ts pins the staging so the surfaces cannot drift.
    */
@@ -139,9 +137,7 @@ export const ASCENT: Record<AscentState, AscentMeta> = {
     color: '#34d399', tabBg: '#0A4D33', tabFg: '#A0A0A0', order: 5, dim: true, board: 'lane',
   },
   traverse: {
-    // order 0: off-arc but LEADS the board — most real-time activity is
-    // untracked quick work, and burying it read as a dead board (2026-07-15);
-    // promoted from the Basic Tasks strip to a full lane 2026-07-28.
+    // order 0: off-arc but LEADS the board — quick work belongs in a full lane so it is visible alongside tracked work.
     icon: '🥾', label: 'Traverse', gerund: 'Traversing.',
     meaning: 'Live work with no ISA — moving, but no route declared.',
     color: '#abb2bf', tabBg: '#3B4048', tabFg: '#A0A0A0', order: 0, dim: false, board: 'lane',
@@ -188,8 +184,7 @@ export function defaultTabActivity(state: AscentState): TabActivity | null {
 }
 
 /**
- * The ONE glyph a tab title leads with (principal, 2026-08-19: two emoji wasted
- * space on the tab bar). Precedence: a dead turn wins (nothing is running, so
+ * The ONE glyph a tab title leads with. Precedence: a dead turn wins (nothing is running, so
  * nothing else on the tab is true); then a pending question or approval, since
  * "you are the blocker" outranks where the climb is and the tab COLOR still
  * carries the state; then non-ISA work gets the lightning; everything else
@@ -249,10 +244,7 @@ export function phaseBracket(phase: string | null | undefined): AscentState | nu
  *
  * The state list lives HERE because the table owns what its states mean; the
  * thing consumers must never spell for themselves is the PHASE vocabulary, and
- * this function is exactly how they avoid it. Two consumers were caught in
- * 2026-07-30's sweep hand-listing `["execute","verify","learn","complete"]` —
- * the retired 8-station enum — so a modern `climbing` run read as "nothing has
- * happened yet" (the maintainer-side work-sync hook skipped it, WorkSweep opened no issue for it).
+ * this function keeps consumers from overlooking active runs when phase names change.
  */
 export function phaseHasWorkStarted(phase: string | null | undefined): boolean {
   const b = phaseBracket(phase);
@@ -417,8 +409,7 @@ export const TITLE_PREFIX_GLYPHS: string[] = [
 ];
 
 // Strips a SEQUENCE of known glyphs (state icon + activity glyph, plus any
-// legacy stack), not just the first one — titles are `{icon}{activity} desc`
-// since 2026-08-12 and must never accrete glyphs across restamps.
+// legacy stack), not just the first one — titles use `{icon}{activity} desc` and must never accrete glyphs across restamps.
 const PREFIX_RE = new RegExp(
   `^(?:(?:${TITLE_PREFIX_GLYPHS.map((g) => g.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})\\s*)+`,
 );

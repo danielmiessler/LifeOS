@@ -1,0 +1,28 @@
+# observability-prune: nightly retention for MEMORY/OBSERVABILITY. Moves rows past 30 days
+# (7 for the Bunker run ledger, where installed) into gzipped archives under OBSERVABILITY/ARCHIVE.
+# Without it tool-activity.jsonl and the other logs grow without limit (public issue #2320, @gjaworski86).
+# The engine writes one run event per run, quiet and failed included.
+# Install: bun LIFEOS/WORKFLOWS/engine/schedule-install.ts install observability-prune
+# Validate: bun LIFEOS/WORKFLOWS/workflow.ts validate observability-prune
+version: 2
+name: observability-prune
+description: "Keep the observability logs bounded: archive rows past their retention window."
+runs_on: local
+destination: the run digest and OBSERVABILITY/ARCHIVE
+triggers:
+  - type: schedule
+    cron: "30 3 * * *"
+    timezone: UTC
+  - type: manual
+steps:
+  run:
+    kind: command
+    side_effects: [ read, write ]
+    description: "Archive observability rows past retention."
+    env: [ LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; exec bun "${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}/TOOLS/ObservabilityPrune.ts" --apply --json' ]
+    timeout_ms: 900000
+    output:
+      type: object
+      required: [ applied, freed_bytes ]
+result: { $ref: steps.run.output }

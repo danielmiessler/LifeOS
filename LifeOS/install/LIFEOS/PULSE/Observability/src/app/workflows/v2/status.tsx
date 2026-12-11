@@ -7,7 +7,7 @@ import type { ActivityStatus } from "./api";
 export const STATUS_META: Record<ActivityStatus, { label: string; color: string }> = {
   ok: { label: "ok", color: "var(--ok)" },
   error: { label: "failed", color: "var(--err)" },
-  running: { label: "running", color: "var(--accent-soft)" },
+  running: { label: "running", color: "var(--hand)" },
   incomplete: { label: "no end logged", color: "var(--warn)" },
   skipped: { label: "skipped", color: "var(--ink-3)" },
   unknown: { label: "status unknown", color: "var(--ink-3)" },

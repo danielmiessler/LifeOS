@@ -6,7 +6,7 @@
  * audited commit as a stale audit (and scopes --committed-only to it), and the
  * VersionDrift hook nags when it drifts past the last tag. Before 2026-10-11 the list
  * lived in three files and drifted (UpdateKaiRepo lacked commands/, test/,
- * LIFEOS/PULSE/ and LIFEOS/ATLAS/). test/regression/core-surface-sync.test.ts asserts
+ * LIFEOS/PULSE/ and LIFEOS/CENSUS/estate/). test/regression/core-surface-sync.test.ts asserts
  * all three import this module and none keeps a local copy.
  *
  * Entries ending in "/" are directory prefixes; the rest are exact repo-relative
@@ -23,12 +23,12 @@ export const CORE_SURFACE: readonly string[] = Object.freeze([
   "skills/",
   "settings.json",
   "CLAUDE.md",
-  "LIFEOS/LIFEOS_SYSTEM_PROMPT.md",
+  "LIFEOS/CONSTITUTION.md",
   "LIFEOS/TOOLS/",
   "agents/",
   "commands/",
   "LIFEOS/PULSE/",
-  "LIFEOS/ATLAS/",
+  "LIFEOS/CENSUS/estate/",
   "test/",
   "LIFEOS/DOCUMENTATION/",
 ]);

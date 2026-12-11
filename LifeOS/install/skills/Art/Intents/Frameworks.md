@@ -13,12 +13,12 @@ A hand-drawn visual framework: a signature mental model (2x2, Venn, pyramid, spe
 - The linework is visibly hand-drawn: wobbly axes, imperfect circles, variable stroke weight, organic shapes, house flat color and black linework.
 - Color is strategic: black framework structure, charcoal text, indigo (#2B4C7E) on the optimal zone and green (#3A7D44) on the contrast zone as subtle accents on 1-2 key zones only, not everywhere.
 - It is conceptually memorable: one annotation states the insight the framework exists to make (for example "*this is the sweet spot*"), so the image works as THE reference image for this framework.
-- It is generated with nano-banana-pro at the aspect ratio its framework type calls for (1:1 by default).
+- It is generated with nano-banana at the aspect ratio its framework type calls for (1:1 by default).
 
 ## Anti-criteria
 
 - Never perfect digital geometry (too clean), illegible or cluttered text, color overload (solid fills everywhere), a confusing structure where the framework type cannot be identified, a corporate/boring diagram look, or gradients or shadows.
-- Never generated with any model other than nano-banana-pro, the default and only model for this intent.
+- Never generated with any model other than nano-banana, the default and only model for this intent.
 - A misspelled or garbled label, or a quadrant left unnamed.
 
 ## Inputs
@@ -48,14 +48,14 @@ Visual frameworks illustrate mental models, thinking frameworks, and conceptual 
 ```bash
 bun run ~/.claude/skills/Art/Tools/Generate.ts \
   --intent=Frameworks \
-  --model nano-banana-pro \
+  --model nano-banana \
   --prompt "[YOUR PROMPT]" \
   --size 2K \
   --aspect-ratio 1:1 \
   --output /path/to/framework.png
 ```
 
-nano-banana-pro handles quadrant labels and axis titles within the editorial aesthetic.
+nano-banana handles quadrant labels and axis titles within the editorial aesthetic.
 
 ## Gotchas
 

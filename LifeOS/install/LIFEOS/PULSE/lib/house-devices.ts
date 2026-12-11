@@ -6,9 +6,8 @@ import { PRIVATE_SKILL_NAMES } from "../../TOOLS/CodeDataBoundary.ts";
  *  carries no import specifier into the private skill (a type import is erased at runtime, but the
  *  emit gate reads every specifier). Structurally compatible with UnifiClient's NormalizedClient. */
 export type NormalizedClient = { mac: string; hostname?: string; type: "WIRED" | "WIRELESS" | "UNKNOWN" };
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { lifeosPath } from "../../TOOLS/Paths";
 
 export interface CameraState { id: string; name: string; connection: string; present: boolean }
 
@@ -34,32 +33,48 @@ export function parseThermostats(raw: string) {
       if (typeof v !== "number" || !Number.isFinite(v) || v < -40 || v > 60) throw new Error("Invalid Celsius reading");
       return v;
     };
-    return { id: t.id, name: t.name, currentC: temperature(t.currentC), targetC: temperature(t.targetC), mode: typeof t.mode === "string" ? t.mode : null };
+    const word = (v: unknown, allowed: string[]) => (typeof v === "string" && allowed.includes(v) ? v : null);
+    return {
+      id: t.id, name: t.name, online: t.online !== false,
+      currentC: temperature(t.currentC), targetC: temperature(t.targetC), heatC: temperature(t.heatC), coolC: temperature(t.coolC),
+      mode: word(t.mode, ["off", "heat", "cool", "auto"]), running: word(t.running, ["heating", "cooling", "fan", "idle"]),
+      humidity: typeof t.humidity === "number" && t.humidity >= 0 && t.humidity <= 100 ? t.humidity : null,
+      minC: typeof t.minC === "number" ? t.minC : 10, maxC: typeof t.maxC === "number" ? t.maxC : 32,
+    };
   });
 }
 
 async function readThermostats() {
-  let prefix = process.env.HOME_SHORTCUT_PREFIX || "Home";
-  try {
-    const config = readFileSync(lifeosPath("USER", "CUSTOMIZATIONS", "SKILLS", PRIVATE_SKILL_NAMES.home, "Config.md"), "utf8");
-    prefix = process.env.HOME_SHORTCUT_PREFIX || config.match(/^thermostat_shortcut_prefix:\s*(.+?)\s*$/m)?.[1] || prefix;
-  } catch { /* fresh install uses the standard prefix */ }
-  const proc = Bun.spawn(["/usr/bin/shortcuts", "run", `${prefix} Thermostat Status`], { stdout: "pipe", stderr: "pipe" });
-  const timer = setTimeout(() => proc.kill(), 12000);
+  // The thermostats are read through the home skill's thermostat tool, which talks Matter to each device
+  // (no Shortcut, works with the screen locked). A machine without the tool never set thermostats up; a failed read is "not connected".
+  const tool = join(process.env.HOME ?? "", ".claude", "skills", PRIVATE_SKILL_NAMES.home, "thermostat.ts");
+  if (!existsSync(tool)) return { ok: false, configured: false, reason: "No thermostats are set up on this machine.", thermostats: [] };
+  const proc = Bun.spawn(["bun", tool, "status", "--json"], { stdout: "pipe", stderr: "pipe", env: { ...process.env, LIFEOS_HOUSE_NOKICK: "1" } });
+  const timer = setTimeout(() => proc.kill(), 45000);
   try {
     const [out, , status] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-    if (status !== 0) return { ok: false, error: "Apple Home readings unavailable. The thermostat status Shortcut needs setup or permission.", thermostats: [] };
+    if (status !== 0) return { ok: false, error: "The thermostats did not answer.", thermostats: [] };
     return { ok: true, thermostats: parseThermostats(out) };
   } catch {
-    return { ok: false, error: "The thermostat Shortcut did not return valid Celsius readings.", thermostats: [] };
-  } finally { clearTimeout(timer); }
+    return { ok: false, error: "The thermostats did not return valid readings.", thermostats: [] };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-export async function readHouseDevices(previous: CameraState[] = []) {
+/** Where the network skill's client lives, or null on a machine without it (no camera network presence was ever set up). */
+export function unifiClientPath(): string | null {
+  const unifi = join(import.meta.dir, "..", "..", "..", "skills", PRIVATE_SKILL_NAMES.network, "Tools", "UnifiClient.ts");
+  return existsSync(unifi) ? unifi : null;
+}
+
+export async function readHouseDevices(previous: CameraState[] = [], unifi: string | null = unifiClientPath()) {
   const [climate, cameras] = await Promise.all([
     readThermostats(),
-    readCameraClients().then(clients => ({ ok: true, devices: cameraInventory(clients, previous), source: "UniFi network presence" }))
-      .catch(() => ({ ok: false, devices: previous, error: "Camera network status unavailable" })),
+    unifi === null
+      ? Promise.resolve({ ok: false, configured: false, devices: previous, reason: "Camera network presence is not set up on this machine." })
+      : readCameraClients().then(clients => ({ ok: true, devices: cameraInventory(clients, previous), source: "Network presence" }))
+          .catch(() => ({ ok: false, devices: previous, error: "Camera network status unavailable" })),
   ]);
   return { climate, cameras };
 }
@@ -78,8 +93,8 @@ async function readCameraClients(): Promise<NormalizedClient[]> {
 }
 
 if (import.meta.main && process.argv.includes("--camera-clients")) {
-  const unifi = join(import.meta.dir, "..", "..", "..", "skills", PRIVATE_SKILL_NAMES.network, "Tools", "UnifiClient.ts");
-  if (!existsSync(unifi)) { console.log("[]"); process.exit(0); }
+  const unifi = unifiClientPath();
+  if (!unifi) { console.log("[]"); process.exit(0); }
   const { listClients } = await import(unifi);
   console.log(JSON.stringify(await listClients()));
 }

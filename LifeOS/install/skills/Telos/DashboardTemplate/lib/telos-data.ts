@@ -1,6 +1,7 @@
 import fs from 'fs'
 import path from 'path'
 import os from 'os'
+import { confinedPath } from './write-guard'
 
 export interface TelosFile {
   name: string
@@ -25,7 +26,7 @@ export function getAllTelosData(): TelosFile[] {
       for (const filename of dirFiles) {
         if (filename.endsWith('.md') && !filename.startsWith('.')) {
           try {
-            const filePath = path.join(TELOS_DIR, filename)
+            const filePath = fs.realpathSync(confinedPath(TELOS_DIR, filename))
             const stats = fs.statSync(filePath)
 
             if (stats.isFile()) {
@@ -44,14 +45,15 @@ export function getAllTelosData(): TelosFile[] {
       }
 
       // Also scan for CSV files in data subdirectory
-      const dataDir = path.join(TELOS_DIR, 'data')
-      if (fs.existsSync(dataDir)) {
+      let dataDir: string | undefined
+      try { dataDir = confinedPath(TELOS_DIR, 'data') } catch { /* Outside TELOS. */ }
+      if (dataDir && fs.statSync(dataDir, { throwIfNoEntry: false })?.isDirectory()) {
         const csvFiles = fs.readdirSync(dataDir)
 
         for (const filename of csvFiles) {
           if (filename.endsWith('.csv') && !filename.startsWith('.')) {
             try {
-              const filePath = path.join(dataDir, filename)
+              const filePath = fs.realpathSync(confinedPath(TELOS_DIR, path.join('data', filename)))
               const stats = fs.statSync(filePath)
 
               if (stats.isFile()) {

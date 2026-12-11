@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Bridge.ts — one Codex lifecycle event → the Claude hook registrations of THIS install.
  *
  * Codex registers exactly one command per event in `$CODEX_HOME/hooks.json`:
@@ -36,10 +36,12 @@
  * from this file's location; CODEX_HOME wins when set.
  */
 
-import { existsSync, mkdirSync, appendFileSync, chmodSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, appendFileSync, chmodSync, readFileSync, writeFileSync, openSync, readSync, closeSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
-import { join, resolve, dirname } from "node:path";
-import { spawn } from "node:child_process";
+import { basename, join, resolve, dirname } from "node:path";
+import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { shellSteps } from "../../hooks/lib/shell-commands";
 
 export const INSTALL_ROOT = resolve(import.meta.dir, "..", "..");
 export const LIFEOS_DIR = join(INSTALL_ROOT, "LIFEOS");
@@ -55,8 +57,7 @@ export type CodexEvent = (typeof CODEX_EVENTS)[number];
 
 /** Seconds the whole bridge may take per event — mirrored into hooks.json by Mount.ts. */
 export const EVENT_BUDGET_S: Record<CodexEvent, number> = {
-  // Codex clamps SessionEnd hooks to 3 s (observed 2026-09-08: "warning: clamping SessionEnd hook
-  // timeout to 3s"), so the bridge fires every SessionEnd registration detached and returns at once.
+  // Codex limits SessionEnd hooks to 3 s, so the bridge detaches registrations and returns immediately.
   SessionStart: 30, SessionEnd: 3, UserPromptSubmit: 45, PreToolUse: 20, PostToolUse: 20,
   PermissionRequest: 10, PreCompact: 10, PostCompact: 15, SubagentStart: 10, SubagentStop: 20, Stop: 60,
 };
@@ -70,13 +71,13 @@ const BLOCK_EVENTS = new Set<CodexEvent>(["UserPromptSubmit", "PostToolUse", "Su
  * Claude hooks that exist to maintain Claude's own settings or terminal. They
  * have no meaning under Codex and are skipped BY NAME, with the reason here:
  *   SettingsBackport / MergeSettings — regenerate settings.json (Claude-only file)
- *   HookHealer                        — repairs Claude's hook registrations
  *   KittyEnvPersist / TabState        — kitty tab titles keyed on the Claude session
- *   ContextReduction                  — rewrites the Bash command via updatedInput; deferred
- *                                       until that contract is verified against Codex (ISA fog)
+ * ContextReduction.hook.sh (deleted 2026-10-24; the LifeOSHooks plugin does the rewrite) and DispatchAdvisor (deleted
+ * 2026-10-25; Codex runs no model router) left this list on 2026-11-09: a name with no file behind it skips nothing.
+ * HookHealer left it the same day, deleted with its registration once every hook ran through `bun` (FUNCTIONHOOKS
+ * ISA ISC-241).
  */
-// The maintainer-side model-router hook is skipped for good (2026-10-16, native-unblock): Codex runs no model router.
-export const SKIP_LIST = /(SettingsBackport|MergeSettings|HookHealer|KittyEnvPersist|TabState\.hook|ContextReduction|DispatchAdvisor)/; // DispatchAdvisor is a maintainer-side hook, not shipped in the public release
+export const SKIP_LIST = /(SettingsBackport|MergeSettings|KittyEnvPersist|TabState\.hook)/;
 
 export interface HookEntry { type: "command" | "http"; command?: string; url?: string; timeout?: number; async?: boolean; onFailure?: "continue" | "block" }
 
@@ -91,6 +92,7 @@ export interface HookResult {
   stderr: string;
   timedOut: boolean;
   error?: string;
+  transport?: "http";
 }
 
 export interface Decision {
@@ -219,6 +221,40 @@ function hunkToText(body: string): string {
   return body.split("\n").filter((l) => !l.startsWith("@@") && !l.startsWith("-")).map((l) => l.replace(/^\+/, "")).join("\n");
 }
 
+function expandSkillPath(path: string): string {
+  return path.replace(/^(?:~|\$HOME)(?=\/)/, () => homedir());
+}
+
+function completedSkillLoad(codex: Input, cwd: string): string | undefined {
+  const input = codex.tool_input as Record<string, unknown> | undefined;
+  const command = input?.command;
+  if (typeof command !== "string" || !command.includes("SystemContext.ts")) return;
+  const { steps, tooDeep } = shellSteps(command);
+  if (tooDeep || steps.length < 1 || steps.length > 2 ||
+    steps.some((step) => step.depth !== 0 || step.wrappers.length || step.writeTargets.length || Object.keys(step.env).length)) return;
+  let workdir = typeof input?.workdir === "string" ? resolve(cwd, input.workdir) : cwd;
+  if (steps.length === 2) {
+    const [program, directory, ...extra] = steps[0]!.argv;
+    if (program !== "cd" || !directory || directory.startsWith("-") || extra.length) return;
+    // shellSteps omits separators. Require a single directory word followed by &&.
+    if (!/^\s*cd[ \t]+(?:'[^']*'|"(?:[^"\\]|\\.)*"|\\.|[^\s"'\\;&|<>()\x60])+[ \t]*&&/.test(command)) return;
+    workdir = resolve(workdir, expandSkillPath(directory));
+  }
+  const [program, ...args] = steps[steps.length - 1]!.argv;
+  const scriptArgs = args[0] === "run" ? args.slice(1) : args;
+  const [script, action, source] = scriptArgs;
+  if (scriptArgs.length < 3 || scriptArgs.length > 4 || basename(program ?? "") !== "bun" || action !== "load" || !script) return;
+  if (resolve(workdir, expandSkillPath(script)) !== join(LIFEOS_DIR, "TOOLS", "SystemContext.ts")) return;
+  const skill = /^skill:([A-Za-z0-9_.-]+)$/.exec(source ?? "")?.[1];
+  if (!skill) return;
+
+  // A full skill can exceed the cap used for shadow transcript rows.
+  const { text, isError } = shadowResult(codex.tool_response, Infinity);
+  const output = text.trimEnd();
+  const marker = `END SYSTEM CONTEXT: ${source}`;
+  if (!isError && (output === marker || output.endsWith(`\n${marker}`))) return skill;
+}
+
 /**
  * Build the Claude-shaped input(s) for a Codex payload. One input for every
  * tool but `apply_patch`, which fans out per file. Returns [] only for an
@@ -226,6 +262,13 @@ function hunkToText(body: string): string {
  */
 export function buildClaudeInputs(event: CodexEvent, codex: Input, cwd: string): Input[] {
   const base: Input = { ...codex, hook_event_name: event, cwd: codex.cwd ?? cwd, codex_transcript_path: codex.transcript_path ?? null };
+  delete base.codex_skill_load;
+  if (event === "PostToolUse" && codex.tool_name === "Bash") {
+    try {
+      const skill = completedSkillLoad(codex, typeof base.cwd === "string" ? base.cwd : cwd);
+      if (skill) base.codex_skill_load = skill;
+    } catch { /* A skill attribution fault must not interrupt the Bash hooks. */ }
+  }
   if (codex.tool_name !== "apply_patch") return [base];
   const patch = patchText(codex);
   if (!patch) return [base];
@@ -260,7 +303,10 @@ export function appendShadowTranscript(event: CodexEvent, input: Input, stateDir
   let line: string | null = null;
   const ts = new Date().toISOString();
   if (event === "UserPromptSubmit" && typeof input.prompt === "string") {
-    line = JSON.stringify({ type: "user", timestamp: ts, message: { role: "user", content: [{ type: "text", text: input.prompt }] } });
+    // The prompt row carries the mark Claude Code writes on every run opener, so the Stop gates find this run and this
+    // prompt the same way under Codex and never fall back to guessing from row shape (Upgrades c62f69; ISC-242).
+    const turnPosition = nextTurnPosition(path);
+    line = JSON.stringify({ type: "user", timestamp: ts, turnOrigin: "human", turnPosition, message: { role: "user", content: [{ type: "text", text: input.prompt }] } });
   } else if ((event === "Stop" || event === "SubagentStop") && typeof input.last_assistant_message === "string") {
     line = JSON.stringify({ type: "assistant", timestamp: ts, message: { role: "assistant", content: [{ type: "text", text: input.last_assistant_message }] } });
   }
@@ -270,12 +316,98 @@ export function appendShadowTranscript(event: CodexEvent, input: Input, stateDir
   return path;
 }
 
+/** The next prompt's turnPosition in a shadow transcript: one past the last mark it holds, {1, 1} for the first. */
+export function nextTurnPosition(path: string): { promptIndex: number; turnIndex: number } {
+  let last = { promptIndex: 0, turnIndex: 0 };
+  try {
+    for (const l of readFileSync(path, "utf8").split("\n")) {
+      if (!l.includes('"turnPosition"')) continue;
+      try {
+        const tp = JSON.parse(l)?.turnPosition;
+        if (Number.isInteger(tp?.promptIndex) && Number.isInteger(tp?.turnIndex)) last = { promptIndex: tp.promptIndex, turnIndex: tp.turnIndex };
+      } catch { /* a torn line holds no mark */ }
+    }
+  } catch { /* no file yet: the first prompt */ }
+  return { promptIndex: last.promptIndex + 1, turnIndex: last.turnIndex + 1 };
+}
+
+/** Longest tool output kept in a shadow tool_result row; the gates read a result's opening text, not its whole body. */
+export const SHADOW_RESULT_MAX = 16_000;
+
+/** A Codex `tool_response` as the text and error flag a Claude tool_result carries. */
+export function shadowResult(response: unknown, maxLength = SHADOW_RESULT_MAX): { text: string; isError: boolean } {
+  if (typeof response === "string") return { text: response.slice(0, maxLength), isError: false };
+  if (!response || typeof response !== "object") return { text: "", isError: false };
+  const r = response as Record<string, unknown>;
+  const code = r.exit_code ?? r.exitCode;
+  const isError = r.is_error === true || r.success === false || (typeof code === "number" && code !== 0);
+  const body = ["output", "stdout", "content", "text"].map((k) => r[k]).find((v) => typeof v === "string") as string | undefined;
+  return { text: (body ?? JSON.stringify(r)).slice(0, maxLength), isError };
+}
+
+/**
+ * On PostToolUse, the call that just ran goes into the shadow transcript the way Claude writes it: an assistant row with
+ * one `tool_use` block per Claude-shaped input (an `apply_patch` fans out to its per-file Write/Edit/Bash rows), then a
+ * user row with the paired `tool_result`. The Stop gates that read the turn's calls (IsaCodeSyncGate, ISAFoldGate,
+ * VerificationGate's act-then-claim) then see what a Codex turn did. The rows land after the turn's user prompt and
+ * before its Stop text, so the turn boundary is unchanged. Public issue #2624, @jbmml.
+ */
+export function appendShadowToolCalls(path: string, inputs: Input[], codex: Input): void {
+  if (inputs.length === 0) return;
+  const ts = new Date().toISOString();
+  const baseId = typeof codex.tool_use_id === "string" && codex.tool_use_id ? codex.tool_use_id : `codex-${randomUUID()}`;
+  const ids = inputs.map((_, i) => (inputs.length === 1 ? baseId : `${baseId}#${i}`));
+  const uses = inputs.map((inp, i) => ({ type: "tool_use", id: ids[i], name: String(inp.tool_name ?? ""), input: inp.tool_input && typeof inp.tool_input === "object" ? inp.tool_input : {} }));
+  const { text, isError } = shadowResult(codex.tool_response);
+  const results = ids.map((id) => ({ type: "tool_result", tool_use_id: id, content: text, is_error: isError }));
+  const rows = [
+    JSON.stringify({ type: "assistant", timestamp: ts, cwd: codex.cwd ?? null, message: { role: "assistant", content: uses } }),
+    JSON.stringify({ type: "user", timestamp: ts, message: { role: "user", content: results } }),
+  ];
+  appendFileSync(path, rows.join("\n") + "\n", { mode: 0o600 });
+}
+
 export function ensureStateDir(stateDir = STATE_DIR): void {
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   try { chmodSync(stateDir, 0o700); } catch { /* best effort */ }
 }
 
 // ── running hooks ────────────────────────────────────────────────────────────
+
+/** The longest first line of a rollout read for its session record. */
+const SESSION_META_MAX_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Whether nobody is sitting in this Codex session: a codex exec run or a subagent thread, by the
+ * source on the first line of its rollout (the session_meta record). Such a run inherits TERM and
+ * pane IDs of whoever launched it. Treat it as headless so its hooks leave that caller's desktop tab alone.
+ * False when there is no rollout or it cannot be read:
+ * a session that cannot be identified keeps the channel its environment gives it.
+ */
+export function codexSessionUnattended(transcriptPath: unknown): boolean {
+  if (typeof transcriptPath !== "string" || !transcriptPath) return false;
+  let fd: number | null = null;
+  try {
+    fd = openSync(transcriptPath, "r");
+    // The record carries the whole base prompt, so the line runs to hundreds of KB.
+    const chunks: Buffer[] = [];
+    const buf = Buffer.alloc(65536);
+    for (let total = 0; total < SESSION_META_MAX_BYTES;) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      const end = buf.subarray(0, n).indexOf(10);
+      chunks.push(Buffer.from(buf.subarray(0, end >= 0 ? end : n)));
+      total += n;
+      if (end >= 0) break;
+    }
+    const meta = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+    if (meta?.type !== "session_meta") return false;
+    const source = meta.payload?.source;
+    return source === "exec" || (!!source && typeof source === "object" && "subagent" in source);
+  } catch { return false; } finally {
+    if (fd !== null) try { closeSync(fd); } catch { /* closed */ }
+  }
+}
 
 export function childEnv(settings: Settings, cwd: string, input?: Input): Record<string, string> {
   const env: Record<string, string> = { ...(process.env as Record<string, string>) };
@@ -286,6 +418,8 @@ export function childEnv(settings: Settings, cwd: string, input?: Input): Record
   env.CLAUDE_PROJECT_DIR = cwd;
   env.LIFEOS_HARNESS = "codex";
   env.LIFEOS_SESSION_PROVIDER = "Codex";
+  // A run nobody is sitting in owns no tab, voice or session name, whatever terminal it inherited (ISC-32).
+  if (codexSessionUnattended(input?.transcript_path)) env.LIFEOS_NOTIFICATION_CHANNEL = "headless";
   const model = typeof input?.model === "string"
     ? input.model
     : input?.model && typeof input.model === "object" && typeof (input.model as Record<string, unknown>).id === "string"
@@ -317,15 +451,28 @@ export function runCommandHook(h: HookEntry, input: Input, env: Record<string, s
     const finish = (r: HookResult) => { if (!settled) { settled = true; done(applyOnFailure(h, r)); } };
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn("/bin/sh", ["-c", h.command ?? "true"], { cwd: String(input.cwd ?? process.cwd()), env, stdio: ["pipe", "pipe", "pipe"] });
+      // public issue #2830, @donatellobruno: on POSIX the hook gets its own process group so a timeout can kill
+      // every process the shell forked, not just the shell.
+      child = spawn("/bin/sh", ["-c", h.command ?? "true"], { cwd: String(input.cwd ?? process.cwd()), env, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32" });
     } catch (e) {
       return finish({ name, exitCode: null, stdout: "", stderr: "", timedOut: false, error: String(e) });
     }
-    const timer = setTimeout(() => { timedOut = true; try { child.kill("SIGKILL"); } catch { /* gone */ } }, timeoutMs);
+    // public issue #2830, @donatellobruno: killing only the shell left a forked child holding the stdout/stderr
+    // pipes, and the bridge waited for "close" well past the timeout. Kill the whole tree (taskkill /T on Windows,
+    // the process group elsewhere) and resolve at once.
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (process.platform === "win32" && child.pid) execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], () => {});
+      else if (child.pid) { try { process.kill(-child.pid, "SIGKILL"); } catch { /* group gone */ } }
+      try { child.kill("SIGKILL"); } catch { /* gone */ }
+      finish({ name, exitCode: null, stdout, stderr, timedOut: true });
+    }, timeoutMs);
     child.stdout?.on("data", (d: Buffer) => { stdout += d.toString(); });
     child.stderr?.on("data", (d: Buffer) => { stderr += d.toString(); });
     child.on("error", (e) => { clearTimeout(timer); finish({ name, exitCode: null, stdout, stderr, timedOut, error: String(e) }); });
     child.on("close", (code) => { clearTimeout(timer); finish({ name, exitCode: code, stdout, stderr, timedOut }); });
+    // public issue #2668, @Hoyass: a hook that closes stdin early raises EPIPE as an async event, which try/catch cannot see.
+    child.stdin?.on("error", () => {});
     try { child.stdin?.end(JSON.stringify(input)); } catch { /* hook closed stdin early */ }
   });
 }
@@ -333,18 +480,76 @@ export function runCommandHook(h: HookEntry, input: Input, env: Record<string, s
 export function spawnDetached(h: HookEntry, input: Input, env: Record<string, string>): void {
   try {
     const child = spawn("/bin/sh", ["-c", h.command ?? "true"], { cwd: String(input.cwd ?? process.cwd()), env, stdio: ["pipe", "ignore", "ignore"], detached: true });
+    child.stdin?.on("error", () => {}); // public issue #2668, @Hoyass: EPIPE when the hook closes stdin early
     child.stdin?.end(JSON.stringify(input));
     child.unref();
   } catch { /* async hooks are best effort */ }
 }
 
+/** The host of `scheme://authority/` as the WHATWG parser (the one fetch uses) reads it, or null when it is no host. */
+function parsedHost(scheme: string, authority: string, part: "host" | "hostname"): string | null {
+  if (authority === "" || /[@\\\s]/.test(authority)) return null;
+  try { const u = new URL(`${scheme}://${authority}/`); return u[part] || null; } catch { return null; }
+}
+
+/**
+ * The URL an HTTP hook may be POSTed to, or null when no allowedHttpHookUrls entry admits it.
+ *
+ * The target is parsed with the WHATWG URL parser fetch itself uses, and every comparison is made on what that parser
+ * reads, never on the raw string, so the host the check approves is the host fetch contacts:
+ *   - only http and https, and never a URL carrying userinfo (`https://ok.example@evil.example` is refused);
+ *   - an entry without `*` admits exactly that URL string;
+ *   - an entry ending in one `*` fixes its scheme and host, and the wildcard covers only what follows the host:
+ *     `https://ok.example*` admits `https://ok.example/x` and never `https://ok.example.evil.net`;
+ *     `http://localhost:*` admits any port on localhost and no other host; `http://h/hooks/*` admits only a parsed
+ *     path under `/hooks/`, so `/hooks/../admin` (which the parser folds to `/admin`) is refused;
+ *   - a `*` anywhere else, or an entry naming no host (`*`, `https://*`), admits nothing.
+ * The returned href is the one fetched.
+ */
+export function allowedHookUrl(url: string, allowed: readonly string[]): string | null {
+  let target: URL;
+  try { target = new URL(url); } catch { return null; }
+  if (target.protocol !== "http:" && target.protocol !== "https:") return null;
+  if (target.username !== "" || target.password !== "") return null;
+  const tail = target.href.slice(target.origin.length); // path + query + fragment, as parsed
+  for (const pat of allowed) {
+    if (typeof pat !== "string" || pat.length === 0) continue;
+    const star = pat.indexOf("*");
+    if (star === -1) { if (url === pat) return target.href; continue; }
+    if (star !== pat.length - 1) continue;
+    const m = /^(https?):\/\/([^/?#]*)(.*)$/is.exec(pat.slice(0, -1));
+    if (!m) continue;
+    const [, scheme, authority, rest] = m as unknown as [string, string, string, string];
+    if (`${scheme.toLowerCase()}:` !== target.protocol) continue;
+    if (rest === "" && authority.endsWith(":")) {
+      // `scheme://host:*` — any port on exactly this host.
+      const host = parsedHost(scheme, authority.slice(0, -1), "hostname");
+      if (host !== null && host === target.hostname) return target.href;
+      continue;
+    }
+    const host = parsedHost(scheme, authority, "host");
+    if (host === null || host !== target.host) continue;
+    if (!tail.startsWith(rest)) continue;
+    return target.href;
+  }
+  return null;
+}
+
+/**
+ * POST the hook input to an allowlisted URL. The input is the same JSON a command hook reads on stdin (Claude Code's
+ * HTTP hook contract), so it goes to the one URL allowedHookUrl approved and nowhere else: redirects are never
+ * followed (`redirect: "manual"`), and a 3xx answer is an adapter fault, so its Location never receives the body.
+ */
 export async function runHttpHook(h: HookEntry, input: Input, allowed: string[], timeoutMs: number): Promise<HookResult> {
   const name = hookName(h);
-  const url = h.url ?? "";
-  const ok = allowed.some((pat) => pat.endsWith("*") ? url.startsWith(pat.slice(0, -1)) : url === pat);
-  if (!ok) return applyOnFailure(h, { name, exitCode: null, stdout: "", stderr: "", timedOut: false, error: "url not in allowedHttpHookUrls" });
+  const url = allowedHookUrl(h.url ?? "", allowed);
+  if (url === null) return applyOnFailure(h, { name, exitCode: null, stdout: "", stderr: "", timedOut: false, error: "url not in allowedHttpHookUrls" });
   try {
-    const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input), signal: AbortSignal.timeout(timeoutMs) });
+    const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input), redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
+    if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+      await res.body?.cancel();
+      return applyOnFailure(h, { name, exitCode: null, stdout: "", stderr: "", timedOut: false, error: `http hook answered ${res.status} redirect; redirects are not followed` });
+    }
     const text = await res.text();
     return applyOnFailure(h, { name, exitCode: res.ok ? 0 : 1, stdout: text, stderr: "", timedOut: false });
   } catch (e) {
@@ -382,7 +587,7 @@ export function mergeResults(event: CodexEvent, results: HookResult[]): Decision
     const hso = json.hookSpecificOutput as Record<string, unknown> | undefined;
     if (typeof hso?.additionalContext === "string" && hso.additionalContext.trim()) d.contexts.push(hso.additionalContext.trim());
     if (hso?.permissionDecision === "deny") d.deny ??= String(hso.permissionDecisionReason ?? `${r.name} denied`);
-    if (hso?.updatedInput && typeof hso.updatedInput === "object") d.updatedInput ??= hso.updatedInput as Json;
+    if (r.transport !== "http" && hso?.updatedInput && typeof hso.updatedInput === "object") d.updatedInput ??= hso.updatedInput as Json;
     if (json.decision === "block") d.block ??= String(json.reason ?? `${r.name} blocked`);
     if (json.continue === false) d.stop ??= String(json.stopReason ?? `${r.name} stopped the turn`);
     if (typeof json.systemMessage === "string") d.systemMessages.push(json.systemMessage);
@@ -590,7 +795,10 @@ function segRegex(seg: string): RegExp {
     else if (c === "[") { const end = seg.indexOf("]", i + 1); if (end > i) { out += "[" + seg.slice(i + 1, end).replace(/\\/g, () => "\\\\") + "]"; i = end; } else out += "\\["; }
     else out += c.replace(/[.+^${}()|\]\\]/g, (m) => "\\" + m);
   }
-  return new RegExp("^" + out + "$", "i");
+  // public issue #2914, @IvanLeontev-stack: a malformed class (`[.a[-4:]`) throws here; fall back to the escaped literal,
+  // as pathTokens does. A literal matches only the exact segment, never more permissive than the throw it replaces.
+  try { return new RegExp("^" + out + "$", "i"); }
+  catch { return new RegExp("^" + seg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$", "i"); }
 }
 /** Could these two single path segments name the same entry? Exact when either is literal;
  *  when both carry wildcards, conservative on their fixed prefixes. */
@@ -842,6 +1050,9 @@ export async function bridge(event: CodexEvent, codexInput: Input, deps: BridgeD
   const inputs = buildClaudeInputs(event, { ...codexInput, transcript_path: transcript }, cwd);
   // Preserve native metadata separately from the Claude-shaped shadow transcript.
   for (const input of inputs) input.codex_transcript_path = codexInput.transcript_path ?? null;
+  if (event === "PostToolUse") {
+    try { appendShadowToolCalls(transcript, inputs, codexInput); } catch (error) { faults.push(`shadow-tool-rows: ${String(error)}`); }
+  }
   const env = childEnv(settings, cwd, codexInput);
   const budgetMs = EVENT_BUDGET_S[event] * 1000;
 
@@ -859,7 +1070,11 @@ export async function bridge(event: CodexEvent, codexInput: Input, deps: BridgeD
     for (const h of entries) {
       names.add(hookName(h));
       const timeoutMs = Math.min((h.timeout ?? 30) * 1000, Math.max(budgetMs - 2000, 1000));
-      if (h.type === "http") { jobs.push(runHttp(h, input, settings.allowedHttpHookUrls, Math.min(timeoutMs, 5000))); continue; }
+      if (h.type === "http") {
+        jobs.push(runHttp(h, input, settings.allowedHttpHookUrls, Math.min(timeoutMs, 5000))
+          .then((result): HookResult => ({ ...result, transport: "http" })));
+        continue;
+      }
       if (h.async || event === "SessionEnd") { spawnDetached(h, input, env); continue; }
       jobs.push(runCmd(h, input, env, timeoutMs));
     }

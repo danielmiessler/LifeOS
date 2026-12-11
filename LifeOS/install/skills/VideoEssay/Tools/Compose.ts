@@ -88,8 +88,7 @@ ${body}
 
 /**
  * The channel mark, bottom-left, mirroring the badge's 32 px inset on the right; faint like a YouTube watermark. It
- * replaces the channel's own YouTube watermark, which YouTube can only draw bottom-right, on top of the badge
- * (the principal, 2026-10-24).
+ * replaces the channel's own YouTube watermark, which YouTube can only draw bottom-right, on top of the badge.
  */
 const CORNER_LOGO = `<img id="corner-logo" src="corner-logo.png" alt="" style="position: absolute; left: 32px; bottom: 32px; height: 72px; width: auto; opacity: 0.6; z-index: 5; pointer-events: none" />`;
 

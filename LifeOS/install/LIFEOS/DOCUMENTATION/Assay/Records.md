@@ -1,6 +1,6 @@
 ---
-version: 1.0.4
-last_updated: 2026-10-26
+version: 1.0.0.6
+last_updated: 2026-11-12
 last_updated_by: da
 convention: lifeos-freshness-v1
 ---
@@ -17,7 +17,7 @@ Assay (`AssaySystem.md`) writes the receipts and labels, the gates write the out
 |---|---|---|---|---|
 | Run line | `LIFEOS/MEMORY/SKILLS/execution.jsonl` | Skill or intent invocation | The event-logger hook, after the Skill tool call | Appended |
 | Output line | `LIFEOS/MEMORY/OBSERVABILITY/outputs-YYYY-MM.jsonl` | Output that crossed a boundary | The hand-off recorder, the send tools, the reply recorder | Appended, one file per month |
-| Receipt | `LIFEOS/MEMORY/STATE/Proof/receipts/<key>.json` | Artifact (the latest boundary run) | Proof, art critique, deploy review, the eval runner | Replaced by a new boundary run, with the old one kept in `<key>.history.jsonl`. After the file lands, `ProofReceipt.writeReceipt` also mirrors the run to the STATVS `receipt` stream as counts and ids, never a finding's text; the file stays authoritative and a failed mirror never breaks the write |
+| Receipt | `LIFEOS/MEMORY/STATE/Proof/receipts/<key>.json` | Artifact (the latest boundary run) | Proof, art critique, deploy review, the eval runner | Replaced by a new boundary run, with the old one kept in `<key>.history.jsonl`. After the file lands, `ProofReceipt.writeReceipt` also mirrors the run to the Replay `receipt` stream as counts and ids, never a finding's text; the file stays authoritative and a failed mirror never breaks the write |
 | Label | `LIFEOS/USER/ASSAY/labels.jsonl` | Human verdict | Dismissals, the label batch, art-direction calibration | Appended, never rewritten |
 
 `LIFEOS/MEMORY/` is a link into the private data repo, so everything above except the label file already lives there, and the label file sits in the same repo's `USER` tree. None of these files ships in a public release. This doc describes schemas only.
@@ -110,17 +110,17 @@ Who writes it, and when:
 
 | Writer | Boundary and channel | When |
 |---|---|---|
-| Hand-off recorder (PostToolUse) | `handoff`: `downloads`, `desktop`, `open`, `artifact` | After a gated Bash, Write, Edit or Artifact call succeeded. It also records files that landed in the delivery folders outside any gate, as `allowed-labelled` with reason "landed outside the gate" |
+| Hand-off recorder (PostToolUse) | `handoff`: `downloads`, `desktop`, `open`, `artifact` | After a Bash, Write, Edit or Artifact call succeeded (no gate runs before it). It also records files that landed in the delivery folders outside any gate, as `allowed-labelled` with reason "landed outside the gate" |
 | Send tools and the chat-connector hook | `send` or `publish`: the tool's channel | After the transmit returned. A send that fails to transmit writes no line |
 | Reply recorder (Stop) | `handoff`, channel `reply`, kind `text`, target `chat` | For a substantial reply only: 300 words or more, or a fenced block over 40 lines. A short reply writes nothing |
 
-On a public install only the send tools write output lines. The hand-off recorder, the chat-connector hook and the reply recorder are maintainer-side and not in the public release.
+On a public install only the send tools write output lines.
 
 If a gate approved one sha256 and different bytes landed, the line is written from the landed bytes, the decision becomes `allowed-labelled`, the reason becomes "post-state sha differs from proofed sha", `receipt_id` is null, and a Vigil event fires.
 
-The `blocked` decision is part of the schema, and it is written. `SendGate` (sends, on every install) and, on the maintainer's install, `ProofGate` (hand-offs, not in the public release) each append a `blocked` line when they deny a call, naming the reason, so a denial is counted in coverage like any other decision. The denial is also visible to the assistant and, for sends, to the pending-record state. A blocked send never transmits, so it writes no `send` line.
+The `blocked` decision is part of the schema, and it is written. `SendGate` (sends, on every install) appends a `blocked` line when it denies a call, naming the reason (`ProofGate`, the hand-off gate, wrote the same line for hand-offs until it was retired on 2026-10-24, so older months still carry them), so a denial is counted in coverage like any other decision. The denial is also visible to the assistant and, for sends, to the pending-record state. A blocked send never transmits, so it writes no `send` line.
 
-Raw sender commands in Bash are denied on every install, so a send goes only through a send tool. The rest of this paragraph is maintainer-side and not in the public release; on a public install `LIFEOS/TOOLS/lib/McpWriteVerbs.ts` is read only by `OutputReconciler.ts`, which counts MCP sends after the fact when it is run. On the maintainer's install, the gates and recorders cover every `Artifact*` tool and the recorders cover every `mcp__` tool (native `ask` rules hold MCP sends; no MCP gate runs) unless its name carries a read verb (get, list, read, search, query and the like) and no write verb anywhere (the one rule in `McpWriteVerbs.ts`, plus two exact-name draft tools). The delivery backstop records files that land in a delivery root by two scans. After every tool call, a fast scan looks at Downloads and Desktop wherever something changed (the top level and one folder down, by each folder's change time) and at any path the call named. Once a day the reconciler walks Downloads and Desktop completely (eight levels, each with its own budget); for Documents, iCloud Drive and cloud drives it checks only the paths the independent activity log names as DA writes, and never lists a cloud folder, because listing placeholders can download them. ProofGate gates hand-offs into Downloads and Desktop; the other roots are recorded, not gated. A file whose kind `ProofKinds.ts` does not know is recorded as "other".
+Raw sender commands in Bash are denied on every install, so a send goes only through a send tool. On a public install `LIFEOS/TOOLS/lib/McpWriteVerbs.ts` is read only by `OutputReconciler.ts`, which counts MCP sends after the fact when it is run. On the maintainer's install, the gates and recorders cover every `Artifact*` tool and the recorders cover every `mcp__` tool (native `ask` rules hold MCP sends; no MCP gate runs) unless its name carries a read verb (get, list, read, search, query and the like) and no write verb anywhere (the one rule in `McpWriteVerbs.ts`, plus two exact-name draft tools). The delivery backstop records files that land in a delivery root by two scans. After every tool call, a fast scan looks at Downloads and Desktop wherever something changed (the top level and one folder down, by each folder's change time) and at any path the call named. Once a day the reconciler walks Downloads and Desktop completely (eight levels, each with its own budget); for Documents, iCloud Drive and cloud drives it checks only the paths the independent activity log names as DA writes, and never lists a cloud folder, because listing placeholders can download them. No root is gated: `ProofGate`, which gated hand-offs into Downloads and Desktop, was retired on 2026-10-24, and every root is recorded. A file whose kind `ProofKinds.ts` does not know is recorded as "other".
 
 Privacy: no content, ever. The line holds a hash, a byte count and a class. It is mode 0600, written to a monthly file, and kept in the private data repo. The reply recorder keeps the reply text in a private state directory outside the data repo for seven days, so a proof can run later, and the output line holds only its hash.
 
@@ -258,7 +258,7 @@ Writers today:
 | `HaikuSwap.ts answer` | `principal`, `check`, verdict `right` or `wrong`, with `caller`, `question`, `truth` and the `engine` that answered |
 | Errata capture (`writeReactionLabels`) | `principal`, `reaction`, verdict `pass` or `fail`, with `artifact_sha256`, the note being the erratum id |
 
-`reaction` labels are written by Errata (`writeReactionLabels` in `LIFEOS/ERRATA/Capture.ts`): one principal label per output an erratum cites in `context.output_ids`, verdict `fail` for a complaint, bug, correction or incident and `pass` for praise, tied to the output's sha256 and receipt id. A hand-off the gate blocked gets none. A `reaction` label never counts toward earning.
+`reaction` labels are written by Errata (`writeReactionLabels` in `LIFEOS/ERRATA/Capture.ts`): one principal label per output an erratum cites in `context.output_ids`, verdict `fail` for a complaint, bug, correction or incident and `pass` for praise or a rating of 7 or more (a praise row rated 4 or less gets none), tied to the output's sha256 and receipt id. An output a gate blocked (a refused send) gets none. A `reaction` label never counts toward earning.
 
 Privacy: a label's note can quote the artifact or the principal's words. The file is mode 0600 in the private data repo. Under the test runner the store moves to a temporary directory, so a test can never write to the real one.
 
@@ -281,6 +281,6 @@ Following the joins gives the chain the system learns from: complaint, output li
 ## Related
 
 - **Concept:** `../LifeOs/HillClimbing.md`
-- **Feeds me:** `AssaySystem.md` (writes receipts and labels, and says when each tier runs), `AssaySystem.md` § Judgment layer (the questions and thresholds that labels calibrate), `../Bunker/BunkerSystem.md` (the ISA run ledger the close gate reads).
+- **Feeds me:** `AssaySystem.md` (writes receipts and labels, and says when each tier runs), `AssaySystem.md` § Judgment layer (the questions and thresholds that labels calibrate).
 - **I feed:** `../Errata/ErrataSystem.md` (joins complaints to output lines and receipts), `../Upgrades/UpgradesSystem.md` (false passes and retirement candidates become queue items), `../Vigil/VigilSystem.md` (events raised when a record cannot be written or does not match).
 - **ISA:** `../ISA/ISAFormat.md`, the criteria that a receipt's `ideal_state` points at.

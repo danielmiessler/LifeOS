@@ -36,4 +36,4 @@ Confirm scope: full sweep or named surfaces? If the principal named surfaces ("G
 
 ## Gotchas
 
-- Some profile bios cannot be updated through an API. Draft the copy, then either drive the Interceptor skill's test profile, signed in to that service, if it is installed (approval per surface), or hand the principal paste-ready text. The inventory's Update mechanism column says which applies. Interceptor drives only its pinned test context, never the principal's own Chrome windows (InterceptorContextGuard denies any other context).
+- Some profile bios cannot be updated through an API. Draft the copy, then either drive the Interceptor skill's test profile, signed in to that service, if it is installed (approval per surface), or hand the principal paste-ready text. The inventory's Update mechanism column says which applies. Interceptor drives only its pinned test context, never the principal's own Chrome windows (the interceptor CLI defaults to the pinned test context).

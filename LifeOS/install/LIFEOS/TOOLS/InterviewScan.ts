@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.4.24
+ * @version 1.0.4.28
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -26,13 +26,14 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *   bun InterviewScan.ts --file <path>   Deep-scan single file
  */
 
-import { readFileSync, existsSync } from "fs";
-import { join } from "path";
+import { readFileSync, existsSync, writeFileSync, mkdirSync, renameSync } from "fs";
+import { join, dirname } from "path";
 import { readTelosFreshness, readStateFreshness, sectionSlug, legacyTelosFilePath, daysBetween, type SectionFreshness } from "./TelosFreshness";
 import { homedir } from "node:os";
 import { getDAName } from "../../hooks/lib/identity";
 import { REPO_JSON_PATH } from "../../hooks/lib/work-config"; // the loader owns the work_repo.json path; this scan only checks the file is filled in
-import { getClaudeDir, getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { resolveModules } from "../PULSE/lib/modules";
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -47,6 +48,65 @@ const USER_DIR = join(LIFEOS_DIR, "USER");
 const TELOS_DIR = join(USER_DIR, "TELOS");
 const TELOS_PATH = join(TELOS_DIR, "TELOS.md");
 const DA_NAME = getDAName();
+const TELOS_CONTENT = existsSync(TELOS_PATH) ? readFileSync(TELOS_PATH, "utf-8") : "";
+const futureDay = TELOS_CONTENT.match(/^##[ \t]+((?:\d{4}[ \t]+[—-][ \t]+)?A Day in the Life with a Digital Assistant)[ \t]*$/im)?.[1];
+
+// ─── Deferred setup (installer ISA ISC-90) ───
+// The first run asks three questions and defers every other setup target. A deferred target reads as settled (phase 9)
+// so a later session never re-opens Phase 0; it comes back when the user asks (`--undefer <name>` or `--undefer all`)
+// or first uses what needs it.
+export const ONBOARDING_PATH = join(USER_DIR, "CONFIG", "onboarding.json");
+type Onboarding = { deferred: string[]; deferred_at?: string };
+
+function readOnboarding(path: string): Onboarding {
+  try {
+    const j = JSON.parse(readFileSync(path, "utf8")) as { deferred?: unknown; deferred_at?: unknown };
+    // A name the registry no longer has (a renamed or retired target) is dropped on read, so it can never block a write.
+    const known = new Set(REGISTRY.map((t) => t.name));
+    const deferred = Array.isArray(j.deferred) ? j.deferred.filter((x): x is string => typeof x === "string" && known.has(x)) : [];
+    return { deferred, ...(typeof j.deferred_at === "string" ? { deferred_at: j.deferred_at } : {}) };
+  } catch { return { deferred: [] }; }
+}
+
+function writeOnboarding(path: string, next: Onboarding): void {
+  const known = new Set(REGISTRY.map((t) => t.name));
+  if (!next.deferred.every((n) => known.has(n))) throw new Error(`invariant: onboarding.json may defer only registry targets, got ${next.deferred.filter((n) => !known.has(n)).join(", ")}`);
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n");
+  renameSync(tmp, path);
+}
+
+export function deferredTargets(path: string = ONBOARDING_PATH): Set<string> { return new Set(readOnboarding(path).deferred); }
+
+export function applyDeferred<T extends { name: string; phase: number }>(targets: T[], deferred: Set<string>): T[] {
+  return targets.map((t) => (deferred.has(t.name) ? { ...t, phase: 9 as const } : t));
+}
+
+/** Defer named targets; "phase0" names every Phase 0 target. Unknown names are refused, nothing written. */
+export function deferTargets(names: string[], path: string = ONBOARDING_PATH, now: Date = new Date()): { deferred: string[]; refused: string[] } {
+  const phase0 = REGISTRY.filter((t) => t.phase === 0).map((t) => t.name);
+  const want = names.flatMap((n) => (n === "phase0" ? phase0 : [n]));
+  const known = new Set(REGISTRY.map((t) => t.name));
+  const refused = want.filter((n) => !known.has(n));
+  const cur = readOnboarding(path);
+  if (refused.length || !want.length) return { deferred: cur.deferred, refused: want.length ? refused : ["(no target named)"] };
+  const deferred = [...new Set([...cur.deferred, ...want])];
+  writeOnboarding(path, { deferred, deferred_at: cur.deferred_at ?? now.toISOString() });
+  return { deferred, refused: [] };
+}
+
+/** Bring deferred targets back; "all" clears the list. */
+export function undeferTargets(names: string[], path: string = ONBOARDING_PATH): { deferred: string[]; refused: string[] } {
+  const cur = readOnboarding(path);
+  const known = new Set(REGISTRY.map((t) => t.name));
+  const refused = names.includes("all") ? [] : names.filter((n) => !known.has(n));
+  if (refused.length || !names.length) return { deferred: cur.deferred, refused: names.length ? refused : ["(no target named)"] };
+  const drop = names.includes("all") ? new Set(cur.deferred) : new Set(names);
+  const deferred = cur.deferred.filter((n) => !drop.has(n));
+  writeOnboarding(path, { ...cur, deferred });
+  return { deferred, refused: [] };
+}
 
 type Category = "setup" | "foundational" | "ideal_state" | "current_state" | "preference" | "identity";
 
@@ -87,6 +147,15 @@ type Target = {
 // Mirrors REPO_REGEX in hooks/lib/work-config.ts, the loader that reads work_repo.json.
 const WORK_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 
+// Whether the Pulse work module is on, resolved as Pulse resolves it (defaults, then PULSE.toml,
+// then PULSE.user.toml). With work off, WORK/work_repo is not a setup gap (public issue #2844, @cr8or1).
+const readToml = (path: string): Record<string, unknown> => {
+  try { return existsSync(path) ? (Bun.TOML.parse(readFileSync(path, "utf-8")) as Record<string, unknown>) : {}; } catch { return {}; }
+};
+function workModuleEnabled(): boolean {
+  return resolveModules(readToml(join(LIFEOS_DIR, "PULSE", "PULSE.toml")), readToml(join(USER_DIR, "CONFIG", "PULSE.user.toml"))).work !== false;
+}
+
 // ─── Registry: what files are interview-targets, and their prompts ───
 //
 // PHASE ORDERING:
@@ -113,11 +182,13 @@ export const REGISTRY: RegistryTarget[] = [
               "One-line role / what you do?",
               "One-line focus — what you're working on right now?"] },
   { phase: 0, path: join(USER_DIR, "CONFIG", "LIFEOS_CONFIG.toml"), name: "LIFEOS_CONFIG.toml/voice", category: "setup", leverage: 9,
-    prompts: ["Main DA voice — a Fish Audio reference id (fish_reference_id), or no voice for now?",
+    prompts: ["Main DA voice — an ElevenLabs voice id (voice_id), or no voice for now?",
               "Want voice notifications on by default? (default: yes)"] },
-  { phase: 0, path: join(getClaudeDir(), ".env"), name: ".env/credentials", category: "setup", leverage: 10,
+  // Keep the target name used in existing onboarding deferrals. Read only vendor metadata.
+  { phase: 0, path: join(USER_DIR, "CONFIG", "inference-vendor.json"), name: ".env/credentials", category: "setup", leverage: 10,
+    json_required: { default: /^(?:openai|anthropic|anthropic-api|google)$/ },
     prompts: ["Inference — run `bun skills/LifeOS/Tools/DetectInference.ts --apply`; it uses the Claude or Codex login already on this machine, so no API key is needed.",
-              "FISH_API_KEY — only for voice; store it with `bun LIFEOS/TOOLS/Secrets.ts set <KEY>`. Skip to keep voice off.",
+              "ELEVENLABS_API_KEY — only for voice; store it with `bun LIFEOS/TOOLS/Secrets.ts set <KEY>`. Skip to keep voice off.",
               "GH_TOKEN — optional, only if you want the work pipeline. Skip if not using GitHub issues.",
               "Any other API keys you want stored (Stripe, OpenAI, etc.)?"] },
   { phase: 0, path: join(USER_DIR, "PROJECTS.md"), name: "PROJECTS/setup", category: "setup", leverage: 8,
@@ -128,7 +199,8 @@ export const REGISTRY: RegistryTarget[] = [
   { phase: 0, path: REPO_JSON_PATH, name: "WORK/work_repo", category: "setup", leverage: 7,
     json_required: { repo: WORK_REPO_RE },
     prompts: ["Work repo — GitHub repo (owner/name) for issue-based work tracking? Written to WORK/work_repo.json as {\"repo\":\"owner/name\"}; the work system turns on only after gh confirms the repo is private. Skip + disable if you don't want GitHub-issue sync.",
-              "If skipping: confirm we should set [work] enabled = false in PULSE.toml?"] },
+              // [modules] in the user tier is the switch resolveModules lets win (public issue #2844, @cr8or1).
+              "If skipping: confirm we should set [modules] work = false in LIFEOS/USER/CONFIG/PULSE.user.toml?"] },
 
   // ─── Phase 1: Foundational TELOS context ───
   { phase: 1, path: `${TELOS_PATH}#${sectionSlug("Mission")}`, name: "Mission", category: "foundational", leverage: 10,
@@ -191,10 +263,12 @@ export const REGISTRY: RegistryTarget[] = [
               "Monthly burn, runway, freedom, relationship, and creative-life targets that need refinement?"] },
 
   // ─── Phase 3: Preference sections ───
-  { phase: 3, path: `${TELOS_PATH}#${sectionSlug("2036 — A Day in the Life with a Digital Assistant")}`, name: "2036 — A Day in the Life with a Digital Assistant", category: "preference", leverage: 5,
-    prompts: ["What parts of the 2036 day still feel right as the target experience?",
+  ...(futureDay ? [{
+    phase: 3 as const, path: `${TELOS_PATH}#${sectionSlug(futureDay)}`, name: futureDay, category: "preference" as const, leverage: 5,
+    prompts: ["Which parts of this future day still feel right as the target experience?",
               `What has changed in your vision of ${DA_NAME}'s role by then?`,
-              "Any missing moments that would make the future day more concrete?"] },
+              "Any missing moments that would make the future day more concrete?"],
+  }] : []),
   { phase: 3, path: `${TELOS_PATH}#${sectionSlug("Books")}`, name: "Books", category: "preference", leverage: 5,
     prompts: ["The long list — which books actually shaped how you think?",
               "Biographies, science, history, classics, business — categories to fill?"] },
@@ -245,11 +319,11 @@ export const REGISTRY: RegistryTarget[] = [
     prompts: ["Anything in the identity file that's out-of-date or needs refinement?",
               "Aspects of how you want to be represented that aren't captured yet?"] },
   // public issue #1997, @Trei-D — TelosFreshness registers these two system files
-  // (lifeos_system_prompt, lifeos_system_architecture) but the interview never
+  // (constitution, lifeos_system_architecture) but the interview never
   // asked about them, so their reviewed stamps could only go stale. The derived
   // pair (PRINCIPAL_TELOS, ARCHITECTURE_SUMMARY) stays out: reviews route to
   // their sources, per ContextCheckin.md.
-  { phase: 4, path: join(LIFEOS_DIR, "LIFEOS_SYSTEM_PROMPT.md"), name: "LIFEOS_SYSTEM_PROMPT", category: "identity", leverage: 6,
+  { phase: 4, path: join(LIFEOS_DIR, "CONSTITUTION.md"), name: "CONSTITUTION", category: "identity", leverage: 6,
     prompts: ["System prompt: is anything constitutional pending — an operational rule to add, retire, or reword? Default to surfacing, not editing; this is the most load-bearing file in the system.",
               "Has any verification rule or hard prohibition drifted from how we actually work?"] },
   { phase: 4, path: join(LIFEOS_DIR, "DOCUMENTATION", "LifeosSystemArchitecture.md"), name: "LifeosSystemArchitecture", category: "identity", leverage: 4,
@@ -277,6 +351,23 @@ const PLACEHOLDER_PATTERNS = [
   /\(interview\s+—[^)]*\)/g, // shipped template dialect — public issue #2157, @tzioup
 ];
 
+function substantiveMarkdown(content: string): string {
+  return content
+    .replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "")
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, "")
+    .replace(/^\s*#{1,6}[ \t]+.*$/gm, "")
+    .replace(/_\([^\n]*?\)_/g, "")
+    .replace(/\(interview\s+—[^)]*\)/gi, "")
+    .replace(/\bseed(?:ed)?\s+(?:during|through)\s+interview\b|\bTBD\b/gi, "")
+    .trim();
+}
+
+function markdownCompleteness(content: string, penalty: number): number {
+  const substantive = substantiveMarkdown(content);
+  if (!/[\p{L}\p{N}]/u.test(substantive)) return 0;
+  return Math.max(0, Math.min(100, 100 - penalty / 10 + Math.min(substantive.length / 10, 500) / 50));
+}
+
 // Heading-delimited section bodies. The final section runs to end of input:
 // (?![\s\S]) is that anchor under /m, where `$` means end of line and the
 // Python-style backslash-Z would be a literal capital Z in JS.
@@ -297,7 +388,6 @@ export const SUBSECTION_BODY_RE = /^#{3,4}\s+.+\n([\s\S]*?)(?=^#{3,4}|(?![\s\S])
 const PHASE_BOOST: Record<Phase, number> = { 0: 2000, 1: 1000, 2: 200, 3: 50, 4: 300, 9: 0 };
 
 const TELOS_SECTION_PREFIX = `${TELOS_PATH}#`;
-const TELOS_CONTENT = existsSync(TELOS_PATH) ? readFileSync(TELOS_PATH, "utf-8") : "";
 const TELOS_SECTIONS = parseTelosSections(TELOS_CONTENT);
 const freshness = readTelosFreshness();
 const freshnessBySlug = new Map<string, SectionFreshness>(freshness.sections.map((sf) => [sf.slug, sf]));
@@ -416,20 +506,16 @@ export function scoreFile(target: RegistryTarget): Target {
   // Empty sections: a heading followed by whitespace or placeholder
   const sectionMatches = content.matchAll(SECTION_BODY_RE);
   for (const m of sectionMatches) {
-    const body = m[1].trim();
-    const substantive = body
-      .replace(/<!--[\s\S]*?-->/g, "")
-      .replace(/_\(.*?\)_/g, "")
-      .replace(/\(interview\s+—[^)]*\)/g, "")
-      .replace(/\bTBD\b/g, "")
-      .trim();
-    if (substantive.length < 20) result.empty_sections += 1;
+    if (substantiveMarkdown(m[1]).length < 20) result.empty_sections += 1;
   }
 
   // Completeness heuristic: weight content length vs. placeholders
   const placeholderPenalty = result.tbd_count * 40 + result.seed_markers * 20 + result.empty_sections * 30;
   const contentBonus = Math.min(content.length / 10, 500);
-  result.completeness_score = Math.max(0, Math.min(100, 100 - placeholderPenalty / 10 + contentBonus / 50));
+  result.completeness_score = /\.md$/i.test(target.path)
+    ? markdownCompleteness(content, placeholderPenalty)
+    : Math.max(0, Math.min(100, 100 - placeholderPenalty / 10 + contentBonus / 50));
+  if (result.completeness_score === 0 && !/[\p{L}\p{N}]/u.test(substantiveMarkdown(content))) result.why_incomplete.push("no substantive content");
 
   // A file still carrying the shipped template's frontmatter is not the
   // principal's content, however much example text it holds: it is filled,
@@ -484,28 +570,15 @@ function scoreSection(target: RegistryTarget, sectionBody: string, sectionFreshn
   // Empty sections: a heading followed by whitespace or placeholder
   const sectionMatches = sectionBody.matchAll(SUBSECTION_BODY_RE);
   for (const m of sectionMatches) {
-    const body = m[1].trim();
-    const substantive = body
-      .replace(/<!--[\s\S]*?-->/g, "")
-      .replace(/_\(.*?\)_/g, "")
-      .replace(/\(interview\s+—[^)]*\)/g, "")
-      .replace(/\bTBD\b/g, "")
-      .trim();
-    if (substantive.length < 20) result.empty_sections += 1;
+    if (substantiveMarkdown(m[1]).length < 20) result.empty_sections += 1;
   }
 
-  const substantiveSection = sectionBody
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/_\(.*?\)_/g, "")
-    .replace(/\(interview\s+—[^)]*\)/g, "")
-    .replace(/\bTBD\b/g, "")
-    .trim();
+  const substantiveSection = substantiveMarkdown(sectionBody);
   if (substantiveSection.length < 20) result.empty_sections += 1;
 
   // Completeness heuristic: weight content length vs. placeholders
   const placeholderPenalty = result.tbd_count * 40 + result.seed_markers * 20 + result.empty_sections * 30;
-  const contentBonus = Math.min(sectionBody.length / 10, 500);
-  result.completeness_score = Math.max(0, Math.min(100, 100 - placeholderPenalty / 10 + contentBonus / 50));
+  result.completeness_score = markdownCompleteness(substantiveSection, placeholderPenalty);
 
   // Priority: phase (dominant) + leverage + incompleteness. Phase 1 always beats Phase 2.
   const incompleteness = 100 - result.completeness_score;
@@ -610,8 +683,7 @@ function newestObservation(cache: EvidenceCache | null, domain: string): { date:
 /**
  * Oldest observation in the 30d window, from the domain's own metrics — the
  * SAME number InterviewDue uses for never-reviewed skew, so the scan and the
- * verdict never quote two different figures for one fact (Max review
- * 2026-08-11, finding 9).
+ * verdict use a consistent review age.
  */
 function oldestObservation30(cache: EvidenceCache | null, domain: string): Date | null {
   const m = (cache?.domains?.[domain] as { metrics?: Record<string, unknown> } | undefined)?.metrics;
@@ -800,7 +872,18 @@ function main(): void {
     return;
   }
 
-  let scored = [...REGISTRY.map(scoreTarget), ...stateTargets()];
+  if (args.includes("--defer") || args.includes("--undefer")) {
+    const verb = args.includes("--defer") ? "--defer" : "--undefer";
+    const names = args.slice(args.indexOf(verb) + 1).filter((a) => !a.startsWith("--"));
+    const result = verb === "--defer" ? deferTargets(names) : undeferTargets(names);
+    console.log(JSON.stringify(result));
+    if (result.refused.length) process.exitCode = 1;
+    return;
+  }
+
+  let scored = applyDeferred([...REGISTRY.map(scoreTarget), ...stateTargets()], deferredTargets());
+  // A disabled work system is out of scope: not in the Phase 0 percentage, never "Suggested next" (public issue #2844, @cr8or1).
+  if (!workModuleEnabled()) scored = scored.filter((t) => t.name !== "WORK/work_repo");
 
   // Filter: by default skip phase 9 (deferred). --include-deferred to include.
   // --phase N filters to a single phase.

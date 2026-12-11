@@ -1,1 +1,4 @@
-{}
+{
+  "_note": "Tools the Pulse Dashboard backend may call for panes of your own (LIFEOS/PULSE/Dashboard/README.md, Your own panes). Each entry under `panes` names an id, a title, a tool inside the config root (relative path, no ..), its arguments and the grid width it takes in the default layout. Empty means the Dashboard shows only its built-in panes.",
+  "panes": []
+}

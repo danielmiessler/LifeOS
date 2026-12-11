@@ -1,7 +1,23 @@
 #!/usr/bin/env bun
 /**
- * @version 2.3.3
- * MemoryReviewFire — Stop hook that owns the WHOLE memory-review cadence.
+ * @version 2.0.4.3
+ *
+ * Save before spawn (public PR #2369, @0ut5ider): the reviewer used to start before the cadence state was
+ * written, so a killed hook or a save that threw started a reviewer that no stamp recorded, and the next Stop
+ * started another. Both state files are now written first, and a save that throws reaches the catch with no
+ * reviewer started (the rate cap only ever gets stricter). Both writers use atomicWriteText, a unique temp
+ * file per process, so two concurrent Stops no longer race on one `.tmp` name.
+ *
+ * Ended conversations (2026-12-02, work ISA 20261202-memory-review-sweep): the hourly memory-review-sweep Workflow
+ * (LIFEOS/TOOLS/MemoryReviewSweep.ts) reviews every ended conversation with waiting turns, newest first. The stranded
+ * pick below stays for installs without that Workflow, and shares its rule for which transcripts are conversations.
+ *
+ * Stranded sessions (public issue #2310, @rain77-work): the reviewer only ran from the CURRENT session's
+ * Stop, so turns in a session that ended below the threshold were never reviewed. Each Stop now saves its
+ * transcript_path in the session file, and a Stop that is not itself due, with the global floor open,
+ * reviews the one session idle longest past `stranded_after_hours` (default 2) that still has turns and a
+ * transcript. One review per fire, behind the same 30-minute floor, through the same window planner.
+ * MemoryReviewFire — Stop hook that owns the in-session memory-review cadence (ended conversations: the sweep, above).
  *
  * Lost-window compensation (public issue #1908, @jacobo-ortiz): the spawn used to
  * zero the session counter unconditionally, so a reviewer run that then timed out
@@ -49,14 +65,19 @@
  * Failure mode: any error logs to stderr and exits 0 (never block Stop).
  */
 
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { dirname, join, resolve as pathResolve } from "node:path";
 import { isSubagentContext as isSubagent } from './lib/subagent';
 import { invariant } from '../LIFEOS/TOOLS/Invariant';
+import { claudeChildEnv } from "../LIFEOS/TOOLS/lib/ClaudeChildEnv";
+import { withKernelLock } from "../LIFEOS/TOOLS/lib/LedgerCore";
 import { principalThreadDir } from "../LIFEOS/TOOLS/DeliveredContext";
 import { getClaudeDir } from "./lib/paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat — aliased resolve sites missed by the 09-03 sweep
+import { atomicWriteText } from "../LIFEOS/PULSE/lib/atomic-write"; // public PR #2369, @0ut5ider
+import { fixtureRootsFor, inferenceDisabled, isReviewableTranscript } from "../LIFEOS/TOOLS/MemoryReviewSweep";
+export { inferenceDisabled };
 
 const CLAUDE_ROOT = getClaudeDir();
 const STATE_PATH = pathResolve(CLAUDE_ROOT, "LIFEOS/MEMORY/OBSERVABILITY/review-state.json");
@@ -68,6 +89,8 @@ const RUNS_LOG_PATH = pathResolve(CLAUDE_ROOT, "LIFEOS/MEMORY/OBSERVABILITY/revi
 
 /** Per-session state files older than this are pruned opportunistically. */
 const SESSION_STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const RUN_LOG_GRACE_MS = 10 * 60 * 1000;
+const RUN_LOG_SKEW_MS = 5_000;
 
 interface ReviewState {
   turn_count_since_last_review: number;
@@ -85,8 +108,11 @@ const INITIAL_STATE: ReviewState = {
   schema_version: 1,
 };
 
-function loadConfig(): { turn_threshold: number; min_minutes_between: number; max_hours_since_review: number } {
-  const fallback = { turn_threshold: 8, min_minutes_between: 30, max_hours_since_review: 24 };
+/** A session idle this long, with unreviewed turns, counts as stranded (public issue #2310, @rain77-work). */
+const DEFAULT_STRANDED_AFTER_HOURS = 2;
+
+function loadConfig(): { turn_threshold: number; min_minutes_between: number; max_hours_since_review: number; stranded_after_hours: number } {
+  const fallback = { turn_threshold: 8, min_minutes_between: 30, max_hours_since_review: 24, stranded_after_hours: DEFAULT_STRANDED_AFTER_HOURS };
   try {
     if (!existsSync(CONFIG_PATH)) return fallback;
     const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
@@ -95,6 +121,8 @@ function loadConfig(): { turn_threshold: number; min_minutes_between: number; ma
       min_minutes_between: typeof raw.min_minutes_between === "number" ? raw.min_minutes_between : fallback.min_minutes_between,
       max_hours_since_review:
         typeof raw.max_hours_since_review === "number" ? raw.max_hours_since_review : fallback.max_hours_since_review,
+      stranded_after_hours:
+        typeof raw.stranded_after_hours === "number" && raw.stranded_after_hours > 0 ? raw.stranded_after_hours : fallback.stranded_after_hours,
     };
   } catch {
     return fallback;
@@ -119,9 +147,7 @@ function loadState(): ReviewState {
 
 function saveState(state: ReviewState): void {
   mkdirSync(dirname(STATE_PATH), { recursive: true });
-  const tmp = `${STATE_PATH}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", "utf8");
-  renameSync(tmp, STATE_PATH);
+  atomicWriteText(STATE_PATH, JSON.stringify(state, null, 2) + "\n", 0o600);
 }
 
 // ── Per-session cadence state (public issue #1711, @jacobo-ortiz) ────────────
@@ -132,8 +158,12 @@ export interface SessionReviewState {
   last_message_at: string | null;
   /** Turns handed to the reviewer at the last spawn — what a failed run loses (public issue #1908, @jacobo-ortiz). */
   last_turns_sent: number;
+  /** Outstanding spawn whose run row has not been accounted for. */
+  last_spawn_at?: string;
   /** runId of the failed run whose turns were already restored, so restoration happens once. */
   compensated_run_id: string | null;
+  /** The transcript of the last Stop in this session, so a later Stop elsewhere can review it if it ends stranded (public issue #2310). */
+  transcript_path?: string | null;
   schema_version: 1;
 }
 
@@ -176,7 +206,9 @@ function loadSessionState(sessionId: string | null): SessionReviewState {
       last_review_at: typeof raw.last_review_at === "string" ? raw.last_review_at : null,
       last_message_at: typeof raw.last_message_at === "string" ? raw.last_message_at : null,
       last_turns_sent: typeof raw.last_turns_sent === "number" ? raw.last_turns_sent : 0,
+      last_spawn_at: typeof raw.last_spawn_at === "string" ? raw.last_spawn_at : undefined,
       compensated_run_id: typeof raw.compensated_run_id === "string" ? raw.compensated_run_id : null,
+      transcript_path: typeof raw.transcript_path === "string" ? raw.transcript_path : null,
       schema_version: 1,
     };
   } catch {
@@ -184,8 +216,62 @@ function loadSessionState(sessionId: string | null): SessionReviewState {
   }
 }
 
+/**
+ * The one stranded session to review now, or null. A candidate has unreviewed turns, a saved transcript that
+ * still exists, and has been idle at least `idleMs`; it is not the current session's bucket and not a Tex thread
+ * bucket (those review from the thread log). Of those, the one idle longest wins. Pure over the directory it is
+ * given. (public issue #2310, @rain77-work)
+ */
+export function pickStrandedSession(
+  dir: string,
+  currentBucket: string | null,
+  nowMs: number,
+  idleMs: number,
+  fixtureRoots: string[] = fixtureRootsFor(dir),
+): { bucket: string; state: SessionReviewState } | null {
+  let names: string[];
+  try {
+    names = readdirSync(dir).filter((n) => n.endsWith(".json"));
+  } catch {
+    return null;
+  }
+  const currentName = `${(currentBucket ?? "unknown").replace(/[^A-Za-z0-9._-]/g, "_")}.json`;
+  let best: { bucket: string; state: SessionReviewState; idleSince: number } | null = null;
+  for (const name of names) {
+    const bucket = name.slice(0, -".json".length);
+    if (name === currentName || bucket.startsWith("texting-")) continue;
+    let raw: Partial<SessionReviewState>;
+    try {
+      raw = JSON.parse(readFileSync(join(dir, name), "utf8"));
+    } catch {
+      continue;
+    }
+    const count = typeof raw.turn_count_since_last_review === "number" ? raw.turn_count_since_last_review : 0;
+    const last = typeof raw.last_message_at === "string" ? Date.parse(raw.last_message_at) : NaN;
+    const transcript = typeof raw.transcript_path === "string" ? raw.transcript_path : null;
+    // A transcript under a temp directory is a test fixture, never a conversation (work ISA 20261202-memory-review-sweep, ISC-4).
+    if (count < 1 || Number.isNaN(last) || nowMs - last < idleMs || !isReviewableTranscript(transcript, fixtureRoots)) continue;
+    if (best && best.idleSince <= last) continue;
+    best = {
+      bucket,
+      idleSince: last,
+      state: {
+        turn_count_since_last_review: count,
+        last_review_at: typeof raw.last_review_at === "string" ? raw.last_review_at : null,
+        last_message_at: raw.last_message_at as string,
+        last_turns_sent: typeof raw.last_turns_sent === "number" ? raw.last_turns_sent : 0,
+        last_spawn_at: typeof raw.last_spawn_at === "string" ? raw.last_spawn_at : undefined,
+        compensated_run_id: typeof raw.compensated_run_id === "string" ? raw.compensated_run_id : null,
+        transcript_path: transcript,
+        schema_version: 1,
+      },
+    };
+  }
+  return best ? { bucket: best.bucket, state: best.state } : null;
+}
+
 /** Latest reviewer-runs.jsonl row for this transcript: the outcome of the last run this session spawned. */
-export interface LastRun { runId: string; ok: boolean }
+export interface LastRun { runId: string; ok: boolean; ts?: string }
 function lastRunFor(transcriptPath: string | null, logPath: string = RUNS_LOG_PATH): LastRun | null {
   if (!transcriptPath || !existsSync(logPath)) return null;
   try {
@@ -194,26 +280,43 @@ function lastRunFor(transcriptPath: string | null, logPath: string = RUNS_LOG_PA
       if (!lines[i].trim()) continue;
       try {
         const r = JSON.parse(lines[i]);
-        if (r?.transcript === transcriptPath && typeof r.runId === "string") return { runId: r.runId, ok: r.ok === true };
+        if (r?.transcript === transcriptPath && typeof r.runId === "string") {
+          return { runId: r.runId, ok: r.ok === true, ts: typeof r.ts === "string" ? r.ts : undefined };
+        }
       } catch { /* malformed line — keep looking */ }
     }
-  } catch { /* unreadable log — no compensation this fire */ }
+  } catch { /* unreadable log — treat the run row as missing */ }
   return null;
 }
 
 /**
  * Decide the review window for this fire (public issue #1908, @jacobo-ortiz).
- * If the last run for this transcript failed and has not been compensated, its
- * turns come back into the counter once. The window is min(counter, 2×threshold)
+ * If the run failed or its row is still missing after the grace period, its
+ * turns come back into the counter once. While waiting for the row, keep the
+ * outstanding spawn and its turn count intact. The window is min(counter, 2×threshold)
  * and is SUBTRACTED from the counter, never zeroed, so a backlog drains over
  * several fires. Mutates `session`; returns what to send and what was restored.
  */
-export function planReviewWindow(session: SessionReviewState, lastRun: LastRun | null, turnThreshold: number): { turns: number; restored: number } {
+export function planReviewWindow(session: SessionReviewState, lastRun: LastRun | null, turnThreshold: number, nowMs = Date.now()): { turns: number; restored: number } {
+  const spawn = session.last_spawn_at;
+  const spawnMs = Date.parse(spawn ?? "");
+  const runMs = Date.parse(lastRun?.ts ?? "");
+  let failedRun = lastRun && !lastRun.ok ? lastRun.runId : null;
+  if (spawn && Number.isFinite(spawnMs)) {
+    if (!(runMs >= spawnMs - RUN_LOG_SKEW_MS)) {
+      if (nowMs - spawnMs < RUN_LOG_GRACE_MS) return { turns: 0, restored: 0 };
+      failedRun = `missing:${spawn}`;
+    }
+    delete session.last_spawn_at;
+  } else if (session.compensated_run_id?.startsWith("missing:")) {
+    const compensatedSpawn = Date.parse(session.compensated_run_id.slice("missing:".length));
+    if (!(runMs >= compensatedSpawn - RUN_LOG_SKEW_MS)) failedRun = null;
+  }
   let restored = 0;
-  if (lastRun && !lastRun.ok && lastRun.runId !== session.compensated_run_id && session.last_turns_sent > 0) {
+  if (failedRun !== null && failedRun !== session.compensated_run_id && session.last_turns_sent > 0) {
     restored = session.last_turns_sent;
     session.turn_count_since_last_review += restored;
-    session.compensated_run_id = lastRun.runId;
+    session.compensated_run_id = failedRun;
   }
   const turns = Math.min(session.turn_count_since_last_review, Math.max(1, 2 * turnThreshold));
   session.turn_count_since_last_review -= turns;
@@ -226,9 +329,7 @@ function saveSessionState(sessionId: string | null, state: SessionReviewState): 
   invariant(Number.isInteger(state.last_turns_sent) && state.last_turns_sent >= 0, `last_turns_sent must be a non-negative integer, got ${state.last_turns_sent}`);
   const p = sessionStatePath(sessionId);
   mkdirSync(dirname(p), { recursive: true });
-  const tmp = `${p}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", "utf8");
-  renameSync(tmp, p);
+  atomicWriteText(p, JSON.stringify(state, null, 2) + "\n", 0o600);
 }
 
 /**
@@ -249,6 +350,12 @@ function pruneSessionStates(currentPath: string, nowMs: number): void {
       } catch { /* skip this file */ }
     }
   } catch { /* best-effort */ }
+}
+
+/** Where the memory-review-sweep Workflow is installed, it owns ended conversations and the stranded pick stands down,
+ *  so the two never review the same session at once (work ISA 20261202-memory-review-sweep, Neon finding 3). */
+function sweepInstalled(): boolean {
+  return existsSync(pathResolve(CLAUDE_ROOT, "LIFEOS/USER/WORKFLOWS/memory-review-sweep.workflow.yaml"));
 }
 
 function minutesSince(iso: string | null, nowMs: number): number {
@@ -302,23 +409,33 @@ export function reviewerArgs(
   threadRoot?: string,
 ): string[] {
   const args = [REVIEWER_PATH, "review", "--turns", String(turnsReviewed)];
-  const sender = env.LIFEOS_TEXTING_SESSION;
-  const thread = sender ? principalThreadDir(sender, threadRoot) : null;
+  const thread = reviewThread(env, threadRoot);
   if (thread) args.push("--thread", thread);
   else if (transcriptPath && existsSync(transcriptPath)) args.push("--input", transcriptPath);
   return args;
 }
 
-function spawnReviewer(turnsReviewed: number, transcriptPath: string | null): { spawned: boolean; reason: string } {
+function reviewThread(env: Record<string, string | undefined>, threadRoot?: string): string | null {
+  const sender = env.LIFEOS_TEXTING_SESSION;
+  return sender ? principalThreadDir(sender, threadRoot) : null;
+}
+
+/**
+ * `otherSession`: the review is of a stranded session, not the one whose Stop is running (public issue #2310). Its
+ * reviewer gets no Tex variables, so the argv and the child both treat it as the terminal session it was, even when
+ * the Stop that found it is a Tex one.
+ */
+function spawnReviewer(turnsReviewed: number, transcriptPath: string | null, otherSession = false): { spawned: boolean; reason: string } {
   if (!existsSync(REVIEWER_PATH)) {
     return { spawned: false, reason: "reviewer-not-found" };
   }
   try {
-    const env = { ...process.env };
-    delete env.ANTHROPIC_API_KEY;
-    delete env.ANTHROPIC_AUTH_TOKEN;
-    delete env.CLAUDECODE;
-    const proc = spawn("bun", reviewerArgs(turnsReviewed, transcriptPath), {
+    const env = claudeChildEnv(process.env); // public issue #2525, @drpaulobernardy
+    if (otherSession) {
+      delete env.LIFEOS_TEXTING_SESSION;
+      delete env.LIFEOS_TEXTING_THREAD;
+    }
+    const proc = spawn("bun", reviewerArgs(turnsReviewed, transcriptPath, env), {
       env,
       stdio: "ignore",
       detached: true,
@@ -330,68 +447,109 @@ function spawnReviewer(turnsReviewed: number, transcriptPath: string | null): { 
   }
 }
 
+function fireOnStop(sessionId: string | null, transcriptPath: string | null): void {
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const config = loadConfig();
+  const global = loadState();
+  const bucket = counterKey(sessionId);
+  const session = loadSessionState(bucket);
+
+  // Tick THIS session only. A concurrent session's Stop no longer touches it.
+  session.turn_count_since_last_review += 1;
+  session.last_message_at = now;
+  if (transcriptPath) session.transcript_path = transcriptPath;
+  const effectiveTranscript = transcriptPath ?? session.transcript_path ?? null;
+
+  // Turn threshold: per session (has this conversation moved enough?).
+  // Minute floor: global (the inference-volume guard across all sessions).
+  const minutesSinceReview = minutesSince(global.last_review_at, nowMs);
+  const turnsDue = session.turn_count_since_last_review >= config.turn_threshold;
+
+  // Time-based safety net (public issue #1893, @waveman2020-sudo): the turn
+  // threshold is per session, so a principal who works in many short sessions
+  // never reaches it in any single one and the reviewer starves indefinitely
+  // despite heavy cumulative activity. Once max_hours_since_review have passed
+  // since the GLOBAL last review, partial progress in this session is enough.
+  // The global minute floor below still gates the actual fire, so this can
+  // widen when a review is due but can never produce a burst. A null
+  // last_review_at (never reviewed) reads as infinitely stale in both terms.
+  const staleDue =
+    session.turn_count_since_last_review >= 1 &&
+    minutesSinceReview >= config.max_hours_since_review * 60;
+
+  // No review starts where inference is switched off (a liveness probe, a test): it could only fail, and the
+  // failure spent the turns (work ISA 20261202-memory-review-sweep, ISC-5). The turns stay waiting.
+  const inferenceOff = inferenceDisabled(process.env);
+  const due = !inferenceOff && (turnsDue || staleDue) && minutesSinceReview >= config.min_minutes_between;
+
+  // Plan first, write state, spawn last (public PR #2369, @0ut5ider): a review is only started once the
+  // stamps that rate-limit it are on disk.
+  let fire: { turns: number; restored: number; trigger: string } | null = null;
+  let stranded: { bucket: string; state: SessionReviewState; turns: number; restored: number } | null = null;
+  if (due) {
+    // Restore a lost window once, cap it, subtract instead of zeroing (public issue #1908, @jacobo-ortiz).
+    const thread = reviewThread(process.env);
+    const source = thread ?? effectiveTranscript;
+    const { turns, restored } = planReviewWindow(session, lastRunFor(source), config.turn_threshold, nowMs);
+    if (turns > 0) {
+      fire = { turns, restored, trigger: turnsDue ? "turns" : "stale" };
+      session.last_review_at = now;
+      if (thread !== null || (effectiveTranscript !== null && existsSync(effectiveTranscript))) {
+        session.last_spawn_at = now;
+      }
+    }
+  } else if (!inferenceOff && !sweepInstalled() && minutesSinceReview >= config.min_minutes_between) {
+    // This Stop is not due but the global floor is open: review the session idle longest instead
+    // (public issue #2310, @rain77-work).
+    const pick = pickStrandedSession(SESSION_STATE_DIR, bucket, nowMs, config.stranded_after_hours * 3_600_000);
+    if (pick) {
+      const { turns, restored } = planReviewWindow(pick.state, lastRunFor(pick.state.transcript_path ?? null), config.turn_threshold, nowMs);
+      if (turns > 0) {
+        pick.state.last_spawn_at = pick.state.last_review_at = now;
+        stranded = { ...pick, turns, restored };
+      }
+    }
+  }
+  if (fire || stranded) global.last_review_at = now;
+
+  // Mirror for the statusline / MemoryStatus / MemoryHealthCheck / Pulse.
+  // Schema is unchanged; the turn count reflects whichever session wrote last
+  // and is display-only, while last_review_at above is the real rate cap.
+  // Merge, never clobber: MemoryReviewer.stampLastReviewAt (PR #2032) also
+  // writes last_review_at when a run completes, possibly between this hook's
+  // load and save. Keep whichever stamp is later. public issue #1908, @jacobo-ortiz
+  const onDisk = loadState().last_review_at;
+  if (onDisk && (!global.last_review_at || Date.parse(onDisk) > Date.parse(global.last_review_at))) global.last_review_at = onDisk;
+  global.turn_count_since_last_review = session.turn_count_since_last_review;
+  global.last_message_at = now;
+  // The global stamp (the rate cap) is written first: if a session save after it throws, the floor is closed, no
+  // reviewer starts, and the session file on disk still holds its unreviewed turns.
+  saveState(global);
+  saveSessionState(bucket, session);
+  if (stranded) saveSessionState(stranded.bucket, stranded.state);
+
+  if (fire) {
+    const { spawned, reason } = spawnReviewer(fire.turns, effectiveTranscript);
+    logFire({ ts: now, turns_since_last_review: fire.turns, restored_turns: fire.restored, turns_carried: session.turn_count_since_last_review, trigger: fire.trigger, spawned, reason, session_id: sessionId, transcript_path: effectiveTranscript });
+    pruneSessionStates(sessionStatePath(bucket), nowMs);
+  }
+  if (stranded) {
+    const { spawned, reason } = spawnReviewer(stranded.turns, stranded.state.transcript_path ?? null, true);
+    logFire({ ts: now, turns_since_last_review: stranded.turns, restored_turns: stranded.restored, turns_carried: stranded.state.turn_count_since_last_review, trigger: "stranded", spawned, reason, session_id: stranded.bucket, transcript_path: stranded.state.transcript_path });
+  }
+}
+
 function main(): void {
   try {
     const { sessionId, transcriptPath, input } = readHookInput();
-    if (isSubagent(input)) process.exit(0);
-
-    const nowMs = Date.now();
-    const now = new Date(nowMs).toISOString();
-    const config = loadConfig();
-    const global = loadState();
-    const bucket = counterKey(sessionId);
-    const session = loadSessionState(bucket);
-
-    // Tick THIS session only. A concurrent session's Stop no longer touches it.
-    session.turn_count_since_last_review += 1;
-    session.last_message_at = now;
-
-    // Turn threshold: per session (has this conversation moved enough?).
-    // Minute floor: global (the inference-volume guard across all sessions).
-    const minutesSinceReview = minutesSince(global.last_review_at, nowMs);
-    const turnsDue = session.turn_count_since_last_review >= config.turn_threshold;
-
-    // Time-based safety net (public issue #1893, @waveman2020-sudo): the turn
-    // threshold is per session, so a principal who works in many short sessions
-    // never reaches it in any single one and the reviewer starves indefinitely
-    // despite heavy cumulative activity. Once max_hours_since_review have passed
-    // since the GLOBAL last review, partial progress in this session is enough.
-    // The global minute floor below still gates the actual fire, so this can
-    // widen when a review is due but can never produce a burst. A null
-    // last_review_at (never reviewed) reads as infinitely stale in both terms.
-    const staleDue =
-      session.turn_count_since_last_review >= 1 &&
-      minutesSinceReview >= config.max_hours_since_review * 60;
-
-    const due = (turnsDue || staleDue) && minutesSinceReview >= config.min_minutes_between;
-
-    if (due) {
-      // Restore a lost window once, cap it, subtract instead of zeroing (public issue #1908, @jacobo-ortiz).
-      const { turns: turnsReviewed, restored } = planReviewWindow(session, lastRunFor(transcriptPath), config.turn_threshold);
-      const { spawned, reason } = spawnReviewer(turnsReviewed, transcriptPath);
-      logFire({ ts: now, turns_since_last_review: turnsReviewed, restored_turns: restored, turns_carried: session.turn_count_since_last_review, trigger: turnsDue ? "turns" : "stale", spawned, reason, session_id: sessionId, transcript_path: transcriptPath });
-      session.last_review_at = now;
-      global.last_review_at = now;
-      pruneSessionStates(sessionStatePath(bucket), nowMs);
-    }
-
-    saveSessionState(bucket, session);
-
-    // Mirror for the statusline / MemoryStatus / MemoryHealthCheck / Pulse.
-    // Schema is unchanged; the turn count reflects whichever session wrote last
-    // and is display-only, while last_review_at above is the real rate cap.
-    // Merge, never clobber: MemoryReviewer.stampLastReviewAt (PR #2032) also
-    // writes last_review_at when a run completes, possibly between this hook's
-    // load and save. Keep whichever stamp is later. public issue #1908, @jacobo-ortiz
-    const onDisk = loadState().last_review_at;
-    if (onDisk && (!global.last_review_at || Date.parse(onDisk) > Date.parse(global.last_review_at))) global.last_review_at = onDisk;
-    global.turn_count_since_last_review = session.turn_count_since_last_review;
-    global.last_message_at = now;
-    saveState(global);
+    if (isSubagent(input)) return;
+    // Stops must see the previous claim before deciding whether the floor is open.
+    const locked = withKernelLock(STATE_PATH + ".lock", () => fireOnStop(sessionId, transcriptPath), { deadlineMs: 2000 });
+    if (!locked.ok) process.stderr.write(`MemoryReviewFire: ${locked.message}\n`);
   } catch (e) {
     process.stderr.write(`MemoryReviewFire error: ${(e as Error)?.message || String(e)}\n`);
   }
-  process.exit(0);
 }
 
 // Guarded so the planning function is importable by tests (public issue #1908, @jacobo-ortiz).

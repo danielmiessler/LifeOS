@@ -1,5 +1,5 @@
 /**
- * @version 1.1.0
+ * @version 1.0.1.0
  * IsaTestStrategy.ts — parse an ISA's `## Test Strategy` table into runnable
  * probes, plus criterion coverage over it. The harness speaks ISA: this is the
  * load-bearing idea — the ISA's criteria ARE the test cases.
@@ -16,25 +16,109 @@ import { dirname, resolve } from "node:path";
 import { parseIsaClaims } from "./IsaClaims";
 import { getClaudeDir } from "../Paths";
 import { readOnlyRefusal, validateGlanceQuestion, validateProducer, type GlanceQuestion } from "./GlanceQuestion.ts";
+import { validateExtractCheck, type ExtractCheck } from "./ExtractCheck.ts";
 
 // A probe that cannot fail is worse than no probe: it reports green forever.
-// Bun 1.3.6 runs a `bun -e` script containing require() and no await as
-// CommonJS, and an uncaught throw there exits 0 (verified 2026-09-24: rc=0 for
-// `require("fs");throw new Error("x")`, rc=1 with process.exit(1) or any
-// await). Found by a mutation run in the eval backlog program.
-export const UNFAILABLE_BUN_E = (tool: string): boolean =>
-  /\bbun\s+-e\b/.test(tool) && /\brequire\(/.test(tool) && /\bthrow\b/.test(tool) && !/\bawait\b/.test(tool);
+// Bun 1.3.x runs a `bun -e` script containing require() and no await as
+// CommonJS, and an uncaught throw there exits 0 (verified 2026-09-24 on 1.3.6
+// and 2026-11-17 on 1.3.3: rc=0 for `require("fs");throw new Error("x")`, rc=1
+// with process.exit(1) or any await). Found by a mutation run in the eval
+// backlog program. Bun 1.4.4 exits 1 on that throw (2026-11-17), so the shape
+// is flagged only when the `bun` a probe would run still exits 0, measured
+// below rather than pinned to a version.
+const CJS_THROW_SCRIPT = `const fs=require("fs");throw new Error("unfailable bun -e measurement")`;
+const CJS_THROW_TIMEOUT_MS = 10_000;
+const cjsThrowExitsZeroByBin = new Map<string, boolean>();
+
+/**
+ * Whether the `bun` first on PATH exits 0 when a CommonJS `bun -e` script throws, measured once per binary per
+ * process. Fails closed: no bun on PATH, a timeout, a signal or a spawn error all read as "exits 0", so the
+ * shape stays refused whenever the measurement cannot say the throw fails.
+ */
+export function bunCjsThrowExitsZero(): boolean {
+  const bin = Bun.which("bun", { PATH: process.env.PATH ?? "" });
+  if (bin === null) return true;
+  const known = cjsThrowExitsZeroByBin.get(bin);
+  if (known !== undefined) return known;
+  let exitsZero = true;
+  try {
+    const r = Bun.spawnSync([bin, "-e", CJS_THROW_SCRIPT], { env: process.env, stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: CJS_THROW_TIMEOUT_MS });
+    exitsZero = !(r.signalCode == null && typeof r.exitCode === "number" && r.exitCode !== 0);
+  } catch { /* a spawn that cannot run says nothing about the throw: stay refused */ }
+  cjsThrowExitsZeroByBin.set(bin, exitsZero);
+  return exitsZero;
+}
+
+/** Index just past the bracket that closes the one at `open` (`{` or `(`), skipping quoted strings; -1 when unclosed. */
+function closingBracket(src: string, open: number): number {
+  const pair: Record<string, string> = { "{": "}", "(": ")" };
+  const want = pair[src[open]!];
+  if (!want) return -1;
+  let depth = 0;
+  for (let i = open; i < src.length; i++) {
+    const ch = src[i]!;
+    if (ch === "'" || ch === '"' || ch === "`") {
+      for (i++; i < src.length && src[i] !== ch; i++) if (src[i] === "\\") i++;
+      continue;
+    }
+    if (ch === src[open]) depth++;
+    else if (ch === want && --depth === 0) return i + 1;
+  }
+  return -1;
+}
+
+// A catch fails the probe when it rethrows or exits with anything but a literal 0.
+const CATCH_FAILS = /\bthrow\b|process\.exit\(\s*(?!0\s*\))[^)\s]|process\.exitCode\s*=/;
+
+/**
+ * Whether a `bun -e` script can only exit 0 because its work sits in a try whose catch swallows the error (no
+ * rethrow, no non-zero exit) and nothing outside those blocks does more than load modules or print. Such a probe
+ * cannot produce a failing exit status.
+ */
+export function swallowedBunE(tool: string): boolean {
+  const m = /\bbun\s+-e\s+(['"])([\s\S]*)\1/.exec(tool);
+  if (!m) return false;
+  const script = m[2]!;
+  const spans: Array<[number, number]> = [];
+  for (const t of script.matchAll(/\btry\s*\{/g)) {
+    const tryEnd = closingBracket(script, t.index! + t[0].length - 1);
+    if (tryEnd < 0) return false;
+    const c = /^\s*catch\s*(\([^)]*\))?\s*\{/.exec(script.slice(tryEnd));
+    if (!c) continue;
+    const bodyOpen = tryEnd + c[0].length - 1;
+    const catchEnd = closingBracket(script, bodyOpen);
+    if (catchEnd < 0) return false;
+    if (!CATCH_FAILS.test(script.slice(bodyOpen, catchEnd))) spans.push([t.index!, catchEnd]);
+  }
+  if (spans.length === 0) return false;
+  let rest = "";
+  let at = 0;
+  for (const [s, e] of spans) { if (s >= at) { rest += script.slice(at, s); at = e; } }
+  rest += script.slice(at);
+  // What is left may only load modules and print; any other statement could still fail the probe.
+  let left = rest
+    .replace(/\b(?:const|let|var)\s+[\w${}\s,]+=\s*require\(\s*(['"])[^'"]*\1\s*\)/g, "")
+    .replace(/\bimport\s+[^;'"]*from\s*(['"])[^'"]*\1/g, "");
+  for (let i = left.search(/\bconsole\.(?:log|error|warn|info)\s*\(/); i >= 0; i = left.search(/\bconsole\.(?:log|error|warn|info)\s*\(/)) {
+    const end = closingBracket(left, left.indexOf("(", i));
+    if (end < 0) return false;
+    left = left.slice(0, i) + left.slice(end);
+  }
+  return left.replace(/[\s;]/g, "") === "";
+}
+
+export const UNFAILABLE_BUN_E = (tool: string, cjsThrowExitsZero: () => boolean = bunCjsThrowExitsZero): boolean =>
+  /\bbun\s+-e\b/.test(tool) && (swallowedBunE(tool) || (/\brequire\(/.test(tool) && /\bthrow\b/.test(tool) && !/\bawait\b/.test(tool) && cjsThrowExitsZero()));
 
 // The same failure one level down: a tool cell that is a single bare word
 // (`bash`, `bun`, `jq`, `ls`) runs as `bash -c "<word>"` and checks nothing.
-// Several of those words exit 0 on empty stdin, so done criteria across the
-// estate were green on a probe that never looked at them (2026-09-24). A
+// Several of those words exit 0 on empty stdin, so a bare word can pass without checking the criterion. A
 // command needs an argument or a path to assert anything. Enforced where
 // coverage is counted (EvalCensus `unfailable`), not as a parse drop: the
 // runner's own fixtures use bare `true`/`false` on purpose.
 export const BARE_WORD_TOOL = (tool: string, type: string): boolean =>
-  // Every type Bunker hands to `bash -c` verbatim; eval rows expand a suite name first.
-  (type === "bash" || type === "bun-test" || type === "bun-property" || type === "curl" || type === "screenshot") && /^[A-Za-z][A-Za-z0-9_.+-]*$/.test(tool.trim());
+  // Bunker runs these tool cells through the shell. Treat an ISA chosen for execution as executable input.
+  (type === "bash" || type === "bun-test" || type === "bun-property" || type === "curl" || type === "screenshot" || type === "model") && /^[A-Za-z][A-Za-z0-9_.+-]*$/.test(tool.trim());
 
 // Single-quoted text is a pattern or literal (`rg '…claude -p…'`), never a call,
 // EXCEPT the body of a shell wrapper: `bash -c '…'`, `sh -lc '…'`, `eval '…'`,
@@ -49,27 +133,21 @@ export function callableText(tool: string): string {
 }
 
 // A deterministic-typed row can still spend a model: `claude -p`, codex, or the
-// Inference/ApiLane/Worker wrappers. Liveness runs on every monitor tick, so such
-// a row there bills a model session each tick. Rows of one ISA sat on
-// liveness this way, harmless only because they had never run (2026-09-24).
+// Inference/ApiLane/Worker wrappers. A model call on the liveness lane repeats on every monitor tick.
 export const MODEL_CALL_TOOL = (tool: string): boolean =>
   /\bclaude\s+(?:-p|--print)\b|\bcodex\s+exec\b|\bbun\s+(?:run\s+)?[^\s|;&]*\b(?:Inference|ApiLane|Worker|CodexProgress)\.ts\b/.test(callableText(tool));
 
-// A probe observes; it never ships. Rows in a production app's ISA ran `bash scripts/deploy.sh`
-// on the liveness lane, so any run of them attempted a production deploy
-// (2026-09-25: an eval sweep executed them; the deploy failed before shipping).
+// A probe observes state and must have no deployment side effects.
 // Refused on every lane. Single-quoted text is a pattern, never a call, except a
 // shell-wrapper body (see callableText).
 export const DEPLOY_CALL_TOOL = (tool: string): boolean =>
-  /(?:^|[;&|(]\s*|\b(?:bash|sh)\s+)(?:\.\/)?(?:scripts\/)?deploy\.sh\b|\bwrangler\s+(?:deploy|publish)\b|CfEnv\.ts\s+(?:deploy|pages\s+deploy)\b|\bbun\s+run\s+deploy\b/.test(callableText(tool));
+  /(?:^|[;&|(]\s*|\b(?:bash|sh)\s+)(?:\.\/)?(?:scripts\/)?deploy\.sh\b|\bwrangler\s+(?:deploy|publish)\b|(?:CfEnv|Airlock)\.ts\s+(?:deploy|pages\s+deploy)\b|\bbun\s+run\s+deploy\b/.test(callableText(tool));
 
 // Where a row's tool command runs. Default is the ISA's own directory, so a
 // project repo's rows stay app-relative. `probe_cwd: config-root` in the ISA
 // frontmatter runs them from the LifeOS config root instead: the rows of a
 // subsystem ISA under LIFEOS/ are written as `bun test ./LIFEOS/<X>`, and a
-// USER-tree ISA's code lives in the system tree. Before this key those rows
-// parsed, counted as covered, and could never execute (eval backlog
-// remediation, fifth bucket, 2026-09-20). An unknown value throws: a typo here
+// USER-tree ISA's code lives in the system tree. Use the system root so those commands resolve to their intended files. An unknown value throws: a typo here
 // would silently move every probe of the ISA to the wrong directory.
 export const PROBE_CWD_VALUES = ["isa", "config-root"] as const;
 
@@ -94,11 +172,6 @@ export function probeCwdOf(isaPath: string, configRoot: string = getClaudeDir())
 // (src/synccloud.ts) both key on it. Dropping it would reject real adopted ISAs
 // that already carry `type: curl` rows — so the code deliberately diverges from
 // the spec by one member, documented here.
-//
-// `proof` and `text` (assay-everywhere): rows Proof reads from the ISA's Test Strategy (skills/Assay/Tools/Proof.ts
-// isaProofChecks reads type `proof` or `text`; the Tool cell is a Proof check such as `non-empty`, `text-present "x"`
-// or `count min=3`, not a shell command). They are parsed and listed here so no row is dropped as an unknown type; Bunker
-// does not execute them (they need an artifact, and Proof measures it at the hand-off).
 export const PROBE_TYPES = [
   "bash",
   "bun-test",
@@ -106,11 +179,11 @@ export const PROBE_TYPES = [
   "curl",
   "manual",
   "screenshot",
+  // `model` (2026-11-03): Assay's model checker over the ISA's `## Model` block (LIFEOS/ASSAY/Model.ts). Deterministic.
+  "model",
   "eval",
   "pairwise",
   "glance",
-  "proof",
-  "text",
 ] as const;
 
 export type ProbeType = (typeof PROBE_TYPES)[number];
@@ -150,8 +223,6 @@ export function isCritical(p: Probe): boolean {
 // and can alert and open criteria, never block a ship. Doctrine:
 // ISAFormat v2.20.0 § Verifier classes and execution tiers.
 export const LEGACY_LANES = ["fast", "deep"] as const;
-/** Compatibility for consumers outside this worker's owned paths. */
-export const PROBE_TIERS = LEGACY_LANES;
 export type ProbeTier = "code" | "glance" | "judge" | "human";
 export function tierOfType(type: ProbeType): ProbeTier {
   return type === "manual" ? "human" : type === "glance" ? "glance" : isJudgedType(type) ? "judge" : "code";
@@ -193,9 +264,7 @@ export function isBuild(p: Probe): boolean {
 // Per-row cadence (ISAFormat v2.25.0). A deep row may carry `@<N><m|h|d>`
 // in the tier cell — `deep@6h` — meaning: on Bunker's clock, run this row at
 // most once per that window and carry its last verdict between runs. Born of
-// A production app once had a live probe that asked the app a question ran
-// on every monitor tick, a model call each time from an app proving to
-// itself that it could answer. The cadence belongs on the ROW, next to the
+// A cadence prevents a costly probe from rerunning on every monitor tick. The cadence belongs on the ROW, next to the
 // tier it refines, not in a self-throttling probe body nobody can see.
 const CADENCE_UNIT_MS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000 };
 const TIER_CELL = /^([a-z]+)(?:@(\d+)([mhd]))?$/;
@@ -248,10 +317,12 @@ export interface Probe {
 // change constantly, live in their own stores, and would move the ISA's hash
 // (and stale every recorded result) on every label (20261010-evals-in-the-isa
 // ISC-6). A block that carries one of those keys is refused, not ignored.
-export const EVAL_CHECK_KINDS = ["code", "glance", "eval", "pairwise", "manual"] as const;
+// `extract` (2026-11-28, Assay ISA F-extract-eval): the judgment layer reads typed values out of existing state and
+// code compares them (./ExtractCheck.ts). Same tier, lanes and inference rules as a typed question, so it is a
+// `glance`-typed probe whose tool is `extract:#<isc>/<id>`, the way an inline rubric is an `eval`-typed `rubric:#`.
+export const EVAL_CHECK_KINDS = ["code", "glance", "extract", "eval", "pairwise", "manual"] as const;
 export type EvalCheckKind = (typeof EVAL_CHECK_KINDS)[number];
-const EVAL_KIND_ALIASES: Readonly<Record<string, EvalCheckKind>> = { tournament: "pairwise" };
-const EVAL_KIND_TIER: Readonly<Record<EvalCheckKind, ProbeTier>> = { code: "code", glance: "glance", eval: "judge", pairwise: "judge", manual: "human" };
+const EVAL_KIND_TIER: Readonly<Record<EvalCheckKind, ProbeTier>> = { code: "code", glance: "glance", extract: "glance", eval: "judge", pairwise: "judge", manual: "human" };
 /** Cost order of the four tiers; a later stage never sits on a cheaper tier than an earlier one. */
 export const TIER_RANK: Readonly<Record<ProbeTier, number>> = { code: 0, glance: 1, judge: 2, human: 3 };
 export const EVAL_HISTORY_KEYS: ReadonlySet<string> = new Set(["labels", "label", "cases", "results", "result", "receipts", "receipt", "verdicts", "verdict", "history", "attestations"]);
@@ -263,12 +334,14 @@ export interface EvalCheck {
   /** The probe type Bunker dispatches this check as: `bash`/`bun-test` for code, else the kind. */
   type: ProbeType;
   tier: ProbeTier;
-  /** code: the command · eval: `suite:<name>` · pairwise: the Tournament.ts command · manual: what a person checks · glance: `glance:#<isc>/<question id>`. */
+  /** code: the command · eval: `suite:<name>` · pairwise: the Tournament.ts command · manual: what a person checks · glance: `glance:#<isc>/<question id>` · extract: `extract:#<isc>/<check id>`. */
   tool: string;
   /** glance only: the inline question, validated by GlanceQuestion.validateGlanceQuestion. */
   question?: GlanceQuestion;
   /** eval only: an inline anchored rubric (tool `rubric:#<isc>/<id>`); absent when the stage names a suite. */
   rubric?: InlineRubric;
+  /** extract only: the typed fields to read and what each value must satisfy, validated by ExtractCheck.validateExtractCheck. */
+  extract?: ExtractCheck;
 }
 
 /**
@@ -290,14 +363,29 @@ export interface InlineRubric {
   subject: string;
   /** Pass bar on the normalized 0..1 score; Judge.ts's default when absent. */
   threshold?: number;
+  /**
+   * "visual": the subject is something to look at (a manifest of clips with an MP4 and frame sheets, or images or a video
+   * directly; skills/Assay/Tools/VisualSubject.ts), graded by seats that see it (skills/Assay/Tools/VisualRubric.ts), on
+   * at most five levels. Absent, a subject whose output is visual in shape is still graded visually, never as text.
+   */
+  media?: "visual";
 }
-export const INLINE_RUBRIC_KEYS: ReadonlySet<string> = new Set(["id", "dimension", "rubric", "scale", "anchors", "subject", "threshold"]);
+export const INLINE_RUBRIC_KEYS: ReadonlySet<string> = new Set(["id", "dimension", "rubric", "scale", "anchors", "subject", "threshold", "media"]);
+/** The most levels a visual rubric can have: every vision and video seat answers an integer 1..5. */
+export const VISUAL_RUBRIC_MAX_SCALE = 5;
 export const RUBRIC_SCALE_MIN = 2;
 export const RUBRIC_SCALE_MAX = 10;
 const RUBRIC_TOOL = /^rubric:#([A-Za-z][\w.-]*)\/([A-Za-z0-9_.-]+)$/;
 /** `rubric:#ISC-4/calm` → { isc, id }; null when the tool is not an inline rubric pointer. */
 export function rubricRefOf(tool: string): { isc: string; id: string } | null {
   const m = RUBRIC_TOOL.exec(tool.trim());
+  return m ? { isc: m[1]!, id: m[2]! } : null;
+}
+
+const EXTRACT_TOOL = /^extract:#([A-Za-z][\w.-]*)\/([A-Za-z0-9_-]+)$/;
+/** `extract:#ISC-4/total` → { isc, id }; null when the tool is not an extract check pointer. */
+export function extractRefOf(tool: string): { isc: string; id: string } | null {
+  const m = EXTRACT_TOOL.exec(tool.trim());
   return m ? { isc: m[1]!, id: m[2]! } : null;
 }
 
@@ -340,6 +428,12 @@ export function validateInlineRubric(raw: unknown, isaPath?: string): InlineRubr
     if (typeof raw.threshold !== "number" || !(raw.threshold > 0 && raw.threshold <= 1)) throw new Error("inline rubric `threshold` is a number in (0, 1]");
     threshold = raw.threshold;
   }
+  let media: "visual" | undefined;
+  if (raw.media !== undefined) {
+    if (raw.media !== "visual") throw new Error('inline rubric `media` is "visual" (the subject is images or clips to look at) or absent');
+    if (scale > VISUAL_RUBRIC_MAX_SCALE) throw new Error(`a visual inline rubric has at most ${VISUAL_RUBRIC_MAX_SCALE} levels, since its seats answer 1..5; this one has scale ${scale}`);
+    media = "visual";
+  }
   // Same producer contract as a glance question. A file the build has not written yet is allowed here
   // (Bunker re-validates and refuses at run time); any other refusal fails the block now.
   try { validateProducer(subject, isaPath); }
@@ -351,7 +445,7 @@ export function validateInlineRubric(raw: unknown, isaPath?: string): InlineRubr
     const refusal = readOnlyRefusal(subject, dirname(resolve(isaPath)));
     if (refusal) throw new Error(`inline rubric subject refused: ${refusal}`);
   }
-  return { id, dimension, rubric, scale, anchors, subject, ...(threshold !== undefined ? { threshold } : {}) };
+  return { id, dimension, rubric, scale, anchors, subject, ...(threshold !== undefined ? { threshold } : {}), ...(media ? { media } : {}) };
 }
 export interface EvalStage { stage: number; tier: ProbeTier; checks: EvalCheck[] }
 export interface StagedEval {
@@ -395,7 +489,7 @@ function historyKeyIn(x: unknown, path: string): string | null {
 // a model call. A new format has no legacy, so the code tier means code.
 function codeCheckProblem(command: string): string | null {
   if (DEPLOY_CALL_TOOL(command)) return "a code check deploys; a check never ships";
-  if (UNFAILABLE_BUN_E(command)) return "unfailable bun -e: a require() script with no await that fails by throw exits 0 (Bun 1.3.6); fail with process.exit(1)";
+  if (UNFAILABLE_BUN_E(command)) return "unfailable bun -e: the script cannot exit non-zero (a catch that swallows the error, or a require() script whose throw the bun on PATH exits 0 on, as Bun 1.3.x did); fail with process.exit(1)";
   if (MODEL_CALL_TOOL(command)) return "a code check starts a model; put it on a glance, eval or pairwise stage";
   if (/^[A-Za-z][A-Za-z0-9_.+-]*$/.test(command)) return `a bare word ("${command}") checks nothing; give the command an argument or a path`;
   return null;
@@ -415,6 +509,12 @@ function stageChecks(kind: EvalCheckKind, value: unknown, isc: string, title: st
       try { question = validateGlanceQuestion(raw, isaPath); }
       catch (e) { throw new Error(`glance question invalid: ${(e as Error).message}`); }
       return { kind, type: "glance", tier, tool: `glance:#${isc}/${question.id}`, question };
+    }
+    if (kind === "extract") {
+      if (!isRecord(item)) throw new Error("an extract check is a map (id, producer, caller, fields, expect)");
+      // The claim defaults to the heading, as it does for a typed question.
+      const extract = validateExtractCheck({ claim: title || isc, ...item }, isaPath);
+      return { kind, type: "glance", tier, tool: `extract:#${isc}/${extract.id}`, extract };
     }
     if (kind === "eval" && isRecord(item)) {
       const rubric = validateInlineRubric(item, isaPath);
@@ -451,8 +551,8 @@ function stagedEvalOf(isc: string, title: string, line: number, yaml: string, is
   const stages: EvalStage[] = doc.stages.map((s, i): EvalStage => {
     if (!isRecord(s) || Object.keys(s).length !== 1) throw new Error(`stage ${i + 1} must be a one-key map naming its kind (${EVAL_CHECK_KINDS.join(", ")})`);
     const word = Object.keys(s)[0]!;
-    const kind = (EVAL_KIND_ALIASES[word] ?? word) as EvalCheckKind;
-    if (!(EVAL_CHECK_KINDS as readonly string[]).includes(kind)) throw new Error(`stage ${i + 1}: unknown kind "${word}" (valid: ${EVAL_CHECK_KINDS.join(", ")}, tournament)`);
+    if (!(EVAL_CHECK_KINDS as readonly string[]).includes(word)) throw new Error(`stage ${i + 1}: unknown kind "${word}" (valid: ${EVAL_CHECK_KINDS.join(", ")})`);
+    const kind = word as EvalCheckKind;
     let checks: EvalCheck[];
     try { checks = stageChecks(kind, s[word], isc, title, isaPath); }
     catch (e) { throw new Error(`stage ${i + 1} (${word}): ${(e as Error).message}`); }
@@ -466,6 +566,9 @@ function stagedEvalOf(isc: string, title: string, line: number, yaml: string, is
   const rubricIds = stages.flatMap((s) => s.checks.flatMap((c) => (c.rubric ? [c.rubric.id] : [])));
   const dup = rubricIds.find((id, i) => rubricIds.indexOf(id) !== i);
   if (dup) throw new Error(`inline rubric id "${dup}" appears twice; each rubric in a block has its own id`);
+  const extractIds = stages.flatMap((s) => s.checks.flatMap((c) => (c.extract ? [c.extract.id] : [])));
+  const dupExtract = extractIds.find((id, i) => extractIds.indexOf(id) !== i);
+  if (dupExtract) throw new Error(`extract check id "${dupExtract}" appears twice; each extract check in a block has its own id`);
   const tier = stages.reduce<ProbeTier>((hi, s) => (TIER_RANK[s.tier] > TIER_RANK[hi] ? s.tier : hi), "code");
   return { isc, line, stages, tier };
 }
@@ -550,7 +653,7 @@ export interface InvalidRow {
 // A Test Strategy row that LOOKS like a data row (in-section, pipe-delimited,
 // not header/separator) but cannot become a Probe. Surfaced, never silently
 // dropped — a silently-skipped row let `bunker test` go green over an
-// unverified criterion (the EIF 3-column zero-probe-green incident, 2026-07-23).
+// unverified criterion.
 export interface DroppedRow {
   raw: string;
   reason: string; // e.g. "too few columns (3 < 6)"
@@ -582,6 +685,14 @@ const SEPARATOR = /^:?-+:?$/;
 const MIN_CELLS = 5;
 // The full column contract: isc | type | check | threshold | tool | anchors_to | severity | tier | stage.
 export const DEFAULT_COLUMNS = 9;
+
+/** Row types whose tool cell Bunker hands to a shell. A capitalised plain first word there is prose (see the parser). */
+const PROSE_TOOL_TYPES: ReadonlySet<string> = new Set(["bash", "curl", "bun-test", "screenshot"]);
+// A capitalised plain word (possessive or a trailing colon or comma allowed) that stands alone or is followed by
+// another plain word: "Interceptor DOM check at x", "Read the page", "Manual: inspect /browse", "A manual check".
+// A real program with a capitalised name is followed by an argument, a flag or a path instead (`Xvfb :99`,
+// `Rscript scripts/check.R`, `Mail -s …`), so it keeps parsing.
+const PROSE_LEAD = /^[A-Z][a-z]*(?:'s|[:,])?(?:$|\s+[A-Za-z][A-Za-z'-]*(?:$|[\s,.:;]))/;
 
 // Column IDENTITY comes from the table's own header row, never a fixed
 // position. Real ISAs already disagree on column order — this task's own ISA
@@ -665,9 +776,7 @@ export function resolveColumns(header: string[] | null): Record<Field, number> {
 // code. The backticks are FORMATTING, not part of the command — strip a single
 // wrapping pair. This is load-bearing: `compileTool` anchors its patterns with
 // ^…$, so a backticked command never compiles to a cloud check and silently
-// falls back to local-only. A production app ISA rewrite backticked its rows and
-// quietly dropped them all out of the cloud plane (found 2026-07-26 when the
-// regenerated manifest came back shorter than the deployed one).
+// falls back to local-only. Normalize the quoting so the same check remains eligible for cloud execution.
 //
 // Only an ENTIRELY wrapped cell is unwrapped, so genuine inline substitution
 // (`echo \`date\``) is untouched.
@@ -773,12 +882,26 @@ export function parseTestStrategyText(text: string, isaPath: string): TestStrate
   let inSection = false;
   let header: string[] | null = null;
   let col: Record<Field, number> = resolveColumns(null);
+  // Code fences are tracked by marker char and length (a fence closes only on a bare run of the same char at least
+  // as long), so a `## ` line inside a code example neither ends the section nor opens one, and a `|` line inside
+  // a fence is never a row. public issue #2527, @drpaulobernardy; PR #2691, @drpaulobernardy
+  let fence: string | null = null;
 
   for (const raw of text.split("\n")) {
     const line = raw.trim();
 
+    if (fence) {
+      const close = /^(`{3,}|~{3,})$/.exec(line);
+      if (close && close[1]![0] === fence[0] && close[1]!.length >= fence.length) fence = null;
+      continue;
+    }
+    const open = /^(?:(`{3,})[^`]*|(~{3,}).*)$/.exec(line);
+    if (open) { fence = open[1] ?? open[2]!; continue; }
+
     if (line.startsWith("## ")) {
-      inSection = /^##\s+Test Strategy\b/i.test(line);
+      // Exact title, as the Evals reader matches: `## Test Strategy Notes` is another section, not this one.
+      // public issue #2527, @drpaulobernardy
+      inSection = /^##\s+Test Strategy\s*$/i.test(line);
       if (!inSection) { header = null; col = resolveColumns(null); }
       continue;
     }
@@ -790,8 +913,7 @@ export function parseTestStrategyText(text: string, isaPath: string): TestStrate
     if (cells.every((c) => c === "" || SEPARATOR.test(c))) continue; // separator row
 
     // An unescaped shell pipe inside the tool command splits the row into MORE cells
-    // than the header names, and the command runs truncated at the pipe (a production app lost
-    // RPT-7b and RPT-A4 to this, 2026-09-15).
+    // than the header names. Running the first cell alone would truncate the command at the pipe.
     // The extra cells can only have come from the command, so fold them back into it —
     // the row parses exactly as the author meant, and the repair is recorded so the
     // author can escape the pipe as `\|` and make the table honest.
@@ -867,6 +989,19 @@ export function parseTestStrategyText(text: string, isaPath: string): TestStrate
       });
     }
 
+    // A shell-run row whose tool cell opens with a capitalised plain word ("Interceptor DOM check at …",
+    // "Read the page") holds prose, not a command: bash runs the word as a program and records a failure
+    // that says nothing about the page, while the criterion counts as covered. It is read the way prose
+    // under an unknown type word already is: invalid for coverage. Case-exact on purpose:
+    // real commands start lower-case, with a path, or with an env assignment (`PV_TOKEN=… bun …`).
+    if (!isInvalid && PROSE_TOOL_TYPES.has(type) && PROSE_LEAD.test(unwrapCode(toolCell))) {
+      isInvalid = true;
+      repaired.push({
+        isc: cells[col.isc] ?? "",
+        reason: `the ${type} row's tool cell "${unwrapCode(toolCell).slice(0, 60)}" is prose, not a command; the row is invalid and counts as no coverage — put the real command there, or write the row as \`manual\``,
+      });
+    }
+
     // `eval:#<id>` in the tool cell points at that id's `## Evals` block. The row
     // must be written `eval`, and the block must exist and parse; anything else
     // is dropped with its reason, never run as a suite name.
@@ -936,8 +1071,7 @@ export function parseTestStrategyText(text: string, isaPath: string): TestStrate
     }
     // `eval` rows are model-priced (EvalRunner dispatch) and default to the
     // integrity lane — Bunker's clock, never the blocking dev/deploy loop, never
-    // the liveness lane. Anything checked often is 100% asserts (the principal,
-    // 2026-09-08), so an explicit liveness/fast on an eval row is a dropped
+    // the liveness lane. Frequent checks use deterministic assertions, so an explicit liveness/fast on an eval row is a dropped
     // row, not a deliberate choice. (Supersedes M4, 20260831-eval-assert-system.)
     // A row whose type was read rather than written runs only when someone asks
     // for a full run (`bunker test --deep`): the build lane never reaches a
@@ -968,7 +1102,7 @@ export function parseTestStrategyText(text: string, isaPath: string): TestStrate
       continue;
     }
     if (UNFAILABLE_BUN_E(unwrapCode(toolCell))) {
-      dropped.push({ raw: line, reason: "unfailable bun -e: a require() script with no await that fails by throw exits 0 (Bun 1.3.6); fail with process.exit(1)" });
+      dropped.push({ raw: line, reason: "unfailable bun -e: the script cannot exit non-zero (a catch that swallows the error, or a require() script whose throw the bun on PATH exits 0 on, as Bun 1.3.x did); fail with process.exit(1)" });
       continue;
     }
     const tier = staged ? staged.tier : tierOfType(type);
@@ -976,7 +1110,7 @@ export function parseTestStrategyText(text: string, isaPath: string): TestStrate
     // Column 8 is stage. Only a positive integer is read as one; anything else
     // in slot 8 (a bare word, a `0`, prose) is left alone, because rows with an
     // unescaped pipe in the check or tool cell shift a threshold or a tool word
-    // into this slot (live ISAs did on 2026-09-08) and none of those can
+    // into this slot. None of those values can
     // express a stage-2 intent — the only intent whose loss would be dangerous.
     const stageCell = (cells[col.stage] ?? "").trim();
     const stage = /^[1-9]\d*$/.test(stageCell) ? Number(stageCell) : isJudgedType(type) ? 2 : 1;
@@ -1028,9 +1162,8 @@ export function parseTestStrategyText(text: string, isaPath: string): TestStrate
 // read from the tool cell, reported in `repaired`, and kept on the build lane.
 // Under-column rows don't throw here; callers that want them use the diagnostic.
 // An `eval:#<id>` row whose block is missing, malformed or mistyped, and a broken
-// `## Evals` block, are in this class too (S067, 2026-10-15): dropping them here
-// made the criterion's staged eval vanish from sync-cloud, the monitor and attest
-// with no error, the same quiet half-manifest this view exists to refuse.
+// `## Evals` block are in this class too (S067). Dropping them would silently remove the staged evaluation
+// from sync-cloud, the monitor and attest.
 const FAIL_CLOSED = /^(unknown probe type|unknown severity|unknown tier|bad cadence|inference on the liveness lane|invalid glance pointer|unfailable bun -e|probe deploys|eval ref "eval:#|Evals block: )/;
 export function parseTestStrategy(isaPath: string): Probe[] {
   const { probes, dropped } = parseTestStrategyDiagnostic(isaPath);
@@ -1082,7 +1215,7 @@ export interface Coverage {
   invalid: string[];
 }
 
-const RUNNABLE = new Set(["bash", "bun-test", "bun-property", "curl"]);
+const RUNNABLE = new Set(["bash", "bun-test", "bun-property", "curl", "model"]);
 
 // A tombstone (`- [ ] ISC-N: [DROPPED — see Decisions]`, ISAFormat § IDs) keeps its id
 // for history but is no longer a criterion, so coverage neither counts it nor asks it for a row.
@@ -1128,4 +1261,19 @@ export function coverageOf(isaPath: string): Coverage {
 function stripAnchorPrefix(a: string): string {
   const m = a.match(/^(?:derived|cross)\s*:\s*(.+)$/i);
   return (m ? m[1]! : a).trim();
+}
+
+// ISC cells of Test Strategy rows that name no criterion, directly or through anchors_to: a range (`1–5`), a bare
+// number, a list (`ISC-1, ISC-2`). Such a row parses clean and covers nothing, and before this was named its
+// criteria were only reported as having no row at all while the row sat in the table (public issue #2473). Empty
+// when the ISA has no criteria, so a table-only fixture says nothing.
+export function orphanRows(isaPath: string): string[] {
+  const text = readFileRetry(isaPath);
+  const claims = parseClaimIds(isaPath);
+  if (!claims.length) return [];
+  const known = new Set([...claims, ...[...text.matchAll(TOMBSTONE_RE)].map((m) => m[1]!)]);
+  const { probes } = parseTestStrategyText(text, isaPath);
+  return [...new Set(probes
+    .filter((p) => p.isc && !known.has(p.isc) && !(p.anchors_to && known.has(stripAnchorPrefix(p.anchors_to))))
+    .map((p) => p.isc))];
 }

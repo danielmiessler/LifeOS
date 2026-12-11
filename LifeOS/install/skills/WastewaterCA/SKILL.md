@@ -2,7 +2,7 @@
 metadata:
   short-description: "Retrieve California wastewater surveillance for COVID, flu, RSV, and other pathogens, including activity levels, concentrations, and weekly trends."
 name: WastewaterCA
-version: 1.3.2
+version: 1.0.3.3
 evals:
   manual:
     reason: "Surveillance answers depend on the requested pathogen, geography, and the current government datasets rather than a frozen fixture."

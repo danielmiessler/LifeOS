@@ -1,5 +1,5 @@
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
-// in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
+// in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451).
 for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
   const __v = process.env[__k];
   if (__v && /^\$\{?HOME\}?(\/|$)/.test(__v)) process.env[__k] = __v.replace(/^\$\{?HOME\}?/, process.env.HOME ?? "~");
@@ -14,8 +14,9 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *   ~/.claude/LIFEOS/MEMORY/WISDOM/FRAMES/_hypotheses/YYYY-MM-DD_<slug>.md
  *
  * This module reads them, parses the YAML frontmatter + body sections, and
- * serves them as JSON. Rendering happens in the Observability Next.js app at
- * /hypotheses (src/app/hypotheses/page.tsx).
+ * serves them as JSON. Rendering happens in the Observability Next.js app's
+ * Review queue (/review), where they appear as source=autonomous; /hypotheses
+ * itself is a retired path the server redirects there.
  *
  * Constraint on this module
  *
@@ -33,6 +34,8 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 import { existsSync, readFileSync, readdirSync, writeFileSync, unlinkSync, mkdirSync } from "fs";
 import { join } from "path";
 import { homedir } from "node:os";
+import { claudeChildEnv } from "../../TOOLS/lib/ClaudeChildEnv";
+import { callerRefusedResponse, moduleCallerRefusal } from "../lib/module-caller.ts";
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -121,7 +124,7 @@ function parseFrontmatter(content: string): { fm: Record<string, any>; body: str
 function extractSection(body: string, heading: string): string {
   // (?![\s\S]) is true end-of-string — a bare `$` under the m flag matches at
   // EVERY line end, which silently truncated multi-line sections to their
-  // first line (latent since this module shipped; surfaced 2026-07-13 when
+  // first line (found when
   // has_patch probed for a ```diff fence deeper in the section).
   const re = new RegExp(`^##\\s+${heading}\\s*\\n([\\s\\S]*?)(?=^##\\s+|(?![\\s\\S]))`, "m");
   const m = body.match(re);
@@ -177,16 +180,13 @@ function loadHypothesis(filename: string): Hypothesis | null {
 // the daemon. The kill timer bounds the child exactly as the old `timeout`
 // option did; draining stdout AND stderr concurrently avoids the held-pipe
 // deadlock stdio: "pipe" would otherwise reintroduce.
-// ported from public PR #1736, @elhoim
+// ported from public PR #1736
 const PROMOTE_TIMEOUT_MS = 120_000;
 
 async function runPromoteFixture(pendingSlug: string): Promise<{ promoted: boolean; detail: string; unavailable?: boolean }> {
   const promoter = join(LIFEOS_DIR, "TOOLS", "PromoteFixture.ts"); // maintainer-side; absent on a public install, guarded next
   if (!existsSync(promoter)) return { promoted: false, unavailable: true, detail: "PromoteFixture.ts is maintainer-side; not in the public release; graduation is unavailable on this install" };
-  const env = { ...process.env } as Record<string, string | undefined>;
-  delete env.ANTHROPIC_API_KEY;
-  delete env.ANTHROPIC_AUTH_TOKEN;
-  delete env.CLAUDECODE;
+  const env = claudeChildEnv(process.env); // public issue #2525
   try {
     const proc = Bun.spawn(["bun", promoter, pendingSlug], {
       stdin: "ignore", stdout: "pipe", stderr: "pipe", env,
@@ -263,7 +263,7 @@ function archiveHypothesis(slug: string, newStatus: "graduated" | "rejected", no
 // this fix neither graduation branch emitted one — a person could work the
 // review queue, click Graduate, get a real frame on disk, and see nothing at
 // session start indefinitely, with their own action as camouflage (public
-// issue #1712, @jacobo-ortiz; format mismatch pinned by @anikinsasha). The
+// issue #1712; format mismatch). The
 // human Graduate click IS the crystallization event, so the header is written
 // at the reader's floor (85) explicitly — emitting a defaulted lower number
 // would recreate the invisible-output bug with correct formatting.
@@ -273,7 +273,9 @@ function principleTitle(slug: string): string {
   return slug.split(/[-_]+/).filter(Boolean).map((w) => w[0]!.toUpperCase() + w.slice(1)).join(" ");
 }
 
-function graduateToFrame(slug: string, target_frame: string, claim: string): void {
+// public issue #2675: report a missing target frame instead of
+// returning silently, so callers refuse before archiving the hypothesis as graduated.
+function graduateToFrame(slug: string, target_frame: string, claim: string): { ok: true } | { ok: false; reason: "frame_missing" } {
   // Append a section to the target frame, or create a new frame.
   const principle = `### ${principleTitle(slug)} [CRYSTAL: ${CRYSTAL_ON_GRADUATION}%]\n\n${claim}\n`;
   if (target_frame === "new") {
@@ -283,18 +285,19 @@ function graduateToFrame(slug: string, target_frame: string, claim: string): voi
       const seed = `# Frame: ${slug}\n\n## Meta\n- **Domain:** ${slug}\n- **Confidence:** crystallized (human-graduated)\n- **Crystallized:** ${stamp}\n- **Source:** Graduated from hypothesis ${slug}\n\n## Principles\n\n${principle}`;
       writeFileSync(newFramePath, seed);
     }
-    return;
+    return { ok: true };
   }
   const framePath = join(FRAMES_DIR, `${target_frame}.md`);
-  if (!existsSync(framePath)) return; // target frame missing — nothing to append
+  if (!existsSync(framePath)) return { ok: false, reason: "frame_missing" }; // target frame missing — nothing to append
   const stamp = new Date().toISOString();
   const append = `\n\n## Hypothesis-Sourced (${stamp})\n\nGraduated from \`_hypotheses/${slug}\`:\n\n${principle}`;
   writeFileSync(framePath, readFileSync(framePath, "utf-8") + append);
+  return { ok: true };
 }
 
 // ── Exported actions (consumed by modules/upgrades.ts — the unified queue) ──
 
-// Async because runPromoteFixture is (public PR #1736, @elhoim) — callers must
+// Async because runPromoteFixture is (public PR #1736) — callers must
 // await. The only caller is modules/upgrades.ts's accept verb.
 export async function graduateHypothesis(slug: string, note?: string): Promise<{ ok: boolean; detail?: string; reason?: string }> {
   const items = listPending();
@@ -306,7 +309,8 @@ export async function graduateHypothesis(slug: string, note?: string): Promise<{
     const result = archiveHypothesis(slug, "graduated", note);
     return result.ok ? { ok: true, detail: promo.detail } : { ok: false, reason: result.reason };
   }
-  graduateToFrame(slug, h.target_frame, h.claim);
+  const framed = graduateToFrame(slug, h.target_frame, h.claim);
+  if (!framed.ok) return { ok: false, reason: framed.reason }; // public issue #2675
   const result = archiveHypothesis(slug, "graduated", note);
   return result.ok ? { ok: true } : { ok: false, reason: result.reason };
 }
@@ -340,7 +344,14 @@ function summarizeForList(h: Hypothesis) {
   };
 }
 
-export async function handleRequest(req: Request, pathname: string): Promise<Response | null> {
+/**
+ * `peerAddress` is the socket's remote address (Bun's server.requestIP). Every route serves or decides on private
+ * hypothesis records, so each runs the module caller gate (lib/module-caller.ts) before it reads or writes anything.
+ */
+export async function handleRequest(req: Request, pathname: string, peerAddress?: string | null): Promise<Response | null> {
+  if (!pathname.startsWith("/api/hypotheses")) return null;
+  const refusal = moduleCallerRefusal(req, peerAddress);
+  if (refusal) return callerRefusedResponse(refusal);
   // API: list
   if (pathname === "/api/hypotheses" && req.method === "GET") {
     const items = listPending().map(summarizeForList);
@@ -395,7 +406,8 @@ export async function handleRequest(req: Request, pathname: string): Promise<Res
         });
       }
 
-      graduateToFrame(slug, h.target_frame, h.claim);
+      const framed = graduateToFrame(slug, h.target_frame, h.claim);
+      if (!framed.ok) return jsonResponse({ ok: false, error: framed.reason, reason: framed.reason }, 409); // public issue #2675
       const result = archiveHypothesis(slug, "graduated", note);
       if (!result.ok) return jsonResponse({ error: result.reason }, 409);
       return jsonResponse({ ok: true, slug, new_status: "graduated", target_frame: h.target_frame });

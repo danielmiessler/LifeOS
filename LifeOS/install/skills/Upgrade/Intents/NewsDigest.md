@@ -14,7 +14,7 @@ A "what's new in AI" read in one place: a deduplicated multi-source digest, a si
 - An Anthropic updates digest is built from this run's `Tools/Anthropic.ts` output and follows the **Anthropic updates** format: every API change, deprecation, model update or feature release in that diff that touches LifeOS appears with its source, link and LifeOS impact, the quietly announced ones included, and Action Items is empty only when nothing in the diff applies to LifeOS.
 - The digest's Model Updates section reports Anthropic's model news from the diff; whether a LifeOS lane is behind is answered by quoting `ModelSync.ts --check`, which owns model-ID detection.
 - Every source `Tools/Anthropic.ts` warned it could not fetch is listed as unverified, and a run with any such warning is never called up to date.
-- When asked for the story explanation, the combined output adds a story explanation after the categorized sections, then source links organized by topic ending with the primary newsletter sources; "with links" puts the links inline after each sentence as `[LABEL](url)`. Its item count and the separator between several links come from the USER `PREFERENCES.md` § News digest (`story_items`, `link_separator`); without that file the default is 12 items with links separated by a comma.
+- When asked for the story explanation, the combined output adds a story explanation after the categorized sections, then source links organized by topic ending with the primary newsletter sources. Its item count and the separator between several links come from the USER `PREFERENCES.md` § News digest (`story_items`, `link_separator`); without that file the default is 12 items with links separated by a comma.
 - The report is saved to `~/.claude/LIFEOS/MEMORY/RESEARCH/YYYY-MM/` under the filename its format names (`~/.claude/LIFEOS/MEMORY/RESEARCH/YYYY-MM/YYYY-MM-DD_ai-news-combined.md`, `~/.claude/LIFEOS/MEMORY/RESEARCH/YYYY-MM/YYYY-MM-DD_smol-ai-news.md`, `~/.claude/LIFEOS/MEMORY/RESEARCH/YYYY-MM/YYYY-MM-DD_wes-roth-analysis.md`, `~/.claude/LIFEOS/MEMORY/RESEARCH/YYYY-MM/YYYY-MM-DD_competitor-tracking.md`, `~/.claude/LIFEOS/MEMORY/RESEARCH/YYYY-MM/YYYY-MM-DD_anthropic-updates.md`), and the AINews state files record the run (Tool contract), so the next run's window starts where this one ended.
 - A source that failed to fetch is listed as unverified in the report, never silently dropped and never reported as "nothing new".
 
@@ -62,7 +62,7 @@ bun LIFEOS/TOOLS/ModelSync.ts --check                           # read-only: is 
 
 `2>&1` is required: a source that fails to fetch is reported only as a `⚠️ Failed to fetch <name>` or `⚠️ Error fetching <kind> <name>` line on stderr, and each such line is one unverified source. `Tools/Anthropic.ts` keeps its own state (`USER/CUSTOMIZATIONS/SKILLS/Upgrade/State/last-check.json`) and run log (`LIFEOS/MEMORY/STATE/Upgrade/run-history.jsonl`); this mode writes neither of the AINews state files below.
 
-X links inside a source go through the X skill; without it, the Apify tweet scraper. CompetitorTracking runs through `Skill("Research")` for announcements, launches, pricing and model releases inside the window.
+X links inside a source go through the X skill, official API only (`skills/Research/Rules.md` § Platforms); never a scraper or a treg `x.*` row. CompetitorTracking runs through `Skill("Research")` for announcements, launches, pricing and model releases inside the window.
 
 State files (kept from AINews; merge, never drop keys):
 
@@ -76,8 +76,8 @@ State files (kept from AINews; merge, never drop keys):
 ## Gotchas
 
 - **smol.ai, Wes Roth and tldrsec are defaults; swap in the sources you follow** (carried from AINews). Their output is for trend analysis, never content copying.
-- **The AINews state files predate this intent** (AINews retired 2026-10-10, files last written 2026-10-09 by the retired `CheckAnthropicChanges.ts`). Their `changelog_*` and `docs_*` keys belong to Anthropic page tracking, which `Tools/Anthropic.ts` now does; never delete them.
-- **`Tools/Anthropic.ts` exits 0 when sources fail** (read 2026-10-10). Each fetcher catches its error, warns on stderr and returns nothing, and with zero updates the tool prints "Everything is up to date!". The retired `CheckAnthropicChanges.ts` exited 1 on any failed fetch, which is what the old AnthropicUpdates intent keyed on. Until the tool counts failures, the stderr warnings are the only signal.
+- **The AINews state files predate this intent**. Their `changelog_*` and `docs_*` keys belong to Anthropic page tracking, which `Tools/Anthropic.ts` now does; never delete them.
+- **`Tools/Anthropic.ts` exits 0 when sources fail**. Each fetcher catches its error, warns on stderr and returns nothing, and with zero updates the tool prints "Everything is up to date!". The retired checker before it exited 1 on any failed fetch, which is what the old AnthropicUpdates intent keyed on. Until the tool counts failures, the stderr warnings are the only signal.
 - **A failed GitHub page is silent.** `pageUntil` returns nothing for a non-OK GitHub response (rate limit included, likeliest when `GITHUB_TOKEN` is unset) and prints no warning, so a run with no GitHub items states the GitHub lane as unconfirmed, never as "no changes".
 - **The Anthropic diff is shared with the Upgrade sweep.** Both read and advance `USER/CUSTOMIZATIONS/SKILLS/Upgrade/State/last-check.json`, so an item one run reported does not come back in the other. `--force` re-shows current content without the window.
 - **Before 2026-10-10 there was no cross-run seen ledger** for these sources, so an item could reappear across runs; the window from `last_check_timestamp` is what now stops that.

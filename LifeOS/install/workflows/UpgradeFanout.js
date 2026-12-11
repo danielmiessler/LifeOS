@@ -1,17 +1,17 @@
 // UpgradeFanout — the Upgrade skill's source sweep, as a script.
 //
-// Why this exists: the sweep used to be eight loose Agent dispatches that I
-// babysat by hand, nudging idle ones and tracking a deadline in my head.
+// Each source gets its own lane with a deadline so slow sources cannot hold the sweep.
 // Here the deadline, the fail-open behaviour and the return shape are code.
 // Findings come back as data; the report is still written by the DA, because
 // the Upgrade output format is a voice contract and a script can't hold it.
 //
-// Runtime contract verified live 2026-08-06 (run wf_a2b9c8df-62c, 0 agents,
-// 31ms): agent/parallel/pipeline/phase/log/workflow are globals, setTimeout
-// and clearTimeout are real, AbortSignal is NOT available, and Date.now() and
-// Math.random() throw.
+// The workflow sandbox exposes agent, parallel, pipeline, phase, log, workflow, and timers.
+// It has no AbortSignal. Date.now() and Math.random() throw.
 //
 // Invoked by: skills/Upgrade/Intents/Upgrade.md
+// Thinking lane: the caller passes `thinking`, the output of `bun LIFEOS/TOOLS/models.ts thinking` (fable while the Fable
+// budget has room, else opus). A script cannot import models.ts. A source's own model or agentType wins over it; with no
+// `thinking` the sweep runs on opus, the closed-budget value.
 
 export const meta = {
   name: 'UpgradeFanout',
@@ -23,21 +23,22 @@ export const meta = {
 }
 
 // ── input ──────────────────────────────────────────────────────────────────
-// `args` arrives as a JSON STRING, not an object, even when the caller passes
-// a real JSON value in the tool call (observed live, run wf_2c46a8c5-435: the
-// guard below fired because args.sources was undefined on a string). Parse
-// defensively rather than trusting the documented object shape.
+// The runtime can pass args as a JSON string. Parse it before checking the sources.
+// Throw on an invalid payload so an empty sweep cannot be mistaken for success.
+// If it recurs, keep the briefs small or inline them in a session copy of this script.
 const input = (() => {
-  if (!args) return {}
-  if (typeof args === 'string') {
-    try { return JSON.parse(args) } catch { return {} }
+  let v = args
+  for (let i = 0; i < 3 && typeof v === 'string'; i++) {
+    try { v = JSON.parse(v) } catch (e) {
+      throw new Error(`UpgradeFanout: args arrived as a string that does not parse (${String(e).slice(0, 120)}); length ${v.length}, head ${JSON.stringify(v.slice(0, 120))}`)
+    }
   }
-  return args
+  return v || {}
 })()
 
 // ── deadline ───────────────────────────────────────────────────────────────
 // Fail-open is the whole point: a slow source degrades coverage, it never
-// stalls the run. One hung GitHub agent once cost ~1 hour (2026-07-18).
+// stalls the run.
 const DEADLINE_MS = input.deadlineMs || 4 * 60 * 1000
 
 async function withDeadline(promise, label) {
@@ -112,10 +113,11 @@ const GROUNDING_SCHEMA = {
 
 // ── sources ────────────────────────────────────────────────────────────────
 // Caller supplies the briefs so the skill stays the single source of truth for
-// what each source is and how it is fetched. Lanes follow OPERATIONAL_PREFERENCES
+// what each source is and how it is fetched. Lanes follow PREFERENCES
 // § Model selection. A source may carry `agentType` (a roster agent such as a
 // web-capable researcher on the OpenAI lane); the schema still binds its
 // return. `model` is the Claude-tier fallback for a source with no agentType.
+const THINKING = String(input.thinking || 'fable')
 const sources = input.sources || []
 const groundingBrief = input.groundingBrief
 
@@ -134,7 +136,7 @@ const collected = await parallel(
         label: `source:${s.key}`,
         phase: 'Collect',
         schema: FINDINGS_SCHEMA,
-        ...(s.agentType ? { agentType: s.agentType } : { model: s.model || 'opus' }),
+        ...(s.agentType ? { agentType: s.agentType } : { model: s.model || THINKING }),
       }),
       s.key,
     ),
@@ -147,7 +149,7 @@ const grounding = groundingBrief
         label: 'grounding',
         phase: 'Ground',
         schema: GROUNDING_SCHEMA,
-        model: 'opus',
+        model: THINKING,
       }),
       'grounding',
     )

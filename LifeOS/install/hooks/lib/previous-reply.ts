@@ -1,8 +1,11 @@
 /**
  * previous-reply.ts — the end of the most recent assistant reply in a Claude Code transcript.
  *
- * Shared by the prompt router hook and the Stop-time judges (maintainer-side hooks; not in the public
- * release). It lives in hooks/lib so a shipped hook never imports a hook the release leaves out.
+ * For prompt-time readers (the prompt router hook; maintainer-side, not in the public release), where the last
+ * reply in the transcript is the one before the prompt. Never use it at Stop: when Stop fires the transcript does
+ * not hold the turn's own reply yet, so this returns the turn before it. A Stop hook reads `last_assistant_message`
+ * from its input (2026-12-01: the done-check judge judged the previous reply against the new request this way).
+ * It lives in hooks/lib so a shipped hook never imports a hook the release leaves out.
  */
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { redactForEngine } from "../../LIFEOS/ASSAY/Engine";
@@ -10,7 +13,7 @@ import { redact } from "../../LIFEOS/TOOLS/lib/Boundary";
 
 /** How much of the transcript is ever read: its tail only, so a long session costs the same as a short one. */
 export const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
-/** How much of the previous reply reaches the router; FrontDoor redacts and caps it again. */
+/** How much of the previous reply a consumer may read. */
 export const PREVIOUS_REPLY_CHARS = 800;
 
 /** The last `maxBytes` of a file as whole lines; the torn first line is dropped when the read starts mid-file. */

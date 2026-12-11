@@ -1,10 +1,10 @@
 /**
- * HistoryFacts.ts — what one STATVS row means for per-person history, and how facts combine (conversation-memory ISA
+ * HistoryFacts.ts — what one Replay row means for per-person history, and how facts combine (conversation-memory ISA
  * ISC-2, ISC-10). Pure: no files, no database, no People store.
  *
- * The per-person history projection (History.ts, plain-text shards) and its STATVS view (STATVS/views/people-history.ts, a JSON
+ * The per-person history projection (History.ts, plain-text shards) and its Replay view (REPLAY/views/people-history.ts, a JSON
  * fold) both apply rows through `applyFact` against their own `HistoryStore`, so the two can be compared: the view is
- * the record's answer, the projection is the fast one, and `Statvs.ts compare people-history` proves they agree.
+ * the record's answer, the projection is the fast one, and `Replay.ts compare people-history` proves they agree.
  *
  * Rows read: `lib:relay` texts that carry `person` (and send.ts group sends), `group_members`; `tool:gmail` mail; and
  * `tool:people-backfill` rows (Backfill.ts). The combining rules give the same result in any row order, so an
@@ -15,7 +15,7 @@
  *     earlier line.
  */
 import { createHash } from "node:crypto";
-import type { StatvsRow } from "../STATVS/index.ts";
+import type { ReplayRow } from "../REPLAY/index.ts";
 
 export const HISTORY_WRITERS = ["lib:relay", "tool:gmail", "tool:people-backfill"] as const;
 export const HISTORY_STREAMS = ["relay", "mail"] as const;
@@ -58,7 +58,7 @@ const segmentFile = (writer: string) => `${writer.replace(/[^A-Za-z0-9_.-]/g, "_
 export const HISTORY_FILES: readonly string[] = HISTORY_WRITERS.map(segmentFile);
 
 /** What a row means for the history, or null when it means nothing to it. */
-export function factOf(row: StatvsRow): Fact | null {
+export function factOf(row: ReplayRow): Fact | null {
   if (!row || typeof row !== "object" || !(HISTORY_WRITERS as readonly string[]).includes(row.writer)) return null;
   if (!(HISTORY_STREAMS as readonly string[]).includes(row.stream)) return null;
   const d = (row.data ?? null) as Data | null;
@@ -146,7 +146,7 @@ export function lineEvent(f: Pick<LineFact, "rowId" | "ts" | "group" | "directio
   };
 }
 
-// ── the record's answer: a JSON store, for the STATVS view ──────────────────────────────────────────────────────
+// ── the record's answer: a JSON store, for the Replay view ──────────────────────────────────────────────────────
 
 /** A group line as the JSON state keeps it: the hash of its words, never the words. */
 type LineRec = Pick<LineFact, "ts" | "group" | "direction" | "from_role" | "from_id" | "backfill"> & { content: string };

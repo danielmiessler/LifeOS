@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * ReadIt.ts — read a piece of content aloud in the DA's Fish Audio voice.
+ * ReadIt.ts — read a piece of content aloud in the DA's ElevenLabs voice.
  *
  *   bun ReadIt.ts read  (--file <path> | --text "<text>" | stdin) [--title "<t>"] [--voice <profile>]
  *   bun ReadIt.ts stop | pause | resume | status
@@ -11,14 +11,16 @@
  * and returns. The player synthesizes the remaining chunks while earlier ones play, so the read starts
  * within seconds no matter how long the piece is. `stop`/`pause`/`resume`/`status` act on the state file.
  *
- * Voice: LIFEOS_CONFIG.toml [da.voices.reader] when it has a fish_reference_id, else [da.voices.main];
- * `--voice <name>` picks any profile with a fish_reference_id, or `principal` for the principal's clone.
- * Speech goes through FishTTS.ts (Drama 3; tags like [sigh] and <emphasis> pass through).
- * Key: FISH_API_KEY from the env file. Playback: macOS `afplay`. A headless channel (no
+ * Voice: LIFEOS_CONFIG.toml [da.voices.reader] when it exists, else [da.voices.main];
+ * `--voice <name>` picks any [da.voices.*] profile, or `principal` for the principal's clone.
+ * Speech goes through ElevenTTS.ts (eleven_v4; bracket audio tags like [sighs] pass through, paired angle tags are dropped).
+ * The audio plays exactly as rendered: no gain, tempo stretch or re-encode (ElevenLabs voice ISA ISC-15).
+ * Key: ELEVENLABS_API_KEY from the env file. Playback: macOS `afplay`. A headless channel (no
  * terminal identity, or LIFEOS_NOTIFICATION_CHANNEL=headless) never plays: the tool prints a skipped line
  * and exits 0. Audio and state live under ~/Library/Caches/LifeOS/ReadIt ($XDG_CACHE_HOME/lifeos-readit elsewhere).
  * Pure pieces (stripMarkdown, chunkText, applyPronunciations, state I/O) are exported for tests.
  */
+import "../../../LIFEOS/TOOLS/LoadSecrets.ts"; // keys from .env, not the shell (injection-defense ISC-7)
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, platform } from "node:os";
@@ -28,14 +30,13 @@ import { getEnvPath } from "../../../LIFEOS/TOOLS/Paths.ts";
 import { loadLifeosConfig, type LifeosVoiceSettings } from "../../../LIFEOS/TOOLS/LifeosConfig.ts";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { getNotificationChannel } from "../../../hooks/lib/notification-channel.ts";
-import { fishSpeak, resolveFishVoice } from "../../../LIFEOS/TOOLS/FishTTS.ts";
-import { PAIRED_TAGS } from "../../../LIFEOS/TOOLS/VoiceTags.ts";
+import { elevenSpeak, resolveElevenVoice, type ElevenVoice } from "../../../LIFEOS/TOOLS/ElevenTTS.ts";
 
-/** Per-request character cap. Fish takes at most 2,500 characters per request; this stays under it and keeps the first chunk fast. */
+/** Per-request character cap. Well under ElevenLabs' 10,000-character request limit; it keeps each synthesis quick. */
 export const CHUNK_CAP = 2400;
 
-/** A Fish voice: the reference id and the profile's pace (Fish prosody speed). */
-export interface VoiceSettings { reference_id: string; speed?: number }
+/** An ElevenLabs voice: the voice id and its voice settings, resolved when the read starts and stored with the run. */
+export type VoiceSettings = Extract<ElevenVoice, { voiceId: string }>;
 export interface ReadState {
   title: string;
   runDir: string;
@@ -55,7 +56,7 @@ export interface ReadState {
 export function stripMarkdown(input: string): string {
   let t = input.replace(/\r\n?/g, "\n");
   t = t.replace(/```[\s\S]*?```/g, "\n");                       // fenced code blocks, content included
-  t = t.replace(new RegExp(`<(?!/?(?:${PAIRED_TAGS.join("|")})>)[^>\\n]+>`, "g"), ""); // html tags; Drama 3 paired tags stay
+  t = t.replace(/<[^>\n]+>/g, "");                                // html tags and paired angle tags; v4 has no paired tags
   t = t.replace(/!\[[^\]]*\]\([^)]*\)/g, "");                     // images
   t = t.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");                  // links → text
   t = t.replace(/https?:\/\/\S+/g, "");                           // bare urls
@@ -74,7 +75,7 @@ export function stripMarkdown(input: string): string {
   return t.trim();
 }
 
-// Pronunciation is the one LifeOS pass (LIFEOS/TOOLS/Pronounce.ts); fishSpeak runs it on every chunk, so ReadIt never
+// Pronunciation is the one LifeOS pass (LIFEOS/TOOLS/Pronounce.ts); elevenSpeak runs it on every chunk, so ReadIt never
 // runs its own. The names stay exported for importers.
 export { applyPronunciations } from "../../../LIFEOS/TOOLS/Pronounce.ts";
 export { principalPronunciations as loadPronunciations } from "../../../LIFEOS/TOOLS/Pronounce.ts";
@@ -123,18 +124,22 @@ export function chunkText(text: string, cap = CHUNK_CAP): string[] {
 // ---------- voice ----------
 
 export function toVoiceSettings(v: LifeosVoiceSettings | undefined, name: string): VoiceSettings {
-  invariant(v?.fishReferenceId, `no fish_reference_id for [da.voices.${name}] in LIFEOS_CONFIG.toml`);
-  return { reference_id: v.fishReferenceId, speed: v.fishSpeed };
+  invariant(v?.voiceId, `no voice_id for [da.voices.${name}] in LIFEOS_CONFIG.toml`);
+  const settings = Object.fromEntries(Object.entries({ stability: v.stability, similarity_boost: v.similarityBoost, style: v.style, use_speaker_boost: v.useSpeakerBoost }).filter(([, x]) => x !== undefined));
+  return Object.keys(settings).length ? { voiceId: v.voiceId, settings } : { voiceId: v.voiceId };
 }
 
-/** `principal` → the principal's clone; [da.voices.<name>] when asked; else reader when it has a Fish voice; else main. */
-export function pickVoice(name?: string, voices: Record<string, LifeosVoiceSettings | undefined> = loadLifeosConfig().da.voices): VoiceSettings {
-  if (name === "principal") return { reference_id: resolveFishVoice("principal").referenceId };
+/** `principal` → the principal's clone; [da.voices.<name>] when asked; else reader when it exists; else main. */
+export function pickVoice(name?: string, voices: Record<string, LifeosVoiceSettings | undefined> = loadLifeosConfig().da.voices, env: NodeJS.ProcessEnv = process.env): VoiceSettings {
+  if (name === "principal") {
+    const r = resolveElevenVoice("principal", env);
+    return { voiceId: r.voiceId, settings: r.settings, ...(r.modelId ? { modelId: r.modelId } : {}) };
+  }
   if (name) {
     invariant(voices[name], `no [da.voices.${name}] profile in LIFEOS_CONFIG.toml`);
     return toVoiceSettings(voices[name], name);
   }
-  return voices.reader?.fishReferenceId ? toVoiceSettings(voices.reader, "reader") : toVoiceSettings(voices.main, "main");
+  return voices.reader?.voiceId ? toVoiceSettings(voices.reader, "reader") : toVoiceSettings(voices.main, "main");
 }
 
 function envValue(key: string): string {
@@ -146,9 +151,9 @@ function envValue(key: string): string {
 }
 
 export async function synthesize(text: string, voice: VoiceSettings, outPath: string, deps: { fetch?: typeof fetch; apiKey?: string } = {}): Promise<void> {
-  const apiKey = deps.apiKey ?? process.env.FISH_API_KEY ?? envValue("FISH_API_KEY");
-  const audio = await fishSpeak(text, { voice: { referenceId: voice.reference_id }, speed: voice.speed, apiKey, fetch: deps.fetch });
-  invariant(audio.length > 1000, "Fish returned an empty audio body");
+  const apiKey = deps.apiKey ?? process.env.ELEVENLABS_API_KEY ?? envValue("ELEVENLABS_API_KEY");
+  const audio = await elevenSpeak(text, { voice, apiKey, fetch: deps.fetch });
+  invariant(audio.length > 1000, "ElevenLabs returned an empty audio body");
   writeFileSync(outPath, audio);
 }
 

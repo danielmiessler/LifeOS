@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read # gitleaks-action lists a PR's commits
 
 jobs:
   secret-scan:
@@ -26,6 +27,8 @@ jobs:
       - name: Run gitleaks
         uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
         env:
+          # gitleaks-action needs the token to read a pull request's commits (public issue #2740).
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Free for public repositories; no license key required.
           GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
           # The same gitleaks the release scan runs; the action default (8.24.3) ignores .gitleaks.toml [[allowlists]].

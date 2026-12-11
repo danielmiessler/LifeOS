@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Mine.ts — backfill Errata from session transcripts in ~/.claude/projects/.
  *
  * Streams JSONL files, maintains a rolling window (last response, last real user
@@ -13,9 +13,20 @@ import { createHash } from "crypto";
 import { homedir } from "os";
 import { invariant } from "../TOOLS/Invariant";
 import { getClaudeDir } from "../TOOLS/Paths";
+import { loadLifeosConfig } from "../TOOLS/LifeosConfig";
 import { ErrataStore, stateDirFor } from "./Store";
 import { frustrationRead } from "./Signals";
 import type { NewErratum, ToolCallSummary } from "./Schema";
+
+/** The first day captures were anchored to their turn (LIFEOS_CONFIG.toml [integrations.errata] turnAnchoringFirstDay), as Backfill reads it; undefined when none is recorded. */
+function firstAnchoredDay(): string | undefined {
+  try {
+    const day = (loadLifeosConfig().integrations.errata as { turnAnchoringFirstDay?: unknown } | undefined)?.turnAnchoringFirstDay;
+    if (typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day)) return day;
+  } catch { /* no cutover recorded for this installation */ }
+  return undefined;
+}
+
 
 export interface MineOptions {
   root?: string;
@@ -195,7 +206,7 @@ async function processLine(
             tool_calls: window.lastThreeToolCalls,
           },
           reporter: { id: "principal", role: "principal" },
-          tags: ["transcript-mined", ...(lineTs && lineTs < "2026-08-17" ? ["pre-turn-anchoring"] : [])],
+          tags: ["transcript-mined", ...(firstAnchoredDay() && lineTs && lineTs.slice(0, 10) < firstAnchoredDay()! ? ["pre-turn-anchoring"] : [])],
           dedupe_key,
         };
         if (!dryRun) {
@@ -213,7 +224,7 @@ async function processLine(
   }
 }
 
-/** Process one file, maintaining a rolling window. Plain chunked reads: readline's async iterator hung twice at 0% CPU mid-sweep (2026-09-17). */
+/** Process one file with a rolling window and plain chunked reads to avoid iterator stalls during a sweep. */
 async function processFile(
   filePath: string,
   startOffset: number,

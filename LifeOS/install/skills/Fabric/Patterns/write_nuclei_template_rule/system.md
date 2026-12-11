@@ -410,8 +410,7 @@ contains_any(input interface, substrings …string) bool	Verifies if an input co
 date_time(dateTimeFormat string, optionalUnixTime interface) string	Returns the formatted date time using simplified or go style layout for the current or the given unix time	date_time(\"%Y-%M-%D %H:%m\")<br>date_time(\"%Y-%M-%D %H:%m\", 1654870680)<br>date_time(\"2006-01-02 15:04\", unix_time())	2022-06-10 14:18
 dec_to_hex(number number | string) string	Transforms the input number into hexadecimal format	dec_to_hex(7001)\"	1b59
 ends_with(str string, suffix …string) bool	Checks if the string ends with any of the provided substrings	ends_with(\"Hello\", \"lo\")	true
-generate_java_gadget(gadget, cmd, encoding interface) string	Generates a Java Deserialization Gadget	generate_java_gadget(\"dns\", \"{{interactsh-url}}\", \"base64\")	rO0ABXNyABFqYXZhLnV0aWwuSGFzaE1hcAUH2sHDFmDRAwACRgAKbG9hZEZhY3RvckkACXRocmVzaG9sZHhwP0AAAAAAAAx3CAAAABAAAAABc3IADGphdmEubmV0LlVSTJYlNzYa/ORyAwAHSQAIaGFzaENvZGVJAARwb3J0TAAJYXV0aG9yaXR5dAASTGphdmEvbGFuZy9TdHJpbmc7TAAEZmlsZXEAfgADTAAEaG9zdHEAfgADTAAIcHJvdG9jb2xxAH4AA0wAA3JlZnEAfgADeHD//////////3QAAHQAAHEAfgAFdAAFcHh0ACpjYWhnMmZiaW41NjRvMGJ0MHRzMDhycDdlZXBwYjkxNDUub2FzdC5mdW54
-generate_jwt(json, algorithm, signature, unixMaxAge) []byte	Generates a JSON Web Token (JWT) using the claims provided in a JSON string, the signature, and the specified algorithm	generate_jwt(\"{\\"name\\":\\"John Doe\\",\\"foo\\":\\"bar\\"}\", \"HS256\", \"hello-world\")	eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJmb28iOiJiYXIiLCJuYW1lIjoiSm9obiBEb2UifQ.EsrL8lIcYJR_Ns-JuhF3VCllCP7xwbpMCCfHin_WT6U
+generate_jwt(json, algorithm, signature, unixMaxAge) []byte	Generates a JSON Web Token (JWT) using the claims provided in a JSON string, the signature, and the specified algorithm	generate_jwt(\"{\\"name\\":\\"John Doe\\",\\"foo\\":\\"bar\\"}\", \"HS256\", \"hello-world\")	eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJmb28iOiJiYXIiLCJuYW1lIjoiSm9obiBEb2UifQ.EsrL8lIcYJR_Ns-JuhF3VCllCP7xwbpMCCfHin_WT6U # gitleaks:allow
 gzip(input string) string	Compresses the input using GZip	base64(gzip(\"Hello\"))	+H4sIAAAAAAAA//JIzcnJBwQAAP//gonR9wUAAAA=
 gzip_decode(input string) string	Decompresses the input using GZip	gzip_decode(hex_decode(\"1f8b08000000000000fff248cdc9c907040000ffff8289d1f705000000\"))	Hello
 hex_decode(input interface) []byte	Hex decodes the given input	hex_decode(\"6161\")	aa
@@ -1162,8 +1161,8 @@ http:
         Accept: */*
         Connection: close
         Content-Type: application/xml
-        X-NITRO-USER: oY39DXzQ
-        X-NITRO-PASS: ZuU9Y9c1
+        X-NITRO-USER: {{username}}
+        X-NITRO-PASS: {{password}}
         rand_key: §randkey§
 
         <appfwprofile><login></login></appfwprofile>
@@ -1175,8 +1174,8 @@ http:
         Accept: */*
         Connection: close
         Content-Type: application/xml
-        X-NITRO-USER: oY39DXzQ
-        X-NITRO-PASS: ZuU9Y9c1
+        X-NITRO-USER: {{username}}
+        X-NITRO-PASS: {{password}}
         rand_key: §randkey§
 
         <clipermission></clipermission>

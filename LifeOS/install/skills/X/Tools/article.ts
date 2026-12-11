@@ -24,9 +24,9 @@
  * Publishing is public and never happens without an explicit --publish.
  */
 
-import { readFileSync, existsSync, mkdirSync, writeFileSync, chmodSync, renameSync } from "fs";
+import { readFileSync, existsSync, mkdirSync, writeFileSync, chmodSync, renameSync, realpathSync, statSync } from "fs";
 import { createHash } from "node:crypto";
-import { resolve, dirname, isAbsolute, join } from "path";
+import { resolve, dirname, isAbsolute, join, sep } from "path";
 import { homedir } from "node:os";
 import { getValidTokens, oauth2Fetch, API_BASE } from "./x-client";
 import { discardSent, formatBlocked, gatedTransmit, sendGate, type GateDeps } from "../../../LIFEOS/TOOLS/lib/SendGate.ts";
@@ -408,6 +408,8 @@ function readProofMap(deps: Pick<PublishDeps, "stateDir">): Record<string, Draft
 
 /** The text a draft is proofed on: its title and body, exactly as the draft was built. */
 export const articleProofText = (title: string, body: string): string => `${title}\n\n${body}`;
+/** The article body inside its proof text, for the voice check: everything after the title line. */
+export const articleVoiceText = (proofText: string): string => proofText.slice(proofText.indexOf("\n\n") + 2);
 
 export function recordDraftProof(articleId: string, proofText: string, imageFiles: string[], deps: Pick<PublishDeps, "stateDir"> = {}): DraftProofEntry {
   if (!articleId) throw new Error("recordDraftProof needs an article id");
@@ -439,7 +441,7 @@ export async function publishDraft(articleId: string, proof: PublishProof | null
     throw new Error(`SEND BLOCKED (x): the article text or images given are not what was proofed when draft ${articleId} was created, so they cannot stand in for it. Pass the same --file (and --title/--base-url/--cover) the draft was built from. Nothing was sent.`);
   }
   const sent = await gatedTransmit(
-    { channel: "x", destination: "publish", body: proof.text, recipientClass: "x", attachments: files },
+    { channel: "x", destination: "publish", body: proof.text, recipientClass: "x", attachments: files, voiceText: articleVoiceText(proof.text) },
     (g) => {
       // The gate's proofed copies must be the mapped content: the last check before the publish call.
       const body = g.items.find((i) => i.role === "body");
@@ -472,6 +474,8 @@ export interface BuildOptions {
   /** Markdown file path, or the markdown itself when `raw` is set. */
   file?: string;
   raw?: string;
+  /** The directory a `raw` article's images must sit inside; defaults to the working directory. A `file` article uses its own directory. */
+  articleDir?: string;
   title?: string;
   cover?: string;
   /** Origin used to absolutize root-relative links, e.g. https://example.com */
@@ -504,11 +508,27 @@ function resolveRelative(path: string, baseDir: string): string {
   return isAbsolute(expanded) ? expanded : resolve(baseDir, expanded);
 }
 
+/**
+ * A Markdown image path as a real file inside the article's own directory. The Markdown can be someone else's writing, so
+ * a path that leaves that directory (absolute, `~`, `../`, or a symlink pointing out) is refused: drafting never reads a
+ * local file the author picked and uploads it to X. The cover is the operator's own flag, not Markdown, and is not held here.
+ */
+export function resolveArticleImage(path: string, articleDir: string): string {
+  const root = realpathSync(articleDir);
+  const candidate = resolveRelative(path, root);
+  if (!existsSync(candidate)) throw new Error(`article image not found: ${candidate} (referenced as "${path}")`);
+  const real = realpathSync(candidate);
+  if (!real.startsWith(root + sep) || !statSync(real).isFile()) {
+    throw new Error(`article image "${path}" is not a file inside the article's directory ${root}; only images there are uploaded. Nothing was uploaded.`);
+  }
+  return real;
+}
+
 /** Uploads the images, builds the content_state, drafts, and optionally publishes. */
 export async function buildArticle(opts: BuildOptions): Promise<BuildResult> {
   const log = opts.log ?? (() => {});
   let markdown: string;
-  let baseDir = process.cwd();
+  let baseDir = opts.articleDir ?? process.cwd();
 
   if (opts.raw !== undefined) {
     markdown = opts.raw;
@@ -542,8 +562,7 @@ export async function buildArticle(opts: BuildOptions): Promise<BuildResult> {
   // Resolve every local image first, then gate them, then upload: no media byte reaches X before the send gate has read it.
   const imageUploads: Array<{ path: string; file: string }> = [];
   for (const path of collectImagePaths(body)) {
-    const file = resolveRelative(path, baseDir);
-    if (!existsSync(file)) throw new Error(`article image not found: ${file} (referenced as "${path}")`);
+    const file = resolveArticleImage(path, baseDir);
     proofFiles.push(file);
     imageUploads.push({ path, file });
   }
@@ -557,9 +576,10 @@ export async function buildArticle(opts: BuildOptions): Promise<BuildResult> {
   const proofAttachments = [...new Set(proofFiles)];
   const proofText = articleProofText(title, body);
 
-  if (proofAttachments.length) {
+  // Every draft passes the gate, text-only ones included: creating a draft already sends its text to X (RC 9.3.403.0 review).
+  {
     const pre = await sendGate(
-      { channel: "x", destination: "publish", body: proofText, recipientClass: "x", attachments: proofAttachments },
+      { channel: "x", destination: "publish", body: proofText, recipientClass: "x", attachments: proofAttachments, voiceText: articleVoiceText(proofText) },
       opts.publishDeps?.gate ?? {},
     );
     if (!pre.ok) throw new Error(formatBlocked(pre, "x"));
@@ -567,7 +587,7 @@ export async function buildArticle(opts: BuildOptions): Promise<BuildResult> {
     discardSent(pre); // a pre-flight only; the publish gate re-proofs the exact bytes it sends
     if (proofed.length !== proofAttachments.length) throw new Error("the send gate returned a different image set than was asked; nothing uploaded");
     proofAttachments.forEach((file, i) => gatedShas.set(file, proofed[i]!.sha256));
-    opts.afterGate?.();
+    if (proofAttachments.length) opts.afterGate?.();
   }
 
   for (const { path, file } of imageUploads) {
@@ -697,7 +717,7 @@ async function main(): Promise<void> {
     const title = flag(args, "--title") ?? extracted.title ?? "";
     const body = flag(args, "--title") && extracted.title === null ? markdown : extracted.body;
     // Every local image the draft carries (body images, then the cover) is proofed too.
-    const proofImages = collectImagePaths(body).map((p) => resolveRelative(p, dirname(proofPath)));
+    const proofImages = collectImagePaths(body).map((p) => resolveArticleImage(p, dirname(proofPath)));
     const cover = flag(args, "--cover");
     if (cover) proofImages.push(resolveRelative(cover, process.cwd()));
     const proofText = articleProofText(title, body);

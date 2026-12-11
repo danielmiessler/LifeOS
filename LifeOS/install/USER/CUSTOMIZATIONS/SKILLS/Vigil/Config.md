@@ -1,6 +1,6 @@
 ---
 provenance: template
-version: 1.0.0
+version: 1.0.0.0
 policy: LIFEOS/USER/VIGIL/policy.json
 editor_profile: LIFEOS/USER/VIGIL/editor-profile.md
 worker: LIFEOS/USER/VIGIL/worker.json

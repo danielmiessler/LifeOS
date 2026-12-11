@@ -11,7 +11,7 @@
  *   frontmatter keys (strings): voice_dir (required), corpus_cli,
  *     judge_hedge_examples, judge_plain_word_examples,
  *     judge_excitement_examples, judge_worry_examples,
- *     remedy_hedges, remedy_intensifiers, preview_browser,
+ *     remedy_hedges, remedy_intensifiers,
  *     sentence_reach_words  the word range explanatory sentences should reach
  *       (for example "30-45"); unset keeps a range-free rubric and remedy
  *   frontmatter keys (comma-separated construction names from VoiceMetrics, or
@@ -27,11 +27,10 @@
  *   body section "## Register rubric": the writer's preferred register, which
  *     replaces the long-form judge's neutral register rubric; a body of exactly
  *     "none" drops that dimension. Absent file or section keeps the default.
- *   body section "## Short register rubric": the same for the short-form (post)
- *     judge, replacing its neutral match-the-reference-posts rubric.
+ *     Posts have no register rubric: a blind AI-writing audit decides them.
  *
  * CLI:
- *   bun WritingConfig.ts status [--json]   # exit 0 configured, 1 not configured
+ *   bun WritingConfig.ts status [--json]   # exit 0 configured, 1 not configured, 2 invalid config
  *   bun WritingConfig.ts path               # print the config path
  *   bun WritingConfig.ts voice-dir          # print the resolved voice_dir; exit 2 when not configured
  */
@@ -72,7 +71,7 @@ export interface WritingConfig {
   voiceDir: string;
   corpusCli?: string;
   /** `register` is null when the config drops the long-form register dimension. */
-  judge: { hedges?: string; plainWords?: string; excitement?: string; worry?: string; shortNote?: string; register?: string | null; shortRegister?: string | null; sentenceReach?: string };
+  judge: { hedges?: string; plainWords?: string; excitement?: string; worry?: string; shortNote?: string; register?: string | null; sentenceReach?: string };
   remedy: { hedges?: string; intensifiers?: string; sentenceReach?: string };
   voiceRules: VoiceRules;
 }
@@ -85,6 +84,13 @@ export class WritingConfigMissing extends Error {
   }
 }
 
+export class WritingConfigInvalid extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WritingConfigInvalid";
+  }
+}
+
 /** Paths may be written quoted; example strings are taken verbatim, quotes included. */
 function unquotePath(v: string): string {
   const t = v.trim();
@@ -92,13 +98,17 @@ function unquotePath(v: string): string {
 }
 
 /** Flat `key: value` frontmatter only; values are taken verbatim to end of line, quotes kept. */
-export function parseFrontmatter(text: string): Record<string, string> {
+export function parseFrontmatter(text: string, checkKey?: (key: string) => void): Record<string, string> {
   const fm = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   const out: Record<string, string> = {};
   if (!fm) return out;
   for (const line of fm[1].split(/\r?\n/)) {
-    const m = line.match(/^([a-z_][a-z0-9_]*):\s?(.*)$/);
-    if (m && m[2].trim() !== "") out[m[1]] = m[2].trim();
+    const m = line.match(/^([^\s:#][^:]*):\s?(.*)$/);
+    if (!m) continue;
+    const key = m[1].trimEnd();
+    checkKey?.(key);
+    const value = m[2].trim();
+    if (/^[a-z_][a-z0-9_]*$/.test(key) && value !== "") out[key] = value;
   }
   return out;
 }
@@ -134,7 +144,7 @@ function listField<K extends keyof VoiceRules>(key: K, raw: string | undefined):
 }
 
 /** A register override: absent when unset, null when the body is "none". */
-function registerField<K extends "register" | "shortRegister">(key: K, body: string | undefined): Partial<Record<K, string | null>> {
+function registerField<K extends "register">(key: K, body: string | undefined): Partial<Record<K, string | null>> {
   if (body === undefined) return {};
   return { [key]: body.toLowerCase() === NONE ? null : body } as Record<K, string | null>;
 }
@@ -144,12 +154,54 @@ export function resolveInstallPath(p: string): string {
   return isAbsolute(p) ? p : join(getClaudeDir(), p);
 }
 
+const SETTING_KEYS = new Set([
+  "voice_dir", "corpus_cli", "sentence_reach_words",
+  "judge_hedge_examples", "judge_plain_word_examples", "judge_excitement_examples", "judge_worry_examples",
+  "remedy_hedges", "remedy_intensifiers", "banned_patterns", "hard_zero", "house_style_only",
+]);
+
+const IGNORED_METADATA_KEYS = new Set([
+  "preview_browser",
+  "last_updated", "last_updated_by", "convention", "last_reviewed", "last_reviewed_by", "derived_from", "generator",
+  "purpose", "version", "opinions_file", "commissioned_root",
+]);
+
+function editDistance(a: string, b: string): number {
+  const row = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = row[0];
+    row[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cur = row[j];
+      row[j] = Math.min(row[j] + 1, row[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+      prev = cur;
+    }
+  }
+  return row[b.length];
+}
+
+/** The known key an unknown key most likely misspells, or null. Other unknown keys (metadata, notes) are ignored as before. */
+export function misspelledKey(key: string): string | null {
+  const norm = (k: string) => k.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const nk = norm(key);
+  for (const known of SETTING_KEYS) {
+    const n = norm(known);
+    if (n === nk) return known;
+    if (Math.min(n.length, nk.length) >= 5 && editDistance(n, nk) <= 2) return known;
+  }
+  return null;
+}
+
 /**
  * `prefsText` is PREFERENCES.md, when present. Its `## Register rubric` outranks
  * the same section in Config.md, which older installs may still carry.
  */
 export function parseConfig(text: string, path: string, prefsText?: string): WritingConfig {
-  const fm = parseFrontmatter(text);
+  const fm = parseFrontmatter(text, (key) => {
+    if (SETTING_KEYS.has(key) || IGNORED_METADATA_KEYS.has(key)) return;
+    const known = misspelledKey(key);
+    if (known) throw new WritingConfigInvalid(`${path} has an unknown frontmatter key ${JSON.stringify(key)}; did you mean ${JSON.stringify(known)}?`);
+  });
   if (!fm.voice_dir) {
     throw new WritingConfigMissing(`${path} has no voice_dir. Set it to the directory holding your voice model; see ${SETUP_PATH}.`);
   }
@@ -165,7 +217,6 @@ export function parseConfig(text: string, path: string, prefsText?: string): Wri
       sentenceReach: fm.sentence_reach_words,
       shortNote: sectionBody(text, "Short-form judge note"),
       ...registerField("register", (prefsText === undefined ? undefined : sectionBody(prefsText, "Register rubric")) ?? sectionBody(text, "Register rubric")),
-      ...registerField("shortRegister", prefsText === undefined ? undefined : sectionBody(prefsText, "Short register rubric")),
     },
     remedy: { hedges: fm.remedy_hedges, intensifiers: fm.remedy_intensifiers, sentenceReach: fm.sentence_reach_words },
     voiceRules: {
@@ -176,7 +227,7 @@ export function parseConfig(text: string, path: string, prefsText?: string): Wri
   };
 }
 
-/** Reads the config or throws WritingConfigMissing naming Setup.md. */
+/** Reads the config, with typed errors for a missing or invalid config. */
 export function loadWritingConfig(path: string = CONFIG_PATH): WritingConfig {
   if (!existsSync(path)) {
     throw new WritingConfigMissing(`no writing config at ${path}. Create it as described in ${SETUP_PATH}.`);
@@ -192,6 +243,10 @@ export function loadOrExit(tool: string, path: string = CONFIG_PATH): WritingCon
   } catch (e) {
     if (e instanceof WritingConfigMissing) {
       console.error(`${tool}: not configured — ${e.message}`);
+      process.exit(2);
+    }
+    if (e instanceof WritingConfigInvalid) {
+      console.error(`${tool}: invalid config — ${e.message}`);
       process.exit(2);
     }
     throw e;
@@ -243,7 +298,14 @@ if (import.meta.main) {
     console.error("usage: WritingConfig.ts status [--json] | path | voice-dir");
     process.exit(2);
   }
-  const s = status();
+  let s: Status;
+  try {
+    s = status();
+  } catch (e) {
+    if (!(e instanceof WritingConfigInvalid)) throw e;
+    console.error(`WritingConfig: invalid config — ${e.message}`);
+    process.exit(2);
+  }
   if (rest.includes("--json")) {
     console.log(JSON.stringify(s, null, 2));
   } else {

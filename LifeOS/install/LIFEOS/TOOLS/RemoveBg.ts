@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 /**
- * @version 1.6.0
+ * @version 1.0.6.0
  * remove-bg - Background Removal CLI
  *
  * Remove backgrounds from images using local rembg.

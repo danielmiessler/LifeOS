@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.7.9
+ * @version 1.0.7.11
  * ActivityParser - Parse session activity for LifeOS repo update documentation
  *
  * Commands:
@@ -18,6 +18,7 @@ import { parseArgs } from "util";
 import * as fs from "fs";
 import * as path from "path";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { projectsDir, recentTranscripts, transcriptPath } from "./SessionTranscript";
 
 // ============================================================================
 // Configuration
@@ -25,8 +26,6 @@ import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918
 
 const CLAUDE_DIR = getClaudeDir();
 const MEMORY_DIR = path.join(CLAUDE_DIR, "LIFEOS", "MEMORY");
-const USERNAME = process.env.USER || require("os").userInfo().username;
-const PROJECTS_DIR = path.join(CLAUDE_DIR, "projects", `-Users-${USERNAME}--claude`);  // Claude Code native storage
 const SYSTEM_UPDATES_DIR = path.join(MEMORY_DIR, "SYSTEMUPDATES");  // Canonical system change history
 
 // ============================================================================
@@ -87,7 +86,7 @@ function shouldSkip(filePath: string): boolean {
 
 function categorizeFile(filePath: string): keyof ParsedActivity["categories"] | null {
   if (shouldSkip(filePath)) return null;
-  if (!filePath.includes("/.claude/")) return null;
+  if (!isInstallFile(filePath)) return null;
 
   if (PATTERNS.skills.test(filePath)) return "skills";
   if (PATTERNS.intents.test(filePath)) return "intents";
@@ -105,9 +104,12 @@ function extractSkillName(filePath: string): string | null {
 }
 
 function getRelativePath(filePath: string): string {
-  const claudeIndex = filePath.indexOf("/.claude/");
-  if (claudeIndex === -1) return filePath;
-  return filePath.substring(claudeIndex + 9); // Skip "/.claude/"
+  return path.relative(CLAUDE_DIR, filePath);
+}
+
+function isInstallFile(filePath: string): boolean {
+  const relative = getRelativePath(filePath);
+  return path.isAbsolute(filePath) && relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
 // ============================================================================
@@ -132,39 +134,17 @@ interface ProjectsEntry {
   timestamp?: string;
 }
 
-/**
- * Get session files from today (modified within last 24 hours)
- */
-function getTodaySessionFiles(): string[] {
-  if (!fs.existsSync(PROJECTS_DIR)) {
-    return [];
-  }
-
-  const now = Date.now();
-  const oneDayAgo = now - 24 * 60 * 60 * 1000;
-
-  const files = fs.readdirSync(PROJECTS_DIR)
-    .filter(f => f.endsWith('.jsonl'))
-    .map(f => ({
-      name: f,
-      path: path.join(PROJECTS_DIR, f),
-      mtime: fs.statSync(path.join(PROJECTS_DIR, f)).mtime.getTime()
-    }))
-    .filter(f => f.mtime > oneDayAgo)
-    .sort((a, b) => b.mtime - a.mtime);
-
-  return files.map(f => f.path);
-}
-
 async function parseEvents(sessionFilter?: string): Promise<ParsedActivity> {
   const today = new Date();
   const dateStr = today.toISOString().split("T")[0];
 
-  // Get today's session files from projects/
-  const sessionFiles = getTodaySessionFiles();
+  const exact = sessionFilter && /^[a-zA-Z0-9_-]+$/.test(sessionFilter) ? transcriptPath(sessionFilter) : null;
+  const sessionFiles = sessionFilter
+    ? exact ? [exact] : []
+    : recentTranscripts(today.getTime() - 24 * 60 * 60 * 1000).sort((a, b) => b.mtimeMs - a.mtimeMs).map((entry) => entry.path);
 
   if (sessionFiles.length === 0) {
-    console.error(`No session files found for today in: ${PROJECTS_DIR}`);
+    console.error(sessionFilter ? "No transcript found for that exact session ID" : `No recent session files found in ${projectsDir()}`);
     return emptyActivity(dateStr, sessionFilter || null);
   }
 
@@ -172,11 +152,6 @@ async function parseEvents(sessionFilter?: string): Promise<ParsedActivity> {
   const entries: ProjectsEntry[] = [];
 
   for (const sessionFile of sessionFiles) {
-    // If filtering by session, check filename matches
-    if (sessionFilter && !sessionFile.includes(sessionFilter)) {
-      continue;
-    }
-
     const content = fs.readFileSync(sessionFile, "utf-8");
     const lines = content.split("\n").filter(line => line.trim());
 
@@ -204,7 +179,7 @@ async function parseEvents(sessionFilter?: string): Promise<ParsedActivity> {
       // Write tool = new files
       if (contentItem.name === "Write" && contentItem.input?.file_path) {
         const filePath = contentItem.input.file_path;
-        if (filePath.includes("/.claude/")) {
+        if (isInstallFile(filePath)) {
           filesCreated.add(filePath);
         }
       }
@@ -212,7 +187,7 @@ async function parseEvents(sessionFilter?: string): Promise<ParsedActivity> {
       // Edit tool = modified files
       if (contentItem.name === "Edit" && contentItem.input?.file_path) {
         const filePath = contentItem.input.file_path;
-        if (filePath.includes("/.claude/")) {
+        if (isInstallFile(filePath)) {
           filesModified.add(filePath);
         }
       }
@@ -611,12 +586,7 @@ ${activity.summary}.
     }
   }
 
-  content += `## Integrity Check
-
-- **References Found:** 0 files reference the changed paths
-- **References Updated:** 0
-
-## Verification
+  content += `## Verification
 
 *Auto-generated from session activity.*
 
@@ -677,8 +647,6 @@ Output: JSON with categorized changes (or filepath if --generate)
   process.exit(0);
 }
 
-// Default to --today if no option specified
-const useToday = values.today || (!values.session);
 const activity = await parseEvents(values.session);
 
 if (values.generate) {

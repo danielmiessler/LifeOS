@@ -1,0 +1,32 @@
+# vigil-tick: Vigil's five-minute tick as a workflow, so Linux gets a tick through the one scheduler (public issue #2871, @MatiasBarboza).
+# Ships paused. On macOS the tick is the com.lifeos.vigil launchd agent, and the dispatcher runs every enabled workflow in
+# this folder, so an enabled copy beside the agent would route and text every event twice (Tick.ts has no lock).
+# On Linux, `bun LIFEOS/VIGIL/InstallVigil.ts` resumes it and registers it with the Workflows engine (schedule-install).
+# Validate: bun LIFEOS/WORKFLOWS/workflow.ts validate vigil-tick
+version: 2
+name: vigil-tick
+description: "Every five minutes, Vigil's tick: pull new monitoring events, run the due readers, and route each event under the interruption policy (a text, the digest, or the dashboard)."
+runs_on: local
+destination: "Vigil's event log and reader cursors; texts to you through your configured text channel"
+enabled: false
+paused:
+  since: "2026-12-07T00:00:00Z"
+  until: "by design: on macOS the com.lifeos.vigil agent owns the tick; InstallVigil.ts switches this on for Linux"
+triggers:
+  - type: manual
+  - type: interval
+    minutes: 5
+    missed_run: skip
+steps:
+  tick:
+    kind: command
+    description: "One Vigil tick, headless, logging to the Vigil service log; the step reports {ok}."
+    side_effects: [ read, write, outbound ]
+    recipient: principal
+    timeout_ms: 280000
+    env: [ VIGIL_STATE_DIR, VIGIL_POLICY, LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    # System directories come first so a binary planted in a user-writable bin directory cannot shadow a system tool (as in derivedsync).
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; log="$HOME/.local/state/lifeos/vigil"; mkdir -p "$log" && cd "$HOME" && bun "${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}/VIGIL/Tick.ts" >> "$log/service.log" 2>&1 && echo ''{"ok":true}''' ]
+    output: { type: object, required: [ ok ], properties: { ok: { type: boolean } } }
+concurrency: 1
+result: { $ref: steps.tick.output }

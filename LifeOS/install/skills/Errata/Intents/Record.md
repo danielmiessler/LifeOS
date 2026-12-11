@@ -19,7 +19,7 @@ One erratum filed from the principal's words as one new ledger line.
 
 ## Inputs
 
-Everything after `/er` is the payload.
+Everything after `/er` is the payload. A payload that is only `review`, `list`, `show ERR-…` or `triage` belongs to the Review or Triage intent: `Er.ts` runs that action through `Errata.ts` and files nothing.
 
 ## Tool contract
 
@@ -36,4 +36,4 @@ bun ~/.claude/skills/Errata/Tools/Er.ts [--product] [--system <lifeos|other|a na
 | `incident:` | incident |
 | (none) | complaint |
 
-Pass the session id from the hook input when you have it; the tool falls back to `CLAUDE_SESSION_ID` and then to `none`.
+Pass the session id from the hook input when you have it; the tool falls back to `CLAUDE_CODE_SESSION_ID`, then `CLAUDE_SESSION_ID`, and then to `none`.

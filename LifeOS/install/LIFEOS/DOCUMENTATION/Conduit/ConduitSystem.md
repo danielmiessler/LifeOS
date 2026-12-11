@@ -2,7 +2,7 @@
 last_updated: 2026-10-13
 last_updated_by: da
 convention: lifeos-freshness-v1
-version: 1.4.5
+version: 1.0.4.10
 ---
 
 # Conduit — LifeOS's Sensory Layer
@@ -15,7 +15,7 @@ version: 1.4.5
 > In the sensory stack, Conduit is the **internal sense** — Feed is the external one, and
 > Synapse (`Synapse/SynapseSystem.md`) is the router that grades and routes captured signal.
 
-**Current-state split:** Atlas (`../Atlas/AtlasSystem.md`) is the state of owned assets, Conduit is the principal's observed activity, and Vigil (`../Vigil/VigilSystem.md`) carries events.
+**Current-state split:** Census (`../Census/CensusSystem.md`) is the state of owned assets, mapped by Atlas (`../Atlas/AtlasSystem.md`), Conduit is the principal's observed activity, and Vigil (`../Vigil/VigilSystem.md`) carries events.
 
 **Component version:** Conduit v1.2.0 (`CONDUIT_VERSION` in `LIFEOS/PULSE/Conduit/version.ts`) · first shipped in LifeOS 6.1.0.
 
@@ -39,7 +39,7 @@ version: 1.4.5
   commit subjects, and pull-request titles. Never file contents, keystrokes,
   screenshots, or diffs. Data sent for inference is subject to the provider's
   data-handling terms. To keep everything on the machine, unload
-  `com.lifeos.conduit.insight` (`bun LIFEOS/TOOLS/Services.ts uninstall --only com.lifeos.conduit.insight`)
+  `com.lifeos.conduit.insight` (`bun LIFEOS/TOOLS/Services.ts uninstall --only com.lifeos.conduit.insight --yes`)
   and the Insight tab reads its last cached file only. (public issue #2054, @ForgottenFates7)
 
 ## Where things live (the hard boundary)
@@ -47,9 +47,11 @@ version: 1.4.5
 | Kind | Location |
 |------|----------|
 | **Code** (system area) | `LIFEOS/PULSE/Conduit/` + Pulse module `LIFEOS/PULSE/modules/conduit.ts` |
-| **Data** (USER) | `LIFEOS/USER/CONDUIT/` — `config.json`, `state.json`, `events/<date>.jsonl`, `daily/<date>.{md,json}`, `logs/` |
+| **Data** (USER) | `LIFEOS/USER/CONDUIT/` — `config.json`, `state.json`, `events/<date>.jsonl`, `daily/<date>.{md,json}`, `logs/`, `gear-sync.json`, `gear-sync-state.json` |
 
 Only code lives in the code area; every byte Conduit captures lives under `USER/`.
+
+`gear-sync.json` and `gear-sync-state.json` belong to `LIFEOS/PULSE/Conduit/GearSync.ts`, which the weekly `gear-software-sync` workflow runs: it reads the daily records and rewrites only the fenced AUTOMATED usage table in `USER/GEAR.md`, and files one Upgrades proposal when the set of new, uninstalled or 90-day-unused apps changes. It captures nothing.
 
 ## Architecture
 
@@ -138,6 +140,11 @@ bun LIFEOS/PULSE/Conduit/conduit.ts <command>
 bun LIFEOS/PULSE/Conduit/InstallConduit.ts             # install + load (polls every 120s)
 bun LIFEOS/PULSE/Conduit/InstallConduit.ts --status    # launchd state
 bun LIFEOS/PULSE/Conduit/InstallConduit.ts --uninstall # unload + remove
+
+# the hourly insight job is a separate launchd job with the same three verbs
+bun LIFEOS/PULSE/Conduit/InstallConduitInsight.ts             # com.lifeos.conduit.insight
+bun LIFEOS/PULSE/Conduit/InstallConduitInsight.ts --status
+bun LIFEOS/PULSE/Conduit/InstallConduitInsight.ts --uninstall
 ```
 
 ## Pulse surfaces (data/code separated)
@@ -150,7 +157,9 @@ bun LIFEOS/PULSE/Conduit/InstallConduit.ts --uninstall # unload + remove
    time/creation view — plus an honest empty-state when no read exists yet.
 2. **JSON API** (`PULSE/modules/conduit.ts`, loaded in `pulse.ts` `loadModules()`; read-only over `USER/CONDUIT`):
    - `GET /api/conduit/today` — today's live deterministic record
-   - `GET /api/conduit/recent?days=N` — last N daily records
+   - `GET /api/conduit/recent?days=N` — `{ records }`, the last N daily records, newest last; on an install where
+     Conduit was never set up it also carries `configured: false` and a plain-words `reason` (Pulse ISA F67), and
+     the dashboard lays the shipped sample over that answer. It was a bare array until 2026-12-06.
    - `GET /api/conduit/sources` — **per-source status**: id, label, one-line "what it captures",
      enabled, `pollIntervalSec`, `eventsToday`, `lastEventTs`. Deterministic — from config + events, no model.
    - `GET /api/conduit/insight` — the latest **content-type read** (falls back to the most recent
@@ -235,7 +244,7 @@ The reinforcing case is what Conduit *doesn't* see. v1 watches the front app, ne
 That is honest incompleteness, not a false verdict:
 
 - **A source it can read** (the editor, a git repo) shows up as real time.
-- **A source it can't** (an active browser tab) is absent — and the tab says "no browser adapter yet," not "you did nothing."
+- **A source it can't** (an active browser tab) is absent. The tab shows no notice for it yet, so read a near-empty browser-heavy day as missing coverage, not as idle time.
 - **A source you switched off** in config is absent by your own choice.
 
 The blank is a boundary of perception, surfaced plainly, never dressed up as a judgment.

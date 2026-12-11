@@ -1,5 +1,5 @@
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
-// in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
+// in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451).
 for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
   const __v = process.env[__k];
   if (__v && /^\$\{?HOME\}?(\/|$)/.test(__v)) process.env[__k] = __v.replace(/^\$\{?HOME\}?/, process.env.HOME ?? "~");
@@ -33,6 +33,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *   POST /api/upgrades/:id/reject         → reject
  */
 
+import { callerRefusedResponse, moduleCallerRefusal } from "../lib/module-caller.ts";
 import {
   listUpgrades,
   getUpgrade,
@@ -136,7 +137,10 @@ function jsonResponse(body: any, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
-export async function handleRequest(req: Request, pathname: string): Promise<Response | null> {
+export async function handleRequest(req: Request, pathname: string, peerAddress?: string | null): Promise<Response | null> {
+  if (!pathname.startsWith("/api/upgrades")) return null;
+  const refusal = moduleCallerRefusal(req, peerAddress);
+  if (refusal) return callerRefusedResponse(refusal);
   if (pathname === "/api/upgrades" && req.method === "GET") {
     // Opportunistic TTL sweep keeps the queue honest without a cron.
     try { expireSweep(); } catch {}
@@ -167,7 +171,7 @@ export async function handleRequest(req: Request, pathname: string): Promise<Res
 
     if (id.startsWith(HYP_PREFIX)) {
       const slug = id.slice(HYP_PREFIX.length);
-      // graduateHypothesis is async since public PR #1736, @elhoim — without the
+      // graduateHypothesis is async since public PR #1736 — without the
       // await, `res` is a Promise and every response reports ok: undefined.
       const res = verb === "accept" ? await graduateHypothesis(slug, note) : rejectHypothesis(slug, note);
       return jsonResponse(res, res.ok ? 200 : res.reason === "not_found" ? 404 : 409);

@@ -5,11 +5,11 @@ Answer "what happens if asset X gets hacked" with real blast-radius data, and la
 ## Ideal State
 
 - A scenario doc `Scenarios/<asset-slug>.md` exists in the data dir with every part the Output format names, complete enough that a responder could act on it.
-- The impact score rests on both the `atlas exposed` output and the DEPENDS_ON data-store query (or, without Atlas, the config and bindings inspection), and the asset & trust part cites them.
+- The impact score rests on both the `census estate exposed` output and the DEPENDS_ON data-store query (or, without Atlas, the config and bindings inspection), and the asset & trust part cites them.
 - Impact is anchored to what the compromise exposes plus what it reaches, not to the asset's size, using the anchors in SKILL.md § Risk Scoring; likelihood is anchored to exposure (public URL, auth boundary strength, patch/credential hygiene, existing detection).
 - When `exposed` returns more than one compromise-tier class on a single asset, that concentration is written up as a distinct risk rather than folded into the asset's main scenario score.
 - The scenario names what the graph cannot see (vendor-only OAuth grants, SSH keys, browser sessions, password managers) as part of the scenario, and for a high-stakes scenario the critical edges were confirmed against the provider's authority API before the blast radius is treated as complete.
-- For an ingestion-surface target, the capability closure comes from `atlas reach`, the score is by the capability borrowed rather than the data stored, and persistence is explicit: where the text lands and what re-reads it later.
+- For an ingestion-surface target, the capability closure comes from `census estate reach`, the score is by the capability borrowed rather than the data stored, and persistence is explicit: where the text lands and what re-reads it later.
 - Each real risk the scenario surfaces is in the register through `RiskRegister.ts add`, with scores, `--response` pointing at the scenario doc, and a `--review-by` date.
 - The close summarizes the worst realistic outcome, the top exposed data classes, whether detection exists today, and the risks landed (IDs + scores), and flags any critical risk for immediate attention.
 

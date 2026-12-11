@@ -3,14 +3,13 @@
  * Train.ts — fit and measure Errata v4's learned combiner and per-question cuts on gold (ISA F6, ISC-44).
  *
  *   bun LIFEOS/ERRATA/Train.ts                 cross-validated report on gold (no writes)
- *   bun LIFEOS/ERRATA/Train.ts --write         also write LIFEOS/ERRATA/triage-model.json, trained on all gold
+ *   bun LIFEOS/ERRATA/Train.ts --write         also write the trained model to USER/CONFIG/errata-triage-model.json
  *   bun LIFEOS/ERRATA/Train.ts --calibrate     also write every question's cut to the errata-triage registry row
  *   bun LIFEOS/ERRATA/Train.ts --register      register every variant, discriminator and calm-failure noul id missing from the registry, in shadow
  *
- * The router's recipe (LIFEOS/ROUTER/LaneTrain.ts): softmax heads by deterministic zero-init batch
+ * The retired learned router's recipe: softmax heads by deterministic zero-init batch
  * gradient descent, scored session-grouped 5-fold so no session is in both train and test. Two
- * departures, both forced by how gold was drawn. Gold over-samples v4's own failures (180 of 300
- * against 28% of the corpus), so each row carries its stratum's corpus weight in the loss and in
+ * departures, both forced by how gold was drawn. Gold over-samples v4's own failures, so each row carries its stratum's corpus weight in the loss and in
  * every accuracy, and argmax then targets the corpus rather than the sample. And cuts are fitted
  * inside the folds: a question's cut is the one with the best balanced accuracy on the training
  * folds, applied to the held-out fold, so the composer's cross-validated score is never scored on
@@ -23,11 +22,12 @@
  * weighted. `--write` refuses a tournament whose played set differs from KEPT_DISCRIMINATORS.
  *
  * Reads gold through Eval.ts (cached Glance answers, offline; it asks no question itself). Writes
- * only triage-model.json and, with --calibrate or --register, the errata-triage caller's row of the
+ * only the USER triage model and, with --calibrate or --register, the errata-triage caller's row of the
  * Glance system's registry (LIFEOS/DOCUMENTATION/Assay/AssaySystem.md, section The caller contract).
  */
-import { readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { dirname } from "node:path";
 import { defaultCallersPath, loadRegistry, registerQuestion, thresholdRows, validateCallers, writeThresholdRows, yesAt, type CallerThreshold, type GroundTruth } from "../ASSAY/Assay";
 import { invariant } from "../TOOLS/Invariant";
 import { DETECT_CLASSES, EXTRA_FEATURES, FAILURE_CLASSES, MODEL_PATH, featureVector, loadTriageModel, predictTriage, softmax, validTriageModel, type Context, type Prediction, type TriageModel } from "./Combiner";
@@ -403,9 +403,10 @@ export function writeGroundTruth(ids: readonly string[], source: string, callers
 /** Write the model file after validating it; refuses a model the loader would reject. */
 export function writeModel(model: TriageModel, path: string = MODEL_PATH): void {
   invariant(validTriageModel(model), "refusing to write a triage model the loader would reject");
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const tmp = `${path}.${randomUUID()}.tmp`;
   try {
-    writeFileSync(tmp, JSON.stringify(model, null, 2) + "\n", { flag: "wx" });
+    writeFileSync(tmp, JSON.stringify(model, null, 2) + "\n", { flag: "wx", mode: 0o600 });
     renameSync(tmp, path);
   } finally {
     rmSync(tmp, { force: true });

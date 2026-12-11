@@ -24,11 +24,15 @@
  * Usage:
  *   bun OmnyPublish.ts --audio <file.mp3> --title "T" --description "D"
  *   Flags: --dry-run (preview, creates nothing) · --draft (land as Draft for a manual review before publishing)
+ *          --replace (an episode with this title exists: publish a fresh clip through the same gate, then delete the old one.
+ *          Swapping audio in place is not a replace: Omny's CDN caches published.mp3 for a year under the same URL.)
+ *          --no-intro-outro (this episode plays without the program's intro and outro, whatever Config.md says)
  *
  * Env: OMNYSTUDIO_API_KEY (from ~/.claude/.env)
  * Program/playlist ids and episode settings: the skill's USER Config.md (src/skill-config.ts; Setup.md).
  */
 
+import "../../../LIFEOS/TOOLS/LoadSecrets.ts"; // keys from .env, not the shell (injection-defense ISC-7)
 import { existsSync } from "fs";
 import { join, resolve } from "path";
 import { formatBlocked, gatedTransmit, type GateDeps } from "../../../LIFEOS/TOOLS/lib/SendGate.ts";
@@ -108,6 +112,7 @@ async function main() {
   const youtube = arg("youtube");
   const dryRun = flag("dry-run");
   const draft = flag("draft");
+  const replace = flag("replace");
 
   if (!KEY) {
     console.error("OMNYSTUDIO_API_KEY not set");
@@ -136,12 +141,13 @@ async function main() {
   }
 
   if (!title || !description || (!audio && !dryRun)) {
-    console.error("Usage: bun OmnyPublish.ts --audio <file> --title <t> --description <d> [--dry-run] [--draft]");
+    console.error("Usage: bun OmnyPublish.ts --audio <file> --title <t> --description <d> [--dry-run] [--draft] [--replace] [--no-intro-outro]");
     process.exit(1);
   }
 
-  const episode = episodeSettingsFromConfig();
-  const outcome = await publishEpisode({ audio, title, description, draft, dryRun, programId: PROGRAM_ID, playlistIds: PLAYLIST_IDS, episode });
+  // --no-intro-outro is a per-episode call (an essay read aloud, a bonus); the program default stays in Config.md.
+  const episode: EpisodeSettings = { ...episodeSettingsFromConfig(), ...(flag("no-intro-outro") ? { includeIntroOutro: false } : {}) };
+  const outcome = await publishEpisode({ audio, title, description, draft, dryRun, replace, programId: PROGRAM_ID, playlistIds: PLAYLIST_IDS, episode });
   if (outcome.status === "duplicate") process.exit(2);
   if (outcome.status === "blocked") process.exit(4);
   if (outcome.status === "mismatch") process.exit(3);
@@ -166,7 +172,7 @@ export function episodeSettingsFromConfig(): EpisodeSettings {
   };
 }
 
-export interface PublishOptions { audio?: string; title: string; description: string; draft: boolean; dryRun: boolean; programId: string; playlistIds: string[]; episode?: EpisodeSettings }
+export interface PublishOptions { audio?: string; title: string; description: string; draft: boolean; dryRun: boolean; replace?: boolean; programId: string; playlistIds: string[]; episode?: EpisodeSettings }
 export type PublishOutcome = { status: "dry-run" | "duplicate" | "blocked" | "mismatch" | "draft" | "published" };
 
 /**
@@ -179,9 +185,10 @@ export async function publishEpisode(o: PublishOptions, deps: PublishDeps = {}):
   const call: Api = deps.api ?? api;
   const wait = deps.sleep ?? sleep;
   let mismatch = false;
-  // Anti-duplicate gate: never create a second clip with an existing title.
+  // Anti-duplicate gate: never create a second clip with an existing title. --replace reuses that clip instead.
   const existing = await findByTitle(title, programId, call);
-  if (existing) {
+  const target = o.replace ? existing : null;
+  if (existing && !target) {
     console.error(`DUPLICATE: "${title}" already exists as clip ${existing.Id} (state: ${existing.PublishState})`);
     return { status: "duplicate" };
   }
@@ -195,7 +202,7 @@ export async function publishEpisode(o: PublishOptions, deps: PublishDeps = {}):
 
   if (dryRun) {
     console.log("DRY RUN — no clip created. Sequence:");
-    console.log(`  1. POST /programs/${programId}/clips ${JSON.stringify({ Title: title })}`);
+    console.log(`  1. POST /programs/${programId}/clips ${JSON.stringify({ Title: title })}${target ? ` (--replace: DELETE /clips/${target.Id} after verify)` : ""}`);
     console.log(`  2. PUT /clips/{id}/audio ← ${audio ?? "<file>"}`);
     console.log(`  3. poll State=Ready`);
     console.log(`  4. PATCH /clips/{id} ${JSON.stringify(settingsPatch)}`);
@@ -207,9 +214,8 @@ export async function publishEpisode(o: PublishOptions, deps: PublishDeps = {}):
   const sent = await gatedTransmit(
     { channel: "omny", destination: "publish", body: `${title}\n\n${description}`, recipientClass: "omny", attachments: [resolve(audio)] },
     async (g) => {
-      console.log(`Creating clip: ${title}`);
-      const clip = await call(`/programs/${programId}/clips`, { method: "POST", body: JSON.stringify({ Title: title }) });
-      const clipId = clip.Id;
+      console.log(target ? `Replacing clip ${target.Id} with a fresh clip: ${title}` : `Creating clip: ${title}`);
+      const clipId = (await call(`/programs/${programId}/clips`, { method: "POST", body: JSON.stringify({ Title: title }) })).Id;
       console.log(`  clip id: ${clipId}`);
 
       console.log(`Uploading audio: ${audio}`);
@@ -266,6 +272,11 @@ export async function publishEpisode(o: PublishOptions, deps: PublishDeps = {}):
           console.error("SETTINGS MISMATCH — see checks above");
           mismatch = true;
           return;
+        }
+        if (target) {
+          // Only after the fresh clip is published and verified does the old one go.
+          await call(`/clips/${target.Id}`, { method: "DELETE" });
+          console.log(`  old clip ${target.Id} deleted`);
         }
         console.log(`✅ Published: ${title}`);
       } else {

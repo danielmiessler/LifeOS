@@ -22,10 +22,11 @@
  *
  * Redirects are never followed by the runtime. `redirect: "follow"` (the default) re-runs the whole
  * check on every hop, up to `maxRedirects` (0 refuses any redirect); "error" refuses; "manual" hands
- * the 3xx back so the caller decides, and its next call is checked again.
+ * the 3xx back so the caller decides, and its next call is checked again. Across origins, only
+ * negotiation headers carry over and requests that would replay a body are refused.
  *
  * No persistent state is written here, so there are no invariants to assert.
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 
 import net from "node:net"
@@ -149,8 +150,16 @@ export interface SafeFetchOptions {
 
 /** A request that safeFetch would not send. Every refusal happens before any byte leaves for the destination. */
 export class SafeFetchRefusal extends Error {
-  constructor(readonly url: string, readonly reason: string) {
-    super("safeFetch refused " + url + ": " + reason)
+  readonly url: string
+
+  constructor(url: string, readonly reason: string) {
+    let origin = "(invalid or unsupported URL)"
+    try {
+      const u = new URL(url)
+      if (u.protocol === "http:" || u.protocol === "https:") origin = u.origin
+    } catch { /* a malformed URL has no safe origin */ }
+    super("safeFetch refused " + origin + ": " + reason)
+    this.url = origin
     this.name = "SafeFetchRefusal"
   }
 }
@@ -168,9 +177,10 @@ function portOf(u: URL): number {
 
 /**
  * The one address a request to `url` may connect to, or a SafeFetchRefusal. The host is resolved
- * exactly once; every address it answers with must be allowed, and the first one is the pin.
+ * exactly once; every address it answers with must be allowed. `address` is the first, and `addresses` is every
+ * checked one in DNS order. The tunnel can fall back to another checked address if the first is unreachable.
  */
-export async function checkDestination(url: string | URL, opts: SafeFetchOptions = {}): Promise<{ url: URL; address: string; port: number }> {
+export async function checkDestination(url: string | URL, opts: SafeFetchOptions = {}): Promise<{ url: URL; address: string; addresses: string[]; port: number }> {
   let u: URL
   try { u = new URL(String(url)) } catch { throw new SafeFetchRefusal(String(url), "not a valid URL") }
   const shown = u.toString()
@@ -185,7 +195,7 @@ export async function checkDestination(url: string | URL, opts: SafeFetchOptions
     addresses = [host]
   } else {
     const resolve = opts.resolve ?? systemResolver
-    try { addresses = await resolve(host) } catch (e) { throw new SafeFetchRefusal(shown, host + " does not resolve (" + (e as Error).message + ")") }
+    try { addresses = await resolve(host) } catch { throw new SafeFetchRefusal(shown, host + " does not resolve") }
     if (!Array.isArray(addresses) || addresses.length === 0) throw new SafeFetchRefusal(shown, host + " resolves to no address")
   }
   for (const a of addresses) {
@@ -193,7 +203,8 @@ export async function checkDestination(url: string | URL, opts: SafeFetchOptions
     const cls = addressClass(a)
     if (!allowed(cls, opts.allow)) throw new SafeFetchRefusal(shown, host + " resolves to " + a + ", a " + cls + " address")
   }
-  return { url: u, address: addresses[0]!.replace(/%.*$/, ""), port: portOf(u) }
+  const checked = addresses.map((a) => a.replace(/%.*$/, ""))
+  return { url: u, address: checked[0]!, addresses: checked, port: portOf(u) }
 }
 
 // ── The pinned tunnel ────────────────────────────────────────────────────────
@@ -232,7 +243,7 @@ function targetMatches(requestLine: string, want: URL): boolean {
  * A listener on 127.0.0.1 that accepts one connection, checks that it asks for `want`'s host and
  * port, and joins it to `address:port`. Any other target gets a 403 and nothing is dialled.
  */
-function openTunnel(want: URL, address: string, port: number, timeoutMs: number): Promise<Tunnel> {
+function openTunnel(want: URL, addresses: string[], port: number, timeoutMs: number): Promise<Tunnel> {
   let used = false
   const sockets: net.Socket[] = []
   return new Promise((resolve, reject) => {
@@ -258,13 +269,21 @@ function openTunnel(want: URL, address: string, port: number, timeoutMs: number)
           return
         }
         const isConnect = requestLine.startsWith("CONNECT ")
-        const upstream = net.connect({ host: address, port })
+        // Dial the checked addresses in order; one that fails before connecting hands over to the next.
+        const dial = (i: number) => {
+        const upstream = net.connect({ host: addresses[i]!, port })
         sockets.push(upstream)
+        let connected = false
         upstream.setTimeout(timeoutMs, () => upstream.destroy())
-        upstream.on("error", () => { upstream.destroy(); client.destroy() })
+        upstream.on("error", () => {
+          upstream.destroy()
+          if (!connected && i + 1 < addresses.length) dial(i + 1)
+          else client.destroy()
+        })
         client.on("close", () => upstream.destroy())
-        upstream.on("close", () => client.destroy())
+        upstream.on("close", () => { if (connected) client.destroy() })
         upstream.once("connect", () => {
+          connected = true
           if (isConnect) {
             client.write("HTTP/1.1 200 Connection Established\r\n\r\n")
             const rest = head.subarray(end + 4)
@@ -276,6 +295,8 @@ function openTunnel(want: URL, address: string, port: number, timeoutMs: number)
           upstream.pipe(client)
           client.resume()
         })
+        }
+        dial(0)
       }
       client.on("data", onData)
     })
@@ -294,12 +315,24 @@ function openTunnel(want: URL, address: string, port: number, timeoutMs: number)
 // ── safeFetch ────────────────────────────────────────────────────────────────
 
 const REDIRECTS = new Set([301, 302, 303, 307, 308])
-const CREDENTIAL_HEADERS = ["authorization", "cookie", "proxy-authorization"]
+const CROSS_ORIGIN_HEADERS = new Set(["accept", "accept-language", "user-agent"])
 const BODY_HEADERS = ["content-type", "content-length", "content-encoding", "content-language", "content-location"]
 
 async function bodyBytes(body: BodyInit | null | undefined): Promise<ArrayBuffer | undefined> {
   if (body == null) return undefined
   return await new Response(body).arrayBuffer()
+}
+
+function abortable<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted()
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason)
+    signal.addEventListener("abort", abort, { once: true })
+    Promise.resolve().then(() => {
+      signal.throwIfAborted()
+      return run()
+    }).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort))
+  })
 }
 
 /**
@@ -313,20 +346,20 @@ export async function safeFetch(input: string | URL | Request, init: RequestInit
   let method = (init.method ?? req?.method ?? "GET").toUpperCase()
   const headers = new Headers(req?.headers)
   new Headers(init.headers).forEach((v, k) => headers.set(k, v))
-  let body = await bodyBytes(init.body ?? (req && req.body ? await req.arrayBuffer() : undefined))
   const mode = init.redirect ?? req?.redirect ?? "follow"
   const maxRedirects = opts.maxRedirects ?? DEFAULT_MAX_REDIRECTS
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const deadline = AbortSignal.timeout(timeoutMs)
   const callerSignal = init.signal ?? req?.signal ?? undefined
   const signal = callerSignal ? AbortSignal.any([callerSignal, deadline]) : deadline
+  let body = await abortable(signal, () => init.body != null ? bodyBytes(init.body) : req?.body ? req.arrayBuffer() : Promise.resolve(undefined))
   const transport = opts.transport ?? fetch
 
   for (let hop = 0; ; hop++) {
     signal.throwIfAborted()
-    const dest = await checkDestination(url, opts)
+    const dest = await abortable(signal, () => checkDestination(url, opts))
     signal.throwIfAborted()
-    const tunnel = await openTunnel(dest.url, dest.address, dest.port, timeoutMs)
+    const tunnel = await openTunnel(dest.url, dest.addresses, dest.port, timeoutMs)
     let res: Response
     try {
       res = await transport(dest.url.toString(), {
@@ -358,11 +391,18 @@ export async function safeFetch(input: string | URL | Request, init: RequestInit
 
     let next: URL
     try { next = new URL(location, dest.url) } catch { throw new SafeFetchRefusal(dest.url.toString(), "redirect to an invalid location") }
-    if (next.origin !== dest.url.origin) for (const h of CREDENTIAL_HEADERS) headers.delete(h)
     if (res.status === 303 ? method !== "HEAD" : (res.status === 301 || res.status === 302) && method === "POST") {
       method = "GET"
       body = undefined
       for (const h of BODY_HEADERS) headers.delete(h)
+    }
+    if (next.origin !== dest.url.origin) {
+      if (body !== undefined && method !== "GET" && method !== "HEAD") {
+        throw new SafeFetchRefusal(dest.url.toString(), "cross-origin redirect would replay the request body")
+      }
+      for (const name of [...headers.keys()]) {
+        if (!CROSS_ORIGIN_HEADERS.has(name)) headers.delete(name)
+      }
     }
     url = next.toString()
   }

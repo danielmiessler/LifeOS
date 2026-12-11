@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.4
+ * @version 1.0.1.7
  * CarrierProbe.ts — end-to-end probe of the Agent-dispatch carrier reality.
  *
  * THE FACT UNDER TEST (canonical home: models.ts § CARRIER REALITY +
@@ -32,9 +32,11 @@
 
 import { spawn } from "child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, readdirSync } from "fs";
-import { join } from "path";
+import { dirname, join } from "path";
+import { transcriptPath } from "./SessionTranscript";
 import { homedir } from "os";
 import { DISPATCH_EXECUTES_FABLE } from "./models";
+import { claudeChildEnv } from "./lib/ClaudeChildEnv";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
 const CLAUDE_DIR = getClaudeDir();
@@ -107,19 +109,8 @@ function resolveClaudeBin(): string {
  * Inference.ts subprocess recipe exactly (billing + nested-session handling). */
 function runChild(): Promise<{ envelope: Record<string, unknown> | null; raw: string }> {
   return new Promise((resolve) => {
-    const env = { ...process.env } as Record<string, string | undefined>;
-    // Nested-session guard: hooks run inside Claude Code's environment.
-    delete env.CLAUDECODE;
-    // BILLING: subscription via OAuth — both keys outrank the OAuth token in
-    // Anthropic's precedence chain, and bun auto-loads ~/.claude/.env. Scrub.
-    delete env.ANTHROPIC_API_KEY;
-    delete env.ANTHROPIC_AUTH_TOKEN;
-    // Headless subprocess: never the desktop voice channel (2026-08-14 leak).
-    // Unset AND `desktop` collapse to headless (public issue #1975, @emarcelcom).
-    env.LIFEOS_NOTIFICATION_CHANNEL = !env.LIFEOS_NOTIFICATION_CHANNEL || env.LIFEOS_NOTIFICATION_CHANNEL === 'desktop'
-      ? 'headless'
-      : env.LIFEOS_NOTIFICATION_CHANNEL;
-    delete env.ANTHROPIC_BASE_URL;
+    // Same rule as Inference.ts for every headless claude child (public issue #2525, @drpaulobernardy).
+    const env = claudeChildEnv(process.env);
 
     const prompt =
       'Use your agent-dispatch tool (named Agent or Task) exactly once: ' +
@@ -160,9 +151,11 @@ function runChild(): Promise<{ envelope: Record<string, unknown> | null; raw: st
 /** Extract executing models from the child session's subagent transcripts
  * (projects/<slug>/<session>/subagents/agent-*.jsonl) — the evidence class the
  * manual probes established. Assistant-message `message.model` is what RAN. */
-function sidechainModels(sessionId: string): string[] {
-  const slug = CLAUDE_DIR.replace(/[/.]/g, "-");
-  const dir = join(CLAUDE_DIR, "projects", slug, sessionId, "subagents");
+export function sidechainModels(sessionId: string): string[] {
+  if (!/^[a-zA-Z0-9_-]+$/.test(sessionId)) return [];
+  const transcript = transcriptPath(sessionId, CLAUDE_DIR);
+  if (!transcript) return [];
+  const dir = join(dirname(transcript), sessionId, "subagents");
   if (!existsSync(dir)) return [];
   const models = new Set<string>();
   for (const f of readdirSync(dir).filter((f) => f.endsWith(".jsonl"))) {
@@ -209,7 +202,7 @@ async function probe(): Promise<number> {
     note = `model:fable dispatch executed ${sidechain.join(", ")} — matches DISPATCH_EXECUTES_FABLE=${DISPATCH_EXECUTES_FABLE}`;
   } else {
     verdict = "FLIPPED";
-    note = `model:fable dispatch executed ${sidechain.join(", ")} — CONTRADICTS DISPATCH_EXECUTES_FABLE=${DISPATCH_EXECUTES_FABLE}; update models.ts (constant + CARRIER REALITY), then statusline mapping + OPERATIONAL_PREFERENCES line + Algorithm §Spend`;
+    note = `model:fable dispatch executed ${sidechain.join(", ")} — CONTRADICTS DISPATCH_EXECUTES_FABLE=${DISPATCH_EXECUTES_FABLE}; update models.ts (constant + CARRIER REALITY), then statusline mapping + PREFERENCES line + Algorithm §Spend`;
   }
   record({ ts, verdict, sidechainModels: sidechain, envelopeModels, sessionId, note });
   const out = verdict === "HOLDS" ? console.log : console.error;

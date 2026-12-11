@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 2.2.3
+ * @version 2.0.2.11
  * MemoryTurnStart.hook.ts — the ONE UserPromptSubmit memory hook.
  *
  * v2.1.0 (2026-09-03): registered
@@ -9,21 +9,23 @@
  * harness inline ceiling with lib/memory-delivery.ts — the ~18 KB hot layer had
  * been persisted to a file with a 2 KB preview on every injection since
  * 2026-07-03, so it is now queued per session and delivered in k/N chunks over
- * consecutive turns, ground block first. A soft budget (SOFT_BUDGET_MS) skips
- * retrieval, with a notice, when the earlier steps already ran long. Timing goes
+ * consecutive turns. Timing goes
  * to hook-timing.jsonl (lib/hook-timing.ts; `/ic hook-latency` grades it).
  *
  *   hot      — the `<lifeos-memory>` block when the inject gate says this is an
  *              injection turn (queued and chunked by TurnStart), else null
  *   fixed    — the standing-facts / corrections blocks (queued with `hot`)
  *   required — the `<lifeos-memory-delta>` / `<lifeos-memory-health>` lines
- *   ground   — the query-specific `<lifeos-ground>` block, or the skip notice
- *              when the retriever was skipped for budget
+ *   ground   — the query-specific `<lifeos-ground>` block, text sessions only
+ *
+ * Terminal sessions use recall on demand
+ * (Cortex recall, `bun LIFEOS/TOOLS/MemoryRetriever.ts "<query>"`).
  *
  * Sub-modules, each still the owner of its logic and runnable standalone:
  *   1. LoadMemory.run()         — hot-layer + standing facts + corrections
  *   2. MemoryDeltaSurface.run() — <lifeos-memory-health>? + <lifeos-memory-delta>
- *   3. getRelevantContext()     — <lifeos-ground> BM25 retrieval (public issue #1573)
+ *   3. getRelevantContext()     — <lifeos-ground> BM25 retrieval, text sessions (public issue #1573)
+ *   4. peopleBlock()            — <lifeos-people> the card of each person the prompt names (People ISA ISC-66)
  *
  * Text sessions (Tex ISA F17, 2026-10-09): memory is content, telemetry is not.
  * The bridge puts the hot layer, standing facts and corrections in the text
@@ -31,40 +33,37 @@
  * queue, no delta or health line, no budget notice. Other headless sessions
  * still get nothing.
  *
- * The 0.20 retriever threshold means below-threshold prompts inject NOTHING.
+ * Text sessions inject private context only for the principal (release review 9.4.451.0): the people cards and the
+ * ground excerpts go into a text's prompt only when the session's sender (LIFEOS_TEXTING_SESSION) is on the Relay
+ * principal allowlist, read here from the root-owned pin or bridge-config.json. Any other sender, or an allowlist
+ * that cannot be read, gets neither block (fail closed), whatever the bridge upstream already checked.
+ *
  * Fail-open per sub-module; this module never blocks a prompt.
  */
 
 import { run as loadMemory } from "./LoadMemory.hook";
 import { run as deltaSurface } from "./MemoryDeltaSurface.hook";
 import { getRelevantContext } from "../LIFEOS/TOOLS/MemoryRetriever";
+// The light half only: a prompt that names no one never loads the People store (People ISA ISC-76).
+import { peopleBlockFast as peopleBlock } from "../LIFEOS/PEOPLE/NamedIndex";
 import { textRequest } from "../LIFEOS/TOOLS/DeliveredContext";
 import { clearLedger as clearSystemDelta } from "./SystemChangeSurface.hook";
 import { doctrineDir, isDoctrineAsk, markAsked } from "../LIFEOS/TOOLS/DoctrineMark";
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { chmodSync, closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, lstatSync, openSync, readFileSync, writeFileSync, mkdirSync, renameSync, rmdirSync, statSync, type Stats } from "node:fs";
+import { atomicWrite } from "../LIFEOS/TOOLS/lib/Boundary";
 import { invariant } from "../LIFEOS/TOOLS/Invariant";
 import { createHash } from "node:crypto";
-import { resolve as pathResolve } from "node:path";
+import { dirname, join, resolve as pathResolve } from "node:path";
 import { isSubagentContext as isSubagent } from './lib/subagent';
 import { getClaudeDir } from "./lib/paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat — aliased resolve sites missed by the 09-03 sweep
 import { readStdinJson } from "./lib/hook-stdin";
 import { HookTimer } from "./lib/hook-timing";
 import { EMPTY_STATE, type DeliveryState, enqueue, planEmission, acknowledgeDelivery } from "./lib/memory-delivery";
-import { hookDrawn, hookCovers, extractSurfaceLines, writeSurfaceLines } from "./lib/function-hooks";
-import { writeEmission } from "./lib/emission-receipt";
+import { hookDrawn, composerCovers, extractSurfaceLines, writeSurfaceLines } from "./lib/function-hooks";
+import { clearEmission, deliveredSince, readEmission, transcriptOffset, writeEmission } from "./lib/emission-receipt";
 import { unlinkSync } from "node:fs";
 
-/**
- * The prompt waits at most this long on memory (2026-10-16 native-unblock ISC-18; was 4000). Past it before
- * retrieval starts, retrieval is skipped with a notice; otherwise retrieval runs in a worker and the hook waits
- * until the budget is spent (never less than RETRIEVAL_MIN_WAIT_MS), then injects what is ready.
- */
-export const SOFT_BUDGET_MS = 300;
-export const RETRIEVAL_MIN_WAIT_MS = 100;
-const SKIP_NOTICE = `<lifeos-ground>\n(retrieval skipped this turn: the prompt hooks were already past their time budget — the machine is loaded; \`bun LIFEOS/TOOLS/MemoryRetriever.ts "<query>"\` runs it on demand)\n</lifeos-ground>\n`;
-
-// Headless spawns never receive telemetry notes — on 2026-09-04 a model-drift warning and a memory-freshness
-// line were relayed into an iMessage reply. A text session still gets memory CONTENT (Tex ISA F17); every
+// Headless spawns never receive telemetry notes — keep telemetry out of delivered messages. A text session still gets memory CONTENT (Tex ISA F17); every
 // other headless session gets nothing. Read at call time so a test can set the channel.
 export const HEADLESS = !!(process.env.LIFEOS_TEXTING_SESSION || process.env.LIFEOS_NOTIFICATION_CHANNEL === "headless");
 const textingSession = () => !!process.env.LIFEOS_TEXTING_SESSION;
@@ -101,7 +100,7 @@ function changedBlocks(sessionId: string, current: string[]): string[] {
   if (changed.length === 0) return [];
   invariant(current.every(block => typeof block === "string"), "Memory receipts contain text blocks");
   try {
-    mkdirSync(STATE_DIR, { recursive: true });
+    ensurePrivateStateDir();
     writeFileSync(statePath, JSON.stringify({ hashes: current.map(blockHash) }), { mode: 0o600 });
   } catch { /* best-effort — on state failure we fall back to injecting */ }
   return changed;
@@ -114,19 +113,77 @@ export interface MemoryTurnOutput {
   fixed: string[];
   /** Every-turn lines: memory health, memory delta. */
   required: string[];
-  /** Query-scoped ground block, the budget-skip notice, or null. */
+  /** Query-scoped ground block (text sessions only), or null. */
   ground: string | null;
-  /** Set when retrieval was deferred to the caller (compose runs it under the budget). */
-  groundQuery?: string;
+  /** The relationship cards of the people this prompt names (People ISA ISC-66), or null. */
+  people?: string | null;
 }
 
 export interface MemoryTurnOptions {
-  /** Evaluated right before retrieval (Max MEDIUM-4: a boolean computed earlier never saw this module's own time). True → skip, notice instead. */
+  /** Evaluated right before retrieval (Max MEDIUM-4: a boolean computed earlier never saw this module's own time). True → skip. */
   skipRetrieval?: boolean | (() => boolean);
+  /** People seam for tests; defaults to the People card block. */
+  people?: (prompt: string) => string;
   /** Retrieval seam for tests; defaults to the BM25 retriever. */
-  retrieve?: (prompt: string) => { markdownBlock: string };
-  /** Leave retrieval to the caller: `groundQuery` carries the prompt (terminal sessions; a text keeps it inline). */
-  deferRetrieval?: boolean;
+  retrieve?: (prompt: string, sessionId: string) => { markdownBlock: string };
+  /** Principal-allowlist seam for tests; defaults to principalAllowlist(). Null means unreadable (fail closed). */
+  allowlist?: () => readonly string[] | null;
+}
+
+// ── Text-session sender check: private context goes to the principal only ──
+/** The root-owned copy of the Relay principal allowlist (Relay F20 ISC-261); a text session cannot rewrite it. */
+export const RELAY_ALLOWFROM_PIN = "/usr/local/etc/lifeos/relay-allowfrom.json";
+const E164 = /^\+[0-9]{8,15}$/;
+const isHandleList = (v: unknown): v is string[] =>
+  Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string" && x.length > 0);
+
+/** True when the pin and every directory above it is a real file or directory owned by root and not group- or
+ *  world-writable, the same chain the bridge checks before it trusts the pin. */
+function pinChainSafe(pin: string, file: Stats): boolean {
+  if (!file.isFile()) return false;
+  const chain: Stats[] = [file];
+  try {
+    for (let d = dirname(pin); ; d = dirname(d)) {
+      const parent = lstatSync(d);
+      if (!parent.isDirectory()) return false;
+      chain.push(parent);
+      if (d === dirname(d)) break;
+    }
+  } catch { return false; }
+  return chain.every((st) => st.uid === 0 && (st.mode & 0o022) === 0);
+}
+
+/**
+ * The Relay principal allowlist, or null when it cannot be trusted. The pin, when present, is the whole list (an
+ * unsafe or malformed pin is null, never a fall back to the editable config); with no pin, bridge-config.json's
+ * `allowFrom` in the text session's state directory stands, as it does for the bridge.
+ */
+export function principalAllowlist(
+  stateDir: string = process.env.LIFEOS_TEXTING_STATE || pathResolve(CLAUDE_ROOT, "LIFEOS/USER/RELAY/state"),
+  pin: string = RELAY_ALLOWFROM_PIN,
+): string[] | null {
+  let pinStat: Stats | null = null;
+  try {
+    pinStat = lstatSync(pin);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
+  }
+  try {
+    if (pinStat) {
+      if (!pinChainSafe(pin, pinStat)) return null;
+      const v: unknown = JSON.parse(readFileSync(pin, "utf8"))?.allowFrom;
+      return isHandleList(v) && v.every((x) => E164.test(x)) ? v : null;
+    }
+    const v: unknown = JSON.parse(readFileSync(join(stateDir, "bridge-config.json"), "utf8"))?.allowFrom;
+    return isHandleList(v) ? v : null;
+  } catch { return null; }
+}
+
+/** Whether this text session's sender is the principal. Exact handle match, as the bridge's own principal tier. */
+export function textSenderIsPrincipal(sender: string | undefined, allowlist: () => readonly string[] | null = principalAllowlist): boolean {
+  if (!sender) return false;
+  const list = allowlist();
+  return !!list && list.includes(sender);
 }
 
 const MEMORY_BLOCK_RE = /<lifeos-memory>[\s\S]*?<\/lifeos-memory>\n?/;
@@ -158,15 +215,17 @@ export function run(input: Record<string, unknown> | null, opts: MemoryTurnOptio
 
   // Turn boundary for the ⚙️ SYSTEM surface. It lives here because this is the
   // ONE UserPromptSubmit composer's memory leg, so it needs no new settings.json
-  // entry — and a fresh registration is the fragile part (see MemoryDeltaSurface's
-  // header: one was clobbered by a concurrent write and sat dead five days).
+  // entry. Reusing the existing registration also avoids a separate settings write.
   // Per-session by construction; a concurrent session's turn must not clear this one's.
   if (!texting) try { clearSystemDelta(sessionId); } catch {}
-  // "From now on X" is a doctrine change (principal directive, 2026-10-25): open the statusline's doctrine mark for this turn
+  // "From now on X" is a doctrine change: open the statusline's doctrine mark for this turn
   // (ISA 20261025-doctrine-mark). Same boundary, same reason it lives here.
   if (!texting) try { if (isDoctrineAsk(prompt)) markAsked(doctrineDir(pathResolve(getClaudeDir(), "LIFEOS")), sessionId); } catch {}
 
   const out: MemoryTurnOutput = { hot: null, fixed: [], required: [], ground: null };
+  // A text gets private context (people cards, ground excerpts) only when its sender is the principal; checked here,
+  // at the injection site, so no caller upstream has to be right for this to hold. A terminal session is the principal.
+  const privateContextAllowed = !texting || textSenderIsPrincipal(process.env.LIFEOS_TEXTING_SESSION, opts.allowlist);
 
   if (!texting) try {
       const memory = loadMemory();
@@ -186,20 +245,27 @@ export function run(input: Record<string, unknown> | null, opts: MemoryTurnOptio
     process.stderr.write(`MemoryTurnStart delta error: ${(e as Error)?.message || String(e)}\n`);
   }
 
-  // Task-scoped retrieval (public issue #1573, @christauff) — CLI parity with
-  // the remote-channel ln() path. Empty markdownBlock (below threshold, empty
-  // corpus, or trivial prompt) injects nothing.
-  if (prompt.trim().length > 0) {
+  // Who the prompt names (People ISA ISC-66): the card of each named person, on the terminal and on a text alike, so a
+  // message to someone the DA already knows is drafted knowing them. People owns the card; no name means no block.
+  if (privateContextAllowed && prompt.trim().length > 0) {
+    try {
+      const block = (opts.people ?? peopleBlock)(prompt);
+      if (block) out.people = block;
+    } catch (e) {
+      process.stderr.write(`MemoryTurnStart people error: ${(e as Error)?.message || String(e)}\n`);
+    }
+  }
+
+  // Task-scoped retrieval (public issue #1573, @christauff), text sessions only (Tex ISA F17). Terminal sessions
+  // stopped getting it on 2026-11-13 (header). Empty markdownBlock (below threshold, empty corpus) injects nothing.
+  if (texting && privateContextAllowed && prompt.trim().length > 0) {
     const skip = typeof opts.skipRetrieval === "function" ? opts.skipRetrieval() : !!opts.skipRetrieval;
-    if (skip) {
-      if (!texting) out.ground = SKIP_NOTICE;
-    } else if (opts.deferRetrieval && !texting) {
-      out.groundQuery = prompt;
-    } else {
+    if (!skip) {
       try {
         // allowStaleIndex: the prompt never waits on a freshness walk or a rebuild; the async
         // Stop hook MemoryIndexRefresh refreshes the index after the turn.
-        const ground = opts.retrieve ? opts.retrieve(prompt) : getRelevantContext(prompt, { topK: 5, threshold: 0.20, allowStaleIndex: true });
+        // push: no index notes, and no note this session already received (ISC-239).
+        const ground = opts.retrieve ? opts.retrieve(prompt, sessionId) : getRelevantContext(prompt, { topK: 5, threshold: 0.20, allowStaleIndex: true, push: { sessionId } });
         if (ground.markdownBlock) out.ground = `<lifeos-ground>\n${ground.markdownBlock}\n</lifeos-ground>\n`;
       } catch (e) {
         process.stderr.write(`MemoryTurnStart ground error: ${(e as Error)?.message || String(e)}\n`);
@@ -213,25 +279,81 @@ export function run(input: Record<string, unknown> | null, opts: MemoryTurnOptio
 function queuePath(sessionId: string): string {
   return sessionStatePath(sessionId).replace(/\.json$/, ".queue.json");
 }
-export function readQueue(sessionId: string): DeliveryState {
+
+function ensurePrivateStateDir(create = true): void {
+  if (create) mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+  const dir = lstatSync(STATE_DIR);
+  if (!dir.isDirectory() || (process.getuid && dir.uid !== process.getuid())) {
+    throw new Error("memory queue state directory is not owned by the current user");
+  }
+  if (process.platform !== "win32" && (dir.mode & 0o777) !== 0o700) chmodSync(STATE_DIR, 0o700);
+}
+/**
+ * The session's queue, or a typed read error. Only a missing file is an empty queue: a failed read used to
+ * come back empty too, so that turn planned as if nothing were pending and its write dropped the chunks still
+ * on disk (public issue #2821, @Luo0oo). A file that reads but does not parse is set aside as
+ * `<queue>.corrupt` so the next turn starts clean instead of failing on it for good.
+ */
+export type QueueRead = { ok: true; state: DeliveryState } | { ok: false; error: string };
+export function readQueue(sessionId: string): QueueRead {
+  const p = queuePath(sessionId);
+  let raw: string;
   try {
-    const p = queuePath(sessionId);
-    if (!existsSync(p)) return { ...EMPTY_STATE };
-    const q = JSON.parse(readFileSync(p, "utf8")) as DeliveryState;
-    return Array.isArray(q.pending) ? q : { ...EMPTY_STATE };
-  } catch { return { ...EMPTY_STATE }; }
+    ensurePrivateStateDir(false);
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+    const fd = openSync(p, flags);
+    try {
+      const file = fstatSync(fd);
+      if (!file.isFile()) throw new Error("memory queue is not a regular file");
+      if (process.platform !== "win32" && (file.mode & 0o777) !== 0o600) fchmodSync(fd, 0o600);
+      raw = readFileSync(fd, "utf8");
+    } finally { closeSync(fd); }
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { ok: true, state: { ...EMPTY_STATE } };
+    return { ok: false, error: `read: ${(e as Error)?.message || String(e)}` };
+  }
+  try {
+    const q = JSON.parse(raw) as DeliveryState;
+    if (q && Array.isArray(q.pending) && q.pending.every((x) => typeof x === "string")) return { ok: true, state: q };
+    throw new Error("no pending list");
+  } catch (e) {
+    try { renameSync(p, `${p}.corrupt`); } catch { /* left in place; the next read reports it again */ }
+    return { ok: false, error: `parse: ${(e as Error)?.message || String(e)}` };
+  }
 }
 export function writeQueue(sessionId: string, state: DeliveryState): void {
   invariant(state.pending.every(part => typeof part === "string"), "Memory queue contains text");
   try {
     const p = queuePath(sessionId);
     if (state.pending.length === 0) { if (existsSync(p)) unlinkSync(p); return; }
-    mkdirSync(STATE_DIR, { recursive: true });
-    writeFileSync(p, JSON.stringify(state), "utf8");
+    ensurePrivateStateDir();
+    atomicWrite(p, JSON.stringify(state));
   } catch {
-    // A failed delivery write must not leave a receipt claiming it was queued.
-    try { unlinkSync(sessionStatePath(sessionId)); } catch { /* storage unavailable */ }
+    forgetReceipt(sessionId);
   }
+}
+
+/** A failed or skipped delivery write must not leave a receipt claiming its blocks were queued: the next turn replays them. */
+function forgetReceipt(sessionId: string): void {
+  try { unlinkSync(sessionStatePath(sessionId)); } catch { /* storage unavailable */ }
+}
+
+// One read-modify-write of a session's queue at a time (public issue #2821, @Luo0oo): an ack that read the
+// queue, then wrote its older snapshot back after a second prompt's compose() appended, dropped those chunks.
+const QUEUE_LOCK_WAIT_MS = 1000, QUEUE_LOCK_STALE_MS = 10_000;
+export function withQueueLock<T>(sessionId: string, action: () => T): { locked: true; value: T } | { locked: false } {
+  const lock = `${queuePath(sessionId)}.lock`;
+  const deadline = Date.now() + QUEUE_LOCK_WAIT_MS;
+  for (;;) {
+    try { ensurePrivateStateDir(); mkdirSync(lock); break; } catch (e) {
+      // Only a held lock is worth waiting on. Any other failure (a read-only or full state dir) gives up at once,
+      // and every path checks the deadline, so the loop can never spin.
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST" || Date.now() > deadline) return { locked: false };
+      try { if (Date.now() - statSync(lock).mtimeMs > QUEUE_LOCK_STALE_MS) { rmdirSync(lock); continue; } } catch { continue; }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
+  try { return { locked: true, value: action() }; } finally { try { rmdirSync(lock); } catch { /* gone already */ } }
 }
 
 /**
@@ -242,53 +364,43 @@ export function writeQueue(sessionId: string, state: DeliveryState): void {
  * ISC-14: Called from the acceptance boundary (after the plugin's next() returns)
  * to ensure chunks are only marked consumed when delivery is verified.
  */
-export function acknowledgeEmission(sessionId: string, emissionId: string): void {
-  const queue = readQueue(sessionId);
-  if (!emissionId || !queue.emissionId) return; // Nothing to acknowledge
-  const updated = acknowledgeDelivery(queue, emissionId);
-  writeQueue(sessionId, updated);
+export function acknowledgeEmission(sessionId: string, emissionId: string): boolean {
+  if (!emissionId) return false;
+  // Read, check and write under the queue lock; an unreadable queue or a lock not taken writes nothing and
+  // acknowledges nothing, so the chunks go out again (public issue #2821, @Luo0oo).
+  const r = withQueueLock(sessionId, () => {
+    const read = readQueue(sessionId);
+    if (!read.ok) { process.stderr.write(`MemoryTurnStart ack: queue unreadable (${read.error})\n`); return false; }
+    if (read.state.emissionId !== emissionId) return false; // a stale id: nothing to write
+    writeQueue(sessionId, acknowledgeDelivery(read.state, emissionId));
+    return true;
+  });
+  return r.locked && r.value;
 }
 
-export type AsyncRetrieve = (prompt: string, waitMs: number) => Promise<{ markdownBlock: string } | null>;
-
-/** The retriever in a worker; resolves null and terminates the worker once `waitMs` passes. */
-export const retrieveInWorker: AsyncRetrieve = (prompt, waitMs) => new Promise((resolve) => {
-  let w: Worker;
-  try { w = new Worker(new URL("./lib/retrieval-worker.ts", import.meta.url).href); }
-  catch (e) { process.stderr.write(`MemoryTurnStart ground error: worker did not start (${(e as Error)?.message ?? e})\n`); resolve({ markdownBlock: "" }); return; }
-  let settled = false;
-  const done = (v: { markdownBlock: string } | null) => {
-    if (settled) return; settled = true;
-    clearTimeout(t);
-    try { w.terminate(); } catch { /* already gone */ }
-    resolve(v);
-  };
-  const t = setTimeout(() => done(null), waitMs);
-  // A retriever error injects nothing (an empty block), so only a real timeout reads as "skipped for budget".
-  const failed = (why: string) => { process.stderr.write(`MemoryTurnStart ground error: ${why}\n`); done({ markdownBlock: "" }); };
-  w.onmessage = (e: MessageEvent) => typeof e.data?.markdownBlock === "string" ? done({ markdownBlock: e.data.markdownBlock }) : failed(String(e.data?.error ?? "no block"));
-  w.onerror = (e: ErrorEvent) => failed(e?.message || "worker error");
-  w.postMessage(prompt);
-});
+/**
+ * Native path (no plugin): settle the previous prompt's emission before this prompt composes (public
+ * issue #2608, @nbost130). Nothing acknowledged it before, so every prompt re-sent the whole queue. The
+ * receipt is acknowledged when the transcript shows this hook's output reached the conversation, or,
+ * with no readable transcript, because this next prompt arrived; a prompt another hook blocked
+ * delivered nothing, so its chunks stay queued and go out again. The receipt is cleared either way.
+ * Returns the id it acknowledged, or "".
+ */
+export function settlePreviousEmission(sessionId: string, claudeDir: string = CLAUDE_ROOT): string {
+  const receipt = readEmission(sessionId, claudeDir);
+  if (!receipt?.emissionId) return "";
+  const delivered = deliveredSince(receipt, "MemoryTurnStart.hook.ts") !== false;
+  const acked = delivered && acknowledgeEmission(sessionId, receipt.emissionId);
+  clearEmission(sessionId, claudeDir);
+  return acked ? receipt.emissionId : "";
+}
 
 /** One turn's stdout under the ceiling. Exported for tests. */
-export async function compose(input: Record<string, unknown> | null, opts: { elapsed?: () => number; retrieve?: AsyncRetrieve } = {}): Promise<{ stdout: string; emissionId: string; timer: HookTimer }> {
+export async function compose(input: Record<string, unknown> | null): Promise<{ stdout: string; emissionId: string; timer: HookTimer; sent?: number; pending?: number }> {
   const timer = new HookTimer("UserPromptSubmit", input as never);
   const sessionId = (typeof input?.session_id === "string" && input.session_id) || "unknown";
-  const elapsed = opts.elapsed ?? (() => timer.elapsed());
   const mem = await timer.timed("MemoryTurnStart", async () => {
-    const m = run(input, { skipRetrieval: () => elapsed() > SOFT_BUDGET_MS, deferRetrieval: true });
-    if (m.groundQuery) {
-      // Retrieval never holds the prompt past the budget: whatever is ready by then is injected (ISC-18).
-      const waitMs = Math.max(RETRIEVAL_MIN_WAIT_MS, SOFT_BUDGET_MS - elapsed());
-      const late = new Promise<null>((r) => setTimeout(() => r(null), waitMs));
-      let g: { markdownBlock: string } | null = null;
-      try { g = await Promise.race([(opts.retrieve ?? retrieveInWorker)(m.groundQuery, waitMs), late]); }
-      catch (e) { process.stderr.write(`MemoryTurnStart ground error: ${(e as Error)?.message ?? e}\n`); g = { markdownBlock: "" }; }
-      if (g === null) m.ground = SKIP_NOTICE;
-      else if (g.markdownBlock) m.ground = `<lifeos-ground>\n${g.markdownBlock}\n</lifeos-ground>\n`;
-      delete m.groundQuery;
-    }
+    const m = run(input);
     return m;
   });
   if (!mem) return { stdout: "", emissionId: "", timer };
@@ -300,31 +412,53 @@ export async function compose(input: Record<string, unknown> | null, opts: { ela
     writeSurfaceLines(sessionId, extractSurfaceLines(mem.required));
     mem.required = [];
   }
-  let queue = readQueue(sessionId);
-  if (mem.hot || mem.fixed.length) {
-    // Preserve unfinished delivery. A newer replacement follows the older
-    // snapshot, so the last complete block remains authoritative.
-    const added = enqueue([...(mem.hot ? [mem.hot] : []), ...mem.fixed]);
-    // ISC-14: Reset sent when new blocks arrive (indicates fresh emission context).
-    // This prevents stale sent counts from persisting across turn boundaries.
-    queue = { pending: [...queue.pending, ...added.pending], total: queue.total + added.total, sent: 0, emissionId: "" };
+  // The people block rides with the every-turn lines, after the plugin took its own: a card is small, and a ceiling
+  // that dropped it would put the DA back to writing to someone it knows as a stranger (People ISA ISC-66).
+  const required = [...mem.required, ...(mem.people ? [mem.people] : [])];
+  const optional = mem.ground ? [mem.ground] : [];
+  // Read, append, plan and write under the queue lock (public issue #2821, @Luo0oo). An unreadable queue or a
+  // lock not taken sends no chunks and writes nothing, so what is on disk stays there, and the receipt is
+  // forgotten so this turn's blocks are queued again next turn.
+  const r = withQueueLock(sessionId, () => {
+    const read = readQueue(sessionId);
+    if (!read.ok) { process.stderr.write(`MemoryTurnStart: queue unreadable (${read.error}); no chunks this turn\n`); return null; }
+    let queue = read.state;
+    if (mem.hot || mem.fixed.length) {
+      // Preserve unfinished delivery. A newer replacement follows the older
+      // snapshot, so the last complete block remains authoritative.
+      const added = enqueue([...(mem.hot ? [mem.hot] : []), ...mem.fixed]);
+      // ISC-14: Reset sent when new blocks arrive (indicates fresh emission context).
+      // This prevents stale sent counts from persisting across turn boundaries.
+      queue = { pending: [...queue.pending, ...added.pending], total: queue.total + added.total, sent: 0, emissionId: "" };
+    }
+    const plan = planEmission(required, queue, optional);
+    writeQueue(sessionId, plan.state);
+    return plan;
+  });
+  const plan = r.locked ? r.value : null;
+  if (!plan) {
+    if (!r.locked) process.stderr.write("MemoryTurnStart: queue lock not taken; no chunks this turn\n");
+    if (mem.hot || mem.fixed.length) forgetReceipt(sessionId);
+    const lines = planEmission(required, { ...EMPTY_STATE }, optional);
+    return { stdout: lines.stdout, emissionId: "", timer, sent: 0 };
   }
-  const plan = planEmission(mem.required, queue, mem.ground ? [mem.ground] : []);
-  writeQueue(sessionId, plan.state);
-  return { stdout: plan.stdout, emissionId: plan.emissionId, timer };
+  return { stdout: plan.stdout, emissionId: plan.emissionId, timer, sent: plan.state.sent, pending: plan.state.pending.length };
 }
 
 if (import.meta.main) {
   const input = await readStdinJson(1500);
-  // Armed session (2026-09-05): the LifeOSHooks plugin runs compose() through
+  // Armed session: the LifeOSHooks plugin runs compose() through
   // HookBridge prompt-context; a second run here would inject the block twice.
-  if (hookCovers(typeof input?.session_id === "string" ? input.session_id : "", "prompt-context")) process.exit(0);
+  if (composerCovers(typeof input?.session_id === "string" ? input.session_id : "", "MemoryTurnStart")) process.exit(0);
   try {
+    const sessionId = (typeof input?.session_id === "string" && input.session_id) || "unknown";
+    settlePreviousEmission(sessionId);
+    const transcript = typeof input?.transcript_path === "string" ? input.transcript_path : "";
+    const offset = transcriptOffset(transcript);
     const { stdout, emissionId, timer } = await compose(input);
     if (stdout) process.stdout.write(stdout);
     if (emissionId) {
-      const sessionId = (typeof input?.session_id === "string" && input.session_id) || "unknown";
-      writeEmission(sessionId, CLAUDE_ROOT, { emissionId, createdAt: new Date().toISOString() });
+      writeEmission(sessionId, CLAUDE_ROOT, { emissionId, createdAt: new Date().toISOString(), ...(offset !== undefined ? { transcript, offset } : {}) });
     }
     timer.flush();
   } catch (e) {

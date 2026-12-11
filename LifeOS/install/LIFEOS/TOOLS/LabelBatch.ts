@@ -17,18 +17,26 @@
  * Batch files: LIFEOS/USER/ASSAY/batches/<batch-id>.json (override LIFEOS_LABEL_BATCH_DIR; a per-process temp dir under bun test).
  * Receipts are read from the proof receipt store (ProofReceipt.receiptDir). An "unsure" answer is recorded and counts for nothing.
  */
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { invariant } from "./Invariant.ts";
 import { getLifeosDir } from "./Paths.ts";
 import { receiptDir, receiptId, type ProofReceipt } from "./lib/ProofReceipt.ts";
 import { addLabel, readLabels, PROOF_GLANCE_CALLER, PROOF_GLANCE_QUESTION, type Label, type LabelVerdict } from "./lib/LabelStore.ts";
 import { recordOutput } from "./lib/OutputLedger.ts";
+import { atomicWrite } from "./lib/Boundary.ts";
+import { withKernelLock } from "./lib/LedgerCore.ts";
+import { readRegistry, thresholdRows, type CallerRegistry } from "../ASSAY/Registry.ts";
 
-/** caller + question are set when the flag was a glance-tier finding, so the answer lands on the key earnedStatus asks that Glance question under. */
-export type BatchItem = { n: number; receipt_id: string; check_id: string; artifact: string; artifact_sha256: string; message: string; caller?: string; question?: string; answered?: { verdict: LabelVerdict; at: string } };
+/**
+ * caller + question are set when the flag was a glance-tier finding, so the answer lands on the key earnedStatus asks that Glance question under.
+ * derived_from (the criterion the check was compiled from) and probability (the Glance p(yes)) are copied from the finding so the
+ * question shows what the flag is about (public issue #2763, @drpaulobernardy). passage is the line of the artifact that shares the
+ * most of the criterion's key terms, read only from the same bytes the receipt proofed, and shown as a guess (passageGuess).
+ */
+export type BatchItem = { n: number; receipt_id: string; check_id: string; artifact: string; artifact_sha256: string; message: string; derived_from?: string; probability?: number; passage?: string; caller?: string; question?: string; answered?: { verdict: LabelVerdict; at: string } };
 export type Batch = { v: 1; id: string; created: string; items: BatchItem[] };
 
 /** Newest receipts scanned per batch: a store of thousands must not make `next` slow. */
@@ -57,30 +65,106 @@ export function glanceKeyOf(f: ProofReceipt["findings"][number]): { caller?: str
   return { caller: s(own.caller) ? own.caller : PROOF_GLANCE_CALLER, question: s(own.question) ? own.question : PROOF_GLANCE_QUESTION };
 }
 
-/** Pick up to n unearned flags, newest receipts first, that have no principal label yet (receipt_id + check_id). */
-export function pickFlags(n: number, opts: { receipts?: string; labelPath?: string } = {}): BatchItem[] {
+/** The registry threshold the flag's Glance question decides at, or null when the flag names none or the registry has no row. */
+function thresholdFor(item: Pick<BatchItem, "caller" | "question">, registry: CallerRegistry): number | null {
+  if (!item.caller || !item.question) return null;
+  const v = thresholdRows(registry.callers[item.caller])[item.question]?.value;
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+/**
+ * Pick up to n unearned flags that have no principal label yet (receipt_id + check_id), most informative first (public issue
+ * #2764, @drpaulobernardy): a flag whose Glance probability sits nearest its question's threshold ranks first, a flag with no
+ * probability or threshold last, newest receipt breaking ties. No receipt or check takes more than a third of the batch while
+ * others are waiting, and a glance flag on a criterion a code check on the same receipt already failed is not asked.
+ */
+export function pickFlags(n: number, opts: { receipts?: string; labelPath?: string; callersPath?: string } = {}): BatchItem[] {
   const dir = opts.receipts ?? receiptDir();
   if (!existsSync(dir)) return [];
   const files = readdirSync(dir).filter((f) => f.endsWith(".json") && !f.endsWith(".history.json"))
     .map((f) => ({ f, m: statSync(join(dir, f)).mtimeMs })).sort((a, b) => b.m - a.m).slice(0, SCAN_MAX_FILES);
   const labelled = new Set(readLabels({ path: opts.labelPath }).filter((l) => l.source === "principal" && l.receipt_id && l.check_id).map((l) => `${l.receipt_id}\u0000${l.check_id}`));
-  const found: Array<{ ran: number; item: Omit<BatchItem, "n"> }> = [];
+  const registry = readRegistry(opts.callersPath);
+  const found: Array<{ ran: number; dist: number; item: Omit<BatchItem, "n"> }> = [];
   for (const { f } of files) {
     let r: ProofReceipt;
     try { r = JSON.parse(readFileSync(join(dir, f), "utf8")) as ProofReceipt; } catch { continue; }
     if (!r || !Array.isArray(r.findings) || typeof r.sha256 !== "string") continue;
     const receipt_id = basename(f, ".json");
+    const codeDecided = new Set(r.findings.filter((x) => x.tier === "code" && x.severity === "fail" && typeof x.derived_from === "string").map((x) => x.derived_from));
     const seen = new Set<string>();
     for (const fd of r.findings.filter(isFlag)) {
       if (seen.has(fd.check) || labelled.has(`${receipt_id}\u0000${fd.check}`)) continue;
+      if (fd.tier === "glance" && typeof fd.derived_from === "string" && codeDecided.has(fd.derived_from)) continue;
       seen.add(fd.check);
-      found.push({ ran: Date.parse(r.ran_at) || 0, item: { receipt_id, check_id: fd.check, artifact: r.artifact, artifact_sha256: r.sha256, message: fd.message.replace(/\s+/g, " ").slice(0, 200), ...glanceKeyOf(fd) } });
+      const item: Omit<BatchItem, "n"> = {
+        receipt_id, check_id: fd.check, artifact: r.artifact, artifact_sha256: r.sha256, message: fd.message.replace(/\s+/g, " ").slice(0, 200),
+        ...(typeof fd.derived_from === "string" && fd.derived_from.trim() ? { derived_from: fd.derived_from.replace(/\s+/g, " ").trim().slice(0, 240) } : {}),
+        ...(typeof fd.probability === "number" && Number.isFinite(fd.probability) ? { probability: fd.probability } : {}),
+        ...glanceKeyOf(fd),
+      };
+      const thr = thresholdFor(item, registry);
+      found.push({ ran: Date.parse(r.ran_at) || 0, dist: item.probability !== undefined && thr !== null ? Math.abs(item.probability - thr) : Infinity, item });
     }
   }
-  return found.sort((a, b) => b.ran - a.ran).slice(0, n).map((x, i) => ({ n: i + 1, ...x.item }));
+  const ranked = found.sort((a, b) => (a.dist === b.dist ? 0 : a.dist < b.dist ? -1 : 1) || b.ran - a.ran);
+  const cap = Math.max(1, Math.ceil(n / 3));
+  const perReceipt = new Map<string, number>(), perCheck = new Map<string, number>();
+  const picked: typeof ranked = [], held: typeof ranked = [];
+  for (const x of ranked) {
+    if (picked.length >= n) break;
+    const rc = perReceipt.get(x.item.receipt_id) ?? 0, cc = perCheck.get(x.item.check_id) ?? 0;
+    if (rc >= cap || cc >= cap) { held.push(x); continue; }
+    perReceipt.set(x.item.receipt_id, rc + 1); perCheck.set(x.item.check_id, cc + 1);
+    picked.push(x);
+  }
+  // The caps spread the batch; they never leave it short while capped flags are waiting.
+  for (const x of held) { if (picked.length >= n) break; picked.push(x); }
+  return picked.map((x, i) => { const passage = x.item.derived_from ? passageFor(x.item.artifact, x.item.artifact_sha256, x.item.derived_from) : null; return { n: i + 1, ...x.item, ...(passage ? { passage } : {}) }; });
 }
 
-export function createBatch(n = 10, opts: { receipts?: string; labelPath?: string; now?: Date } = {}): Batch | null {
+/** The longest passage a question shows, and the largest artifact read to find one. */
+export const PASSAGE_MAX = 240;
+export const PASSAGE_READ_MAX = 2_000_000;
+const STOP = new Set("that this with from into when then than they them their there these those what which while where each every have has been being does must should would could about over under only also more most such very other output outputs never always says said".split(" "));
+/** The key terms of a criterion: distinct lower-cased words of four or more letters that are not stopwords. */
+const keyTerms = (criterion: string): string[] => [...new Set((criterion.toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}'-]{3,}/gu) ?? []).filter((w) => !STOP.has(w)))];
+
+/**
+ * The line of the text that holds the most of the criterion's key terms (the first such line on a tie), cut to PASSAGE_MAX
+ * around its first hit, or null when no line holds any. A guess at the passage a flag is about, never the engine's own span. Pure.
+ * Public issue #2763, @drpaulobernardy.
+ */
+export function passageGuess(text: string, criterion: string): string | null {
+  const terms = keyTerms(criterion);
+  if (!terms.length) return null;
+  let best: { line: string; score: number } | null = null;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.replace(/\s+/g, " ").trim();
+    if (!line) continue;
+    const low = line.toLowerCase();
+    const score = terms.filter((t) => low.includes(t)).length;
+    if (score > 0 && (!best || score > best.score)) best = { line, score };
+  }
+  if (!best) return null;
+  if (best.line.length <= PASSAGE_MAX) return best.line;
+  const low = best.line.toLowerCase();
+  const hit = Math.min(...terms.map((t) => low.indexOf(t)).filter((k) => k >= 0));
+  const start = Math.max(0, Math.min(hit - Math.floor(PASSAGE_MAX / 3), best.line.length - PASSAGE_MAX));
+  return `${start > 0 ? "..." : ""}${best.line.slice(start, start + PASSAGE_MAX).trim()}${start + PASSAGE_MAX < best.line.length ? "..." : ""}`;
+}
+
+/** passageGuess over the artifact, only when its bytes are still the ones the receipt proofed and it reads as text; else null. */
+function passageFor(artifact: string, sha256: string, criterion: string): string | null {
+  try {
+    if (!existsSync(artifact) || statSync(artifact).size > PASSAGE_READ_MAX) return null;
+    const bytes = readFileSync(artifact);
+    if (createHash("sha256").update(bytes).digest("hex") !== sha256 || bytes.includes(0)) return null;
+    return passageGuess(bytes.toString("utf8"), criterion);
+  } catch { return null; }
+}
+
+export function createBatch(n = 10, opts: { receipts?: string; labelPath?: string; callersPath?: string; now?: Date } = {}): Batch | null {
   invariant(Number.isInteger(n) && n >= 1 && n <= 50, "batch size must be 1-50");
   const items = pickFlags(n, opts);
   if (items.length === 0) return null;
@@ -99,7 +183,7 @@ export function tildify(s: string, home: string = homedir()): string {
 /** Artifacts appear by basename and any home path inside a flag message is shown as ~/…, so the question text carries no absolute home path. */
 export function formatQuestions(b: Batch): string {
   return tildify([`Batch ${b.id}: was each flag right? Answer with: LabelBatch.ts answer ${b.id} ${b.items.slice(0, 3).map((i, k) => `${i.n}${"yns"[k]}`).join(" ")} (y right, n wrong, s unsure)`, "",
-    ...b.items.map((i) => `${i.n}. ${basename(i.artifact)}: flag "${i.check_id}" said: ${i.message}. Was this flag right? y/n`)].join("\n"));
+    ...b.items.map((i) => `${i.n}. ${basename(i.artifact)}: flag "${i.check_id}"${i.derived_from ? ` on the criterion "${i.derived_from}"` : ""}${i.probability !== undefined ? ` (Glance p(yes)=${i.probability.toFixed(2)})` : ""} said: ${i.message}.${i.passage ? ` Passage it may be about (a guess, the line sharing the most of the criterion's words): "${i.passage}".` : ""} Was this flag right? y/n`)].join("\n"));
 }
 
 /** Where a delivered batch lands: ~/Downloads, or LIFEOS_LABEL_DELIVER_DIR (tests). Questions to the principal only; nothing is sent anywhere. */
@@ -154,36 +238,48 @@ export const DELIVERABLE_VERDICTS: ReadonlySet<string> = new Set(["pass", "admit
 
 export type DeliverResult =
   | { ok: true; file: string; receipt_id: string; verdict: string; state_file: string }
-  | { ok: false; exit: 1 | 2; verdict: string; reason: string; state_file: string };
+  | { ok: false; exit: 1 | 2; verdict: string; reason: string; receipt_id: string | null; state_file: string };
 
 /**
  * Hand the batch to the principal as a text file (the questions plus how to answer). The text is written to a state file first
  * (the batch dir), Proof runs on it (destination handoff), and only a pass is copied to the delivery dir and recorded in the output
  * ledger with the receipt_id. A Proof fail returns exit 1 and an unavailable verdict exit 2; in both nothing is delivered and nothing
- * is recorded. The file carries only the question text, never an artifact body.
+ * is recorded. The file carries only the question text (with at most one PASSAGE_MAX-character passage per question), never an artifact body.
  */
 export async function deliverBatch(b: Batch, opts: { dir?: string; now?: Date; ledgerDir?: string; proof?: ProofFn; stateDir?: string } = {}): Promise<DeliverResult> {
   invariant(BATCH_ID.test(b.id), `invalid batch id: ${b.id}`);
   const stateDir = opts.stateDir ?? batchDir();
   mkdirSync(stateDir, { recursive: true });
   const stateFile = join(stateDir, `label-batch-${b.id}.txt`);
-  writeFileSync(stateFile, formatQuestions(b) + "\n", { mode: 0o600 });
+  const bytes = Buffer.from(formatQuestions(b) + "\n");
+  atomicWrite(resolve(stateFile), bytes);
   const out = await (opts.proof ?? runProofOnFile)(stateFile);
   // Delivery needs BOTH a zero exit and an affirmative verdict: an exit 0 carrying "unavailable", "fail" or an
   // unknown verdict is refused as unmeasured.
   if (out.exit !== 0 || !DELIVERABLE_VERDICTS.has(out.verdict)) {
     const exit = out.exit === 1 || out.verdict === "fail" ? 1 : 2;
-    return { ok: false, exit, verdict: out.verdict, reason: `Proof ${exit === 1 ? "failed" : "could not measure"} the batch text (${out.verdict})${out.detail ? `: ${out.detail}` : ""}; nothing delivered`, state_file: stateFile };
+    const receipt_id = out.receipt_id && /^[0-9a-f]{64}$/.test(out.receipt_id) ? out.receipt_id : null;
+    return { ok: false, exit, verdict: out.verdict, reason: `Proof ${exit === 1 ? "failed" : "could not measure"} the batch text (${out.verdict})${out.detail ? `: ${out.detail}` : ""}; nothing delivered`, receipt_id, state_file: stateFile };
   }
   invariant(out.receipt_id !== null && out.receipt_id.length > 0, "a passing proof carries a receipt_id");
+  invariant(readFileSync(stateFile).equals(bytes), "the batch text changed while Proof was running");
   const dir = opts.dir ?? deliverDir();
   mkdirSync(dir, { recursive: true });
-  const file = join(dir, `label-batch-${b.id}.txt`);
-  copyFileSync(stateFile, file);
-  chmodSync(file, 0o600);
-  const rec = recordOutput({ session_id: "label-batch", workflow: "label-batch", boundary: "handoff", channel: "downloads", kind: "text", target: "path:downloads", artifact: file, receipt_id: out.receipt_id, decision: "allowed", reason: "weekly label batch questions, proofed by Assay before delivery", now: opts.now, dir: opts.ledgerDir });
+  const realDir = realpathSync(dir);
+  const filename = `label-batch-${b.id}.txt`;
+  const published = join(realDir, filename);
+  const staging = mkdtempSync(join(realDir, ".label-batch-"));
+  try {
+    const staged = join(staging, filename);
+    atomicWrite(staged, bytes);
+    // Linking publishes the completed file and fails if anything already names the destination.
+    linkSync(staged, published);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+  const rec = recordOutput({ session_id: "label-batch", workflow: "label-batch", boundary: "handoff", channel: "downloads", kind: "text", target: "path:downloads", artifact: published, receipt_id: out.receipt_id, decision: "allowed", reason: "weekly label batch questions, proofed by Assay before delivery", now: opts.now, dir: opts.ledgerDir });
   invariant(rec.ok, `the delivered batch is recorded in the output ledger: ${rec.ok ? "" : rec.error}`);
-  return { ok: true, file, receipt_id: out.receipt_id!, verdict: out.verdict, state_file: stateFile };
+  return { ok: true, file: join(dir, filename), receipt_id: out.receipt_id, verdict: out.verdict, state_file: stateFile };
 }
 
 const ANSWER = /^(\d{1,2})([yns])$/i;
@@ -193,28 +289,39 @@ const VERDICT: Record<string, LabelVerdict> = { y: "right", n: "wrong", s: "unsu
 export function answerBatch(id: string, answers: string[], opts: { labelPath?: string; by?: string; now?: Date } = {}): Label[] {
   const p = batchPath(id);
   if (!existsSync(p)) throw new UsageError(`no batch ${id}`);
+  const result = withKernelLock(`${p}.lock`, () => answerLocked(p, id, answers, opts));
+  if (!result.ok) throw new Error(result.message);
+  return result.value;
+}
+
+function answerLocked(p: string, id: string, answers: string[], opts: { labelPath?: string; by?: string; now?: Date }): Label[] {
   const batch = JSON.parse(readFileSync(p, "utf8")) as Batch;
   invariant(batch.v === 1 && Array.isArray(batch.items), "batch file is malformed");
   if (answers.length === 0) throw new UsageError("answer needs entries like 1y 2n 3s");
+  const note = `weekly label batch ${id}`;
+  const prior = readLabels({ path: opts.labelPath }).filter((l) => l.source === "principal" && l.kind === "check" && l.note === note);
   const parsed = answers.map((a) => {
     const m = ANSWER.exec(a);
     if (!m) throw new UsageError(`bad answer "${a}" (expected <number><y|n|s>)`);
     const item = batch.items.find((i) => i.n === Number(m[1]));
     if (!item) throw new UsageError(`batch ${id} has no question ${m[1]}`);
     if (item.answered) throw new UsageError(`question ${item.n} of ${id} is already answered`);
-    return { item, verdict: VERDICT[m[2]!.toLowerCase()]! };
+    invariant(!item.caller === !item.question, `batch item ${item.n} names caller and question together or neither`);
+    const verdict = VERDICT[m[2]!.toLowerCase()]!;
+    const labelId = `label-batch:${id}:${item.n}`;
+    const saved = prior.find((l) => l.receipt_id === item.receipt_id && l.check_id === item.check_id && l.artifact_sha256 === item.artifact_sha256);
+    if (saved && saved.verdict !== verdict) throw new UsageError(`question ${item.n} of ${id} already has a saved ${saved.verdict} answer`);
+    return { item, verdict, labelId, saved };
   });
   invariant(new Set(parsed.map((x) => x.item.n)).size === parsed.length, "a question is answered once per call");
   const at = (opts.now ?? new Date()).toISOString();
-  const written = parsed.map(({ item, verdict }) => {
-    invariant(!item.caller === !item.question, `batch item ${item.n} names caller and question together or neither`);
-    const l = addLabel({ source: "principal", kind: "check", receipt_id: item.receipt_id, artifact_sha256: item.artifact_sha256, check_id: item.check_id, ...(item.caller && item.question ? { caller: item.caller, question: item.question } : {}), verdict, by: opts.by ?? "principal", note: `weekly label batch ${id}`, ts: at }, { path: opts.labelPath });
-    item.answered = { verdict, at };
+  const written = parsed.map(({ item, verdict, labelId, saved }) => {
+    const l = saved ?? addLabel({ id: labelId, source: "principal", kind: "check", receipt_id: item.receipt_id, artifact_sha256: item.artifact_sha256, check_id: item.check_id, ...(item.caller && item.question ? { caller: item.caller, question: item.question } : {}), verdict, by: opts.by ?? "principal", note, ts: at }, { path: opts.labelPath });
+    invariant(l.verdict === verdict && l.receipt_id === item.receipt_id && l.check_id === item.check_id && l.artifact_sha256 === item.artifact_sha256, `saved label does not match question ${item.n} of ${id}`);
+    item.answered = { verdict: l.verdict, at: l.ts };
     return l;
   });
-  const tmp = `${p}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(batch, null, 2), { mode: 0o600 });
-  renameSync(tmp, p);
+  atomicWrite(resolve(p), JSON.stringify(batch, null, 2));
   return written;
 }
 
@@ -256,9 +363,10 @@ export async function main(argv: string[], deps: { proof?: ProofFn } = {}): Prom
         if (!b) { console.log(json ? JSON.stringify(deliver ? { batch: null, delivered: null } : { batch: null }) : "No unlabelled unearned flags in recent receipts."); return 0; }
         const d = deliver ? await deliverBatch(b, { proof: deps.proof }) : null;
         if (d && !d.ok) {
-          if (json) console.log(JSON.stringify({ batch: b, delivered: null, verdict: d.verdict, exit: d.exit, reason: d.reason }));
-          else console.log(formatQuestions(b));
-          console.error(d.reason);
+          const verdict = d.exit === 1 ? "fail" : "unavailable";
+          const reason = `Proof ${d.exit === 1 ? "failed" : "could not measure"} the batch text; nothing delivered`;
+          if (json) console.log(JSON.stringify({ delivered: null, verdict, exit: d.exit, reason, receipt_id: d.receipt_id }));
+          console.error(`${reason}${d.receipt_id ? ` (receipt ${d.receipt_id})` : ""}`);
           return d.exit;
         }
         const delivered = d && d.ok ? d : null;

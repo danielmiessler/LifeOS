@@ -12,9 +12,8 @@
  * Schema: SystemFilm.help.md. Exit codes: 0 written, 1 invalid script or refused, 2 usage error.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { recordIntent, stageGsap } from "../../../LIFEOS/TOOLS/HyperFrames/HyperFrames.ts";
 import { embedFonts, injectFonts, registerAfterFonts, roleFaces, type RoleType } from "../../../LIFEOS/TOOLS/HyperFrames/fonts.ts";
@@ -78,14 +77,14 @@ const ID_RE = /^[a-z][a-z0-9_-]{0,47}$/;
 /**
  * Validate a parsed script; throws ScriptError naming the first problem. With `baseDir`, a script that declares
  * `sources` also has every log and outcome line checked as a verbatim quote of the source line it points at, read from that line's start
- * (2026-10-24: the proof-loop film said "24 passed, 0 failed" of a run whose receipt said UNAVAILABLE).
+ * Verify quoted results against the source so a skipped or unavailable check cannot be presented as a pass.
  */
 export function validateScript(raw: unknown, opts: { baseDir?: string } = {}): FilmScript {
   const s = raw as FilmScript;
   const fail = (m: string): never => { throw new ScriptError(m); };
   if (typeof s !== "object" || s === null) fail("script must be a JSON object");
   if (!s.title?.trim()) fail("title is required");
-  if (!s.source?.trim()) fail("source is required: name where every value came from (a STATVS query, a workflow run, an ISA)");
+  if (!s.source?.trim()) fail("source is required: name where every value came from (a Replay query, a workflow run, an ISA)");
   if (!Number.isFinite(s.duration) || s.duration < 8 || s.duration > 40) fail(`duration must be 8..40 seconds, got ${s.duration}`);
   const inRange = (t: number, what: string) => { if (!Number.isFinite(t) || t < 0 || t > s.duration) fail(`${what}: time ${t} is outside 0..${s.duration}`); };
   if (!Array.isArray(s.phases) || s.phases.length < 2) fail("phases needs at least two stages");
@@ -117,7 +116,14 @@ export function validateScript(raw: unknown, opts: { baseDir?: string } = {}): F
   });
   (s.bars ?? []).forEach((b, i) => { if (!b.label) fail(`bars[${i}] needs a label`); b.steps.forEach(([t, f]) => { inRange(t, `bars[${i}]`); if (f < 0 || f > 1) fail(`bars[${i}]: fraction ${f} outside 0..1`); }); (b.status ?? []).forEach(([t, , tone]) => { inRange(t, `bars[${i}].status`); if (tone && !TONES.has(tone)) fail(`bars[${i}].status: unknown tone "${tone}"`); }); });
   if ((s.bars?.length ?? 0) > 5) fail("bars holds at most 5 workers");
-  if (s.counter) { if (!s.counter.label) fail("counter needs a label"); s.counter.steps.forEach(([t]) => inRange(t, "counter")); (s.counter.items ?? []).forEach(([t, x], i) => { inRange(t, `counter.items[${i}]`); if (!x) fail(`counter.items[${i}] needs text`); }); }
+  if (s.counter) {
+    if (!s.counter.label) fail("counter needs a label");
+    s.counter.steps.forEach(([t, value], i) => {
+      inRange(t, `counter.steps[${i}]`);
+      if (!Number.isFinite(value)) fail(`counter.steps[${i}] needs a finite number`);
+    });
+    (s.counter.items ?? []).forEach(([t, x], i) => { inRange(t, `counter.items[${i}]`); if (!x) fail(`counter.items[${i}] needs text`); });
+  }
   if (s.outcome) { inRange(s.outcome.at, "outcome"); if (s.duration - s.outcome.at < 2) fail("outcome must hold at least 2 s before the end"); }
   checkLook(s, fail);
   if (s.sources !== undefined) checkQuotes(s, opts.baseDir, fail);
@@ -173,15 +179,24 @@ function checkQuotes(s: FilmScript, baseDir: string | undefined, fail: (m: strin
     if (baseDir === undefined) fail("a script that declares sources is validated against them: pass baseDir");
     const id = m![1]!;
     if (!files.has(id)) {
-      const path = resolve(baseDir, s.sources![id]!.replace(/^~(?=\/)/, homedir()));
-      if (!existsSync(path)) fail(`source "${id}" not found: ${path}`);
-      files.set(id, readFileSync(path, "utf8").split("\n"));
+      const base = realpathSync(baseDir);
+      const source = s.sources![id];
+      if (typeof source !== "string" || isAbsolute(source)) fail(`source "${id}" must be relative to the script`);
+      const path = resolve(base, source);
+      const inside = (candidate: string) => {
+        const rel = relative(base, candidate);
+        return rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
+      };
+      if (!inside(path)) fail(`source "${id}" must stay inside the script directory`);
+      if (!existsSync(path)) fail(`source "${id}" not found`);
+      const real = realpathSync(path);
+      if (!inside(real)) fail(`source "${id}" must stay inside the script directory`);
+      files.set(id, readFileSync(real, "utf8").split("\n"));
     }
     const line = files.get(id)![Number(m![2]) - 1];
     if (line === undefined) fail(`${what}.from "${from}": the source has no line ${m![2]}`);
-    // A quote reads from the start of its line, where a log or receipt puts its verdict: "24 passed" may not stand in
-    // for "UNAVAILABLE … 24 passed, 0 code fail" (2026-10-24 audit of the first, substring-only rule).
-    if (!lead(line!).startsWith(lead(text))) fail(`${what} says "${text}", which is not how ${from} reads from its start: "${line!.trim().slice(0, 160)}"`);
+    // The start of a line carries its status, so a matching substring later in it is insufficient.
+    if (!lead(line).startsWith(lead(text))) fail(`${what} does not match the start of ${from}`);
   }
 }
 
@@ -226,7 +241,7 @@ function layout(s: FilmScript): Layout {
   const cardH = Math.round((42 + rowsPerCard * 30 + 18) * k);
   const logLines = s.events.filter((e) => e.log).length;
   const outH = (s.counter ? 110 : 0) + (s.outcome ? 40 + s.outcome.lines.length * 22 : 0);
-  // Panels are as tall as their content, the log at most six lines, so no panel holds a dead lower half (2026-10-22 critique).
+  // Fit panels to their content and cap the log at six lines to avoid excess empty space.
   const want = Math.max(Math.min(logLines, 6) * 28, (s.bars?.length ?? 0) * 38, outH) + 64;
   const panelH = Math.round(Math.min(Math.max(want * k, 230 * k), 380 * k));
   const footH = safeY + Math.round(34 * k), bandH = s.footer ? Math.round(44 * k) : 0;
@@ -305,8 +320,8 @@ export interface Shot { at: number; end: number; wide: boolean; cx: number; cy: 
 export const CAMERA = { move: 0.7, minClose: 1.6, minWide: 1.2, push: 0.06, maxSegment: 4.5, maxScale: 1.7 } as const;
 
 /**
- * The camera path (2026-10-25: every SystemFilm, dashboard or terminal, read 11–17% moving against the video eval set's
- * 50% bar, because a dashboard changes small regions and the motion check rightly ignores small and looping change).
+ * The camera keeps the view moving when dashboard updates affect only small regions.
+ * The video evaluation requires motion for at least half the runtime and discounts small or looping changes.
  * The camera does what an editor would: the whole system at the start and at each phase change, a close shot on the part
  * each event changes, and a slow push inside every shot, at 6% a second (1.5% per quarter second, past the check's 1%
  * drift bar), so the film never holds still and always shows where the work is. Pure.
@@ -394,7 +409,7 @@ export function buildFilmHtml(s: FilmScript, code: RoleType = roleFaces("code"))
   const roleTone = new Map((s.roles ?? []).map((r) => [r.id, r.tone]));
 
   // ── the field holds only the real edges, port to port, with signals travelling along them. A decorative arc
-  // would draw a connection the system does not have (2026-10-22: both Proof judges read them as loose connectors).
+  // could be mistaken for an actual connection.
   // Texture comes from a slow-drifting dot grid instead, which reads as ground, not as a link.
   const pos = s.cards.map((_, i) => cardPos(L, i, s.cards.length));
   const d = (c: number[]) => `M${c[0]} ${c[1]} C${c[2]} ${c[3]} ${c[4]} ${c[5]} ${c[6]} ${c[7]}`;
@@ -412,7 +427,7 @@ export function buildFilmHtml(s: FilmScript, code: RoleType = roleFaces("code"))
     return { ia, ib, p: { ...p }, q: { ...q }, bend };
   });
   // Edges that share a card side get their own ports, spread along it in the order of where they head, so no two
-  // edges fork from one point (2026-10-22: both Proof judges read a shared port as a junction in empty space).
+  // edges fork from one point or imply a junction.
   const groups = new Map<string, { port: Port; toward: Port }[]>();
   for (const e of chosen) for (const [i, port, toward] of [[e.ia, e.p, e.q], [e.ib, e.q, e.p]] as const) {
     const key = `${i}:${port.nx},${port.ny}`;
@@ -460,7 +475,7 @@ export function buildFilmHtml(s: FilmScript, code: RoleType = roleFaces("code"))
     const p = pos[i]!;
     const rows = c.rows.map((r, j) => {
       const sets = s.events.filter((e) => e.set && e.set.card === c.id && e.set.key === r[0]);
-      // A changed value flashes a thin ring in its own colour; a filled block behind it drops the text's contrast (2026-10-22 critique).
+      // Flash a thin ring in the changed value's colour to preserve text contrast.
       for (const e of sets) flashes.push(`tl.fromTo("#v-${c.id}-${j}", { boxShadow: "0 0 0 ${Math.max(1, Math.round(1.5 * k))}px ${toneVar(e.set!.tone ?? "accent")}" }, { boxShadow: "0 0 0 0px rgba(0,0,0,0)", duration: 1.1, ease: "power1.in", immediateRender: false }, ${e.at});`);
       const cell = stack(`v-${c.id}-${j}-s`, [{ at: 0, text: r[1], color: toneVar(r[2]) }, ...sets.map((e) => ({ at: e.at, text: e.set!.value, color: toneVar(e.set!.tone) }))]);
       return `<div class="row"><span class="k">${esc(r[0])}</span><span class="v" id="v-${c.id}-${j}">${cell}</span></div>`;
@@ -487,7 +502,7 @@ export function buildFilmHtml(s: FilmScript, code: RoleType = roleFaces("code"))
   const panels = [panel("p-log", "Run log", `<div class="logwin"><div id="logs">${logHtml}</div></div>`)];
   if (hasBars) {
     panels.push(panel("p-bars", "Dispatch", s.bars!.map((b, i) => `<div class="bar"><span class="bn">w${i + 1}</span><span class="bl">${esc(b.label)}</span><span class="bt"><span class="bf" id="bf${i}"></span></span><span class="bs" id="bs${i}">${stack(`bs${i}-s`, [...((b.status?.[0]?.[0] ?? 1) > 0 ? [{ at: 0, text: "" }] : []), ...(b.status ?? []).map(([at, text, tone]) => ({ at, text, color: tone ? toneVar(tone) : undefined }))])}</span></div>`).join("")));
-    // A bar's fill takes its status tone, so fail, pass and open read apart at a glance (2026-10-22 critique).
+    // Color the fill by status so fail, pass and open are easy to distinguish.
     s.bars!.forEach((b, i) => { for (const [at, , tone] of b.status ?? []) if (tone) tl.push(`tl.set("#bf${i}", { "--bc": "${toneVar(tone)}" }, ${at});`); });
   }
   if (hasOut) {
@@ -552,7 +567,7 @@ export function buildFilmHtml(s: FilmScript, code: RoleType = roleFaces("code"))
       termHtml += `<div id="prm" style="top:${L.promptTop}px"><div class="pr1" style="font-size:${cmdFs.toFixed(2)}px"><span class="cw">${esc(cwd)}</span> <span class="ps">$</span> ${cmd.map((ch, i) => `<span id="pc${i}" style="display:none">${esc(ch)}</span>`).join("")}<span id="cur"></span></div><div class="pr2" style="font-size:${stFs.toFixed(2)}px">${statusHtml}</div></div>`;
     }
     // The dotted edges march from each edge's source toward its target for the whole film: the terminal look has no
-    // drifting grid, and a 2 px signal alone left the picture still 88% of the time (2026-10-25, video-eval motion-share).
+    // drifting grid, and small signal movements alone leave most of the frame still.
     tl.push(`tl.fromTo(".ed", { strokeDashoffset: 0 }, { strokeDashoffset: ${-r1(18 * k * s.duration)}, duration: ${s.duration}, ease: "none", immediateRender: true }, 0);`);
     const line = "color-mix(in srgb, var(--color-text-muted) 35%, transparent)";
     termCss = `
@@ -591,7 +606,7 @@ export function buildFilmHtml(s: FilmScript, code: RoleType = roleFaces("code"))
   s.cards.forEach((c, i) => {
     // A row enters together; the stagger is by row, so no frame shows a row out of line.
     const rows = Math.ceil(s.cards.length / L.cols), row = Math.floor(i / L.cols);
-    // Every card is in by about 0.9 s: an opening frame of empty grid reads as a dead region (2026-10-22 critique).
+    // Bring cards in during the opening beat so the grid appears immediately.
     const at = c.at ?? r1(0.1 + (row / rows) * 0.5);
     tl.push(`tl.fromTo("#c-${c.id}", { opacity: 0, y: ${Math.round(14 * k)} }, { opacity: 1, y: 0, duration: 0.6, ease: "${t.motion.eases.enter}", immediateRender: true }, ${at});`);
   });

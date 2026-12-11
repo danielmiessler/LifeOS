@@ -1,0 +1,24 @@
+{
+  "synthetic": true,
+  "run_at": "2031-01-02T12:00:00.000Z",
+  "commands": [
+    "extract a field from the sample text",
+    "review the extracted field",
+    "record the review label"
+  ],
+  "stores": "Isolated example stores",
+  "fixture": "Invented text: The workshop starts at noon.",
+  "test_row": "ISC-466",
+  "label_output": [
+    {
+      "verdict": "right",
+      "note": "The extracted time matches the sample sentence."
+    }
+  ],
+  "label_row": [
+    {
+      "check": "extract-workshop-time",
+      "verdict": "right"
+    }
+  ]
+}

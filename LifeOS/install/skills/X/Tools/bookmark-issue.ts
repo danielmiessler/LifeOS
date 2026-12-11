@@ -34,6 +34,7 @@ import { join } from "node:path";
 import { lifeosPath } from "../../../LIFEOS/TOOLS/Paths.ts";
 import { parse as parseYaml } from "yaml";
 import { loadWorkConfig } from "../../../hooks/lib/work-config";
+import { redactIssuePayload } from "../../../LIFEOS/TOOLS/lib/WorkRedact";
 
 // ─── Paths ────────────────────────────────────────────────────────────────────
 
@@ -88,6 +89,21 @@ function readRepo(configured?: string): string {
     process.exit(1);
   }
   return repo;
+}
+
+function requirePrivateRepo(repo: string): void {
+  let isPrivate: unknown;
+  try {
+    const raw = execFileSync("gh", ["repo", "view", repo, "--json", "isPrivate"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    isPrivate = (JSON.parse(raw) as { isPrivate?: unknown }).isPrivate;
+  } catch {
+    process.stderr.write(`error: could not read the visibility of ${repo}; refusing to file bookmark content into a repo not proven private\n`);
+    process.exit(3);
+  }
+  if (isPrivate !== true) {
+    process.stderr.write(`error: ${repo} is not private; refusing to file bookmark content there\n`);
+    process.exit(3);
+  }
 }
 
 interface SweepConfig {
@@ -260,11 +276,9 @@ function cmdCreate(args: string[]): never {
   const sweep = readSweepConfig();
   const repo = readRepo(sweep.repo);
 
-  // Derive title if absent
-  const rawTitle = flags["title"] ?? body.slice(0, 70).replace(/\n/g, " ").trim();
-  const title = rawTitle.length < body.length && flags["title"] == null
-    ? rawTitle + "…"
-    : rawTitle;
+  // Bookmarks are private reading: file only into a repo GitHub says is private, and refuse when visibility cannot be
+  // read (fail closed). public issue #2714, @drpaulobernardy
+  requirePrivateRepo(repo);
 
   // Compose issue body markdown
   const sections: string[] = [`## Idea\n\n${body}`];
@@ -274,7 +288,12 @@ function cmdCreate(args: string[]): never {
   if (flags["text"]) sourceLines.push(`- **Text:** ${flags["text"]}`);
   if (sourceLines.length > 0) sections.push(`## Source\n\n${sourceLines.join("\n")}`);
   sections.push("_Captured from an X bookmark by the PullBookmarks sweep._");
-  const issueBody = sections.join("\n\n");
+  // The issue boundary's redactor (WorkRedact), as every issue writer runs it (public issue #2529, @drpaulobernardy).
+  // A title derived from the body is the whole body redacted, then cut to 70: a cut made first could split a secret
+  // below the redactor's length floors and leave its head in the title.
+  const red = redactIssuePayload(flags["title"] ?? body.replace(/\n/g, " ").trim(), sections.join("\n\n"));
+  if (flags["title"] == null && red.title.length > 70) red.title = red.title.slice(0, 70).trimEnd() + "…";
+  const issueBody = red.body;
 
   // Labels come from the install's Config.md and the agent label from WORK.AGENT_LABEL
   // in USER/WORK/config.yaml — never a hardcoded label taxonomy or DA name.
@@ -312,7 +331,7 @@ function cmdCreate(args: string[]): never {
       [
         "issue", "create",
         "--repo", repo,
-        "--title", title,
+        "--title", red.title,
         "--body", issueBody,
         "--label", requiredLabels.join(","),
       ],

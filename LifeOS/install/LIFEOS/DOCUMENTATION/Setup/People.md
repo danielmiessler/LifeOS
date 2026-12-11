@@ -1,5 +1,5 @@
 ---
-version: 1.0.2
+version: 1.0.0.6
 ---
 
 # People (one record per person you know)
@@ -8,15 +8,15 @@ Status: `bun LIFEOS/PEOPLE/People.ts stats` · optional
 
 ## What it does
 
-People keeps one local record for every person and organization you deal with, and answers "who is this?" in one command: whether they are personal or business, every email and meeting you have had with them, and whether they are or were a customer. It builds the records from your mail, calendar, Apple Contacts, Stripe and newsletter subscriber list, and rebuilds them hourly. Everything stays on your machine, in plain files under `LIFEOS/USER/CONTACTS/`. The design is in `LIFEOS/DOCUMENTATION/People/PeopleSystem.md`.
+People keeps one local record for every person and organization you deal with, and answers "who is this?" in one command: whether they are personal or business, every email and meeting you have had with them, and whether they are or were a customer. It builds the records from your mail, calendar, Apple Contacts, Stripe and newsletter subscriber list, and rebuilds them hourly. The records are stored on your machine, in plain files under `LIFEOS/USER/CONTACTS/`; any dossiers you build are kept outside it, in `~/.local/state/lifeos/people/dossiers/`. The design is in `LIFEOS/DOCUMENTATION/People/PeopleSystem.md`.
 
 Other parts of LifeOS ask People when they need to know who someone is, so a fresh install works best with at least the mail source connected. You can run People with only some sources; each one is optional and a missing one is reported, not treated as an error.
 
 ## Fill in
 
-There is no file to write by hand. The store (`CONTACTS/contacts.jsonl`, `interactions.jsonl`, `runs.jsonl`) is created by the first run of `tick` or `merge`; do not edit it by hand.
+The store (`CONTACTS/contacts.jsonl`, `interactions.jsonl`, `runs.jsonl`) is created by the first run of `tick` or `merge`; do not edit it by hand.
 
-What you choose is which sources to connect, under Accounts and secrets below. One optional extra: `bun LIFEOS/PEOPLE/People.ts merge --curated <file.md>` folds a curated list (a short hot list of people you care about) into the rebuild.
+What you choose is which sources to connect, under Accounts and secrets below. One optional file is yours to write: `CONTACTS.md` at the top of the USER tree, a short list of the people you care about, one line each as `- **Name** [who they are to you] - address`. Every merge reads it, so what you write in the brackets becomes that person's relationship on their record, and `bun LIFEOS/PEOPLE/People.ts card "<name>"` shows it beside what your DA has already exchanged with them. `merge --curated <file.md>` reads a different file for one run.
 
 ## Accounts and secrets
 
@@ -28,9 +28,10 @@ Each source reads its own credentials. Put keys in `~/.claude/.env` (names only 
 | Stripe | `STRIPE_SECRET_KEY`, to mark customers. | Works. |
 | Newsletter | `BEEHIIV_API_KEY` and `BEEHIIV_PUB_ID`, to mark subscribers. | Works. |
 | Calendar | The calendar skill's `gcal.ts` tool. | Not in this release. The source reports `skipped` with "calendar tool not installed". |
+| Texts | The Messages reader (`bun LIFEOS/TOOLS/InstallMessagesSync.ts`, then Full Disk Access for its binary), which writes `people-texts.json` beside its state every run. | Works on macOS once the reader has Full Disk Access. Without its export the source reports `skipped`; an export more than a day old reports `failed`. |
 | Apple Contacts | The Swift adapter in `LIFEOS/PEOPLE/ContactsCli.swift`, compiled by `swiftc` on first use, plus the macOS Contacts permission. | Works on macOS once the permission is granted. Without it the source reports `blocked`; off macOS it reports `failed`. |
 
-So on this release People builds from Gmail, Stripe, your newsletter and, on macOS, Apple Contacts. The calendar row shows `skipped` in every run; one failed or skipped source never stops the rest. `sync apple` and `add` need the Contacts permission. If you have your own calendar source, the sources are plain functions in `LIFEOS/PEOPLE/tick.ts`.
+So on this release People builds from Gmail, Stripe, your newsletter and, on macOS, Apple Contacts and your texts. The calendar row shows `skipped` in every run; one failed or skipped source never stops the rest. `sync apple` and `add` need the Contacts permission. If you have your own calendar source, the sources are plain functions in `LIFEOS/PEOPLE/tick.ts`.
 
 Run the first build yourself, then schedule it. Both write to your own files only:
 
@@ -39,9 +40,9 @@ bun LIFEOS/PEOPLE/People.ts tick          # run every source once, then rebuild 
 bun LIFEOS/PEOPLE/InstallPeople.ts        # install the hourly launchd job com.lifeos.people
 ```
 
-The installer does not run a tick at load, so installing never rewrites your store by surprise. `LIFEOS/TOOLS/Services.ts` lists the hourly job only on installs that have the private contacts-photos skill, so on this release check it with `bun LIFEOS/PEOPLE/InstallPeople.ts --status` instead.
+The installer does not run a tick at load, so installing never rewrites your store by surprise. Check the hourly job with `bun LIFEOS/PEOPLE/InstallPeople.ts --status`.
 
-People never sends your contacts anywhere. The only way a record can leave the machine is `people push`, which accepts a business-only projection and is not yet connected to anything.
+People stores your contacts nowhere but this machine. Data about a person can leave it three ways. `people push` accepts a business-only projection and is not yet connected to anything. `people profiles refresh` sends, for each person you are in two-way contact with, their name, organization and recent subject lines to the model your install's inference lane uses, and stores the one line it writes back; it runs only when you run it or schedule it, and without it cards still show your own words and the facts of contact. Relationship dossiers are off until you turn a source on: with `{"sources": {"messages": true}}` in `LIFEOS/USER/CONFIG/people-dossier.json`, `people dossier build "<name>"` sends that person's whole direct text history (with `--groups`, their small group chats too) to models, including a judge from another lab that checks sampled statements; it runs only from a terminal. Adding `"upkeep": true` and a nightly `people-dossiers` workflow of your own keeps built dossiers current by sending the messages since each build the same way. A fresh install has neither the file nor the workflow, so nothing is read.
 
 ## Prove it works
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.2.3
+ * @version 1.0.2.10
  * TabState.hook.ts — Unified Kitty tab-state hook (PreToolUse + PostToolUse + PermissionRequest + Stop + StopFailure)
  *
  * Since 2026-08-12 EVERY stamp routes through setAscentTab: the tab color is
@@ -8,7 +8,7 @@
  * and the "waiting on you" signal is the ⏳ activity glyph, not a special color
  * (question teal and blocked amber are retired).
  *
- * CONSOLIDATION (2026-07-10, the principal's hook consolidation):
+ * HOOK DISPATCH:
  * Merges three former hooks into ONE file, dispatched on `hook_event_name`:
  *   - PreToolUse  (matcher AskUserQuestion) ← SetQuestionTab.hook.ts
  *       Stamps ⏳ on the run's ascent color; saves previousTitle for restore.
@@ -32,11 +32,13 @@ import { readTabState, tabTitleActivity, getSessionShortLabel, setAscentTab } fr
 import { isValidQuestionTitle, getQuestionFallback } from './lib/output-validators';
 import { readHookInput, parseTranscriptFromInput, type HookInput } from './lib/hook-io';
 import { handleTabState } from './handlers/TabState';
-import { clearHerdrWait, reportHerdrBlocked, reportHerdrTurnEnd } from './lib/herdr-tabs';
+import { clearHerdrWait, liveAgentsWorking, liveInFlightCount, reportHerdrBlocked, reportHerdrTurnEnd } from './lib/herdr-tabs';
+import { rexBlocked, rexTurnEnd } from './lib/rex-status';
 import { closeSync, openSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { getClaudeDir } from './lib/paths';
 import { closeTurn, doctrineDir } from '../LIFEOS/TOOLS/DoctrineMark';
+import { turnBoundary } from './lib/transcript-evidence';
 import {
   contentToText, detectResponseState, extractCompletionPlain, extractStructuredSections, extractVoiceCompletion,
   type ParsedTranscript,
@@ -77,6 +79,8 @@ function extractSummary(input: any): string {
 }
 
 function handlePreToolUse(input: HookInput): void {
+  // Rex status record: a question for {{PRINCIPAL_NAME}} is a wait like an approval. No-op outside Rex.
+  try { rexBlocked('AskUserQuestion', undefined); } catch (err) { console.error('[TabState/PreToolUse] rex report failed:', err); }
   let summary = extractSummary(input as any);
   const sessionId = input.session_id;
 
@@ -109,28 +113,25 @@ function handlePreToolUse(input: HookInput): void {
 }
 
 // ---------------------------------------------------------------------------
-// PermissionRequest — blocked-on-approval stamp (Herdr steal, 2026-08-11)
+// PermissionRequest — blocked-on-approval stamp
 // ---------------------------------------------------------------------------
 
-/** Short human-readable detail for the blocked title: what needs approving. */
-function permissionDetail(input: any): string {
-  const toolName = typeof input?.tool_name === 'string' ? input.tool_name : 'tool';
-  try {
-    const ti = input?.tool_input;
-    if (toolName === 'Bash' && typeof ti?.command === 'string') {
-      const cmd = ti.command.trim().replace(/\s+/g, ' ');
-      return `Bash ${cmd.slice(0, 40)}${cmd.length > 40 ? '…' : ''}`;
-    }
-    if (typeof ti?.file_path === 'string') {
-      const base = ti.file_path.split('/').filter(Boolean).pop();
-      if (base) return `${toolName} ${base}`;
-    }
-  } catch { /* fall through */ }
-  return toolName;
+const APPROVAL_TOOLS = new Set([
+  'Bash', 'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Glob', 'Grep',
+  'Agent', 'Skill', 'WebFetch', 'WebSearch',
+]);
+
+/** Identify the operation on terminal surfaces. The approval prompt shows the arguments. */
+function permissionTool(input: HookInput): string {
+  const name = (input as HookInput & { tool_name?: unknown }).tool_name;
+  if (typeof name !== 'string') return 'tool';
+  if (APPROVAL_TOOLS.has(name)) return name;
+  return name.startsWith('mcp__') ? 'MCP tool' : 'tool';
 }
 
 function handlePermissionRequest(input: HookInput): void {
   const sessionId = input.session_id;
+  const tool = permissionTool(input);
   try {
     const currentState = readTabState(sessionId);
     // A second request while already blocked must not overwrite the REAL
@@ -142,7 +143,7 @@ function handlePermissionRequest(input: HookInput): void {
     // Approval stamps keep the run's ascent color too — ⏳ + the APPROVE text
     // carry the "waiting on you" signal (the amber blocked color is retired).
     const stampState = previousAscent && !['idle', 'cairn'].includes(previousAscent) ? previousAscent : 'traverse';
-    setAscentTab(stampState, sessionId, `APPROVE: ${permissionDetail(input as any)}`, {
+    setAscentTab(stampState, sessionId, `APPROVE: ${tool}`, {
       activity: 'waiting',
       literal: true,
       blocked: true,
@@ -155,10 +156,15 @@ function handlePermissionRequest(input: HookInput): void {
   }
   // Herdr agents row: say what is waiting on approval, not only that something is. No-op outside herdr.
   try {
-    const ti = (input as any)?.tool_input;
-    reportHerdrBlocked(typeof (input as any)?.tool_name === 'string' ? (input as any).tool_name : 'tool', ti && typeof ti === 'object' ? ti : undefined);
+    reportHerdrBlocked(tool, undefined);
   } catch (err) {
     console.error('[TabState/PermissionRequest] herdr blocked label failed:', err);
+  }
+  // Rex status record: blocked on approval, naming what waits. No-op outside Rex.
+  try {
+    rexBlocked(tool, undefined);
+  } catch (err) {
+    console.error('[TabState/PermissionRequest] rex blocked report failed:', err);
   }
 }
 
@@ -193,6 +199,7 @@ function handleStopFailure(input: HookInput): void {
   } catch (err) {
     console.error('[TabState/StopFailure] herdr turn-end report failed:', err);
   }
+  try { rexTurnEnd('', true, undefined, failureDetail((input as any).error)); } catch (err) { console.error('[TabState/StopFailure] rex report failed:', err); }
 }
 
 /** Restore a blocked tab after the approved tool completed. */
@@ -292,44 +299,35 @@ function readRange(path: string, start: number, end: number): string {
   } finally { closeSync(fd); }
 }
 
-/** parseTranscript()'s "real user prompt" test, on one parsed entry. */
-function isRealUserPrompt(entry: any): boolean {
-  if (entry?.type !== 'human' && entry?.type !== 'user') return false;
-  const content = entry.message?.content;
-  if (typeof content === 'string') return true;
-  return Array.isArray(content) && content.some((b: any) => b?.type === 'text' && b?.text?.trim());
-}
-
 /** The fields of parseTranscript() derived from `lines`, or null when the window is too short to be sure. */
 function scanWindow(lines: string[], windowIsWholeFile: boolean): ParsedTranscript | null {
-  const entries: (any | undefined)[] = new Array(lines.length);
-  const entryAt = (i: number): any => {
-    if (entries[i] !== undefined) return entries[i];
-    let e: any = null;
-    if (lines[i].trim()) { try { e = JSON.parse(lines[i]); } catch { e = null; } }
-    return (entries[i] = e);
-  };
-  let lastHuman = -1;
-  let humanFound = false;
+  const entries = lines.map((l): any => {
+    if (!l.trim()) return null;
+    try { const v = JSON.parse(l); return v && typeof v === 'object' && !Array.isArray(v) ? v : null; } catch { return null; }
+  });
+  // Scope (Upgrades c62f69): the run this Stop ends, from the shared turn reader. A window that cannot place its
+  // opener yet grows; the old test (the last user row with text) stopped at harness rows.
+  const b = turnBoundary(entries, 'run', windowIsWholeFile);
+  if (!b.certain) return null;
+  const lastHuman = b.index;
   let lastMessageIdx = -1;
   let lastAssistantIdx = -1;
   const turnTexts: { idx: number; text: string }[] = [];
   for (let i = lines.length - 1; i >= 0; i--) {
-    const e = entryAt(i);
+    const e = entries[i];
     if (!e) continue;
-    if (!humanFound && isRealUserPrompt(e)) { lastHuman = i; humanFound = true; }
     if (e.type === 'assistant' && e.message?.content) {
       if (lastAssistantIdx === -1) lastAssistantIdx = i;
       const text = contentToText(e.message.content);
       if (text) {
         if (lastMessageIdx === -1) lastMessageIdx = i;
-        if (!humanFound) turnTexts.push({ idx: i, text });
+        if (i > lastHuman) turnTexts.push({ idx: i, text });
       }
     }
-    if (humanFound && lastMessageIdx !== -1 && lastAssistantIdx !== -1) break;
+    if (i <= lastHuman && lastMessageIdx !== -1 && lastAssistantIdx !== -1) break;
   }
-  if (!windowIsWholeFile && !(humanFound && lastMessageIdx !== -1 && lastAssistantIdx !== -1)) return null;
-  const lastMessage = lastMessageIdx === -1 ? '' : contentToText(entryAt(lastMessageIdx).message.content);
+  if (!windowIsWholeFile && !(lastMessageIdx !== -1 && lastAssistantIdx !== -1)) return null;
+  const lastMessage = lastMessageIdx === -1 ? '' : contentToText(entries[lastMessageIdx].message.content);
   const currentResponseText = turnTexts.reverse().map((t) => t.text).join('\n');
   const rawFromLastAssistant = lastAssistantIdx === -1 ? '' : lines.slice(lastAssistantIdx).join('\n');
   return {
@@ -393,8 +391,8 @@ async function handleStop(input: HookInput): Promise<void> {
   // doctrine file changed recently.
   try {
     if (input.session_id) await closeTurn(doctrineDir(join(getClaudeDir(), 'LIFEOS')), input.session_id, getClaudeDir(), async () => {
-      const { transcriptToolCalls } = await import('./ISAFoldGate.hook');
-      const read = transcriptToolCalls(input.transcript_path, 'turn', { lenient: true });
+      const { transcriptToolCalls } = await import('./lib/transcript-evidence');
+      const read = transcriptToolCalls(input.transcript_path, 'run', { lenient: true }); // run: the tab shows what this run did
       if (!read.ok) return [];
       return read.calls.filter((c) => !c.sidechain).map((c) => ({ text: JSON.stringify(c.input), start: c.ts ?? 0, end: c.resultTs ?? Date.now(), ok: c.ok }));
     });
@@ -402,11 +400,23 @@ async function handleStop(input: HookInput): Promise<void> {
     console.error('[TabState/Stop] doctrine mark failed:', err);
   }
 
+  // Work still in flight, with agents that already finished or sit idle left out.
+  let inFlight: number | undefined;
+  try { inFlight = liveInFlightCount(input); } catch (err) { console.error('[TabState/Stop] in-flight count failed:', err); }
+  // Agents still building keep the row working however the closer is worded.
+  let agentsWorking = 0;
+  try { agentsWorking = liveAgentsWorking(input); } catch (err) { console.error('[TabState/Stop] agent count failed:', err); }
   // Herdr agents row: when this turn ended and how many items it left open. No-op outside herdr.
   try {
-    reportHerdrTurnEnd(input.last_assistant_message || parsed.currentResponseText || parsed.lastMessage || '');
+    reportHerdrTurnEnd(input.last_assistant_message || parsed.currentResponseText || parsed.lastMessage || '', new Date(), false, inFlight, agentsWorking);
   } catch (err) {
     console.error('[TabState/Stop] herdr turn-end report failed:', err);
+  }
+  // Rex status record: done, waiting on {{PRINCIPAL_NAME}}, still running, or stopped. No-op outside Rex.
+  try {
+    rexTurnEnd(input.last_assistant_message || parsed.currentResponseText || parsed.lastMessage || '', false, inFlight, '', undefined, agentsWorking);
+  } catch (err) {
+    console.error('[TabState/Stop] rex report failed:', err);
   }
 }
 

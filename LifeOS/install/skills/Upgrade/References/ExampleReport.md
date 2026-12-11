@@ -63,8 +63,6 @@ Everything interesting we found, ranked by how cool it is.
 return { decision: "allow", additionalContext: "WARNING: Protected file." };
 ```
 
-**Applies To:** `hooks/SecurityValidator.hook.ts`
-
 ---
 
 #### 2. Session ID Substitution

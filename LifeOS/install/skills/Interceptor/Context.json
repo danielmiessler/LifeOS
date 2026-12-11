@@ -16,14 +16,6 @@
       "file": "SKILL.md",
       "heading": "Data & Config"
     },
-    "what-it-does": {
-      "file": "References/CompleteGuide.md",
-      "heading": "What It Does"
-    },
-    "the-problem": {
-      "file": "References/CompleteGuide.md",
-      "heading": "The Problem"
-    },
     "how-it-works": {
       "file": "References/CompleteGuide.md",
       "heading": "How It Works"
@@ -32,17 +24,9 @@
       "file": "References/CompleteGuide.md",
       "heading": "Capabilities Overview — Six Verb Trees"
     },
-    "current-surfaces-verbs": {
+    "interceptor-vs-treg-vs-the-fetch-ladder-which-one-by-scale-auth": {
       "file": "References/CompleteGuide.md",
-      "heading": "Current surfaces & verbs"
-    },
-    "why-interceptor": {
-      "file": "References/CompleteGuide.md",
-      "heading": "Why Interceptor?"
-    },
-    "interceptor-vs-apify-vs-brightdata-which-one-by-scale-auth": {
-      "file": "References/CompleteGuide.md",
-      "heading": "Interceptor vs Apify vs BrightData — which one, by scale × auth"
+      "heading": "Interceptor vs treg vs the fetch ladder — which one, by scale × auth"
     },
     "hard-prohibitions-operative-on-every-invocation": {
       "file": "References/CompleteGuide.md",
@@ -54,7 +38,7 @@
     },
     "isolation-doctrine-critical-hard-rule-enforced-in-code": {
       "file": "References/CompleteGuide.md",
-      "heading": "Isolation Doctrine (CRITICAL — hard rule; `--context` enforced in code by InterceptorContextGuard)"
+      "heading": "Isolation Doctrine (CRITICAL — hard rule; `--context` is yours to pass: InterceptorContextGuard was retired 2026-10-24)"
     },
     "rendering-lifecycle-gate-the-hidden-tab-trap-mandatory-for-motion-responsive-work": {
       "file": "References/CompleteGuide.md",
@@ -104,10 +88,6 @@
       "file": "References/CompleteGuide.md",
       "heading": "Gotchas"
     },
-    "linux-flatpak-browser-the-four-hour-class-2026-07-19-fedora": {
-      "file": "References/CompleteGuide.md",
-      "heading": "Linux + Flatpak browser — the four-hour class (2026-07-19, Fedora)"
-    },
     "complete-guide": {
       "file": "References/CompleteGuide.md"
     },
@@ -116,44 +96,14 @@
       "heading": "Gotchas",
       "bodyOnly": true
     },
-    "intent-overridexhr": {
-      "file": "Intents/OverrideXhr.md"
-    },
     "intent-scrubflow": {
       "file": "Intents/ScrubFlow.md"
-    },
-    "intent-vmlifecycle": {
-      "file": "Intents/VmLifecycle.md"
     },
     "intent-recordflow": {
       "file": "Intents/RecordFlow.md"
     },
-    "intent-trustedinputgate": {
-      "file": "Intents/TrustedInputGate.md"
-    },
-    "intent-dispatchappleevent": {
-      "file": "Intents/DispatchAppleEvent.md"
-    },
-    "intent-readaxtree": {
-      "file": "Intents/ReadAxTree.md"
-    },
-    "intent-screenshotforvlm": {
-      "file": "Intents/ScreenshotForVlm.md"
-    },
-    "intent-readandextract": {
-      "file": "Intents/ReadAndExtract.md"
-    },
-    "intent-drivericheditor": {
-      "file": "Intents/DriveRichEditor.md"
-    },
     "intent-verifydeploy": {
       "file": "Intents/VerifyDeploy.md"
-    },
-    "intent-drivebackgroundedapp": {
-      "file": "Intents/DriveBackgroundedApp.md"
-    },
-    "intent-recordandreplaymacflow": {
-      "file": "Intents/RecordAndReplayMacFlow.md"
     },
     "intent-launchtestprofile": {
       "file": "Intents/LaunchTestProfile.md"
@@ -161,31 +111,31 @@
     "intent-reproduce": {
       "file": "Intents/Reproduce.md"
     },
-    "intent-multipagecompare": {
-      "file": "Intents/MultiPageCompare.md"
-    },
     "intent-update": {
       "file": "Intents/Update.md"
     },
     "intent-testform": {
       "file": "Intents/TestForm.md"
     },
-    "intent-capturebackgroundedapp": {
-      "file": "Intents/CaptureBackgroundedApp.md"
-    },
     "intent-replayflow": {
       "file": "Intents/ReplayFlow.md"
     },
-    "reference-commandreference": {
-      "file": "References/CommandReference.md"
-    },
     "reference-updaterecovery": {
       "file": "References/UpdateRecovery.md"
+    },
+    "linux-flatpak": {
+      "file": "References/LinuxFlatpak.md",
+      "heading": "Linux and Flatpak browser setup"
+    },
+    "reference-linuxflatpak": {
+      "file": "References/LinuxFlatpak.md"
+    },
+    "reference-vendorguides": {
+      "file": "References/VendorGuides.md"
     }
   },
   "bundles": {
     "verify": [
-      "capabilities-overview-six-verb-trees",
       "prerequisites",
       "compound-commands-preferred",
       "command-reference-moved"
@@ -198,7 +148,8 @@
       "intent-scrubflow"
     ],
     "native": [
-      "computer-use-macos-native-helper"
+      "computer-use-macos-native-helper",
+      "reference-vendorguides"
     ],
     "full": [
       "complete-guide"

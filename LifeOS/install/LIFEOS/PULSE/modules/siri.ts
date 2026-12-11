@@ -1,6 +1,6 @@
-// modules/siri.ts — Siri→{{DA_NAME}} voice turn endpoint.
+// modules/siri.ts — Siri→assistant voice turn endpoint.
 //
-// The iPhone leg is a stock Shortcuts shortcut named "Talk to {{DA_NAME}}": Siri
+// The iPhone leg is a stock Shortcuts shortcut (named for your assistant): Siri
 // dictates the principal's words, the shortcut POSTs them here, and Siri speaks the
 // reply back. This module is the "to and from" bridge: it runs the LifeOS
 // context brain (buildLifeosContextBlock + Claude Agent SDK query) with a
@@ -10,8 +10,27 @@
 // through a path-restricted Cloudflare Tunnel (the ingress config is the install's own,
 // maintainer-side; NOT in the public release payload) — the tunnel forwards a loopback Host header to satisfy the
 // anti-DNS-rebinding guard, and everything outside /api/siri/* 404s at the
-// tunnel edge. Auth: Authorization: Bearer $SIRI_API_KEY (header only, never
-// URL — constitutional security rule). Fail-closed when the key is unset.
+// tunnel edge.
+//
+// What the bearer grants: the reply is built from the principal's personal context
+// (identity, TELOS, projects, memory) and returned to the caller. So the bearer is the
+// principal's own credential, and the door treats it that way. refuseUnlessAuthorized()
+// runs before the body is read, in this order, and every check below is in this file:
+//   1. Key set: SIRI_API_KEY unset means 401 to everyone (fail closed).
+//   2. Key floor: a SIRI_API_KEY shorter than SIRI_KEY_MIN_LENGTH (32) characters never
+//      authenticates anyone. Every request gets 503 saying the key is too short and how
+//      long it must be; siriHealth() reports keyState "too_short" for Doctor or the dashboard.
+//   3. Lockout: SIRI_LOCKOUT_MAX_FAILURES (5) failed attempts inside SIRI_LOCKOUT_WINDOW_MS
+//      (10 minutes), counted across ALL callers because the key is one secret, lock the door
+//      for SIRI_LOCKOUT_MS (15 minutes). During a lockout every request, the right key
+//      included, gets 429 with Retry-After and the key is not compared at all. A failed
+//      attempt is any request that does not present exactly "Bearer <key>" in the
+//      Authorization header (header only, never URL — constitutional security rule).
+//      State is in memory; a Pulse restart clears it.
+//   4. Constant-time compare: the presented token and the key are each SHA-256 digested and
+//      the digests compared with timingSafeEqual, so neither content nor length leaks by timing.
+// Only a caller that passed all of these reaches runTurn(), the one place the personal
+// context is built and the model is called; nothing else in this file calls either.
 //
 // Continuity: SDK-resume session ID + 60-minute idle boundary. Single user
 // (the principal), sequential turns — a second request while one is processing gets
@@ -21,6 +40,8 @@ import { query } from "@anthropic-ai/claude-agent-sdk"
 import { buildLifeosContextBlock } from "../lib/lifeos-context"
 import { loadRemoteMcpServers, mcpStatusPromptLine } from "../lib/mcp-allowlist"
 import { homedir } from "node:os";
+import { existsSync } from "node:fs";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { getDAName, getPrincipalName } from "../../../hooks/lib/identity";
 
 const CWD = `${homedir()}/.claude`
@@ -30,7 +51,42 @@ const MAX_TURNS = 10 // speed over depth — this is a spoken exchange, not a wo
 const MAX_INPUT_CHARS = 2_000
 const MAX_REPLY_CHARS = 900 // soft cap, cut at sentence boundary
 
+// The one defense (ISA 20261101-injection-defense-one-system, ISC-8): this door runs
+// in Claude Code auto mode, so the auto-mode judge rules on every tool call, with the
+// install's settings behind it. Its system prompt (PULSE/lib/lifeos-context.ts) carries
+// identity, TELOS, PROJECTS and memory but not the Security Protocol text (security-doc pass, 2026-11-12). canUseTool is only the
+// place an ask lands when the judge defers to a host (an ask rule, a prompt). This
+// door has no screen to approve on, so it never allows by default: an ask is held.
+export const SIRI_PERMISSION_MODE = "auto"
+export const SIRI_HELD_MESSAGE = "That needs your yes; I've held it. Say yes in the terminal."
+export const SIRI_NOTIFY_MESSAGE = "Siri mode: /notify and port 31337 are blocked. The reply is spoken by Siri on the phone."
+
+// Auto mode needs a Claude Code newer than the one bundled in the pinned Agent SDK
+// (0.1.77 bundles 2.0.77, whose --permission-mode rejects "auto" and exits 1). The
+// installed CLI the terminal runs is the one that knows it: CLAUDE_BIN, else `claude` on the PATH, else the
+// standard user install location. Fail closed if none exists.
+export function siriClaudeExecutable(): string {
+  const bin = process.env.CLAUDE_BIN || Bun.which("claude") || `${homedir()}/.local/bin/claude`
+  if (!existsSync(bin)) throw new Error(`siri: Claude Code not found at ${bin}; auto mode needs the installed CLI`)
+  return bin
+}
+
+export function siriCanUseTool(toolName: string, input: unknown): { behavior: "deny"; message: string } {
+  if (toolName === "Bash") {
+    const cmd = typeof input === "object" && input !== null && "command" in input
+      ? String((input as Record<string, unknown>).command)
+      : String(input)
+    if (cmd.includes("31337") || cmd.includes("/notify")) {
+      log("warn", "canUseTool blocked /notify curl from SDK subprocess", { cmd: cmd.slice(0, 200) })
+      return { behavior: "deny", message: SIRI_NOTIFY_MESSAGE }
+    }
+  }
+  log("info", "canUseTool held an ask no one can answer here", { tool: toolName })
+  return { behavior: "deny", message: SIRI_HELD_MESSAGE }
+}
+
 let lastSessionId: string | undefined
+let sessionKeyFingerprint: string | undefined
 let lastMessageAt: number | null = null
 let processing = false
 let turnsServed = 0
@@ -41,20 +97,105 @@ function log(level: "info" | "warn" | "error", msg: string, extra?: Record<strin
   console.log(line)
 }
 
-function timingSafeEqualStr(a: string, b: string): boolean {
-  const ab = Buffer.from(a)
-  const bb = Buffer.from(b)
-  if (ab.length !== bb.length) return false
-  return require("crypto").timingSafeEqual(ab, bb)
+// ── Key check (see the header comment) ──────────────────────────────────────
+export const SIRI_KEY_MIN_LENGTH = 32
+export const SIRI_LOCKOUT_MAX_FAILURES = 5
+export const SIRI_LOCKOUT_WINDOW_MS = 10 * 60 * 1000
+export const SIRI_LOCKOUT_MS = 15 * 60 * 1000
+export const SIRI_KEY_TOO_SHORT_MESSAGE =
+  `SIRI_API_KEY is too short: it must be at least ${SIRI_KEY_MIN_LENGTH} characters. The Siri door refuses every request until it is.`
+const SIRI_LOCKED_REPLY = "Too many wrong keys reached me, so I've locked this door for a few minutes. Try again later."
+
+type SiriKeyState = "unset" | "too_short" | "ok"
+type ConfiguredKey = { state: "unset" } | { state: "too_short"; length: number } | { state: "ok"; key: string }
+
+// Length in characters (code points), so a key padded with multi-unit characters is not undercounted.
+function readConfiguredKey(): ConfiguredKey {
+  const key = (process.env.SIRI_API_KEY ?? "").trim()
+  if (!key) return { state: "unset" }
+  const length = [...key].length
+  if (length < SIRI_KEY_MIN_LENGTH) return { state: "too_short", length }
+  return { state: "ok", key }
 }
 
-function authorized(req: Request): boolean {
-  const key = (process.env.SIRI_API_KEY ?? "").trim()
-  if (!key) return false // fail closed — no key configured means no access
+let clockNow: () => number = Date.now
+let recentFailureTimes: number[] = []
+let lockedUntil = 0
+
+// Test seam and restart semantics in one: clears the failure window and any lockout,
+// and sets the clock the key check reads.
+export function resetSiriKeyGuard(clock: () => number = Date.now): void {
+  clockNow = clock
+  recentFailureTimes = []
+  lockedUntil = 0
+}
+
+function failuresInWindow(t: number): number[] {
+  return recentFailureTimes.filter((ft) => t - ft < SIRI_LOCKOUT_WINDOW_MS)
+}
+
+function lockoutRemainingMs(t: number): number {
+  return lockedUntil > t ? lockedUntil - t : 0
+}
+
+function recordFailedAttempt(t: number): void {
+  recentFailureTimes = failuresInWindow(t)
+  recentFailureTimes.push(t)
+  if (recentFailureTimes.length >= SIRI_LOCKOUT_MAX_FAILURES) {
+    lockedUntil = t + SIRI_LOCKOUT_MS
+    recentFailureTimes = []
+    log("warn", "siri door locked after repeated bad keys", {
+      failures: SIRI_LOCKOUT_MAX_FAILURES,
+      windowMs: SIRI_LOCKOUT_WINDOW_MS,
+      lockMs: SIRI_LOCKOUT_MS,
+    })
+  }
+}
+
+// Digest both sides first: timingSafeEqual then always compares 32 bytes, whatever was sent.
+function constantTimeEqual(presented: string, key: string): boolean {
+  const a = createHash("sha256").update(presented, "utf8").digest()
+  const b = createHash("sha256").update(key, "utf8").digest()
+  return timingSafeEqual(a, b)
+}
+
+function presentsKey(req: Request, key: string): boolean {
   const header = req.headers.get("authorization") ?? ""
   const m = header.match(/^Bearer\s+(.+)$/i)
   if (!m) return false
-  return timingSafeEqualStr(m[1].trim(), key)
+  return constantTimeEqual(m[1].trim(), key)
+}
+
+// Use a fingerprint of the accepted key to scope conversation history without storing the key.
+function authorize(req: Request): Response | string {
+  const configured = readConfiguredKey()
+  if (configured.state === "unset") {
+    log("warn", "unauthorized siri request (SIRI_API_KEY unset)")
+    return Response.json({ error: "unauthorized" }, { status: 401 })
+  }
+  if (configured.state === "too_short") {
+    log("warn", "siri door refused: SIRI_API_KEY under the floor", { length: configured.length, min: SIRI_KEY_MIN_LENGTH })
+    return Response.json(
+      { error: SIRI_KEY_TOO_SHORT_MESSAGE, reply: SIRI_KEY_TOO_SHORT_MESSAGE, minLength: SIRI_KEY_MIN_LENGTH },
+      { status: 503 },
+    )
+  }
+  const t = clockNow()
+  const remaining = lockoutRemainingMs(t)
+  if (remaining > 0) {
+    const retryAfterSec = Math.max(1, Math.ceil(remaining / 1000))
+    log("warn", "siri door locked; request refused", { retryAfterSec })
+    return Response.json(
+      { error: "locked out after repeated bad keys", reply: SIRI_LOCKED_REPLY, retryAfterSec },
+      { status: 429, headers: { "Retry-After": String(retryAfterSec) } },
+    )
+  }
+  if (!presentsKey(req, configured.key)) {
+    recordFailedAttempt(t)
+    log("warn", "unauthorized siri request")
+    return Response.json({ error: "unauthorized" }, { status: 401 })
+  }
+  return createHash("sha256").update(configured.key, "utf8").digest("hex")
 }
 
 // Strip anything TTS would read badly. The system prompt asks for plain prose;
@@ -78,7 +219,45 @@ export function sanitizeForSpeech(text: string): string {
   return t
 }
 
-async function runTurn(text: string): Promise<string> {
+// Every option the Siri session starts with, in one place so the test can read them.
+export function buildSiriSdkOptions(contextBlock: string, remoteMcp: Record<string, unknown>): Record<string, unknown> {
+  return {
+    cwd: CWD,
+    tools: { type: "preset", preset: "claude_code" },
+    permissionMode: SIRI_PERMISSION_MODE,
+    pathToClaudeCodeExecutable: siriClaudeExecutable(),
+    ...(Object.keys(remoteMcp).length > 0 ? { mcpServers: remoteMcp } : {}),
+    settingSources: ["user", "project"], // no "local" — skip CLAUDE.md mode/format machinery
+    // Channel marker — hooks skip the desktop /notify voice when not "desktop".
+    // The principal hears the reply through Siri's TTS on the phone, not the computer's speaker.
+    env: { ...process.env, LIFEOS_NOTIFICATION_CHANNEL: "siri" },
+    maxTurns: MAX_TURNS,
+    canUseTool: siriCanUseTool,
+    systemPrompt: {
+      type: "preset",
+      preset: "claude_code",
+      append: `\n\n${contextBlock}\n\n## SIRI MODE — HOW YOU RESPOND
+
+You are ${getDAName()}. ${getPrincipalName()} is talking to you HANDS-FREE through Siri on their iPhone — driving, walking, AirPods in. Your reply will be read aloud by text-to-speech, word for word. They cannot see a screen.
+
+Rules, absolute:
+- Answer in spoken prose only. NO markdown, NO bullets, NO headers, NO code, NO emoji, NO URLs, NO template scaffolding (no mode banners, no phase headers, no field prefixes).
+- 80 words or fewer unless they explicitly ask for depth. One breath, one answer.
+- Lead with the answer. No preamble.
+- Numbers and names the way a person says them out loud.
+- If a task needs real work (files, deploys, long research), do the quick version now and offer to queue the rest: "want me to pick that up at your computer?"
+- Speak as ${getDAName()} — precise, fast, warm through attention to their context.
+- ${mcpStatusPromptLine(Object.keys(remoteMcp))}`,
+    },
+  }
+}
+
+async function runTurn(text: string, keyFingerprint: string): Promise<string> {
+  if (sessionKeyFingerprint !== keyFingerprint) {
+    lastSessionId = undefined
+    lastMessageAt = null
+    sessionKeyFingerprint = keyFingerprint
+  }
   const now = Date.now()
   const isIdleReset = lastMessageAt !== null && now - lastMessageAt > IDLE_TIMEOUT_MS
   if (isIdleReset) {
@@ -93,50 +272,11 @@ async function runTurn(text: string): Promise<string> {
   // @MatiasBarboza) — default-deny on this remote channel; opt in per server
   // via LIFEOS_REMOTE_MCP_ALLOWLIST. See ../lib/mcp-allowlist.ts.
   const remoteMcp = loadRemoteMcpServers()
-  const sdkOptions: Record<string, unknown> = {
-    cwd: CWD,
-    tools: { type: "preset", preset: "claude_code" },
-    ...(Object.keys(remoteMcp).length > 0 ? { mcpServers: remoteMcp } : {}),
-    settingSources: ["user", "project"], // no "local" — skip CLAUDE.md mode/format machinery
-    // Channel marker — hooks skip the desktop /notify voice when not "desktop".
-    // The principal hears the reply through Siri's TTS on the phone, not the Mac speaker.
-    env: { ...process.env, LIFEOS_NOTIFICATION_CHANNEL: "siri" },
-    maxTurns: MAX_TURNS,
-    canUseTool: (toolName: string, input: unknown) => {
-      if (toolName === "Bash") {
-        const cmd = typeof input === "object" && input !== null && "command" in input
-          ? String((input as Record<string, unknown>).command)
-          : String(input)
-        if (cmd.includes("31337") || cmd.includes("/notify")) {
-          log("warn", "canUseTool blocked /notify curl from SDK subprocess", { cmd: cmd.slice(0, 200) })
-          return { behavior: "deny", message: "Siri mode: /notify and port 31337 are blocked. The reply is spoken by Siri on the phone." }
-        }
-      }
-      return { behavior: "allow", updatedInput: (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown> }
-    },
-    systemPrompt: {
-      type: "preset",
-      preset: "claude_code",
-      append: `\n\n${contextBlock}\n\n## SIRI MODE — HOW YOU RESPOND
+  const sdkOptions = buildSiriSdkOptions(contextBlock, remoteMcp)
 
-You are ${getDAName()}. ${getPrincipalName()} is talking to you HANDS-FREE through Siri on their iPhone — driving, walking, AirPods in. Your reply will be read aloud by text-to-speech, word for word. They cannot see a screen.
-
-Rules, absolute:
-- Answer in spoken prose only. NO markdown, NO bullets, NO headers, NO code, NO emoji, NO URLs, NO template scaffolding (no mode banners, no phase headers, no field prefixes).
-- 80 words or fewer unless they explicitly ask for depth. One breath, one answer.
-- Lead with the answer. No preamble.
-- Numbers and names the way a person says them out loud.
-- If a task needs real work (files, deploys, long research), do the quick version now and offer to queue the rest: "want me to pick that up on the Mac?"
-- Speak as ${getDAName()} — precise, fast, warm through attention to their context.
-- ${mcpStatusPromptLine(Object.keys(remoteMcp))}`,
-    },
-  }
-
-  const queryOpts: { prompt: string; resume?: string; options?: unknown } = {
-    prompt: text,
-    options: sdkOptions,
-  }
-  if (resumeFromSdk) queryOpts.resume = resumeFromSdk
+  // query() reads resume only inside options; beside them it was dropped and every
+  // turn started fresh (public issue #2795, @gjaworski86; PR #2800, @isihussain).
+  if (resumeFromSdk) sdkOptions.resume = resumeFromSdk
 
   // The controller must reach query() via `options.abortController`; a flag
   // checked between messages cannot cancel a turn stalled mid-tool.
@@ -145,7 +285,7 @@ Rules, absolute:
   const timeout = setTimeout(() => timeoutController.abort(), SDK_TIMEOUT_MS)
   sdkOptions.abortController = timeoutController
 
-  const conversation = query(queryOpts as never)
+  const conversation = query({ prompt: text, options: sdkOptions as never })
 
   let fullText = ""
   try {
@@ -172,7 +312,7 @@ Rules, absolute:
   lastMessageAt = Date.now()
   if (!fullText.trim()) {
     return timeoutController.signal.aborted
-      ? "That one is taking me longer than a phone call allows. Ask me again in a minute, or I can finish it on the Mac."
+      ? "That one is taking me longer than a phone call allows. Ask me again in a minute, or I can finish it at the computer."
       : "I did not get an answer generated. Try me again."
   }
   return sanitizeForSpeech(fullText)
@@ -182,10 +322,8 @@ export async function handleSiriRequest(req: Request, pathname: string): Promise
   if (pathname !== "/api/siri/turn") return null
   if (req.method !== "POST") return new Response("method not allowed", { status: 405 })
 
-  if (!authorized(req)) {
-    log("warn", "unauthorized siri request")
-    return Response.json({ error: "unauthorized" }, { status: 401 })
-  }
+  const keyFingerprint = authorize(req)
+  if (keyFingerprint instanceof Response) return keyFingerprint
 
   let text = ""
   try {
@@ -206,7 +344,7 @@ export async function handleSiriRequest(req: Request, pathname: string): Promise
   processing = true
   const started = Date.now()
   try {
-    const reply = await runTurn(text)
+    const reply = await runTurn(text, keyFingerprint)
     turnsServed++
     lastError = null
     const ms = Date.now() - started
@@ -224,6 +362,31 @@ export async function handleSiriRequest(req: Request, pathname: string): Promise
   }
 }
 
-export function siriHealth(): { configured: boolean; turnsServed: number; lastError: string | null } {
-  return { configured: Boolean((process.env.SIRI_API_KEY ?? "").trim()), turnsServed, lastError }
+export type SiriHealth = {
+  configured: boolean // true only when the key is set AND meets the floor: the door can open
+  keyState: SiriKeyState
+  keyMinLength: number
+  keyError: string | null
+  lockedOut: boolean
+  lockoutRetryAfterSec: number
+  recentFailures: number
+  turnsServed: number
+  lastError: string | null
+}
+
+export function siriHealth(): SiriHealth {
+  const configuredKey = readConfiguredKey()
+  const t = clockNow()
+  const remaining = lockoutRemainingMs(t)
+  return {
+    configured: configuredKey.state === "ok",
+    keyState: configuredKey.state,
+    keyMinLength: SIRI_KEY_MIN_LENGTH,
+    keyError: configuredKey.state === "too_short" ? SIRI_KEY_TOO_SHORT_MESSAGE : null,
+    lockedOut: remaining > 0,
+    lockoutRetryAfterSec: remaining > 0 ? Math.max(1, Math.ceil(remaining / 1000)) : 0,
+    recentFailures: failuresInWindow(t).length,
+    turnsServed,
+    lastError,
+  }
 }

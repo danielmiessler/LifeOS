@@ -49,7 +49,7 @@ The output must be exactly 5 lines, numbered, with one clear concept per line:
 ```
 
 ```
-/cse5 [content to explain]
+CSE5 [content to explain]
 ```
 
 Or provide content and say "run CSE5 on this" or "explain this in 5 lines"

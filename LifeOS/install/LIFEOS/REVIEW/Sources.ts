@@ -6,17 +6,17 @@
  * whether it actually read its source (ISC-72): a missing or unparseable file yields no items and
  * `read: false` with the reason, so an empty source and a dead one never look the same in the run record.
  *
- * @version 1.3.0
+ * @version 1.0.3.0
  *
- * 1.3.0: producer vigil-advocate reads the continuous advocate's recommendation rows from the STATVS record.
+ * 1.3.0: producer vigil-advocate reads the continuous advocate's recommendation rows from the Replay record.
  * 1.2.0: the ideal-state producer also reads needs-input rows from the loop's reconcile.json
  * (current-ideal delta ISC-57).
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { readJson } from "./Store";
-import { scan, statvsDir } from "../STATVS/index";
-import { recordRows, type CloudConn, type RecordRow } from "../STATVS/lib/cloudRead";
+import { scan, replayDir } from "../REPLAY/index";
+import { recordRows, type CloudConn, type RecordRow } from "../REPLAY/lib/cloudRead";
 import { wordsByHash } from "../VIGIL/Decision";
 import type { AdvocateRecLike, AuditProposalLike, HypothesisLike, SocratesFindingLike, TriageClusterLike, V4RecLike, VigilRecLike } from "./Weekly";
 
@@ -61,7 +61,7 @@ export const readIdealRecs = (path: string): SourceRead<IdealRecRow> =>
   readJsonSource(path, (v) => { const recs = (v as { recs?: unknown } | null)?.recs; return Array.isArray(recs) ? (recs as IdealRecRow[]) : null; });
 
 type TieredRow = { key?: unknown; file?: unknown; tier?: unknown; tier_why?: unknown };
-/** Ideal-state target rows whose gap tier is needs-input in the latest reconcile, each an open decision for him. */
+/** Ideal-state target rows whose gap tier is needs-input in the latest reconcile, each requiring a decision. */
 export const readIdealNeedsInput = (path: string): SourceRead<IdealRecRow> =>
   readJsonSource(path, (v) => {
     const r = v as { generated_at?: unknown; rows?: unknown } | null;
@@ -224,10 +224,10 @@ export function readVigilRecs(outboxPath: string, source: "model-advisor" | "sha
   return readOk([...byKey.values()], bad ? `${bad} unparseable ${source} line${bad === 1 ? "" : "s"} skipped` : undefined);
 }
 
-// ── The continuous advocate, through the STATVS record ──────────────────────
+// ── The continuous advocate, through the Replay record ──────────────────────
 
 /**
- * The advocate's recommendations from the STATVS record (stream vigil-log, kind recommendation), last 14
+ * The advocate's recommendations from the Replay record (stream vigil-log, kind recommendation), last 14
  * days. Each is a change an advocate run proposed and did not make: Review puts it in front of the principal.
  * `dir` is the record (tests pass a temp one). A record that does not exist is unread.
  * A row carries ids and `words_sha256` only (P10, design §1.3); the change, why and target are joined back from
@@ -235,14 +235,14 @@ export function readVigilRecs(outboxPath: string, source: "model-advisor" | "sha
  * still carries `change` and `why` and reads as before. A hash with no local words is skipped as malformed.
  */
 export function readAdvocateRecs(dir?: string, now = new Date(), words: (hash: string) => Record<string, string> | null = wordsByHash): SourceRead<AdvocateRecLike> {
-  const root = dir ?? statvsDir();
+  const root = dir ?? replayDir();
   if (!existsSync(root)) return unread(`missing: ${root}`);
   const from = new Date(now.getTime() - 14 * 86_400_000).toISOString().slice(0, 10);
   const r = scan({ dir: root, streams: ["vigil-log"], fromDate: from });
   return advocateRecsFrom(r.rows, r.problems ?? [], words);
 }
 
-/** The same recommendations from the cloud record plus this machine's unshipped rows (STATVS migration ISA ISC-179): the weekly run reads them this way. */
+/** The same recommendations from the cloud record plus this machine's unshipped rows (Replay migration ISA ISC-179): the weekly run reads them this way. */
 export async function loadAdvocateRecs(now = new Date(), words: (hash: string) => Record<string, string> | null = wordsByHash, conn?: CloudConn): Promise<SourceRead<AdvocateRecLike>> {
   const from = new Date(now.getTime() - 14 * 86_400_000).toISOString().slice(0, 10);
   const r = await recordRows({ streams: ["vigil-log"], fromDate: from }, conn ? { conn } : {});

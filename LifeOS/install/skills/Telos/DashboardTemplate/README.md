@@ -196,7 +196,7 @@ The template includes a complete file management system for TELOS files (markdow
 - Save functionality with success/error feedback
 
 **API Endpoints**:
-- `app/api/file/get/route.ts` - Fetches individual file content
+- `app/api/file/get/route.ts` - Fetches individual file content: only a name discovery lists (`<name>.md`, `data/<name>.csv`), resolved inside the TELOS directory with symlinks dereferenced, and only for the dashboard's own page or a client on this machine (loopback Host, same-origin; `TELOS_DASHBOARD_ALLOWED_HOSTS` adds hosts, as for the write routes). Run the server bound to loopback (`next dev -H 127.0.0.1`) so nothing off the machine can reach it at all
 - `app/api/file/save/route.ts` - Saves edited content back to disk under the shared TELOS lock, after a `Backups/<name>.dashboard-<stamp>` copy; refuses an edit inside an AUTOMATED region
 
 **Features**:

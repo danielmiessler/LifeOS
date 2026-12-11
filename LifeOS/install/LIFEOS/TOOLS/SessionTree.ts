@@ -1,12 +1,13 @@
 #!/usr/bin/env bun
 /**
- * @version 2.0.1
+ * @version 2.0.0.5
  * SessionTree.ts — the stray-process reaper for a Claude session: which processes the session
  * started, which of them outlived their purpose, and which of those it kills.
  *
  *   bun LIFEOS/TOOLS/SessionTree.ts show [--session <id>] [--json]
  *   bun LIFEOS/TOOLS/SessionTree.ts reap [--session <id>] [--apply]
  *   bun LIFEOS/TOOLS/SessionTree.ts snapshot            # bridge: JSON on stdin, JSON line out, writes the state file
+ *   bun LIFEOS/TOOLS/SessionTree.ts turns [--json]      # every live session's long or silent open turn (read-only)
  *
  * WHY: Claude Code never reaps a background subagent's Bash after the turn, sets no time limit on
  * background commands in terminal sessions, and lets commands survive the session's process. Agent
@@ -36,7 +37,6 @@
  *   agent-stopped  a work-shaped process started by an agent that stopped ≥5 min ago      (reaped)
  *   hung-hook      a hook process of this session running ≥10 min                          (flagged)
  *   over-deadline  a work-shaped process this live session's own shell started, no agent owner, ≥30 min (flagged)
- *                  (2026-10-09: a `bun test ./` hung 8h under a live shell and matched no kind)
  *   dead-session   a work-shaped process launchd adopted after its session died, ≥10 min
  *                  (reaped machine-wide by OrphanReaper on its launchd clock, never by a session)
  * Never selected: anything whose environment carries LIFEOS_DETACH_OK, anything of another live
@@ -57,7 +57,7 @@
  * declares itself with LIFEOS_DETACH_OK=<reason> (ManageDevServer, Tome, Bunker's code sweep).
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { CString, dlopen, FFIType, ptr, type Pointer } from "bun:ffi";
@@ -140,6 +140,9 @@ export const WORK_SHAPES: readonly RegExp[] = [
   /--headless\b/,
 ];
 
+/** The executable of an installed Mac app: `/Applications/<Name>.app/Contents/MacOS/…` (or ~/Applications, /System/Applications) at the start of the command line. */
+export const INSTALLED_APP = /^(?:\/System|\/Users\/[^/]+)?\/Applications\/[^/]+\.app\/Contents\/MacOS\//;
+
 export function isWorkShape(command: string): boolean {
   if (command.includes(".app/") || command.includes("/Library/Application Support/")) return false;
   return WORK_SHAPES.some((re) => re.test(command));
@@ -193,7 +196,7 @@ export function readProcs(): Proc[] {
       const native = readProcsNative();
       if (native) return native;
     } catch (err) {
-      // An impossible state stays loud; any other native failure falls back to ps (Astra review, 2026-10-09).
+      // An impossible state stays loud; any other native failure falls back to ps.
       if (err instanceof InvariantViolation) throw err;
       process.stderr.write(`SessionTree: native process read failed, using ps: ${String(err)}\n`);
     }
@@ -201,11 +204,35 @@ export function readProcs(): Proc[] {
   return readProcsPs();
 }
 
-export function readProcsPs(): Proc[] {
+/** The two `ps` argument lists. Linux procps rejects BSD `-x` after a dash and has no `-E`; its BSD-style `e` modifier appends the environment after the command the same way, so parseTables reads both tables unchanged. macOS keeps its flags byte for byte. */
+export function psArgs(platform: NodeJS.Platform = process.platform): { plain: string[]; env: string[] } {
+  if (platform === "linux") {
+    return { plain: ["-ww", "-A", "-o", "pid=,ppid=,tty=,etime=,command="], env: ["-ww", "-A", "e", "-o", "pid=,command="] };
+  }
+  return { plain: ["-ww", "-Axo", "pid=,ppid=,tty=,etime=,command="], env: ["-ww", "-E", "-Axo", "pid=,command="] };
+}
+
+export function readProcsPs(platform: NodeJS.Platform = process.platform): Proc[] {
   const opts = { encoding: "utf8" as const, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] as ["ignore", "pipe", "ignore"] };
-  const plain = execFileSync("ps", ["-ww", "-Axo", "pid=,ppid=,tty=,etime=,command="], opts);
-  const env = execFileSync("ps", ["-ww", "-E", "-Axo", "pid=,command="], opts);
-  return parseTables(plain, env);
+  const args = psArgs(platform);
+  const plain = execFileSync("ps", args.plain, opts);
+  const env = execFileSync("ps", args.env, opts);
+  const rows = parseTables(plain, env);
+  return platform === "linux" ? linuxRows(rows) : rows;
+}
+
+/** A per-user service manager: `/usr/lib/systemd/systemd --user` and its spellings. */
+const SYSTEMD_USER = /^(?:\S*\/)?systemd\s+--user(?:\s|$)/;
+
+/**
+ * Linux rows in the shape the reap rules read, which is the macOS one (public issue #2832, @pana-ce): procps
+ * prints a missing controlling tty as `?` where BSD ps prints `??`, and an orphan can be adopted by the
+ * `systemd --user` subreaper where macOS always hands it to launchd. A child of init (pid 1) or of a
+ * `systemd --user` manager reads as ppid 1. Every other field passes through.
+ */
+export function linuxRows(rows: Proc[]): Proc[] {
+  const adopters = new Set(rows.filter((r) => SYSTEMD_USER.test(r.command)).map((r) => r.pid));
+  return rows.map((r) => ({ ...r, tty: r.tty === "?" ? "??" : r.tty, ppid: adopters.has(r.ppid) ? 1 : r.ppid }));
 }
 
 // ── Native process table (macOS) ────────────────────────────────────────────
@@ -345,7 +372,7 @@ function kinfoAll(libc: Libc): KRow[] | null {
     }
     // Layout check against this process's own row, field by field, else the offsets are wrong for this kernel
     // and the ps path is used. pid and ppid alone left stat, start time, uids and comm unchecked, and a wrong
-    // stat or start time changes which processes look reapable (Astra review, 2026-10-09).
+    // stat or start time changes which processes look reapable.
     const self = rows.find((r) => r.pid === process.pid);
     if (!self || self.ppid !== process.ppid || self.zombie) return null;
     if (self.ruid !== process.getuid!() || self.euid !== process.geteuid!()) return null;
@@ -640,7 +667,11 @@ export function buildTree(input: BuildInput): Tree {
     // The label names the work, not the wrapper: the wrapped command, or the one child a bare wrapper holds.
     const node: ProcNode = { pid: r.pid, label: procLabel(r.command), ageS: r.ageS, descendants: desc.map((d) => d.pid), agentId };
     const owner = agentId ? agentById.get(agentId) : undefined;
-    const workShaped = [r, ...own].some((p) => isWorkShape(wrapperBody(p.command)?.body ?? p.command));
+    // Exempt installed GUI app processes even when their plugins resemble work.
+    // Match the app executable itself under Applications. Arguments, wrappers,
+    // runtimes under Application Support, and headless browsers stay eligible for classification.
+    const appRoot = INSTALLED_APP.test(r.command) && !/--headless\b|--remote-debugging-port\b/.test(r.command);
+    const workShaped = !appRoot && [r, ...own].some((p) => isWorkShape(wrapperBody(p.command)?.body ?? p.command));
     const startedMs = now - r.ageS * 1000;
     // Typed in a terminal the session did not run in: tagged with it, never started by it.
     const foreign = chain.some((p) => otherTerminal(p.term, sessionTerm));
@@ -721,6 +752,225 @@ export function fmtAge(s: number): string {
   if (s < 60) return `${s}s`;
   if (s < 3600) return `${Math.floor(s / 60)}m`;
   return `${Math.floor(s / 3600)}h${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}`;
+}
+
+
+// ── Turns: is a session's open turn working, or hung? ───────────────────────
+// Elapsed time alone cannot distinguish a busy turn from a hung turn. A turn is open from the first main-chain entry after the
+// last end of turn. It is silent when nothing under the session wrote for SILENT_TURN_S (the main transcript, every
+// subagent and workflow transcript, journals): a hung model stream, a wedged tool, or a permission prompt nobody answered.
+
+export type TurnKind = "long-turn" | "silent-turn" | "silent-command";
+/** A tool call the turn made that has no result yet. `detail` is the call's own description or its first program, never its arguments. */
+export interface PendingCall { tool: string; detail: string | null }
+export interface TurnRead { open: boolean; startedMs: number | null; lastTool: string | null; pending?: PendingCall | null }
+/** silent-turn: nothing under the session wrote and no command of its own is running, so the model or a tool is hung or a prompt waits on {{PRINCIPAL_NAME}}. silent-command: the same silence while a work-shaped command it started runs (a long build, or a hung one). `cause` is what the evidence says is holding it (ISC-30). */
+export interface TurnVerdict { kind: TurnKind; session: string; pid: number | null; startedMs: number; ageS: number; silentS: number; label: string; cause: string; harness?: "claude" | "codex" }
+/** A turn this long is worth a line on /running and Pulse, never a text: long is not wrong. */
+export const LONG_TURN_S = 30 * 60;
+/** An open turn with no write anywhere under its session for this long is hung until shown otherwise. */
+export const SILENT_TURN_S = 10 * 60;
+const TURN_TAIL_BYTES = 4 * 1024 * 1024;
+const INTERRUPTED = /^\[Request interrupted/;
+
+/** The open turn in a transcript, read from its tail. Ends of turn: an assistant entry with stop_reason end_turn, an API error message, or an interrupt. */
+export function readTurn(lines: string[]): TurnRead {
+  let startedMs: number | null = null, lastTool: string | null = null;
+  const open = new Map<string, PendingCall>(); // tool_use id → the call, until its tool_result arrives
+  for (const line of lines) {
+    let j: any;
+    try { j = JSON.parse(line); } catch { continue; } // the first line of a tail window is usually cut
+    if (j?.isSidechain || (j?.type !== "user" && j?.type !== "assistant")) continue;
+    // Idle compaction writes a user entry. Exclude summaries so they cannot open a turn.
+    if (j.isCompactSummary === true) continue;
+    const ts = Date.parse(j.timestamp ?? "");
+    if (!Number.isFinite(ts)) continue;
+    const content = j.message?.content;
+    const text = typeof content === "string" ? content : Array.isArray(content) ? content.filter((b: any) => b?.type === "text").map((b: any) => b.text).join("") : "";
+    const ended = (j.type === "assistant" && (j.message?.stop_reason === "end_turn" || j.isApiErrorMessage === true)) || (j.type === "user" && INTERRUPTED.test(text));
+    if (ended) { startedMs = null; lastTool = null; open.clear(); continue; }
+    if (startedMs === null) startedMs = ts;
+    if (!Array.isArray(content)) continue;
+    for (const b of content) {
+      if (j.type === "assistant" && b?.type === "tool_use") {
+        lastTool = String(b.name ?? "tool");
+        open.set(String(b.id ?? `anon-${open.size}`), { tool: lastTool, detail: callDetail(b.input) });
+      } else if (j.type === "user" && b?.type === "tool_result") open.delete(String(b.tool_use_id ?? ""));
+    }
+  }
+  const pending = [...open.values()].at(-1) ?? null;
+  return { open: startedMs !== null, startedMs, lastTool, pending };
+}
+
+/** A call's own description, else its first program; never its arguments, which can carry anything. */
+function callDetail(input: any): string | null {
+  const d = typeof input?.description === "string" ? input.description.trim() : "";
+  if (d) return d.length > 60 ? `${d.slice(0, 59)}…` : d;
+  const cmd = Array.isArray(input?.command) ? input.command.join(" ") : typeof input?.command === "string" ? input.command : "";
+  return cmd.trim() ? procWork(cmd.trim()) : null;
+}
+
+/**
+ * The executable, plus its subcommand when that is a plain word (`bun test`, `git push`), for text that leaves the
+ * machine: never a path, a host, a flag or a value (ISC-10 for turns). procLabel keeps four words and is for local boards only.
+ */
+export function procWork(command: string): string {
+  const [exe, sub] = procLabel(command).split(" ");
+  return sub && /^[a-z][a-z-]{1,20}$/.test(sub) ? `${exe} ${sub}` : exe ?? "shell";
+}
+
+/**
+ * The open turn in a Codex rollout (ISC-28). Codex marks a turn with `task_started` and ends it with `task_complete`
+ * or `turn_aborted`; a `function_call`, `custom_tool_call` or `local_shell_call` is pending until its `*_output`.
+ */
+export function readCodexTurn(lines: string[]): TurnRead {
+  let startedMs: number | null = null, lastTool: string | null = null;
+  const open = new Map<string, PendingCall>();
+  for (const line of lines) {
+    let j: any;
+    try { j = JSON.parse(line); } catch { continue; }
+    const ts = Date.parse(j?.timestamp ?? ""), p = j?.payload;
+    if (!Number.isFinite(ts) || !p) continue;
+    if (j.type === "event_msg") {
+      if (p.type === "task_started") { startedMs = ts; lastTool = null; open.clear(); }
+      else if (p.type === "task_complete" || p.type === "turn_aborted") { startedMs = null; lastTool = null; open.clear(); }
+      continue;
+    }
+    if (j.type !== "response_item" || startedMs === null) continue;
+    const id = String(p.call_id ?? p.id ?? ""), t = String(p.type ?? "");
+    if (/_output$/.test(t)) open.delete(id);
+    else if (t === "function_call" || t === "custom_tool_call" || t === "local_shell_call") {
+      lastTool = String(p.name ?? (t === "local_shell_call" ? "shell" : "tool"));
+      let args: any = p.action ?? null;
+      if (!args && typeof p.arguments === "string") { try { args = JSON.parse(p.arguments); } catch { args = null; } }
+      open.set(id || `anon-${open.size}`, { tool: lastTool, detail: t === "custom_tool_call" ? null : callDetail(args) });
+    }
+  }
+  return { open: startedMs !== null, startedMs, lastTool, pending: [...open.values()].at(-1) ?? null };
+}
+
+/** A Codex session's rollout file: `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-…-<id>.jsonl`, looked for in the last `days` day folders. */
+export function codexRolloutOf(session: string, root = join(process.env.CODEX_HOME || join(process.env.HOME ?? "", ".codex"), "sessions"), now = Date.now(), days = 8): string | null {
+  const id = session.replace(/[^A-Za-z0-9_-]/g, "");
+  if (!id) return null;
+  for (let d = 0; d < days; d++) {
+    const t = new Date(now - d * 86_400_000), pad = (n: number) => String(n).padStart(2, "0");
+    const dir = join(root, String(t.getFullYear()), pad(t.getMonth() + 1), pad(t.getDate()));
+    let names: string[];
+    try { names = readdirSync(dir); } catch { continue; }
+    const hit = names.find((n) => n.endsWith(`-${id}.jsonl`));
+    if (hit) return join(dir, hit);
+  }
+  return null;
+}
+
+const ASK_TOOLS = /^(AskUserQuestion|request_user_input)$/;
+const AGENT_TOOLS = /^(Agent|Task|Workflow|spawn_agent|wait_agent)$/;
+const SHELL_TOOLS = /^(Bash|shell|local_shell|exec_command)$/;
+
+/**
+ * What is holding a silent turn, from evidence only (ISC-30): the command it runs and whether that command uses CPU,
+ * else the call still open, else the model, which owes a reply. `waitingCpu` is the command's %CPU, null when unread.
+ */
+export function turnCause(turn: TurnRead, waitingOn: string | null, waitingCpu: number | null = null): string {
+  if (waitingOn) {
+    if (waitingCpu === null) return `running ${waitingOn}`;
+    return waitingCpu >= 1 ? `running ${waitingOn}, still using CPU (${Math.round(waitingCpu)}%), so it is slow rather than stuck` : `running ${waitingOn} at 0% CPU, so it is blocked on the network, a lock or input`;
+  }
+  const p = turn.pending;
+  if (p) {
+    const what = p.detail ? `${p.tool} call (${p.detail})` : `${p.tool} call`;
+    if (ASK_TOOLS.test(p.tool)) return "waiting on your answer to its question";
+    if (AGENT_TOOLS.test(p.tool)) return `inside an ${what} whose agents have gone quiet too`;
+    if (SHELL_TOOLS.test(p.tool)) return `inside a ${what} with no process running under it, so it is most likely waiting on a permission prompt`;
+    return `inside a ${what} that has not returned`;
+  }
+  return turn.lastTool ? `waiting on the model: its last step (${turn.lastTool}) finished and no reply has started` : "waiting on the model: no reply has started since the prompt";
+}
+
+/** The newest mtime under a directory, at most `depth` levels down. Absent means 0. */
+export function newestWrite(path: string, depth = 4): number {
+  let st: ReturnType<typeof statSync>;
+  try { st = statSync(path); } catch { return 0; }
+  if (!st.isDirectory() || depth <= 0) return st.mtimeMs;
+  let best = st.mtimeMs;
+  try { for (const e of readdirSync(path)) best = Math.max(best, newestWrite(join(path, e), depth - 1)); } catch { /* unreadable: what we have */ }
+  return best;
+}
+
+function tailLines(path: string, bytes = TURN_TAIL_BYTES): string[] {
+  const size = statSync(path).size, start = Math.max(0, size - bytes);
+  const fd = openSync(path, "r");
+  try {
+    const buf = Buffer.alloc(size - start);
+    readSync(fd, buf, 0, buf.length, start);
+    return buf.toString("utf8").split("\n").filter(Boolean);
+  } finally { closeSync(fd); }
+}
+
+/** The transcript of a session, in any project folder. */
+export function transcriptOf(session: string, projects = join(getClaudeDir(), "projects")): string | null {
+  const id = session.replace(/[^A-Za-z0-9_-]/g, "");
+  if (!id || !existsSync(projects)) return null;
+  for (const project of readdirSync(projects)) { const p = join(projects, project, `${id}.jsonl`); if (existsSync(p)) return p; }
+  return null;
+}
+
+/**
+ * The verdict on one session's open turn, or null when the turn is closed or ordinary. `waitingOn` is a work-shaped
+ * process the session's own claude is running (a long build or test), named so the reader can tell a slow command from a hang.
+ */
+export function judgeTurn(input: { session: string; pid: number | null; turn: TurnRead; lastWriteMs: number; now: number; waitingOn?: string | null; waitingCpu?: number | null; harness?: "claude" | "codex" }): TurnVerdict | null {
+  const { turn, now } = input;
+  if (!turn.open || turn.startedMs === null) return null;
+  const ageS = Math.max(0, Math.round((now - turn.startedMs) / 1000)), silentS = Math.max(0, Math.round((now - input.lastWriteMs) / 1000));
+  const doing = input.waitingOn ? `waiting on ${input.waitingOn}` : turn.lastTool ? `last call ${turn.lastTool}` : "no tool call yet";
+  const what = input.harness === "codex" ? "Codex turn" : "turn";
+  const base = { session: input.session, pid: input.pid, startedMs: turn.startedMs, ageS, silentS, ...(input.harness ? { harness: input.harness } : {}) };
+  if (silentS >= SILENT_TURN_S) {
+    const cause = turnCause(turn, input.waitingOn ?? null, input.waitingCpu ?? null);
+    return { ...base, kind: input.waitingOn ? "silent-command" : "silent-turn", cause, label: `${what} ${fmtAge(ageS)}, nothing written for ${fmtAge(silentS)}, ${cause}` };
+  }
+  if (ageS >= LONG_TURN_S) return { ...base, kind: "long-turn", cause: doing, label: `${what} ${fmtAge(ageS)}, last write ${fmtAge(silentS)} ago, ${doing}` };
+  return null;
+}
+
+/** Every live interactive session's turn verdict. A session whose transcript cannot be found is skipped, never guessed. */
+/** Where sessionTurns finds sessions and their files; tests hand in their own. */
+export interface TurnSource { sessions: Array<{ sessionId: string; harness: string; pid: number | null }>; alive: (s: { pid: number | null }) => boolean; locate: (s: { sessionId: string; harness: string }) => string | null }
+
+export async function sessionTurns(procs: Proc[] = readProcs(), now = Date.now(), cpuOf: (pid: number) => number | null = cpuPercent, src?: TurnSource): Promise<TurnVerdict[]> {
+  if (!src) {
+    const { readSessions, isAlive } = await import("./LiveSessions");
+    src = { sessions: readSessions(), alive: (s) => isAlive(s as Parameters<typeof isAlive>[0]), locate: (s) => s.harness === "codex" ? codexRolloutOf(s.sessionId, undefined, now) : transcriptOf(s.sessionId) };
+  }
+  const out: TurnVerdict[] = [];
+  // Interactive and headless sessions alike: every SessionStart but a subagent's registers (ISC-29), terminal or not.
+  for (const s of src.sessions) {
+    if ((s.harness !== "claude" && s.harness !== "codex") || !src.alive(s)) continue;
+    const path = src.locate(s);
+    if (!path) continue;
+    let turn: TurnRead;
+    try { turn = s.harness === "codex" ? readCodexTurn(tailLines(path)) : readTurn(tailLines(path)); } catch { continue; }
+    if (!turn.open) continue;
+    const lastWriteMs = s.harness === "codex" ? newestWrite(path, 0) : Math.max(newestWrite(path, 0), newestWrite(path.replace(/\.jsonl$/, "")));
+    // Only a command started inside this turn can be what the turn waits on; an older child (an MCP or language server) is not.
+    const turnAgeS = turn.startedMs === null ? 0 : (now - turn.startedMs) / 1000;
+    const kids = s.pid ? procs.filter((p) => p.ppid === s.pid && isWorkShape(p.command) && p.ageS <= turnAgeS + 60) : [];
+    const waitingOn = kids.length ? `${procWork(kids[0]!.command)} (${fmtAge(kids[0]!.ageS)})` : null;
+    // CPU is read only for a silent turn with a command under it, the one case where it tells slow from stuck.
+    const silent = now - lastWriteMs >= SILENT_TURN_S * 1000;
+    const waitingCpu = silent && kids.length ? cpuOf(kids[0]!.pid) : null;
+    const v = judgeTurn({ session: s.sessionId, pid: s.pid, turn, lastWriteMs, now, waitingOn, waitingCpu, harness: s.harness });
+    if (v) out.push(v);
+  }
+  return out;
+}
+
+/** A process's %CPU from ps, or null when it is gone or unreadable. */
+export function cpuPercent(pid: number): number | null {
+  try { const v = Number.parseFloat(execFileSync("ps", ["-o", "%cpu=", "-p", String(pid)], { encoding: "utf8", timeout: 3000 }).trim()); return Number.isFinite(v) ? v : null; }
+  catch { return null; }
 }
 
 // ── State file, reaping, CLI ────────────────────────────────────────────────
@@ -859,6 +1109,12 @@ async function main(): Promise<void> {
     if (!input.session_id && session) input.session_id = session;
     if (!/^[A-Za-z0-9_-]+$/.test(input.session_id ?? "")) { console.log(JSON.stringify({ error: "session_id required" })); process.exit(1); }
     console.log(JSON.stringify(await snapshot(input)));
+  } else if (cmd === "turns") {
+    // Report long or silent open turns in live sessions. Read-only.
+    const turns = await sessionTurns();
+    if (args.includes("--json")) console.log(JSON.stringify(turns, null, 2));
+    else if (!turns.length) console.log("SessionTree: no long or silent turns.");
+    else for (const t of turns) console.log(`${t.kind === "long-turn" ? "⏳ Long" : "⚠ Silent"}  session ${t.session.slice(0, 8)}  pid ${t.pid ?? "?"}  ${t.label}`);
   } else if (cmd === "show" || cmd === "reap") {
     if (!session) { console.error("no session: pass --session <id> or run inside a Claude session"); process.exit(2); }
     // By hand there is no agent feed, so agent-stopped cannot be judged: a hand-run reap selects orphaned only.

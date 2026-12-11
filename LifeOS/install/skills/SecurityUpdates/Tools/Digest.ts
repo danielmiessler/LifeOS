@@ -11,7 +11,7 @@
  * has no URL, so an undated item is still recognized on the next run.
  * Exit codes: 0 ok, 1 check failed, 2 usage or input error.
  *
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 
 import { createHash } from "node:crypto";

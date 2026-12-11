@@ -75,7 +75,7 @@ const WRAPPER_VALUE_FLAGS: Record<string, Set<string>> = {
 /**
  * Lower-cased program name of a word: its last path segment, minus any `@version` suffix and a
  * script-shim extension (`node …/bin/wrangler.js`, `wrangler.cmd`), so a guard sees the CLI the
- * file is. `.ts` is kept: `bun CfEnv.ts` names the wrapper, never the provider CLI.
+ * file is. `.ts` is kept: `bun Airlock.ts` names the wrapper, never the provider CLI.
  */
 export function programName(word: string | undefined): string {
   return basename(word ?? "").toLowerCase().replace(/@.*$/, "").replace(/\.(?:c?js|mjs|cmd)$/, "");
@@ -303,7 +303,7 @@ const RUNNER_INLINE_CODE_FLAGS = new Set(["-e", "--eval", "--print"]);
  * The program an argv really runs, through package runners: `bunx wrangler deploy`,
  * `npx -y wrangler@3 deploy`, `bun x cf deploy`, `pnpm dlx wrangler deploy`, `npm exec -- cf deploy`,
  * `node node_modules/.bin/wrangler deploy` all resolve to the provider CLI with its own arguments.
- * `bun CfEnv.ts deploy` resolves to `cfenv.ts`, which is not a provider CLI.
+ * `bun Airlock.ts deploy` resolves to `airlock.ts` (and `bun CfEnv.ts deploy` to `cfenv.ts`), which is not a provider CLI.
  */
 export function effectiveProgram(argv: string[]): { program: string; args: string[]; word: string } {
   let cur = argv;

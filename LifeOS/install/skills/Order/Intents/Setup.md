@@ -24,7 +24,7 @@ Checkout is verified the first time the principal actually orders, through the f
 
 ## Tool contract
 
-Verified against v0.2.4.
+Verified against v0.2.6 (2026-11-27).
 
 - Source: GitHub Releases on `doordash-oss/doordash-cli` (the `doordash-oss` org). The `dd-cli` on npm is an unrelated community package.
 - Assets: `dd-cli-v<ver>-darwin-arm64.tar.gz` (macOS Apple Silicon) and `-linux-amd64` (glibc Linux). Each ships a `.sha256` sibling.
@@ -47,6 +47,10 @@ Add `~/.local/bin` to PATH in your shell profile; a fresh Bash tool call may sti
 ### Sign in (the one human step)
 
 `dd-cli login` runs an OAuth PKCE flow: it prints an `identity.doordash.com/authorize` URL, listens on `localhost:4180/oauth2/callback`, and stores the token in the Keychain. The password is the principal's, so the browser leg is theirs.
+
+**The token lasts about 72 hours** and there is no refresh, so a failed call with exit code 3 (`auth_expired`) means sign in again. `dd-cli auth status` shows when the current token expires.
+
+**Remote path (v0.2.5+).** `dd-cli login --start` prints a sign-in URL and exits without starting a listener. The account owner opens the URL and signs in. A connection error on the final localhost redirect is expected. They return the full redirect URL or its `code=` value, and `dd-cli login --finish '<url>'` saves the token. The pending sign-in lasts 10 minutes. Use this path when a local listener is unavailable or interrupted.
 
 **Plain path (no Interceptor).** The principal runs `dd-cli login` in their own terminal, opens the URL it prints in their own browser (the CLI may open it itself), and signs in. Done when the command prints `Successfully logged in`.
 

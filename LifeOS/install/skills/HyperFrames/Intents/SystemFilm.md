@@ -4,7 +4,7 @@ A 15–40 s film of one real system running, drawn as a live dashboard that wake
 
 ## Ideal State
 
-- **It shows a real run.** Every card, row value, phase, counter and log line traces to a source named in `script.json` (`source`): a STATVS query, a workflow run, an ISA, a command's output. Values the source does not hold are absent, not invented. When the principal asks for an illustrative film, the script sets `illustrative: true` and the frame says so in the footer.
+- **It shows a real run.** Every card, row value, phase, counter and log line traces to a source named in `script.json` (`source`): a Replay query, a workflow run, an ISA, a command's output. Values the source does not hold are absent, not invented. When the principal asks for an illustrative film, the script sets `illustrative: true` and the frame says so in the footer.
 - **The phases are the system's own stages, in its own order.** The script's `phases` are the stages the system actually moves through (a workflow's steps, the Algorithm's phases, a pipeline's lanes), and the header names the current one. That order is the film's direction, so no VideoMeaning map is made; `STORYBOARD.md`, which `Tools/SystemFilm.ts` writes from the script, is the plan `Proof.ts plan` checks against `BRIEF.md`.
 - **One idea, stated before building.** `BRIEF.md` says which system and which run, the one thing the film shows (the gate that held, the cost that stayed low, the load it carried), and its source. The last phase lands on that point and holds it at least 2 s.
 - **Attention is lit.** In each beat one card is focal: it glows in the house accent while idle cards sit dim. The signals on the real edges and the dot grid under them move the whole time, quietly, so no frame is still and none competes with the focal card. No line is drawn that the system does not have.
@@ -35,7 +35,7 @@ A 15–40 s film of one real system running, drawn as a live dashboard that wake
 ## Inputs
 
 - The system and the run: named by the principal, or the work this conversation just did.
-- The source data, read fresh: `Skill("Statvs")` Query for what happened, `bun LIFEOS/WORKFLOWS/Workflows.ts show <name>` for a workflow, the ISA for criteria and phases.
+- The source data, read fresh: `Skill("Replay")` Query for what happened, `bun LIFEOS/WORKFLOWS/Workflows.ts show <name>` for a workflow, the ISA for criteria and phases.
 
 ## Tool contract
 
@@ -44,8 +44,9 @@ Run from `~/.claude`. `Tools/SystemFilm.help.md` documents the script schema.
 ```bash
 bun skills/HyperFrames/Tools/SystemFilm.ts --script <project>/script.json --dir <project> [--force]
 #   writes <project>/index.html and <project>/STORYBOARD.md, stages GSAP; exit 1 on an invalid script, 2 on usage
+#   before --force overwrites a project: bun LIFEOS/TOOLS/HyperFrames/HyperFrames.ts versions save --project <project> --note "<why>"
 bun skills/Assay/Tools/Proof.ts plan --brief <project>/BRIEF.md --plan <project>/STORYBOARD.md --kind video --out <project>/proof.json
-bun LIFEOS/TOOLS/HyperFrames/HyperFrames.ts snapshot --project <project> --at <t1,t2,…> --out-dir <project>/snapshots
+bun LIFEOS/TOOLS/HyperFrames/HyperFrames.ts snapshot --project <project> --at <t1,t2,…> --out-dir <project>/Out/stills
 bun skills/HyperFrames/Tools/TextFit.ts --project <still-project> --every 0.5
 #   <still-project>: the same script with "camera": "still", built into its own folder; TextFit cannot measure text the camera moves
 bun LIFEOS/TOOLS/HyperFrames/HyperFrames.ts render --project <project> --out <project>/Out/<slug>.mp4 --eval skills/HyperFrames/Intents/SystemFilm.md
@@ -67,7 +68,7 @@ bun LIFEOS/TOOLS/HyperFrames/HyperFrames.ts render --project <project> --out <pr
 - **Every value that rests on screen is a real span shown by `tl.set`, never text written by `onUpdate`.** Proof's text checks seek the page without firing callbacks, so a counter that only ticked through `onUpdate` rendered as 560 but read as missing (2026-10-22). `onUpdate` drives only the decorative tick between steps.
 - **Decorative connector arcs read as broken links.** Both Proof layout judges failed faint arcs that implied connections the system lacks (2026-10-22); the tool draws only `edges`, routes an edge through the gutter when a card sits in its way, and starts signals only once their edge is drawn.
 - **Label colour is `text-muted`, never `text-dark`.** `text-dark` on the house slate measures about 3.7:1 and the seam check refuses the render under WCAG AA 4.5:1 (2026-10-22).
-- **The film's face is embedded, never a generic stack (2026-10-24).** The proof-loop film asked for `ui-monospace` and shipped in Inter: the compiler prepends Inter to a generic-first stack on the MP4 only, so stills, TextFit, Proof and the critique all saw monospace. The tool now embeds `roleFaces("code")`; Proof's `composition-pixels` check fails a film whose pixels left its stills.
+- **The film's face is embedded, never a generic stack.** The tool embeds `roleFaces("code")`; the reason is the font gotcha in `SKILL.md`.
 - **A sourced script quotes, never paraphrases (2026-10-24).** The proof-loop log said "24 passed, 0 failed" of a run whose receipt said UNAVAILABLE. Declare `sources` and point every log and outcome line at the line it quotes; the build refuses text the line does not hold.
 - **A dashboard that only changes in place never reads as moving (2026-10-25).** Before the camera, every SystemFilm measured 11–17% moving against the eval set's 50% bar, because the motion check ignores small and looping change (signals, tickers, a cursor, a drifting grid), which is right. The camera that follows the events is what passes it (92.6% terminal, 95.8% dashboard), so `camera: "still"` is for proving the layout with TextFit, never for a delivered film. A shot that frames several parts at once grows toward the whole frame and holds the picture still; the tool frames one part per shot.
 - **TextFit only measures text at rest, and the camera never rests.** Run TextFit on a `camera: "still"` copy of the script, which keeps the same layout.
@@ -81,7 +82,7 @@ The answer opens with the film's path or share link and its length, then the one
 
 ```
 Principal: "make a system film of last night's morning-brief workflow run"
-→ BRIEF.md: the run gathered 5 sources, drafted, and stopped at the review gate; source = STATVS rows for that run
+→ BRIEF.md: the run gathered 5 sources, drafted, and stopped at the review gate; source = Replay rows for that run
 → script.json: phases Collect → Draft → Check → Gate, cards per step, counters from the run's row counts
 → SystemFilm.ts → STORYBOARD.md passes Proof plan → stills pass → 24 s 1080×1350 render
 → critique passes, delivered to Downloads

@@ -17,6 +17,7 @@ import { DATA_ROOT } from "./paths.ts"
 import * as systemd from "../../TOOLS/lib/SystemdUser"
 import { installVerb } from "../../TOOLS/lib/InstallVerb"
 import { agentPath, writeAgent } from "../../TOOLS/lib/LaunchAgent"
+import { rootEnvEntries } from "./InstallConduit.ts"
 
 const LABEL = "com.lifeos.conduit.insight"
 const PLIST = agentPath(LABEL)
@@ -44,7 +45,7 @@ function launchdPath(): string {
   return [...new Set([...current, ...base])].join(":")
 }
 
-function plistBody(): string {
+export function plistBody(env: NodeJS.ProcessEnv = process.env): string {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -57,7 +58,7 @@ function plistBody(): string {
   </array>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>PATH</key><string>${escapeXml(launchdPath())}</string>
+    <key>PATH</key><string>${escapeXml(launchdPath())}</string>${rootEnvEntries(env)}
   </dict>
   <key>StartInterval</key><integer>${INTERVAL_SEC}</integer>
   <key>RunAtLoad</key><true/>
@@ -135,8 +136,10 @@ async function linuxMain(a: string | undefined): Promise<void> {
   if (!(await systemd.install(spec, log))) process.exit(1)
 }
 
-const arg = installVerb(process.argv, "InstallConduitInsight")
-if (systemd.isLinux()) await linuxMain(arg)
-else if (arg === "--uninstall") uninstall()
-else if (arg === "--status") status()
-else install()
+if (import.meta.main) {
+  const arg = installVerb(process.argv, "InstallConduitInsight")
+  if (systemd.isLinux()) await linuxMain(arg)
+  else if (arg === "--uninstall") uninstall()
+  else if (arg === "--status") status()
+  else install()
+}

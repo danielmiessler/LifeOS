@@ -1,7 +1,7 @@
 /**
  * Algorithm Pulse module — the complete thinking chain of the running system,
  * visible, summarized, and editable. Everything the Algorithm pertains to:
- * the constitutional context (system prompt, CLAUDE.md, operational rules),
+ * the constitutional context (the Constitution and the Preferences),
  * the context-injection hooks, the versioned doctrine, the on-demand rule
  * files, the ISA system (format spec, system doc, skill), and the run-layer
  * enforcement hooks.
@@ -9,21 +9,25 @@
  * Serves the /algorithm tab:
  *   GET  /api/algorithm-tab                       — composed payload: version, the
  *        full chain catalog (every file with role, stage, per-file AI summary +
- *        staleness), live criteria/teeth counts parsed from the doctrine, version
- *        history, and the cached overview explanation. When anything is stale,
- *        the GET itself kicks background regeneration (cooldown-guarded) — the
- *        page self-updates whenever the algorithm changes; no manual step.
+ *        staleness + age), live criteria/teeth counts parsed from the doctrine,
+ *        version history, and the cached overview explanation with its age. The
+ *        GET only reads the summary file; it never starts a model call (Pulse ISA
+ *        F9, ISC-56). The algorithm-tab-summary workflow regenerates stale cards
+ *        and the overview every 30 minutes, asking the model only for a file whose
+ *        content hash moved (and the overview when the chain hash moved).
  *   GET  /api/algorithm-tab/file?id=<id>[&version=vX.Y.Z]
  *        — content + mtime for one chain file (doctrine history via version=).
  *   POST /api/algorithm-tab/file                  — save an editable chain file in
  *        place: mtime conflict check, TS syntax gate for hook source
  *        (Bun.Transpiler — a hook that doesn't parse never reaches disk),
  *        freshness-frontmatter bump for markdown, git commit in the file's REAL
- *        repo (USER symlink targets commit in the USER repo). Kicks summary regen.
- *   POST /api/algorithm-tab/doctrine              — the versioned doctrine workflow:
- *        write v{next}.md (H1 bumped, prior v-files never touched), prepend a
- *        changelog entry, update LATEST, one git commit. Kicks summary regen.
- *   POST /api/algorithm-tab/summary/regenerate    — force a full regeneration pass.
+ *        repo (USER symlink targets commit in the USER repo). Starts the summary
+ *        workflow so the changed card refreshes without waiting for its interval.
+ *   POST /api/algorithm-tab/summary/regenerate    — start the summary workflow with force; an install that has no
+ *        such workflow answers 200 { ok: false, configured: false, reason } and starts nothing.
+ *
+ * CLI (the workflow's step): bun LIFEOS/PULSE/modules/algorithm-tab.ts regenerate [--force]
+ *   One JSON value on stdout; exit 1 when any model call failed. A workflow input of {"force":true} on stdin also forces.
  *
  * Summaries (MEMORY/STATE/algorithm-tab-summary.json, schema v2):
  *   overview — the simple how-it-all-works explanation (Inference level high).
@@ -34,31 +38,49 @@
  * paths are never accepted. Git runs via arg-array spawn only (no shell
  * interpolation). Tagged doctrine versions are immutable by construction: the
  * writer refuses to overwrite an existing v*.md.
+ *
+ * Who can write: a chain-file save replaces hook source that runs on every session, so every state-changing route
+ * here answers only a loopback peer (Pulse ISA ISC-535). pulse.ts passes the socket's peer address; a non-loopback
+ * peer, possible only when LIFEOS_PULSE_BIND_ALL opens Pulse to the LAN, gets a 403 before any body is read. In the
+ * default loopback bind, pulse.ts's Host check (anti-DNS-rebinding) and its cross-site write gate stand in front of
+ * this module too (lib/host-guard.ts). Pulse has no sign-in, so the peer address is the authority.
+ *
+ * A request `tailscale serve --http` proxies in arrives on a loopback socket carrying X-Forwarded-For, so the socket
+ * check alone cannot tell it from a local process. The hook-source save therefore also refuses any request carrying
+ * X-Forwarded-For: only a process on this Mac writes hook source, never a tailnet caller. The reads stay reachable
+ * through the proxy for the principal's own devices (they pass the tailnet identity and device gate in
+ * lib/module-caller.ts), since the dashboard is read from those devices.
  */
-import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { commitOwn } from "../../TOOLS/CommitOwn.ts";
+import { inference as runInference } from "../../TOOLS/Inference.ts";
+import { invariant } from "../../TOOLS/Invariant.ts";
+import { bumpVersion, compareVersions } from "../../TOOLS/Version.ts";
+import { isLoopbackPeer } from "../lib.ts";
+import { callerRefusedResponse, moduleCallerRefusal } from "../lib/module-caller.ts";
 
 const MODULE_NAME = "algorithm-tab";
 const HOME = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
 const LIFEOS_DIR = join(HOME, "LIFEOS");
 const ALGO_DIR = join(LIFEOS_DIR, "ALGORITHM");
 const STATE_PATH = join(LIFEOS_DIR, "MEMORY", "STATE", "algorithm-tab-summary.json");
-const INFERENCE = join(LIFEOS_DIR, "TOOLS", "Inference.ts");
-// The USER tree is a symlink into the private USER-data repo — commits for
-// files that resolve there must land in THAT repo, not ~/.claude.
-const USER_REPO = join(homedir(), ".config", "LIFEOS", "USER");
 
-// Failed auto-regeneration attempts back off so a broken inference call can't
-// loop on every page poll.
-const FAIL_COOLDOWN_MS = 30 * 60_000;
+const WORKFLOW_CLI = join(LIFEOS_DIR, "WORKFLOWS", "workflow.ts");
+const SUMMARY_WORKFLOW = "algorithm-tab-summary";
+/** Workflow definitions are the reader's own files; an install that never wrote this one has no summaries to refresh. */
+const summaryWorkflowDefinition = () => join(LIFEOS_DIR, "USER", "WORKFLOWS", SUMMARY_WORKFLOW + ".workflow.yaml");
+const SUMMARY_UNAVAILABLE = "Explanations are not set up on this install, so nothing writes them.";
 
 const state: {
   running: boolean;
+  /** A regeneration pass running in this process: the CLI's own pass, never a Pulse request. */
   generating: boolean;
-  lastAttempt: { hash: string; at: number; ok: boolean } | null;
-} = { running: false, generating: false, lastAttempt: null };
+  /** The summary workflow run a POST started, while it is alive. */
+  workflowRun: ReturnType<typeof Bun.spawn> | null;
+} = { running: false, generating: false, workflowRun: null };
 
 /* ── The chain catalog — the fixed whitelist of thinking-chain files ── */
 
@@ -79,19 +101,14 @@ interface ChainSpec {
 const CHAIN: ChainSpec[] = [
   /* ── Every turn: the standing context ── */
   {
-    id: "system-prompt", name: "System Prompt", rel: "LIFEOS/LIFEOS_SYSTEM_PROMPT.md",
+    id: "system-prompt", name: "System Prompt", rel: "LIFEOS/CONSTITUTION.md",
     role: "The constitutional layer — the five constitutional rules, the ONE output format, verification doctrine, security protocol, hard prohibitions. Highest authority; wins every conflict.",
     loaded: "Every turn (appended system prompt)", stage: "context", editable: true, kind: "markdown",
   },
   {
-    id: "claude-md", name: "CLAUDE.md", rel: "CLAUDE.md",
-    role: "The routing table — where everything lives. Pulls the always-on @-imports: architecture summary, TELOS, principal + DA identity, projects, operational rules.",
-    loaded: "Every turn (auto-loaded + @-imports)", stage: "context", editable: true, kind: "markdown",
-  },
-  {
-    id: "operational-preferences", name: "Operational Preferences", rel: "LIFEOS/USER/CONFIG/OPERATIONAL_PREFERENCES.md",
-    role: "Principal-specific operating rules — model selection, versioning, deploy doctrine, design variety, releases, autonomy boundaries. @-imported every turn.",
-    loaded: "Every turn (@-import via CLAUDE.md)", stage: "context", editable: true, kind: "markdown",
+    id: "operational-preferences", name: "Preferences", rel: "LIFEOS/USER/CONFIG/PREFERENCES.md",
+    role: "Principal-specific operating rules — model selection, versioning, deploy doctrine, design variety, releases, autonomy boundaries. Loaded every turn.",
+    loaded: "Every turn (StartupContext.ts)", stage: "context", editable: true, kind: "markdown",
   },
   {
     id: "load-context-hook", name: "LoadContext hook", rel: "hooks/LoadContext.hook.ts",
@@ -106,9 +123,9 @@ const CHAIN: ChainSpec[] = [
 
   /* ── The doctrine ── */
   {
-    id: "doctrine", name: "The Algorithm (doctrine)", rel: "LIFEOS/ALGORITHM/v{LATEST}.md",
+    id: "doctrine", name: "The Algorithm (Constitution § A run is complete when)", rel: "LIFEOS/CONSTITUTION.md",
     role: "The thinking loop itself — euphoric surprise as the target, the ISA as hill + instrument, the 16 done-criteria with their teeth (HOOK/CHECK/SELF), the event nudge table, spend doctrine. Read at the start of any substantial run.",
-    loaded: "On any substantial run (first action)", stage: "doctrine", editable: true, kind: "markdown",
+    loaded: "Every turn (part of the Constitution; edit it on the Constitution card)", stage: "doctrine", editable: false, kind: "markdown",
   },
   {
     id: "changelog", name: "Algorithm Changelog", rel: "LIFEOS/ALGORITHM/changelog.md",
@@ -139,7 +156,7 @@ const CHAIN: ChainSpec[] = [
   },
   {
     id: "checkpoint-hook", name: "CheckpointPerISC hook", rel: "hooks/CheckpointPerISC.hook.ts",
-    role: "Auto git-commit on every criterion close (`[ ]`→`[x]`) — evidence trail per closed criterion, part of criterion 8's teeth.",
+    role: "Auto git-commit on every criterion close (`[ ]`→`[x]`) — evidence trail per closed criterion, part of the evidence rule's teeth (Constitution § The Climb).",
     loaded: "Event-driven (ISA criterion edits)", stage: "isa", editable: true, kind: "code",
   },
   {
@@ -156,7 +173,7 @@ const CHAIN: ChainSpec[] = [
   },
   {
     id: "verification-gate", name: "VerificationGate hook", rel: "hooks/VerificationGate.hook.ts",
-    role: "Mechanical teeth for criterion 8 — no criterion closes without tool evidence of the right modality; web/UI criteria need a real browser, appearance criteria need viewed pixels.",
+    role: "Mechanical teeth for the evidence rule (Constitution § The Climb) — no criterion closes without tool evidence of the right modality; web/UI criteria need a real browser, appearance criteria need viewed pixels.",
     loaded: "Event-driven (criterion close / stop)", stage: "run", editable: true, kind: "code",
   },
   {
@@ -193,7 +210,7 @@ const CHAIN: ChainSpec[] = [
   },
   {
     id: "self-healing", name: "Self-Healing", rel: "LIFEOS/RULES/SelfHealing.md",
-    role: "Where a new rule or fix structurally lives — hooks for enforcement, CLAUDE.md for routing, skills for domain behavior, KNOWLEDGE for facts. Fix the system, not your notes.",
+    role: "Where a new rule or fix structurally lives — hooks for enforcement, the Constitution's Context map for routing, skills for domain behavior, KNOWLEDGE for facts. Fix the system, not your notes.",
     loaded: "On demand (encoding a learning / degraded state)", stage: "ondemand", editable: true, kind: "markdown",
   },
   {
@@ -206,10 +223,8 @@ const CHAIN: ChainSpec[] = [
 const STAGE_ORDER: Stage[] = ["context", "doctrine", "isa", "run", "ondemand"];
 
 function chainPath(spec: ChainSpec, version?: string): string {
-  if (spec.id === "doctrine") {
-    const v = version ?? readLatestSync();
-    return join(ALGO_DIR, `v${v}.md`);
-  }
+  // The Algorithm lives in the Constitution; a version= request reads a historical v-file.
+  if (spec.id === "doctrine" && version) return join(ALGO_DIR, `v${version}.md`);
   return join(HOME, spec.rel);
 }
 
@@ -217,7 +232,7 @@ function readLatestSync(): string {
   try {
     return readFileSync(join(ALGO_DIR, "LATEST"), "utf8").trim();
   } catch {
-    return "0.0.0";
+    return "0.0.0.0";
   }
 }
 
@@ -236,18 +251,17 @@ function parseClaims(doctrine: string): { total: number; hook: number; check: nu
 }
 
 function listVersions(): { version: string; mtime: string }[] {
-  const out: { version: string; mtime: string; _k: number[] }[] = [];
-  for (const f of readdirSync(ALGO_DIR)) {
-    const m = f.match(/^v(\d+)\.(\d+)\.(\d+)\.md$/);
+  // Doctrine files are v<Major.Minor.Feature.Patch>.md; legacy v<Major.Feature.Patch>.md files still list, ordered as M.0.F.P.
+  const out: { version: string; mtime: string }[] = [];
+  let names: string[] = [];
+  try { names = readdirSync(ALGO_DIR); } catch { /* no doctrine history on this install */ }
+  for (const f of names) {
+    const m = f.match(/^v(\d+\.\d+\.\d+(?:\.\d+)?)\.md$/);
     if (!m) continue;
-    out.push({
-      version: `${m[1]}.${m[2]}.${m[3]}`,
-      mtime: statSync(join(ALGO_DIR, f)).mtime.toISOString(),
-      _k: [Number(m[1]), Number(m[2]), Number(m[3])],
-    });
+    out.push({ version: m[1]!, mtime: statSync(join(ALGO_DIR, f)).mtime.toISOString() });
   }
-  out.sort((a, b) => b._k[0] - a._k[0] || b._k[1] - a._k[1] || b._k[2] - a._k[2]);
-  return out.map(({ _k, ...r }) => r);
+  out.sort((a, b) => compareVersions(b.version, a.version));
+  return out;
 }
 
 /* ── Summary store (schema v2: overview + per-file cards) ── */
@@ -271,6 +285,9 @@ async function readStore(): Promise<SummaryStore> {
 }
 
 async function writeStore(store: SummaryStore): Promise<void> {
+  const hex64 = /^[0-9a-f]{64}$/;
+  invariant(store.overview === null || (hex64.test(store.overview.chain_hash) && store.overview.markdown.trim().length > 0), "an overview is written with the chain hash it describes and a body");
+  invariant(Object.values(store.files).every((f) => hex64.test(f.hash) && f.markdown.trim().length > 0), "every card names the content hash it describes and has a body");
   await Bun.write(STATE_PATH, JSON.stringify(store, null, 2));
 }
 
@@ -290,21 +307,24 @@ async function chainHash(): Promise<string> {
 
 /* ── Inference ── */
 
-async function inference(level: "low" | "high", system: string, user: string, timeoutMs: number): Promise<string | null> {
-  const proc = Bun.spawn(
-    ["bun", INFERENCE, "--level", level, "--timeout", String(timeoutMs), system, user],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-  const [out, err, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  if (code !== 0 || !out.trim()) {
-    console.log(`[${MODULE_NAME}] inference(${level}) failed (exit ${code}): ${err.slice(0, 300)}`);
+// In-process call, not a `bun Inference.ts <system> <user>` subprocess: both prompts used to ride on argv, and
+// the overview joins every chain file into one argument, so a large chain hit E2BIG and the overview was never
+// written. The library call sends the user prompt on stdin and moves a large system prompt into a temp file.
+// A throw or a failed call is a null result, the way a non-zero exit was. (public PR #2375)
+export async function inference(level: "low" | "high", system: string, user: string, timeoutMs: number): Promise<string | null> {
+  let result;
+  try {
+    result = await runInference({ level, systemPrompt: system, userPrompt: user, timeout: timeoutMs });
+  } catch (err) {
+    console.error(`[${MODULE_NAME}] inference(${level}) threw: ${String((err as Error)?.message ?? err).slice(0, 300)}`);
     return null;
   }
-  // Strip trailing meta-commentary paragraphs the subprocess sometimes appends.
+  const out = result.output ?? "";
+  if (!result.success || !out.trim()) {
+    console.error(`[${MODULE_NAME}] inference(${level}) failed: ${(result.error ?? "empty output").slice(0, 300)}`);
+    return null;
+  }
+  // Strip trailing meta-commentary paragraphs the model sometimes appends.
   const paras = out.trim().split(/\n{2,}/);
   while (paras.length > 1 && /^[*_(\s]*Note[:\s]/i.test(paras[paras.length - 1])) paras.pop();
   return paras.join("\n\n").trim();
@@ -332,11 +352,25 @@ Write 3-5 short sentences of plain language covering: (1) what this file actuall
 
 /* ── Regeneration — per-file cards first, then the overview ── */
 
-async function regenerateAll(force = false): Promise<void> {
-  if (state.generating) return;
-  state.generating = true;
+export interface RegenerateResult {
+  ok: boolean;
+  files_written: string[];
+  files_failed: string[];
+  overview_written: boolean;
+  overview_failed: boolean;
+  chain_hash: string;
+  error?: string;
+}
+
+/**
+ * One regeneration pass: a card for every file whose content hash moved (or has none), then the overview when the
+ * chain hash moved. Runs in the algorithm-tab-summary workflow, never on a Pulse request (ISC-56).
+ */
+export async function regenerateAll(force = false): Promise<RegenerateResult> {
   const overallHash = await chainHash();
-  let anyFailure = false;
+  const result: RegenerateResult = { ok: true, files_written: [], files_failed: [], overview_written: false, overview_failed: false, chain_hash: overallHash };
+  if (state.generating) return { ...result, ok: false, error: "a regeneration pass is already running in this process" };
+  state.generating = true;
   try {
     const store = await readStore();
 
@@ -355,8 +389,9 @@ async function regenerateAll(force = false): Promise<void> {
       if (md) {
         store.files[spec.id] = { hash, generated_at: new Date().toISOString(), markdown: md };
         await writeStore(store); // persist incrementally — a crash keeps finished cards
+        result.files_written.push(spec.id);
       } else {
-        anyFailure = true;
+        result.files_failed.push(spec.id);
       }
     }
 
@@ -373,61 +408,73 @@ async function regenerateAll(force = false): Promise<void> {
       if (md) {
         store.overview = { generated_at: new Date().toISOString(), chain_hash: overallHash, level: "high", markdown: md };
         await writeStore(store);
+        result.overview_written = true;
       } else {
-        anyFailure = true;
+        result.overview_failed = true;
       }
     }
-
-    state.lastAttempt = { hash: overallHash, at: Date.now(), ok: !anyFailure };
-    console.log(`[${MODULE_NAME}] regeneration pass done${anyFailure ? " (with failures)" : ""}`);
+    result.ok = result.files_failed.length === 0 && !result.overview_failed;
+    console.error(`[${MODULE_NAME}] regeneration pass done: ${result.files_written.length} card(s), overview ${result.overview_written ? "written" : "unchanged"}${result.ok ? "" : " (with failures)"}`);
   } catch (e: any) {
-    state.lastAttempt = { hash: overallHash, at: Date.now(), ok: false };
-    console.log(`[${MODULE_NAME}] regeneration pass FAILED: ${String(e?.message ?? e)}`);
+    result.ok = false;
+    result.error = String(e?.message ?? e);
+    console.error(`[${MODULE_NAME}] regeneration pass FAILED: ${result.error}`);
   } finally {
     state.generating = false;
   }
+  return result;
 }
 
-/** Fire-and-forget regeneration when something is stale. Failure-cooldown guarded. */
-function kickIfStale(overallHash: string, store: SummaryStore): void {
-  if (state.generating) return;
-  const overviewStale = !store.overview || store.overview.chain_hash !== overallHash;
-  const anyFileMissing = CHAIN.some((s) => !store.files[s.id]);
-  if (!overviewStale && !anyFileMissing) return;
-  const la = state.lastAttempt;
-  if (la && !la.ok && la.hash === overallHash && Date.now() - la.at < FAIL_COOLDOWN_MS) return;
-  regenerateAll().catch((e) => console.log(`[${MODULE_NAME}] kick failed: ${e}`));
+/** The argv a POST runs: the summary workflow, so every model call happens inside a Workflow (ISC-56). */
+export function summaryWorkflowArgv(force: boolean): string[] {
+  return [process.execPath, WORKFLOW_CLI, "run", SUMMARY_WORKFLOW, "--input", JSON.stringify({ force }), "--json"];
 }
+
+/** Starts the summary workflow unless one this module started is still running. False when it did not start one. */
+function startSummaryWorkflow(force: boolean): boolean {
+  if (state.workflowRun && state.workflowRun.exitCode === null) return false;
+  if (!summaryAvailable()) {
+    console.error(`[${MODULE_NAME}] summary workflow not started: ${WORKFLOW_CLI} or the ${SUMMARY_WORKFLOW} definition is missing`);
+    return false;
+  }
+  const proc = Bun.spawn(summaryWorkflowArgv(force), { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+  state.workflowRun = proc;
+  proc.exited.then((code) => {
+    // The workflow ledger records the run; a non-zero exit is logged so a failed start is never silent.
+    if (code !== 0) console.error(`[${MODULE_NAME}] ${SUMMARY_WORKFLOW} run exited ${code}; see workflow runs ${SUMMARY_WORKFLOW}`);
+    if (state.workflowRun === proc) state.workflowRun = null;
+  });
+  return true;
+}
+
+const summaryRunAlive = (): boolean => state.workflowRun !== null && state.workflowRun.exitCode === null;
+
+/** True when the workflow runner and this install's own summary definition both exist. */
+const summaryAvailable = (): boolean => existsSync(WORKFLOW_CLI) && existsSync(summaryWorkflowDefinition());
 
 /* ── Git — arg-array spawn only, repo chosen from the file's REAL path ── */
 
+// The USER tree can be a symlink into a separate data repo; a commit for a file that resolves there lands in
+// that repo, so the repo is asked of git from the file's own directory, never assumed.
 function repoFor(absPath: string): string {
   try {
-    const real = realpathSync(absPath);
-    if (real.startsWith(realpathSync(USER_REPO))) return USER_REPO;
+    const dir = dirname(realpathSync(absPath));
+    const r = Bun.spawnSync(["git", "-C", dir, "rev-parse", "--show-toplevel"], { stdout: "pipe", stderr: "ignore" });
+    const top = r.exitCode === 0 ? r.stdout.toString().trim() : "";
+    if (top) return top;
   } catch { /* fall through */ }
   return HOME;
 }
 
-async function git(repo: string, ...args: string[]): Promise<{ code: number; out: string; err: string }> {
-  const proc = Bun.spawn(["git", "-C", repo, ...args], { stdout: "pipe", stderr: "pipe" });
-  const [out, err, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { code, out: out.trim(), err: err.trim() };
-}
 
+// Only the named paths, through `git commit --only` (CommitOwn): the index is shared with other sessions, and a plain
+// `git commit` after `git add` took whatever they had staged (Pulse ISA ISC-483). A refused commit leaves nothing staged.
 async function commitFiles(absPaths: string[], message: string): Promise<{ committed: boolean; detail: string }> {
   const repo = repoFor(absPaths[0]);
   const real = absPaths.map((p) => { try { return realpathSync(p); } catch { return p; } });
-  const add = await git(repo, "add", ...real);
-  if (add.code !== 0) return { committed: false, detail: `git add failed: ${add.err}` };
-  const commit = await git(repo, "commit", "-m", message);
-  if (commit.code !== 0) return { committed: false, detail: `git commit: ${commit.err || commit.out}` };
-  const sha = await git(repo, "rev-parse", "--short", "HEAD");
-  return { committed: true, detail: `${sha.out} in ${repo === HOME ? "~/.claude" : "USER repo"}` };
+  const r = commitOwn(real, [message], repo);
+  if (!r.ok) return { committed: false, detail: r.error ?? "git commit failed" };
+  return { committed: true, detail: `${r.commit} in ${repo === HOME ? "the config repo" : "the file's own repo"}` };
 }
 
 /* ── Frontmatter freshness — bump what the file actually carries ── */
@@ -441,9 +488,9 @@ function bumpFrontmatter(content: string): string {
     head = head.replace(/^last_updated:.*$/m, `last_updated: ${now}`);
     head = head.replace(/^last_updated_by:.*$/m, "last_updated_by: pulse-algorithm-tab");
   }
-  if (/^version:\s*\d+\.\d+\.\d+\s*$/m.test(head)) {
-    head = head.replace(/^version:\s*(\d+)\.(\d+)\.(\d+)\s*$/m, (_, a, b, c) => `version: ${a}.${b}.${Number(c) + 1}`);
-  }
+  // Patch bump on the frontmatter marker: four-level Major.Minor.Feature.Patch, or legacy three-level (written back four-level).
+  const vm = head.match(/^version:\s*(\d+\.\d+\.\d+(?:\.\d+)?)\s*$/m);
+  if (vm) head = head.replace(/^version:\s*\d+\.\d+\.\d+(?:\.\d+)?\s*$/m, () => `version: ${bumpVersion(vm[1]!, "patch")}`);
   return content.replace(fm[0], `---\n${head}\n---`);
 }
 
@@ -458,74 +505,13 @@ function syntaxCheck(content: string): string | null {
   }
 }
 
-/* ── The versioned doctrine save ── */
-
-async function saveDoctrine(body: { content?: string; bump?: string; note?: string }): Promise<Response> {
-  const { content, bump, note } = body;
-  if (!content || typeof content !== "string" || content.length < 500) {
-    return Response.json({ error: "content missing or implausibly short" }, { status: 400 });
-  }
-  if (bump !== "patch" && bump !== "feature") {
-    return Response.json({ error: "bump must be 'patch' or 'feature'" }, { status: 400 });
-  }
-  if (!note || typeof note !== "string" || note.trim().length < 10) {
-    return Response.json({ error: "a changelog note (≥10 chars) is required — edits are noted and versioned, always" }, { status: 400 });
-  }
-
-  const cur = readLatestSync();
-  const [maj, feat, patch] = cur.split(".").map(Number);
-  if ([maj, feat, patch].some(Number.isNaN)) {
-    return Response.json({ error: `LATEST unparsable: ${cur}` }, { status: 500 });
-  }
-  const next = bump === "patch" ? `${maj}.${feat}.${patch + 1}` : `${maj}.${feat + 1}.0`;
-  const nextPath = join(ALGO_DIR, `v${next}.md`);
-  if (existsSync(nextPath)) {
-    // Tagged versions are immutable — refuse rather than overwrite.
-    return Response.json({ error: `v${next}.md already exists — refusing to touch a tagged version` }, { status: 409 });
-  }
-
-  // H1 carries the version; force it to the new one.
-  let doctrine = content;
-  if (/^# The Algorithm .*/m.test(doctrine)) {
-    doctrine = doctrine.replace(/^# The Algorithm .*$/m, `# The Algorithm ${next}`);
-  } else {
-    doctrine = `# The Algorithm ${next}\n\n${doctrine}`;
-  }
-  await Bun.write(nextPath, doctrine);
-
-  // Changelog entry — inserted above the newest existing entry, intro preserved.
-  const clPath = join(ALGO_DIR, "changelog.md");
-  // Public releases do not ship history until the first doctrine bump. Treat
-  // that absence as an empty changelog so the version marker is never held
-  // behind a successful doctrine write.
-  let cl = "";
-  try { cl = await Bun.file(clPath).text(); } catch { /* first bump creates it */ }
-  const stamp = new Date().toISOString().slice(0, 10);
-  const entry = `- **v${next} changelog (${note.trim().split(/[.\n]/)[0].slice(0, 80)}, ${bump.toUpperCase()}):** edited via the Pulse Algorithm tab, ${stamp}. ${note.trim()} Migration: \`echo ${next} > LATEST\` (done). Rollback: \`echo ${cur} > LATEST\`.\n\n`;
-  const firstEntry = cl.search(/^- \*\*v/m);
-  const newCl = firstEntry === -1 ? cl + "\n" + entry : cl.slice(0, firstEntry) + entry + cl.slice(firstEntry);
-  await Bun.write(clPath, newCl);
-
-  await Bun.write(join(ALGO_DIR, "LATEST"), `${next}\n`);
-
-  const commit = await commitFiles(
-    [nextPath, clPath, join(ALGO_DIR, "LATEST")],
-    `algorithm: v${next} (${bump}) via Pulse Algorithm tab — ${note.trim().split("\n")[0].slice(0, 100)}`,
-  );
-
-  // The algorithm changed — refresh the explanations.
-  setTimeout(() => { readStore().then((s) => chainHash().then((h) => kickIfStale(h, s))); }, 500);
-
-  return Response.json({ ok: true, version: next, previous: cur, commit });
-}
-
 /* ── The in-place chain-file save ── */
 
 async function saveFile(body: { id?: string; content?: string; expectedMtime?: string }): Promise<Response> {
   const spec = CHAIN.find((s) => s.id === body.id);
   if (!spec) return Response.json({ error: "unknown file id" }, { status: 404 });
   if (!spec.editable) return Response.json({ error: `${spec.name} is view-only` }, { status: 403 });
-  if (spec.id === "doctrine") return Response.json({ error: "doctrine edits go through /api/algorithm-tab/doctrine (versioned)" }, { status: 400 });
+  if (spec.id === "doctrine") return Response.json({ error: "the Algorithm is part of the Constitution: edit it on the Constitution card" }, { status: 400 });
   if (!body.content || typeof body.content !== "string" || body.content.length < 50) {
     return Response.json({ error: "content missing or implausibly short" }, { status: 400 });
   }
@@ -544,8 +530,8 @@ async function saveFile(body: { id?: string; content?: string; expectedMtime?: s
   await Bun.write(path, finalContent);
   const commit = await commitFiles([path], `${spec.kind === "code" ? "hooks" : "rules"}: edit ${spec.rel} via Pulse Algorithm tab`);
 
-  // Refresh this file's summary card (and the overview) in the background.
-  setTimeout(() => { readStore().then((s) => chainHash().then((h) => kickIfStale(h, s))); }, 500);
+  // The summary workflow refreshes this file's card (and the overview).
+  startSummaryWorkflow(false);
 
   return Response.json({ ok: true, mtime: statSync(path).mtime.toISOString(), commit });
 }
@@ -557,15 +543,22 @@ async function compose(): Promise<unknown> {
   const version = readLatestSync();
 
   let doctrine = "";
-  try { doctrine = await Bun.file(join(ALGO_DIR, `v${version}.md`)).text(); }
+  try { doctrine = await Bun.file(chainPath(CHAIN.find((s) => s.id === "doctrine")!)).text(); }
   catch (e: any) { errors.doctrine = String(e?.message ?? e); }
 
   const store = await readStore();
   const hash = await chainHash();
+  const nowMs = Date.now();
+  const ageOf = (iso: string): number | null => { const t = Date.parse(iso); return Number.isFinite(t) ? Math.max(0, nowMs - t) : null; };
 
   // The changelog is created by the first doctrine bump and is intentionally
   // absent from public releases before then; do not render a dead card for it.
-  const visibleChain = CHAIN.filter((spec) => spec.id !== "changelog" || existsSync(chainPath(spec)));
+  // The incidents index is the same kind of file: no install step writes it, so a fresh install has none and
+  // its absence is not a degraded probe. Files under USER are the reader's own, written when they set the system
+  // up, so their absence is not a degraded probe either.
+  const CREATED_ON_FIRST_USE = new Set(["changelog", "incidents"]);
+  const readersOwn = (spec: ChainSpec) => spec.rel.startsWith("LIFEOS/USER/");
+  const visibleChain = CHAIN.filter((spec) => !(CREATED_ON_FIRST_USE.has(spec.id) || readersOwn(spec)) || existsSync(chainPath(spec)));
   const chain = await Promise.all(visibleChain.map(async (spec) => {
     const path = chainPath(spec);
     let bytes = 0, mtime: string | null = null, fileHash: string | null = null;
@@ -578,15 +571,14 @@ async function compose(): Promise<unknown> {
     const card = store.files[spec.id] ?? null;
     return {
       id: spec.id, name: spec.name,
-      rel: spec.id === "doctrine" ? `LIFEOS/ALGORITHM/v${version}.md` : spec.rel,
+      rel: spec.rel,
       role: spec.role, loaded: spec.loaded, stage: spec.stage, editable: spec.editable, kind: spec.kind,
       bytes, mtime,
-      summary: card ? { markdown: card.markdown, generated_at: card.generated_at, stale: fileHash !== null && card.hash !== fileHash } : null,
+      summary: card ? { markdown: card.markdown, generated_at: card.generated_at, age_ms: ageOf(card.generated_at), stale: fileHash !== null && card.hash !== fileHash } : null,
     };
   }));
 
-  // Self-updating page: a stale explanation kicks its own regeneration.
-  kickIfStale(hash, store);
+  // Read only (ISC-56): a stale card or overview is reported, and the summary workflow rewrites it on its next pass.
 
   return {
     generated_at: new Date().toISOString(),
@@ -596,10 +588,15 @@ async function compose(): Promise<unknown> {
     chain,
     versions: listVersions().slice(0, 20),
     summary: store.overview
-      ? { generated_at: store.overview.generated_at, level: store.overview.level, stale: store.overview.chain_hash !== hash, markdown: store.overview.markdown }
+      ? { generated_at: store.overview.generated_at, age_ms: ageOf(store.overview.generated_at), level: store.overview.level, stale: store.overview.chain_hash !== hash, markdown: store.overview.markdown }
       : null,
-    generating: state.generating,
-    errors: Object.keys(errors).length ? errors : null,
+    summary_workflow: SUMMARY_WORKFLOW,
+    summary_available: summaryAvailable(),
+    // Never set up (Pulse ISA F67): no overview was ever written and nothing on this install can write one. Filed under
+    // `unavailable`, beside the rest of the answer, so only the overview part is ever sampled; the chain stays real.
+    ...(!store.overview && !summaryAvailable() ? { unavailable: { summary: { reason: SUMMARY_UNAVAILABLE } } } : {}),
+    generating: summaryRunAlive(),
+    ...(Object.keys(errors).length ? { errors } : {}),
   };
 }
 
@@ -610,9 +607,24 @@ export function start(): void {
   console.log(`[${MODULE_NAME}] Started — serving /api/algorithm-tab (${CHAIN.length} chain files)`);
 }
 
-export async function handleRequest(req: Request, pathname: string): Promise<Response | null> {
+/**
+ * `peerAddress` is the socket's remote address (Bun's server.requestIP). Every route answers loopback only: a hook-source
+ * save is code execution on every later session, the reads serve the principal's doctrine and preference files, and a
+ * LAN peer under LIFEOS_PULSE_BIND_ALL has no sign-in to pass.
+ */
+export async function handleRequest(req: Request, pathname: string, peerAddress?: string | null): Promise<Response | null> {
   if (!pathname.startsWith("/api/algorithm-tab")) return null;
   const sub = pathname.replace(/^\/api\/algorithm-tab/, "").replace(/\/$/, "");
+  if (!isLoopbackPeer(peerAddress)) {
+    return Response.json({ error: "algorithm-tab answers loopback peers only" }, { status: 403 });
+  }
+  // Hook source is written only by a process on this Mac. A loopback peer carrying X-Forwarded-For was proxied in by
+  // `tailscale serve --http` from a tailnet caller, so it is refused before any other check and before the body is read.
+  if (sub === "/file" && req.method === "POST" && req.headers.get("x-forwarded-for") !== null) {
+    return Response.json({ error: "hook source is written only by a process on this machine, never through the tailnet proxy" }, { status: 403 });
+  }
+  const refusal = moduleCallerRefusal(req, peerAddress);
+  if (refusal) return callerRefusedResponse(refusal);
 
   try {
     if (sub === "" && req.method === "GET") {
@@ -628,7 +640,7 @@ export async function handleRequest(req: Request, pathname: string): Promise<Res
       if (spec.id === "doctrine") {
         const v = url.searchParams.get("version");
         if (v) {
-          if (!/^\d+\.\d+\.\d+$/.test(v)) return Response.json({ error: "bad version" }, { status: 400 });
+          if (!/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(v)) return Response.json({ error: "bad version" }, { status: 400 });
           version = v;
         }
       }
@@ -639,20 +651,15 @@ export async function handleRequest(req: Request, pathname: string): Promise<Res
     }
 
     if (sub === "/file" && req.method === "POST") {
+      // Replaces hook source: reached only by a loopback peer with no X-Forwarded-For (the two guards at the top of this function).
       return saveFile(await req.json());
     }
 
-    if (sub === "/doctrine" && req.method === "POST") {
-      return saveDoctrine(await req.json());
-    }
-
     if (sub === "/summary/regenerate" && req.method === "POST") {
-      // Generation takes minutes; kick it off and return — the page polls
-      // the main payload's `generating` flag.
-      if (state.generating) return Response.json({ error: "generation already in progress" }, { status: 409 });
-      regenerateAll(true).then(() => {
-        console.log(`[${MODULE_NAME}] forced regeneration finished`);
-      });
+      // Generation takes minutes and runs in the summary workflow; the page polls the main payload's `generating` flag.
+      if (summaryRunAlive()) return Response.json({ error: "generation already in progress" }, { status: 409 });
+      if (!summaryAvailable()) return Response.json({ ok: false, configured: false, reason: SUMMARY_UNAVAILABLE });
+      if (!startSummaryWorkflow(true)) return Response.json({ error: "the summary workflow could not be started" }, { status: 503 });
       return Response.json({ ok: true, started: true }, { status: 202 });
     }
 
@@ -663,5 +670,26 @@ export async function handleRequest(req: Request, pathname: string): Promise<Res
 }
 
 export function health(): { running: boolean; generating: boolean } {
-  return { running: state.running, generating: state.generating };
+  return { running: state.running, generating: summaryRunAlive() };
+}
+
+/* ── CLI: the summary workflow's step ── */
+
+if (import.meta.main) {
+  const [cmd, ...flags] = process.argv.slice(2);
+  if (cmd !== "regenerate") {
+    console.error("usage: algorithm-tab.ts regenerate [--force]   (also reads {\"force\":true} on stdin)");
+    process.exit(2);
+  }
+  let force = flags.includes("--force");
+  if (!force && !process.stdin.isTTY) {
+    try {
+      // The workflow step passes its input as {"input": <workflow input>}; a bare {"force": true} works too.
+      const stdin = JSON.parse((await Bun.stdin.text()) || "null") as { force?: unknown; input?: { force?: unknown } | null } | null;
+      force = stdin?.input?.force === true || stdin?.force === true;
+    } catch { /* no input */ }
+  }
+  const result = await regenerateAll(force);
+  console.log(JSON.stringify(result));
+  process.exit(result.ok ? 0 : 1);
 }

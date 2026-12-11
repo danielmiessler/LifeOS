@@ -7,7 +7,7 @@
  *   bun ModelEstate.ts export [--registry <models.ts>] [--out <models.json>]   regenerate the export
  *   bun ModelEstate.ts check                                                     exit 1 when models.json is behind models.ts
  *
- * Consumers: the Atlas model collectors (LIFEOS/ATLAS/collectors/Models.ts), product lock
+ * Consumers: the Atlas model collectors (LIFEOS/CENSUS/estate/collectors/Models.ts), product lock
  * files (Model Estate ISA F4), and ModelSync/UpdateModels, which regenerate the export
  * whenever they write the registry.
  */
@@ -22,21 +22,22 @@ export const EXPORT_PATH = join(import.meta.dir, "models.json");
 const REGISTRY_PATH = join(import.meta.dir, "models.ts");
 
 export type Vendor =
-  | "anthropic" | "openai" | "google" | "xai" | "perplexity"
-  | "replicate" | "suno" | "typesafe" | "cloudflare" | "meta" | "fish" | "unknown";
+  | "anthropic" | "openai" | "google" | "xai" | "elevenlabs" | "perplexity"
+  | "replicate" | "suno" | "typesafe" | "cloudflare" | "local" | "unknown";
 
 /** Vendor of a model id, from its shape. Pure. */
 export function vendorOfId(id: string): Vendor {
   if (id.startsWith("claude-")) return "anthropic";
   if (id.startsWith("@cf/")) return "cloudflare";
-  if (id.startsWith("jev-")) return "typesafe"; // TypeSafe's Jev ids: the judgment engine until it was retired 2026-10-10; some consumers still call it
+  if (id.startsWith("jev-")) return "typesafe"; // legacy TypeSafe ids of Jev, the judgment engine retired 2026-10-10
   if (/^(gpt-|whisper-|o\d)/.test(id)) return "openai";
   if (id.startsWith("gemini-")) return "google";
   if (id.startsWith("grok-")) return "xai";
-  if (id.startsWith("muse-")) return "meta";
   if (/^sonar\b/.test(id)) return "perplexity";
   if (id.startsWith("chirp-")) return "suno";
-  if (/^(drama|s\d)(-|\.|$)/.test(id)) return "fish"; // Fish Audio TTS models (drama-3, s2.1-pro): the one voice engine since 2026-10-25
+  if (id.startsWith("eleven_")) return "elevenlabs"; // ElevenLabs TTS models
+  // Detect local Ollama tags and MLX weights before the Replicate owner/model pattern.
+  if (/^(qwen|nemotron|inkling)[\w.:-]*$/.test(id) || id.startsWith("mlx-community/")) return "local";
   if (/^[a-z0-9-]+\/[a-z0-9._-]+$/.test(id)) return "replicate";
   return "unknown";
 }
@@ -47,6 +48,8 @@ export type Shape = { family: string; version: number[]; alias: boolean };
 export function shapeOf(id: string): Shape {
   const c = parseClaudeId(id);
   if (c) return { family: `claude-${c.family}`, version: [...c.version], alias: false };
+  const eleven = id.match(/^eleven_(?:([a-z_]+?)_)?v(\d+)(?:_([a-z_]+))?$/);
+  if (eleven) return { family: ["eleven", eleven[1], eleven[3]].filter(Boolean).join("-"), version: [Number(eleven[2])], alias: false };
   const p = parseModelId(id);
   return { family: p.family, version: p.version, alias: p.stability === "alias" };
 }
@@ -142,15 +145,17 @@ const NAMED_GPT_PREFIXES: readonly string[] = [...new Set(
 )];
 
 /** Every model-id shape we recognise, as an rg-compatible pattern (Rust regex).
- *  TypeSafe's Jev ids stay in it (Jev retired 2026-10-10 as our engine) so a stray one in code is still found. */
+ *  Includes the legacy TypeSafe ids of Jev, the judgment engine retired 2026-10-10, so audits still find them. */
 export const MODEL_ID_RG =
-  String.raw`claude-(?:${CLAUDE_FAMILIES.join("|")})-\d+(?:-\d{1,3})?(?:-\d{8})?|\b(?:gpt-\d[A-Za-z0-9.-]*|${NAMED_GPT_PREFIXES.map((p) => `${p}[a-z][A-Za-z0-9.-]*|`).join("")}gemini-\d[A-Za-z0-9.-]*|grok-\d[A-Za-z0-9.-]*|muse-[a-z]+(?:-[a-z]+)*-\d[A-Za-z0-9.-]*|sonar(?:-[a-z]+)*|whisper-\d|chirp-v[0-9-]+|jev-latest|jev-\d[a-z0-9.-]*)\b|@cf/[a-z0-9-]+/[a-z0-9._-]+|black-forest-labs/[a-z0-9._-]+|google/nano-banana[a-z0-9.-]*`; // jev-: TypeSafe ids, retired 2026-10-10 as our engine
+  String.raw`claude-(?:${CLAUDE_FAMILIES.join("|")})-\d+(?:-\d{1,3})?(?:-\d{8})?|\b(?:gpt-\d[A-Za-z0-9.-]*|${NAMED_GPT_PREFIXES.map((p) => `${p}[a-z][A-Za-z0-9.-]*|`).join("")}gemini-\d[A-Za-z0-9.-]*|grok-\d[A-Za-z0-9.-]*|eleven_[a-z0-9_]+|sonar(?:-[a-z]+)*|whisper-\d|chirp-v[0-9-]+|jev-latest|jev-\d[a-z0-9.-]*)\b|@cf/[a-z0-9-]+/[a-z0-9._-]+|black-forest-labs/[a-z0-9._-]+|google/nano-banana[a-z0-9.-]*`; // jev- ids: Jev retired 2026-10-10
 
 /** Is a matched token a real model selection rather than prose or a label?
  *  Mirrors UpdateModels' vendor sweep: bare family+number (gpt-4, gemini-3) is noise. */
 export function isModelSelection(id: string): boolean {
   if (parseClaudeId(id)) return true;
-  if (/^(sonar(-[a-z]+)*$|whisper-\d$|chirp-v|jev-|@cf\/|black-forest-labs\/|google\/nano-banana)/.test(id)) return true; // jev-: TypeSafe ids, retired 2026-10-10 as our engine
+  if (/^(eleven_[a-z0-9_]*v\d|sonar(-[a-z]+)*$|whisper-\d$|chirp-v|jev-|@cf\/|black-forest-labs\/|google\/nano-banana)/.test(id)) return true; // jev- ids: Jev retired 2026-10-10
+  if (/^eleven_/.test(id)) return false; // an eleven-prefixed token with no version is a name or a key, not a model
+  if (/\.[A-Za-z][A-Za-z0-9]{0,4}$/.test(id)) return false; // a file name (gpt-4-notes.md), never a model id: real ids end on a version or a word, not an extension
   const tokens = id.split("-");
   const vIdx = tokens.findIndex((t) => /^\d+(?:\.\d+)*$/.test(t));
   if (vIdx === -1) return NAMED_GPT_PREFIXES.some((p) => id.startsWith(p));

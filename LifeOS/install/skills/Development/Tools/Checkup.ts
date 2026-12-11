@@ -6,6 +6,7 @@
  * recently (Vigil events, Errata complaints, Achilles findings). Read-only.
  *
  *   bun Checkup.ts <repo> [--isa <path>] [--since 14d] [--name <alias>]... [--json]
+ *   bun Checkup.ts models [--json]   (sweep the live ISAs for systems that need a `## Model` and have none)
  *
  * Each source runs as its own child process with an argument array and a timeout.
  * A source that fails or is not installed is listed under `unavailable` with its
@@ -13,8 +14,9 @@
  *
  * Exit codes: 0 gathered (findings or not), 2 bad input.
  */
-import { existsSync, readFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { getClaudeDir } from "../../../LIFEOS/TOOLS/Paths.ts";
 
 const ROOT = getClaudeDir();
@@ -58,6 +60,120 @@ export function gateSummary(out: string): { hard: number; advisory: number } | n
   return m ? { hard: Number(m[1]), advisory: Number(m[2]) } : null;
 }
 
+// ── Model check: does this ISA describe a system that needs a `## Model`? ─────────────────────────────
+// Development/Intents/Build.md: a system where more than one actor changes shared state reaches its first
+// deploy with a `## Model` in its ISA. Words in the ISA's own prose stand in for "more than one actor
+// changes shared state". They fall into six families. One family is not enough: a plain tool that says
+// "retry the fetch" shows one word of one family and is not a concurrent system. A system with a shared
+// resource and multiple interacting actors uses terms from several families. Require four distinct families
+// and no Model section. Report the family count so near-threshold cases remain visible.
+// Code fences and the Test Strategy section are skipped: they hold commands and check strings, not the
+// system's description.
+
+export const MODEL_MIN_FAMILIES = 4;
+export const MODEL_FAMILIES = ["leases", "queues", "retries", "parallel", "money", "approval"] as const;
+export type ModelFamily = (typeof MODEL_FAMILIES)[number];
+
+const MODEL_SIGNALS: Record<ModelFamily, RegExp> = {
+  leases: /\bleas(?:e|es|ed|ing)\b|\bmutex(?:es)?\b|\b(?:acquir|releas|hold|tak|steal|stole|expir)\w*\s+(?:a |the |its |an )?(?:file |advisory |distributed )?lock\b|\block (?:is |was )?(?:held|expires?|released|contention)\b|\bclaim(?:s|ed|ing)? (?:a|the|an|each|every|its) (?:job|task|item|lease|run|row|work|message|ticket|slot|issue)\b/gi,
+  queues: /\b(?:en|de)?queue(?:s|d|ing)?\b|\bdead[- ]letter\b|\bwork[- ]stealing\b/gi,
+  retries: /\bretr(?:y|ies|ied|ying)\b|\bidempoten(?:cy|ce)\b|\bback-?off\b|\b(?:at[- ]most|at[- ]least|exactly)[- ]once\b|\bduplicate (?:send|delivery|deliveries|charge|run|write|post)s?\b/gi,
+  parallel: /\bconcurren(?:t|tly|cy)\b|\bparallel (?:session|agent|worker|run|builder|actor|writer|job|process|execution)\w*|\brace conditions?\b|\bsimultaneous(?:ly)?\b|\b(?:two|three|multiple|several|many|peer|other|competing) (?:live |parallel )?(?:sessions|agents|workers|writers|actors|processes|machines|clients|runners)\b|\bmulti-(?:writer|agent|session|actor)\b/gi,
+  money: /\brefund\w*|\bpayments?\b|\bpayouts?\b|\bchargebacks?\b|\bcharg(?:e|es|ed|ing) (?:a |the |each |every |their |an )?(?:card|customer|user|subscriber|account)s?\b|\bmoney (?:move|moves|moving)\b/gi,
+  approval: /\bapproval[- ](?:gate[sd]?|gated|queue|request|state|flow|step|required)\b|\b(?:pending|awaiting|needs?|requires?) (?:the principal's |his |her |an? )?approval\b|\bapproves? (?:a|the|each|every|an) (?:deploy|purchase|spend|payment|request|run|send|action|merge)\w*|\bmust-ask\b|\bhuman-in-the-loop\b/gi,
+};
+
+export interface ModelCheck {
+  /** Families with at least one signal word, in MODEL_FAMILIES order. */
+  families: ModelFamily[];
+  /** The distinct words that matched, per family that matched. */
+  signals: Partial<Record<ModelFamily, string[]>>;
+  /** True when the ISA has a `## Model` heading outside any code fence. */
+  hasModel: boolean;
+  /** MODEL_MIN_FAMILIES or more families and no `## Model`. */
+  needed: boolean;
+}
+
+/** The lines a reader takes as the system's description: no frontmatter, no code fences, no Test Strategy section. */
+function proseLines(isaText: string): string[] {
+  const out: string[] = [];
+  let fence = "";
+  let inStrategy = false;
+  for (const line of isaText.replace(/^---\r?\n[\s\S]*?\r?\n---/, "").split(/\r?\n/)) {
+    const f = line.match(/^\s*(```|~~~)/);
+    if (fence) { if (f && f[1] === fence) fence = ""; continue; }
+    if (f) { fence = f[1]; continue; }
+    if (/^##\s/.test(line)) inStrategy = /^##\s+Test Strategy\b/i.test(line);
+    if (!inStrategy) out.push(line);
+  }
+  return out;
+}
+
+export function modelCheck(isaText: string): ModelCheck {
+  const lines = proseLines(isaText);
+  const prose = lines.join("\n");
+  const signals: ModelCheck["signals"] = {};
+  for (const fam of MODEL_FAMILIES) {
+    const hits = [...new Set([...prose.matchAll(MODEL_SIGNALS[fam])].map((m) => m[0].toLowerCase()))];
+    if (hits.length) signals[fam] = hits;
+  }
+  const families = MODEL_FAMILIES.filter((f) => signals[f]);
+  const hasModel = lines.some((l) => /^##\s+Model\b/.test(l));
+  return { families, signals, hasModel, needed: families.length >= MODEL_MIN_FAMILIES && !hasModel };
+}
+
+/** The live ISAs: LIFEOS/*, skills/*, and every ISA.md path PROJECTS.md names (same pattern ISAGate.leakRoots reads; leakRoots itself also sweeps the thousands of task ISAs under MEMORY/WORK, which are not systems). */
+export function liveIsaPaths(root = ROOT): string[] {
+  const found: string[] = [];
+  for (const parent of [join(root, "LIFEOS"), join(root, "skills")]) {
+    if (!existsSync(parent)) continue;
+    for (const e of readdirSync(parent, { withFileTypes: true })) if (e.isDirectory()) found.push(join(parent, e.name, "ISA.md"));
+  }
+  const projects = join(root, "LIFEOS/USER/PROJECTS.md");
+  if (existsSync(projects)) {
+    for (const m of readFileSync(projects, "utf8").matchAll(/`([^`\n]*ISA\.md)`/g)) {
+      const raw = m[1];
+      found.push(raw.startsWith("~/") ? join(homedir(), raw.slice(2)) : isAbsolute(raw) ? raw : resolve(root, raw));
+    }
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const p of found) {
+    if (!existsSync(p)) continue;
+    const real = realpathSync(p);
+    if (!seen.has(real)) { seen.add(real); out.push(p); }
+  }
+  return out.sort();
+}
+
+export interface ModelSweep {
+  read: number;
+  needed: { isa: string; families: ModelFamily[]; signals: ModelCheck["signals"] }[];
+  unreadable: string[];
+}
+
+/** Reads every path and returns the ones that need a `## Model`. Writes nothing. */
+export function modelSweep(paths: string[]): ModelSweep {
+  const r: ModelSweep = { read: 0, needed: [], unreadable: [] };
+  for (const isa of paths) {
+    let text: string;
+    try { text = readFileSync(isa, "utf8"); } catch { r.unreadable.push(isa); continue; }
+    r.read++;
+    const m = modelCheck(text);
+    if (m.needed) r.needed.push({ isa, families: m.families, signals: m.signals });
+  }
+  // Most families first: the ISAs that show the most shared-state vocabulary are the likeliest concurrent systems.
+  r.needed.sort((a, b) => b.families.length - a.families.length || a.isa.localeCompare(b.isa));
+  return r;
+}
+
+export function modelSweepText(s: ModelSweep): string {
+  const lines = s.needed.map((n) => `${n.isa}\n    ${n.families.map((f) => `${f} (${(n.signals[f] ?? []).slice(0, 3).join(", ")})`).join(" · ")}`);
+  lines.push(`${s.read} ISAs read · ${s.needed.length} describe shared state changed by more than one actor and have no ## Model`);
+  if (s.unreadable.length) lines.push(`unreadable: ${s.unreadable.join(", ")}`);
+  return lines.join("\n");
+}
+
 function json(r: RunResult): unknown {
   try { return JSON.parse(r.stdout); } catch { return undefined; }
 }
@@ -68,6 +184,8 @@ export interface Bundle {
   names: string[];
   window: { since: string; from: string };
   isaMeta: Record<string, string>;
+  /** Whether the ISA describes shared state changed by more than one actor and still has no `## Model`. */
+  model: ModelCheck;
   standard: { bar?: unknown; writeProbes?: unknown; gate?: { hard: number; advisory: number; findings: string[] } };
   code: { head?: string; dirtyFiles?: number; commitsSince?: string[]; commitsSinceIsaEdit?: number; sync?: unknown };
   production: { monitor?: { app: string; status?: string; failing?: string[]; [k: string]: unknown } };
@@ -78,9 +196,10 @@ export interface Bundle {
 export function gather(opts: { repo: string; isa: string; since: string; names: string[]; monitorState?: string }, run: Runner = spawnRunner, now = Date.now()): Bundle {
   const { repo, isa } = opts;
   const from = new Date(now - parseSince(opts.since)).toISOString();
-  const meta = frontmatter(readFileSync(isa, "utf8"));
+  const isaText = readFileSync(isa, "utf8");
+  const meta = frontmatter(isaText);
   const names = [...new Set([...opts.names, meta.slug, meta.project, basename(repo)].filter(Boolean).map((n) => n.toLowerCase()))];
-  const b: Bundle = { repo, isa, names, window: { since: opts.since, from }, isaMeta: meta, standard: {}, code: {}, production: {}, signals: {}, unavailable: [] };
+  const b: Bundle = { repo, isa, names, window: { since: opts.since, from }, isaMeta: meta, model: modelCheck(isaText), standard: {}, code: {}, production: {}, signals: {}, unavailable: [] };
   const miss = (source: string, r: RunResult | string) =>
     b.unavailable.push({ source, reason: typeof r === "string" ? r : `exit ${r.code}: ${(r.stderr || r.stdout).trim().split("\n").slice(-1)[0] ?? ""}`.slice(0, 200) });
 
@@ -127,7 +246,7 @@ export function gather(opts: { repo: string; isa: string; since: string; names: 
   const vigil = run(["bun", join(ROOT, "LIFEOS/VIGIL/Vigil.ts"), "list", "--limit", "2000", "--json"]);
   const ve = json(vigil);
   Array.isArray(ve)
-    // An app that publishes news to Vigil (one app: 52 of 70 events, 2026-10-10) is reporting content, not its health.
+    // News events carry published content. Exclude them from operational health signals.
     ? (b.signals.vigil = ve.filter((e: any) => String(e.ts) >= from && e.kind !== "news" && (names.includes(String(e.source).toLowerCase()) || mentions(vigilText(e), names, repo))))
     : miss("Vigil", vigil);
   const errata = run(["bun", join(ROOT, "LIFEOS/ERRATA/Errata.ts"), "list", "--since", from.slice(0, 10), "--json"]);
@@ -150,6 +269,7 @@ export function summary(b: Bundle): string {
     `Checkup evidence — ${b.repo} (ISA ${b.isa})`,
     `names matched: ${b.names.join(", ")} · window: ${b.window.since} (from ${b.window.from.slice(0, 10)})`,
     `ISA: phase ${b.isaMeta.phase ?? "?"} · progress ${b.isaMeta.progress ?? "?"} · updated ${b.isaMeta.updated ?? "?"}`,
+    `model: ${b.model.needed ? "needed" : "not needed"} · ${b.model.families.length ? b.model.families.join(", ") : "no shared-state signals"} · ${b.model.hasModel ? "has" : "no"} ## Model`,
     `standard: bar findings ${count(b.standard.bar)} · production-write rows ${count(b.standard.writeProbes)} · ISAGate ${b.standard.gate ? `${b.standard.gate.hard} hard, ${b.standard.gate.advisory} advisory` : "n/a"}`,
     `code: HEAD ${b.code.head ?? "n/a"} · ${b.code.dirtyFiles ?? "n/a"} dirty · ${count(b.code.commitsSince)} commits in window · ${b.code.commitsSinceIsaEdit ?? "n/a"} commits since the ISA last changed`,
     `sync: ${count(sync?.unreferenced)} surfaces no criterion names · ${count(sync?.missingProbeTargets)} rows pointing at missing files`,
@@ -162,6 +282,11 @@ export function summary(b: Bundle): string {
 
 if (import.meta.main) {
   const args = process.argv.slice(2);
+  if (args[0] === "models") {
+    const s = modelSweep(liveIsaPaths());
+    console.log(args.includes("--json") ? JSON.stringify(s, null, 2) : modelSweepText(s));
+    process.exit(0);
+  }
   const val = (f: string) => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : undefined; };
   const names: string[] = [];
   args.forEach((a, i) => a === "--name" && args[i + 1] && names.push(args[i + 1]));

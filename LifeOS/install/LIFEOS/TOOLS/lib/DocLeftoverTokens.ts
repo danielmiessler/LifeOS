@@ -1,10 +1,8 @@
 /**
  * Detector for leftover JavaScript string-replace debris in markdown prose.
  *
- * 2026-10-02: a bulk doc edit passed a replacer example through
- * String.prototype.replace as the replacement text, and the literal
- * "() => b" landed in eleven doc spots. The /ic lane `doc-leftover-tokens`
- * (IntegrityCheck.ts) uses this.
+ * Replacement strings interpret dollar-prefixed replacement markers. This catches code fragments that
+ * escape into prose during document edits. IntegrityCheck.ts uses the `doc-leftover-tokens` lane.
  *
  * What counts as a hit, per line, outside a fenced code block: the literal text
  * `() => b` with no identifier character after the b, inline code included (that

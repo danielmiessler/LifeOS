@@ -51,8 +51,9 @@ export interface Report { status: "complete" | "partial" | "blocked"; coverage: 
 // ---------- targets ----------
 
 export function targetsFrom(projectsMd: string): string[] {
-  const re = /(?:~|\$HOME|\/Users\/[A-Za-z0-9._-]+)\/(?:Projects|LocalProjects)\/[A-Za-z0-9._-]+/g;
-  const paths = [...projectsMd.matchAll(re)].map((m) => m[0].replace(/^(?:~|\$HOME|\/Users\/[A-Za-z0-9._-]+)/, HOME));
+  // Lowercase `projects` and /home/<user> too: case-sensitive Linux filesystems (public issue #2593, @selinium).
+  const re = /(?:~|\$HOME|\/(?:Users|home)\/[A-Za-z0-9._-]+)\/(?:[Pp]rojects|LocalProjects)\/[A-Za-z0-9._-]+/g;
+  const paths = [...projectsMd.matchAll(re)].map((m) => m[0].replace(/^(?:~|\$HOME|\/(?:Users|home)\/[A-Za-z0-9._-]+)/, HOME));
   return [...new Set([CONFIG_ROOT, ...paths])];
 }
 
@@ -246,7 +247,7 @@ async function fileFindings(findings: Finding[]): Promise<Array<{ ref: string; s
   return out;
 }
 
-/** A partial or blocked filing run records why in STATVS, so reduced coverage reaches Vigil instead of passing as green. */
+/** A partial or blocked filing run records why in Replay, so reduced coverage reaches Vigil instead of passing as green. */
 function noteGap(r: Report): void {
   const c = r.coverage;
   const why = [
@@ -259,13 +260,13 @@ function noteGap(r: Report): void {
   ].filter(Boolean).join("; ");
   const ts = new Date().toISOString();
   try {
-    const { writeEvent } = require("../STATVS") as typeof import("../STATVS");
+    const { writeEvent } = require("../REPLAY") as typeof import("../REPLAY");
     const res = writeEvent({
       source: "supplychain", ts, kind: "security", severity: r.status === "blocked" ? "medium" : "low",
       title: `Supply-chain scan ${r.status}`, summary: `Checked ${c.packages_checked} packages; not covered: ${why}`.slice(0, 1000),
       privacy_class: "personal", dedup_key: `supplychain:${r.status}:${why}:${ts.slice(0, 10)}`.slice(0, 200),
     });
-    if (!res.ok) console.error(`PackageScan: STATVS refused the gap event: ${res.refused}`);
+    if (!res.ok) console.error(`PackageScan: Replay refused the gap event: ${res.refused}`);
   } catch (e) { console.error(`PackageScan: could not record the gap event: ${(e as Error).message}`); }
 }
 

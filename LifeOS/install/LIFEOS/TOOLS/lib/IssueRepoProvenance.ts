@@ -12,8 +12,10 @@
  *
  * Rules, per tracked source file:
  *   1. A file that writes issues (`gh issue create|comment|close|edit|reopen`,
- *      array or string form, or `gh api …/issues…`) must call loadWorkConfig()
- *      or verifyPrivateRepo() somewhere in the file.
+ *      array or string form, or `gh api …/issues…` with a write method or a field
+ *      flag) must call loadWorkConfig() or verifyPrivateRepo() somewhere in the
+ *      file. A `gh api` call on an issues path with neither is a GET, a read, and
+ *      is no more a write than `gh issue list` (2026-11-16).
  *   2. No write site passes a literal `owner/name` to --repo / -R.
  *   3. No file but the loader reads work_repo.json itself. Rule 1 is file-level, so
  *      a file that gates one command and bypasses the gate in another (the
@@ -34,6 +36,21 @@ export const ISSUE_WRITE_RE = new RegExp([
   String.raw`\bgh\s+issue\s+${VERBS}\b`,
   String.raw`${Q}api${Q}\s*,[^\n]*\/issues\b`,
   String.raw`\bgh\s+api\s+[^\n]*\/issues\b`,
+].join("|"));
+
+/** The two verb shapes alone: these write whatever else the call carries. */
+const ISSUE_VERB_RE = new RegExp([
+  String.raw`${Q}issue${Q}\s*,\s*${Q}${VERBS}${Q}`,
+  String.raw`\bgh\s+issue\s+${VERBS}\b`,
+].join("|"));
+
+/**
+ * What makes a `gh api` call a write: a non-GET method (`-X`/`--method`), or a field or input flag, which gh sends as
+ * a POST when no method is named. Matched as an argv token (array or shell form).
+ */
+export const API_WRITE_MARKER_RE = new RegExp([
+  String.raw`(?:^|[\s,\[(]|${Q})(?:-X|--method)(?:${Q}\s*,\s*${Q}|[\s=]+${Q}?)(?:POST|PATCH|PUT|DELETE)\b`,
+  String.raw`(?:^|[\s,\[(]|${Q})(?:-f|-F|--field|--raw-field|--input)(?=${Q}|[\s=]|$)`,
 ].join("|"));
 
 /** Lines after a write site that still belong to its argv (a multi-line array). */
@@ -73,7 +90,11 @@ export function scanIssueRepoProvenance(rel: string, text: string, allowlist: Re
   }
   const sites: Array<{ line: number; text: string }> = [];
   lines.forEach((line, i) => {
-    if (!isCommentLine(line) && ISSUE_WRITE_RE.test(line)) sites.push({ line: i + 1, text: line.trim().slice(0, 140) });
+    if (isCommentLine(line) || !ISSUE_WRITE_RE.test(line)) return;
+    // A gh api call on an issues path writes only with a write method or a field flag in its argv; without one it is a read.
+    const apiOnly = !ISSUE_VERB_RE.test(line);
+    if (apiOnly && !lines.slice(i, i + SITE_WINDOW).some((l) => !isCommentLine(l) && API_WRITE_MARKER_RE.test(l))) return;
+    sites.push({ line: i + 1, text: line.trim().slice(0, 140) });
   });
   if (sites.length === 0) return findings;
   const approved = lines.some((l) => !isCommentLine(l) && APPROVED_REPO_SOURCE_RE.test(l));

@@ -10,7 +10,7 @@
  * H.264 + AAC) that the seam has already checked for size, frame count, audio and motion. `--workers` is the
  * seam's Chrome worker count (default 1; see the seam README before raising it).
  *
- * Once the film is written, render() records its STATVS render row (pipeline StoryFilm, intent Produce.md, the staged
+ * Once the film is written, render() records its Replay render row (pipeline StoryFilm, intent Produce.md, the staged
  * composition and its digest), written after the seam's own HyperFrames row so it is the newest for these bytes: the
  * provenance VideoEval and the release gates require before they admit the film under a StoryFilm intent.
  */

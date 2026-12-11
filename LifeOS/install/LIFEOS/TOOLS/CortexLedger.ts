@@ -1,10 +1,10 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.1
+ * @version 1.0.1.4
  * CortexLedger — CLI over the hot-layer memory event ledger.
  *
  *   bun CortexLedger.ts status                 — rows, kinds, head per file, horizon
- *   bun CortexLedger.ts genesis                — anchor: checkpoint current live bytes (refuses if events exist)
+ *   bun CortexLedger.ts genesis [--if-empty]   — anchor: checkpoint current live bytes (refuses if events exist; --if-empty exits 0 and writes nothing instead)
  *   bun CortexLedger.ts verify [--json]        — fold vs live files; entries drift = CRITICAL (exit 2), byte-only drift = warn (exit 1)
  *   bun CortexLedger.ts adopt [--force]        — record live edits (rename sweep, hand edit) as memory/adopt events; the drift remedy
  *   bun CortexLedger.ts fold [--at ISO] [--heal] — render from events; --heal rebuilds a missing/corrupt live file (erases any live edit)
@@ -35,7 +35,7 @@ import {
   sha256,
   LedgerIntegrityError,
 } from "./lib/CortexLedgerCore";
-import { getClaudeDir } from "./Paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat — aliased resolve sites missed by the 09-03 sweep
+import { getClaudeDir } from "./Paths"; // Public issues #1665 and #1584.
 import { adoptLive, parseMemoryContent, serializeMemoryContent, atomicWriteContent } from "./MemoryWriter";
 import { replayParked } from "./ParkedReplay";
 
@@ -95,7 +95,8 @@ export function verifyAll(): { status: "ok" | "warn" | "critical" | "unverified"
   for (const rel of FOLD_OWNED) {
     const folded = renderFile(rel, state);
     if (folded === null) {
-      reports.push({ file: rel, status: "no-events", detail: "no ledger event anchors this file; it cannot be verified" });
+      // Name the remedy (public issues #2544 #2596 #2597 #2607): `adopt --force` anchors an unanchored file after you confirm its contents.
+      reports.push({ file: rel, status: "no-events", detail: "no ledger event anchors this file; check its contents, then run `CortexLedger.ts adopt --force` to anchor it" });
       continue;
     }
     const abs = liveAbs(rel);
@@ -140,8 +141,20 @@ function cmdStatus(): number {
   return 0;
 }
 
-function cmdGenesis(): number {
-  if (readRows().length > 0) {
+/**
+ * `ifEmpty` is the installer's mode (public issue #2420, @pybe): InstallAll runs `genesis --if-empty` on every
+ * fresh install and upgrade, so a ledger that already has rows is the normal case, not a refusal, and a missing
+ * live file must not abort the install chain. In that mode the command exits 0 and writes nothing in both
+ * cases. The first trusted ledger row is still only ever written here, by an explicit command (the #2412
+ * decision in MemoryWriter): no unattended writer anchors the ledger on its own.
+ */
+function cmdGenesis(ifEmpty = false): number {
+  const existing = readRows().length;
+  if (existing > 0) {
+    if (ifEmpty) {
+      console.log(`genesis skipped: ledger already has ${existing} rows (--if-empty)`);
+      return 0;
+    }
     console.error("genesis refused: ledger already has events (genesis is only the FIRST anchor)");
     return 1;
   }
@@ -149,6 +162,10 @@ function cmdGenesis(): number {
   for (const rel of FOLD_OWNED) {
     const abs = liveAbs(rel);
     if (!existsSync(abs)) {
+      if (ifEmpty) {
+        console.error(`genesis skipped: live file missing: ${abs} (--if-empty; nothing written, run genesis once it exists)`);
+        return 0;
+      }
       console.error(`genesis refused: live file missing: ${abs}`);
       return 1;
     }
@@ -304,7 +321,7 @@ function main(): void {
   try {
     switch (cmd) {
       case "status": process.exit(cmdStatus());
-      case "genesis": process.exit(cmdGenesis());
+      case "genesis": process.exit(cmdGenesis(flag("--if-empty")));
       case "verify": process.exit(cmdVerify(flag("--json")));
       case "adopt": process.exit(cmdAdopt(flag("--force")));
       case "fold": process.exit(cmdFold(opt("--at"), flag("--heal")));
@@ -313,7 +330,7 @@ function main(): void {
       case "redact": process.exit(cmdRedact(args[1] ?? ""));
       case "provenance": process.exit(cmdProvenance());
       default:
-        console.error("Usage: bun CortexLedger.ts {status|genesis|verify [--json]|adopt [--force]|fold [--at ISO] [--heal]|checkpoint|compact|redact <hash>|provenance}");
+        console.error("Usage: bun CortexLedger.ts {status|genesis [--if-empty]|verify [--json]|adopt [--force]|fold [--at ISO] [--heal]|checkpoint|compact|redact <hash>|provenance}");
         process.exit(2);
     }
   } catch (e) {

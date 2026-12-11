@@ -1,23 +1,25 @@
-/** Cloudflare Workers that start or stop failing, read from Workers Logs . An install with no Cloudflare credentials has no Workers to watch: it reads as not installed. @version 0.3.0 */
+/** Cloudflare Workers that start or stop failing, read from Workers Logs . An install with no Cloudflare credentials has no Workers to watch: it reads as not installed. @version 0.0.3.1 */
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { VigilEvent } from "../../STATVS/lib/refuse";
-import { readJson, statePath } from "../../STATVS/lib/collectState";
-import { scan } from "../../STATVS/lib/record";
+import type { VigilEvent } from "../../REPLAY/lib/refuse";
+import { readJson, statePath } from "../../REPLAY/lib/collectState";
+import { scan } from "../../REPLAY/lib/record";
 import { clock, event, need, SourceMissing, withCursor } from "./common";
 import { getEnvPath } from "../../TOOLS/Paths";
 
-/** One Worker's invocations over the window. Cancels (the client hung up) and unknown outcomes count as neither. */
+/** One Worker's invocations over the window. Only the Worker's own failures count as failed; a client hanging up (canceled,
+ *  responseStreamDisconnected, clientDisconnected) and unknown outcomes count as neither. */
 type Counts = { ok: number; failed: number };
 type Deploy = { ts: string; versionId: string | null; previousVersionId?: string | null };
 export type Snapshot = { at: string; workers: Record<string, Counts>; failing: string[]; deploys: Record<string, Deploy> };
 type Row = { worker: string; outcome: string; count: number };
 
 const WINDOW_MINUTES = 30, DEPLOY_WINDOW_MS = 2 * 3600e3, ROW_LIMIT = 500;
-const NOT_FAILED = new Set(["ok", "canceled", "unknown"]);
+/** Count worker failures and missing scripts. A client can cancel a range request without the worker failing (Vigil ISC-509). */
+const WORKER_FAILED = new Set(["exception", "exceededCpu", "exceededMemory", "exceededResources", "scriptNotFound"]);
 const LIFEOS = join(import.meta.dir, "..", "..");
-const CFENV = join(LIFEOS, "TOOLS", "CfEnv.ts");
+const AIRLOCK = join(LIFEOS, "TOOLS", "Airlock.ts");
 
 /** Starts failing at 3+ failures and 5+ in 100; stays failing until under 3 or under 1 in 100, so a Worker near the line does not flap. */
 export function isFailing(c: Counts, wasFailing: boolean): boolean {
@@ -28,12 +30,12 @@ export function isFailing(c: Counts, wasFailing: boolean): boolean {
 /** The one Cloudflare call: a read-only Workers Logs count by Worker and outcome. `dry: true` keeps the run from being saved in the account. */
 export function queryCloudflare(fromMs: number, toMs: number): Row[] {
   const body = { queryId: "lifeos-vigil-workers", dry: true, timeframe: { from: fromMs, to: toMs }, view: "calculations", parameters: { calculations: [{ operator: "count" }], groupBys: [{ type: "string", value: "$workers.scriptName" }, { type: "string", value: "$workers.outcome" }], limit: ROW_LIMIT } };
-  const r = spawnSync(process.execPath, [CFENV, "observability", "telemetry", "query", "--body", JSON.stringify(body), "-q"], { encoding: "utf8", timeout: 60_000 });
+  const r = spawnSync(process.execPath, [AIRLOCK, "observability", "telemetry", "query", "--body", JSON.stringify(body), "-q"], { encoding: "utf8", timeout: 60_000 });
   if (r.status !== 0) throw new Error(`telemetry query failed (exit ${r.status ?? r.signal}): ${`${r.stderr ?? ""}`.trim().slice(-200)}`);
   return parseRows(r.stdout ?? "");
 }
 
-/** CfEnv reads its two keys from the install's env file only, so that file (never the shell) decides whether there is an account to watch. Names only; no value is read out. */
+/** Airlock reads its two keys from the install's env file only, so that file (never the shell) decides whether there is an account to watch. Names only; no value is read out. */
 function cloudflareConfigured(): boolean {
   try { const text = readFileSync(getEnvPath(), "utf8"); return ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"].every((k) => new RegExp(`^\\s*(?:export\\s+)?${k}\\s*=\\s*\\S`, "m").test(text)); } catch { return false; }
 }
@@ -53,8 +55,8 @@ export function parseRows(stdout: string): Row[] {
   });
 }
 
-/** Latest successful deploy per Worker, from the record's `deploy` stream, which CfEnv writes on every real deploy
- *  (STATVS ISC-110). Only the last two days are opened: a deploy older than the window never names a failure. */
+/** Latest successful deploy per Worker, from the record's `deploy` stream, which Airlock writes on every real deploy
+ *  (Replay ISC-110). Only the last two days are opened: a deploy older than the window never names a failure. */
 export function lastDeploys(now = new Date()): Record<string, Deploy> {
   const fromDate = new Date(now.getTime() - DEPLOY_WINDOW_MS - 86_400_000).toISOString().slice(0, 10);
   const out: Record<string, Deploy> = {};
@@ -71,7 +73,7 @@ export async function live(wasFailing: string[] = [], query = queryCloudflare, d
   const workers: Record<string, Counts> = {};
   for (const r of query(now.getTime() - WINDOW_MINUTES * 60e3, now.getTime())) {
     const c = (workers[r.worker] ??= { ok: 0, failed: 0 });
-    if (r.outcome === "ok") c.ok += r.count; else if (!NOT_FAILED.has(r.outcome)) c.failed += r.count;
+    if (r.outcome === "ok") c.ok += r.count; else if (WORKER_FAILED.has(r.outcome)) c.failed += r.count;
   }
   const prior = new Set(wasFailing);
   const failing = Object.keys(workers).filter((w) => isFailing(workers[w]!, prior.has(w))).sort();
@@ -88,8 +90,8 @@ export function diff(prev: Snapshot | undefined, next: Snapshot): VigilEvent[] {
     const afterDeploy = d && age >= 0 && age <= DEPLOY_WINDOW_MS;
     const counts = `${c.failed} of ${c.ok + c.failed} invocations failed in the last ${WINDOW_MINUTES} minutes`;
     out.push(afterDeploy
-      ? event("workers", w, "failing", "high", `${w} started failing after its deploy at ${clock(d.ts)}`, `${counts}. It was deployed at ${clock(d.ts)}, version ${d.versionId ?? "not recorded"}. Roll back with CfEnv.ts workers deployments create --worker ${w} and ${d.previousVersionId ? `version ${d.previousVersionId}` : "the previous version (CfEnv.ts workers deployments list)"}.`, "infra", null, next.at)
-      : event("workers", w, "failing", "medium", `${w} is failing on Cloudflare`, `${counts}. Read the errors with CfEnv.ts observability telemetry query filtered to this Worker.`, "infra", null, next.at));
+      ? event("workers", w, "failing", "high", `${w} started failing after its deploy at ${clock(d.ts)}`, `${counts}. It was deployed at ${clock(d.ts)}, version ${d.versionId ?? "not recorded"}. Roll back with Airlock.ts workers deployments create --worker ${w} and ${d.previousVersionId ? `version ${d.previousVersionId}` : "the previous version (Airlock.ts workers deployments list)"}.`, "infra", null, next.at)
+      : event("workers", w, "failing", "medium", `${w} is failing on Cloudflare`, `${counts}. Read the errors with Airlock.ts observability telemetry query filtered to this Worker.`, "infra", null, next.at));
   }
   for (const w of prev.failing.filter((x) => !is.has(x))) {
     const c = next.workers[w];

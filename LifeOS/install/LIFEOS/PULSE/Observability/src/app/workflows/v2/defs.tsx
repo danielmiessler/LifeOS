@@ -9,6 +9,7 @@
 // nothing here writes a file.
 
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { Pager, QuietState } from "@/app/atlas/atlasMarks";
 import { EditBar, StepInspector, YamlEditor, useEditor } from "./editor";
 import { deployLabel } from "./editor-model";
 import { X } from "lucide-react";
@@ -38,7 +39,7 @@ import {
   type HealthFilter,
 } from "./defs-model";
 import type { ConnectionClass } from "./defs-model";
-import { principalTzLabel } from "../principal-tz";
+import { principalTzLabel } from "@/lib/principal-tz";
 import type { Executor, WorkflowApp, WorkflowRecord } from "../../../../../../WORKFLOWS/types";
 import { AppIcons } from "./app-icons";
 
@@ -169,7 +170,7 @@ export function UntypedScheduled({ records, q, now }: { records: WorkflowRecord[
       {rows.map((r) => (
         <div key={r.id} className="wfu-row">
           <span className="wfu-namecell">
-            <span className="wfu-name">{r.title}</span>
+            <span className="wfu-name" title={r.title}>{r.title}</span>
             <AppIcons apps={r.apps} />
           </span>
           <span className="wfs-strip" data-untyped="1" role="img" aria-label={`untyped job, ${r.card.steps.length} steps`}>
@@ -184,7 +185,7 @@ export function UntypedScheduled({ records, q, now }: { records: WorkflowRecord[
             <span className="wfs-glyph" data-kind="output" aria-hidden>□</span>
             <span className="wfu-tag">untyped</span>
           </span>
-          <span className="wfu-trig">{r.trigger.display}</span>
+          <span className="wfu-trig" title={r.trigger.display}>{r.trigger.display}</span>
           <span className="wfd-last" title={r.evidence.lastRunAt ? `${dayTz(r.evidence.lastRunAt)} ${hhmmTz(r.evidence.lastRunAt)} ${principalTzLabel()}` : undefined}>
             {r.evidence.lastRunAt ? <span data-s={r.evidence.lastStatus}>{r.evidence.lastStatus === "ok" ? "succeeded" : r.evidence.lastStatus === "error" ? "failed" : "ran"}</span> : null} {ago(r.evidence.lastRunAt, now)}
           </span>
@@ -204,11 +205,11 @@ function DefRow({ d, facts, extra, open, onToggle, onCanvas, onChanged, apps }: 
       <div className="wfd-row-head" role="button" tabIndex={0} aria-expanded={open} onClick={onToggle} onKeyDown={onKey}>
         <Badge h={facts.health} />
         <span className="wfd-namecell">
-          <span className="wfd-name mono">{d.name}</span>
+          <span className="wfd-name mono" title={d.name}>{d.name}</span>
           <AppIcons apps={apps} />
         </span>
         <StageStrip d={d} />
-        <span className="wfd-trig">{d.triggers.map(triggerText).join(" · ") || "no trigger"}</span>
+        <span className="wfd-trig" title={d.triggers.map(triggerText).join(" · ") || undefined}>{d.triggers.map(triggerText).join(" · ") || "no trigger"}</span>
         {extra}
         <span className="wfd-last" title={facts.lastAt ? `${dayTz(facts.lastAt)} ${hhmmTz(facts.lastAt)} ${principalTzLabel()}` : undefined}>
           {facts.lastStatus ? <span data-s={facts.lastStatus}>{facts.lastStatus === "ok" ? "succeeded" : facts.lastStatus === "error" ? "failed" : facts.lastStatus}</span> : null} {ago(facts.lastAt, facts.now)}
@@ -335,30 +336,42 @@ type EdgeSel = { wf: string; from: string; to: string } | null;
 type Drag = { wf: string; from: string; x0: number; y0: number; x: number; y: number; over: string | null } | null;
 
 /** Hand-offs (`feeds:`) are drawn apart from `after:` links: work waiting in a table or queue, not one run starting another (ISC-273). */
-const HANDOFF_STYLE = { color: "#2DD4BF", dash: "2 5", label: "hands work to" } as const;
+const HANDOFF_STYLE = { color: "var(--rhythms)", dash: "2 5", label: "hands work to" } as const;
 
-export function DefinitionCanvas({ defs, selected, onSelect, health, onChanged }: { defs: Definition[]; selected: Sel; onSelect: (s: Sel) => void; health: Map<string, DefHealth>; onChanged: () => void }) {
+/** How many workflow lanes one canvas page draws. The canvas is paged, not scrolled inside a box: a box scrolled over
+ * two hundred lanes drew every hidden label too, and they lay over the page below it. */
+const LANES_PER_PAGE = 8;
+
+export function DefinitionCanvas({ defs: allDefs, selected, onSelect, health, onChanged }: { defs: Definition[]; selected: Sel; onSelect: (s: Sel) => void; health: Map<string, DefHealth>; onChanged: () => void }) {
+  const [page, setPage] = useState(0);
+  const pages = Math.max(1, Math.ceil(allDefs.length / LANES_PER_PAGE));
+  // Opening a workflow (a deep link, Edit from Pipelines, a New) turns to the page that holds its lane.
+  const selIndex = selected ? allDefs.findIndex((d) => d.name === selected.wf) : -1;
+  useEffect(() => { if (selIndex >= 0) setPage(Math.floor(selIndex / LANES_PER_PAGE)); }, [selIndex]);
+  useEffect(() => { if (page >= pages) setPage(pages - 1); }, [page, pages]);
+  const defs = useMemo(() => allDefs.slice(page * LANES_PER_PAGE, (page + 1) * LANES_PER_PAGE), [allDefs, page]);
   const layout = useMemo(() => layoutAll(defs), [defs]);
   const lanesByName = useMemo(() => new Map(layout.lanes.map((l) => [l.name, l])), [layout]);
-  const crossEdges = useMemo(() => workflowEdges(defs), [defs]);
-  const selDef = selected ? defs.find((d) => d.name === selected.wf) : undefined;
+  const allCross = useMemo(() => workflowEdges(allDefs), [allDefs]);
+  const crossEdges = allCross;
+  const pageNames = useMemo(() => new Set(defs.map((d) => d.name)), [defs]);
+  const offPage = allCross.filter((e) => pageNames.has(e.from) !== pageNames.has(e.to));
+  const selDef = selected ? allDefs.find((d) => d.name === selected.wf) : undefined;
   const openWf = useCallback((name: string | null) => onSelect(name ? { wf: name, node: "trigger" } : null), [onSelect]);
   const ed = useEditor(selDef ? selDef.name : null, onChanged, openWf, selDef?.hash);
   const [yamlOpen, setYamlOpen] = useState(false);
   const [edgeSel, setEdgeSel] = useState<EdgeSel>(null);
   const [drag, setDrag] = useState<Drag>(null);
   const svgRef = useRef<SVGSVGElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
   // Opening a workflow (a deep link, Edit from Pipelines, a New) brings its lane into view.
   const openName = selDef?.name ?? null;
   useEffect(() => {
     if (!openName) return;
     const t = setTimeout(() => {
       // Scroll the canvas box only, so the edit bar and the page stay where they are.
-      const box = svgRef.current?.parentElement;
       const lane = svgRef.current?.querySelector(`[data-lane="${CSS.escape(openName)}"]`);
-      if (!box || !lane) return;
-      const top = lane.getBoundingClientRect().top - box.getBoundingClientRect().top;
-      box.scrollTop += top - 48;
+      lane?.scrollIntoView({ block: "nearest" });
     }, 60);
     return () => clearTimeout(t);
   }, [openName, layout]);
@@ -425,7 +438,8 @@ export function DefinitionCanvas({ defs, selected, onSelect, health, onChanged }
         })}
       </div>
       <div className="wfd-canvas-body" data-detail={selDef && selected ? "1" : undefined}>
-      <div className="wfd-canvas-scroll">
+      <div className="sm:hidden"><QuietState title="The canvas draws on a wider screen" body="Each workflow's steps and links need more width than a phone gives. The Scheduled and Pipelines tabs list every workflow here." /></div>
+      <div className="wfd-canvas-scroll max-sm:hidden" ref={scrollRef}>
         <svg ref={svgRef} className="wfd-canvas" width={layout.width + 120} height={layout.height} onPointerMove={moveDrag} onPointerUp={endDrag} onPointerCancel={() => setDrag(null)} onClick={(e) => { if (e.target === e.currentTarget) setEdgeSel(null); }} role="group" aria-label={`Canvas of ${defs.length} typed workflow${defs.length === 1 ? "" : "s"}`}>
           {layout.lanes.map((lane) => {
             const def = defs.find((d) => d.name === lane.name)!;
@@ -456,12 +470,23 @@ export function DefinitionCanvas({ defs, selected, onSelect, health, onChanged }
                         if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); pick(); }
                         if ((ev.key === "Delete" || ev.key === "Backspace") && editable(def.name)) { ev.preventDefault(); disconnect({ wf: def.name, from: e.from, to: e.to }); }
                       }}>
-                      <title>{`${st.label}${e.reasons.length ? ` — ${e.reasons.join("; ")}` : ""}`}</title>
+                      <title>{`${label ? label + " · " : ""}${st.label}${e.reasons.length ? ` — ${e.reasons.join("; ")}` : ""}`}</title>
                       <path d={edgePath(a, b)} fill="none" stroke={st.color} strokeWidth={2} strokeDasharray={st.dash ?? undefined} />
                       <path d={edgePath(a, b)} fill="none" stroke="transparent" strokeWidth={12} />
                       {st.cross && <text x={mx} y={my + 4} textAnchor="middle" className="wfd-cross" fill={st.color}>✕</text>}
-                      <text x={mx} y={my - 8} textAnchor="middle" className="wfd-edge-label">{label}</text>
-                      <text x={mx} y={my + 18} textAnchor="middle" className="wfd-edge-class">{st.label}</text>
+                      {(() => {
+                        // A label is drawn only where the gap between the two boxes holds it; otherwise it lives in the edge's title, so it never sits on a box.
+                        const gap = b.x - (a.x + a.w);
+                        const lw = Math.max(label.length, st.label.length) * 6.6 + 10;
+                        const lr = { x: mx - lw / 2, y: my - 22, w: lw, h: 46 };
+                        const fits = gap >= lw && ![...boxes.values()].some((bx) => lr.x < bx.x + NODE_W && bx.x < lr.x + lr.w && lr.y < bx.y + NODE_H && bx.y < lr.y + lr.h);
+                        return fits ? (
+                          <>
+                            <text x={mx} y={my - 8} textAnchor="middle" className="wfd-edge-label">{label}</text>
+                            <text x={mx} y={my + 18} textAnchor="middle" className="wfd-edge-class">{st.label}</text>
+                          </>
+                        ) : null;
+                      })()}
                       {eSel && editable(def.name) && (
                         <g className="wfd-unlink" role="button" tabIndex={0} aria-label={`Disconnect ${e.from} from ${e.to}`}
                           onClick={(ev) => { ev.stopPropagation(); disconnect({ wf: def.name, from: e.from, to: e.to }); }}
@@ -537,99 +562,124 @@ export function DefinitionCanvas({ defs, selected, onSelect, health, onChanged }
         ? <StepInspector key={`${selDef.name}/${selected.node}`} ed={ed} stepId={selected.node} onClose={() => onSelect(null)} onRemoved={() => onSelect({ wf: selDef.name, node: "trigger" })} />
         : <Detail def={selDef} node={selected.node} onClose={() => onSelect(null)} />)}
       </div>
+      {(pages > 1 || offPage.length > 0) && (
+        <div className="wfd-pager flex flex-wrap items-center gap-x-4 gap-y-2 mt-3">
+          {pages > 1 && <Pager name="canvas" page={page} size={LANES_PER_PAGE} total={allDefs.length} onPage={setPage} prev="Earlier lanes" next="Later lanes" />}
+          {offPage.length > 0 && (
+            <span className="text-[12.5px] text-pewter min-w-0">
+              Links to lanes on other pages: {offPage.map((e) => e.from + " → " + e.to + (e.label ? " (" + e.label + ")" : "")).join(" · ")}
+            </span>
+          )}
+        </div>
+      )}
     </div>
   );
 }
 
-export { Loading as DefsLoading, Empty as DefsEmpty, Retry as DefsRetry };
+/** The empty state with New workflow still in reach, so a fresh install can start its first workflow from the page. */
+function EmptyEditable({ dir, onChanged, onOpen }: { dir: string; onChanged: () => void; onOpen: (name: string | null) => void }) {
+  const ed = useEditor(null, onChanged, onOpen);
+  return (
+    <>
+      <EditBar ed={ed} defs={[]} selected={null} yamlOpen={false} setYamlOpen={() => {}} selectedStep={null} />
+      <Empty dir={dir} />
+    </>
+  );
+}
+
+export { Loading as DefsLoading, Empty as DefsEmpty, EmptyEditable as DefsEmptyEditable, Retry as DefsRetry };
 
 export function DefsStyles() {
   return (
     <style>{`
-.wfd-state{display:flex;flex-direction:column;gap:10px;align-items:flex-start;padding:28px;border:1px dashed var(--line,#333);border-radius:12px;margin:12px 0}
+.wfd-state{display:flex;flex-direction:column;gap:10px;align-items:flex-start;padding:28px;border:1px dashed var(--line-2);border-radius:12px;margin:12px 0}
 .wfd-state code{font-size:12px;overflow-wrap:anywhere}
 .wfd-state>strong{display:block;font-size:16px;line-height:1.35;white-space:nowrap}
 .wfd-state>span{display:block;line-height:1.6;max-width:72ch}
 .wfd-state .wf-refresh{white-space:nowrap}
 .wfd-toolbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:10px 0}
 .wfd-filters{display:flex;gap:6px}
-.wfd-filters button{border:1px solid var(--line,#333);background:transparent;color:inherit;border-radius:999px;padding:4px 10px;font-size:12px;cursor:pointer}
-.wfd-filters button[aria-pressed="true"]{background:var(--ink-1,#eee);color:var(--bg,#111)}
-.wfd-row{border:1px solid var(--line,#2a2a2a);border-radius:10px;margin:6px 0;background:var(--panel,transparent)}
+.wfd-filters button{border:0;border-bottom:2px solid transparent;background:transparent;color:var(--bone);border-radius:0;padding:4px 6px;font-size:13px;font-weight:600;cursor:pointer}
+.wfd-filters button:hover{color:var(--halo)}
+.wfd-filters button[aria-pressed="true"]{color:var(--hand);border-bottom-color:var(--hand)}
+.wfd-row{border:0;border-bottom:1px solid var(--line-1);border-radius:0;margin:0;background:transparent}
+.wfd-row:hover{background:color-mix(in srgb, var(--halo) 2.7%, transparent)}
+.wfd-row .wfd-name{color:var(--halo)}
 .wfd-row-head{display:flex;gap:12px;align-items:center;padding:10px 12px;cursor:pointer;flex-wrap:wrap}
-.wfd-row-head:focus-visible,.wfd-node:focus-visible,.wfd-edge:focus-visible{outline:2px solid #3b82f6;outline-offset:2px}
+.wfd-row-head:focus-visible,.wfd-node:focus-visible,.wfd-edge:focus-visible{outline:2px solid var(--halo);outline-offset:2px}
 .wfd-name{font-weight:600}
-.wfd-trig,.wfd-last,.wfd-next{font-size:12px;color:#94a3b8;white-space:nowrap}
+.wfd-trig,.wfd-last,.wfd-next{font-size:12px;color:var(--ash);white-space:nowrap}
 .wfd-filters button,.wfu-title,.wfd-name{white-space:nowrap}
 .wfs-strip{justify-self:start}
 .wfd-last{margin-left:auto}
 .wfd-last [data-s="error"]{color:var(--err)}
 .wfd-last [data-s="ok"]{color:var(--ok)}
 .wfd-badge{font-size:11px;border:1px solid;border-radius:999px;padding:2px 8px;white-space:nowrap}
-.wfd-errors{margin:0 12px 10px 12px;padding:8px 12px 8px 26px;border-left:3px solid var(--err);font-size:12px;background:rgba(239,68,68,.06)}
+.wfd-errors{margin:0 12px 10px 12px;padding:8px 12px 8px 26px;border-left:3px solid var(--err);font-size:12px;background:color-mix(in srgb, var(--flare) 6%, transparent)}
 .wfd-row-body{padding:0 12px 12px 12px;font-size:13px}
-.wfd-pause{display:inline-flex;gap:4px;align-items:center;font-size:12px;padding:3px 8px;border-radius:6px;border:1px solid var(--line,#333);background:transparent;color:inherit;opacity:.5;cursor:not-allowed}
+.wfd-pause{display:inline-flex;gap:4px;align-items:center;font-size:12px;padding:3px 8px;border-radius:6px;border:1px solid var(--line-2);background:transparent;color:inherit;opacity:.5;cursor:not-allowed}
 .wfd-canvas-wrap{position:relative;margin-top:10px}
 .wfd-legend{display:flex;gap:16px;font-size:12px;margin:6px 0 10px}
 .wfd-legend-item{display:inline-flex;gap:6px;align-items:center}
-.wfd-canvas-scroll{overflow:auto;max-height:min(74vh,960px);border:1px solid var(--line,#2a2a2a);border-radius:12px;background:radial-gradient(circle,rgba(127,127,127,.18) 1px,transparent 1px) 0 0/22px 22px}
-.wfd-canvas{display:block;color:#94a3b8}
-.wfd-node rect{fill:#111a2b;stroke:#334155;stroke-width:1.5}
-.wfd-node[data-kind="trigger"] rect{stroke:#3b82f6}
+.wfd-canvas-scroll{overflow-x:auto;overflow-y:hidden;border:1px solid var(--line-1);border-radius:12px;background:radial-gradient(circle,color-mix(in srgb, var(--ash) 18%, transparent) 1px,transparent 1px) 0 0/22px 22px}
+.wfd-canvas{display:block;color:var(--ash)}
+.wfd-node rect{fill:var(--navy);stroke:var(--slate);stroke-width:1.5}
+.wfd-node[data-kind="trigger"] rect{stroke:var(--halo)}
 .wfd-node[data-kind="output"] rect{stroke-dasharray:4 3}
-.wfd-node[data-kind="model"] rect,.wfd-node[data-kind="agent"] rect{stroke:#a855f7}
-.wfd-node[data-kind="judgment"] rect{stroke:#f59e0b}
-.wfd-node[data-kind="human"] rect{stroke:#ec4899}
-.wfd-node[data-sel="1"] rect{stroke:#3b82f6;stroke-width:3}
+.wfd-node[data-kind="model"] rect,.wfd-node[data-kind="agent"] rect{stroke:var(--relationships)}
+.wfd-node[data-kind="judgment"] rect{stroke:var(--money)}
+.wfd-node[data-kind="human"] rect{stroke:var(--creative)}
+.wfd-node[data-sel="1"] rect{stroke:var(--halo);stroke-width:3}
 .wfd-node{cursor:pointer}
-.wfd-node-title{font-size:13px;font-weight:600;fill:#e6edf7}
-.wfd-node-sub{font-size:11px;fill:#94a3b8}
-.wfd-lane-title{font-size:13px;font-weight:700;fill:#e6edf7}
-.wfd-lane-sub{font-size:11px;font-weight:400;fill:#94a3b8}
-.wfd-edge-label{font-size:11px;fill:#e2e8f0;paint-order:stroke;stroke:#070d1a;stroke-width:4px}
-.wfd-edge-class{font-size:10px;fill:#94a3b8;opacity:0;paint-order:stroke;stroke:#070d1a;stroke-width:4px}
+.wfd-node-title{font-size:13px;font-weight:600;fill:var(--halo)}
+.wfd-node-sub{font-size:11px;fill:var(--ash)}
+.wfd-lane-title{font-size:13px;font-weight:700;fill:var(--halo)}
+.wfd-lane-sub{font-size:11px;font-weight:400;fill:var(--ash)}
+.wfd-edge-label{font-size:11px;fill:var(--bone);paint-order:stroke;stroke:var(--midnight);stroke-width:4px}
+.wfd-edge-class{font-size: 11px;fill:var(--ash);opacity:0;paint-order:stroke;stroke:var(--midnight);stroke-width:4px}
 .wfd-edge:hover .wfd-edge-class,.wfd-edge:focus .wfd-edge-class{opacity:1}
 .wfd-cross{font-size:14px;font-weight:700}
 .wfd-canvas-body{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;align-items:start}
 .wfd-canvas-body[data-detail="1"]{grid-template-columns:minmax(0,1fr) 288px}
 @media (max-width:900px){.wfd-canvas-body[data-detail="1"]{grid-template-columns:minmax(0,1fr)}}
-.wfd-detail{position:sticky;top:12px;max-height:min(74vh,960px);overflow:auto;background:var(--panel,#10131a);border:1px solid var(--line,#333);border-radius:12px;padding:12px;font-size:12px;min-width:0}
+.wfd-detail{position:sticky;top:12px;max-height:min(74vh,960px);overflow:auto;background:var(--surface-2);border:1px solid var(--line-2);border-radius:12px;padding:12px;font-size:12px;min-width:0}
 .wfd-detail header{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
 .wfd-detail header button{background:none;border:none;color:inherit;cursor:pointer}
 .wfd-detail dl{display:flex;flex-direction:column;gap:8px;margin:0}
-.wfd-detail dt{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#94a3b8}
+.wfd-detail dt{font-size:11px;letter-spacing: 0.01em;color:var(--ash)}
 .wfd-detail dd{margin:2px 0 0}
-.wfd-pre{white-space:pre-wrap;word-break:break-word;font-size:11px;margin:0;padding:6px;border-radius:6px;background:rgba(127,127,127,.08)}
+.wfd-pre{white-space:pre-wrap;word-break:break-word;font-size:11px;margin:0;padding:6px;border-radius:6px;background:color-mix(in srgb, var(--ash) 8%, transparent)}
 .wfd-none{padding:12px}
-.wfs-strip{display:inline-flex;align-items:center;font-size:12px;line-height:1;min-width:0;flex-wrap:nowrap;overflow:hidden}
+.wfs-strip{display:inline-flex;align-items:center;font-size:12px;line-height:1.5;min-width:0;flex-wrap:wrap;row-gap:2px}
 .wfs-stage{display:inline-flex;align-items:center;gap:5px}
-.wfs-glyph{font-size:11px;width:12px;text-align:center;color:#94a3b8}
-.wfs-glyph[data-kind="trigger"]{color:#60a5fa}
-.wfs-glyph[data-kind="model"],.wfs-glyph[data-kind="agent"]{color:#c084fc}
-.wfs-glyph[data-kind="judgment"]{color:#fbbf24}
-.wfs-glyph[data-kind="human"]{color:#f472b6}
-.wfs-glyph[data-kind="code"],.wfs-glyph[data-kind="command"]{color:#cbd5e1}
-.wfs-step{font-size:12px;color:#e2e8f0}
-.wfs-type{font-size:11px;color:#94a3b8;padding:2px 5px;border-radius:4px;background:rgba(148,163,184,.1)}
-.wfs-hop{display:inline-block;width:18px;height:0;border-top:2px solid #34d399;margin:0 6px;position:relative}
-.wfs-hop[data-cls="runtime"]{border-top-style:dashed;border-top-color:#f59e0b}
-.wfs-hop[data-cls="mismatch"]{border-top-style:dotted;border-top-color:#f87171}
-.wfs-hop[data-cls="mismatch"]::after{content:"✕";position:absolute;left:5px;top:-8px;font-size:10px;color:#f87171}
-.wfs-hop[data-cls="untyped"]{width:12px;border-top:1px solid #475569;margin:0 3px}
-.wfu-list{margin-top:20px;border-top:1px solid var(--line-1,#1e293b);padding-top:14px}
+.wfs-glyph{font-size:11px;width:12px;text-align:center;color:var(--ash)}
+.wfs-glyph[data-kind="trigger"]{color:var(--freedom)}
+.wfs-glyph[data-kind="model"],.wfs-glyph[data-kind="agent"]{color:var(--relationships)}
+.wfs-glyph[data-kind="judgment"]{color:var(--money)}
+.wfs-glyph[data-kind="human"]{color:var(--creative)}
+.wfs-glyph[data-kind="code"],.wfs-glyph[data-kind="command"]{color:var(--bone)}
+.wfs-step{font-size:12px;color:var(--bone)}
+.wfs-type{font-size:11px;color:var(--ash);padding:2px 5px;border-radius:4px;background:color-mix(in srgb, var(--ash) 10%, transparent)}
+.wfs-hop{display:inline-block;width:18px;height:0;border-top:2px solid var(--ok);margin:0 6px;position:relative}
+.wfs-hop[data-cls="runtime"]{border-top-style:dashed;border-top-color:var(--warn)}
+.wfs-hop[data-cls="mismatch"]{border-top-style:dotted;border-top-color:var(--flare)}
+.wfs-hop[data-cls="mismatch"]::after{content:"✕";position:absolute;left:5px;top:-8px;font-size: 11px;color:var(--flare)}
+.wfs-hop[data-cls="untyped"]{width:12px;border-top:1px solid var(--slate);margin:0 3px}
+.wfu-list{margin-top:20px;border-top:1px solid var(--line-1);padding-top:14px}
 .wfu-head{display:grid;grid-template-columns:max-content max-content 1fr;column-gap:20px;align-items:baseline;margin:0 0 8px;padding:0 12px}
-.wfu-legend{justify-self:end;display:flex;gap:14px;font-size:11px;color:#94a3b8;white-space:nowrap}
+.wfu-legend{justify-self:end;display:flex;flex-wrap:wrap;gap:4px 14px;font-size:11px;color:var(--ash);min-width:0}
+@media (max-width:639px){.wfu-head{grid-template-columns:1fr;row-gap:4px}.wfu-legend{justify-self:start}}
 .wfu-legend i{font-style:normal;margin-right:4px}
-.wfu-legend i[data-kind="trigger"]{color:#60a5fa}.wfu-legend i[data-kind="code"]{color:#cbd5e1}.wfu-legend i[data-kind="model"]{color:#c084fc}.wfu-legend i[data-kind="judgment"]{color:#fbbf24}.wfu-legend i[data-kind="human"]{color:#f472b6}
+.wfu-legend i[data-kind="trigger"]{color:var(--freedom)}.wfu-legend i[data-kind="code"]{color:var(--bone)}.wfu-legend i[data-kind="model"]{color:var(--relationships)}.wfu-legend i[data-kind="judgment"]{color:var(--money)}.wfu-legend i[data-kind="human"]{color:var(--creative)}
 .wfd-next{padding-left:8px}
-.wfu-title{font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:#cbd5e1}
-.wfu-sub{font-size:12px;color:#94a3b8}
-.wfu-row{display:grid;grid-template-columns:minmax(180px,1.3fr) minmax(170px,1fr) minmax(140px,.9fr) auto;gap:14px;align-items:center;padding:9px 12px;border-bottom:1px solid rgba(148,163,184,.08);font-size:13px}
-.wfu-row:hover{background:rgba(148,163,184,.04)}
-.wfu-name{color:#e2e8f0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.wfu-title{font-size:11px;font-weight:600;letter-spacing: 0.01em;color:var(--bone)}
+.wfu-sub{font-size:12px;color:var(--ash)}
+.wfu-row{display:grid;grid-template-columns:minmax(180px,1.3fr) minmax(170px,1fr) minmax(140px,.9fr) auto;gap:14px;align-items:center;padding:9px 12px;border-bottom:1px solid color-mix(in srgb, var(--ash) 8%, transparent);font-size:13px}
+.wfu-row:hover{background:color-mix(in srgb, var(--ash) 4%, transparent)}
+.wfu-name{color:var(--bone);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .wfu-namecell,.wfd-namecell{display:inline-flex;align-items:center;gap:6px;min-width:0}
-.wfu-trig{font-size:12px;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.wfu-tag{font-size:10.5px;color:#94a3b8;border:1px dashed #475569;border-radius:4px;padding:2px 5px;margin-left:8px;letter-spacing:.04em}
+.wfu-trig{font-size:12px;color:var(--ash);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wfu-tag{font-size: 11px;color:var(--ash);border:1px dashed var(--slate);border-radius:4px;padding:2px 5px;margin-left:8px;letter-spacing: 0.01em}
 .wfu-row .wfd-last{margin-left:0;text-align:right}
 `}</style>
   );

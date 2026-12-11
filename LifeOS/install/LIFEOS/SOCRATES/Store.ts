@@ -97,7 +97,7 @@ export interface Routed {
   routed_at: string;
 }
 
-/** `Routed.work_issue` was `ul_issue` before 2026-10-13. Readers accept both keys; every write carries only `work_issue`. */
+/** Older `Routed` rows can use `ul_issue` in place of `work_issue`. Readers accept both keys; every write carries only `work_issue`. */
 export function normalizeRouted<T extends Routed | undefined>(r: T): T {
   if (!r) return r;
   const legacy = r as Routed & { ul_issue?: number | null };
@@ -292,27 +292,33 @@ export class Store {
    * pass can ever clear. An incomplete run, a run with no
    * instanced answers for that question, or an un-instanced finding never
    * triggers this: absence of evidence is only evidence when the run claims to
-   * have enumerated everything.
+   * have enumerated everything. The same enumeration prunes omitted answers
+   * for that question once any corresponding finding is closed.
    */
   private resolveGoneInstances(result: { complete: boolean; answers: Array<Pick<AnswerInput, "question_id" | "instance_key">> }, now: string): FindingEvent[] {
     if (!result.complete) return [];
     const seen = new Map<string, Set<string>>();
+    const instanced = new Set<string>();
     for (const a of result.answers) {
       const ik = a.instance_key ?? "";
-      if (!ik) continue;
+      if (ik) instanced.add(a.question_id);
       if (!seen.has(a.question_id)) seen.set(a.question_id, new Set());
       seen.get(a.question_id)!.add(ik);
     }
+    if (instanced.size === 0) return [];
     const out: FindingEvent[] = [];
     for (const open of Object.values(this.fold.open)) {
-      const s = seen.get(open.question_id);
-      if (!s || !open.instance_key || s.has(open.instance_key)) continue;
+      if (!instanced.has(open.question_id) || !open.instance_key || seen.get(open.question_id)!.has(open.instance_key)) continue;
       delete this.fold.open[key(open.question_id, open.instance_key)];
       out.push({
         event: "resolve", ts: now, id: open.id, question_id: open.question_id, instance_key: open.instance_key,
         first_seen: open.first_seen, resolved_at: now, last_seen: open.last_seen, seen_count: open.seen_count, last_value: open.last_value,
         reason: "instance-gone", ...(open.routed ? { routed: open.routed } : {}),
       });
+    }
+    for (const [answerKey, answer] of Object.entries(this.fold.answers)) {
+      if (!instanced.has(answer.question_id) || seen.get(answer.question_id)!.has(answer.instance_key) || this.fold.open[answerKey]) continue;
+      delete this.fold.answers[answerKey];
     }
     return out;
   }

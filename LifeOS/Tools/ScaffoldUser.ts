@@ -19,7 +19,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *   bun ScaffoldUser.ts [--config-root <dir>] [--config-dir <dir>] [--skill-root <dir>] [--apply] [--allow-dev]
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { copyMissing, refuseDevInstallWrites } from "./InstallEngine";
@@ -71,7 +71,7 @@ function main(): void {
     process.exit(0);
   }
 
-  const { copied, failures } = copyMissing(templateUser, dataUser);
+  const { copied, failures } = copyMissing(realpathSync(templateUser), dataUser, configDir);
   console.log(JSON.stringify({ ok: failures.length === 0, written: true, from: templateUser, templateFrom, to: dataUser, copied, failures }, null, 2));
   process.exit(failures.length === 0 ? 0 : 1);
 }

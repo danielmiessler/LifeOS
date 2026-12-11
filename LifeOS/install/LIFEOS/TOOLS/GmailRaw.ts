@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0
+ * @version 1.0.0.1
  */
 // Print Gmail's raw RFC 822 source, or the readable text from every HTML MIME part.
 //
@@ -10,10 +10,7 @@
 // `--account <name>` selects {lifeosUserDir}/CONFIG/CREDENTIALS/google/<name>.json,
 // exactly as gmail.ts does.  The default credential resolution is likewise shared.
 
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { loadLifeosConfig, lifeosUserDir } from "./LifeosConfig";
+import { loadGoogleCreds } from "./GoogleCreds";
 
 type Creds = { client_id: string; client_secret: string; refresh_token: string };
 type MimePart = { headers: Map<string, string>; body: string };
@@ -43,22 +40,6 @@ function parseArgs(argv: string[]): { ids: string[]; account: string | null; tex
   return { ids, account, text, help: false };
 }
 
-function resolveCredsPath(account: string | null): string {
-  if (account) {
-    const p = join(lifeosUserDir(), "CONFIG/CREDENTIALS/google", `${account.replace(/\.json$/, "")}.json`);
-    if (!existsSync(p)) throw new Error(`no credential for --account ${account}: ${p}`);
-    return p;
-  }
-  const envOverride = process.env.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE?.replace(/^\$HOME/, homedir());
-  if (envOverride) return envOverride;
-  try {
-    const cfg = loadLifeosConfig();
-    const fromConfig = cfg.integrations?.google?.credentialsFile;
-    if (typeof fromConfig === "string" && fromConfig.length > 0)
-      return fromConfig.replace(/^\$HOME/, homedir()).replace(/^~/, homedir());
-  } catch { /* LifeosConfig unavailable on fresh install — fall through */ }
-  return join(lifeosUserDir(), "CONFIG/CREDENTIALS/google/credentials.json");
-}
 
 async function accessToken(creds: Creds): Promise<string> {
   const r = await fetch("https://oauth2.googleapis.com/token", {
@@ -154,7 +135,8 @@ async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) { process.stdout.write(USAGE); return; }
   if (!args.ids.length) throw new Error(USAGE.trim());
-  const creds = JSON.parse(readFileSync(resolveCredsPath(args.account), "utf8")) as Creds;
+  // The shared loader: checks the account name, tightens a loose credential file, and reads it.
+  const creds = loadGoogleCreds({ account: args.account }) as Creds;
   const token = await accessToken(creds);
   for (const [index, id] of args.ids.entries()) {
     const raw = await rawMessage(id, token);

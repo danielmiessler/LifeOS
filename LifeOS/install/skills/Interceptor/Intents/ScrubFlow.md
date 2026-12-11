@@ -46,4 +46,5 @@ Output: PNG frames + a `manifest.json` (`{video, mode, frame_count, flagged_fram
 
 - **Focused-tab requirement.** Chrome throttles tab capture when the tab is backgrounded, so a backgrounded recording can yield frozen or garbage frames that then falsely pass the gate.
 - **webm, not mp4.** MediaRecorder emits webm. FrameScrub handles any container ffmpeg reads.
+- **2.x can keep a hidden tab painting, which still does not prove capture ran unthrottled.** `interceptor tab keepalive <id>` makes a hidden managed tab read as visible and run animation frames, which helps a recording of a backgrounded tab but is no focus guarantee for tab capture, so the "recorded, not scrub-verified" rule above stands. Never `interceptor window new`: the base window keeps its size and spot, `Tools/Viewport.ts` reaches other widths by zooming a tab in it, and any stray window is merged back by `Tools/PinTestWindow.sh`.
 - **Scrub, don't just survey, for animation.** Even-spaced survey sampling of a 2s window can straddle a 0.4s stutter.

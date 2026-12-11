@@ -39,12 +39,12 @@ Produces a blog-header essay image: a charcoal architectural-sketch drawing of w
 - The visual makes logical and physical sense with the concept: if X is winning, X is in the dominant or winning position; heavy or powerful things weigh DOWN (the winning or heavy side of a scale points down); figures, when present, show the problematic dynamic; and the emotional register is clear and matches the problem.
 - When the essay contrasts two things, each side carries its own iconic imagery with DIFFERENT shapes, color is the wash on that imagery rather than a replacement for it, and the image would still read as X-failure vs Y-failure with all color stripped.
 - The scene is one connected structure built from solid masses, nothing floating in isolation; it reads at thumbnail size and needs no readable text to work.
-- Every figure, robot and object is drawn whole and coherent: no broken anatomy, no smeared or ghosted half-figures, and the mass sits balanced across the frame rather than piled to one side. A 2026-10-08 header was replaced for exactly these three faults (the work is in USER `History.md`).
+- Draw figures, robots and objects whole and coherent. Check for broken anatomy, ghosted half-figures and visual weight piled to one side.
 - Every prompt tells the picked scene as a STORY, not a list of its contents, carries the thesis brief, the visual brief and the anti-pattern list in that order, and passed the Prompt Quality Check before generation.
 - The delivered image is landscape and spans the full page width (`--aspect-ratio 16:9` default, trimmed aspect at least 1.4), its subjects LARGE and dominant with few elements, either as a cut-out with nothing drawn behind them or as a full scene whose ground matches the page ground exactly (§ Composition), charcoal and gray dominant with WARM UMBER (#A0522D) on human or warm elements and DEEP INDIGO (#2B4C7E) on tech, capital or cold elements both present as washes, and the DA-name signature added programmatically in the cursive `SignPainter-HouseScript` hand, small, in the bottom-right corner inside the artwork.
 - The delivered file is trimmed tight to the subject bounding box with no padding, the subject is whole and never cut off by the frame edge, and FillFrame (`--report-only --max-margin 2`) on the trimmed file reports no edge over 2%.
-- For a blog header, round 1 holds 8 `nano-banana-pro` candidates generated together, each a genuinely distinct compositional angle on the same thesis brief, and each is judged the moment its file exists rather than after the whole round; a second round holds up to 4. A single image only when one of the listed exceptions applies.
-- The delivered header is the winner `EvalRound.ts` recorded in its `EvalRound.json` (assert gate, blind describer, meaning ladder, flipped tournament, cross-vendor critique), never one chosen by the prompt writer's eye. It sits at rung 4 or above (rung 3 is a pass, rung 4 ships), or it is the best eligible candidate when round 2 ends: a blog header runs at most two rounds. The report names its rung, panel median and remaining defects. (Measured 2026-10-15 in a HillClimb run: this roughly halved the median round time and raised the best critique median; the principal waived the keep rule after every faster run also scored higher.)
+- For a blog header, round 1 holds 8 `nano-banana` candidates generated together, each a genuinely distinct compositional angle on the same thesis brief, and each is judged the moment its file exists rather than after the whole round; a second round holds up to 4. A single image only when one of the listed exceptions applies.
+- Deliver the winner recorded in `EvalRound.json` after the assert gate, blind describer, meaning ladder, flipped tournament and cross-vendor critique. Ship a candidate at rung 4 or above, or the best eligible candidate when round 2 ends. Report its rung, panel median and remaining defects.
 - The delivered header has been seen with the Read tool in this turn, its register is the register the essay needs, and it passes every item of the Validation Checklist, including the signature, no other text, transparency, technique, figure style, color, emotion, composition and quality (gallery-grade concept art in the style references `PREFERENCES.md` names; distinctive, not generic AI illustration).
 - The winner's files are a transparent `.png` and an opaque page-ground `-thumb.png` from one `--thumbnail` run; a 1024-wide WebP, trimmed to the subject bounding box, that prints `srgba`; and a page-ground `[name]-thumb-optimized.png` listing thumbnail. The site's public images hold those optimized files, staged in git, and the post references the `.webp` inline and `-thumb-optimized.png` in `thumbnail:` frontmatter. Optimization needs no approval from the principal.
 
@@ -72,18 +72,18 @@ Produces a blog-header essay image: a charcoal architectural-sketch drawing of w
 - **DEEP INDIGO (#2B4C7E)** — technology, AI, capital, cold power
 - --thumbnail flag for blog headers
 
-**Full page width, signature inside the art (principal directive, 2026-09-27).** Essay images render at the full width of the post column, so they are generated landscape (`--aspect-ratio 16:9` default) with the subject spanning the whole frame width, never a tall or square figure floating in the middle. The DA-name signature sits in the bottom-right of the ARTWORK, visible, never out in empty canvas beside it. Generate.ts enforces both: it trims to the art before signing (so the signature cannot create a blank strip on the right) and fails any Essay result whose trimmed aspect is below 1.4, which means regenerate wider.
+**Full page width, signature inside the art.** Essay images render at the full width of the post column, so they are generated landscape (`--aspect-ratio 16:9` default) with the subject spanning the whole frame width, never a tall or square figure floating in the middle. The DA-name signature sits in the bottom-right of the ARTWORK, visible, never out in empty canvas beside it. Generate.ts enforces both: it trims to the art before signing (so the signature cannot create a blank strip on the right) and fails any Essay result whose trimmed aspect is below 1.4, which means regenerate wider.
 
-**The DA-name signature** is the only text: `SignPainter-HouseScript`, a cursive human-signature hand, small (~3% of width), semi-transparent charcoal, tucked into the composition (2026-07-09 directive: more cursive, smaller, part of the image), stamped programmatically in Step 7 because models hallucinate garbled text. All other text belongs in the post body, not on the canvas. The ratio of Umber:Indigo tells the emotional story.
+**The DA-name signature** is the only text. Step 7 stamps it in small, semi-transparent SignPainter-HouseScript at about 3% of the image width so it sits within the composition. Keep the rest of the text in the post body. The ratio of Umber to Indigo carries the emotional tone.
 
 ### Composition: subjects fill the frame
 
-A blog header is one of two grounds, chosen when composition.md is written and named in Brief.json's register so the critique judges the ground the image was made for (principal approved full scenes 2026-10-15):
+A blog header is one of two grounds, chosen when composition.md is written and named in Brief.json's register so the critique judges the ground the image was made for:
 
 - **Cut-out:** nothing drawn behind the subject; the inline file is transparent.
 - **Full scene:** architecture, environment and strong charcoal darks behind the subjects, on a ground that matches the page ground exactly (`thumbnailGround` in ArtConfig.json); pixels at exactly that color are made transparent in the inline WebP so the page shows through, and the listing thumbnail is flattened on it. the blogging skill's header-image reference (§ Background), where that skill is installed, allows both.
 
-A register that asks for Piranesi or Ferriss darks with a cut-out ground contradicts itself: every 2026-10-15 cut-out run took "blank void, no architecture or darks" as its top defect every round.
+Architectural darks in a Piranesi or Ferriss register need a surrounding scene. Use a vignette ground when that setting carries the idea.
 
 **Include in every prompt:**
 - "USE FULL FRAME — subjects fill horizontal and vertical space"
@@ -92,7 +92,7 @@ A register that asks for Piranesi or Ferriss darks with a cut-out ground contrad
 - Cut-out only: "NO filled-in backgrounds — nothing drawn behind the subject"
 - "the subject fills most of the frame with a small comfortable margin around all four edges — roughly 8% breathing room on top, bottom, left, and right"
 
-The margin line protects the subject from the frame edge. Models routinely produce one of two failure modes: zero margin, where the subject butts against or is cut off by the edge (the 2026-04-27 "flat against the side" failure), or wallpaper margin, where the subject is too small (the original failure that caused FillFrame to exist). The Step 7.0 trim then removes whatever margin is left, because padding belongs in the page CSS, not in the file. Few elements means few, not small elements lost in empty space. Leave "minimalist" and "floats in empty space" out of the prompt: the model obeys them literally (Gotchas).
+Leave enough margin to keep the subject intact and make it large enough to read at thumbnail size. Step 7.0 trims surplus margin because the page CSS provides the padding. Describe what fills the frame, since terms like "minimalist" and "floats in empty space" can make the subject too small.
 
 ### Composition design (composition.md)
 
@@ -191,9 +191,13 @@ COLOR — CHARCOAL DOMINANT, COLORS AS ACCENTS ONLY:
 
 ANTI-PATTERNS: No text, no labels, no signatures, no watermarks, no
 borders. NOT digital, NOT vector. [The literal clichés of the essay's
-domain, named only when they are not contract-banned words.] Background:
-seamless paper in the page ground colour (ArtConfig.json thumbnailGround,
-default #F5F5F0), so it blends into the destination page.
+domain, named only when they are not contract-banned words.] [A cut-out on
+nano-banana, which returns its own transparent ground, ends: "Isolated on a
+transparent background: nothing is drawn behind or around the subject." and
+names no background colour, because background words leave fringes on a
+native-alpha image. A full scene, or a model with no native transparency,
+ends: "Background: seamless paper in the page ground colour (ArtConfig.json
+thumbnailGround, default #F5F5F0), so it blends into the destination page."]
 ```
 
 Do not include any signature text in the prompt: models hallucinate garbled text instead of clean signatures, so the DA signature is added programmatically in the optimize step.
@@ -213,7 +217,7 @@ Step names used by the frontmatter `produce` commands, SKILL.md and `EvalRound.h
 The frontmatter bans apply even to negative instructions: omit forbidden subjects entirely from the final prompt. They take precedence over older illustrative examples below. Artifact checks verify structure and slug binding; they do not prove the quality or provenance of the reasoning.
 The frontmatter mandates enforce this intent's technique and palette in the final prompt.
 
-**`nano-banana-pro` is the only model this intent uses.** Removed models and the dual-provider `compare` mode stay removed (SKILL.md § Vendors; the allowed vendors are the principal's call in `PREFERENCES.md` § Vendors), and do not reach for a second vendor when a round fails the gate. The fix for a failed round is a sharper brief, not another provider.
+**`nano-banana` is the only model this intent uses.** Removed models and the dual-provider `compare` mode stay removed (SKILL.md § Vendors; the allowed vendors are the principal's call in `PREFERENCES.md` § Vendors), and do not reach for a second vendor when a round fails the gate. The fix for a failed round is a sharper brief, not another provider.
 
 ### Working directory: `$ART_DIR` (`scratchpad/art/{slug}/`)
 
@@ -224,11 +228,11 @@ Every image this intent makes is rendered into `$ART_DIR`, the same `scratchpad/
 - Background-removal intermediates
 - Optimization intermediates (`cwebp` / `magick` outputs while iterating)
 
-The EvalRound winner moves from `$ART_DIR` into the site's public images without handing back (principal directive, 2026-09-22). Anything shown to the principal for review reaches Downloads only through `bun ~/.claude/skills/ArtDirection/Tools/Deliver.ts --artifact <file> --to ~/Downloads`.
+The EvalRound winner moves from `$ART_DIR` into the site's public images without handing back. Anything shown to the principal for review reaches Downloads only through `bun ~/.claude/skills/ArtDirection/Tools/Deliver.ts --artifact <file> --to ~/Downloads`.
 
 ### Opposite-Concept Asymmetry Gate
 
-Applies when the essay contrasts two things (capitalism vs communism, agency vs control, human vs AI, centralized vs distributed). Models default to visually symmetric compositions (left blob indigo, right blob umber), and symmetry collapses meaning: exactly this failure was rejected in review on 2026-05-20, when the image did not visually separate the two contrasted styles of government.
+When an essay contrasts two ideas, give each side a distinct silhouette and structure. Mirrored masses make the contrast depend entirely on colour.
 
 Name the two concepts the essay actually critiques, then 2-4 iconic visual signatures per side that an educated reader recognizes instantly as that concept's failure mode, drawn from real-world iconography. The prompt names each side's iconography (not "left side indigo void" but "left side: monolithic statue above a lockstep column of faceless figures, deep indigo wash"). If the iconography table for the essay cannot be filled in, re-read the content before prompting. Worked tables are in `References/EssayComposition.md`.
 
@@ -246,12 +250,12 @@ Before generating, verify:
 
 ### Validation (Step 8)
 
-A failed validation means regenerate, not ship. `open` launches Preview on the principal's machine and shows the agent nothing; inspection is `Read("/path/to/generated-image.png")` (or `.jpg` when nano-banana-pro returns JPEG), which renders the pixels inline. The checklist below is applied to what that Read shows. `open /path/to/generated-image.png` is optional, for the principal.
+A failed validation means regenerate, not ship. `open` launches Preview on the principal's machine and shows the agent nothing; inspection is `Read("/path/to/generated-image.png")` (or `.jpg` when a model with no native transparency returns JPEG, as `nano-banana-pro` often does), which renders the pixels inline. The checklist below is applied to what that Read shows. `open /path/to/generated-image.png` is optional, for the principal.
 
 ### Validation Checklist
 
 **Required elements (a missing one means regenerate):**
-- [ ] **DA-name signature present** — cursive signature hand (SignPainter-HouseScript), small, in the bottom-right corner of the art, inside it and visible; not bottom center, not formal calligraphy (rejected 2026-06-20; PREFERENCES.md § Signature), never off to the side in blank space that leaves an open strip on the right (2026-09-27). Required since 2026-06-20. Missing, calligraphic, misplaced or garbled → re-stamp with the Step 7.1 command; it is a programmatic stamp, so no regeneration is needed.
+- [ ] **DA-name signature present** in small cursive handwriting (SignPainter-HouseScript), visible inside the bottom-right of the art. Use the Step 7.1 command to correct a missing, misplaced or garbled stamp.
 - [ ] **No other text** — beyond the DA-name signature (and any per-request figure labels the principal explicitly asked for): zero watermarks, zero stray labels, zero hallucinated letters, and no prompt instruction words rendered as text. Model-baked text → REGENERATE with clearer wording.
 - [ ] **Labels readable** — if there are requested labels (like the letters of a framework's acronym), they are clearly visible and correct: the letters exactly as requested, never the words they stand for spelled out instead.
 - [ ] **Inline is transparent (srgba)** — `identify -format "%[channels]" [name].webp` prints `srgba`. `srgb` = opaque = the white-box bug → re-cut with RemoveBg.
@@ -285,18 +289,14 @@ Before Step 6, persist the actual Step-2 output in `scratchpad/art/{slug}/cse.md
 
 ### Step 2: Create Story Explanation Level 24
 
-```
-Invoke the StoryExplanation Skill with: "Create a 24-item story explanation for this content" (that skill and `/cse` are maintainer-side; not in the public release payload; without them, write the 24 numbered narrative items yourself under the same headings)
-```
-
 Or the slash command: `/cse [paste the content or URL]`. Its output gives the narrative arc (setup, tension, transformation, resolution), the key metaphors and imagery, the emotional journey, and what the piece is REALLY about.
 
 ### Default for blog headers: multi-candidate, auto-select
 
-Single-shot generation is fine for low-stakes diagrams, schematics, or technical illustrations where the visual answer is mechanical. Editorial essay headers are creative judgment calls, and the same brief produces meaningfully different compositions roll to roll, so every blog header generates a round of candidates from `nano-banana-pro` in parallel, then auto-selects through the Step 8 pipeline: assert gate → blind describer → meaning ladder → flipped tournament.
+Single-shot generation is fine for low-stakes diagrams, schematics, or technical illustrations where the visual answer is mechanical. Editorial essay headers are creative judgment calls, and the same brief produces meaningfully different compositions roll to roll, so every blog header generates a round of candidates from `nano-banana` in parallel, then auto-selects through the Step 8 pipeline: assert gate → blind describer → meaning ladder → flipped tournament.
 
 - **Round 1 is 8 candidates**, each with a genuinely distinct compositional angle on the same thesis brief — different scene concepts, not the same scene reworded. The variation must come from your angles, since there is no longer a second model supplying it. A round 2, when round 1 misses the bar, is up to 4.
-- **Generate all of a round's candidates in parallel inside one foreground command** (a script that starts every generation at once and starts each one's judging as its file lands). A background job should run under `Deadline.ts` (no hook enforces it since AgentBudget.hook was deleted 2026-10-24), and separate foreground calls run one after another: a 2026-10-15 run that tried both generated serially and took 20.6 minutes.
+- **Generate a round's candidates in parallel within one foreground command.** Start judging each as its file lands. Separate foreground calls run serially. Use `Deadline.ts` when running a background job.
 - **All outputs go to `$ART_DIR`** with descriptive suffixes (`{slug}-candidate-{n}-{angle}.png`).
 - **The winner moves through optimize → mv → git add. Losers stay in `$ART_DIR` as disposable.**
 
@@ -312,7 +312,7 @@ Generate a single image only when:
 bun run ~/.claude/skills/Art/Tools/Generate.ts \
   --intent=Essay \
   --slug [blog-post-slug] \
-  --model nano-banana-pro \
+  --model nano-banana \
   --prompt "[YOUR PROMPT]" \
   --size 2K \
   --aspect-ratio 16:9 \
@@ -323,7 +323,7 @@ bun run ~/.claude/skills/Art/Tools/Generate.ts \
 
 # 2. INSPECT → MANDATORY visual gate via the Read tool (Step 8)
 #    Read("$ART_DIR/[descriptive-name].png")
-#    nano-banana-pro often returns JPEG even for --output .png:
+#    A model with no native transparency (nano-banana-pro, flux) may return JPEG even for --output .png:
 #    Read("$ART_DIR/[descriptive-name].jpg")
 
 # 3. OPTIMIZE → still in "$ART_DIR"/. Run the full recipe in the optimize step below (WebP plus the listing thumbnail).
@@ -343,7 +343,7 @@ Flags by request are in `References/Models.md` § Essay flags by request; what `
 
 Runs after generation and background removal, before validation, on the winner while it is still in staging, without asking. Validation (Step 8) checks the optimized files; the original high-res files stay as archives. The order is fixed: optimize in staging first, then move the winner's `.png`, `.webp`, `-thumb-optimized.png` and the full-resolution `-full.png` (kept by Step 7.0 for the social card) into the site's public images, then `git add` them (Step 6 commands 4 and 5); a file is never moved before it is optimized.
 
-**Step 7.0, tight-crop pass.** Every image is cropped tight to the subject bounding box, with no padding or breathing-room border baked into the file. The intent once added 8% padding, which produced visible whitespace gaps above and below the rendered post header (rejected in review 2026-05-02); padding belongs in the page CSS layout.
+**Step 7.0, tight-crop pass.** Crop every image to the subject bounding box. Add padding in the page CSS to keep the file from creating extra whitespace around the rendered header.
 
 ```bash
 # Stage A — magick -trim removes uniform-color/transparent borders to the bbox of opaque pixels.
@@ -371,7 +371,7 @@ mv "$ART_DIR"/[name]-trimmed.png "$ART_DIR"/[name]-full.png
 mv "$ART_DIR"/[name]-resized.png "$ART_DIR"/[name].png
 ```
 
-**Step 7.0.5 onward.** True alpha before inline (white-box bug, 2026-06-20). The inline blog image MUST have a real alpha channel so the page ground (`ArtConfig.json` thumbnailGround, default `#F5F5F0`) shows through. nano-banana-pro returns an OPAQUE JPEG. Flattening that opaque JPEG on `#F5F5F0` is a NO-OP (there's no alpha to fill), so the model's baked near-white ground survives and renders as a white rectangle on the page ground — exactly the white-background bug. The fix: cut to true alpha FIRST with rembg, THEN derive the WebP. Substantial umber/indigo/solid-figure charcoal survives rembg fine — the "rembg eats thin linework" gotcha applies to thin-line *diagrams*, not solid-figure essay headers.
+**Step 7.0.5 onward.** True alpha before inline (white-box bug, 2026-06-20). The inline blog image MUST have a real alpha channel so the page ground (`ArtConfig.json` thumbnailGround, default `#F5F5F0`) shows through. On `nano-banana`, `--thumbnail` returns the model's own RGBA PNG, so there is nothing to cut and none of the matting failures can occur. A model with no native transparency (`nano-banana-pro`, `flux`) returns an OPAQUE JPEG. Flattening that opaque JPEG on `#F5F5F0` is a NO-OP (there's no alpha to fill), so the model's baked near-white ground survives and renders as a white rectangle on the page ground — exactly the white-background bug. The fix: cut to true alpha FIRST with rembg, THEN derive the WebP. Substantial umber/indigo/solid-figure charcoal survives rembg fine — the "rembg eats thin linework" gotcha applies to thin-line *diagrams*, not solid-figure essay headers.
 
 ```bash
 # 7.0.5 — TRUE ALPHA (mandatory). A normal Step 6 run (--thumbnail implies --remove-bg) has
@@ -387,16 +387,14 @@ fi
 magick "$ART_DIR/[name].png" -trim +repage -resize 1024x "$ART_DIR/[name].png"
 
 # 7.1 — DA-NAME SIGNATURE (human handwriting, NOT calligraphy)
-#   🟢 AUTO-STAMPED BY Generate.ts (2026-06-26): any `--intent=Essay` or `--thumbnail`
-#   run now stamps the DA name itself (bottom-right, SignPainter-HouseScript cursive, ~3% width,
-#   slight rotation — small, integrated; 2026-07-09 directive), before the thumbnail
+#   Generate.ts stamps `--intent=Essay` and `--thumbnail` runs in small, slightly rotated
+#   SignPainter-HouseScript near the bottom-right. It stamps before the thumbnail
 #   is derived, so it lands on BOTH the transparent PNG and the opaque thumb. You do NOT
 #   run this command after a normal Generate.ts run — doing so DOUBLE-stamps.
 #   This manual command is ONLY for: (a) a hand-built image that never went through
 #   Generate.ts, or (b) re-stamping after rembg ate the signature. Opt out at generation
-#   with `--no-signature`. Formal calligraphy faces are REJECTED (2026-06-20; the rejected list is in PREFERENCES.md § Signature).
-#   --sign runs Generate.ts's own stamp: it trims first (so the signature lands inside the art,
-#   2026-09-27), sizes the mark to the image width, and uses ArtConfig.json signature
+#   with `--no-signature`. Use the cursive handwriting face from the signature settings.
+#   --sign trims first so the mark lands inside the art, sizes it to the image width, and uses ArtConfig.json signature
 #   (fontFile / fontName / fill) and the DA name, so a re-stamp matches a generated one.
 #   Set RESTAMP=1 only for case (a) or (b); left unset, this step does nothing.
 if [ "${RESTAMP:-0}" = "1" ]; then
@@ -426,7 +424,7 @@ ls -lh "$ART_DIR"/[name].webp "$ART_DIR"/[name]-thumb-optimized.png
 
 If the WebP is over 500KB, re-run `cwebp -q 65 -alpha_q 100` on the same input. If the thumbnail is over 600KB, re-run the thumbnail recipe with a lower `-quality` (for example 70); it writes `[name]-thumb-optimized.png` and leaves the full-size `[name]-thumb.png` alone.
 
-The Step 7.1 DA-name signature (stamped by `Generate.ts`, or `Generate.ts --sign` for a manual re-stamp) is the only sanctioned `-annotate` use (removed 2026-05-02, re-required 2026-06-20). The rare per-request figure labels are a separate, explicitly-asked-for case, color-coded to the figures.
+Only use `-annotate` for the configured signature in Step 7.1. `Generate.ts` stamps it automatically, and `Generate.ts --sign` can re-stamp it manually. The rare per-request figure labels are a separate, explicitly-asked-for case, color-coded to the figures.
 
 ### Blog post references
 
@@ -462,17 +460,17 @@ The reference for stage 3 is the argument summary from Step 2, the same 2–4 se
 
 Read the winner yourself before shipping (the Read tool, not `open`): the pipeline says which candidate recovered the argument best; your eyes still confirm the register is the register the essay needs (doomy when the essay is empowering is a FAIL no rung catches) and that nothing in the Validation Checklist is broken.
 
-**The loop runs to a picked winner without handing back (principal directive, 2026-09-22).** Each round: generate, then run `EvalRound.ts` over this round's candidates with `--incumbent` set to the best image from earlier rounds. The incumbent is judged and seeded alongside the challengers, so it has to be beaten, not just tied. Rewrite the next round's prompts against the named defects (the most common failure is the prompt not naming the load-bearing concept; the second is the model latching onto a pretty, argument-irrelevant element). When a round fails to reach the bar, change the brief itself (metaphor, composition, what the figures do), not just the wording. For a blog header the loop ends when a candidate clears the bar or when round 2 ends, whichever comes first; other essay images end when a candidate clears the bar or two consecutive rounds produce no new tournament winner. Either way the current winner is wired in and the parent intent continues, through publish when the principal has already authorized publishing. The report names the winner's rung, panel median, and remaining defects. When the last round records no winner (`winner` is null in `EvalRound.json` because no candidate is eligible), that is a failed validation and is never shipped: nothing is wired in, nothing publishes on it, and the report names the carried-forward candidate, its rung and its defects. Never stop mid-loop to ask whether to run another round; asking is the failure this rule exists for.
+**The loop runs to a picked winner without handing back.** Each round: generate, then run `EvalRound.ts` over this round's candidates with `--incumbent` set to the best image from earlier rounds. The incumbent is judged and seeded alongside the challengers, so it has to be beaten, not just tied. Rewrite the next round's prompts against the named defects (the most common failure is the prompt not naming the load-bearing concept; the second is the model latching onto a pretty, argument-irrelevant element). When a round fails to reach the bar, change the brief itself (metaphor, composition, what the figures do), not just the wording. For a blog header the loop ends when a candidate clears the bar or when round 2 ends, whichever comes first; other essay images end when a candidate clears the bar or two consecutive rounds produce no new tournament winner. Either way the current winner is wired in and the parent intent continues, through publish when the principal has already authorized publishing. The report names the winner's rung, panel median, and remaining defects. When the last round records no winner (`winner` is null in `EvalRound.json` because no candidate is eligible), that is a failed validation and is never shipped: nothing is wired in, nothing publishes on it, and the report names the carried-forward candidate, its rung and its defects. Never stop mid-loop to ask whether to run another round; asking is the failure this rule exists for.
 
 Square sales or value-proposition sketches for a pitch are a separate intent, `Intents/SalesVisual.md`, with its own contract.
 
 ## Gotchas
 
 - **Background removal may remove the signature.** If it is missing after rembg, re-stamp it with the Step 7.1 command; the signature is never prompted into the model.
-- **Subject-list prompts get rejected; reasoned compositions get accepted (principal, 2026-07-09).** In one header session, prompts that listed subjects produced flat tableaus that were rejected; a composition reasoned from the essay's actual argument, its central metaphor drawn as a scene, was accepted at once. Same models, same technique block — the difference was the deliberation, which is why `composition.md` records it.
-- **Interior-white ban (2026-07-09, "giant white space" incident).** Never prompt interior surfaces (panels, windows, paper stacks) as bright white, and never leave surface color unstated (models default to white). State a paper tone matched to the page ground for any large flat surface so it blends with the page. A baked-white surface survives background removal as a giant white rectangle on a tinted page. Same class as the 2026-06-20 white-box bug, but inside the subject where rembg can't help. Tables and desks are contract-banned subjects, so they are omitted from the prompt outright rather than recoloured.
-- **`nano-banana-pro` (Gemini 3 Pro Image) is visually anchored.** It executes composition and style with high fidelity but produces stronger results when the composition is grounded in WHY the scene exists, not just WHAT objects to draw. Lead with composition and include the thesis as context so the model treats the elements as load-bearing instead of decorative.
-- **It will not render a large field of dense technical linework, and no amount of prompting fixes it.** Asking for a drafting sheet / plan / grid "packed corner to corner with hundreds of overlapping projection lines" reliably produces the subjects (figures, hands, objects) beautifully rendered and the rest of the canvas BLANK. Verified across repeated rolls on 2026-07-30 — including explicit canvas-fraction instructions ("the drawn linework must cover at least 60 percent of the canvas"), naming the field as THE SUBJECT, and stating which single region is allowed to be bare. All ignored. The fix is the BRIEF, not the wording: build the composition from SOLID MASSES the model renders well — hatched terrain, slabs, faceted forms, gestural figures with umber wash, ledges and shears — and never make a fine-line field load-bearing. A header that had failed every roll landed once its fine-line field was rebuilt as one solid hatched mass.
+- **Build the scene from the argument.** A list of objects can yield a flat tableau. Use the thesis to choose a central metaphor and work out how the objects relate before prompting. See `composition.md`.
+- **Match large interior surfaces to the page ground.** Background removal preserves panels, windows and paper inside the subject. Give them an explicit page-matched tone so a bright rectangle does not survive the cut. Omit tables and desks under the intent contract.
+- **The Nano Banana models are visually anchored.** It executes composition and style with high fidelity but produces stronger results when the composition is grounded in WHY the scene exists, not just WHAT objects to draw. Lead with composition and include the thesis as context so the model treats the elements as load-bearing instead of decorative.
+- **Use solid masses for areas that need visual weight.** A large field of fine drafting lines can render as blank. Use hatched terrain, slabs, facets, gestural figures or other substantial forms to hold the composition.
 - **It obeys "minimalist" and "floats in empty space" literally.** When the composition needs weight, say what fills each region instead of relying on those words.
 - **Scale contrast is a strength.** Tiny umber figures against a colossal indigo mass reads instantly at thumbnail size and survives the alpha cut cleanly.
 - **Continuity and density survive background removal.** "One connected structure, nothing floats in isolation" reads better and survives background removal, because isolated fragments are what rembg destroys.

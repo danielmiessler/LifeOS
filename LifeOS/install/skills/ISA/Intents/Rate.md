@@ -7,6 +7,7 @@ A graded read on an ISA's substance, answering "how good is this ISA, and what s
 - The scorecard answers first whether the ISA points at the right thing, read from the `## Ideal State` ladder, and its articulation and coherence scores cite the ladder lines they judged.
 - Each rated ISA gets one scorecard in the YAML shape under Output format, scored 1–10 on each of the four dimensions (or only the `focus` dimension when one is given), with each score justified by named evidence from the file.
 - The completeness score folds in a CheckCompleteness run (strict: false), and the gate's hard/soft findings appear as its evidence lines.
+- The scorecard starts from the measured thoroughness score (`bun LIFEOS/TOOLS/IsaThorough.ts score <isa> --judge`, ISAFormat § Thoroughness), carries it as `thoroughness:` beside the four judged dimensions, and cites its gaps as evidence; an ISA below its thoroughness bar is never rated BUILD-READY.
 - The scorecard names the weakest point and the one change that would most improve the ISA, and ends in one verdict: BUILD-READY, DISCUSS-FIRST naming the specific Discuss/Interview scope that fixes it, or ROTTING naming the reconciliation work.
 - When the criteria may have wandered from L3, the one change recommended is the drift check (`bun LIFEOS/TOOLS/IsaLadder.ts drift <isa>`).
 - A sweep ("rate all project ISAs") produces one line per ISA (verdict + weakest point) and full scorecards only for the bottom three.

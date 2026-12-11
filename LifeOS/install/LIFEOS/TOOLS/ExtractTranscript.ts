@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 /**
- * @version 1.4.6
+ * @version 1.0.4.6
  * ExtractTranscript.ts
  *
  * CLI tool for extracting transcripts from audio/video files using OpenAI Whisper API

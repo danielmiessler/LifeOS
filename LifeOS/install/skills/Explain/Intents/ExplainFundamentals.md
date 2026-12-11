@@ -34,13 +34,13 @@ Run from the LifeOS root (`~/.claude`, or `$CLAUDE_CONFIG_DIR` when set).
 ```bash
 bun LIFEOS/TOOLS/SystemContext.ts load projects                # resolve the area's name, path and deploy command
 bun LIFEOS/TOOLS/SystemContext.ts search "<area>"              # architecture docs and skills that name it
-bun LIFEOS/STATVS/Statvs.ts tail --stream learning --n 500     # past explain and quiz rows; filter by data.area
+bun LIFEOS/REPLAY/Replay.ts tail --stream learning --n 500     # past explain and quiz rows; filter by data.area
 ```
 
 Record the set once, after the explanation is written:
 
 ```bash
-bun LIFEOS/STATVS/Statvs.ts append --writer explain --stream learning --kind explain \
+bun LIFEOS/REPLAY/Replay.ts append --writer explain --stream learning --kind explain \
   --title "<area>" --data '{"area":"<area-slug>","fundamentals":["<name>",...],"sources":["<path or URL>",...],"head":"<git short sha or null>"}'
 ```
 

@@ -8,14 +8,14 @@
  *   atomicWrite(path, data)    owner-only by default (0600 file, 0700 for directories it creates):
  *                              temp file in the same directory, fsync, rename over the target, so a
  *                              symlink at the target is replaced, never written through.
- *   withLock(lockPath, fn)     an exclusive lock file stamped {pid, host, nonce}. A stale lock is
+ *   withLock(lockPath, fn)     an exclusive lock file stamped with the holder's process identity. A stale lock is
  *                              broken only after re-checking it is still the exact lock that was
  *                              judged stale, so two recoverers never both acquire.
  *   redact / redactStructured  the one redactor, over hooks/lib/label-redact (label, PIN, passphrase,
  *   isVerificationCode         verification-code rules) and hooks/lib/egress-shapes (secret shapes).
  *
  * New tools import these instead of hand-rolling path, write, lock or redaction code.
- * @version 1.0.0
+ * @version 1.0.1.0
  */
 
 import {
@@ -23,9 +23,11 @@ import {
   openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeSync,
 } from "node:fs"
 import { randomUUID } from "node:crypto"
+import { spawnSync } from "node:child_process"
 import { hostname } from "node:os"
-import { basename, dirname, isAbsolute, join, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, type PlatformPath } from "node:path"
 import { invariant, InvariantViolation } from "../Invariant"
+import { hasPosixModes, isWithin, nativePath } from "../../../hooks/lib/portable-path"
 import {
   isVerificationCode as labelIsVerificationCode,
   redactLabelled,
@@ -34,11 +36,15 @@ import {
 
 // ── confinedPath ─────────────────────────────────────────────────────────────
 
-function within(real: string, realRoot: string): boolean {
-  if (real === realRoot) return true
-  const prefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep
-  return real.startsWith(prefix)
+/** The filesystem and path flavour confinedPath walks; tests inject path.win32 and an in-memory tree. */
+export interface ConfinedPathHost {
+  path: PlatformPath
+  realpath(p: string): string
+  lstat(p: string): { isSymbolicLink(): boolean; isDirectory(): boolean }
+  stat(p: string): { isDirectory(): boolean }
 }
+
+const nodeHost: ConfinedPathHost = { path: nativePath, realpath: realpathSync, lstat: lstatSync, stat: statSync }
 
 function errCode(e: unknown): string | undefined {
   return (e as NodeJS.ErrnoException | undefined)?.code
@@ -46,24 +52,34 @@ function errCode(e: unknown): string | undefined {
 
 /**
  * The real path `p` names when it stays inside `root`, or null. A relative `p` is walked from the
- * real root and refused the moment it leaves it; an absolute `p` is walked from `/` and judged by
- * where it lands. Each existing component is resolved through the filesystem, so `link/../x` with
- * `link` pointing outside goes where the kernel would go. After the first missing component the
- * rest is appended as written. Refused (null): a missing root, `..` after a missing component, a
- * dangling or looping symlink, a component under a file, and any result outside the root.
+ * real root and refused the moment it leaves it; an absolute `p` is walked from its own filesystem
+ * root (`/` on POSIX, `C:\` or `\\host\share\` on Windows) and judged by where it lands. Each
+ * existing component is resolved through the filesystem, so `link/../x` with `link` pointing outside
+ * goes where the kernel would go. After the first missing component the rest is appended as written.
+ * Refused (null): a missing root, `..` after a missing component, a dangling or looping symlink, a
+ * component under a file, and any result outside the root. On POSIX the walk is the same one it
+ * always was; Windows walked from `\`, made `C:` a component that never exists, and refused every
+ * absolute path (public issue #2568, @bcbeatty; public PR #2572, @JuckZ).
  */
-export function confinedPath(root: string, p: string): string | null {
+export function confinedPath(root: string, p: string, host: ConfinedPathHost = nodeHost): string | null {
   if (typeof root !== "string" || root === "" || typeof p !== "string") return null
+  const { sep, dirname, join } = host.path
+  // Containment is a path test: separators, trailing separators and (NTFS) case do not matter.
+  const within = (real: string, realRoot: string): boolean => isWithin(real, realRoot, host.path)
   let realRoot: string
-  try { realRoot = realpathSync(root) } catch { return null }
+  try { realRoot = host.realpath(root) } catch { return null }
 
-  const relative = !isAbsolute(p)
-  let cur = relative ? realRoot : sep
+  // Windows accepts "/" too ("C:/Users/x" from Git Bash and bun). Only separators are rewritten;
+  // ".." is never folded lexically, it is taken from the real parent below.
+  if (sep === "\\") p = p.replace(/\//g, sep)
+  const relative = !host.path.isAbsolute(p)
+  const start = relative ? "" : host.path.parse(p).root
+  let cur = relative ? realRoot : start
   let curIsDir = true
   let missing = false
   const tail: string[] = []
 
-  for (const comp of p.split(sep)) {
+  for (const comp of p.slice(start.length).split(sep)) {
     if (comp === "" || comp === ".") continue
     if (missing) {
       if (comp === "..") return null
@@ -74,15 +90,15 @@ export function confinedPath(root: string, p: string): string | null {
     if (comp === "..") {
       cur = dirname(cur)
     } else {
-      const next = cur === sep ? sep + comp : cur + sep + comp
+      const next = cur.endsWith(sep) ? cur + comp : cur + sep + comp
       let st
-      try { st = lstatSync(next) } catch (e) {
+      try { st = host.lstat(next) } catch (e) {
         if (errCode(e) === "ENOENT") { missing = true; tail.push(comp); continue }
         return null
       }
       if (st.isSymbolicLink()) {
-        try { cur = realpathSync(next) } catch { return null }
-        try { curIsDir = statSync(cur).isDirectory() } catch { return null }
+        try { cur = host.realpath(next) } catch { return null }
+        try { curIsDir = host.stat(cur).isDirectory() } catch { return null }
       } else {
         cur = next
         curIsDir = st.isDirectory()
@@ -159,7 +175,11 @@ export function atomicWrite(path: string, data: string | Uint8Array, opts: Atomi
       let off = 0
       while (off < bytes.length) off += writeSync(fd, bytes, off, bytes.length - off)
       fsyncSync(fd)
-      invariant((fstatSync(fd).mode & 0o777) === mode, `atomicWrite: temp file mode is not 0o${mode.toString(8)}`)
+      // Windows has no POSIX permission bits (stat reports 0o666 whatever was asked) and the profile ACL
+      // governs access there, so this equality could only fail on win32. macOS and Linux keep it.
+      if (hasPosixModes()) {
+        invariant((fstatSync(fd).mode & 0o777) === mode, `atomicWrite: temp file mode is not 0o${mode.toString(8)}`)
+      }
     } finally {
       closeSync(fd)
     }
@@ -176,6 +196,8 @@ export interface LockHolder {
   pid: number
   host: string
   nonce: string
+  bootId?: string
+  procStart?: number
   /** The exact bytes written to the lock file; release and stale-break compare against these. */
   raw: string
 }
@@ -185,8 +207,16 @@ export interface LockObservation {
   raw: string
   /** Inode when observed, so a rewritten lock with identical bytes is still a different lock. */
   ino: number
-  /** True when the holder is provably gone (same host, pid not running) or the lock is older than staleMs. */
+  /** True when the holder is gone, the PID was reused, or an unverifiable lock expired. */
   stale: boolean
+  reason: "holder-process-gone" | "holder-boot-changed" | "holder-process-reused" | "holder-alive"
+    | "unverifiable-holder-within-ttl" | "expired-unverifiable-holder"
+}
+
+export interface LockProbes {
+  bootId: () => string | null
+  procStart: (pid: number) => number | null
+  kill: (pid: number, signal: 0) => void
 }
 
 export interface WithLockOptions {
@@ -196,6 +226,8 @@ export interface WithLockOptions {
   staleMs?: number
   /** Pause between attempts. Default 50 ms. */
   retryMs?: number
+  /** Override the process identity and liveness probes. */
+  probes?: LockProbes
 }
 
 export class LockBusyError extends Error {
@@ -208,6 +240,8 @@ export class LockBusyError extends Error {
 const DEFAULT_TIMEOUT_MS = 5_000
 const DEFAULT_STALE_MS = 5 * 60_000
 const DEFAULT_RETRY_MS = 50
+/** Process start is reported to second precision. Leave room for a small wall-clock skew. */
+const PROCESS_START_SKEW_MS = 5_000
 /** A `.break` guard older than this was left by a crashed breaker and may be cleared. */
 const BREAKER_STALE_MS = 30_000
 
@@ -215,8 +249,34 @@ function sleepSync(ms: number): void {
   if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
-function pidAlive(pid: number): boolean {
-  try { process.kill(pid, 0); return true } catch (e) { return errCode(e) === "EPERM" }
+function macProbe(file: string, args: string[]): string | null {
+  if (process.platform !== "darwin") return null
+  try {
+    const result = spawnSync(file, args, {
+      encoding: "utf8", env: { LC_ALL: "C", TZ: "UTC" }, timeout: 500, maxBuffer: 4_096,
+    })
+    return result.status === 0 ? result.stdout.trim() || null : null
+  } catch { return null }
+}
+
+let localBootId: string | null = null
+let localProcStart: number | null = null
+const defaultLockProbes: LockProbes = {
+  bootId: () => localBootId ??= macProbe("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"]),
+  procStart(pid) {
+    if (pid === process.pid && localProcStart !== null) return localProcStart
+    const value = macProbe("/bin/ps", ["-p", String(pid), "-o", "lstart="])
+    const start = value === null ? NaN : Date.parse(`${value} UTC`)
+    if (!Number.isFinite(start)) return null
+    if (pid === process.pid) localProcStart = start
+    return start
+  },
+  kill: (pid, signal) => { process.kill(pid, signal) },
+}
+
+function holderExited(pid: number, probes: LockProbes): boolean {
+  // Signal zero checks existence. EPERM and probe failures do not establish that the holder exited.
+  try { probes.kill(pid, 0); return false } catch (e) { return errCode(e) === "ESRCH" }
 }
 
 function readLock(lockPath: string): { raw: string; ino: number; mtimeMs: number } | null {
@@ -233,26 +293,41 @@ function readLock(lockPath: string): { raw: string; ino: number; mtimeMs: number
   }
 }
 
-/** Read the lock and judge whether its holder is gone. Null when there is no lock. */
-function observe(lockPath: string, staleMs: number): LockObservation | null {
+/** Read and classify the lock. Null when there is no lock. */
+export function observeLock(lockPath: string, staleMs: number, probes = defaultLockProbes): LockObservation | null {
   const seen = readLock(lockPath)
   if (!seen) return null
-  let stale = Date.now() - seen.mtimeMs > staleMs
-  try {
-    const h = JSON.parse(seen.raw) as Partial<LockHolder>
-    if (typeof h.pid === "number" && Number.isInteger(h.pid) && h.pid > 0 && h.host === hostname()) {
-      stale = !pidAlive(h.pid)
-    }
-  } catch { /* unparseable: judged by age alone */ }
-  return { raw: seen.raw, ino: seen.ino, stale }
+  const aged = Date.now() - seen.mtimeMs > staleMs
+  let stamp: Partial<LockHolder> | null = null
+  try { stamp = JSON.parse(seen.raw) } catch { /* unparseable: judge by age */ }
+  const outcome = (stale: boolean, reason: LockObservation["reason"]) => ({ raw: seen.raw, ino: seen.ino, stale, reason })
+  const pid = stamp?.pid
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || stamp?.host !== hostname()) {
+    return aged ? outcome(true, "expired-unverifiable-holder") : outcome(false, "unverifiable-holder-within-ttl")
+  }
+  if (holderExited(pid, probes)) return outcome(true, "holder-process-gone")
+  const bootId = typeof stamp.bootId === "string" && stamp.bootId.length > 0 ? probes.bootId() : null
+  if (bootId !== null && bootId !== stamp.bootId) return outcome(true, "holder-boot-changed")
+  const procStart = probes.procStart(pid)
+  const startVerified = typeof stamp.procStart === "number" && Number.isFinite(stamp.procStart) && procStart !== null
+  if (startVerified && procStart !== stamp.procStart) return outcome(true, "holder-process-reused")
+  if (bootId !== null && startVerified) return outcome(false, "holder-alive")
+  if (procStart !== null && procStart > seen.mtimeMs + PROCESS_START_SKEW_MS) return outcome(true, "holder-process-reused")
+  return aged ? outcome(true, "expired-unverifiable-holder") : outcome(false, "holder-alive")
 }
 
 /** Take the lock if nobody holds it: the identity is written to a temp file, then hard-linked into
  * place, which fails if the lock exists. Null when it is held. */
-function tryAcquire(lockPath: string): LockHolder | null {
+function tryAcquire(lockPath: string, probes = defaultLockProbes): LockHolder | null {
   invariant(typeof lockPath === "string" && isAbsolute(lockPath), `withLock: lock path must be absolute, got ${JSON.stringify(lockPath)}`)
   ensureDir(dirname(lockPath), 0o700)
-  const identity = { pid: process.pid, host: hostname(), nonce: randomUUID() }
+  const bootId = probes.bootId()
+  const procStart = probes.procStart(process.pid)
+  const identity = {
+    pid: process.pid, host: hostname(), nonce: randomUUID(),
+    ...(bootId === null ? {} : { bootId }),
+    ...(procStart === null ? {} : { procStart }),
+  }
   const raw = JSON.stringify(identity)
   const tmp = `${lockPath}.${identity.nonce}.tmp`
   const fd = openSync(tmp, "wx", 0o600)
@@ -350,9 +425,9 @@ export function withLock<T>(lockPath: string, fn: () => T, opts: WithLockOptions
   const deadline = Date.now() + timeoutMs
   let holder: LockHolder | null = null
   for (let spins = 0; !holder; spins++) {
-    holder = tryAcquire(lockPath)
+    holder = tryAcquire(lockPath, opts.probes)
     if (holder) break
-    const seen = observe(lockPath, staleMs)
+    const seen = observeLock(lockPath, staleMs, opts.probes)
     if (seen === null && spins < 1000) continue // released between our two looks
     if (seen?.stale && breakStale(lockPath, seen)) continue
     if (Date.now() >= deadline) throw new LockBusyError(lockPath, seen?.raw ?? null)
@@ -375,7 +450,7 @@ export function withLock<T>(lockPath: string, fn: () => T, opts: WithLockOptions
 }
 
 /** The lock steps, exported for race tests that interleave two recoverers deterministically. */
-export const _lockInternals = { observe, breakStale, tryAcquire, release }
+export const _lockInternals = { observe: observeLock, breakStale, tryAcquire, release }
 
 // ── redaction ────────────────────────────────────────────────────────────────
 

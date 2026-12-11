@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.4.5
+ * @version 1.0.4.10
  * 1.4.4 (2026-10-15, security P1 batch 2 closing pass, S038/S039): parity with the live hook on the reviewed
  * inputs. The bridge reads an entry's role the way the shared reader does: `human` is the user, and the neutral
  * `type: "message"` envelope names no role, so its role and message.role decide. A call or result in either
@@ -39,9 +39,8 @@
  *
  * Why it does not key on wording: a gate that only wakes on completion
  * PHRASES misses a turn that installs secrets, applies an import, or deploys and then reports
- * in words outside COMPLETION_RE's vocabulary. That turn ends with the state-of-record stale and no
- * gate fired. A production app's D-50 named the failure class ("a fact that changed a criterion got
- * written into narrative instead of into the criterion"); this is its enforcement.
+ * in words outside COMPLETION_RE's vocabulary. The gate also catches reads in
+ * later turns when a mutation never made it into the affected criterion.
  *
  * BLOCK iff ALL hold; otherwise PASS:
  *   1. not a stop-hook recovery pass (loop guard)
@@ -49,10 +48,9 @@
  *   3. this turn's transcript contains ≥1 SUCCESSFUL prod-mutating call:
  *      a `deploy`-kind event, a remote D1 write (wrangler d1 execute … --remote with a
  *      write verb or --file), `wrangler secret put`, a remote KV key put/delete, or one
- *      of our own write-flag tools (`--apply`, Release.ts). The cf CLI (Wrangler
- *      replaced 2026-09-29) counts the same: cf d1 query/raw with a write verb or
+ *      of the write-flag tools (`--apply`, Release.ts). With cf, this covers d1 query/raw with a write verb or
  *      --batch/--body, d1 migrations apply/import/time-travel restore, workers secrets
- *      update/bulk/delete (and CfEnv.ts secret put), kv keys|bulk put/delete — cf is
+ *      update/bulk/delete (and Airlock.ts secret put), kv keys|bulk put/delete — cf is
  *      remote by default, so only --local or --dry-run exempts one.
  *   4. no answered, successful ISA edit (Edit, Write, MultiEdit or a shell write) in this
  *      turn, and no answered subagent this turn (a delegate may own the fold)
@@ -71,24 +69,25 @@
  */
 
 import type { HookInput } from "./lib/hook-io";
-import { parseTurnEvents, spawnedAgent, type TxEvent } from "./lib/transcript-evidence";
+import { parseTurnEvents, spawnedAgent, transcriptToolCalls, type ToolCall, type TxEvent } from "./lib/transcript-evidence";
 import { findActiveSessionByUUID } from "./lib/isa-utils";
 import { isaEditedThisTurn, ISA_ADDRESSED_RE } from "./lib/isa-turn";
-import { appendFileSync, mkdirSync, readFileSync, statSync } from "fs";
+import { appendPrivateLine } from "./lib/event-capture";
+import { readFileSync, statSync } from "fs";
 import { effectiveProgram, inlineCodeBodies, writeView } from "./lib/shell-commands";
 import { pathForms, realPathOf, resolveSteps, substituteWord } from "./lib/shell-paths";
-import { dirname, isAbsolute, join } from "path";
+import { isAbsolute, join } from "path";
 import { getLifeosDir } from "./lib/paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
 const LIFEOS = getLifeosDir();
 const OBS_PATH = join(LIFEOS, "MEMORY", "OBSERVABILITY", "isa-fold-gate.jsonl");
 
-/** A cf CLI invocation (bare, bunx, pinned, or forwarded by CfEnv.ts). cf talks to the remote
+/** A cf CLI invocation (bare, bunx, pinned, or forwarded by Airlock.ts). cf talks to the remote
  * account by default, so a real --local or --dry-run argument in its own simple command is the
  * only way one of its writes stays off prod. Which words are real arguments is decided on the
  * shell-parsed command (simpleCommands), never by a regex over raw text: `"... --local"` inside
  * a quoted SQL string is one argument, not the flag (hooks audit shard ad #6). */
-const CF_CMD = String.raw`(?:\bcf(?:@\S+)?|CfEnv\.ts)\s+(?:cf\s+)?`;
+const CF_CMD = String.raw`(?:\bcf(?:@\S+)?|(?:CfEnv|Airlock)\.ts)\s+(?:cf\s+)?`;
 /** The old text-level exemption. Used only when the command cannot be shell-parsed
  * (an unbalanced quote): the shell refuses that command too, so nothing new passes. */
 const CF_REMOTE_TEXT = String.raw`${CF_CMD}(?![^\n;&|]*\s--(?:local|dry-run)\b)`;
@@ -99,7 +98,7 @@ const cfMutationRes = (cf: string): RegExp[] => [
   new RegExp(String.raw`${cf}workers\s+secrets\s+(?:update|bulk|delete)\b`, "i"),
   new RegExp(String.raw`${cf}kv\s+(?:keys|bulk)\s+(?:put|delete)\b`, "i"),
 ];
-/** cf CLI, bare / bunx / through CfEnv.ts, matched per simple command. */
+/** cf CLI, bare / bunx / through Airlock.ts, matched per simple command. */
 const CF_MUTATION_RES = cfMutationRes(CF_CMD);
 const CF_MUTATION_TEXT_RES = cfMutationRes(CF_REMOTE_TEXT);
 const CF_EXEMPT_ARGS = new Set(["--local", "--dry-run", "--local=true", "--dry-run=true"]);
@@ -154,13 +153,13 @@ function cfProdMutation(command: string): boolean {
 /** Prod-mutating command shapes. Conservative and explicit: each one is a class this
  * system actually uses to change remote state. A plain local test/build never matches.
  * cf CLI writes are matched separately by cfProdMutation. */
-const PROD_MUTATION_RES: RegExp[] = [
-  /wrangler\s+d1\s+execute\s+\S+[^\n]*--remote[^\n]*(--file|\bINSERT\b|\bUPDATE\b|\bDELETE\b|\bCREATE\b|\bALTER\b)/is,
-  /wrangler\s+secret\s+put\b/i,
-  /wrangler\s+kv\s+key\s+(put|delete)\b/i,
-  /CfEnv\.ts\s+(?:cf\s+)?secret\s+put\b/i,
-  /Tools\/Release\.ts\b/,
-  /\s--apply\b/, // our importers' one write flag (ImportBackfill, ProvisionPortal, …)
+const PROD_MUTATION_RES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/wrangler\s+d1\s+execute\s+\S+[^\n]*--remote[^\n]*(--file|\bINSERT\b|\bUPDATE\b|\bDELETE\b|\bCREATE\b|\bALTER\b)/is, "remote database write"],
+  [/wrangler\s+secret\s+put\b/i, "credential update"],
+  [/wrangler\s+kv\s+key\s+(put|delete)\b/i, "remote key-value write"],
+  [/(?:CfEnv|Airlock)\.ts\s+(?:cf\s+)?secret\s+put\b/i, "credential update"],
+  [/Tools\/Release\.ts\b/, "release"],
+  [/\s--apply\b/, "apply operation"], // Apply flags distinguish writes from previews.
 ];
 
 /** A search/display command whose ARGUMENTS routinely contain the exact strings
@@ -182,173 +181,21 @@ const READ_ONLY_CMD_RE = /^\s*(rg|grep|egrep|fgrep|ag|ack|cat|head|tail|ls|wc)\b
 const SHELL_CHAIN_RE = /[;&|`\n]|\$\(/;
 const EXEC_FLAG_RE = /--(pre|pre-glob|hostname-bin|pager)\b/;
 
+function mutationCategory(e: TxEvent): string | undefined {
+  if (e.isError) return; // a failed attempt changed nothing
+  if (e.kind === "deploy") return "deploy";
+  if (e.kind !== "command") return;
+  if (READ_ONLY_CMD_RE.test(e.target) && !SHELL_CHAIN_RE.test(e.target) && !EXEC_FLAG_RE.test(e.target)) return;
+  const match = PROD_MUTATION_RES.find(([pattern]) => pattern.test(e.target));
+  return match?.[1] ?? (cfProdMutation(e.target) ? "Cloudflare write" : undefined);
+}
+
 export function prodMutations(ev: TxEvent[]): TxEvent[] {
-  return ev.filter((e) => {
-    if (e.isError) return false; // a failed attempt changed nothing
-    if (e.kind === "deploy") return true;
-    if (e.kind !== "command") return false;
-    if (READ_ONLY_CMD_RE.test(e.target) && !SHELL_CHAIN_RE.test(e.target) && !EXEC_FLAG_RE.test(e.target)) return false;
-    // Match on the command text only, never its output.
-    return PROD_MUTATION_RES.some((re) => re.test(e.target)) || cfProdMutation(e.target);
-  });
+  return ev.filter((e) => mutationCategory(e) !== undefined);
 }
 
-// ── the bridge reader: what transcript-evidence does not report yet ─────────
-
-/** The tail a Stop gate judges in turn scope; the same 8 MB transcript-evidence reads. */
-const TURN_CAP_BYTES = 8 * 1024 * 1024;
-
-/** One tool call, paired with its result by id. */
-export interface ToolCall {
-  id: string;
-  name: string;
-  input: Record<string, any>;
-  /** A tool_result for this call exists. An unanswered call is not evidence that anything ran. */
-  answered: boolean;
-  /** Answered and not an error. */
-  ok: boolean;
-  /** The full result text (transcript-evidence keeps only its first 4,000 characters). */
-  resultText: string;
-  /** The call was made inside a subagent's sidechain, not by this session. */
-  sidechain: boolean;
-  /** Epoch-ms timestamp of the transcript entry that made the call; null when it carries none. */
-  ts: number | null;
-  /** Arrival position of this call's result among all results paired in scope (0 first); -1 when unanswered. */
-  resultOrder: number;
-  /** Epoch-ms timestamp of the entry that carried the result; null when unanswered or it carries none. */
-  resultTs: number | null;
-}
-
-/** A strict read refuses any malformed line in scope; a lenient one skips it and counts it in `malformed`. */
-export type CallsRead = { ok: true; calls: ToolCall[]; malformed: number } | { ok: false; reason: string };
-
-/** The entry that opens a turn: a user/human message with text that is not only tool results.
- *  The rule transcript-evidence's turn boundary uses. */
-function opensTurn(e: Record<string, any>): boolean {
-  const role = e.role ?? e.message?.role ?? e.type;
-  if (role !== "user" && role !== "human") return false;
-  const content = e.message?.content ?? e.content;
-  if (Array.isArray(content) && content.length && content.every((b: any) => b?.type === "tool_result")) return false;
-  return typeof content === "string" ? content.trim().length > 0
-    : Array.isArray(content) && content.some((b: any) => b?.type === "text" && typeof b.text === "string" && b.text.trim());
-}
-
-function resultTextOf(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) return content.map((c: any) => (typeof c?.text === "string" ? c.text : "")).join("\n");
-  return "";
-}
-
-/**
- * The entry is written by `role` as the harness writes it: every role field it carries (`type`,
- * `role`, `message.role`) names that role, and it carries at least one. As in the shared reader,
- * `human` names the user, and `type: "message"` is the neutral envelope that names no role (S038).
- */
-function writtenBy(e: Record<string, any>, role: "assistant" | "user"): boolean {
-  const named = [e.type === "message" ? null : e.type, e.role, e.message?.role]
-    .filter((v): v is string => typeof v === "string")
-    .map((v) => (v === "human" ? "user" : v));
-  return named.length > 0 && named.every((v) => v === role);
-}
-
-/** The entry's own `timestamp` as epoch-ms, or null when it has none that parses. */
-function entryMs(e: Record<string, any>): number | null {
-  const ms = typeof e.timestamp === "string" ? Date.parse(e.timestamp) : NaN;
-  return Number.isFinite(ms) ? ms : null;
-}
-
-/**
- * Tool calls of the current turn ("turn") or of the whole session ("session"), each paired with its
- * result by id. A bridge, not a second evidence reader: transcript-evidence's parseTurnEvents is the
- * reader and judge of the turn, and this exists only for what it does not report yet, a MultiEdit
- * call (it emits no event for one) and a Bash result's full text across the whole session (it keeps
- * 4,000 characters of an 8 MB tail). Both are requested of transcript-evidence's owner; when they
- * land, the callers drop this. It refuses what strict parseTurnEvents refuses: a transcript that is
- * missing, unreadable or not a regular file, and a line in scope that is not a JSON object (the
- * cut-off first line of a turn-scope tail read excepted). Session scope reads the whole file.
- */
-export function transcriptToolCalls(path: unknown, scope: "turn" | "session", opts: { lenient?: boolean } = {}): CallsRead {
-  if (typeof path !== "string" || !path) return { ok: false, reason: "no transcript path was given" };
-  let buf: Buffer;
-  try {
-    if (!statSync(path).isFile()) return { ok: false, reason: "the transcript is not a regular file" };
-    buf = readFileSync(path);
-  } catch {
-    return { ok: false, reason: "the transcript could not be read" };
-  }
-  const rowsOf = (text: string) => {
-    const rows: { line: number; entry: Record<string, any> | null }[] = [];
-    const lines = text.split("\n");
-    for (let i = 0; i < lines.length; i++) {
-      const s = lines[i]!.trim();
-      if (!s) continue;
-      let entry: Record<string, any> | null = null;
-      try {
-        const v = JSON.parse(s);
-        entry = v && typeof v === "object" && !Array.isArray(v) ? v : null;
-      } catch { entry = null; }
-      rows.push({ line: i + 1, entry });
-    }
-    return rows;
-  };
-  const opening = (rows: { entry: Record<string, any> | null }[]) => {
-    for (let k = rows.length - 1; k >= 0; k--) {
-      const e = rows[k]!.entry;
-      if (e && opensTurn(e)) return k;
-    }
-    return -1;
-  };
-  let rows: { line: number; entry: Record<string, any> | null }[];
-  let start = 0;
-  if (scope === "turn" && buf.length > TURN_CAP_BYTES) {
-    const tail = buf.subarray(buf.length - TURN_CAP_BYTES).toString("utf-8");
-    rows = rowsOf(tail.slice(tail.indexOf("\n") + 1));
-    start = opening(rows);
-    // The turn opened before the tail (one result can be larger than the cap): read the whole turn.
-    if (start < 0) { rows = rowsOf(buf.toString("utf-8")); start = Math.max(0, opening(rows)); }
-  } else {
-    rows = rowsOf(buf.toString("utf-8"));
-    if (scope === "turn") start = Math.max(0, opening(rows));
-  }
-  const calls: ToolCall[] = [];
-  const byId = new Map<string, ToolCall>();
-  let arrived = 0;
-  let malformed = 0;
-  for (let k = start; k < rows.length; k++) {
-    const r = rows[k]!;
-    if (!r.entry) {
-      if (!opts.lenient) return { ok: false, reason: `a line of the ${scope === "turn" ? "current turn" : "session"} is not a valid transcript entry (line ${r.line})` };
-      malformed++;
-      continue;
-    }
-    const content = r.entry.message?.content ?? r.entry.content;
-    if (!Array.isArray(content)) continue;
-    for (const b of content) {
-      if (b?.type === "tool_use" && typeof b.id === "string" && typeof b.name === "string") {
-        if (!writtenBy(r.entry, "assistant")) continue; // only the assistant makes a call
-        if (byId.has(b.id)) continue; // a transcript can repeat an entry; one call per id
-        const c: ToolCall = {
-          id: b.id, name: b.name, input: b.input && typeof b.input === "object" ? b.input : {},
-          answered: false, ok: false, resultText: "", sidechain: r.entry.isSidechain === true,
-          ts: entryMs(r.entry), resultOrder: -1, resultTs: null,
-        };
-        calls.push(c);
-        byId.set(b.id, c);
-      } else if (b?.type === "tool_result" && typeof b.tool_use_id === "string") {
-        const c = byId.get(b.tool_use_id);
-        if (!c || c.answered) continue;
-        // Only a user entry carries a result, and only from the same side of a sidechain as its call.
-        if (!writtenBy(r.entry, "user") || (r.entry.isSidechain === true) !== c.sidechain) continue;
-        c.answered = true;
-        c.ok = b.is_error !== true;
-        c.resultText = resultTextOf(b.content);
-        c.resultOrder = arrived++;
-        c.resultTs = entryMs(r.entry);
-      }
-    }
-  }
-  return { ok: true, calls, malformed };
-}
+// The gates share the tool-call reader in lib/transcript-evidence so they can
+// read transcripts without importing one another.
 
 /** Answered, successful MultiEdit calls of this session as edit events (transcript-evidence emits none for them). */
 function multiEditEvents(calls: ToolCall[]): TxEvent[] {
@@ -473,8 +320,7 @@ export function confirmedCredit(ev: TxEvent[], calls: ToolCall[]): TxEvent[] {
 
 function obs(entry: Record<string, unknown>): void {
   try {
-    mkdirSync(dirname(OBS_PATH), { recursive: true });
-    appendFileSync(OBS_PATH, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + "\n");
+    appendPrivateLine(OBS_PATH, { ts: new Date().toISOString(), ...entry });
   } catch {
     /* observability must never break the gate */
   }
@@ -506,15 +352,18 @@ export async function run(input: HookInput): Promise<object | null> {
 
     // An unreadable transcript, or a current turn with a line that is not valid JSON, is an
     // unknown turn, never an empty one (S038): strict parseTurnEvents throws on both.
+    // Scope (Upgrades c62f69): the run, for all of it. Its prod mutations are judged, and only its own ISA write or Agent
+    // call clears them: this credit is unordered, so an ISA edit from an earlier run of the same prompt would excuse a
+    // later mutation. A task notification or wake opens a new run that needs its own fold.
     let ev: TxEvent[];
     try {
-      ev = parseTurnEvents(input.transcript_path, { strict: true });
+      ev = parseTurnEvents(input.transcript_path, { strict: true, scope: "run" });
     } catch (err) {
       const why = typeof (err as { reason?: unknown })?.reason === "string" ? (err as { reason: string }).reason : "the transcript could not be parsed";
       obs({ decision: "block-transcript-unchecked", slug: active.slug, why });
       return unevaluated(active.slug, active.session?.isa, why);
     }
-    const turn = transcriptToolCalls(input.transcript_path, "turn");
+    const turn = transcriptToolCalls(input.transcript_path, "run");
     if (!turn.ok) {
       obs({ decision: "block-transcript-unchecked", slug: active.slug, why: turn.reason });
       return unevaluated(active.slug, active.session?.isa, turn.reason);
@@ -545,7 +394,7 @@ export async function run(input: HookInput): Promise<object | null> {
 
     const sample = mutations
       .slice(0, 3)
-      .map((m) => (m.kind === "deploy" ? "deploy" : m.target.slice(0, 60)))
+      .map((m) => `${mutationCategory(m)} (${m.callId ?? `turn call ${m.seq + 1}`})`)
       .join(" · ");
     obs({ decision: "block", slug: active.slug, mutations: mutations.length, sample });
     return {
@@ -553,7 +402,7 @@ export async function run(input: HookInput): Promise<object | null> {
       reason:
         `ISA FOLD GAP [ISAFoldGate/D-50]. This turn changed live state (${mutations.length} prod-mutating call(s): ${sample}) ` +
         `on the run '${active.slug}', but its ISA was not touched and the reply does not address ISA state. ` +
-        `A fact that changes a criterion goes into the criterion, same turn (D-50; Algorithm criteria 12-14). ` +
+        `A fact that changes a criterion goes into the criterion, same turn (D-50; Algorithm criterion 14). ` +
         `Fold the new state into ${active.session.isa || "the run's ISA"} now (evidence stubs on affected criteria, ` +
         `progress/phase if changed), then restate — or state explicitly why no ISA delta is needed.`,
     };

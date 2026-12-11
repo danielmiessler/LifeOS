@@ -14,7 +14,7 @@
 import { chmodSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { loadRecords } from "../PEOPLE/query";
 import type { PersonRecord } from "../PEOPLE/types";
-import { append } from "../STATVS/index.ts";
+import { append } from "../REPLAY/index.ts";
 import { invariant } from "../TOOLS/Invariant";
 import {
   conversationRing, handlesOf, loadRings, loadValidRings, normalizeHandle, ringHandles, ringOfHandle, ringsDir, unknownIds,

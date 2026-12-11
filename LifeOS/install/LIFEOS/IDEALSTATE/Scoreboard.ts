@@ -11,7 +11,7 @@
  * that did not count is visible rather than silently dropped. The reconcile-side 14-day checks
  * (Verify.ts) are tallied beside it. Pure and read-only.
  *
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 import type { Rec } from "./Recommend";
 import type { ReconcileReport } from "./Reconcile";

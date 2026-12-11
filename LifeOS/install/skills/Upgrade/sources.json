@@ -29,6 +29,39 @@
       "priority": "MEDIUM",
       "type": "index",
       "note": "Cross-harness technique comparison. No RSS."
+    },
+    {
+      "name": "Claude Tutorials",
+      "url": "https://claude.com/resources/tutorials",
+      "link_pattern": "claude\\.com/tutorials/[a-z0-9-]+",
+      "priority": "MEDIUM",
+      "type": "index",
+      "max_links": 100
+    },
+    {
+      "name": "Anthropic Courses",
+      "url": "https://www.anthropic.com/learn",
+      "link_pattern": "anthropic\\.com/courses/[a-z0-9-]+",
+      "priority": "MEDIUM",
+      "type": "index"
+    },
+    {
+      "name": "Claude Code Docs Pages",
+      "url": "https://code.claude.com/docs/llms.txt",
+      "link_pattern": "code\\.claude\\.com/docs/en/[a-z0-9/_-]+",
+      "max_links": 600,
+      "priority": "HIGH",
+      "type": "index",
+      "note": "Every docs page by name, so a new page anywhere in the docs is reported."
+    },
+    {
+      "name": "Claude Platform Docs Pages",
+      "url": "https://platform.claude.com/docs/llms.txt",
+      "link_pattern": "platform\\.claude\\.com/docs/en/[a-z0-9/_-]+",
+      "max_links": 1600,
+      "priority": "HIGH",
+      "type": "index",
+      "note": "Every API and agent-platform docs page by name."
     }
   ],
   "feeds": [
@@ -95,6 +128,22 @@
       "priority": "MEDIUM",
       "type": "feed",
       "note": "Mature CLI agent; rigorous model + edit-format benchmarks."
+    },
+    {
+      "name": "Claude Blog",
+      "url": "https://claude.com/blog/rss.xml",
+      "site": "https://claude.com/blog",
+      "priority": "HIGH",
+      "type": "feed",
+      "note": "Product launches, features and how-to posts from Anthropic."
+    },
+    {
+      "name": "claude.dev Blog",
+      "url": "https://claude.dev/rss.xml",
+      "site": "https://claude.dev/blog",
+      "priority": "HIGH",
+      "type": "feed",
+      "note": "The Claude Code team on harness design, verification and agent teams."
     }
   ],
   "blogs": [
@@ -192,6 +241,15 @@
       "check_commits": true,
       "check_releases": false,
       "check_issues": false
+    },
+    {
+      "name": "claude-agent-sdk-python",
+      "owner": "anthropics",
+      "repo": "claude-agent-sdk-python",
+      "priority": "MEDIUM",
+      "check_commits": false,
+      "check_releases": true,
+      "check_issues": false
     }
   ],
   "changelogs": [
@@ -205,6 +263,12 @@
       "name": "Claude API Release Notes",
       "url": "https://platform.claude.com/docs/en/release-notes/api",
       "priority": "HIGH",
+      "type": "changelog"
+    },
+    {
+      "name": "Claude App Release Notes",
+      "url": "https://support.claude.com/en/articles/12138966-release-notes",
+      "priority": "MEDIUM",
       "type": "changelog"
     }
   ],

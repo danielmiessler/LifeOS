@@ -12,8 +12,9 @@
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { lifeosPath } from "./Paths";
+import { getClaudeDir, lifeosPath } from "./Paths";
 import { installVerb } from "./lib/InstallVerb";
+import { withRootEnv } from "./lib/PlistRootEnv";
 
 const HOME = process.env.HOME ?? homedir();
 const LABEL = "com.lifeos.velocity";
@@ -33,11 +34,12 @@ function install() {
   const bun = sh(["which", "bun"]).out.trim();
   if (!bun) { console.error("[InstallVelocitySync] bun not found in PATH"); process.exit(1); }
   const materialized = readFileSync(TEMPLATE_PATH, "utf-8")
+    .replace(/\{\{HOME\}\}\/\.claude/g, getClaudeDir()) // the resolved install root before bare {{HOME}} (public issue #2812, @ronaldomt)
     .replace(/\{\{HOME\}\}/g, HOME).replace(/\{\{BUN\}\}/g, bun).replace(/\{\{BUN_DIR\}\}/g, bun.replace(/\/bun$/, ""));
   mkdirSync(LAUNCH_AGENTS_DIR, { recursive: true });
   const u = uid();
   if (existsSync(TARGET_PLIST)) sh(["launchctl", "bootout", `gui/${u}`, TARGET_PLIST]);
-  writeFileSync(TARGET_PLIST, materialized);
+  writeFileSync(TARGET_PLIST, withRootEnv(materialized)); // the install-root variables (public issue #2812, @ronaldomt)
   const r = sh(["launchctl", "bootstrap", `gui/${u}`, TARGET_PLIST]);
   if (!r.ok) { console.error(`[InstallVelocitySync] bootstrap failed: ${r.err.trim()}`); process.exit(1); }
   console.log(`[InstallVelocitySync] ${LABEL} bootstrapped — runs now, then hourly → ${TARGET_PLIST}`);

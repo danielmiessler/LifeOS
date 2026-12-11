@@ -8,7 +8,7 @@
  *    parameter holding every character on the page (measured in 0.8.71's deterministicFonts).
  *  - seek-safety: the gotchas that render a composition wrong under frame seeking.
  */
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { extname, join, relative } from "node:path";
 
 export type Severity = "error" | "warning";
@@ -19,17 +19,19 @@ const AUTHORED_EXT = new Set([".html", ".htm", ".css", ".js", ".mjs"]);
 const GENERIC_FAMILIES = new Set(["sans-serif", "serif", "monospace", "cursive", "fantasy", "system-ui", "ui-sans-serif", "ui-serif", "ui-monospace", "ui-rounded", "emoji", "math", "fangsong", "-apple-system", "blinkmacsystemfont", "inherit", "initial", "unset", "revert", "revert-layer"]);
 
 /** Every authored file under the project, skipping vendored and generated directories. */
-export function authoredFiles(projectDir: string): string[] {
+export function authoredFiles(projectDir: string, onLink: (file: string) => void = (file) => { throw new Error(`project symlink refused: ${file}`); }): string[] {
   const out: string[] = [];
   const walk = (dir: string): void => {
     for (const name of readdirSync(dir)) {
       const full = join(dir, name);
-      const st = statSync(full);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) { onLink(full); continue; }
       if (st.isDirectory()) { if (!SKIP_DIRS.has(name) && !name.startsWith(".")) walk(full); continue; }
-      if (AUTHORED_EXT.has(extname(name).toLowerCase())) out.push(full);
+      if (st.isFile() && AUTHORED_EXT.has(extname(name).toLowerCase())) out.push(full);
     }
   };
-  walk(projectDir);
+  if (lstatSync(projectDir).isSymbolicLink()) onLink(projectDir);
+  else walk(projectDir);
   return out.sort();
 }
 
@@ -120,8 +122,8 @@ function normalizeFamily(raw: string): string {
 /**
  * Generic families the pinned compiler replaces with a face of another class. HyperFrames 0.8.71 prepends Inter to
  * every font stack (and every `--*` custom property) whose first family is generic, on the render path only
- * (compileForRender → normalizeSystemFontPrimaryFamilies); snapshots skip that step, so stills keep the generic face
- * and every check passes while the MP4 is set in Inter (2026-10-24: a monospace film shipped in sans).
+ * (compileForRender → normalizeSystemFontPrimaryFamilies). Apply the same normalization to snapshots so their
+ * font matches the rendered MP4.
  */
 const CLASS_CHANGING_GENERICS = new Set(["monospace", "ui-monospace", "serif", "ui-serif", "cursive", "fantasy", "math", "fangsong"]);
 
@@ -152,7 +154,11 @@ function fontStacks(css: string): { decls: Array<{ value: string; index: number 
 export function preflight(projectDir: string): Finding[] {
   const findings: Finding[] = [];
   const allCss: Array<{ file: string; offset: number; text: string; full: string }> = [];
-  for (const path of authoredFiles(projectDir)) {
+  const files = authoredFiles(projectDir, (path) => findings.push({
+    source: "preflight", severity: "error", code: "project-symlink",
+    message: "Symbolic links in the authored project are refused.", file: relative(projectDir, path) || ".",
+  }));
+  for (const path of files) {
     const file = relative(projectDir, path);
     const raw = readFileSync(path, "utf8");
     const ext = extname(path).toLowerCase();

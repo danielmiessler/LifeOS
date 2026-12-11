@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 /**
- * @version 1.7.23
+ * @version 1.0.9.1
  * LifeOS Banner - Responsive Neofetch-style launch banner (Navy theme)
  * Routes by terminal width: full (85+) → medium (70+) → compact (55+) →
  * minimal (45+) → ultra-compact (<45). Force a variant with --design=<name>,
@@ -15,6 +15,7 @@ import { parse as parseYaml } from "yaml";
 import { homedir } from "node:os";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { resolveUpstreamRepo } from "./UpstreamRepo";
+import { countHooks, countSkills } from "./GetCounts";
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
 const CLAUDE_DIR = getClaudeDir();
@@ -209,19 +210,13 @@ function getStats(): SystemStats {
   catchphrase = catchphrase.replace(/\{name\}/gi, name);
 
   // Read counts LIVE — no cache. Single source of truth: TOOLS/GetCounts.ts.
-  // Only `skills` and `hooks` are rendered by any banner design, so we use
-  // `--single` mode (~20ms each) instead of the full multi-key walk which
-  // recursed into the whole LIFEOS/USER/ tree for keys nothing displays.
+  // Only `skills` and `hooks` are rendered by any banner design, so only those two are counted, and in this
+  // process: the two `bun GetCounts.ts --single` children this used to start cost every launch two more Bun boots
+  // (2026-11-21). The functions write their own read-failure lines to stderr, as the children did
+  // (public issue #2510, @drpaulobernardy).
   let skills = 0, hooks = 0;
-  const getCountsPath = join(CLAUDE_DIR, "LIFEOS", "TOOLS", "GetCounts.ts");
-  try {
-    const r = spawnSync("bun", [getCountsPath, "--single", "skills"], { encoding: "utf-8", timeout: 1000 });
-    if (r.stdout) skills = parseInt(r.stdout.trim(), 10) || 0;
-  } catch {}
-  try {
-    const r = spawnSync("bun", [getCountsPath, "--single", "hooks"], { encoding: "utf-8", timeout: 1000 });
-    if (r.stdout) hooks = parseInt(r.stdout.trim(), 10) || 0;
-  } catch {}
+  try { skills = countSkills(); } catch {}
+  try { hooks = countHooks(); } catch {}
 
   return {
     name,
@@ -354,7 +349,7 @@ function createNavyBanner(stats: SystemStats, width: number): string {
     lines.push(`${pad}${padEnd(logoRow, LOGO_WIDTH)}${gap}${SEPARATOR}${gapAfter}${infoRow}`);
   }
 
-  // Extra space between main content and footer
+  // Space before the footer
   lines.push("");
   lines.push("");
 

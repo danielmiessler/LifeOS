@@ -1,39 +1,27 @@
 "use client";
 
-import { usePathname } from "next/navigation";
-import { useEffect } from "react";
 import { useObserverMode } from "@/contexts/ObserverModeContext";
-import { observerScopeFor } from "@/lib/observer";
+import { OBSERVER_LABEL } from "../../../samples/overlay";
 
 /**
- * Keeps <html data-observer-scope> in sync on client-side navigation (the
- * pre-paint script in layout.tsx handles the initial load) and shows the
- * full-page indicator chip when a wholly-personal page is blurred.
+ * Observer mode's page-wide mark (Pulse ISA F73, ISC-1446). While the daemon's answers confirm projection, one opaque line
+ * under the header says that example data stands in for what was withheld, beside the "Example data" marks on each
+ * stand-in. It sits in the page's flow, so it takes its own space and never covers content at any width; on a phone it
+ * is the short form. Nothing here hides anything: the daemon withholds, apiFetch fills, and the cover over the main pane
+ * is a class ObserverModeContext sets while projection is unconfirmed or a flip reloads the page.
  */
 export default function ObserverScope() {
-  const pathname = usePathname();
-  const { observerMode } = useObserverMode();
-  const scope = observerScopeFor(pathname ?? "/");
-
-  useEffect(() => {
-    document.documentElement.setAttribute("data-observer-scope", scope);
-  }, [scope]);
-
-  if (!observerMode || scope !== "full") return null;
-
+  const { observerMode, confirmed } = useObserverMode();
+  if (!observerMode || !confirmed) return null;
   return (
-    <div className="fixed inset-x-0 top-24 z-50 flex justify-center pointer-events-none">
-      <div
-        className="flex items-center gap-2 px-4 py-2 rounded-full text-[12px] tracking-[0.14em] font-medium"
-        style={{
-          background: "rgba(251,191,36,0.12)",
-          border: "1px solid rgba(251,191,36,0.35)",
-          color: "rgb(251,191,36)",
-          backdropFilter: "blur(6px)",
-        }}
-      >
-        OBSERVER MODE — personal page hidden
-      </div>
+    <div
+      data-observer-mark=""
+      role="status"
+      className="relative z-40 w-full px-4 py-1 text-center text-[11.5px] leading-[18px] tracking-[0.1em] font-semibold uppercase whitespace-nowrap overflow-hidden text-ellipsis"
+      style={{ background: "var(--abyss)", borderBottom: "1px solid color-mix(in srgb, var(--hand) 35%, var(--abyss))", color: "var(--hand)" }}
+    >
+      <span className="sm:hidden">Observer mode · {OBSERVER_LABEL}</span>
+      <span className="hidden sm:inline">Observer mode · {OBSERVER_LABEL} stands in for private values</span>
     </div>
   );
 }

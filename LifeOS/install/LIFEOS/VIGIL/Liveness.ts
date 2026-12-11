@@ -3,9 +3,9 @@
  *
  * Just before a queued text is sent the tick asks the source whether its intent is still live
  * (`holdSuperseded` in Tick.ts). That used to load the source's adapter by path; the adapters move
- * to STATVS, so Vigil keeps its own small map instead. A source with no entry has no hook and its
+ * to Replay, so Vigil keeps its own small map instead. A source with no entry has no hook and its
  * texts always send. Today only Achilles withdraws texts.
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 import type { VigilEvent } from "./Schema";
 

@@ -9,8 +9,8 @@ evals:
   manual:
     reason: "Shortcuts execute native macOS actions whose authorization and effects depend on the selected shortcut"
     falsifier: "the named shortcut is unavailable, returns an error, or its observed result differs from its declared action"
-version: 1.1.2
-description: "Bridges macOS Shortcuts.app into LifeOS: build a Shortcut once via computer use, then call it as a CLI to reach Apple-only capabilities like HomeKit. USE WHEN build a shortcut, create a shortcut, macOS shortcut, shortcuts app, run a shortcut, automate a native mac task, HomeKit automation that needs a shortcut, thermostat shortcuts, control home from CLI, wrap an Apple-only action, no API for this app. NOT FOR web automation (Interceptor), shell-scriptable tasks (Bash), devices reachable by API (Home / Network)."
+version: 1.0.1.4
+description: "Bridges macOS Shortcuts.app into LifeOS: build a Shortcut once via computer use, then call it as a CLI to reach Apple-only capabilities like HomeKit. USE WHEN build a shortcut, create a shortcut, macOS shortcut, shortcuts app, run a shortcut, automate a native mac task, HomeKit automation that needs a shortcut, thermostat shortcuts, control home from CLI, wrap an Apple-only action, no API for this app. NOT FOR keyboard shortcuts, hotkeys or what a key does, web automation (Interceptor), shell-scriptable tasks (Bash), devices reachable by API (Home / Network)."
 ---
 
 # Shortcuts

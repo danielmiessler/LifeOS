@@ -28,13 +28,13 @@
       "guide": "LIFEOS/DOCUMENTATION/Setup/CoreConfig.md",
       "requires": [
         "CONFIG/LIFEOS_CONFIG.toml",
-        "CONFIG/OPERATIONAL_PREFERENCES.md"
+        "CONFIG/PREFERENCES.md"
       ],
       "probe": "bun LIFEOS/TOOLS/LifeosConfig.ts"
     },
     "voice": {
       "name": "Voice",
-      "summary": "Spoken notifications on Fish Audio; with no key, voice is off and silent.",
+      "summary": "Spoken notifications on ElevenLabs; with no key, voice is off and silent.",
       "setup": "optional",
       "guide": "LIFEOS/DOCUMENTATION/Setup/Voice.md",
       "requires": [
@@ -113,26 +113,14 @@
     },
     "relay": {
       "name": "Tex / Relay",
-      "summary": "Text your DA over iMessage through the Relay bridge.",
+      "summary": "Text your DA over iMessage (Tex) through the Relay bridge, free on Linq's Hobby line.",
       "setup": "optional",
       "guide": "LIFEOS/DOCUMENTATION/Setup/Relay.md",
       "requires": [
         "RELAY/state/bridge-config.json"
       ],
       "probe": "bun LIFEOS/RELAY/bridge/Install.ts --status",
-      "external": "The iMessage line runs through a hosted third-party service (Photon Spectrum) and needs a Mac and an iPhone; see the guide."
-    },
-    "hermes": {
-      "name": "Hermes sidecar",
-      "summary": "Optional second front door with its own heartbeat and domain allowlist.",
-      "setup": "optional",
-      "guide": "LIFEOS/DOCUMENTATION/Setup/Hermes.md",
-      "requires": [
-        "CONFIG/hermes-trusted-domains.json",
-        "CONFIG/heartbeat.json"
-      ],
-      "probe": "bun LIFEOS/HERMES/Mount.ts --check",
-      "external": "The Hermes agent itself is a separate install, not part of this release."
+      "external": "The iMessage line comes from Linq (linqapp.com), whose free Hobby plan gives a shared number for up to 20 contacts, and a small Worker on your own Cloudflare account; it needs a Mac and an iPhone. See the guide."
     },
     "people": {
       "name": "People",
@@ -435,6 +423,16 @@
       "guide": "skills/StoryExplanation/Setup.md",
       "requires": []
     },
+    "loop": {
+      "name": "The Loop",
+      "summary": "Compares current state to the TELOS ideal state at three speeds and gives each gap one move: act, a text through Vigil, an Upgrades proposal, or let be. Shadow mode records nudges and texts nothing.",
+      "setup": "optional",
+      "guide": "LIFEOS/DOCUMENTATION/Setup/Loop.md",
+      "requires": [
+        "LOOP/config.json"
+      ],
+      "probe": "bun LIFEOS/LOOP/Loop.ts hours"
+    },
     "vigil": {
       "name": "Vigil",
       "summary": "The always-on monitoring layer: one event log, a five-minute tick that routes events by severity to a text, the digest or the dashboard, and a heartbeat.",
@@ -449,13 +447,13 @@
       "name": "STATVS",
       "summary": "The one append-only record of what happened across LifeOS and its apps: a local engine that works with no files, and an optional cloud record on your own Cloudflare account.",
       "setup": "optional",
-      "guide": "LIFEOS/DOCUMENTATION/Setup/Statvs.md",
+      "guide": "LIFEOS/DOCUMENTATION/Setup/Replay.md",
       "requires": [
         "STATVS/worker.json",
         "STATVS/core-worker.json",
         "STATVS/provenance.json"
       ],
-      "probe": "bun LIFEOS/STATVS/Statvs.ts verify"
+      "probe": "bun LIFEOS/REPLAY/Replay.ts verify"
     }
   },
   "paths": [
@@ -511,6 +509,11 @@
     },
     {
       "path": "DIGITAL_ASSISTANT/_presets.yaml",
+      "system": "identity",
+      "disposition": "template"
+    },
+    {
+      "path": "DIGITAL_ASSISTANT/REFERENCE/VoiceEmotions.md",
       "system": "identity",
       "disposition": "template"
     },
@@ -678,7 +681,7 @@
       "disposition": "template"
     },
     {
-      "path": "CONFIG/OPERATIONAL_PREFERENCES.md",
+      "path": "CONFIG/PREFERENCES.md",
       "system": "config",
       "disposition": "template"
     },
@@ -1069,13 +1072,8 @@
       "disposition": "runtime-created"
     },
     {
-      "path": "CONFIG/hermes-trusted-domains.json",
-      "system": "hermes",
-      "disposition": "template"
-    },
-    {
       "path": "CONFIG/heartbeat.json",
-      "system": "hermes",
+      "system": "workflows",
       "disposition": "template"
     },
     {
@@ -1198,6 +1196,12 @@
       "path": "CONFIG/sats.json",
       "system": "finances",
       "disposition": "template"
+    },
+    {
+      "path": "CAMPAIGNS",
+      "system": "pulse",
+      "disposition": "private-only",
+      "note": "tab-freshness registers the campaigns tab only when the private campaigns module sits beside it"
     },
     {
       "path": "FINANCES/Tools",
@@ -1358,7 +1362,7 @@
       "disposition": "template"
     },
     {
-      "path": "CUSTOMIZATIONS/SKILLS/Art/PREFERENCES.md",
+      "path": "CUSTOMIZATIONS/SKILLS/Art/PREFERENCES.example.md",
       "system": "skills",
       "disposition": "template"
     },
@@ -1381,6 +1385,12 @@
       "path": "CUSTOMIZATIONS/SKILLS/Interceptor",
       "system": "skills",
       "disposition": "template"
+    },
+    {
+      "path": "DOCUMENTATION",
+      "system": "config",
+      "disposition": "template",
+      "note": "private cross-cutting docs the Constitution points readers to (ConstitutionNotes.md, SystemDocsIndex.md); the template is a starter README and two stubs"
     },
     {
       "path": "CUSTOMIZATIONS/SKILLS/_LOCALINTELLIGENCE",
@@ -1431,11 +1441,6 @@
       "note": "Pulse corpus panel reads a private skill's config and hides when absent"
     },
     {
-      "path": "CUSTOMIZATIONS/SKILLS/VideoEssay/Config.json",
-      "system": "skills",
-      "disposition": "private-only"
-    },
-    {
       "path": "CUSTOMIZATIONS/TALK/config.json",
       "system": "skills",
       "disposition": "template"
@@ -1470,12 +1475,6 @@
       "path": "CODEX",
       "system": "frontdoors",
       "disposition": "runtime-created"
-    },
-    {
-      "path": "CUSTOMIZATIONS/StatusLineCyberLane.sh",
-      "system": "statusline",
-      "disposition": "private-only",
-      "note": "maintainer lane extra; the status line skips it when absent"
     },
     {
       "path": "PRINCIPAL/Quotes.txt",
@@ -1586,7 +1585,7 @@
       "disposition": "runtime-created"
     },
     {
-      "path": "CUSTOMIZATIONS/SKILLS/SecurityUpdates/PREFERENCES.md",
+      "path": "CUSTOMIZATIONS/SKILLS/SecurityUpdates/PREFERENCES.example.md",
       "system": "securityupdates",
       "disposition": "template"
     },
@@ -1706,7 +1705,7 @@
       "disposition": "template"
     },
     {
-      "path": "CUSTOMIZATIONS/SKILLS/Restaurants/Preferences.md",
+      "path": "CUSTOMIZATIONS/SKILLS/Restaurants/Preferences.example.md",
       "system": "restaurants",
       "disposition": "template"
     },
@@ -1808,6 +1807,16 @@
       "disposition": "template"
     },
     {
+      "path": "LOOP/config.json",
+      "system": "loop",
+      "disposition": "template"
+    },
+    {
+      "path": "LOOP/lanes.json",
+      "system": "loop",
+      "disposition": "runtime-created"
+    },
+    {
       "path": "VIGIL/policy.json",
       "system": "vigil",
       "disposition": "template"
@@ -1864,7 +1873,7 @@
       "path": "STATVS/witness/checkpoints.jsonl",
       "system": "statvs",
       "disposition": "runtime-created",
-      "note": "appended by LIFEOS/STATVS/core/tools/witness.ts each time it verifies a checkpoint"
+      "note": "appended by LIFEOS/REPLAY/core/tools/witness.ts each time it verifies a checkpoint"
     },
     {
       "path": "STATVS/adapters",
@@ -1889,6 +1898,29 @@
       "system": "relay",
       "disposition": "template",
       "note": "the optional phone-line Worker URL; the user fills it in after deploying the Worker (Setup/Relay.md)"
+    },
+    {
+      "path": "HOUSE/ENERGY/EXPERIMENTS/lights-latest.json",
+      "system": "pulse",
+      "disposition": "runtime-created",
+      "note": "written by a lighting load test; Pulse reads it only when present"
+    },
+    {
+      "path": "Scout",
+      "system": "skills",
+      "disposition": "runtime-created",
+      "note": "Speaking skill's scout writes its event log here"
+    },
+    {
+      "path": "Scout/events.jsonl",
+      "system": "skills",
+      "disposition": "runtime-created"
+    },
+    {
+      "path": "HOOKS",
+      "system": "config",
+      "disposition": "runtime-created",
+      "note": "optional folder for your own hooks; Doctor checks it beside the system hooks when it exists"
     }
   ]
 }

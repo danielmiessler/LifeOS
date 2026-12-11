@@ -1,5 +1,5 @@
 /**
- * @version 1.5.9
+ * @version 1.0.5.10
  * tab-constants.ts - Tab title colors and states for Kitty.
  *
  * Algorithm run states (icon, label, color, tab background) are NOT defined
@@ -14,9 +14,7 @@ import { ASCENT, ASCENT_STATES, type AscentState } from '../../LIFEOS/TOOLS/asce
 // Each state carries its inactive-tab background AND text color. Dark backgrounds
 // use light gray text (#A0A0A0); light/bright backgrounds need dark text or the
 // gray washes out (the native-orange case — gray on #C2660A was ~1.5:1).
-// Since 2026-08-12 every LIVE stamp routes through setAscentTab, so painted
-// tabs only ever wear the six run-state colors from the ascent table (the principal:
-// "tab colors the same as the color of the task in the phase list"). The
+// Every live stamp uses setAscentTab and takes its run-state color from the same ascent table as the board. The
 // thinking/working/native/question/blocked entries below are RETIRED from all
 // hook paths — kept only so setTabState stays total over TabState for any
 // stale state file or out-of-tree caller; do not reintroduce them as stamps.

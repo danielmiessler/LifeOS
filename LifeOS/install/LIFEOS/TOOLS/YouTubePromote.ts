@@ -63,6 +63,19 @@ import { join } from "node:path";
 import { invariant } from "./Invariant.ts";
 import { getClaudeDir, lifeosPath } from "./Paths";
 
+/** The Studio Promote flow drives YouTube Studio in the principal's own browser profile; it is private and not shipped, so it loads only where it exists. */
+type StudioFlow = {
+  alreadyPromoted(videoId: string): string | null;
+  studioPromote(videoId: string, shape: { totalBudgetDollars: number; days: number; channelId: string }, opts: { dryRun?: boolean }): { videoId: string; promotionId: string; start: string; end: string; budget: number; dryRun: boolean; prior?: string; unverified?: string };
+};
+const STUDIO_FLOW = join(import.meta.dir, "lib", "StudioPromote.ts"); // private, not shipped: absent on a public install
+
+/** The Studio flow, or a loud refusal naming the fix when this install does not carry it. */
+async function loadStudioFlow(): Promise<StudioFlow> {
+  if (!existsSync(STUDIO_FLOW)) throw new Error(`autoPromote.path is "studio" but the Studio Promote flow is not installed (${STUDIO_FLOW}); set autoPromote.path to "api" in google-ads.json`);
+  return (await import(STUDIO_FLOW)) as StudioFlow;
+}
+
 const CLIENT_PATH = lifeosPath("USER", "CONFIG", "CREDENTIALS", "google", "client_secret.json");
 const ENV_PATH = join(getClaudeDir(), ".env");
 // Account ids are not secrets; they live in plain USER config, env wins when set.
@@ -485,6 +498,11 @@ export type AutoPromoteConfig = {
   description: string;
   /** autoPromote.attestNotEuPolitical: required before any EU country can be targeted. */
   attestNotEuPolitical: boolean;
+  /** "studio" drives YouTube Studio's own Promote flow (the promotion {{PRINCIPAL_NAME}} sees in Studio); "api" builds a Demand Gen campaign. */
+  path: "studio" | "api";
+  /** studio path: a TOTAL budget; Studio caps spend at it. */
+  totalBudgetDollars: number;
+  studioChannelId: string;
 };
 
 /** The standing shape for "every new video gets one". Anything outside it is a manual `promote`. */
@@ -494,6 +512,12 @@ export function readAutoConfig(raw: any): AutoPromoteConfig {
   invariant(typeof a.enabled === "boolean", "autoPromote.enabled must be boolean");
   invariant(Number(a.budgetDollars) > 0 && Number(a.budgetDollars) <= 50, "autoPromote.budgetDollars must be in (0, 50]");
   invariant(Number.isInteger(a.days) && a.days >= 1 && a.days <= 7, "autoPromote.days must be 1..7");
+  invariant(a.path === "studio" || a.path === "api", `autoPromote.path must be "studio" or "api", got ${JSON.stringify(a.path)}`);
+  const path: "studio" | "api" = a.path;
+  if (path === "studio") {
+    invariant(Number(a.totalBudgetDollars) > 0 && Number(a.totalBudgetDollars) <= 50, "autoPromote.totalBudgetDollars must be in (0, 50]");
+    invariant(typeof a.studioChannelId === "string" && /^UC[A-Za-z0-9_-]{22}$/.test(a.studioChannelId), "autoPromote.studioChannelId must be the UC… channel id");
+  }
   invariant(Array.isArray(a.countries) && a.countries.length > 0, "autoPromote.countries must be a non-empty list");
   invariant(typeof a.businessName === "string" && a.businessName.trim(), "autoPromote.businessName required");
   return {
@@ -504,6 +528,9 @@ export function readAutoConfig(raw: any): AutoPromoteConfig {
     businessName: a.businessName,
     description: typeof a.description === "string" && a.description.trim() ? a.description : "Watch the full video.",
     attestNotEuPolitical: a.attestNotEuPolitical === true,
+    path,
+    totalBudgetDollars: Number(a.totalBudgetDollars ?? 0),
+    studioChannelId: typeof a.studioChannelId === "string" ? a.studioChannelId : "",
   };
 }
 
@@ -692,6 +719,17 @@ async function main(): Promise<number> {
     const cfg = readAutoConfig(JSON.parse(readFileSync(CONFIG_PATH, "utf-8")));
     if (!cfg.enabled) {
       console.log("auto-promote is disabled in google-ads.json; nothing done.");
+      return 0;
+    }
+    if (cfg.path === "studio") {
+      // With the studio path configured, every video that goes public gets one Studio promotion.
+      const { alreadyPromoted, studioPromote } = await loadStudioFlow();
+      const prior = args["dry-run"] === true ? null : alreadyPromoted(videoId);
+      if (prior) { console.log(`already promoted: Studio promotion ${prior}; nothing done.`); return 0; }
+      const r = studioPromote(videoId, { totalBudgetDollars: cfg.totalBudgetDollars, days: cfg.days, channelId: cfg.studioChannelId }, { dryRun: args["dry-run"] === true });
+      if (r.prior) { console.log(`already promoted: Studio promotion ${r.prior}; nothing done.`); return 0; }
+      if (r.unverified) { console.log(`SUBMITTED ${videoId}: Studio promotion submitted (USD ${r.budget} total, ${r.start} → ${r.end}) but not read back: ${r.unverified}. It is in the ledger, so a retry does nothing; check Studio → Promotions.`); return 0; }
+      console.log(r.dryRun ? `DRY RUN ${videoId}: Studio promotion walked to the Promote button (USD ${r.budget} total, ${r.start} → ${r.end}), not submitted` : `PROMOTED ${videoId}: Studio promotion ${r.promotionId}, USD ${r.budget} total (Studio caps spend there), ${r.start} → ${r.end}, Studio default locations, pending Google review`);
       return 0;
     }
     // One promotion per video, ever. The campaign name carries the video id. The search below

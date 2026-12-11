@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.2
+ * @version 1.0.1.4
  * SkillDriftLint — Bitter-Lesson drift detector for skill & doctrine files.
  *
  * Ported from the reference implementation donated by @rpriven (public issue #1523,
@@ -8,7 +8,7 @@
  * 2026-07-18: fs-read-only, no network, no exec, never edits a file.
  *
  * ADVISORY ONLY. Hits may be legitimate keep-class lines (safety gates, verified
- * gotchas, tool contracts, output-format contracts — system prompt § Ideal-State
+ * gotchas, tool contracts, output-format contracts — constitution § Ideal-State
  * Prompting). The human judges; the linter only surfaces candidates.
  *
  * Usage:
@@ -120,7 +120,7 @@ if (dirIdx >= 0) targets = collectFiles([args[dirIdx + 1]]);
 else targets = collectFiles(args.filter((a, i) => !a.startsWith("--") && !consumed.has(i)));
 
 if (targets.length === 0) {
-  console.log("skill-linter: no .md targets. Usage: bun skill-linter.ts <file.md ...> | --dir <path> [--strict]");
+  console.log("skill-linter: no .md targets. Usage: bun SkillDriftLint.ts <file.md ...> | --dir <path> [--strict]");
   process.exit(0);
 }
 

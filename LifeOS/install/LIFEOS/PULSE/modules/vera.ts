@@ -10,26 +10,31 @@
  *
  * Routes:
  *   GET /api/vera → { generated, stale, age_minutes, axes, people }
+ *   Before the first export it answers 200 { configured: false, reason } with empty lists and stale: false.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 const MODULE_NAME = "vera";
-const SNAPSHOT = process.env.VERA_DATA_DIR
+/** Resolved at use, so a test or an install that moves its data directory points the module elsewhere by environment. */
+const snapshotPath = (): string => process.env.VERA_DATA_DIR
   ? join(process.env.VERA_DATA_DIR, "pulse-snapshot.json")
-  : join(homedir(), ".claude/LIFEOS/USER/VERA/pulse-snapshot.json");
+  : join(process.env.HOME || homedir(), ".claude/LIFEOS/USER/VERA/pulse-snapshot.json");
 
 /** Ledger changes are event-driven, not scheduled — stale after 7 days. */
 const STALE_MS = 7 * 24 * 3600_000;
 const CACHE_TTL_MS = 15_000;
 const state: { running: boolean; cache: { payload: unknown; expiresAt: number } | null } = { running: false, cache: null };
 
-function compose(): Record<string, unknown> {
-  if (!existsSync(SNAPSHOT)) {
-    return { generated: "", stale: true, age_minutes: -1, axes: { branches: [] }, people: [] };
+/** What the page says before any snapshot has been exported: a set-up state, not a stale export. */
+export const NO_SNAPSHOT_REASON = "No profiles exist yet. Add people with bun LIFEOS/VERA/Vera.ts, then export them with export-pulse and this page fills in.";
+
+export function compose(): Record<string, unknown> {
+  if (!existsSync(snapshotPath())) {
+    return { configured: false, reason: NO_SNAPSHOT_REASON, generated: "", stale: false, age_minutes: -1, axes: { branches: [] }, people: [] };
   }
-  const snap = JSON.parse(readFileSync(SNAPSHOT, "utf8")) as { generated: string };
+  const snap = JSON.parse(readFileSync(snapshotPath(), "utf8")) as { generated: string };
   const ageMs = Date.now() - Date.parse(snap.generated);
   return { ...snap, stale: ageMs > STALE_MS, age_minutes: Math.round(ageMs / 60_000) };
 }

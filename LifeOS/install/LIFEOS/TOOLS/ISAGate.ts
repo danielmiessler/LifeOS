@@ -1,18 +1,14 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.2
+ * @version 1.0.3.8
  */
 // ISAGate.ts — the deterministic ISA structural gate.
 //
-// The ISA doctrine promises granular, testable, anchored criteria and a document
-// that is a real test harness, not a work-log. Until now those promises were
-// enforced by a markdown checklist the model may or may not run on itself — so
-// they leaked (the 2026-07-23 audit found closed ISAs missing anchoring, with no
-// anti-criterion, and with unresolved fog at close). This tool makes the STRUCTURAL,
-// un-gameable subset mechanical.
+// The ISA doctrine calls for granular, testable criteria anchored to the goal.
+// This gate checks that the ISA can serve as a test harness by enforcing structural
+// requirements and surfacing omissions that need judgment.
 //
-// Two tiers, and the split is doctrinal (the Goodhart line the 2026-07-24 Forge
-// audit drew):
+// Two tiers separate structural requirements from signals that need judgment:
 //   HARD  — binary structural facts a throwaway entry cannot satisfy. Block close.
 //           (unresolved fog at complete · missing anchors_to when a goal is stated
 //            · non-`M/N` progress format)
@@ -24,25 +20,29 @@
 // violations block only at close because a mid-climb ISA legitimately has open
 // fog and unwired anchors.
 
-import { readFileSync, existsSync, readdirSync, realpathSync, openSync, readSync, closeSync, fstatSync, statSync } from "node:fs";
+import { constants as FS, readFileSync, existsSync, readdirSync, realpathSync, openSync, readSync, closeSync, fstatSync, statSync } from "node:fs";
 import { join, dirname, basename, isAbsolute, resolve } from "node:path";
 import { homedir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { invariant } from "./Invariant";
 import { getClaudeDir } from "./Paths";
+import { lifeosUserDir } from "./LifeosConfig";
+import { readJson } from "./TextStore";
 import { effectiveVerdict, isAssayReceipt, receiptDir, receiptProblem, type ProofReceipt } from "./lib/ProofReceipt";
 import { checkText as ladderCheck } from "./IsaLadder";
+import { isTaskIsa, restateConfirmed } from "./IsaAlign";
+import { phaseHasWorkStarted } from "./ascent";
 // The Test Strategy parser (anchors_to for H3, criterion/probe coverage for A2 and
 // H8) ships with the runtime: LIFEOS/TOOLS/lib/IsaTestStrategy.ts is the one
 // source of truth and Bunker's copy re-exports it, so H3 is a hard block on
 // every install (public issue #2037, @lowk3y).
 // public issue #2037, @lowk3y
-import { coverageOf, parseTestStrategyDiagnostic, type Probe } from "./lib/IsaTestStrategy";
-import { parseIsaClaims, parseIsaClaimsText, isaBody } from "./lib/IsaClaims";
+import { coverageOf, orphanRows, parseTestStrategyDiagnostic, type Probe } from "./lib/IsaTestStrategy";
+import { compoundReason, parseIsaClaims, parseIsaClaimsText, isaBody } from "./lib/IsaClaims";
 import { nextIscId, parseClaims as parseFrontierClaims, validateClaimIds, validateEdges } from "./IsaFrontier";
 import { parseAsks } from "./IsaAsks";
 import { invalidRowIsNoRow } from "./lib/IsaTemplate";
-// The event writer loads optionally (STATVS and Vigil are absent from public installs); VigilOptional owns that.
+// The event writer loads optionally (Replay and Vigil are absent from public installs); VigilOptional owns that.
 import { emitVigilEvent, type VigilEvent } from "./lib/VigilOptional";
 
 /** One event through the event writer; nothing when none is installed. A refusal is reported, never thrown. */
@@ -109,13 +109,6 @@ function section(text: string, heading: string): string | null {
   return next === -1 ? rest : rest.slice(0, next);
 }
 
-// Matches the checked checkbox line for one criterion id (`- [x] ISC-3:`,
-// bold-wrapped `- [x] **C1a**:` included).
-function checkedRe(id: string): RegExp {
-  const esc = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`^\\s*[-*]\\s+\\[[xX]\\]\\s+\\**${esc}\\**\\s*:`, "m");
-}
-
 // A criterion's description text, keyed by id (across Criteria + Features blocks).
 function claimDescriptions(text: string): { id: string; desc: string; anti: boolean }[] {
   const out: { id: string; desc: string; anti: boolean }[] = [];
@@ -127,7 +120,42 @@ function claimDescriptions(text: string): { id: string; desc: string; anti: bool
   return out;
 }
 
-// A8 (20260908-universal-eval-reeval ISC-12): the classes a `manual` criterion's
+// A12 · evidence that was not collapsed on close (public issue #2777,
+// @gjaworski86). The format says a closed criterion's `## Verification` (alias
+// `## Log`) entry is a one-line provenance stub; the proof lives in git. Read by
+// shape only: an entry is a top-level bullet or paragraph plus its continuation
+// lines, keyed on the criterion id it opens with (after a bullet, marks, bold or
+// a date). Returns the [x] ids whose entries span more than one line, and the
+// dated entries keyed on no criterion id (session narrative).
+export function uncollapsedEvidence(text: string): { ids: string[]; narrative: number } {
+  const { claims } = parseIsaClaimsText(text, { includeParents: true });
+  const allIds = new Set(claims.map(c => c.id));
+  const checked = new Set(claims.filter(c => c.checked).map(c => c.id));
+  const lines: Record<string, number> = {};
+  let narrative = 0;
+  for (const heading of ["Verification", "Log"]) {
+    const body = section(text, heading);
+    if (body === null) continue;
+    const entries: string[][] = [];
+    let cur: string[] | null = null;
+    for (const raw of body.split("\n")) {
+      if (!raw.trim()) { cur = null; continue; }
+      if (/^[-*]\s/.test(raw) || cur === null) { cur = [raw]; entries.push(cur); }
+      else cur.push(raw);
+    }
+    for (const e of entries) {
+      const head = e[0]!.replace(/^[-*]\s+/, "");
+      const dated = /^\d{4}-\d{2}-\d{2}\b/.test(head);
+      const lead = head.replace(/^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?\s*:?\s*/, "").replace(/^[^A-Za-z0-9]+/, "");
+      const id = /^([A-Za-z][A-Za-z0-9.-]*?)(?=[\s:—*)]|$)/.exec(lead)?.[1];
+      if (id && checked.has(id)) lines[id] = (lines[id] ?? 0) + e.length;
+      else if (dated && !(id && allIds.has(id))) narrative++;
+    }
+  }
+  return { ids: Object.keys(lines).filter((id) => lines[id]! > 1), narrative };
+}
+
+// A8 (ISC-12): the classes a `manual` criterion's
 // text can name that the compiler knows how to decompose into an assert. A
 // match is advice, never a block — the criterion may still be honestly manual —
 // but it says which assert type the criterion was asking for.
@@ -144,7 +172,6 @@ export function decomposableClassOf(desc: string): { cls: string; assert: string
 }
 
 const EVENT_MARKERS = /\b(remediated|this session|this consolidation|touched only|iter \d+|deployed (?:this|in) |shipped this)\b/i;
-const BUNDLE_MARKERS = /\b\w+ and \w+.*\b(and|with)\b|;\s*\w+.*;\s*\w+|\bincluding\b/i;
 
 // ── Extraction era (2026-08-17 redesign) ─────────────────────────────────────
 // New hard checks apply only to ISAs scaffolded on/after this date (or with no
@@ -153,11 +180,11 @@ const BUNDLE_MARKERS = /\b\w+ and \w+.*\b(and|with)\b|;\s*\w+.*;\s*\w+|\bincludi
 // never retroactively gated (same contract as the hook's edited-this-turn rule).
 const EXTRACTION_ADOPTION_MS = Date.parse("2026-08-17T00:00:00-07:00");
 
-// ── Assert era (2026-08-31, every-ISC-an-assert doctrine) ────────────────────
-// The extraction era is deliberately NOT reused: ISAs scaffolded between
-// 08-17 and 08-31 didn't know the assert-coverage rule. Same creation-time
-// signal contract as isExtractionEra; legacy ISAs are retrofitted by the M3
-// sweep but never retro-GATED.
+// ── Assert coverage ────────────────────────────────────────────────────────
+// Assert coverage has its own cutoff because some ISAs were created under the
+// extraction rules before assert coverage was required. Use the same creation
+// signals as isExtractionEra. Legacy ISAs can gain asserts through a sweep
+// without retroactive enforcement.
 const ASSERT_ADOPTION_MS = Date.parse("2026-08-31T00:00:00-07:00");
 // Ideal State ladder (ISAFormat v2.28.0). ISAs created before this were migrated
 // by sweep (IsaLadder.ts migrate) and are checked advisory-only, never retro-gated.
@@ -172,13 +199,50 @@ function creationEraMs(fm: Record<string, string>): number | null {
   return signals.length ? Math.min(...signals) : null;
 }
 
+/**
+ * When this ISA was made, for H12: the first readable of `started`, `created`, the slug's date. Unlike
+ * creationEraMs it never takes the oldest signal, so a new ISA that reuses an older goal lock or copies an
+ * older ISA's slug is still new. Trailing comments are ignored.
+ */
+function restateEraMs(fm: Record<string, string>): number | null {
+  const clean = (v: string | undefined) => (v ?? "").replace(/\s+#.*$/, "").trim();
+  const slugDate = (fm.slug ?? "").match(/^(\d{4})(\d{2})(\d{2})/)?.slice(1).join("-") ?? "";
+  for (const v of [clean(fm.started), clean(fm.created), slugDate]) {
+    const ms = Date.parse(v);
+    if (!Number.isNaN(ms)) return ms;
+  }
+  return null;
+}
+
+export function isRestateEra(fm: Record<string, string>): boolean {
+  const t = restateEraMs(fm);
+  if (t === null) return false;
+
+  // An installation can exempt ISAs that predate its adoption of H12.
+  // Without a cutoff, dated ISAs are eligible for the check.
+  try {
+    const config = readJson<{ restateAdoptionDate?: unknown } | null>(join(lifeosUserDir(), "CONFIG", "isa-gate.json"), null);
+    if (typeof config?.restateAdoptionDate !== "string") return true;
+    const cutoff = Date.parse(config.restateAdoptionDate);
+    return Number.isNaN(cutoff) || t >= cutoff;
+  } catch {
+    return true;
+  }
+}
+
+/** Work has started: a phase past the marking bracket (ascent.ts), or any criterion already counted done. */
+export function workStarted(fm: Record<string, string>, text: string): boolean {
+  const phase = isaPhase(fm).replace(/^["']|["']$/g, "");
+  return phaseHasWorkStarted(phase) || /^0*[1-9]\d*\//.test(fm.progress ?? "") || /^- \[x\] ISC-/m.test(text);
+}
+
 export function isLadderEra(fm: Record<string, string>): boolean {
   const t = creationEraMs(fm);
   return t !== null && t >= LADDER_ADOPTION_MS;
 }
 
 /**
- * Whether the invalid-row-means-no-row rule applies (20261010-evals-in-the-isa):
+ * Whether the invalid-row-means-no-row rule applies:
  * true when `isa_format` reads as template 2.29.0 or later, the legacy integer
  * `3` included (it reads as 2.29.0). False for older versions, an absent stamp,
  * or an unreadable one. The name is historical; the version logic lives in
@@ -243,8 +307,7 @@ export function parseManifest(path: string): ManifestStats | null {
   };
   // Column positions come from the table header when one names them (a
   // manifest authored as `# | Candidate | Provenance | Disposition` carries the
-  // same facts as the 6-column spec order; a project ISA once shipped that
-  // shape and the fixed-index read called every row malformed). Falls back
+  // same facts as the 6-column spec order). Falls back
   // to the spec order id|provenance|derivation|evidence|disposition|rationale.
   // A sectioned manifest (`## 1 — Literal (…)`, one table per provenance, no
   // provenance column) reads the provenance from the heading instead.
@@ -271,8 +334,8 @@ export function parseManifest(path: string): ManifestStats | null {
     if (cells.length < minCells) { stats.malformed.push(line.slice(0, 60)); continue; }
     const id = cells[idCol]!, disposition = cells[dispoCol]!;
     // In a sectioned manifest the heading IS the provenance class; a same-named
-    // column there is a per-row source note ("conversation 2026-08-20",
-    // "fetched (agents)"), never the class.
+    // column there is a per-row source note ("conversation 2031-04-10",
+    // "imported reference"), never the class.
     const PROV_CLASSES = new Set(["literal", "implication", "exemplar", "principal corpus", "category priors"]);
     const provenance = sectionProv && PROV_CLASSES.has(sectionProv)
       ? sectionProv
@@ -425,8 +488,7 @@ export function revisionLedgerPath(ledgerPath: string, revision: string | undefi
 }
 
 // ── Per-criterion revisions ──────────────────────────────────────────────────
-// A whole-ISA revision changes on any edit to any criterion or row, so one new
-// criterion reset every recorded pass in the ISA (a project ISA, 2026-10-10: every recorded pass dropped to zero).
+// A whole-ISA revision changes when any criterion or row changes, invalidating unrelated passes.
 // A criterion revision covers only what that criterion's result is about: its
 // own line (checkbox state ignored) and its own Test Strategy rows. It also
 // carries the ISA's identity (frontmatter slug, else the first H1), because
@@ -530,10 +592,9 @@ export function latestCriterionResults(criterionRevision: string | undefined, le
 }
 
 // Latest result per (criterion, probe) for one revision. Later lines win.
-// The revision file is authoritative when present (Bunker ISC-34): the main
-// ledger can grow fast enough that the 32 MB tail holds under a day of runs, and an
-// ISA not re-run since then would read zero results. The tail stays as the fallback for a
-// revision that has no file yet.
+// The revision file is authoritative when present (Bunker ISC-34). Older
+// results can fall outside the main ledger's bounded tail. Use the tail as a
+// fallback for revisions that have no file yet.
 const tailCache = new Map<string, { key: string; text: string }>();
 
 /** Verification evidence exists but cannot be read or trusted. The close gate turns this into a blocking cannot-verify. */
@@ -596,7 +657,7 @@ function latestRevisionRows(revision: string, ledgerPath: string, maxBytes: numb
   return out;
 }
 
-// ── Close reads Proof receipts too (20261010-evals-in-the-isa ISC-11) ────────
+// ── Close reads Proof receipts too (ISC-11) ────────
 // A Proof run against an ISA (`Proof.ts run --isa <ISA> --criteria ISC-n`)
 // writes an assay-receipt/1 whose ideal_state is { kind: "isa", path, criteria }.
 // Close counts such a receipt as a recorded result for each criterion it names,
@@ -672,6 +733,29 @@ function literalStrings(text: string): string[] {
 
 export interface ProofCriterionResult { result: "pass" | "fail"; artifact: string; ran_at: string; receipt: string }
 
+/** Hash exactly the recorded number of bytes from an opened regular file. */
+function proofArtifactSha(path: string, size: number): string | null {
+  if (!Number.isSafeInteger(size) || size < 0) return null;
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, FS.O_RDONLY | FS.O_NONBLOCK);
+    const before = fstatSync(fd);
+    if (!before.isFile() || before.size !== size) return null;
+    const hash = createHash("sha256");
+    const chunk = Buffer.alloc(Math.min(size, 64 * 1024));
+    for (let offset = 0; offset < size;) {
+      const bytes = readSync(fd, chunk, 0, Math.min(chunk.length, size - offset), offset);
+      if (bytes === 0) return null;
+      hash.update(chunk.subarray(0, bytes));
+      offset += bytes;
+    }
+    const after = fstatSync(fd);
+    return after.size === size && after.mtimeMs === before.mtimeMs && after.ctimeMs === before.ctimeMs
+      ? hash.digest("hex") : null;
+  } catch { return null; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
 /** Every fresh Proof receipt that names this ISA, as results per criterion id. Never throws; an unreadable store reads as no results. */
 export function proofResults(isaPath: string, opts: { receiptsDir?: string; strict?: boolean; criterionRevs?: ReadonlyMap<string, string> } = {}): Map<string, ProofCriterionResult[]> {
   const out = new Map<string, ProofCriterionResult[]>();
@@ -697,11 +781,10 @@ export function proofResults(isaPath: string, opts: { receiptsDir?: string; stri
   // process's cwd, so an unrelated word could name the ISA from one directory and not another.
   const namesAbsolute = (s: string) => isAbsolute(s) && isTarget(s);
   const shaCache = new Map<string, string | null>();
-  const currentSha = (p: string): string | null => {
-    if (!shaCache.has(p)) {
-      try { shaCache.set(p, createHash("sha256").update(readFileSync(p)).digest("hex")); } catch { shaCache.set(p, null); }
-    }
-    return shaCache.get(p)!;
+  const currentSha = (path: string, size: number): string | null => {
+    const key = JSON.stringify([path, size]);
+    if (!shaCache.has(key)) shaCache.set(key, proofArtifactSha(path, size));
+    return shaCache.get(key)!;
   };
   for (const name of names) {
     let text: string;
@@ -735,7 +818,7 @@ export function proofResults(isaPath: string, opts: { receiptsDir?: string; stri
     const v = effectiveVerdict(r);
     if (v !== "pass" && v !== "fail") continue;
     if (!ref.criteria?.length) continue;
-    if (currentSha(r.artifact) !== r.sha256) continue;
+    if (currentSha(r.artifact, r.size) !== r.sha256) continue;
     const bound = (ref as { criterion_revisions?: unknown }).criterion_revisions;
     const boundRevs = bound && typeof bound === "object" && !Array.isArray(bound) ? (bound as Record<string, unknown>) : {};
     for (const id of new Set(ref.criteria)) {
@@ -868,7 +951,7 @@ export function gateReport(isaPath: string): GateReport {
   const hasGoal = goal !== undefined && goal !== "null" && goal.replace(/^["']|["']$/g, "").length > 0;
   if (hasGoal) {
     const { probes, invalid = [] } = parseTestStrategyDiagnostic(isaPath);
-    // Invalid rows (ISC-4, 20261010-evals-in-the-isa) are not probes, but they are
+    // Invalid rows (ISC-4) are not probes, but they are
     // still rows an author wrote: H3 asks them for anchors_to exactly as before.
     const missing = [...probes, ...invalid].filter((p) => !p.anchors_to).map((p) => p.isc);
     if (missing.length) {
@@ -954,9 +1037,7 @@ export function gateReport(isaPath: string): GateReport {
             message: `"## Extraction" has an extraction.md manifest and a table that looks like the tally, but it cannot be read: ${problem} (columns provenance | candidates | isc | fog | oos | killed, any order) — regenerate the tally from the manifest.`,
           });
         }
-        // Advisory, not hard: some live ISAs carry a prose Extraction summary beside a
-        // manifest (2026-10-09 scan); making that hard would block their closes on a
-        // format the old gate never read. A table shape that is present stays hard-checked.
+        // Keep a prose summary advisory for compatibility. Validate any manifest table that is present.
         else if (newEra) {
           advisory.push({
             code: "extraction-tally-missing",
@@ -1012,7 +1093,7 @@ export function gateReport(isaPath: string): GateReport {
     });
   }
 
-  // ── HARD · assert era (2026-08-31, every-ISC-an-assert) ──────────────────
+  // ── HARD · assert coverage ──────────────────
 
   // H8 · assert coverage. Every criterion carries >=1 Test Strategy row at close.
   // A `manual` row satisfies H8 (the sanctioned RARE exception — visible in the
@@ -1020,40 +1101,39 @@ export function gateReport(isaPath: string): GateReport {
   // fake probe; a criterion with ZERO rows is the thing that blocks. anchors_to
   // credit is inherited from coverageOf (two-level ISAs probe containers
   // through leaves — a fresh lookup here would false-block the H3 shape).
-  // Deliberate reversal of the 2026-07-24 advisory-only call, principal
-  // directive 2026-08-31; the escape valve is what makes the flip safe.
   const cov = coverageOf(isaPath);
   const assertEra = isAssertEra(fm);
   // An invalid row (unknown type word over a non-command tool) is never
   // coverage. On an `isa_format: 3` ISA it does not satisfy H8 either; older ISAs
   // keep today's behaviour and get the named warning below, until the M4
-  // migration repairs them (20261010-evals-in-the-isa ISC-4, Decisions).
+  // migration repairs them (ISC-4, Decisions).
   const format3 = isFormat3(fm);
   const invalidOnly = cov.invalid ?? [];
   const h8Unprobed = format3 ? cov.unprobed.concat(invalidOnly.filter((id) => !cov.unprobed.includes(id))) : cov.unprobed;
+  // A row whose ISC cell names no criterion (a range, a bare number, a list) parses and covers nothing; say so where
+  // its criteria are reported rowless, or the author hunts for a row that is sitting in the table (public issue #2473).
+  const orphans = orphanRows(isaPath);
+  const orphanNote = orphans.length ? ` ${orphans.length} row(s) name no criterion in their ISC cell (${orphans.slice(0, 5).map((o) => `"${o}"`).join(", ")}${orphans.length > 5 ? ", …" : ""}): write one exact criterion id per row, e.g. ISC-1.` : "";
   if (assertEra && atClose && h8Unprobed.length) {
     hard.push({
       code: "assert-coverage",
       tier: "hard",
-      message: `${h8Unprobed.length} criteria have NO Test Strategy row at close: ${h8Unprobed.slice(0, 10).join(", ")}${h8Unprobed.length > 10 ? ", …" : ""} — every ISC needs an assert (deterministic or eval), or a \`manual\` exception row stating why no assert exists.${format3 && invalidOnly.length ? ` (${invalidOnly.length} of them have only an invalid row, which counts as none under isa_format: 3.)` : ""}`,
+      message: `${h8Unprobed.length} criteria have NO Test Strategy row at close: ${h8Unprobed.slice(0, 10).join(", ")}${h8Unprobed.length > 10 ? ", …" : ""} — every ISC needs an assert (deterministic or eval), or a \`manual\` exception row stating why no assert exists.${format3 && invalidOnly.length ? ` (${invalidOnly.length} of them have only an invalid row, which counts as none under isa_format: 3.)` : ""}${orphanNote}`,
     });
   }
 
-  // H8b · no checkbox without a row, at every phase (2026-09-30). H8 only
-  // looked at close, so an assert-era ISA could check criteria off for days on
-  // prose probes with zero rows while the 0/N `claims-uncovered` advisory was
-  // ignored (one ISA got half its criteria checked with no Test Strategy). A
+  // H8b · require a Test Strategy row for checked criteria at every phase. A
   // checked criterion with no row at all is closed without its assert
-  // (Algorithm criterion 8), so it blocks wherever it appears; unchecked
+  // (the evidence rule, Constitution § The Climb), so it blocks wherever it appears; unchecked
   // criteria still get their rows by close under H8. `manual` stays the escape.
   const checkedWithoutRow = assertEra && !atClose
-    ? h8Unprobed.filter((id) => checkedRe(id).test(text))
+    ? recognized.claims.filter(c => c.checked && h8Unprobed.includes(c.id)).map(c => c.id)
     : [];
   if (checkedWithoutRow.length) {
     hard.push({
       code: "checked-without-row",
       tier: "hard",
-      message: `${checkedWithoutRow.length} checked criteria have NO Test Strategy row: ${checkedWithoutRow.slice(0, 10).join(", ")}${checkedWithoutRow.length > 10 ? ", …" : ""} — add the assert row (or a \`manual\` row saying why none exists), or uncheck the box.`,
+      message: `${checkedWithoutRow.length} checked criteria have NO Test Strategy row: ${checkedWithoutRow.slice(0, 10).join(", ")}${checkedWithoutRow.length > 10 ? ", …" : ""} — add the assert row (or a \`manual\` row saying why none exists), or uncheck the box.${orphanNote}`,
     });
   }
 
@@ -1074,19 +1154,38 @@ export function gateReport(isaPath: string): GateReport {
     });
   }
 
+  // H12 · direction confirmed before a new project or system climbs (Constitution § The One Loop).
+  // A dated project or system ISA that has started work needs a confirmed restate or a logged skip.
+  // An installation-specific cutoff can exempt older ISAs.
+  const restateOwed = workStarted(fm, text) && !isTaskIsa(isaPath) && isRestateEra(fm) && !restateConfirmed(text);
+  if (restateOwed) {
+    hard.push({
+      code: "restate-owed",
+      tier: "hard",
+      message: `This project or system ISA has started work (phase "${phase}", progress ${fm.progress ?? "?"}) but the principal has not confirmed its direction. Run Skill("ISA","restate <isa>") so they see L3 and L2 and answer, or log their proceed as a dated row containing "restate skipped" in ## Decisions. Until then keep it in the marking bracket (marking, scoping) with nothing ticked.`,
+    });
+  }
+
   // H11 · close reads what actually ran (Assay-everywhere ISC-15). Only at a close.
   // A criterion whose latest recorded result for the current revision is a fail
   // blocks; so does a defer count over the cap. A criterion with no recorded
   // result stays open with its reason and is reported, never blocked on (an
   // unavailable verifier means DEFER, LIFEOS/RULES/Verification.md). The gate
   // reads the run ledger only; no judge runs here.
+  const configRoot = getClaudeDir();
+  const bunkerPath = join(process.env.BUNKER_DIR || join(configRoot, "LIFEOS", "PULSE", "Bunker"), "bin", "bunker.ts");
+  const hasBunker = atClose && existsSync(bunkerPath);
+  const quote = (arg: string) => "'" + arg.replaceAll("'", "'\\''") + "'";
+  const evidenceCommand = hasBunker
+    ? `bun ${quote(bunkerPath)} test --isa ${quote(resolve(isaPath))}`
+    : `bun ${quote(join(configRoot, "skills", "Assay", "Tools", "Proof.ts"))} run --artifact '<artifact>' --checks '<proof.json>' --isa ${quote(resolve(isaPath))} --criteria '<criterion-id>' --destination isa-close`;
   if (atClose) {
     try {
       const cs = closeStatus(isaPath);
       if (cs.failed > 0 && assertEra) {
         hard.push({
           code: "close-row-failed", tier: "hard",
-          message: `${cs.failed} of ${cs.total} criteria have a latest recorded fail for this revision: ${cs.criteria.filter((c) => c.state === "fail").slice(0, 6).map((c) => `${c.id} (${c.reason})`).join("; ")}. Fix it and re-run \`bunker test\`; a fail is never closed by a checkbox.`,
+          message: `${cs.failed} of ${cs.total} criteria have a latest recorded fail for this revision: ${cs.criteria.filter((c) => c.state === "fail").slice(0, 6).map((c) => `${c.id} (${c.reason})`).join("; ")}. Fix the failures and refresh the evidence with \`${evidenceCommand}\`. A fail is never closed by a checkbox.`,
         });
       }
       if (cs.deferred > cs.cap) {
@@ -1096,13 +1195,13 @@ export function gateReport(isaPath: string): GateReport {
         });
       }
       if (cs.deferred > 0) advisory.push({ code: "deferred", tier: "advisory", message: `${cs.deferred} of ${cs.total} criteria deferred (cap ${cs.cap}): ${cs.criteria.filter((c) => c.state === "deferred").slice(0, 8).map((c) => c.id).join(", ")}.` });
-      if (cs.open > 0) advisory.push({ code: "close-unrecorded", tier: "advisory", message: `${cs.passed} of ${cs.total} criteria have a recorded pass for this revision; ${cs.open} stay open (no recorded result, shadow-only, or deferral without a reason). Run \`bunker test\` on this ISA to record them.` });
+      if (cs.open > 0) advisory.push({ code: "close-unrecorded", tier: "advisory", message: `${cs.passed} of ${cs.total} criteria have a recorded pass for this revision; ${cs.open} stay open (no recorded result, shadow-only, or deferral without a reason). Record verification evidence with \`${evidenceCommand}\`.` });
     } catch (e) {
       // Fail closed. A close that cannot read what ran cannot say that nothing failed,
       // so the failure and defer-cap checks it would have made are replaced by one blocking finding.
       hard.push({
         code: "close-unverifiable", tier: "hard",
-        message: `Close cannot verify recorded results, so it cannot say none failed: ${(e as Error)?.message ?? String(e)}. Repair the run ledger or receipt store (or the ISA that failed to parse) and re-run \`bunker test\`; an unreadable store is never read as a clean one.`,
+        message: `Close cannot verify recorded results, so it cannot say none failed: ${(e as Error)?.message ?? String(e)}. Repair the run ledger or receipt store (or the ISA that failed to parse), then refresh the evidence with \`${evidenceCommand}\`.`,
       });
     }
   }
@@ -1111,7 +1210,7 @@ export function gateReport(isaPath: string): GateReport {
 
   const claims = claimDescriptions(text);
 
-  // A9 · invalid rows (20261010-evals-in-the-isa ISC-4). A type word that is not
+  // A9 · invalid rows (ISC-4). A type word that is not
   // a probe type over a tool cell that is not a command used to read as
   // `manual`. It is now invalid: never run, never coverage. Named at every phase
   // so the author fixes it while the table is open; it turns blocking for every
@@ -1127,7 +1226,7 @@ export function gateReport(isaPath: string): GateReport {
     });
   }
 
-  // A10 · label debt at close (20261010-evals-in-the-isa ISC-5). Every `manual`
+  // A10 · label debt at close (ISC-5). Every `manual`
   // row, and every eval-ref row with a manual stage, closes on a person's word
   // with no label a cheaper check could earn from. Counted so the debt stays
   // visible; never a block.
@@ -1138,7 +1237,9 @@ export function gateReport(isaPath: string): GateReport {
       advisory.push({
         code: "label-debt",
         tier: "advisory",
-        message: `label debt: ${debt.length} manual row(s) across ${ids.length} criteria: ${ids.slice(0, 12).join(", ")}${ids.length > 12 ? ", …" : ""}. Each closes on attestation alone; record verdicts (\`bunker attest\`) so a glance or code check can earn the row.`,
+        message: `label debt: ${debt.length} manual row(s) across ${ids.length} criteria: ${ids.slice(0, 12).join(", ")}${ids.length > 12 ? ", …" : ""}. ${hasBunker
+          ? `Record human verdicts with \`bun ${quote(bunkerPath)} attest ${quote(resolve(isaPath))} '<criterion-id>' '<pass|fail>' --note '<reason>'\`.`
+          : `Where a manual verdict can become an executable check, record the result with \`${evidenceCommand}\`.`}`,
       });
     }
   }
@@ -1154,7 +1255,7 @@ export function gateReport(isaPath: string): GateReport {
     });
   }
 
-  // A8 · manual-decomposable (ISC-12, 20260908-universal-eval-reeval). A criterion
+  // A8 · manual-decomposable (ISC-12). A criterion
   // whose ONLY rows are `manual` but whose text names a class the compiler can
   // decompose (a URL, a file, a count, an exit code, a string) wanted an assert;
   // say which, never block — the exception class stays honest, not cheap.
@@ -1216,8 +1317,9 @@ export function gateReport(isaPath: string): GateReport {
     });
   }
 
-  // A3 · bundled criteria (Splitting Test — likely 2+ assertions in one criterion).
-  const bundled = claims.filter((c) => !c.anti && BUNDLE_MARKERS.test(c.desc)).map((c) => c.id);
+  // A3 · bundled criteria (Splitting Test — 2+ assertions in one criterion). The detector is the
+  // shared compoundReason (lib/IsaClaims.ts), which `IsaCheck.ts bar` also uses.
+  const bundled = claims.filter((c) => !c.anti && compoundReason(c.desc) !== null).map((c) => c.id);
   if (bundled.length) {
     advisory.push({
       code: "bundled-claim",
@@ -1253,6 +1355,22 @@ export function gateReport(isaPath: string): GateReport {
     }
   } catch { /* IsaFrontier unavailable — edges simply aren't checked here */ }
 
+  // A12 · evidence not collapsed on close (public issue #2777, @gjaworski86).
+  // Advisory forever: a long provenance section is a nudge, never a block.
+  if (atClose) {
+    const ev = uncollapsedEvidence(text);
+    if (ev.ids.length || ev.narrative) {
+      const parts: string[] = [];
+      if (ev.ids.length) parts.push(`${ev.ids.length} closed criteria keep more than a one-line Verification/Log entry: ${ev.ids.slice(0, 8).join(", ")}${ev.ids.length > 8 ? ", …" : ""}`);
+      if (ev.narrative) parts.push(`${ev.narrative} dated Verification/Log entr${ev.narrative === 1 ? "y is" : "ies are"} keyed on no criterion id`);
+      advisory.push({
+        code: "evidence-uncollapsed",
+        tier: "advisory",
+        message: `${parts.join("; ")}. On close each entry shrinks to a one-line provenance stub (commit, test name or probe ref); the proof lives in git, and narrative belongs in ## Decisions or ## Learning.`,
+      });
+    }
+  }
+
   // A11 · open asks (advisory forever — never a hard input). An ask is a doubt about the ideal
   // state that only the principal can settle. It is recorded cheaply and never stalls the work, so
   // an open one at close is a nudge to answer it, not a block. `default-unratified` and `answered`
@@ -1270,7 +1388,7 @@ export function gateReport(isaPath: string): GateReport {
 
   // A milestone close (milestone_progress M==N) is a close: hard violations
   // block it exactly as they block phase: complete (2026-08-17 redesign).
-  return { isaPath, phase, hard, advisory, blocks: zeroClaims || duplicateIdErrors.length > 0 || checkedWithoutRow.length > 0 || (hard.length > 0 && atClose) };
+  return { isaPath, phase, hard, advisory, blocks: zeroClaims || duplicateIdErrors.length > 0 || checkedWithoutRow.length > 0 || restateOwed || (hard.length > 0 && atClose) };
 }
 
 export async function sweepGate(dir: string): Promise<{ total: number; hardBlocked: number; files: { path: string; hard: string[]; advisory: string[] }[] }> {

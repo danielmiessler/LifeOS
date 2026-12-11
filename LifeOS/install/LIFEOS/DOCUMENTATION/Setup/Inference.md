@@ -1,5 +1,5 @@
 ---
-version: 1.0.2
+version: 1.0.0.3
 ---
 
 # Inference and routing
@@ -18,11 +18,11 @@ All files live in `LIFEOS/USER/CONFIG/`.
 
 | File | What it controls |
 |---|---|
-| `inference-vendor.json` | `default`: the vendor unattended calls use (`anthropic`, `openai` or `anthropic-api`). `byLevel`: an optional vendor per effort level (`low`, `medium`, `high`, `max`) that beats `default` for that level, for example `"high": "openai"`. `fallback`: the vendor tried when the chosen vendor fails. Delete `fallback` if you only have one vendor. |
+| `inference-vendor.json` | `default`: the vendor unattended calls use (`anthropic`, `openai`, `anthropic-api` or `google`). `byLevel`: an optional vendor per effort level (`low`, `medium`, `high`, `max`) that beats `default` for that level, for example `"high": "openai"`. `fallback`: the vendor tried when the chosen vendor fails. Delete `fallback` if you only have one vendor. |
 | `vision-judge.json` | Which vendor judges images, per eval suite. `{"version": 1, "suites": {}}` keeps the default (Google). To route one suite to OpenAI, add `"<suite-name>": {"provider": "openai", "level": "medium", "fallback": "google"}`. |
 | `coach-review.json` | The daily coaching review that turns your corrections of the assistant into upgrade suggestions. Fields: `lookback_hours`, `rating_threshold` (ratings at or below this count as corrections), `min_confidence`, `max_new_per_day`. The shipped values are the defaults. |
 
-The vendors mean: `anthropic` is the `claude` command on your subscription. `openai` is the `codex` command on your ChatGPT subscription; it never uses an API key. `anthropic-api` is the Anthropic API, paid per token, and covers `low` and `medium` only; it never falls back to the subscription. For one command you can override the file with `--vendor`, and for a whole shell with the `LIFEOS_INFERENCE_VENDOR` environment variable.
+The vendors mean: `anthropic` is the `claude` command on your subscription. `openai` is the `codex` command on your ChatGPT subscription; it never uses an API key. `anthropic-api` is the Anthropic API, paid per token, and covers `low` and `medium` only; it never falls back to the subscription. `google` is the Gemini API on `GOOGLE_API_KEY`, paid per token: `high` and `max` run Google's strongest model in the registry, `low` and `medium` its standard one, and it never falls back to another vendor. For one command you can override the file with `--vendor`, and for a whole shell with the `LIFEOS_INFERENCE_VENDOR` environment variable.
 
 ## Accounts and secrets
 
@@ -44,7 +44,7 @@ bun LIFEOS/TOOLS/Secrets.ts has ANTHROPIC_API_KEY_LIFEOS   # prints "ANTHROPIC_A
 ```bash
 bun LIFEOS/ROUTER/Router.ts status    # exit 0 and "router: N agents, N lanes" when every agent has a lane
 bun LIFEOS/ROUTER/Router.ts lanes     # every agent with its vendor, model and effort
-bun LIFEOS/ROUTER/Router.ts rules     # the routing rules the dispatcher follows
+bun LIFEOS/ROUTER/Router.ts models    # every model in use, its upgrade path and the files that use it
 ```
 
 `status` exits 1 and names the agent when one has no lane or points at a model that does not exist. To prove a vendor end to end, make one small live call; this uses your subscription or key:

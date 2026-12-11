@@ -1,10 +1,38 @@
 /**
- * @version 1.2.2
+ * @version 1.0.2.4
  * Shared Learning Utilities
  *
  * Categorization logic for learnings across the hook system.
- * Used by: RatingCapture, WorkCompletionLearning
+ * Used by: SatisfactionCapture, WorkCompletionLearning, LIFEOS/TOOLS/SessionHarvester (public issue #2725, @drpaulobernardy)
  */
+
+import { createHash } from 'node:crypto';
+import { getPSTDate } from './time';
+
+/**
+ * Stable filename for a work-completion learning (public PR #2368, @0ut5ider).
+ *
+ * The name is keyed on the session's START instant and identity, never the end-of-session
+ * clock: a resumed session that ends again maps to the same file instead of being written
+ * twice, and two same-title sessions ending in the same minute no longer collide.
+ *
+ * Shape: <principal-tz start date>_<first 16 hex of sha256(session_id \0 slug)>_work_<slug, 30 chars>.md
+ *
+ * @param meta   - carries session_id
+ * @param slug   - the work-directory slug (or title) naming the run
+ * @param origin - the session's start instant (created_at, else "now")
+ */
+export function learningFilename(meta: { session_id?: string }, slug: string, origin: Date): string {
+  const hash = createHash('sha256')
+    .update(`${meta.session_id ?? ''}\0${slug}`)
+    .digest('hex')
+    .slice(0, 16);
+  const slugPart = slug
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .slice(0, 30);
+  return `${getPSTDate(origin)}_${hash}_work_${slugPart}.md`;
+}
 
 /**
  * Categorize learning as SYSTEM (tooling/infrastructure) or ALGORITHM (task execution)

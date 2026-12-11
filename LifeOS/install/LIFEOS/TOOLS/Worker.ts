@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.4.3
+ * @version 1.0.8.1
  * Worker.ts — hand one task to a codex worker in ONE call, with no Claude wrapper in between.
  *
  * The router must pass work through to completion: the Sol agent is a Claude wrapper whose only
@@ -11,10 +11,21 @@
  * the same brief sections, the same helper, the same lane registry, and nothing to wander.
  *
  * Usage (run it as a background Bash call so a long codex run is never killed by the 10-minute foreground cap):
- *   bun ~/.claude/LIFEOS/TOOLS/Worker.ts <sol|astra> --slug <run-slug> --cwd <absolute task dir> [--mode build|audit] [--effort medium|high|xhigh] [--timeout-ms N] [--parent-run run_<uuid>] <<'TASK'
+ *   bun ~/.claude/LIFEOS/TOOLS/Worker.ts <sol|astra|neon|carbon|argon> --slug <run-slug> --cwd <absolute task dir> [--mode build|audit|ask] [--effort low|medium|high|xhigh] [--timeout-ms N] [--parent-run run_<uuid>] [--net local] [--host <fleet machine>|auto] <<'TASK'
+ *
+ * `--host` (2026-11-21, Fleet ISA F11) runs a codex lane on a fleet machine: `auto` picks the least loaded one that has
+ * codex signed in and can sandbox it. Only the task folder travels (no credential files, no .git), the run's files and its
+ * Replay row stay here with the machine named, and the Google lanes refuse it.
+ *
+ * `--net local` (Agents ISA ISC-154) lets a codex lane's run start a server on this machine's loopback and
+ * reach it, so a build can run the app and the tests it wrote; every address off the machine stays refused. Off unless
+ * asked for: on macOS loopback is the whole machine's, so the run also reaches other local services. A run that needs
+ * `ps`, or loopback of its own, goes to a Linux Fleet machine with `--host`.
  *
  * `--mode audit` (2026-10-12, when the OpenAI-eye lane moved to Sol) runs the child read-only and sends an open
  * question as the brief: exhaustive sweeps, security reads and second opinions. Build is the default.
+ * `--mode ask` runs the child read-only and sends the question alone, with no worker brief
+ * around it, so what comes back is the model's own answer and never a worker's deliverable.
  *   [the task: objective, paths, verification commands]
  *   TASK
  *
@@ -22,34 +33,37 @@
  * child runs in this process's working directory, and the helper refuses that when it is the LifeOS install.
  *
  * Output: the helper's one JSON line (verdict, final_message, model, co_authored_by). The final
- * message also sits in MEMORY/WORK/<slug>/<name>-final.txt. The delegation meter counts this call
- * as a dispatch (Router ISA R31).
+ * message also sits in MEMORY/WORK/<slug>/<name>-final.txt.
  *
  * Waiting (1.2.0, 2026-10-04): a background run re-invokes a main session when it finishes, but an agent
  * inside a Workflow is never re-invoked: the harness takes its answer as soon as it stops calling tools, so
  * the Sol wrappers in one project's lane wave handed back nothing and left their codex children orphaned.
  * The wait is a foreground call that fits under the 10-minute cap and is repeated until the run is over:
- *   bun ~/.claude/LIFEOS/TOOLS/Worker.ts wait <sol|astra> --slug <run-slug> [--max-seconds 540]
+ *   bun ~/.claude/LIFEOS/TOOLS/Worker.ts wait <worker> --slug <run-slug> [--max-seconds 150]
  * It blocks until the run's result file appears (CodexProgress.ts writes it last, and removes the previous
  * run's at start) or max-seconds pass, then prints one JSON line:
  *   {state: "done"|"running"|"error"|"timeout", verdict?, final_message?, co_authored_by?, reason?, …}
  * Exit 0 done, 3 still running (call it again), 1 error or codex timeout, 2 bad arguments. It reads files
  * and process ids only: it never starts, signals or deletes anything.
+ *
+ * Hand-back check (public issue #2747, @IvanLeontev-stack): the caller pipes a wrapper's hand-back to
+ *   bun ~/.claude/LIFEOS/TOOLS/Worker.ts check-handback <worker> --slug <run-slug>
+ * which compares its last JSON line with the run's result file and prints {ok, reason}. Exit 0 match, 1 not, 2 bad arguments.
  */
 
 import main, { runFiles, slugDirFor } from "./CodexProgress";
+import geminiMain from "./GeminiProgress";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { attribution } from "../../hooks/lib/run-attribution";
-import { checkBrief } from "./BriefGate";
 
 /**
  * Luna and Terra were retired 2026-10-07 (HAI-4): the low and medium rungs are the in-session Haiku agent at its routed effort,
  * not codex workers. Asking this tool for one gets a pointer to the replacement, not "unknown worker".
  */
 export const RETIRED_WORKERS: Record<string, string> = {
-  luna: "the Haiku agent at medium effort (Agent subagent_type=Haiku, effort=medium)",
-  terra: "the Haiku agent (Agent subagent_type=Haiku)",
+  luna: "Haiku at high effort (Agent subagent_type=general-purpose, model=haiku, effort=high)",
+  terra: "Haiku (Agent subagent_type=general-purpose, model=haiku, effort=high)",
 };
 
 /** Resolves the worker argument, or throws: a retired name names its Haiku replacement, any other lists the valid workers. */
@@ -61,22 +75,33 @@ function workerFor(key: unknown, prefix = ""): (typeof WORKERS)[string] {
   throw new Error(`${prefix}first argument must be one of: ${Object.keys(WORKERS).join(", ")}`);
 }
 
-/** Worker name → CROSS_VENDOR lane, sandbox and default timeout. Astra is build mode here. */
-export const WORKERS: Record<string, { name: string; lane: string; timeoutMs: number }> = {
-  sol: { name: "Sol", lane: "sol", timeoutMs: 1_800_000 },
-  astra: { name: "Astra", lane: "astra", timeoutMs: 1_800_000 },
+/**
+ * Worker name → CROSS_VENDOR lane, the harness that runs it, its default effort and timeout. Astra is build mode here.
+ * The Google lanes run the Gemini CLI through GeminiProgress.ts,
+ * which writes the same result files, so wait and check-handback read them unchanged. Every lane defaults to high.
+ * Neon at high can spend its whole output budget
+ * thinking on a long problem, and the run then says so (PREFERENCES § Routing).
+ */
+export type Runner = "codex" | "gemini" | "claude";
+export const WORKERS: Record<string, { name: string; lane: string; runner: Runner; effort: Effort; timeoutMs: number }> = {
+  sol: { name: "Sol", lane: "sol", runner: "codex", effort: "high", timeoutMs: 1_800_000 },
+  astra: { name: "Astra", lane: "astra", runner: "codex", effort: "high", timeoutMs: 1_800_000 },
+  neon: { name: "Neon", lane: "neon", runner: "gemini", effort: "high", timeoutMs: 1_800_000 },
+  carbon: { name: "Carbon", lane: "carbon", runner: "gemini", effort: "high", timeoutMs: 1_800_000 },
+  argon: { name: "Argon", lane: "argon", runner: "gemini", effort: "high", timeoutMs: 1_800_000 },
+  // Fleet ISA F16 (ISC-128): Claude Code on a fleet machine, under that machine's own token, inside the OS sandbox. --host only.
+  opus: { name: "Opus", lane: "opus", runner: "claude", effort: "high", timeoutMs: 1_800_000 },
+  sonnet: { name: "Sonnet", lane: "sonnet", runner: "claude", effort: "high", timeoutMs: 1_800_000 },
 };
 
-/**
- * The brief a leg below Astra arrives with has to carry the deciding the caller already did. That gate
- * is `BriefGate.ts`, not this file: the agent wrappers call the helper directly, so a check that lived only
- * here was routed around (cross-vendor audit, 2026-09-20). Re-exported for the callers that had it here.
- */
-export { BRIEF_GAP_HELP, briefGaps, checkBrief } from "./BriefGate";
-
-/** The brief every worker gets — the SHARED:WORKER-CONTRACT sections, as code. Pure. */
+/** The brief a build or audit worker gets — the SHARED:WORKER-CONTRACT sections, as code. In ask mode the question goes alone. Pure. */
 export function buildBrief(task: string, worker = "sol", mode: Mode = "build"): string {
-  const executor = mode !== "audit" && worker.toLowerCase() !== "astra";
+  if (mode === "ask") return `${task.trim()}\n`;
+  // Every audit, on any lab's lane, is a review: verdict first, claims tied to evidence, no builder lines (Agents ISA F15;
+  // the codex lanes since 2026-12-09, Harness model usage ISA ISC-13, after Sol audits came back with a "files changed" report).
+  if (mode === "audit") return reviewBrief(task);
+  if (WORKERS[worker.toLowerCase()]?.runner === "gemini") return googleBuildBrief(task);
+  const executor = worker.toLowerCase() !== "astra"; // an audit never reaches here: it took the review brief above
   return [
     "# Worker task",
     "",
@@ -114,9 +139,74 @@ export function buildBrief(task: string, worker = "sol", mode: Mode = "build"): 
   ].join("\n");
 }
 
-/** The reasoning efforts a codex worker accepts: the routed range, high by default (Algorithm § Routing). */
-export { EFFORTS, type Effort } from "../../hooks/lib/lane-rules";
-import { DEFAULT_EFFORT, EFFORTS, type Effort } from "../../hooks/lib/lane-rules";
+/** The constraints every Google build carries, word for word the codex worker's. Pure. */
+const BUILD_CONSTRAINTS = [
+  "## Constraints",
+  "- TypeScript over anything else; bun/bunx, never npm/npx.",
+  "- Edit only inside the current directory. Do not stage, commit, push, deploy, or touch .env, secrets, or credentials.",
+  "- No placeholder content, no TODO/FIXME left behind, no dead code.",
+  "- No hardcoded home paths; use relative paths or environment variables.",
+  "- Bulk data (logs, exports, corpora, large query results) is filtered and reduced in code; only the reduced result enters the model context.",
+];
+
+/**
+ * A read-only review by another lab's model: independent judgment wanted, premise first, unasked findings welcome, and
+ * what counts as finished stated, as both vendors' prompting guides ask (Agents ISA ISC-138; Harness model usage ISA
+ * ISC-13 for the codex lanes). Pure.
+ */
+export function reviewBrief(task: string): string {
+  return [
+    "# Review",
+    "",
+    "This is a read-only review by a model that did not do the work below. Your independent judgment is what is wanted: an objection to the task's framing, a problem it did not ask about, or a better question than the one it asks is as welcome as an answer to it.",
+    "",
+    "## Boundaries",
+    "- Change nothing: no file edits, no git writes, no installs. Do not open .env files, credential stores or secrets.",
+    "- Bulk data (logs, exports, large query results) is filtered and reduced in code; only the reduced result enters your context.",
+    "",
+    "## Done",
+    "- The report opens with a verdict (pass, concerns or fail) and your main conclusion. Where you think the task's premise or approach is wrong, that comes first, with the evidence and what you would do instead.",
+    "- The task's question is answered from the files themselves, each claim tied to a path and line, or to a command and what it printed.",
+    "- Finished means every question the task asks has an answer resting on that evidence; where the task names something to cover in full, every instance of it is covered.",
+    "- Anything you found that the task did not ask about is reported too, ranked with the rest by how much it matters.",
+    "- A claim you could not check is marked unchecked, with what would check it. A command that would not run is named once, with its error.",
+    "- The report ends with what you checked and what you did not.",
+    "",
+    "---",
+    "",
+    task.trim(),
+    "",
+  ].join("\n");
+}
+
+/** The review brief's name from before it served every lab's lane; kept for its callers and tests. */
+export const googleReviewBrief = reviewBrief;
+
+/** A Google build: outcome and boundaries fixed, the approach open, disagreement and unasked findings reported (Agents ISA ISC-139). Pure. */
+export function googleBuildBrief(task: string): string {
+  return [
+    "# Worker task",
+    "",
+    "## How to read this",
+    "The outcome and the boundaries below are fixed; how you reach the outcome is yours wherever the task leaves it open. Where you think the task's own approach is wrong or a better one exists, say so at the top of your report. Build what the task asks unless building it would break something the task does not mention; then stop and return `{\"verdict\":\"needs-judgment\",\"question\":\"<the one open choice>\",\"recommendation\":\"<what you would do and why>\"}` with what you completed so far.",
+    "",
+    ...BUILD_CONSTRAINTS,
+    "",
+    "## Done",
+    "- The task's outcome holds, shown by the commands the task names with their real output; where it names none, by a check of your own that you ran.",
+    "- The report lists files changed (path and one line each), the commands run with their actual output, anything left undone with the reason, and anything you noticed that the task did not ask about. \"Should work\" is a failure.",
+    "- A task you cannot carry out as written comes back as `{\"verdict\":\"needs-info\",\"reason\":\"…\"}` instead of a guess.",
+    "",
+    "---",
+    "",
+    task.trim(),
+    "",
+  ].join("\n");
+}
+
+/** The reasoning efforts a worker accepts: never max; low only on a Gemini lane, where it is Neon's quick-read level (PREFERENCES § Routing). */
+export const EFFORTS = ["low", "medium", "high", "xhigh"] as const;
+export type Effort = (typeof EFFORTS)[number];
 
 const PARENT_RUN_ID = /^run_[0-9a-f-]{36}$/;
 
@@ -140,14 +230,14 @@ export function applyParentRun(explicit?: string | null, env: NodeJS.ProcessEnv 
   return parent;
 }
 
-export type Mode = "build" | "audit";
-export type WorkerArgs = { worker: (typeof WORKERS)[string]; slug: string; timeoutMs: number; effort: Effort; parentRun: string | null; cwd: string | null; mode: Mode };
+export type Mode = "build" | "audit" | "ask";
+export type WorkerArgs = { worker: (typeof WORKERS)[string]; slug: string; timeoutMs: number; effort: Effort; parentRun: string | null; cwd: string | null; mode: Mode; host: string | null; net: "off" | "local"; style?: string; schema?: string };
 
 /** Parse `<worker> --slug S [--cwd DIR] [--effort E] [--timeout-ms N] [--parent-run RUN_ID]`. Throws on anything else. Pure. */
 export function parseWorkerArgs(argv: string[]): WorkerArgs {
   const [key, ...rest] = argv;
   const worker = workerFor(key);
-  let slug = "", timeoutMs = worker.timeoutMs, effort: Effort = DEFAULT_EFFORT, parentRun: string | null = null, cwd: string | null = null, mode: Mode = "build";
+  let slug = "", timeoutMs = worker.timeoutMs, effort: Effort = worker.effort, parentRun: string | null = null, cwd: string | null = null, mode: Mode = "build", host: string | null = null, net: "off" | "local" = "off", style: string | undefined, schema: string | undefined;
   for (let i = 0; i < rest.length; i += 2) {
     const [flag, value] = [rest[i], rest[i + 1]];
     if (value === undefined) throw new Error(`${flag} needs a value`);
@@ -155,28 +245,55 @@ export function parseWorkerArgs(argv: string[]): WorkerArgs {
     else if (flag === "--timeout-ms") timeoutMs = Number(value);
     else if (flag === "--cwd") { if (!value) throw new Error("--cwd must not be empty"); cwd = value; } // CodexProgress.ts checks it is an absolute, existing directory
     else if (flag === "--parent-run") { if (!PARENT_RUN_ID.test(value)) throw new Error("--parent-run must be a run id (run_<uuid>)"); parentRun = value; }
-    else if (flag === "--mode") { if (value !== "build" && value !== "audit") throw new Error("--mode must be build or audit"); mode = value; }
+    else if (flag === "--host") { if (!/^[a-z0-9-]+$/.test(value)) throw new Error("--host must be a Fleet machine name or auto"); host = value; }
+    else if (flag === "--mode") { if (value !== "build" && value !== "audit" && value !== "ask") throw new Error("--mode must be build, audit or ask"); mode = value; }
+    else if (flag === "--net") { if (value !== "off" && value !== "local") throw new Error("--net must be off or local"); net = value; }
+    else if (flag === "--style") style = value; // an answer style for an ask (Ask.ts ASK_STYLE), kept apart from the question
+    else if (flag === "--schema") schema = value; // a JSON Schema file the final answer must follow (Harness model usage ISA ISC-20)
     else if (flag === "--effort") { if (!(EFFORTS as readonly string[]).includes(value)) throw new Error(`--effort must be one of: ${EFFORTS.join(", ")}`); effort = value as Effort; }
     else throw new Error(`unknown flag ${flag}`);
   }
   if (!slug) throw new Error("--slug is required");
+  if (effort === "low" && worker.runner !== "gemini") throw new Error("--effort low runs only on a Gemini lane; a codex worker takes medium, high or xhigh");
   if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) throw new Error("--timeout-ms must be a positive integer");
-  return { worker, slug, timeoutMs, effort, parentRun, cwd, mode };
+  // Fleet ISA F11: the Google lanes stay here, because their API key is a secret no fleet machine holds.
+  if (host !== null && worker.runner === "gemini") throw new Error(`--host runs only the codex lanes (sol, astra) and the Claude lanes (opus, sonnet); ${worker.lane} stays on this machine, since its API key never goes to a fleet machine`);
+  if (host === null && worker.runner === "claude") throw new Error(`${worker.lane} runs only on a fleet machine: pass --host <machine|auto> (Claude Code is never started nested here)`);
+  if (host !== null && cwd === null) throw new Error("--host needs --cwd: only a named task folder travels");
+  if (net === "local" && worker.runner !== "codex") throw new Error(`--net local goes only with the codex lanes (sol, astra); ${worker.lane} keeps its own sandbox`);
+  if (style !== undefined && (worker.runner !== "gemini" || mode !== "ask")) throw new Error("--style goes only with --mode ask on a Google lane");
+  if (schema !== undefined) {
+    if (worker.runner === "claude") throw new Error("--schema goes with the codex and Google lanes");
+    if (!schema.startsWith("/")) throw new Error("--schema must be an absolute path to a JSON Schema file");
+    let parsedSchema: unknown;
+    try { parsedSchema = JSON.parse(readFileSync(schema, "utf8")); } catch (e) { throw new Error(`--schema could not be read as JSON: ${e instanceof Error ? e.message : String(e)}`); }
+    if (!parsedSchema || typeof parsedSchema !== "object" || Array.isArray(parsedSchema)) throw new Error("--schema must hold a JSON Schema object");
+  }
+  return { worker, slug, timeoutMs, effort, parentRun, cwd, mode, host, net, ...(style !== undefined ? { style } : {}), ...(schema !== undefined ? { schema } : {}) };
 }
 
-/** The CodexProgress.ts argv for one parsed launch: the worker's lane and sandbox, and `--cwd` exactly as given. Pure. */
+/** The helper argv for one parsed launch (CodexProgress.ts or GeminiProgress.ts by the worker's runner), with `--cwd` exactly as given. Pure. */
 export function helperArgs(parsed: WorkerArgs, task: string): string[] {
-  const { worker, slug, timeoutMs, effort, cwd, mode } = parsed;
+  const { worker, slug, timeoutMs, effort, cwd, mode, host } = parsed;
   return [
-    "--slug", slug, ...(cwd !== null ? ["--cwd", cwd] : []), "--agent", worker.name, "--lane", worker.lane,
-    "--reasoning-effort", effort, "--sandbox", mode === "audit" ? "read-only" : "workspace-write", "--codex-home", "isolated",
+    "--slug", slug, ...(cwd !== null ? ["--cwd", cwd] : []), "--agent", worker.name,
+    ...(worker.runner === "claude" ? ["--runner", "claude", "--model", worker.lane] : ["--lane", worker.lane]),
+    "--reasoning-effort", effort, "--sandbox", mode === "build" ? "workspace-write" : "read-only",
+    ...(worker.runner === "codex" ? ["--codex-home", "isolated"] : []),
+    ...(host !== null ? ["--host", host] : []),
+    ...(parsed.net === "local" ? ["--net", "local"] : []),
+    ...(worker.runner === "gemini" && mode === "ask" ? ["--framing", "none"] : []), // GeminiProgress otherwise adds a worker line after the prompt
+    ...(parsed.style !== undefined ? ["--style", parsed.style] : []),
+    ...(parsed.schema !== undefined ? ["--output-schema", parsed.schema] : []),
     "--timeout-ms", String(timeoutMs), "--prompt", buildBrief(task, worker.lane, mode),
   ];
 }
 
 /** The longest single wait: under the harness's 10-minute foreground cap with room for startup and the report line. */
 export const WAIT_MAX_SECONDS = 590;
-export const WAIT_DEFAULT_SECONDS = 540;
+// The default stays under the client's 180 s move of a subagent's foreground Bash call to the background, which would
+// strand the wait; the agents loop on `running`, so a shorter wait only adds turns (public issue #2824, @Luo0oo).
+export const WAIT_DEFAULT_SECONDS = 150;
 const SLUG_RE = /^[A-Za-z0-9._-]+$/; // the charset CodexProgress.ts enforces, since the slug is a directory name
 
 export type WaitArgs = { worker: (typeof WORKERS)[string]; slug: string; maxSeconds: number };
@@ -203,6 +320,8 @@ export type WaitState = "done" | "running" | "error" | "timeout";
 export type WaitReport = {
   state: WaitState; worker: string; slug: string; waited_seconds: number;
   verdict?: string; final_message?: string; co_authored_by?: string; final_file?: string; events_file?: string; reason?: string;
+  /** the answer is what a run had found when it reached its time limit (Agents ISA F18) */
+  partial?: boolean;
 };
 
 /** What one look at a run's files shows: its result, a live helper, nothing alive, or a result that is not a run result. */
@@ -254,6 +373,8 @@ export function reportFromResult(result: Record<string, unknown>, base: Pick<Wai
   for (const [key, value] of [["final_message", text("final_message")], ["co_authored_by", text("co_authored_by")], ["final_file", text("final_file")], ["events_file", text("events_file")], ["reason", text("reason")]] as const) {
     if (value !== undefined) report[key] = value;
   }
+  // Agents ISA F18: an answer handed back at the time limit is marked, so no reader takes it for a finished one.
+  if (result.partial === true) report.partial = true;
   if (state !== "done" && !report.reason) report.reason = `the helper's verdict was ${verdict}`;
   return report;
 }
@@ -301,7 +422,58 @@ export function waitExitCode(state: WaitState): number {
   return state === "done" ? 0 : state === "running" ? 3 : 1;
 }
 
-if (import.meta.main && process.argv[2] === "wait") {
+/** The verdicts a wrapper may hand back on its own when no helper ran: they claim no work by the codex child. */
+export const NO_RUN_VERDICTS = ["unavailable", "needs-info", "skipped"];
+
+/**
+ * Whether a wrapper's hand-back ends with what the helper wrote: its last JSON line must carry the result file's
+ * verdict, final_message and co_authored_by exactly (the `wait` done line or the helper's own stdout line), or, when
+ * no result exists, one of NO_RUN_VERDICTS. A wrapper that read files and answered itself has no such line to copy.
+ * Pure. public issue #2747, @IvanLeontev-stack
+ */
+export function checkHandback(handback: string, look: RunLook): { ok: boolean; reason: string } {
+  const lines = handback.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^`{3,}\w*$/.test(l));
+  let line: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(lines.at(-1) ?? "");
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed) || typeof (parsed as Record<string, unknown>).verdict !== "string") throw new Error("no verdict");
+    line = parsed as Record<string, unknown>;
+  } catch {
+    return { ok: false, reason: "the hand-back does not end with a JSON line carrying a verdict" };
+  }
+  const verdict = line.verdict as string;
+  if (look.kind === "alive") return { ok: false, reason: `the helper (pid ${look.pid}) is still running; nothing it wrote can be handed back yet` };
+  if (look.kind === "corrupt") return { ok: false, reason: look.why };
+  if (look.kind === "absent") {
+    return NO_RUN_VERDICTS.includes(verdict)
+      ? { ok: true, reason: `no helper result on this slug, and the hand-back claims no run (${verdict})` }
+      : { ok: false, reason: `no helper result on this slug, yet the hand-back claims verdict ${verdict}` };
+  }
+  const result = look.result;
+  if (verdict !== result.verdict) return { ok: false, reason: `the hand-back's verdict ${verdict} is not the helper's ${String(result.verdict)}` };
+  for (const key of ["final_message", "co_authored_by", "model"]) {
+    if (typeof result[key] !== "string") continue;
+    if (key === "model" && line[key] === undefined) continue; // the wait's done line carries no model
+    if (line[key] !== result[key]) return { ok: false, reason: `the hand-back's ${key} is not what the helper wrote` };
+  }
+  // Agents ISA F18: an answer the run gave at its time limit is handed back marked as such, never as a finished one.
+  if (result.partial === true && line.partial !== true) return { ok: false, reason: "the helper's answer is what the run had found at its time limit, and the hand-back does not mark it partial" };
+  return { ok: true, reason: "the hand-back ends with the helper's own line" };
+}
+
+if (import.meta.main && process.argv[2] === "check-handback") {
+  // `check-handback <worker> --slug S` with the hand-back on stdin. Exit 0 it matches, 1 it does not, 2 bad arguments.
+  let out: { ok: boolean; reason: string };
+  try {
+    const { worker, slug } = parseWaitArgs(process.argv.slice(3));
+    out = checkHandback(await Bun.stdin.text(), inspectRun(slugDirFor(slug), worker.name));
+  } catch (e) {
+    process.stdout.write(`${JSON.stringify({ ok: false, reason: e instanceof Error ? e.message : String(e) })}\n`);
+    process.exit(2);
+  }
+  process.stdout.write(`${JSON.stringify(out)}\n`);
+  process.exit(out.ok ? 0 : 1);
+} else if (import.meta.main && process.argv[2] === "wait") {
   let report: WaitReport;
   try {
     const { worker, slug, maxSeconds } = parseWaitArgs(process.argv.slice(3));
@@ -317,15 +489,11 @@ if (import.meta.main && process.argv[2] === "wait") {
 } else if (import.meta.main) {
   try {
     const parsed = parseWorkerArgs(process.argv.slice(2));
-    const { worker, slug, parentRun } = parsed;
+    const { parentRun } = parsed;
     const task = await Bun.stdin.text();
     if (!task.trim()) throw new Error("the task arrives on stdin (quoted heredoc); it was empty");
-    // A leg below Astra is execution, so the thinking has to arrive with it. The helper runs the same
-    // gate, so this refusal is only the earlier, friendlier one.
-    const refusal = checkBrief(worker.lane, worker.name, slug, task, parsed.mode === "audit");
-    if (refusal) throw new Error(refusal);
     applyParentRun(parentRun); // the codex child inherits LIFEOS_PARENT_RUN_ID, so a run it logs names this one as its parent
-    process.exit(await main(helperArgs(parsed, task)));
+    process.exit(await (parsed.worker.runner === "gemini" ? geminiMain : main)(helperArgs(parsed, task)));
   } catch (e) {
     console.error(`Worker.ts: ${e instanceof Error ? e.message : String(e)}`);
     process.exit(2);

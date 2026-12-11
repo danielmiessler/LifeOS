@@ -2,7 +2,7 @@
 #
 # The default suite fired by LIFEOS/TOOLS/ConfigEvalOnChange.ts when a
 # behaviour-defining file changes (system prompt, DA/principal identity,
-# CLAUDE.md, OPERATIONAL_PREFERENCES, a hook).
+# CLAUDE.md, PREFERENCES, a hook).
 #
 # Why this file exists (a community-reported bug): the previous default
 # used a legacy v1 `tasks:` suite that EvalRunner could not execute. Every

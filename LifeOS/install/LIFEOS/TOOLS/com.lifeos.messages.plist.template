@@ -2,7 +2,10 @@
 <!--
   com.lifeos.messages.plist.template - Source template. Install via:
     bun ~/.claude/LIFEOS/TOOLS/InstallMessagesSync.ts
-  Runs the compiled Messages reader every 300s: copies new inbound iMessages
+  Schedule-less executor: the `messages` workflow owns the five-minute cadence
+  and starts it with `launchctl kickstart` (macOS checks Full Disk Access
+  against the process launchd starts). A StartInterval here would make a
+  second scheduler, which /ic blocks. The compiled Messages reader copies new inbound iMessages
   from ~/Library/Messages/chat.db (read-only) into a private 0600 inbox the
   10-minute heartbeat reads. The program is the compiled binary, never bun,
   so Full Disk Access is granted to this one reader alone. Headless; one
@@ -18,10 +21,6 @@
   <array>
     <string>{{BIN}}</string>
   </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>StartInterval</key>
-  <integer>300</integer>
   <key>StandardOutPath</key>
   <string>{{CLAUDE_DIR}}/LIFEOS/MEMORY/OBSERVABILITY/messages-reader-launchd.log</string>
   <key>StandardErrorPath</key>

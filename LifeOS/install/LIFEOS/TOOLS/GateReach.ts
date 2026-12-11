@@ -3,9 +3,12 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { invariant } from "./Invariant";
+import { lifeosPath } from "./Paths";
 
 const ROOT = join(import.meta.dir, "..", "..");
 export const LEDGER_PATH = join(ROOT, "LIFEOS", "MEMORY", "OBSERVABILITY", "gate-reach.jsonl");
+/** Where a receipt is written: the live ledger, except under `bun test`, where Paths sends OBSERVABILITY to the run's temp dir so hook tests stop filling the live ledger with fixture rows. */
+export const writePath = (): string => process.env.NODE_ENV === "test" ? lifeosPath("MEMORY", "OBSERVABILITY", "gate-reach.jsonl") : LEDGER_PATH;
 
 export interface GateRunMeta { repo?: string; subject?: string; result?: string }
 export interface GateRun extends GateRunMeta { ts: string; gate: string }
@@ -19,8 +22,9 @@ export function recordGateRun(gate: string, meta: GateRunMeta = {}, append: Appe
   try {
     invariant(typeof gate === "string" && gate.length > 0 && gate.length <= 200, "gate reach ledger needs a bounded gate name");
     invariant(Object.values(meta).every((value) => value === undefined || (typeof value === "string" && value.length <= 500)), "gate reach metadata must be bounded strings");
-    mkdirSync(dirname(LEDGER_PATH), { recursive: true });
-    append(LEDGER_PATH, `${JSON.stringify({ ts: new Date().toISOString(), gate, ...meta })}\n`, { encoding: "utf8" });
+    const target = writePath();
+    mkdirSync(dirname(target), { recursive: true });
+    append(target, `${JSON.stringify({ ts: new Date().toISOString(), gate, ...meta })}\n`, { encoding: "utf8" });
   } catch { /* observability must never alter a gate verdict */ }
 }
 

@@ -91,7 +91,7 @@ Each pipeline is deployed as a Worker with the pattern `arbol-p-{pipeline-name}`
 
 ```bash
 curl -X POST https://arbol-p-your-pipeline.YOUR-SUBDOMAIN.workers.dev/ \
-  -H "Authorization: Bearer YOUR_TOKEN" \
+  -H "Authorization: Bearer $WORKFLOWS_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"content": "Your text here"}'
 ```
@@ -112,7 +112,7 @@ curl -X POST https://arbol-p-your-pipeline.YOUR-SUBDOMAIN.workers.dev/ \
     "summary": "...",
     "labels": ["..."],
     "rating": "B Tier",
-    "quality_score": 55
+    "quality_score": 60
   }
 }
 ```

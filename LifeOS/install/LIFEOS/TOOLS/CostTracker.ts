@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.17
+ * @version 1.0.3.19
  * CostTracker — Anthropic cost observability for LifeOS
  *
  * Why this exists:
@@ -29,6 +29,7 @@
  * Designed to be called hourly by Pulse cron. Zero AI cost — pure data aggregation.
  */
 
+import "./LoadSecrets.ts"; // keys from .env, not the shell (injection-defense ISC-7)
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync, appendFileSync } from "fs";
 import { join } from "path";
 import { spawnSync } from "child_process";
@@ -78,7 +79,7 @@ interface CallSite {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// Subscription usage (OAuth, cached by UpdateCounts.hook.ts)
+// Subscription usage (OAuth, cached at SessionEnd by SessionEndMaintenance.hook.ts via handlers/UpdateCounts.ts)
 // ──────────────────────────────────────────────────────────────────────────
 
 // Exported for LIFEOS/TOOLS/CostTracker.test.ts (the stale-window cases).

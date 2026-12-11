@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.4.0
+ * @version 1.0.4.0
  * SessionRename — rename a session in work.json and session-names.json.
  *
  * Sessions are auto-named from the first prompt at creation time. That slug

@@ -58,12 +58,12 @@ export default defineConfig({ plugins: [cloudflare()] });
 
 ### Deployment and post-deploy checks
 
-Deploy through the Deploy intent from the project directory (`cd workers/server-name`, then CfEnv `deploy`). The post-deploy reads run through CfEnv (`Intents/Query.md`):
+Deploy through the Deploy intent from the project directory (`cd workers/server-name`, then Airlock `deploy`). The post-deploy reads run through Airlock (`Intents/Query.md`):
 
 ```bash
-bun ~/.claude/LIFEOS/TOOLS/CfEnv.ts workers list            # includes the worker name
-bun ~/.claude/LIFEOS/TOOLS/CfEnv.ts workers get <worker-id>
-bun ~/.claude/LIFEOS/TOOLS/CfEnv.ts workers versions list
+bun ~/.claude/LIFEOS/TOOLS/Airlock.ts workers list            # includes the worker name
+bun ~/.claude/LIFEOS/TOOLS/Airlock.ts workers get <worker-id>
+bun ~/.claude/LIFEOS/TOOLS/Airlock.ts workers versions list
 curl https://<authoritative-url>/
 ```
 
@@ -86,9 +86,8 @@ Expect advertised protocol versions, capabilities, and identity. Then confirm `t
 
 The moment this ships to a public URL it gets registered, in the same motion as the deploy. No "deploy now, register later":
 
-1. **Bunker (if installed; `command -v bunker` finds it)** — an `ISA.md` whose `## Test Strategy` carries at least one assert row per criterion (`manual` only as a named exception), adopted via `bunker sync-cloud` so `bunker test` runs the app's criterion set. Without Bunker, skip this step and say so in the report.
+1. **Bunker (if installed; `command -v bunker` finds it)** Without Bunker, skip this step and say so in the report.
 2. **Infra-security scanner (optional)** — when Config.md names a `scanner_registration:` step, add the new target there with its real protected paths and data-probe paths, then run the scanner's deploy command. With none configured, report that the app has no external scan.
-> The Bunker CLI is maintainer-private and not in the public release; run code rows with `bun test ./<path>` and suite rows with `bun skills/Assay/Tools/EvalRunner.ts`.
 
 ## References
 

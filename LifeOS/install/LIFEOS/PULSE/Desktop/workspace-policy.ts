@@ -17,7 +17,7 @@ export function trustedWorkspace(senderId:number, expectedId:number|undefined, u
   return senderId===expectedId && mainFrame && url===expectedURL;
 }
 export function shellEnvironment(source:NodeJS.ProcessEnv):NodeJS.ProcessEnv {
-  const env={...source,TERM:'xterm-256color',COLORTERM:'truecolor',TERM_PROGRAM:'Pulse',SHELL:'/bin/zsh',PATH:`/opt/homebrew/bin:/usr/local/bin:${source.PATH||'/usr/bin:/bin:/usr/sbin:/sbin'}`};
+  const env:NodeJS.ProcessEnv={...source,TERM:'xterm-256color',COLORTERM:'truecolor',TERM_PROGRAM:'Pulse',SHELL:'/bin/zsh',PATH:`/opt/homebrew/bin:/usr/local/bin:${source.PATH||'/usr/bin:/bin:/usr/sbin:/sbin'}`};
   for(const key of Object.keys(env))if(/^(KITTY_|CODEX_|CLAUDECODE$|CLAUDE_CODE_|TMUX$|TMUX_PANE$|ELECTRON_|NODE_OPTIONS$|NO_COLOR$|FORCE_COLOR$|CLICOLOR_FORCE$|TERMINFO$|TERMINFO_DIRS$)/.test(key))delete env[key];
   return env;
 }

@@ -6,7 +6,7 @@
  * target title and question, and the session token. No paths and no judge
  * scores reach the page, so nothing can anchor a score.
  */
-export interface PageItem { kind: 'image' | 'text'; context?: string }
+export interface PageItem { kind: 'image' | 'text' | 'video'; context?: string }
 export interface PageInput { sessionId: string; title: string; question: string; count: number; token: string; items?: PageItem[] }
 
 const esc = (s: string) => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
@@ -42,6 +42,8 @@ main { display:grid; grid-template-columns:repeat(auto-fill, minmax(min(100%, 44
 .card.rated:not(.current) { border-color:color-mix(in srgb, var(--done) 55%, var(--line)); }
 .well { background:var(--well); aspect-ratio: 16 / 10; cursor:zoom-in; position:relative; }
 .well img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; display:block; }
+.well.film { aspect-ratio: 16 / 9; cursor:auto; }
+.well video { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; display:block; border-radius:8px; }
 .num { z-index:1; position:absolute; top:8px; left:8px; background:rgba(0,0,0,.6); color:#fff; font-size:12px; font-weight:600; border-radius:6px; padding:2px 7px; }
 .caption { padding:10px 14px 0; font-weight:600; font-size:14px; }
 .text { padding:14px 16px; max-height:460px; overflow:auto; white-space:pre-wrap; font:14px/1.55 ui-sans-serif, -apple-system, sans-serif; border-bottom:1px solid var(--line); }
@@ -94,7 +96,9 @@ for (let i = 0; i < S.count; i++) {
   const it = S.items[i] || { kind: 'image' };
   const c = document.createElement('section');
   c.className = 'card'; c.tabIndex = -1; c.dataset.i = i;
-  const head = it.kind === 'text'
+  const head = it.kind === 'video'
+    ? '<div class="well film"><span class="num">' + (i + 1) + '</span><video controls playsinline preload="metadata" src="/item/' + i + '?t=' + S.token + '"></video></div>' + (it.context ? '<div class="caption"></div>' : '')
+    : it.kind === 'text'
     ? '<span class="num-inline">' + (i + 1) + '</span>' + (it.context ? '<details class="ctx"><summary>Prompt</summary><pre></pre></details>' : '') + '<div class="text">Loading…</div>'
     : '<div class="well"><span class="num">' + (i + 1) + '</span><img decoding="async" alt="Item ' + (i + 1) + '" src="/item/' + i + '?t=' + S.token + '"></div>' + (it.context ? '<div class="caption"></div>' : '');
   c.innerHTML = head
@@ -103,6 +107,8 @@ for (let i = 0; i < S.count; i++) {
   if (it.kind === 'text') {
     if (it.context) c.querySelector('.ctx pre').textContent = it.context;
     fetch('/item/' + i + '?t=' + S.token).then(r => r.text()).then(t => { c.querySelector('.text').textContent = t; });
+  } else if (it.kind === 'video') {
+    if (it.context) c.querySelector('.caption').textContent = it.context;
   } else {
     if (it.context) c.querySelector('.caption').textContent = it.context;
     c.querySelector('.well').onclick = () => zoom(i);

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.6.9
+ * @version 1.0.6.9
  * Feature Registry CLI
  *
  * JSON-based feature tracking for complex multi-feature tasks.

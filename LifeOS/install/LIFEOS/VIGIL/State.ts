@@ -1,4 +1,4 @@
-/** Vigil local state paths and guarded JSON writes. @version 0.1.0 */
+/** Vigil local state paths and guarded JSON writes. @version 0.0.1.0 */
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";

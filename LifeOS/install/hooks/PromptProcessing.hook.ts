@@ -8,16 +8,16 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 }
 
 /**
- * @version 1.10.2
+ * @version 1.0.11.4
  * PromptProcessing.hook.ts - Tab Title + Session Naming
  *
  * PURPOSE:
  * Handles terminal tab title updates and session auto-naming via model
  * inference. One process, at most one inference call per prompt. The session
  * NAME rides the herdr workspace row, the status line and Pulse; the tab's
- * activity (the text after the label's pipe) is the CURRENT TASK (2026-10-10).
+ * activity (the text after the label's pipe) is the CURRENT TASK.
  *
- * TRIGGER: UserPromptSubmit
+ * TRIGGER: UserPromptSubmit, and Stop for the turn-end name recheck
  *
  * NOTE: Modes/tiers and the per-prompt classifier were retired 2026-07-11 —
  * spend is discovered from the work, not predicted per prompt.
@@ -38,41 +38,60 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *    the session is doing right now — which replaces the placeholder as the
  *    tab's activity. The same request also carries, at most one of:
  *    a. the first few follow-ups: whether the name carries a misheard term;
- *    b. after that, at most every RECALIBRATION_INTERVAL_MS (ten minutes):
- *       whether the session's overall subject moved, renaming it if so. Pinned
- *       names (a principal rename) and ISA-named sessions are never re-checked.
+ *    b. after that, at most every RECALIBRATION_INTERVAL_MS (four minutes):
+ *       whether the name still says what the session is working on, renaming it
+ *       when the work moved or the name was wrong for it. Pinned names (a
+ *       principal rename) and ISA-named sessions are never re-checked.
+ * 6. Stop: the same recheck when a turn ends, sharing the interval's slot with
+ *    the prompt path, so a session with one long prompt is checked too.
  *
  * PERFORMANCE:
  * - Deterministic path: <50ms (no inference)
  * - Inference path: one model call; on a follow-up it runs after the placeholder is stamped
  */
 
-import { appendFileSync, mkdirSync, existsSync, readFileSync, writeFileSync } from 'fs';
+import { mkdirSync, existsSync, readFileSync, statSync, writeFileSync } from 'fs';
 import { join } from 'path';
 
 import { inference } from '../LIFEOS/TOOLS/Inference';
 import { invariant } from '../LIFEOS/TOOLS/Invariant';
-import { hookCovers } from './lib/function-hooks';
-import { readTranscriptTail } from './lib/transcript-tail';
+import { composerCovers } from './lib/function-hooks';
+import { readTranscriptTail, TRANSCRIPT_TAIL_BYTES } from './lib/transcript-tail';
 import { getIdentity, getPrincipal } from './lib/identity';
 import { isValidWorkingTitle, getWorkingFallback, trimToValidTitle, toGerund, gerundToPastTense } from './lib/output-validators';
 import { readTabState, setAscentTab, isValidSessionLabel, resolveSessionRow } from './lib/tab-setter';
 import { reportHerdrTurnStart } from './lib/herdr-tabs';
+import { rexTurnStart } from './lib/rex-status';
 import { ASCENT_STATES, type AscentState } from '../LIFEOS/TOOLS/ascent';
 import { lifeosPath, getClaudeDir, getLifeosDir } from './lib/paths'; // public issue #1974 @sabo961, PR #1918 @PigLardLord
-import { upsertSession } from './lib/isa-utils';
+import { upsertSession, releaseIsaSessionName, restoreIsaSessionName } from './lib/isa-utils';
 // The ONE writer for a session's name + tab label (2026-09-11). Every store —
 // session-names.json, session-labels.json, the work.json row, the harness
 // JSONL custom-title — moves together, so the tab and the status line agree.
-import { setSessionName, readSessionNames, recalibrationDue, markRecalibrated, readNameHistory, recordReplacedName, type SessionNames } from './lib/session-identity';
-import { isDesktopChannel, logSkippedVoice, getNotificationChannel } from './lib/notification-channel';
-import { PULSE_BASE } from '../LIFEOS/PULSE/endpoint';
+import { setSessionName, readSessionNames, readSessionLabels, repaintTab, recalibrationDue, claimRecalibration, markRenamed, polishSpent, readNameHistory, readRetiredNames, recordReplacedName, type RenameKind, type SessionNames } from './lib/session-identity';
+import { STOP_WORDS, fitName } from './lib/fit-name';
+import { MAX_ROW_COLS } from './lib/rex-status';
+
+/** The longest name the namer writes: what one Rex sidebar row shows whole, so the sidebar,
+ *  the status line and /resume all show the same name (identity ISA F15, 2026-11-30). */
+export const NAME_MAX_CHARS = MAX_ROW_COLS;
+
+/** Words of a model name cut to NAME_MAX_CHARS at a clean word boundary. Keeps the words as
+ *  given when the cut would leave fewer than two (ISA ISC-100). Pure. */
+export function capNameWords(words: string[]): string[] {
+  if (words.join(' ').length <= NAME_MAX_CHARS) return words;
+  const cut = fitName(words.join(' '), NAME_MAX_CHARS).split(' ').filter(Boolean);
+  return cut.length >= 2 ? trimDanglingEnd(cut) : words;
+}
+import { getNotificationChannel } from './lib/notification-channel';
 import { detectExplicitCorrection, frustrationRead } from '../LIFEOS/ERRATA/Signals';
 import { textRequest } from '../LIFEOS/TOOLS/DeliveredContext';
 // Assay judgment layer (engine: Clef-omni), shadow only: the six prompt-signal judgments the `dispatch-advisor`
 // caller already asked for are compared with the keyword tables below. The keyword tables decide.
 // See LIFEOS/DOCUMENTATION/Assay/AssaySystem.md.
 import { observeSignals, type SignalPaths, type SignalVerdicts } from './lib/glance-signals';
+import { appendPrivateLine } from './lib/event-capture';
+import { redactLabelled, redactThenCut } from './lib/label-redact';
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -93,6 +112,7 @@ interface HookInput {
 
 interface InferenceResult {
   tab_title: string | null;
+  title_language?: string;
   session_name: string | null;
   tab_label: string | null;
 }
@@ -100,9 +120,9 @@ interface InferenceResult {
 function appendPromptProcessingTelemetry(entry: Record<string, unknown>): void {
   try {
     const logPath = lifeosPath('MEMORY', 'OBSERVABILITY', 'prompt-processing.jsonl');
-    const serialized = JSON.stringify(entry);
-    if (serialized.includes('\n')) return;
-    appendFileSync(logPath, `${serialized}\n`, 'utf-8');
+    const redacted = Object.fromEntries(Object.entries(entry).map(([key, value]) =>
+      [key, typeof value === 'string' ? redactLabelled(value) : value]));
+    appendPrivateLine(logPath, redacted);
   } catch {}
 }
 
@@ -149,8 +169,7 @@ const POSITIVE_PRAISE_WORDS = new Set([
   'excellent', 'amazing', 'brilliant', 'fantastic', 'wonderful', 'beautiful',
   'incredible', 'awesome', 'perfect', 'great', 'nice', 'superb', 'outstanding',
   'magnificent', 'stellar', 'phenomenal', 'remarkable', 'terrific', 'splendid',
-  // Thanks is the same no-work signal: since every follow-up now asks the model
-  // for the current task (2026-10-10), a bare thanks must not spend a call.
+  // Standalone thanks is an acknowledgment. Skip the current-task model call for it.
   'thanks', 'thx',
 ]);
 const POSITIVE_PHRASES = new Set([
@@ -191,11 +210,8 @@ function sessionNameToTabTitle(name: string): string | null {
 }
 
 /**
- * Title for a follow-up prompt: the SESSION's identity, never the raw prompt.
- * Mangling each follow-up into a fake gerund ("Researching tab title accurate.")
- * replaced the session name with prompt debris on every turn after the first
- * (found live 2026-08-12). Prefers the gerund derivation; falls back to the
- * first four words of the stored session name verbatim.
+ * A follow-up keeps the session's identity in the tab title. Derive a gerund
+ * from the stored session name or use its first four words verbatim.
  */
 function followupTitleFromSessionName(sessionId: string): string | null {
   try {
@@ -314,9 +330,8 @@ const PROFANITY_WORDS = new Set([
  *
  * Conservative: only fires when BOTH the greeting AND the closing are present
  * AND the post-closing remainder is ≥30 chars (otherwise the "letter" probably IS
- * the user's whole prompt). This stops session names like "Add Agenda Thanks Accurate Guys"
- * — words pulled from a pasted email — and instead names the session from the user's
- * actual instruction that follows.
+ * the user's whole prompt). With a long enough remainder, name the session from
+ * the instruction that follows the letter.
  */
 function stripPastedLetter(prompt: string): string {
   const openingPattern = /^\s*(Hey|Hi|Hello|Dear|Greetings)\b[^\n]{0,80}\n/i;
@@ -334,9 +349,9 @@ function stripPastedLetter(prompt: string): string {
  * Strip harness-authored markup so only user-typed words remain. Claude Code
  * writes a local slash command into the transcript as synthetic `type:"user"`
  * records (`<local-command-caveat>`, `<command-name>`, `<local-command-stdout>`),
- * and hands the hook "[Image #1]" for an attachment with no typed text. Neither
- * is a user word; a session was named "Set Fable Five Default Model" after a
- * `/model` command's own stdout. public issue #2033, @xmasyx
+ * and hands the hook "[Image #1]" for an attachment with no typed text. Strip
+ * these so command output and attachment markers do not name the session.
+ * public issue #2033, @xmasyx
  */
 export function stripHarnessMarkup(text: string): string {
   return text
@@ -359,18 +374,15 @@ export function hasUserWords(prompt: string): boolean {
 const PASTED_BLOCK = /<pasted_content\b[^>]*>[\s\S]*?<\/pasted_content[^>]*>/gi;
 
 /**
- * The words a session is named from: what the principal typed. A pasted block is material he handed over, so it
- * names nothing while typed words sit beside it (2026-10-25: "ok let's do a blog post on this" plus a pasted
- * essay was named "Move Exactly Jupiter Sky Arbitrary" from words in the essay). A prompt that is only a paste
- * (dictation arrives that way) keeps the pasted words, since they are his.
+ * Name the session from the user's instructions outside pasted blocks. Keep
+ * the pasted words when the paste is the only text available for naming.
  */
 export function typedForNaming(prompt: string): string {
   const typed = prompt.replace(PASTED_BLOCK, " ");
   return typed !== prompt && hasUserWords(typed) ? typed : prompt;
 }
 
-/** The prompt for the naming model. When typed words sit beside a paste, each pasted block is marked so its words are
- *  never read as the ask; a paste-only prompt (dictation) is left as his own words. */
+/** Mark pasted blocks as reference material when the user includes separate instructions. Leave paste-only prompts intact. */
 export function markPastedForModel(prompt: string): string {
   if (typedForNaming(prompt) === prompt) return prompt;
   return prompt.replace(PASTED_BLOCK, (block) => ` [PASTED TEXT, not the principal's words: ${block.replace(/<\/?pasted_content[^>]*>/gi, " ").trim()}] `);
@@ -427,11 +439,8 @@ const QUESTION_WORDS = new Set([
 ]);
 
 /**
- * Check if a prompt starts with a question and has no task verb following.
- * "Where are pet stores?" → true (question, no task verb)
- * "Can you fix the auth bug?" → false (question word + task verb "fix")
- * "What the fuck is this tab title?" → false (profanity + "fix" likely follows)
- * Returns the extracted subject words if it IS a question, null otherwise.
+ * Extract subject words when the prompt starts with a question word.
+ * Return null when an early task verb points to a request for action.
  */
 function extractQuestionSubject(prompt: string): string[] | null {
   const words = prompt
@@ -488,10 +497,9 @@ export function titleCase(w: string): string {
 }
 
 export function extractFallbackName(prompt: string): string | null {
-  // One ALLCAPS anchor at most: the first acronym stays, every later ALLCAPS
-  // token is sentence-cased so "launch the ISA for the CONTROL LEDGER goal"
-  // yields "Launch ISA Control Ledger Goal", not ALLCAPS salad — and passes the
-  // validator's ≥2-ALLCAPS rejection below. public issue #2051 (a), @lgertel
+  // Keep the first acronym uppercase and put later ALLCAPS tokens in title case.
+  // This keeps the result within the validator's one-acronym limit.
+  // public issue #2051 (a), @lgertel
   let anchorSeen = false;
   const allWords = prompt
     .replace(/[^a-zA-Z\s]/g, ' ')
@@ -515,7 +523,7 @@ export function extractFallbackName(prompt: string): string | null {
 
   if (contentWords.length === 0) return null;
 
-  // Strategy -1: Question detection — "Where are pet stores in South Bay?" → "Research South Bay Pet Stores"
+  // Strategy -1: Use the question's subject to form a Research title.
   const questionSubject = extractQuestionSubject(prompt);
   if (questionSubject) {
     const parts = ['Research', ...questionSubject.slice(0, 4).map(w => titleCase(w))];
@@ -616,10 +624,8 @@ export function isValidSessionName(name: string): boolean {
   // First word must be a recognized base-form action verb, not a meta-instruction
   if (!ACTION_VERBS.has(first) || BANNED_SESSION_LEAD.has(first)) return false;
 
-  // Two or more ALLCAPS tokens is word salad ("Launch ISA CONTROL LEDGER GOAL"),
-  // not a name — one acronym anchor is the ceiling. Applies to the scraping
-  // fallback only; the shape-only inference validator keeps real multi-acronym
-  // names. public issue #2051 (a), @lgertel
+  // Limit scraped names to one acronym. The inference validator accepts names
+  // with multiple acronyms. public issue #2051 (a), @lgertel
   if (words.filter(w => /^[A-Z]{2,8}$/.test(w)).length >= 2) return false;
 
   // Middle words must not be noise/function words (acronyms exempt)
@@ -635,12 +641,10 @@ export function isValidSessionName(name: string): boolean {
  * Validate an INFERENCE-produced name for SHAPE, not vocabulary.
  * `isValidSessionName` exists to discipline `extractFallbackName`, which scrapes
  * words out of the prompt and needs a lexical whitelist to avoid word salad.
- * Applied to the model it inverted its purpose: it rejected good names ("Decide
- * Icon Placement In Statusline", "Refine Dashboard Layout Spacing") because the
- * lead verb is absent from the hand-maintained ACTION_VERBS set, while Strategy
- * 4 of the fallback passes by construction — it prepends the literal 'Review'.
- * So: keep the guards that carry information (length, fragment punctuation,
- * meta-instruction lead, substance) and drop the whitelist.
+ * A model can produce a clear name with a lead verb outside ACTION_VERBS.
+ * Strategy 4 of the fallback supplies its own verb, so the vocabulary check
+ * tells us little about generated names. Inference checks length, fragment
+ * punctuation, meta-instruction leads and substance.
  * public issue #1718, @xmasyx
  *
  * Deviation from the reported fix: no per-word `length >= 2` floor. This file
@@ -648,6 +652,44 @@ export function isValidSessionName(name: string): boolean {
  * real names ("Command K Palette", "Add A Record"). Short words instead just
  * fail to count toward the meaningful-word requirement below.
  */
+/**
+ * Take up to five words of a model-written name after dropping any leading
+ * meta-instructions. This lets the first prompt name the session even when the
+ * model leads with "Continue". A rejected rename or correction keeps the
+ * current name (ISC-36).
+ */
+export function modelNameWords(raw: string): string[] {
+  const words = raw.trim().split(/\s+/).filter(Boolean);
+  while (words.length > 0 && BANNED_SESSION_LEAD.has(words[0].toLowerCase())) words.shift();
+  return capNameWords(trimDanglingEnd(words.slice(0, 5)));
+}
+
+/** Remove trailing stop words left by truncation, keeping at least two words (ISA F12, ISC-75). Pure. */
+export function trimDanglingEnd(words: string[]): string[] {
+  const out = [...words];
+  while (out.length > 2 && DANGLING_END.has(out[out.length - 1].toLowerCase().replace(/[^a-z]/g, ''))) out.pop();
+  return out;
+}
+
+/** A stored name that is plainly not a name: a sentence (more than seven words), or one cut off on
+ *  a dangling word. Null when it has the shape of a name. Such a name is never kept by a recheck,
+ *  and fixing it does not wait on the polish (ISA F12, ISC-88). Pure. */
+export function nameDefect(name: string): string | null {
+  const words = (name || '').trim().split(/\s+/).filter(Boolean);
+  if (words.length > 7) return `it runs to ${words.length} words, a sentence rather than a name`;
+  if (words.length > 1 && words.join(' ').length > NAME_MAX_CHARS) return `it runs to ${words.join(' ').length} characters, so the sidebar cuts it (at most ${NAME_MAX_CHARS})`;
+  const last = (words[words.length - 1] ?? '').toLowerCase().replace(/[^a-z]/g, '');
+  if (words.length > 1 && DANGLING_END.has(last)) return `it is cut off on "${words[words.length - 1]}"`;
+  return null;
+}
+
+/** Words a name cannot end on: fit-name's stop words without the particles a phrase can
+ *  close on ("Sign In", "Log On"), plus the prepositions that only ever lead somewhere. */
+const DANGLING_END = new Set([
+  ...[...STOP_WORDS].filter(w => !['in', 'on', 'at', 'by'].includes(w)),
+  'across', 'between', 'through', 'about', 'during', 'without', 'within', 'against', 'toward', 'towards', 'among', 'around',
+]);
+
 function isValidInferredSessionName(name: string): boolean {
   const words = name.split(/\s+/).filter(w => w.length > 0);
   if (words.length < 2 || words.length > 5) return false;
@@ -686,10 +728,13 @@ export function floorName(pendingFallbackName: string | null, sanitizedPrompt: s
     .split(/\s+/)
     .filter(w => w.length > 0 && !NOISE_WORDS.has(w.toLowerCase()))
     .slice(0, 5);
-  const lastResort = contentWords.length >= 2
-    ? contentWords.map(w => titleCase(w)).join(' ')
-    : `Session ${new Date().toISOString().slice(0, 10)}`;
-  if (isValidSessionName(lastResort)) return { name: lastResort, source: 'last-resort' };
+  if (contentWords.length < 2) return null;
+  const lastResort = contentWords.map(w => titleCase(w)).join(' ');
+  // The shape check the model's names clear (2 to 5 words, no fragment punctuation, no meta lead,
+  // two words that say something): the strict five-word verb rule rejected nearly every short
+  // prompt ("Fix Vacuum"), and those sessions stayed nameless, showing "DONE" in the Rex sidebar
+  // (identity ISA ISC-97).
+  if (isValidSessionName(lastResort) || isValidInferredSessionName(lastResort)) return { name: lastResort, source: 'last-resort' };
   console.error(`[PromptProcessing] Rejected last-resort name: "${lastResort}"`);
   return null;
 }
@@ -719,12 +764,12 @@ const ASSISTANT_NAME = getIdentity().name;
 function namingLanguageRule(): string {
   return `## LANGUAGE — read this before every task
 Every output below is written in the LANGUAGE OF THE USER'S MESSAGE. A message in Italian, Spanish, French, German, Japanese, or any other language gets its tab title, session name, and tab label in THAT language. NEVER translate into English. An English message gets English outputs. Mixed or ambiguous, use the language the user actually wrote in.
-Verb forms adapt per language: use that language's progressive/gerund form where a gerund is asked for and its imperative/base form where a base-form verb is asked for (English "Fixing…" / "Fix …"; Italian "Riparando…" / "Ripara …"). Every other rule — word counts, Title Case, no articles, no punctuation — applies unchanged in every language.`;
+Use the language's natural verb forms and writing conventions. Apply English-specific gerund, word-count and capitalization rules only to English activity titles.`;
 }
 
 /** What a good session name is: the rules every namer that writes a name follows. */
 function sessionNameRules(): string {
-  return `The session name is a HANDLE. ${PRINCIPAL_NAME} should be able to scan it in a task list weeks from now and instantly recognize: "this is the session where I {goal}." It must answer three nested questions in one 5-word phrase:
+  return `The session name is a HANDLE. ${PRINCIPAL_NAME} should be able to scan it in a task list weeks from now and instantly recognize: "this is the session where I {goal}." It must answer three nested questions in one short phrase:
   (1) What is the prompt about? (the topic surface)
   (2) What is the session for? (the work being done)
   (3) What is the goal? (the outcome ${PRINCIPAL_NAME} wants)
@@ -743,7 +788,7 @@ THINK FIRST: What is ${PRINCIPAL_NAME} actually trying to ACCOMPLISH? Not what w
 
 Structure: [Base-form Verb] [Modifier or Project] [Subject] [Modifier] [Object/Aspect]
 Rules:
-- Exactly 5 words. Not 4, not 6. Five.
+- 3 to 5 words, and at most ${NAME_MAX_CHARS} characters counting spaces, so the whole name shows on one row of the terminal sidebar. Use five words when they fit; when five run past ${NAME_MAX_CHARS}, use four, or a shorter word for the same thing. Never pad a name to reach a count.
 - Title Case. No articles (a/an/the). No commas, hyphens, slashes, or other punctuation inside the name.
 - Start with a base-form action verb (Fix, Build, Debug, Refactor, Migrate, Research, Analyze — NOT Fixing, Building).
 - Preserve acronyms in ALL CAPS (LifeOS, TUI, API, CLI, ISC, ISA, BLE).
@@ -751,50 +796,41 @@ Rules:
 - Reads as a grammatical phrase: imagine "${PRINCIPAL_NAME} needs to ___" — the name fills the blank as a coherent action.
 
 Examples of separating instruction from subject:
-- "Pull up the LifeOS TUI work and continue" → subject is LifeOS TUI → "Build LifeOS TUI Dashboard Interface"
-- "Show me what's wrong with the feed system" → subject is feed system → "Debug Feed System Latency Issue"
-- "Hey check on the session naming, it's broken again" → subject is session naming → "Fix Session Naming Hook Logic"
-- "I want to see the admin dashboard purchases" → subject is admin purchases → "Fix Admin Dashboard Purchase Display"
-- "Where are pet stores in South Bay?" → question about pet stores → "Research South Bay Pet Stores"
-- "What's the best drum pedal for metal?" → question about drum pedals → "Research Best Metal Drum Pedals"
+- Fictional example: "Show me why the map legend is missing" → subject is the map legend → "Debug Missing Map Legend"
+- Fictional example: "Which lens is best for photographing snowflakes?" → question about lenses → "Research Snowflake Macro Lenses"
 - "How does the auth flow work?" → question about auth → "Analyze Auth Flow Design Pattern"
 - "Analyze ISD, ISC, BLE differences" → subject is the three concepts → "Analyze ISD ISC BLE Differences"
-- "Create the LifeOS TELOS framework" → subject is the TELOS framework → "Create LifeOS TELOS Framework System"
-- "[pasted email from a vendor announcing a license price increase]... I want you to research what a fair price is for a tool like this" → goal is research on license pricing → "Research Software License Pricing Benchmarks" (NOT "Add Agenda Thanks Accurate Guys" — those are tokens from the pasted email, ignore them entirely)
+- "Create the LifeOS TELOS framework" → subject is the TELOS framework → "Create LifeOS TELOS Framework"
+- Fictional example: "[pasted email from a vendor] How much would it cost to rent a label printer?" → "Research Label Printer Rental Costs". Ignore words from the pasted email.
 - "[pasted Slack message about a deploy failure] What do I do?" → goal is fixing the deploy → "Fix Deploy Failure From Slack" (subject is the deploy problem, not Slack words)
 - "Should we take the monthly, annual, or three-year plan?" → goal is a plan decision → "Decide Software License Plan Term"
 - "Is the annual plan worth it?" → goal is value evaluation → "Evaluate Annual License Plan Value"
-- "guarda che la chat figlia non ha consegnato il referto, va aggiustato" (Italian) → "Ripara Consegna Referto Chat Figlie" — the name is Italian because the message is Italian. NOT "Fix Child Chat Delivery Bug": never translate.
+- Fictional example: "Puoi riparare il filtro del catalogo?" (Italian) → "Ripara Filtro Del Catalogo". Keep the language of the message.
 
-QUESTIONS: If the message is a question (not a task command), use "Research [4 noun-phrase words]" or "Analyze [4 noun-phrase words]".
-GOOD: "Fix Session Naming Word Count", "Build LifeOS TUI Dataviz Module", "Deploy Voice Server Update Hook", "Research South Bay Pet Stores", "Refactor Algorithm Phase Transition Logic"
-BAD: "Fix" (one word), "Make Sure" (two words, not a task), "Analyze ISD ISC BLE" (four words, missing subject completion), "Create LifeOS TELOS Seriously Soon" (filler adverbs), "Pull Work See Continue Now" (instruction words), "Show Latest Build Status Page" (meta-instruction), "Pet Stores South Bay Area" (no verb), "Okay Recently Unified Session Name" (random fragments)`;
+QUESTIONS: If the message is a question (not a task command), use "Research [2 to 4 noun-phrase words]" or "Analyze [2 to 4 noun-phrase words]", within the character limit.
+BAD: "Fix" (one word), "Make Sure" (two words, not a task), "Analyze ISD ISC BLE" (four words, missing subject completion), "Create LifeOS TELOS Seriously Soon" (filler adverbs), "Pull Work See Continue Now" (instruction words), "Show Latest Build Status Page" (meta-instruction)`;
 }
 
 /**
- * The LANGUAGE block below is load-bearing. Every example in this prompt is in
- * English, and a model reads twenty English examples as an output-language
- * contract no matter what the user wrote — so an Italian conversation came back
- * named "Fix Child Chat Delivery Bug" and its owner could not find their own
- * session in a list. #1774 fixed accent-stripping and #1718 made the validator
- * shape-only, so the pipeline already ACCEPTS non-English names; nothing was
- * producing them. (public issue #1906, @xmasyx)
+ * The LANGUAGE rule keeps model outputs in the language of the user's message,
+ * even when most prompt examples are English. Accent preservation and shape-only
+ * validation support non-English names (#1774, #1718, #1906, @xmasyx).
  */
 /** What a good working title is: the tab-title rules the first-prompt namer and the current-task request share. */
 function workingTitleRules(): string {
-  return `Create a 2-4 word gerund phrase describing what WORK is being done — the project/feature/system being worked on, NOT how the user asked.
-Rules: Start with gerund (-ing verb), include the specific subject/project, end with period, max 4 words.
+  return `Create a short activity title describing the project, feature, or system being worked on.
+In English, use a 2-4 word gerund phrase ending in a period. In other languages, use a natural, single-line phrase within ${NAME_MAX_CHARS} characters. Report its language in title_language as a short BCP 47 tag such as en, it, fr, or ja.
 CRITICAL: Extract the SUBJECT of the work, not the user's instruction. "Pull up the LifeOS TUI" → "Building LifeOS TUI." (the work), NOT "Pulling up work." (the instruction).
 GOOD: "Fixing auth bug.", "Building LifeOS dashboard.", "Debugging feed system.", "Researching pet stores."
 BAD: "Pulling up work.", "Completing the task.", "Showing session data.", "Working on it.", "Whering are pet."
 QUESTIONS: If the message is a question (Where/What/How/Why/When), use "Researching [subject]." — e.g., "Where are pet stores?" → "Researching pet stores."`;
 }
 
-// ── The current task on follow-ups (2026-10-10, ISA F8) ───────────────────────
+// ── The current task on follow-ups (ISA F8) ───────────────────────
 // The session name rides the herdr workspace row, the status line and Pulse.
 // The tab showed the same name, so nothing said what the session was doing
 // right now, so the tab shows the immediate task while the herdr title and the
-// status line keep the real session name (2026-10-10). Every follow-up but a rating, praise or system text makes ONE
+// status line keep the real session name. Every follow-up but a rating, praise or system text makes ONE
 // model request, and that request always returns `current_task`; the name
 // correction and the recalibration fold into it, so no prompt makes two.
 
@@ -808,7 +844,7 @@ Write it in the language ${PRINCIPAL_NAME} writes in.`;
 }
 
 /** The JSON field every follow-up reply carries. */
-const CURRENT_TASK_FIELD = `"current_task": "<2-4 word gerund phrase ending with period>"`;
+const CURRENT_TASK_FIELD = `"current_task": "<activity title>", "title_language": "<language tag>"`;
 
 /** The system prompt for a follow-up that asks only for the current task. */
 export function buildCurrentTaskPrompt(): string {
@@ -820,19 +856,25 @@ OUTPUT FORMAT (JSON only, single object on one line, no prose, no markdown):
 {${CURRENT_TASK_FIELD}}`;
 }
 
-/**
- * Validate the model's current task. Returns a gerund-led working title of 2 to
- * 4 words that isValidWorkingTitle accepts (a longer reply is capped at five
- * words, then cut to the longest prefix the validator takes, which allows four),
- * or null for an empty, markup-bearing, profane or non-gerund task. Pure.
- */
-export function acceptCurrentTask(raw: unknown): string | null {
+function usesLocalizedTitle(language: unknown): boolean {
+  return typeof language === 'string' && /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(language)
+    && !/^en(?:-|$)/i.test(language);
+}
+
+/** Accept a single safe activity title. Older replies without a language use the English validator. */
+export function acceptCurrentTask(raw: unknown, language?: unknown): string | null {
   if (typeof raw !== 'string') return null;
-  // One sentence only: a reply that runs on would otherwise splice its second sentence into the title.
+  // The tab uses | to separate its label and activity.
+  if (/[*`<>{}[\]|\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/u.test(raw)) return null;
+  if (usesLocalizedTitle(language)) {
+    const title = raw.trim();
+    if (Array.from(title).length > NAME_MAX_CHARS || !/\p{L}/u.test(title)) return null;
+    if (title.split(/\s+/).some(word => PROFANITY_WORDS.has(word.toLowerCase().replace(/[^a-z]/g, '')))) return null;
+    return title;
+  }
+  // Take only the first sentence of an English reply.
   const text = raw.trim().split(/[.!?;](?:\s|$)/)[0].trim();
   if (!text) return null;
-  // `|` is the tab title's own label separator, so it counts as markup here.
-  if (/[*`<>{}[\]|]/.test(text)) return null;
   const words = text.split(/\s+/).filter(Boolean).slice(0, 5);
   if (words.some(w => PROFANITY_WORDS.has(w.toLowerCase().replace(/[^a-z]/g, '')))) return null;
   words[0] = words[0].charAt(0).toUpperCase() + words[0].slice(1);
@@ -852,8 +894,9 @@ ${sessionNameRules()}` : ''}
 
 OUTPUT FORMAT (JSON only, single object on one line, no prose, no markdown):
 {
-  "tab_title": "<2-4 word gerund sentence ending with period>"${includeSessionName ? `,
-  "session_name": "<exactly 5 words in Title Case, grammatical task phrase>"` : ''}
+  "tab_title": "<activity title>",
+  "title_language": "<language tag>"${includeSessionName ? `,
+  "session_name": "<3 to 5 words in Title Case, at most ${NAME_MAX_CHARS} characters, grammatical task phrase>"` : ''}
 }`;
 }
 
@@ -864,49 +907,62 @@ OUTPUT FORMAT (JSON only, single object on one line, no prose, no markdown):
 // session name. The follow-up passes (current task, misheard-term correction, recalibration) opt
 // in, because what the session became lives partly in the replies; their validators guard the shape.
 // `assistantTailChars` also keeps the END of each assistant turn: a reply's proposal and next
-// action sit at its end, and a "y" means "do that" (2026-10-10, ISA F8).
-function getRecentContext(transcriptPath: string, maxTurns: number = 6, includeAssistant: boolean = false, assistantChars: number = 150, assistantTailChars: number = 0): string {
+// action sit at its end, and a "y" means "do that" (ISA F8).
+function getRecentContext(transcriptPath: string, maxTurns: number = 6, includeAssistant: boolean = false, assistantChars: number = 150, assistantTailChars: number = 0, maxBytes: number = TRANSCRIPT_TAIL_BYTES): string {
   try {
     if (!transcriptPath || !existsSync(transcriptPath)) return '';
     // A bounded tail: only the last turns are kept, and whole-file reads of long sessions held prompts for seconds (ISC-18).
-    const lines = readTranscriptTail(transcriptPath);
-    const turns: { role: string; text: string }[] = [];
-
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      try {
-        const entry = JSON.parse(line);
-        if (entry.type === 'user' && entry.message?.content) {
-          let text = '';
-          if (typeof entry.message.content === 'string') text = entry.message.content;
-          else if (Array.isArray(entry.message.content))
-            text = entry.message.content.filter((c: any) => c.type === 'text').map((c: any) => c.text).join(' ');
-          // Synthetic local-command records are `type:"user"` too; the model
-          // must not see a command's stdout as something the user said (#2033).
-          const own = stripHarnessMarkup(text);
-          if (own) turns.push({ role: 'User', text: own.slice(0, 200) });
-        }
-        if (includeAssistant && entry.type === 'assistant' && entry.message?.content) {
-          const text = typeof entry.message.content === 'string'
-            ? entry.message.content
-            : Array.isArray(entry.message.content)
-              ? entry.message.content.filter((c: any) => c.type === 'text').map((c: any) => c.text).join(' ')
-              : '';
-          if (text) {
-            const summaryMatch = text.match(/SUMMARY:\s*([^\n]+)/i);
-            const head = summaryMatch ? summaryMatch[1] : text.slice(0, assistantChars);
-            // The tail starts where the head stopped, so a mid-length reply is never quoted twice.
-            const tailFrom = Math.max(summaryMatch ? 0 : assistantChars, text.length - assistantTailChars);
-            const tail = assistantTailChars > 0 && tailFrom < text.length ? text.slice(tailFrom) : '';
-            turns.push({ role: 'Assistant', text: tail ? `${head} … ${tail}`.replace(/\s+/g, ' ') : head });
-          }
-        }
-      } catch {}
+    // A caller that passes a larger `maxBytes` gets the window grown until it holds the turns it asked for:
+    // a long agentic turn puts megabytes of tool output after the last words anyone said (ISA F12, ISC-84).
+    const size = statSync(transcriptPath).size;
+    let turns: { role: string; text: string }[] = [];
+    for (let bytes = Math.min(TRANSCRIPT_TAIL_BYTES, maxBytes); ; bytes = Math.min(bytes * 4, maxBytes)) {
+      turns = textTurns(readTranscriptTail(transcriptPath, bytes), includeAssistant, assistantChars, assistantTailChars);
+      if (turns.length >= maxTurns || bytes >= maxBytes || bytes >= size) break;
     }
-
     const recent = turns.slice(-maxTurns);
     return recent.length > 0 ? recent.map(t => `${t.role}: ${t.text}`).join('\n') : '';
   } catch { return ''; }
+}
+
+/** The turns that carry words, in order: what the user typed and, when asked for, what the assistant said. */
+function textTurns(lines: string[], includeAssistant: boolean, assistantChars: number, assistantTailChars: number): { role: string; text: string }[] {
+  const turns: { role: string; text: string }[] = [];
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    // A large tool result holds no words of either party; parsing it is the whole cost of a wide window.
+    // Matched as JSON structure (unescaped quotes), so a pasted prompt that quotes these words is still read (ISC-93).
+    if (line.length > 20_000 && (line.includes('"type":"tool_result"') || line.includes('"toolUseResult":')) && !line.includes('"type":"text"')) continue;
+    try {
+      const entry = JSON.parse(line);
+      if (entry.type === 'user' && entry.message?.content) {
+        let text = '';
+        if (typeof entry.message.content === 'string') text = entry.message.content;
+        else if (Array.isArray(entry.message.content))
+          text = entry.message.content.filter((c: any) => c.type === 'text').map((c: any) => c.text).join(' ');
+        // Synthetic local-command records are `type:"user"` too; the model
+        // must not see a command's stdout as something the user said (#2033).
+        const own = stripHarnessMarkup(text);
+        if (own) turns.push({ role: 'User', text: redactThenCut(own, 200) });
+      }
+      if (includeAssistant && entry.type === 'assistant' && entry.message?.content) {
+        const text = redactLabelled(typeof entry.message.content === 'string'
+          ? entry.message.content
+          : Array.isArray(entry.message.content)
+            ? entry.message.content.filter((c: any) => c.type === 'text').map((c: any) => c.text).join(' ')
+            : '');
+        if (text) {
+          const summaryMatch = text.match(/SUMMARY:\s*([^\n]+)/i);
+          const head = summaryMatch ? summaryMatch[1] : text.slice(0, assistantChars);
+          // The tail starts where the head stopped, so a mid-length reply is never quoted twice.
+          const tailFrom = Math.max(summaryMatch ? 0 : assistantChars, text.length - assistantTailChars);
+          const tail = assistantTailChars > 0 && tailFrom < text.length ? text.slice(tailFrom) : '';
+          turns.push({ role: 'Assistant', text: tail ? `${head} … ${tail}`.replace(/\s+/g, ' ') : head });
+        }
+      }
+    } catch {}
+  }
+  return turns;
 }
 
 // ══════════════════════════════════════════════════
@@ -954,14 +1010,16 @@ function isKnownCommandOrSkill(token: string): boolean {
 }
 
 /**
- * A leading command shortcut with arguments ("ha https://x.com/…") is not a
- * word in any language, but the naming model saw only "ha" plus a URL and the
- * LANGUAGE block read it as Italian ("has"), so the session got an Italian
- * name (2026-10-02; an earlier "ha <youtube>" did the same). This note tells the model what the
- * shortcut means, and when nothing else in the message is natural language it
- * fixes the output language to English instead of letting the shortcut decide.
+ * Explain the shortcut to the naming model. When its arguments contain no
+ * natural language, use English so the shortcut spelling cannot set the language.
+ *
+ * A first word that only shares a command's name is not that command. The note
+ * asserts the command when the caller saw the harness run it (`invoked`), when
+ * the word carries its slash, or when nothing after it is language (a link or
+ * a path alone). In every other case it tells the model both readings and lets
+ * the sentence decide (identity ISA ISC-94).
  */
-export function commandShortcutNote(rawPrompt: string): string | null {
+export function commandShortcutNote(rawPrompt: string, opts: { invoked?: boolean } = {}): string | null {
   const tokens = rawPrompt.trim().split(/\s+/);
   if (tokens.length < 2) return null;
   const token = tokens[0].replace(/^\//, '');
@@ -971,8 +1029,12 @@ export function commandShortcutNote(rawPrompt: string): string | null {
     .replace(/https?:\/\/\S+/gi, ' ')
     .replace(/(?:~|\.{0,2})?\/\S+/g, ' ');
   const naturalWords = rest.match(/\p{L}{2,}/gu) ?? [];
+  const invoked = opts.invoked === true || tokens[0].startsWith('/') || naturalWords.length === 0;
+  const means = description ? ` It means: ${description}` : '';
   const lines = [
-    `COMMAND SHORTCUT: the first word "${token}" is a LifeOS command name, not a word in any language.${description ? ` It means: ${description}` : ''} Name the work after that action applied to the rest of the message.`,
+    invoked
+      ? `COMMAND SHORTCUT: the first word "${token}" is a LifeOS command name, not a word in any language.${means} Name the work after that action applied to the rest of the message.`
+      : `POSSIBLE COMMAND SHORTCUT: the first word "${token}" is also a LifeOS command name.${means} Read the message to tell which use this is. If the rest of the message is only what that command acts on (a topic, a name, a link), it is the command: name the work after that action applied to the rest. If the message is a sentence in which "${token}" is an ordinary word, it is not the command: disregard this note, name the session from the sentence alone, and never take the name's verb from the command.`,
   ];
   if (naturalWords.length < 3) {
     lines.push('LANGUAGE: apart from the command name, this message has no natural-language sentence (only URLs, paths, or a few tokens), so write every output in English.');
@@ -1016,7 +1078,7 @@ export function extractCommandArgs(rawPrompt: string): string {
  * name: the command's own title ("# a — Analyze" → "Analyze", "# /rc — Cut a
  * Release Candidate (…)" → "Cut A Release Candidate"), else the Title-Cased
  * command name. Never "<X> Skill Run": the name comes from what is running and
- * what the prompt asked (2026-10-09).
+ * what the prompt asked.
  */
 export function commandTitle(token: string): string {
   try {
@@ -1037,7 +1099,7 @@ export function commandTitle(token: string): string {
  * plus how to name a bare one (no subject typed, so the name is the action).
  */
 export function commandNamingNote(token: string, args: string): string {
-  if (args) return commandShortcutNote(`${token} ${args}`) ?? '';
+  if (args) return commandShortcutNote(`${token} ${args}`, { invoked: true }) ?? '';
   const description = commandDescription(token);
   return [
     `COMMAND: the message is the LifeOS command "${token}" with nothing after it.${description ? ` It means: ${description}` : ''}`,
@@ -1075,31 +1137,31 @@ export interface PPContinuation {
   algoIteration: boolean;
   inferenceStart: number;
   /** Follow-up correction pass: the model is asked only whether the stored
-   * name carries a misheard/misspelled term (2026-09-10). */
+   * name carries a misheard/misspelled term. */
   nameCorrection?: boolean;
   /** Follow-up recalibration pass: the model is asked whether the session's
-   * main subject moved away from the stored name (2026-10-10). */
+   * main subject moved away from the stored name. */
   recalibrate?: boolean;
   /** Follow-up request: the reply carries `current_task`, the tab's activity
-   * (2026-10-10). Alone it is the plain task request; with nameCorrection or
+   * Alone it is the plain task request; with nameCorrection or
    * recalibrate it rides that same single request. */
   currentTask?: boolean;
   currentName?: string;
+  /** The recheck was planned at the end of a turn (Stop), not on a prompt: no
+   * current task rides it, and nothing stamps the tab as working (ISA F12). */
+  turnEnd?: boolean;
 }
 export interface PPModelRequest { system: string; prompt: string; level: 'low' | 'medium' }
 export interface PPPlan { request: PPModelRequest; continuation: PPContinuation }
 
-// ── Name correction on early follow-ups (2026-09-10) ───────────────────────────
-// The name is set once from the first prompt, and dictation and typing put
-// misheard terms in it ("update the ISIS system" → a session named ISIS when
-// the work is the ISA). The DA corrects the term in the reply; the title never
-// followed. The first NAME_CORRECTION_CHECKS follow-up prompts that reach the
-// model gates re-read the stored name against the conversation (user AND
-// assistant turns, since the correction usually lives in the DA's reply) and
-// swap the misheard term. A topic pivot is NOT a correction — recalibration
-// (below) handles that, on its own schedule — so the accepted replacement must
-// keep most of its words (isTermSubstitution). One correction per session,
-// then the pass stops.
+// ── Name correction on early follow-ups ─────────────────────────────────────
+// The first prompt can put a dictation or typing error into the session name.
+// The first NAME_CORRECTION_CHECKS follow-ups that reach the model gates
+// compare the stored name with both sides of the conversation, since either
+// speaker may supply the corrected term. isTermSubstitution requires the
+// replacement to keep most of the name's words. Topic changes go through
+// recalibration on its own schedule. This pass accepts one correction per
+// session.
 const NAME_CORRECTION_CHECKS = 3;
 // Resolved per call, like session-identity's paths: a constant froze the
 // LIFEOS_DIR of whichever caller imported this module first, so a second test
@@ -1155,6 +1217,7 @@ export interface NameCorrectionReply {
   tab_label?: string | null;
   reason?: string | null;
   current_task?: string | null;
+  title_language?: string;
 }
 
 /**
@@ -1176,7 +1239,7 @@ export function acceptNameCorrection(currentName: string, reply: NameCorrectionR
 }
 
 export function buildCorrectionPrompt(currentName: string): string {
-  return `You check whether a session name carries a misheard or misspelled term. ${PRINCIPAL_NAME} is the only user; the AI assistant is ${ASSISTANT_NAME}. ${PRINCIPAL_NAME} often dictates, so the first message can contain a term that was transcribed or typed wrong ("ISIS" for "ISA", "pulse" for "Pulse", "sea suite" for "C-suite"). The session was named from that first message. The conversation since then, especially ${ASSISTANT_NAME}'s replies, shows what the term actually was.
+  return `You check whether a session name carries a misheard or misspelled term. ${PRINCIPAL_NAME} is the only user; the AI assistant is ${ASSISTANT_NAME}. The first message can contain a transcription error or typo (for example, "ISIS" for "ISA", "pulse" for "Pulse", or "sea suite" for "C-suite"). The session was named from that first message. The conversation since then, especially ${ASSISTANT_NAME}'s replies, shows what the term actually was.
 
 STORED SESSION NAME: "${currentName}"
 
@@ -1190,14 +1253,13 @@ OUTPUT FORMAT (JSON only, single object on one line, no prose, no markdown):
 {"corrected": <true|false>, "session_name": "<the fixed name, or null>", "reason": "<one short clause: which term, and what it was>", ${CURRENT_TASK_FIELD}}`;
 }
 
-// ── Name recalibration on later follow-ups (2026-10-10) ───────────────────────
-// A long session moves on from what its first prompt was about, and the name
-// it got then stops describing it, most of all in long-running sessions
-// (2026-10-10). Once the correction
-// window is spent, a follow-up that finds the session due (session-identity.ts:
-// at most every ten minutes, never for a pinned or ISA-named session) asks the
-// model one question: has the main subject moved so far that the name would
-// mislead someone scanning tabs? Only then does the name change, through the
+// ── Name recalibration on later follow-ups ──────────────────────────────────
+// A session name can become stale when the work moves on from the first prompt.
+// After the correction window, a follow-up that finds the session due (session-identity.ts:
+// at most every four minutes, never for a pinned session) asks the
+// model one question: does the name still say what the session is working on?
+// It changes when the work moved, or once per piece of work when the name was
+// wrong for it (ISA F12). Either way the name changes through the
 // one writer, so the status line, the tab (kitty or herdr), Pulse /agents and
 // Claude Code's own title all follow.
 //
@@ -1211,9 +1273,12 @@ const RECALIBRATION_MAX_OVERLAP = 0.6;
 
 export interface RecalibrationReply {
   rename?: boolean;
+  /** Why it is a rename: the work moved, or the same work needs a better name (ISA F12). */
+  kind?: string | null;
   session_name?: string | null;
   reason?: string | null;
   current_task?: string | null;
+  title_language?: string;
 }
 
 /** Shared lowercase words divided by the longer name's word count. */
@@ -1227,34 +1292,83 @@ function nameWordOverlap(a: string, b: string): number {
   return shared / longer;
 }
 
+/** Why a recheck reply did not become a rename. Logged, so a kept name can be replayed. */
+export type RecheckRefusal = 'keep' | 'invalid' | 'same' | 'defect' | 'history' | 'authored' | 'polish';
+type RecheckOpts = { polish?: boolean; history?: readonly string[]; retired?: readonly string[]; authored?: boolean };
+
 /**
- * Validate the model's recalibration reply against the stored name. Returns the
- * new name to store, or null when the name should stay. Pure: no I/O.
- * Refuses a keep, markup, profanity, anything the inferred-name validator
- * rejects, and a rewording of the same subject (word overlap at or above 60%).
+ * Judge the model's recheck reply against the stored name: the new name and why it is a
+ * rename, or the rule that refused it. Pure: no I/O. Refuses a keep, markup, profanity, and
+ * anything the inferred-name validator rejects. A rewording of the same work (kind `better`,
+ * or word overlap at or above 60% whatever kind the model gave) passes once per piece of
+ * work: it is refused when `polish` is false, when the name was written for the work itself
+ * (`authored`: an ISA's own name, ISA F16), and when it returns to one of the session's
+ * earlier names (ISA F12). A reply that says the work moved may take an earlier name back:
+ * a return to earlier work can reuse the name for that work. A `retired` name was replaced as the wrong wording and never
+ * returns, and an authored name comes off only for a reply that says `moved` (ISA F16).
  */
-export function acceptRecalibration(currentName: string, reply: RecalibrationReply | null | undefined): { name: string } | null {
-  if (!reply || reply.rename !== true || typeof reply.session_name !== 'string' || !reply.session_name.trim()) return null;
-  if (/[*`<>{}[\]]/.test(reply.session_name)) return null;
-  const words = reply.session_name.trim().split(/\s+/).filter(Boolean).slice(0, 5);
-  if (words.some(w => PROFANITY_WORDS.has(w.toLowerCase()))) return null;
+export function judgeRecalibration(
+  currentName: string,
+  reply: RecalibrationReply | null | undefined,
+  opts: RecheckOpts = {},
+): { name: string; kind: RenameKind } | { refused: RecheckRefusal } {
+  if (!reply || reply.rename !== true || typeof reply.session_name !== 'string' || !reply.session_name.trim()) return { refused: 'keep' };
+  if (/[*`<>{}[\]]/.test(reply.session_name)) return { refused: 'invalid' };
+  const words = capNameWords(trimDanglingEnd(reply.session_name.trim().split(/\s+/).filter(Boolean).slice(0, 5)));
+  if (words.some(w => PROFANITY_WORDS.has(w.toLowerCase()))) return { refused: 'invalid' };
   const name = words.map(w => titleCase(w)).join(' ');
-  if (!name || !isValidInferredSessionName(name)) return null;
-  if (name.toLowerCase() === currentName.trim().toLowerCase()) return null;
-  if (nameWordOverlap(currentName, name) >= RECALIBRATION_MAX_OVERLAP) return null;
-  return { name };
+  if (!name || !isValidInferredSessionName(name)) return { refused: 'invalid' };
+  if (name.toLowerCase() === currentName.trim().toLowerCase()) return { refused: 'same' };
+  // A name with its own defect is no fix for one (ISC-91).
+  if (nameDefect(name)) return { refused: 'defect' };
+  const among = (list: readonly string[] | undefined) => (list ?? []).some(h => h.trim().toLowerCase() === name.toLowerCase());
+  // A name replaced as the wrong wording never returns, whatever the reply calls it.
+  if (among(opts.retired)) return { refused: 'history' };
+  const hadBefore = among(opts.history);
+  const rewording = reply.kind === 'better' || nameWordOverlap(currentName, name) >= RECALIBRATION_MAX_OVERLAP;
+  if (!rewording) {
+    // Only a reply that says the work moved takes an authored name off, or an earlier name back.
+    // A kind-less one could be two wordings of the same work trading the name (ISC-92).
+    if (opts.authored && reply.kind !== 'moved') return { refused: 'authored' };
+    if (hadBefore && reply.kind !== 'moved') return { refused: 'history' };
+    return { name, kind: 'moved' };
+  }
+  if (hadBefore) return { refused: 'history' };
+  if (opts.authored) return { refused: 'authored' };
+  if (opts.polish === false) return { refused: 'polish' };
+  return { name, kind: 'better' };
 }
 
-export function buildRecalibrationPrompt(currentName: string): string {
-  return `You decide whether a session's name still says what the session is about. ${PRINCIPAL_NAME} is the only user; the AI assistant is ${ASSISTANT_NAME}. ${PRINCIPAL_NAME} scans session names in his terminal tabs and task list to find his work. The name was set from the session's first message; the session may have moved on since.
+/** The rename `judgeRecalibration` accepted, or null when the name should stay. */
+export function acceptRecalibration(
+  currentName: string,
+  reply: RecalibrationReply | null | undefined,
+  opts: RecheckOpts = {},
+): { name: string; kind: RenameKind } | null {
+  const verdict = judgeRecalibration(currentName, reply, opts);
+  return 'refused' in verdict ? null : verdict;
+}
 
-CURRENT SESSION NAME: "${currentName}"
+export function buildRecalibrationPrompt(currentName: string, opts: { polish?: boolean; authored?: boolean } = {}): string {
+  // An ISA's own name was written for the work: its wording is never judged, only whether the
+  // session is still on that work (ISA F16).
+  const defect = opts.authored ? null : nameDefect(currentName);
+  const authoredNote = opts.authored ? `
+AUTHORED NAME: this name was written for the work itself, in the document that defines it. Its wording is not yours to improve, and it is right for that work even where it breaks the naming rules below (no verb, an unusual length): answer KEEP unless the session has left that work for a different one.` : '';
+  const knownDefect = defect ? `
+KNOWN DEFECT: ${defect}. KEEP is not an answer for this name: answer BETTER with the name this session should have, or MOVED when the work has changed as well.` : '';
+  const better = opts.authored || (opts.polish === false && !defect) ? '' : `
+- BETTER → rename = true, kind = "better". The work is the same, but the name gets it wrong in one of four ways: its verb does not match what is being done (an "Interview" or "Analyze" name on a session that is building or fixing), it carries a misheard or misspelled term, it is cut off mid-phrase, or it is too vague to tell this session from others on the same system. Write the name the session should have had. A name that is fine, or that you would only word differently, is KEEP. So is a name that says the work in a word more or fewer than you would use: word count alone is no reason to change it.`;
+  return `You keep a session's name true to the work it is doing. ${PRINCIPAL_NAME} is the only user; the AI assistant is ${ASSISTANT_NAME}. ${PRINCIPAL_NAME} runs many sessions at once and finds each one by its name in his terminal tabs, status line and task list. A name is right when he can read it and know which session this is and what it is working on now.
 
-The session NAME carries the plot: the overall project or subject the whole session serves. What the session is doing this minute is shown separately as current_task, so the name never has to track the latest step.
+CURRENT SESSION NAME: "${currentName}"${knownDefect}${authoredNote}
 
-You get the session's FIRST MESSAGE, its EARLIER NAMES when it has had any (oldest first, each one a phase of the session), the RECENT CONVERSATION, and the CURRENT MESSAGE. Decide ONE thing: has the session's OVERALL subject changed so much that the current name would mislead ${PRINCIPAL_NAME} about what the session as a whole is for?
-- NO → rename = false, session_name = null. A new phase, sub-task, follow-on step or next piece of the same project is NOT a move; that is current_task's job. Neither is a rewording, a better verb, a broader name that would also fit, or a side question the session will return from. If the current name still describes the work going on now, keep it. When in doubt, rename = false.
-- YES, only when the session has left its subject for a different one and the current name no longer covers most of it → rename = true. A subject is a specific piece of work, never the codebase or system it lives in: two unrelated jobs in the same repo are two subjects. The new name must cover the earlier names AND the current work: name the umbrella they share, never only the latest step. Follow the SESSION NAME rules below exactly.
+The session NAME carries the piece of work the session is on: the project, feature, fix or question. It never tracks single steps; those are shown separately as current_task.
+
+You get the session's FIRST MESSAGE, its EARLIER NAMES when it has had any (oldest first, each one a phase of the session), the RECENT CONVERSATION, and then either the CURRENT MESSAGE or the end of the reply that just closed the turn. Judge the CURRENT NAME against what the session is doing now and give exactly one answer. The first message and the earlier names only show where the session has been: a session that already took a new name has not moved again just because it is far from its first message.
+- KEEP → rename = false, kind = null, session_name = null. The name is about the work the session is on now and reads as a clear, complete phrase. A next step, sub-task, deploy, commit, test or follow-on piece of the same work is NOT a move. Neither is a side question the session will return from, or a note from another session asking this one for something. When the name is right, keep it: a name that changes for no reason is as bad as a wrong one.
+- MOVED → rename = true, kind = "moved". The session has left the work the name describes, and most of the recent conversation is on a different piece of work. A piece of work is specific, never the codebase or system it lives in: two unrelated jobs in the same repo are two pieces of work. Name the work the session is on now; when it is back on work one of its earlier names already says, give that earlier name again. When the earlier names and the current work are parts of one larger project, name that project rather than its latest part. The end of the last reply usually describes the latest step, and a step alone is never a move: a deploy gate, a review finding, a held commit or a fix found along the way belongs to the work it serves.${better}
+Follow the SESSION NAME rules below exactly.
 
 ${namingLanguageRule()}
 
@@ -1264,7 +1378,101 @@ ${sessionNameRules()}
 ${currentTaskRules()}
 
 OUTPUT FORMAT (JSON only, single object on one line, no prose, no markdown):
-{"rename": <true|false>, "session_name": "<the new 5-word name, or null>", "reason": "<one short clause: what the session is about now>", ${CURRENT_TASK_FIELD}}`;
+{"rename": <true|false>, "kind": ${better ? '<"moved"|"better"|null>' : '<"moved"|null>'}, "session_name": "<the new name, at most ${NAME_MAX_CHARS} characters, or null>", "reason": "<one short clause: what the session is working on now>", ${CURRENT_TASK_FIELD}}`;
+}
+
+// ── The recheck request and its turn-end trigger (ISA F12) ────────────────────
+// The recheck rode prompts only, so a session with one long prompt was never
+// checked, and a name was judged before the work it started was done. It now
+// also runs when a turn ends, where the reply that just closed says best what the
+// session did. Both triggers share one slot per interval, so a session is checked
+// at most once every RECALIBRATION_INTERVAL_MS however many prompts and turn ends
+// fall inside it, and an idle session costs nothing.
+
+/** The one recheck request both triggers send: the first message, the earlier
+ *  names, the recent conversation, then `closing` (the current message, or the end
+ *  of the reply that closed the turn). */
+export function recheckRequest(sessionId: string, currentName: string, transcriptPath: string, closing: string, recent?: string): PPModelRequest {
+  const firstMessage = getFirstUserMessage(transcriptPath);
+  const recentContext = recent ?? recheckContext(transcriptPath);
+  const prompt = [
+    firstMessage ? `FIRST MESSAGE OF THE SESSION:\n${firstMessage}` : null,
+    earlierNamesBlock(readNameHistory(sessionId).map(redactLabelled)),
+    recentContext ? `RECENT CONVERSATION:\n${recentContext}` : null,
+    closing,
+  ].filter(Boolean).join('\n\n');
+  const authored = !!resolveSessionRow(sessionId)?.namedByIsa;
+  return { system: buildRecalibrationPrompt(redactLabelled(currentName), { polish: !polishSpent(sessionId), authored }), prompt, level: 'low' };
+}
+
+/** How far back a recheck may read for recent user text beyond large tool results. */
+const RECHECK_TAIL_BYTES = 32 * 1024 * 1024;
+
+/** The recent conversation a recheck judges the name against. */
+function recheckContext(transcriptPath: string): string {
+  return getRecentContext(transcriptPath, 10, true, 300, 300, RECHECK_TAIL_BYTES);
+}
+
+export interface TurnEndInput { session_id?: string; transcript_path?: string; last_assistant_message?: string; stop_hook_active?: boolean }
+
+/** Characters kept from the end of the reply that closed the turn: its summary and closer sit there. */
+const TURN_END_REPLY_CHARS = 500;
+
+/**
+ * Plan the turn-end recheck, or null when there is nothing to check: no name
+ * yet, a re-stop after a gate, or a session that is not due (pinned, or checked
+ * inside the interval). Takes the interval's slot before returning,
+ * as the prompt path does.
+ */
+export function planTurnEnd(data: TurnEndInput, now: number = Date.now()): PPPlan | null {
+  const sessionId = data.session_id ?? '';
+  if (!sessionId || data.stop_hook_active === true) return null;
+  const currentName = readSessionNames()[sessionId];
+  if (!currentName) return planTurnEndFirstName(data, sessionId, now);
+  if (!recalibrationDue(sessionId, now)) return null;
+  const reply = redactLabelled(stripHarnessMarkup(typeof data.last_assistant_message === 'string' ? data.last_assistant_message : '')).replace(/\s+/g, ' ').trim();
+  const transcript = data.transcript_path ?? '';
+  // Nothing to read is nothing to judge: a blind check only ever answers keep. The slot stays free.
+  if (!reply && !(transcript && existsSync(transcript))) return null;
+  // Claimed before the transcript read, which can take a while, so a prompt arriving meanwhile
+  // cannot take the same slot (ISC-89).
+  if (!claimRecalibration(sessionId, now)) return null;
+  const recent = recheckContext(transcript);
+  if (!recent && !reply) return null;
+  const closing = reply
+    ? `END OF THE REPLY THAT JUST CLOSED THE TURN:\n${reply.slice(-TURN_END_REPLY_CHARS)}`
+    : 'The turn just ended. Judge the name from the recent conversation.';
+  console.error(`[PromptProcessing] Planning turn-end name recheck for "${currentName}"`);
+  return {
+    request: recheckRequest(sessionId, currentName, data.transcript_path ?? '', closing, recent),
+    continuation: {
+      sessionId, isFirstPrompt: false, pendingFallbackName: null, deterministicTitle: null, cleanPrompt: '(turn end)', sanitizedPrompt: '',
+      algoIteration: false, inferenceStart: now, recalibrate: true, turnEnd: true, currentName,
+    },
+  };
+}
+
+/**
+ * A session the prompt path left unnamed (an image-only first prompt, a model reply with no JSON
+ * and a floor that refused) is named at every turn end until a name sticks, from what the
+ * conversation has said so far, the reply included (identity ISA ISC-96). Null when there is
+ * nothing to read.
+ */
+export function planTurnEndFirstName(data: TurnEndInput, sessionId: string, now: number = Date.now()): PPPlan | null {
+  const reply = redactLabelled(stripHarnessMarkup(typeof data.last_assistant_message === 'string' ? data.last_assistant_message : '')).replace(/\s+/g, ' ').trim();
+  const transcript = data.transcript_path ?? '';
+  const context = transcript && existsSync(transcript) ? getRecentContext(transcript, 6, true) : '';
+  if (!context && !reply) return null;
+  const closing = reply ? `END OF THE REPLY THAT JUST CLOSED THE TURN:\n${reply.slice(-TURN_END_REPLY_CHARS)}` : '';
+  const userPrompt = [context && `CONTEXT:\n${context}`, closing, 'CURRENT MESSAGE:\n(the turn just ended; name the work this session is doing)'].filter(Boolean).join('\n\n');
+  console.error('[PromptProcessing] Unnamed session at turn end: planning a first name');
+  return {
+    request: { system: buildContextPrompt(true), prompt: userPrompt, level: 'medium' },
+    continuation: {
+      sessionId, isFirstPrompt: true, pendingFallbackName: null, deterministicTitle: null, cleanPrompt: '(turn end)', sanitizedPrompt: '',
+      algoIteration: false, inferenceStart: now, turnEnd: true,
+    },
+  };
 }
 
 /** The session's earlier names as a prompt block, oldest first, or null when it has had none. Pure. */
@@ -1275,7 +1483,7 @@ export function earlierNamesBlock(history: readonly string[]): string | null {
 
 /** Bytes of the transcript read to find its first user message. The first
  * record sits near the top; reading the whole file would cost a long session's
- * full transcript every ten minutes on top of getRecentContext's read. */
+ * full transcript on every recheck on top of getRecentContext's read. */
 const FIRST_MESSAGE_SCAN_BYTES = 1_048_576;
 
 /** The session's first message the user actually typed, harness markup
@@ -1303,7 +1511,7 @@ function getFirstUserMessage(transcriptPath: string): string | null {
       : Array.isArray(content) ? content.filter((c: any) => c?.type === 'text').map((c: any) => c.text).join(' ') : '';
     const own = stripHarnessMarkup(text);
     if (!own || SYSTEM_TEXT_PATTERNS.some(re => re.test(own))) continue;
-    return own.slice(0, 600);
+    return redactThenCut(own, 600);
   }
   return null;
 }
@@ -1365,7 +1573,8 @@ export async function plan(data: HookInput): Promise<PPPlan | null> {
   // ── Determine session state ──
   const existingNames = readSessionNames();
   const isFirstPrompt = !existingNames[sessionId];
-  const sanitizedPrompt = sanitizePromptForNaming(prompt);
+  const redactedPrompt = redactLabelled(prompt);
+  const sanitizedPrompt = sanitizePromptForNaming(redactedPrompt);
 
   // ── Slash-command / skill invocation: name deterministically from the command ──
   // A command name (e.g. "/Upgrade") can never satisfy the natural-language
@@ -1374,11 +1583,11 @@ export async function plan(data: HookInput): Promise<PPPlan | null> {
   // unnamed. The command's own title is stored at once as the floor (bypassing
   // the NL validator), then the namer gets the command's meaning plus whatever
   // was typed after it, so "/a the router" names the analysis of the router
-  // instead of "A Skill Run" (2026-10-09).
+  // instead of "A Skill Run".
   const slashCmd = isFirstPrompt ? extractSlashCommandName(prompt) : null;
   if (slashCmd) {
     const title = commandTitle(slashCmd);
-    const args = sanitizePromptForNaming(extractCommandArgs(prompt));
+    const args = sanitizePromptForNaming(extractCommandArgs(redactedPrompt));
     storeName(sessionId, title, 'slash-command');
     upsertSession(sessionId, title, (args || slashCmd).slice(0, 120));
     // A command run is live work with no ISA declared yet — that is exactly
@@ -1443,7 +1652,7 @@ export async function plan(data: HookInput): Promise<PPPlan | null> {
   if (SYSTEM_TEXT_PATTERNS.some(re => re.test(prompt.trim()))) return null;
   // The length floor is for naming: a 1-2 character first prompt has nothing to
   // name. A follow-up "y" or "c" still says what happens next, read with the
-  // turns before it, so follow-ups only need a non-blank prompt (2026-10-10).
+  // turns before it, so follow-ups only need a non-blank prompt.
   if (isFirstPrompt ? prompt.length < MIN_PROMPT_LENGTH : !prompt.trim()) return null;
 
   // ── Preserve an active run's ascent state across iterations ──
@@ -1454,12 +1663,9 @@ export async function plan(data: HookInput): Promise<PPPlan | null> {
   // when the vocabulary moved, so every current run hit the wipe path
   // (found 2026-07-27); the check is now "is this a live run state?".
   const priorTab = !isFirstPrompt ? readTabState(sessionId) : null;
-  // The run's real state comes from work.json — the SAME row Pulse reads — not
-  // the tab's own persisted file. Trusting the tab file wiped a live ISA back
-  // to ⚡ traverse on any follow-up prompt whenever the last stamp was cairn
-  // (Stop paints cairn) or traverse (found 2026-09-07: a climbing ISA showing
-  // ⚡ while Pulse showed 🧗). The row wins; the tab file is the fallback when
-  // there is no row (native/starting sessions before their first ISA write).
+  // Use the work.json row that Pulse reads so a transient tab stamp cannot
+  // replace a live ISA's ascent on follow-up. Use the tab file when a session
+  // has no row yet.
   const rowAscent = !isFirstPrompt ? resolveSessionRow(sessionId)?.ascent ?? undefined : undefined;
   const rawPrior = rowAscent ?? priorTab?.ascent;
   // Tab state is untyped on disk; only a value the ascent table knows is a prior state.
@@ -1471,7 +1677,7 @@ export async function plan(data: HookInput): Promise<PPPlan | null> {
   // Follow-ups keep the session's identity on the tab; the raw prompt is
   // only a title source on the first prompt, before a session name exists.
   const sessionTitle = !isFirstPrompt ? followupTitleFromSessionName(sessionId) : null;
-  const deterministicTitle = quickTitle(prompt);
+  const deterministicTitle = quickTitle(redactedPrompt);
   const thinkingTitle = sessionTitle || deterministicTitle || getWorkingFallback();
   stampWorkingTab(thinkingTitle);
 
@@ -1479,19 +1685,21 @@ export async function plan(data: HookInput): Promise<PPPlan | null> {
   // The stamp below, from the stored session name, is only the placeholder
   // until the reply lands. 7.0.0 BLE cut the per-prompt call because the hook
   // made the principal wait on every prompt; the hook is async now, so nobody waits, and
-  // the call buys the tab its real job: the task at hand (2026-10-10, ISA F8).
+  // the call buys the tab its real job: the task at hand (ISA F8).
   // Exactly one request per follow-up. It asks for `current_task`, plus at most
   // one name question: the misheard-term correction window first, then the
-  // ten-minute recalibration, which renames the session when its main subject
+  // four-minute recalibration, which renames the session when its work
   // has moved. Otherwise it is the plain task request at the low level.
   if (!isFirstPrompt) {
     const followupTitle = sessionTitle
       || (deterministicTitle && isValidWorkingTitle(deterministicTitle) ? deterministicTitle : getWorkingFallback());
     stampWorkingTab(followupTitle);
+    const cleanFollowup = redactedPrompt.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 600);
     appendPromptProcessingTelemetry({
       timestamp: new Date().toISOString(),
       session_id: sessionId,
-      prompt_excerpt: prompt.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120),
+      // TurnOutcome uses the excerpt as input. Redact before taking the excerpt.
+      prompt_excerpt: cleanFollowup.slice(0, 120),
       tab_title: followupTitle,
       source: 'deterministic-followup',
       latency_ms: 0,
@@ -1501,9 +1709,8 @@ export async function plan(data: HookInput): Promise<PPPlan | null> {
     // this guards the type, not a reachable state.
     const currentName = existingNames[sessionId];
     if (!currentName) return null;
-    const cleanFollowup = prompt.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 600);
 
-    // ── Name correction window (2026-09-10) ──
+    // ── Name correction window ──
     // Does the stored name carry a misheard term the conversation has since
     // resolved? Bounded to the first NAME_CORRECTION_CHECKS follow-ups that
     // reach this point, and off for good once a correction lands. Assistant
@@ -1514,7 +1721,7 @@ export async function plan(data: HookInput): Promise<PPPlan | null> {
       const followupPrompt = followupContext ? `CONVERSATION SO FAR:\n${followupContext}\n\nCURRENT MESSAGE:\n${cleanFollowup}` : `CURRENT MESSAGE:\n${cleanFollowup}`;
       console.error(`[PromptProcessing] Planning name-correction check + current task for "${currentName}"`);
       return {
-        request: { system: buildCorrectionPrompt(currentName), prompt: followupPrompt, level: 'medium' },
+        request: { system: buildCorrectionPrompt(redactLabelled(currentName)), prompt: followupPrompt, level: 'medium' },
         continuation: {
           sessionId, isFirstPrompt, pendingFallbackName: null, deterministicTitle, cleanPrompt: cleanFollowup, sanitizedPrompt,
           priorAscent, algoIteration, inferenceStart: Date.now(), nameCorrection: true, currentTask: true, currentName,
@@ -1522,24 +1729,14 @@ export async function plan(data: HookInput): Promise<PPPlan | null> {
       };
     }
 
-    // ── Name recalibration (2026-10-10) ──
     // The slot is taken BEFORE the request goes out, so a prompt that lands
     // while this one's model call is still in flight does not ask again.
     const now = Date.now();
-    if (recalibrationDue(sessionId, now)) {
-      markRecalibrated(sessionId, now);
-      const firstMessage = getFirstUserMessage(data.transcript_path);
-      const recentContext = getRecentContext(data.transcript_path, 10, true, 300, 300);
-      const recalPrompt = [
-        firstMessage ? `FIRST MESSAGE OF THE SESSION:\n${firstMessage}` : null,
-        earlierNamesBlock(readNameHistory(sessionId)),
-        recentContext ? `RECENT CONVERSATION:\n${recentContext}` : null,
-        `CURRENT MESSAGE:\n${cleanFollowup}`,
-      ].filter(Boolean).join('\n\n');
+    if (claimRecalibration(sessionId, now)) {
       console.error(`[PromptProcessing] Planning name recalibration + current task for "${currentName}"`);
       return {
-        // Low: one keep-or-rename judgment, cheap enough to run every ten minutes.
-        request: { system: buildRecalibrationPrompt(currentName), prompt: recalPrompt, level: 'low' },
+        // Low: one keep-or-rename judgment, cheap enough to run every four minutes.
+        request: recheckRequest(sessionId, currentName, data.transcript_path, `CURRENT MESSAGE:\n${cleanFollowup}`),
         continuation: {
           sessionId, isFirstPrompt, pendingFallbackName: null, deterministicTitle, cleanPrompt: cleanFollowup, sanitizedPrompt,
           priorAscent, algoIteration, inferenceStart: now, recalibrate: true, currentTask: true, currentName,
@@ -1564,12 +1761,10 @@ export async function plan(data: HookInput): Promise<PPPlan | null> {
   // ── DETERMINISTIC NAME FLOOR (first prompt only, both carriers) ──
   // The session gets a name NOW, before any model call, so the statusline, the
   // kitty tab prefix (tab-setter reads session-names.json), work.json and the
-  // Pulse agents view agree on this very prompt. finish() overwrites it with
-  // the model's name when that reply lands; when it never lands (2026-09-06:
-  // no armed session had been named since the plugin's in-process model leg
-  // shipped on 09-05, and no first-prompt telemetry row ever appeared), the
-  // floor is what the session keeps. Sits after every trivial-prompt gate so
-  // a "thanks" first prompt still names nothing.
+  // Pulse agents view agree on this prompt. finish() replaces it when the
+  // model returns a name. If no reply arrives, the session keeps the initial
+  // name. This runs after the trivial-prompt gates, so a first prompt that is
+  // only an acknowledgment still leaves the session unnamed.
   // Re-stamp the tab once the floor exists: the tab-setter composes its
   // `LABEL | activity` prefix from session-names.json at stamp time, and the
   // stamp above went out before the name did.
@@ -1578,7 +1773,7 @@ export async function plan(data: HookInput): Promise<PPPlan | null> {
   // ── INFERENCE: Tab title + session name (first prompt only) ──
   console.error('[PromptProcessing] Planning inference (tab title + session name)...');
 
-  const cleanPrompt = markPastedForModel(prompt).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 1000);
+  const cleanPrompt = markPastedForModel(redactedPrompt).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 1000);
   // The first-prompt name excludes Assistant turns so Algorithm scaffolding
   // (phase headers, agent names, SUMMARY lines) cannot contaminate the session name.
   // Only first prompts reach here; the follow-up branch above reads Assistant
@@ -1611,19 +1806,22 @@ export async function plan(data: HookInput): Promise<PPPlan | null> {
  * completed), the task is shown done, in the past tense, rather than
  * re-opening the tab as working on a turn that is over.
  */
-function applyCurrentTask(c: PPContinuation, raw: unknown, stampWorkingTab: (t: string) => void): string | null {
+function applyCurrentTask(c: PPContinuation, raw: unknown, language: unknown, stampWorkingTab: (t: string) => void): string | null {
   if (!c.currentTask) return null;
-  const task = acceptCurrentTask(raw);
+  const task = acceptCurrentTask(raw, language);
   if (!task) return null;
   // Both are guaranteed upstream (plan() never plans without a session id;
   // acceptCurrentTask only returns validator-clean titles). A breach would paint
   // an unowned tab or a garbage activity, so it fails loud instead.
   invariant(typeof c.sessionId === 'string' && c.sessionId.length > 0, 'a current task is stamped onto a known session');
-  invariant(isValidWorkingTitle(task), `an accepted current task is a valid working title, got "${task}"`);
   if (readTabState(c.sessionId)?.state === 'completed') {
-    const words = task.replace(/\.$/, '').split(/\s+/);
-    words[0] = gerundToPastTense(words[0]);
-    setAscentTab('cairn', c.sessionId, words.join(' '));
+    if (usesLocalizedTitle(language)) {
+      setAscentTab('cairn', c.sessionId, task);
+    } else {
+      const words = task.replace(/\.$/, '').split(/\s+/);
+      words[0] = gerundToPastTense(words[0]);
+      setAscentTab('cairn', c.sessionId, words.join(' '));
+    }
   } else {
     stampWorkingTab(task);
   }
@@ -1639,8 +1837,8 @@ function finishCurrentTask(c: PPContinuation, result: { success: boolean; parsed
     appendPromptProcessingTelemetry({ ...base, source: 'current-task-failed', error: String(result.error ?? 'no JSON object').slice(0, 80) });
     return;
   }
-  const proposed = (result.parsed as { current_task?: unknown }).current_task;
-  const task = applyCurrentTask(c, proposed, stampWorkingTab);
+  const { current_task: proposed, title_language } = result.parsed as { current_task?: unknown; title_language?: unknown };
+  const task = applyCurrentTask(c, proposed, title_language, stampWorkingTab);
   console.error(task ? `[PromptProcessing] Current task: "${task}"` : `[PromptProcessing] Current task refused, placeholder kept`);
   appendPromptProcessingTelemetry({ ...base, source: 'current-task', current_task: task, ...(task ? {} : { proposed_task: typeof proposed === 'string' ? proposed.slice(0, 80) : null }) });
 }
@@ -1659,7 +1857,7 @@ function finishNameCorrection(c: PPContinuation, result: { success: boolean; par
   const reply = result.parsed as NameCorrectionReply;
   const accepted = acceptNameCorrection(currentName, reply);
   if (!accepted) {
-    const task = applyCurrentTask(c, reply.current_task, stampWorkingTab);
+    const task = applyCurrentTask(c, reply.current_task, reply.title_language, stampWorkingTab);
     console.error(`[PromptProcessing] Name kept: "${currentName}" (${reply.corrected ? 'proposal rejected' : 'no misheard term'})`);
     appendPromptProcessingTelemetry({ ...base, source: 'name-correction-kept', session_name: currentName, proposed: reply.session_name ?? null, reason: (reply.reason ?? '').slice(0, 120), current_task: task });
     return;
@@ -1668,7 +1866,7 @@ function finishNameCorrection(c: PPContinuation, result: { success: boolean; par
   markNameCorrected(sessionId);
   // The task, when accepted, is the tab's activity; the corrected name's
   // gerund form is only the fallback placeholder.
-  const task = applyCurrentTask(c, reply.current_task, stampWorkingTab);
+  const task = applyCurrentTask(c, reply.current_task, reply.title_language, stampWorkingTab);
   if (!task) stampWorkingTab(sessionNameToTabTitle(accepted.name) || accepted.name.split(/\s+/).slice(0, 4).join(' '));
   console.error(`[PromptProcessing] Corrected session name: "${currentName}" → "${accepted.name}" (${reply.reason ?? 'no reason given'})`);
   appendPromptProcessingTelemetry({ ...base, source: 'name-correction', previous_name: currentName, session_name: accepted.name, tab_label: accepted.label, reason: (reply.reason ?? '').slice(0, 120), current_task: task });
@@ -1677,7 +1875,7 @@ function finishNameCorrection(c: PPContinuation, result: { success: boolean; par
 /** The recalibration leg of finish(): store a validated new name through the
  * one writer (names, labels, the work.json row Pulse /agents reads, the JSONL
  * title) and stamp the tab from it, or leave everything alone. Never voiced. */
-function finishRecalibration(c: PPContinuation, result: { success: boolean; parsed?: unknown; error?: string }, stampWorkingTab: (t: string) => void): void {
+export function finishRecalibration(c: PPContinuation, result: { success: boolean; parsed?: unknown; error?: string }, stampWorkingTab: (t: string) => void): void {
   const { sessionId, currentName = '', cleanPrompt, inferenceStart } = c;
   const base = { timestamp: new Date().toISOString(), session_id: sessionId, prompt_excerpt: cleanPrompt.slice(0, 120), latency_ms: Date.now() - inferenceStart };
   if (!result.success || !result.parsed) {
@@ -1690,30 +1888,75 @@ function finishRecalibration(c: PPContinuation, result: { success: boolean; pars
   // The name moved while the model was thinking (a /rename, SessionRename, an
   // ISA binding): that newer name wins, and this reply was about the old one.
   const storedNow = readSessionNames()[sessionId];
-  const stale = storedNow !== currentName || !!resolveSessionRow(sessionId)?.namedByIsa;
-  const accepted = stale ? null : acceptRecalibration(currentName, reply);
+  // An ISA's own name is judged like any other, and only a move takes it off the session (F16).
+  // An ISA that bound while the model was thinking carries a name this reply never saw.
+  const isaRow = resolveSessionRow(sessionId);
+  const authored = !!isaRow?.namedByIsa;
+  const stale = storedNow !== currentName || (authored && isaRow?.sessionName !== currentName);
+  const verdict = stale ? null : judgeRecalibration(currentName, reply, { polish: !polishSpent(sessionId) || !!nameDefect(currentName), history: readNameHistory(sessionId), retired: readRetiredNames(sessionId), authored });
+  const accepted = verdict && !('refused' in verdict) ? verdict : null;
+  const refused: string | null = stale ? 'stale' : verdict && 'refused' in verdict ? verdict.refused : null;
+  const modelKind = typeof reply.kind === 'string' ? reply.kind : null;
+  const trigger = c.turnEnd ? 'turn-end' : 'prompt';
   if (!accepted) {
     // The task describes the work, not the name, so it lands even when the
     // name moved meanwhile (stale): the stamp composes whatever label is stored now.
-    const task = applyCurrentTask(c, reply.current_task, stampWorkingTab);
+    const task = applyCurrentTask(c, reply.current_task, reply.title_language, stampWorkingTab);
     const why = stale ? 'name changed since planning' : reply.rename ? 'proposal rejected' : 'same subject';
     console.error(`[PromptProcessing] Name kept: "${storedNow ?? currentName}" (${why})`);
-    appendPromptProcessingTelemetry({ ...base, source: 'name-recalibration-kept', session_name: storedNow ?? currentName, proposed: typeof reply.session_name === 'string' ? reply.session_name : null, why, reason, current_task: task });
+    appendPromptProcessingTelemetry({ ...base, source: 'name-recalibration-kept', trigger, kind: modelKind, refused, session_name: storedNow ?? currentName, proposed: typeof reply.session_name === 'string' ? reply.session_name : null, why, reason, current_task: task });
     return;
   }
-  recordReplacedName(sessionId, currentName);
-  storeName(sessionId, accepted.name, 'inference-recalibration');
-  const stored = readSessionNames()[sessionId] ?? accepted.name;
-  const task = applyCurrentTask(c, reply.current_task, stampWorkingTab);
-  if (!task) stampWorkingTab(sessionNameToTabTitle(stored) || stored.split(/\s+/).slice(0, 4).join(' '));
-  console.error(`[PromptProcessing] Recalibrated session name: "${currentName}" → "${stored}" (${reason || 'no reason given'})`);
-  appendPromptProcessingTelemetry({ ...base, source: 'name-recalibration', previous_name: currentName, session_name: stored, reason, current_task: task });
+  // The write checks, under the lock, that the name is still the one this reply judged, so a
+  // /rename or an ISA binding landing meanwhile wins (ISC-90). Nothing else moves unless it landed.
+  const prevLabel = readSessionLabels()[sessionId] ?? null;
+  // The session left its ISA's work, so the ISA's row lets go of it first, and only of the name
+  // this reply judged. Written the other way round, a projection landing in between copied the
+  // ISA's name straight back, and a release that failed left it to return on the next prompt.
+  if (authored && !releaseIsaSessionName(sessionId, currentName)) {
+    const task = applyCurrentTask(c, reply.current_task, reply.title_language, stampWorkingTab);
+    const why = 'ISA name not released';
+    console.error(`[PromptProcessing] Name kept: "${currentName}" (${why})`);
+    appendPromptProcessingTelemetry({ ...base, source: 'name-recalibration-kept', trigger, kind: modelKind, refused: 'release', session_name: currentName, proposed: accepted.name, why, reason, current_task: task });
+    return;
+  }
+  // A session back on its ISA's work takes the ISA's own spelling of the name, so the stored
+  // name and the row agree at once (the judge title-cases every word; an ISA need not).
+  const releasedName = isaRow?.releasedName ?? null;
+  const isaSpelling = !!releasedName && releasedName.toLowerCase() === accepted.name.trim().toLowerCase();
+  const takeName = isaSpelling ? releasedName! : accepted.name;
+  const written = setSessionName(sessionId, takeName, { source: `PromptProcessing:${c.turnEnd ? 'turn-end-recheck' : 'inference-recalibration'}`, repaint: false, ifCurrent: currentName, ...(isaSpelling ? { disambiguate: false } : {}) });
+  if (written.skipped || !written.changed) {
+    // Taken back only while the stored name is still the judged one. A name that changed in
+    // between (a person's rename, another check) relies on this release to stand.
+    if (authored && written.skipped !== 'changed' && written.name === currentName) restoreIsaSessionName(sessionId, currentName);
+    const task = applyCurrentTask(c, reply.current_task, reply.title_language, stampWorkingTab);
+    const why = written.skipped === 'lock-timeout' ? 'name store locked' : written.skipped ? 'name changed since planning' : 'name unchanged';
+    console.error(`[PromptProcessing] Name kept: "${written.name}" (${why})`);
+    appendPromptProcessingTelemetry({ ...base, source: 'name-recalibration-kept', trigger, kind: modelKind, refused: written.skipped === 'lock-timeout' ? 'locked' : written.skipped ? 'stale' : 'same', session_name: written.name, proposed: accepted.name, why, reason, current_task: task });
+    return;
+  }
+  // A session that takes its ISA's name again is back on that work, and the ISA names it once more.
+  if (isaSpelling) restoreIsaSessionName(sessionId, written.name);
+  // Retired only when the model itself called the old name a wrong wording: a move the overlap
+  // rule counted as a rewording leaves a real earlier phase, which the session may return to.
+  recordReplacedName(sessionId, currentName, { reworded: modelKind === 'better', taking: written.name });
+  markRenamed(sessionId, Date.now(), accepted.kind);
+  // A turn that is over has no working stamp coming: repaint it as finished, or leave a tab
+  // that waits on the principal alone (ISC-83). On a prompt the task stamp below paints it.
+  if (c.turnEnd) repaintTab(sessionId, prevLabel, undefined, { turnOver: true });
+  const stored = written.name;
+  const task = applyCurrentTask(c, reply.current_task, reply.title_language, stampWorkingTab);
+  if (!task && !c.turnEnd && readTabState(sessionId)?.state !== 'completed') stampWorkingTab(sessionNameToTabTitle(stored) || stored.split(/\s+/).slice(0, 4).join(' '));
+  console.error(`[PromptProcessing] Recalibrated session name: "${currentName}" → "${stored}" (${accepted.kind}: ${reason || 'no reason given'})`);
+  appendPromptProcessingTelemetry({ ...base, source: 'name-recalibration', trigger, kind: accepted.kind, previous_name: currentName, session_name: stored, reason, current_task: task });
 }
 
 /** Everything after the model call. `result` is Inference's shape: parsed JSON on success. */
 export async function finish(c: PPContinuation, result: { success: boolean; parsed?: unknown; error?: string }): Promise<void> {
   const { sessionId, isFirstPrompt, pendingFallbackName, deterministicTitle, cleanPrompt, sanitizedPrompt, inferenceStart } = c;
-  const stampWorkingTab = stampWorkingTabFor(c);
+  // At a turn end the turn is over: a name found then repaints the finished tab, never a working one.
+  const stampWorkingTab = c.turnEnd ? (() => repaintTab(sessionId, null, undefined, { turnOver: true })) : stampWorkingTabFor(c);
   if (c.nameCorrection) { finishNameCorrection(c, result, stampWorkingTab); return; }
   if (c.recalibrate) { finishRecalibration(c, result, stampWorkingTab); return; }
   if (c.currentTask) { finishCurrentTask(c, result, stampWorkingTab); return; }
@@ -1723,16 +1966,11 @@ export async function finish(c: PPContinuation, result: { success: boolean; pars
 
       // ── Process tab title ──
       let finalTitle = deterministicTitle && isValidWorkingTitle(deterministicTitle) ? deterministicTitle : getWorkingFallback();
-      if (r.tab_title) {
-        const inferredWords = r.tab_title.split(/\s+/);
-        const validated = trimToValidTitle(inferredWords, isValidWorkingTitle);
-        if (validated) {
-          finalTitle = validated;
-        }
-      }
+      const activity = acceptCurrentTask(r.tab_title, r.title_language);
+      if (activity) finalTitle = activity;
       // If inference session name is available, try deriving tab title from it
       // This ensures tab title and session name reflect the same understanding
-      if (isFirstPrompt && r.session_name && !/[*`<>{}[\]]/.test(r.session_name)) {
+      if (isFirstPrompt && r.session_name && !(activity && usesLocalizedTitle(r.title_language)) && !/[*`<>{}[\]]/.test(r.session_name)) {
         const derived = sessionNameToTabTitle(r.session_name);
         if (derived) finalTitle = derived;
       }
@@ -1743,7 +1981,7 @@ export async function finish(c: PPContinuation, result: { success: boolean; pars
         if (/[*`<>{}[\]]/.test(r.session_name)) {
           console.error('[PromptProcessing] Rejected session name with artifacts');
         } else {
-          const nameWords = r.session_name.trim().split(/\s+/).slice(0, 5);
+          const nameWords = modelNameWords(r.session_name);
           const label = nameWords.map(w => titleCase(w)).join(' ');
           const hasProfanity = nameWords.some(w => PROFANITY_WORDS.has(w.toLowerCase()));
           // No per-word length floor: single-char words are legitimate in real
@@ -1767,38 +2005,13 @@ export async function finish(c: PPContinuation, result: { success: boolean; pars
         storeName(sessionId, pendingFallbackName, 'deterministic-fallback');
       }
       // Stamp AFTER the store: the tab-setter composes its `LABEL | activity`
-      // prefix from the stored label at stamp time. Stamping first (pre-2026-09-11)
+      // prefix from the stored label at stamp time. Stamping first
       // froze the floor-name slice on the tab while the status line showed the
       // model's name — the "tab and statusline don't match" bug.
       stampWorkingTab(finalTitle);
 
-      // ── Voice announcement (desktop channel only) ──
-      // Remote channels (iMessage, Siri) do not surface the tab-title
-      // announcement audibly — it would leak desktop voice for a
-      // remote-originated turn. Tab title is set regardless above.
-      const voiceContent = finalTitle && isValidWorkingTitle(finalTitle) ? finalTitle : null;
-      if (voiceContent) {
-        if (isDesktopChannel()) {
-          const identity = getIdentity();
-          try {
-            await fetch(`${PULSE_BASE}/notify`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                message: voiceContent.replace(/\.$/, ''),
-                voice_id: identity.mainDAVoiceID,
-                voice_enabled: true,
-              }),
-              signal: AbortSignal.timeout(5000),
-            });
-          } catch {}
-        } else {
-          const channel = getNotificationChannel();
-          console.error(`[PromptProcessing] Voice OFF (remote channel: ${channel})`);
-          logSkippedVoice({ hookLabel: 'PromptProcessing', message: voiceContent, sessionId });
-        }
-      }
-
+      // No spoken working title (interaction-upgrade ISA ISC-9): the tab shows it, and the voice
+      // speaks only a finished turn that matters (hooks/lib/voice-policy.ts).
 
       appendPromptProcessingTelemetry({
         timestamp: new Date().toISOString(),
@@ -1874,12 +2087,25 @@ async function main() {
     console.error('[PromptProcessing] Hook started');
     const input = await readStdinWithTimeout();
     const data: HookInput = JSON.parse(input);
+    // Stop: the turn-end name recheck (ISA F12). Before the turn-start reports below,
+    // which belong to a prompt. A headless session has no surface that shows a name.
+    if (data.hook_event_name === 'Stop') {
+      if (getNotificationChannel() === 'headless') process.exit(0);
+      const end = planTurnEnd(data as TurnEndInput);
+      if (!end) process.exit(0);
+      // One-shot naming calls do not write transcripts because nothing resumes them.
+      const endResult = await inference({ systemPrompt: end.request.system, userPrompt: end.request.prompt, expectJson: true, level: end.request.level, persistSession: false });
+      await finish(end.continuation, endResult);
+      process.exit(0);
+    }
     // Herdr agents row: a new turn began, so the last turn's open count no longer stands.
     // Before the plugin early-exit below, which covers naming and nothing about herdr.
     try { reportHerdrTurnStart(); } catch (err) { console.error('[PromptProcessing] herdr turn-start failed:', err); }
+    // Rex status record: working again. No-op outside Rex.
+    try { rexTurnStart(); } catch (err) { console.error('[PromptProcessing] rex turn-start failed:', err); }
     // Armed LifeOSHooks session: plan and finish run through HookBridge and the
     // model call is in-process; a second run here would name the session twice.
-    if (hookCovers(data.session_id ?? '', 'prompt-context')) process.exit(0);
+    if (composerCovers(data.session_id ?? '', 'PromptProcessing')) process.exit(0);
     const p = await plan(data);
     if (!p) process.exit(0);
     const result = await inference({
@@ -1887,6 +2113,7 @@ async function main() {
       userPrompt: p.request.prompt,
       expectJson: true,
       level: p.request.level,
+      persistSession: false,
     });
     await finish(p.continuation, result);
     process.exit(0);

@@ -4,7 +4,7 @@
 
 Status: bun ~/.claude/LIFEOS/VIGIL/Vigil.ts heartbeat · optional
 
-**macOS only.** The five-minute tick is a launchd agent (`InstallVigil.ts` writes `~/Library/LaunchAgents/com.lifeos.vigil.plist`), and texts go through Relay, which runs on a Mac with Messages. The engine's code runs elsewhere, but nothing schedules the tick there.
+**macOS and Linux.** On macOS the five-minute tick is a launchd agent (`InstallVigil.ts` writes `~/Library/LaunchAgents/com.lifeos.vigil.plist`). On Linux `InstallVigil.ts` resumes the shipped `vigil-tick` workflow and registers it with the Workflows dispatcher, which runs under systemd (public issue #2871). Texts go through Relay, which needs a Mac with Messages; without it the tick still routes to the digest and the dashboard.
 
 ## What it does
 
@@ -173,29 +173,29 @@ That is all the registration it needs: the registry (`LIFEOS/VIGIL/adapters/inde
 
 None for a local-only setup: the outbox, the tick and the dashboard need no account.
 
-- **Texts to your phone** go through Relay, a texting bridge; set it up from the Relay skill's Setup.md where that skill is installed. Until it is in place, Vigil has no way to text you, so set `high` (and `critical`) to `digest` in `routes`.
+- **Texts to your phone** go through Relay. Follow the [Relay setup guide](../../LIFEOS/DOCUMENTATION/Setup/Relay.md) and see the [Relay user README](../../LIFEOS/USER/RELAY/README.md) for its user files. Until Relay is working, set `high` and `critical` to `digest` in `routes`.
 - **Slack direct message** (optional second channel): put your Slack member id in `dm_mirror_user_id` in `policy.json` and the bot token in `~/.claude/.env` under `VIGIL_SLACK_BOT_TOKEN` (or the name you set in `dm_mirror_token_env`). `dm_mirror_on` picks what is mirrored: `text` (every text Vigil sends you) and `workrepo` (every issue it files).
 - **The model editor** (optional, `editor_enabled: true`) calls OpenAI through LifeOS's Inference tool, so it needs the OpenAI key your install already uses for that lane.
-- **The store** (optional): a Cloudflare account, with `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` in `~/.claude/.env`. Every Cloudflare call goes through `LIFEOS/TOOLS/CfEnv.ts`, which injects those two keys into that one command and, on a deploy, first runs an independent code review of the Worker and stops on a blocker. With `VIGIL_URL` unset, Vigil works from the local outbox.
+- **The store** (optional): a Cloudflare account, with `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` in `~/.claude/.env`. Every Cloudflare call goes through `LIFEOS/TOOLS/Airlock.ts`, which injects those two keys into that one command and, on a deploy, first runs an independent code review of the Worker and stops on a blocker. With `VIGIL_URL` unset, Vigil works from the local outbox.
 
   Check these before step 4, since the deploy refuses to start without them:
 
   - `LIFEOS/VIGIL/worker` is inside a git repository. The review (`LIFEOS/TOOLS/Review.ts`) reads the diff from git, and with no repository it cannot run, so the deploy stops.
   - Everything under `LIFEOS/VIGIL/worker` is committed. The deploy ships committed code only, so uncommitted files in that folder stop it before any review runs. Commit them first; `--allow-dirty "<reason>"` lifts that one block and the review still runs.
   - The reviewer is reachable. The review calls a model from the vendor that did not write the code, through LifeOS's Inference tool: OpenAI for code written with Claude or not yet committed, Anthropic for code only OpenAI wrote. That vendor's key must be in `~/.claude/.env`. An unreachable reviewer stops the deploy.
-  - The override exists and records why. `--waive-blockers "<reason>"` (run the deploy script's own command with it: `cd LIFEOS/VIGIL/worker && bun ../../TOOLS/CfEnv.ts deploy --waive-blockers "<reason>"`) lets reviewer blockers or a reviewer outage through and deploys unreviewed. It never lifts the uncommitted-files block, and the next deploy reviews the waived span again.
+  - The override exists and records why. `--waive-blockers "<reason>"` (run the deploy script's own command with it: `cd LIFEOS/VIGIL/worker && bun ../../TOOLS/Airlock.ts deploy --waive-blockers "<reason>"`) lets reviewer blockers or a reviewer outage through and deploys unreviewed. It never lifts the uncommitted-files block, and the next deploy reviews the waived span again.
 
   Run from `~/.claude`:
 
   ```bash
   # 1. Create the database, then put the id it prints into LIFEOS/USER/VIGIL/worker.json as d1.id.
-  bun LIFEOS/TOOLS/CfEnv.ts d1 create --name vigil-db
+  bun LIFEOS/TOOLS/Airlock.ts d1 create --name vigil-db
   # 2. Apply the schema (safe to re-run). <id> is the database id from step 1.
-  bun LIFEOS/TOOLS/CfEnv.ts d1 query <id> --sql "$(cat LIFEOS/VIGIL/worker/schema.sql)"
+  bun LIFEOS/TOOLS/Airlock.ts d1 query <id> --sql "$(grep -v '^[[:space:]]*--' LIFEOS/VIGIL/worker/schema.sql)"  # full-line -- comments stripped: cf d1 query takes them as part of the statement and fails
   # 3. Make a bearer token for this Mac and register only its SHA-256 hex digest.
   TOKEN=$(openssl rand -hex 32)
   HASH=$(printf %s "$TOKEN" | shasum -a 256 | cut -d' ' -f1)
-  bun LIFEOS/TOOLS/CfEnv.ts d1 query <id> --sql "INSERT INTO emitters (name, token_hash) VALUES ('this-mac', '$HASH')"
+  bun LIFEOS/TOOLS/Airlock.ts d1 query <id> --sql "INSERT INTO emitters (name, token_hash) VALUES ('this-mac', '$HASH')"
   # 4. Deploy the Worker. The code review runs first; any of the checks above failing stops the deploy.
   (cd LIFEOS/VIGIL/worker && bun install && bun run deploy)
   ```

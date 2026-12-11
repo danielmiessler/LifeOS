@@ -7,7 +7,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 }
 
 /**
- * @version 1.2.8
+ * @version 1.0.2.8
  * LastResponseCache.hook.ts — Cache last response for RatingCapture bridge
  *
  * PURPOSE:

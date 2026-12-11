@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.3
+ * @version 1.0.0.6
  * MigrateKnowledge — one-time (idempotent) migration of the Knowledge Archive
  * onto the kb-v3 Core Envelope (see KnowledgeSchema.ts + the design doc).
  *
@@ -32,16 +32,13 @@ import { randomUUID } from "node:crypto";
 import { invariant } from "./Invariant.ts";
 import {
   parseNote, serializeNote, normalize, validate,
-  DIR_TO_TYPE, slugFromPath, type CanonicalType,
+  ALL_DIRS, DIR_TO_TYPE, slugFromPath, type CanonicalType,
 } from "./KnowledgeSchema";
 import { userDataRoot } from "./lib/ForeignDataCheck";
 
-// Resolved through the one USER_DATA resolver rather than a hardcoded
-// `~/.claude/LIFEOS/MEMORY` literal, which only worked because that path happens
-// to be a symlink on the author's machine and silently migrated nothing anywhere
-// else (public issue #1882, @jacobo-ortiz, @CarbonRaven, @xg-gh-25).
+// Resolve the archive through the USER_DATA resolver so migration works with relocated memory roots (issue #1882).
 const KNOWLEDGE_DIR = pathResolve(userDataRoot(), "MEMORY", "KNOWLEDGE");
-const DIRS = ["People", "Companies", "Ideas", "Research", "Blogs"] as const;
+const DIRS = ALL_DIRS;
 
 interface NoteOutcome {
   path: string;
@@ -53,7 +50,7 @@ interface NoteOutcome {
 
 /** True only for one of the archive's known directories; `--dir` is an enum, never a path. */
 export function isKnowledgeDir(dir: unknown): dir is (typeof DIRS)[number] {
-  return typeof dir === "string" && (DIRS as readonly string[]).includes(dir);
+  return typeof dir === "string" && DIRS.includes(dir);
 }
 
 /**

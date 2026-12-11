@@ -46,7 +46,7 @@ export async function probeOpenAiVision(): Promise<{ passed: boolean; requested_
   const path = join(directory, 'public-synthetic-shape.png');
   writeFileSync(path, bytes, { mode: 0o600, flag: 'wx' });
   try {
-    const response = await openAiVision(path, 'Name the color and geometric shape centered in this image. Return only JSON with string fields color and shape.');
+    const response = await openAiVision(path, 'Name the color and geometric shape centered in this image. Return only JSON with string fields color and shape.', false, { publicMaterial: true, assertIdentityFree: true });
     let answer: { color?: unknown; shape?: unknown } = {};
     try { answer = JSON.parse(response.text); } catch { /* malformed is a failed capability probe */ }
     const passed = typeof answer.color === 'string' && answer.color.toLowerCase() === 'red' && typeof answer.shape === 'string' && answer.shape.toLowerCase() === 'square';

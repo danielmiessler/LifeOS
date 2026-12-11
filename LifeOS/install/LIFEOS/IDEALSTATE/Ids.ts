@@ -17,7 +17,7 @@
  * (Store.withLocks): a writer that cannot get them in time throws
  * TelosLockTimeout and writes nothing.
  *
- * @version 1.2.0
+ * @version 1.0.2.0
  *
  * 1.2.0: assignRowIds, issueRowId and a persisting liveGoals hold the registry
  * lock (and assignRowIds every row file's lock) from the read through the write;

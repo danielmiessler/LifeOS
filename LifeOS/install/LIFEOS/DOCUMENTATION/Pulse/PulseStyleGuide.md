@@ -1,13 +1,13 @@
 ---
-last_updated: 2026-08-17T00:00:00Z
+last_updated: 2026-11-12T00:00:00Z
 last_updated_by: da
 convention: lifeos-freshness-v1
-version: 1.0.4
+version: 1.0.0.5
 ---
 
 # Pulse Style Guide — A Glass Sheet in a Night Room
 
-> The standing visual system for every Pulse surface (2026-08-17 redo; exemplar-committed the same day — futuristic transparent-dashboard register, glossy glassy type). The live, rendered version of this guide is the dashboard's own `/styleguide` route — that page is built from the real chrome primitives, so it is both spec and regression canary. This doc records the rules; the tokens live in ONE place.
+> The standing visual system for every Pulse surface (2026-08-17 redo as a futuristic transparent-dashboard register; retuned since to the blue technical dashboard the code now draws: drafting grid, near-opaque sheet, Advocate type). The live, rendered version of this guide is the dashboard's own `/styleguide` route — that page is built from the real chrome primitives, so it is both spec and regression canary. This doc records the rules; the tokens live in ONE place.
 
 ## Sources of truth
 
@@ -19,12 +19,12 @@ version: 1.0.4
 
 Futuristic transparent dashboard, kept human. Six rules:
 
-1. **The page is a glass object in a room.** Every route renders as ONE floating frosted sheet (`.glass-sheet`, radius 28px, blur 42px, visible margins) over the backdrop; the app header is a detached floating glass capsule above it. Never full-bleed content on the ground.
-2. **Glass is light, not paint.** Four tiers, all translucent, edge-lit (inset 1px white highlight) and shadowed into depth: `glass-sheet` (the page), `glass` (smoke-glass cards), `glass-raised` (palette/modals), `glass-sunken` (wells), plus `glass-silver` — the bright gradient KPI tier, at most one per view.
-3. **One room, one grain.** The atmosphere is global: a super-dark-blue night interior on `body::before/::after` — warm pendant-lamp glow and bokeh discs as ACCENTS on the blue ground (2026-08-17: the base is never brown), a teal lounge note, vignette — plus SVG film grain on `html::before`. Pages never paint their own backdrops; the ground lives on `html` only and `body` stays transparent (paint order: an opaque body hides the negative-z backdrop).
-4. **The human layer is non-negotiable.** Warm light everywhere the eye rests, film grain, the 13s breathing cycle, and the ember hairline under every PageHeader. Without these the futuristic frame reads sterile.
-5. **Two voices, glossy display.** Page titles are glossy modern sans (SF-stack, weight 650, soft white glow); data is Triplicate mono with `data-glow`; narrative body stays Concourse. Voices never swap roles.
-6. **Three motion gestures, no more.** Backdrop drift (90s/110s loops + breath), page-enter rise (480ms, PageShell), hover lift (−1px + edge brighten, 250ms). All CSS time-based (frame-rate independent). The shipped `globals.css` stills the page-enter rise under `prefers-reduced-motion: reduce`; whether an install drops or widens that gate is its own design preference. Body text never moves.
+1. **The page is a glass object in a room.** Every route renders as ONE sheet (`.glass-sheet`: `--sheet-bg` at 0.96 alpha, a 1px `--line-1` edge, `rounded-xl`, page margins, 1680px max width) on the ground; the app header is a detached floating `rounded-2xl` bar above it (28px backdrop blur). Never full-bleed content on the ground, except the full-bleed dashboards (`PageShell fullBleed`).
+2. **Glass is light, not paint.** Four tiers, edge-lit (inset 1px white highlight) and shadowed into depth, the sheet near-opaque and the others translucent: `glass-sheet` (the page), `glass` (smoke-glass cards), `glass-raised` (palette/modals), `glass-sunken` (wells), plus `glass-silver` — the bright gradient KPI tier, at most one per view.
+3. **One ground, one grid.** The atmosphere is global: a super-dark-blue ground (`--ground`) on `html`, and on `body::before` a faint blue radial wash over a 48px drafting grid. There is no bokeh, lamp glow, vignette or film grain any more (`body::after` and `html::before` are empty). Pages never paint their own backdrops; the ground lives on `html` only and `body` stays transparent (paint order: an opaque body hides the negative-z backdrop).
+4. **The instrument layer is non-negotiable.** A short hairline under every PageHeader title (accent blue fading to transparent), numbered section headers (the `.pulse-page` counter and `.pulse-section-header::before`), and tabular mono data. Without these the blue frame reads flat.
+5. **Two voices, Advocate display.** Page titles (`h1`) are Advocate N34 at weight 400 and section heads are lower-cased Advocate; data is Triplicate mono (`.mono`, tabular numerals; `.data-glow` is kept for consumers and adds no glow); narrative body is Concourse T3. Voices never swap roles.
+6. **Three motion gestures, no more.** Page-enter rise (480ms, PageShell), hover lift (−1px + edge brighten, 250ms) and the loading skeleton shimmer (1.5s). There is no backdrop drift or breathing cycle any more. All CSS time-based (frame-rate independent). The shipped `globals.css` stills the page-enter rise under `prefers-reduced-motion: reduce`; whether an install drops or widens that gate is its own design preference. Body text never moves.
 
 ## Token names are the API
 

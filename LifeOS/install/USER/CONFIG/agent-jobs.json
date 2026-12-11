@@ -1,5 +1,5 @@
 {
-  "_docs": "Scheduled headless agent jobs. Read by LIFEOS/TOOLS/AgentJob.ts loadJobs() — jobs[] must be a NON-EMPTY array; each job needs a kebab-case id, a unique id, and EXACTLY ONE of `command` (argv array, run as a script) or `prompt` (run as a headless DA session). `preScript` is only allowed with `prompt` (its last stdout line `{\"wakeAgent\": false}` skips the agent run). `schedule` is `every <N>m` or a 5-field cron limited to `M H * * DOW` (InstallAgentJobs.ts refuses anything else). Install with `bun LIFEOS/TOOLS/InstallAgentJobs.ts`; jobs with enabled:false are skipped there and by `AgentJob.ts run` unless --force. The example jobs below are disabled — edit them or replace them with your own. Optional keys: `allowedTools` (headless tool allowlist string), `effort` (low|medium|high|xhigh), `timeoutMs`, `env` (string values; the tokens STATE and HOME wrapped in double curly braces expand to the job state dir and your home), and `deliver` ({kind:\"imessage\", to:\"+E.164 number\", sendCommand:[argv]} — the recipient and the result text are appended to sendCommand; omit it and let the job send through the communication skill instead). Quiet hours come from heartbeat.json.",
+  "_docs": "Scheduled headless agent jobs. Read by LIFEOS/TOOLS/AgentJob.ts loadJobs() — jobs[] must be a NON-EMPTY array; each job needs a kebab-case id, a unique id, and EXACTLY ONE of `command` (argv array, run as a script. In command argv, {{BUN}} is the current Bun executable and {{LIFEOS_ROOT}} is the Claude config root, the parent of LIFEOS/) or `prompt` (run as a headless DA session). `preScript` is only allowed with `prompt` (its last stdout line `{\"wakeAgent\": false}` skips the agent run). `schedule` is `every <N>m` or a 5-field cron limited to `M H * * DOW` (InstallAgentJobs.ts refuses anything else). Install with `bun LIFEOS/TOOLS/InstallAgentJobs.ts`; jobs with enabled:false are skipped there and by `AgentJob.ts run` unless --force. The example jobs below are disabled — edit them or replace them with your own. Optional keys: `allowedTools` (headless tool allowlist string), `effort` (low|medium|high|xhigh), `timeoutMs`, `env` (string values; the tokens STATE and HOME wrapped in double curly braces expand to the job state dir and your home), and `deliver` ({kind:\"imessage\", to:\"+E.164 number\", sendCommand:[argv]} — the recipient and the result text are appended to sendCommand; omit it and let the job send through the communication skill instead). Quiet hours come from heartbeat.json.",
   "jobs": [
     {
       "id": "example-script-job",
@@ -40,7 +40,7 @@
       "enabled": false,
       "command": [
         "{{BUN}}",
-        "{{LIFEOS_ROOT}}/TOOLS/AchillesRemediate.ts"
+        "{{LIFEOS_ROOT}}/LIFEOS/TOOLS/AchillesRemediate.ts"
       ],
       "timeoutMs": 1800000,
       "env": {}

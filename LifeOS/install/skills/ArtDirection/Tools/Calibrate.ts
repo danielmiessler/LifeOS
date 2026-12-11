@@ -7,6 +7,7 @@ import { invariant } from '../../../LIFEOS/TOOLS/Invariant.ts';
 import { lifeosUserDir } from '../../../LIFEOS/TOOLS/LifeosConfig.ts';
 import { addLabel } from '../../../LIFEOS/TOOLS/lib/LabelStore.ts';
 import { artDirectionUserDir } from './Critique.ts';
+import { fileSha256 } from '../../../LIFEOS/TOOLS/lib/FileSha.ts';
 
 export interface CalibrationOptions { artifact: string; verdict: string | number; note: string }
 export interface Label { artifact: string; sha256: string; mtime: string; verdict: number; note: string; date: string; medianAtLabel: unknown }
@@ -34,7 +35,7 @@ export function calibrate(options: CalibrationOptions, deps: { labelsFile?: stri
   const artifact = resolve(options.artifact), info = statSync(artifact);
   if (!info.isFile()) throw new Error(`Artifact is not a file: ${artifact}`);
   const passAt = keeperVerdict(deps.configDir);
-  const sha256 = createHash('sha256').update(readFileSync(artifact)).digest('hex');
+  const sha256 = fileSha256(artifact);
   let medianAtLabel: unknown = null;
   try {
     const critique: unknown = JSON.parse(readFileSync(join(dirname(artifact), 'Critique.json'), 'utf8'));

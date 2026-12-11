@@ -2,11 +2,8 @@
  * launchd-path adapter — answers "does every background job's PATH reach the
  * binaries its script spawns?" One instance per com.lifeos.* LaunchAgent.
  *
- * Why: under launchd the PATH is the plist's, never the shell's. A `go install`ed
- * fabric in ~/go/bin resolved fine at a terminal and was `exit 127` for every new
- * video inside com.lifeos.contentsync, which failed the nightly for two days
- * before anyone read the log (ACH-0100, 2026-09-15). The services adapter only
- * sees the exit code; this one sees the cause before the job runs.
+ * launchd uses the plist PATH. A binary available in an interactive shell can be missing there.
+ * The services adapter reports the exit code; this adapter checks PATH before the job runs.
  *
  * Method (deterministic, static): read each plist's ProgramArguments and
  * EnvironmentVariables.PATH (launchd's default when absent), take the entry
@@ -16,7 +13,7 @@
  * command built from a variable) stay untouched and are named as such.
  */
 
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { Adapter } from "./types";
@@ -34,9 +31,17 @@ const SHELL_TAG = /\$`\s*([A-Za-z][\w.+-]*)/g;
 
 export interface JobSpec { label: string; program: string[]; path: string }
 
+function isFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /** Command names a script (and its ./ imports, one level) hands to spawn-shaped calls. */
 export function commandsIn(file: string, depth = 1, seen = new Set<string>()): string[] {
-  if (seen.has(file) || !existsSync(file)) return [];
+  if (seen.has(file) || !isFile(file)) return [];
   seen.add(file);
   const src = readFileSync(file, "utf8");
   const names = new Set<string>();
@@ -45,7 +50,11 @@ export function commandsIn(file: string, depth = 1, seen = new Set<string>()): s
   if (depth > 0) {
     for (const m of src.matchAll(/from\s+["'](\.{1,2}\/[^"']+)["']/g)) {
       const base = resolve(dirname(file), m[1]);
-      for (const cand of [base, base + ".ts", base + ".js", join(base, "index.ts")]) if (existsSync(cand)) { for (const n of commandsIn(cand, depth - 1, seen)) names.add(n); break; }
+      for (const candidate of [base, base + ".ts", base + ".js", join(base, "index.ts")]) {
+        if (!isFile(candidate)) continue;
+        for (const name of commandsIn(candidate, depth - 1, seen)) names.add(name);
+        break;
+      }
     }
   }
   return [...names].filter((n) => !n.includes("/") && !BUILTINS.has(n)).sort();
@@ -73,7 +82,7 @@ export function unresolved(names: string[], path: string, everywhere = fullPath(
 
 /** The entry script a plist runs: the first argument that is a readable file (not the interpreter). */
 export function entryScript(program: string[]): string | null {
-  for (const a of program.slice(1)) if (/\.(ts|js|mjs|sh|bash)$/.test(a) && existsSync(a)) return a;
+  for (const a of program.slice(1)) if (/\.(ts|js|mjs|sh|bash)$/.test(a) && isFile(a)) return a;
   return null;
 }
 

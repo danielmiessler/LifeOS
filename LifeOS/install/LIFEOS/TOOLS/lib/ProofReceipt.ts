@@ -1,7 +1,7 @@
 /**
  * ProofReceipt — the one contract between Proof (skills/Assay/Tools/Proof.ts), which checks an
  * artifact and writes a receipt, and everything that refuses an unchecked artifact (the
- * ProofGate hook (maintainer-side; not in the public release), ArtDirection Deliver.ts). Readers never import the engine; they read this.
+ * ArtDirection Deliver.ts). Readers never import the engine; they read this.
  *
  * Two schemas, one store:
  *   - `proof-receipt/1` (RECEIPT_SCHEMA): the original shape. Still read, verified and accepted from legacy writers.
@@ -24,13 +24,14 @@
  * Doc: skills/Assay/Intents/Proof.md
  */
 import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, createReadStream, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import { invariant } from "../Invariant.ts";
 import { getClaudeDir, getLifeosDir } from "../Paths.ts";
-import { gateEnvProblem } from "./RenderProvenance.ts";
+import { GATE_ENV_OVERRIDES, PIPELINES, PRODUCER, gateEnvProblem, intentPipeline, recoveryTool, shellWord as shq } from "./RenderProvenance.ts";
+import { openPrivateAppend, writeFileNoFollow } from "./NoFollowWrite.ts";
 
 /** The original receipt schema id. Existing receipts carry it; legacy writers may still write it. */
 export const RECEIPT_SCHEMA = "proof-receipt/1";
@@ -78,6 +79,8 @@ export type ProofFinding = {
   source?: string;
   /** A Glance check whose answers were not confident either way (decide() wouldAct false): a flag, never a pass. */
   unsure?: boolean;
+  /** A shadow standing check's fail, recorded as a flag (assay-everywhere ISC-82): it never blocks. */
+  shadow?: boolean;
   /** Glance tier: the registry caller that asked (ISC-41), so the label join keys its labels caller.question. */
   caller?: string;
   /** Glance tier: the registry question id the check was asked under (ISC-41). */
@@ -151,6 +154,15 @@ export type AssayReceipt = ReceiptCore & {
    * every gate re-measures the bytes (VideoEval.badgeOrigin) and never trusts this field.
    */
   origin?: ReceiptOrigin;
+  /**
+   * check id → the version of that check's code as this run measured it (VideoEval checkVersion: its source, bar, tier
+   * and the bytes of every code file it names), for every check the run measured. A failure blocks until its check's
+   * current version differs from the one it failed under and a receipt since passed it under that current version
+   * (releaseAdmission, openFailures); absent on receipts written before 2026-11-10, whose failures therefore block as
+   * they always did. Each key must name a check the receipt's own `profile` shows as measured (`<id>:<status>`, never
+   * not-run): a version for a check the run never measured is refused (receiptProblem).
+   */
+  check_versions?: Record<string, string>;
 };
 export type ReceiptOrigin = { badge_ncc: number | null; badge_present: boolean | null };
 export type ProofReceipt = ProofReceiptV1 | AssayReceipt;
@@ -179,8 +191,8 @@ export function receiptPath(artifact: string): string {
 export const RECEIPT_NAME = /^[0-9a-f]{64}\.json$/;
 
 /**
- * The sha index (ISC-43): receipts are keyed by path, so finding every receipt for some bytes meant reading the whole
- * store (2026-10-20: 5,131 receipts, ~1 GB, past the send gate's 8 s budget on every send). Each receipt also leaves
+ * The sha index (ISC-43) avoids reading the full path-keyed store when a lookup
+ * starts from artifact bytes. Each receipt also leaves
  * two empty files, written before the receipt itself: `by-sha/<bytes sha256>/<key>`, which finds it by content, and
  * `by-key/<key>`, which says it is indexed. A receipt with no `by-key` entry (restored, copied, or written by code that
  * predates the index) is unindexed, and readers read it in full; listing names is cheap, reading receipts is not.
@@ -310,13 +322,16 @@ export function readHistory(artifact: string): unknown[] {
  * Counts are derived from findings, never authored, so a receipt cannot claim a pass its findings contradict.
  * proof-receipt/1 counts keep their original four keys; assay-receipt/1 adds `earned_fail`, the earned checks that said no.
  */
-export function deriveVerdict(findings: ProofFinding[], passed: number, schema: ReceiptSchema = RECEIPT_SCHEMA, safetyPassed?: number): { verdict: Exclude<ProofVerdict, "reference">; counts: ReceiptCounts } {
+export function deriveVerdict(findings: ProofFinding[], passed: number, schema: ReceiptSchema = RECEIPT_SCHEMA, safetyPassed?: number, presence = 0): { verdict: Exclude<ProofVerdict, "reference">; counts: ReceiptCounts } {
   const code_fail = findings.filter((f) => f.severity === "fail" && f.tier === "code").length;
   const flags = findings.filter((f) => f.severity === "flag").length;
   const unavailable = findings.filter((f) => f.severity === "unavailable").length;
   // ISC-24: a pass needs an ideal-state check that passed. Safety passes are not ideal-state checks; an unknown share counts as none.
-  const ideal = passed - Math.min(passed, Math.max(0, safetyPassed ?? 0));
-  const clear = (): "pass" | "admitted-flagged" | "unmeasured" => (ideal > 0 ? "pass" : flags > 0 ? "admitted-flagged" : "unmeasured");
+  // Assay ISC-417: nor are presence passes (presencePassed), which the caller counts from the profile; counts never record them.
+  const ideal = passed - Math.min(passed, Math.max(0, safetyPassed ?? 0) + Math.max(0, presence));
+  // assay-everywhere ISC-82: a shadow flag is recorded and counted, but never moves an unmeasured output to admitted-flagged.
+  const vouching = findings.filter((f) => f.severity === "flag" && f.shadow !== true).length;
+  const clear = (): "pass" | "admitted-flagged" | "unmeasured" => (ideal > 0 ? "pass" : vouching > 0 ? "admitted-flagged" : "unmeasured");
   const safety = safetyPassed === undefined ? {} : { safety_passed: safetyPassed };
   if (schema === RECEIPT_SCHEMA) {
     const verdict = code_fail > 0 ? "fail" : unavailable > 0 ? "unavailable" : clear();
@@ -332,18 +347,37 @@ export function deriveVerdict(findings: ProofFinding[], passed: number, schema: 
  * receipt written before ISC-24 (no `safety_passed`) also agrees when it says "pass" where the honest rule says
  * admitted-flagged or unmeasured: that was the rule it was written under, and readers take effectiveVerdict instead.
  */
-function verdictAgrees(stored: unknown, derived: ProofVerdict, counts: ReceiptCounts): boolean {
-  if (stored === derived) return true;
+function verdictAgrees(stored: unknown, derived: ProofVerdict, counts: ReceiptCounts, honest: ProofVerdict = derived): boolean {
+  if (stored === derived || stored === honest) return true;
   return counts.safety_passed === undefined && stored === "pass" && (derived === "admitted-flagged" || derived === "unmeasured");
 }
 
 /**
- * The verdict every reader acts on and counts: the stored one re-derived under the ISC-24 rule, so a pre-ISC-24 receipt
- * that says "pass" with no check passed reads as admitted-flagged or unmeasured, never as a pass, in gates, stats and earning.
+ * Presence checks (Assay ISC-417): checks whose pass says only that the bytes exist, `non-empty` (the text is not empty) and
+ * `nondegenerate` (the frame is not one flat colour). Like the safety scan, a pass says nothing about whether the output
+ * came out as asked, so it is never an ideal-state check. The ids are the ones Proof gives these check types.
  */
-export function effectiveVerdict(r: Pick<ProofReceipt, "schema" | "verdict" | "findings" | "counts">): ProofVerdict {
+export const PRESENCE_CHECKS: readonly string[] = ["non-empty", "nondegenerate"];
+
+/**
+ * How many presence checks passed in one run: each presence id the profile names as run (a bare id) with no boundary
+ * finding of its own. A receipt written by a caller that never names its checks in the profile counts zero. Pure.
+ */
+export function presencePassed(profile: readonly string[] | undefined, findings: readonly ProofFinding[]): number {
+  const ran = new Set((profile ?? []).filter((p) => PRESENCE_CHECKS.includes(p)));
+  if (!ran.size) return 0;
+  const hit = new Set(findings.filter((f) => !f.added_at).map((f) => f.check));
+  return [...ran].filter((id) => !hit.has(id) && ![...hit].some((c) => c.startsWith(`${id}:`))).length;
+}
+
+/**
+ * The verdict every reader acts on and counts: the stored one re-derived under the ISC-24 rule and the presence rule
+ * (Assay ISC-417), so a receipt that says "pass" with no ideal-state check passed (only the safety scan, a presence check,
+ * or nothing) reads as admitted-flagged or unmeasured, never as a pass, in gates, stats and earning.
+ */
+export function effectiveVerdict(r: Pick<ProofReceipt, "schema" | "verdict" | "findings" | "counts"> & { profile?: readonly string[] }): ProofVerdict {
   if (r.verdict === "reference") return "reference";
-  return deriveVerdict(r.findings, r.counts.passed, r.schema, r.counts.safety_passed).verdict;
+  return deriveVerdict(r.findings, r.counts.passed, r.schema, r.counts.safety_passed, presencePassed(r.profile, r.findings)).verdict;
 }
 
 const sameJson = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
@@ -366,6 +400,7 @@ function findingProblem(f: unknown, i: number): string | null {
   if (!isStr(f.message)) return `finding ${i} has no message`;
   if (f.earned !== undefined && typeof f.earned !== "boolean") return `finding ${i} earned must be a boolean`;
   if (f.unsure !== undefined && typeof f.unsure !== "boolean") return `finding ${i} unsure must be a boolean`;
+  if (f.shadow !== undefined && (f.shadow !== true || f.severity !== "flag")) return `finding ${i} shadow is true on a flag or absent`;
   for (const k of ["caller", "question"] as const) { const v = f[k]; if (v !== undefined && !(isStr(v) && v.length > 0)) return `finding ${i} ${k} must be a non-empty string`; }
   if (f.memo !== undefined && !isTime(f.memo)) return `finding ${i} memo must be the time its answer was first made`;
   return null;
@@ -383,6 +418,21 @@ function idealStateProblem(ref: unknown): string | null {
   if (ref.kind === "ask") return isStr(ref.sha256) && HEX64.test(ref.sha256) ? null : "ideal_state ask sha256 must be a hex digest";
   if (ref.kind === "none") return isStr(ref.reason) && ref.reason.trim().length >= 8 ? null : "ideal_state none needs a reason (8+ characters)";
   return "ideal_state kind must be isa|ask|none";
+}
+
+/** A check's status as VideoEval writes it into a receipt's profile: `<id>:<status>`, with `(memo)` when the finding memo served it. */
+const PROFILE_STATUS = /^(pass|fail|flag|unavailable|not-run)(\(memo\))?$/;
+export type ProfileStatus = { status: "pass" | "fail" | "flag" | "unavailable" | "not-run"; memo: boolean };
+
+/** Every status entry `profile` records for check `id` (VideoEval writes one per check it ran); other entries are ignored. */
+export function profileStatuses(profile: readonly string[], id: string): ProfileStatus[] {
+  const out: ProfileStatus[] = [];
+  for (const e of profile) {
+    if (!e.startsWith(`${id}:`)) continue;
+    const m = e.slice(id.length + 1).match(PROFILE_STATUS);
+    if (m) out.push({ status: m[1] as ProfileStatus["status"], memo: m[2] !== undefined });
+  }
+  return out;
 }
 
 function assayFieldsProblem(r: Record<string, unknown>, findings: ProofFinding[], counts: ReceiptCounts): string | null {
@@ -404,13 +454,24 @@ function assayFieldsProblem(r: Record<string, unknown>, findings: ProofFinding[]
   } else {
     if (!isObj(b.counts)) return "verdict_at_boundary must be derived from the boundary findings";
     const bc = b.counts as unknown as ReceiptCounts;
-    const atBoundary = deriveVerdict(findings.slice(0, b.findings as number), counts.passed, ASSAY_RECEIPT_SCHEMA, counts.safety_passed);
-    if (!(verdictAgrees(b.verdict, atBoundary.verdict, bc) && sameJson(atBoundary.counts, b.counts))) return "verdict_at_boundary must be derived from the boundary findings";
+    const boundary = findings.slice(0, b.findings as number);
+    const atBoundary = deriveVerdict(boundary, counts.passed, ASSAY_RECEIPT_SCHEMA, counts.safety_passed);
+    const honestAtBoundary = deriveVerdict(boundary, counts.passed, ASSAY_RECEIPT_SCHEMA, counts.safety_passed, presencePassed(r.profile as string[], boundary)).verdict;
+    if (!(verdictAgrees(b.verdict, atBoundary.verdict, bc, honestAtBoundary) && sameJson(atBoundary.counts, b.counts))) return "verdict_at_boundary must be derived from the boundary findings";
   }
   if (!findings.slice(b.findings as number).every((f) => isStr(f.added_at) && isStr(f.source) && f.source.length > 0)) return "a finding added after the boundary carries added_at and source";
   if (r.origin !== undefined) {
     const o = r.origin;
     if (!isObj(o) || !(o.badge_ncc === null || isNum(o.badge_ncc)) || !(o.badge_present === null || typeof o.badge_present === "boolean")) return "origin must be { badge_ncc: number|null, badge_present: boolean|null }";
+  }
+  if (r.check_versions !== undefined) {
+    const cv = r.check_versions;
+    if (!isObj(cv) || !Object.entries(cv).every(([k, v]) => k.length > 0 && !k.includes("/") && isStr(v) && HEX64.test(v))) return "check_versions must map check ids to the sha256 version each was measured under";
+    // A version is evidence the run measured the check: its own profile must say so, once, with a measured status.
+    for (const id of Object.keys(cv)) {
+      const s = profileStatuses(r.profile as string[], id);
+      if (s.length !== 1 || s[0].status === "not-run") return `check_versions names ${id}, but the receipt's profile does not show it measured (exactly one "${id}:<pass|fail|flag|unavailable>" entry)`;
+    }
   }
   // An earned "no" is a fail, never a flag; a judged fail must be earned. Only code and earned checks block.
   if (findings.some((f) => f.severity === "flag" && f.earned === true)) return "an earned check's no is a fail, never a flag";
@@ -453,7 +514,9 @@ export function receiptProblem(raw: unknown): string | null {
       if (!sameJson(deriveVerdict([], 0, schema).counts, counts)) return "a reference receipt has zero counts";
     } else {
       const d = deriveVerdict(findings, counts.passed, schema, counts.safety_passed);
-      if (!verdictAgrees(r.verdict, d.verdict, counts)) return `receipt verdict ${r.verdict} does not match its findings (${d.verdict})`;
+      // Assay ISC-417: the stored verdict is the one the counts derive, or the honest one the presence rule derives from them.
+      const honest = deriveVerdict(findings, counts.passed, schema, counts.safety_passed, presencePassed(r.profile as string[], findings)).verdict;
+      if (!verdictAgrees(r.verdict, d.verdict, counts, honest)) return `receipt verdict ${r.verdict} does not match its findings (${honest})`;
       if (!sameJson(d.counts, counts)) return "receipt counts do not match its findings";
     }
     if (schema === ASSAY_RECEIPT_SCHEMA) return assayFieldsProblem(r, findings, counts);
@@ -484,40 +547,74 @@ function assertAppendOnly(r: ProofReceipt, prevRaw: string | null): boolean {
   return false;
 }
 
-export function writeReceipt(r: ProofReceipt): string {
-  const problem = receiptProblem(r);
+/** True when the stored receipt text is the same boundary run as `r` (the rule assertAppendOnly applies). */
+function isSameRun(r: ProofReceipt, prevRaw: string | null): boolean {
+  if (prevRaw === null) return false;
+  let prev: unknown;
+  try { prev = JSON.parse(prevRaw); } catch { return false; }
+  if (!isObj(prev) || prev.sha256 !== r.sha256) return false;
+  return r.run_id !== undefined || prev.run_id !== undefined ? prev.run_id === r.run_id : prev.ran_at === r.ran_at;
+}
+
+/**
+ * Assay ISC-417: the verdict a new write stores. A "pass" that only presence checks (and the safety scan) carried is
+ * stored as the honest verdict effectiveVerdict reads, so the file itself never says pass. The boundary verdict moves with
+ * it on a new run; within an existing run it is frozen (assertAppendOnly), so it stays as the earlier write stored it.
+ * Every other receipt is returned unchanged. Pure.
+ */
+function honestReceipt(r: ProofReceipt, freezeBoundary: boolean): ProofReceipt {
+  if (r.verdict !== "pass" || presencePassed(r.profile, r.findings) === 0) return r;
+  const verdict = effectiveVerdict(r);
+  if (verdict === "pass") return r;
+  if (!isAssayReceipt(r) || freezeBoundary || r.verdict_at_boundary.verdict !== "pass") return { ...r, verdict } as ProofReceipt;
+  const boundary = r.findings.slice(0, r.verdict_at_boundary.findings);
+  const atBoundary = deriveVerdict(boundary, r.counts.passed, ASSAY_RECEIPT_SCHEMA, r.counts.safety_passed, presencePassed(r.profile, boundary)).verdict;
+  return { ...r, verdict, verdict_at_boundary: { ...r.verdict_at_boundary, verdict: atBoundary } };
+}
+
+export function writeReceipt(input: ProofReceipt): string {
+  const problem = receiptProblem(input);
   invariant(problem === null, problem ?? "");
-  const p = receiptPath(r.artifact);
+  const p = receiptPath(input.artifact);
+  const dir = dirname(p);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const store = lstatSync(dir);
+  invariant(store.isDirectory(), "receipt store is a real directory");
+  if (store.mode & 0o077) chmodSync(dir, store.mode & 0o700);
   const prevRaw = existsSync(p) ? readFileSync(p, "utf8") : null;
+  const r = honestReceipt(input, isSameRun(input, prevRaw));
+  if (r !== input) {
+    const honestProblem = receiptProblem(r);
+    invariant(honestProblem === null, honestProblem ?? "");
+  }
+  invariant(!(r.verdict === "pass" && presencePassed(r.profile, r.findings) > 0 && effectiveVerdict(r) !== "pass"), "a stored pass needs an ideal-state check that passed, not only a presence check (Assay ISC-417)");
   const superseded = assertAppendOnly(r, prevRaw);
-  mkdirSync(dirname(p), { recursive: true });
   // A new boundary run never erases the old one: the replaced receipt, with any findings appended after its boundary,
   // is kept as one line of the artifact's history in the store (F-W4 / A3).
   if (superseded && prevRaw !== null) {
     let line: string;
     try { line = JSON.stringify(JSON.parse(prevRaw)); } catch { line = JSON.stringify({ unparseable_receipt: prevRaw.slice(0, 4096) }); }
-    appendFileSync(p.replace(/\.json$/, ".history.jsonl"), line + "\n", { mode: 0o600 });
+    const fd = openPrivateAppend(p.replace(/\.json$/, ".history.jsonl"), { root: dir });
+    try { writeFileSync(fd, line + "\n"); } finally { closeSync(fd); }
   }
   // The index entries go in before the receipt, so this writer never leaves a receipt the sha index cannot find (ISC-43).
   writeIndexEntry(dirname(p), HEX64.test(r.sha256) ? r.sha256 : null, basename(p, ".json"));
-  const tmp = `${p}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(r, null, 2));
-  renameSync(tmp, p);
+  writeFileNoFollow(p, JSON.stringify(r, null, 2), { root: dir, mode: 0o600 });
   mirrorReceipt(r, basename(p, ".json"));
   return p;
 }
 
-type QualityWriters = typeof import("../../STATVS/lib/quality.ts");
+type QualityWriters = typeof import("../../REPLAY/lib/quality.ts");
 let QW: QualityWriters | null = null;
 /**
- * Step 1 of the STATVS migration (dual-write): after a receipt file landed, the same boundary run goes to the record's
- * `receipt` stream as counts and ids (never a finding's text). The file stays authoritative. The STATVS writer loads on
+ * Step 1 of the Replay migration (dual-write): after a receipt file landed, the same boundary run goes to the record's
+ * `receipt` stream as counts and ids (never a finding's text). The file stays authoritative. The Replay writer loads on
  * the first write only (a sync require), so a hook that imports this file never pays for the record engine. Never
  * throws: a refused, spooled or failed append is logged and the caller carries on.
  */
 export function mirrorReceipt(r: ProofReceipt, key: string): void {
   try {
-    QW ??= createRequire(import.meta.url)("../../STATVS/lib/quality.ts") as QualityWriters;
+    QW ??= createRequire(import.meta.url)("../../REPLAY/lib/quality.ts") as QualityWriters;
     const assay = isAssayReceipt(r);
     QW.recordReceipt({
       key, sha256: r.sha256, verdict: r.verdict,
@@ -526,7 +623,7 @@ export function mirrorReceipt(r: ProofReceipt, key: string): void {
       counts: { ...r.counts }, ...(r.run_id ? { run_id: r.run_id } : {}),
     });
   } catch (e) {
-    try { process.stderr.write(`statvs receipt mirror: ${e instanceof Error ? e.message : String(e)}\n`); } catch { /* stderr closed */ }
+    try { process.stderr.write(`replay receipt mirror: ${e instanceof Error ? e.message : String(e)}\n`); } catch { /* stderr closed */ }
   }
 }
 
@@ -544,7 +641,7 @@ export async function appendFindings(artifact: string, added: ProofFinding[], so
   if (r.verdict === "reference") throw new Error("cannot append findings to a reference receipt");
   const at = new Date().toISOString();
   const findings = [...r.findings, ...added.map((x) => ({ ...x, added_at: at, source: source.trim() }))];
-  const { verdict, counts } = deriveVerdict(findings, r.counts.passed, ASSAY_RECEIPT_SCHEMA, r.counts.safety_passed);
+  const { verdict, counts } = deriveVerdict(findings, r.counts.passed, ASSAY_RECEIPT_SCHEMA, r.counts.safety_passed, presencePassed(r.profile, findings));
   const next: AssayReceipt = { ...r, findings, verdict, counts };
   invariant(next.verdict_at_boundary === r.verdict_at_boundary && next.sha256 === r.sha256, "appending never changes the boundary verdict or the bytes");
   return { path: writeReceipt(next), receipt: next };
@@ -577,7 +674,7 @@ export function openFlags(r: ProofReceipt): ProofFinding[] {
   return r.findings.filter((f) => f.severity === "flag" && !dismissed.has(f.check));
 }
 
-/** One line naming a file's open unearned flags, the shape ProofGate and Deliver both print (maintainer-side; not in the public release). */
+/** One line naming a file's open unearned flags, the shape Deliver prints. */
 export function formatOpenFlags(name: string, flags: readonly ProofFinding[]): string {
   return `${name}: ${flags.length} unearned flag(s), not blocking: ${flags.map((f) => `${f.check} (${f.message.replace(/\s+/g, " ").slice(0, 160)})`).join("; ")}`;
 }
@@ -586,9 +683,11 @@ export function formatOpenFlags(name: string, flags: readonly ProofFinding[]): s
 export type PresentVerdict = { ok: boolean; reason: string; receipt: ProofReceipt | null; flags: ProofFinding[]; unmeasured?: boolean };
 
 /** The line a gate prints for an admitted unmeasured receipt; the assistant says it when presenting, like UNPROOFED. */
-export function formatUnmeasured(name: string, r: Pick<ProofReceipt, "counts">): string {
+export function formatUnmeasured(name: string, r: Pick<ProofReceipt, "counts"> & { profile?: readonly string[]; findings?: readonly ProofFinding[] }): string {
   const safety = r.counts.safety_passed ?? 0;
-  return `UNMEASURED: ${name} has a fresh receipt but no ideal-state check passed${safety > 0 ? ` (only ${safety} always-on safety check(s) ran clean)` : ""}; nothing measured it against what was asked`;
+  const presence = presencePassed(r.profile, r.findings ?? []);
+  const ran = [safety > 0 ? `${safety} always-on safety check(s)` : "", presence > 0 ? `${presence} presence check(s) (the bytes exist)` : ""].filter(Boolean).join(" and ");
+  return `UNMEASURED: ${name} has a fresh receipt but no ideal-state check passed${ran ? ` (only ${ran} ran clean)` : ""}; nothing measured it against what was asked`;
 }
 
 /**
@@ -632,9 +731,8 @@ export const SHA_LOOKUP_MAX_FILES = 2000;
  * path, so a file that was proofed under one name and lands under another (a Write or Edit into Downloads, a rename)
  * has no receipt at its own path; this finds the receipt that describes exactly those bytes. Read-only, newest receipt
  * first, bounded by `budgetMs` and SHA_LOOKUP_MAX_FILES (past either it returns null, which reads as "no receipt").
- * Only the receipts the sha index points at for these bytes, plus any unindexed ones, are read (ISC-43, as
- * earnedFailuresBySha reads them): the whole store was read per lookup before, ~70 ms a landed file at 5,600 receipts,
- * and the 2,000-file cap took names in directory order, so a newer receipt past it was never found.
+ * The lookup reads receipts indexed for these bytes plus any unindexed receipts (ISC-43).
+ * This avoids a full-store scan and prevents a directory-order cap from hiding newer receipts.
  * Never throws. `key` is the store key (the receipt file's name), the same value receiptId() gives for its artifact.
  */
 export function findReceiptBySha(sha: string, opts: { budgetMs?: number; dir?: string; now?: () => number } = {}): { receipt: ProofReceipt; key: string } | null {
@@ -694,14 +792,14 @@ function presentVerdict(f: Freshness): PresentVerdict {
   }
   if (r.verdict === "unavailable") return { ok: false, reason: `${r.counts.unavailable} check(s) could not be measured`, receipt: r, flags: [] };
   // ISC-24: admitted-flagged reads exactly as pass-with-flags did; unmeasured is admitted (as it was) but named, never as proofed.
-  if (effectiveVerdict(r) === "unmeasured") return { ok: true, reason: `unmeasured ${r.ran_at}: no ideal-state check passed (${r.counts.safety_passed ?? 0} safety check(s) passed)`, receipt: r, flags: [], unmeasured: true };
+  if (effectiveVerdict(r) === "unmeasured") return { ok: true, reason: `unmeasured ${r.ran_at}: no ideal-state check passed (${r.counts.safety_passed ?? 0} safety and ${presencePassed(r.profile, r.findings)} presence check(s) passed)`, receipt: r, flags: [], unmeasured: true };
   const open = openFlags(r);
   const dismissed = r.counts.flags - open.length;
   const flagNote = open.length ? `, ${open.length} unearned flag(s) open, not blocking: ${[...new Set(open.map((x) => x.check))].join(", ")}` : "";
   return { ok: true, reason: `proofed ${r.ran_at}: ${r.counts.passed} passed${flagNote}${dismissed > 0 ? `, ${dismissed} flag(s) dismissed` : ""}`, receipt: r, flags: open };
 }
 
-// ── Release admission (principal directive, 2026-10-24: every video carries its eval set, and nothing leaves without it) ──
+// ── Release admission ──
 // The ONE rule a hand-off (ArtDirection Deliver.ts), an upload and a publish (YouTubeUpload.ts) apply to a receipt.
 // Callers never restate it: they hand over the bytes' sha256 and where they are going, and print what comes back.
 
@@ -809,8 +907,27 @@ export function videoOptOutProblem(r: Pick<ProofReceipt, "opt_outs">, paths: (st
 
 /** The command that writes a video's eval receipt: Run.ts eval on the exact file, with the intent it was made for. */
 export function videoEvalCommand(file: string, intent?: string | null): string {
-  const q = (s: string) => (/^[\w@%+=:,./~-]+$/.test(s) ? s : `'${s.split("'").join(`'\\''`)}'`);
-  return `bun ~/.claude/skills/VideoEssay/Tools/Run.ts eval --video ${q(resolve(file))} --intent ${intent ? q(intent) : "<intent.md>"}`;
+  const legacyPrefix = "~/.claude/";
+  const intentArg = !intent ? "<intent.md>" : intent.startsWith(legacyPrefix) ? recoveryTool(intent.slice(legacyPrefix.length))
+    : intent.startsWith("~/") ? "~/" + shq(intent.slice(2)) : shq(intent);
+  return `bun ${recoveryTool("skills/VideoEssay/Tools/Run.ts")} eval --video ${shq(resolve(file))} --intent ${intentArg}`;
+}
+
+/** The command that writes the Proof receipt a release gate reads for a file that is not a video. */
+export function proofCommandFor(file: string, boundary: ReleaseBoundary): string {
+  return `bun ${recoveryTool("skills/Assay/Tools/Proof.ts")} run --artifact ${shq(resolve(file))} --destination ${boundary === "handoff" ? "handoff" : "publish"}`;
+}
+
+/** The command that re-renders a video of `intent`'s pipeline (RenderProvenance.PRODUCER), or every pipeline's when the intent names none. */
+export function rerenderCommand(intent: string | null): string {
+  const p = intentPipeline(intent);
+  return p ? PRODUCER[p] : PIPELINES.map((x) => `${x}: ${PRODUCER[x]}`).join("; ");
+}
+
+/** A refusal and what clears it, as one sentence: the reason, then each route (an exact command or commands) that clears it. */
+export function refusalText(a: Pick<ReleaseAdmission, "reason" | "clear">): string {
+  if (a.clear.length === 0) return a.reason;
+  return `${a.reason}. To clear it: ${a.clear.length === 1 ? a.clear[0] : a.clear.map((c, i) => `(${i + 1}) ${c}`).join("; or ")}`;
 }
 
 /** The intent a receipt was measured against, when it names one (VideoEval records it as its ideal state). */
@@ -866,6 +983,11 @@ export interface ReleaseAdmission {
   video: boolean;
   /** For a video: the exact command that writes the receipt this rule wants. Null for other kinds (the caller names its Proof command). */
   fix: string | null;
+  /**
+   * When refused: every route that clears this refusal, each naming the exact command(s) to run; refusalText joins them
+   * to the reason. A route that cannot clear it is never listed, and no override is implied: there is none. Empty when admitted.
+   */
+  clear: string[];
 }
 
 /**
@@ -879,25 +1001,41 @@ export interface ReleaseAdmission {
 export function admitReceipt(v: PresentVerdict, o: { name: string; artifact: string | null; boundary: ReleaseBoundary; video?: boolean; intentDisables?: IntentDisablesParser }): ReleaseAdmission {
   const r = v.receipt;
   const video = o.video ?? (VIDEO_EXTENSION.test(o.artifact ?? o.name) || r?.kind === "video");
-  const fix = video ? videoEvalCommand(o.artifact ?? o.name, receiptIntent(r)) : null;
-  const no = (reason: string): ReleaseAdmission => ({ ok: false, reason, line: null, receipt: r, flags: [], video, fix });
-  if (!v.ok) return no(v.reason);
+  const file = o.artifact ?? o.name;
+  const intent = receiptIntent(r);
+  const fix = video ? videoEvalCommand(file, intent) : null;
+  const proof = proofCommandFor(file, o.boundary);
+  // The routes every refusal below names: measure these exact bytes again, or fix what failed and make new bytes.
+  const remeasure = video ? `evaluate these exact bytes: ${fix}` : `check these exact bytes: ${proof}`;
+  const remake = video
+    ? `fix what failed and re-render with ${rerenderCommand(intent)}, then evaluate the new render: ${fix}`
+    : `fix what failed in ${file}, then check it again: ${proof}`;
+  const no = (reason: string, clear: string[] = [remeasure]): ReleaseAdmission => ({ ok: false, reason, line: null, receipt: r, flags: [], video, fix, clear });
+  if (!v.ok) return no(v.reason, r?.verdict === "fail" ? [remake] : [remeasure]);
   if (r?.verdict === "reference") return no(`the receipt is a reference receipt (${r.reason ?? "not a produced output"}); a released file is a produced output and needs its checks run`);
   const evaluators = r && isAssayReceipt(r) ? Object.keys(r.evaluators ?? {}) : null; // null: proof-receipt/1, which only Proof writes
   if (video) {
     if (!r || evaluators === null || !evaluators.includes(VIDEO_EVAL_EVALUATOR)) return no(`a video is released only on its VideoEval receipt; this one (${evaluators ? `evaluators: ${evaluators.join(", ") || "none"}` : r?.schema ?? "none"}) checked none of watermark, voice or animation`);
     const bind = intentBindingProblem(r, o.intentDisables);
-    if (bind) return no(bind);
+    if (bind) return no(bind, intent && !existsSync(intent) ? [`restore ${intent}, or evaluate under the intent the video was made for: ${videoEvalCommand(file, null)}`] : [`evaluate these exact bytes under the intent as it reads now: ${fix}`]);
     const opt = videoOptOutProblem(r, [o.artifact, r.artifact], o.boundary);
-    if (opt) return no(opt);
+    if (opt) {
+      return no(opt, /judges off/.test(opt)
+        ? [`evaluate these exact bytes with their judges on: ${fix}`]
+        : [`evaluate under an intent of this video's own pipeline whose ## Evals switch off only what ProofReceipt VIDEO_SWITCH_OFF_ALLOWLIST allows it: ${videoEvalCommand(file, null)}`]);
+    }
   } else if (evaluators !== null && !evaluators.includes("proof") && !evaluators.includes(VIDEO_EVAL_EVALUATOR)) {
-    return no("the receipt came from the critique alone; no code-tier check ran on these bytes");
+    return no("the receipt came from the critique alone; no code-tier check ran on these bytes", [`check these exact bytes with the code tier: ${proof}`]);
   }
-  if (v.unmeasured && o.boundary === "public") return no("the receipt is unmeasured: no ideal-state check passed, and nothing unmeasured goes public or unlisted");
+  if (v.unmeasured && o.boundary === "public") {
+    return no("the receipt is unmeasured: no ideal-state check passed, and nothing unmeasured goes public or unlisted", video
+      ? [remeasure]
+      : [`check these exact bytes against what was asked: bun ${recoveryTool("skills/Assay/Tools/Proof.ts")} run --artifact ${shq(resolve(file))} --ask <the ask, as a file> --destination publish`]);
+  }
   const off = (r?.opt_outs ?? []).filter((x) => x?.kind === "intent-switch-off").map((x) => x.selector);
   const base = v.flags.length ? formatOpenFlags(o.name, v.flags) : v.unmeasured && r ? formatUnmeasured(o.name, r) : null;
   const line = off.length ? `${base ? `${base}; ` : `${o.name}: `}switched off by its intent: ${off.join(", ")}` : base;
-  return { ok: true, reason: v.reason, line, receipt: r, flags: v.flags, video, fix };
+  return { ok: true, reason: v.reason, line, receipt: r, flags: v.flags, video, fix, clear: [] };
 }
 
 /**
@@ -905,7 +1043,8 @@ export function admitReceipt(v: PresentVerdict, o: { name: string; artifact: str
  * `<key>.history.jsonl`, replaced by a newer run at the same path), or why the scan could not cover the store.
  */
 type KeyedReceipt = { key: string; receipt: ProofReceipt };
-export type ShaScan = { receipts: KeyedReceipt[]; history: KeyedReceipt[]; complete: true } | { receipts: KeyedReceipt[]; history: KeyedReceipt[]; complete: false; why: string };
+/** An incomplete scan names `file`, the store file it could not read past, when one file is to blame. */
+export type ShaScan = { receipts: KeyedReceipt[]; history: KeyedReceipt[]; complete: true } | { receipts: KeyedReceipt[]; history: KeyedReceipt[]; complete: false; why: string; file?: string };
 /** How long a release may spend reading the receipt store before it refuses as incomplete. */
 export const RELEASE_SCAN_BUDGET_MS = 8000;
 const HISTORY_NAME = /^([0-9a-f]{64})\.history\.jsonl$/;
@@ -917,10 +1056,10 @@ const HISTORY_NAME = /^([0-9a-f]{64})\.history\.jsonl$/;
  * the scan incomplete, since it may be the one record of a failure for these bytes; so do the time budget and an
  * unreadable store. Read-only, never throws.
  */
-export function receiptsBySha(sha: string, opts: { dir?: string; budgetMs?: number; now?: () => number } = {}): ShaScan {
+export function receiptsBySha(sha: string, opts: { dir?: string; budgetMs?: number; maxFiles?: number; now?: () => number } = {}): ShaScan {
   const out: KeyedReceipt[] = [];
   const history: KeyedReceipt[] = [];
-  const incomplete = (why: string): ShaScan => ({ receipts: out, history, complete: false, why });
+  const incomplete = (why: string, file?: string): ShaScan => ({ receipts: out, history, complete: false, why, ...(file ? { file } : {}) });
   try {
     if (!HEX64.test(sha)) return incomplete("the bytes have no valid sha256");
     const dir = opts.dir ?? receiptDir();
@@ -934,6 +1073,8 @@ export function receiptsBySha(sha: string, opts: { dir?: string; budgetMs?: numb
       ...(existsSync(pointed) ? readdirSync(pointed).filter((x) => HEX64.test(x)).map((x) => `${x}.json`) : []),
       ...listing.filter((x) => RECEIPT_NAME.test(x) && !indexed.has(x.slice(0, -".json".length))),
     ])];
+    const count = names.length + listing.filter((name) => HISTORY_NAME.test(name)).length;
+    if (opts.maxFiles !== undefined && count > opts.maxFiles) return incomplete(`the receipt store holds ${count} receipts, past the ${opts.maxFiles} the gate can read`);
     for (const n of listing) {
       const m = n.match(HISTORY_NAME);
       if (!m) continue;
@@ -941,20 +1082,20 @@ export function receiptsBySha(sha: string, opts: { dir?: string; budgetMs?: numb
       let text: string;
       try { text = readFileSync(join(dir, n), "utf8"); } catch (e) {
         if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
-        return incomplete(`receipt history ${n.slice(0, 8)} is unreadable`);
+        return incomplete(`receipt history ${n.slice(0, 8)} is unreadable`, join(dir, n));
       }
       // History lines are JSON.stringify output, which never escapes a hex digest: a line without the sha cannot name it.
-      if (!text.includes(sha)) continue;
+      if (!text.includes(sha) && !text.includes("\\u")) continue;
       for (const line of text.split("\n")) {
-        if (!line.includes(sha)) continue;
+        if (!line.includes(sha) && !line.includes("\\u")) continue;
         let raw: unknown;
-        try { raw = JSON.parse(line); } catch { if (line.includes(sha)) return incomplete(`a history line in ${n.slice(0, 8)} holds these bytes' sha but cannot be parsed`); continue; }
+        try { raw = JSON.parse(line); } catch { if (line.includes(sha)) return incomplete(`a history line in ${n.slice(0, 8)} holds these bytes' sha but cannot be parsed`, join(dir, n)); continue; }
         if (!isObj(raw) || raw.sha256 !== sha) {
-          if (line.includes(sha) && isObj(raw) && "unparseable_receipt" in raw) return incomplete(`a history line in ${n.slice(0, 8)} kept an unparseable receipt that names these bytes`);
+          if (line.includes(sha) && isObj(raw) && "unparseable_receipt" in raw) return incomplete(`a history line in ${n.slice(0, 8)} kept an unparseable receipt that names these bytes`, join(dir, n));
           continue;
         }
         const problem = receiptProblem(raw);
-        if (problem !== null) return incomplete(`a superseded receipt in ${n.slice(0, 8)} for these bytes is invalid: ${problem}`);
+        if (problem !== null) return incomplete(`a superseded receipt in ${n.slice(0, 8)} for these bytes is invalid: ${problem}`, join(dir, n));
         history.push({ key: m[1], receipt: raw as ProofReceipt });
       }
     }
@@ -965,17 +1106,17 @@ export function receiptsBySha(sha: string, opts: { dir?: string; budgetMs?: numb
       let text: string;
       try { text = readFileSync(join(dir, n), "utf8"); } catch (e) {
         if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
-        return incomplete(`receipt ${n.slice(0, 8)} is unreadable`);
+        return incomplete(`receipt ${n.slice(0, 8)} is unreadable`, join(dir, n));
       }
       if (!text.includes(sha) && !text.includes("\\u")) continue;
       let raw: unknown;
-      try { raw = JSON.parse(text); } catch { return incomplete(`receipt ${n.slice(0, 8)} holds these bytes' sha but cannot be parsed`); }
+      try { raw = JSON.parse(text); } catch { return incomplete(`receipt ${n.slice(0, 8)} holds these bytes' sha but cannot be parsed`, join(dir, n)); }
       if (!isObj(raw) || raw.sha256 !== sha) {
-        if (headSha === sha) return incomplete(`receipt ${n.slice(0, 8)} names these bytes in its head but parses as other bytes`);
+        if (headSha === sha) return incomplete(`receipt ${n.slice(0, 8)} names these bytes in its head but parses as other bytes`, join(dir, n));
         continue;
       }
       const problem = receiptProblem(raw);
-      if (problem !== null) return incomplete(`receipt ${n.slice(0, 8)} for these bytes is invalid: ${problem}`);
+      if (problem !== null) return incomplete(`receipt ${n.slice(0, 8)} for these bytes is invalid: ${problem}`, join(dir, n));
       out.push({ key: n.slice(0, -".json".length), receipt: raw as ProofReceipt });
     }
     return { receipts: out, history, complete: true };
@@ -989,37 +1130,197 @@ export function recordsFailure(r: ProofReceipt): boolean {
   return r.counts.code_fail > 0 || (r.counts.earned_fail ?? 0) > 0;
 }
 
+// ── Failure stickiness, scoped to the version of the check that failed (ISA 20261110-conversation-video-fixes ISC-3) ──
+// A recorded failure for some bytes blocks while the check that failed is the check that would run now. It is cleared
+// only when the check's current version differs from the one it failed under AND receipts for the same bytes, newer
+// than the failure, show that check passing under exactly that current version:
+//   1. A pass under any other version (an older one, or a third from a checkout since reverted) clears nothing: only
+//      the check that would run now can speak for these bytes.
+//   2. A pass is shown, never claimed: the receipt's own profile records `<id>:pass`, its check_versions records the
+//      version, and no finding names the check. A version for a check the profile does not show as measured is refused
+//      by receiptProblem, so a hand-written receipt cannot clear by naming a version alone. Receipts are unsigned, so
+//      a writer who forges the profile too is out of reach here (HMAC is deferred to an Upgrades task); the upload gate
+//      re-measures every code check fresh on the bytes (VideoRecheck), which leaves judged checks as the exposure.
+//   3. Hence a judged failure (a finding tier other than "code") needs two such receipts, each a distinct run whose
+//      pass was judged fresh, never served from the finding memo, so one judge re-roll is not enough. A code-tier
+//      failure needs one.
+// A later pass of the same version never clears it (that is a flaky check, and the failure stands), and a failure whose
+// version was never recorded (receipts before 2026-11-10) cannot be shown to come from an older check, so it stands too.
+
+/** How many receipts since the failure must pass a judged check under its current version before its failure clears. */
+export const JUDGED_PASSES_TO_CLEAR = 2;
+
+/** check id → the version of that check's code now. VideoEval's checks are the only ones whose versions a receipt records. */
+export type CheckVersions = Readonly<Record<string, string>>;
+
+/** The check a finding belongs to: its id up to the first "/" (script-intent/<bullet> belongs to script-intent). */
+export function findingCheckId(check: string): string {
+  return check.split("/")[0];
+}
+
+const isVideoEvalReceipt = (r: ProofReceipt): r is AssayReceipt => isAssayReceipt(r) && VIDEO_EVAL_EVALUATOR in (r.evaluators ?? {});
+
+/**
+ * Check `id`'s measured pass on `r`, or null. A pass is shown three ways at once: the receipt's profile records exactly
+ * one `<id>:pass` (or `<id>:pass(memo)`), its check_versions records the version, and no finding of any severity names
+ * the check. `memo` is true when the finding memo served the answer rather than a fresh measure.
+ */
+export function measuredPass(r: ProofReceipt, id: string): { version: string; memo: boolean } | null {
+  if (!isVideoEvalReceipt(r)) return null;
+  const version = r.check_versions?.[id];
+  if (!version) return null;
+  const s = profileStatuses(r.profile, id);
+  if (s.length !== 1 || s[0].status !== "pass") return null;
+  if (r.findings.some((f) => findingCheckId(f.check) === id)) return null;
+  return { version, memo: s[0].memo };
+}
+
+/** The version check `id` passed under on `r` (measuredPass), or null. */
+export function passedUnder(r: ProofReceipt, id: string): string | null {
+  return measuredPass(r, id)?.version ?? null;
+}
+
+/**
+ * Why a failed check still blocks: its version was never recorded, the current version could not be read, it is
+ * unchanged, nothing passed it under the current version since, or (a judged check) fewer than JUDGED_PASSES_TO_CLEAR did.
+ */
+export type FailureStanding = "unversioned" | "no-current-version" | "same-version" | "no-newer-pass" | "judged-needs-two";
+/** `judged`: the failing finding's tier is not "code". `passes`: distinct receipts since the failure that count toward clearing it. */
+export type OpenFailure = { check: string; failedUnder: string | null; now: string | null; standing: FailureStanding; judged: boolean; passes: number };
+
+/** One boundary run, however many copies of it the store holds (a current receipt and its history line, say). */
+const runIdentity = (r: ProofReceipt): string => r.run_id ?? `${r.artifact}@${r.ran_at}`;
+
+/**
+ * The failed checks on `f` that still block, given every other receipt for the same bytes (`others`) and the checks'
+ * current versions (null when they could not be read). Empty: every failure on `f` was cleared by passes under the
+ * check's current, changed version (one for a code check, JUDGED_PASSES_TO_CLEAR fresh ones for a judged check). Pure.
+ */
+export function openFailures(f: ProofReceipt, others: readonly ProofReceipt[], current: CheckVersions | null): OpenFailure[] {
+  const fails = f.findings.filter((x) => x.severity === "fail");
+  const ids = [...new Set(fails.map((x) => findingCheckId(x.check)))];
+  if (ids.length === 0) return recordsFailure(f) ? [{ check: "(unnamed)", failedUnder: null, now: null, standing: "unversioned", judged: false, passes: 0 }] : [];
+  const versioned = isVideoEvalReceipt(f) ? f.check_versions ?? {} : {};
+  const cur = isVideoEvalReceipt(f) ? current : null;
+  const t = Date.parse(f.ran_at);
+  const out: OpenFailure[] = [];
+  for (const check of ids) {
+    const failedUnder = versioned[check] ?? null;
+    const now = cur?.[check] ?? null;
+    const judged = fails.some((x) => findingCheckId(x.check) === check && x.tier !== "code");
+    const open = (standing: FailureStanding, passes = 0) => out.push({ check, failedUnder, now, standing, judged, passes });
+    if (failedUnder === null) { open("unversioned"); continue; }
+    if (now === null) { open("no-current-version"); continue; }
+    if (now === failedUnder) { open("same-version"); continue; }
+    const runs = new Set<string>();
+    for (const p of others) {
+      if (p === f || p.sha256 !== f.sha256 || !(Date.parse(p.ran_at) > t)) continue;
+      const pass = measuredPass(p, check);
+      if (pass === null || pass.version !== now) continue; // rule 1: only the check that would run now speaks for the bytes
+      if (judged && pass.memo) continue; // a memo hit repeats an earlier answer: no new judgment
+      runs.add(runIdentity(p));
+    }
+    const need = judged ? JUDGED_PASSES_TO_CLEAR : 1;
+    if (runs.size < need) open(runs.size === 0 ? "no-newer-pass" : "judged-needs-two", runs.size);
+  }
+  return out;
+}
+
+/** VideoEval's checks at their current versions (checkVersion over CHECKS), loaded on demand (VideoEval imports this file). */
+export async function loadCurrentCheckVersions(): Promise<CheckVersions> {
+  const VE = await import("../../../skills/Assay/Tools/VideoEval.ts");
+  return Object.fromEntries(VE.CHECKS.map((c) => [c.id, VE.checkVersion(c)]));
+}
+
+const short = (v: string | null) => (v ? `${v.slice(0, 12)}…` : "unrecorded");
+function standingText(o: OpenFailure, versionsProblem: string | null, videoEval: boolean): string {
+  switch (o.standing) {
+    case "unversioned": return videoEval
+      ? `${o.check} failed on a receipt that recorded no check version (written before 2026-11-10), so no later pass can show the check changed, and the failure stands for these bytes`
+      : `${o.check} failed on a receipt whose evaluator records no check versions, so the failure stands for these bytes`;
+    case "no-current-version": return `the current version of ${o.check} could not be read (${versionsProblem ?? "VideoEval names no such check"}), so its failure under ${short(o.failedUnder)} stands`;
+    case "same-version": return `${o.check} is unchanged since it failed (version ${short(o.failedUnder)}), and a later pass of the same check never clears its failure: clearing it needs a change to what ${o.check} does, then a fresh measure of these bytes under the changed check (editing its comments or wording is not a change to what it does)`;
+    case "no-newer-pass": return `${o.check} has changed since it failed (version ${short(o.failedUnder)} then, ${short(o.now)} now), but no receipt since shows it passing on these bytes under the current version${o.judged ? `, and a judged failure clears only on ${JUDGED_PASSES_TO_CLEAR} such receipts, each judged fresh` : ""}`;
+    case "judged-needs-two": return `${o.check} has changed since it failed (version ${short(o.failedUnder)} then, ${short(o.now)} now) and ${o.passes} receipt since passes it under the current version, but a judged failure clears only on ${JUDGED_PASSES_TO_CLEAR}, each judged fresh: one judge re-roll is not enough`;
+  }
+}
+
+/** The command that prints the current version of each of `ids`, to confirm a change to a check moved its version. */
+function versionCommand(ids: readonly string[]): string {
+  return `bun -e 'import("${join(import.meta.dir, "ProofReceipt.ts")}").then(async (m) => { const v = await m.loadCurrentCheckVersions(); for (const id of ${JSON.stringify(ids)}) console.log(id, v[id] ?? "(no such check)"); })'`;
+}
+
 /**
  * May these exact bytes cross `boundary`? Every receipt in the store for the sha is read first, and any one that records
- * a code fail or an earned no refuses, however new a passing receipt beside it is; a scan that cannot finish refuses.
- * Then the verdict comes from the receipt filed for `artifact` when it describes these bytes (and, for a video, carries
- * the VideoEval evaluator), else the newest such receipt anywhere in the store, and admitReceipt decides.
+ * a failure still open (openFailures) refuses, however new a passing receipt beside it is; a scan that cannot finish
+ * refuses. Then the verdict comes from the receipt filed for `artifact` when it describes these bytes, records no
+ * failure, and (for a video) carries the VideoEval evaluator, else the newest such receipt anywhere in the store, and
+ * admitReceipt decides. Every refusal carries `clear`, the routes that clear it. `checkVersions` stands in for
+ * VideoEval's current check versions (tests).
  */
-export async function releaseAdmission(o: { artifact: string | null; sha256: string; boundary: ReleaseBoundary; name?: string; video?: boolean; dir?: string; budgetMs?: number }): Promise<ReleaseAdmission> {
+export async function releaseAdmission(o: { artifact: string | null; sha256: string; boundary: ReleaseBoundary; name?: string; video?: boolean; dir?: string; budgetMs?: number; checkVersions?: CheckVersions | null }): Promise<ReleaseAdmission> {
   const artifact = o.artifact ? resolve(o.artifact) : null;
   const name = o.name ?? (artifact ? basename(artifact) : o.sha256.slice(0, 12));
   const video = o.video ?? (VIDEO_EXTENSION.test(artifact ?? name));
-  const refuse = (reason: string, receipt: ProofReceipt | null = null) => admitReceipt({ ok: false, reason, receipt, flags: [] }, { name, artifact, boundary: o.boundary, video });
+  const file = artifact ?? name;
+  const refuse = (reason: string, receipt: ProofReceipt | null = null, clear?: string[]): ReleaseAdmission => {
+    const a = admitReceipt({ ok: false, reason, receipt, flags: [] }, { name, artifact, boundary: o.boundary, video });
+    return clear ? { ...a, clear } : a;
+  };
+  const sameAgain = "then run the same command again";
   try {
     invariant(HEX64.test(o.sha256), "releaseAdmission needs the bytes' sha256");
     // Outside tests a gate never reads a redirected store: a planted receipt or memo could admit anything.
     const envBad = gateEnvProblem();
-    if (envBad) return refuse(envBad);
-    if (o.dir !== undefined && process.env.NODE_ENV !== "test") return refuse("the release gate reads only its own receipt store; a dir override is for tests");
+    if (envBad) return refuse(envBad, null, [`unset ${GATE_ENV_OVERRIDES.filter((k) => process.env[k]).join(" ")}, ${sameAgain}`]);
+    if (o.dir !== undefined && process.env.NODE_ENV !== "test") return refuse("the release gate reads only its own receipt store; a dir override is for tests", null, ["this is a bug in the calling code, not a state of the bytes, and no command clears it: the caller must drop the `dir` option outside tests"]);
     const scan = receiptsBySha(o.sha256, { dir: o.dir, budgetMs: o.budgetMs });
-    if (!scan.complete) return refuse(`the receipt store could not be fully checked for failures on these bytes (${scan.why})`);
-    // A superseded receipt (moved to history when a newer run replaced it at the same path) refuses exactly as a current one does.
-    const failing = [...scan.receipts.map((x) => ({ ...x, superseded: false })), ...scan.history.map((x) => ({ ...x, superseded: true }))]
-      .filter((x) => recordsFailure(x.receipt)).sort((a, b) => b.receipt.ran_at.localeCompare(a.receipt.ran_at));
-    if (failing.length) {
-      const f = failing[0].receipt;
+    if (!scan.complete) {
+      const why = `the receipt store could not be fully checked for failures on these bytes (${scan.why})`;
+      if (scan.file) return refuse(why, null, [`read ${scan.file} with \`cat ${shq(scan.file)}\`: it may be the only record of a failure on these bytes, so the gate refuses until that file is repaired into a valid receipt; no command repairs it for you`]);
+      if (/budget/.test(scan.why)) return refuse(why, null, [`index the receipt store so a scan reads only these bytes' receipts: bun -e 'import("${join(import.meta.dir, "ProofReceipt.ts")}").then((m) => console.log(m.indexReceiptStore()))', ${sameAgain}`]);
+      return refuse(why, null, [`check that ${o.dir ?? receiptDir()} is readable (\`ls -ld ${shq(o.dir ?? receiptDir())}\`), ${sameAgain}`]);
+    }
+    const all = [...scan.receipts.map((x) => ({ ...x, superseded: false })), ...scan.history.map((x) => ({ ...x, superseded: true }))];
+    const failing = all.filter((x) => recordsFailure(x.receipt)).sort((a, b) => b.receipt.ran_at.localeCompare(a.receipt.ran_at));
+    // The checks' current versions are read only when a failure recorded the version it failed under.
+    let current: CheckVersions | null = null, versionsProblem: string | null = null;
+    if (failing.some((x) => isVideoEvalReceipt(x.receipt) && x.receipt.check_versions)) {
+      if (o.checkVersions !== undefined) current = o.checkVersions;
+      else {
+        try { current = await loadCurrentCheckVersions(); } catch (e) { versionsProblem = `VideoEval did not load: ${e instanceof Error ? e.message : String(e)}`; }
+      }
+    }
+    const others = all.map((x) => x.receipt);
+    const open = failing.map((x) => ({ ...x, open: openFailures(x.receipt, others, current) })).filter((x) => x.open.length > 0);
+    if (open.length) {
+      const top = open[0], f = top.receipt;
       const earned = f.findings.filter((x) => x.severity === "fail" && x.tier !== "code");
       const what = [f.counts.code_fail ? `${f.counts.code_fail} code finding(s) open` : "", earned.length ? `${earned.length} earned check(s) said no` : ""].filter(Boolean).join("; ");
       const ids = [...new Set(f.findings.filter((x) => x.severity === "fail").map((x) => x.check))].join(", ");
       const under = receiptIntent(f);
-      return refuse(`a ${failing[0].superseded ? "superseded " : ""}receipt for these exact bytes records a failure: ${what} (${ids}) in ${f.artifact} at ${f.ran_at}${under ? ` under ${intentRelPath(under) ?? under}` : ""}${failing.length > 1 ? `, and ${failing.length - 1} more receipt(s) fail` : ""}; a newer passing receipt never clears it`, f);
+      const reason = `a ${top.superseded ? "superseded " : ""}receipt for these exact bytes records a failure: ${what} (${ids}) in ${f.artifact} at ${f.ran_at}${under ? ` under ${intentRelPath(under) ?? under}` : ""}${open.length > 1 ? `, and ${open.length - 1} more receipt(s) record an open failure` : ""}; ${top.open.map((x) => standingText(x, versionsProblem, isVideoEvalReceipt(f))).join("; ")}`;
+      const intent = under ?? receiptIntent(scan.receipts.find((x) => isVideoEvalReceipt(x.receipt))?.receipt ?? null);
+      const evalNow = videoEvalCommand(file, intent);
+      const checks = top.open.map((x) => x.check).join(", ");
+      // A judged check's pass counts only when judged fresh, and it takes JUDGED_PASSES_TO_CLEAR of them.
+      const judgedOpen = top.open.filter((x) => x.judged).map((x) => x.check);
+      const freshEval = `${evalNow} --fresh${judgedOpen.length ? ` (run it twice: ${judgedOpen.join(", ")} ${judgedOpen.length > 1 ? "are judged checks" : "is a judged check"}, and a judged failure clears only on ${JUDGED_PASSES_TO_CLEAR} fresh passes under the current version)` : ""}`;
+      const clear: string[] = [];
+      if (!video) clear.push(`fix what ${checks} caught in ${file}, then check the new bytes: ${proofCommandFor(file, o.boundary)}`);
+      else {
+        clear.push(`fix what ${checks} caught and re-render with ${rerenderCommand(intent)}; the new bytes are measured fresh: ${evalNow}`);
+        if (top.open.every((x) => x.standing === "same-version")) {
+          clear.push(`if ${checks} is wrong rather than the video, change what it does in ~/.claude/skills/Assay/Tools/VideoEval.ts (editing its comments or wording is not a change to what it does, and does not clear the failure), confirm its version moved off ${[...new Set(top.open.map((x) => short(x.failedUnder)))].join(", ")} with ${versionCommand(top.open.map((x) => x.check))}, then measure these bytes fresh under the changed check: ${freshEval}`);
+        }
+        if (top.open.every((x) => x.standing === "no-newer-pass" || x.standing === "judged-needs-two")) clear.push(`measure these bytes under the changed check: ${judgedOpen.length ? freshEval : evalNow}`);
+        if (top.open.some((x) => x.standing === "no-current-version")) clear.push(`make VideoEval load (\`bun ${recoveryTool("skills/Assay/Tools/VideoEval.ts")} list\` shows why it does not), ${sameAgain}`);
+      }
+      return refuse(reason, f, clear);
     }
-    const wanted = (r: ProofReceipt) => !video || (isAssayReceipt(r) && VIDEO_EVAL_EVALUATOR in (r.evaluators ?? {}));
+    const cleared = failing.flatMap((x) => [...new Set(x.receipt.findings.filter((y) => y.severity === "fail").map((y) => findingCheckId(y.check)))]);
+    // A receipt whose failures were cleared is never the one admitted: the newer-version pass is.
+    const wanted = (r: ProofReceipt) => !recordsFailure(r) && (!video || isVideoEvalReceipt(r));
     const own = artifact ? await mayPresentSha(artifact, o.sha256) : null;
     let v: PresentVerdict | null = own && own.receipt && own.receipt.sha256 === o.sha256 && wanted(own.receipt) ? own : null;
     if (!v) {
@@ -1030,8 +1331,12 @@ export async function releaseAdmission(o: { artifact: string | null; sha256: str
     // VideoEval's intent parser, only when the receipt has an intent binding to check (it is a heavy module).
     const needsParser = video && v.ok && v.receipt !== null && (receiptIntent(v.receipt) !== null || (v.receipt.opt_outs ?? []).some((x) => x?.kind === "intent-switch-off"));
     const intentDisables = needsParser ? await loadIntentDisablesParser() : undefined;
-    return admitReceipt(v, { name, artifact, boundary: o.boundary, video, intentDisables });
+    const a = admitReceipt(v, { name, artifact, boundary: o.boundary, video, intentDisables });
+    if (!a.ok || cleared.length === 0) return a;
+    // Admitted past an earlier failure: say which, so the hand-off names it.
+    const note = `${name}: an earlier failure of ${[...new Set(cleared)].join(", ")} on these bytes was cleared by a pass under a changed version of the check, the version that runs now (${JUDGED_PASSES_TO_CLEAR} fresh passes for a judged check)`;
+    return { ...a, line: a.line ? `${a.line}; ${note.slice(name.length + 2)}` : note };
   } catch (e) {
-    return refuse(`could not verify the receipt: ${e instanceof Error ? e.message : String(e)}`);
+    return refuse(`could not verify the receipt: ${e instanceof Error ? e.message : String(e)}`, null, [video ? `evaluate these exact bytes: ${videoEvalCommand(file)}, ${sameAgain}` : `check these exact bytes: ${proofCommandFor(file, o.boundary)}, ${sameAgain}`]);
   }
 }

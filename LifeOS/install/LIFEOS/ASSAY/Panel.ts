@@ -22,7 +22,7 @@ export function cutToBudget(text: string, words?: number): { text: string; cut: 
 }
 
 /** Vendor and model names that would tell a judge who wrote a candidate, plus any extra names the caller passes (its producer ids). */
-const VENDOR_NAMES = ['claude', 'anthropic', 'opus', 'sonnet', 'fable', 'haiku', 'openai', 'chatgpt', 'gpt[-\\w.]*', 'codex', 'meta ai', 'llama', 'muse', 'gemini', 'google deepmind', 'grok', 'xai'];
+const VENDOR_NAMES = ['claude', 'anthropic', 'opus', 'sonnet', 'fable', 'haiku', 'openai', 'chatgpt', 'gpt[-\\w.]*', 'codex', 'meta ai', 'llama', 'gemini', 'google deepmind', 'grok', 'xai'];
 export function anonymize(text: string, extra: string[] = []): string {
   const names = [...VENDOR_NAMES, ...extra.map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))];
   return text.replace(new RegExp(`\\b(${names.join('|')})\\b`, 'gi'), '[model]');
@@ -79,6 +79,9 @@ export function blindLabels(seed: string, ids: string[]): Record<string, string>
 
 /** Judges sometimes return near-JSON: a fenced block, trailing commas, comments or bare keys. Strict parse first, then a repaired one. */
 export function parseLoose(text: string): any {
+  // A reply that is already one JSON object is read as it is: a fence inside one of its strings (a file's ```yaml block)
+  // must not be mistaken for the object (Gauntlet Ship v1 proof, 2026-11-12: 28 accepted-fix rows refused as unparseable).
+  try { return JSON.parse(text.trim()); } catch {}
   const body = text.match(/```(?:json)?\s*([\s\S]*?)```/)?.[1] ?? text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1);
   try { return JSON.parse(body); } catch {}
   return JSON.parse(body.replace(/\/\/[^\n"]*$/gm, '').replace(/,\s*([}\]])/g, '$1').replace(/([{,]\s*)([A-Za-z_][\w]*)\s*:/g, '$1"$2":'));
@@ -132,8 +135,8 @@ export function lengthBias(points: [words: number, rank: number][]): number {
 }
 export const LENGTH_BIAS_FLAG = 0.5;
 
-/** A panel judge by registry name, through Assay's one judge transport (JudgeCall.ts). */
-export const panelJudge = (name: string): PanelJudge => namedJudge(name);
+/** A panel judge by registry name, through Assay's one judge transport (JudgeCall.ts); `pin` holds a Claude seat on one model id. */
+export const panelJudge = (name: string, pin?: string): PanelJudge => namedJudge(name, undefined, pin);
 
 export async function pool<T>(items: T[], n: number, fn: (t: T) => Promise<void>) {
   let i = 0; await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (i < items.length) await fn(items[i++]); }));

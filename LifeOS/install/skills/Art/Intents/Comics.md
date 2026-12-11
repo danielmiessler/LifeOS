@@ -44,14 +44,14 @@ A concept to explain through a short narrative: an "AGI arrives" scenario, a bef
 ART_DIR=<working dir outside Downloads>   # e.g. scratchpad/art/<slug>; SKILL.md § Output staging
 bun run ~/.claude/skills/Art/Tools/Generate.ts \
   --intent=Comics \
-  --model nano-banana-pro \
+  --model nano-banana \
   --prompt "[YOUR PROMPT]" \
   --size 2K \
   --aspect-ratio 16:9 \
   --output "$ART_DIR"/comic.png
 ```
 
-**Model Recommendation:** nano-banana-pro or flux (both handle sequential panels well). For flux, swap the size flags for `--size 16:9` (no `--aspect-ratio`); `--size 2K` fails validation for flux (`References/Models.md`).
+**Model Recommendation:** nano-banana or flux (both handle sequential panels well). For flux, swap the size flags for `--size 16:9` (no `--aspect-ratio`); `--size 2K` fails validation for flux (`References/Models.md`).
 
 Look at the image with the Read tool before judging it. Open it for the principal only after the quality loop in SKILL.md passes:
 ```bash

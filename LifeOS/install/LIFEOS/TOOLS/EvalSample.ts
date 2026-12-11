@@ -7,7 +7,7 @@ import { invariant } from "./Invariant.ts";
 import { getClaudeDir, getLifeosDir } from "./Paths.ts";
 import { parseIsaClaimsText, stripBulletPrefix, claimText } from "./lib/IsaClaims.ts";
 import { parseTestStrategyDiagnostic, type Probe } from "./lib/IsaTestStrategy.ts";
-// The event writer loads optionally (STATVS and Vigil are absent from public installs); VigilOptional owns that.
+// The event writer loads optionally (Replay and Vigil are absent from public installs); VigilOptional owns that.
 import { emitVigilEvent, type VigilEvent } from "./lib/VigilOptional.ts";
 
 export const ROW_CLASSES = ["test-suite", "live-http", "screenshot", "runs-a-command", "judged", "grep-source", "file-exists", "grep-a-doc", "manual"] as const;
@@ -29,7 +29,7 @@ const weekFile = (opts: Options, week: string) => join(stateDir(opts), "eval-sam
 const labelsFile = (opts: Options) => join(obsDir(opts), "eval-sample-labels.jsonl");
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 
-/** One event through the event writer (STATVS writeEvent once VigilOptional routes there); nothing when none is installed. A refusal is reported, never thrown. */
+/** One event through the event writer (Replay writeEvent once VigilOptional routes there); nothing when none is installed. A refusal is reported, never thrown. */
 async function emitVigil(event: VigilEvent): Promise<void> {
   try { emitVigilEvent(event); }
   catch (e) { console.error(`[eval-sample] event refused: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300)); }

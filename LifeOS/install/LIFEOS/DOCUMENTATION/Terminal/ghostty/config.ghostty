@@ -1,0 +1,138 @@
+# LifeOS Ghostty config — the Helm terminal layer under herdr: theme, fonts, key handoff.
+# Ghostty is the Helm terminal; kitty is the alternative (install.sh --kitty). Helm.md § Ghostty and kitty.
+# install.sh links this file to ~/.config/ghostty/config.ghostty.
+# Needs Ghostty 1.4 or newer.
+
+# Window — herdr owns tabs, splits and sessions, so the titlebar and tab strip are hidden
+window-width = 75
+window-height = 65
+window-padding-x = 16
+window-padding-y = 16,32
+window-padding-color = background
+macos-titlebar-style = hidden
+confirm-close-surface = false
+window-save-state = never
+
+# Shell — a window Ghostty opens itself (launch, its menu) goes straight into herdr. The
+# Helm keys open plain zsh tabs, windows and splits, as kitty does (hammerspoon/helm_keys.lua).
+# A login, interactive zsh puts herdr on PATH. HERDR_* is dropped because a Ghostty
+# window is never nested in herdr, and an inherited value makes herdr refuse as "nested".
+# Closing herdr closes the window; with no herdr installed the window is a plain zsh.
+command = /bin/zsh -lic 'unset HERDR_ENV HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID HERDR_SOCKET_PATH HERDR_BIN_PATH; whence -p herdr >/dev/null && exec herdr; exec zsh -l'
+shell-integration = zsh
+
+# Theme — Tokyo Night Storm with the Helm selection and cursor colours
+background = #24283b
+foreground = #c0caf5
+selection-background = #775095
+selection-foreground = #c0caf5
+cursor-color = #bb9af7
+cursor-text = #24283b
+cursor-style = block
+cursor-style-blink = false
+palette = 0=#1a1b26
+palette = 1=#f7768e
+palette = 2=#9ece6a
+palette = 3=#e0af68
+palette = 4=#7aa2f7
+palette = 5=#bb9af7
+palette = 6=#7dcfff
+palette = 7=#a9b1d6
+palette = 8=#414868
+palette = 9=#f7768e
+palette = 10=#9ece6a
+palette = 11=#e0af68
+palette = 12=#7aa2f7
+palette = 13=#bb9af7
+palette = 14=#7dcfff
+palette = 15=#c0caf5
+
+# Fonts — install Hack Nerd Font first: brew install --cask font-hack-nerd-font
+font-family = Hack Nerd Font
+font-size = 16
+font-feature = liga
+font-thicken = true
+
+# Clipboard — programs may write it; reading it asks first. Silent reads let any remote
+# host or catted file take the clipboard through OSC 52.
+copy-on-select = clipboard
+clipboard-trim-trailing-spaces = true
+clipboard-write = allow
+clipboard-read = ask
+
+# Links — herdr holds the mouse grab, and while it does Ghostty only matches a link with
+# cmd+shift held (shift lifts the grab). `never` keeps a pane app from claiming shift
+# through XTSHIFTESCAPE. The Hammerspoon module adds the shift to cmd-only mouse events,
+# so cmd+hover underlines a link and cmd+click opens it. Helm.md § Ghostty and kitty.
+mouse-shift-capture = never
+
+# macOS
+macos-option-as-alt = true
+
+# Bell — no sound
+bell-features = no-audio
+
+# Herdr handoff. Ghostty has no per-window conditional keybinds, so the Helm chords are
+# unbound outright and reach herdr through the kitty keyboard protocol. Every chord in
+# herdr/config.toml [keys] is listed here; change one, change both. In a window that is not
+# running herdr, hammerspoon/helm_keys.lua takes the chord and runs kitty's action, as
+# kitty.conf does with `not var:in_herdr=1`. Ghostty spells some defaults with the
+# printed key (super+shift+[), and an unbind only clears the spelling it names.
+# cmd+h also needs the macOS Hide menu moved off it; install.sh does that.
+# KeyProbe.ts proves every chord arrives.
+keybind = cmd+t=unbind
+keybind = cmd+n=unbind
+keybind = cmd+w=unbind
+keybind = cmd+shift+w=unbind
+keybind = cmd+k=unbind
+keybind = cmd+h=unbind
+keybind = cmd+j=unbind
+keybind = cmd+l=unbind
+keybind = cmd+shift+l=unbind
+keybind = cmd+shift+j=unbind
+keybind = ctrl+cmd+h=unbind
+keybind = ctrl+cmd+j=unbind
+keybind = ctrl+cmd+k=unbind
+keybind = ctrl+cmd+l=unbind
+keybind = cmd+shift+[=unbind
+keybind = cmd+shift+]=unbind
+keybind = ctrl+h=unbind
+keybind = ctrl+l=unbind
+keybind = ctrl+k=unbind
+keybind = ctrl+shift+h=unbind
+keybind = ctrl+shift+l=unbind
+
+# Ghostty's undo and redo (cmd+z, cmd+shift+z) reopen and re-close windows from its own
+# history; with herdr owning every window, redo closes Helm itself. Unbound, both reach the
+# program in the pane, and nvim maps them to its own undo and redo.
+keybind = cmd+z=unbind
+keybind = cmd+shift+z=unbind
+
+# Literal newline for multi-line prompts; ctrl+enter accepts a zsh autosuggestion
+keybind = shift+enter=text:\n
+keybind = ctrl+enter=text:\x1b[27;5;13~
+
+# Config reload, the same chord as kitty
+keybind = cmd+shift+r=reload_config
+
+# kitty_mod defaults, live everywhere as in kitty. The ones that open or close windows,
+# tabs and splits are in hammerspoon/helm_keys.lua, because they open a plain zsh.
+keybind = ctrl+shift+c=copy_to_clipboard
+keybind = ctrl+shift+v=paste_from_clipboard
+keybind = ctrl+shift+equal=increase_font_size:1
+keybind = ctrl+shift+minus=decrease_font_size:1
+keybind = ctrl+shift+backspace=reset_font_size
+keybind = ctrl+shift+up=scroll_page_lines:-1
+keybind = ctrl+shift+down=scroll_page_lines:1
+keybind = ctrl+shift+page_up=scroll_page_up
+keybind = ctrl+shift+page_down=scroll_page_down
+keybind = ctrl+shift+home=scroll_to_top
+keybind = ctrl+shift+end=scroll_to_bottom
+keybind = ctrl+shift+f2=open_config
+keybind = ctrl+shift+f5=reload_config
+# kitty maps ctrl+t to next tab; performable lets it through when there is no other tab.
+keybind = performable:ctrl+t=next_tab
+
+# Personal overrides (background image, fonts, shaders) live in your private USER tree,
+# read last so they win. The leading ? means no file there is fine.
+config-file = ?~/.config/LIFEOS/USER/CUSTOMIZATIONS/HELM/ghostty.local

@@ -1,20 +1,20 @@
 ---
-version: 2.3.3
+version: 2.0.4.3
 ---
 
 # Verification Doctrine — the single statement
 
-> **This file is the ONE home of the eight incident-derived verification rules.** The system prompt keeps the constitutional core resident (self-check, the Interceptor mandate, the "should work" ban, confidence-requires-source) and points here; the Algorithm's criteria 8 and 16 bind these rules into runs; nothing else restates them. Load when verifying web/UI output, when a claim is about appearance, when deleting or replacing live infra, when verifying anything that must expire or propagate, or when the verifier is unavailable. Enforced by `hooks/VerificationGate.hook.ts` + `hooks/AlgorithmNudge.hook.ts`. Incident narratives live in `LIFEOS/MEMORY/LEARNING/INCIDENTS/` (private tree; the self-improvement loop's evidence base, beside REFLECTIONS and FAILURES).
+> **This file is the ONE home of the nine incident-derived verification rules.** The system prompt keeps the constitutional core resident (self-check, the Interceptor mandate, the "should work" ban, confidence-requires-source) and points here; the Algorithm's criteria 8 and 16 bind these rules into runs; nothing else restates them. Load when verifying web/UI output, when a claim is about appearance, when deleting or replacing live infra, when verifying anything that must expire or propagate, or when the verifier is unavailable. Enforced by `hooks/VerificationGate.hook.ts` + `hooks/AlgorithmNudge.hook.ts`. Incident narratives live in `LIFEOS/MEMORY/LEARNING/INCIDENTS/` (private tree; the self-improvement loop's evidence base, beside REFLECTIONS and FAILURES).
 
 Browser-verify all web output through the **Interceptor skill** BEFORE showing the principal. Interceptor is the ONLY sanctioned browser automation in LifeOS — real Chrome, real login sessions, accurate rendering. agent-browser is deprecated for verification and misses rendering issues real Chrome catches; Playwright is BANNED — if tempted, fix Interceptor instead. "curl returns 200" is not verification. A screenshot from agent-browser is not verification. Every time you create, fix, deploy, or claim anything works on the web — verify with Interceptor. No exceptions.
 
-## The eight rules
+## The nine rules
 
 1. **Modality fidelity** — the probe must exercise the SAME path the user does: a Web/UI claim closes only on a real browser navigation to the actual URL, through Interceptor. A `curl`, a DOM read of a *different* page, or a check of a sibling path is a different request and proves nothing about what the browser renders at the path in question — curl and a real browser can literally receive different pages. "I curled it and got the right thing" is not "the user's browser gets the right thing."
 
-   **A media artifact's text shadow is the wrong modality.** A claim about a VIDEO or AUDIO file — framing, centering, cropping, sync, "the clip is fixed" — closes on a frame of that file (captured and Read) or a direct media probe (`ffprobe`), never on its transcript, captions, or the editor's own state. Burned 2026-08-18: a reported framing defect was answered by verifying the transcript, and the defect shipped. Same shape as the curl-vs-browser case one paragraph up — the text is a different artifact than the thing the person watches. Teeth: `VerificationGate` T6, log-only while its false-positive surface is measured.
+   **Verify media directly.** Check framing, centering, cropping and synchronization from the exported media with a captured frame or a direct probe such as `ffprobe`. A transcript or editor view cannot establish these properties. `VerificationGate` T6 currently logs potential violations.
 
-   **A "live at URL" claim names the URL it probed.** The probe loads that exact path, not the origin root and not a sibling. Burned twice: a `/coach` page claimed live while it 404'd, and content deployed with syntax errors the principal caught in his own browser.
+   **A live URL claim names the exact path verified.** Visit that path in a browser to check both routing and rendered content.
 
 2. **Unavailable verifier ⇒ DEFER, never substitute** — when Interceptor is wedged or down, a web claim is NOT verified. Say "deployed, not browser-verified", mark the ISC `[DEFERRED-VERIFY]`, and do NOT claim live / works / shipped / locked-down. Fix Interceptor, wait, or hand the human-only step over — never relabel weaker evidence as verification.
 
@@ -29,18 +29,20 @@ Browser-verify all web output through the **Interceptor skill** BEFORE showing t
 7. **Cache fidelity — a cache can sit between the probe and the truth in THREE places** — rule 5 covers DNS/CDN caches on the *response* path. Three distinct layers each produced a passing probe over a broken system in one session, so name all three:
 
    - **Response path.** Any liveness/health endpoint must answer `no-store` (`Cache-Control` AND `CDN-Cache-Control`), and that header is itself a criterion with a probe. Caught live: two probes seconds apart returned byte-identical bodies while items landed every few seconds — a cached 200 during an outage is exactly the failure the endpoint exists to catch.
-   - **Deploy path.** A single post-deploy probe reads whichever edge copy answered. Verification converges or it does not count: repeat until N consecutive identical results (or wait on an explicit convergence signal), and never report a fix on one probe. Caught three times in one session — mixed 200/401/000 across the same endpoint, twice nearly reported as a partial fix, once nearly reported as "the deploy isn't landing."
-   - **Data path.** The app's own storage reads may be cached too, so behaviour that depends on a value EXPIRING cannot be verified from the code alone. Make expiry structural — rotate the key or the query so a new period reads a key that does not exist — rather than trusting a TTL on the read path. Caught live: a KV rate limiter whose unit tests all passed locked a real identity out indefinitely, because the capped counter kept being served from edge cache long past its 60s TTL.
+   - **Deploy path.** Edge copies can differ during rollout. Require consecutive matching results or an explicit convergence signal before reporting a fix.
+   - **Data path.** When behavior depends on expiry, test reads through the running app. Rotating the key or query by period avoids depending on cached reads honoring a TTL.
 
    The through-line: **a mock cannot reproduce a cache.** Unit tests over a faked store prove the logic, never the deployment. Any claim about expiry, freshness, or propagation closes on a live probe against the real edge, run to convergence.
 
 8. **Contract probe before build — one live probe of every external contract the work depends on, cited by the dependent criterion** — a prerequisite check (rule for Algorithm criterion 5: token present, login valid, deploy target reachable) proves the door opens; it proves nothing about the shape of what is behind it. Before building against an API response, a shipped consumer's input, a file format, an environment assumption, or a CLI's flag set, run ONE real probe of that contract (the actual endpoint, the actual file, the actual `--help`) and have the dependent criterion cite it. A contract read from docs, from memory, or from a mock is an assumption; rule 7's "a mock cannot reproduce a cache" is the special case, this is the general one. Log-bypass rows: the contract is defined in this repo and covered by a test; the probe would cause damage. (Public issue #1952, @schmetti-dev.)
 
+9. **Gate fidelity — a gate is itself unverified code** — a gate (a pre-commit check, a signature check, a health check, a loop that checks N things) that has only ever seen bad input is not known to pass good input, and a false-positive gate is worse than none: it reverts healthy work under a safety label. Before a gate is trusted it is shown failing a known-bad specimen AND passing a known-good one. Three cheap probes catch the quiet failures: **count what ran** (a loop over N inputs proves N iterations ran); **starve it** (empty or remove each input it reads, and the verdict holds or worsens, never goes quiet); **a failed read is not a value** (a null, empty or timed-out read inside a gate is never treated as zero or absent: the gate refuses, or fails open loudly under its declared policy, and never passes silently). (Public issue #2317, @abseg.)
+
 ## Evidence coverage — the probe set spans the claim
 
 When a claim quantifies over a container (a site, a corpus, a fleet, a data set), the container passing is not evidence for its members. The probe set touches every member TYPE the user actually consumes, one rendered/executed instance each, and a deterministic gate sweeps the rest where one exists. Shell pages and HTTP 200s verify nothing on an SPA.
 
-**Viewport is a member type** — the principal reads his products on a phone. A shipped UI change verifies at a mobile width (≤480px via `VerifyViewport.ts shot` or a `--pixel` capture) in addition to desktop, or the claim says "desktop-verified only" out loud.
+**Verify the supported viewports.** Check a shipped UI change on desktop and on each configured touch viewport. Interceptor's `Viewport.ts shot` without `--width` covers the devices in `INTERCEPTOR_VIEWPORT_DEVICES`. Use `probe --widths devices` for layout measurements and name any unchecked viewports.
 
 ## Briefing a verifier — steps and evidence, never the expected result
 
@@ -50,6 +52,6 @@ A verification or audit brief carries the steps to execute and the evidence to r
 
 - `hooks/VerificationGate.hook.ts` (Stop) — blocks page/UI live/works/verified claims when the transcript's actual tool calls show no post-deploy probe; grades evidence from the transcript, not the message's wording, so rewording never passes it.
 - `hooks/AlgorithmNudge.hook.ts` destructive-infra row (always-on) — any delete of worker/domain/zone/record/bucket/route fires the ownership + authority-re-list + baseline-flow ask.
-- Algorithm criteria 8 (modality/coverage/timing per criterion) and 16 (restore-parity) bind these rules into every run.
+- The Constitution § The Climb binds these rules into every run, and VerificationGate enforces the evidence half.
 
 Constitutional core (resident in the system prompt, never restated here): never claim done without tool evidence; the pre-done self-check; confidence requires a source verified this session.

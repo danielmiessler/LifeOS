@@ -2,7 +2,7 @@
 /**
  * Run.ts — the production orchestrator. Everything after the essay and the script is
  * deterministic, so this runs it, resuming from any stage. When the build stage passes, the finished Out/essay.mp4 gets
- * its STATVS render row (pipeline VideoEssay, the run's intent: Compose.recordEssayRender), the provenance VideoEval and
+ * its Replay render row (pipeline VideoEssay, the run's intent: Compose.recordEssayRender), the provenance VideoEval and
  * the release gates require before they admit it under any VideoEssay intent. Each stage starts as soon as the
  * stages it depends on have passed (DEPS), so independent stages run side by side:
  *
@@ -10,8 +10,8 @@
  *         └─ capture ──────────┴─ build ─┬─ verify ── eval ── describe
  *                                        └─ thumbnail
  *
- *   bun Run.ts --run <slug|dir> [--from <stage>] [--to <stage>] [--force] [--captions] [--music ambient|pulse] [--accept-review-shortfall] [--polish]
- *   bun Run.ts eval (--run <slug|dir> | --video <file.mp4> --intent <intent.md>) [--intent <intent.md>] [--narration <file>] [--composition <hyperframes project>] [--judges auto|always|never] [--fresh]
+ *   bun Run.ts --run <slug|dir> [--from <stage>] [--to <stage>] [--force] [--captions] [--music ambient|pulse] [--accept-review-shortfall] [--polish] [--upload-pii]
+ *   bun Run.ts eval (--run <slug|dir> | --video <file.mp4> --intent <intent.md>) [--intent <intent.md>] [--narration <file>] [--composition <hyperframes project>] [--judges auto|always|never] [--upload-pii] [--fresh]
  *
  * `eval` runs the Assay video eval set (VIDEO_EVAL_SET, skills/Assay/Tools/VideoEval.ts) on a finished render, minus the
  * checks the intent switches off with a reason under its `## Evals` section (each one written to the receipt's
@@ -38,9 +38,10 @@ import { basename, join, resolve } from "node:path";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { argValue, hasFlag, resolveRunDir, readJson, runPaths, type RunMeta } from "./Lib.ts";
-import { CHECKS, EvalRefusal, VIDEO_EVAL_SET, inferRunDir, intentEvalDisables, intentNamesEvalSet, runIntent, runVideoEval, type EvalDisable } from "../../Assay/Tools/VideoEval.ts";
+import { CHECKS, EvalRefusal, VIDEO_EVAL_SET, inferRunDir, impliedDisables, intentEvalDisables, intentNamesEvalSet, runIntent, runVideoEval, type EvalDisable } from "../../Assay/Tools/VideoEval.ts";
 import { recordEssayRender } from "./Compose.ts";
 import type { RecordRenderResult } from "../../../LIFEOS/TOOLS/lib/RenderProvenance.ts";
+import { speakersFlagRefusal } from "../../../LIFEOS/TOOLS/lib/VideoRecheck.ts";
 
 /**
  * After a stage settles: a passing build stage leaves a final Out/essay.mp4, which gets its render row now (VideoEssay,
@@ -71,13 +72,13 @@ export const DEPS: Record<PipelineMode, Readonly<Partial<Record<Stage, readonly 
     build: ["narrate", "score", "capture"], // narration.wav, timeline.json, bed.wav, Assets/
     verify: ["build"],                      // the render
     // Reads Script.json, but renders inside public/runs/<slug>/thumbnail/, which Build clears when it stages. Safe beside
-    // verify: verify reads Out/essay.mp4 and writes Out/{frames,review,whisper}/, rendered-audio.wav, pii.json and
+    // verify: verify reads Out/essay.mp4 and writes Out/{frames,review,whisper}/, rendered-audio.wav and
     // verify.json; thumbnail writes Out/thumbnail{,-320}.png. No shared file, browser or port.
     thumbnail: ["build"],
     // The Assay video eval set on the render. After verify, never beside it: it takes Verify's format, encode, detail,
-    // speech and pii results from Out/verify.json when they measured the same bytes (so whisper and the PII upload run
-    // once), and when they did not its WER check re-runs Verify's speech check, which writes Out/rendered-audio.wav and
-    // Out/whisper/. It writes Out/eval/ and its receipt.
+    // speech and any explicitly requested PII results from Out/verify.json when they cover the same bytes.
+    // Otherwise, its WER check can re-run Verify's speech check and write Out/rendered-audio.wav and Out/whisper/.
+    // Eval writes Out/eval/ and its receipt.
     eval: ["verify"],
     // Reads only Script.json and timeline.json, but Out/description.md is a deliverable: a failed verify or eval must not
     // leave a fresh one. It takes under a second and the run ends with the eval anyway, so the wait costs nothing.
@@ -100,7 +101,7 @@ export function stagesFrom(from?: string, to?: string, mode: PipelineMode = "ess
   return stages.slice(start, end + 1);
 }
 
-export interface StageOpts { force?: boolean; captions?: boolean; music?: string; acceptReviewShortfall?: boolean; polish?: boolean }
+export interface StageOpts { force?: boolean; captions?: boolean; music?: string; acceptReviewShortfall?: boolean; polish?: boolean; uploadPii?: boolean }
 export function stageCommand(stage: Stage, runDir: string, opts: StageOpts): string[] {
   const tool = (name: string) => join(import.meta.dir, name);
   const force = opts.force ? ["--force"] : [];
@@ -115,7 +116,7 @@ export function stageCommand(stage: Stage, runDir: string, opts: StageOpts): str
     case "capture": return ["bun", tool("Capture.ts"), "--run", runDir, ...force];
     case "build": return ["bun", tool("Build.ts"), "--run", runDir, ...(opts.captions ? ["--captions"] : [])];
     case "verify": return ["bun", tool("Verify.ts"), "--run", runDir];
-    case "eval": return ["bun", tool("Run.ts"), "eval", "--run", runDir];
+    case "eval": return ["bun", tool("Run.ts"), "eval", "--run", runDir, ...(opts.uploadPii ? ["--upload-pii"] : [])];
     case "thumbnail": return ["bun", tool("Thumbnail.ts"), "--run", runDir];
     case "describe": return ["bun", tool("Describe.ts"), "--run", runDir];
   }
@@ -202,7 +203,7 @@ export async function relay(stream: ReadableStream<Uint8Array>, prefix: string, 
   if (buf) write(`${prefix}${buf}\n`);
 }
 
-// ---------- the Assay video eval set (principal directive, 2026-10-24: every video intent runs it) ----------
+// ---------- the Assay video eval set ----------
 
 /**
  * The intent declaration (an intent's `## Evals` section, the set it names, the checks it switches off) is parsed in
@@ -224,7 +225,7 @@ export interface EvalSetResult { code: 0 | 1 | 2; verdict: string; report: strin
  * wears the DA essay badge under an intent that is not VideoEssay Full or Explainer, the intent switches off a protected
  * check, or no render row says the intent's pipeline made these bytes (or ties --composition to them).
  */
-export async function runEvalSet(o: { video?: string; run?: string; intent: string; judges?: "auto" | "always" | "never"; narration?: string; composition?: string; fresh?: boolean; log?: (s: string) => void }): Promise<EvalSetResult> {
+export async function runEvalSet(o: { video?: string; run?: string; intent: string; judges?: "auto" | "always" | "never"; narration?: string; composition?: string; fresh?: boolean; uploadPii?: boolean; log?: (s: string) => void }): Promise<EvalSetResult> {
   const log = o.log ?? ((s: string) => console.log(s));
   const intent = resolve(o.intent);
   if (!existsSync(intent)) throw new Error(`no intent at ${intent}`);
@@ -235,9 +236,17 @@ export async function runEvalSet(o: { video?: string; run?: string; intent: stri
   const unknown = disabled.filter((d) => !known.has(d.id)).map((d) => d.id);
   if (unknown.length) throw new Error(`${basename(intent)} disables check id(s) the eval set does not have: ${unknown.join(", ")} (bun skills/Assay/Tools/VideoEval.ts list)`);
   const off = new Set(disabled.map((d) => d.id));
-  const r = await runVideoEval({ video: o.video, run: o.run, intent, narration: o.narration, composition: o.composition, fresh: o.fresh, judges: o.judges ?? "auto", disables: disabled, log });
+  const checks = o.uploadPii ? CHECKS : CHECKS.map((check) => check.id === "pii" ? {
+    ...check,
+    run: async () => ({ status: "unavailable" as const, detail: "PII review uploads the video. Pass --upload-pii to authorize it." }),
+  } : check);
+  const r = await runVideoEval({ checks, video: o.video, run: o.run, intent, narration: o.narration, composition: o.composition, fresh: o.fresh, judges: o.judges ?? "auto", disables: disabled, log });
   invariant(r.checks.every((c) => !off.has(c.id)), "a check the intent disabled ran anyway");
-  invariant(r.optOuts.filter((x) => x.kind === "intent-switch-off").length === disabled.length, "every switch-off is on the receipt");
+  // The receipt carries the intent's declared switch-offs plus the ones the video itself implies (VideoEval.impliedDisables), and nothing else.
+  const seconds = Number(Bun.spawnSync(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", r.video]).stdout.toString().trim());
+  const expected = new Set([...off, ...impliedDisables(intent, seconds).map((d) => d.id)]);
+  const receipted = r.optOuts.filter((x) => x.kind === "intent-switch-off").map((x) => x.selector);
+  invariant(receipted.length === expected.size && receipted.every((id) => expected.has(id)), "every switch-off is on the receipt");
   const report = JSON.parse(readFileSync(r.report, "utf8")) as { sha256?: string };
   invariant(report.sha256 === r.sha256, `the eval report at ${r.report} is not this run's`);
   const tmp = `${r.report}.${process.pid}.tmp`;
@@ -255,17 +264,19 @@ export async function runEvalSet(o: { video?: string; run?: string; intent: stri
 
 /** `Run.ts eval …`: the eval set on a run's render or on any rendered file. Exit 0 clean, 1 blocking, 2 unmeasured, usage, or a refusal (another intent than the run's, a badge-bearing video under a non-essay intent, a disallowed switch-off). */
 export async function evalMain(argv: string[]): Promise<number> {
+  const retired = speakersFlagRefusal(argv);
+  if (retired) { console.error(`Run.ts eval: ${retired}`); return 2; }
   const run = argValue(argv, "--run"), video = argValue(argv, "--video");
   const judges = (argValue(argv, "--judges") ?? "auto") as "auto" | "always" | "never";
   if ((!run && !video) || !["auto", "always", "never"].includes(judges)) {
-    console.error("usage: Run.ts eval (--run <slug|dir> | --video <file.mp4> --intent <intent.md>) [--intent <intent.md>] [--narration <file>] [--composition <hyperframes project>] [--judges auto|always|never] [--fresh]");
+    console.error("usage: Run.ts eval (--run <slug|dir> | --video <file.mp4> --intent <intent.md>) [--intent <intent.md>] [--narration <file>] [--composition <hyperframes project>] [--judges auto|always|never] [--upload-pii] [--fresh]");
     return 2;
   }
   const runDir = run ? resolveRunDir(run) : video ? inferRunDir(resolve(video)) : null;
   const intent = argValue(argv, "--intent") ?? (runDir ? runIntent(runDir) ?? undefined : undefined);
   if (!intent) { console.error("Run.ts eval: name the intent the video was made for (--intent <intent.md>)"); return 2; }
   try {
-    return (await runEvalSet({ run: run ? runDir! : undefined, video, intent, judges, narration: argValue(argv, "--narration"), composition: argValue(argv, "--composition"), fresh: hasFlag(argv, "--fresh") })).code;
+    return (await runEvalSet({ run: run ? runDir! : undefined, video, intent, judges, narration: argValue(argv, "--narration"), composition: argValue(argv, "--composition"), fresh: hasFlag(argv, "--fresh"), uploadPii: hasFlag(argv, "--upload-pii") })).code;
   } catch (e) {
     console.error(`✗ video eval set: ${(e as Error).message}`);
     return e instanceof EvalRefusal ? 2 : 1;
@@ -287,9 +298,9 @@ if (import.meta.main) {
   const argv = process.argv.slice(2);
   if (argv[0] === "eval") process.exit(await evalMain(argv.slice(1)));
   const runArg = argValue(argv, "--run");
-  if (!runArg) { console.error("usage: Run.ts --run <slug|dir> [--from <stage>] [--to <stage>] [--force] [--captions] [--music ambient|pulse] [--accept-review-shortfall] [--polish]"); process.exit(2); }
+  if (!runArg) { console.error("usage: Run.ts --run <slug|dir> [--from <stage>] [--to <stage>] [--force] [--captions] [--music ambient|pulse] [--accept-review-shortfall] [--polish] [--upload-pii]"); process.exit(2); }
   const dir = resolveRunDir(runArg);
-  const opts: StageOpts = { force: hasFlag(argv, "--force"), captions: hasFlag(argv, "--captions"), music: argValue(argv, "--music"), acceptReviewShortfall: hasFlag(argv, "--accept-review-shortfall"), polish: hasFlag(argv, "--polish") };
+  const opts: StageOpts = { force: hasFlag(argv, "--force"), captions: hasFlag(argv, "--captions"), music: argValue(argv, "--music"), acceptReviewShortfall: hasFlag(argv, "--accept-review-shortfall"), polish: hasFlag(argv, "--polish"), uploadPii: hasFlag(argv, "--upload-pii") };
   const t0 = Date.now();
   const metaPath = runPaths(dir).meta;
   const mode: PipelineMode = existsSync(metaPath) ? readJson<RunMeta>(metaPath).mode ?? "essay" : "essay";

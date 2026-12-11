@@ -12,7 +12,7 @@ It needs macOS with Shortcuts.app (the `shortcuts` command lives at `/usr/bin/sh
 
 ## Fill in
 
-Nothing is required. The skill keeps no per-user data: each shortcut's exact name is set by whatever calls it. The Home skill, for example, builds thermostat names from its own `Config.md`.
+Nothing is required. The skill keeps no per-user data: each shortcut's exact name is set by whatever calls it. A home-control skill, for example, builds thermostat names from its own `Config.md`.
 
 Worked example of adding your own piece, on made-up names. Say you want a terminal command that reports your thermostats and a home-control skill's `Config.md` says `thermostat_shortcut_prefix: Casa`:
 

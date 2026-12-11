@@ -1,5 +1,5 @@
 /**
- * Atlas's estate notices, read from the record's `observe` stream (CENSVS ISA ISC-68). Atlas writes one observe row per asset
+ * Atlas's estate notices, read from the record's `observe` stream (Census ISA ISC-68). Atlas writes one observe row per asset
  * that appeared, changed or expired, and one `sync` row per collector run (ATLAS/Observe.ts). This reader turns those rows into
  * the three notices the retired `atlas` adapter raised from Atlas's private snapshot, at the same severity and kind:
  *  - an asset's state moved (`Asset lifecycle: <from>-><to>`, low): a changed or expired row whose state differs from the last
@@ -11,14 +11,14 @@
  * unregistered set and the rows this read covered, so `diff` stays a pure function of two snapshots. The first read scans the
  * whole observe stream once to learn every subject's state and raises nothing; later reads open only segments from the day before
  * the last read on. Read-only: nothing here writes the record or reads Atlas's own files.
- * @version 1.0.0 */
-import type { VigilEvent } from "../../STATVS/lib/refuse";
-import { readJson, statePath } from "../../STATVS/lib/collectState";
-import { scan, utcDate } from "../../STATVS/lib/record";
+ * @version 1.0.0.0 */
+import type { VigilEvent } from "../../REPLAY/lib/refuse";
+import { readJson, statePath } from "../../REPLAY/lib/collectState";
+import { scan, utcDate } from "../../REPLAY/lib/record";
 import { clip, clock, event, withCursor } from "./common";
 
 /** One observe row as the cursor keeps it. */
-export type Seen = { id: string; ts: string; kind: string; subject?: string; state?: string; title?: string; absent?: true; collector?: string; complete?: boolean; unregistered?: string[] };
+export type Seen = { id: string; ts: string; kind: string; subject?: string; state?: string; title?: string; absent?: true; collector?: string; complete?: boolean; skipped?: true; unregistered?: string[] };
 /** A collector's sync history on the record: every run, the incomplete ones, and the current run of incomplete ones. */
 export type Runs = { runs: number; incomplete: number; streak: number };
 export type Snapshot = { at: string; offsets: Record<string, number>; states: Record<string, string>; collectors: Record<string, Runs>; unregistered: string[] | null; rows: Seen[] };
@@ -37,7 +37,7 @@ export function seen(row: { id: string; ts: string; stream: string; kind?: strin
     const collector = str(d.collector);
     if (!collector) return null;
     const list = Array.isArray(d.unregistered) ? d.unregistered.filter((x): x is string => typeof x === "string" && x.length > 0) : null;
-    return { id: row.id, ts: row.ts, kind: "sync", collector, complete: d.complete === true, ...(list ? { unregistered: [...new Set(list)].sort() } : {}) };
+    return { id: row.id, ts: row.ts, kind: "sync", collector, complete: d.complete === true, ...(d.skipped === true ? { skipped: true as const } : {}), ...(list ? { unregistered: [...new Set(list)].sort() } : {}) };
   }
   const subject = str(row.subject), state = str(d.state);
   if (!CHANGES.has(row.kind) || !subject || !state) return null;
@@ -54,10 +54,12 @@ function walk(start: Fold, rows: readonly Seen[]): Fold & { events: VigilEvent[]
     if (r.kind === "sync" && r.collector) {
       const c = (collectors[r.collector] ??= { runs: 0, incomplete: 0, streak: 0 });
       c.runs++;
+      // A skipped run (the source is absent by design: a stripped private tool, an app never installed) is no fault and leaves the streak alone (public issue #2449, @Hoyass).
       if (r.complete) c.streak = 0;
-      else {
+      else if (!r.skipped) {
         c.incomplete++; c.streak++;
-        if (c.streak >= 2) events.push(event(NAME, r.collector, "failing", "low", `Atlas collector ${r.collector} failing`, `${r.collector} ended its last ${c.streak} runs incomplete; ${c.runs} runs on the record, ${c.runs - c.incomplete} complete; last run ${clock(r.ts)}.`, "security", null, r.id));
+        // One notice when a streak starts failing, not one per run after it (public issue #2449).
+        if (c.streak === 2) events.push(event(NAME, r.collector, "failing", "low", `Atlas collector ${r.collector} failing`, `${r.collector} ended its last ${c.streak} runs incomplete; ${c.runs} runs on the record, ${c.runs - c.incomplete} complete; last run ${clock(r.ts)}.`, "security", null, r.id));
       }
       if (r.unregistered) {
         if (unregistered) for (const id of r.unregistered.filter((x) => !unregistered!.includes(x))) events.push(event(NAME, id, "unregistered", "medium", "Unregistered asset found by Atlas", `Atlas observed unregistered asset ${id} in its ${r.collector} run at ${clock(r.ts)}; nothing in the security plane monitors it.`, "security", null, id));

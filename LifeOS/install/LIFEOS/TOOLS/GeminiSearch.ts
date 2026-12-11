@@ -5,16 +5,12 @@
  * Multi-perspective web research via the Gemini API with Google Search grounding.
  * Used by the Research skill / GeminiResearcher agent as its invocation path.
  *
- * WHY THIS EXISTS (2026-07-27): GeminiResearcher previously drove the `gemini`
- * CLI, which was BROKEN for every non-interactive call — the principal's account
- * authenticates as `oauth-personal` against a Workspace domain, so the CLI exits
- * with `ProjectIdRequiredError` unless GOOGLE_CLOUD_PROJECT is set. 26 live
- * Research call sites were dispatching a dead agent. `GEMINI_DEFAULT_AUTH_TYPE`
- * does NOT override the cached OAuth credential (probed), and switching
- * `~/.gemini/settings.json` to api-key auth would change the principal's own
- * interactive `gemini` session. So the agent talks to the REST API directly with
- * the API key instead — deterministic, no CLI auth entanglement, and the
- * principal's interactive CLI is left exactly as it was.
+ * Direct REST calls use the API key without changing interactive CLI authentication. The CLI can reuse cached
+ * OAuth credentials and require a cloud project for non-interactive requests.
+ *
+ * THE PLAN FIRST (Router ISA F36): every call runs on the Antigravity plan through lib/AgyCall.ts (agy's
+ * search_web stands in for Google Search grounding, and the answer ends with the URLs it used), and goes to the API key
+ * only when the plan cannot serve it, saying why. --json keeps the key, because it promises the API's own raw response.
  *
  * Usage:
  *   bun ~/.claude/LIFEOS/TOOLS/GeminiSearch.ts "<query>"
@@ -25,26 +21,32 @@
  * Options:
  *   --model <id>       Gemini model id (default: CROSS_VENDOR.geminiResearcher)
  *   --pro              Use Gemini 4 Argon (CROSS_VENDOR.argon) — the Argon agent's lane
+ *   --carbon           Use Gemini 4 Carbon (CROSS_VENDOR.carbon) — the Carbon agent's lane
+ *   --neon             Use Gemini 4 Neon (CROSS_VENDOR.neon) — the Neon agent's lane; high thinking unless --thinking-level says otherwise
  *   --no-search        Disable Google Search grounding (pure model answer)
  *   --system <prompt>  Prepend a system instruction
- *   --max-tokens <n>   Cap output tokens (default: 2048)
+ *   --max-tokens <n>   Cap thinking plus answer tokens (default: none, so the model's own ceiling applies)
+ *   --thinking-level <low|medium|high|xhigh>  Set how hard the model thinks (thinkingConfig.thinkingLevel); omitted, the API default.
+ *                      xhigh is Neon and Hydrogen only; the API refuses a level a model does not take
  *   --json             Emit raw API JSON
  *   -h, --help         Usage — costs nothing, sends no request
  *
  * Environment:
  *   GOOGLE_API_KEY     Gemini API key from ~/.claude/.env (required)
  *
- * Exit codes: 0 ok, 1 error (missing key, API failure, empty response)
+ * Exit codes: 0 ok, 1 error (missing key, API failure, or an empty response, named with the finishReason the API gave)
  *
  * @author LifeOS System
- * @version 1.1.3
+ * @version 1.0.3.2
  */
 
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import { CROSS_VENDOR } from './models'
 import { recordModelUse } from "./lib/ModelUse";
+import { clearAnswer, EXIT_NOT_SAVED, keepAnswer, slugError } from "./lib/AnswerFile";
 import { getClaudeDir } from './Paths'; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { agyAllowed, agyCall, noteKeyCall, planLevel } from './lib/AgyCall'
 
 const colors = {
   reset: '\x1b[0m', bold: '\x1b[1m', dim: '\x1b[2m',
@@ -58,10 +60,17 @@ const USAGE = `Usage: bun ~/.claude/LIFEOS/TOOLS/GeminiSearch.ts [options] "<que
 Options:
   --model <id>       Gemini model id (default: ${CROSS_VENDOR.geminiResearcher})
   --pro              Use the Argon agent pin (${CROSS_VENDOR.argon})
+  --carbon           Use the Carbon agent pin (${CROSS_VENDOR.carbon})
+  --neon             Use the Neon agent pin (${CROSS_VENDOR.neon}), at high thinking unless --thinking-level is given
   --no-search        Disable Google Search grounding
   --system <prompt>  Prepend a system instruction
-  --max-tokens <n>   Cap output tokens (default: 2048)
+  --max-tokens <n>   Cap thinking plus answer tokens (default: the model's own ceiling)
+  --thinking-level <low|medium|high|xhigh>  Set thinking (API default when omitted; xhigh is Neon and Hydrogen only)
   --json             Emit raw API JSON
+  --slug <slug>      Save the answer, exactly as returned, to MEMORY/WORK/<slug>/<lane>-final.txt (path on stderr),
+                     and its grounding sources to <lane>-sources.txt; exit 3 when the answer printed but did not save
+  --temperature <n|default>  Sampling temperature; omitted or "default", the API's own (Gemini 4 ignores it)
+  A query of "-" is read from stdin.
   -h, --help         this message — costs nothing, sends no request`
 
 /** Canonical .env is ~/.claude/.env — never $LIFEOS_CONFIG_DIR/.env. */
@@ -86,33 +95,113 @@ interface Opts {
   model: string
   search: boolean
   system?: string
-  maxTokens: number
+  maxTokens?: number
+  thinkingLevel?: string
   json: boolean
+  slug?: string
+  temperature?: number | 'default'
 }
 
-function parseArgs(argv: string[]): { opts: Opts; query: string } {
-  const opts: Opts = { model: CROSS_VENDOR.geminiResearcher, search: true, maxTokens: 2048, json: false }
+/** Accepted Gemini 4 thinking levels. Carbon rejects MINIMAL, and only Neon and Hydrogen accept xhigh. */
+const THINKING_LEVELS = new Set(['low', 'medium', 'high', 'xhigh'])
+/** The reasoning level `--neon` uses when the caller leaves it unset. */
+export const NEON_PIN_LEVEL = 'high'
+
+export function parseArgs(argv: string[]): { opts: Opts; query: string } {
+  // No default output cap. Gemini counts thinking against maxOutputTokens, so the old 2,048 default was spent on thought before a
+  // word was written: `--neon` on a 32k-token audit returned 2,045 thought tokens and an empty answer (2026-11-19, Gauntlet ISC-505).
+  const opts: Opts = { model: CROSS_VENDOR.geminiResearcher, search: true, json: false }
   const rest: string[] = []
   for (let i = 0; i < argv.length; i++) {
     switch (argv[i]) {
       case '--model': opts.model = argv[++i] ?? opts.model; break
       case '--pro': opts.model = CROSS_VENDOR.argon; break  // Argon agent pin
+      case '--carbon': opts.model = CROSS_VENDOR.carbon; break  // Carbon agent pin
+      // Neon agent pin. Google's default level for Neon is high, where a long problem can spend the whole 65,536-token budget on
+      // thinking and answer nothing, and the pin still names high, so the level is stated and never an API default; --thinking-level, before or after, still decides.
+      case '--neon': opts.model = CROSS_VENDOR.neon; opts.thinkingLevel ??= NEON_PIN_LEVEL; break
       case '--no-search': opts.search = false; break
       case '--system': opts.system = argv[++i]; break
       case '--max-tokens': opts.maxTokens = Number(argv[++i]) || opts.maxTokens; break
+      case '--thinking-level': { const v = argv[++i] ?? ''; if (!THINKING_LEVELS.has(v)) throw new Error(`--thinking-level takes low, medium, high or xhigh (got "${v}")`); opts.thinkingLevel = v; break }
       case '--json': opts.json = true; break
+      case '--slug': opts.slug = argv[++i] ?? ''; break
+      case '--temperature': { const v = argv[++i] ?? ''; if (v === 'default') { opts.temperature = 'default'; break } const n = Number(v); if (v === '' || !Number.isFinite(n) || n < 0 || n > 2) throw new Error(`--temperature takes a number from 0 to 2, or "default" for the API's own (got "${v}")`); opts.temperature = n; break }
       default: rest.push(argv[i])
     }
   }
   return { opts, query: rest.join(' ').trim() }
 }
 
-interface Parsed { text: string; citations: string[]; raw: unknown }
+/** The name an answer is kept under: the agent pin the model belongs to, else `gemini`. Pure. */
+export function answerLane(model: string): string {
+  return model === CROSS_VENDOR.neon ? 'neon' : model === CROSS_VENDOR.carbon ? 'carbon' : model === CROSS_VENDOR.argon ? 'argon' : 'gemini'
+}
 
-async function gemini(query: string, opts: Opts): Promise<Parsed> {
+interface Parsed { text: string; citations: string[]; raw: unknown; modelVersion?: string; outputTokens: number; thoughtTokens: number; finishReason?: string }
+/** Per-call transport overrides: a deadline, a cancel signal, and a fetch a test can replace. */
+interface CallDeps { timeoutMs?: number; signal?: AbortSignal; fetch?: typeof fetch }
+
+/** The generationConfig for one call. maxOutputTokens is sent only when the caller set a cap. Pure. */
+export function generationConfig(opts: Pick<Opts, 'maxTokens' | 'thinkingLevel' | 'temperature'>): Record<string, unknown> {
+  return { ...(opts.maxTokens ? { maxOutputTokens: opts.maxTokens } : {}), ...(typeof opts.temperature === 'number' ? { temperature: opts.temperature } : {}), ...(opts.thinkingLevel ? { thinkingConfig: { thinkingLevel: opts.thinkingLevel } } : {}) }
+}
+
+/** The one-line stderr warning for an answer the model did not finish (any finishReason but STOP), else null. Pure. */
+export function unfinishedWarning(finishReason?: string): string | null {
+  return finishReason && finishReason !== 'STOP' ? `Warning: the answer may be incomplete: finishReason ${finishReason}` : null
+}
+
+/** Why a reply came back with no text, in the API's own words. Pure. */
+export function emptyReplyReason(finishReason?: string, thoughtTokens = 0): string {
+  if (finishReason === 'MAX_TOKENS') return `Gemini returned an empty response: finishReason MAX_TOKENS after ${thoughtTokens} thinking tokens, so thinking used the whole output budget. Lower --thinking-level or raise --max-tokens.`
+  return `Gemini returned an empty response${finishReason ? `: finishReason ${finishReason}` : ''}`
+}
+
+/** The most hops one call may take: 1,048,576 tokens, the whole window, at Carbon's 32,768 a hop. */
+export const MAX_HOPS = 32
+/** The output budget a hard problem gets: Google's starting value for science, math and evaluation tools (long-decode guide). */
+export const LONG_DECODE_MAX_TOKENS = 262_144
+
+/**
+ * One response from the hops of a continued reply, the way Google's SDK merges them: every part in order, every usage count
+ * summed (each hop is billed), the first hop's prompt size kept as initialPromptTokenCount, the last hop's finishReason, and
+ * no continuation token. Pure.
+ */
+export function mergeHops(hops: any[]): any {
+  const last = hops[hops.length - 1]
+  const usage: Record<string, unknown> = {}
+  for (const h of hops) for (const [k, v] of Object.entries(h.usageMetadata ?? {})) {
+    if (typeof v === 'number') usage[k] = (Number(usage[k]) || 0) + v
+    else usage[k] ??= v
+  }
+  if (hops.length > 1) usage.initialPromptTokenCount = hops[0].usageMetadata?.promptTokenCount
+  if (!last?.candidates?.length) return { ...last, ...(hops.length > 1 ? { usageMetadata: usage, hops: hops.length } : {}) }
+  const { continuationToken: _token, ...cand } = last.candidates[0]
+  const parts = hops.flatMap((h) => h.candidates?.[0]?.content?.parts ?? [])
+  return { ...last, candidates: [{ ...cand, ...(parts.length ? { content: { ...cand.content, parts } } : {}) }, ...last.candidates.slice(1)], ...(Object.keys(usage).length ? { usageMetadata: usage } : {}), ...(hops.length > 1 ? { hops: hops.length } : {}) }
+}
+
+/** A thinking read can run ten minutes (65,536 tokens at about 110 a second), so the default deadline is fifteen. */
+export const DEFAULT_TIMEOUT_MS = 900_000
+
+/** The URLs a plan answer names, in order, once each. Pure. */
+export function planCitations(text: string): string[] {
+  return [...new Set((text.match(/https?:\/\/[^\s)\]>"']+/g) ?? []).map((u) => u.replace(/[.,;:]+$/, '')))]
+}
+
+async function gemini(query: string, opts: Opts, deps: CallDeps = {}): Promise<Parsed> {
+  // The plan first (Router ISA F36). A test's injected fetch and
+  // --json (the API's own raw response) stay on the key.
+  if (!deps.fetch && !opts.json) {
+    const plan = await agyCall({ caller: 'GeminiSearch', model: opts.model, level: planLevel(opts.thinkingLevel), prompt: query, system: opts.system, search: opts.search, timeoutMs: deps.timeoutMs ?? Number(process.env.GEMINI_TIMEOUT_MS ?? DEFAULT_TIMEOUT_MS), signal: deps.signal })
+    if (plan.served) return { text: opts.search ? plan.text.replace(/\n+\**Sources:?\**\s*\n[\s\S]*$/i, '').trim() : plan.text, citations: opts.search ? planCitations(plan.text) : [], raw: { runner: 'agy', model: plan.model, usage: plan.tokens }, modelVersion: plan.model, outputTokens: plan.tokens?.output ?? 0, thoughtTokens: plan.tokens?.reasoning_output ?? 0, finishReason: 'STOP' }
+    if (!API_KEY) throw new Error(`the Antigravity plan could not serve this (${plan.reason}) and GOOGLE_API_KEY is not set`)
+    noteKeyCall('GeminiSearch', opts.model, plan.reason)
+  } else if (!deps.fetch) noteKeyCall('GeminiSearch', opts.model, '--json promises the API\'s own raw response')
   const body: Record<string, unknown> = {
     contents: [{ role: 'user', parts: [{ text: query }] }],
-    generationConfig: { maxOutputTokens: opts.maxTokens, temperature: 0.2 },
+    generationConfig: generationConfig(opts),
   }
   // Google Search grounding is the entire reason this agent exists — a Gemini
   // answer without it is just another ungrounded model, not a third research
@@ -121,20 +210,40 @@ async function gemini(query: string, opts: Opts): Promise<Parsed> {
   if (opts.system) body.systemInstruction = { parts: [{ text: opts.system }] }
 
   // Key rides the x-goog-api-key header, never the URL (URLs leak to logs,
-  // history, and referrers — OPERATIONAL_PREFERENCES; fixed 2026-08-12).
-  const res = await fetch(`${API_BASE}/${opts.model}:generateContent`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': API_KEY },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(Number(process.env.GEMINI_TIMEOUT_MS ?? 120_000)), // GEMINI_TIMEOUT_MS: long reasoning calls (HillClimb proposer briefs) run past two minutes
-  })
-
-  const data = await res.json() as any
-  if (!res.ok || data.error) {
-    throw new Error(data.error?.message || `HTTP ${res.status}`)
+  // history, and referrers — PREFERENCES; fixed 2026-08-12).
+  // One deadline for the whole call, however many hops it takes.
+  const deadline = AbortSignal.timeout(deps.timeoutMs ?? Number(process.env.GEMINI_TIMEOUT_MS ?? DEFAULT_TIMEOUT_MS))
+  const post = async (continuationToken?: string): Promise<any> => {
+    const res = await (deps.fetch ?? fetch)(`${API_BASE}/${opts.model}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': API_KEY },
+      body: JSON.stringify(continuationToken ? { ...body, continuationToken } : body),
+      signal: deps.signal ? AbortSignal.any([deadline, deps.signal]) : deadline,
+      // Disable Bun's fetch timeout so the configured deadline is the only timeout.
+      timeout: false,
+    } as RequestInit)
+    // public issue #2776, @christauff: read the body as text first so a non-JSON 502/429 keeps its status; the error carries status and a body slice only, never the URL or headers.
+    const rawBody = await res.text()
+    let hop: any
+    try { hop = JSON.parse(rawBody) } catch {
+      throw new Error(`HTTP ${res.status}: non-JSON response: ${rawBody.slice(0, 200).replace(/\s+/g, ' ').trim()}`)
+    }
+    if (!res.ok || hop.error) throw new Error(hop.error?.message || `HTTP ${res.status}`)
+    return hop
   }
 
-  recordModelUse(data.modelVersion ?? opts.model, Number(data.usageMetadata?.candidatesTokenCount ?? 0))
+  // Long decode. A Gemini 4 request returns at most 65,536 tokens of thinking plus answer (32,768 on Carbon and Argon), and a
+  // reply that needs more ends `CONTINUATION` with a token: the same request sent again with that token carries on, up to
+  // maxOutputTokens in all. This lets a model finish a reply that spans several hops (Gauntlet ISC-537).
+  // Reuse the request, send only the newest token, and stop on any other finishReason.
+  const hops: any[] = [await post()]
+  for (let c = hops[0].candidates?.[0]; c?.finishReason === 'CONTINUATION' && c.continuationToken; c = hops[hops.length - 1].candidates?.[0]) {
+    if (hops.length >= MAX_HOPS) throw new Error(`Gemini asked for more than ${MAX_HOPS} continuation hops`)
+    hops.push(await post(c.continuationToken))
+  }
+  const data = mergeHops(hops)
+
+  recordModelUse(data.modelVersion ?? opts.model, Number(data.usageMetadata?.candidatesTokenCount ?? 0), process.env, opts.thinkingLevel)
   const cand = data.candidates?.[0]
   const text = (cand?.content?.parts ?? [])
     .map((p: any) => p.text ?? '')
@@ -149,22 +258,50 @@ async function gemini(query: string, opts: Opts): Promise<Parsed> {
     .map((c: any) => c.web?.uri || c.retrievedContext?.uri)
     .filter((u: unknown): u is string => typeof u === 'string')
 
-  return { text, citations: [...new Set(citations)], raw: data }
+  return { text, citations: [...new Set(citations)], raw: data, modelVersion: typeof data.modelVersion === "string" ? data.modelVersion : undefined, outputTokens: Number(data.usageMetadata?.candidatesTokenCount ?? 0), thoughtTokens: Number(data.usageMetadata?.thoughtsTokenCount ?? 0), finishReason: cand?.finishReason }
+}
+
+/**
+ * One plain text call for other tools (Inference.ts's google lane): search grounding off unless asked, no output cap
+ * unless the caller sets one (thinking counts against it; the 32,000 default cut hard Council prompts, Gauntlet ISC-505),
+ * and the model version Google reported handed back so the caller reports what ran. Throws on a missing key, a transport error or an API error.
+ */
+export async function geminiText(o: { model: string; system?: string; user: string; maxTokens?: number; search?: boolean; thinkingLevel?: string } & CallDeps): Promise<{ text: string; modelVersion?: string; outputTokens: number; finishReason?: string }> {
+  const r = await gemini(o.user, { model: o.model, search: o.search ?? false, system: o.system, maxTokens: o.maxTokens, thinkingLevel: o.thinkingLevel, json: false }, { timeoutMs: o.timeoutMs, signal: o.signal, fetch: o.fetch })
+  return { text: r.text, modelVersion: r.modelVersion, outputTokens: r.outputTokens, finishReason: r.finishReason }
 }
 
 async function main() {
   const argv = process.argv.slice(2)
 
-  // --help must NEVER reach the API (same rule as PerplexitySearch.ts, where an
-  // unguarded --help was parsed as a query and billed as a live call).
+  // Handle --help locally so it cannot become a billable API query.
   if (argv.length === 0 || argv.includes('--help') || argv.includes('-h')) {
     console.log(USAGE)
     process.exit(argv.length === 0 ? 1 : 0)
   }
 
-  const { opts, query } = parseArgs(argv)
+  const parsed = parseArgs(argv)
+  const opts = parsed.opts
+  // A query of "-" is read from stdin, so a caller can pass a question byte for byte with no shell quoting in the way.
+  const query = parsed.query === '-' ? (await Bun.stdin.text()).trim() : parsed.query
 
-  if (!API_KEY) {
+  // The slug is settled first: once it is valid, what an earlier run kept under it is cleared before any other way
+  // this call can fail, so a missing key or an empty query never leaves an older answer to be read as this one.
+  const badSlug = slugError(opts.slug)
+  if (badSlug) {
+    console.error(`${colors.red}Error: ${badSlug}${colors.reset}`)
+    process.exit(1)
+  }
+
+  if (opts.slug) {
+    try { await clearAnswer(opts.slug, answerLane(opts.model)) } catch (e: any) {
+      console.error(`${colors.red}Error: ${e.message}${colors.reset}`)
+      process.exit(1)
+    }
+  }
+
+  // Without a key only the plan can serve, so the key is required only where the plan cannot run at all.
+  if (!API_KEY && (opts.json || agyAllowed())) {
     console.error(`${colors.red}Error: GOOGLE_API_KEY not set in ~/.claude/.env${colors.reset}`)
     process.exit(1)
   }
@@ -181,6 +318,12 @@ async function main() {
     console.error(`${colors.red}Gemini API error: ${e.message}${colors.reset}`)
     process.exit(1)
   }
+  if (opts.slug && result.text) {
+    // The file holds the model's words alone; the sources the API reported go beside it.
+    const saved = await keepAnswer(opts.slug, answerLane(opts.model), result.text)
+    const sourcesSaved = !(saved && result.citations.length) || (await keepAnswer(opts.slug, answerLane(opts.model), result.citations.join('\n') + '\n', 'sources'))
+    if (!saved || !sourcesSaved) process.exitCode = EXIT_NOT_SAVED
+  }
 
   if (opts.json) {
     console.log(JSON.stringify(result.raw, null, 2))
@@ -188,10 +331,12 @@ async function main() {
   }
 
   if (!result.text) {
-    console.error(`${colors.red}Gemini returned an empty response${colors.reset}`)
+    console.error(`${colors.red}${emptyReplyReason(result.finishReason, result.thoughtTokens)}${colors.reset}`)
     process.exit(1)
   }
 
+  const unfinished = unfinishedWarning(result.finishReason) // public PR #2932 / #2930, @mefsnef
+  if (unfinished) console.error(unfinished)
   console.log(result.text)
   if (result.citations.length) {
     console.log(`\n${colors.bold}Sources${colors.reset}`)

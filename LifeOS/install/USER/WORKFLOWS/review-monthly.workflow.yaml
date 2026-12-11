@@ -1,0 +1,26 @@
+# review-monthly: the Review's monthly pass. Shipped so a fresh install schedules the Review that the Pulse /review page reports on;
+# without it no review ever runs and the page waits for one (public issue #2766, @drpaulobernardy).
+# Validate: bun LIFEOS/WORKFLOWS/workflow.ts validate review-monthly
+version: 2
+name: review-monthly
+sop: REVIEW/README.md
+description: "Review monthly: score due predictions, grade every generator and the Review itself, write the detector label batch, run the fire drill, report the class trend. Recommend-only; writes USER/REVIEW and Vigil events."
+runs_on: local
+alert: high
+triggers:
+  - type: manual
+  - type: schedule
+    cron: "10 7 1 * *"
+    timezone: principal
+    missed_run: once
+steps:
+  run:
+    kind: command
+    description: "bun LIFEOS/REVIEW/Review.ts monthly --json"
+    side_effects: [ read, write ]
+    timeout_ms: 900000
+    env: [ LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; exec bun "${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}/REVIEW/Review.ts" monthly --json' ]
+    output: { type: object }
+concurrency: 1
+result: { $ref: steps.run.output }

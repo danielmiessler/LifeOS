@@ -1,9 +1,9 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.0
+ * @version 1.0.1.3
  * 1.1.0 (2026-10-24, ISA 20261024-native-security ISC-7): SubagentShipGuard is deleted. PlanDeps loses loadGuard; the
  *   Seatbelt wrap is the only boundary for a subagent's Bash, and its fallback reasons no longer name a guard floor.
- * @version 0.2.0 (2026-10-12: wired through the LifeOSHooks plugin; this file's classic-hook entry
+ * @version 0.0.2.0 (2026-10-12: wired through the LifeOSHooks plugin; this file's classic-hook entry
  * point stays UNREGISTERED)
  *
  * HOW IT RUNS: the plugin's `tool.call` hook asks HookBridge `subagent-sandbox` (op "plan") for each
@@ -55,6 +55,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { gitDirs, sandboxAvailable, sandboxProfile, wrapUnderSandbox } from "./lib/subagent-git-sandbox-core";
 import { wrapInline } from "./lib/subagent-sandbox-wrap";
 import { getClaudeDir } from "../LIFEOS/TOOLS/Paths";
+import { credentialRefusal } from "../LIFEOS/VIGIL/Schema";
 
 type HookInput = {
   agent_id?: unknown;
@@ -148,8 +149,13 @@ export const defaultPlanDeps: PlanDeps = {
 
 const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err)).split("\n")[0]!.slice(0, 200);
 
-/** A contract line that starts codex, directly or through the helpers that spawn it. */
-const RUNS_CODEX = /^\s*(?:echo\s+"\$\w+"\s*\|\s*)?(?:bun\s+\S*\/(?:CodexProgress|CrossVendorAudit)\.ts\b|codex\s+exec\b)/m;
+/**
+ * A contract line that starts a self-sandboxing worker: codex, directly or through the helpers that spawn it, or a
+ * Worker.ts lane (codex for sol and astra, the Gemini CLI under lib/gemini-worker.sb for neon, carbon and argon).
+ * macOS refuses nested Seatbelt profiles. Gemini's own profile protects the private Git directories
+ * (Router R318). The line must start the command for this check to match.
+ */
+const RUNS_CODEX = /^\s*(?:echo\s+"\$\w+"\s*\|\s*)?(?:bun\s+\S*\/(?:CodexProgress|CrossVendorAudit)\.ts\b|bun\s+\S*\/Worker\.ts\s+(?:<lane>|(?:sol|astra|neon|carbon|argon)\b)|codex\s+exec\b)/m;
 
 /**
  * Why this lane's Bash is not wrapped, or null when it is. A lane whose contract starts codex runs
@@ -159,7 +165,7 @@ export function selfSandboxingLane(agentType: string, read: (t: string) => strin
   if (!agentType) return null;
   const contract = read(agentType);
   return contract && RUNS_CODEX.test(contract)
-    ? `${agentType} runs codex, whose own sandbox cannot start inside this one`
+    ? `${agentType} runs a self-sandboxing worker (codex or the Gemini CLI), whose own sandbox cannot start inside this one`
     : null;
 }
 
@@ -228,7 +234,7 @@ export async function surfaceNow(deps: PlanDeps = defaultPlanDeps): Promise<{ su
 
 /**
  * Integrity paths a peer session's ordinary commit or auto-gc also moves (refs, reflogs,
- * packed-refs). A change there alone is reported, never alarmed: with a dozen sessions committing,
+ * packed-refs). A change there alone is reported, never alarmed: with several sessions committing,
  * an alarm on it would fire on most long lane commands. config, HEAD, hooks/, info/ are the alarm set.
  */
 export function isCommitTrail(relPath: string): boolean {
@@ -241,6 +247,15 @@ function labelFor(path: string, dirs: string[]): { label: string; rel: string } 
   if (!g) return { label: basename(path), rel: basename(path) };
   const rel = path.slice(g.length + 1).replace(/\0<unstat>$/, "");
   return { label: `${basename(dirname(g))}/.git/${rel}`, rel };
+}
+
+function displayAlarmLabel(label: string): string {
+  const redacted = label
+    .replace(/[A-Za-z0-9+=_-]{48,}/g, "[redacted]")
+    .replace(/[a-f0-9]{40,}/gi, "[redacted]")
+    .replace(/[A-Za-z0-9+/=_-]{48,}/g, "[redacted]")
+    .replace(/[\r\n\u2028\u2029]/g, " ");
+  return credentialRefusal(JSON.stringify(redacted)) ? "[redacted path]" : redacted;
 }
 
 export type SurfaceAfter = { changed: string[]; alarm: string[]; emitted: boolean; error?: string };
@@ -267,8 +282,10 @@ export async function surfaceAfter(
     let emitted = false;
     if (alarm.length > 0) {
       const now = deps.now();
-      const agentType = typeof req.agent_type === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(req.agent_type) ? req.agent_type : "a subagent";
-      const names = alarm.slice(0, 4).join(", ") + (alarm.length > 4 ? ` and ${alarm.length - 4} more` : "");
+      const agentType = typeof req.agent_type === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(req.agent_type) && !credentialRefusal(req.agent_type) ? req.agent_type : "a subagent";
+      const context = `Check git config and hooks. Writer unknown (this lane or another session). During a Bash call by ${agentType}, `;
+      const names = alarm.slice(0, 4).map(displayAlarmLabel).join(", ") + (alarm.length > 4 ? ` and ${alarm.length - 4} more` : "");
+      const summary = `${context}these .git paths changed: ${names}.`;
       try {
         await deps.emit({
           id: randomUUID(),
@@ -277,15 +294,15 @@ export async function surfaceAfter(
           kind: "security",
           severity: "critical",
           title: "A private .git changed while a subagent's command ran unsandboxed",
-          summary: `${names} changed during a Bash call by ${agentType}. A lane must never write there; check git config and hooks. Nothing was restored.`,
+          summary: summary.length <= 900 && !credentialRefusal(JSON.stringify(summary)) ? summary : `${context}${alarm.length} .git paths changed.`,
           ref: null,
           url: null,
           privacy_class: "public",
           dedup_key: `subagent-git-sandbox:${createHash("sha256").update(alarm.join("\n")).digest("hex").slice(0, 16)}:${Math.floor(now.getTime() / 3_600_000)}`,
         });
         emitted = true;
-      } catch {
-        /* the alarm still reaches the plugin's log and the model; a Vigil failure never changes the answer */
+      } catch (err) {
+        return { changed, alarm, emitted: false, error: errText(err) };
       }
     }
     return { changed, alarm, emitted };

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.4.11
+ * @version 1.0.4.13
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -23,16 +23,15 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *
  * Usage:
  *   bun MigrateScan.ts --source <file>           Scan a single file
- *   bun MigrateScan.ts --source <dir>            Scan all .md/.txt in directory
+ *   bun MigrateScan.ts --source <dir>            Scan notes and Cursor rules in a directory
  *   bun MigrateScan.ts --stdin                   Read from stdin
  *   bun MigrateScan.ts --source X --json         JSON output for approve pipeline
  *   bun MigrateScan.ts --source X --dry-run      Preview without writing queue
  */
 
-import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, appendFileSync } from "fs";
+import { readFileSync, existsSync, readdirSync, lstatSync, mkdirSync, appendFileSync } from "fs";
 import { join, basename, dirname, extname } from "path";
 import { randomUUID } from "crypto";
-import { homedir } from "node:os";
 import { getDAName, getPrincipalName } from "../../hooks/lib/identity";
 import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
@@ -43,7 +42,6 @@ for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 }
 
 
-const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
 const LIFEOS_DIR = getLifeosDir();
 const QUEUE_FILE = join(LIFEOS_DIR, "MEMORY", "MIGRATION", "migration-proposals.jsonl");
 
@@ -155,31 +153,57 @@ function readSource(sourcePath: string, stdin: boolean): Array<{ file: string; c
     const content = readFileSync(0, "utf-8"); // stdin
     return [{ file: "<stdin>", content }];
   }
-  if (!existsSync(sourcePath)) {
-    console.error(`Source does not exist: ${sourcePath}`);
-    process.exit(1);
-  }
-  const stat = statSync(sourcePath);
-  if (stat.isFile()) {
-    return [{ file: sourcePath, content: readFileSync(sourcePath, "utf-8") }];
-  }
-  // Directory — scan .md and .txt recursively
   const results: Array<{ file: string; content: string }> = [];
-  function walk(dir: string): void {
-    for (const entry of readdirSync(dir)) {
-      const p = join(dir, entry);
-      const s = statSync(p);
-      if (s.isDirectory()) walk(p);
-      else if (/\.(md|txt|markdown)$/i.test(entry)) {
-        results.push({ file: p, content: readFileSync(p, "utf-8") });
+  const visited = new Set<string>();
+  function walk(file: string, selected = false): void {
+    try {
+      const stat = lstatSync(file);
+      if (stat.isDirectory()) {
+        const identity = `${stat.dev}:${stat.ino}`;
+        if (visited.has(identity) || (!selected && shouldSkipDir(dirname(file), basename(file)))) return;
+        visited.add(identity);
+        for (const entry of readdirSync(file)) walk(join(file, entry));
+      } else if (stat.isFile() && (selected || basename(file) === ".cursorrules" || /\.(md|txt|markdown|mdc)$/i.test(file))) {
+        const content = readFileSync(file, "utf-8");
+        results.push({ file, content });
+      } else if (selected) {
+        throw new Error("Expected a regular file or directory");
       }
+    } catch (error) {
+      console.error(`Cannot read source ${file}: ${error instanceof Error ? error.message : String(error)}`);
+      if (selected) process.exit(1);
     }
   }
-  walk(sourcePath);
+  walk(sourcePath, true);
   return results;
 }
 
+/** Directories that hold machine output, never the user's own notes: dependency trees, git objects and
+ *  agent transcript stores. Skipped by name wherever they appear. */
+const ALWAYS_SKIP_DIRS = new Set([
+  "node_modules", ".git", "transcripts", "tool-results", "subagents", "shell-snapshots", "file-history", "session-env",
+]);
+
+/** Decide whether `entry` (a directory inside `parent`) is machine output. `plugins` and `projects` are
+ *  ordinary names in a notes vault, so they are skipped only when the neighbourhood shows an agent home:
+ *  a plugins folder with a cache, a marketplaces folder or an install manifest, and a projects folder
+ *  beside a settings.json or history.jsonl (where Claude Code keeps its transcripts). */
+function shouldSkipDir(parent: string, entry: string): boolean {
+  if (ALWAYS_SKIP_DIRS.has(entry)) return true;
+  if (entry === "plugins") {
+    const dir = join(parent, entry);
+    return ["cache", "marketplaces", "installed_plugins.json"].some((n) => existsSync(join(dir, n)));
+  }
+  if (entry === "projects") {
+    return ["settings.json", "history.jsonl"].some((n) => existsSync(join(parent, n)));
+  }
+  return false;
+}
+
 function chunkContent(file: string, content: string): Array<{ section: string; body: string }> {
+  if (extname(file).toLowerCase() === ".mdc") {
+    content = content.replace(/^\uFEFF?---[ \t]*\r?\n(?:[\s\S]*?\r?\n)?---[ \t]*(?:\r?\n|$)/, "");
+  }
   // Strategy: split on H2/H3 headings. For content without headings, split on
   // double-blank-line paragraph groups. Each chunk gets a section label.
   const chunks: Array<{ section: string; body: string }> = [];
@@ -262,7 +286,12 @@ function main(): void {
     process.exit(1);
   }
 
-  const sources = readSource(useStdin ? "" : args[sourceIdx + 1], useStdin);
+  const sourcePath = args[sourceIdx + 1];
+  if (!useStdin && (!sourcePath || sourcePath.startsWith("-"))) {
+    console.error("--source requires a path");
+    process.exit(1);
+  }
+  const sources = readSource(useStdin ? "" : sourcePath, useStdin);
   const proposals: Proposal[] = [];
 
   for (const { file, content } of sources) {

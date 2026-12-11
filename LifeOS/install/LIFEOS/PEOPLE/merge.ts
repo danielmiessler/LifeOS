@@ -32,8 +32,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { invariant } from "../TOOLS/Invariant";
 import { deriveClass } from "./class";
-import { aggregate, bestName, isHuman, normEmail, readGmailCache, rollup, type Agg, type MsgMeta } from "./ledger";
-import { cacheDir, canonicalRecord, readContacts, readInteractions, withStoreLock, writeContacts } from "./store";
+import { aggregate, bestName, combineRollups, isHuman, normEmail, readGmailCache, rollup, type Agg, type MsgMeta } from "./ledger";
+import { cacheDir, canonicalRecord, curatedPath, readContacts, readInteractions, withStoreLock, writeContacts } from "./store";
 import {
   IDENTITY_FIELDS,
   type FieldProvenance,
@@ -76,7 +76,7 @@ export type MergeInputs = {
   now?: string;
 };
 
-const SOURCE_ORDER: readonly Source[] = ["addressbook", "email", "calendar", "curated", "stripe", "beehiiv", "people-cli"];
+const SOURCE_ORDER: readonly Source[] = ["addressbook", "email", "calendar", "curated", "stripe", "beehiiv", "people-cli", "messages"];
 
 const ARRAY_FIELDS = new Set<keyof IdentityFields>(["emails", "phones", "urls", "addresses"]);
 
@@ -113,8 +113,7 @@ export function phoneKey(phone: string): string | null {
  * Two records may fold on a shared phone only when their names agree: equal
  * after normalization, one containing the other, or (for people, not org
  * cards) a shared last token. Branches of one company share a switchboard and
- * a household shares a landline; neither is one entity (ISA absence-1,
- * live finding 2026-09-11: 18 org cards fused on a main number).
+ * a household shares a landline, so a shared number alone cannot identify one entity (ISA absence-1).
  */
 export function namesCompatible(a: string, b: string, orgCard = false): boolean {
   const norm = (x: string) => (x ?? "").toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
@@ -122,8 +121,15 @@ export function namesCompatible(a: string, b: string, orgCard = false): boolean 
   if (!na || !nb) return false;
   if (na === nb || na.includes(nb) || nb.includes(na)) return true;
   if (orgCard) return false;
-  const la = na.split(" ").pop(), lb = nb.split(" ").pop();
-  return Boolean(la && lb && la.length > 2 && la === lb);
+  const ta = na.split(" "), tb = nb.split(" ");
+  const la = ta[ta.length - 1], lb = tb[tb.length - 1];
+  if (!(la && lb && la.length > 2 && la === lb)) return false;
+  // A shared last name is a family, not a person: two family members on one landline are two people (People ISA
+  // ISC-113.2: two family members' cards fused on their shared home line). The first names must agree too, one standing
+  // for the other ("J" for "Jordan", "Sam" for "Samuel"), or one side must carry no first name at all.
+  if (ta.length === 1 || tb.length === 1) return true;
+  const fa = ta[0]!, fb = tb[0]!;
+  return fa.startsWith(fb) || fb.startsWith(fa);
 }
 
 /** A phone key held by this many or more distinct records is a shared line and never folds. */
@@ -383,33 +389,100 @@ function emailCandidates(aggs: Map<string, Agg>, knownEmails: Set<string>): Cand
   return out;
 }
 
+/** Every line of the contact list that names a person, parsed or not: what was written, against what `parseCurated` reads. */
+export const curatedLinesWritten = (md: string): string[] => md.split("\n").filter((l) => /^-\s+\*\*.+?\*\*/.test(l));
+
 export function parseCurated(md: string): { name: string; relationship: string; email: string }[] {
   const out: { name: string; relationship: string; email: string }[] = [];
-  const re = /^-\s+\*\*(.+?)\*\*\s*(?:\[(.+?)\])?\s*-\s*(\S+@\S+?)(?:\s*\|.*)?$/gm;
+  // Text after the address is treated as a note and kept out of the email field (ISC-73).
+  // The address is optional (ISC-85): a line with none is matched later by full name, to one record or to none.
+  const re = /^-[ \t]+\*\*(.+?)\*\*[ \t]*(?:\[(.+?)\])?(?:[ \t]*-[ \t]*([^\s,;|—–()]+@[^\s,;|—–()]+))?(?:[ \t,;|—–].*)?$/gm;
   for (const m of md.matchAll(re)) {
-    out.push({ name: m[1].trim(), relationship: (m[2] ?? "").trim(), email: normEmail(m[3]) });
+    const email = m[3] ? normEmail(m[3]) : "";
+    // A line with neither an address nor a relationship says nothing that can land.
+    if (!email && !(m[2] ?? "").trim()) continue;
+    out.push({ name: m[1].trim(), relationship: (m[2] ?? "").trim(), email });
   }
   return out;
 }
 
 // -- the merge ----------------------------------------------------------------
 
+/**
+ * A stored Apple-card record without the emails and phones that only other Apple cards hold. A wrong fold left them
+ * there; the cards that own them bring them back through the fold when the fold is right, and into their own records
+ * when it is not (ISC-113.2). A handle the record's own card holds, one no card holds, or one a card of a compatible name holds, stays.
+ */
+export function withoutForeignCardHandles(p: PersonRecord, cardHandles: Map<string, Set<string>>, cardName: Map<string, { name: string; org: boolean; givenName?: string; familyName?: string }> = new Map()): PersonRecord {
+  // Only a record kept for an Apple card: an email-derived record may share a line with a card and keep it.
+  if (!p.id.startsWith("ab:")) return p;
+  const foreign = (k: string | null) => {
+    if (!k) return false;
+    const owners = cardHandles.get(k);
+    if (!owners || owners.size === 0 || owners.has(p.id)) return false;
+    // A duplicate card of the same person keeps what it shares: only a card whose name the fold rule refuses is foreign.
+    const mine = cardName.get(p.id) ?? { name: p.name ?? "", org: p.isOrganization === true };
+    return [...owners].every((o) => { const c = cardName.get(o); return !c || !namesCompatible(mine.name, c.name, mine.org || c.org); });
+  };
+  const emails = (p.emails ?? []).filter((e) => !foreign(normEmail(e)));
+  const phones = (p.phones ?? []).filter((x) => !foreign(phoneKey(x)));
+  // A wrong fold also left the other card's name on this one: a Contacts-sourced name its own card does not hold came
+  // from the card it was wrongly folded with, so it is dropped and the card's own name comes back.
+  const own = cardName.get(p.id);
+  const q = p as PersonRecord & { givenName?: string; familyName?: string };
+  const prov = { ...(p.provenance ?? {}) } as Record<string, { source?: string } | undefined>;
+  const strayName = (f: "name" | "givenName" | "familyName") => !!own && prov[f]?.source === "addressbook" && (q[f] ?? "") !== (own[f] ?? "");
+  const stray = (["name", "givenName", "familyName"] as const).filter(strayName);
+  // Only on a wrong fold: a duplicate card of the same person may lend this record its name, and that stays.
+  if (emails.length === (p.emails ?? []).length && phones.length === (p.phones ?? []).length) return p;
+  // A card that shares an email with this record's own card folds back in, so its name may stay: only a fold that
+  // truly comes apart gets its own name back.
+  const dropped = [...(p.emails ?? []).filter((e) => !emails.includes(e)).map(normEmail), ...(p.phones ?? []).filter((x) => !phones.includes(x)).map((x) => phoneKey(x))];
+  const others = new Set(dropped.flatMap((k) => (k ? [...(cardHandles.get(k) ?? [])] : [])));
+  const refolds = [...cardHandles].some(([k, owners]) => k.includes("@") && owners.has(p.id) && [...owners].some((o) => others.has(o)));
+  if (refolds) return { ...p, emails, phones };
+  const out = { ...q, emails, phones, provenance: prov } as Record<string, unknown>;
+  for (const f of stray) { delete out[f]; delete prov[f]; }
+  return out as PersonRecord;
+}
+
 export function mergeAll(inputs: MergeInputs = {}): PersonRecord[] {
   const now = inputs.now ?? new Date().toISOString();
-  const prev = inputs.prev ?? readContacts();
   const metas = inputs.metas ?? [];
   const aggs = aggregate(metas);
 
   const cards = cardCandidates(inputs.audit);
+  // A stored Apple-card record loses the handles only other cards hold before anything folds: a fold the name rule
+  // now refuses left them there, and arrays only ever union, so they would hold the wrong fold together (ISC-113.2).
+  const cardHandles = new Map<string, Set<string>>();
+  for (const c of cards) for (const k of [...(c.fields.emails ?? []).map(normEmail), ...(c.fields.phones ?? []).map((p) => phoneKey(p))]) {
+    if (!k) continue;
+    let s = cardHandles.get(k);
+    if (!s) cardHandles.set(k, (s = new Set()));
+    s.add(c.id);
+  }
+  const cardName = new Map(cards.map((c) => [c.id, { name: c.fields.name ?? "", org: c.fields.isOrganization === true, givenName: c.fields.givenName ?? "", familyName: c.fields.familyName ?? "" }]));
+  const prev = (inputs.prev ?? readContacts()).map((p) => withoutForeignCardHandles(p, cardHandles, cardName));
   const knownEmails = new Set<string>();
   for (const c of cards) for (const e of c.fields.emails ?? []) knownEmails.add(e);
   for (const p of prev) for (const e of p.emails ?? []) knownEmails.add(e);
 
-  const curated = (inputs.curated ?? []).map((c) => ({
-    id: `email:${c.email}`,
+  // ISC-85, ISC-85.1: a line with no address names the one record of that full name, or lands nowhere when the
+  // name is missing or shared. This attaches a note; it never folds two records (ISC-32).
+  const nameKey = (n: string) => n.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/^([^,]+),\s*([^,]+)$/, "$2 $1").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const byName = new Map<string, string[]>();
+  for (const p of prev) { const k = nameKey(p.name ?? ""); if (k.includes(" ")) byName.set(k, [...(byName.get(k) ?? []), p.id]); }
+  const curated = (inputs.curated ?? []).flatMap((c) => {
+    if (c.email) return [c];
+    const hits = byName.get(nameKey(c.name)) ?? [];
+    return hits.length === 1 ? [{ ...c, id: hits[0]! }] : [];
+  }).map((c) => ({
+    id: (c as { id?: string }).id ?? `email:${c.email}`,
     source: "curated" as Source,
     at: now,
-    fields: { name: c.name, emails: [c.email] },
+    // ISC-65.1: a curated line names a person only when it makes a new record; a record that already carries the
+    // email keeps its name, so the short name written in the contact list never replaces the one on the card.
+    fields: !c.email ? {} : knownEmails.has(c.email) ? { emails: [c.email] } : { name: c.name, emails: [c.email] },
     relationship: c.relationship || undefined,
   }));
 
@@ -481,7 +554,7 @@ export function mergeAll(inputs: MergeInputs = {}): PersonRecord[] {
 
   // -- build ------------------------------------------------------------------
   const events = inputs.events ?? readInteractions();
-  const rolls = rollup(events);
+  const rolls = rollup(events, now);
 
   const out: PersonRecord[] = [];
   for (const g of groups.values()) {
@@ -525,9 +598,11 @@ export function mergeAll(inputs: MergeInputs = {}): PersonRecord[] {
 
     if (!d.name) d.name = d.emails[0] ?? id;
 
-    const roll = ids.map((x) => rolls.get(x)).find(Boolean) ?? rolls.get(id);
+    const roll = combineRollups(ids.flatMap((x) => rolls.get(x) ?? []));
     if (roll) d.interactions = roll;
-    else if (primary?.interactions) d.interactions = primary.interactions;
+    // The stored rollup stands in only when there is no ledger to count from; with one, a person whose events all
+    // moved to someone else has none left (ISC-113.2: one family member kept the other's email count after the split).
+    else if (primary?.interactions && events.length === 0) d.interactions = primary.interactions;
 
     d.class = deriveClass(d);
 
@@ -557,10 +632,10 @@ function readAudit(): AppleAudit | AppleCard[] | null {
 
 /** Reads every source from disk, merges, and writes through the one writer. */
 export function runMerge(opts: { curatedPath?: string } = {}): { records: number } {
-  const curated =
-    opts.curatedPath && existsSync(opts.curatedPath)
-      ? parseCurated(readFileSync(opts.curatedPath, "utf8"))
-      : undefined;
+  // ISC-65: every merge reads the hand-kept contact list, so a relationship written there reaches the record on the
+  // next tick with no flag.
+  const path = opts.curatedPath ?? curatedPath();
+  const curated = existsSync(path) ? parseCurated(readFileSync(path, "utf8")) : undefined;
   // mergeAll reads the current store (local overrides, interactions), so the
   // read and the write hold the store lock together.
   return withStoreLock(() => {

@@ -1,8 +1,9 @@
 #!/usr/bin/env bun
 // ported from public PR #1793, @xmasyx
-// wired into `bun run test` (package.json `typecheck` script) — it had no invoker; public issue #1955, @pybe
+// wired into `bun run test` where the install's package.json carries the `typecheck` script (the payload's has none) — it had no invoker; public issue #1955, @pybe
+// skipped-folder warning names every folder no pass looks at; public issue #2717, @drpaulobernardy
 /**
- * @version 1.0.5
+ * @version 1.0.0.6
  * Typecheck.ts — `bun build` does not typecheck. This does.
  *
  * WHY IT EXISTS. Bun bundles without checking types, so a field that is read but
@@ -37,7 +38,7 @@
  *        not look" is never a clean exit.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 /** This file lives at <configRoot>/LIFEOS/TOOLS/, so the root is two levels up.
@@ -141,10 +142,23 @@ const PASSES: Pass[] = [
   },
 ];
 
+/** Folders holding .ts that no pass checks: every LIFEOS/* folder except TOOLS and PULSE, PULSE/Observability, and each skills/<name>/Tools. */
+export function skippedFolders(root: string = ROOT): string[] {
+  const dirs = (p: string): string[] => { try { return readdirSync(p, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith(".") && e.name !== "node_modules").map((e) => e.name).sort(); } catch { return []; } };
+  const out = ["LIFEOS/PULSE/Observability"];
+  for (const d of dirs(join(root, "LIFEOS"))) if (d !== "TOOLS" && d !== "PULSE") out.push(`LIFEOS/${d}`);
+  for (const d of dirs(join(root, "skills"))) if (existsSync(join(root, "skills", d, "Tools"))) out.push(`skills/${d}/Tools`);
+  return out;
+}
+
 function main(): void {
 console.log("─".repeat(72));
 console.log("⚠  TOMBSTONE — not everything is being looked at:");
 console.log("   • LIFEOS/PULSE/Observability/**  (standalone Next.js app, own deps)");
+{
+  const rest = skippedFolders().slice(1);
+  if (rest.length) console.log(`   • no pass includes these ${rest.length} folder(s) directly (files they import are still checked): ${rest.join(", ")}`);
+}
 if (TYPES.types) {
   console.log(`   types: ${JSON.stringify(TYPES.types)} (from ROOT/tsconfig.json, installed under ROOT)`);
 } else {

@@ -5,11 +5,14 @@
  * code by sessions affected × severity × chance the fix lands ÷ minutes to decide, and the top of it
  * goes to one OpenAI-lane model call through the Superior lens. Every answer is gated in code: real
  * evidence ids, a fix type, and a prediction on a catalog metric large enough to be detectable.
- * Open decisions (changes and rollbacks) never exceed three; one deletion slot sits beside them.
+ * Open decisions (changes, rollbacks and ideas) never exceed three; one deletion slot sits beside them.
+ * One of the three goes to an idea from the Knowledge Archive when none is open, filed in code with no
+ * prediction, because an outside idea has no failure metric to move. An
+ * unanswered decision gives its slot back at the first weekly run five or more days after it was filed.
  *
- * @version 1.3.0
+ * @version 1.0.5.0
  *
- * 1.3.0: producer vigil-advocate (the continuous advocate's recommendation rows in STATVS).
+ * 1.3.0: producer vigil-advocate (the continuous advocate's recommendation rows in Replay).
  *
  * Uses Assay's judgment layer (LIFEOS/DOCUMENTATION/Assay/AssaySystem.md).
  */
@@ -24,14 +27,18 @@ import { isMetric, METRICS, type MetricId } from "./Metrics";
 const DAY = 86_400_000;
 export const MAX_OPEN_CHANGES = 3;
 export const EXPIRE_DAYS = 14;
+/** The weekly run hands back any undecided slot at least this old, so one unanswered set never blocks two Mondays. */
+export const HANDBACK_DAYS = 5;
 export const COOLDOWN_DAYS = 30;
 
 export interface Candidate {
   id: string; generator: string; claim: string; evidence: string[];
   sessions: number; severity: 1 | 2 | 3; p_land: number; minutes: number; key?: string;
+  /** Upgrades items only: the record's recommendation and target, which an idea decision shows as its change. */
+  change?: string; target?: string;
 }
 
-export interface UpgradeLike { id: string; source: string; status: string; created: string; claim: string; confidence?: number; evidence?: string[]; ledger_id?: string | null; notes?: string[]; target_surface?: string }
+export interface UpgradeLike { id: string; source: string; status: string; created: string; claim: string; recommendation?: string; confidence?: number; evidence?: string[]; ledger_id?: string | null; notes?: string[]; target_surface?: string; answers?: string[]; proof?: unknown; grandfathered?: string }
 export interface IdealRecLike { id: string; status: string; created: string; kind?: string; title?: string; text?: string; why?: string }
 export interface V4RecLike { title?: string; change?: string; target?: string; sessions?: number; count?: number }
 export interface HillLike { score: number; type: string; target: string; evidence?: string }
@@ -155,7 +162,7 @@ export function poolWithSources(src: PoolSources, now: Date): { pool: Candidate[
   const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
 
   from("upgrades", src.upgrades, (us) => sum(us.map((u) => (u.status === "recommended" && Date.parse(u.created) >= weekAgo && !NOT_A_QUESTION.has(u.source)
-    ? push({ id: `upgrade:${u.id}`, generator: `upgrades:${u.source}`, claim: u.claim, evidence: [u.id, ...(u.evidence ?? [])], sessions: Math.max(1, (u.evidence ?? []).length), severity: 2, p_land: u.confidence ?? 0.5, minutes: 2 }) : 0))));
+    ? push({ id: `upgrade:${u.id}`, generator: `upgrades:${u.source}`, claim: u.claim, evidence: [u.id, ...(u.evidence ?? [])], sessions: Math.max(1, (u.evidence ?? []).length), severity: 2, p_land: u.confidence ?? 0.5, minutes: 2, change: u.recommendation, target: u.target_surface }) : 0))));
   from("idealRecs", src.idealRecs, (rs) => sum(rs.map((r) => (r.status === "open"
     // A needs-input row (current-ideal delta ISC-57) is a decision only he can make, so it outranks an ordinary proposal.
     ? push({ id: `ideal:${r.id}`, generator: "ideal-state", claim: r.title ?? r.text ?? r.why ?? r.id, evidence: [r.id], sessions: 1, severity: r.kind === "needs-input" ? 3 : 2, p_land: 0.5, minutes: 3 }) : 0))));
@@ -221,7 +228,25 @@ export function poolWithSources(src: PoolSources, now: Date): { pool: Candidate[
 export const buildPool = (src: PoolSources, now: Date): Candidate[] => poolWithSources(src, now).pool;
 
 /** The decisions that share the cap of three (ISC-17, ISC-70): changes and rollbacks. The deletion slot sits beside them. */
-export const takesDecisionSlot = (r: Pick<Rec, "kind">): boolean => r.kind === "change" || r.kind === "rollback";
+export const takesDecisionSlot = (r: Pick<Rec, "kind">): boolean => r.kind === "change" || r.kind === "rollback" || r.kind === "idea" || r.kind === "time-budget" || r.kind === "ask";
+
+/** A pool item drawn from the Knowledge Archive: its evidence cites a Cortex note, where Synapse captures land too. */
+export const fromKnowledge = (c: Pick<Candidate, "evidence">): boolean => c.evidence.some((e) => /(^|\/)KNOWLEDGE\//.test(e));
+
+/**
+ * The idea slot: the highest-ranked Upgrades item that cites a Knowledge Archive note, as a decision whose yes
+ * accepts that same record. Null when the ranked pool holds none.
+ */
+export function ideaDecision(ranked: Candidate[], now: Date): Rec | null {
+  const c = ranked.find((x) => x.id.startsWith("upgrade:") && fromKnowledge(x));
+  if (!c) return null;
+  return {
+    id: `rv-${now.toISOString().slice(0, 10).replace(/-/g, "")}-idea-${randomBytes(2).toString("hex")}`,
+    kind: "idea", status: "open", created: now.toISOString(), title: c.claim, change: c.change?.trim() || c.claim,
+    fix_type: "tool", target: c.target ?? "", evidence: c.evidence, generators: c.generator.split("+"),
+    key: c.key ?? claimKey(c.claim), source_upgrade: c.id.slice("upgrade:".length),
+  };
+}
 
 /** The producer an item came from: the id's first segment, which sources.json names as each producer's `prefix`. */
 export const producerOf = (c: Pick<Candidate, "id">): string => c.id.slice(0, c.id.indexOf(":"));
@@ -311,6 +336,7 @@ export function buildPrompt(top: Candidate[], slots: number, baselines: Record<s
     "You are the weekly Review for LifeOS, a personal AI system. You pick the changes most worth the principal's yes this week.",
     "Think as this mind would:", superiorLens(),
     `Return at most ${slots} recommendations. Fewer is fine; zero is fine when nothing clears the bar.`,
+    "Write each title and change in plain words a person outside this system reads: say what changes for the principal, with no file, tool, hook, gate or system names (F21, ISC-253).",
     "Prefer, in order: delete something, fix a tool, add a check (an assert, eval row, Glance question or gate), and only then prose. Prose needs why_not_check: why no check can catch the problem.",
     "Every recommendation predicts one number from this catalog moving by a stated percent by a due date 7-90 days out, with a probability. Predictions smaller than the detectable change given below are rejected; pick a metric and window that can see the effect.",
     `Catalog: ${JSON.stringify(METRICS)}`,
@@ -356,9 +382,19 @@ export function deletionCandidate(upgrades: UpgradeLike[], now: Date): Rec | nul
   };
 }
 
-export function expire(recs: Rec[], now: Date): Rec[] {
-  return recs.map((r) => (r.status === "open" && now.getTime() - Date.parse(r.created) > EXPIRE_DAYS * DAY ? { ...r, status: "expired" as const, decided: now.toISOString() } : r));
+/**
+ * An undecided decision older than `days` expires. A rollback never does (ISC-122): a change measured making a number
+ * worse is not settled by nobody answering, so at hand-back age Review re-measures it instead (remeasureRollbacks).
+ */
+export function expire(recs: Rec[], now: Date, days = EXPIRE_DAYS): Rec[] {
+  return recs.map((r) => (r.status === "open" && r.kind !== "rollback" && now.getTime() - Date.parse(r.created) > days * DAY ? { ...r, status: "expired" as const, decided: now.toISOString() } : r));
 }
+
+/**
+ * Open rollbacks never expire, so they are capped below the three decision slots: at most this many at once, which
+ * always leaves one slot for a change, idea or time-budget decision. A further worse watch waits, held, for a slot.
+ */
+export const MAX_OPEN_ROLLBACKS = MAX_OPEN_CHANGES - 1;
 
 export function whatWorked(recs: Rec[], since: string | null): Rec[] {
   return recs.filter((r) => r.score?.result === "hit" && (!since || r.score.ts > since));

@@ -9,7 +9,7 @@
  * Output is one JSON document (see Collect.help.md for the schema).
  *
  * @author LifeOS System
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 
 import { parseEnv } from "../../../LIFEOS/TOOLS/Env.ts";

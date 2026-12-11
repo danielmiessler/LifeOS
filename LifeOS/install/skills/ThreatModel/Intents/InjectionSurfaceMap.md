@@ -33,12 +33,12 @@ Likelihood is anchored to three things: can anybody author into the surface with
 ## Tool contract
 
 ```bash
-bun ~/.claude/LIFEOS/ATLAS/Atlas.ts sync injection   # refresh from the registry
-bun ~/.claude/LIFEOS/ATLAS/Atlas.ts injection        # surfaces + capabilities + control bands
-bun ~/.claude/LIFEOS/ATLAS/Atlas.ts reach ingest:<id>  # what an injection there could drive
+bun ~/.claude/LIFEOS/CENSUS/estate/Estate.ts sync injection   # refresh from the registry
+bun ~/.claude/LIFEOS/CENSUS/estate/Estate.ts injection        # surfaces + capabilities + control bands
+bun ~/.claude/LIFEOS/CENSUS/estate/Estate.ts reach ingest:<id>  # what an injection there could drive
 ```
 
-The registry behind it: `LIFEOS/ATLAS/collectors/injection-surfaces.ts` for structural surfaces, plus the optional private overlay at `LIFEOS/USER/SECURITY/injection-surfaces.ts` for instance specifics.
+The registry behind it: `LIFEOS/CENSUS/estate/collectors/injection-surfaces.ts` for structural surfaces, plus the optional private overlay at `LIFEOS/USER/SECURITY/injection-surfaces.ts` for instance specifics.
 
 Without Atlas, enumerate surfaces by hand from the tools and integrations in use, and say in the output that the census is hand-built.
 

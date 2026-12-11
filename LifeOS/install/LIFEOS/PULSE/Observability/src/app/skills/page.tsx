@@ -1,39 +1,28 @@
 "use client";
 
-import { Suspense, useState } from "react";
+import { Suspense, useMemo, useState } from "react";
 import { apiSend, useApi, useApiMutation } from "@/lib/api";
 import { useSearchParams } from "next/navigation";
 import MarkdownRenderer from "@/components/wiki/MarkdownRenderer";
+import EmptyStateGuide from "@/components/EmptyStateGuide";
 import { Zap, ArrowLeft, Pencil, Check, X, Loader2 } from "lucide-react";
 import Link from "next/link";
 import { fmtDateParts } from "@/lib/time";
-import {
-  PageShell,
-  PageHeader,
-  Panel,
-  StatTile,
-  TabBar,
-  Pill,
-  dimStyle,
-  type Dim,
-} from "@/components/ui/chrome";
+import { PageShell, PageHeader, Panel, TabBar } from "@/components/ui/chrome";
+import { EditsRegion, SkillCard, SkillsGlance, TriggersRegion } from "./SkillsViews";
+import { isPrivateSkill, triggerCount, type SkillMeta } from "./skillsData";
+import { Button } from "@/components/ui/button";
+import { useTemplateMode } from "@/lib/use-template-mode";
+import ShippedMark from "./ShippedMark";
+import { useObserverMode } from "@/contexts/ObserverModeContext";
+import { rowsWithheld } from "../../../../samples/overlay";
+import { OBSERVER_ROWS_NOTE } from "@/components/SampleMark";
 
-interface SkillMeta {
-  name: string;
-  dir?: string;
-  description: string;
-  effort: string;
-  hasIntents: boolean;
-  lastModified: string;
-}
-
-// A skill is "private" purely by naming convention: its on-disk directory
-// starts with "_" and the rest is all-caps (e.g. _EXAMPLE, _MY_TOOL).
-// No skill names are hardcoded — whatever the user has that matches shows up.
-function isPrivateSkill(skill: SkillMeta): boolean {
-  const key = skill.dir ?? skill.name;
-  return key.startsWith("_") && key === key.toUpperCase();
-}
+/** The one step that makes the skills page the reader's own on a first install (Pulse ISA F67). */
+const FIRST_SKILL = {
+  label: "Make your first skill",
+  prompt: "Use the CreateSkill skill to make my first skill: ask me what I do often enough to want a skill for it, then scaffold it and show me how to trigger it.",
+} as const;
 
 interface SkillDetail {
   name: string;
@@ -45,17 +34,21 @@ interface SkillDetail {
   wordCount: number;
 }
 
-function effortDim(effort: string): Dim {
-  if (effort === "easy" || effort === "low") return "ok";
-  if (effort === "hard" || effort === "high") return "err";
-  return "neutral";
-}
-
-function SkillsLanding({ skills }: { skills: SkillMeta[] }) {
+function SkillsLanding({ skills, answer }: { skills: SkillMeta[]; answer?: unknown }) {
   const [tab, setTab] = useState<"public" | "private">("public");
+  const now = useMemo(() => new Date(), [skills]);
   const privateSkills = skills.filter(isPrivateSkill);
   const publicSkills = skills.filter((s) => !isPrivateSkill(s));
   const active = tab === "public" ? publicSkills : privateSkills;
+  const maxPhrases = Math.max(1, ...skills.map((s) => triggerCount(s.description)));
+  // On a first install every skill listed is one LifeOS ships: the header says so and offers the step that adds the
+  // reader's own, so the list never reads as someone else's records. A set-up install's header is unchanged.
+  const template = useTemplateMode();
+  // Observer mode answers only the skills that ship (lib/observer-public.ts, Pulse ISA F73): the answer's "rows:skills"
+  // entry says private ones were left out. They are hidden, not absent, and how many is private too, so no count of them
+  // is drawn; while observer mode is on the page says so even when the answer names no such entry.
+  const { observerMode, confirmed } = useObserverMode();
+  const privateHidden = rowsWithheld(answer, "skills") !== null || (observerMode && confirmed);
 
   return (
     <PageShell>
@@ -63,60 +56,58 @@ function SkillsLanding({ skills }: { skills: SkillMeta[] }) {
         title="Skills"
         icon={Zap}
         subtitle="Domain-specific capabilities that activate on trigger phrases. Each skill bundles prompts, intents, tools, and templates into a self-contained unit."
+        actions={template && skills.length > 0 ? <ShippedMark what="skills" label={FIRST_SKILL.label} prompt={FIRST_SKILL.prompt} /> : undefined}
       />
 
-      <div className="grid gap-4" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(180px, 220px))" }}>
-        <StatTile label="Skills" value={skills.length} icon={Zap} dim="creative" />
-      </div>
+      {skills.length === 0 ? (
+        <EmptyStateGuide
+          section="Skills"
+          description="Skills are capabilities your DA picks up on trigger phrases. They are listed here, public and private, as soon as the skills folder has any."
+          hideInterview
+          daPromptExample="show me how to add my first skill"
+        />
+      ) : (
+        <>
+          {/* The answer first, drawn: every skill by when it was last edited, public against private, and how many
+              phrases route to each (SkillsViews.tsx). */}
+          <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] gap-5 min-w-0">
+            <SkillsGlance skills={skills} now={now} privateHidden={privateHidden} />
+            <EditsRegion skills={skills} now={now} />
+          </div>
+          <TriggersRegion skills={skills} limit={5} />
 
-      <TabBar
-        tabs={[
-          { id: "public", label: "Public", dim: "blue", hint: publicSkills.length },
-          { id: "private", label: "Private", dim: "creative", hint: privateSkills.length },
-        ]}
-        active={tab}
-        onChange={setTab}
-      />
+          <TabBar
+            tabs={[
+              { id: "public", label: "Public", hint: publicSkills.length },
+              { id: "private", label: "Private", hint: privateHidden ? "hidden" : privateSkills.length },
+            ]}
+            active={tab}
+            onChange={setTab}
+          />
 
-      {tab === "private" && (
-        <p className="-mt-2 text-[13px] text-ink-3">
-          Prefixed with _ and all-caps — personal integrations and platform-specific
-          automations, read live from your skills directory.
-        </p>
+          {tab === "private" && privateHidden && (
+            <p className="-mt-2 text-[13px] text-pewter" data-observer-hidden="">{OBSERVER_ROWS_NOTE}</p>
+          )}
+          {tab === "private" && !privateHidden && (
+            <p className="-mt-2 text-[13px] text-pewter">
+              Prefixed with _ and all-caps — personal integrations and platform-specific
+              automations, read live from your skills directory.
+            </p>
+          )}
+
+          {/* Private skills describe personal domains; observer mode withholds them at the daemon (Pulse ISA F73). */}
+          <div
+            className="grid gap-3"
+            style={{ gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 300px), 1fr))" }}
+            data-sensitive={tab === "private" ? "" : undefined}
+          >
+            {active.map((skill) => (
+              <SkillCard key={skill.name} skill={skill} now={now} maxPhrases={maxPhrases} />
+            ))}
+          </div>
+        </>
       )}
-
-      {/* Private skills describe personal domains — Observer mode blurs them. */}
-      <div
-        className="grid gap-3"
-        style={{ gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))" }}
-        data-sensitive={tab === "private" ? "" : undefined}
-      >
-        {active.map((skill) => (
-          <SkillCard key={skill.name} skill={skill} />
-        ))}
-      </div>
     </PageShell>
-  );
-}
-
-function SkillCard({ skill }: { skill: SkillMeta }) {
-  return (
-    <Link href={`/skills?name=${encodeURIComponent(skill.name)}`} className="block">
-      <Panel hover className="h-full flex flex-col gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <Zap className="w-4 h-4 shrink-0 text-dim-creative" />
-          <span className="font-medium text-ink-1 truncate">{skill.name}</span>
-        </div>
-        <p className="text-[13px] leading-relaxed text-ink-2">
-          {skill.description.slice(0, 140)}
-          {skill.description.length > 140 ? "…" : ""}
-        </p>
-        <div className="flex items-center gap-1.5 mt-auto pt-1">
-          <Pill dim={effortDim(skill.effort)}>{skill.effort}</Pill>
-          {skill.hasIntents && <Pill dim="relationships">intents</Pill>}
-        </div>
-      </Panel>
-    </Link>
   );
 }
 
@@ -130,42 +121,36 @@ function SkillDetailView({ skill }: { skill: SkillDetail }) {
     onSuccess: () => setEditing(false),
   });
 
-  const btnBase =
-    "inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-[13px] font-medium cursor-pointer";
-
   const isPrivate = skill.name.startsWith("_") && skill.name === skill.name.toUpperCase();
 
   return (
     <div
-      className="max-w-4xl mx-auto w-full px-4 sm:px-6 py-6 flex flex-col gap-4"
+      className="max-w-4xl mx-auto w-full px-4 sm:px-8 pt-6 pb-14 flex flex-col gap-6 page-enter"
       data-sensitive={isPrivate ? "" : undefined}
     >
-      <div className="flex items-center justify-between flex-wrap gap-4">
-        <div className="flex items-center gap-3">
-          <Link href="/skills" className="text-ink-2 hover:text-ink-1">
-            <ArrowLeft className="w-5 h-5" />
-          </Link>
-          <div>
-            <h1 className="text-ink-1">{skill.name}</h1>
-            <p className="mt-0.5 text-[13px] text-ink-2">
-              {skill.wordCount} words ·{" "}
-              {fmtDateParts(skill.lastModified, { month: "short", day: "numeric", year: "numeric" })}
-            </p>
-          </div>
-        </div>
-
+      <PageHeader
+        title={
+          <span className="flex items-center gap-3 min-w-0">
+            <Link href="/skills" className="text-ash hover:text-halo transition-colors shrink-0" aria-label="Back to skills">
+              <ArrowLeft className="w-5 h-5" strokeWidth={1.6} />
+            </Link>
+            <span className="truncate">{skill.name}</span>
+          </span>
+        }
+        subtitle={
+          <span className="font-mono text-[13px] text-pewter">
+            {skill.wordCount} words ·{" "}
+            {fmtDateParts(skill.lastModified, { month: "short", day: "numeric", year: "numeric" })}
+          </span>
+        }
+        actions={
         <div className="flex items-center gap-2">
           {editing ? (
             <>
-              <button
+              <Button
+                size="sm"
                 onClick={() => mutation.mutate(editContent)}
                 disabled={mutation.isPending}
-                className={btnBase}
-                style={{
-                  ...dimStyle("ok"),
-                  cursor: mutation.isPending ? "not-allowed" : "pointer",
-                  opacity: mutation.isPending ? 0.6 : 1,
-                }}
               >
                 {mutation.isPending ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -173,37 +158,38 @@ function SkillDetailView({ skill }: { skill: SkillDetail }) {
                   <Check className="w-4 h-4" />
                 )}
                 Save
-              </button>
-              <button
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
                 onClick={() => {
                   setEditing(false);
                   setEditContent(skill.content);
                 }}
-                className={btnBase}
-                style={dimStyle("neutral")}
               >
                 <X className="w-4 h-4" />
                 Cancel
-              </button>
+              </Button>
             </>
           ) : (
-            <button
+            <Button
+              size="sm"
+              variant="outline"
               onClick={() => {
                 setEditing(true);
                 setEditContent(skill.content);
               }}
-              className={btnBase}
-              style={dimStyle("neutral")}
             >
               <Pencil className="w-4 h-4" />
               Edit
-            </button>
+            </Button>
           )}
         </div>
-      </div>
+        }
+      />
 
       {mutation.isError && (
-        <div className="px-3 py-2 rounded-md text-[13px]" style={dimStyle("err")}>
+        <div className="font-mono text-[13px] text-flare" role="alert">
           Failed to save changes.
         </div>
       )}
@@ -212,7 +198,7 @@ function SkillDetailView({ skill }: { skill: SkillDetail }) {
         <textarea
           value={editContent}
           onChange={(e) => setEditContent(e.target.value)}
-          className="w-full h-[600px] rounded-lg p-4 text-sm mono resize-y bg-surface-1 border border-line-2 text-ink-1 outline-none"
+          className="glass-sunken w-full h-[600px] rounded-md p-4 font-mono text-[13px] leading-relaxed resize-y text-bone outline-none focus:border-line-3"
           spellCheck={false}
         />
       ) : (
@@ -231,21 +217,32 @@ function SkillsPageInner() {
   const skillName = searchParams.get("name");
   const isViewing = !!skillName;
 
-  const { data: listData } = useApi<{ skills: SkillMeta[]; total: number }>(isViewing ? null : "/api/wiki/skills", { staleTime: 30_000 });
+  const { data: listData, isError: listError } = useApi<{ skills: SkillMeta[]; total: number }>(isViewing ? null : "/api/wiki/skills", { staleTime: 30_000 });
 
-  const { data: detailData } = useApi<SkillDetail>(isViewing ? `/api/wiki/skills/${encodeURIComponent(skillName!)}` : null);
+  const { data: detailData, isError: detailError } = useApi<SkillDetail>(isViewing ? `/api/wiki/skills/${encodeURIComponent(skillName!)}` : null);
 
   if (isViewing && detailData) {
     return <SkillDetailView skill={detailData} />;
   }
 
   if (!isViewing && listData) {
-    return <SkillsLanding skills={listData.skills} />;
+    return <SkillsLanding skills={listData.skills} answer={listData} />;
+  }
+
+  if (isViewing ? detailError : listError) {
+    return (
+      <div className="flex items-center justify-center h-full p-6 text-center">
+        <div className="text-[14px] font-semibold text-ash">
+          {isViewing ? "That skill could not be opened." : "The skill list could not be read right now."}{" "}
+          {isViewing && <a href="/skills" className="underline underline-offset-4 hover:text-halo">Back to skills</a>}
+        </div>
+      </div>
+    );
   }
 
   return (
     <div className="flex items-center justify-center h-full">
-      <div className="text-sm text-ink-3">Loading...</div>
+      <div className="text-[14px] font-semibold text-pewter">Loading...</div>
     </div>
   );
 }
@@ -255,7 +252,7 @@ export default function SkillsPage() {
     <Suspense
       fallback={
         <div className="flex items-center justify-center h-full">
-          <div className="text-sm text-ink-3">Loading...</div>
+          <div className="text-[14px] font-semibold text-pewter">Loading...</div>
         </div>
       }
     >

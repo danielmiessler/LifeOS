@@ -1,12 +1,10 @@
 #!/usr/bin/env bun
 /**
- * @version 1.5.4
+ * @version 1.0.5.6
  * Preview a markdown file in the browser
  * Usage: bun PreviewMarkdown.ts <path-to-markdown>
  *
- * 1.5.4 (2026-10-13): the markdown rides into the page as inert JSON with
- * `<`, `>`, `&` and the line separators escaped, so content holding a closing script tag cannot end the
- * inline script before DOMPurify runs; the filename in <title> is HTML-escaped.
+ * Render Markdown to static HTML before opening the preview.
  */
 
 import { writeFile, mkdtemp, readFile } from "fs/promises";
@@ -19,28 +17,14 @@ export function escapeHtml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
-/**
- * JSON for a string literal inside an inline <script>. Still valid JS and JSON, but nothing in it can form
- * a tag, a comment opener or an entity, and U+2028/U+2029 (line terminators in older JS) are escaped.
- */
-const LS = String.fromCharCode(0x2028);
-const PS = String.fromCharCode(0x2029);
-export function scriptSafeJson(value: unknown): string {
-  return JSON.stringify(value)
-    .replace(/</g, "\\u003c")
-    .replace(/>/g, "\\u003e")
-    .replace(/&/g, "\\u0026")
-    .split(LS).join("\\u2028")
-    .split(PS).join("\\u2029");
-}
 export function renderPreviewHtml(content: string, title: string): string {
+  const html = Bun.markdown.html(content, { noHtmlBlocks: true, noHtmlSpans: true });
   return `<!DOCTYPE html>
 <html>
 <head>
   <meta charset="UTF-8">
   <title>${escapeHtml(title)}</title>
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"></script>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src https: http: data: file:; base-uri 'none'; form-action 'none'">
   <style>
     body {
       max-width: 800px;
@@ -62,11 +46,7 @@ export function renderPreviewHtml(content: string, title: string): string {
   </style>
 </head>
 <body>
-  <div id="content"></div>
-  <script>
-    // Sanitize rendered HTML before injection — markdown can carry raw <script>/onerror XSS
-    document.getElementById('content').innerHTML = DOMPurify.sanitize(marked.parse(${scriptSafeJson(content)}));
-  </script>
+  <div id="content">${html}</div>
 </body>
 </html>`;
 }

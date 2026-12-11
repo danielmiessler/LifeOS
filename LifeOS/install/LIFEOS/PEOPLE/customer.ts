@@ -11,11 +11,14 @@
  * being unconfigured must not take the whole tick down (ISC-38 in spirit; the
  * tick itself is unit C).
  *
- * Keys come from the process environment, which Bun populates from the .env in
- * the working directory. This module never reads or prints a key.
+ * Keys come from the process environment, filled from ~/.claude/.env by the
+ * LoadSecrets import below in any folder. This module never prints a key.
  */
 
+import "../TOOLS/LoadSecrets.ts"; // keys from .env, not the shell (injection-defense ISC-7; People ISC-58)
 import type { CustomerState, PersonRecord, SourceStatus } from "./types";
+import { invariant } from "../TOOLS/Invariant";
+import { readCacheJson, readCacheJsonl, writeCacheJson, writeCacheJsonl } from "./store";
 
 export type CustomerLookup = {
   status: SourceStatus;
@@ -131,45 +134,205 @@ function maxIso(cur: string | undefined, sec: number | undefined): string | unde
 
 type BeehiivSub = { email?: string; status?: string; subscription_tier?: string; tier?: string; created?: number | string };
 
-/** One cursor-paginated sweep of the publication's subscriptions. */
+/**
+ * Subscriber lists can be large and costly to enumerate under provider rate limits. The sweep is:
+ *
+ * - daily, not hourly: a finished sweep is cached as plain JSONL and reused for
+ *   NEWSLETTER_FRESH_MS, so most ticks make no Beehiiv call at all;
+ * - paced, with Retry-After honoured on 429, instead of firing pages back to back;
+ * - resumable: a sweep that runs out of its per-tick time or is still throttled
+ *   saves its cursor and partial rows and carries on next tick;
+ * - uncapped: a sweep follows the provider's cursor until the final page to avoid truncating large lists.
+ *
+ * Status is honest about each case: `ok` when the index served is a finished
+ * sweep no older than NEWSLETTER_USABLE_MS, `skipped` while the very first sweep
+ * is still making progress, `failed` when no usable index exists and the sweep
+ * made no progress, or a sweep has been running past NEWSLETTER_USABLE_MS.
+ */
+export const NEWSLETTER_FRESH_MS = 24 * 3_600_000;
+export const NEWSLETTER_USABLE_MS = 72 * 3_600_000;
+const NL_INDEX = "newsletter.jsonl";
+const NL_PARTIAL = "newsletter.partial.jsonl";
+const NL_STATE = "newsletter.state.json";
+
+type NewsletterRow = { email: string; status: string; tier?: string; subscribed_at?: string };
+type NewsletterState = {
+  /** When the index in newsletter.jsonl finished sweeping. */
+  completedAt?: string;
+  total?: number;
+  /** An unfinished sweep: where to resume, and when it began. */
+  sweep?: { startedAt: string; cursor: string; pages: number };
+};
+
+class RateLimited extends Error {}
+
+const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** One GET, retrying 429s after Retry-After (or an exponential wait); throws RateLimited when they persist. */
+async function getJsonPolite(
+  url: string,
+  key: string,
+  timeoutMs: number,
+  o: { retries: number; sleep: (ms: number) => Promise<unknown>; maxWaitMs: number },
+): Promise<any> {
+  for (let attempt = 0; ; attempt++) {
+    const r = await fetch(url, { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(timeoutMs) });
+    if (r.ok) return r.json();
+    const body = (await r.text()).slice(0, 160);
+    if (r.status !== 429) throw new Error(`${r.status} ${url.split("?")[0]}: ${body}`);
+    if (attempt >= o.retries) throw new RateLimited(`429 after ${attempt + 1} tries`);
+    const after = Number(r.headers.get("retry-after"));
+    const wait = Number.isFinite(after) && after > 0 ? after * 1000 : 5_000 * 2 ** attempt;
+    await o.sleep(Math.min(wait, o.maxWaitMs));
+  }
+}
+
+function rowFrom(s: BeehiivSub): NewsletterRow | undefined {
+  if (!s.email) return undefined;
+  return {
+    email: norm(s.email),
+    status: s.status ?? "unknown",
+    ...(s.subscription_tier || s.tier ? { tier: (s.subscription_tier ?? s.tier)! } : {}),
+    ...(s.created ? { subscribed_at: isoFrom(s.created) } : {}),
+  };
+}
+
+function indexFrom(rows: NewsletterRow[]): Map<string, CustomerState> {
+  const byEmail = new Map<string, CustomerState>();
+  for (const r of rows) {
+    byEmail.set(r.email, {
+      newsletter: { status: r.status, ...(r.tier ? { tier: r.tier } : {}), ...(r.subscribed_at ? { subscribed_at: r.subscribed_at } : {}) },
+    });
+  }
+  return byEmail;
+}
+
+function writeState(s: NewsletterState): void {
+  invariant(!s.completedAt || !Number.isNaN(Date.parse(s.completedAt)), `newsletter completedAt not a date: ${s.completedAt}`);
+  invariant(
+    !s.sweep || (typeof s.sweep.cursor === "string" && s.sweep.cursor.length > 0 && s.sweep.pages > 0),
+    "newsletter sweep state needs a cursor and a page count",
+  );
+  writeCacheJson(NL_STATE, s);
+}
+
+const hoursOld = (iso: string, now: number) => Math.round((now - Date.parse(iso)) / 3_600_000);
+
 export async function fetchNewsletter(
-  opts: { limit?: number; maxPages?: number; timeoutMs?: number } = {},
+  opts: {
+    limit?: number;
+    timeoutMs?: number;
+    /** Wall time this call may spend sweeping before it saves its place. */
+    budgetMs?: number;
+    pacingMs?: number;
+    retries?: number;
+    maxPages?: number;
+    now?: () => number;
+    sleep?: (ms: number) => Promise<unknown>;
+  } = {},
 ): Promise<CustomerLookup> {
   const key = process.env.BEEHIIV_API_KEY;
   const pub = process.env.BEEHIIV_PUB_ID ?? process.env.BEEHIIV_PUBLICATION_ID;
   if (!key) return empty("skipped", "BEEHIIV_API_KEY not in env");
   if (!pub) return empty("skipped", "BEEHIIV_PUB_ID not in env");
   const limit = opts.limit ?? 100;
-  const maxPages = opts.maxPages ?? 500;
   const timeoutMs = opts.timeoutMs ?? 30_000;
+  const budgetMs = opts.budgetMs ?? 6 * 60_000;
+  const pacingMs = opts.pacingMs ?? 600;
+  const maxPages = opts.maxPages ?? 10_000; // a pagination-bug bound only, far above the real list
+  const now = opts.now ?? Date.now;
+  const sleep = opts.sleep ?? sleepMs;
+  const t0 = now();
+
+  const state = readCacheJson<NewsletterState>(NL_STATE, {});
+  const cacheUsable = !!state.completedAt && t0 - Date.parse(state.completedAt) < NEWSLETTER_USABLE_MS;
+  const cached = () => indexFrom(readCacheJsonl<NewsletterRow>(NL_INDEX));
+
+  if (state.completedAt && t0 - Date.parse(state.completedAt) < NEWSLETTER_FRESH_MS) {
+    const byEmail = cached();
+    return { status: "ok", note: `${byEmail.size} subscribers, swept ${hoursOld(state.completedAt, t0)}h ago`, byEmail };
+  }
+
+  // Start or resume the sweep.
+  let cursor = state.sweep?.cursor;
+  let pages = state.sweep?.pages ?? 0;
+  const startedAt = state.sweep?.startedAt ?? new Date(t0).toISOString();
+  const rows: NewsletterRow[] = cursor ? readCacheJsonl<NewsletterRow>(NL_PARTIAL) : [];
+  let pagesThisRun = 0;
+  let stopReason = "";
+  let done = false;
+
+  const save = () => {
+    writeCacheJsonl(NL_PARTIAL, rows);
+    writeState({ ...state, sweep: { startedAt, cursor: cursor!, pages } });
+  };
 
   try {
-    const byEmail = new Map<string, CustomerState>();
-    let cursor: string | undefined;
-    for (let p = 0; p < maxPages; p++) {
+    while (pages < maxPages) {
+      if (now() - t0 > budgetMs) {
+        stopReason = "out of time this tick";
+        break;
+      }
       const qp = new URLSearchParams({ limit: String(limit) });
       if (cursor) qp.set("cursor", cursor);
-      const j = await getJson(`https://api.beehiiv.com/v2/publications/${pub}/subscriptions?${qp}`, key, timeoutMs);
+      let j: any;
+      try {
+        j = await getJsonPolite(`https://api.beehiiv.com/v2/publications/${pub}/subscriptions?${qp}`, key, timeoutMs, {
+          retries: opts.retries ?? 3,
+          sleep,
+          maxWaitMs: 30_000,
+        });
+      } catch (e) {
+        if (e instanceof RateLimited) {
+          stopReason = "rate limited";
+          break;
+        }
+        if (cursor && pagesThisRun === 0 && /^4\d\d /.test((e as Error).message)) {
+          // A saved cursor Beehiiv no longer honours: start the sweep over next tick.
+          writeState({ completedAt: state.completedAt, total: state.total });
+          stopReason = `saved cursor refused (${(e as Error).message.slice(0, 40)}), restarting`;
+          break;
+        }
+        throw e;
+      }
       const data = (j.data ?? []) as BeehiivSub[];
       for (const s of data) {
-        if (!s.email) continue;
-        const e = norm(s.email);
-        byEmail.set(e, {
-          ...(byEmail.get(e) ?? {}),
-          newsletter: {
-            status: s.status ?? "unknown",
-            ...(s.subscription_tier || s.tier ? { tier: s.subscription_tier ?? s.tier } : {}),
-            ...(s.created ? { subscribed_at: isoFrom(s.created) } : {}),
-          },
-        });
+        const row = rowFrom(s);
+        if (row) rows.push(row);
       }
-      if (!j.has_more || !j.next_cursor || data.length === 0) break;
+      pages++;
+      pagesThisRun++;
+      if (!j.has_more || !j.next_cursor || data.length === 0) {
+        done = true;
+        break;
+      }
       cursor = j.next_cursor;
+      if (pagesThisRun % 50 === 0) save();
+      await sleep(pacingMs);
     }
-    return { status: "ok", byEmail };
+    if (!done && pages >= maxPages) stopReason = `stopped at the ${maxPages}-page bound`;
   } catch (e) {
-    return empty("failed", (e as Error).message);
+    stopReason = (e as Error).message;
   }
+
+  if (done) {
+    const byEmail = indexFrom(rows);
+    writeCacheJsonl(NL_INDEX, [...byEmail].map(([email, c]) => ({ email, ...c.newsletter })));
+    writeCacheJsonl(NL_PARTIAL, []);
+    writeState({ completedAt: new Date(now()).toISOString(), total: byEmail.size });
+    return { status: "ok", note: `${byEmail.size} subscribers, swept now (${pages} pages)`, byEmail };
+  }
+
+  if (pagesThisRun > 0 && cursor) save();
+  const progress = `sweep at page ${pages}, ${stopReason}`;
+  const sweepAgeMs = t0 - Date.parse(startedAt);
+
+  if (cacheUsable) {
+    const byEmail = cached();
+    return { status: "ok", note: `${byEmail.size} subscribers from ${hoursOld(state.completedAt!, t0)}h-old sweep; ${progress}`, byEmail };
+  }
+  if (pagesThisRun > 0 && sweepAgeMs < NEWSLETTER_USABLE_MS) return empty("skipped", `first full ${progress}`);
+  return empty("failed", state.completedAt ? `index ${hoursOld(state.completedAt, t0)}h old; ${progress}` : progress);
 }
 
 function isoFrom(v: number | string): string {

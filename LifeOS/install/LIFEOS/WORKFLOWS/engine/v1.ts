@@ -21,6 +21,6 @@ export {
 } from "../v1/Workflows/engine.ts";
 export { assertSchema, compileSchema, normalizeActionSchema } from "../v1/Workflows/schema.ts";
 export { schemaAtPath, validateInputMapping } from "../v1/Workflows/contracts.ts";
-export { nextScheduledAt, validateTrigger as validateV1Trigger } from "../v1/Workflows/triggers.ts";
+export { nextScheduledAt, scheduledAfter, validateTrigger as validateV1Trigger } from "../v1/Workflows/triggers.ts";
 export { parseWorkflowYaml as parseV1Yaml } from "../v1/Workflows/load.ts";
 export { localActionRegistry } from "../v1/Workflows/local.ts";

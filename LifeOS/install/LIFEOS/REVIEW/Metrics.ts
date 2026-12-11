@@ -3,7 +3,7 @@
  * Every metric is a count over a denominator in a time window, so its minimum detectable change
  * between two windows comes from ChangeImpact.mdePct.
  *
- * @version 1.1.0
+ * @version 1.0.1.0
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";

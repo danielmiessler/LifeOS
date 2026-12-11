@@ -1,0 +1,23 @@
+version: 2
+name: errata-daily
+sop: DOCUMENTATION/Errata/ErrataSystem.md
+description: "Mine, enrich, label, triage and report on Errata, then run v4 detection and diagnosis."
+runs_on: local
+triggers:
+  - type: manual
+steps:
+  run:
+    kind: command
+    description: "bun LIFEOS/ERRATA/Errata.ts daily --json"
+    side_effects: [ read, write ]
+    timeout_ms: 900000
+    env: [ LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless; export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; exec bun "${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}/ERRATA/Errata.ts" daily --json' ]
+    output:
+      type: object
+      required: [ ok, failed, stages ]
+      properties:
+        ok: { type: boolean }
+        failed: { type: array, items: { type: string } }
+        stages: { type: object }
+result: { $ref: steps.run.output }

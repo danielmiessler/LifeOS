@@ -46,8 +46,7 @@ export function cloudDecks(dir = CLOUD_DIR): Set<string> {
   try { return new Set(readdirSync(dir).filter(n => n.endsWith(".key"))); } catch { return new Set(); }
 }
 
-/** A picture on two slides reads as a duplicate slide, back to back included (2026-10-04: the speaker called a
- *  book cover held across two consecutive slides a duplicate). Only a slide marked reprise may show one again. */
+/** Flag images used on multiple slides unless the repeat is marked as a reprise. */
 export function duplicateIssues(slides: { title: string; image?: string | null; reprise?: boolean }[]): Issue[] {
   const seen = new Map<string, number>(), out: Issue[] = [];
   slides.forEach((s, i) => {
@@ -328,7 +327,7 @@ What a great slide is here:
 - The title is a short headline for the idea, at most 8 words when possible (hard limit 12). The subtitle is one plain line that says what the slide means, at most 14 words.
 - Bullets are at most 6 words each when possible (hard limit 8).
 - Words on the slide echo or sharpen what is being said, never a new claim the speaker does not make.
-- Plain words in the speaker's own register. No marketing phrasing, no em-dashes, no "not X, it's Y", no rule-of-three cadence, no hype adjectives.
+- Plain words in the speaker's own register. No marketing phrasing, em dashes only where one is the right mark, no "not X, it's Y", no rule-of-three cadence, no hype adjectives.
 - A new slide roughly every 15 to 30 seconds of speech. Split the section into several slides when it has distinct beats; each slide covers 1 to 5 consecutive sentences, in order.
 - Numbered sequences and repeated title patterns stay consistent with the other slides in the talk.
 
@@ -417,7 +416,7 @@ function run(argv) {
   const doc = K.Document({ documentTheme: K.themes.byName(spec.theme), width: 1920, height: 1080 }).make();
   // Save to the local output path before any edit. An untitled document that stays open through a long build is
   // autosaved by Keynote into iCloud under a name of its own, before the autoplay patch, so every GIF in that copy
-  // waits for a click (2026-10-04: an untitled "<talk name> 22–24" copy appeared there within seconds of each build).
+  // can keep click-to-start playback if it was saved before the patch.
   doc.save({ in: Path(spec.out) });
   let step = "layouts";
   const paint = (ref, tok) => { if (!tok) return; if (tok.font) ref.font = tok.font; if (tok.size) ref.size = tok.size; if (tok.color) ref.color = tok.color; };
@@ -546,8 +545,7 @@ async function osa(script: string, args: string[]): Promise<string> {
 }
 
 /**
- * A running Keynote that ignores a trivial AppleEvent will time out the build after two minutes (2026-10-02:
- * after two hours of builds it sat at 0% CPU with ~8.5 GB resident and no windows). Ask it first.
+ * Check that Keynote responds to a small AppleEvent before starting a build that could time out.
  */
 export async function keynoteResponsive(seconds = 20): Promise<boolean> {
   if (Bun.spawnSync(["pgrep", "-x", "Keynote"]).exitCode !== 0) return true; // not running: the build launches it
@@ -662,7 +660,7 @@ function selfTest(): number {
   const secs = parseRead(md);
   t("parses one section per --- block", secs.length === 3);
   t("keeps each sentence line in order", JSON.stringify(secs.map(s => s.lines.length)) === "[2,1,3]" && secs[2].lines[2] === "Sixth.");
-  // The speaker's own format (2026-10-02 talk file): "-" separators, (stage notes), a # title line.
+  // Talk source syntax: "-" separators, parenthesized stage notes and a heading for the title.
   const own = parseRead("# My Talk\n\nThanks for having me.\n\n(Intro slide)\n\n-\n\nSecond point.\n\n- not a separator, a dash bullet\n\n--\n\nThird.\n");
   t("one, two or three dashes separate talking points", own.length === 3);
   t("a (stage note) and a # title are directions, never spoken", own[0].lines.join("|") === "Thanks for having me." && own[0].visuals?.join("|") === "Title on this slide: My Talk|Intro slide");

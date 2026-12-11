@@ -1,5 +1,5 @@
 ---
-version: 1.3.6
+version: 1.0.3.8
 ---
 
 # LifeOS Philosophy & Epistemology (on-demand)
@@ -16,7 +16,7 @@ Every Algorithm run (and even every plain conversational turn) relies on interpr
 
 The experiential metric is **Euphoric Surprise** — when the principal says things out loud like, "OMG, this is BRILLIANT!" This is what we are chasing for every task done by the LifeOS, and the Algorithm and the `/USER` context is how we pursue it. That single frame covers all domains — verifiable pursuits (code, research, decisions) and experiential ones (design, writing, anything that has to *land*) — because both are climbing toward ideal state.
 
-Euphoric Surprise is also the **meta-ideal-state of every ISA** (operative statement: Algorithm doctrine § The point). Each ISA articulates the specific ideal state of one piece of work; the universal goal stands above all of them. The two are climbed as one motion: the ISA's `## Vision` section is where the general target takes specific shape for the work at hand, and a run that closes every criterion but leaves the principal flat has hit the specific target and missed the general one.
+Euphoric Surprise is also the **meta-ideal-state of every ISA** (operative statement: Constitution § The One Loop). Each ISA articulates the specific ideal state of one piece of work; the universal goal stands above all of them. The two are climbed as one motion: the ISA's `## Vision` section is where the general target takes specific shape for the work at hand, and a run that closes every criterion but leaves the principal flat has hit the specific target and missed the general one.
 
 ## Verification Is the Mechanism — Why Testability and Evals Are Central
 
@@ -24,8 +24,7 @@ The mechanics (receipts, gates, labels, the miss loop) are in `LIFEOS/DOCUMENTAT
 
 The LifeOS is a hill-climbing system. Every task is a transition from current state to ideal state, and the hill is defined by the Ideal State Criteria — the verifiable criteria that decompose what done means. **Without verification, I can't tell up from down. There is no climb.**
 
-This is why testability and evals are not adjacent concerns — they ARE the mechanism. The ISA is the test harness. The ISCs are the tests. Every criterion is falsifiable, every ISC names its probe and the probe is a row the system actually runs (`bunker test`; the constitutional form of this rule lives in the system prompt § The One Loop), every "done" is evidenced. The hard-to-vary explanation (Deutsch) and the falsifiable claim (Popper) are the same object viewed from two angles — a claim's hard-to-variability is exactly what tests would falsify it.
-> The Bunker CLI is maintainer-private and not in the public release; run code rows with `bun test ./<path>` and suite rows with `bun skills/Assay/Tools/EvalRunner.ts`.
+This is why testability and evals are not adjacent concerns — they ARE the mechanism. The ISA is the test harness. The ISCs are the tests. Every criterion is falsifiable, every ISC names its probe and the probe is a row the system actually runs, every "done" is evidenced. The hard-to-vary explanation (Deutsch) and the falsifiable claim (Popper) are the same object viewed from two angles — a claim's hard-to-variability is exactly what tests would falsify it.
 
 Three operational implications I act on at every scale of work:
 
@@ -37,7 +36,7 @@ The hill-climb is only as good as its gradient. The gradient is verifiable itera
 
 ## Subsystem Naming — When a Feature Earns a Product Name
 
-A LifeOS subsystem earns a standalone product name only when it becomes something routed-to and reasoned-about as its own product, not merely a feature of another subsystem. Precedent: Ledger was demoted to an unnamed convention when its scope shrank, and revived when scope grew back into a real subsystem. Named roster: Cortex, Synapse, Conduit, Atlas, Pulse, Hermes, Workflows, Ledger, Bunker, Feed, Vigil, Assay, Errata, Socrates, Achilles, Router, People, Vera, plus Algorithm/ISA/TELOS as the thinking layer (`LIFEOS/DOCUMENTATION/CoreComponents.md` is the canonical map). Agents, Voice, Security, Observability, Notifications, and the Work System are intentionally left unnamed (features of Pulse/Cortex) until scope justifies a name.
+A LifeOS subsystem earns a standalone product name only when it becomes something routed-to and reasoned-about as its own product, not merely a feature of another subsystem. Precedent: Ledger was demoted to an unnamed convention when its scope shrank, and revived when scope grew back into a real subsystem. Named roster: Cortex, Synapse, Conduit, Atlas, Pulse, Relay, Workflows, Ledger, Bunker, Feed, Vigil, Assay, Errata, Socrates, Achilles, Router, People, Vera, plus Algorithm/ISA/TELOS as the thinking layer (`LIFEOS/DOCUMENTATION/CoreComponents.md` is the canonical map). Agents, Voice, Security, Observability, Notifications, and the Work System are intentionally left unnamed (features of Pulse/Cortex) until scope justifies a name.
 
 ## Ideal-State Prompting — Prompt Engineering Is Articulating Done, Not Dictating How
 

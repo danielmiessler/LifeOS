@@ -1,14 +1,14 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.19
+ * @version 1.0.3.26
  * MemoryWriter — set-overwrite writer for PRINCIPAL_MEMORY.md / DA_MEMORY.md.
  *
  * LifeOS autonomic memory subsystem, F2.
  *
  * Set-overwrite design: the reviewer
  * submits the canonical full list it wants for a memory file. The writer:
- *   1. Validates each entry against the 5-prefix schema (silent-drop malformed)
- *   2. Validates each entry's length ≤ 256 chars (silent-drop over-length)
+ *   1. Validates each entry against the prefix schema
+ *   2. Rejects the replacement when any entry is invalid or over-length
  *   3. Deduplicates (case-sensitive string match)
  *   4. Checks the accepted+deduped count against the 48-entry cap; if over,
  *      returns a structured at-cap error so the model can re-submit trimmed
@@ -20,8 +20,12 @@
  *   - Eviction is structural (model omits entries it wants gone)
  *   - Simpler mental model: "here is the state I want"
  *
- * Five prefixes only (case-sensitive, exact match, followed by ": "):
- *   NAME | ROLE | RELATION | PREFERENCE | RULE
+ * Four writable prefixes (case-sensitive, exact match, followed by ": "):
+ *   NAME | ROLE | RELATION | PREFERENCE
+ * RULE is retired (Cortex ISA, 2026-11-10 /al change 5): hot memory holds facts,
+ * and a rule's one home is doctrine. A RULE line still on disk parses and is
+ * kept until it is moved to its doctrine home, but no write adds one
+ * (`refuseNewRules`).
  *
  * Allowed paths only (resolved + suffix-matched, no symlink escape):
  *   LIFEOS/USER/PRINCIPAL/PRINCIPAL_MEMORY.md
@@ -45,7 +49,6 @@ import {
   existsSync,
   fstatSync,
   fsyncSync,
-  mkdirSync,
   openSync,
   readFileSync,
   readdirSync,
@@ -59,13 +62,14 @@ import {
 import { InvariantViolation, invariant } from "./Invariant";
 import { getClaudeDir } from "./Paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat — aliased resolve sites missed by the 09-03 sweep
 import { spawnSync } from "node:child_process";
-import { dirname, relative, resolve as pathResolve } from "node:path";
+import { dirname, resolve as pathResolve, type PlatformPath } from "node:path";
+import { hasPosixModes, nativePath, rootRelativeKey } from "../../hooks/lib/portable-path"; // public PR #2572, @JuckZ
 import { appendEvent, archiveContent, entriesHash, foldState, readRows, sha256, type AppendResult } from "./lib/CortexLedgerCore";
 import { isInstructionShaped } from "./InjectionShapes";
 import { assertInsideUserData } from "./lib/ForeignDataCheck";
 import { ANNOTATION_PATTERN, recordWrite } from "./MemoryEntryMeta";
 import { bumpMemoryGeneration } from "./MemoryRetriever";
-import { atomicWrite as boundaryAtomicWrite } from "./lib/Boundary";
+import { atomicWrite as boundaryAtomicWrite, LockBusyError, withLock as boundaryWithLock } from "./lib/Boundary";
 
 // ── Constants ──
 
@@ -76,8 +80,64 @@ const ALLOWED_FILES = new Set<string>([
   pathResolve(CLAUDE_ROOT, "LIFEOS/USER/DIGITAL_ASSISTANT/DA_MEMORY.md"),
 ]);
 
-const PREFIX_PATTERN = /^(NAME|ROLE|RELATION|PREFERENCE|RULE): /;
+/**
+ * The prefixes a new hot-layer entry may carry, each with what it holds. The one list: the parser and the
+ * reviewer prompt are both built from it, so a prefix never reaches the model as a bare label
+ * (public issue #2883, @drpaulobernardy).
+ */
+export const ENTRY_PREFIXES = [
+  { prefix: "NAME", means: "what a person, place or thing is called, or the name it goes by" },
+  { prefix: "ROLE", means: "a job, position or responsibility someone holds" },
+  { prefix: "RELATION", means: "how two people or things are connected (partner of, works with, owns)" },
+  { prefix: "PREFERENCE", means: "something liked, disliked or preferred, written as a fact about the person" },
+] as const;
+/** Every prefix the parser recognizes as an entry, the retired RULE included so legacy lines stay entries. */
+const PREFIX_PATTERN = new RegExp(`^(${[...ENTRY_PREFIXES.map((p) => p.prefix), "RULE"].join("|")}): `);
+/** The retired prefix: still parsed, never newly written. */
+export const RETIRED_RULE_PREFIX = "RULE: ";
 const MAX_CHARS_PER_ENTRY = 256;
+
+/**
+ * The one length cap on a hot-memory entry: the text after its type prefix is at most
+ * MAX_CHARS_PER_ENTRY characters (a prefix-less line is measured whole). Every cap check,
+ * the writer's and MemorySystem's entries sanitizer alike, calls this, so an entry the
+ * writer keeps is never refused upstream for its length (public issue #2756, @rain77-work).
+ */
+export function withinEntryCap(entry: string): boolean {
+  const m = entry.match(PREFIX_PATTERN);
+  return entry.length - (m ? m[0].length : 0) <= MAX_CHARS_PER_ENTRY;
+}
+
+export interface RuleGateOutcome {
+  /** The submission with every new RULE line removed and any reworded legacy RULE line kept. */
+  kept: string[];
+  /** RULE lines the submission tried to add (absent from the prior file). */
+  refused: string[];
+  /** Legacy RULE lines the submission dropped while trying to add a RULE line, kept in place instead. */
+  retained: string[];
+}
+
+/**
+ * Hot memory holds facts; a rule's one home is doctrine (Cortex ISA, /al change 5).
+ * A submission may keep a RULE line already on disk, byte for byte, but never add
+ * one. When it drops a legacy RULE line in the same write that tries to add a
+ * RULE line, that is a rewording of the principal's want, and the original is
+ * kept rather than lost: at most one legacy line per refused addition, so the
+ * kept list never grows past the submission and the cap check stays valid.
+ */
+export function refuseNewRules(priorEntries: string[], submitted: string[]): RuleGateOutcome {
+  const prior = new Set(priorEntries);
+  const isRule = (e: string) => e.startsWith(RETIRED_RULE_PREFIX);
+  const refused = submitted.filter((e) => isRule(e) && !prior.has(e));
+  const kept = submitted.filter((e) => !(isRule(e) && !prior.has(e)));
+  const keptSet = new Set(kept);
+  const droppedLegacy = priorEntries.filter((e) => isRule(e) && !keptSet.has(e));
+  const retained = droppedLegacy.slice(0, refused.length);
+  const out = [...kept, ...retained];
+  invariant(out.length <= submitted.length, `rule gate grew the submission: ${out.length} > ${submitted.length}`);
+  invariant(out.every((e) => !isRule(e) || prior.has(e)), "rule gate let a new RULE line through");
+  return { kept: out, refused, retained };
+}
 export const MAX_ENTRIES = 48;
 /** Public name for the entry cap, so prompts interpolate it instead of hardcoding 48. */
 export const MEMORY_CAP = MAX_ENTRIES;
@@ -118,7 +178,9 @@ export function evaluateWriteGuards(
   newEntries: string[],
   options: { allowDrastic?: boolean; consolidation?: boolean } = {},
 ): GuardVerdict {
-  if (options.allowDrastic || priorEntries.length < 10) return "ok";
+  if (options.allowDrastic) return "ok";
+  if (priorEntries.length > 0 && newEntries.length === 0) return "shrink";
+  if (priorEntries.length < 10) return "ok";
 
   const newSet = new Set(newEntries);
   const priorSet = new Set(priorEntries);
@@ -157,6 +219,10 @@ export interface SetEntriesOk {
   dropped_injection: number;
   /** The refused text (max 5), so the caller can surface it for human review. */
   refused_injection: string[];
+  /** New RULE lines refused (the prefix is retired; see refuseNewRules). */
+  dropped_rule: number;
+  /** The refused RULE text (max 5), so a wanted rule can be routed to its doctrine home. */
+  refused_rule: string[];
   prior_count: number;
   new_count: number;
   evictions: string[];
@@ -194,6 +260,12 @@ export interface SetEntriesErrIO {
   message: string;
 }
 
+export interface SetEntriesErrInvalid {
+  ok: false;
+  code: "EINVAL_ENTRIES";
+  message: string;
+}
+
 export interface SetEntriesErrShrink {
   ok: false;
   code: "ESUSPECT_SHRINK";
@@ -226,6 +298,7 @@ export type SetEntriesResult =
   | SetEntriesErrPath
   | SetEntriesErrLock
   | SetEntriesErrIO
+  | SetEntriesErrInvalid
   | SetEntriesErrShrink
   | SetEntriesErrErosion
   | SetEntriesErrStaleBase
@@ -366,11 +439,8 @@ export function validateAndDedup(entries: string[]): ValidationOutcome {
       continue;
     }
 
-    // Length check: total entry length must be ≤ prefix.length + MAX_CHARS_PER_ENTRY
-    // Equivalently: the content AFTER the prefix must be ≤ MAX_CHARS_PER_ENTRY.
-    const prefixWithColonSpace = m[0]; // e.g. "PREFERENCE: "
-    const content = entry.slice(prefixWithColonSpace.length);
-    if (content.length > MAX_CHARS_PER_ENTRY) {
+    // Length check: the content AFTER the prefix must be ≤ MAX_CHARS_PER_ENTRY (the shared predicate).
+    if (!withinEntryCap(entry)) {
       overlength++;
       continue;
     }
@@ -407,6 +477,29 @@ export function validateAndDedup(entries: string[]): ValidationOutcome {
   }
 
   return { accepted, malformed, overlength, duplicates, injection, injection_samples, annotations_stripped };
+}
+
+/**
+ * Why a single `op:"add"` entry would not be saved, or null when it would be.
+ * `validateAndDedup` drops such an entry silently, which turned the whole add into
+ * a no-op that still reported ok:true; the caller refuses with this message instead.
+ * `op:"set"` is untouched: there a refusal would evict every other entry in the list
+ * (public issue #2641, @pareidox; public PR #2643, @pareidox; the instruction-shaped
+ * and retired-RULE cases are covered here too).
+ */
+export function singleAddRefusal(entry: string, priorEntries: string[]): string | null {
+  const v = validateAndDedup([entry]);
+  if (v.accepted.length > 0) {
+    // A new RULE line is dropped later by refuseNewRules; refuse it here as well.
+    if (refuseNewRules(priorEntries, v.accepted).refused.length > 0) {
+      return `memory entry not saved: the RULE prefix is retired, so a rule belongs in doctrine, not hot memory`;
+    }
+    return null;
+  }
+  if (v.injection > 0) return `memory entry not saved: it reads as a standing instruction, which hot memory refuses`;
+  if (v.overlength > 0) return `memory entry not saved: text after the prefix is over the ${MAX_CHARS_PER_ENTRY}-character limit`;
+  if (v.malformed > 0) return `memory entry not saved: it must be one line starting with "NAME: ", "ROLE: ", "RELATION: " or "PREFERENCE: " (case-sensitive, space after the colon)`;
+  return `memory entry not saved: it is empty after cleanup`;
 }
 
 // ── File parse / serialize ──
@@ -530,40 +623,21 @@ export function serializeMemoryContent(
 
 function withLock<T>(filePath: string, action: () => T): T | SetEntriesErrLock | SetEntriesErrIO {
   const lockPath = `${filePath}.lock`;
-  let fd: number | null = null;
   try {
-    fd = openSync(lockPath, "wx"); // O_CREAT | O_EXCL
-  } catch (e: any) {
-    if (e?.code === "EEXIST") {
+    return boundaryWithLock(lockPath, action, { timeoutMs: 0 });
+  } catch (e: unknown) {
+    if (e instanceof LockBusyError && e.lockPath === lockPath) {
       return {
         ok: false,
         code: "ELOCK_HELD",
-        message: `Lock held by another writer: ${lockPath}. Investigate stale lock if persistent.`,
+        message: `Lock held by another writer: ${lockPath}.`,
       };
     }
     return {
       ok: false,
       code: "EWRITE_FAILED",
-      message: `Failed to acquire lock: ${e?.message || String(e)}`,
+      message: `Locked write failed: ${e instanceof Error ? e.message : String(e)}`,
     };
-  }
-
-  try {
-    const result = action();
-    return result;
-  } catch (e: any) {
-    return {
-      ok: false,
-      code: "EWRITE_FAILED",
-      message: `Write action threw: ${e?.message || String(e)}`,
-    };
-  } finally {
-    try {
-      if (fd !== null) closeSync(fd);
-    } catch { /* ignore */ }
-    try {
-      unlinkSync(lockPath);
-    } catch { /* lockfile cleanup best-effort */ }
   }
 }
 
@@ -586,16 +660,35 @@ function tightenMode(p: string, want: number): void {
   if ((st.mode & 0o777 & ~want) !== 0) chmodSync(p, st.mode & 0o777 & want);
 }
 
+/**
+ * Where the snapshot of `absPath` goes: `<snapshotDir>/<base>__<stamp>.md`, `base` its file name without
+ * `.md`. split("/") kept the whole backslash path on Windows, so the target escaped the ring and tripped
+ * the invariant below (public issue #2568, @bcbeatty). Exported so a test can pass `path.win32`.
+ */
+export function snapshotTarget(snapshotDir: string, absPath: string, stamp: string, p: PlatformPath = nativePath): { base: string; target: string } {
+  const base = p.basename(absPath).replace(/\.md$/, "");
+  return { base, target: p.resolve(snapshotDir, `${base}__${stamp}.md`) };
+}
+
+/**
+ * The ledger's key for a memory file: root-relative with "/" on every platform, the absolute path when
+ * outside the root. `abs.replace(ROOT + "/", "")` matched nothing on Windows, so rows carried absolute
+ * backslash keys and `CortexLedger verify` found no events for either memory file.
+ */
+export function ledgerKey(abs: string, root: string = CLAUDE_ROOT, p: PlatformPath = nativePath): string {
+  return rootRelativeKey(root, abs, p) ?? abs;
+}
+
 function snapshotBeforeWrite(absPath: string, priorContent: string): void {
   try {
-    const base = absPath.split("/").pop()!.replace(/\.md$/, "");
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const target = pathResolve(SNAPSHOT_DIR, `${base}__${stamp}.md`);
+    const { base, target } = snapshotTarget(SNAPSHOT_DIR, absPath, stamp);
     invariant(dirname(target) === SNAPSHOT_DIR && base.length > 0, `snapshot target ${target} must sit directly in ${SNAPSHOT_DIR}`);
     // A ring created by an older build (0755 / 0644) is tightened before the new copy lands in it.
     if (existsSync(SNAPSHOT_DIR)) tightenMode(SNAPSHOT_DIR, SNAPSHOT_DIR_MODE);
     boundaryAtomicWrite(target, priorContent, { mode: SNAPSHOT_FILE_MODE, dirMode: SNAPSHOT_DIR_MODE });
-    invariant((statSync(SNAPSHOT_DIR).mode & 0o777 & ~SNAPSHOT_DIR_MODE) === 0, `snapshot dir ${SNAPSHOT_DIR} is wider than 0700`);
+    // Windows reports 0o666 whatever chmod asked (the profile ACL governs access), so only POSIX keeps this check.
+    if (hasPosixModes()) invariant((statSync(SNAPSHOT_DIR).mode & 0o777 & ~SNAPSHOT_DIR_MODE) === 0, `snapshot dir ${SNAPSHOT_DIR} is wider than 0700`);
     // Trim the ring: keep the newest SNAPSHOT_RING per base file; tighten the survivors.
     const mine = readdirSync(SNAPSHOT_DIR)
       .filter((f: string) => f.startsWith(`${base}__`))
@@ -610,6 +703,8 @@ function snapshotBeforeWrite(absPath: string, priorContent: string): void {
   } catch (e) {
     if (e instanceof InvariantViolation) throw e; // impossible states die loud, never as a skipped backup
     // Snapshotting is best-effort; never fail a write because the backup failed.
+    // But a skipped backup leaves a gap in the recovery ring, so say so on stderr (public issue #2710, @drpaulobernardy).
+    console.error(`MemoryWriter: pre-write snapshot of ${absPath} skipped: ${(e as { code?: string })?.code ?? "ERR"} ${(e as Error)?.message ?? String(e)}`);
   }
 }
 
@@ -685,7 +780,7 @@ function logRejectedWrite(
     appendEvent({
       kind: "memory/rejected",
       ts: new Date().toISOString(),
-      file: filePath.replace(CLAUDE_ROOT + "/", ""),
+      file: ledgerKey(filePath),
       updated_by: options.updatedBy ?? "unknown",
       ...(options.sessionId ? { session_id: options.sessionId } : {}),
       ...(options.runId ? { run_id: options.runId } : {}),
@@ -702,11 +797,8 @@ function logRejectedWrite(
 
 // ── Adopt: legitimate out-of-band edits become ledger events ──
 //
-// The ledger is not the only writer of these files: rename sweeps and hand
-// edits change them too. Refusing every write until a human reconciles cost
-// four multi-day stalls (09-16 → 10-09), and the only remedy on offer,
-// `fold --heal`, erased the edit. Adopt records the live bytes as a
-// `memory/adopt` event instead, attributed to git when the edit is committed.
+// Rename sweeps and manual edits also write these files. Adopt preserves an external edit by recording
+// the current bytes as a `memory/adopt` event, attributed to git when the edit is committed.
 
 /** Entries of `from` with no counterpart in `to`, counting duplicates. */
 function missingFrom(from: string[], to: string[]): string[] {
@@ -734,7 +826,9 @@ function gitHeadContent(abs: string): { sha: string; content: string; committedA
     const top = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: dirname(real), encoding: "utf8", env });
     if (top.status !== 0) return null;
     const repo = realpathSync(top.stdout.trim());
-    const path = relative(repo, real);
+    // A `HEAD:<path>` spec takes "/" on every platform; a backslash path never resolved on Windows.
+    const path = rootRelativeKey(repo, real);
+    if (path === null) return null;
     const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8", env });
     const show = spawnSync("git", ["show", `HEAD:${path}`], { cwd: repo, encoding: "utf8", env, maxBuffer: 16 * 1024 * 1024 });
     const when = spawnSync("git", ["log", "-1", "--format=%cI", "--", path], { cwd: repo, encoding: "utf8", env });
@@ -772,11 +866,17 @@ export interface LedgerDrift {
   invalid: string[];
   /**
    * The live entries match git HEAD AND that commit is newer than the ledger's
-   * last write to the file. A file reverted to an older commit matches HEAD
-   * too, but it is not a new edit (Astra audit of de9d79013).
+   * last write to the file. A file reverted to an older commit also matches HEAD and should not be counted as a new edit.
    */
   committed: boolean;
   gitHead: string | null;
+  /**
+   * The ledger has never anchored this file (other files are anchored). Its
+   * first row is trusted as genesis would trust it, so only a human may make
+   * it: unattended adopts (CommitOwn, the reviewer's write path) refuse, and
+   * `CortexLedger adopt --force` (the `ma` shortcut) anchors it.
+   */
+  unanchored: boolean;
 }
 
 /** Compare a file's live entries with the ledger head. Null when the ledger has no head for it or they agree. */
@@ -806,23 +906,104 @@ function inspectDrift(rel: string, content: string, live: string[]): LedgerDrift
     invalid: gained.filter((e) => !valid.has(e)),
     committed,
     gitHead: committed && git ? git.sha : null,
+    unanchored: false,
   };
 }
 
 /**
- * An edit is safe to adopt unattended when it drops nothing the ledger had, or
- * when it is a fresh commit whose net loss stays under the erosion limit (a
+ * A fold-owned file the ledger never anchored while other files are anchored
+ * (genesis ran before the file existed, or a checkpoint skipped it). verify
+ * calls it CRITICAL (no-events) and genesis refuses once events exist, so
+ * without this nothing could ever anchor it. Everything live is "gained", and
+ * every live entry goes through the validator, not just a drift's gained delta.
+ * Never auto-adoptable: the validator checks shape, not provenance, so a
+ * planted or out-of-band file is anchored only by `adopt --force`.
+ * Null pre-genesis (an empty ledger stays with `genesis`) and when the ledger
+ * already holds the file (public issue #2412, @hydrohelix). "Pre-genesis" means
+ * zero rows, not zero anchored files: a ledger holding only audit rows (a
+ * `memory/rejected` refusal) anchors nothing, verify calls every file
+ * no-events and genesis refuses, so `adopt --force` must still anchor it
+ * (public issue #2793, @marcchicoye).
+ */
+function unanchoredDrift(rel: string, content: string, live: string[]): LedgerDrift | null {
+  const ledger = foldState();
+  if (ledger.files.has(rel) || readRows().length === 0) return null;
+  const valid = new Set(validateAndDedup(live).accepted);
+  return {
+    rel,
+    content,
+    live,
+    folded: [],
+    lost: [],
+    gained: live,
+    redacted: live.filter((e) => ledger.redacted.has(sha256(e))),
+    invalid: live.filter((e) => !valid.has(e)),
+    committed: false,
+    gitHead: null,
+    unanchored: true,
+  };
+}
+
+/**
+ * An edit is safe to adopt unattended when it drops nothing the ledger had, when
+ * every entry it drops is reworded in place (rewordPairs), or when it is a fresh commit whose net loss stays under the erosion limit (a
  * rename sweep loses and gains the same count). Never when it carries a
  * redacted entry (a redaction awaiting `fold --heal`) or an entry the writer
  * itself would refuse (malformed, overlength, instruction-shaped).
  */
 const ADOPT_NET_LOSS_LIMIT = 2;
-function autoAdoptable(d: LedgerDrift): boolean {
-  if (d.redacted.length > 0 || d.invalid.length > 0) return false;
-  return d.lost.length === 0 || (d.committed && d.lost.length - d.gained.length < ADOPT_NET_LOSS_LIMIT);
+/** At most this many reworded entries adopt in one pass without --force. */
+const REWORD_MAX_PAIRS = 3;
+/** Share of words a reworded entry keeps from its original, measured against the longer of the two. */
+const REWORD_MIN_OVERLAP = 0.6;
+
+function entryWords(entry: string): Set<string> {
+  return new Set(entry.replace(PREFIX_PATTERN, "").toLowerCase().match(/[a-z0-9]+/g) ?? []);
 }
 
-function appendAdopt(d: LedgerDrift, by: { updatedBy: string; sessionId?: string; reason: string }): AppendResult {
+/**
+ * Pairs each lost entry with the gained entry that rewords it: same type prefix and at
+ * least REWORD_MIN_OVERLAP of its words shared. Null when any lost entry has no such twin,
+ * when nothing was lost, or when more than REWORD_MAX_PAIRS entries changed, so a real
+ * deletion or a wide rewrite still needs --force. Extra gained entries are plain additions.
+ */
+export function rewordPairs(lost: string[], gained: string[]): [string, string][] | null {
+  if (lost.length === 0 || lost.length > REWORD_MAX_PAIRS) return null;
+  const used = new Set<number>();
+  const pairs: [string, string][] = [];
+  for (const old of lost) {
+    const prefix = old.match(PREFIX_PATTERN)?.[1] ?? null;
+    const oldWords = entryWords(old);
+    let best = -1;
+    let bestScore = 0;
+    gained.forEach((g, i) => {
+      if (used.has(i) || (g.match(PREFIX_PATTERN)?.[1] ?? null) !== prefix) return;
+      const gWords = entryWords(g);
+      let shared = 0;
+      for (const w of oldWords) if (gWords.has(w)) shared++;
+      const score = shared / Math.max(oldWords.size, gWords.size, 1);
+      if (score > bestScore) { bestScore = score; best = i; }
+    });
+    if (best < 0 || bestScore < REWORD_MIN_OVERLAP) return null;
+    used.add(best);
+    pairs.push([old, gained[best]]);
+  }
+  return pairs;
+}
+
+/**
+ * `reword` is set only by an explicit adopt (`CortexLedger.ts adopt`, /ma): a write that
+ * finds a reworded file still refuses with EDRIFT, so a hand rewording is never folded
+ * in silently as a side effect of someone else's write.
+ */
+export function autoAdoptable(d: Pick<LedgerDrift, "unanchored" | "redacted" | "invalid" | "lost" | "gained" | "committed">, opts: { reword?: boolean } = {}): boolean {
+  if (d.unanchored || d.redacted.length > 0 || d.invalid.length > 0) return false;
+  return d.lost.length === 0
+    || (opts.reword === true && rewordPairs(d.lost, d.gained) !== null)
+    || (d.committed && d.lost.length - d.gained.length < ADOPT_NET_LOSS_LIMIT);
+}
+
+function appendAdopt(d: LedgerDrift, by: { updatedBy: string; sessionId?: string; reason: string; reworded?: [string, string][] }): AppendResult {
   invariant(d.content.length > 0, "adopt requires the live file's bytes");
   archiveContent(d.content);
   return appendEvent({
@@ -832,6 +1013,7 @@ function appendAdopt(d: LedgerDrift, by: { updatedBy: string; sessionId?: string
     updated_by: by.updatedBy,
     ...(by.sessionId ? { session_id: by.sessionId } : {}),
     reason: by.reason,
+    ...(by.reworded ? { reworded: by.reworded } : {}),
     committed: d.committed,
     ...(d.gitHead ? { git_head: d.gitHead } : {}),
     prior_count: d.folded.length,
@@ -855,6 +1037,7 @@ export type AdoptResult =
  * agrees with the ledger. Without `force`, an uncommitted edit that drops
  * ledger entries is refused (the caller should commit it or confirm); `force`
  * is the human's confirmation, and the lost entries stay on the event row.
+ * A file the ledger never anchored is refused (EUNANCHORED) without `force`.
  */
 export function adoptLive(filePath: string, opts: { updatedBy: string; sessionId?: string; force?: boolean }): AdoptResult {
   const pathCheck = validatePath(filePath);
@@ -863,8 +1046,10 @@ export function adoptLive(filePath: string, opts: { updatedBy: string; sessionId
   if (!existsSync(abs)) return { ok: false, code: "EINVAL_PATH", message: `Memory file does not exist: ${abs}` };
   const result = withLock(abs, (): AdoptResult => {
     const content = readFileSync(abs, "utf8");
-    const rel = abs.replace(CLAUDE_ROOT + "/", "");
-    const drift = inspectDrift(rel, content, parseMemoryContent(content).entries);
+    const rel = ledgerKey(abs);
+    const entries = parseMemoryContent(content).entries;
+    // public issue #2412, @hydrohelix: a file the ledger never anchored becomes its first row, with --force only.
+    const drift = inspectDrift(rel, content, entries) ?? unanchoredDrift(rel, content, entries);
     if (drift === null) return { ok: true, adopted: false, file: rel };
     if (drift.invalid.length > 0) {
       return { ok: false, code: "EINVALID_ENTRY", message: `${rel}: the edit adds ${drift.invalid.length} entr${drift.invalid.length === 1 ? "y" : "ies"} the writer refuses (malformed, overlength or instruction-shaped): ${drift.invalid.map((e) => JSON.stringify(e.slice(0, 80))).join(", ")}. Fix the file, then adopt.` };
@@ -872,7 +1057,14 @@ export function adoptLive(filePath: string, opts: { updatedBy: string; sessionId
     if (drift.redacted.length > 0) {
       return { ok: false, code: "EREDACTED", message: `${rel}: the live file still holds ${drift.redacted.length} redacted entr${drift.redacted.length === 1 ? "y" : "ies"}; finish the redaction with CortexLedger fold --heal.` };
     }
-    if (!opts.force && !autoAdoptable(drift)) {
+    if (!opts.force && drift.unanchored) {
+      return {
+        ok: false,
+        code: "EUNANCHORED",
+        message: `${rel}: the ledger has never anchored this file, so its ${drift.live.length} live entr${drift.live.length === 1 ? "y" : "ies"} would become its first row unreviewed. Check the file, then adopt with --force.`,
+      };
+    }
+    if (!opts.force && !autoAdoptable(drift, { reword: true })) {
       return {
         ok: false,
         code: "EDRIFT_LOSSY",
@@ -880,12 +1072,30 @@ export function adoptLive(filePath: string, opts: { updatedBy: string; sessionId
         lost: drift.lost,
       };
     }
-    const reason = opts.force ? "confirmed" : drift.committed ? "committed" : "no-loss";
-    const ev = appendAdopt(drift, { updatedBy: opts.updatedBy, sessionId: opts.sessionId, reason });
+    // A 0-byte file has no bytes for the ledger to hold; say what to do instead of
+    // tripping appendAdopt's invariant (public issue #2793, @marcchicoye).
+    if (content.length === 0) {
+      return { ok: false, code: "EEMPTY_FILE", message: `${rel}: the file is empty (0 bytes), so there is nothing to anchor. Write it through MemoryWriter (\`bun MemoryWriter.ts set ${abs}\`, entries on stdin), which anchors it.` };
+    }
+    const reworded = drift.lost.length > 0 ? rewordPairs(drift.lost, drift.gained) : null;
+    const reason = opts.force ? "confirmed" : drift.lost.length === 0 ? "no-loss" : reworded ? "reworded" : "committed";
+    const ev = appendAdopt(drift, { updatedBy: opts.updatedBy, sessionId: opts.sessionId, reason, ...(reworded ? { reworded } : {}) });
     if (!ev.ok) return { ok: false, code: "EWRITE_FAILED", message: `Ledger append failed — nothing adopted: ${ev.message}` };
     return { ok: true, adopted: true, file: rel, seq: ev.row.seq, lost: drift.lost, gained: drift.gained, committed: drift.committed };
   });
   return result as AdoptResult;
+}
+
+/**
+ * Read-only: the entries that make `adoptLive` refuse this file's drift, from the same
+ * drift it inspects. `invalid` are gained entries the writer refuses (EINVALID_ENTRY:
+ * fix them, then adopt); `redacted` are live entries awaiting `fold --heal` (EREDACTED).
+ * Both empty when the file has no drift or adopt would take it (public issue #2756, @rain77-work).
+ */
+export function adoptBlockers(rel: string, content: string): { invalid: string[]; redacted: string[] } {
+  const live = parseMemoryContent(content).entries;
+  const drift = inspectDrift(rel, content, live) ?? unanchoredDrift(rel, content, live);
+  return { invalid: drift?.invalid ?? [], redacted: drift?.redacted ?? [] };
 }
 
 // ── Public API ──
@@ -943,6 +1153,13 @@ export function setEntries(
   }
 
   const validated = validateAndDedup(entries);
+  if (validated.accepted.length + validated.duplicates !== entries.length) {
+    return {
+      ok: false,
+      code: "EINVAL_ENTRIES",
+      message: "Refused replacement: one or more entries were empty, malformed, over-length, or instruction-shaped. Correct the entries and resubmit.",
+    };
+  }
   const submitted = validated.accepted.length;
   const indexedSubmission = validated.accepted.map((e, i) => `[${i}] ${e}`);
 
@@ -961,8 +1178,11 @@ export function setEntries(
     const content = readFileSync(abs, "utf8");
     const parsed = parseMemoryContent(content);
     const priorEntries = parsed.entries;
-    const newEntries = validated.accepted;
-    const rel = abs.replace(CLAUDE_ROOT + "/", "");
+    // Decided in-lock against the just-read prior file, so a RULE line counts as
+    // legacy only if it is on disk now.
+    const ruleGate = refuseNewRules(priorEntries, validated.accepted);
+    const newEntries = ruleGate.kept;
+    const rel = ledgerKey(abs);
 
     // Drift check (curated ⟺ folded): when an out-of-band writer changed the
     // entries region, adopt that edit as a ledger event first, so the guards
@@ -1069,10 +1289,8 @@ export function setEntries(
       // Slow-erosion guard (public issue #1761, @jacobo-ortiz): the shapes
       // above only catch catastrophes. The failure that actually destroys
       // memory is LLM re-transcription quietly dropping a few entries per
-      // cycle — each write ~10% smaller, each carrying additions, so nothing
-      // above fires; 12 durable rules died in 48h that way on a reporter's
-      // install. Replayed against 94 historical writes by the reporter:
-      // 5 blocked, all genuine erosion, 0 false positives.
+      // cycle. Each write is slightly smaller and adds new content, so the
+      // checks above can miss the cumulative loss of durable rules.
       const netLoss = evictions.length - additions.length;
       if (verdict === "erosion") {
         const erosionErr: SetEntriesErrErosion = {
@@ -1117,6 +1335,9 @@ export function setEntries(
       dropped_duplicates: validated.duplicates,
       dropped_injection: validated.injection,
       refused_injection: validated.injection_samples,
+      dropped_rule: ruleGate.refused.length,
+      refused_rule: ruleGate.refused.slice(0, 5),
+      retained_rule: ruleGate.retained,
       evictions,
       additions,
       entries: newEntries,
@@ -1152,6 +1373,8 @@ export function setEntries(
       dropped_duplicates: validated.duplicates,
       dropped_injection: validated.injection,
       refused_injection: validated.injection_samples,
+      dropped_rule: ruleGate.refused.length,
+      refused_rule: ruleGate.refused.slice(0, 5),
       prior_count: priorEntries.length,
       new_count: newEntries.length,
       evictions,
@@ -1182,7 +1405,7 @@ export function restoreContent(
   const abs = pathCheck.abs;
 
   const result = withLock(abs, () => {
-    const rel = abs.replace(CLAUDE_ROOT + "/", "");
+    const rel = ledgerKey(abs);
     // A restore is recovery, not curation, but recovery content predating a redaction must not resurrect it.
     const tombstoned = tombstonedIn(parseMemoryContent(content).entries);
     if (tombstoned.length > 0) return redactedRefusal(tombstoned, "restore content");
@@ -1222,6 +1445,8 @@ export function restoreContent(
       dropped_duplicates: 0,
       dropped_injection: 0,
       refused_injection: [],
+      dropped_rule: 0,
+      refused_rule: [],
       prior_count: 0,
       new_count: parsed.entries.length,
       evictions: [],
@@ -1260,7 +1485,7 @@ export function read(filePath: string): ReadResult | SetEntriesErrPath {
   for (const entry of parsed.entries) {
     if (acceptedSet.has(entry)) continue;
     const m = entry.match(PREFIX_PATTERN);
-    const overlength = !!m && entry.slice(m[0].length).length > MAX_CHARS_PER_ENTRY;
+    const overlength = !!m && !withinEntryCap(entry);
     dropped_invalid.push({ entry, reason: overlength ? "overlength" : "malformed" });
   }
   const chars_used = valid.accepted.reduce((sum, e) => sum + e.length, 0);

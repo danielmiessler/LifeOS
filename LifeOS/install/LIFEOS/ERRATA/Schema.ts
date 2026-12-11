@@ -1,5 +1,5 @@
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Schema.ts — the one Erratum shape every LifeOS system and app writes.
  *
  * An erratum is one moment a human was unhappy with a system we built, or a
@@ -47,6 +47,23 @@ export type ReporterRole = (typeof REPORTER_ROLES)[number];
 
 /** Sources whose entries are written by code, not a human: rating must be null. */
 export const MACHINE_SOURCES: ReadonlySet<Source> = new Set<Source>(["hook", "agent", "job", "detected"]);
+
+/** An incident id as the incident record (Aegis, formerly Vigil F15) writes it. */
+export const INCIDENT_ID_RE = /^INC-\d{4,}$/;
+const INCIDENT_DEDUPE_RE = /^incident:(INC-\d{4,})$/;
+
+/**
+ * The incident id a system-filed incident row mirrors, or null. The incident loop (`TOOLS/Incident.ts`) files one such
+ * row per incident with `dedupe_key: incident:<id>`, and the incident record, not Errata, owns what happened: a security
+ * incident's row carries only its id by design (Aegis ISC-51), and a production one only its title. A row a human wrote
+ * (any non-machine source) is never a mirror, whatever its kind.
+ */
+export function incidentMirrorOf(e: Pick<Erratum, "source" | "kind" | "dedupe_key" | "links">): string | null {
+  if (e.kind !== "incident" || !MACHINE_SOURCES.has(e.source)) return null;
+  const linked = e.links?.incident;
+  if (typeof linked === "string" && INCIDENT_ID_RE.test(linked)) return linked;
+  return INCIDENT_DEDUPE_RE.exec(e.dedupe_key ?? "")?.[1] ?? null;
+}
 
 export interface ToolCallSummary {
   name: string;

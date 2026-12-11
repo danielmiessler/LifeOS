@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.7.17
+ * @version 1.0.7.20
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -15,8 +15,8 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *
  * PURPOSE:
  * Provides deterministic, consistent counts for LifeOS system metrics.
- * Both Banner.ts and LIFEOS_StatusLine.sh MUST use this tool to ensure
- * the same numbers are displayed everywhere.
+ * Banner.ts reads its counts from this tool; any other surface that shows
+ * these counts uses it too, so the numbers match (public issue #2725, @drpaulobernardy).
  *
  * COUNTING METHODOLOGY:
  * - Skills: Directories in skills/ that contain a SKILL.md file
@@ -33,17 +33,17 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *   bun run GetCounts.ts --single skills  # Single value output
  *
  * OUTPUT (JSON):
- *   {"skills":65,"intents":339,"hooks":18,"signals":3819,"files":172}
+ *   {"skills":10,"intents":20,"hooks":5,"signals":100,"files":30}
  *
  * OUTPUT (--shell):
- *   skills_count=65
- *   intents_count=339
- *   hooks_count=18
- *   signals_count=3819
- *   files_count=172
+ *   skills_count=10
+ *   intents_count=20
+ *   hooks_count=5
+ *   signals_count=100
+ *   files_count=30
  */
 
-import { readdirSync, existsSync, statSync } from "fs";
+import { readdirSync, readFileSync, existsSync, statSync } from "fs";
 import { join } from "path";
 import { homedir } from "node:os";
 import { getClaudeDir, getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
@@ -61,6 +61,22 @@ const CLAUDE_DIR = getClaudeDir();
 // MEMORY/, USER/ live under LIFEOS_DIR (which is CLAUDE_DIR/LIFEOS).
 const LIFEOS_DIR = getLifeosDir(); // resolver owns CLAUDE_CONFIG_DIR > LIFEOS_DIR precedence (public issue #1968)
 
+/**
+ * Read failures, so a count that is 0 because something could not be read never looks like a real 0.
+ * Only ENOENT is quiet (a fresh install has no hooks, skills or work yet); EACCES, EIO, a settings.json
+ * that does not parse and the like are printed on stderr, one line each. stdout and the exit code are
+ * unchanged: callers that parse stdout or treat a nonzero exit as failure keep working.
+ * public issue #2510, @drpaulobernardy
+ */
+export const problems: string[] = [];
+function noteReadFailure(what: string, path: string, e: unknown): void {
+  const code = (e as NodeJS.ErrnoException)?.code;
+  if (code === "ENOENT") return;
+  const msg = `[GetCounts] ${what}: cannot read ${path}: ${(e as Error)?.message ?? e}`;
+  problems.push(msg);
+  console.error(msg);
+}
+
 interface Counts {
   skills: number;
   intents: number;
@@ -74,7 +90,7 @@ interface Counts {
 /**
  * Count files matching criteria recursively
  */
-function countFilesRecursive(dir: string, extension?: string): number {
+export function countFilesRecursive(dir: string, extension?: string): number {
   let count = 0;
   try {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -87,8 +103,8 @@ function countFilesRecursive(dir: string, extension?: string): number {
         }
       }
     }
-  } catch {
-    // Directory doesn't exist or not readable
+  } catch (e) {
+    noteReadFailure("files", dir, e); // a missing directory is a real zero; anything else is not
   }
   return count;
 }
@@ -111,8 +127,8 @@ function countIntentFiles(dir: string): number {
         }
       }
     }
-  } catch {
-    // Directory doesn't exist or not readable
+  } catch (e) {
+    noteReadFailure("intents", dir, e);
   }
   return count;
 }
@@ -120,14 +136,16 @@ function countIntentFiles(dir: string): number {
 /**
  * Count skills (directories with SKILL.md file)
  */
-function countSkills(): number {
+export function countSkills(skillsDir: string = join(CLAUDE_DIR, "skills")): number {
   let count = 0;
-  const skillsDir = join(CLAUDE_DIR, "skills");
   try {
     for (const entry of readdirSync(skillsDir, { withFileTypes: true })) {
       // Handle both real directories and symlinks to directories
-      const isDir = entry.isDirectory() ||
-        (entry.isSymbolicLink() && statSync(join(skillsDir, entry.name)).isDirectory());
+      let isDir = entry.isDirectory();
+      if (!isDir && entry.isSymbolicLink()) {
+        // A dangling link is one skill that does not exist, not a reason to stop counting the rest.
+        try { isDir = statSync(join(skillsDir, entry.name)).isDirectory(); } catch (e) { noteReadFailure("skills", join(skillsDir, entry.name), e); }
+      }
       if (isDir) {
         const skillFile = join(skillsDir, entry.name, "SKILL.md");
         if (existsSync(skillFile)) {
@@ -135,8 +153,8 @@ function countSkills(): number {
         }
       }
     }
-  } catch {
-    // skills directory doesn't exist
+  } catch (e) {
+    noteReadFailure("skills", skillsDir, e); // absent skills/ is a real zero on a fresh install
   }
   return count;
 }
@@ -146,11 +164,10 @@ function countSkills(): number {
  * in settings.json. Dormant hook files on disk that aren't wired to any event do NOT
  * count — only what Claude Code will actually fire.
  */
-function countHooks(): number {
-  const settingsPath = join(getClaudeDir(), "settings.json");
+export function countHooks(settingsPath: string = join(getClaudeDir(), "settings.json")): number {
+  if (!existsSync(settingsPath)) return 0; // fresh install: a real zero
   try {
-    const fs = require('fs');
-    const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
+    const settings = JSON.parse(readFileSync(settingsPath, 'utf-8'));
     const events = settings.hooks ?? {};
     const unique = new Set<string>();
     for (const matchers of Object.values(events)) {
@@ -165,7 +182,8 @@ function countHooks(): number {
       }
     }
     return unique.size;
-  } catch {
+  } catch (e) {
+    noteReadFailure("hooks", settingsPath, e); // unreadable or not JSON: the 0 below is not a count
     return 0;
   }
 }
@@ -178,7 +196,7 @@ function countWork(): number {
     for (const entry of readdirSync(join(LIFEOS_DIR, "MEMORY/WORK"), { withFileTypes: true })) {
       if (entry.isDirectory()) count++;
     }
-  } catch {}
+  } catch (e) { noteReadFailure("work", join(LIFEOS_DIR, "MEMORY/WORK"), e); }
   return count;
 }
 
@@ -205,30 +223,34 @@ function getCounts(only?: keyof Counts): Counts {
   return out;
 }
 
-// CLI handling
-const args = process.argv.slice(2);
-const shellMode = args.includes('--shell');
-const singleArg = args.find(a => a.startsWith('--single'));
-// `workflows` and `procedures` are the older keys; they still answer with the intent count.
-const singleKeyRaw = singleArg ? args[args.indexOf(singleArg) + 1] : null;
-const singleKey = (singleKeyRaw === "workflows" || singleKeyRaw === "procedures") ? "intents" : singleKeyRaw;
+function main(): void {
+  // CLI handling
+  const args = process.argv.slice(2);
+  const shellMode = args.includes('--shell');
+  const singleArg = args.find(a => a.startsWith('--single'));
+  // `workflows` and `procedures` are the older keys; they still answer with the intent count.
+  const singleKeyRaw = singleArg ? args[args.indexOf(singleArg) + 1] : null;
+  const singleKey = (singleKeyRaw === "workflows" || singleKeyRaw === "procedures") ? "intents" : singleKeyRaw;
 
-const validSingle = singleKey && singleKey in COMPUTERS ? (singleKey as keyof Counts) : undefined;
-const counts = getCounts(validSingle);
+  const validSingle = singleKey && singleKey in COMPUTERS ? (singleKey as keyof Counts) : undefined;
+  const counts = getCounts(validSingle);
 
-if (singleKey && singleKey in counts) {
-  // Output just the single value (for use in shell scripts)
-  console.log(counts[singleKey as keyof Counts]);
-} else if (shellMode) {
-  // Output as shell-sourceable variables
-  console.log(`skills_count=${counts.skills}`);
-  console.log(`intents_count=${counts.intents}`);
-  console.log(`hooks_count=${counts.hooks}`);
-  console.log(`signals_count=${counts.signals}`);
-  console.log(`files_count=${counts.files}`);
-  console.log(`work_count=${counts.work}`);
-  console.log(`research_count=${counts.research}`);
-} else {
-  // JSON output (default)
-  console.log(JSON.stringify(counts));
+  if (singleKey && singleKey in counts) {
+    // Output just the single value (for use in shell scripts)
+    console.log(counts[singleKey as keyof Counts]);
+  } else if (shellMode) {
+    // Output as shell-sourceable variables
+    console.log(`skills_count=${counts.skills}`);
+    console.log(`intents_count=${counts.intents}`);
+    console.log(`hooks_count=${counts.hooks}`);
+    console.log(`signals_count=${counts.signals}`);
+    console.log(`files_count=${counts.files}`);
+    console.log(`work_count=${counts.work}`);
+    console.log(`research_count=${counts.research}`);
+  } else {
+    // JSON output (default)
+    console.log(JSON.stringify(counts));
+  }
 }
+
+if (import.meta.main) main();

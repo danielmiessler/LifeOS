@@ -9,11 +9,8 @@
  * working alone.
  *
  * The source is herdr's own `$agents` token. The LifeOSHooks plugin writes it from its live
- * in-memory roster whenever the set changes, and that roster is the only source that is
- * actually right: `subagent-events.jsonl` and `agent-starts.json` both carry orphaned starts
- * going back months, and two panes showing a running delegate at the time of writing had no
- * row in either file. Reading the token back has a second benefit that decided the design —
- * it works in sessions that started before this file existed, because the plugin writing the
+ * in-memory roster whenever the set changes. Persisted starts may be stale or missing.
+ * Reading the token back also works in sessions that started before this file existed, because the plugin writing the
  * token is already running inside all of them, and a plugin change would have reached none.
  */
 import { execFileSync } from 'node:child_process';

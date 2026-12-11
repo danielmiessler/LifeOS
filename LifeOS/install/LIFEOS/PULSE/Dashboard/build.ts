@@ -1,14 +1,16 @@
 import {mkdirSync,copyFileSync,existsSync,cpSync,rmSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
 import {invariant} from './model';
+import {fontSources,shippedFontSources,copyPresentFonts,iconSource} from './assets';
 const root=import.meta.dir,dist=join(root,'dist');
 invariant(root.endsWith('/Dashboard'),'build is scoped to Dashboard');
 if(existsSync(dist)){invariant(realpathSync(dist)===dist,'dist must not be a symlink');rmSync(dist,{recursive:true})}
 mkdirSync(join(dist,'fonts'),{recursive:true});
-// The LifeOS font system only: Advocate (display), Concourse (text), Triplicate (labels).
-export const fontSources:[string,string][]=[['advocate_34_narr_reg.woff2','display.woff2'],['concourse_t3_regular-webfont.woff','body.woff'],['concourse_t3_bold.otf','bold.otf'],['triplicate_a_code_regular.woff2','mono.woff2']];
-for(const [source,dest] of fontSources)copyFileSync(join(root,'../Observability/public/fonts',source),join(dist,'fonts',dest));
-const icon=join(root,'../Desktop/assets/icon.png');invariant(existsSync(icon),'Pulse Desktop icon asset exists (build Desktop once with --icon)');copyFileSync(icon,join(dist,'icon.png'));
+// Bundle whichever brand faces are installed plus the two Pulse ships; a missing brand file is normal, a missing shipped face is a broken checkout.
+const bundledFonts=copyPresentFonts(join(root,'../Observability/public/fonts'),join(dist,'fonts'),fontSources);
+for(const [,dest] of shippedFontSources)invariant(bundledFonts.includes(dest),`the shipped face ${dest} is missing from Observability/public/fonts`);
+if(bundledFonts.length===shippedFontSources.length)console.warn('No brand fonts found; using the Pulse faces.');
+const icon=iconSource(root);invariant(icon,'an app icon exists (the Pulse Desktop icon, or the shipped dashboard logo)');copyFileSync(icon,join(dist,'icon.png'));
 copyFileSync(join(root,'index.html'),join(dist,'index.html'));
 copyFileSync(join(root,'style-v3.css'),join(dist,'style.css'));
 const backend=await Bun.build({entrypoints:[join(root,'main.ts'),join(root,'preload.ts')],outdir:dist,target:'node',format:'cjs',naming:'[name].cjs',external:['electron']});invariant(backend.success,backend.logs.map(String).join('\n'));

@@ -8,7 +8,7 @@ Status: `bun skills/VideoEssay/Tools/Setup.ts --check` · optional
 
 VideoEssay turns a piece of content and a stance into a narrated video essay, or turns an author's own blog post plus a reading of it (a recording, a voice clone, or the DA reading the exact words) into a finished video of that post. It writes the argument first, scripts the visuals, synthesizes or aligns the narration, renders on HyperFrames, and reads its own render back before anyone sees it. Nothing is uploaded; every run stops in review.
 
-It needs a set of licensed font files (the design system embeds them and never falls back to a system face), a portrait for the DA and optionally one for the author, a Fish Audio account for narration, the pinned HyperFrames CLI (installed by `Setup.ts`), `ffmpeg`, ImageMagick, and the Interceptor test browser profile for page captures. `rembg` is optional; without it the thumbnail uses the opaque portrait.
+It needs a set of licensed font files (the design system embeds them and never falls back to a system face), a portrait for the DA and optionally one for the author, an ElevenLabs account for narration, the pinned HyperFrames CLI (installed by `Setup.ts`), `ffmpeg`, ImageMagick, and the Interceptor test browser profile for page captures. `rembg` is optional; without it the thumbnail uses the opaque portrait.
 
 ## Fill in
 
@@ -51,7 +51,7 @@ Put the two portraits beside `Config.json`: `da-portrait.png` (the DA's square p
 ```markdown
 # Essay style
 - Paragraphs of at most three sentences, each ending on a fact.
-- No em-dashes.
+- Em dashes sparingly and closed (`word—word`), only where one is the right mark.
 - Quote the source verbatim; paraphrase only in your own sentences.
 ```
 
@@ -70,6 +70,8 @@ Put the two portraits beside `Config.json`: `da-portrait.png` (the DA's square p
 | `fontFamilies.<face id>` | no | The family name that face's file must report (a prefix, or a list of them); `DesignAudit.ts --check config` fails a file that reports another family. Unset ids are only checked for being readable fonts. |
 | `colors` | no | Colour overrides, every key optional (§ Faces and colours). Each value is `#rrggbb`. |
 | `badge` | no | The words a voice badge prints: `header`, `andNot`, `struck`, `wordsLine` (must contain `{LABEL}`), each 1 to 24 characters. Defaults `VIDEO ESSAY`, `AND NOT`, `A SUMMARY`, `{LABEL}'S OWN WORDS`. |
+| `disclaimer.clone` | clone runs | The text of the disclaimer card a clone-read voice run opens on (Style.md § Disclaimer card), set as written on one line (surrounding whitespace trimmed, internal runs of whitespace collapsed to one space): 1 to 80 characters, and `{LABEL}` becomes the badge label. No default: a clone run without it is refused at ingest, before any take is synthesized, and again at build, naming this field; `Setup.ts --check` reports it missing whenever the clone voice (`[principal.voice]`) is configured. |
+| `disclaimer.da` / `disclaimer.recorded` | no | The same card for a DA-read or recorded run; unset means that run opens on the page with no card. |
 | `skipParagraphs` | no | JavaScript regular expressions (strings, case-sensitive) for post paragraphs that are page metadata and never read aloud (§ Supported post format). |
 | `styleFile` | no | The essay writing rules file, beside this config. |
 
@@ -120,32 +122,34 @@ A wrong decision for one block is overridden per run in `Source/narration-overri
 
 ### The voice-clone credit
 
-Clone runs carry a voice-clone credit on the badge: the vendor-neutral label `AI VOICE CLONE` from `Tools/Theme.ts` `VOICE_CREDIT`. It names no company and needs no logo files, because narration is synthesized on Fish Audio and a credit to any other vendor would be wrong. The rest of `public/` is created by `Setup.ts`.
+Clone runs carry a voice-clone credit on the badge: the text label `AI CLONE · ELEVENLABS` from `Tools/Theme.ts` `VOICE_CREDIT`. It names ElevenLabs, the vendor that synthesizes the narration, and needs no logo files. The rest of `public/` is created by `Setup.ts`.
 
 ### `LIFEOS_CONFIG.toml`
 
-The file is `~/.claude/LIFEOS/USER/CONFIG/LIFEOS_CONFIG.toml`. Narration is synthesized on Fish Audio. The DA has one voice, `[da.voices.main]`, and every tool that speaks as the DA uses it; any other `[da.voices.*]` profile is ignored by narration. It must carry a `voice_id` (the profile's own id; narration matches it to the profile) and a `fish_reference_id` (the Fish Audio voice model id, from the voice's page on fish.audio); without the Fish id narration stops with `fish_reference_id`. `fish_speed` is the reading pace Fish applies (1.0 when unset), so nothing is stretched afterward. Clone runs also need `[principal.voice]`, which holds the clone's settings: every field but `takes` is required, the three dials are numbers from 0 to 1, `seed` is a whole number, and a `voice_id` there is refused because the clone's ids live in `.env` (§ Accounts and secrets). `model_id` is any non-empty label; narration reads it only as part of the take's cache key. With made-up values:
+The file is `~/.claude/LIFEOS/USER/CONFIG/LIFEOS_CONFIG.toml`. Narration is synthesized on ElevenLabs. The DA has one voice, `[da.voices.main]`, and every tool that speaks as the DA uses it; any other `[da.voices.*]` profile is ignored by narration. It must carry a `voice_id` (the ElevenLabs voice id, from the voice's page in your ElevenLabs library); without it narration stops with `voice_id`. Its optional `stability`, `similarity_boost`, `style` and `use_speaker_boost` are sent as the voice settings. There is no speed field: eleven_v4 ignores it, so nothing is stretched afterward. Clone runs also need `[principal.voice]`, which holds the clone's settings: every field but `takes` is required, the three dials are numbers from 0 to 1, `seed` is a whole number, and a `voice_id` there is refused because the clone's ids live in `.env` (§ Accounts and secrets). `model_id` is the ElevenLabs model the clone speaks on (`eleven_v4`); it is also part of the take's cache key. With made-up values:
 
 ```toml
 [da.voices.main]
 voice_id = "ExampleVoiceId123"
-fish_reference_id = "0123456789abcdef0123456789abcdef"
-fish_speed = 1.0
+stability = 0.4
+similarity_boost = 0.7
 
 [principal.voice]
-model_id = "fish"
+model_id = "eleven_v4"
 stability = 0.5
 similarity_boost = 0.8
 style = 0.0
 use_speaker_boost = true
 seed = 12345
 takes = 3
+# optional: a pace v4 performs on every paragraph in this voice
+# pace = "speaking a little faster"
 ```
 
 ## Accounts and secrets
 
-- **Fish Audio** (fish.audio): create an API key under the API keys page of your account and put it in `~/.claude/.env` as `FISH_API_KEY`. Narration calls Fish's text-to-speech with word timestamps; without the key the first narration stops with `missing FISH_API_KEY in the env file`. Give the DA's profile a Fish voice by putting its model id in `fish_reference_id` (§ `LIFEOS_CONFIG.toml`).
-- **Voice clone** (only for `--narrator clone`): make a voice clone of the author on Fish Audio and put its voice model id in `~/.claude/.env` as `FISH_PRINCIPAL_VOICE_ID`. Also set `ELEVENLABS_PRINCIPAL_VOICE_ID` there to an id of your own that names the clone and nothing else: narration recognizes a clone read by this id and routes it to `FISH_PRINCIPAL_VOICE_ID`. It must not be `main`, `presenter` or `principal`, because narration reads those as role names before it checks for the clone (`main` or `presenter` would read the author's words in the DA's voice), and it must not be the `voice_id` of any `[da.voices.*]` profile, because that profile's reads would then go to the clone. Clone runs stop with `missing ELEVENLABS_PRINCIPAL_VOICE_ID in the env file` when it is missing.
+- **ElevenLabs** (elevenlabs.io): create an API key under the API keys page of your account (a key limited to text-to-speech is enough) and put it in `~/.claude/.env` as `ELEVENLABS_API_KEY`. Narration calls ElevenLabs' text-to-speech with word timestamps; without the key the first narration stops with `missing ELEVENLABS_API_KEY in the env file`. Give the DA's profile its ElevenLabs voice by putting the voice id in `voice_id` (§ `LIFEOS_CONFIG.toml`).
+- **Voice clone** (only for `--narrator clone`): make a voice clone of the author in ElevenLabs and put its voice id in `~/.claude/.env` as `ELEVENLABS_PRINCIPAL_VOICE_ID`. Narration recognizes a clone read by this id. It must not be `main` or `principal`, because narration reads those as role names before it checks for the clone, and it must not be the `voice_id` of `[da.voices.main]`, because the DA's reads would then go to the clone. Clone runs stop with `missing ELEVENLABS_PRINCIPAL_VOICE_ID in the env file` when it is missing.
 - **Font licenses**: buy or obtain the font files you list under `fonts`. They are embedded into renders straight from the paths you give and are never copied into a repo.
 - **Interceptor**: an isolated Chrome profile set up through the public Interceptor skill; captures run there, never in your everyday browser profile, so no signed-in account or open tab shows in a frame. Put its context id in `~/.claude/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Interceptor/preferences.env` as `INTERCEPTOR_TEST_CONTEXT_ID="<id>"` (with or without a leading `export`, the form the Interceptor guide writes). `Capture.ts` stops with `Interceptor preferences.env missing` and the file's path when the file is absent.
 - **Model access for the meaning review**: the meaning map and its review (`LIFEOS/TOOLS/VideoMeaning/VideoMeaning.ts`, whose output `Tools/Meaning.ts` reads) ask models through `LIFEOS/TOOLS/Inference.ts`, which runs Anthropic through the `claude` CLI signed in to your Claude subscription and OpenAI through the `codex` CLI signed in to your ChatGPT subscription; no API key is needed. Check both with `claude --version` and `codex login status`.

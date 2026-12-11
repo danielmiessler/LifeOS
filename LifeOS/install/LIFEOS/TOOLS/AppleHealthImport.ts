@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // ported from public PR #1754, @elhoim
 /**
- * @version 1.1.3
+ * @version 1.0.1.7
  * Apple Health import — turns the Health app's "Export All Health Data" backup
  * into a markdown summary the Pulse HEALTH tab reads.
  *
@@ -31,11 +31,12 @@
  *   --dry-run    Print the markdown instead of writing it
  */
 import { spawn } from "node:child_process";
-import { closeSync, constants as FS, existsSync, lstatSync, mkdirSync, openSync, writeFileSync, writeSync, readFileSync, realpathSync } from "node:fs";
+import { constants as FS, existsSync, lstatSync, mkdirSync, writeFileSync, readFileSync, realpathSync } from "node:fs";
 import { createReadStream } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { invariant } from "./Invariant.ts";
+import { atomicWrite } from "./lib/Boundary";
 
 const HOME = process.env.HOME ?? "~";
 // USER/HEALTH, not USER/TELOS/HEALTH: `/api/life/health` resolves its directory as
@@ -72,8 +73,7 @@ export function checkWritableOut(out: string, homeDir: string = HOME): { ok: tru
   // resolve() is lexical — a symlinked parent inside $HOME ($HOME/link -> /outside)
   // passes a startsWith(home) check while the write lands outside the tree. Canonicalize
   // the nearest EXISTING ancestor of the (possibly not-yet-created) output path and check
-  // THAT against the real home (Forge cross-vendor audit 2026-08-10; same class as the
-  // PurgeArchives symlink bypass).
+  // THAT against the real home.
   // existsSync follows links and reports a DANGLING symlink as absent, which sent the walk to
   // the link's parent inside $HOME while a write follows the link to its target outside it.
   // lstatSync sees the link itself, so a link that does not resolve is refused outright.
@@ -111,6 +111,14 @@ function assertWritableOut(out: string): string {
     process.exit(1);
   }
   return r.abs;
+}
+
+function summaryDestination(out: string, createParent: boolean): string {
+  const parent = dirname(out);
+  if (createParent) mkdirSync(parent, { recursive: true, mode: 0o700 });
+  if (!existsSync(parent)) return out;
+  const realDir = assertWritableOut(realpathSync(parent));
+  return fileDestination(realDir, basename(out)).path;
 }
 
 // ── What we pull out of the export ──
@@ -157,9 +165,9 @@ const SPEC_BY_KEY = new Map(METRICS.map((m) => [m.key, m]));
 /**
  * Reconcile the export's own `unit` attribute with the unit we report in.
  *
- * The export is written in the phone's locale: a US export emits `mi` and `lb`
- * where this one emits `km` and `kg`. Trusting the label in METRICS and ignoring
- * the record would silently print miles under a "km" heading. Some units are
+ * Apple Health exports can use `mi` and `lb` or `km` and `kg`, depending on the
+ * source's unit settings. Use the record's unit to convert before displaying
+ * the METRICS unit. Some units are
  * only spelled differently for the same quantity (`count/min` is bpm); those
  * alias, they do not convert.
  */
@@ -218,8 +226,8 @@ interface DayBucket {
  *
  * Bucketing by SOURCE is not an optimisation, it is a correctness requirement.
  * Health stores every device's view of the same day side by side: this export
- * carries StepCount from six sources (two phones, a ring, and three app-level
- * writers) and BasalEnergyBurned from four. Summing the lot double- or
+ * can carry StepCount from several sources (phones, a ring, and app-level
+ * writers) and BasalEnergyBurned from several more. Summing the lot double- or
  * triple-counts. Apple's own Health app resolves this with a per-source
  * priority list; `collapse()` below picks a winner per day instead, which needs
  * no configuration.
@@ -285,9 +293,9 @@ function collapse(bySource: Map<string, DayBucket>, agg: Agg): { value: number; 
 
 // ── Streaming parse ──
 //
-// Records look like:
-//   <Record type="HKQuantityTypeIdentifierStepCount" ... startDate="2026-01-02 08:14:00 +0100"
-//           endDate="..." value="431"/>
+// Invented example:
+//   <Record type="HKQuantityTypeIdentifierStepCount" startDate="2031-01-02 08:00:00 +0100"
+//           endDate="2031-01-02 08:15:00 +0100" value="500"/>
 // Attribute order is stable in practice but not guaranteed, so each is matched
 // by name rather than by position.
 const RECORD_RE = /<Record\s([^>]*?)\/?>/g;
@@ -313,7 +321,7 @@ const SLEEP_KEY = (stage: string) => `Sleep.${stage}`;
 const ASLEEP_STAGES = ["core", "deep", "rem", "unspecified"];
 
 function exportDateMs(s: string): number {
-  // "2026-01-02 08:14:00 +0100" → epoch ms; NaN when unparseable.
+  // "2031-01-02 08:00:00 +0100" → epoch ms; NaN when unparseable.
   return Date.parse(s.trim().replace(" ", "T").replace(/ ([+-]\d{2})(\d{2})$/, "$1:$2"));
 }
 
@@ -592,22 +600,29 @@ export function buildDayFiles(daily: Daily): Map<string, DayMetrics> {
  */
 export function dayFileDestination(realDir: string, date: string): { path: string; exists: boolean } {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error(`REFUSED: day key "${date.slice(0, 40)}" is not a YYYY-MM-DD date; nothing written for it.`);
-  const path = join(realDir, `${date}.json`);
-  if (realpathSync(dirname(path)) !== realDir) throw new Error(`REFUSED: "${path}" does not sit directly in the day directory.`);
+  return fileDestination(realDir, `${date}.json`);
+}
+
+function fileDestination(realDir: string, name: string): { path: string; exists: boolean } {
+  const path = join(realDir, name);
+  if (realpathSync(dirname(path)) !== realDir) throw new Error(`REFUSED: "${path}" does not sit directly in the output directory.`);
   let st: ReturnType<typeof lstatSync> | null = null;
   try { st = lstatSync(path); } catch (e) { if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e; }
   if (st === null) return { path, exists: false };
-  if (st.isSymbolicLink()) throw new Error(`REFUSED: "${path}" is a symlink; a day file is never read or written through a link.`);
+  if (st.isSymbolicLink()) throw new Error(`REFUSED: "${path}" is a symlink; health output is never read or written through a link.`);
   if (!st.isFile()) throw new Error(`REFUSED: "${path}" is not a regular file.`);
-  if (st.nlink > 1) throw new Error(`REFUSED: "${path}" has ${st.nlink} hard links; writing it would change a file outside the day directory.`);
+  if (st.nlink !== 1) throw new Error(`REFUSED: "${path}" has ${st.nlink} hard links; health output requires a single-link file.`);
   return { path, exists: true };
 }
 
-/** Write one day file without following a link: O_NOFOLLOW always, O_EXCL when it is new. */
+/** Replace existing days atomically. Exclusive creation preserves a concurrent first write. */
 function writeDayFileSafely(path: string, existed: boolean, content: string): void {
-  const flags = FS.O_WRONLY | FS.O_NOFOLLOW | (existed ? FS.O_TRUNC : FS.O_CREAT | FS.O_EXCL);
-  const fd = openSync(path, flags, 0o644);
-  try { writeSync(fd, content); } finally { closeSync(fd); }
+  if (existed) {
+    fileDestination(dirname(path), basename(path));
+    atomicWrite(path, content);
+  } else {
+    writeFileSync(path, content, { mode: 0o600, flag: FS.O_WRONLY | FS.O_NOFOLLOW | FS.O_CREAT | FS.O_EXCL });
+  }
 }
 
 export function writeDayFiles(
@@ -616,7 +631,7 @@ export function writeDayFiles(
   opts: { overwrite: boolean; exportDate: string | null; dryRun: boolean },
 ): { created: number; filled: number; untouched: number } {
   let created = 0, filled = 0, untouched = 0;
-  if (!opts.dryRun) mkdirSync(dir, { recursive: true });
+  if (!opts.dryRun) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const fetchedAt = new Date().toISOString();
   // Canonicalise the directory once; every destination is checked against this, never against the lexical path.
   const realDir = existsSync(dir) ? realpathSync(dir) : null;
@@ -777,6 +792,7 @@ async function main(): Promise<void> {
   // Guard before the parse, not just before the write: a multi-gigabyte export can take
   // minutes, and refusing only at the end wastes all of it to say no.
   const out = assertWritableOut(arg("--out", DEFAULT_OUT)!);
+  summaryDestination(out, false);
   const dryRun = process.argv.includes("--dry-run");
   // --days-out [DIR]: also write one DayFile per day for the whole export (this
   // is how years of history reach the trend board). DIR defaults to the live
@@ -805,8 +821,7 @@ async function main(): Promise<void> {
   if (dryRun) {
     console.log(markdown);
   } else {
-    mkdirSync(dirname(out), { recursive: true });
-    writeFileSync(out, markdown, "utf-8");
+    atomicWrite(summaryDestination(assertWritableOut(out), true), markdown);
   }
 
   let dayLine = "";

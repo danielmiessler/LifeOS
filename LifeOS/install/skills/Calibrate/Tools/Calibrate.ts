@@ -18,9 +18,9 @@
  *   bun Calibrate.ts taste    --target <t> --write <draft.json>
  *   bun Calibrate.ts rescore  --target <t> [--session <id>] [--repeats 1] [--concurrency 4] [--dry-run]
  */
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { createHash, randomBytes } from 'node:crypto';
-import { basename, dirname, extname, join, resolve } from 'node:path';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { parseArgs } from 'node:util';
@@ -29,8 +29,9 @@ import { MIN_PER_RUNG, calibrationFloors, cohenKappa } from '../../../LIFEOS/TOO
 import { calibrateRoot, targetDir, tastePath, parseTaste, loadTaste, assertTargetName, type Taste } from '../../../LIFEOS/TOOLS/lib/CalibrateTaste.ts';
 import { parse as parseYaml } from 'yaml';
 import { renderPage } from './ReviewPage.ts';
-import { resolveSuite, USER_SUITES, SKILL_SUITES } from '../../Assay/Tools/EvalRunner.ts';
+import { resolveSuite, resolveSuiteJudgeLevel, USER_SUITES, SKILL_SUITES, type EvalSuiteV2 } from '../../Assay/Tools/EvalRunner.ts';
 import { judgeAssertion } from '../../Assay/Tools/Judge.ts';
+import type { InferenceLevel } from '../../../LIFEOS/TOOLS/Inference.ts';
 import { checkThisOne, judgeOrNull, judgedValue, recordPair } from '../../../LIFEOS/ASSAY/HaikuSwap.ts';
 import type { Questions } from '../../../LIFEOS/ASSAY/Engine.ts';
 import { isJudgedAssert, type Assertion } from '../../Assay/Tools/Assertions.ts';
@@ -39,10 +40,10 @@ import { withTasteValue } from '../../../LIFEOS/TOOLS/lib/CalibrateTaste.ts';
 // ── types ────────────────────────────────────────────────────────────────────
 export type Verdict = 'like' | 'dislike';
 export interface JudgeSnapshot { median: number | null; verdict: 'pass' | 'fail' | 'unavailable'; perVendor: Record<string, number | null>; rung: number | null; source: string }
-export type ItemKind = 'image' | 'text';
+export type ItemKind = 'image' | 'text' | 'video';
 export interface PoolItem { path: string; group: string; source: 'evalround' | 'files' | 'evals' | 'frontmatter'; kind?: ItemKind; context?: string; caseId?: string; date?: string; judge: JudgeSnapshot | null; sha256?: string }
 /** frontmatter: published documents (e.g. blog posts) whose frontmatter names an image; the newest real outputs. */
-export interface PoolSpec { kind: 'evalround' | 'files' | 'evals' | 'frontmatter'; glob?: string; suite?: string; group?: string; groupPattern?: string; imageField?: string; dateField?: string; titleField?: string; where?: Record<string, string>; urlPrefix?: string; localRoot?: string; exclude?: string[] }
+export interface PoolSpec { kind: 'evalround' | 'files' | 'evals' | 'frontmatter'; glob?: string; suite?: string; group?: string; groupPattern?: string; imageField?: string; dateField?: string; titleField?: string; where?: Record<string, string>; urlPrefix?: string; localRoot?: string; exclude?: string[]; brief?: string }
 /** judge: 'critique' re-runs ArtDirection on images; 'evals' re-runs the suite's judged asserts on text. */
 export interface Target { name: string; title: string; question: string; skill?: string; workflow?: string; pools: PoolSpec[]; brief?: string; judge?: 'critique' | 'evals'; suite?: string; bar?: number; virtual?: boolean; selection?: 'newest' | 'spread'; likeAt?: number; count?: number }
 export interface SessionItem { i: number; path: string; sha256: string; group: string; judge: JudgeSnapshot | null; kind?: ItemKind; context?: string; caseId?: string; date?: string }
@@ -52,9 +53,20 @@ export interface RescoreRecord { sha256: string; artifact: string; median: numbe
 
 const IMAGE_TYPES: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
 const TEXT_TYPES: Record<string, string> = { '.txt': 'text/plain; charset=utf-8', '.md': 'text/plain; charset=utf-8' };
-const kindOf = (path: string): ItemKind => TEXT_TYPES[extname(path).toLowerCase()] ? 'text' : 'image';
+/** Films: the page plays them and rescore sends them to the critique's --video path. */
+const VIDEO_TYPES: Record<string, string> = { '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm' };
+const kindOf = (path: string): ItemKind => TEXT_TYPES[extname(path).toLowerCase()] ? 'text' : VIDEO_TYPES[extname(path).toLowerCase()] ? 'video' : 'image';
 export const evalsResultsDir = () => process.env.LIFEOS_EVALS_RESULTS_DIR ?? resolve(import.meta.dir, '../../../LIFEOS/MEMORY/STATE/Evals-Results');
 const expandHome = (p: string) => p === '~' || p.startsWith('~/') ? join(homedir(), p.slice(1)) : p;
+function containedFile(root: string, candidate: string): string | undefined {
+  try {
+    const file = realpathSync(candidate);
+    const fromRoot = relative(realpathSync(root), file);
+    if (fromRoot && fromRoot !== '..' && !fromRoot.startsWith('..' + sep) && !isAbsolute(fromRoot)) return file;
+  } catch {
+    // A missing or unresolvable file cannot be admitted.
+  }
+}
 const readJsonl = <T>(path: string): T[] => existsSync(path) ? readFileSync(path, 'utf8').split('\n').filter(l => l.trim()).map(l => JSON.parse(l) as T) : [];
 const sha256File = (path: string) => createHash('sha256').update(readFileSync(path)).digest('hex');
 export const hashText = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16);
@@ -66,7 +78,7 @@ export const paths = (target: string) => {
 };
 
 // ── suites as targets ──────────────────────────────────────────────────────────
-export interface SuiteInfo { name: string; path: string; description: string; cases: { id: string; prompt: string; assert: Assertion[] }[]; passThreshold: number | null; calibration?: string }
+export interface SuiteInfo extends Pick<EvalSuiteV2, 'judge_model' | 'judge_level'> { name: string; path: string; description: string; cases: { id: string; prompt: string; assert: Assertion[] }[]; passThreshold: number | null; calibration?: string }
 export function readSuite(name: string): SuiteInfo | null {
   const path = resolveSuite(name);
   if (!path) return null;
@@ -74,7 +86,7 @@ export function readSuite(name: string): SuiteInfo | null {
   const y = (parseYaml(raw) ?? {}) as Record<string, any>;
   if (!Array.isArray(y.cases)) return null;
   const header = raw.split('\n').filter(l => l.startsWith('#')).map(l => l.replace(/^#+\s?/, '')).slice(0, 2).join(' ').trim();
-  return { name: String(y.name ?? name), path, description: String(y.description ?? header ?? ''), cases: y.cases.map((c: any) => ({ id: String(c.id), prompt: String(c.prompt ?? ''), assert: Array.isArray(c.assert) ? c.assert : [] })), passThreshold: typeof y.pass_threshold === 'number' ? y.pass_threshold : null, calibration: y.calibration };
+  return { name: String(y.name ?? name), path, description: String(y.description ?? header ?? ''), cases: y.cases.map((c: any) => ({ id: String(c.id), prompt: String(c.prompt ?? ''), assert: Array.isArray(c.assert) ? c.assert : [] })), passThreshold: typeof y.pass_threshold === 'number' ? y.pass_threshold : null, calibration: y.calibration, judge_model: y.judge_model, judge_level: y.judge_level };
 }
 export function listSuites(): string[] {
   const names = new Set<string>();
@@ -191,7 +203,7 @@ export function readPool(t: Target): PoolItem[] {
       if (spec.kind === 'files') {
         const m = spec.groupPattern ? new RegExp(spec.groupPattern).exec(basename(file)) : null;
         const ext = extname(file).toLowerCase();
-        if (IMAGE_TYPES[ext] || TEXT_TYPES[ext]) out.push({ path: file, group: spec.group ?? (m?.[1] ? `${dirname(file)}/${m[1]}` : file), source: 'files', kind: kindOf(file), judge: null });
+        if (IMAGE_TYPES[ext] || TEXT_TYPES[ext] || VIDEO_TYPES[ext]) out.push({ path: file, group: spec.group ?? (m?.[1] ? `${dirname(file)}/${m[1]}` : file), source: 'files', kind: kindOf(file), judge: null });
         continue;
       }
       let record: Record<string, any>;
@@ -220,8 +232,9 @@ export function readFrontmatterPool(spec: PoolSpec): PoolItem[] {
     if (!ref || !date) continue;
     const name = spec.urlPrefix && ref.startsWith(spec.urlPrefix) ? ref.slice(spec.urlPrefix.length) : basename(ref);
     if ((spec.exclude ?? []).includes(name)) continue;
-    const path = join(root, name);
-    if (!existsSync(path) || !IMAGE_TYPES[extname(path).toLowerCase()]) continue;
+    if (!IMAGE_TYPES[extname(name).toLowerCase()]) continue;
+    const path = containedFile(root, join(root, name));
+    if (!path || !IMAGE_TYPES[extname(path).toLowerCase()]) continue;
     out.push({ path, group: file, source: 'frontmatter', kind: 'image', context: fmValue(fm, spec.titleField ?? 'title'), date, judge: null });
   }
   return out.sort((a, b) => String(b.date).localeCompare(String(a.date)));
@@ -360,21 +373,44 @@ export function newSessionId(now = new Date()): string {
 }
 
 // ── server ───────────────────────────────────────────────────────────────────
+/** The only names the loopback review server answers to. A page on another site that rebinds its own DNS name to
+ *  127.0.0.1 still sends that name as Host, so checking Host closes DNS rebinding before any route runs. */
+const LOOPBACK_HOSTNAMES: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '[::1]']);
+export function isLoopbackHost(host: string | null): boolean {
+  if (!host) return false;
+  const m = /^(\[[0-9a-f:.]+\]|[^:[\]]+)(?::\d{1,5})?$/i.exec(host.trim());
+  return !!m && LOOPBACK_HOSTNAMES.has(m[1].toLowerCase());
+}
+/** Constant-time token check; a missing or different-length value never matches. */
+export function tokenMatches(given: string | null, token: string): boolean {
+  if (given === null) return false;
+  const a = Buffer.from(given), b = Buffer.from(token);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+/** The page URL the session prints and opens: the token rides in the query, so the page itself is never served without it. */
+export const sessionUrl = (port: number, token: string): string => `http://127.0.0.1:${port}/?t=${encodeURIComponent(token)}`;
+
 export function makeHandler(session: Session, t: Target, token: string, onSubmit: (labels: Label[]) => void) {
+  invariant(token.length > 0, 'A review session needs a non-empty token');
   const html = renderPage({ sessionId: session.id, title: t.title, question: t.question, count: session.count, token, items: session.items.map(x => ({ kind: x.kind ?? kindOf(x.path), context: x.context })) });
   invariant(!html.includes('"median"'), 'Judge scores never reach the review page');
   return async (req: Request): Promise<Response> => {
+    if (!isLoopbackHost(req.headers.get('host'))) return new Response('misdirected request', { status: 421 });
     const url = new URL(req.url);
-    if (req.method === 'GET' && url.pathname === '/') return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
+    if (req.method === 'GET' && url.pathname === '/') {
+      // The page carries the token its scripts send back, so it is served only to a request that already holds it.
+      if (!tokenMatches(url.searchParams.get('t'), token)) return new Response('not found', { status: 404 });
+      return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' } });
+    }
     const img = /^\/item\/(\d{1,4})$/.exec(url.pathname);
     if (req.method === 'GET' && img) {
       const i = Number(img[1]);
-      if (url.searchParams.get('t') !== token || i >= session.items.length) return new Response('not found', { status: 404 });
+      if (!tokenMatches(url.searchParams.get('t'), token) || i >= session.items.length) return new Response('not found', { status: 404 });
       const item = session.items[i];
-      return new Response(Bun.file(item.path), { headers: { 'content-type': IMAGE_TYPES[extname(item.path).toLowerCase()] ?? TEXT_TYPES[extname(item.path).toLowerCase()] ?? 'application/octet-stream', 'cache-control': 'no-store' } });
+      return new Response(Bun.file(item.path), { headers: { 'content-type': IMAGE_TYPES[extname(item.path).toLowerCase()] ?? TEXT_TYPES[extname(item.path).toLowerCase()] ?? VIDEO_TYPES[extname(item.path).toLowerCase()] ?? 'application/octet-stream', 'cache-control': 'no-store' } });
     }
     if (req.method === 'POST' && url.pathname === '/submit') {
-      if (req.headers.get('x-calibrate-token') !== token) return Response.json({ error: 'bad token' }, { status: 403 });
+      if (!tokenMatches(req.headers.get('x-calibrate-token'), token)) return Response.json({ error: 'bad token' }, { status: 403 });
       if (session.status !== 'open') return Response.json({ error: `session is ${session.status}` }, { status: 409 });
       try {
         const labels = applySubmit(session, await req.json() as SubmitBody, new Date(), t.likeAt ?? DEFAULT_LIKE_AT);
@@ -419,7 +455,8 @@ async function runSession(target: string, opts: { count: number; open: boolean; 
     console.log(JSON.stringify({ event: 'submitted', session: id, saved: labels.length, meanScore: labels.reduce((a, l) => a + (l.score ?? 0), 0) / labels.length, likes, dislikes: labels.length - likes, withNotes: labels.filter(l => l.note).length, overall: session.overall ?? null }));
     setTimeout(() => finish(0), 250);
   }) });
-  const url = `http://127.0.0.1:${server.port}/`;
+  invariant(typeof server.port === 'number', 'The review server is listening on a port');
+  const url = sessionUrl(server.port, token);
   console.log(JSON.stringify({ event: 'ready', session: id, url, count: session.count, requested: opts.count, pool: pool.length, labeled: labeled.size }));
   if (opts.open) {
     try {
@@ -596,6 +633,14 @@ export function contextFor(l: Label): string | undefined {
 export function itemBrief(base: Record<string, unknown>, target: string, context?: string): Record<string, unknown> {
   return { ...base, calibration: target, ...(context ? { title: `${String(base.title)} for "${context}"` } : {}) };
 }
+/** The judge brief for one labeled output: the brief of the first pool whose glob holds its source, else the target brief. A target that mixes kinds (essay art beside diagrams) judges each against its own rubric. */
+export function briefFor(t: Target, sourcePath: string): string | undefined {
+  for (const spec of t.pools) {
+    if (!spec.brief || !spec.glob) continue;
+    if (new Bun.Glob(expandHome(spec.glob)).match(sourcePath)) return spec.brief;
+  }
+  return t.brief;
+}
 export function rescorePlan(target: string, sessionId?: string): Label[] {
   const latest = latestLabels(readLabels(target));
   return sessionId ? latest.filter(l => l.session === sessionId) : latest;
@@ -603,7 +648,9 @@ export function rescorePlan(target: string, sessionId?: string): Label[] {
 
 function runCritique(image: string, brief: string, out: string): Promise<{ median: number | null; verdict: RescoreRecord['verdict']; perVendor: Record<string, number | null> }> {
   const critique = resolve(import.meta.dir, '../../ArtDirection/Tools/Critique.ts');
-  return new Promise(res => execFile('bun', [critique, '--image', image, '--brief', brief, '--out', out], { timeout: 240_000, maxBuffer: 16 << 20 }, () => {
+  // A film goes through the critique's video path, which samples frames and takes about a minute per film per vendor pair.
+  const video = !!VIDEO_TYPES[extname(image).toLowerCase()];
+  return new Promise(res => execFile('bun', [critique, video ? '--video' : '--image', image, '--brief', brief, '--out', out], { timeout: video ? 600_000 : 240_000, maxBuffer: 16 << 20 }, () => {
     try {
       const r = JSON.parse(readFileSync(join(out, 'Critique.json'), 'utf8'));
       res({ median: typeof r.median === 'number' ? r.median : null, verdict: r.verdict === 'pass' || r.verdict === 'fail' ? r.verdict : 'unavailable', perVendor: r.perVendorMedian ?? {} });
@@ -612,7 +659,7 @@ function runCritique(image: string, brief: string, out: string): Promise<{ media
 }
 
 /** Re-judges one stored text output with the suite's judged asserts, the taste appended to each. */
-export async function judgeText(output: string, asserts: Assertion[], taste: Taste | null, judge: typeof judgeAssertion = judgeAssertion) {
+export async function judgeText(output: string, asserts: Assertion[], taste: Taste | null, judge: typeof judgeAssertion = judgeAssertion, level?: InferenceLevel) {
   const judged = asserts.filter(a => isJudgedAssert(a.type) && typeof a.value === 'string');
   if (!judged.length) return { median: null, verdict: 'unavailable' as const, perVendor: {} };
   // Assay's judgment layer decides first: once the registry lets "meets" act, its yes/no is the verdict and Haiku is skipped.
@@ -621,7 +668,8 @@ export async function judgeText(output: string, asserts: Assertion[], taste: Tas
   const j = await judgeOrNull("calibrate-taste", state, TASTE_QUESTIONS);
   const judgedMeets = judgedValue(j, "meets");
   if (j?.meets?.verdict.act && judgedMeets && j.meets.answer.type === "noul" && !checkThisOne("calibrate-taste", state)) return { median: 10 * j.meets.answer.noul, verdict: judgedMeets === "yes" ? "pass" as const : "fail" as const, perVendor: {} };
-  const results = await Promise.all(judged.map(a => judge(output, { ...a, value: withTasteValue(a.value as string, taste) }, { level: 'low' }).catch(() => null)));
+  const options = level === undefined ? undefined : { level };
+  const results = await Promise.all(judged.map(a => judge(output, { ...a, value: withTasteValue(a.value as string, taste) }, options).catch(() => null)));
   const ok = results.filter((r): r is NonNullable<typeof r> => !!r && !r.unavailable && typeof r.score === 'number');
   if (ok.length < judged.length) return { median: null, verdict: 'unavailable' as const, perVendor: {} };
   const verdict = ok.every(r => r.passed) ? 'pass' as const : 'fail' as const;
@@ -632,19 +680,21 @@ export async function judgeText(output: string, asserts: Assertion[], taste: Tas
 /** The taste question on Assay's judgment layer: does the output meet every criterion and the taste profile? */
 export const TASTE_QUESTIONS: Questions = { meets: { type: "noul", instructions: "Does the output meet every listed criterion and the taste profile given with them? Judge the output only." } };
 
-async function rescore(target: string, opts: { session?: string; repeats: number; concurrency: number; dryRun: boolean }) {
+export async function rescore(target: string, opts: { session?: string; repeats: number; concurrency: number; dryRun: boolean }) {
   const t = loadTarget(target), p = paths(target);
   if (t.judge === 'evals') {
-    const suite = readSuite(t.suite ?? target);
-    if (!suite) throw new Error(`Suite ${t.suite ?? target} not found`);
+    const suiteName = t.suite ?? target;
+    const suite = readSuite(suiteName);
+    if (!suite) throw new Error(`Suite ${suiteName} not found`);
     const cases = new Map(suite.cases.map(c => [c.id, c.assert]));
     const taste = loadTaste(target);
     const plan = rescorePlan(target, opts.session).filter(l => l.case_id && cases.has(l.case_id));
     console.log(JSON.stringify({ event: 'plan', target, outputs: plan.length, calls: plan.reduce((n, l) => n + cases.get(l.case_id!)!.filter(a => isJudgedAssert(a.type)).length, 0), taste: taste ? taste.labels_hash : null }));
-    if (opts.dryRun) return;
+    if (opts.dryRun || plan.length === 0) return;
+    const { level } = resolveSuiteJudgeLevel(suiteName.includes('/') ? suite.name : suiteName, suite);
     let done = 0;
     await Promise.all(plan.map(async l => {
-      const r = await judgeText(readFileSync(l.artifact, 'utf8'), cases.get(l.case_id!)!, taste);
+      const r = await judgeText(readFileSync(l.artifact, 'utf8'), cases.get(l.case_id!)!, taste, undefined, level);
       const rec: RescoreRecord = { sha256: l.sha256, artifact: l.artifact, ...r, taste_labels_hash: taste?.labels_hash ?? null, repeats: 1, ts: new Date().toISOString() };
       invariant(rec.sha256.length === 64, 'Rescore record carries the output hash');
       appendFileSync(p.rescore, JSON.stringify(rec) + '\n');
@@ -652,14 +702,24 @@ async function rescore(target: string, opts: { session?: string; repeats: number
     }));
     return;
   }
-  if (!t.brief) {
+  if (!t.brief && !t.pools.some(s => s.brief)) {
     // Labels-only target: no image brief and no evals judge, so there is nothing to rescore with. Say so and stop;
     // the report still measures the labels against whatever judge snapshot the pool carried.
     console.error(`Target ${target} has no judge to rescore with: ${p.config} names no "brief" (image critique) and no "judge": "evals". Rescore skipped.`);
     console.log(JSON.stringify({ event: 'skipped', target, reason: 'labels-only target: no "brief" and no "judge": "evals" in target.json' }));
     return;
   }
-  const base = JSON.parse(readFileSync(resolve(p.dir, t.brief), 'utf8'));
+  const briefs = new Map<string, Record<string, unknown>>();
+  const baseFor = (l: Label) => {
+    const b = briefFor(t, l.source_path);
+    if (!b) return null;
+    if (!briefs.has(b)) {
+      const file = containedFile(p.dir, resolve(p.dir, b));
+      if (!file) throw new Error(`Rescore brief must resolve inside ${p.dir}: ${b}`);
+      briefs.set(b, JSON.parse(readFileSync(file, 'utf8')));
+    }
+    return briefs.get(b)!;
+  };
   const taste = loadTaste(target);
   const plan = rescorePlan(target, opts.session);
   console.log(JSON.stringify({ event: 'plan', target, images: plan.length, repeats: opts.repeats, calls: plan.length * opts.repeats * 2, taste: taste ? taste.labels_hash : null }));
@@ -671,6 +731,8 @@ async function rescore(target: string, opts: { session?: string; repeats: number
     while (next < plan.length) {
       const l = plan[next++];
       if (!existsSync(l.artifact)) { console.error(`missing ${l.artifact}`); continue; }
+      const base = baseFor(l);
+      if (!base) { console.error(`no brief covers ${l.source_path}`); continue; }
       const runs: Awaited<ReturnType<typeof runCritique>>[] = [];
       const dir = join(p.rescoreDir, l.sha256.slice(0, 16)), briefPath = join(dir, 'Brief.json');
       mkdirSync(dir, { recursive: true });

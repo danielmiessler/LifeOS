@@ -9,13 +9,13 @@
  * actually stops). The P4 approve endpoint will be the second write path.
  *
  * Routes (all under /api/content):
- *   GET    /api/content         → { columns[], items[], counts, generatedAt }
+ *   GET    /api/content         → { columns[], items[], counts, generatedAt }; before the pipeline has ever
+ *                                 written its ledger: { configured: false, reason, ... } with an empty board
  *   GET    /api/content/stream  → text/event-stream, one `data:` board frame per change
  *   GET    /api/content/status  → module health
  *   DELETE /api/content/:id     → kill an item: dead card, dead tasks, no resurrection
- *   POST   /api/content/:id/run → request the item's TYPE-named run (regular | sponsored | podcast,
- *                                 all staged): writes requested_run to the ledger; {{DA_NAME}} in-session
- *                                 or the stage-runner (P3) picks it up. Publishing stays gated.
+ *   POST   /api/content/:id/run → request the item's type-named run: writes requested_run to the
+ *                                 ledger; the stage-runner or a session picks it up. Publishing stays gated.
  *   POST   /api/content/:id/type → {type}: re-derive legs/steps/run from the type profile;
  *                                 inbox/prep only (409 once produce starts).
  */
@@ -54,8 +54,16 @@ export function health(): { status: string; details?: Record<string, unknown> } 
   };
 }
 
-/** Fold the ledger into the board-shaped payload the dashboard renders. */
+const CONTENT_UNSET = "No content pipeline is set up here yet. Once it runs, the recordings you drop in appear here, moving from drop to published.";
+
+/** Fold the ledger into the board-shaped payload the dashboard renders. A ledger that was never
+ *  written means the pipeline was never set up: the board is empty and says so. */
 function buildBoard(): Record<string, unknown> {
+  if (!existsSync(eventsPath())) {
+    const empty: Record<string, number> = {};
+    for (const s of STAGES) empty[s] = 0;
+    return { configured: false, reason: CONTENT_UNSET, columns: STAGES, legs: [], types: {}, items: [], counts: empty, generatedAt: new Date().toISOString() };
+  }
   const items = Object.values(readState().items).sort((a, b) =>
     String(b.created ?? "").localeCompare(String(a.created ?? "")),
   );
@@ -176,7 +184,7 @@ function deleteItem(id: string): Response {
   //    in-flight stage (transcription, audit, whatever) actually dies now.
   let kicked = false;
   const leaseLive = item.lease_expires && Date.parse(String(item.lease_expires)) > Date.now();
-  if (leaseLive || item.stage_status === "running") {
+  if ((leaseLive || item.stage_status === "running") && process.platform === "darwin") {
     const uid = Bun.spawnSync(["id", "-u"], { stdout: "pipe" }).stdout.toString().trim();
     const r = Bun.spawnSync(["launchctl", "kickstart", "-k", `gui/${uid}/com.lifeos.conveyor-runner`], {
       stdout: "pipe",
@@ -189,7 +197,7 @@ function deleteItem(id: string): Response {
   return Response.json({ ok: true, id, trashed: moved.length, artifactsRemoved: true, runnerKicked: kicked });
 }
 
-/** Request the item's TYPE-named run (regular | sponsored | podcast): one ledger upsert; executors poll the flag. */
+/** Request the item's type-named run: one ledger upsert; executors poll the flag. */
 function requestRun(id: string): Response {
   const item = readState().items[id];
   if (!item) return Response.json({ error: `no item ${id}` }, { status: 404 });

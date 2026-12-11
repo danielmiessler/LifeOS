@@ -6,7 +6,7 @@ evals:
     falsifier: "A returned paper ID, author, submission date, or quoted contribution disagrees with arXiv; an update is called a new submission; or an unavailable overview is presented as retrieved."
 metadata:
   short-description: "Search and retrieve arXiv papers by topic, category, or ID, with AlphaXiv overviews. Use Research for general web research."
-version: 1.1.2
+version: 1.0.1.2
 description: "Search and retrieve arXiv academic papers by topic, category, or paper ID — with AlphaXiv-enriched AI-generated overviews. Uses arXiv Atom API across cs.AI/cs.LG/cs.CL/cs.CR/cs.MA/cs.SE/cs.IR. Three intents: Latest, Search, Paper. USE WHEN arxiv, papers, latest papers, research papers, recent ML papers, paper lookup, summarize paper, latest LLM papers, AI safety papers, cs.AI latest. NOT FOR general research (Research), URL parsing, or annual reports."
 ---
 

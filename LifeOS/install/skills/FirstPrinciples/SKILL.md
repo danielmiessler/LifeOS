@@ -6,7 +6,7 @@ evals:
     falsifier: "the reviewer finds a claimed hard constraint unsupported or a material assumption omitted from the reconstruction"
 metadata:
   short-description: "Rebuild solutions from fundamental truths by separating hard constraints, soft constraints, and assumptions. Use SystemsThinking for feedback loops."
-version: 1.1.21
+version: 1.0.1.21
 description: "Physics-based reasoning framework (Musk methodology) that deconstructs a problem to irreducible fundamental truths, classifies every element as hard constraint, soft constraint, or assumption, then reconstructs the optimal solution from fundamentals alone. USE WHEN first principles, fundamental truths, challenge assumptions, real constraint, rebuild from scratch, start over, physics first, question everything, reasoning by analogy. NOT FOR structural feedback loops (use SystemsThinking)."
 ---
 

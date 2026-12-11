@@ -19,12 +19,14 @@ import { PRIVATE_SKILL_NAMES } from "../../TOOLS/CodeDataBoundary.ts";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { scaffoldOnly } from "../lib/scaffold";
 
 const MODULE_NAME = "assets";
 const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
 const GEAR_PATH = join(CLAUDE_DIR, "LIFEOS", "USER", "GEAR.md");
-const NETWORK_DIR = join(CLAUDE_DIR, "LIFEOS", "MEMORY", PRIVATE_SKILL_NAMES.network);
-const NETWORK_ASSETS_JSON = join(NETWORK_DIR, "assets.json");
+// The network skill's memory directory; null when no skill fills the network role on this install.
+const NETWORK_DIR = PRIVATE_SKILL_NAMES.network ? join(CLAUDE_DIR, "LIFEOS", "MEMORY", PRIVATE_SKILL_NAMES.network) : null;
+const NETWORK_ASSETS_JSON = NETWORK_DIR ? join(NETWORK_DIR, "assets.json") : null;
 const state = { running: false };
 
 export interface Asset {
@@ -167,8 +169,26 @@ export function gearLastUpdated(md: string): string | null {
   return m ? m[1] : null;
 }
 
+/** A row of the shipped gear template: its name or its detail is only a bracketed placeholder ("(your machine)"). */
+export function isGearPlaceholder(a: Pick<Asset, "name" | "detail">): boolean {
+  const placeholder = (s: string) => /^\(.*\)$/.test(s.trim());
+  return placeholder(a.name) || placeholder(a.detail);
+}
+
+/**
+ * True when GEAR.md is still the shipped template (Pulse ISA F67): its frontmatter says `provenance: template` and every
+ * row it holds is a template placeholder. The rows go through the shared never-set-up rule (lib/scaffold.ts), so a list
+ * the reader emptied, or one holding a single row of their own, is set up.
+ */
+export function gearScaffoldOnly(md: string): boolean {
+  const front = md.startsWith("---") ? md.slice(3, Math.max(3, md.indexOf("\n---", 3))) : "";
+  if (!/^provenance:\s*template\s*$/m.test(front)) return false;
+  return scaffoldOnly(parseGear(md).map((a) => (isGearPlaceholder(a) ? "(sample) " + a.name : a.name)));
+}
+
 /** Newest topology-snapshot-*.md in the network memory directory, or null. */
 function newestSnapshot(): string | null {
+  if (!NETWORK_DIR) return null;
   try {
     const files = readdirSync(NETWORK_DIR)
       .filter((f) => /^topology-snapshot-.*\.md$/.test(f))
@@ -220,6 +240,7 @@ export function parseTopology(md: string): Asset[] {
 
 /** Count of LAN endpoints in the arp scan (rendered as a stat, not cards). */
 function networkEndpointCount(): number {
+  if (!NETWORK_ASSETS_JSON) return 0;
   try {
     const a = JSON.parse(readFileSync(NETWORK_ASSETS_JSON, "utf8"));
     return Object.keys(a.assets || {}).length;
@@ -239,6 +260,9 @@ interface ReadResult {
   assets: Asset[];
   /** Structured GEAR.md render model (sections in file order). */
   gear: { sections: GearSection[]; updated: string | null };
+  /** false when this machine has no inventory file and no network snapshot; `reason` then says so in plain words. */
+  configured?: boolean;
+  reason?: string;
   error?: string;
 }
 
@@ -248,12 +272,14 @@ function read(): ReadResult {
   const assets: Asset[] = [];
   const sources: string[] = [];
   const gear: ReadResult["gear"] = { sections: [], updated: null };
+  let templateOnly = false;
   try {
     if (existsSync(GEAR_PATH)) {
       const md = readFileSync(GEAR_PATH, "utf8");
       assets.push(...parseGear(md));
       gear.sections = parseGearSections(md);
       gear.updated = gearLastUpdated(md);
+      templateOnly = gearScaffoldOnly(md);
       sources.push("USER/GEAR.md");
     }
   } catch (err) {
@@ -272,7 +298,14 @@ function read(): ReadResult {
     console.warn(`[${MODULE_NAME}] failed to read topology snapshot: ${String(err)}`);
   }
   const categories = [...new Set(assets.map((a) => a.category))];
+  // Never set up: no gear list and no network snapshot, or a gear list that is still only the template's example rows.
+  const unconfigured = sources.length === 0
+    ? { configured: false, reason: "No inventory has been started yet. Your gear, by area, draws here once a gear list is added to your USER folder." }
+    : templateOnly && sources.length === 1
+      ? { configured: false, reason: "Your gear list still holds only the template's example rows. Your gear, by area, draws here once you add your own." }
+      : {};
   return {
+    ...unconfigured,
     count: assets.length,
     sources,
     generatedAt,

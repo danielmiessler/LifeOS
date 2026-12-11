@@ -1,0 +1,11 @@
+{
+  "$schema_version": 1,
+  "approvedLabelers": ["<github-login-of-someone-who-may-hand-cards-to-the-DA>"],
+  "maxWorkers": 2,
+  "maxAttempts": 3,
+  "staleAfterMinutes": 20,
+  "maxRunsPerCard": 5,
+  "maxRunsPerDay": 20,
+  "deadManMinutes": 30,
+  "decompositionDepth": 1
+}

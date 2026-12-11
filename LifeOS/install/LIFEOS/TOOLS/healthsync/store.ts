@@ -1,10 +1,10 @@
 import { principalTimezone } from "../lib/Timezone";
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { invariant } from "../Invariant";
+import { atomicWrite, withLock } from "../lib/Boundary";
 import { safeFetch, type SafeFetchOptions } from "../lib/SafeFetch";
-import { dirname, join } from "node:path";
-import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import type {
   Ctx,
   DayFile,
@@ -15,7 +15,6 @@ import type {
 import { getClaudeDir, lifeosPath } from "../Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { parseEnv as parseEnvFromFile } from "../Env"; // public issue #2100, @bowlax: unified parser
 
-const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
 const ENV_PATH = join(getClaudeDir(), ".env");
 const STATE_DIR = lifeosPath("MEMORY", "STATE");
 const DATA_DIR = lifeosPath("USER", "HEALTH", "DATA");
@@ -66,10 +65,8 @@ function isValidTimeZone(tz: string): boolean {
  * override, then principalTimezone() (location fix, config, machine zone).
  * public issue #1762, @jacobo-ortiz
  *
- * The host zone no longer comes before the location: launchd runs the hourly
- * pull with the Mac's system zone, which stays at home while the principal
- * travels, so "today" lagged by the zone gap and the statusline showed
- * yesterday's readiness all morning while the principal was away from home.
+ * The sync can inherit the host timezone while the configured location uses
+ * a different one. Prefer the location so daily readings follow its calendar.
  */
 export function resolveTimeZone(): string {
   const override = process.env.LIFEOS_HEALTH_TZ?.trim();
@@ -183,20 +180,13 @@ export async function readJsonSafe<T>(path: string, fallback: T): Promise<T> {
   }
 }
 
-export async function writeJson(path: string, obj: unknown): Promise<void> {
-  ensureParent(path);
-  // Atomic: write-temp + rename so a crash mid-write never corrupts tokens/state.
-  // The temp file is created 0600 (exclusive, so a pre-planted file or symlink
-  // at the temp path is never followed) and the rename keeps that inode, so
-  // the final file is never readable by anyone else, even for an instant.
+function writeJsonSync(path: string, obj: unknown): void {
   invariant(path.length > 0, "writeJson: empty path");
-  const tmp = `${path}.tmp-${process.pid}`;
-  rmSync(tmp, { force: true });
-  writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, {
-    mode: PRIVATE_FILE_MODE,
-    flag: "wx",
-  });
-  renameSync(tmp, path);
+  atomicWrite(resolve(path), `${JSON.stringify(obj, null, 2)}\n`);
+}
+
+export async function writeJson(path: string, obj: unknown): Promise<void> {
+  writeJsonSync(path, obj);
 }
 
 /** Kept for existing callers; writeJson is now always private. */
@@ -216,8 +206,33 @@ export async function loadTokens(ctx: Ctx): Promise<TokenStore> {
   return readJsonSafe<TokenStore>(ctx.tokensPath, {});
 }
 
-export async function saveTokens(ctx: Ctx, t: TokenStore): Promise<void> {
-  await writeJson0600(ctx.tokensPath, t);
+function updateTokens(ctx: Ctx, update: (current: TokenStore) => boolean): void {
+  ensureParent(ctx.tokensPath);
+  withLock(`${ctx.tokensPath}.lock`, () => {
+    let current: TokenStore = {};
+    try {
+      current = JSON.parse(readFileSync(ctx.tokensPath, "utf8")) ?? {};
+    } catch (error) {
+      if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (update(current)) writeJsonSync(ctx.tokensPath, current);
+  });
+}
+
+/** Merge only the providers included in this update. */
+export async function saveTokens(ctx: Ctx, patch: TokenStore): Promise<void> {
+  updateTokens(ctx, (current) => {
+    Object.assign(current, patch);
+    return true;
+  });
+}
+
+export function invalidateEightSleepToken(ctx: Ctx, rejectedToken: string): void {
+  updateTokens(ctx, (current) => {
+    if (current.eightsleep?.access_token !== rejectedToken) return false;
+    delete current.eightsleep;
+    return true;
+  });
 }
 
 export async function writeDayFile(
@@ -334,7 +349,14 @@ export async function timedFetch(
 ): Promise<Response> {
   const deadline = AbortSignal.timeout(ms);
   const signal = init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
-  const call = safeFetch(url, { ...(init ?? {}), signal }, { ...timedFetchSeam, timeoutMs: ms });
+  // Login/OAuth credentials may be in the body, where redirect header stripping cannot protect them.
+  const headers = new Headers(init?.headers);
+  const authenticated = init?.body != null || headers.has("authorization") || headers.has("cookie") || headers.has("proxy-authorization");
+  const call = safeFetch(
+    url,
+    { ...init, ...(authenticated ? { redirect: "error" } : {}), signal },
+    { ...timedFetchSeam, httpsOnly: authenticated, timeoutMs: ms },
+  );
   if (signal.aborted) { call.catch(() => {}); throw signal.reason; }
   let onAbort = () => {};
   const expired = new Promise<never>((_, reject) => {
@@ -349,4 +371,26 @@ export async function timedFetch(
     call.catch(() => {});
     expired.catch(() => {});
   }
+}
+
+
+/** Test seam for timedReadRetry: the pause between the two tries. */
+export const retrySeam = { pauseMs: 1_000 };
+
+/**
+ * Retry a read once on timeout, connection failure, or 5xx so a transient failure
+ * does not mark the source unavailable until the next sync. Return other responses
+ * as received. Writes use a separate path to avoid sending them twice.
+ */
+export async function timedReadRetry(url: string, init: RequestInit | undefined, attemptMs: number): Promise<Response> {
+  invariant(init?.method === undefined || init.method === "GET", `timedReadRetry: only a GET may be sent twice, got ${init?.method}`);
+  try {
+    const first = await timedFetch(url, init, attemptMs);
+    if (first.status < 500) return first;
+    await first.body?.cancel().catch(() => {});
+  } catch {
+    // a timeout or a refused connection: fall through to the one second try
+  }
+  if (retrySeam.pauseMs > 0) await Bun.sleep(retrySeam.pauseMs);
+  return timedFetch(url, init, attemptMs);
 }

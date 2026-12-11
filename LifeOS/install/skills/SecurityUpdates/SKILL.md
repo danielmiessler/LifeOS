@@ -6,7 +6,7 @@ evals:
   manual:
     reason: "ranking and cross-source story merging depend on current external reporting and editorial judgment"
     falsifier: "a cited item is unavailable or materially misstated, the same story from two sources appears twice, or the ranking ignores a documented higher-impact item"
-version: 1.0.12
+version: 1.0.0.16
 description: "Aggregates and curates security news from six authoritative sources into a ranked, deduplicated digest across Security News, Research, and Ideas, with stateful tracking to avoid re-surfacing seen items. USE WHEN security news, security updates, breaches, sec updates, tldrsec, Krebs, Schneier, weekly security digest, CISO strategy. NOT FOR stack-specific CVE prioritization against your own tech stack (use your own vulnerability-management tooling), or AI industry news (Upgrade NewsDigest)."
 ---
 
@@ -49,8 +49,7 @@ If the file exists, apply it: it can add sources and say which topics to emphasi
 
 ## Gotchas
 
-- Not for stack-specific CVE tracking: use your own vulnerability-management tooling for that (a private overlay skill routes those requests on its own triggers). SecurityUpdates is for industry-wide security news.
-- Research publications vs news: Distinguish between new research papers and news reporting. Cite appropriately.
+- For stack-specific CVE tracking, use your installation's vulnerability-management tooling. SecurityUpdates covers industry-wide news.
 
 ## Examples
 

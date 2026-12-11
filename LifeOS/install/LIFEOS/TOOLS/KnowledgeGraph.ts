@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.9
+ * @version 1.0.3.10
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -23,6 +23,10 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *   stats                        Graph summary: nodes, edges, clusters, hubs
  *   hubs                         Top 10 most-connected notes
  *   find <tag>                   Find all notes with a specific tag
+ *   ties <slug> [--json]         A note's dated, sourced ties (funded, paid, employs…) in date order, both directions
+ *   connect <a> <b> [--hops N]   Shortest chains of typed links between two notes, each step with its date and record
+ *   tie <from> <type> <to> --date D --source S [--until D] [--confidence high|medium|low] [--amount "..."]
+ *                                Record one tie on the <from> note (both notes must exist)
  *
  * Examples:
  *   bun KnowledgeGraph.ts traverse karpathy
@@ -36,9 +40,9 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 import { parseArgs } from "util";
 import * as fs from "fs";
 import * as path from "path";
-import { homedir } from "node:os";
+import { atomicWrite, withLock } from "./lib/Boundary";
 import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
-import { ALL_DIRS } from "./KnowledgeSchema.ts"; // public PR #2149, @Bowlerjim; PR #2143, @joecoxtech
+import { ALL_DIRS, TIE_INVERSE, TIE_RELATIONS, addTie, isTie, parseNote, relatedEntries, type RelatedEntry } from "./KnowledgeSchema.ts"; // public PR #2149, @Bowlerjim; PR #2143, @joecoxtech
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -51,14 +55,12 @@ for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 // Configuration
 // ============================================================================
 
-const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
 const LIFEOS_DIR = getLifeosDir();
 const KNOWLEDGE_DIR = path.join(LIFEOS_DIR, "MEMORY", "KNOWLEDGE");
 // All six note types (kb-v3 CANONICAL_TYPES). Using KnowledgeSchema.ALL_DIRS as the single
 // source prevents drift where Books or Blogs notes would be invisible to the graph (public PR #2149, @Bowlerjim).
 const DOMAINS = ALL_DIRS;
 const SKIP_FILES = new Set(["_index.md", "_schema.md", "_log.md"]);
-const SKIP_DIRS = new Set(["_archive", "_embeddings", "_harvest-queue"]);
 
 // ============================================================================
 // Types
@@ -70,7 +72,6 @@ interface GraphNode {
   title: string;
   type: string;
   tags: string[];
-  path: string;
 }
 
 interface GraphEdge {
@@ -79,10 +80,13 @@ interface GraphEdge {
   weight: number;
   edgeType: "tag" | "wikilink" | "related";
   label?: string;
+  /** Set on a tie edge: when it held and the record it rests on. */
+  tie?: Pick<RelatedEntry, "date" | "until" | "source" | "confidence" | "amount">;
 }
 
 interface KnowledgeGraph {
   nodes: Map<string, GraphNode>;
+  keysBySlug: Map<string, string[]>;
   edges: GraphEdge[];
   adjacency: Map<string, GraphEdge[]>;
 }
@@ -151,93 +155,98 @@ function extractWikilinks(content: string): string[] {
   let match;
   while ((match = regex.exec(body)) !== null) {
     const raw = match[1].trim();
-    // Normalize: strip domain prefix paths like "ideas/" or "people/"
-    const slug = raw.includes("/") ? raw.split("/").pop()! : raw;
-    if (slug && !slug.startsWith("_")) {
-      links.push(slug);
-    }
+    if (raw && !raw.startsWith("_")) links.push(raw);
   }
   return links;
 }
 
-function extractRelated(content: string): Array<{ slug: string; type: string }> {
-  const related: Array<{ slug: string; type: string }> = [];
-  const fmMatch = content.match(/^---\n([\s\S]*?)\n---/);
-  if (!fmMatch) return related;
-
-  const lines = fmMatch[1].split("\n");
-  let inRelated = false;
-  let currentSlug: string | null = null;
-
-  for (const line of lines) {
-    if (line.match(/^related\s*:/)) {
-      inRelated = true;
-      continue;
-    }
-    if (inRelated) {
-      // End of related block: non-indented, non-empty line that isn't a list item
-      if (!line.startsWith("  ") && !line.startsWith("\t") && !line.startsWith("-") && line.trim().length > 0) {
-        inRelated = false;
-        continue;
-      }
-      // New list item
-      if (line.trim().startsWith("- slug:") || line.trim().startsWith("slug:")) {
-        const slugMatch = line.match(/slug:\s*(.+)/);
-        if (slugMatch) {
-          // Push previous entry if exists
-          if (currentSlug) {
-            related.push({ slug: currentSlug, type: "related" });
-          }
-          currentSlug = slugMatch[1].trim().replace(/['"]/g, "");
-        }
-        continue;
-      }
-      // Type line for current slug
-      const typeMatch = line.match(/type:\s*(.+)/);
-      if (typeMatch && currentSlug) {
-        related.push({
-          slug: currentSlug,
-          type: typeMatch[1].trim().replace(/['"]/g, ""),
-        });
-        currentSlug = null;
-        continue;
-      }
-    }
-  }
-  // Push trailing slug without type
-  if (currentSlug) {
-    related.push({ slug: currentSlug, type: "related" });
-  }
-
-  return related;
+/** A note's `related:` entries, through the one parser in KnowledgeSchema (ties keep their date and source). */
+function extractRelated(content: string): RelatedEntry[] {
+  const parsed = parseNote(content);
+  return parsed.hadFrontmatter && !parsed.malformed ? relatedEntries(parsed) : [];
 }
 
 // ============================================================================
 // Graph Construction
 // ============================================================================
 
+function realArchiveRoot(): string | undefined {
+  try { return fs.realpathSync(KNOWLEDGE_DIR); } catch { return undefined; }
+}
+
+function archiveDomain(root: string, domain: string): string | undefined {
+  const directory = path.join(root, domain);
+  try {
+    if (fs.lstatSync(directory).isDirectory() && fs.realpathSync(directory) === directory) return directory;
+  } catch { /* Missing or inaccessible domain. */ }
+  return undefined;
+}
+
+function regularNotePath(directory: string, name: string): string | undefined {
+  const file = path.join(directory, name);
+  try {
+    if (fs.lstatSync(file).isFile() && fs.realpathSync(file) === file) return file;
+  } catch { /* Missing or inaccessible note. */ }
+  return undefined;
+}
+
+function readRegularNote(file: string): { content: string; mode: number } {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || fs.realpathSync(file) !== file) throw new Error("note is outside its archive domain or is not a regular file");
+    const current = fs.lstatSync(file);
+    if (stat.dev !== current.dev || stat.ino !== current.ino) throw new Error("archive note changed while opening");
+    return { content: fs.readFileSync(fd, "utf-8"), mode: stat.mode & 0o777 };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function splitReference(reference: string): { domain: string | undefined; slug: string } | undefined {
+  const slash = reference.indexOf("/");
+  if (slash < 0) return { domain: undefined, slug: reference };
+  const domain = DOMAINS.find(name => name.toLowerCase() === reference.slice(0, slash).toLowerCase());
+  const slug = reference.slice(slash + 1);
+  if (domain && slug && !slug.includes("/")) return { domain, slug };
+  return undefined;
+}
+
+function referenceKeys(graph: KnowledgeGraph, reference: string): string[] {
+  const parsed = splitReference(reference);
+  if (!parsed) return [];
+  if (!parsed.domain) return graph.keysBySlug.get(parsed.slug) ?? [];
+  const key = `${parsed.domain}/${parsed.slug}`;
+  return graph.nodes.has(key) ? [key] : [];
+}
+
+function displaySlug(graph: KnowledgeGraph, key: string): string {
+  const slug = graph.nodes.get(key)!.slug;
+  return graph.keysBySlug.get(slug)?.length === 1 ? slug : key;
+}
+
 function buildGraph(): KnowledgeGraph {
   const nodes = new Map<string, GraphNode>();
+  const keysBySlug = new Map<string, string[]>();
+  const links = new Map<string, { wikilinks: string[]; related: RelatedEntry[] }>();
   const edges: GraphEdge[] = [];
   const adjacency = new Map<string, GraphEdge[]>();
 
+  const graph = { nodes, keysBySlug, edges, adjacency };
+  const root = realArchiveRoot();
+  if (!root) return graph;
+
   // Phase 1: Collect all nodes
   for (const domain of DOMAINS) {
-    const domainDir = path.join(KNOWLEDGE_DIR, domain);
-    if (!fs.existsSync(domainDir)) continue;
+    const domainDir = archiveDomain(root, domain);
+    if (!domainDir) continue;
 
     for (const entry of fs.readdirSync(domainDir)) {
       if (SKIP_FILES.has(entry) || !entry.endsWith(".md")) continue;
-      // Skip subdirectories
-      const fullPath = path.join(domainDir, entry);
-      try {
-        if (!fs.statSync(fullPath).isFile()) continue;
-      } catch {
-        continue;
-      }
-
+      const fullPath = regularNotePath(domainDir, entry);
+      if (!fullPath) continue;
       const slug = entry.replace(/\.md$/, "");
-      const content = fs.readFileSync(fullPath, "utf-8");
+      const { content } = readRegularNote(fullPath);
       const fm = parseFrontmatter(content);
 
       const tags = Array.isArray(fm.tags)
@@ -249,13 +258,16 @@ function buildGraph(): KnowledgeGraph {
               .filter((t: string) => t.length > 0)
           : [];
 
-      nodes.set(slug, {
+      const key = `${domain}/${slug}`;
+      if (!keysBySlug.has(slug)) keysBySlug.set(slug, []);
+      keysBySlug.get(slug)!.push(key);
+      links.set(key, { wikilinks: extractWikilinks(content), related: extractRelated(content) });
+      nodes.set(key, {
         slug,
         domain,
         title: fm.title || slug,
         type: fm.type || "unknown",
         tags,
-        path: fullPath,
       });
     }
   }
@@ -266,14 +278,12 @@ function buildGraph(): KnowledgeGraph {
   }
 
   // Phase 2: Build edges from wikilinks and related fields
-  for (const [slug, node] of nodes) {
-    const content = fs.readFileSync(node.path, "utf-8");
-
-    // Wikilink edges
-    const wikilinks = extractWikilinks(content);
-    for (const target of wikilinks) {
-      if (!nodes.has(target)) continue; // Only link to known nodes
-      if (target === slug) continue; // No self-links
+  for (const [slug, { wikilinks, related }] of links) {
+    // Link unqualified references only when there is exactly one matching note.
+    for (const reference of wikilinks) {
+      const targets = referenceKeys(graph, reference);
+      if (targets.length !== 1 || targets[0] === slug) continue;
+      const target = targets[0]!;
       const edge: GraphEdge = {
         from: slug,
         to: target,
@@ -286,17 +296,17 @@ function buildGraph(): KnowledgeGraph {
     }
 
     // Related field edges
-    const related = extractRelated(content);
     for (const rel of related) {
-      if (!nodes.has(rel.slug)) continue;
-      if (rel.slug === slug) continue;
+      const targets = referenceKeys(graph, rel.slug);
+      if (targets.length !== 1 || targets[0] === slug) continue;
       const edge: GraphEdge = {
         from: slug,
-        to: rel.slug,
+        to: targets[0]!,
         weight: 5,
         edgeType: "related",
         label: rel.type,
       };
+      if (isTie(rel.type)) edge.tie = { date: rel.date, until: rel.until, source: rel.source, confidence: rel.confidence, amount: rel.amount };
       edges.push(edge);
       ensureAdj(slug);
       adjacency.get(slug)!.push(edge);
@@ -355,7 +365,7 @@ function buildGraph(): KnowledgeGraph {
     }
   }
 
-  return { nodes, edges, adjacency };
+  return graph;
 }
 
 // ============================================================================
@@ -364,24 +374,21 @@ function buildGraph(): KnowledgeGraph {
 
 function resolveSlug(graph: KnowledgeGraph, query: string): string | null {
   const q = query.toLowerCase();
-
-  // Exact match
-  if (graph.nodes.has(q)) return q;
-
-  // Check all slugs for containment
-  const candidates: string[] = [];
-  for (const slug of graph.nodes.keys()) {
-    if (slug.includes(q)) candidates.push(slug);
+  let candidates = referenceKeys(graph, query);
+  if (!candidates.length) candidates = referenceKeys(graph, q);
+  if (!candidates.length && !query.includes("/")) {
+    // Preserve the shortest fuzzy match, but refuse a collision on that slug.
+    const best = [...graph.keysBySlug.keys()]
+      .filter(slug => slug.includes(q))
+      .sort((a, b) => a.length - b.length)[0];
+    if (best) candidates = referenceKeys(graph, best);
   }
 
-  if (candidates.length === 1) return candidates[0];
   if (candidates.length > 1) {
-    // Prefer shortest match (most specific)
-    candidates.sort((a, b) => a.length - b.length);
-    return candidates[0];
+    console.error(`"${query}" is ambiguous. Use a qualified name: ${candidates.join(", ")}`);
+    process.exit(1);
   }
-
-  return null;
+  return candidates[0] ?? null;
 }
 
 // ============================================================================
@@ -454,28 +461,6 @@ function edgeDescription(edge: GraphEdge): string {
   }
 }
 
-function connectionCount(graph: KnowledgeGraph, slug: string): number {
-  // Count unique connected nodes (both directions)
-  const connected = new Set<string>();
-  const outgoing = graph.adjacency.get(slug) || [];
-  for (const edge of outgoing) {
-    connected.add(edge.to);
-  }
-  // Also count inbound edges
-  for (const edge of graph.edges) {
-    if (edge.to === slug) {
-      connected.add(edge.from);
-    }
-  }
-  return connected.size;
-}
-
-function allEdgesForNode(graph: KnowledgeGraph, slug: string): GraphEdge[] {
-  const outgoing = graph.adjacency.get(slug) || [];
-  const inbound = graph.edges.filter((e) => e.to === slug);
-  return [...outgoing, ...inbound];
-}
-
 // ============================================================================
 // Commands
 // ============================================================================
@@ -508,11 +493,11 @@ function cmdTraverse(query: string, maxHops: number): void {
   const results = traverse(graph, slug, maxHops);
 
   console.log(
-    `\n\u{1F5FA}\uFE0F  Knowledge Graph Traversal: "${slug}"`
+    `\n\u{1F5FA}\uFE0F  Knowledge Graph Traversal: "${displaySlug(graph, slug)}"`
   );
   console.log("\u2500".repeat(50));
   console.log(
-    `\n\u{1F4CD} START: ${slug} -- "${startNode.title}" (${startNode.type})`
+    `\n\u{1F4CD} START: ${displaySlug(graph, slug)} -- "${startNode.title}" (${startNode.type})`
   );
 
   // Group by hop
@@ -533,7 +518,7 @@ function cmdTraverse(query: string, maxHops: number): void {
     for (const r of nodes) {
       const via = r.viaEdge ? ` via ${edgeDescription(r.viaEdge)}` : "";
       console.log(
-        `    -> ${r.node.slug} (${r.node.type})${via} [weight: ${r.viaEdge?.weight || 0}]`
+        `    -> ${displaySlug(graph, `${r.node.domain}/${r.node.slug}`)} (${r.node.type})${via} [weight: ${r.viaEdge?.weight || 0}]`
       );
     }
   }
@@ -558,7 +543,7 @@ function cmdRelated(query: string): void {
   const startNode = graph.nodes.get(slug)!;
   const results = traverse(graph, slug, 1);
 
-  console.log(`\n\u{1F517} Related Notes: "${slug}"`);
+  console.log(`\n\u{1F517} Related Notes: "${displaySlug(graph, slug)}"`);
   console.log("\u2500".repeat(50));
   console.log(
     `\n  Source: ${startNode.title} (${startNode.domain}/${startNode.type})`
@@ -691,7 +676,7 @@ function cmdStats(): void {
 
   if (mostConnectedSlug) {
     console.log(
-      `  Most connected: "${mostConnectedSlug}" (${mostConnectedCount} edges)`
+      `  Most connected: "${displaySlug(graph, mostConnectedSlug)}" (${mostConnectedCount} edges)`
     );
   }
 
@@ -745,7 +730,7 @@ function cmdHubs(): void {
     const domain = node ? node.domain : "unknown";
     const title = node ? node.title : slug;
     console.log(
-      `  ${(i + 1).toString().padStart(2)}. ${slug} (${count} connections) -- ${domain}`
+      `  ${(i + 1).toString().padStart(2)}. ${displaySlug(graph, slug)} (${count} connections) -- ${domain}`
     );
     console.log(`      "${title}"`);
   }
@@ -803,6 +788,151 @@ function cmdFind(tag: string): void {
   );
 }
 
+// ============================================================================
+// Ties and connections
+// ============================================================================
+
+/** One step along a chain: the edge, walked forward (from its owner) or backward. */
+interface Step {
+  from: string;
+  to: string;
+  edge: GraphEdge;
+  forward: boolean;
+}
+
+function tieDetail(edge: GraphEdge): string {
+  const t = edge.tie;
+  if (!t) return "";
+  const when = `${t.date ?? "undated"}${t.until ? `–${t.until}` : ""}`;
+  const extra = [t.amount, t.confidence ? `${t.confidence} confidence` : undefined].filter(Boolean).join(", ");
+  return ` [${when}${extra ? `, ${extra}` : ""}] ${t.source ?? "no source"}`;
+}
+
+function stepText(graph: KnowledgeGraph, s: Step): string {
+  const label = s.edge.label ?? "related";
+  const read = s.forward ? label : isTie(label) ? TIE_INVERSE[label] : `${label} (reverse)`;
+  return `${displaySlug(graph, s.from)} —${read}→ ${displaySlug(graph, s.to)}${tieDetail(s.edge)}`;
+}
+
+function stepJson(graph: KnowledgeGraph, s: Step) {
+  return { from: displaySlug(graph, s.from), to: displaySlug(graph, s.to), type: s.edge.label, direction: s.forward ? "forward" : "reverse", ...(s.edge.tie ?? {}) };
+}
+
+/** Typed links only (the `related:` field), walkable in both directions. Tags and wikilinks are left out. */
+function linkAdjacency(graph: KnowledgeGraph, tiesOnly = false): Map<string, Step[]> {
+  const adj = new Map<string, Step[]>();
+  const push = (k: string, s: Step) => { if (!adj.has(k)) adj.set(k, []); adj.get(k)!.push(s); };
+  for (const e of graph.edges) {
+    if (e.edgeType !== "related" || (tiesOnly && !e.tie)) continue;
+    push(e.from, { from: e.from, to: e.to, edge: e, forward: true });
+    push(e.to, { from: e.to, to: e.from, edge: e, forward: false });
+  }
+  return adj;
+}
+
+/** Every shortest chain from a to b within maxHops, at most `cap` of them. */
+function shortestChains(adj: Map<string, Step[]>, a: string, b: string, maxHops: number, cap = 5): Step[][] {
+  const dist = new Map<string, number>([[a, 0]]);
+  const parents = new Map<string, Step[]>();
+  let frontier = [a];
+  for (let d = 1; d <= maxHops && frontier.length && !dist.has(b); d++) {
+    const next: string[] = [];
+    for (const node of frontier) {
+      for (const s of adj.get(node) ?? []) {
+        const seen = dist.get(s.to);
+        if (seen === undefined) { dist.set(s.to, d); next.push(s.to); }
+        if ((seen ?? d) === d) { if (!parents.has(s.to)) parents.set(s.to, []); parents.get(s.to)!.push(s); }
+      }
+    }
+    frontier = next;
+  }
+  if (!dist.has(b) || a === b) return [];
+  const out: Step[][] = [];
+  const walk = (node: string, tail: Step[]) => {
+    if (out.length >= cap) return;
+    if (node === a) { out.push(tail); return; }
+    for (const s of parents.get(node) ?? []) walk(s.from, [s, ...tail]);
+  };
+  walk(b, []);
+  return out;
+}
+
+function mustResolve(graph: KnowledgeGraph, query: string): string {
+  const slug = resolveSlug(graph, query);
+  if (!slug) { console.error(`Slug not found: "${query}"`); process.exit(1); }
+  return slug;
+}
+
+function cmdTies(query: string, json: boolean): void {
+  const graph = buildGraph();
+  const slug = mustResolve(graph, query);
+  const ties = graph.edges
+    .filter((e) => e.edgeType === "related" && e.tie && (e.from === slug || e.to === slug))
+    .map((e) => ({ from: e.from === slug ? slug : e.to, to: e.from === slug ? e.to : e.from, edge: e, forward: e.from === slug }))
+    .sort((x, y) => (x.edge.tie!.date ?? "9999").localeCompare(y.edge.tie!.date ?? "9999"));
+  if (json) { console.log(JSON.stringify({ slug: displaySlug(graph, slug), ties: ties.map(s => stepJson(graph, s)) }, null, 2)); return; }
+  console.log(`\n${displaySlug(graph, slug)}: ${ties.length} tie${ties.length === 1 ? "" : "s"}, oldest first`);
+  for (const t of ties) console.log(`  ${stepText(graph, t)}`);
+}
+
+function cmdConnect(qa: string, qb: string, maxHops: number, json: boolean, tiesOnly = false): void {
+  const graph = buildGraph();
+  const a = mustResolve(graph, qa);
+  const b = mustResolve(graph, qb);
+  const chains = shortestChains(linkAdjacency(graph, tiesOnly), a, b, maxHops);
+  const from = displaySlug(graph, a);
+  const to = displaySlug(graph, b);
+  if (json) { console.log(JSON.stringify({ from, to, max_hops: maxHops, chains: chains.map(c => c.map(s => stepJson(graph, s))) }, null, 2)); }
+  else if (chains.length === 0) console.log(`No chain of typed links joins ${from} and ${to} within ${maxHops} hops.`);
+  else {
+    console.log(`\n${from} → ${to}: ${chains.length} shortest chain${chains.length === 1 ? "" : "s"}, ${chains[0]!.length} hop${chains[0]!.length === 1 ? "" : "s"}`);
+    chains.forEach((c, i) => { console.log(`\n  Chain ${i + 1}`); for (const s of c) console.log(`    ${stepText(graph, s)}`); });
+  }
+  if (chains.length === 0) process.exitCode = 1;
+}
+
+/** Resolve a canonical slug, optionally qualified by one archive domain. */
+function notePath(reference: string, root: string): { file: string; slug: string } {
+  const parsed = splitReference(reference);
+  if (!parsed || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(parsed.slug)) {
+    throw new Error(`invalid archive note name "${reference}"`);
+  }
+  const domains = parsed.domain ? [parsed.domain] : DOMAINS;
+  const hits = domains.flatMap(domain => {
+    const directory = archiveDomain(root, domain);
+    const file = directory && regularNotePath(directory, `${parsed.slug}.md`);
+    return file ? [{ file, domain }] : [];
+  });
+  if (!hits.length) throw new Error(`no Cortex note "${reference}"; create the People or Companies note first`);
+  if (hits.length > 1) throw new Error(`"${reference}" is ambiguous. Use a qualified name: ${hits.map(hit => `${hit.domain}/${parsed.slug}`).join(", ")}`);
+  return { file: hits[0]!.file, slug: parsed.domain ? `${parsed.domain}/${parsed.slug}` : parsed.slug };
+}
+
+function cmdTie(from: string, type: string, to: string, v: Record<string, unknown>): void {
+  const str = (k: string) => (typeof v[k] === "string" ? (v[k] as string) : undefined);
+  try {
+    const root = realArchiveRoot();
+    if (!root) throw new Error("knowledge archive is unavailable");
+    const { file: fromPath } = notePath(from, root);
+    const { slug: toSlug } = notePath(to, root);
+    const entry: RelatedEntry = { slug: toSlug, type, date: str("date"), until: str("until"), source: str("source"), confidence: str("confidence"), amount: str("amount") };
+    withLock(`${fromPath}.lock`, () => {
+      const { content, mode } = readRegularNote(fromPath);
+      const today = new Date().toLocaleDateString("en-CA");
+      const after = addTie(content, entry, today);
+      const check = parseNote(after);
+      if (check.malformed || !relatedEntries(check).some((e) => e.slug === toSlug && e.type === type && e.date === entry.date))
+        throw new Error("the edited note did not read back with the new tie; nothing written");
+      if (fs.realpathSync(fromPath) !== fromPath) throw new Error("archive note moved outside its domain");
+      atomicWrite(fromPath, after, { mode });
+    });
+    console.log(`tie recorded: ${from} —${type}→ ${to} [${entry.date}${entry.until ? `–${entry.until}` : ""}] in ${path.relative(root, fromPath)}`);
+  } catch (err) {
+    console.error(`tie refused: ${(err as Error).message}`);
+    process.exit(2);
+  }
+}
+
 function showHelp(): void {
   console.log(`
 KnowledgeGraph -- Associative graph navigation over LifeOS's knowledge archive
@@ -814,6 +944,13 @@ Commands:
   stats                        Graph summary: nodes, edges, clusters, hubs
   hubs                         Top 10 most-connected notes
   find <tag>                   Find all notes with a specific tag
+  ties <slug> [--json]         Dated, sourced ties of a note, oldest first, both directions
+  connect <a> <b> [--hops N]   Shortest chains of typed links between two notes (default 4 hops) [--ties] [--json]
+                               --ties walks only dated, sourced ties, leaving out knowledge links like "related"
+  tie <from> <type> <to> --date D --source S [--until D] [--confidence high|medium|low] [--amount "..."]
+                               Record a tie on the <from> note. Types: ${TIE_RELATIONS.join(", ")}
+
+Use Domain/slug when the same slug appears in multiple domains.
 
 Examples:
   bun KnowledgeGraph.ts traverse karpathy
@@ -834,6 +971,13 @@ const { values, positionals } = parseArgs({
   options: {
     hops: { type: "string" },
     help: { type: "boolean", short: "h" },
+    json: { type: "boolean" },
+    ties: { type: "boolean" },
+    date: { type: "string" },
+    until: { type: "string" },
+    source: { type: "string" },
+    confidence: { type: "string" },
+    amount: { type: "string" },
   },
   allowPositionals: true,
   strict: false,
@@ -888,6 +1032,25 @@ switch (command) {
       process.exit(1);
     }
     cmdFind(tag);
+    break;
+  }
+  case "ties": {
+    if (!positionals[1]) { console.error("Usage: bun KnowledgeGraph.ts ties <slug> [--json]"); process.exit(1); }
+    cmdTies(positionals[1], values.json === true);
+    break;
+  }
+  case "connect": {
+    const [a, b] = [positionals[1], positionals[2]];
+    if (!a || !b) { console.error("Usage: bun KnowledgeGraph.ts connect <a> <b> [--hops N] [--json]"); process.exit(1); }
+    const hops = values.hops ? parseInt(values.hops as string) : 4;
+    if (isNaN(hops) || hops < 1) { console.error("--hops must be a positive integer"); process.exit(1); }
+    cmdConnect(a, b, hops, values.json === true, values.ties === true);
+    break;
+  }
+  case "tie": {
+    const [from, type, to] = [positionals[1], positionals[2], positionals[3]];
+    if (!from || !type || !to) { console.error("Usage: bun KnowledgeGraph.ts tie <from> <type> <to> --date D --source S"); process.exit(1); }
+    cmdTie(from, type, to, values as Record<string, unknown>);
     break;
   }
   default:

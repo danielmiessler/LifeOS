@@ -28,15 +28,14 @@ export function getSourceIcon(source: string): string {
     hackernews: "🟠",
     youtube: "▶️",
     newsletter: "📧",
-    "ul newsletter": "📧",
-    tldrsec: "📧",
     chatgpt: "🤖",
     claude: "🤖",
     perplexity: "🤖",
     direct: "🔗",
     onsite: "➡️",
   };
-  return icons[source.toLowerCase()] || "🌐";
+  const key = source.toLowerCase();
+  return icons[key] || (key.includes("newsletter") ? "📧" : "🌐");
 }
 
 export function getCategoryColor(category: string): string {

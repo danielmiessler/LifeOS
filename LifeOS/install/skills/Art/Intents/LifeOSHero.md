@@ -22,7 +22,7 @@ contract:
 
 Hero images for LifeOS philosophy cards in the One Block series: every card is the same object, the Unit, changed by one physical move that carries the card's idea, in that card's own accent colour, shipped as a transparent cut-out. The same file is the page hero and the card thumbnail on the philosophy index.
 
-The series replaced the section-plate machines on 2026-10-19, when the principal picked this direction from four council concepts ("I like row 2, but remember that they're going to be transparent"). The section plates were judged too busy, and at thumbnail size viewers named the machine rather than the idea.
+Use a simple silhouette that reads as the idea at thumbnail size and works against a transparent ground. Dense section plates can draw attention to the machine itself.
 
 ## Ideal State
 
@@ -49,7 +49,7 @@ The series replaced the section-plate machines on 2026-10-19, when the principal
 
 ## Output format
 
-One image per card, a transparent cut-out that sits straight on the page, with no studio ground and no plate or box around it (principal directive, 2026-09-27).
+One image per card, a transparent cut-out that sits straight on the page, with no studio ground and no plate or box around it.
 
 ### Series grammar
 
@@ -117,11 +117,11 @@ Run through `Skill("ArtDirection")`: `skills/ArtDirection/Tools/Critique.ts` per
 ## Gotchas
 
 - **Nano Banana Pro drifts hue on named colours.** Always pass the hex and a colour name together, and measure the result.
-- **Black on black disappears once cut (2026-10-19).** A pure-black cube read only by its top highlight on the near-black page. The Unit is satin dark graphite one shade lighter than the page, with a rim light on every edge; judge the cut on #0A0A0C, never the raw.
-- **Surface-only moves read as 27 identical cubes.** A notch, a groove or an engraved ripple vanishes at thumbnail size; pick a move that changes the outline.
-- **Dark on dark cannot be cut (2026-10-19).** On a dark ground the Unit's shadow faces were the same tone as the floor, and both CutHero and a bare birefnet mask bit away the lower faces of the cube. A mid-grey ground was not enough: the model darkens it toward the bottom, and four of 27 cuts shipped with chunks missing from the cube's base (caught by the principal, not the contact sheet). The ground is light grey with no vignette; a candidate whose ground darkens near the object is regenerated. No pixel check catches a bite, because the bitten pixels match the dark ground beside them.
-- **Judge every cut at full size against its raw (2026-10-19).** Contact sheets at 480px hid those four bites. Composite each cut on a loud colour (magenta) beside its raw at 640px or more and compare the silhouettes edge by edge before anything ships.
+- **Give dark forms a visible edge.** Use satin graphite lighter than the page and rim light along the edges. Judge the cut against the target ground.
+- **Change the silhouette.** A notch, groove or engraved ripple can vanish at thumbnail size. Pick a move that changes the outline.
+- **Use an even, light-grey generation ground.** Similar shadow and ground tones can cause masks to erase part of the subject. Regenerate a ground that darkens near the object.
+- **Compare each cut to its source at full size.** Composite the cut on a bright inspection colour and compare the silhouettes edge by edge. Reduced contact sheets can hide missing parts.
 - **Glass carries the ground.** Tinted glass shows the grey ground through it, and the cut keeps that as tint inside the glass. Keep glass deeply tinted so it reads as coloured glass, not a grey patch.
 - **Device nouns invite pseudo-text.** "Gauge", "dial", "panel" and "plate" get fake markings unless the prompt says the faces are blank.
-- **Plain rembg leaves ground behind (2026-09-27).** `CutHero.ts` exists for this; do not reach for `--remove-bg`.
+- **Use `CutHero.ts` for hero assets.** The general background cut can leave ground around dark edges.
 - **The meaning ladder rarely clears rung 3 with no text in the image.** Pick by critique median and the CHECKS, and say so in the report.

@@ -8,7 +8,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 }
 
 /**
- * @version 1.7.8
+ * @version 1.0.7.16
  * SatisfactionCapture.hook.ts - Implicit & Explicit Satisfaction Rating
  *
  * PURPOSE:
@@ -29,18 +29,13 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *   whose summary IS the verbatim complaint (deterministic, no inference)
  * - System text / very short / neutral → skip
  *
- * 1.5.0 (2026-08-17, improvement-pass NP6 adoption — a review of recent
- * captures found many defective): three fixes.
- *   (a) TURN-ANCHORING: captures now read the complained-about response from
- *       THIS session's transcript (last text-bearing assistant message), not
- *       the global last-response.txt cache, which concurrent sessions
- *       overwrite — that cache is how a complaint in session A captured an
- *       idle-notification body from session B.
- *   (b) FALSE-POSITIVE GUARDS: positive-context prompts ("Fucking great job…
- *       is that right?", "No, those are good") no longer register as
- *       corrections; the bare profanity and "No," legs now also require a
- *       negative signal. Praise wrapped in intensifiers/profanity ("great
- *       fucking job") now reaches the praise fast-path instead of the void.
+ * 1.5.0: three capture fixes.
+ *   (a) TURN-ANCHORING: captures read the last text-bearing assistant message
+ *       from the current session's transcript. A shared cache can mix replies
+ *       from concurrent sessions.
+ *   (b) FALSE-POSITIVE GUARDS: profanity and replies that begin with "No,"
+ *       need a negative signal to count as corrections. Praise still reaches
+ *       the praise fast path when it contains profanity or other intensifiers.
  *   (c) HONEST RATING FIELD: correction captures no longer stamp a fabricated
  *       rating:3 — FailureCapture writes capture_source: correction and a null
  *       rating (the numeric 3 remains only the internal severity gate value).
@@ -65,18 +60,20 @@ import { getDAName, getIdentity, getPrincipal, getPrincipalName } from './lib/id
 import { getLearningCategory } from './lib/learning-utils';
 import { getPSTComponents, getTimezoneDisplay } from './lib/time';
 import { captureFailure } from '../LIFEOS/TOOLS/FailureCapture';
-import { hookCovers } from './lib/function-hooks';
+import { composerCovers } from './lib/function-hooks';
 import { readTranscriptTail } from './lib/transcript-tail';
-import { addUpgrade } from '../LIFEOS/TOOLS/Upgrades';
+import { readSessionResponse } from './lib/response-cache';
 import { isMachineText } from '../LIFEOS/ERRATA/Store';
 import { readTextTurn, textRequest } from '../LIFEOS/TOOLS/DeliveredContext';
 import { addRatingPulse } from './lib/isa-utils';
 import { recordHookErratum } from '../LIFEOS/ERRATA/Capture';
 import {
-  POSITIVE_PRAISE_WORDS, POSITIVE_PHRASES, detectExplicitCorrection, frustrationRead,
+  POSITIVE_PRAISE_WORDS, POSITIVE_PHRASES, detectExplicitCorrection, frustrationRead, ownWords,
 } from '../LIFEOS/ERRATA/Signals';
 export { detectExplicitCorrection };
 import { getLifeosDir } from "./lib/paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { stripPrivateContent } from '../LIFEOS/TOOLS/CaptureEnvelope'; // public issue #2626, @drpaulobernardy
+import { writeReplayEvent } from './lib/handoff-state'; // public issue #2585, @drpaulobernardy
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -98,7 +95,6 @@ interface HookInput {
 // ── Constants ──
 
 const BASE_DIR = getLifeosDir();
-const LAST_RESPONSE_CACHE = join(BASE_DIR, 'MEMORY', 'STATE', 'last-response.txt');
 const MIN_PROMPT_LENGTH = 3;
 
 // Longest trailing comment accepted after a BARE leading digit ("8 nice", "8 - nice").
@@ -112,8 +108,8 @@ const MAX_BARE_DIGIT_COMMENT = 80;
 const SENTENCE_STARTERS = /^(items?|things?|steps?|files?|lines?|bugs?|issues?|errors?|times?|minutes?|hours?|days?|weeks?|months?|years?|seconds?|rows?|entries|records?|copies|copy|tabs?|windows?|total|more|less|left|remaining|others?|each|percent|%|th\b|st\b|nd\b|rd\b|of\b|in\b|at\b|to\b|the\b|a\b|an\b)/i;
 
 // A leading digit immediately followed by a separator and another digit is a list
-// the principal is enumerating, never a score: a prompt opening "1,2,3 because …" was
-// once captured as an explicit rating of 1. Checked against the RAW prompt before the
+// the principal is enumerating, never a score: a prompt opening "1,2,3 because …" is a
+// list, not an explicit rating of 1. Checked against the RAW prompt before the
 // generic bare-digit parser runs.
 // "/" is deliberately NOT a separator here: "10/10" and "8/10" are unambiguous
 // rating syntax and must keep parsing.
@@ -143,24 +139,6 @@ async function readStdinWithTimeout(timeout: number = 5000): Promise<string> {
   });
 }
 
-// ── Cached Response ──
-
-function getLastResponse(): string {
-  try {
-    if (existsSync(LAST_RESPONSE_CACHE)) return readFileSync(LAST_RESPONSE_CACHE, 'utf-8');
-  } catch {}
-  return '';
-}
-
-// ── Session-Anchored Response (1.5.0) ──
-//
-// The response a complaint refers to MUST come from the complaining session's
-// own transcript. LAST_RESPONSE_CACHE is a single global file that every
-// concurrent session overwrites, so under parallel sessions it holds whichever
-// session spoke last — the root cause of the adjacent-turn capture bodies
-// (improvement pass #3 found captures carrying another session's response).
-// The global cache remains only as a last-resort fallback.
-
 /** Minimal text extractor for transcript content blocks (text only, no tool_use). */
 function transcriptTextOf(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -174,11 +152,9 @@ function transcriptTextOf(content: unknown): string {
   return '';
 }
 
-export function getSessionLastResponse(transcriptPath: string | undefined): string {
+export function getSessionLastResponse(transcriptPath: string | undefined, sessionId: string): string {
   try {
-    if (!transcriptPath || !existsSync(transcriptPath)) return getLastResponse();
-    // A bounded tail (ISC-18): the last reply is near the end, and the cached last response covers a miss.
-    const lines = readTranscriptTail(transcriptPath);
+    const lines = transcriptPath ? readTranscriptTail(transcriptPath) : [];
     // Walk backwards to the last TEXT-bearing assistant message — pure tool_use
     // entries are skipped, so this lands on the final visible response.
     for (let i = lines.length - 1; i >= 0; i--) {
@@ -192,10 +168,8 @@ export function getSessionLastResponse(transcriptPath: string | undefined): stri
         }
       } catch { /* skip malformed line */ }
     }
-    return getLastResponse();
-  } catch {
-    return getLastResponse();
-  }
+  } catch { /* fall back to this session's cached answer */ }
+  return readSessionResponse(sessionId) ?? '';
 }
 
 // ── Word-to-Number Map (for "ten", "eight", etc.) ──
@@ -221,15 +195,42 @@ export function lastResponseOfferedOptions(lastResponse: string): boolean {
   return OPTION_MENU_PATTERNS.some(re => re.test(lastResponse));
 }
 
-// `lastResponse` (optional, default '') is fed from LAST_RESPONSE_CACHE by main —
-// a per-prompt transcript read would be too heavy for a guard that only matters
-// on a bare number. Every existing caller is unaffected.
+// The numbers the previous reply offered as enumerated points ("1. ", "2) ", "**3. " at line start). A prompt
+// that opens with one of them answers that point, with or without words after it ("1", "2 yes", "1 and 2
+// agreed"): a selection, never a score. public issue #2792, @gjaworski86
+const OFFERED_NUMBER = /^\s*(?:\*\*)?\(?(10|[1-9])[.)]\s/gm;
+export function offeredOptionNumbers(lastResponse: string): Set<number> {
+  const offered = new Set<number>();
+  if (!lastResponse) return offered;
+  for (const m of lastResponse.matchAll(OFFERED_NUMBER)) offered.add(parseInt(m[1], 10));
+  return offered;
+}
+
+// A count runs straight into its noun ("one test fails on CI", "8 warnings in the build log"); a score's longer
+// comment is set off from it ("8, nice work today", "8 - nice work today") or opens by judging the work ("eight
+// really solid work here"). So with only whitespace after the number, a comment past two words is a sentence
+// that opens with a count unless its first word judges. "8 nice" and "ten great work" are untouched.
+// public issue #2635, @gjaworski86
+const EVALUATIVE_OPENERS = new Set<string>([
+  ...POSITIVE_PRAISE_WORDS, 'really', 'very', 'so', 'super', 'pretty', 'quite', 'truly', 'absolutely', 'solid',
+  'good', 'decent', 'fine', 'meh', 'bad', 'poor', 'weak', 'sloppy', 'terrible', 'awful', 'horrible', 'mediocre',
+  'wrong', 'not', 'love', 'loved', 'well', 'mostly', 'overall', 'better', 'worse', 'thanks', 'thank',
+]);
+function countThenClause(afterNumber: string, rest: string | undefined): boolean {
+  if (!rest || !/^\s+[^\s!.,:;\-\u2013\u2014]/.test(afterNumber)) return false;
+  const words = rest.split(/\s+/);
+  return words.length > 2 && !EVALUATIVE_OPENERS.has(words[0]!.toLowerCase().replace(/[^a-z']/g, ''));
+}
+
+// `lastResponse` (optional, default '') is this session's last reply; run() reads it from the transcript only
+// for a prompt that already parses as a rating (public issue #2792). The guards it feeds only ever reject.
 export function parseExplicitRating(
   prompt: string,
   lastResponse: string = '',
 ): { rating: number; comment?: string } | null {
   const trimmed = prompt.trim();
   const menuOffered = lastResponseOfferedOptions(lastResponse);
+  const offered = offeredOptionNumbers(lastResponse);
 
   // "1,2,3 because …" is the principal listing items, not scoring the work.
   // Runs before every parser below, on the raw trimmed prompt.
@@ -247,6 +248,8 @@ export function parseExplicitRating(
       if (rest && SENTENCE_STARTERS.test(rest)) return null;
       if (rest && rest.length > MAX_BARE_DIGIT_COMMENT) return null;
       if (rest && IMPERATIVE_STARTERS.test(rest)) return null;
+      if (countThenClause(trimmed.slice(word.length), rest)) return null;   // #2635
+      if (offered.has(num)) return null;        // picks a point the reply offered (#2792)
       if (!rest && menuOffered) return null;   // a bare reply to an offered menu is a selection
       return { rating: num, comment: rest };
     }
@@ -317,11 +320,17 @@ export function parseExplicitRating(
   // records a complaint that was never made and feeds it to the learning loop.
   //
   // Deliberately one-directional, per this function's stated preference for a
-  // missed rating over a false positive: "1 fix your formatting" is a real
+  // missed rating over a false positive: "1 the layout is broken" is a
   // complaint that this will now miss. That trade is the documented one — a miss
   // loses a ledger row, a false positive writes a permanent failure record.
   // public PR #1889, @bnkath2o
   if (rest && IMPERATIVE_STARTERS.test(rest)) return null;
+
+  // "1 test fails on CI" is a count opening a sentence (public issue #2635, @gjaworski86).
+  if (countThenClause(afterNumber, rest)) return null;
+
+  // "1" or "1 and 2 agreed" after a reply that offered points 1 and 2 picks them (public issue #2792, @gjaworski86).
+  if (offered.has(rating)) return null;
 
   // A bare number replying to an offered menu is a selection, not a score.
   // "8 nice" after a menu is still a rating — the guard applies to bare numbers only.
@@ -373,7 +382,9 @@ export function detectStandingDirective(prompt: string): string | null {
   const trimmed = prompt.trim();
   if (trimmed.length < 15) return null;      // too short to carry a real rule
   if (trimmed.startsWith('/')) return null;  // slash command
-  const norm = trimmed.toLowerCase().replace(/[‘’ʼ`]/g, "'");
+  // Only the principal's own words count: a quoted line or pasted code holding "from now on ..." is not a rule
+  // (public PR #2374, @0ut5ider). The original prompt is still what gets stored.
+  const norm = ownWords(trimmed).toLowerCase().replace(/[‘’ʼ`]/g, "'");
   for (const re of DIRECTIVE_PATTERNS) {
     if (re.test(norm)) return trimmed;
   }
@@ -389,7 +400,7 @@ const SYSTEM_TEXT_PATTERNS = [
   /^Please continue the conversation/i,
   /^Note:.*was read before/i,
   // Agent hand-backs and peer-session messages arrive as prompts but are model output, not the
-  // principal (2026-10-10: hand-backs had been filed as standing directives in Upgrades).
+  // principal (GHSA-x4wm-vgp8-r66v, @jppattn-lgtm).
   /^<agent-message\b/i,
   /^<cross-session-message\b/i,
   /^Another Claude session sent a message/i,
@@ -401,7 +412,7 @@ export const isSystemText = (prompt: string): boolean => SYSTEM_TEXT_PATTERNS.so
  * The words a standing directive may be read from. A text carries the thread view or the delivered history
  * before its request, and that history matched from-now-on phrasing in old messages, so only the request counts,
  * as the one shared reader finds it (Tex ISA F19, ISC-234); other machine text (delegate briefs, skill loads)
- * never counts (2026-10-10: Relay sessions and delegate briefs had been filed as directives).
+ * never counts.
  */
 export function directiveInput(prompt: string): string | null {
   const turn = readTextTurn(prompt.trimStart());
@@ -431,6 +442,9 @@ function captureLowRatingLearning(
   source: 'explicit' | 'implicit'
 ): void {
   if (rating >= 5) return;
+  // public issue #2626, @drpaulobernardy: <private> spans never reach MEMORY/LEARNING.
+  summaryOrComment = stripPrivateContent(summaryOrComment ?? '');
+  detailedContext = stripPrivateContent(detailedContext ?? '');
   if (!detailedContext?.trim()) return;
 
   const { year, month, day, hours, minutes, seconds } = getPSTComponents();
@@ -492,9 +506,62 @@ const ASSISTANT_NAME = getIdentity().name;
 // MAIN
 // ══════════════════════════════════════════════════
 
-/** Every deterministic leg, in order. Exported so HookBridge prompt-context can run it in-process for an armed session. */
-export async function run(data: HookInput): Promise<void> {
+/**
+ * True for a script's own `claude -p` run: the SDK CLI entrypoint with no Relay session armed. The prompt of such a run
+ * was written by a script, not typed or dictated by the principal, so no leg may read it as his words (public issue
+ * #2478, @DolphusCY). A Relay session is also `claude --print`, but its turns are the principal's texts, and it carries
+ * LIFEOS_TEXTING_SESSION; an interactive terminal is entrypoint `cli`, the desktop app `claude-desktop`, an SDK host
+ * such as T3 Code `sdk-ts`.
+ */
+export function isScriptedSession(env: Record<string, string | undefined> = process.env): boolean {
+  return env.CLAUDE_CODE_ENTRYPOINT === 'sdk-cli' && !env.LIFEOS_TEXTING_SESSION;
+}
+
+// ── Failure channel (public issue #2585, @drpaulobernardy) ──
+// stderr is not read in a hook, so a capture that stops working looked like a quiet week. Each failure path also
+// writes one event (source satisfaction-capture, step, error) through Replay writeEvent, which the memory-health line
+// reads. It never changes the flow: the hook still exits 0 and the later legs still run.
+
+export type CaptureEmit = (event: Record<string, unknown>) => unknown;
+
+/** The seams `run` takes so a test can force each failure; production passes none. */
+export interface RunDeps {
+  emit?: CaptureEmit;
+  recordErratum?: typeof recordHookErratum;
+  failureCapture?: typeof captureFailure;
+}
+
+const defaultEmit: CaptureEmit = (event) => writeReplayEvent(event);
+
+/** Record that capture step `step` did not land. Never throws; the error text is the message only, never the prompt. */
+export function reportCaptureFailure(step: string, err: unknown, sessionId?: string, emit: CaptureEmit = defaultEmit): void {
   try {
+    const message = stripPrivateContent(err instanceof Error ? err.message : String(err ?? 'not written')).replace(/\s+/g, ' ').slice(0, 300);
+    const ts = new Date().toISOString();
+    emit({
+      source: 'satisfaction-capture',
+      ts,
+      kind: 'other',
+      severity: 'low',
+      title: `SatisfactionCapture: ${step} failed`,
+      summary: `${step}: ${message}`,
+      ref: null,
+      url: null,
+      privacy_class: 'personal',
+      dedup_key: `satisfaction-capture:${step}:${ts.slice(0, 10)}`,
+      meta: { step, ...(sessionId ? { session: sessionId } : {}) },
+    });
+  } catch { /* the channel itself must never break the hook */ }
+}
+
+/** Every deterministic leg, in order. Exported so HookBridge prompt-context can run it in-process for an armed session. */
+export async function run(data: HookInput, deps: RunDeps = {}): Promise<void> {
+  const emit = deps.emit ?? defaultEmit;
+  const recordErratum = deps.recordErratum ?? recordHookErratum;
+  const failureCapture = deps.failureCapture ?? captureFailure;
+  const fail = (step: string, err: unknown) => reportCaptureFailure(step, err, data.session_id, emit);
+  try {
+    if (isScriptedSession()) { console.error('[SatisfactionCapture] Scripted claude -p session, skipping'); return; }
     // A text's view or delivered history is never the principal's words: every leg reads the request only.
     const raw = data.prompt || data.user_prompt || '';
     const prompt = textRequest(raw);
@@ -503,72 +570,81 @@ export async function run(data: HookInput): Promise<void> {
     if (!prompt || !sessionId) { return; }
 
     // ── SKIP: System text ──
-    if (isSystemText(prompt)) {
+    if (isSystemText(prompt) || isMachineText(prompt)) {
       console.error('[SatisfactionCapture] System text, skipping');
       return;
     }
+    const publicPrompt = stripPrivateContent(prompt);
+    if (isSystemText(publicPrompt) || isMachineText(publicPrompt)) return;
 
     // ── FAST PATH: Explicit rating (checked BEFORE the length skip so a bare
     // "9"/"10" — length 1-2 — is still captured; #1182). ──
-    // Menu guard reads the global cache (cheap, best-effort); the response
-    // preview below still comes from the session's own transcript.
-    const explicitResult = parseExplicitRating(prompt, getLastResponse());
+    // The menu guard reads THIS session's whole last reply: the global cache keeps the first 2000 characters of
+    // whichever session spoke last, so a menu at the end of a longer reply was invisible to it. The guards only
+    // reject, so the transcript is read only when the prompt parses as a rating without them, and that read is
+    // reused for the capture below. public issue #2792, @gjaworski86
+    let explicitResult = parseExplicitRating(publicPrompt);
+    let sessionReply = '';
+    if (explicitResult) {
+      sessionReply = stripPrivateContent(getSessionLastResponse(data.transcript_path, sessionId));
+      explicitResult = parseExplicitRating(publicPrompt, sessionReply);
+    }
 
-    if (!explicitResult && prompt.length < MIN_PROMPT_LENGTH) {
+    if (!explicitResult && publicPrompt.length < MIN_PROMPT_LENGTH) {
       console.error('[SatisfactionCapture] Prompt too short, skipping');
       return;
     }
 
     if (explicitResult) {
       console.error(`[SatisfactionCapture] Explicit rating: ${explicitResult.rating}`);
-      const lastResponse = getSessionLastResponse(data.transcript_path);
+      // public issue #2626, @drpaulobernardy: strip <private> before the learning and FAILURES captures see it.
+      const comment = stripPrivateContent(explicitResult.comment ?? '').trim();
 
       // 2.0.0: EVERY rating is one Errata row. The deep FAILURES capture still runs at <= 3 and its directory
       // hangs off the row as links.failure_dir, so one ledger indexes everything.
       let failureDir: string | null = null;
       if (explicitResult.rating < 5) {
-        captureLowRatingLearning(explicitResult.rating, explicitResult.comment || '', lastResponse, 'explicit');
+        captureLowRatingLearning(explicitResult.rating, comment, sessionReply, 'explicit');
         if (explicitResult.rating <= 3) {
-          failureDir = await captureFailure({
+          failureDir = await failureCapture({
             transcriptPath: data.transcript_path,
             rating: explicitResult.rating,
-            sentimentSummary: explicitResult.comment || `Explicit low rating: ${explicitResult.rating}/10`,
-            detailedContext: lastResponse,
+            sentimentSummary: comment || `Explicit low rating: ${explicitResult.rating}/10`,
+            detailedContext: sessionReply,
             sessionId,
           }).catch((err) => {
             console.error(`[SatisfactionCapture] Failure capture error: ${err}`);
+            fail('failure-capture', err);
             return null;
           });
         }
       }
 
-      const row = recordHookErratum({
-        prompt: explicitResult.comment || `Explicit rating: ${explicitResult.rating}/10`,
+      const row = recordErratum({
+        prompt: comment || `Explicit rating: ${explicitResult.rating}/10`,
         sessionId,
         transcriptPath: data.transcript_path,
         kind: explicitResult.rating >= 7 ? 'praise' : 'complaint',
         rating: explicitResult.rating,
-        frustration: frustrationRead(prompt).score,
+        frustration: frustrationRead(publicPrompt).score,
         tags: ['rating'],
         ...(failureDir ? { links: { failure_dir: failureDir } } : {}),
       });
       if (row) console.error(`[SatisfactionCapture] Errata ${row.id} (rating ${explicitResult.rating})`);
+      else fail('explicit-rating-erratum', 'no Errata row written for an explicit rating');
 
       addRatingPulse(sessionId, {
         value: explicitResult.rating,
         timestamp: Date.now(),
-        message: explicitResult.comment?.slice(0, 32),
+        message: comment ? comment.slice(0, 32) : undefined,
       });
       return;
     }
 
     // ── FAST PATH: Positive praise ──
-    // 1.5.0: intensifiers/profanity are stripped before the short-praise check,
-    // so the principal's actual praise register ("Great fucking job.") lands as
-    // a rating instead of vanishing (praise worded that way was once never captured
-    // as a rating at all).
+    // Strip intensifiers before checking for short praise so emphatic praise still counts as a rating.
     const INTENSIFIERS = new Set(['fucking', 'fuckin', 'damn', 'goddamn', 'hella', 'so', 'very', 'really', 'absolutely', 'super', 'truly']);
-    const normalizedPrompt = prompt.trim().toLowerCase().replace(/[.!?,'"]/g, '');
+    const normalizedPrompt = publicPrompt.trim().toLowerCase().replace(/[.!?,'"]/g, '');
     const promptWords = normalizedPrompt.split(/\s+/).filter(w => !INTENSIFIERS.has(w));
     const praiseKey = promptWords.join(' ');
     if (promptWords.length <= 2) {
@@ -576,8 +652,8 @@ export async function run(data: HookInput): Promise<void> {
           || (promptWords.length === 2 && promptWords.every(w => POSITIVE_PRAISE_WORDS.has(w)))) {
         // Praise carries rating NULL: the schema's rating is "a number the human
         // actually gave", and praise gives none. Never synthesize one here.
-        const row = recordHookErratum({
-          prompt: prompt.trim(),
+        const row = recordErratum({
+          prompt: publicPrompt.trim(),
           sessionId,
           transcriptPath: data.transcript_path,
           kind: 'praise',
@@ -585,54 +661,38 @@ export async function run(data: HookInput): Promise<void> {
           frustration: 0,
           tags: ['praise'],
         });
-        console.error(`[SatisfactionCapture] Praise → Errata ${row ? row.id : '(failed)'}: "${prompt.trim()}"`);
+        console.error(`[SatisfactionCapture] Praise → Errata ${row ? row.id : '(failed)'}: "${publicPrompt.trim()}"`);
+        if (!row) fail('praise-erratum', 'no Errata row written for praise');
         return;
       }
     }
 
-    // ── STANDING DIRECTIVE: "from now on X" → Upgrades store (no inference) ──
-    // Isolated + fail-open: any error here is swallowed and we still exit 0.
+    // ── STANDING DIRECTIVE: "from now on X" (no inference) ──
+    // 3.0.0: the directive is read here and written below as part of the prompt's one Errata row. No Upgrades record
+    // is filed at capture so the requested change has time to happen first. Review's daily run files one,
+    // answering this row, only when no change follows within 48 hours
+    // (Journey.promoteDirectives, Review ISA ISC-268). Isolated + fail-open.
+    let directive: string | null = null;
     try {
       const input = directiveInput(prompt);
-      const directive = input ? detectStandingDirective(input) : null;
-      if (directive) {
-        // 2.0.0: the ledger is the front door. The directive lands in Errata as a
-        // feature-request, then files its Upgrades record, and the row carries the
-        // upgrade id — so Upgrades is downstream of Errata, not a parallel door.
-        const res = addUpgrade({
-          claim: directive.slice(0, 900),
-          source: 'directive',
-          current_state: 'Stated by the principal in-session; not yet encoded in infrastructure.',
-          confidence: 0.9,
-          session_id: sessionId,
-          evidence: [`session:${sessionId}`],
-        });
-        const row = recordHookErratum({
-          prompt: directive,
-          sessionId,
-          transcriptPath: data.transcript_path,
-          kind: 'feature-request',
-          rating: null,
-          frustration: 0,
-          tags: ['directive'],
-          ...(res.created ? { links: { upgrade_id: res.id } } : {}),
-        });
-        console.error(`[SatisfactionCapture] Standing directive → Errata ${row ? row.id : '(failed)'} → upgrade ${res.created ? res.id : `(${res.reason})`}`);
-      }
+      const cleanInput = input === prompt ? publicPrompt : input && stripPrivateContent(input);
+      directive = cleanInput ? detectStandingDirective(cleanInput) : null;
     } catch (err) {
       console.error(`[SatisfactionCapture] Directive leg error: ${err}`);
+      fail('directive-leg', err);
     }
+    let directiveRecorded = false;
 
     // ── EXPLICIT CORRECTION: deterministic complaint capture (no inference) ──
     // Runs only after the explicit-rating and positive-praise fast-paths have both
     // exited, so it never fires on a rating, praise, system text, or a slash command.
     // Isolated + fail-open: any error here is swallowed and we still exit 0.
     try {
-      const complaint = detectExplicitCorrection(prompt);
+      const complaint = detectExplicitCorrection(publicPrompt);
       // 1.7.0 Errata leg: a correction OR a work-directed frustration hit (profanity +
       // negative signal + work reference) is one line in the ledger, verbatim, with the
       // session-anchored response, the ask before it, and the last tool calls.
-      const fr = frustrationRead(prompt);
+      const fr = frustrationRead(publicPrompt);
       // 2.0.0: the FAILURES capture runs FIRST so its directory can hang off the
       // Errata row. One ledger indexes the deep context instead of two corpora
       // accumulating the same incident side by side.
@@ -640,10 +700,10 @@ export async function run(data: HookInput): Promise<void> {
       if (complaint) {
         // 1.5.0: session-anchored — the complained-about response comes from THIS
         // session's transcript, never the cross-session global cache.
-        const cachedResponse = getSessionLastResponse(data.transcript_path);
+        const cachedResponse = stripPrivateContent(getSessionLastResponse(data.transcript_path, sessionId)); // public issue #2626, @drpaulobernardy
         if (cachedResponse) {
           console.error(`[SatisfactionCapture] Explicit correction detected → FAILURES capture`);
-          failureDir = await captureFailure({
+          failureDir = await failureCapture({
             transcriptPath: data.transcript_path,
             rating: 3, // internal severity gate value only — captureSource below keeps the record honest
             captureSource: 'correction',
@@ -652,26 +712,44 @@ export async function run(data: HookInput): Promise<void> {
             sessionId,
           }).catch((err) => {
             console.error(`[SatisfactionCapture] Correction capture error: ${err}`);
+            fail('correction-capture', err);
             return null;
           });
-          // Correction→upgrade dual-write removed 2026-08-06: it filled the Upgrades
-          // store with raw complaint text (most of its records, none consumed by anything).
-          // The 2026-07-23 "every correction triggers upgrade thinking" directive is
-          // served by this FAILURES capture — /algo clusters that corpus into real
-          // source=algo-run records with drafted recommendations.
+          // Keep raw complaints in FAILURES. /algo clusters them before drafting
+          // recommendations as source=algo-run records in Upgrades.
         }
       }
 
-      if (fr.fires) {
-        const row = recordHookErratum({
-          prompt, sessionId, transcriptPath: data.transcript_path,
+      if (fr.fires && publicPrompt.trim()) {
+        // One prompt, one row: an angry "from now on" is this row with the directive tag, never a second row with
+        // its frustration score reset.
+        const row = recordErratum({
+          prompt: publicPrompt, sessionId, transcriptPath: data.transcript_path,
           kind: fr.correction ? 'correction' : 'complaint', frustration: fr.score,
+          ...(directive ? { tags: ['directive'] } : {}),
           ...(failureDir ? { links: { failure_dir: failureDir } } : {}),
         });
-        if (row) console.error(`[SatisfactionCapture] Errata ${row.id} (frustration ${fr.score}${failureDir ? ', failures linked' : ''})`);
+        if (row) { directiveRecorded = !!directive; console.error(`[SatisfactionCapture] Errata ${row.id} (frustration ${fr.score}${directive ? ', directive' : ''}${failureDir ? ', failures linked' : ''})`); }
+        else fail('frustration-erratum', 'no Errata row written for a correction or frustration');
       }
     } catch (err) {
       console.error(`[SatisfactionCapture] Correction leg error: ${err}`);
+      fail('correction-leg', err);
+    }
+
+    // A calm directive is its own row: a feature request in the principal's words, tagged directive.
+    if (directive && !directiveRecorded) {
+      try {
+        const row = recordErratum({
+          prompt: directive, sessionId, transcriptPath: data.transcript_path,
+          kind: 'feature-request', rating: null, frustration: 0, tags: ['directive'],
+        });
+        console.error(`[SatisfactionCapture] Standing directive → Errata ${row ? row.id : '(failed)'}`);
+        if (!row) fail('directive-erratum', 'no Errata row written for a standing directive');
+      } catch (err) {
+        console.error(`[SatisfactionCapture] Directive row error: ${err}`);
+        fail('directive-leg', err);
+      }
     }
 
     // ── 7.0.0 BLE: implicit-sentiment inference REMOVED ──
@@ -683,6 +761,7 @@ export async function run(data: HookInput): Promise<void> {
     return;
   } catch (err) {
     console.error(`[SatisfactionCapture] Fatal error: ${err}`);
+    fail('fatal', err);
     return;
   }
 }
@@ -691,9 +770,9 @@ async function main() {
   console.error('[SatisfactionCapture] Hook started');
   const input = await readStdinWithTimeout();
   let data: HookInput;
-  try { data = JSON.parse(input); } catch { process.exit(0); }
+  try { data = JSON.parse(input); } catch (err) { reportCaptureFailure('input-parse', err); process.exit(0); }
   // Armed LifeOSHooks session: run() is called by HookBridge prompt-context instead.
-  if (hookCovers(data.session_id ?? '', 'prompt-context')) process.exit(0);
+  if (composerCovers(data.session_id ?? '', 'SatisfactionCapture')) process.exit(0);
   await run(data);
   process.exit(0);
 }

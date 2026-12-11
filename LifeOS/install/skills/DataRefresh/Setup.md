@@ -38,6 +38,7 @@ The repo path must exist on disk, or the tool refuses to load the registry and n
 | `verifyUrl` | no | Live JSON endpoint checked after deploy |
 | `verifyField` | no | Dot-path to the freshness timestamp inside that JSON |
 | `dataset` | no | Source-of-record dataset: `update` argv array, optional `cwd`, optional `summary` file the tool flags when its dates look older than the data |
+| `partners` | no | Names of other targets that read this site's published data. After this target refreshes, each partner refreshes too, with the same `--deploy`, and each target runs at most once per run, so two sites that partner each other never loop. |
 | `notes` | no | Free text |
 
 Each run appends one line to `LIFEOS/MEMORY/OBSERVABILITY/datarefresh.jsonl`; the tool creates it.

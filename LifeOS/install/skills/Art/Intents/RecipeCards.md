@@ -49,14 +49,15 @@ Aspect ratio by recipe type (`--aspect-ratio`):
 ART_DIR=<working dir outside Downloads>   # e.g. scratchpad/art/<slug>; SKILL.md § Output staging
 bun run ~/.claude/skills/Art/Tools/Generate.ts \
   --intent=RecipeCards \
-  --model nano-banana-pro \
+  --model nano-banana \
+  --thinking high \
   --prompt "[YOUR PROMPT]" \
   --size 2K \
   --aspect-ratio 9:16 \
   --output "$ART_DIR"/recipe-card.png
 ```
 
-nano-banana-pro is the model for this intent (best text rendering for steps).
+nano-banana at `--thinking high` is the model for this intent: the steps are text, and high thinking is what keeps many labels right (`References/Models/NanoBanana3.md`).
 
 Look at the image with the Read tool before judging it. Open it for the principal only after the quality loop in SKILL.md passes:
 ```bash

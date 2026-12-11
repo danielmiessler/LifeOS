@@ -2,12 +2,13 @@ import { existsSync } from "fs"
 import { join } from "path"
 
 /**
- * The house-control script (hue.ts, roomba.ts, eightsleep.ts) inside the private home skill, or null when this
+ * The house-control script (the lights, vacuum, thermostat and bed CLIs) inside the private home skill, or null when this
  * install does not have it. The skills directory comes from the caller (Paths.getSkillsDir()), so a relocated
  * Claude home resolves the same way as every other optional private tool, and an install without the home skill
  * gets a clear "not installed" answer instead of a failed spawn.
  */
 export function houseScript(skillsDir: string, skillName: string, script: string): string | null {
+  if (!skillName) return null // no skill fills this role on this install
   const path = join(skillsDir, skillName, script)
   return existsSync(path) ? path : null
 }
@@ -32,6 +33,10 @@ export function houseCommand(body: HouseActionBody): string[] | null {
   } else if (device === "vacuum") {
     const map: Record<string, string> = { clean: "clean", stop: "stop", pause: "pause", resume: "resume", dock: "dock", locate: "locate" }
     if (typeof action === "string" && Object.hasOwn(map, action)) return ["roomba.ts", map[action]!, target]
+  } else if (device === "thermostat") {
+    // target is the paired thermostat's key; the tool resolves names and aliases too
+    if (action === "mode" && typeof body.value === "string" && ["off", "heat", "cool", "auto"].includes(body.value)) return ["thermostat.ts", "set", target, "mode", body.value]
+    if (action === "temp" && value !== undefined && value >= 10 && value <= 32) return ["thermostat.ts", "set", target, "temp", String(Math.round(value * 2) / 2)]
   } else if (device === "bed") {
     // target is the side: left | right | mine | both (a solo Pod ignores it)
     const side = ["left", "right", "mine", "both"].includes(target) ? target : "mine"

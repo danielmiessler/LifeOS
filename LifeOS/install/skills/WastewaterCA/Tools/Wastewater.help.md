@@ -28,8 +28,8 @@ Run it from `~/.claude`.
 The region comes from `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/<this skill's folder name>/Config.md`, or the file named by `WASTEWATER_CONFIG`. Two lines matter:
 
 ```markdown
-- region: Sacramento area
-- counties: Sacramento 06067; Yolo 06113; Placer 06061
+- region: Example region
+- counties: Example County 06991; Sample County 06993
 ```
 
 `covid` matches each county name inside CDC's `counties_served`; `panel` matches each FIPS code inside CDPH's `county_names`. With no Config.md, both run statewide. `--statewide` ignores the counties for one run.

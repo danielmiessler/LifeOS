@@ -1,7 +1,10 @@
 /**
  * Vigil deterministic severity routing and interruption ceiling, plus the F12 decider for job texts (shadow and enforce), the watch sub-cap and per-source text caps.
- * 0.9.0 (STATVS split p1): `let_be` is a routing action (a policy route value: recorded, nothing shown), and the severity ceiling is Policy.severityCeiling(), so every `advocate-*` source runs under medium whether or not the policy names it (Vigil ISC-447).
- * @version 0.9.0
+ * 0.9.0 (Replay split p1): `let_be` is a routing action (a policy route value: recorded, nothing shown), and the severity ceiling is Policy.severityCeiling(), so every `advocate-*` source runs under medium whether or not the policy names it (Vigil ISC-447).
+ * 0.0.10.0: a source on its own text lane (`text_budget_separate`, separateLane) neither counts toward nor waits on the daily budget (Vigil ISC-592).
+ * 0.0.11.0: texts are ranked by kind (KIND_PRIORITY). Machinery, news and unclassified texts never take the last `text_budget_reserve` slots of the daily
+ *   budget, and every other non-critical text held by quiet hours or the budget waits in the release queue instead of the digest (Vigil F30).
+ * @version 0.0.11.0
  */
 import { createHash } from "node:crypto";
 import type { VigilEvent } from "./Schema";
@@ -30,9 +33,23 @@ export const budgetUsedAt = (b: TextBudget, at: number): number => b.texts.filte
 /** What was left of the budget at `at` itself: only texts inside the 24 hours ending then (shadow's record of the job's own moment). */
 export const budgetLeftAt = (b: TextBudget, at: number): number => Math.max(0, b.cap - b.texts.filter((ts) => { const t = Date.parse(ts); return t >= at - 86_400_000 && t <= at; }).length);
 
-/** A text that skips the 24h ceiling: its ref or title carries a configured `text_ceiling_exempt` substring. It still counts as a send. */
+/** A text that skips the 24h ceiling: its source, ref or title carries a configured `text_ceiling_exempt` substring. It still counts as a send,
+ *  and its source's own cap and quiet hours still hold (ISC-512: `watch-breaking` is exempt by source). */
 export const ceilingExempt = (event: VigilEvent, policy: VigilPolicy): boolean =>
-  (policy.text_ceiling_exempt ?? []).some((s) => s && (`${event.ref ?? ""} ${event.title}`).includes(s));
+  (policy.text_ceiling_exempt ?? []).some((s) => s && (`${event.source} ${event.ref ?? ""} ${event.title}`).includes(s));
+/** A source on its own text lane (`text_budget_separate`, ISC-538): its texts neither count toward the daily budget nor wait on it. It must carry its own
+ *  `source_text_cap_per_24h` entry, so a listed source with no cap fails closed and counts as normal. Quiet hours, trust and the 72h story hold still apply. */
+export const separateLane = (policy: VigilPolicy, source: string | undefined): boolean =>
+  !!source && (policy.text_budget_separate ?? []).includes(source) && sourceTextCap(policy, source) !== null;
+/** A send and the ledger row Relay writes for it are stamped a moment apart; the one row this close to a send is that send. */
+export const SAME_SEND_MS = 2_000;
+/** The rows of `texts` that are sends on a separate lane: for each such send, the one text nearest it within SAME_SEND_MS (that send's own row). Every other text stays. */
+export function separateSendRows(texts: string[], laneSends: string[]): Set<number> {
+  const drop = new Set<number>();
+  for (const s of laneSends) { const t = Date.parse(s); let best = -1, gap = Infinity; texts.forEach((x, i) => { if (drop.has(i)) return; const g = Math.abs(Date.parse(x) - t); if (g <= SAME_SEND_MS && g < gap) { best = i; gap = g; } }); if (best >= 0) drop.add(best); }
+  return drop;
+}
+export const withoutSeparateSends = (texts: string[], laneSends: string[]): string[] => { const drop = separateSendRows(texts, laneSends); return texts.filter((_, i) => !drop.has(i)); };
 /** Watch workflows (LIFEOS/WATCHES) emit under `watch-<name>`. Many polling sources must not spend the one daily text budget a real ops alert needs. */
 /** The same `watch-` prefix names a watch's workflow and its Vigil source, so one predicate (defined beside the streak code in vigil-emit.ts) answers for both. */
 export const isWatchSource = (source: string): boolean => isWatchWorkflow(source);
@@ -41,6 +58,27 @@ export const WATCH_CAP_REASON = "watch text sub-cap reached (shared by every wat
 /** A critical watch event is exempt, as every critical text is from the general ceiling: an urgent warning must not wait behind three routine watch texts. The rest of the brake on a swarm is `source_events_per_hour` and the 72h story hold. */
 export const watchTextCap = (policy: VigilPolicy): number => { const v = policy.watch_text_cap_per_24h; return Number.isInteger(v) && v >= 0 ? v : 3; };
 export const SOURCE_CAP_REASON = "this source's daily text cap reached";
+/** A quiet-held text that waits in the release queue and goes out on the first tick after quiet hours end (ISC-1393, widened to every kind that matters by F30). */
+export const QUIET_RELEASE_REASON = "quiet hours: sent when they end";
+/**
+ * F30 (ISC-1394): what a text is worth when the phone's budget is short, by its kind. Life (goals, plans, people), money, customer,
+ * security and health come first; machinery (infra), news and unclassified texts wait. One general ranking, never a list of sources.
+ */
+export const KIND_PRIORITY: readonly VigilEvent["kind"][] = ["life", "money", "customer", "security", "health", "ai", "other", "news", "infra", "notification"];
+export const kindRank = (kind: VigilEvent["kind"]): number => { const i = KIND_PRIORITY.indexOf(kind); return i < 0 ? KIND_PRIORITY.length : i; };
+/** Kinds that wait: they never take the reserved last slots of the daily budget, and a text of theirs that is held goes to the digest. */
+export const lowPriority = (kind: VigilEvent["kind"]): boolean => kindRank(kind) >= kindRank("other");
+export const RESERVE_REASON = "daily text budget: the last slots are kept for life, money, customer, security and health texts";
+/** The budget slots kept for the kinds that matter (`text_budget_reserve`); a bad value keeps none. */
+export const budgetReserve = (policy: VigilPolicy, cap: number): number => { const v = policy.text_budget_reserve; return Number.isInteger(v) && v! > 0 ? Math.min(v!, cap) : 0; };
+/** How long a held text may wait in the release queue before it is filed to the digest instead: news a day old is not news. */
+export const RELEASE_MAX_AGE_MS = 24 * 3_600_000;
+export const RELEASE_STALE_REASON = "waited a day in the release queue: filed to the digest";
+/** ISC-1395: a held decision that waits in the release queue (sent when quiet hours end or a budget slot opens) rather than going to the digest. */
+export const releasable = (d: Decision): boolean => !d.job && d.action === "held" && !d.event.id.startsWith("collapsed:") && d.event.severity !== "critical" && !lowPriority(d.event.kind)
+  && [QUIET_RELEASE_REASON, BUDGET_REASON, "rolling 24h text ceiling reached"].includes(d.reason);
+/** The admission cap per source per tick: the source's own override when it has a valid one, else `source_events_per_hour`. */
+export const sourceAdmission = (policy: VigilPolicy, source: string): number => { const v = (policy.source_events_per_hour_by_source ?? {})[source]; return Number.isInteger(v) && v! > 0 ? v! : policy.source_events_per_hour; };
 /** The daily text cap a policy sets for one source (`source_text_cap_per_24h`), or null when it sets none. A bad value is no cap, never zero. */
 export const sourceTextCap = (policy: VigilPolicy, source: string): number | null => { const v = (policy.source_text_cap_per_24h ?? {})[source]; return Number.isInteger(v) && v! >= 0 ? v! : null; };
 /** A source's texts already sent, read back from `sentStories`: by the story's recorded source, and by key prefix for a story recorded before the source was kept (an event's own meta.key need not start with its source). */
@@ -49,7 +87,9 @@ export const sentBySource = (stories: SentStory[], source: string, cutoff: numbe
 export function route(events: VigilEvent[], opts: { policy: VigilPolicy; recentTexts: Array<string | { ts: string }>; recentWorkRepo?: Array<string | { ts: string }>; now: Date; sentStories?: SentStory[]; quiet?: boolean; budget?: TextBudget }): Decision[] {
   // With a budget (F12 enforce, ISC-141) the count and cap are every origin's; without one, Vigil's own texts against its own ceiling.
   const cutoff = opts.now.getTime() - 86_400_000, cap = opts.budget?.cap ?? opts.policy.text_ceiling_per_24h, overCap = opts.budget?.source === "ledger" ? BUDGET_REASON : "rolling 24h text ceiling reached"; let used = opts.budget ? budgetUsedAt(opts.budget, opts.now.getTime()) : opts.recentTexts.filter((x) => Date.parse(typeof x === "string" ? x : x.ts) >= cutoff).length;
-  const watchCap = watchTextCap(opts.policy), watchSent = (opts.sentStories ?? []).filter((t) => isWatchSource(t.key)); let watchUsed = watchSent.filter((x) => Date.parse(x.ts) >= cutoff).length;
+  // A watch the policy gives its own daily cap (`source_text_cap_per_24h`) is held to that cap alone: it neither spends nor waits on the shared watch sub-cap, so a day of mention texts cannot starve a breaking one (watch ISA ISC-494). Named `sharesWatchCap` and used at the three places the sub-cap is read, counted and spent.
+  const sharesWatchCap = (source: string): boolean => isWatchSource(source) && sourceTextCap(opts.policy, source) === null;
+  const watchCap = watchTextCap(opts.policy), watchSent = (opts.sentStories ?? []).filter((t) => sharesWatchCap(t.source ?? t.key.split(":")[0]!)); let watchUsed = watchSent.filter((x) => Date.parse(x.ts) >= cutoff).length;
   let workrepoUsed = (opts.recentWorkRepo ?? []).filter((x) => Date.parse(typeof x === "string" ? x : x.ts) >= cutoff).length;
   const sourceUsed = new Map<string, number>(), sourceCapReached = (source: string): boolean => { const cap = sourceTextCap(opts.policy, source); if (cap === null) return false; if (!sourceUsed.has(source)) sourceUsed.set(source, sentBySource(opts.sentStories ?? [], source, cutoff)); return sourceUsed.get(source)! >= cap; };
   const rank = ["info", "low", "medium", "high", "critical"] as const;
@@ -59,7 +99,7 @@ export function route(events: VigilEvent[], opts: { policy: VigilPolicy; recentT
   // source would fill the cap and collapse the high alerts behind it into a pulse. Severity picks WHICH events are admitted;
   // everything after keeps arrival order, so budget and story holds fall exactly as before.
   const perSource = new Map<string, number>(), keep = new Set<VigilEvent>();
-  for (const e of events.map((e, i) => ({ e, i })).sort((a, b) => rank.indexOf(b.e.severity) - rank.indexOf(a.e.severity) || a.i - b.i).map(({ e }) => e)) { const n = perSource.get(e.source) ?? 0; perSource.set(e.source, n + 1); if (n < opts.policy.source_events_per_hour) keep.add(e); }
+  for (const e of events.map((e, i) => ({ e, i })).sort((a, b) => rank.indexOf(b.e.severity) - rank.indexOf(a.e.severity) || a.i - b.i).map(({ e }) => e)) { const n = perSource.get(e.source) ?? 0; perSource.set(e.source, n + 1); if (n < sourceAdmission(opts.policy, e.source)) keep.add(e); }
   for (const original of events) { const ceiling = severityCeiling(opts.policy, original.source); const event = ceiling && rank.indexOf(original.severity) > rank.indexOf(ceiling) ? { ...original, severity: ceiling } : original; counts.set(event.source, (counts.get(event.source) ?? 0) + 1); if (keep.has(original)) admitted.push(event); else collapsed.set(event.source, [...(collapsed.get(event.source) ?? []), event]); }
   for (const [source, rows] of collapsed) { const severity = rows.reduce<VigilEvent["severity"]>((best, e) => rank.indexOf(e.severity) > rank.indexOf(best) ? e.severity : best, "info"); admitted.push({ ...rows[0]!, id: `collapsed:${source}:${rows[0]!.ts}`, severity, title: `${rows.length} more from ${source} collapsed`, summary: rows.slice(0, 20).map((e) => e.title).join("; "), dedup_key: `vigil:collapsed:${source}:${rows[0]!.ts}` }); }
   return admitted.map((event): Decision => { const intended: RouteValue = event.id.startsWith("collapsed:") ? "pulse" : opts.policy.routes[event.severity]; let action: Decision["action"] = intended, reason = event.id.startsWith("collapsed:") ? "source event cap exceeded" : `${event.severity} routes to ${intended} by policy`;
@@ -70,11 +110,11 @@ export function route(events: VigilEvent[], opts: { policy: VigilPolicy; recentT
     else if (batchTexted.has(storyKeyOf(event))) { action = "held"; reason = "same story already routed to text in this batch"; }
     else if (intended === "text" && !opts.policy.text_trusted_sources.includes(event.source)) { action = "pulse"; reason = "source not text-trusted"; }
     else if (told && !rose && event.meta?.supersedes !== true) { action = "held"; reason = "already texted about this in the last 72h"; }
-    else if (intended === "text" && opts.quiet && event.severity !== "critical") { action = "held"; reason = "quiet hours"; }
-    else if (intended === "text" && isWatchSource(event.source) && event.severity !== "critical" && watchUsed >= watchCap) { action = "held"; reason = WATCH_CAP_REASON; }
+    else if (intended === "text" && opts.quiet && event.severity !== "critical") { action = "held"; reason = lowPriority(event.kind) ? "quiet hours" : QUIET_RELEASE_REASON; }
+    else if (intended === "text" && sharesWatchCap(event.source) && event.severity !== "critical" && watchUsed >= watchCap) { action = "held"; reason = WATCH_CAP_REASON; }
     else if (intended === "text" && event.severity !== "critical" && sourceCapReached(event.source)) { action = "held"; reason = SOURCE_CAP_REASON; }
-    else if (intended === "text" && event.severity !== "critical" && used >= cap && !ceilingExempt(event, opts.policy)) { action = "held"; reason = overCap; }
-    else if (intended === "text") { used++; batchTexted.add(storyKeyOf(event)); if (isWatchSource(event.source)) watchUsed++; if (sourceTextCap(opts.policy, event.source) !== null) { sourceCapReached(event.source); sourceUsed.set(event.source, sourceUsed.get(event.source)! + 1); } }
+    else if (intended === "text" && event.severity !== "critical" && used >= cap - (lowPriority(event.kind) ? budgetReserve(opts.policy, cap) : 0) && !ceilingExempt(event, opts.policy) && !separateLane(opts.policy, event.source)) { action = "held"; reason = used >= cap ? overCap : RESERVE_REASON; }
+    else if (intended === "text") { if (!separateLane(opts.policy, event.source)) used++; batchTexted.add(storyKeyOf(event)); if (sharesWatchCap(event.source)) watchUsed++; if (sourceTextCap(opts.policy, event.source) !== null) { sourceCapReached(event.source); sourceUsed.set(event.source, sourceUsed.get(event.source)! + 1); } }
     let workrepo: Decision["workrepo"]; if (!event.id.startsWith("collapsed:") && event.meta?.workrepo === true && rank.indexOf(event.severity) >= rank.indexOf(opts.policy.issue_min_severity)) { workrepo = workrepoUsed >= opts.policy.issue_ceiling_per_24h ? "workrepo-held" : "workrepo"; if (workrepo === "workrepo") workrepoUsed++; }
     return { event, action, reason, ...(workrepo ? { workrepo } : {}) }; });
 }
@@ -83,7 +123,7 @@ export function route(events: VigilEvent[], opts: { policy: VigilPolicy; recentT
 export const JOB_CLASSES = ["security", "prep", "decision", "ops", "news"] as const; export type JobClass = typeof JOB_CLASSES[number];
 /** Classes that would always reach the phone, whatever the holds say (ISC-139/147). */
 export const ALWAYS_SEND: readonly JobClass[] = ["security", "prep", "decision"];
-const SECURITY_TEXT = /\b(security alert|breach(ed)?|compromised|intrusion|malware|phishing|unauthori[sz]ed|suspicious (log-?in|sign-?in|activity)|CVE-\d{4}-\d+|leaked (key|token|credential)s?)\b/i;
+const SECURITY_TEXT = /\b(security alert|breach(ed)?|compromised|intrusion|malware|phishing|unauthori[sz]ed|suspicious (log-?in|sign-?in|activity)|CVE-\d{4}-\d+|leaked (key|token|credential)s?|(?:key|token|credential)s? (?:(?:is|are|was|were|has been|have been|has|have|had|got) )?leaked)\b/i;
 const CHOICE_TEXT = /\b(should i|shall i|want me to|do you want|would you like|which (one|option|do you)|ok(ay)? to|approve|reply (y|yes|no|\d))\b[^?]*\?|\(y\/n\)/i;
 /** Deterministic, no model: `Prep:` briefs are prep, a job named in policy `news_job_ids` is news, security wording is security, a question asking the principal to choose is decision, everything else is ops. */
 export function jobClass(jobId: string, text: string, newsJobIds: readonly string[] = loadPolicy().news_job_ids ?? []): JobClass { if (/^\s*Prep:/.test(text)) return "prep"; if (newsJobIds.includes(jobId)) return "news"; if (SECURITY_TEXT.test(text)) return "security"; if (CHOICE_TEXT.test(text)) return "decision"; return "ops"; }

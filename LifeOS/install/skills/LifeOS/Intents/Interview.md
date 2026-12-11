@@ -4,10 +4,10 @@ Runs after Setup: hands onboarding to the Interview skill (`skills/Interview`, i
 
 ## Ideal State
 
-- The Interview skill ran: its Phase0Setup captured the DA name and voice and the principal identity (`[principal]`, `da.name`, optional `da.full_name`/`display_name`/`color`, `da.voices.main.fish_reference_id`) into `CONFIG/LIFEOS_CONFIG.toml`, and its ContextCheckin captured TELOS current state and ideal state in `TELOS/TELOS.md`, with any external material the user handed over merged in.
+- The Interview skill ran its first-run path: three questions (what to call the user, what to call the assistant, what they want done first; installer ISC-89), the names and the OS timezone written to `CONFIG/LIFEOS_CONFIG.toml`, every other Phase 0 target deferred (`InterviewScan.ts --defer phase0`), and the first reply doing the third answer's work. Voice, keys, projects, the work repo and TELOS wait for first use or `/interview setup`; ContextCheckin captures TELOS current and ideal state when the user asks or the 🎤 chip says it is due.
 - `bun Tools/RenderIdentity.ts --apply --strict` exits 0 after the interview: the real names, not the scaffold's `Aria` / `Your Name`, are rendered, and no identity placeholder survives on the surfaces Doctor checks.
 - Pulse renders the user's real rings and state on first open, from `Tools/SeedPulse.ts --apply` (which writes `LIFEOS_STATE.json` and regenerates `PRINCIPAL_TELOS.md`).
-- The close names what landed (DA name, identity, N goals, current and ideal captured), points at Pulse (`localhost:31337`), and says the interview can be re-run any time to go deeper.
+- The first reply does the user's first task; its last line names what was left for later, points at Pulse (`localhost:31337`), and says `/interview setup` does the rest whenever they want.
 
 ## Anti-criteria
 
@@ -22,7 +22,7 @@ Runs after Setup: hands onboarding to the Interview skill (`skills/Interview`, i
 The order matters: RenderIdentity needs the names the interview captures, and SeedPulse reads what both wrote.
 
 1. **Confirm Setup ran** — the config tree exists (`LIFEOS/USER/CONFIG/LIFEOS_CONFIG.toml` is present, every write `existsSync`-guarded). Straight after `setup`, continue the same conversation; invoked standalone (`/LifeOS interview`), check this before anything else.
-2. **Hand off** — invoke `Skill("Interview")`. Its routing probe sends a fresh install to Phase0Setup, then ContextCheckin. The user can say `skip` to any item and `done` to stop early; partial onboarding is valid (Pulse shows what it has).
+2. **Hand off** — invoke `Skill("Interview")`. Its routing probe sends a fresh install to Phase0Setup's first-run path (three questions, then the first reply); ContextCheckin is not run on the first run. Partial onboarding is valid (Pulse shows what it has).
 3. **Render identity** — `bun Tools/RenderIdentity.ts --apply --strict` from the skill root. Exit 0 is the pass. On exit 1, read the report's `error` and `next`: `pending` names mean the interview did not capture them (go back to Phase0Setup's identity targets), and `survivors` names each surviving placeholder and its file.
 4. **SeedPulse** — `bun Tools/SeedPulse.ts` (dry-run first, then `--apply`).
 

@@ -2,14 +2,9 @@
  * ForeignDataCheck — structural detection of personal/foreign data inside the
  * system repo (~/.claude).
  *
- * Born from the 2026-08-11 lifelog incident: a concurrent session's
- * relative-write bug mirrored an absolute filesystem path INSIDE the repo
- * (LIFEOS/Users/<name>/.../lifelog-monitor-<id>.json) holding personal
- * conversation transcripts. A checkpoint commit then git-tracked the files, and
- * the release cut caught them only because the transcript CONTENT happened to
- * contain a home-path string. This module makes the catch structural: the
- * SHAPE of the path and the SHAPE of the content are each sufficient, no
- * content-string luck required.
+ * A relative write can mirror a filesystem path inside the source tree and
+ * accidentally make private records eligible for export. Check both path and
+ * content structure so detection does not depend on a recognizable string.
  *
  * The invariant enforced across its consumers: the only sanctioned
  * personal-data locations inside ~/.claude are the `LIFEOS/USER/` and
@@ -178,31 +173,30 @@ function isConversationListLike(node: unknown): boolean {
   if (!node || typeof node !== "object" || Array.isArray(node)) return false;
   const c = (node as Record<string, unknown>).conversations;
   if (!Array.isArray(c)) return false;
-  return c.slice(0, 5).some((el) => {
+  return c.some((el) => {
     if (!el || typeof el !== "object" || Array.isArray(el)) return false;
     const o = el as Record<string, unknown>;
     return typeof o.summary === "string" && ("start_time" in o || "startTime" in o || "spoken_at" in o);
   });
 }
 
-function containsTranscriptArray(node: unknown, depth: number): boolean {
-  if (depth < 0 || !node || typeof node !== "object") return false;
-  if (Array.isArray(node)) {
-    // A bare top-level array of utterances only counts with the strong shape
-    // (speaker + timestamp) — text alone is too generic without the
-    // `transcript` key scoping it.
-    return node.slice(0, 5).some((el) => {
-      if (!el || typeof el !== "object" || Array.isArray(el)) return false;
-      const o = el as Record<string, unknown>;
-      return "speaker" in o && ("spoken_at" in o || "spokenAt" in o);
-    });
-  }
-  const obj = node as Record<string, unknown>;
-  if (isConversationListLike(obj)) return true;
-  const t = obj.transcript;
-  if (Array.isArray(t) && t.slice(0, 5).some(isUtteranceLike)) return true;
-  for (const value of Object.values(obj)) {
-    if (value && typeof value === "object" && containsTranscriptArray(value, depth - 1)) return true;
+function containsTranscriptArray(parsed: unknown): boolean {
+  const pending = [parsed];
+  while (pending.length) {
+    const node = pending.pop();
+    if (!node || typeof node !== "object") continue;
+    if (Array.isArray(node)) {
+      // An unkeyed array requires the stronger speaker-and-timestamp signature.
+      for (const value of node) {
+        if (!value || typeof value !== "object") continue;
+        if (!Array.isArray(value) && "speaker" in value && ("spoken_at" in value || "spokenAt" in value)) return true;
+        pending.push(value);
+      }
+    } else {
+      const obj = node as Record<string, unknown>;
+      if (isConversationListLike(obj) || (Array.isArray(obj.transcript) && obj.transcript.some(isUtteranceLike))) return true;
+      for (const value of Object.values(obj)) if (value && typeof value === "object") pending.push(value);
+    }
   }
   return false;
 }
@@ -252,6 +246,7 @@ export function inspectPersonalTranscript(absPath: string): TranscriptInspection
     // ). Each token is remembered once seen, and every chunk is scanned
     // with the tail of the previous one so a token split across a boundary is still found.
     const seen = { conversations: false, summary: false, startTime: false, transcript: false, speaker: false, spokenAt: false, text: false };
+    let first: string | undefined;
     try {
       const fd = openSync(absPath, "r");
       try {
@@ -262,7 +257,9 @@ export function inspectPersonalTranscript(absPath: string): TranscriptInspection
           const n = readSync(fd, buf, 0, buf.length, null);
           if (n === 0) break;
           read += n;
-          const text = carry + buf.subarray(0, n).toString("latin1");
+          const chunk = buf.subarray(0, n).toString("utf8");
+          first ??= chunk.trimStart()[0];
+          const text = carry + chunk;
           seen.conversations ||= /"conversations"\s*:/.test(text);
           seen.summary ||= /"summary"\s*:/.test(text);
           seen.startTime ||= /"start_?[tT]ime"\s*:/.test(text);
@@ -278,10 +275,11 @@ export function inspectPersonalTranscript(absPath: string): TranscriptInspection
     } catch (e: any) {
       return { verdict: "error", reason: `cannot read ${absPath} (${e?.code ?? e?.message ?? e})` };
     }
-    const hit = (seen.conversations && seen.summary && seen.startTime) || (seen.transcript && seen.speaker && (seen.spokenAt || seen.text));
-    return hit
-      ? { verdict: "transcript", reason: "oversize file carries the transcript token signature" }
-      : { verdict: "clean" };
+    const hit = (seen.conversations && seen.summary && seen.startTime) || (seen.transcript && seen.speaker && (seen.spokenAt || seen.text))
+      || (first === "[" && seen.speaker && seen.spokenAt);
+    if (hit) return { verdict: "transcript", reason: "oversize file carries the transcript token signature" };
+    if (first === "{" || first === "[") return { verdict: "error", reason: "JSON exceeds the structural inspection limit" };
+    return { verdict: "clean" };
   }
 
   let text: string;
@@ -297,7 +295,7 @@ export function inspectPersonalTranscript(absPath: string): TranscriptInspection
       ? { verdict: "transcript", reason: "malformed JSON carrying the transcript token signature" }
       : { verdict: "clean" };
   }
-  return containsTranscriptArray(parsed, 3)
+  return containsTranscriptArray(parsed)
     ? { verdict: "transcript", reason: "transcript[] with speaker + spoken_at/text" }
     : { verdict: "clean" };
 }

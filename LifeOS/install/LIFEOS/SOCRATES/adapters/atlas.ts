@@ -23,7 +23,7 @@ export const atlas: Adapter = {
     if (!existsSync(SNAPSHOT)) {
       return questions.map((q) => ({
         question_id: q.id, verdict: "unknown" as const,
-        evidence: "atlas snapshot missing — run `bun LIFEOS/ATLAS/Atlas.ts export`",
+        evidence: "atlas snapshot missing — run `bun LIFEOS/CENSUS/estate/Estate.ts export`",
         computed_from: { touched: [], untouched: ["atlas:snapshot"] }, closer_version: VERSION,
       }));
     }

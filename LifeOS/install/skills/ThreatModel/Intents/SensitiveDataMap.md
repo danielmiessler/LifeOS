@@ -30,8 +30,8 @@ If the estate scope is unclear (whole estate vs one app vs one provider) and the
 Prefer the asset graph if present:
 
 ```bash
-bun ~/.claude/LIFEOS/ATLAS/Atlas.ts sql "SELECT kind, canonical_key, attrs FROM asset WHERE kind IN ('worker','domain','d1','r2','kv','repo','project')"
-bun ~/.claude/LIFEOS/ATLAS/Atlas.ts sql "SELECT canonical_key FROM asset WHERE kind IN ('d1','r2','kv')"   # data stores first
+bun ~/.claude/LIFEOS/CENSUS/estate/Estate.ts list --kind worker,domain,d1_database,r2_bucket,kv_namespace,repo,project --status active
+bun ~/.claude/LIFEOS/CENSUS/estate/Estate.ts list --kind d1_database,r2_bucket,kv_namespace --status active   # data stores first
 ```
 
 Without a graph: enumerate from what the user names plus repo/config inspection, and state in the output that coverage is user-enumerated, not graph-complete.

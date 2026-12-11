@@ -1,34 +1,36 @@
 /**
- * @version 1.5.7
+ * @version 1.0.5.8
  * notifications.ts — Session timing + ntfy push notifications
  *
  * Session timing is used by LoadContext.hook.ts to record session start.
  * ntfy push is available for hooks that need mobile/desktop notifications.
  */
 
-import { readFileSync, writeFileSync, existsSync } from 'fs';
-import { join } from 'path';
-import { homedir } from "node:os";
+import { closeSync, constants, existsSync, openSync, readFileSync, readSync } from 'fs';
 import { lifeosPath } from "./paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { atomicWrite } from '../../LIFEOS/TOOLS/lib/Boundary';
 
-const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
 const PULSE_TOML_PATH = lifeosPath('PULSE', 'PULSE.toml');
 
 // ============================================================================
 // Session Timing
 // ============================================================================
 
-const SESSION_START_FILE = '/tmp/lifeos-session-start.txt';
+const sessionStartPath = () => lifeosPath('MEMORY', 'STATE', 'session-start.txt');
 
 export function recordSessionStart(): void {
-  try { writeFileSync(SESSION_START_FILE, Date.now().toString()); } catch {}
+  try { atomicWrite(sessionStartPath(), Date.now().toString()); } catch {}
 }
 
 export function getSessionDurationMinutes(): number {
   try {
-    if (existsSync(SESSION_START_FILE)) {
-      const startTime = parseInt(readFileSync(SESSION_START_FILE, 'utf-8'));
-      return (Date.now() - startTime) / 1000 / 60;
+    const fd = openSync(sessionStartPath(), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const buffer = Buffer.alloc(32);
+      const text = buffer.toString('utf-8', 0, readSync(fd, buffer));
+      if (/^\d{1,16}$/.test(text)) return Math.max(0, Date.now() - Number(text)) / 60_000;
+    } finally {
+      closeSync(fd);
     }
   } catch {}
   return 0;

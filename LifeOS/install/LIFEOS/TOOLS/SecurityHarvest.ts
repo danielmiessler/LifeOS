@@ -20,7 +20,7 @@
  * Exit codes: 0 ok · 1 runtime error · 2 bad arguments · 3 incomplete (unreadable input or malformed records; ledger preserved)
  * --limit-files is a sample: it needs explicit --out and --summary that are not the canonical outputs, through any link or alias.
  *
- * @version 1.1.0
+ * @version 1.0.1.3
  */
 
 import { existsSync, readdirSync, statSync, type Dirent } from "node:fs";
@@ -31,7 +31,7 @@ import { atomicWrite as writeAtomic, confinedPath } from "./lib/Boundary";
 import { getClaudeDir, lifeosPath } from "./Paths";
 import { redactForEngine } from "../ASSAY/Engine";
 import { outboundClass } from "../../hooks/lib/outbound-shapes";
-import { hasNonOwnedUrl, isOwnedHost } from "../../hooks/lib/taint";
+import { hasNonOwnedUrl, isOwnedHost } from "../../hooks/lib/owned-hosts";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -355,9 +355,8 @@ export function processLines(lines: Iterable<string>, fileSidechain: boolean): F
     if (line.trim() === "") continue;
     // Every record is parsed before anything classifies it, and only its parsed fields classify it (S101): how
     // the writer spaced its JSON never decides what a record is. A line that is not a JSON object is evidence
-    // we could not read, wherever it sits in the file. The harness writes whole lines (0 of 59,682 live
-    // transcripts ended unterminated, 2026-10-15), so a torn last line is corruption too, as the evidence
-    // reader's strict mode already holds (hooks/lib/transcript-evidence.ts).
+    // we could not read, wherever it sits in the file. The harness writes whole lines, so a torn last line is corruption
+    // too, as the evidence reader's strict mode already holds (hooks/lib/transcript-evidence.ts).
     let rec: Record<string, unknown>;
     try {
       const v = obj(JSON.parse(line));
@@ -387,6 +386,7 @@ export function processLines(lines: Iterable<string>, fileSidechain: boolean): F
     if (rec.type === "attachment") {
       const a = obj(rec.attachment) ?? {};
       const text = attachmentText(a);
+      // Historical transcripts only: the framing tag and taint mark were retired 2026-10-24, so new sessions never set this.
       if (text.some(t => t.includes("EXTERNAL CONTENT via"))) tainted = true;
       if (a.type === "hook_success" && hookAsked(str(a.stdout))) {
         const id = str(a.toolUseID);
@@ -407,7 +407,7 @@ export function processLines(lines: Iterable<string>, fileSidechain: boolean): F
     const results = contentParts(rec).filter(p => p.type === "tool_result");
     const isDenial = rec.toolDenialKind !== undefined || str(rec.toolUseResult).startsWith("Error: PreToolUse:");
     // A record marked as a denial that carries no tool_result cannot say which call was stopped: unreadable
-    // evidence, counted, never read as a prompt or skipped (0 such records in the live transcripts, 2026-10-15).
+    // evidence, counted separately from prompts.
     if (isDenial && results.length === 0) { malformedRecords++; continue; }
     if (results.length > 0) {
       if (isDenial) {
@@ -425,7 +425,7 @@ export function processLines(lines: Iterable<string>, fileSidechain: boolean): F
     }
     const text = principalText(rec);
     if (text === null) continue;
-    tainted = false; // the principal's next prompt clears the taint mark
+    tainted = false; // in historical sessions the principal's next prompt cleared the (retired) taint mark
     // Sub-agent and SDK transcripts carry agent prompts on user lines, never the principal.
     const eligible = !fileSidechain && entrypoint === "cli";
     for (const id of pending.splice(0)) if (!reactions.has(id)) reactions.set(id, eligible ? text : null);
@@ -692,7 +692,7 @@ function atomicWrite(path: string, body: string): void {
 export function canonicalOutputs(): { out: string; summary: string } {
   return {
     out: lifeosPath("MEMORY", "OBSERVABILITY", "security-decisions.jsonl"),
-    summary: lifeosPath("MEMORY", "WORK", "20260928-security-glance-harvest", "harvest-summary.md"),
+    summary: lifeosPath("MEMORY", "WORK", "security-harvest", "harvest-summary.md"),
   };
 }
 
@@ -809,7 +809,7 @@ const HELP = {
         "--root DIR": "transcript tree (default: <claude dir>/projects)",
         "--limit-files N": "scan only the first N transcripts (sorted by path); a partial sample, so it needs explicit --out and --summary",
         "--out FILE": "ledger path (default: MEMORY/OBSERVABILITY/security-decisions.jsonl)",
-        "--summary FILE": "summary path (default: the harvest run's harvest-summary.md)",
+        "--summary FILE": "summary path (default: MEMORY/WORK/security-harvest/harvest-summary.md)",
       },
       output: "one JSON line on stdout: files scanned, rows by kind and label source, runtime",
     },

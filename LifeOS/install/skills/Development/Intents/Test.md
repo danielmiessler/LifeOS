@@ -19,8 +19,7 @@ Reads an application and its ISA and reports, criterion by criterion.
 
 ## Safety gates
 
-`IsaCheck.ts write-probes` flags rows that POST, PUT, PATCH, DELETE, insert, update or drop against a non-local target. The bunker row engine does not call it, so this intent is the caller. Read-only rows against production are fine. Local means the URL host (localhost, a `.local` or `.test` name, or a host labelled staging or preview), not a word in the path or query. The check matches patterns, so a custom script that writes is not caught: read an unfamiliar row before it runs against production.
-> The Bunker CLI is maintainer-private and not in the public release; run code rows with `bun test ./<path>` and suite rows with `bun skills/Assay/Tools/EvalRunner.ts`.
+`IsaCheck.ts write-probes` flags rows that POST, PUT, PATCH, DELETE, insert, update or drop against a non-local target. Read-only rows against production are fine. Local means the URL host (localhost, a `.local` or `.test` name, or a host labelled staging or preview, but never a `workers.dev` or `pages.dev` host, which runs on production bindings), not a word in the path or query. A command carrying the `Cloudflare-Workers-Version-Overrides` header counts as production too. The check matches patterns, so a custom script that writes is not caught: read an unfamiliar row before it runs against production.
 
 ## Tool contract
 
@@ -39,13 +38,10 @@ bun "$ROOT/skills/Development/Tools/Inventory.ts" sync <repo> <repo>/ISA.md     
 
 # Criteria: the row engine runs each Test Strategy row and hands judged rows to Assay
 # (glance rows to the judgment layer, eval rows to the Assay runner). Add --feature F<n> for one Feature.
-RUN="$ROOT/LIFEOS/PULSE/Bunker/bin/bunker.ts"   # maintainer-side row engine; see the note below
 bun "$RUN" test --isa <repo>/ISA.md --jobs 8 --json                    # fast asserts
 bun "$RUN" test --isa <repo>/ISA.md --deep --asserts --jobs 8 --json   # token-free deep checks
 bun "$RUN" test --isa <repo>/ISA.md --deep --jobs 8 --json             # judges included
 ```
-
-Where the row engine is not installed (it is maintainer-side and not in the public release), run each row's command directly.
 
 Assay resolves each row at the cheapest honest tier: code asserts first, then the judgment layer, then judges. A default Test typically runs in seconds; slow deterministic rows on the build lane take longer.
 

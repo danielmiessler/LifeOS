@@ -1,83 +1,55 @@
 #!/usr/bin/env bun
 /**
- * @version 3.7.13
- * TRIGGER: UserPromptSubmit (routing match, always-on) — also runs on PostToolUse via PostToolObserver and on PostToolUseFailure.
- * AlgorithmNudge — the Algorithm live nudge layer ("Events ask the rest").
+ * @version 3.1.0.4
+ * TRIGGER: UserPromptSubmit (records the primary transcript), PostToolUse (via PostToolObserver's import of run()) and
+ * PostToolUseFailure.
+ * AlgorithmNudge — the Algorithm live nudge layer ("Events ask the rest"): the rows and their bound live here.
  *
- * ROWS (what each one is for):
- *   depth-directive   — a plain-language depth directive in a NO-RUN turn signals the turn
- *                       IS a run; doctrine criteria 10/15 only have teeth once one exists.
- *   doctrine-class    — a prompt asking for judgment about the thinking system itself
- *                       (Algorithm, ISA doctrine, standing rules). Advice inherits the
- *                       blast radius of what it advises; the row asks the entry question
- *                       (run or stated reason) at the only moment a backstop can exist
- *                       (a live miss, 2026-08-15: entry misjudgment escapes every
- *                       in-run check because no run registers).
- *   (exec-delegation, sweep-delegation and inherited-dispatch are retired, 2026-10-15
- *    native-unblock ISC-17: whether to delegate, and on which model, is Claude Code's
- *    own call; a row second-guessing it was advice the model would ignore.)
- *   skill-gap        — a substantive session that never invoked a skill AND whose
- *                       prompts matched no skill's USE WHEN asks the opposite question
- *                       from skill-routing: not "you skipped a skill" but "nothing here
- *                       covers this — should a skill exist?" Advisory; the model checks
- *                       real coverage and proposes, the hook never names a skill.
- *                       He asked for this row by name, so it is a NAMED EXCEPTION to
- *                       the unobservable-state rule below; the argument is at the row.
- *   capability        — a Bash failure exercising a Doctor-tracked capability that
- *                       capabilities.json marks broken emits its compile-time CAP_FIX
- *                       command (60-min per-capability cooldown; the manifest is state
- *                       only, never a prose source).
+ * ROWS (what each one is for), all ALWAYS-ON unless marked:
+ *   late-isa            — 25+ primary tool calls with no open run: scaffold the ISA, or reopen the one that closed.
+ *                          Re-arms 75 calls after the last fire while still no run.
+ *   stale-isa           — RUN-SCOPED: 15+ tool calls inside a live run with zero ISA edits.
+ *   articulation        — an edit to a project ISA whose `## Ideal State` ladder has no L1.
+ *   alignment           — an edit to an ISA whose own state says a Discuss round is owed (align or deepen).
+ *   absence             — an edit to a `## Features` ISA with no `absence_review:` key.
+ *   destructive-infra   — a Bash command that deleted cloud infrastructure: three questions before anything closes on it.
+ *   skill-gap           — a substantive session that never invoked a skill: does a skill cover this, or should one exist?
+ *                          Named exception to the bounding rule because it uses a session-wide history.
+ *   capability          — PostToolUseFailure: a failed Bash command exercising a Doctor-tracked capability the manifest marks
+ *                          broken gets its compile-time CAP_FIX command (60-min per-capability cooldown).
  *
- * Every row is an ADVISORY QUESTION. A Stop-blocking variant was adversarially killed for
- * good reason: it Goodharts into token dispatches, because it gates on procedure instead of
- * outcome. Keep rows advisory.
+ * THE BOUND (the one home of this rule since Algorithm 10.1.0.0; it was Constitution § Events ask the rest). A row asks
+ * only about an outcome the Constitution already states, and only about state the model cannot observe from its own
+ * context: an unwritten or stale ISA, a destructive op's blast radius, a capability the manifest knows is broken. A row
+ * that maps surface phrases to a mandated procedure, passes when "a tool was invoked", or asks the model to notice what
+ * is already in front of it is banned. The skill-gap row is the one named exception, because the principal asked for
+ * it: the turn's own skill use is visible, but the session-wide tally and the cross-session cooldown are not. Every
+ * row is an advisory line, and the hook prints each ask when it fires, so no doctrine file keeps a copy of the rows. The prompt-keyed rows
+ * (skill-routing, depth-directive, doctrine-class) were cut 2026-10-25 and their code removed 2026-11-09 (R254).
  *
- * TWO SCOPES:
- *   ALWAYS-ON  (any session)          → skill-routing + depth-directive
- *                                       (UserPromptSubmit),
- *                                       late-ISA + skill-gap (PostToolUse),
- *                                       capability row (PostToolUseFailure)
- *   RUN-SCOPED (live Algorithm run)   → stale-isa
+ * UserPromptSubmit only records the primary transcript (subagent tool events are told apart by it and by agent_id) and
+ * marks a slash-command session skill-driven.
  *
- * Fires the right one-line question at the moment it's answerable. Deterministic,
- * zero inference calls, always exits 0, hot path target <20ms.
+ * The skill USE WHEN index helpers (parseUseWhen, matchSkills, buildIndex, hiddenSkills, logRoutingFire, the skill
+ * generation) are exported for the tests and CreateSkill's notes; no row calls them since the skill-routing cut.
  *
- * A row may only fire for state the model cannot observe from its own context — an
- * unwritten ISA, a stale one, a destructive op's blast radius, a capability the manifest
- * knows is broken. Asking the model to notice something already in front of it (probe-fail,
- * agent-return, claim-close, spend) is scaffolding and does not earn a row.
- * NAMED EXCEPTION (doctrine §Events, v8.22.0): entry rows — depth-directive and
- * doctrine-class — key on the prompt itself, because their job is making the run exist;
- * an entry misjudgment leaves no run for any in-run check to bind, and prose teeth for
- * exactly this class demonstrably failed live twice (2026-07-16 and 2026-08-15).
- *
- * Events (dispatched by hook_event_name):
- *   UserPromptSubmit          → routing match (always-on) + depth + doctrine-class
- *   PostToolUse               → stale-ISA | late-ISA | skill-gap
- *                               (reaches here via PostToolObserver's import of run())
- *   PostToolUseFailure        → capability row
+ * Deterministic, zero inference calls, always exits 0, hot path target <20ms.
  *
  * State: MEMORY/STATE/isa-nudge/{session_id}.json
  *        MEMORY/STATE/skill-gap-nudge.json          (cross-session rate limit)
  *        MEMORY/OBSERVABILITY/skill-gap-candidates.jsonl (SuggestSkills corpus)
  *   { toolCallsSinceISAEdit, toolCallsTotal, lateISAFired, lastNudgeAt: {type: epochMs},
  *     primaryTranscript }
- *
- * Skill index: MEMORY/STATE/skill-usewhen-index.json — trigger phrases parsed from
- * every skills/*\/SKILL.md frontmatter USE WHEN clause. NEVER scanned synchronously
- * on the hot path: a stale/missing index triggers a DETACHED rebuild
- * (`bun AlgorithmNudge.hook.ts --rebuild-index`) and this turn proceeds without it.
  */
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, appendFileSync, chmodSync } from 'fs';
-import { join, dirname } from 'path';
+import { join, dirname, resolve, sep } from 'path';
 import { resolveBun } from './lib/resolve-bin';
 import { deriveAscent, type AscentState } from '../LIFEOS/TOOLS/ascent';
-import { getClaudeDir, lifeosPath } from "./lib/paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
-import { hookCovers } from "./lib/function-hooks";
-// The depth matcher is shared with the Route step (LIFEOS/ROUTER/Depth.ts): one list, never two.
-import { boundedPhraseRe, stripFences, matchDepthDirective } from "../LIFEOS/ROUTER/Depth";
-export { boundedPhraseRe, stripFences, matchDepthDirective };
+import { expandPath, getClaudeDir, lifeosPath } from "./lib/paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { composerCovers } from "./lib/function-hooks";
+// The Unicode-safe word boundary matchSkills uses; the depth matcher itself is the Route step's alone (Depth.ts).
+import { boundedPhraseRe } from "./lib/depth";
 
 // Terminal telemetry only. Headless spawns (the texting bridge, scheduled jobs) must never receive these
 // notes — once a model-drift warning and a memory-freshness line were relayed into a text reply.
@@ -88,38 +60,35 @@ if (import.meta.main && HEADLESS) process.exit(0);
 const CLAUDE_DIR = getClaudeDir();
 // Overridable so tests can PRODUCE a state-machine edge instead of hand-writing
 // its precondition, and so test runs stop appending to the production diagnostic
-// log (Forge delta audit H-B, M-E — the log was 7 lines, all of them test noise).
+// log.
 const WORK_JSON = process.env.LIFEOS_WORK_JSON
   || join(CLAUDE_DIR, 'LIFEOS', 'MEMORY', 'STATE', 'work.json');
 const SELFHEAL_LOG = process.env.LIFEOS_SELFHEAL_LOG
   || join(CLAUDE_DIR, 'LIFEOS', 'MEMORY', 'OBSERVABILITY', 'hook-selfheal.jsonl');
 const STATE_DIR = join(CLAUDE_DIR, 'LIFEOS', 'MEMORY', 'STATE', 'isa-nudge');
 const SKILLS_DIR = join(CLAUDE_DIR, 'skills');
-const INDEX_PATH = join(CLAUDE_DIR, 'LIFEOS', 'MEMORY', 'STATE', 'skill-usewhen-index.json');
 
 const STALE_ISA_THRESHOLD = 15;            // tool calls with zero ISA edits (run-scoped)
 const LATE_ISA_THRESHOLD = 25;             // tool calls with NO registered run (always-on, once)
 const LATE_ISA_REARM = 75;                 // re-arm late-ISA when calls elapsed while no run (v3.7.2, public issue #2074, PR #2083)
 const COOLDOWN_MS = 5 * 60 * 1000;         // default per-nudge-type
 const ROUTE_COOLDOWN_MS = 60 * 60 * 1000;  // per-skill routing cooldown
-const INDEX_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const ROUTING_LOG_CAP_BYTES = 512_000;     // telemetry stops appending past this (Forge audit)
 const ROUTE_MAX_MATCHES = 6;               // more matches than this = generic prompt = noise
-const ISA_PATH_RE = /(?:^|\/)(?:ISA\.md|bunker\.isa\.md)$/i;
+const ISA_PATH_RE = /(?:^|[\\/])(?:ISA\.md|bunker\.isa\.md)$/i;
 /** Exported for the L-A coverage gap: a break here makes stale-isa fire forever. */
 export const ISA_PATH_RE_FOR_TEST = ISA_PATH_RE;
+const CHECKPOINT_WORD = String.raw`(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"';&|<>()]+))`;
+const CHECKPOINT_PREFIX = new RegExp(
+  String.raw`^[ \t]*bun(?:\.exe)?[ \t]+${CHECKPOINT_WORD}[ \t]+checkpoint[ \t]+${CHECKPOINT_WORD}(?=$|\s)`,
+);
 /**
  * A run is LIVE when its derived ascent state is on the wall. Resolved through
  * `deriveAscent` — never a hand-listed phase set (doctrine v8.17.2 § Telemetry:
  * "Never hand-list phase names anywhere").
  *
- * The hand-listed version here held the RETIRED 8-station vocabulary
- * (observe/think/plan/build/execute/verify) while live ISAs wrote
- * marking/climbing/learn/complete, so no run resolved as active and every
- * run-scoped row went silent: last `stale-isa` fire 2026-07-23, and
- * `toolCallsSinceISAEditAbs` sat at 0 across all 392 recorded sessions
- * (measured 2026-07-30). Same class as the isa-utils fix of 2026-07-27, which
- * this file missed.
+ * A stale list of phase names can keep active runs from resolving and silence every run-scoped nudge.
+ * Deriving from the shared ascent table keeps the gate current.
  */
 const IN_FLIGHT: ReadonlySet<AscentState> = new Set<AscentState>(['marking', 'ascending', 'anchoring']);
 const CAPABILITIES_PATH = process.env.LIFEOS_CAPABILITIES_PATH
@@ -131,8 +100,7 @@ const SKILL_GAP_GLOBAL_COOLDOWN_MS = 12 * 60 * 60 * 1000;  // cross-session; a d
 /**
  * A test run must never write the real stamp or the real corpus. Both are cross-session
  * state, so a suite that touched them would silence the row in live sessions for twelve
- * hours and file fake evidence for SuggestSkills — caught live: a self-test session id
- * sat in the production corpus. Under `bun test` the defaults resolve to '' (writes and
+ * hours and feed test evidence to SuggestSkills. Under `bun test` the defaults resolve to '' (writes and
  * the cooldown read are skipped); a test that wants the real behavior sets the env vars
  * to its own scratch paths, which still win.
  */
@@ -142,18 +110,17 @@ const SKILL_GAP_STAMP = process.env.LIFEOS_SKILL_GAP_STAMP
 const SKILL_GAP_LOG = process.env.LIFEOS_SKILL_GAP_LOG
   || (IN_TEST ? '' : join(CLAUDE_DIR, 'LIFEOS', 'MEMORY', 'OBSERVABILITY', 'skill-gap-candidates.jsonl'));
 
-// Destructive-infra ops (Algorithm criterion 16, v8.7.0 — deleting workers deleted the apex
-// DNS record their custom domain owned; every warm-cache probe passed while the world
-// went NXDOMAIN).
+// Destructive-infrastructure ops (restore parity, Verification.md rule 6). Verify dependencies
+// independently because cached probes may still look healthy after a resource disappears.
 // Matches Bash commands that delete cloud infra resources; fires the
 // ownership-enumeration + authority-re-list + baseline-parity question.
 export const DESTRUCTIVE_INFRA_RE = new RegExp([
   /\bwrangler(?:@[\w.^~-]+)?\s+(?:[\w:-]+\s+)*delete\b/.source,            // wrangler delete, r2 bucket delete, d1 delete, kv namespace delete, pages project delete
   /\bcf\s+(?:zones|dns\s+records|registrar)\s+[\w-]*delete[\w-]*\b/.source, // cf CLI destructive subcommands
-  // cf CLI replaced Wrangler 2026-09-29: any `cf … delete` / `bulk-delete` (workers, d1, r2 buckets and objects,
-  // kv namespaces, queues, pages projects…), bare, via bunx, pinned, or forwarded by CfEnv.ts.
+  // For the cf CLI, match any `cf … delete` / `bulk-delete` (workers, d1, r2 buckets and objects,
+  // kv namespaces, queues, pages projects…), bare, via bunx, pinned, or forwarded by Airlock.ts.
   /(?<![\w.-])cf(?:@[\w.^~-]+)?\s+(?:[\w:-]+\s+)*(?:bulk-)?delete\b/.source,
-  /\bCfEnv\.ts\s+(?:[\w:-]+\s+)*(?:bulk-)?delete\b/.source,
+  /\b(?:CfEnv|Airlock)\.ts\s+(?:[\w:-]+\s+)*(?:bulk-)?delete\b/.source,
   /-X\s*DELETE\b[^|;&\n]*(?:workers\/(?:scripts|domains|services)|dns_records|custom_domains?|r2\/buckets|d1\/database|pages\/projects|zones\/)/i.source, // raw CF API deletes
 ].join('|'), 'i');
 // Articulation-missing (Algorithm v8.31.0 criteria 1 and 6 + Events row; ISAFormat
@@ -163,10 +130,10 @@ export const DESTRUCTIVE_INFRA_RE = new RegExp([
 // `## Ideal State`, or the legacy standalone `## Articulation`). Within the
 // bounding rule: an on-disk section's existence is the unwritten/stale-ISA
 // state class. Once per file per session (24h cooldown).
-const PROJECT_ISA_RE = /(?:^|\/)ISA\.md$/;
+const PROJECT_ISA_RE = /(?:^|[\\/])ISA\.md$/;
 const ARTICULATION_RE = /^###\s+L1\b|^##\s+Articulation\s*$/m;
 const ARTICULATION_COOLDOWN_MS = 24 * 60 * 60 * 1000;
-const ARTICULATION_NUDGE = 'This project ISA has no L1 in its `## Ideal State` ladder — its describe-it-in-text ideal state was never written down (ISAFormat v2.28.0). Direction comes first: before building further, write the ladder (`bun LIFEOS/TOOLS/IsaLadder.ts migrate <isa> --full` drafts it from the ISA\'s own text), run Skill("ISA","discuss <isa> discover") so the principal confirms or corrects the draft in recommended-answer rounds (criterion 6, v8.41.0), and Skill("ISA","restate") so the principal confirms L3 and L2 (criterion 1).';
+const ARTICULATION_NUDGE = 'This project ISA has no L1 in its `## Ideal State` ladder — its describe-it-in-text ideal state was never written down (ISAFormat v2.28.0). Direction comes first: before building further, write the ladder (`bun LIFEOS/TOOLS/IsaLadder.ts migrate <isa> --full` drafts it from the ISA\'s own text), run Skill("ISA","discuss <isa> discover") so the principal confirms or corrects the draft in recommended-answer rounds (criterion 6, v8.41.0), and Skill("ISA","restate") so the principal confirms L3 and L2 (Constitution § The One Loop, direction comes first).';
 
 // Alignment owed (Algorithm v8.41.0 criterion 6 + Events row; ISAFormat § The alignment
 // loop). Fires when an ISA edit lands on an ISA.md whose own state says a Discuss round is
@@ -190,22 +157,19 @@ const FEATURES_SECTION_RE = /^##\s+Features\s*$/m;
 const ABSENCE_REVIEW_RE = /^absence_review:\s*\S/m;
 const PHASE_COMPLETE_RE = /^phase:\s*complete\b/m;
 const ABSENCE_COOLDOWN_MS = 24 * 60 * 60 * 1000;
-// (advisor-consult row retired 2026-09-10 with the LifeOS Advisor agent — the principal: an
-// advisor is a meta-system, not a pickable agent, and it was doing no routing. The
-// model does the work itself now; there is no advisor open/close frontmatter convention.)
 /** The YAML frontmatter block only — a key mentioned in the body (a criterion quoting it, a code fence) is not the key. */
 function frontmatterOf(body: string): string { const m = body.match(/^---\r?\n([\s\S]*?)\r?\n---/); return m ? m[1] : ''; }
 const ABSENCE_NUDGE = 'This `## Features` ISA has no `absence_review:` key — its anti-criteria were never seeded by a mind that did not see the criteria (Algorithm v8.29.0 criterion 3; ISAFormat v2.26.0). Run the absence pass (ISA Scaffold § Absence pass: one non-forked fresh reviewer briefed from the Ideal State ladder, Problem, Vision, Constraints, Out of Scope only), or log the skip as a Decisions row and set `absence_review: skipped — <reason>`. Advisory only.';
 
-const DESTRUCTIVE_INFRA_NUDGE = 'A destructive infra op just ran (criterion 16). Three questions before anything closes on it: (1) what did that resource OWN per the provider\'s authority API — DNS records, routes, domains, bindings? A dependent record "already existing" is not evidence it survives the delete. (2) Re-list from the authority post-op — a probe through a warm cache is not the authority. (3) Does the flow that resource served still run at its measured baseline? One synthetic event is not parity.';
+const DESTRUCTIVE_INFRA_NUDGE = 'A destructive infra op just ran (Verification.md rule 6). Three questions before anything closes on it: (1) what did that resource OWN per the provider\'s authority API — DNS records, routes, domains, bindings? A dependent record "already existing" is not evidence it survives the delete. (2) Re-list from the authority post-op — a probe through a warm cache is not the authority. (3) Does the flow that resource served still run at its measured baseline? One synthetic event is not parity.';
 
 // Doctor-manifest capabilities → the command shapes that exercise them.
 // Fed by LIFEOS/TOOLS/Doctor.ts (v2 design, #1461): broken fires once with the
 // fix command, declined and live are ALWAYS silent, absent manifest is silent.
 const CAP_COMMAND_RES: Array<{ id: string; re: RegExp }> = [
   { id: 'codex', re: /\bcodex\b/ },
-  // cf (Wrangler's replacement, 2026-09-29) only at command position, so `rg cf src` is not a Cloudflare call.
-  { id: 'cloudflare', re: /\bwrangler\b|(?:^|[;&|(]|\bbunx)\s*(?:\S*\/)?cf(?:@\S+)?\s+[a-z]|\bCfEnv\.ts\b/ },
+  // Match cf at command position so a search such as `rg cf src` does not get classified as a Cloudflare call.
+  { id: 'cloudflare', re: /\bwrangler\b|(?:^|[;&|(]|\bbunx)\s*(?:\S*\/)?cf(?:@\S+)?\s+[a-z]|\b(?:CfEnv|Airlock)\.ts\b/ },
   // Both hostnames: source now builds this URL from PULSE_BASE (127.0.0.1),
   // but hand-typed curls and older scripts still say localhost.
   // public issue #1618, @asdf8675309
@@ -216,7 +180,8 @@ const CAP_COMMAND_RES: Array<{ id: string; re: RegExp }> = [
 interface HookInput {
   session_id?: string;
   hook_event_name?: string;
-  /** Present ONLY on a delegate's tool events — the discriminator (2026-07-30). */
+  cwd?: string;
+  /** Present ONLY on a delegate's tool events — the discriminator. */
   agent_id?: string;
   agent_type?: string;
   /** Session carrier, when the harness supplies it on UserPromptSubmit (same
@@ -226,6 +191,20 @@ interface HookInput {
   tool_name?: string;
   tool_input?: Record<string, unknown>;
   transcript_path?: string;
+}
+
+function isaPathFromCheckpointCmd(command: string, cwd?: string): string | null {
+  // Inspect the literal command prefix. The round text can contain arbitrary shell syntax.
+  const match = CHECKPOINT_PREFIX.exec(command);
+  if (!match) return null;
+  const script = match[1] ?? match[2] ?? match[3];
+  const operand = match[4] ?? match[5] ?? match[6];
+  if (!/(?:^|[\\/])IsaAlign\.ts$/.test(script) || operand.startsWith('-') || !ISA_PATH_RE.test(operand)) return null;
+  if ((!match[2] && /[$`]/.test(script)) || (!match[5] && /[$`]/.test(operand))) return null;
+  // expandPath expects a forward slash after the tilde.
+  const homeRelative = match[6] && (operand.startsWith('~/') || (sep === '\\' && operand.startsWith('~\\')));
+  const path = resolve(CLAUDE_DIR, typeof cwd === 'string' ? cwd : '', homeRelative ? expandPath(`~/${operand.slice(2)}`) : operand);
+  try { return statSync(path).isFile() ? path : null; } catch { return null; }
 }
 
 interface NudgeState {
@@ -241,8 +220,8 @@ interface NudgeState {
    *  calls later while still no run is registered (public issue #2074,
    *  @mefsnef; PR #2083, @Bowlerjim). */
   lateISAFiredAtCalls?: number;
-  /** True while an OPEN run is bound to this session. The open→closed edge
-   *  restarts the untracked-work clock (Forge audit H1). */
+  /** True while this session has an open run. Closing the run restarts the
+   *  untracked-work clock so it measures tool calls after the closure. */
   runWasOpen?: boolean;
   /** Delegate-vs-primary event tallies. A session that only ever sees delegate
    *  events is one whose top-level loop is itself an SDK agent — every tool-event
@@ -255,10 +234,6 @@ interface NudgeState {
    *  skill-gap row's central gate: a session that reached for a skill at all is
    *  not the session that needs to be asked whether one is missing. */
   skillInvoked?: boolean;
-  /** Set when the skill-routing row fires. The two rows are opposites — one says
-   *  "a skill covers this, use it", the other "nothing covers this, build one" —
-   *  and emitting both in one session is a contradiction, not two data points. */
-  routeMatched?: boolean;
   /** Primary tool calls, monotonic. Unlike toolCallsTotal (which resets on the
    *  run-closed edge), this only ever counts up, so the skill-gap substance floor
    *  measures the whole session's work and not the stretch since a run closed. */
@@ -267,8 +242,7 @@ interface NudgeState {
   lastNudgeAt: Record<string, number>;
   /** The primary conversation's transcript_path, recorded at UserPromptSubmit —
    *  the one event that never fires for subagents. Tool events whose
-   *  transcript_path differs are subagent activity: stay silent (Forge audit
-   *  2026-07-11: nudges were leaking into delegation fan-outs). */
+   *  transcript_path differs belong to subagents and receive no nudge. */
   primaryTranscript?: string;
 }
 
@@ -292,8 +266,7 @@ function readJson<T>(path: string, fallback: T): T {
   } catch { return fallback; }
 }
 
-/** session_id must be a plain token — anything else (traversal, separators)
- *  is refused outright (Forge audit 2026-07-11, finding 3). */
+/** Require a plain session_id token so it can safely be used as a filename component. */
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 function loadState(sessionId: string): NudgeState {
@@ -309,7 +282,6 @@ function loadState(sessionId: string): NudgeState {
     primaryEvents: s.primaryEvents ?? 0,
     silenceLogged: s.silenceLogged ?? false,
     skillInvoked: s.skillInvoked ?? false,
-    routeMatched: s.routeMatched ?? false,
     primaryCalls: s.primaryCalls ?? 0,
     skillGapFired: s.skillGapFired ?? false,
     lastNudgeAt: s.lastNudgeAt ?? {},
@@ -372,21 +344,10 @@ function closedRunFor(sessionId: string): { progress: string } | null {
 }
 
 /**
- * Find the OPEN run bound to this harness session UUID — tracked and still on
- * the wall. `registry` is injectable so the regression tests exercise THIS
- * function rather than only the extracted predicates (Forge audit M3: deleting
- * the tracked check left all 50 tests green).
- *
- * There is deliberately no `hasRegisteredRun` companion any more. It used to
- * gate `late-isa` on "was a run EVER written", which combined with this
- * function to black out a session completely the moment its run closed: a
- * closed row is not in flight, so `stale-isa` was impossible, and it was still
- * tracked, so `late-isa` stayed suppressed — no third path, for the rest of the
- * session (Forge audit H1; 6 of 24 live UUIDs were in that state, one at 348
- * tool calls, including the run that found it). The untracked-work clock now
- * RESTARTS when a run closes, which re-arms `late-isa` for the next stretch
- * while still keeping it quiet in the moments right after a completion — the
- * 2026-07-12 misfire this originally guarded against.
+ * Find the open, tracked run for this harness session UUID. Tests inject the
+ * registry to exercise the tracked-run check through this function.
+ * Restart the untracked-work clock when an open run closes. That re-arms late-ISA for new work while
+ * keeping it quiet immediately after a completion.
  */
 export function activeAlgorithmSession(
   sessionId: string,
@@ -424,14 +385,14 @@ export function parseUseWhen(description: string): string[] {
     // the YAML closing quote on its last phrase (public issue #2179, @drpaulobernardy).
     .split(/[,·]| OR /)
     .map(p => p.trim().toLowerCase().replace(/["'”]+$/, '').replace(/\.$/, ''))
-    // floor 6 matches the matchSkills floors — shorter phrases are dead index
-    // weight (Forge audit 2026-07-11, finding 5)
+    // Match the six-character minimum in matchSkills so the index stores only
+    // phrases the matcher can use.
     .filter(p => p.length >= 6 && p.length <= 60);
 }
 
 /** Generic English words that are legitimate USE WHEN triggers for a human
  *  reading a skill list but pure noise as automatic single-word matchers —
- *  they fire on ordinary prose (Forge audit 2026-07-11, finding 2). Multiword
+ *  they fire on ordinary prose. Multiword
  *  phrases containing them still match. Tune from the routing telemetry. */
 const ROUTE_STOPWORDS = new Set([
   'research', 'analyze', 'analysis', 'network', 'profile', 'metrics', 'revenue',
@@ -489,8 +450,7 @@ export function hiddenSkills(claudeDir: string = CLAUDE_DIR): Set<string> {
   return hidden;
 }
 
-/** Build the index by scanning skills/*\/SKILL.md frontmatter. Slow path only —
- *  invoked via --rebuild-index (detached from the hot path). */
+/** Build an in-memory index from skills/*\/SKILL.md frontmatter. */
 export function buildIndex(): SkillIndex {
   const entries: SkillIndex['entries'] = [];
   let dirs: string[] = [];
@@ -523,8 +483,6 @@ export function buildIndex(): SkillIndex {
   return { builtAt: Date.now(), entries, gen } as unknown as SkillIndex;
 }
 
-/** Routing-fire telemetry — the tuning instrument for the noise floors
- *  (Forge audit 2026-07-11, finding 2: tune from real fire-rate data). */
 /**
  * Cross-session gate for the skill-gap row. Per-session `lastNudgeAt` cannot rate-limit
  * a row that fires once per session by construction — a run of short sessions would ask
@@ -571,11 +529,10 @@ const SKILL_GAP_NUDGE = (calls: number) =>
   + `and offer CreateSkill. If it is one-off or already covered, say nothing.`;
 
 /**
- * Routing-fire telemetry. Counts and identifiers only, the same rule as
- * recordSkillGap above: the prompt's length, never its text (a hooks audit
- * dropped the 80-char prompt_head). `fired` holds skill names and
- * USE WHEN phrases from our own skill index, never user input. The file is 0600
- * and an existing looser file is tightened on every write (idempotent repair).
+ * Routing telemetry records counts and identifiers, as recordSkillGap does.
+ * It stores prompt length and omits prompt text. `fired` contains skill names
+ * and USE WHEN phrases from the skill index. Each write enforces mode 0600,
+ * including on an existing file with looser permissions.
  */
 export function logRoutingFire(
   sessionId: string,
@@ -590,8 +547,7 @@ export function logRoutingFire(
       prompt_chars: prompt.length,
       fired: matches.map(m => `${m.skill}:${m.phrase}`),
     });
-    // Bounded append (Forge audit 2026-07-11): tuning telemetry, not a system of
-    // record. Newest lines are lost when full; that's fine for floor-tuning.
+    // Stop appending at the cap because this telemetry only tunes the matcher.
     if (existsSync(path)) {
       const st = statSync(path);
       if ((st.mode & 0o077) !== 0) chmodSync(path, 0o600);
@@ -668,103 +624,7 @@ export function bumpSkillGeneration(): void {
   writeSkillGeneration(gen);
 }
 
-/** Check if skill index is fresh by generation. */
-function isSkillIndexFresh(index: SkillIndex | null): boolean {
-  if (!index) return false;
-
-  // Run fallback check once per 60s
-  checkAndBumpSkillGenerationIfChanged();
-
-  // Check generation matches
-  const currentGen = readSkillGeneration();
-  const indexGen = (index as unknown as { gen?: string }).gen || '';
-  if (currentGen !== indexGen) return false;
-
-  // Index is older than six hours
-  if (Date.now() - index.builtAt > INDEX_MAX_AGE_MS) return false;
-
-  return true;
-}
-
-/** Load the index if fresh; kick a detached rebuild if stale/missing (never block).
- *  ISC-15b: freshness check uses maintained generation with fallback for out-of-band edits. */
-function loadIndex(): SkillIndex | null {
-  const idx = readJson<SkillIndex | null>(INDEX_PATH, null);
-  const fresh = isSkillIndexFresh(idx);
-  if (fresh) {
-    return idx;
-  }
-
-  // Index is missing or stale — kick a detached rebuild
-  const bun = resolveBun();
-  try {
-    Bun.spawn([bun, import.meta.path, '--rebuild-index'],
-      { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' }).unref();
-  } catch (e) {
-    // Never block the turn, but never swallow silently either — a failed
-    // self-heal must leave a trace something can see.
-    try {
-      appendFileSync(
-        lifeosPath('MEMORY', 'OBSERVABILITY', 'hook-selfheal.jsonl'),
-        JSON.stringify({ ts: new Date().toISOString(), hook: 'AlgorithmNudge', action: 'rebuild-index', bun, error: String(e) }) + '\n',
-      );
-    } catch { /* observability write itself is best-effort */ }
-  }
-  return idx; // stale index still usable this turn; missing → null → skip routing
-}
-
 // ── The nudge logic ──────────────────────────────────────────────────────────
-
-/** Returns the joined nudge text for this event, or null. No exit, no stdout. */
-/** Gate predicates — deliberately DISTINCT (Forge audit 2026-07-11, finding 1:
- *  a shared predicate silently narrowed the principal nudge, now cut). Exported for tests. */
-export function routeSuppressed(p: string): boolean {
-  return /^[</]/.test(p) || p.length < 15; // commands + short acks: not routing material
-}
-
-// ── Depth directive (always-on, no-run turns) ────────────────────────────────
-
-/** Past this length the doctrine matcher scans only the head/tail windows (same bound as Depth.ts). */
-const HEAD_TAIL_MAX_PROMPT = 1500;
-
-/** Depth gets its own suppression: only command/tag prefixes. routeSuppressed's
- *  15-char floor would eat bare directives ("go deep", "ultrathink") — and a bare
- *  directive is the most common form of the steering this row exists to catch
- *  (post-ship audit 2026-07-12). The phrase match itself is the content floor. */
-export function depthSuppressed(p: string): boolean {
-  return /^[</]/.test(p);
-}
-
-// ── Doctrine-class (always-on, no-run turns) ────────────────────────────────
-// AlgorithmReference § Events row: "A prompt asks for judgment about the thinking
-// system itself — the Algorithm, ISA doctrine, standing rules". Advice there
-// inherits the blast radius of what it advises. The row was documented as
-// always-on but had no executable branch until 2026-09-10 (core-loop audit,
-// finding 9): a "deep analysis of the algorithm and the ISA system" prompt fired
-// only the depth row. Same discipline as depth: bounded phrases, fences stripped,
-// head/tail windows on long prompts, one advisory line on a false positive.
-const DOCTRINE_SUBJECTS = [
-  'the algorithm', 'our algorithm', 'algorithm doctrine', 'the isa system', 'isa doctrine', 'isa format',
-  'the isa format', 'our isas', 'the thinking system', 'our thinking system', 'the system prompt',
-  'standing rules', 'operational rules', 'operational_rules', 'claude.md', 'the hook system', 'our hooks',
-  'hook system', 'the eval system', 'our eval system', 'the nudge', 'the nudges', 'algorithmnudge',
-  'progressive loading', 'progressive context', 'context loading', 'the doctrine', 'our doctrine',
-  'lifeos core', 'the core loop',
-];
-const DOCTRINE_JUDGMENT_RE = /\b(analy[sz]e|analysis|assess|audit|review|critique|evaluate|improve|optimi[sz]e|redesign|rethink|restructure|simplify|change|should (?:we|i|it|the)|what do you think|is it (?:right|worth|time)|how (?:should|could|would) (?:we|i)|what would you (?:change|do|cut))\b/;
-
-export function matchDoctrineClass(prompt: string): string | null {
-  const stripped = stripFences(prompt);
-  const p = (stripped.length > HEAD_TAIL_MAX_PROMPT
-    ? stripped.slice(0, 300) + '\n' + stripped.slice(-400)
-    : stripped).toLowerCase();
-  if (!DOCTRINE_JUDGMENT_RE.test(p)) return null;
-  for (const subject of DOCTRINE_SUBJECTS) {
-    const re = boundedPhraseRe(subject);
-    if (re && re.test(p)) return subject;
-  }
-  return null;
-}
 
 interface CapManifest {
   capabilities: Record<string, { state?: string }>;
@@ -772,14 +632,13 @@ interface CapManifest {
 
 // Static fix commands, keyed by capability id — MIRRORS the CAPS registry in
 // LIFEOS/TOOLS/Doctor.ts (like the Pulse module's CAP_TITLES mirror). Sourced
-// here as compile-time constants so the nudge NEVER pulls a runnable command
-// string out of the on-disk manifest. Forge audit 2026-07-12: the manifest is
-// a file, this text lands in the model's context, so a poisoned manifest must
-// be able to flip a *state* at most — never inject prose the model might run.
+// here as compile-time constants because the nudge reaches the model's context.
+// The manifest supplies only capability state, keeping manifest content from
+// injecting prose or commands into that context.
 const CAP_FIX: Record<string, string> = {
   codex: 'bun install -g @openai/codex && codex login',
   cloudflare: 'add CLOUDFLARE_API_TOKEN to <configRoot>/.env, then: bun LIFEOS/TOOLS/Doctor.ts --network',
-  voice: 'set fish_reference_id under [da.voices.main] in LIFEOS_CONFIG.toml, then: bun LIFEOS/TOOLS/Doctor.ts --network',
+  voice: 'set ELEVENLABS_API_KEY in <configRoot>/.env and voice_id under [da.voices.main] in LIFEOS_CONFIG.toml, then: bun LIFEOS/TOOLS/Doctor.ts --network',
   interceptor: 'install Google Chrome (or Brave), then re-run: bun LIFEOS/TOOLS/Doctor.ts',
 };
 
@@ -822,33 +681,12 @@ export function run(input: HookInput): string | null {
       // driving it, and the harness can load a skill from that path with no Skill
       // tool call to observe. Treating it as skill-less would fire skill-gap on a
       // `/rc` session, burn the 12h cooldown, and file a fabricated row in the
-      // corpus SuggestSkills weighs highest. `routeSuppressed` already scopes slash
-      // commands out for the same reason.
+      // corpus SuggestSkills weighs highest.
       if (p.startsWith('/')) state.skillInvoked = true;
-
-      // The skill-routing, depth-directive and doctrine-class rows were CUT 2026-10-25 (ISA
-      // 20261025-hook-minimization, the principal: "a very low number of hooks, and then nothing but the
-      // algorithm"). Each keyed on the prompt, which is in the model's context when the row fires: the
-      // skill listing carries USE WHEN, depth is native (system prompt § Dynamic range), and the
-      // Algorithm carries doctrine-class scrutiny. Without routeMatched, skill-gap keys on skillInvoked alone.
-
-      // The `principal` row was CUT here (2026-07-30). Its trigger was "the
-      // principal sent a message mid-run", and that message is in my context at
-      // the moment the row fires — precisely what this file's own bounding rule
-      // forbids: a row may only ask about state the model CANNOT observe from
-      // its own context. It survived every prior review because it was DEAD
-      // (same `active` gate as stale-isa), so nobody re-read it against the rule.
-      // Folding his message into the ISA remains required — that is doctrine
-      // criterion 14, carried by the ISA and its close gates, not by a reminder.
+      // No row keys on the prompt here: the prompt-keyed rows were cut 2026-10-25.
     }
-
-    // Primary-only gate for tool events: subagents share the session_id but
-    // carry their own transcript_path. Mismatch → subagent → silent.
-    // A delegate's tool events arrive on the PARENT's session_id AND the parent's
-    // transcript_path — byte-identical, probed 2026-07-30 — so the transcript
-    // comparison alone can never discriminate, and every run-scoped row leaked
-    // into every subagent (watched fire twice inside a review agent's context,
-    // which also inflated this session's counters with the delegate's calls).
+    // Delegate tool events may carry the parent's session ID and transcript path.
+    // Use agent metadata to avoid counting delegate calls as primary activity.
     // The harness stamps delegate tool events with `agent_id`/`agent_type` and
     // omits `effort`; the primary's carry `effort` and no `agent_id`. That flag
     // is the discriminator, verified absent on the primary for BOTH tool event
@@ -913,22 +751,13 @@ export function run(input: HookInput): string | null {
       // Reaching for a skill even once takes this session out of scope permanently.
       if (tool === 'Skill') state.skillInvoked = true;
 
-      // ALWAYS-ON: skill-gap. The inverse of skill-routing: that row catches under-USE
-      // of skills that exist, this one catches work no skill covers at all. He asked for
-      // it in those terms — notice work that involved no skill and maybe should have,
-      // check that none already covers it, then propose one.
-      //
-      // NAMED EXCEPTION to this file's bounding rule (same standing as the entry rows):
-      // whether THIS turn invoked a skill is observable to the model from its own
-      // context, so the row is scaffolding by the letter of the rule. He asked for it
-      // explicitly, which outranks my judgment (criterion 15), and the part
-      // that actually is unobservable carries the row's weight anyway — the session-wide
-      // tally and the cross-session cooldown are state the model cannot see. The row
+      // ALWAYS-ON: skill-gap. Notice substantial work with no skill invocation and ask whether
+      // an existing skill covers it or a new one would help. The session tally and cooldown are
+      // state the model cannot observe within a single turn.
       // stays advisory and asks a question; it never names the skill, because a hook
       // cannot judge coverage. That judgment is the model's, and the line says so.
       if (!state.skillGapFired
         && !state.skillInvoked
-        && !state.routeMatched
         && (state.primaryCalls ?? 0) >= SKILL_GAP_THRESHOLD
         && skillGapCooled(now)) {
         state.skillGapFired = true;
@@ -936,31 +765,35 @@ export function run(input: HookInput): string | null {
         fire(state, 'skill-gap', now, SKILL_GAP_NUDGE(state.primaryCalls ?? 0), out);
       }
 
-      const filePath = String((input.tool_input as Record<string, unknown>)?.file_path || '');
+      const cmd = tool === 'Bash' ? String(input.tool_input?.command || '') : '';
 
-      // ALWAYS-ON: destructive infra op (criterion 16, v8.7.0). Fires on success —
+      // ALWAYS-ON: destructive infra op (Verification.md rule 6, v8.7.0). Fires on success —
       // the questions are about what must be verified AFTER the op, so run-gating
       // would miss exactly the "run already declared done" case that burned us.
       if (tool === 'Bash' && cooled(state, 'destructive-infra', now)) {
-        const cmd = String((input.tool_input as Record<string, unknown>)?.command || '');
         if (DESTRUCTIVE_INFRA_RE.test(cmd)) {
           fire(state, 'destructive-infra', now, DESTRUCTIVE_INFRA_NUDGE, out);
         }
       }
 
-      const isISAEdit = (tool === 'Write' || tool === 'Edit' || tool === 'MultiEdit') && ISA_PATH_RE.test(filePath);
+      let effectiveIsaPath = '';
+      if (tool === 'Bash') effectiveIsaPath = isaPathFromCheckpointCmd(cmd, input.cwd) ?? '';
+      else if (tool === 'Write' || tool === 'Edit' || tool === 'MultiEdit') {
+        effectiveIsaPath = String(input.tool_input?.file_path || '');
+      }
+      const isISAEdit = ISA_PATH_RE.test(effectiveIsaPath);
 
       // ALWAYS-ON: articulation-missing (v8.27.0). Project ISAs only — task ISAs
       // under MEMORY/WORK are exempt (Vision carries their articulation), as are
       // bunker.isa.md health contracts (filename mismatch by construction).
       if (isISAEdit
-        && PROJECT_ISA_RE.test(filePath)
-        && !filePath.includes('/MEMORY/WORK/')
-        && cooled(state, `articulation:${filePath}`, now, ARTICULATION_COOLDOWN_MS)) {
+        && PROJECT_ISA_RE.test(effectiveIsaPath)
+        && !/[\\/]MEMORY[\\/]WORK[\\/]/.test(effectiveIsaPath)
+        && cooled(state, `articulation:${effectiveIsaPath}`, now, ARTICULATION_COOLDOWN_MS)) {
         try {
-          const isaBody = readFileSync(filePath, 'utf-8');
+          const isaBody = readFileSync(effectiveIsaPath, 'utf-8');
           if (!ARTICULATION_RE.test(isaBody)) {
-            fire(state, `articulation:${filePath}`, now, ARTICULATION_NUDGE, out);
+            fire(state, `articulation:${effectiveIsaPath}`, now, ARTICULATION_NUDGE, out);
           }
         } catch { /* unreadable → silent */ }
       }
@@ -968,16 +801,16 @@ export function run(input: HookInput): string | null {
       // ALWAYS-ON: alignment owed (v8.41.0). ISA.md files only (bunker.isa.md health
       // contracts carry no ladder by design); align and deepen only.
       if (isISAEdit
-        && PROJECT_ISA_RE.test(filePath)
-        && cooled(state, `alignment:${filePath}`, now, ALIGNMENT_COOLDOWN_MS)) {
+        && PROJECT_ISA_RE.test(effectiveIsaPath)
+        && cooled(state, `alignment:${effectiveIsaPath}`, now, ALIGNMENT_COOLDOWN_MS)) {
         try {
           const { alignmentStatus } = require('../LIFEOS/TOOLS/IsaAlign') as typeof import('../LIFEOS/TOOLS/IsaAlign');
-          const st = alignmentStatus(readFileSync(filePath, 'utf-8'), filePath);
+          const st = alignmentStatus(readFileSync(effectiveIsaPath, 'utf-8'), effectiveIsaPath);
           // A discover reason never hides an align or deepen one (the articulation row owns discover).
           const owed = st.reasons.filter((r) => r.mode !== 'discover');
           if (owed.length) {
             const mode = owed.some((r) => r.mode === 'align') ? 'align' : 'deepen';
-            fire(state, `alignment:${filePath}`, now, ALIGNMENT_NUDGE(filePath, mode, mode === 'align' ? 'quick' : 'full', owed.map((r) => r.text)), out);
+            fire(state, `alignment:${effectiveIsaPath}`, now, ALIGNMENT_NUDGE(effectiveIsaPath, mode, mode === 'align' ? 'quick' : 'full', owed.map((r) => r.text)), out);
           }
         } catch { /* unreadable or unparsable → silent */ }
       }
@@ -986,11 +819,11 @@ export function run(input: HookInput): string | null {
       // `## Features` with no `absence_review:` key and phase ≠ complete.
       // Advisory; the discriminator is the on-disk section. 24h cooldown.
       if (isISAEdit
-        && cooled(state, `absence:${filePath}`, now, ABSENCE_COOLDOWN_MS)) {
+        && cooled(state, `absence:${effectiveIsaPath}`, now, ABSENCE_COOLDOWN_MS)) {
         try {
-          const isaBody = readFileSync(filePath, 'utf-8');
+          const isaBody = readFileSync(effectiveIsaPath, 'utf-8');
           if (FEATURES_SECTION_RE.test(isaBody) && !ABSENCE_REVIEW_RE.test(frontmatterOf(isaBody)) && !PHASE_COMPLETE_RE.test(frontmatterOf(isaBody))) {
-            fire(state, `absence:${filePath}`, now, ABSENCE_NUDGE, out);
+            fire(state, `absence:${effectiveIsaPath}`, now, ABSENCE_NUDGE, out);
           }
         } catch { /* unreadable → silent */ }
       }
@@ -1008,22 +841,14 @@ export function run(input: HookInput): string | null {
         }
 
       } else {
-        // No OPEN run. If one was open a moment ago, it just closed: restart the
-        // untracked-work clock so the next stretch is covered again, and stay
-        // quiet in the calls immediately after a completion (the 2026-07-12
-        // misfire). Without this edge, a session went permanently dark the
-        // moment its run closed — 6 of 24 live UUIDs were in that state, one at
-        // 348 tool calls (Forge audit H1).
+        // No OPEN run. When one just closed, restart the untracked-work clock for the next stretch.
         if (state.runWasOpen) {
           state.runWasOpen = false;
           state.toolCallsTotal = 0;
           state.lateISAFired = false;
         }
-        // The cooldown is what makes the 2026-07-12 misfire actually impossible
-        // rather than merely expensive: the clock restart is counted in TOOL
-        // CALLS, and 25 of those elapse in under a minute on parallel blocks. It
-        // also bounds the row when a run's progress oscillates around N/N, which
-        // reopens and recloses it repeatedly (Forge delta audit M-A, M-B).
+        // The time cooldown prevents an immediate repeat even when parallel calls quickly fill the call threshold.
+        // It also bounds nudges when progress oscillates around completion.
         // Re-arm: a session that never registers a run used to get this row
         // exactly once, then silence for hours (public issue #2074, @mefsnef;
         // PR #2083, @Bowlerjim). LATE_ISA_REARM calls after the last fire, with
@@ -1033,10 +858,7 @@ export function run(input: HookInput): string | null {
         if ((!state.lateISAFired || rearmed)
           && state.toolCallsTotal >= LATE_ISA_THRESHOLD
           && cooled(state, 'late-isa', now)) {
-          // ALWAYS-ON: late-ISA. This deep with no open run is either genuinely
-          // trivial-iterative or an unwritten climb (dynamic-range audit: 2h of
-          // substantive work before the ISA appeared) — or a run that closed and
-          // kept going, which needs the opposite instruction.
+          // ALWAYS-ON: late-ISA. Distinguish substantive untracked work from work continuing after a run closed.
           state.lateISAFired = true;
           state.lateISAFiredAtCalls = state.toolCallsTotal;
           const closed = closedRunFor(sessionId);
@@ -1058,17 +880,6 @@ export function run(input: HookInput): string | null {
 }
 
 if (import.meta.main) {
-  if (process.argv.includes('--rebuild-index')) {
-    try {
-      const idx = buildIndex();
-      mkdirSync(join(CLAUDE_DIR, 'LIFEOS', 'MEMORY', 'STATE'), { recursive: true });
-      writeFileSync(INDEX_PATH, JSON.stringify(idx));
-      console.log(`index: ${idx.entries.length} skills, ${idx.entries.reduce((n, e) => n + e.phrases.length, 0)} phrases`);
-    } catch (e) {
-      console.error(String(e));
-    }
-    process.exit(0);
-  }
   (async () => {
     const killer = setTimeout(() => process.exit(0), 4000);
     let raw = '';
@@ -1079,7 +890,7 @@ if (import.meta.main) {
       try {
         const input: HookInput = JSON.parse(raw);
         // Armed session: the prompt-time nudge runs once inside HookBridge prompt-context.
-        if (input.hook_event_name === "UserPromptSubmit" && hookCovers(input.session_id ?? "", "prompt-context")) { clearTimeout(killer); process.exit(0); }
+        if (input.hook_event_name === "UserPromptSubmit" && composerCovers(input.session_id ?? "", "AlgorithmNudge")) { clearTimeout(killer); process.exit(0); }
         const text = run(input);
         if (text) {
           console.log(JSON.stringify({

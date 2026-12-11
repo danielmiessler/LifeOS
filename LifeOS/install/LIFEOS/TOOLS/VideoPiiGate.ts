@@ -24,6 +24,10 @@
  *   --low    request MEDIA_RESOLUTION_LOW (~100 tok/s instead of ~300; cheaper, may miss small print)
  * Exit:    0 = clean · 1 = findings to review · 2 = usage/probe/API error
  *
+ *   bun VideoPiiGate.ts redact-map <video> --out <blur-spec.json> [--report <gate report>] [--span a-b]… [--needle text]… [--pad 2] [--fps 1]
+ *            findings say WHEN; this OCRs each flagged span (lib/VideoRedact.ts) and writes Compose.ts blur entries for WHERE.
+ *            Re-scan the redacted render: OCR misses small or stylised text.
+ *
  *   bun VideoPiiGate.ts approve-skip <video...> --reason "<why>" [--hours N≤24]
  *            authorize shipping these exact bytes unscanned (scanner down). Interactive terminal outside any agent session only (approveSkipRefusal); binds sha256;
  *            expires. Without it, every pipeline's --skip-pii blocks.
@@ -34,7 +38,7 @@
  *
  * Env: GOOGLE_API_KEY from ~/.claude/.env (canonical), read by VideoJudge.
  *
- * @version 1.2.2
+ * @version 1.0.2.5
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -106,6 +110,16 @@ function probeDuration(path: string): number {
   const d = Number(out);
   invariant(Number.isFinite(d) && d > 0, `ffprobe returned a non-positive duration for ${path}: ${out}`);
   return d;
+}
+
+/**
+ * Split totalSec into the fewest roughly equal parts no longer than maxSec. Balancing the chunks avoids a
+ * short final clip that gives the model too little context to judge.
+ */
+export function balancedChunkSec(totalSec: number, maxSec: number): number {
+  invariant(totalSec > 0 && maxSec > 0, "balancedChunkSec needs positive durations");
+  if (totalSec <= maxSec) return maxSec;
+  return Math.ceil(totalSec / Math.ceil(totalSec / maxSec));
 }
 
 /** Stream-copy split. Cuts land on keyframes, so chunk durations are re-probed, never assumed. */
@@ -203,7 +217,7 @@ export type ScanOpts = { chunkMin?: number; low?: boolean; model?: string; log?:
 export async function scanVideo(file: string, opts: ScanOpts = {}): Promise<Report> {
   const chunkMin = opts.chunkMin ?? 30;
   const low = opts.low ?? false;
-  const model = opts.model ?? CROSS_VENDOR.geminiResearcher;
+  const model = opts.model ?? CROSS_VENDOR.gemini;
   const log = opts.log ?? (() => {});
   invariant(chunkMin > 0, "chunkMin must be positive");
   // Egress, kill switch and key are checked before any probing or splitting, as the key check always was.
@@ -211,11 +225,10 @@ export async function scanVideo(file: string, opts: ScanOpts = {}): Promise<Repo
 
   const t0 = Date.now();
   const totalDur = probeDuration(file);
-  // Google Files API refuses uploads over 2 GiB (HTTP 413). A 4K master runs ~5 MB/s, so a 30-minute
-  // chunk is ~9 GB; size the chunk by bytes as well as minutes (2026-09-16, 7 GB final hit 413).
+  // Bound chunks by size as well as duration to stay under the Google Files API upload limit.
   const MAX_UPLOAD_BYTES = 1.9 * 1024 ** 3;
   const bytesPerSec = statSync(file).size / Math.max(1, totalDur);
-  const chunkSec = Math.max(60, Math.min(chunkMin * 60, Math.floor(MAX_UPLOAD_BYTES / bytesPerSec)));
+  const chunkSec = balancedChunkSec(totalDur, Math.max(60, Math.min(chunkMin * 60, Math.floor(MAX_UPLOAD_BYTES / bytesPerSec))));
   const tmp = mkdtempSync(join(tmpdir(), "piigate-"));
   const uploaded: string[] = [];
   try {
@@ -304,16 +317,9 @@ export const PII_SKIP_APPROVAL_MAX_HOURS = 24;
 
 export interface PiiSkipApproval { id: string; at: string; expires: string; reason: string; sha256: string; file: string; bytes: number }
 
-/** sha256 of a file, read in 8 MB chunks so a long video never loads whole. */
-export function fileSha256(path: string): string {
-  const hash = createHash("sha256");
-  const fd = openSync(path, "r");
-  try {
-    const buf = Buffer.allocUnsafe(8 * 1024 * 1024);
-    for (;;) { const n = readSync(fd, buf, 0, buf.length, null); if (n === 0) break; hash.update(buf.subarray(0, n)); }
-  } finally { closeSync(fd); }
-  return hash.digest("hex");
-}
+/** sha256 of a file, read in 8 MB chunks so a long video never loads whole (shared: lib/FileSha.ts). */
+import { fileSha256 } from "./lib/FileSha.ts";
+export { fileSha256 };
 
 /**
  * Authorize shipping these exact video bytes without a PII scan (the scanner is down). Binds each file's sha256, so
@@ -475,7 +481,42 @@ export async function videoPiiGate(
 }
 
 // ---------- CLI ----------
-if (import.meta.main && Bun.argv[2] === "approve-skip") {
+if (import.meta.main && Bun.argv[2] === "redact-map") {
+  // Findings say WHEN; this finds WHERE, from the text on screen, and writes Compose.ts blur entries.
+  const { redactMap } = await import("./lib/VideoRedact.ts");
+  const argv = Bun.argv.slice(3);
+  let video = "", report = "", out = "", pad = 2, fps = 1;
+  const spans: Array<{ start: number; end: number }> = [], needles: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const t = argv[i]!;
+    if (t === "--report") report = argv[++i] ?? "";
+    else if (t === "--out") out = argv[++i] ?? "";
+    else if (t === "--pad") pad = Number(argv[++i]);
+    else if (t === "--fps") fps = Number(argv[++i]);
+    else if (t === "--needle") needles.push(argv[++i] ?? "");
+    else if (t === "--span") { const [a, b] = (argv[++i] ?? "").split("-").map(Number); if (Number.isFinite(a) && Number.isFinite(b) && b > a!) spans.push({ start: a!, end: b! }); else { console.error(`bad --span ${argv[i]} (want start-end in seconds)`); process.exit(2); } }
+    else if (!t.startsWith("--") && !video) video = t;
+  }
+  const usage = "usage: bun VideoPiiGate.ts redact-map <video> --out <blur-spec.json> [--report <gate-report.json>] [--span start-end]… [--needle text]… [--pad 2] [--fps 1]";
+  if (!video || !out || (!report && !spans.length) || !(fps > 0) || !(pad >= 0)) { console.error(usage); process.exit(2); }
+  if (report) {
+    const r = JSON.parse(readFileSync(report, "utf8")) as Report;
+    for (const f of r.findings) if (f.channel === "visual") spans.push({ start: Math.max(0, f.t - pad), end: (f.end ?? f.t) + pad });
+  }
+  spans.sort((a, b) => a.start - b.start);
+  const merged = spans.reduce<typeof spans>((acc, s) => { const l = acc[acc.length - 1]; if (l && s.start <= l.end) l.end = Math.max(l.end, s.end); else acc.push({ ...s }); return acc; }, []);
+  try {
+    const res = await redactMap(video, { spans: merged, fps, needles, log: s => console.error(s) });
+    writeFileSync(out, JSON.stringify(res.entries.map(({ kind: _k, ...e }) => e), null, 2));
+    const kinds = res.entries.reduce<Record<string, number>>((m, e) => ((m[e.kind] = (m[e.kind] ?? 0) + 1), m), {});
+    console.log(`${out} — ${res.entries.length} blur entries from ${res.hits} hits over ${res.samples} samples in ${merged.length} span(s): ${JSON.stringify(kinds)}`);
+    console.log("OCR misses small or stylised text: re-run the gate on the redacted render before anything ships.");
+    process.exit(0);
+  } catch (e: any) {
+    console.error(`redact-map failed: ${e?.message ?? e}`);
+    process.exit(2);
+  }
+} else if (import.meta.main && Bun.argv[2] === "approve-skip") {
   // The authorization is a separate act from the publish: a person at an interactive terminal, never a pipeline
   // or an agent's shell (whose stdin is not a TTY). It binds the exact bytes and expires.
   const argv = Bun.argv.slice(3);

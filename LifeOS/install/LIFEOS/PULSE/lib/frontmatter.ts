@@ -78,3 +78,37 @@ export function getProvenance(absPath: string): "template" | "customized" | "unk
   }
   return "unknown";
 }
+
+function fmScalar(v: string | number | boolean): string {
+  if (typeof v !== "string") return String(v);
+  return /[:#\-\[\]&*?{}|>%@`]/.test(v) || v !== v.trim() ? `"${v.replace(/"/g, '\\"')}"` : v;
+}
+
+/**
+ * Set top-level scalar keys in a file's frontmatter and leave every other line exactly as written. Nested
+ * mappings, lists, comments, quoting and key order survive (public issue #2532, @toastymcphone-cmd): the
+ * serializer above flattens anything that is not a top-level scalar, so a marker tool must not round-trip a
+ * file through it. A key that exists is replaced together with any indented or list lines that belong to it;
+ * a missing key is appended at the end of the frontmatter. A file with no frontmatter gets a new block.
+ */
+export function setFrontmatterKeys(content: string, updates: Record<string, string | number | boolean>): string {
+  const lines = content.split("\n");
+  let endIdx = -1;
+  if (lines[0] === FM_DELIM) {
+    for (let i = 1; i < lines.length; i++) if (lines[i] === FM_DELIM) { endIdx = i; break; }
+  }
+  if (endIdx === -1) {
+    const block = Object.entries(updates).map(([k, v]) => `${k}: ${fmScalar(v)}`);
+    return [FM_DELIM, ...block, FM_DELIM].join("\n") + "\n" + content;
+  }
+  const fm = lines.slice(1, endIdx);
+  for (const [k, v] of Object.entries(updates)) {
+    const at = fm.findIndex((l) => l.startsWith(`${k}:`));
+    const next = `${k}: ${fmScalar(v)}`;
+    if (at === -1) { fm.push(next); continue; }
+    let end = at + 1;
+    while (end < fm.length && (/^[ \t]/.test(fm[end]!) || /^-(\s|$)/.test(fm[end]!))) end++;
+    fm.splice(at, end - at, next);
+  }
+  return [FM_DELIM, ...fm, FM_DELIM, ...lines.slice(endIdx + 1)].join("\n");
+}

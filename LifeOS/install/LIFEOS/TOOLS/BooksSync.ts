@@ -112,7 +112,14 @@ export function clean(s: string, where: string): string {
 function collect(): { books: Book[]; skipped: Record<string, number> } {
   const books: Book[] = [];
   const skipped: Record<string, number> = {};
-  for (const f of fs.readdirSync(BOOKS_DIR).sort()) {
+  let files: string[];
+  try {
+    files = fs.readdirSync(BOOKS_DIR);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { books, skipped };
+    throw error;
+  }
+  for (const f of files.sort()) {
     if (!f.endsWith(".md") || f.startsWith("_")) continue;
     const { fields, hadFrontmatter } = parseNote(fs.readFileSync(path.join(BOOKS_DIR, f), "utf8"));
     if (!hadFrontmatter) continue;

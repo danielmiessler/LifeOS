@@ -14,7 +14,22 @@ export type Visual =
   | { type: "zoom"; url: string; selector: string; caption?: string }
   | { type: "code"; code: string; lang: string; highlight?: number[]; title?: string; caption?: string }
   /** Voice mode: the real post page (Assets/post.png), camera following the spoken sentence. */
-  | { type: "read"; paragraphs: string[]; caption?: string };
+  | { type: "read"; paragraphs: string[]; caption?: string }
+  | SceneVisual;
+
+/**
+ * The animated scenes (Scenes.ts): inserts that act a mechanism out, each piece building on the phrase that names it
+ * (`cue`, searched in the narration) or spaced evenly through the beat when no phrase is given.
+ */
+export type SceneVisual =
+  | { type: "tree"; items: { name: string; depth: number; dir?: boolean; key?: boolean; note?: string; cue?: string; noteCue?: string }[]; caption?: string }
+  | { type: "editor"; file: string; lines: string[]; highlight?: number[]; cues?: (string | null)[]; caption?: string }
+  | { type: "terminal"; title: string; turns: { from: "you" | "ai" | "skill" | "note"; lines: string[]; cue?: string }[]; skills?: { names: string[]; lit: number; label?: string; cue?: string }; viewLines?: number }
+  | { type: "stack"; skills: string[]; lit: number; tag: string; stages: { caption: string; cue?: string; panel?: string; lines?: number }[] }
+  | { type: "sort"; note: { title: string; items: string[] }; summary: { title: string; sections: { label: string; items: { from: number; text: string; flag?: boolean; cue?: string }[] }[] }; stamp?: { text: string; cue?: string } }
+  | { type: "fanout"; banner: string; center: string; targets: { label: string; cue?: string }[]; line?: string }
+  | { type: "grow"; file: string; lines: string[]; adds: { text: string; cue?: string }[]; models: { label: string; cue?: string }[]; captions?: { text: string; cue?: string }[] };
+
 
 /** Mirror of Lib.ts RaceVisual: lanes crossing one span; gated lanes stop and wait; `resultAt` is beat-local seconds per result piece. */
 export type RaceVisual = { type: "race"; from: string; to: string; lanes: RaceLane[] };
@@ -79,6 +94,8 @@ export interface EssayProps {
   possessive?: string;
   /** Voice mode only: the words the badge prints (Config.json badge); absent means Theme DEFAULT_BADGE_COPY. */
   badgeCopy?: BadgeCopy;
+  /** Voice mode only: the disclaimer card's text (Build writes it from Config.json disclaimer); absent means no card. */
+  disclaimer?: string;
 }
 
 /**

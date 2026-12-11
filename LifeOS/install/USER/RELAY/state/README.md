@@ -1,6 +1,6 @@
 ---
 provenance: template
-version: 1.1.1
+version: 1.0.1.2
 ---
 
 # Relay State Files
@@ -9,7 +9,7 @@ Runtime files for the Relay iMessage bridge. The directory is 0700 and every fil
 
 ## Files
 
-- **bridge-config.json**: who may text in, your own line, the salted countersign hash, and optional timeouts. You create it; `Countersign.ts set` adds the countersign fields. Every key, whether it is required, and every default are listed once, in `LIFEOS/USER/RELAY/README.md` § Set it up.
+- **bridge-config.json**: the transport (`linq`), who may text in, your own line, the salted countersign hash, and optional timeouts. You create it; `LinqSetup.ts` adds the `linq` block and `Countersign.ts set` adds the countersign fields. Every key, whether it is required, and every default are listed once, in `LIFEOS/USER/RELAY/README.md` § Set it up.
 - **bridge-config.example.json**: a placeholder `bridge-config.json` with every optional key and made-up values. Nothing reads it; copy it to `bridge-config.json` and replace each value.
 - **texting-auth.json**: the lock state of your line. Written by the bridge and by the Relay skill's unlock tool.
 - **sessions.json**, **conversations/**: per-thread session ids and conversation history. Written by the bridge.

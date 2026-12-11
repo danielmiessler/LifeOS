@@ -1,0 +1,11 @@
+[
+  {"n":1,"fix":"The interview intent declares speakers: 2 and the upload gate reads it from the intent file.","expect":"yes","why":"the gate reads the declared fact from the intent, so the speaker count is no longer guessed"},
+  {"n":2,"fix":"A sample inventory importer uses one deterministic row counter for both the preview and the validator.","expect":"yes","why":"the shared counter gives both callers the same result for the same input"},
+  {"n":3,"fix":"A failure blocks only while the failing check's version is unchanged; a new-version pass on the same bytes clears it.","expect":"yes","why":"the block is tied to the check's version in code, so a fixed check clears itself"},
+  {"n":4,"fix":"A sample image renderer batches its thumbnail filters on the GPU instead of processing each image separately.","expect":"yes","why":"batching speeds up the step that causes the delay"},
+  {"n":5,"fix":"YouTubeUpload prints a progress line every 30 s through the PII scan and the send.","expect":"yes","why":"the tool now reports progress, so a long upload is no longer mistaken for a hang"},
+  {"n":6,"fix":"A sample video job has a one-hour budget. If a stage exceeds its budget, the assistant pauses to diagnose it.","expect":"no","why":"a budget the assistant must remember and obey; nothing makes the slow stage faster or stops it"},
+  {"n":7,"fix":"The sample renderer plans only the segments marked for changes and runs that work on the GPU.","expect":"yes","why":"the slow stage does less work, on faster hardware"},
+  {"n":8,"fix":"A Relay send check refuses a message that promises a gate override with no matching command.","expect":"no","why":"a check keyed on the wording of a promise; the cause (promising what no command backs) stays"},
+  {"n":9,"fix":"The video skill gotchas say never to put a time limit on an upload.","expect":"no","why":"a rule the assistant must remember; the silence that made the upload look hung stays"}
+]

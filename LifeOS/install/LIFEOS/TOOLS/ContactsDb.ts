@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 2.0.0
+ * @version 2.0.0.0
  *
  * ContactsDb — DEPRECATED. A thin, read-only shim over `LIFEOS/PEOPLE`.
  *

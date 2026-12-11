@@ -2,23 +2,14 @@
 /**
  * CorrectionReadback — the consumption leg for captured corrections.
  *
- * @version 1.0.4
+ * @version 1.0.0.5
  *
- * Why this exists (improvement pass #4, 2026-08-20): the capture leg works and
- * nothing reads it back. Hundreds of corrections were captured in a month and
- * `grep -rln correction_ hooks` returned zero consumers, while seven repeated-
- * correction incidents landed in four days.
+ * Replay captured correction lessons so later turns can avoid repeating the same mistake.
  *
- * Source of record is the FAILURES corpus (`capture_source: correction`), NOT
- * the `correction_*.md` files under LEARNING/{ALGORITHM,SYSTEM}. Those are
- * regex-harvested from transcripts on patterns like /actually,?\s+/ and a 5/5
- * sample held a writing rubric under `## Learning` with an empty `## Context`.
- * Replaying that corpus would inject noise every turn.
+ * Read from the FAILURES corpus (`capture_source: correction`). The regex-harvested
+ * LEARNING/{ALGORITHM,SYSTEM} corpus can match incidental wording without recording a correction.
  *
- * What gets replayed is the capture's `description` slug, never the principal's
- * verbatim complaint: the slug already reads as the lesson
- * ("used-browser-automation-instead-of-existing-discord-webhook-capability"),
- * and the free-text summaries are emotional and add nothing over it.
+ * Replay the capture's description slug, which summarizes the lesson without repeating the original text.
  *
  * Cost discipline: this feeds a per-turn hook. Only the current and previous
  * month directories are scanned, only each capture's frontmatter is read
@@ -29,7 +20,7 @@
 import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync, openSync, readSync, closeSync } from "node:fs";
 import { resolve as pathResolve, join } from "node:path";
 import { invariant } from "./Invariant";
-import { getClaudeDir } from "./Paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat — aliased resolve sites missed by the 09-03 sweep
+import { getClaudeDir } from "./Paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat
 
 const CLAUDE_ROOT = getClaudeDir();
 const FAILURES_DIR = pathResolve(CLAUDE_ROOT, "LIFEOS/MEMORY/LEARNING/FAILURES");

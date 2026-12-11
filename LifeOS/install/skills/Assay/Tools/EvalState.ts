@@ -13,7 +13,7 @@
  * prompts, outputs, or transcripts (those stay in MEMORY/STATE/Evals-Results).
  * Iteration notes are deny-scanned at WRITE TIME against the canonical
  * deny-list + scrub patterns; a matching note is refused, not laundered.
- * EvalState.md is release-excluded (ShadowRelease) and version-exempt
+ * EvalState.md is release-excluded and version-exempt
  * (BumpSkillVersions) — machine telemetry, not skill content.
  *
  *   (library)  updateSkillStates(suite, result)     — called by EvalRunner post-run
@@ -81,7 +81,7 @@ export function captureEvidence(suite: string, root = CLAUDE_ROOT): EvidenceBind
   const inputs = [...(config.system_prompt_file ? [artifactPath(config.system_prompt_file)] : []),
     ...(config.cases ?? []).flatMap(c => c.image ? [artifactPath(c.image)] : [])];
   if ((!config.system_prompt && !config.system_prompt_file) || config.append_to_base) inputs.push(
-    join(root, 'LIFEOS/LIFEOS_SYSTEM_PROMPT.md'), join(root, 'LIFEOS/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md'));
+    join(root, 'LIFEOS/CONSTITUTION.md'), join(root, 'LIFEOS/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md'));
   for (const path of inputs) hash.update(existsSync(path) ? readFileSync(path) : `missing:${path}`);
   // Bind shared execution and grading dependencies, not just the rubric text.
   for (const p of ['LIFEOS/TOOLS/models.ts', 'LIFEOS/TOOLS/Inference.ts', 'LIFEOS/TOOLS/lib/JudgePrompts.ts', 'LIFEOS/TOOLS/lib/Calibration.ts']) {

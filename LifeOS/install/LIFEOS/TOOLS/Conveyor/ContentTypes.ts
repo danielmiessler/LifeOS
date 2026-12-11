@@ -16,9 +16,8 @@
  * `conversation` = video skill Conversation — two-up guest layout, name cards,
  * watermark, mechanics-only cut).
  *
- * Catalog keys point at the principal's replication catalog
- * (`USER/BUSINESS/YouTubeVideoTypes.md`) by NAME only — this file ships in
- * the public tree and holds no catalog contents.
+ * An installation can map recording types to its own production catalog with
+ * the catalog object in USER/CONFIG/conveyor.json.
  *
  * Per-type tables are data, not structure: editing a row is a one-line change.
  *
@@ -27,18 +26,32 @@
  * essay is `audio-essay`, never `audio`. A bare .wav drop must stay untyped.
  */
 
-// Publish legs per the ratified produce map (master ISA D-12). Every publish leg that
-// moves a video out runs LIFEOS/TOOLS/VideoPiiGate.ts before upload
-// (OPERATIONAL_PREFERENCES § Content pipeline, 2026-08-21) — stop on findings until reviewed.
-// youtube = long-form brand bumper edit + full-metadata upload; shorts = video skill Clips;
-// social = the social-post skill → writing audit → broadcast payloads; omny = podcast audio;
-// discord = community post. Ledger.ts re-exports these.
+import { readFileSync } from "node:fs";
+import { lifeosPath } from "../Paths";
+
+function configuredCatalog(): Record<string, unknown> {
+  try {
+    const { catalog } = JSON.parse(readFileSync(lifeosPath("USER", "CONFIG", "conveyor.json"), "utf8"));
+    if (catalog && typeof catalog === "object" && !Array.isArray(catalog)) return catalog;
+  } catch { /* no catalog configured */ }
+  return {};
+}
+
+const catalog = configuredCatalog();
+const catalogKey = (type: string): string => {
+  const key = catalog[type];
+  return typeof key === 'string' ? key : '';
+};
+
+// Publish legs (master ISA D-12) run VideoPiiGate before uploading a video.
+// Ledger.ts re-exports these channels.
+
 export const LEGS = ['youtube', 'shorts', 'social', 'omny', 'discord'] as const;
 export type Leg = typeof LEGS[number];
 
 export const STEPS = [
   'edit',          // video skill Edit — tight cut + brand bumper, validated export
-  'sponsor-intro', // video skill SponsoredIntro — spoken intro the principal records himself; no synthesized voice, ever
+  'sponsor-intro', // video skill SponsoredIntro — intro recorded by the presenter
   'audio',         // podcast audio extract/master for the omny leg
   'clips',         // video skill Clips — 2–16 vertical captioned clips
   'thumbnail',     // video skill thumbnail intents — house style per catalog type
@@ -52,7 +65,7 @@ export type RunName = 'regular' | 'sponsored' | 'podcast' | 'conversation';
 export interface TypeProfile {
   /** Short label for the board badge. */
   label: string;
-  /** Key into the principal's video-type catalog (by name only). */
+  /** Optional key in the installation's production catalog. */
   catalog: string;
   /** Produce components, in execution order. */
   steps: readonly Step[];
@@ -67,7 +80,7 @@ export interface TypeProfile {
 export const CONTENT_TYPES = {
   essay: {
     label: 'Essay',
-    catalog: 'MAIN_LONGFORM_ESSAY',
+    catalog: catalogKey('essay'),
     steps: ['edit', 'clips', 'thumbnail', 'description', 'social'],
     legs: ['youtube', 'shorts', 'social', 'discord'],
     run: 'regular',
@@ -75,7 +88,7 @@ export const CONTENT_TYPES = {
   },
   tutorial: {
     label: 'Tutorial',
-    catalog: 'TUTORIAL_DEMO',
+    catalog: catalogKey('tutorial'),
     steps: ['edit', 'clips', 'thumbnail', 'description', 'social'],
     legs: ['youtube', 'shorts', 'social', 'discord'],
     run: 'regular',
@@ -83,7 +96,7 @@ export const CONTENT_TYPES = {
   },
   sponsored: {
     label: 'Sponsored',
-    catalog: 'SPONSOR_INTERVIEW',
+    catalog: catalogKey('sponsored'),
     steps: ['edit', 'sponsor-intro', 'thumbnail', 'description', 'social'],
     legs: ['youtube', 'social', 'discord'],
     run: 'sponsored',
@@ -91,7 +104,7 @@ export const CONTENT_TYPES = {
   },
   podcast: {
     label: 'Podcast',
-    catalog: 'DEBATE_PODCAST',
+    catalog: catalogKey('podcast'),
     steps: ['edit', 'audio', 'clips', 'thumbnail', 'description', 'social'],
     legs: ['youtube', 'omny', 'shorts', 'social', 'discord'],
     run: 'podcast',
@@ -99,7 +112,7 @@ export const CONTENT_TYPES = {
   },
   conversation: {
     label: 'Conversation',
-    catalog: 'GUEST_CONVERSATION',
+    catalog: catalogKey('conversation'),
     steps: ['edit', 'clips', 'thumbnail', 'description', 'social'],
     legs: ['youtube', 'shorts', 'social', 'discord'],
     run: 'conversation',
@@ -107,7 +120,7 @@ export const CONTENT_TYPES = {
   },
   'audio-essay': {
     label: 'Audio essay',
-    catalog: 'AUDIO_ESSAY',
+    catalog: catalogKey('audio-essay'),
     steps: ['audio', 'thumbnail', 'description', 'social'],
     legs: ['youtube', 'omny', 'social', 'discord'],
     run: 'podcast',
@@ -115,7 +128,7 @@ export const CONTENT_TYPES = {
   },
   short: {
     label: 'Short',
-    catalog: 'SHORTS',
+    catalog: catalogKey('short'),
     steps: ['clips', 'social'],
     legs: ['shorts', 'social'],
     run: 'regular',
@@ -133,7 +146,7 @@ export const CONTENT_TYPE_KEYS = Object.keys(CONTENT_TYPES) as ContentType[];
  */
 export const DEFAULT_PROFILE: TypeProfile = {
   label: 'Untyped',
-  catalog: 'UNCLASSIFIED',
+  catalog: catalogKey('untyped'),
   steps: ['edit', 'clips', 'thumbnail', 'description', 'social'],
   legs: LEGS,
   run: 'regular',

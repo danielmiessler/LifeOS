@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.4
+ * @version 1.0.0.6
  * UpdateIndex - Regenerate index.json and CHANGELOG.md from update files
  *
  * Usage:
@@ -271,7 +271,7 @@ async function scanUpdateFiles(): Promise<UpdateRecord[]> {
 
 /**
  * Extract year and month from a timestamp
- * Handles both: 2026-01-13T18:34:41Z and 2026-01-13
+ * Handles dates and timestamps, such as 2031-01-01 and 2031-01-01T12:00:00Z.
  */
 function extractYearMonth(timestamp: string): [string, string] {
   // Works for both formats since they both start with YYYY-MM

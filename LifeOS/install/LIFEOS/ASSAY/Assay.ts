@@ -51,7 +51,7 @@
  * Exit codes: 0 ok · 1 error (missing key, API failure, bad arguments, alerts firing)
  *
  * @author LifeOS System
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 
 import { createHash, randomUUID } from "node:crypto";
@@ -61,20 +61,23 @@ import { CROSS_VENDOR } from "../TOOLS/models";
 import { lifeosPath } from "../TOOLS/Paths";
 import { invariant } from "../TOOLS/Invariant";
 import { yesAt } from "./Cut";
-import { callEngine, EngineError, resolveApiKey, type Answer, type EngineMedia, type EngineResponse, type Questions } from "./Engine";
-import { callExtractor, extractModel, type ExtractAnswers, type ExtractFields, type ExtractMedia, type ExtractResponse } from "./Extract";
-// Drift events go to STATVS writeEvent (migration design §2.1). The guarded optional import stays (ShadowRelease
-// OPTIONAL_IMPORT_SITES): an install without LIFEOS/STATVS/ still reverts and skips the event. A refusal throws into the caller's log line.
-const vigilEmitPath = join(import.meta.dir, "../STATVS/index.ts");
-const vigilEmitter = existsSync(vigilEmitPath) ? await import(vigilEmitPath) : undefined;
+import { callEngine, carriesSecretValue, EngineError, redactState, resolveApiKey, type Answer, type EngineMedia, type EngineResponse, type Questions } from "./Engine";
+import { callExtractor, extractModel, type ExtractAnswer, type ExtractAnswers, type ExtractFields, type ExtractMedia, type ExtractResponse } from "./Extract";
+// Drift events go to Replay writeEvent (migration design §2.1). The optional import stays guarded
+// (RuntimeSplit.test.ts holds the shape): an install without LIFEOS/REPLAY/ still reverts and skips the event. A refusal throws into the caller's log line.
+const vigilEmitPath = join(import.meta.dir, "../REPLAY/index.ts");
+// ISC-408: loaded lazily on first use, never with a top-level await, so a bundle that reaches
+// Assay.ts through require() (an app that embeds the engine) still builds.
+let vigilEmitter: { writeEvent: unknown } | undefined;
 const emitVigil: DriftEmitter = (event) => {
-  if (!vigilEmitter) return undefined;
+  if (!existsSync(vigilEmitPath)) return undefined;
+  vigilEmitter ??= require(vigilEmitPath) as { writeEvent: unknown };
   const sent = (vigilEmitter.writeEvent as (e: VigilEvent) => { ok: boolean; refused?: string })(event);
   if (!sent.ok) throw new Error(sent.refused);
   return sent;
 };
 import { earnedStatus, type EarnedStatus } from "../TOOLS/lib/LabelStore.ts";
-import { currentFingerprint, defaultCallersPath, enforcedQuestions, readRegistry, thresholdRows, waiverState, MAX_WAIVER_DAYS, type CallerConfig, type CallerMode, type CallerRegistry, type CallersConfig, type CallerThreshold, type GroundTruth, type RegistryDefaults } from "./Registry.ts";
+import { callerEngineId, currentFingerprint, defaultCallersPath, enforcedQuestions, isProductCaller, liveEngineId, isProxyTruthSource, readRegistry, thresholdRows, waiverState, standingValid, MAX_WAIVER_DAYS, type CallerConfig, type CallerMode, type CallerRegistry, type CallersConfig, type CallerThreshold, type GroundTruth, type RegistryDefaults } from "./Registry.ts";
 type VigilEvent = { id: string; source: string; ts: string; kind: string; severity: string; title: string; summary: string; ref: string | null; url: string | null; privacy_class: string; dedup_key: string; meta?: Record<string, unknown> };
 
 // ── Caller registry ───────────────────────────────────────────────────────────
@@ -178,6 +181,37 @@ export function writeThresholdRows(
 
 
 /**
+ * The hard rules for a product caller row (ISA ISC-407; AssaySystem.md § One eval system, "Product models are evaluated, not
+ * routed"). The row names what it runs (`product.model`, `product.call_sites`) and the scale it scores on. In enforce, its
+ * evidence names a basis, the principal's labels or his waiver, and the product's own model; agreement with another model is
+ * no basis. Every question it enforces is backed by a ground truth that is not a proxy. Earning itself is checked by the
+ * caller loop in validateCallers, against labels that judged `product.model`.
+ */
+function validateProductRow(name: string, cfg: CallerConfig): void {
+  const p = cfg.product;
+  invariant(!!p && typeof p === "object" && !Array.isArray(p), `assay-callers.json: "${name}" is kind "product" without a product block`);
+  invariant(typeof p.model === "string" && p.model.length > 0, `assay-callers.json: "${name}".product.model must name the model the product calls`);
+  invariant(Array.isArray(p.call_sites) && p.call_sites.length > 0 && p.call_sites.every((s) => typeof s === "string" && s.length > 0 && !s.startsWith("/") && !s.split("/").includes("..")) && new Set(p.call_sites).size === p.call_sites.length,
+    `assay-callers.json: "${name}".product.call_sites must be distinct paths relative to the LifeOS checkout root`);
+  if (p.score_range !== undefined) {
+    const r = p.score_range;
+    invariant(Array.isArray(r) && r.length === 2 && r.every(Number.isFinite) && r[0] < r[1], `assay-callers.json: "${name}".product.score_range must be [low, high]`);
+  }
+  // A row enforces through its caller mode or through any question marked enforce; either way its basis is checked.
+  if (cfg.mode !== "enforce" && enforcedQuestions(cfg).length === 0) return;
+  const e = cfg.enforce_evidence;
+  invariant(!!e && (e.basis === "principal-labels" || e.basis === "waiver" || e.basis === "principal-standing") && typeof e.date === "string" && Number.isFinite(Date.parse(e.date)) && e.model === p.model,
+    `assay-callers.json: "${name}" is a product in enforce without enforce_evidence naming its basis (principal-labels, waiver or principal-standing), a date and its own model ${p.model}; agreement with another model earns nothing`);
+  invariant(e.basis === "waiver" || e.basis === "principal-standing" ? (e.agreement === null || typeof e.agreement === "number") : typeof e.agreement === "number", `assay-callers.json: "${name}".enforce_evidence.agreement must be the measured agreement on principal labels`);
+  invariant(e.basis !== "waiver" || cfg.waiver !== undefined, `assay-callers.json: "${name}" names a waiver as its basis but carries none`);
+  invariant(e.basis !== "principal-standing" || standingValid(cfg.standing), `assay-callers.json: "${name}" names a standing decision as its basis but carries no valid standing block (by=principal, a past date, his reason, and the criterion that holds it)`);
+  for (const id of enforcedQuestions(cfg)) {
+    const truth = cfg.ground_truth?.[id];
+    invariant(!!truth && typeof truth.source === "string" && !isProxyTruthSource(truth.source), `assay-callers.json: "${name}.${id}" enforces on a ground truth that is missing or a proxy; a product earns only from principal labels`);
+  }
+}
+
+/**
  * Throws InvariantViolation on a registry row that breaks a hard rule. Enforce must be earned (ISC-14): a caller in enforce
  * needs every question it would enforce (a threshold row not marked shadow) to read earned in the label store, and a
  * question marked enforce needs the same, whatever enforce_evidence says. Hand-typed evidence earns nothing. The earned
@@ -185,11 +219,18 @@ export function writeThresholdRows(
  */
 export function validateCallers(raw: CallersConfig, opts: { defaults?: RegistryDefaults; labelPath?: string } = {}): void {
   // No injectable "earned" answer: the label store is the only thing that can say earned.
-  const earned = (q: { caller: string; question: string }): EarnedStatus => earnedStatus(q, { path: opts.labelPath, registry: { callers: raw, defaults: opts.defaults ?? {} } });
+  // A product caller's labels judged its own model, so its earned read counts labels naming that model, never the Assay engine.
+  const earned = (q: { caller: string; question: string }, engine?: string): EarnedStatus => earnedStatus(q, { path: opts.labelPath, registry: { callers: raw, defaults: opts.defaults ?? {} }, ...(engine ? { engine } : {}) });
   for (const [name, cfg] of Object.entries(raw)) {
     if (name === "defaults") continue; // reserved registry-defaults row, never a caller (loadCallers strips it; raw-file validators reach here)
     invariant(cfg && (cfg.mode === "shadow" || cfg.mode === "enforce"), `assay-callers.json: "${name}".mode must be "shadow" or "enforce"`);
-    if (cfg.mode === "enforce") {
+    invariant(cfg.kind === undefined || cfg.kind === "judgment" || cfg.kind === "product", `assay-callers.json: "${name}".kind must be "judgment" or "product"`);
+    const product = isProductCaller(cfg);
+    if (product) validateProductRow(name, cfg);
+    else invariant(cfg.product === undefined, `assay-callers.json: "${name}".product is only for kind "product"`);
+    invariant(product || cfg.standing === undefined, `assay-callers.json: "${name}".standing is only for kind "product"; a judgment caller earns enforce from labels or holds it under a waiver of at most ${MAX_WAIVER_DAYS} days`);
+    invariant(cfg.standing === undefined || standingValid(cfg.standing), `assay-callers.json: "${name}".standing needs by=principal, a past date, his reason and the criterion that holds it`);
+    if (cfg.mode === "enforce" && !product) {
       invariant(
         !!cfg.enforce_evidence && typeof cfg.enforce_evidence.agreement === "number" && typeof cfg.enforce_evidence.date === "string" && typeof cfg.enforce_evidence.model === "string",
         `assay-callers.json: "${name}" is mode=enforce without enforce_evidence.agreement, .date and .model`,
@@ -200,9 +241,13 @@ export function validateCallers(raw: CallersConfig, opts: { defaults?: RegistryD
       invariant(w?.by === "principal" && typeof w.reason === "string" && w.reason.length > 0 && Number.isFinite(start) && Number.isFinite(end) && end > start && end - start <= MAX_WAIVER_DAYS * 86_400_000,
         `assay-callers.json: "${name}".waiver needs by=principal, a reason, and expires within ${MAX_WAIVER_DAYS} days of date`);
     }
-    // A principal waiver stands in for earned labels while it lasts; decide() refuses to act once it expires unearned.
-    for (const id of cfg.waiver ? [] : enforcedQuestions(cfg)) {
-      const e = earned({ caller: name, question: id });
+    // A principal waiver stands in for earned labels while it lasts; decide() refuses to act once it expires unearned. A product
+    // row whose evidence names the principal's labels as its basis is checked against them even when a waiver also exists.
+    // A product row on the principal's standing decision is not checked against labels either; they still measure it (ISC-407.1).
+    const standing = product && cfg.enforce_evidence?.basis === "principal-standing" && standingValid(cfg.standing);
+    const waived = standing || (!!cfg.waiver && !(product && cfg.enforce_evidence?.basis === "principal-labels"));
+    for (const id of waived ? [] : enforcedQuestions(cfg)) {
+      const e = earned({ caller: name, question: id }, product ? cfg.product!.model : undefined);
       invariant(
         e.earned,
         `assay-callers.json: "${name}.${id}" is enforce but has not earned it: ${e.n} principal right/wrong labels at agreement ${e.agreement === null ? "none" : e.agreement.toFixed(2)}, needs ${e.min_labels} at ${e.bar}${e.reason ? ` (${e.reason})` : ""}. enforce_evidence alone does not earn (ISC-14).`,
@@ -216,7 +261,9 @@ export function validateCallers(raw: CallersConfig, opts: { defaults?: RegistryD
       const truth = cfg.ground_truth[id];
       invariant(truth === null || (typeof truth?.source === "string" && typeof truth?.join_key === "string"), `${name}.${id}: invalid ground truth`);
       const threshold = cfg.thresholds[id];
-      if (threshold) invariant(Number.isFinite(threshold.value) && threshold.value >= 0 && threshold.value <= 1, `${name}.${id}: invalid threshold`);
+      // A product's threshold sits on its own score scale (Surface merit is 0 to 4); every other row is a probability cut.
+      const [lo, hi] = product ? cfg.product!.score_range ?? [0, 1] : [0, 1];
+      if (threshold) invariant(Number.isFinite(threshold.value) && threshold.value >= lo && threshold.value <= hi, `${name}.${id}: invalid threshold`);
       if (threshold?.mode !== undefined) invariant(threshold.mode === "shadow" || threshold.mode === "enforce", `${name}.${id}: invalid question mode`);
       if (threshold?.min_positives !== undefined) invariant(Number.isInteger(threshold.min_positives) && threshold.min_positives >= 1, `${name}.${id}: invalid positive label floor`);
       if (threshold?.min_labels !== undefined) invariant(Number.isInteger(threshold.min_labels) && threshold.min_labels >= 1, `${name}.${id}: invalid label floor`);
@@ -321,6 +368,8 @@ export function decide(callerName: string, questionId: string, answer: Answer, c
   catch { return { act: false, wouldAct: null, yes: null, mode: "unregistered", effectiveMode: "unregistered", threshold: null, reason: "invalid noul probability" }; }
   const cfg = safeCallerConfig(callerName, callersPath);
   if (!cfg) return { ...resolved, act: false, wouldAct: null, yes: null, mode: "unregistered", effectiveMode: "unregistered", threshold: null, reason: `caller "${callerName}" is not registered` };
+  // A product decides in its own pipeline on its own scale; Assay evaluates that verdict and never stands in for it (ISC-407).
+  if (isProductCaller(cfg)) return { ...resolved, act: false, wouldAct: null, yes: null, mode: cfg.mode, effectiveMode: effectiveMode(cfg, questionId), threshold: null, reason: `caller "${callerName}" is a product model: it decides in its own pipeline, and Assay only evaluates it` };
   const t = cfg.thresholds[questionId];
   const value = answerValue(answer);
   const shared = { ...resolved, wouldAct: t && value !== null ? value >= t.value : null, yes: t ? yesAt(answer, t.value) : null, effectiveMode: effectiveMode(cfg, questionId) };
@@ -398,8 +447,7 @@ function writeShadow(line: ShadowLine, logPath: string): void {
 
 /**
  * The day's per-caller usage as a small counter file beside the ledger, so the budget check
- * stops parsing the whole shadow history (30 MB+, ~190 ms) on every call (router review,
- * 2026-09-25). The first write of a UTC day seeds it from the history once; every later write
+ * doesn't parse the full shadow history on every call. The first write of a UTC day seeds it from the history once; every later write
  * adds its own call and tokens. Two processes writing in the same instant can drop one
  * increment: the budget is a soft cap and fails open, so an undercount by one is the accepted cost.
  */
@@ -542,7 +590,9 @@ export async function ask(state: string | object, questions: Questions, opts: As
   invariant(typeof opts?.caller === "string" && opts.caller.length > 0, "Assay.ask: caller is required (shadow-log join key)");
   invariant(questions && Object.keys(questions).length > 0, "Assay.ask: at least one question");
   const logPath = opts.logPath ?? defaultLogPath();
-  const model = opts.model ?? CROSS_VENDOR.assayEngine;
+  // A caller may name its own judgment model in the registry (judge_model), chosen by measurement (2026-11-13).
+  const callerModel = safeCallerConfig(opts.caller, opts.callersPath)?.judge_model;
+  const model = opts.model ?? (callerModel && Object.values(CROSS_VENDOR).includes(callerModel) ? callerModel : CROSS_VENDOR.assayEngine);
   const ids = Object.keys(questions);
   const t0 = performance.now();
   // The fingerprint names the live engine's weights, so a call to any other model records none.
@@ -563,6 +613,9 @@ export async function ask(state: string | object, questions: Questions, opts: As
   }
 
   const cfg = safeCallerConfig(opts.caller, opts.callersPath);
+  // A product caller makes its own model call in the product's lane; spending the Assay engine under its name would be a
+  // second, unmeasured classifier (ISC-407). Refused before any call, and no ledger line, since nothing was asked.
+  if (isProductCaller(cfg)) throw new EngineError(`caller "${opts.caller}" is a product model: it makes its own model call, and Assay only evaluates it`, "unregistered");
   if (cfg && !sampledIn(opts.caller, state, cfg)) throw new GlanceSampleSkip(opts.caller, cfg.sample_rate!);
   if (cfg) {
     const usage = todayUsage(opts.caller, logPath);
@@ -572,7 +625,14 @@ export async function ask(state: string | object, questions: Questions, opts: As
     }
   }
 
-  const outcome = await callEngine(state, questions, { model, apiKey: key, timeoutMs: opts.timeoutMs, fetchImpl: opts.fetchImpl, ...(opts.media ? { media: opts.media } : {}) }, t0);
+  // The one redaction every caller gets (ISC-414, public issue #2528, @drpaulobernardy): secret shapes, emails and phone
+  // numbers in any string of the state leave as marks, so a caller that forgets its own redactForEngine (cortex-recall's
+  // session excerpts) sends none of them. No length cap here: each caller keeps its own. Idempotent over redacted text.
+  // A state carrying a secret VALUE goes to callEngine as given, so its not-public refusal still fires: masking first
+  // would turn a loud refusal into a quiet send.
+  const raw = typeof state === "string" ? state : JSON.stringify(state);
+  const outgoing = carriesSecretValue(raw) ? state : redactState(state, Number.MAX_SAFE_INTEGER);
+  const outcome = await callEngine(outgoing, questions, { model, apiKey: key, timeoutMs: opts.timeoutMs, fetchImpl: opts.fetchImpl, ...(opts.media ? { media: opts.media } : {}) }, t0);
 
   if (!outcome.ok) {
     const errKey = outcome.kind === "http" ? `http-${outcome.status}` : outcome.kind;
@@ -757,6 +817,56 @@ export async function extract(state: string | object, fields: ExtractFields, opt
   return (await extractResponse(state, fields, opts)).answers;
 }
 
+/** What one extracted value says, and whether a caller may act on it. */
+export type ExtractDecision = {
+  /** "value": the state holds one · "absent": it does not · "unknown": a copied value failed its span check, or the engine gave no certainty. */
+  read: "value" | "absent" | "unknown";
+  /** The engine's certainty in that reading: `confidence` for a value, `p_null` for an absence; null when unknown. */
+  certainty: number | null;
+  /** The only licence to act on the reading: the effective mode is enforce and the certainty clears the registered threshold. */
+  act: boolean;
+  /** What enforce would decide, whatever the mode is today; null with no registered threshold or no certainty. Recorded, never acted on. */
+  wouldAct: boolean | null;
+  mode: CallerMode | "unregistered";
+  effectiveMode: EffectiveMode;
+  threshold: number | null;
+  reason: string;
+};
+
+/**
+ * decide()'s sibling for an extracted value (ISC-457): the only place a value's certainty meets a threshold, which
+ * always comes from the registry row `checkId` under `callerName`, never a code literal. decide() itself is unchanged
+ * and still never sees a value. The same rules hold: shadow and unregistered never act, a product caller is only
+ * evaluated, and a waiver stands in for earned labels only while it is in force. A value that failed its span check
+ * (`unverified`) is "unknown" and can never be acted on. What a reading MEANS (right or wrong) is the caller's code
+ * comparison; this says only whether the reading may be believed.
+ */
+export function decideExtracted(callerName: string, checkId: string, answer: ExtractAnswer, callersPath?: string): ExtractDecision {
+  const seen: ExtractDecision["read"] = answer.unverified ? "unknown" : answer.value === null ? "absent" : "value";
+  const raw = seen === "value" ? answer.confidence : seen === "absent" ? answer.p_null : null;
+  const certainty = typeof raw === "number" && Number.isFinite(raw) && raw >= 0 && raw <= 1 ? raw : null;
+  const read: ExtractDecision["read"] = certainty === null ? "unknown" : seen;
+  const base = { read, certainty };
+  const cfg = safeCallerConfig(callerName, callersPath);
+  if (!cfg) return { ...base, act: false, wouldAct: null, mode: "unregistered", effectiveMode: "unregistered", threshold: null, reason: `caller "${callerName}" is not registered` };
+  if (isProductCaller(cfg)) return { ...base, act: false, wouldAct: null, mode: cfg.mode, effectiveMode: effectiveMode(cfg, checkId), threshold: null, reason: `caller "${callerName}" is a product model: it decides in its own pipeline, and Assay only evaluates it` };
+  const t = cfg.thresholds[checkId];
+  const shared = { ...base, wouldAct: t && certainty !== null ? certainty >= t.value : null, effectiveMode: effectiveMode(cfg, checkId) };
+  if (cfg.mode !== "enforce") return { ...shared, act: false, mode: cfg.mode, threshold: null, reason: `caller is ${cfg.mode}` };
+  if (!t) return { ...shared, act: false, mode: cfg.mode, threshold: null, reason: `no threshold registered for check "${checkId}"` };
+  if (t.mode === "shadow") return { ...shared, act: false, mode: "shadow", threshold: t.value, reason: "check is shadow" };
+  const waiver = cfg.waiver ? waiverState(cfg.waiver) : null;
+  // Labels count for the engine the registry says answers this caller, the same read validation makes (ISC-471). An extract
+  // decision can only be earned when that engine is the extraction model: labels on any other engine judged a different reader.
+  const answering = callerEngineId(cfg);
+  if (waiver && waiver !== "active" && (answering !== liveEngineId(extractModel()) || !earnedStatus({ caller: callerName, question: checkId }, { callersPath }).earned)) {
+    const why = waiver === "pending" ? "has not started yet" : waiver === "expired" ? "expired" : "is malformed";
+    return { ...shared, act: false, mode: cfg.mode, threshold: t.value, reason: `principal waiver ${why} and the labels have not earned it` };
+  }
+  const clears = shared.wouldAct === true;
+  return { ...shared, act: clears, mode: cfg.mode, threshold: t.value, reason: clears ? "cleared threshold" : read === "unknown" ? "the value was not read" : "below threshold" };
+}
+
 /** One batch item. `fields` replaces the shared map for this item; `media` replaces opts.media for it. */
 export type ExtractManyItem = { key: string; state: string | object; fields?: ExtractFields; media?: ExtractMedia };
 /** `latency_ms`, `usage` and `model` are the answering call's; absent on an item that failed. */
@@ -863,6 +973,9 @@ export function checkModelDrift(callersPath?: string, logPath?: string, emitter:
   const reverts: DriftRevert[] = [];
   const events: VigilEvent[] = [];
   for (const [name, cfg] of Object.entries(callers)) {
+    // The engine's model id and canary fingerprint describe Clef-omni, not a product's own model, so neither can revert a
+    // product row. Its own model's drift is measured by its shadow suite and replays (ISC-407).
+    if (isProductCaller(cfg)) continue;
     const latest = latestModelByCaller.get(name) ?? null;
     const fp = stateFingerprint ?? latestFingerprintByCaller.get(name) ?? null;
     if (!latest && !fp) continue;

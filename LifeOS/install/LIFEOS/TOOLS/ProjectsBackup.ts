@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.1
+ * @version 1.0.2.3
  * ProjectsBackup.ts — the offsite backup of the projects folder: an encrypted, deduplicated rustic
  * repository in a private, bucket-locked R2 bucket.
  *
@@ -21,19 +21,24 @@
  *   bun ProjectsBackup.ts run               back up now; forget and prune once a day
  *   bun ProjectsBackup.ts drill             restore one random unchanged file from the last good
  *                                           snapshot and compare its sha256; fail on a stale backup
+ *   bun ProjectsBackup.ts restore <dir> [p] write the last good snapshot (or its subpath p) as one tar
+ *                                           in <dir>; check file count, 20 sampled files' contents
+ *                                           against the source, and the written file's sha256;
+ *                                           --stage <local-dir> restores there first (large trees)
  *   bun ProjectsBackup.ts lockprobe [dr]    prove the bucket lock refuses delete and overwrite
  *                                           (dr probes the bucket named by config.json drBucket)
  *   bun ProjectsBackup.ts status [--live]   last run and drill; --live asks the repository
  *
  * Config: $LIFEOS_USER/CONFIG/ProjectsBackup/{config.json,projects.toml,excludes.glob}.
- * Every run, skip-on-stale-lock and drill writes a STATVS event; event text never carries file
+ * Every run, skip-on-stale-lock and drill writes a Replay event; event text never carries file
  * names or rustic output, which stay in the local state file. Output is one JSON line.
  */
+import "./LoadSecrets.ts"; // keys from .env, not the shell (injection-defense ISC-7)
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { invariant } from "./Invariant";
-import { writeEvent } from "../STATVS";
+import { writeEvent } from "../REPLAY";
 import { lifeosPath } from "./Paths";
 
 const CONFIG_DIR = lifeosPath("USER", "CONFIG", "ProjectsBackup");
@@ -87,6 +92,12 @@ async function r2Keys(): Promise<{ account: string; id: string; secret: string }
 async function rusticEnv(): Promise<Record<string, string>> {
   const k = await r2Keys();
   const env: Record<string, string> = { RUSTIC_PROFILE_SUBSTITUTE_ENV: "true", CLOUDFLARE_ACCOUNT_ID: k.account, PROJECTS_BACKUP_KEY_ID: k.id, PROJECTS_BACKUP_SECRET: k.secret };
+  return { ...baseEnv(), ...env };
+}
+
+/** The plain shell variables a child process needs, and nothing from .env. */
+function baseEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
   for (const name of ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL"]) if (process.env[name]) env[name] = process.env[name]!;
   return env;
 }
@@ -97,12 +108,12 @@ function rustic(env: Record<string, string>, args: string[]): { code: number; ou
 }
 const tail = (s: string) => s.trim().split("\n").slice(-4).join(" | ").slice(0, 400);
 
-/** Writes the event; when STATVS refuses the text, writes a fixed-text event so a run never goes unrecorded. */
+/** Writes the event; when Replay refuses the text, writes a fixed-text event so a run never goes unrecorded. */
 function event(ok: boolean, title: string, summary: string, meta: Record<string, string | number | boolean | null>, severity: "info" | "high" = ok ? "info" : "high"): boolean {
   const base = { source: "projects-backup", ts: new Date().toISOString(), kind: "infra" as const, severity, title, privacy_class: "personal" as const };
   const hour = base.ts.slice(0, 13);
   let r = writeEvent({ ...base, summary, meta, dedup_key: `projects-backup:${title}:${hour}` });
-  if (!r.ok) r = writeEvent({ ...base, summary: "Event text was refused by STATVS; details are in projects-backup.json.", meta: { ok }, dedup_key: `projects-backup:${title}:fallback:${hour}` });
+  if (!r.ok) r = writeEvent({ ...base, summary: "Event text was refused by Replay; details are in projects-backup.json.", meta: { ok }, dedup_key: `projects-backup:${title}:fallback:${hour}` });
   updateState((s) => { s.lastEvent = { at: base.ts, ok: r.ok, title }; });
   return r.ok;
 }
@@ -288,6 +299,145 @@ async function lockprobe(target: string | undefined): Promise<number> {
   return ok ? 0 : 1;
 }
 
+/**
+ * Writes the last good snapshot (or one subpath of it) as a single tar in <target>, because a NAS share
+ * takes one big file at full speed and a million small ones at a few per second.
+ * Proof, all from the one stream: the regular-file count equals the snapshot's (whole snapshot only),
+ * up to 20 files unchanged since the snapshot carry the same sha256 inside the tar as on disk, and the
+ * file read back from <target> hashes the same as the bytes rustic produced.
+ * `rustic dump` fetches each small file separately, so a large tree
+ * goes through --stage: `rustic restore` (batched pack reads) into a fast local disk, then tar from there.
+ * The stage copy is removed once the tar passes.
+ */
+async function restoreAll(args: string[]): Promise<number> {
+  const si = args.indexOf("--stage");
+  const stage = si >= 0 ? args[si + 1] : undefined;
+  const [target, sub] = args.filter((_, i) => si < 0 || (i !== si && i !== si + 1));
+  if (!target || (si >= 0 && !stage)) { console.error("usage: ProjectsBackup.ts restore <target-dir> [subpath] [--stage <local-dir>]"); return 2; }
+  const c = config();
+  const ok = readState().lastOk;
+  invariant(!!ok?.snapshot && ok.source === c.source, `no successful backup of ${c.source} on record`);
+  invariant(!sub || (!sub.startsWith("/") && !sub.split("/").includes("..")), "subpath must be relative and stay inside the source");
+  const root = sub ? join(c.source, sub) : c.source;
+  const tag = sub ? "-" + sub.replace(/[^A-Za-z0-9._-]+/g, "_") : "";
+  mkdirSync(target, { recursive: true });
+  const prefix = basename(c.source).replace(/[^A-Za-z0-9._-]+/g, "_") || "projects-backup";
+  const out = join(target, `${prefix}${tag}-${ok!.at.slice(0, 10)}-${ok!.snapshot!.slice(0, 8)}.tar`);
+  invariant(!existsSync(out), `${out} already exists`);
+
+  // Sample before streaming, so their bytes can be hashed as they pass through the tar.
+  const cutoff = Date.parse(ok!.at) - (ok!.seconds + 3600) * 1000;
+  const skip = excludedNames();
+  const samples = new Map<string, string>(); // path relative to root -> source sha256
+  for (let i = 0; i < 60 && samples.size < 20; i++) {
+    const f = pickFile(root, cutoff, skip);
+    if (f && !samples.has(relative(root, f))) samples.set(relative(root, f), new Bun.CryptoHasher("sha256").update(readFileSync(f)).digest("hex"));
+  }
+
+  const env = await rusticEnv();
+  const started = Date.now();
+  const tmp = out + ".partial";
+  let stageDir: string | null = null;
+  if (stage) {
+    stageDir = join(stage, basename(out, ".tar") + ".stage");
+    invariant(!existsSync(stageDir), `${stageDir} already exists`);
+    mkdirSync(stageDir, { recursive: true });
+    const r = Bun.spawn(["rustic", "-P", "projects", "restore", `${ok!.snapshot}:${root}`, stageDir], { cwd: CONFIG_DIR, env, stdout: "inherit", stderr: "inherit" });
+    if (await r.exited !== 0) { console.log(JSON.stringify({ ok: false, stage: stageDir, error: "rustic restore failed" })); return 1; }
+  }
+  const p = stageDir
+    ? Bun.spawn(["tar", "--no-mac-metadata", "-cf", "-", "-C", stageDir, "."], { env: Object.assign(baseEnv(), { COPYFILE_DISABLE: "1" }), stdout: "pipe", stderr: "inherit" })
+    : Bun.spawn(["rustic", "-P", "projects", "dump", "--archive", "tar", `${ok!.snapshot}:${root}`], { cwd: CONFIG_DIR, env, stdout: "pipe", stderr: "inherit" });
+  const sink = Bun.file(tmp).writer({ highWaterMark: 8 << 20 });
+  const whole = new Bun.CryptoHasher("sha256");
+  const t = tarCounter(samples);
+  for await (const chunk of p.stdout) { whole.update(chunk); t.push(chunk); sink.write(chunk); }
+  await sink.end();
+  const code = await p.exited;
+  const streamSha = whole.digest("hex");
+
+  let readSha = "";
+  if (code === 0) {
+    const h = new Bun.CryptoHasher("sha256");
+    for await (const chunk of Bun.file(tmp).stream()) h.update(chunk);
+    readSha = h.digest("hex");
+  }
+  const s = t.stats;
+  const countOk = !!sub || !ok!.filesTotal || s.files === ok!.filesTotal || s.files + s.hardlinks + s.links === ok!.filesTotal;
+  const missing = samples.size - s.matched - s.mismatched;
+  const good = code === 0 && s.ended && readSha === streamSha && s.mismatched === 0 && missing === 0 && s.matched > 0 && countOk;
+  if (good) { renameSync(tmp, out); writeFileSync(out + ".sha256", `${streamSha}  ${basename(out)}\n`); if (stageDir) rmSync(stageDir, { recursive: true, force: true }); }
+  const rec = { ok: good, file: good ? out : tmp, snapshot: ok!.snapshot!.slice(0, 8), subpath: sub ?? null, stage: stageDir, seconds: Math.round((Date.now() - started) / 1000), bytes: s.bytes, files: s.files, hardlinks: s.hardlinks, links: s.links, snapshotFiles: ok!.filesTotal ?? null, sampled: samples.size, matched: s.matched, mismatched: s.mismatched, missing, tarEnded: s.ended, sha256: streamSha, readBack: readSha === streamSha, rusticExit: code };
+  event(good, good ? "Projects backup archive passed" : "Projects backup archive failed",
+    good ? `Wrote snapshot ${rec.snapshot} as one tar (${s.files} files); ${s.matched} sampled files matched the source and the read-back hash matched.` : "Writing the projects backup as a tar failed its checks; see the local output.",
+    { ok: good, snapshot: rec.snapshot, files: s.files, sampled: samples.size, mismatched: s.mismatched });
+  console.log(JSON.stringify(rec));
+  return good ? 0 : 1;
+}
+
+/** Streaming tar reader: counts entries and hashes the data of sampled paths as it passes. */
+function tarCounter(samples: Map<string, string>) {
+  const stats = { files: 0, links: 0, hardlinks: 0, bytes: 0, matched: 0, mismatched: 0, ended: false };
+  let buf: Uint8Array = new Uint8Array(0);
+  let need = 0, pad = 0, zeros = 0;
+  let mode: "skip" | "name" | "pax" | "hash" = "skip";
+  let collected: Uint8Array[] = [];
+  let longName: string | null = null, hasher: Bun.CryptoHasher | null = null, hashFor = "";
+  const dec = new TextDecoder();
+  const field = (h: Uint8Array, o: number, n: number) => { const v = h.subarray(o, o + n); const z = v.indexOf(0); return dec.decode(z < 0 ? v : v.subarray(0, z)); };
+  const size = (h: Uint8Array) => {
+    if (h[124] & 0x80) { let v = 0; for (let i = 125; i < 136; i++) v = v * 256 + h[i]; return v; }
+    return parseInt(field(h, 124, 12).trim() || "0", 8);
+  };
+  const norm = (n: string) => n.replace(/^\.\//, "").replace(/^\/+/, "");
+  const finishData = () => {
+    if (mode === "name") longName = dec.decode(Buffer.concat(collected)).replace(/\0+$/, "");
+    if (mode === "pax") { const m = dec.decode(Buffer.concat(collected)).match(/\d+ path=([^\n]*)\n/); if (m) longName = m[1]; }
+    if (mode === "hash" && hasher) { if (hasher.digest("hex") === samples.get(hashFor)) stats.matched++; else stats.mismatched++; }
+    collected = []; hasher = null; mode = "skip";
+  };
+  const push = (chunk: Uint8Array) => {
+    stats.bytes += chunk.length;
+    const b: Uint8Array = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+    let i = 0;
+    while (i < b.length && !stats.ended) {
+      if (need > 0) {
+        const take = Math.min(need, b.length - i);
+        const part = b.subarray(i, i + take);
+        if (mode === "name" || mode === "pax") collected.push(part.slice());
+        else if (mode === "hash" && hasher) hasher.update(part);
+        need -= take; i += take;
+        if (need === 0) finishData();
+        continue;
+      }
+      if (pad > 0) { const take = Math.min(pad, b.length - i); pad -= take; i += take; continue; }
+      if (b.length - i < 512) break;
+      const h = b.subarray(i, i + 512); i += 512;
+      if (h.every((x) => x === 0)) { if (++zeros >= 2) stats.ended = true; continue; }
+      zeros = 0;
+      const type = String.fromCharCode(h[156] || 48);
+      const sz = size(h);
+      let name = field(h, 0, 100);
+      const prefix = field(h, 257, 6).startsWith("ustar") ? field(h, 345, 155) : "";
+      if (prefix) name = prefix + "/" + name;
+      if (longName !== null && type !== "L" && type !== "x") { name = longName; longName = null; }
+      need = sz; pad = (512 - (sz % 512)) % 512;
+      if (type === "L") mode = "name";
+      else if (type === "x") mode = "pax";
+      else if (type === "0" || type === "7") {
+        stats.files++;
+        const n = norm(name);
+        const key = samples.has(n) ? n : [...samples.keys()].find((k) => n.endsWith("/" + k)) ?? "";
+        if (key) { mode = "hash"; hasher = new Bun.CryptoHasher("sha256"); hashFor = key; }
+        else mode = "skip";
+      } else { if (type === "2") stats.links++; else if (type === "1") stats.hardlinks++; mode = "skip"; }
+      if (need === 0) finishData();
+    }
+    buf = b.subarray(i).slice();
+  };
+  return { push, stats };
+}
+
 async function init(): Promise<number> {
   const r = rustic(await rusticEnv(), ["init"]);
   console.log(JSON.stringify({ ok: r.code === 0, detail: tail(r.code === 0 ? r.out + r.err : r.err) }));
@@ -317,5 +467,6 @@ const cmd = process.argv[2];
 const code = cmd === "run" ? await run() : cmd === "drill" ? await drill() : cmd === "init" ? await init()
   : cmd === "lockprobe" ? await lockprobe(process.argv[3])
   : cmd === "status" ? await status(process.argv.includes("--live"))
-  : (console.error("usage: ProjectsBackup.ts init|run|drill|lockprobe [dr]|status [--live]"), 2);
+  : cmd === "restore" ? await restoreAll(process.argv.slice(3))
+  : (console.error("usage: ProjectsBackup.ts init|run|drill|restore <dir> [subpath] [--stage <dir>]|lockprobe [dr]|status [--live]"), 2);
 process.exit(code);

@@ -1,5 +1,5 @@
 /**
- * @version 1.6.0
+ * @version 1.0.7.1
  *
  * Banned-vocabulary catalog scanned by DriftReminder every turn.
  *
@@ -21,7 +21,7 @@
  * 1.3.0: release-state words. "shipped" is banned outright —
  *   in LifeOS it means a PUBLIC release landed (CreateRelease). A version bump, a
  *   private push, or a tag is "bumped", "pushed private", "tagged"; a shadow
- *   release is "cut a release candidate". OPERATIONAL_PREFERENCES § Releases owns the
+ *   release is "cut a release candidate". PREFERENCES § Releases owns the
  *   vocabulary; this entry is the tooth ("Shipped 7.48.0" went out on a bump).
  *
  * 1.4.0 (2026-09-17): narrator's aside / universalizing clause. The writer steps
@@ -38,10 +38,14 @@
  *   exempt through masking.
  *
  * 1.6.0 (2026-10-25): manual-test handoff. Asking the principal to screenshot, try,
- *   check or confirm something the DA can test itself (Assay, Interceptor, VerifyViewport)
- *   is a failure (system prompt § The Climb). Written after an X banner closed on "a phone
- *   screenshot settles it" with Interceptor unused. Only request shapes fire; a past-tense
+ *   check or confirm something the DA can test itself (Assay, Interceptor, Viewport.ts)
+ *   is a failure (constitution § The Climb). Only request shapes fire. A past-tense
  *   "the screenshot showed" never matches.
+ *
+ * 1.7.0 (2026-11-12): ISA kinds that do not exist. There is one kind of ISA: a
+ *   document either is an ISA or it is not, so a name like "the Example Quick ISA" must
+ *   not read as a quick ISA. A size, speed or weight word directly before
+ *   "ISA" fires. Doctrine's own homes (task, project, system ISA) stay allowed.
  */
 
 import { existsSync, readFileSync } from "node:fs";
@@ -157,8 +161,7 @@ export const BANNED_VOCAB: readonly string[] = [
   "modulable",
   "epistemic",
   "metaphysical",
-  // Model-era tells, Fable/Opus 5 generation (catalogued 2026-08-17, harvest of
-  // youtu.be/S_QdQ1G4GlU). Tell lists rot per model generation: the entries above
+  // Model-era tells for the Fable/Opus 5 generation. Tell lists rot per model generation: the entries above
   // are Claude-4-era and missed all of these. On a model upgrade, audit recent
   // output for new tics and refresh this block + the backstop's matching section.
   "load-bearing",
@@ -228,6 +231,10 @@ export const BANNED_COLLOCATIONS: readonly { label: string; pattern: RegExp }[] 
   {
     label: "manual-test handoff",
     pattern: /\b(?:send|share|grab|take)\s+(?:me\s+)?(?:a|the|your)\s+(?:quick\s+)?(?:phone\s+|mobile\s+)?screenshots?\b|\b(?:a|your)\s+(?:phone\s+|mobile\s+)?screenshot\s+(?:settles|would\s+settle|will\s+settle|confirms|would\s+confirm|will\s+confirm)\b|\b(?:upload|try|test|check|open|load)\s+(?:it|this|that)\s+and\s+(?:tell|let)\s+me\b|\bcan\s+you\s+(?:check|confirm|test|try|verify|screenshot|look\s+at)\s+(?:it|this|that|whether|if|how)\b|\blet\s+me\s+know\s+(?:if|how|whether)\s+(?:it|this|that)\s+(?:works|looks|renders|holds)\b/iu,
+  },
+  {
+    label: "ISA kind",
+    pattern: /\b(?:quick|mini|lite|light|lightweight|small|tiny|short|fast|simple|partial|half|rough|big|mega)[\s-]+ISAs?\b/iu,
   },
   {
     label: "which is what people do",

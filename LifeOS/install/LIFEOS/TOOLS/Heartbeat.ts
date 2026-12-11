@@ -13,15 +13,13 @@
  *   bun LIFEOS/TOOLS/Heartbeat.ts retire <job>       # stop the cloud from paging for it
  *   bun LIFEOS/TOOLS/Heartbeat.ts list
  *
- * Config: ~/.config/workflows/config.yaml (subdomain, auth_token, site_health_worker) —
- * the same file every Workflows consumer reads. Nothing install-specific lives here.
+ * Sending requires site_health_worker to be set in ~/.config/workflows/config.yaml
+ * alongside subdomain and auth_token. The POST carries job and max_age_s.
  *
  * Contract for callers: sendHeartbeat NEVER throws. A dead heartbeat endpoint
  * must not break the monitor that would otherwise be paging for real outages.
  */
 import { readFileSync } from "node:fs";
-import { homedir, hostname } from "node:os";
-import { join } from "node:path";
 import { workflowsConfigPath } from "./WorkflowsConfig";
 
 export interface HeartbeatConfig { url: string; token: string }
@@ -44,22 +42,27 @@ export function heartbeatOrigin(worker: string, subdomain: string): string | nul
   return u.origin;
 }
 
+/** The worker name explicitly set in the workflows config. */
+export function configuredHeartbeatWorker(config: string): string | undefined {
+  return config.match(/^site_health_worker:[ \t]*"?([^"\n]+)"?/m)?.[1]?.trim() || undefined;
+}
+
 /** Parse the workflows config text into a heartbeat target, or null when it is incomplete or unsafe. */
-export function parseHeartbeatConfig(y: string): HeartbeatConfig | null {
+export function parseHeartbeatConfig(y: string, requireWorker = false): HeartbeatConfig | null {
   const subdomain = y.match(/^subdomain:\s*"?([^"\n]+)"?/m)?.[1]?.trim();
   const token = y.match(/^auth_token:\s*"?([^"\n]+)"?/m)?.[1]?.trim();
-  const worker = y.match(/^site_health_worker:\s*"?([^"\n]+)"?/m)?.[1]?.trim() || "site-health";
-  if (!subdomain || !token) return null;
+  const worker = configuredHeartbeatWorker(y) ?? (requireWorker ? undefined : "site-health");
+  if (!subdomain || !token || !worker) return null;
   const url = heartbeatOrigin(worker.toLowerCase(), subdomain.toLowerCase());
   return url ? { url, token } : null;
 }
 
-export function heartbeatConfig(): HeartbeatConfig | null {
+export function heartbeatConfig(requireWorker = false): HeartbeatConfig | null {
   // Test seam: lets a test point the beats at a local server. It never carries the
   // configured auth token: only LIFEOS_HEARTBEAT_TOKEN, which a test sets itself.
   if (process.env.LIFEOS_HEARTBEAT_URL) return { url: process.env.LIFEOS_HEARTBEAT_URL, token: process.env.LIFEOS_HEARTBEAT_TOKEN ?? "test" };
   try {
-    return parseHeartbeatConfig(readFileSync(workflowsConfigPath(), "utf8"));
+    return parseHeartbeatConfig(readFileSync(workflowsConfigPath(), "utf8"), requireWorker);
   } catch {
     return null;
   }
@@ -77,10 +80,10 @@ export const HEARTBEAT_RETRY_DELAYS_MS = [5_000, 30_000];
 export async function sendHeartbeat(
   job: string,
   maxAgeS: number,
-  cfg = heartbeatConfig(),
+  cfg = heartbeatConfig(true),
   opts: { fetchImpl?: typeof fetch; delaysMs?: number[]; sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<HeartbeatSendResult> {
-  if (!cfg) return { ok: false, reason: "no workflows config (~/.config/workflows/config.yaml) — heartbeat not sent" };
+  if (!cfg) return { ok: false, reason: "heartbeat worker not configured. Set site_health_worker in the Workflows config to enable sending." };
   const doFetch = opts.fetchImpl ?? fetch;
   const delays = opts.delaysMs ?? HEARTBEAT_RETRY_DELAYS_MS;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
@@ -91,7 +94,7 @@ export async function sendHeartbeat(
       const r = await doFetch(`${cfg.url}/heartbeat`, {
         method: "POST",
         headers: { "content-type": "application/json", Authorization: `Bearer ${cfg.token}` },
-        body: JSON.stringify({ job, max_age_s: maxAgeS, host: hostname().split(".")[0] }),
+        body: JSON.stringify({ job, max_age_s: maxAgeS }),
         redirect: "error", // a redirect would carry the bearer token elsewhere
         signal: AbortSignal.timeout(10_000),
       });
@@ -105,11 +108,8 @@ export async function sendHeartbeat(
   return { ok: false, reason };
 }
 
-/** A heartbeat that does not depend on the caller's event loop. The Bunker
- * monitor runs probes with spawnSync, so one app blocking for 30–108 min
- * starved every in-process beat and paged "NOT WORKING" about four times a
- * day while the monitor and every site were fine (2026-10-09 to 10-12). This
- * runs the beats in a child process (never detached) that sends one every
+/** A heartbeat that does not depend on the caller's event loop. Synchronous probes can block an
+ * in-process timer and cause false alerts. A child process (never detached) sends a beat every
  * `everyMs` while the parent is alive, and stops after `capMs` so a truly
  * wedged monitor still stops beating and pages. */
 export const PULSE_EVERY_MS = 10 * 60_000;

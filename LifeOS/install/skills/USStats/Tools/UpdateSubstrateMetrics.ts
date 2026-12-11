@@ -22,6 +22,7 @@
  *   - us-metrics-historical.csv (appended)
  */
 
+import "../../../LIFEOS/TOOLS/LoadSecrets.ts"; // keys from .env, not the shell (injection-defense ISC-7)
 import { parseArgs } from "util";
 import { readFileSync, writeFileSync, existsSync, appendFileSync } from "fs";
 import { join } from "path";

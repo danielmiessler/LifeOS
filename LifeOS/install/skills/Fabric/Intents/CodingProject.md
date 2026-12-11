@@ -64,7 +64,7 @@ The checker parses what it can: SETUP and every `.sh` file with `bash -n`, `.jso
 
 ## Gotchas
 
-- **An unquoted heredoc in SETUP rewrites the code it writes.** `cat > a.ts <<EOF` expands `${…}` and runs `$(…)` inside the body, so a TypeScript template literal comes out empty and a command substitution executes on the reader's machine (verified with bash, 2026-10-25). Every heredoc that writes a file uses a quoted delimiter (`<<'EOF'`), and the checker fails any that does not.
+- **Quote heredoc delimiters in SETUP.** An unquoted delimiter expands shell variables and command substitutions in the body. Use a quoted delimiter such as `<<'EOF'` to write literal TypeScript source. The checker enforces this.
 
 ## Output format
 

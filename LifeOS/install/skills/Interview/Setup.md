@@ -26,4 +26,4 @@ None for the skill itself. Evidence comes from files other LifeOS pieces already
 bun ~/.claude/LIFEOS/TOOLS/InterviewScan.ts --json | jq '.targets | length'
 ```
 
-Success: a number greater than zero. Then type `/interview`. Success is an opening that names a specific stale claim (or, on a fresh install, the six setup steps) rather than a blank questionnaire.
+Success: a number greater than zero. Then type `/interview`. Success is an opening that names a specific stale claim (or, on a fresh install, the first of its three questions) rather than a blank questionnaire.

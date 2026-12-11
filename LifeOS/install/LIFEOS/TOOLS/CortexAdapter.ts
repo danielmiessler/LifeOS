@@ -1,9 +1,9 @@
 /**
- * @version 1.0.1
+ * @version 1.0.0.2
  */
 import { EXIT, SCHEMA, runCortex, type CortexRunResult, type CortexRuntime } from "./Cortex";
 
-export type CortexAdapterName = "claude" | "hermes" | "codex" | "subagent";
+export type CortexAdapterName = "claude" | "codex" | "subagent";
 
 function invalidAdapterInput(command: string): Promise<CortexRunResult> {
   return Promise.resolve({ exitCode: EXIT.INVALID_INPUT, envelope: { schema: SCHEMA, ok: false, command, data: null, error: { code: "invalid_input", message: "Adapter input must be JSON-serializable" } } });

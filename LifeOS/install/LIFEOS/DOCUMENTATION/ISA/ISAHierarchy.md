@@ -1,18 +1,18 @@
 ---
-version: 1.2.1
+version: 1.0.2.2
 ---
 
 # ISA Hierarchy & Cross-ISA Integration
 
-> On-demand reference. Single-ISA work is the leaf case and covers virtually all real tasks — 0 of 472 ISAs in the archive use `parent:`/`children:`/Bridge Criteria as of 2026-07-07. The hierarchy machinery below exists for genuinely large builds (a Tolkien-scale world, an enterprise product) and is loaded from here, not from the every-turn Algorithm doctrine. The Algorithm keeps a one-paragraph stub pointing here.
+> On-demand reference. Single-ISA work is the leaf case and is sufficient for standalone tasks. The hierarchy machinery below exists for genuinely large builds (a simulated world, an enterprise product) and is loaded from here, not from the every-turn Algorithm doctrine. The Algorithm keeps a one-paragraph stub pointing here.
 
 Anything too big for one file — a Tolkien-scale world, an enterprise app, a 500-dev product — is a **tree of ISAs**, not one monolith with 35,000 criteria. The mechanism:
 
 **Linking.** An ISA declares its place in the tree via frontmatter `parent: <slug>` and `children: [<slug>, …]`. The parent holds product intent (its Ideal State ladder + a few container ISCs); each child owns one subsystem's closure. Children may have children. Text is cheap and git is easy, so branching/diverging ISAs (Team A's vision vs Team B's) is tracked the same way — divergence is explicit and auditable, never silent drift.
 
-**Constraint inheritance (HARD).** A child ISA's `## Constraints` implicitly include every ancestor Constraint. A child ISC may not violate an inherited Constraint; if it must, that's a parent-level renegotiation logged in the parent's `## Decisions`, not a quiet child override. This is what keeps a 118-subsystem world "speaking the same language."
+**Constraint inheritance (HARD).** A child ISA's `## Constraints` implicitly include every ancestor Constraint. A child ISC may not violate an inherited Constraint; if it must, that's a parent-level renegotiation logged in the parent's `## Decisions`, not a quiet child override. This keeps constraints consistent across subsystems.
 
-**Dependencies (`## Dependencies`).** Each ISA states what it needs from siblings/ancestors as machine-readable lines — `requires: auth-isa — valid session-token contract`, `requires: physics-isa — damage constants`. Scoping, when the ISA has any `## Dependencies`, loads those declared dependency ISAs into context before scaffolding criteria, so the work is written against the real contracts, not guesses. (In practice the 13 ISAs that use `## Dependencies` name files/tools/CLIs rather than sibling ISA slugs — the same need the prerequisite probe in Algorithm criterion 5 already covers.)
+**Dependencies (`## Dependencies`).** Each ISA states what it needs from siblings/ancestors as machine-readable lines — `requires: auth-isa — valid session-token contract`, `requires: physics-isa — damage constants`. Scoping, when the ISA has any `## Dependencies`, loads those declared dependency ISAs into context before scaffolding criteria, so the work is written against the real contracts, not guesses.
 
 **Bridge criteria (`## Bridge Criteria`).** A leaf ISC verifies a subsystem in isolation. A **bridge ISC** verifies the *seam* between two ISAs and lives in the parent (or the more-central of the two): `- [ ] ISC-N: Bridge: Psionic willpower cost never exceeds the Magic resource budget`, with `anchors_to: cross: magic-isa` in Test Strategy. Verification runs bridge criteria as a distinct pass after leaf criteria — integration is a first-class test surface, not an afterthought. Adding psionics to a system that already has magic can't "work sometimes and break on contact"; the bridge ISC is the probe that forbids it.
 

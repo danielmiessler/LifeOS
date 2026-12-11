@@ -14,7 +14,7 @@
 # content, health, finances, business, growth, local, gear, atlas, memory,
 # synapse, books, conduit, projects, ledger, upgrades, hypotheses, usage,
 # performance, bunker, algorithm, evals, threatmodel, achilles, socrates, vera,
-# hermes, docs, voice, syslog, da, corpus, house.
+# docs, voice, syslog, da, corpus, house.
 [modules]
 # health = false
 # finances = false

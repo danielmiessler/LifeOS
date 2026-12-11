@@ -1,19 +1,16 @@
 /**
- * blocker-text.ts — text {{PRINCIPAL_NAME}} when a session is held on a critical blocker while he is away (Vigil ISA F19).
- *
- * Why: a question in a terminal answer goes unseen while he is away, and the session looks finished. But about 40% of
- * final answers end on a ❓ OPEN item, nearly all "I'd say yes" confirmations, so only two things count as a blocker:
- * Claude Code's own `permission_prompt` notification (a gate actually holding a tool call), and an ❓ OPEN item I mark
- * with 🚨. Nothing here stops or changes a turn; it runs after the session has already stopped.
- *
- * Dry-run first (principal directive, 2026-10-26): until USER/CONFIG/blocker-text.json says `"mode": "live"`, a blocker is only
+ * blocker-text.ts — notify the principal about a critical blocker when away (Vigil ISA F19).
+ * Only a tool permission prompt or an explicitly critical OPEN item wakes a notification.
+ * Until USER/CONFIG/blocker-text.json sets live mode, a blocker is recorded without sending.
  * recorded as an info event and a log line, so the would-send count is seen before any text goes out.
  */
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { basename } from "node:path";
 import { getDAName } from "./identity";
+import { redactLabelled } from "./label-redact";
 import { claudeDirFor } from "./paths";
+import type { JobEmit } from "../../LIFEOS/VIGIL/Vigil";
 
 export type Trigger = "permission" | "critical";
 export type Blocker = { trigger: Trigger; text: string };
@@ -21,7 +18,7 @@ export type Mode = "dry-run" | "live";
 
 /** Minutes without keyboard or mouse input on this Mac before {{PRINCIPAL_NAME}} counts as away from it (ISC-483). */
 export const IDLE_AWAY_MINUTES = 10;
-/** Relay's text shape: one to three sentences, under 400 characters (OPERATIONAL_PREFERENCES § Urgent notifications). */
+/** Relay's text shape: one to three sentences, under 400 characters (PREFERENCES § Urgent notifications). */
 export const TEXT_MAX_CHARS = 400;
 
 /** The blocker in a Notification hook payload, or null. Only `permission_prompt` is one; `idle_prompt` never is (ISC-482). */
@@ -41,7 +38,7 @@ export function criticalOpenItems(message: string): Blocker[] {
     .slice(1)
     .map((l) => l.trim().replace(/^\d+\.\s+/, ""))
     .filter((l) => l.startsWith("🚨"))
-    .map((l) => ({ trigger: "critical" as const, text: l.replace(/^🚨\s*/u, "").replace(/[*_`]/g, "").trim() }))
+    .map((l) => ({ trigger: "critical" as const, text: l.replace(/^🚨\s*/u, "").trim() }))
     .filter((b) => b.text.length > 0);
 }
 
@@ -59,11 +56,16 @@ export function projectName(cwd: string | undefined, home = homedir(), root = cl
   return basename(cwd) || "a session";
 }
 
-/** One plain line for his phone: project and blocker, home paths shortened, under the Relay cap (ISC-485). */
-export function composeText(b: Blocker, project: string, home = homedir(), da = getDAName()): string {
+function formatText(b: Blocker, project: string, home: string, da: string): string {
   const lead = b.trigger === "permission" ? `${da} is waiting on your approval in ${project}` : `${da} needs a decision in ${project}`;
-  const body = b.text.split(home).join("~").replace(/\s+/g, " ").trim();
-  const text = `${lead}: ${body}`;
+  const plain = b.trigger === "critical" ? b.text.replace(/[*_`]/g, "") : b.text;
+  const body = plain.split(home).join("~").replace(/\s+/g, " ").trim();
+  return `${lead}: ${body}`;
+}
+
+/** One plain line for his phone: scrub the complete inputs before the Relay cap (ISC-485). */
+export function composeText(b: Blocker, project: string, home = homedir(), da = getDAName()): string {
+  const text = redactLabelled(formatText({ ...b, text: redactLabelled(b.text) }, redactLabelled(project), home, redactLabelled(da)));
   return text.length <= TEXT_MAX_CHARS ? text : `${text.slice(0, TEXT_MAX_CHARS - 1).trimEnd()}…`;
 }
 
@@ -84,11 +86,12 @@ export type Deps = {
   credentialRefusal: (text: string) => string | null;
   writeEvent: (event: Record<string, unknown>) => unknown;
   log: (row: Record<string, unknown>) => void;
-  emitLive: (text: string, key: string) => void;
+  /** Synchronous senders may signal success by returning normally. Vigil always returns its structured outcome. */
+  emitLive: (text: string, key: string) => JobEmit["outcome"] | void;
   now?: () => Date;
 };
 
-export type Outcome = { key: string; outcome: "dry-run" | "sent" | "duplicate" | "present" | "refused"; reason?: string };
+export type Outcome = { key: string; outcome: JobEmit["outcome"] | "dry-run" | "duplicate" | "present" | "refused"; reason?: string };
 
 /** Handle the blockers one hook call found. Never throws for an expected case; the caller still wraps it (ISC-487). */
 export function handle(blockers: Blocker[], d: Deps): Outcome[] {
@@ -98,27 +101,32 @@ export function handle(blockers: Blocker[], d: Deps): Outcome[] {
   const ts = (d.now ?? (() => new Date()))().toISOString();
   return blockers.map((b): Outcome => {
     const key = blockerKey(d.sessionId, b);
-    if (d.seen(key)) return { key, outcome: "duplicate" };
+    const seenKey = d.mode === "dry-run" ? `dry-run:${key}` : key;
+    if (d.seen(seenKey)) return { key, outcome: "duplicate" };
     if (!away) return { key, outcome: "present" };
-    const text = composeText(b, project);
-    const refused = d.credentialRefusal(text);
+    const home = homedir();
+    const da = getDAName();
+    const refused = d.credentialRefusal(b.text) ?? d.credentialRefusal(formatText(b, project, home, da));
     if (refused) {
       d.log({ ts, key, trigger: b.trigger, outcome: "refused", reason: refused });
       return { key, outcome: "refused", reason: refused };
     }
+    let outcome: Outcome["outcome"];
     if (d.mode === "live") {
-      d.emitLive(text, key);
+      const delivery = d.emitLive(composeText(b, project, home, da), key);
+      outcome = delivery === undefined ? "sent" : delivery;
     } else {
+      const title = `Would text: ${b.trigger === "permission" ? "approval held" : "critical decision"}`;
       d.writeEvent({
         source: "blocker-text", ts, kind: "notification", severity: "info",
-        title: `Would text: ${b.trigger === "permission" ? "approval held" : "critical decision"} in ${project}`.slice(0, 140),
-        summary: text, privacy_class: "personal", dedup_key: key,
+        title, summary: "The session is waiting while the user is away.", privacy_class: "personal", dedup_key: key,
         meta: { dry_run: true, trigger: b.trigger, away },
       });
+      outcome = "dry-run";
     }
-    d.log({ ts, key, trigger: b.trigger, project, away, mode: d.mode, outcome: d.mode === "live" ? "sent" : "dry-run", text });
-    d.markSeen(key);
-    return { key, outcome: d.mode === "live" ? "sent" : "dry-run" };
+    if (outcome === "sent" || outcome === "queued" || outcome === "claimed" || outcome === "dry-run") d.markSeen(seenKey);
+    d.log({ ts, key, trigger: b.trigger, away, mode: d.mode, outcome });
+    return { key, outcome };
   });
 }
 

@@ -8,7 +8,7 @@
  * DOCUMENTATION/ARCHITECTURE_SUMMARY.md, invokes Tools/ArchitectureSummaryGenerator.ts to
  * regenerate it.
  *
- * TRIGGER: called from DocIntegrity.hook.ts on SessionEnd.
+ * TRIGGER: SessionEnd (step arch-summary of SessionEndMaintenance.hook.ts).
  *
  * DESIGN:
  * - No Components dir tracking (deprecated pipeline removed in v5.0).
@@ -20,6 +20,23 @@ import { statSync, readdirSync, existsSync } from "fs";
 import { join } from "path";
 import { spawn } from "child_process";
 import { getLifeosDir, getClaudeDir } from "../lib/paths";
+import { emitFindingSet } from "../lib/events";
+
+/** Event type the SessionStart advisory digest reads. public issue #2506, @drpaulobernardy */
+export const ARCH_SUMMARY_EVENT = "doc.integrity.arch_summary";
+
+/**
+ * Record the outcome of one completed rebuild attempt. Emitted on success too
+ * (empty set), which is what clears the digest line — see the emission
+ * contract in hooks/lib/events.ts.
+ */
+export function emitArchSummaryResult(failure: string | null, path?: string): void {
+  emitFindingSet({
+    type: ARCH_SUMMARY_EVENT,
+    source: "RebuildArchSummary",
+    findings: failure ? [{ kind: "rebuild_failed", key: "rebuild_failed", detail: `ARCHITECTURE_SUMMARY.md not regenerated: ${failure}` }] : [],
+  }, path);
+}
 
 export async function handleRebuildArchSummary(): Promise<void> {
   const lifeosDir = getLifeosDir();
@@ -42,7 +59,7 @@ export async function handleRebuildArchSummary(): Promise<void> {
     const outputStat = existsSync(output) ? statSync(output) : null;
     if (!outputStat) {
       console.error("[RebuildArchSummary] Architecture summary missing - regenerating");
-      await rebuild(generator, lifeosDir);
+      emitArchSummaryResult(await rebuild(generator, lifeosDir));
       return;
     }
 
@@ -94,12 +111,13 @@ export async function handleRebuildArchSummary(): Promise<void> {
     if (newestMtime > outputStat.mtimeMs) {
       const rel = newestSystemFile.replace(claudeDir + "/", "");
       console.error(`[RebuildArchSummary] System file changed (${rel}) - regenerating`);
-      await rebuild(generator, lifeosDir);
+      emitArchSummaryResult(await rebuild(generator, lifeosDir));
     } else {
       console.error("[RebuildArchSummary] DOCUMENTATION/ARCHITECTURE_SUMMARY.md is current");
     }
   } catch (error) {
     console.error("[RebuildArchSummary] Error checking architecture summary:", error);
+    emitArchSummaryResult(`check threw: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
@@ -115,18 +133,19 @@ export async function handleRebuildArchSummary(): Promise<void> {
  */
 const REBUILD_TIMEOUT_MS = 8000;
 
-async function rebuild(generator: string, cwd: string): Promise<void> {
+/** Resolves null on success, or the reason the summary was not regenerated. */
+async function rebuild(generator: string, cwd: string): Promise<string | null> {
   return new Promise((resolve) => {
     const proc = spawn("bun", [generator, "generate"], { cwd, stdio: "pipe" });
 
     let stderr = "";
     let settled = false;
-    const finish = () => { if (!settled) { settled = true; clearTimeout(timer); resolve(); } };
+    const finish = (failure: string | null) => { if (!settled) { settled = true; clearTimeout(timer); resolve(failure); } };
 
     const timer = setTimeout(() => {
       console.error(`[RebuildArchSummary] Generator exceeded ${REBUILD_TIMEOUT_MS}ms — killed. Summary left unchanged.`);
       try { proc.kill("SIGKILL"); } catch { /* already gone */ }
-      finish();
+      finish(`generator exceeded ${REBUILD_TIMEOUT_MS}ms`);
     }, REBUILD_TIMEOUT_MS);
 
     proc.stderr?.on("data", (chunk) => { stderr += chunk.toString(); });
@@ -134,15 +153,16 @@ async function rebuild(generator: string, cwd: string): Promise<void> {
     proc.on("close", (code) => {
       if (code === 0) {
         console.error("[RebuildArchSummary] Regenerated DOCUMENTATION/ARCHITECTURE_SUMMARY.md");
+        finish(null);
       } else if (!settled) {
         console.error(`[RebuildArchSummary] Regeneration failed (exit ${code}): ${stderr.trim()}`);
+        finish(`generator exit ${code}: ${stderr.trim().slice(0, 200)}`);
       }
-      finish();
     });
 
     proc.on("error", (err) => {
       console.error("[RebuildArchSummary] Spawn error:", err);
-      finish();
+      finish(`spawn error: ${err instanceof Error ? err.message : String(err)}`);
     });
   });
 }

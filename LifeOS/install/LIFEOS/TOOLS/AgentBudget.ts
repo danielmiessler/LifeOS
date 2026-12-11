@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.2.2
+ * @version 1.0.2.4
  * 1.2.0 (2026-10-02): `status` lists workflow agents too (subagents/workflows/<run-id>/).
  * 1.1.0 (2026-10-02): agentTranscript also finds a workflow agent's transcript under subagents/workflows/<run-id>/.
  * AgentBudget.ts — every agent's wall-clock budget, and the one way to extend it.
@@ -8,11 +8,8 @@
  *   bun LIFEOS/TOOLS/AgentBudget.ts status [--session <id>] [--json]
  *   bun LIFEOS/TOOLS/AgentBudget.ts extend <agentId> <minutes> --reason "<the principal's words>"
  *
- * WHY (2026-09-27): background agents ran far past 30 minutes; some hit their
- * 250-turn limit and were resumed anyway. OPERATIONAL_PREFERENCES said an agent past 30 minutes "gets
- * checked", but while the main session waits nothing wakes it, so the check never happened.
- * No hook enforces the budget; Workflows own agent deadlines. This module holds the
- * arithmetic and the status/extend CLI.
+ * Workflows own the deadline because a waiting main session cannot check a background agent's progress.
+ * This module holds the arithmetic and the status/extend CLI.
  *
  * An agent's clock starts at the first line of its transcript and never resets: a resume
  * continues the same clock. `extend` is the only way past it, and only on the principal's word;

@@ -91,9 +91,7 @@ export function sources(root = lifeosPath("MEMORY", "KNOWLEDGE"), sample = 25): 
   }
   // A source is an external URL OR an honest internal provenance: an answer synthesized from
   // The principal's own notes have no URL to cite, and inventing one would be the failure this claim is
-  // about. Both forms still require a stated confidence. (Sol, 2026-09-20: the URL-only rule made
-  // honest internal syntheses unpassable; LIFEOS/TOOLS/AnswerArtifact.ts enforces the same rule
-  // at the write.)
+  // about. Both forms still require a stated confidence. LIFEOS/TOOLS/AnswerArtifact.ts enforces both forms at write time.
   const bad = answers.filter(x => {
     const text = readFileSync(x.f, "utf8");
     const sourced = URL_RE.test(text) || x.fm.source_kind === "internal";

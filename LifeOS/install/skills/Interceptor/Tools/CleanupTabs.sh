@@ -7,13 +7,19 @@
 #   - Operates ONLY on INTERCEPTOR_TEST_CONTEXT_ID from preferences.env.
 #     Never falls back to Default, never touches INTERCEPTOR_WORKING_PROFILE_IDS.
 #   - Every command carries --context explicitly.
-#   - Always keeps the active tab (also keeps the window alive).
+#   - Closes ONLY Interceptor-managed tabs (the extension's tab_list `managed`
+#     flag: the Interceptor group or a named/session group). The operator's own
+#     ungrouped tabs are never candidates. Reads `interceptor tabs --json`; if
+#     that output is missing or unparseable it closes nothing.
+#     public issue #2264, @MatiasBarboza
+#   - Always keeps the active tab (also keeps the window alive) and pinned tabs.
 #
 # Usage:
-#   CleanupTabs.sh                       Close all non-active tabs in the test context
+#   CleanupTabs.sh                       Close managed non-active, non-pinned tabs in the test context
+#   CleanupTabs.sh --group <label>       Only managed tabs in the named group (your `open --group` label)
 #   CleanupTabs.sh --dry-run             Show what would close, close nothing
 #   CleanupTabs.sh --keep-url <substr>   Also keep tabs whose URL contains <substr> (repeatable)
-#   CleanupTabs.sh --threshold <n>       Only clean when tab count exceeds <n> (default 1 = always clean)
+#   CleanupTabs.sh --threshold <n>       Only clean when managed tab count exceeds <n> (default 1 = always clean)
 #
 # Exit codes: 0 cleaned or nothing to do (incl. context not connected — post-run
 # hygiene must never fail the run); 2 usage; 7 pinned target is a working/Default
@@ -28,19 +34,21 @@ SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # than the gate that authorizes it — and on a stock install, where the skill ships
 # only preferences.env.example, no context at all (exit 8 on every run).
 # public issue #1802, @catchingknives
-PREFS="${HOME}/.claude/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Interceptor/preferences.env"
+PREFS="${CLAUDE_CONFIG_DIR:-${HOME}/.claude}/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Interceptor/preferences.env"
 [[ -f "$PREFS" ]] || PREFS="$SKILL_DIR/preferences.env"
 
 DRY_RUN=0
 THRESHOLD=1
+GROUP=""
 KEEP_URLS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) DRY_RUN=1; shift ;;
+    --group) GROUP="${2:?--group needs a label}"; shift 2 ;;
     --keep-url) KEEP_URLS+=("${2:?--keep-url needs a value}"); shift 2 ;;
     --threshold) THRESHOLD="${2:?--threshold needs a number}"; shift 2 ;;
-    -h|--help) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "CleanupTabs.sh: unknown arg '$1'" >&2; exit 2 ;;
   esac
 done
@@ -92,28 +100,51 @@ if ! printf '%s\n' "$contexts_now" | grep -v '→ contexts' | grep -qxF "$CTX"; 
   exit 0
 fi
 
-# --- 3. list tabs in the test context only ---
-tabs_raw="$(interceptor tabs --context "$CTX" 2>&1 | grep -v '→ tab_list' || true)"
-total="$(printf '%s\n' "$tabs_raw" | grep -c '[0-9]' || true)"
+# --- 3. list tabs in the test context only, as JSON ---
+# Candidates are Interceptor-managed tabs only (managed === true), narrowed to
+# --group <label> when given. Anything else in the window belongs to the operator.
+# The reader accepts a bare array or {data:[...]} and tolerates the CLI's
+# "[id] → tab_list" trace lines. Unparseable or empty output closes nothing.
+# public issue #2264, @MatiasBarboza
+tabs_json="$(interceptor tabs --context "$CTX" --json 2>/dev/null || true)"
+set +e
+tabs_rows="$(printf '%s' "$tabs_json" | CT_GROUP="$GROUP" bun -e '
+const raw = await Bun.stdin.text();
+const text = raw.split("\n").filter((l) => !/^\[[0-9a-f]+\] →/.test(l)).join("\n");
+let parsed: unknown;
+try { parsed = JSON.parse(text); } catch { process.exit(3); }
+const list = Array.isArray(parsed) ? parsed : (parsed as { data?: unknown })?.data;
+if (!Array.isArray(list)) process.exit(3);
+const group = process.env.CT_GROUP ?? "";
+for (const t of list as Record<string, unknown>[]) {
+  if (!t || t.managed !== true) continue;
+  if (group && t.group !== group) continue;
+  const id = Number(t.id);
+  if (!Number.isInteger(id) || id < 0) continue;
+  const url = String(t.url ?? "").replace(/[\t\r\n]/g, " ");
+  console.log([id, t.active === true ? 1 : 0, t.pinned === true ? 1 : 0, url].join("\t"));
+}
+' 2>/dev/null)"
+parse_rc=$?
+set -e
+if [[ "$parse_rc" -ne 0 ]]; then
+  echo "CleanupTabs.sh: could not read tab list as JSON — closing nothing."
+  exit 0
+fi
+total=0
+[[ -n "$tabs_rows" ]] && total="$(printf '%s\n' "$tabs_rows" | grep -c . || true)"
 if [[ "$total" -le "$THRESHOLD" ]]; then
-  echo "CleanupTabs.sh: $total tab(s) open (threshold $THRESHOLD) — nothing to clean."
+  echo "CleanupTabs.sh: $total managed tab(s) open (threshold $THRESHOLD) — nothing to clean."
   exit 0
 fi
 
-# --- 4. decide keep/close: keep active tab (*) and any --keep-url match ---
+# --- 4. decide keep/close: keep active tab, pinned tabs and any --keep-url match ---
 closed=0 kept=0
-while IFS= read -r line; do
-  [[ -z "${line// /}" ]] && continue
-  # format: '  <id>  <url>  <title>' with '*' prefix on the active tab
-  active=0
-  [[ "$line" == \** ]] && active=1
-  stripped="${line#\*}"; stripped="${stripped#"${stripped%%[![:space:]]*}"}"
-  tab_id="${stripped%%[[:space:]]*}"
-  rest="${stripped#"$tab_id"}"; rest="${rest#"${rest%%[![:space:]]*}"}"
-  url="${rest%%[[:space:]]*}"
+while IFS=$'\t' read -r tab_id active pinned url; do
   [[ "$tab_id" =~ ^[0-9]+$ ]] || continue
 
   keep=$active
+  [[ "$pinned" == "1" ]] && keep=1
   for pat in "${KEEP_URLS[@]:-}"; do
     [[ -n "$pat" && "$url" == *"$pat"* ]] && keep=1
   done
@@ -133,7 +164,7 @@ while IFS= read -r line; do
       echo "CleanupTabs.sh: failed to close tab $tab_id ($url) — skipping." >&2
     fi
   fi
-done <<< "$tabs_raw"
+done <<< "$tabs_rows"
 
 verb="closed"; [[ "$DRY_RUN" -eq 1 ]] && verb="would close"
 echo "CleanupTabs.sh: $verb $closed tab(s), kept $kept (context $CTX)."

@@ -29,14 +29,20 @@ export function barReset(day: string, time: string): string {
   return day !== "—" ? day : "";
 }
 
+/** The block with the SubRouter collapsed, for a pane too short for the open view; empty when it is not open. */
+export function renderUsageCollapsed(state: State): string {
+  const pay = payment(state);
+  return pay.collapsed === undefined ? "" : renderUsage(state, { ...pay, rows: pay.collapsed() });
+}
+
 /** Whether the usage block drew a line; the separator after the money row reads it. */
 export function usageShown(state: State): boolean {
   return !state.geometry.phone && usageView(state).state !== "absent";
 }
 
-export function renderUsage(state: State): string {
+export function renderUsage(state: State, pay = payment(state)): string {
   if (state.geometry.phone) return "";
-  const v = usageView(state), pay = payment(state);
+  const v = usageView(state);
   const density = state.geometry.density, w = meterWidth(state.geometry.content);
   let out = "";
   if (pay.label === "DIRECT" && pay.rows) out += `${pay.rows}\n`;

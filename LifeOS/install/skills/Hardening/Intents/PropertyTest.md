@@ -41,7 +41,7 @@ A pure function (no side effects, deterministic output given input) is a candida
 | 3 | **Commutativity** | `f(a, b) === f(b, a)` | math or accumulator | `mergeTaskLists(a, b) ≡ mergeTaskLists(b, a)` |
 | 4 | **Associativity** | `f(f(a, b), c) === f(a, f(b, c))` | math or accumulator | config merge across three layers |
 | 5 | **Identity** | `f(x, identity) === x` | — | `renderTemplate(t, {}) ≡ t` |
-| 6 | **Conservation** | invariants preserved | collection operation (count, sum, set-membership preserved) | `iscIdsAfter(reconcile(master, eph)) ⊇ iscIdsBefore(master)` |
+| 6 | **Conservation** | invariants preserved | collection operation (count, sum, set-membership preserved) | `Object.keys(parseFrontmatter(writeFrontmatterField(x, f, v)))` ⊇ `Object.keys(parseFrontmatter(x))` |
 | 7 | **Model-based** | code matches trivial reference impl | two implementations of the same thing | `parseFrontmatter ≡ jsYaml.load + body-split` |
 | 8 | **Metamorphic** | "if input grows, output should grow" | — | density-score is monotone in evidence count |
 | 9 | **State-machine** | any legal sequence preserves invariants | state machine with legal-sequence invariants | ISA phase machine never goes backward except via Resume |

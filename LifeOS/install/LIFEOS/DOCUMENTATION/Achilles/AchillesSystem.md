@@ -1,5 +1,5 @@
 ---
-version: 1.3.9
+version: 1.0.4.0
 ---
 
 # Achilles — the vulnerability management system
@@ -8,7 +8,6 @@ version: 1.3.9
 > known weakness across the estate — any category, any finder — with a
 > lifecycle from found to closed-with-evidence. Standing risks live in the
 > ThreatModel risk register; Achilles holds the concrete instances.
-> ISA (state of record): `LIFEOS/ACHILLES/ISA.md` (maintainer-side; the ISA does not ship).
 
 ## The loop
 
@@ -36,16 +35,15 @@ banner (the scanner did until 2026-09-07 — ISA Decisions).
 | Piece | Path | Job |
 |---|---|---|
 | Registry | `LIFEOS/USER/SECURITY/ACHILLES/registry.json` | typed entries, git-audited, private |
-| CLI | `LIFEOS/TOOLS/Achilles.ts` | add · list · show · update · close · reopen · ticket · sync-scanner · stats · open-crit · gen-stack · classify · apply · backfill-risk · relabel · expire-acceptances · unmapped — every mutation passes invariants; `ticket` opens the work-repo issue and `close` closes it (Achilles owns both ends) |
-| Scanner leg | `LIFEOS/TOOLS/AchillesSync.ts` + workflow `achilles-sync` | hourly at :20 (after the scanner's :00 run), headless: mirrors the scanner's findings ledger — persisted findings (3+ consecutive fails, never `availability`) register as `workflows-scanner` entries (entries stored under the scanner's old source name resolve to it through an alias), resolved ones close with the reason mapped, retired-then-back ones reopen; critical/high get a ticket. Read-only toward the scanner. Same run, browser-patch leg (2026-09-15): an open Synapse entry affecting Google Chrome closes as remediated when the installed build (Info.plist) is at or above the highest build number on the story it links — a browser that auto-updates can sit for days already patched |
+| CLI | `LIFEOS/TOOLS/Achilles.ts` | add · list · show · update · close · reopen · ticket · sync-scanner · stats · open-crit · gen-stack · classify · apply · backfill-risk · relabel · close-tickets · expire-acceptances · unmapped — every mutation passes invariants; `ticket` opens the work-repo issue and `close` closes it (Achilles owns both ends) |
+| Scanner leg | `LIFEOS/TOOLS/AchillesSync.ts` + workflow `achilles-sync` | hourly at :20 (after the scanner's :00 run), headless: mirrors the scanner's findings ledger — persisted findings (3+ consecutive fails, never `availability`) register as `workflows-scanner` entries (entries stored under the scanner's old source name resolve to it through an alias), resolved ones close with the reason mapped, retired-then-back ones reopen only on a failure the scanner saw after the close; critical/high get a ticket. Read-only toward the scanner. Same run, browser-patch leg (2026-09-15): an open Synapse entry affecting Google Chrome closes as remediated when the installed build (Info.plist) is at or above the highest build number on the story it links — a browser that auto-updates can sit for days already patched |
 | Stack manifest | `LIFEOS/USER/SECURITY/ACHILLES/stack.json` | owned-tech terms generated from the Atlas snapshot + GEAR.md (`gen-stack`) |
 | Pulse module | `LIFEOS/PULSE/modules/achilles.ts` | GET `/api/achilles` (registry stats and entries, plus the newest security audit's coverage and exposure line), `/api/achilles/banner`, `/api/achilles/report` (the newest security audit report); read-only |
 | Pulse page | `Observability/src/app/achilles/page.tsx` | the board: open by severity, history, categories |
 | Banner | `Observability/src/components/AchillesBanner.tsx` | red strip on every Pulse page while any critical/high entry is open; clears only by closing the entry |
-| Synapse leg | a maintainer-side Workflows worker | called by the amber router on every `security_critical` capture (NOT in the public release payload — the Workflows worker tree is maintainer-side) |
 | Remediation ping | `LIFEOS/TOOLS/AchillesPing.ts` + workflow `achilles-ping` | daily 09:00, headless: one email by fix class — patches ready to land, items that need the principal, the nightly queue, what closed itself; silent when nothing is open and nothing auto-closed |
-| Fix class | `fix_class` on every entry, stamped at `add` by `classifyFix` (source + shape) plus `USER/SECURITY/ACHILLES/fix-classes.json` overrides; `achilles classify --apply` backfills | **auto** — the system closes it on evidence (a patched browser, a retired job) · **agent** — a worker can prepare a verified patch · **human** — a decision, credential, live infra, or dashboard. work-repo tickets carry `fix:<class>`; `stats` reports open by class and time-to-close (target: under a day for auto and agent) |
-| Remediation loop | `LIFEOS/TOOLS/AchillesRemediate.ts` + workflows `achilles-remediate` (nightly 02:30, full pass) and `achilles-urgent` (hourly, critical/high first seen in the last 24h) | picks open entries severity first, then oldest; resolves the repo from a served domain or a project name in `affected` (PROJECTS.md), never guessing; skips duplicates of an older open entry; dispatches a codex worker (Sol, low effort) into a throwaway clone and keeps only a tested diff. A LifeOS-install patch lands on main through `applyPatch` in unattended mode (gate paths, a foreign index, or a blocked or unavailable `Review.ts` refuse it); a project patch is never applied, only offered as a "y" ask. Blocked, needs-repo and false-positive attempts escalate on that pass, two unresolved attempts escalate, and a human-class critical/high escalates with no worker run. Escalations and asks go to the principal as one frozen text per pass (Problem / Pick / Reply: y ACH-NNNN, under 400 chars) via an ordinary high Vigil event, credited as delivered only by a real send of its story key; Vigil re-checks it at send time and holds it if it went stale. Single-flight lock; one Vigil run line per run. Never deploys, pushes, or touches credentials. ISA F7–F9 |
+| Fix class | `fix_class` on every entry, stamped at `add` by `classifyFix` (source + shape) plus `USER/SECURITY/ACHILLES/fix-classes.json` overrides; `achilles classify --apply` backfills | **auto** — the system closes it on evidence (a patched browser, a patched Mac, a retired job), and only when a leg can measure every product the entry names; an entry that also names iOS or anything unmeasured is human · **agent** — a worker can prepare a verified patch · **human** — a decision, credential, live infra, or dashboard. work-repo tickets carry `fix:<class>`; `stats` reports open by class and time-to-close (target: under a day for auto and agent) |
+| Remediation loop | `LIFEOS/TOOLS/AchillesRemediate.ts` + workflows `achilles-remediate` (nightly 02:30, full pass) and `achilles-urgent` (hourly, critical/high first seen in the last 24h) | picks open entries severity first, then oldest; resolves the repo from a served domain or a project name in `affected` (PROJECTS.md), never guessing; skips duplicates of an older open entry; dispatches a codex worker (Sol, low effort) into a throwaway clone and keeps only a tested diff. A LifeOS-install patch lands on main through `applyPatch` in unattended mode (gate paths, a foreign index, or a blocked or unavailable `Review.ts` refuse it); a project patch is never applied, only offered as a "y" ask. Blocked, needs-repo and false-positive attempts escalate on that pass, two unresolved attempts escalate, and a human-class critical/high escalates with no worker run. Escalations and asks go to the principal as one frozen text per pass (each entry a plain-words title with its reason, then a Pick line and a "Reply y" line, numbered "y 2" when several; under 400 chars) via an ordinary high Vigil event, credited as delivered only by a real send of its story key; Vigil re-checks it at send time and holds it if it went stale. Single-flight lock; one Vigil run line per run. Never deploys, pushes, or touches credentials. ISA F7–F9. Hourly reminder (workflow `achilles-remind`, `AchillesRemediate.ts --remind`, ISA ISC-113): every open critical entry texts the principal in plain words, never in its first hour (a live exposure every hour after that; any other critical, such as a failed standing question or an audit finding, once a day in the principal's 09:00 hour; ISC-118), as one Vigil event per entry, until it is closed or accepted; the dedup key carries the hour, so a second run in the same hour writes nothing new |
 | Apply | `achilles apply <id>` | lands a ready patch on main: `git apply --check`, refuses files with uncommitted work, applies, runs the repo's tests (reverts on red), commits with the worker's co-author trailer. The repo's gated deploy is the principal's next word |
 | Security audit | `LIFEOS/TOOLS/SecurityAudit.ts` + workflow `security-audit` (Sundays 06:17) + manifest `LIFEOS/USER/SECURITY/AUDIT/finders.json` | The one front door for a full audit: `run [--dry-run] [--json]`, `start`, `finder <id>`, `report`. The manifest names one finder per Achilles source, each with a mode (`run`, `continuous`, `manual` or `unbuilt`); every mode but `run` is reported as skipped with its reason, so coverage is never overstated. One private report under `USER/SECURITY/AUDITS/` opens on an exposure line, then open findings per estate and life risk, the finders, unanswerable security questions, overdue risk reviews and the change since the last run. It reads the registry, the estate register and TELOS and never writes them; its Vigil events carry counts and ids only. Pulse reads it through `/api/achilles/report` |
 
@@ -79,18 +77,13 @@ call — same vendor AND same product line, never keyword grep — and:
 
 - **matched** → registry entry (open) + work-repo issue (label `security`,
   hidden marker `<!-- achilles:amber:<capture-id> -->` for dedupe) + email.
-  Fires on scheduled runs too (does not wait for `--commit-issues`; principal
-  directive 2026-08-26). `--dry-run` suppresses everything.
+  Fires on scheduled runs too (does not wait for `--commit-issues`). `--dry-run` suppresses everything.
 - **unmatched** → registry entry (`informational`). No noise.
 
 Idempotent per capture via `source_ref: amber:<id>`.
 
 ## Finder contracts
 
-- **Pentest** (maintainer-side; not in the public release payload): after the PoC gate verifies a finding, register it:
-  `bun ~/.claude/LIFEOS/TOOLS/Achilles.ts add --title "<finding>" --category technical --severity <cvss-band> --source pentest --source-ref "pentest:<engagement>:<finding-slug>" --affected "<target>" --evidence "<poc-ref>"`.
-  External-target findings (bounty programs) stay in their engagement reports;
-  Achilles registers findings against OUR estate.
 - **ThreatModel**: a review that surfaces a concrete, actionable weakness
   registers it with `--source threatmodel --risk-ref R-xxx`; the register keeps
   the standing risk, Achilles tracks the instance to closure.
@@ -112,20 +105,19 @@ Idempotent per capture via `source_ref: amber:<id>`.
   persisting failure is held, not registered — the concrete findings already
   are entries, and a question answered by Achilles would otherwise feed on its
   own output.
-- **Bunker code-sweep**: `bunker code-sweep <app>` (the white-box leg of Bunker's security plane) registers each
-  finding it corroborates against the source with `--source codesweep` and a `codesweep:<app>:<hash>` source ref;
-  the proposed patch and WAF rule stay held in Bunker's data dir.
+- **Supply chain**: `bun LIFEOS/TOOLS/PackageScan.ts --file` registers each malicious or compromised package it finds with `--source supplychain` (critical), idempotent by source ref; the Security audit manifest runs it as the `supplychain` finder.
+- **Bunker code-sweep**: the proposed patch and WAF rule stay held in Bunker's data dir.
 - **A private vulnerability-management skill, if installed**: a stack-relevant CVE from its research runs registers
   with `--source vulnmanagement --cve CVE-...`.
-> The Bunker CLI is maintainer-private and not in the public release; run code rows with `bun test ./<path>` and suite rows with `bun skills/Assay/Tools/EvalRunner.ts`.
 
-## The flowing system (2026-09-15)
+## The remediation loop
 
-Finding and filing were never the gap: entries got tickets within minutes and
-then waited on manual remediation. The loop now has a back half, by fix class:
+Filing an issue records the finding. The remediation loop closes it on evidence or routes it to the right owner by fix class:
 
 - **auto** closes itself on evidence inside the hourly sync — the browser-patch
-  leg, Socrates instance-gone — and shows in the morning email as "closed itself".
+  leg, the macOS-patch leg (every CVE the entry names appears on an Apple
+  security-release page for the installed macOS line at or below the installed
+  version), Socrates instance-gone — and shows in the morning email as "closed itself".
 - **agent** is worked every night: a worker prepares a patch in a clean clone,
   tests it there, and the morning email lists it as ready. A project patch is
   never applied unattended: one word from the principal ("apply them") lands
@@ -139,6 +131,17 @@ then waited on manual remediation. The loop now has a back half, by fix class:
 The number the loop is measured on is time-to-close per class
 (`achilles stats`, Pulse `/api/achilles`): anything auto or agent older than
 a day is the system failing, not the principal.
+
+## Risks and incidents
+
+Every entry can carry a `risk_ref` naming an estate risk (`R-NNN`) in the
+ThreatModel register. Cassandra (`../Cassandra/CassandraSystem.md`) rolls that up
+to the life risk above it: an open critical or high entry turns its risk hot on
+Pulse `/risk`, and one with no `risk_ref` is listed there as unmapped
+(`achilles unmapped` is the same list). Achilles reads the estate register only
+through Cassandra's `Estate.ts`, the register's one reader. Once Aegis
+(`../Aegis/AegisSystem.md`, designed) is built, a weakness found during an incident
+registers here with a `risk_ref` that rolls up to the incident's risk.
 
 ## Anti-doctrine
 

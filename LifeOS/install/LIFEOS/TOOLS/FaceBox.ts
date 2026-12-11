@@ -13,7 +13,7 @@
  *         --largest  emit only the largest face object (exit 3 if there is no face)
  *
  * macOS only — Vision has no portable equivalent. Callers that must run elsewhere need their own
- * fallback; the maintainer-private video skill’s ThumbnailText.ts tool falls back to an alpha-silhouette estimate and says so in its JSON.
+ * fallback. Label an alpha-silhouette estimate as an approximation.
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, statSync } from "node:fs";

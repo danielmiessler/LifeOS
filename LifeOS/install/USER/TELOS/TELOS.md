@@ -76,5 +76,4 @@ Scored likelihood × impact on a 1–5 scale (Low 1–4 · Medium 5–9 · High 
 
 - (sample) A lesson you've learned that guides you.
 
----
-*This file is the canonical TELOS. The DA and Pulse read it directly; fill it in with the interview.*
+<!-- This file is the canonical TELOS. The DA and Pulse read it directly; fill it in with the interview. -->

@@ -43,7 +43,7 @@
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>{{HOME}}/bin:{{HOME}}/.local/bin:{{BUN_DIR}}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <string>{{HOME}}/bin:{{HOME}}/.local/bin:{{HOME}}/.bun/bin:{{BUN_DIR}}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     <key>HOME</key>
     <string>{{HOME}}</string>
     <key>LIFEOS_NOTIFICATION_CHANNEL</key>

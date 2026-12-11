@@ -12,33 +12,49 @@
  * The restore drill the question's ideal names has no source yet — it stays in
  * `untouched`, honestly, rather than being faked as a pass.
  */
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Adapter } from "./types";
 import type { AnswerInput } from "../Store";
 import type { Question } from "../Registry";
 
-const VERSION = "backups/1.0.0";
+const VERSION = "backups/1.1.0";
 const MAX_AGE_H = 48;
 
 /** The install root, read at call time so a CLAUDE_CONFIG_DIR install never reads the default install. */
 const claudeDir = () => process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
 
-export const logPath = () => process.env.SOCRATES_BACKUPS_LOG ?? join(claudeDir(), "LIFEOS/MEMORY/STATE/com.lifeos.backups.log");
-export const manifestsDir = () => {
-  if (process.env.SOCRATES_BACKUPS_MANIFESTS) return process.env.SOCRATES_BACKUPS_MANIFESTS;
+/** A path from USER/CONFIG/backups.json, ~ expanded; null when unset or the file is unreadable. */
+function configured(key: "backups_manifest_dir" | "backups_log"): string | null {
   const config = join(claudeDir(), "LIFEOS/USER/CONFIG/backups.json");
-  if (existsSync(config)) {
-    try {
-      const configured = (JSON.parse(readFileSync(config, "utf8")) as { backups_manifest_dir?: unknown }).backups_manifest_dir;
-      if (typeof configured === "string" && configured.trim()) {
-        return configured.replace(/^~(?=\/|$)/, homedir());
-      }
-    } catch { /* Invalid user config falls through to the standard state directory. */ }
+  if (!existsSync(config)) return null;
+  try {
+    const v = (JSON.parse(readFileSync(config, "utf8")) as Record<string, unknown>)[key];
+    return typeof v === "string" && v.trim() ? v.replace(/^~(?=\/|$)/, homedir()) : null;
+  } catch { return null; /* Invalid user config falls through to the standard locations. */ }
+}
+
+/** Newest dated run log (YYYY-MM-DD.log) in a directory, or null. */
+export function newestLog(names: string[]): string | null {
+  return names.filter((n) => /^\d{4}-\d{2}-\d{2}\.log$/.test(n)).sort().slice(-1)[0] ?? null;
+}
+
+/**
+ * The log to read. `backups_log` may name one file or a directory of per-run logs (the backups workflow writes
+ * Logs/<date>.log); a directory resolves to its newest run, so the watcher follows the job whichever format it uses.
+ */
+export const logPath = () => {
+  if (process.env.SOCRATES_BACKUPS_LOG) return process.env.SOCRATES_BACKUPS_LOG;
+  const p = configured("backups_log") ?? join(claudeDir(), "LIFEOS/MEMORY/STATE/com.lifeos.backups.log");
+  if (existsSync(p) && statSync(p).isDirectory()) {
+    const newest = newestLog(readdirSync(p));
+    return newest ? join(p, newest) : join(p, "(no run log)");
   }
-  return join(homedir(), ".local/state/lifeos/backups/manifests");
+  return p;
 };
+export const manifestsDir = () =>
+  process.env.SOCRATES_BACKUPS_MANIFESTS ?? configured("backups_manifest_dir") ?? join(homedir(), ".local/state/lifeos/backups/manifests");
 
 /** The last closing banner in the log → error count, or null when none. */
 export function lastRunErrors(log: string): number | null {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 0.1.0
+ * @version 0.0.1.0
  *
  * People - class.ts. The ONE rule that derives a record's class (ISC-8).
  * The hand override lives in types.ts as effectiveClass() and always wins (ISC-8.1).

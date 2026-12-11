@@ -112,7 +112,7 @@ async function sh(cmd: string): Promise<string> {
     const { stdout } = await run("bash", ["-lc", cmd]);
     return stdout;
   }
-  const { stdout } = await run("ssh", [HOST!, cmd]);
+  const { stdout } = await run("ssh", ["--", HOST!, cmd]);
   return stdout;
 }
 
@@ -120,7 +120,9 @@ async function readHost(): Promise<Host> {
   // No pipeline here: a non-zero exit from ollama (down, missing) must reach us, not be hidden by awk's exit 0.
   let listOut: string;
   try {
-    listOut = await sh(`${OLLAMA} list`);
+    listOut = LOCAL
+      ? (await run(OLLAMA, ["list"])).stdout
+      : (await run("ssh", ["--", HOST!, `'${OLLAMA.replaceAll("'", "'\\''")}' list`])).stdout;
   } catch (e) {
     throw new Error(`\`${OLLAMA} list\` failed on ${LOCAL ? "this machine" : HOST}: ${(e as Error).message.split("\n")[0]}`);
   }

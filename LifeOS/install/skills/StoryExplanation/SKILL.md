@@ -4,7 +4,7 @@ metadata:
 name: StoryExplanation
 evals:
   suites: [storyexplanation-cse]
-version: 1.1.26
+version: 1.0.1.30
 description: Generates narrative explanations in the user's first-person voice, from 3-part narrative to CSE numbered points, each a standalone social-ready thought. USE WHEN story explanation, narrative summary, CSE, CSE5, tell as story, explain as a story, create a narrative, story format, summarize as story, explain in my voice, with links, with citations, abridged, explain this YouTube, explain this article. NOT FOR multi-source research (Research), writing original social posts or blog drafts, wisdom extraction (ExtractWisdom).
 ---
 
@@ -39,8 +39,8 @@ Every format has a deterministic check. `bun skills/StoryExplanation/Tools/Check
 | **Create** | "story explanation", default | `Intents/Create.md` |
 | **CreateWithLinks** | "with links", "with sources" | `Intents/CreateWithLinks.md` |
 | **CreateAbridged** | "abridged", "5-12 words per line" | `Intents/CreateAbridged.md` |
-| **Cse** | "CSE", "comprehensive", `/cse`; where an install adds line-count shortcut commands, they call this intent with that line count | `Intents/Cse.md` |
-| **Cse5** | "CSE5", "5 lines", `/cse5` | `Intents/Cse5.md` |
+| **Cse** | "CSE", "comprehensive"; where an install adds line-count shortcut commands, they call this intent with that line count | `Intents/Cse.md` |
+| **Cse5** | "CSE5", "5 lines" | `Intents/Cse5.md` |
 
 | File | Read when |
 |------|-----------|
@@ -58,8 +58,9 @@ The user's voice and optional integrations live in `LIFEOS/USER/CUSTOMIZATIONS/S
 
 ## Gotchas
 
+- **Anything this skill writes in the principal's voice passes the Writing skill's voice check before the principal sees it or it goes out:** `bun skills/Writing/Tools/VoiceJudge.ts <file with the exact text> --blind` (`--short` for a social post, `--short --linkedin` for a LinkedIn post, which must also read as the principal talking casually) must exit 0. The send and publish tools refuse text with no passing check; a draft handed over to paste has only this rule, so the check runs every time. A flagged line is cut or plainly restated, never dressed up with feeling.
 - **CSE = N numbered points (default 8, 3-50, so 3 and 4 lines are valid). CSE5 = 5-point condensed version.** A 5-line shortcut is CSE at 5 lines; "CSE5" or "5 lines" is the CSE5 format, and "abridged" is the unnumbered 5-12-word format. Don't mix up the formats.
-- **WebFetch returns a small model's summary of a page, never its text** (principal directive 2026-09-29), so an article is fetched with `fabric -u`, never WebFetch.
+- **WebFetch returns a small model's summary of a page, never its text**, so an article is fetched with `fabric -u`, never WebFetch.
 - **Narrator's asides ('the way everyone does X', 'as anyone would') are vague filler.** These universalizing clauses speak for people in general instead of the source; cut them or make each claim specific to the source or to the user's own experience. The user reviews and owns anything posted under their name.
 
 ## Examples
@@ -88,7 +89,7 @@ User: "give me an abridged 5-line summary of this" [URL]
 
 **Example 4: CSE with custom line count**
 ```
-User: "/cse 12 leaky abstraction"
+User: "CSE 12 leaky abstraction"
 -> Invokes Cse intent
 -> Returns 12-line numbered story explanation
 ```

@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { lstatSync, lutimesSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import { getLifeosDir } from "./paths";
-import { redactSecretValues } from "./egress-shapes";
 import { invariant, InvariantViolation } from "../../LIFEOS/TOOLS/Invariant";
+import { atomicWrite, redact } from "../../LIFEOS/TOOLS/lib/Boundary";
 
 function cachePath(root: string, session: string): string {
   return join(root, `response-${createHash("sha256").update(session).digest("hex")}.json`);
@@ -15,19 +15,20 @@ const PRUNE_MARKER = ".response-cache-pruned";
 const PRUNE_AFTER_MS = 7 * 24 * 60 * 60_000;
 const PRUNE_EVERY_MS = 60 * 60_000;
 
-/** One session file per session, forever, grew to ~1,100 files. Delete sibling
+/** Bound the cache to prevent a file per session from accumulating indefinitely. Delete sibling
  *  session files older than 7 days, at most one directory scan an hour (the
  *  marker's mtime records the last scan). Never the current session's file.
  *  Housekeeping only: a failed scan leaves the files for the next one. */
 function pruneStaleResponses(root: string, keep: string, now: number): void {
   const marker = join(root, PRUNE_MARKER);
   try {
-    const since = now - statSync(marker).mtimeMs;
-    if (since >= 0 && since < PRUNE_EVERY_MS) return;
+    const entry = lstatSync(marker);
+    const since = now - entry.mtimeMs;
+    if (entry.isFile() && since >= 0 && since < PRUNE_EVERY_MS) return;
   } catch { /* no marker yet: scan */ }
   try {
-    writeFileSync(marker, "", { mode: 0o600 });
-    utimesSync(marker, now / 1000, now / 1000);
+    atomicWrite(marker, "");
+    lutimesSync(marker, now / 1000, now / 1000);
     for (const name of readdirSync(root)) {
       if (!SESSION_FILE.test(name) || name === keep) continue;
       const file = join(root, name);
@@ -46,22 +47,17 @@ function pruneStaleResponses(root: string, keep: string, now: number): void {
   }
 }
 
-/** Keep the legacy rating cache; formatting feedback needs the full, owned answer.
- * Both files hold the answer with secret-shaped values redacted (formatting
- * feedback reads structure, never a credential) and are written 0600
- * (GHSA-8qfr-7fpx-68x9, @godagoo). */
+/** Rating feedback uses the legacy preview; formatting feedback uses the
+ * session-owned answer. Redact the complete answer before writing either. */
 export function cacheResponse(session: string, answer: string, root = defaultRoot(), now = Date.now()): void {
   invariant(typeof answer === "string" && Number.isFinite(now), "Valid response cache payload");
-  const clean = redactSecretValues(answer);
-  mkdirSync(root, { recursive: true });
-  const last = join(root, "last-response.txt");
-  writeFileSync(last, clean.slice(0, 2000), { encoding: "utf8", mode: 0o600 });
-  chmodSync(last, 0o600);
+  const clean = redact(answer);
+  const directory = resolve(root);
+  atomicWrite(join(directory, "last-response.txt"), clean.slice(0, 2000));
   if (session) {
-    const file = cachePath(root, session);
-    writeFileSync(file, JSON.stringify({ session, answer: clean, at: now }), { mode: 0o600 });
-    chmodSync(file, 0o600);
-    pruneStaleResponses(root, basename(file), now);
+    const file = cachePath(directory, session);
+    atomicWrite(file, JSON.stringify({ session, answer: clean, at: now }));
+    pruneStaleResponses(directory, basename(file), now);
   }
 }
 

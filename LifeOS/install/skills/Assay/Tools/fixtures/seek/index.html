@@ -1,7 +1,6 @@
 <!DOCTYPE html>
-<!-- A paused timeline whose scenes are visible in CSS and hidden by the timeline's own state at time 0 (a 2026-10-10 film build:
-     tl.set(..., 0) on a paused GSAP timeline). Like GSAP, seek(t) renders nothing when the playhead is already at t, so a
-     fresh page seeked to 0 shows every scene stacked unless the producer forces a render. -->
+<!-- Synthetic fixture. The scenes are visible in CSS and hidden by timeline state at time zero.
+     Like GSAP, seek(t) does not render when the playhead is already at t. Force a render at zero. -->
 <html><head><meta charset="UTF-8">
 <style>
 html, body { margin: 0; background: #0b0d12; }

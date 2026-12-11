@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 /**
- * @version 1.1.1
+ * @version 1.0.1.3
  * ClipSource.ts — cut a social-ready clip out of ANY source video.
  *
  * The companion to the Descript-driven clip intent: that one edits the
@@ -31,7 +31,7 @@
  *   --json             machine-readable summary on stdout
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync, readdirSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, readdirSync } from "fs";
 import { dirname, join, resolve } from "path";
 import { tmpdir } from "os";
 import { homedir } from "node:os";
@@ -57,8 +57,7 @@ interface Args {
 }
 
 function die(msg: string): never {
-  console.error(`ClipSource: ${msg}`);
-  process.exit(1);
+  throw new Error(msg);
 }
 
 /** SS | MM:SS | HH:MM:SS[.ms] → seconds */
@@ -136,7 +135,9 @@ async function run(cmd: string[], label: string): Promise<string> {
 }
 
 function requireBinary(bin: string, why: string): void {
-  const found = Bun.spawnSync(["which", bin]).exitCode === 0;
+  // win32 has no `which`; Bun.which reads PATH and PATHEXT. Other platforms keep the
+  // spawned lookup (public issue #2295, @Simonvm9114; public PR #2297, @Simonvm9114).
+  const found = process.platform === "win32" ? Bun.which(bin) !== null : Bun.spawnSync(["which", bin]).exitCode === 0;
   if (!found) die(`${bin} not installed — needed to ${why}. brew install ${bin}`);
 }
 
@@ -202,8 +203,7 @@ async function main() {
   requireBinary("ffprobe", "verify the clip");
   if (isUrl) requireBinary("yt-dlp", "fetch the source video");
 
-  const temp = join(tmpdir(), `clipsource-${process.pid}`);
-  mkdirSync(temp, { recursive: true });
+  const temp = mkdtempSync(join(tmpdir(), "clipsource-"));
 
   let workFile: string;
   let offsetInWorkFile = 0; // where the requested range starts inside workFile
@@ -298,8 +298,10 @@ async function main() {
     // Filter chain: crop → even dims → captions → speed. Captions come after
     // the geometry so the lower third is the FINAL frame's lower third.
     const vf: string[] = [];
-    if (args.aspect === "9:16") vf.push(`crop=ih*9/16:ih:(iw-ih*9/16)*${args.cropX}:0`);
-    if (args.aspect === "1:1") vf.push(`crop=ih:ih:(iw-ih)*${args.cropX}:0`);
+    if (args.aspect !== "source") {
+      const ratio = args.aspect === "1:1" ? "1" : "9/16";
+      vf.push(`crop=min(iw\\,ih*(${ratio})):min(ih\\,iw/(${ratio})):(iw-ow)*${args.cropX}:(ih-oh)/2`);
+    }
     vf.push("scale=trunc(iw/2)*2:trunc(ih/2)*2");
     if (srtPath) {
       const style = "FontName=Helvetica,Bold=1,FontSize=15,PrimaryColour=&H00FFFFFF," +

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.3
+ * @version 1.0.0.4
  * InstallPegWatch.ts - Materialize com.lifeos.pegwatch.plist.template and bootstrap it.
  *
  *   bun ~/.claude/LIFEOS/TOOLS/InstallPegWatch.ts             # install
@@ -11,8 +11,9 @@
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { getClaudeDir, lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { installVerb } from "./lib/InstallVerb";
+import { withRootEnv } from "./lib/PlistRootEnv";
 
 const HOME = homedir();
 const LABEL = "com.lifeos.pegwatch";
@@ -49,10 +50,11 @@ const bunBin = Bun.which("bun") ?? process.execPath;
 const plist = readFileSync(TEMPLATE, "utf8")
   .replaceAll("{{BUN}}", bunBin)
   .replaceAll("{{BUN_DIR}}", dirname(bunBin))
+  .replaceAll("{{HOME}}/.claude", getClaudeDir()) // the resolved install root before bare {{HOME}} (public issue #2812, @ronaldomt)
   .replaceAll("{{HOME}}", HOME);
 
 mkdirSync(dirname(TARGET), { recursive: true });
-writeFileSync(TARGET, plist);
+writeFileSync(TARGET, withRootEnv(plist)); // the install-root variables (public issue #2812, @ronaldomt)
 await sh(["launchctl", "bootout", domain, TARGET]); // idempotent reinstall
 const boot = await sh(["launchctl", "bootstrap", domain, TARGET]);
 if (boot.exit !== 0) {

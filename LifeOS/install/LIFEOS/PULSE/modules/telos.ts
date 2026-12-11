@@ -17,7 +17,9 @@
 
 import { readTelosFreshness, readContextFreshness, type TelosFreshness, type ContextFreshness } from "../../TOOLS/TelosFreshness";
 import { writeFreshnessCache } from "../../TOOLS/FreshnessCache";
-import { openFindings, readTelosRisks } from "../../TOOLS/TelosRisks";
+import { openFindings } from "../../TOOLS/TelosRisks";
+import { loadSources } from "../../CASSANDRA/Cassandra";
+import { scaffoldOnly } from "../lib/scaffold";
 
 function refreshFileCache(): void {
   try {
@@ -206,7 +208,19 @@ export async function handleRequest(req: Request, pathname: string): Promise<Res
   // parser (LIFEOS/TOOLS/TelosRisks.ts); nothing in the section is secret, so
   // nothing is stripped. `errors` is non-empty when the section is malformed.
   if (pathname === "/api/telos/risks") {
-    const parsed = readTelosRisks();
+    // The rows come from Cassandra, the one owner of the register (Pulse ISA ISC-80).
+    const parsed = loadSources().life;
+    // No TELOS file, no Risks section yet, or a section holding only the release's "(sample) …" placeholder risks: nothing
+    // was set up (Pulse ISA F67), which is not a malformed register. A section the reader emptied is theirs, and answers
+    // its own empty register below.
+    if (parsed.sectionLine === null || scaffoldOnly(parsed.risks.map((r) => r.title))) {
+      return Response.json({
+        configured: false,
+        reason: "No life risks of your own are written down yet. Add them to the Risks section of your Telos and each risk shows here with how it is prevented, detected and handled.",
+        count: 0,
+        risks: [],
+      });
+    }
     // Each risk carries its open technical Achilles findings, rolled up through the estate register.
     const open = openFindings(parsed.risks.map((r) => r.id));
     const risks = parsed.risks.map((r) => ({ ...r, open_findings: open[r.id] ?? 0 }));

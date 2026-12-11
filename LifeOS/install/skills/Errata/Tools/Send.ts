@@ -1,10 +1,10 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Send.ts — file feedback about LifeOS itself as a clean GitHub issue (the /feedback command).
  *
- *   bun Send.ts draft <id> [--summary-file <path>] [--comment-on <n>] [--json]
- *   bun Send.ts file  <id> --confirm <sha256> [--summary-file <path>] [--comment-on <n>] [--new] [--json]
+ *   bun Send.ts draft <id> [--summary-file <path>] [--comment-on <n>] [--not-security] [--json]
+ *   bun Send.ts file  <id> --confirm <sha256> [--summary-file <path>] [--comment-on <n>] [--new] [--not-security] [--json]
  *
  * `draft` is local only: it makes no network request and spawns nothing. It rebuilds the issue from the
  * person's own words (complaint, kind, component, LifeOS version, an optional summary the session model wrote),
@@ -16,7 +16,7 @@
  * target, refuses on any mismatch, searches the upstream repo's open issues by the approved title alone, and files under
  * the person's own `gh` login, with the host and repo pinned on every call.
  *
- * Exit codes: 0 done, 2 usage or missing erratum, 3 refused (target, hash, duplicates, already filed), 4 gh failed.
+ * Exit codes: 0 done, 2 usage or missing erratum, 3 refused (target, security, hash, duplicates, already filed), 4 gh failed.
  */
 import { createHash } from "crypto";
 import { readFileSync } from "fs";
@@ -31,6 +31,28 @@ import { DEFAULT_REPO as LIFEOS_PUBLIC_REPO } from "../../../LIFEOS/TOOLS/Credit
 // Fixed in code: no environment variable or config file can move it, and the approval hash covers it.
 export const UPSTREAM_REPO: string = LIFEOS_PUBLIC_REPO;
 const REPO_FORM = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+// ---------------------------------------------------------------- security route
+
+/**
+ * Public issue #2659, @hjbrandt: SECURITY.md sends anything exploitable to private vulnerability reporting, so feedback
+ * that reads as an exploit is never drafted as a public issue or comment. The screen names the class (exploit,
+ * vulnerability, injection, bypass, escape, escalation, exfiltration, a leaked credential), not past reports.
+ * `--not-security` lets a false hit through only on the person's own word that nothing in it is exploitable.
+ */
+export const ADVISORY_URL = `https://github.com/${UPSTREAM_REPO}/security/advisories/new`;
+const EXPLOITABLE = new RegExp([
+  String.raw`\bexploit(?:s|ed|ing|able)?\b`, String.raw`\bvulnerab(?:le|ility|ilities)\b`, String.raw`\bCVE-\d{4}-\d{4,}\b`,
+  String.raw`\b(?:RCE|remote code execution|arbitrary code execution|privilege escalation|sandbox escape|path traversal)\b`,
+  String.raw`\b(?:prompt|command|shell|code|sql)[ -]injection\b`, String.raw`\b(?:bypass(?:es|ed|ing)?|circumvent(?:s|ed|ing)?)\b`,
+  String.raw`\bescap(?:e|es|ed|ing) (?:the |its )?sandbox\b`, String.raw`\bexfiltrat\w*`,
+  String.raw`\bleak(?:s|ed|ing)? (?:a |the |my |your |any )?(?:secrets?|tokens?|credentials?|api keys?|passwords?)\b`,
+].join("|"), "i");
+
+/** The words that make this feedback read as exploitable, or null. */
+export function exploitableHit(text: string): string | null {
+  return text.match(EXPLOITABLE)?.[0] ?? null;
+}
 
 // ---------------------------------------------------------------- scrubber
 
@@ -94,6 +116,21 @@ const UUID = /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9
 const ENTROPY = /\b(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{32,}\b/g;
 const IPV4 = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g;
 const INTERNAL_HOST = /\b[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)*\.(?:local|lan|internal|corp|home\.arpa|ts\.net)\b/gi;
+/**
+ * Money (public issue #2560, @hjbrandt): a public report never needs the person's amounts. A number counts as money
+ * when a currency is written before or after it, when a per-period unit follows it (/yr, /mo), or when it is written
+ * with comma thousands separators. Issue numbers (#1234), ports (:31337), versions (8.761.0), years and plain counts
+ * have none of those and stay.
+ */
+const NUM_SRC = String.raw`\d{1,3}(?:[,.  ]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?`;
+const CUR_SRC = String.raw`USD|EUR|GBP|CHF|CAD|AUD|JPY|NOK|SEK|DKK|kr|dollars?|euros?|pounds?`;
+const NOT_AFTER = String.raw`(?<![\w#:./,-])`;
+const AMOUNT = new RegExp([
+  String.raw`(?:[$€£¥]|\b(?:${CUR_SRC})\b\.?)[ \t]?(?:${NUM_SRC})(?:[ \t]?[kKmM]\b)?`,
+  String.raw`${NOT_AFTER}(?:${NUM_SRC})(?:[ \t]?[kKmM])?[ \t]?(?:${CUR_SRC})\b`,
+  String.raw`${NOT_AFTER}(?:${NUM_SRC})(?:[ \t]?[kKmM])?[ \t]?\/[ \t]?(?:yr|year|mo|month|wk|week)\b`,
+  String.raw`${NOT_AFTER}\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![\w,])`,
+].join("|"), "g");
 // One path separator in any spelling it takes in pasted text: `/`, `\`, JSON-escaped `\/` and `\\`, URL-encoded `%2F` and `%5C`.
 const SEP = String.raw`(?:\\*\/|\\+|%2[Ff]|%5[Cc])`;
 const NAME = String.raw`[^\/\\%\s"'\x60]+`;
@@ -233,6 +270,7 @@ export function scrub(input: string, env: ScrubEnv, e?: Erratum): { text: string
   }
   pattern("hostname", INTERNAL_HOST, "<host>");
   pattern("ip-address", IPV4, "<ip>");
+  pattern("amount", AMOUNT, "[amount]");
 
   t = t.replace(/\n{3,}/g, "\n\n");
   return { text: t, removed };
@@ -351,12 +389,15 @@ function loadErratum(id: string, store: ErrataStore): Erratum | null {
   return store.get(id);
 }
 
-export function draftFor(id: string, o: { summaryFile?: string; commentOn?: number } & SendDeps = {}): { ok: true; draft: Draft; erratum: Erratum } | { ok: false; reason: "not-found" | "target"; message: string } {
+export function draftFor(id: string, o: { summaryFile?: string; commentOn?: number; notSecurity?: boolean } & SendDeps = {}): { ok: true; draft: Draft; erratum: Erratum } | { ok: false; reason: "not-found" | "target" | "security"; message: string } {
   const store = o.store ?? new ErrataStore();
   const e = loadErratum(id, store);
   if (!e) return { ok: false, reason: "not-found", message: `no erratum ${id}` };
   if (e.target !== "lifeos-product") return { ok: false, reason: "target", message: `${id} is about this install, not LifeOS itself; it stays in the local ledger` };
   const summary = o.summaryFile ? (o.readFile ?? ((p) => readFileSync(p, "utf8")))(o.summaryFile) : undefined;
+  // Public issue #2659, @hjbrandt: the gate sits before any draft exists, for a new issue and a comment alike.
+  const hit = o.notSecurity ? null : exploitableHit(`${e.complaint}\n${summary ?? ""}`);
+  if (hit) return { ok: false, reason: "security", message: `${id} reads as a security report ("${hit}"), and anything exploitable is reported privately, never in a public issue or comment. Nothing was drafted; it stays in the local ledger. Report it through the private advisory form: ${ADVISORY_URL} (the "Report a vulnerability" button on the repository's Security tab). If it is not exploitable and the person says so, draft again with --not-security.` };
   return { ok: true, draft: buildDraft(e, { summary, env: o.env, repo: o.repo, commentOn: o.commentOn }), erratum: e };
 }
 
@@ -385,11 +426,11 @@ export interface DuplicateCandidate { number: number; title: string; url: string
 
 export type FileResult =
   | { ok: true; mode: "issue" | "comment"; url: string; linked: boolean }
-  | { ok: false; reason: "not-found" | "target" | "no-confirm" | "hash-mismatch" | "duplicates" | "already-filed" | "gh-failed"; message: string; draft?: Draft; candidates?: DuplicateCandidate[] };
+  | { ok: false; reason: "not-found" | "target" | "security" | "no-confirm" | "hash-mismatch" | "duplicates" | "already-filed" | "gh-failed"; message: string; draft?: Draft; candidates?: DuplicateCandidate[] };
 
 const ISSUE_URL = /https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/\d+(?:#issuecomment-\d+)?/;
 
-export function fileDraft(id: string, o: { confirm?: string; commentOn?: number; allowNew?: boolean; summaryFile?: string } & SendDeps = {}): FileResult {
+export function fileDraft(id: string, o: { confirm?: string; commentOn?: number; allowNew?: boolean; summaryFile?: string; notSecurity?: boolean } & SendDeps = {}): FileResult {
   const store = o.store ?? new ErrataStore();
   const d = draftFor(id, { ...o, store });
   if (!d.ok) return { ok: false, reason: d.reason, message: d.message };
@@ -462,28 +503,29 @@ export interface CliIo { out: (s: string) => void; err: (s: string) => void }
 export function runCli(argv: string[], deps: SendDeps & { io?: CliIo } = {}): number {
   const io = deps.io ?? { out: (s) => console.log(s), err: (s) => console.error(s) };
   const [cmd, id, ...rest] = argv;
-  if (!cmd || !["draft", "file"].includes(cmd) || !id) { io.err("usage: Send.ts draft <id> [--summary-file <path>] [--comment-on <n>] [--json] | file <id> --confirm <sha256> [--comment-on <n>] [--new]"); return 2; }
+  if (!cmd || !["draft", "file"].includes(cmd) || !id) { io.err("usage: Send.ts draft <id> [--summary-file <path>] [--comment-on <n>] [--not-security] [--json] | file <id> --confirm <sha256> [--comment-on <n>] [--new] [--not-security]"); return 2; }
 
-  let json = false; let summaryFile: string | undefined; let confirm: string | undefined; let commentOn: number | undefined; let allowNew = false;
+  let json = false; let summaryFile: string | undefined; let confirm: string | undefined; let commentOn: number | undefined; let allowNew = false; let notSecurity = false;
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
     if (a === "--json") json = true;
+    else if (a === "--not-security") notSecurity = true;
     else if (a === "--summary-file") summaryFile = rest[++i];
     else if (a === "--confirm") confirm = rest[++i];
     else if (a === "--comment-on") { commentOn = Number(rest[++i]); if (!Number.isInteger(commentOn) || commentOn < 1) { io.err("--comment-on needs an issue number"); return 2; } }
     else if (a === "--new") allowNew = true;
     else { io.err(`unknown argument: ${a}`); return 2; }
   }
-  if ((cmd === "draft") && (confirm !== undefined || allowNew)) { io.err("draft takes only --summary-file, --comment-on and --json"); return 2; }
+  if ((cmd === "draft") && (confirm !== undefined || allowNew)) { io.err("draft takes only --summary-file, --comment-on, --not-security and --json"); return 2; }
 
   try {
     if (cmd === "draft") {
-      const d = draftFor(id, { ...deps, summaryFile, commentOn });
-      if (!d.ok) { io.err(d.message); return d.reason === "target" ? 3 : 2; }
+      const d = draftFor(id, { ...deps, summaryFile, commentOn, notSecurity });
+      if (!d.ok) { io.err(d.message); return d.reason === "not-found" ? 2 : 3; }
       io.out(json ? JSON.stringify({ id: d.draft.id, title: d.draft.title, body: d.draft.body, target: d.draft.target, sha256: d.draft.sha256, removed: d.draft.removed }) : renderPreview(d.draft));
       return 0;
     }
-    const r = fileDraft(id, { ...deps, confirm, commentOn, allowNew, summaryFile });
+    const r = fileDraft(id, { ...deps, confirm, commentOn, allowNew, summaryFile, notSecurity });
     if (r.ok) {
       io.out(json ? JSON.stringify({ ok: true, mode: r.mode, url: r.url, linked: r.linked }) : `${r.mode === "issue" ? "filed" : "commented"}: ${r.url}\nlinked on ${id}`);
       return 0;

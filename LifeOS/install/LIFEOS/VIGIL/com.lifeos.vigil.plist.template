@@ -5,6 +5,7 @@
   <key>Label</key><string>com.lifeos.vigil</string>
   <key>ProgramArguments</key><array><string>{{BUN}}</string><string>{{TICK}}</string></array>
   <key>EnvironmentVariables</key><dict><key>LIFEOS_NOTIFICATION_CHANNEL</key><string>headless</string><key>HOME</key><string>{{HOME}}</string><key>PATH</key><string>{{PATH}}</string>{{EXTRA_ENV}}</dict>
+  <key>RunAtLoad</key><true/>
   <key>StartInterval</key><integer>300</integer>
   <key>ThrottleInterval</key><integer>60</integer>
   <key>StandardOutPath</key><string>{{HOME}}/.local/state/lifeos/vigil/service.log</string>

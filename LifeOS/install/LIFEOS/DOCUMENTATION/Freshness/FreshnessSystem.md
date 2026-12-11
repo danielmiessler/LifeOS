@@ -1,5 +1,5 @@
 ---
-version: 1.4.3
+version: 1.0.4.7
 ---
 
 # Freshness System
@@ -10,12 +10,12 @@ Every file that loads into the DA's context at session start carries a known rec
 
 ## Why
 
-Six files form the constitutional context layer (the freshness registry also tracks `TELOS.md` and `LifeosSystemArchitecture.md`). The identity files and the system prompt load at every session; `PROJECTS.md`, `PRINCIPAL_TELOS.md` and `ARCHITECTURE_SUMMARY.md` are loaded on demand through the CLAUDE.md routing table. They shape every prompt, every routing decision, every identity assertion:
+Six files form the constitutional context layer (the freshness registry also tracks `TELOS.md` and `LifeosSystemArchitecture.md`). The identity files and the system prompt load at every session; `PROJECTS.md`, `PRINCIPAL_TELOS.md` and `ARCHITECTURE_SUMMARY.md` are loaded on demand through the Context map (Constitution § Context map). They shape every prompt, every routing decision, every identity assertion:
 
 - `LIFEOS/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md` — the DA's voice, personality, relationship pact
 - `LIFEOS/USER/PRINCIPAL/PRINCIPAL_IDENTITY.md` — the principal's identity, role, worldview
 - `LIFEOS/USER/PROJECTS.md` — project registry + routing aliases
-- `LIFEOS/LIFEOS_SYSTEM_PROMPT.md` — constitutional rules
+- `LIFEOS/CONSTITUTION.md` — constitutional rules
 - `LIFEOS/USER/TELOS/PRINCIPAL_TELOS.md` — TELOS summary (auto-generated)
 - `LIFEOS/DOCUMENTATION/ARCHITECTURE_SUMMARY.md` — subsystem index (auto-generated)
 
@@ -29,10 +29,10 @@ Without a freshness signal, a 6-month-old PROJECTS table looks identical to one 
 
 ```yaml
 ---
-last_updated: 2026-05-04T03:00:00-07:00
+last_updated: 2031-04-10T12:00:00Z
 last_updated_by: <da-name>
 convention: lifeos-freshness-v1
-last_reviewed: 2026-05-04T18:27:00.868Z
+last_reviewed: 2031-04-11T15:00:00Z
 last_reviewed_by: <principal>
 ---
 ```
@@ -56,14 +56,16 @@ M0: …
 
 HTML comments are markdown-invisible (don't render in any preview surface) but trivially greppable.
 
+**TELOS.md's file grade is its most-overdue section.** The registry entry for `telos` is marked `sectioned`. Its effective review date, age and threshold come from the section furthest past its own threshold (an unmarked section counts as never reviewed), and `why` reads `section overdue: <slug>`. A file with no sections falls back to frontmatter `last_reviewed`. The derived `PRINCIPAL_TELOS.md` inherits the same values, so the `most_stale` tie-break still points at TELOS.md. Walking a section with `--bump` therefore moves the file grade, and the file grade cannot contradict the section list (public issue #2177, @jacobo-ortiz).
+
 ### Auto-generated derivatives
 
 Files like `PRINCIPAL_TELOS.md` and `ARCHITECTURE_SUMMARY.md` are generated from sources. Their frontmatter carries `derived_from:` plus `generator:`:
 
 ```yaml
 ---
-last_updated: 2026-05-04T05:37:23.268Z
-last_updated_by: GenerateTelosSummary
+last_updated: 2031-04-10T12:00:00.000Z
+last_updated_by: example-generator
 convention: lifeos-freshness-v1
 derived_from: LIFEOS/USER/TELOS/TELOS.md
 generator: LIFEOS/TOOLS/GenerateTelosSummary.ts
@@ -156,7 +158,7 @@ Thresholds reflect **review cadence, not change cadence**. The right question is
 | CURRENT_STATE / IDEAL_STATE dimension files | 30d / 90d | Directory defaults; a per-file `review_cadence:` frontmatter value overrides |
 | `goals`, `strategies` (TELOS) | 30d | Active work needs monthly check-in |
 | `principal_identity` | 90d | Location, role can shift |
-| `lifeos_system_prompt` | 90d | Constitutional — quarterly review |
+| `constitution` | 90d | Constitutional — quarterly review |
 | `mission`, `beliefs`, `models`, `frames`, `wisdom`, `ideal_state` (TELOS) | 90d | Slow-moving foundational |
 | `da_identity` | 180d | Voice, personality — changes rarely |
 | Preferences (books, bands, restaurants…) | 180d | Long-tail static |
@@ -205,18 +207,19 @@ Response is cached for 60s. `POST /api/freshness/invalidate` clears the cache an
 
 The file is private (under `USER/`, never released), atomically written (temp file + rename), shape-identical to `/api/freshness/summary` plus a `generated_at` timestamp, and capped under 4KB.
 
-**Write triggers** — the cache is driven by both content change and time progression, through four write paths:
+**Write triggers** — the cache is driven by both content change and time progression, through five write paths:
 
 1. **Mutation events** — every `bumpTelosTimestamp`, `bumpContextTimestamp`, `bumpReviewedTimestamp`, and `stampContextWrite` call rewrites the cache after a successful write.
 2. **Pulse `invalidate()`** — when the in-memory cache flips, the on-disk cache is rewritten so remaining consumers see the same view.
 3. **SessionStart hook** — `bun LIFEOS/TOOLS/FreshnessCache.ts --quiet` runs async at session start, catching age-progression grade flips (a 28-day file with a 30-day threshold ages to 32 days and flips B→F with no bump event).
 4. **CLI** — `bun LIFEOS/TOOLS/FreshnessCache.ts` (or `--rebuild`) for manual rebuild; `--print` to dump JSON without writing; `--quiet` for silent success.
+5. **Daily refresh** — the `delta-daily` workflow's evidence step runs `InterviewDue.ts --refresh`, which rewrites the cache so the interview-due verdict reads today's grades.
 
 Pulse remains the canonical reader for the dashboard. The cache preserves the same summary schema for non-statusline consumers.
 
 ## Interview integration
 
-`/interview` runs the **ContextCheckin** intent at `~/.claude/skills/Interview/Intents/ContextCheckin.md`. Since 2026-08-11 the interview is evidence-grounded: `StateEvidence.ts` caches observed data per domain (`USER/CACHE/state-evidence.json`), `InterviewDue.ts` computes a deterministic due-verdict (`USER/CACHE/interview-due.json`, refreshed daily by launchd `com.lifeos.interviewdue`, rendered as an "Interview due" item in STATE's attention stream), and the conversation opens with claim-vs-evidence contradictions. `InterviewDue.ts --mark-done` at wrap records completion (`MEMORY/STATE/interview.json`) and clears the attention item; it is refused (exit 2) while reasons are still overdue, and `--mark-done --partial` records a deliberately stopped interview. The intent:
+`/interview` runs the **ContextCheckin** intent at `~/.claude/skills/Interview/Intents/ContextCheckin.md`. Since 2026-08-11 the interview is evidence-grounded: `StateEvidence.ts` caches observed data per domain (`USER/CACHE/state-evidence.json`), `InterviewDue.ts` computes a deterministic due-verdict (`USER/CACHE/interview-due.json`, refreshed daily by the `delta-daily` workflow (its `evidence` step runs `InterviewDue.ts --refresh`), rendered as an "Interview due" item in STATE's attention stream), and the conversation opens with claim-vs-evidence contradictions. `InterviewDue.ts --mark-done` at wrap records completion (`MEMORY/STATE/interview.json`) and clears the attention item; it is refused (exit 2) while reasons are still overdue, and `--mark-done --partial` records a deliberately stopped interview. The intent:
 
 1. Reads `readContextFreshness()` plus `readTelosFreshness()` for the per-section detail, plus `readStateFreshness()` for the dimension files, plus the evidence cache.
 2. Identifies stale files and stale TELOS sections, sorted most-stale-first.
@@ -245,7 +248,7 @@ Pulse remains the canonical reader for the dashboard. The cache preserves the sa
 - **Single global threshold** — different files have different review cadences. Per-file thresholds catch real drift without flooding false alarms.
 - **Stacking a second YAML block on a file that already has one** — DA_IDENTITY's existing frontmatter must be honored. Inject the field into the existing block.
 - **Silent rewrites of constitutional content during freshness updates** — the freshness system writes the marker, not the content. Content edits go through `/interview` with explicit per-edit approval.
-- **Caching the statusline freshness via cron or launchd** — the cache has three deterministic write triggers (bump events, Pulse invalidate, SessionStart). A cron job adds a fourth surface that drifts independently and creates ambiguity about which view is current.
+- **Caching the statusline freshness via cron or launchd** — the cache has deterministic write triggers (bump events, Pulse invalidate, SessionStart, the CLI, and the `delta-daily` refresh). A cron or launchd job adds another surface that drifts independently and creates ambiguity about which view is current.
 
 ## Adjacent freshness system: memory hot-layer mtime cache
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 /**
- * @version 0.1.0
+ * @version 0.0.1.0
  *
- * People — tick.ts. The unattended run: every source in order, each one isolated,
+ * People — tick.ts. The unattended run: the independent sources together, then merge, each source isolated,
  * one `runs.jsonl` row per tick.
  * ISA: LIFEOS/PEOPLE/ISA.md (maintainer-side state of record, not in the release) (ISC-2, ISC-26, ISC-27, ISC-38, ISC-39).
  *
@@ -26,24 +26,29 @@
  *      a hang. A source that blows its wall-clock budget is recorded as `failed`
  *      like any other and the run moves on.
  *
- *   4. NO VOICE. Scheduled work never speaks (OPERATIONAL_PREFERENCES § Background work:
+ *   4. NO VOICE. Scheduled work never speaks (PREFERENCES § Background work:
  *      no terminal, no voice). The plist sets LIFEOS_NOTIFICATION_CHANNEL=headless
  *      and this module imports no notification client at all, so there is nothing
  *      here that could fire one.
  *
- * Order is apple → gmail → calendar → stripe → beehiiv → merge. The customer
- * sources FETCH in their own slot but their result is applied by the merge source
- * at the end: a rebuild is what normalizes the store's shape, and attaching
- * customer state to the rebuilt records means the tick writes contacts.jsonl once
- * per run instead of three times.
+ * The sources before merge (apple, gmail, calendar, messages, stripe, beehiiv) read
+ * different backends and depend on none of one another, so they run together; a
+ * slow one costs the tick its own time, not the sum. Merge runs once every one of
+ * them has settled. The customer sources FETCH in their own slot but their result
+ * is applied by the merge source at the end: a rebuild is what normalizes the
+ * store's shape, and attaching customer state to the rebuilt records means the
+ * tick writes contacts.jsonl once per run instead of three times. Each source
+ * keeps its own row (status, time, note) whatever the others did.
  */
 
 import { attachCustomerState, fetchNewsletter, fetchStripe, type CustomerLookup } from "./customer";
+import { listMailboxCreds, resolveGoogleCredsPath } from "../TOOLS/GoogleCreds";
 import { calendarToolPresent, ingestCalendar, ingestGmail, syncGmail } from "./ledger";
 import { runMerge } from "./merge";
 import { appendRun, readContacts, withStoreLock, writeContacts } from "./store";
 import { cacheAppleAudit } from "./sync";
 import type { SourceName, SourceStatus, TickRun } from "./types";
+import { ingestTexts } from "./TextsLedger";
 
 /** What a source may report back. Returning nothing means `ok` with no note. */
 export type SourceResult = { status?: SourceStatus; note?: string } | void;
@@ -101,7 +106,20 @@ async function withBudget(job: TickJob, ms: number): Promise<SourceResult> {
   }
 }
 
-export const SOURCE_ORDER: readonly SourceName[] = ["apple", "gmail", "calendar", "stripe", "beehiiv", "merge"];
+/**
+ * True when no Google mailbox is set up at all: nothing resolves and the credentials directory holds no
+ * mailbox credential. An ambiguous set (two or more mailboxes, none chosen) is a configuration that exists but is
+ * broken, so it is NOT unconfigured and still fails loudly (public issues #2550 @hjbrandt, #2479 @DolphusCY).
+ */
+export function gmailUnconfigured(
+  resolve: () => string = () => resolveGoogleCredsPath(),
+  list: () => string[] = listMailboxCreds,
+): boolean {
+  try { resolve(); return false; } catch { /* unresolved: unconfigured only when no mailbox credential exists */ }
+  return list().length === 0;
+}
+
+export const SOURCE_ORDER: readonly SourceName[] = ["apple", "gmail", "calendar", "messages", "stripe", "beehiiv", "merge"];
 
 /**
  * The real source table. Built per call rather than as a module constant so the
@@ -121,6 +139,7 @@ export function defaultJobs(): TickJob[] {
     {
       name: "gmail",
       run: async (ctx) => {
+        if (gmailUnconfigured()) return { status: "skipped" as const, note: "no Google mailbox configured" };
         const swept = await syncGmail(undefined, ctx.expired);
         if (ctx.expired()) return;
         // Ingest against the records as they stand. A correspondent who becomes a
@@ -135,9 +154,13 @@ export function defaultJobs(): TickJob[] {
       run: async () => {
         // The calendar tool is a private skill; a public install without it skips this source instead of failing every hour.
         if (!calendarToolPresent()) return { status: "skipped" as const, note: "calendar tool not installed" };
-        const { added, total } = await ingestCalendar(readContacts());
-        return { note: `${added} new events, ${total} total` };
+        return calendarResult(await ingestCalendar(readContacts()));
       },
+    },
+    {
+      // Texts as contact (People ISA F12): the Messages reader's export, turned into text events against the records.
+      name: "messages",
+      run: async () => ingestTexts(readContacts()),
     },
     {
       name: "stripe",
@@ -177,11 +200,27 @@ export function defaultJobs(): TickJob[] {
   ];
 }
 
+/** One source's row: its status, its own wall-clock time, its note. Never rejects: a failure is the row. */
+async function runSource(job: TickJob, budgetMs: number): Promise<TickRun["sources"][SourceName]> {
+  const t0 = Date.now();
+  let status: SourceStatus = "ok";
+  let note: string | undefined;
+  try {
+    const result = await withBudget(job, budgetMs);
+    if (result?.status) status = result.status;
+    if (result?.note) note = result.note.slice(0, 200);
+  } catch (e) {
+    const msg = (e as Error)?.message ?? String(e);
+    status = needsHumanGrant(msg) ? "blocked" : "failed";
+    note = msg.slice(0, 200);
+  }
+  return { status, ms: Date.now() - t0, ...(note ? { note } : {}) };
+}
+
 /**
- * Runs every job in order and appends one row to runs.jsonl. Never throws for a
- * source failure — a tick that died on its first bad source would leave no record
- * of the sources that were fine, which is exactly the silent-skip failure the ISA
- * forbids.
+ * Runs every source before merge together, then merge once they have all settled, and appends one row to
+ * runs.jsonl. Never throws for a source failure — a tick that died on its first bad source would leave no record
+ * of the sources that were fine, which is exactly the silent-skip failure the ISA forbids.
  */
 export async function runTick(opts: { jobs?: TickJob[]; now?: string; budgetMs?: number } = {}): Promise<TickRun> {
   const jobs = opts.jobs ?? defaultJobs();
@@ -189,21 +228,13 @@ export async function runTick(opts: { jobs?: TickJob[]; now?: string; budgetMs?:
   const budgetMs = opts.budgetMs ?? SOURCE_BUDGET_MS;
   const sources = {} as TickRun["sources"];
 
-  for (const job of jobs) {
-    const t0 = Date.now();
-    let status: SourceStatus = "ok";
-    let note: string | undefined;
-    try {
-      const result = await withBudget(job, budgetMs);
-      if (result?.status) status = result.status;
-      if (result?.note) note = result.note.slice(0, 200);
-    } catch (e) {
-      const msg = (e as Error)?.message ?? String(e);
-      status = needsHumanGrant(msg) ? "blocked" : "failed";
-      note = msg.slice(0, 200);
-    }
-    sources[job.name] = { status, ms: Date.now() - t0, ...(note ? { note } : {}) };
-  }
+  const before = jobs.filter((j) => j.name !== "merge");
+  const after = jobs.filter((j) => j.name === "merge");
+  const rows = new Map<TickJob, TickRun["sources"][SourceName]>();
+  const together = await Promise.all(before.map((j) => runSource(j, budgetMs)));
+  before.forEach((j, i) => rows.set(j, together[i]!));
+  for (const j of after) rows.set(j, await runSource(j, budgetMs));
+  for (const job of jobs) sources[job.name] = rows.get(job)!;
 
   const run: TickRun = { at, sources };
   appendRun(run); // asserts the run's shape before it touches disk (ISC-5)
@@ -217,6 +248,21 @@ export async function runTick(opts: { jobs?: TickJob[]; now?: string; budgetMs?:
  */
 export function needsHumanGrant(message: string): boolean {
   return /\b(DENIED|not granted|not authorized|permission denied|TCC|invalid_grant|re-?authorize|reauth)\b/i.test(message);
+}
+
+/**
+ * The calendar source's row from a read that may have skipped some accounts (ISC-59). Events from the
+ * readable accounts are kept, and the row still goes blocked (a revoked token) or failed, naming what was
+ * skipped, so one dead account neither blanks the others nor goes quiet.
+ */
+export function calendarResult(r: { added: number; total: number; degraded?: string[] }): { status?: SourceStatus; note: string } {
+  const note = `${r.added} new events, ${r.total} total`;
+  const degraded = r.degraded ?? [];
+  if (!degraded.length) return { note };
+  return {
+    status: degraded.some(needsHumanGrant) ? "blocked" : "failed",
+    note: `${note}; skipped ${degraded.join("; ")}`,
+  };
 }
 
 /** One line per source, for the CLI and the launchd log. */

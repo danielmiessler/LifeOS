@@ -8,25 +8,25 @@
  * What a gate decides when it works is its own business: the result is `{ status: "ok", value }` with whatever
  * fn returned. runGate only decides what happens when the gate itself breaks (a throw, a rejection, unreadable input):
  *
- *   enforce  (send, public push, taint, secret reads, deploy) fails CLOSED: decision "block" with a reason naming
+ *   enforce  (send, public push, secret reads, deploy) fails CLOSED: decision "block" with a reason naming
  *            the gate and the error. Nothing is emitted; the block is the record.
  *   advise   (ISA, format, nudges, verification reminders, every Stop gate) fails OPEN, LOUDLY: decision "allow",
  *            one Vigil event (meta.event "hook-error", the gate name, the scrubbed error) and one stderr line.
  *
  * The kind of each gate is set in the gate's own file at its call site, never in a central list.
  * runGate never throws: a failing emitter or logger leaves the decision unchanged and reports `emitted: false`.
- * The event is reached through LIFEOS/TOOLS/lib/VigilOptional (computed path), whose internals write through STATVS
- * writeEvent (STATVS migration design §3 Lane E1), so a public install without it still runs and simply emits nothing.
+ * The event is reached through LIFEOS/TOOLS/lib/VigilOptional (computed path), whose internals write through Replay
+ * writeEvent (Replay migration design §3 Lane E1), so a public install without it still runs and simply emits nothing.
  * An emitter result of `false` or `{ ok: false }` (writeEvent's refusal) reads as not emitted (Lane E2). The write
- * happens after the decision and never changes it (STATVS ISC-58).
+ * happens after the decision and never changes it (Replay ISC-58).
  *
- * The move stream (STATVS ISA F14): every verdict that is not an allow (a refusal, an ask, a deferral) and every
- * gate failure (fail-closed, fail-open) is written as one row in the STATVS `move` stream, after the decision, so
+ * The move stream (Replay ISA F14): every verdict that is not an allow (a refusal, an ask, a deferral) and every
+ * gate failure (fail-closed, fail-open) is written as one row in the Replay `move` stream, after the decision, so
  * refused moves are part of the record that rebuild and replay read. An allow writes nothing and loads nothing.
  * The verdict is read from the gate's own result shape (`block: true`, `decision`/`permissionDecision` of block,
  * deny or ask, `status: "deferred"`); a result with none of them is an allow. Under a test runner (NODE_ENV=test)
  * with no STATVS_DIR nothing is written, so tests never reach the live record.
- * @version 1.2.1
+ * @version 1.0.2.3
  */
 import { createHash } from "node:crypto";
 import { emitVigilEvent, type VigilEvent } from "../../LIFEOS/TOOLS/lib/VigilOptional";
@@ -55,7 +55,7 @@ export type GateDeps = {
   emit?: (event: VigilEvent) => boolean | unknown;
   /** One stderr line for an advise failure. Tests stub this. */
   log?: (line: string) => void;
-  /** The move-row writer (STATVS `move` stream). Tests stub this; the default appends to STATVS. */
+  /** The move-row writer (Replay `move` stream). Tests stub this; the default appends to Replay. */
   record?: (move: MoveRow) => unknown;
 };
 
@@ -166,15 +166,18 @@ export function moveVerdict(value: unknown): { verdict: MoveVerdict; reason: str
   return null;
 }
 
-type StatvsAppend = (input: { writer: string; stream: string; class: string; kind: string; title: string; session?: string; data: unknown }, opts?: { noDrain?: boolean }) => unknown;
-let statvsAppend: StatvsAppend | null = null;
+type ReplayAppend = (input: { writer: string; stream: string; class: string; kind: string; title: string; session?: string; data: unknown }, opts?: { noDrain?: boolean }) => unknown;
+let replayAppend: ReplayAppend | null = null;
 
 const defaultRecord = (move: MoveRow): unknown => {
   // A test runner reaches a record only through an explicit STATVS_DIR (ISC-103).
   if (process.env.NODE_ENV === "test" && !process.env.STATVS_DIR) return false;
-  statvsAppend ??= (require("../../LIFEOS/STATVS/lib/record") as { append: StatvsAppend }).append;
-  const { session, ...data } = move;
-  return statvsAppend({ writer: `hook:${move.gate}`, stream: "move", class: "personal", kind: "move", title: `${move.gate} ${move.verdict}`, ...(session ? { session } : {}), data }, { noDrain: true }); // a verdict never waits on draining the spool
+  replayAppend ??= (require("../../LIFEOS/REPLAY/lib/record") as { append: ReplayAppend }).append;
+  const { session: given, ...data } = move;
+  // Claude Code exports CLAUDE_CODE_SESSION_ID to every hook process, so a gate that was not handed its input still
+  // names its session (Replay ISC-426). The same id check as sessionOf: anything else is dropped, never recorded.
+  const session = given ?? sessionOf({ session_id: process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDE_SESSION_ID });
+  return replayAppend({ writer: `hook:${move.gate}`, stream: "move", class: "personal", kind: "move", title: `${move.gate} ${move.verdict}`, ...(session ? { session } : {}), data }, { noDrain: true }); // a verdict never waits on draining the spool
 };
 
 /** Write one move row after the decision. Never throws and never changes the result (ISC-101). */
@@ -191,7 +194,7 @@ export function sessionOf(input: unknown): string | undefined {
 
 /**
  * For a gate that decides outside runGate (it exits from deep inside its own dispatcher): write the move row its
- * refusal or ask would have written through runGate, before it exits (STATVS ISC-116). Same row, same scrub, same
+ * refusal or ask would have written through runGate, before it exits (Replay ISC-116). Same row, same scrub, same
  * test guard; never throws. An allow has nothing to record, so a gate calls this only on a non-allow verdict.
  */
 export function recordVerdict(gate: string, verdict: MoveVerdict, reason: string, opts: { kind?: GateKind; session?: string; deps?: GateDeps } = {}): void {

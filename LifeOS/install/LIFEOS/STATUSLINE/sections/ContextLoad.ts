@@ -1,17 +1,17 @@
 import { join } from "node:path";
-import { BAND, C, RESET, band, rgb } from "../Ansi";
+import { BAND, C, RESET, T, band } from "../Ansi";
 import { readJson, readText } from "../Cache";
 import { object, string, type State } from "../State";
 import { cellWidth, fit } from "../Width";
 
-/** Recommendations older than this are stale: the next /cl run republishes or clears them. */
+/** Recommendations older than this are stale: the next /ctx run republishes or clears them. */
 const MAX_AGE_DAYS = 14;
 const OPEN = new Set(["recommended", "accepted"]);
 
 export interface Recommendation { key: string; label: string }
 
 /**
- * The /cl recommendations still worth showing, at most two. A line drops by itself once its Upgrades record leaves
+ * The /ctx recommendations still worth showing, at most two. A line drops by itself once its Upgrades record leaves
  * recommended/accepted (the principal said yes or no, or it expired), so nothing has to clear the file by hand.
  */
 export function openRecommendations(root: string, now: number): Recommendation[] {
@@ -34,9 +34,9 @@ export function renderContextLoad(state: State): string {
   const width = state.geometry.content;
   const tag = `${C.slate400}${state.geometry.density === 3 ? "LOAD FIX:" : "FIX"}${RESET} `;
   return openRecommendations(state.root, state.now).map(({ key, label }) => {
-    const command = `${rgb(219, 234, 254)}→${RESET} ${C.region}/cl apply ${key}${RESET}`;
+    const command = `${T.text}→${RESET} ${C.region}/ctx apply ${key}${RESET}`;
     const room = width - cellWidth(tag + command) - 3;
     const short = room >= 8 && cellWidth(label) > room ? `${Array.from(label).slice(0, room - 1).join("").trimEnd()}…` : label;
-    return band(fit(width, `${tag}${label}  ${command}`, `${tag}${short}  ${command}`, `${C.region}/cl apply ${key}${RESET}`), width, BAND.state) + "\n";
+    return band(fit(width, `${tag}${label}  ${command}`, `${tag}${short}  ${command}`, `${C.region}/ctx apply ${key}${RESET}`), width, BAND.state) + "\n";
   }).join("");
 }

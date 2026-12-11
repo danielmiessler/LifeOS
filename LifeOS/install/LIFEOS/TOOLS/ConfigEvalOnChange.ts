@@ -1,10 +1,10 @@
 #!/usr/bin/env bun
 /**
- * @version 1.2.4
+ * @version 1.0.2.6
  * ConfigEvalOnChange — runs the DA behavioural-disposition regression suite
  * after a change to a behaviour-defining file, and notifies on regression.
  *
- * Runs detached after a Write/Edit lands on a sentinel file (system prompt, DA/principal identity, CLAUDE.md, OPERATIONAL_PREFERENCES,
+ * Runs detached after a Write/Edit lands on a sentinel file (the Constitution, DA/principal identity, PREFERENCES,
  * a hook). Never runs inline in a session — the hook returns immediately.
  *
  * Billing: routes through the Assay runner, which uses Inference.ts (subscription).
@@ -14,10 +14,12 @@
  * change together. Regression (suite below threshold) POSTs a voice/Pulse notice.
  */
 
-import { mkdirSync, writeFileSync, rmSync, readFileSync, appendFileSync, readdirSync, existsSync } from 'node:fs';
+import { mkdirSync, writeFileSync, rmSync, readFileSync, appendFileSync, readdirSync, existsSync, statSync, renameSync, linkSync, unlinkSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { runSuite } from '../../skills/Assay/Tools/EvalRunner.ts';
 import { PULSE_BASE } from '../PULSE/endpoint';
+import { claudeChildEnv } from './lib/ClaudeChildEnv';
+import { tryKernelLock } from './lib/KernelLockHandle';
 import { assayUserDir, getClaudeDir } from './Paths'; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
 const CLAUDE_ROOT = getClaudeDir();
@@ -99,36 +101,55 @@ export function exitCodeFor(outcome: 'pass' | 'regression' | 'error' | 'skipped'
   return outcome === 'error' ? 2 : outcome === 'regression' ? 1 : outcome === 'skipped' ? 3 : 0;
 }
 
+/**
+ * Take the single-flight lock, or return null when another run holds it. The primary path is a kernel flock(2) on
+ * `<lock>.flock`: the kernel drops it when a holder dies, so there is no stale rule and no takeover race. Where
+ * flock is unavailable (Windows) the lockfile path is used: the file is created with `wx`, staleness is judged by
+ * mtime (a file between create and write is empty, never "stale"), and a stale lock is moved aside by rename and
+ * checked by inode, so a contender that judged an older lock stale never removes a fresh one.
+ */
+export function acquireRunLock(lockPath: string, staleMs = 10 * 60_000): { release: () => void } | null {
+  const k = tryKernelLock(`${lockPath}.flock`);
+  if (k.status === 'held') return { release: k.release };
+  if (k.status === 'busy') return null;
+  const mine = (): { release: () => void } | null => {
+    try {
+      writeFileSync(lockPath, new Date().toISOString(), { flag: 'wx' });
+    } catch { return null; }
+    let ino: number | undefined;
+    try { ino = statSync(lockPath).ino; } catch { /* released below on a best-effort basis */ }
+    return { release: () => { try { if (ino === undefined || statSync(lockPath).ino === ino) rmSync(lockPath, { force: true }); } catch { /* gone */ } } };
+  };
+  const first = mine();
+  if (first) return first;
+  let seen: { ino: number; mtimeMs: number };
+  try { seen = statSync(lockPath); } catch { return mine(); }
+  if (Date.now() - seen.mtimeMs < staleMs) return null;
+  const aside = `${lockPath}.stale-${process.pid}-${Math.random().toString(36).slice(2)}`;
+  try { renameSync(lockPath, aside); } catch { return null; }
+  let moved: number | undefined;
+  try { moved = statSync(aside).ino; } catch { /* vanished */ }
+  if (moved !== seen.ino) {
+    // We displaced a fresher lock than the one judged stale: put it back if the slot is free, and yield.
+    try { linkSync(aside, lockPath); } catch { /* slot taken */ }
+    try { unlinkSync(aside); } catch { /* best-effort */ }
+    return null;
+  }
+  try { unlinkSync(aside); } catch { /* best-effort */ }
+  return mine();
+}
+
 async function main(): Promise<0 | 1 | 2 | 3> {
   let outcome: 'pass' | 'regression' | 'error' | 'skipped' = 'pass';
   const trigger = process.argv[2] ?? 'unknown';
   let dirtyMarkers: DirtyMarker[] = [];
 
   mkdirSync(RESULTS_DIR, { recursive: true });
-  // Single-flight: stale lock older than 10 min is reclaimed. The 'wx' flag is
-  // load-bearing — an existsSync-then-write let two sentinel files edited in the
-  // same instant both pass the check, both run the suite, and both notify.
-  // ported from public PR #1737, @elhoim
-  try {
-    writeFileSync(LOCK, new Date().toISOString(), { flag: 'wx' });
-  } catch {
-    let stale = true;
-    try {
-      const age = Date.now() - Date.parse(readFileSync(LOCK, 'utf8').trim() || '');
-      stale = !Number.isFinite(age) || age >= 10 * 60_000;
-    } catch { /* unreadable lock — treat as stale and reclaim */ }
-    if (!stale) {
-      log({ event: 'skip-locked', trigger });
-      return exitCodeFor('skipped');
-    }
-    rmSync(LOCK, { force: true });
-    try {
-      writeFileSync(LOCK, new Date().toISOString(), { flag: 'wx' });
-    } catch {
-      // Another run reclaimed the stale lock first; it owns this fire.
-      log({ event: 'skip-locked', trigger });
-      return exitCodeFor('skipped');
-    }
+  // Single-flight (public PR #1737, @elhoim; kernel lock public issue #2521, @drpaulobernardy).
+  const held = acquireRunLock(LOCK);
+  if (!held) {
+    log({ event: 'skip-locked', trigger });
+    return exitCodeFor('skipped');
   }
 
   try {
@@ -163,7 +184,7 @@ async function main(): Promise<0 | 1 | 2 | 3> {
     log({ event: 'error', trigger, error: msg });
     await notify(`Behavioural eval could not run after editing ${trigger}: ${SUITE} errored (${msg}). The change is unverified.`);
   } finally {
-    try { rmSync(LOCK, { force: true }); } catch { /* best-effort */ }
+    try { held.release(); } catch { /* best-effort */ }
     
     // Check for dirty markers and fire trailing run if any exist
     if (dirtyMarkers.length > 0) {
@@ -171,10 +192,7 @@ async function main(): Promise<0 | 1 | 2 | 3> {
         log({ event: 'trailing-run-queued', dirty_marker_count: dirtyMarkers.length });
         const { spawn } = await import('node:child_process');
         const runner = resolve(getClaudeDir(), 'LIFEOS/TOOLS/ConfigEvalOnChange.ts');
-        const env = { ...process.env };
-        delete env.ANTHROPIC_API_KEY;
-        delete env.ANTHROPIC_AUTH_TOKEN;
-        delete env.CLAUDECODE;
+        const env = claudeChildEnv(process.env);
         const proc = spawn('bun', [runner, 'trailing-after-' + trigger], { env, stdio: 'ignore', detached: true });
         proc.unref();
       } catch { /* best-effort */ }

@@ -8,7 +8,7 @@
  *     subagent event log written by hooks/AgentInvocation.hook.ts. Evidence.
  *
  * Neither attributes commits. Commit attribution stays carrier-only in the
- * collector, because no commit carries a non-Anthropic trailer (survey 2026-09-06).
+ * collector because model lane selection does not identify the model that wrote a commit.
  * No vendor list lives here: vendor and label are derived from the model id.
  */
 

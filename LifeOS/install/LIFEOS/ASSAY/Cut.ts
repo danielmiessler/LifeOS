@@ -1,6 +1,6 @@
 /**
  * Part of the Glance system (see LIFEOS/DOCUMENTATION/Assay/AssaySystem.md). The one comparison of an engine probability to
- * a cut, kept in a leaf module with no I/O and no model call so pure composers (ERRATA/Questions, ROUTER/LaneQuestions)
+ * a cut, kept in a leaf module with no I/O and no model call so pure composers (ERRATA/Questions)
  * can use it without importing the judgment layer. Assay.ts re-exports it, and decide() uses it for `yes`.
  */
 import type { Answer } from "./Engine";

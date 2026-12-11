@@ -10,7 +10,7 @@ How Scaffold asks when its ambiguity check (`Intents/Scaffold.md` § Ambiguity c
 
 ## The one message
 
-The one message, sent before any section beyond the Ideal State ladder is scaffolded (ask mechanics: `../References/Discussion.md`, recommended answers lead and facts are looked up rather than asked):
+The one message, sent before any section beyond the Ideal State ladder is scaffolded (ask mechanics: `../References/Discussion.md`, direction questions are asked open, recommendations lead fact-shaped ones, and facts are looked up rather than asked):
 
 ```
 I have N questions before I scaffold this. The goal is clear on X but underdetermined on Y. Say `proceed` to scaffold on reasoned defaults; otherwise answer one at a time:

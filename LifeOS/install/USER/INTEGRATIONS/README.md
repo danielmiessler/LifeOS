@@ -1,6 +1,6 @@
 ---
 provenance: template
-version: 1.0.0
+version: 1.0.0.0
 ---
 
 # INTEGRATIONS — non-secret device and service settings

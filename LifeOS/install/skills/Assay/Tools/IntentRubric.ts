@@ -17,7 +17,7 @@
  * Usage: see IntentRubric.help.md. Deterministic except `--compile-fixtures`, which makes one model call per case through
  * Inference.ts at the top level (compileFixtures, injectable).
  *
- * @version 2.0.0
+ * @version 2.0.0.0
  */
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
@@ -32,6 +32,7 @@ import { evaluateDeterministic, type Assertion } from './Assertions.ts';
 import { validateSuite } from './SuiteManager.ts';
 import { boundConflict, compileIntent, countablesIn, COUNT_PATTERNS, type Check, type CountBound, type InferenceFn } from './Proof.ts';
 import { inference, type InferenceLevel } from '../../../LIFEOS/TOOLS/Inference.ts';
+import { AUTHOR_FALLBACK_TIMEOUT_MS, AUTHOR_TIMEOUT_MS, AUTHOR_VENDOR, authorLevel } from '../../../LIFEOS/ASSAY/Author.ts';
 
 /** Bad input: a missing file, a non-intent path, a malformed flag (exit 64). */
 export class IntentUsageError extends Error {}
@@ -253,19 +254,24 @@ mapping each criterion id to its fixture text, and nothing else.`;
 
 /**
  * One model call that writes, for every bullet of an intent, an output that breaks exactly that bullet and meets the rest.
- * Runs at the top level ("max", maximum intelligence for building the eval; the evals themselves run fast). Returns only
+ * Runs on the author rung (LIFEOS/ASSAY/Author.ts: the top model builds the eval; the evals themselves run fast), with
+ * time to think rather than a tight cap. Returns only
  * well-formed string entries for known ids; the caller still checks each against the case's deterministic asserts.
  */
-export async function compileFixtures(li: LoadedIntent, prompt: string, opts: { inferenceFn?: InferenceFn; level?: InferenceLevel; timeout?: number } = {}): Promise<Record<string, string>> {
+export async function compileFixtures(li: LoadedIntent, prompt: string, opts: { inferenceFn?: InferenceFn; level?: InferenceLevel; timeout?: number; only?: ReadonlySet<string> } = {}): Promise<Record<string, string>> {
   const ids = [...li.idealState.map((b, i) => [isId(i), `Ideal State: ${b}`]), ...li.antiCriteria.map((b, i) => [acId(i), `Must never happen: ${b}`])];
-  const userPrompt = `## USER PROMPT\n${prompt}\n\n## CRITERIA (${li.skill} ${li.intent})\n${ids.map(([id, t]) => `${id}: ${t}`).join('\n')}`;
-  const res = await (opts.inferenceFn ?? inference)({ systemPrompt: FIXTURE_SYSTEM, userPrompt, level: opts.level ?? 'max', timeout: opts.timeout ?? 60_000 });
+  // `only` names the bullets that still need a fixture; every criterion stays in the prompt, since a fixture must meet all the others.
+  const wanted = opts.only ? ids.filter(([id]) => opts.only!.has(id)) : ids;
+  if (!wanted.length) return {};
+  const scope = opts.only ? `\n\n## WRITE FIXTURES ONLY FOR\n${wanted.map(([id]) => id).join(', ')}` : '';
+  const userPrompt = `## USER PROMPT\n${prompt}\n\n## CRITERIA (${li.skill} ${li.intent})\n${ids.map(([id, t]) => `${id}: ${t}`).join('\n')}${scope}`;
+  const res = await (opts.inferenceFn ?? inference)({ systemPrompt: FIXTURE_SYSTEM, userPrompt, level: opts.level ?? authorLevel(), vendor: AUTHOR_VENDOR, timeout: opts.timeout ?? AUTHOR_TIMEOUT_MS, fallbackTimeoutMs: AUTHOR_FALLBACK_TIMEOUT_MS });
   if (!res.success) throw new IntentGapError(`fixture compile failed for ${li.skill}/${li.intent}: ${res.error}`);
   const m = /\{[\s\S]*\}/.exec(res.output);
   let parsed: unknown;
   try { parsed = m ? JSON.parse(m[0]) : null; } catch { parsed = null; }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new IntentGapError(`fixture compile for ${li.skill}/${li.intent} returned no JSON object`);
-  const known = new Set(ids.map(([id]) => id));
+  const known = new Set(wanted.map(([id]) => id));
   return Object.fromEntries(Object.entries(parsed as Record<string, unknown>).filter(([k, v]) => known.has(k) && typeof v === 'string' && v.trim()) as [string, string][]);
 }
 
@@ -437,7 +443,11 @@ export async function main(argv: string[], deps: { inferenceFn?: InferenceFn } =
         const usableIntents = intents.filter((li) => !intentGap(li));
         for (const c of cases) {
           const li = c.intent ? usableIntents.find((x) => x.intent === c.intent) : usableIntents.length === 1 ? usableIntents[0] : undefined;
-          if (li) c.fixtures = { ...(await compileFixtures(li, c.prompt, { inferenceFn: deps.inferenceFn })), ...(c.fixtures ?? {}) };
+          if (!li) continue;
+          // Only a judged bullet carries a model fixture (buildSuite discards the rest), and a fixture the case already supplies is kept as given.
+          const supplied = new Set(Object.entries(c.fixtures ?? {}).filter(([, v]) => typeof v === 'string' && v.trim()).map(([k]) => k));
+          const needed = new Set(intentRubric(li).filter((a) => /llm-/.test(a.type) && a.derived_from).map((a) => a.derived_from!.slice(a.derived_from!.lastIndexOf('#') + 1)).filter((id) => !supplied.has(id)));
+          if (needed.size) c.fixtures = { ...(await compileFixtures(li, c.prompt, { inferenceFn: deps.inferenceFn, only: needed })), ...(c.fixtures ?? {}) };
         }
       }
       const suite = buildSuite({ name, intents, cases, type: type as SuiteSpec['type'], trials, pass_threshold: threshold, system_prompt_file: f.get('system-prompt-file'), judge_level: judge as SuiteSpec['judge_level'] });

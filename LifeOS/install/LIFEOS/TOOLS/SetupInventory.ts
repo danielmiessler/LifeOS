@@ -12,14 +12,14 @@
  *
  *   bun LIFEOS/TOOLS/SetupInventory.ts list   [--json] [--root DIR] [--files-from FILE]
  *   bun LIFEOS/TOOLS/SetupInventory.ts check  [--templates DIR] [--guides] [--orphans] [--root DIR] [--files-from FILE]
- *   bun LIFEOS/TOOLS/SetupInventory.ts status [--json] [--user DIR] [--probe]
+ *   bun LIFEOS/TOOLS/SetupInventory.ts status [--json] [--user DIR] [--templates DIR] [--probe]
  *   bun LIFEOS/TOOLS/SetupInventory.ts hashes --templates DIR --out FILE
  *
  * Exit codes: 0 clean · 1 gaps found / systems need setup (status --strict) · 2 usage or IO error,
  * including any input file or directory that could not be read (list and check then print INCOMPLETE
  * and never exit 0 on the reduced inventory).
  *
- * @version 1.0.1
+ * @version 1.0.0.2
  */
 
 import { createHash } from "node:crypto";
@@ -219,23 +219,27 @@ export function templateOrphans(manifest: Manifest, reads: Read[], templates: st
 
 // ── Status ──────────────────────────────────────────────────────────────────
 
-export type SystemState = "ready" | "needs-setup" | "optional-off";
+/** `unknown`: the files exist but no template fingerprints were found, so a file still identical to its template
+ *  cannot be told from a filled-in one; never shown as ready. public issue #2633, @rain77-work */
+export type SystemState = "ready" | "needs-setup" | "optional-off" | "unknown";
 export interface SystemStatus { id: string; name: string; state: SystemState; missing: string[]; unchanged: string[]; next: string; external?: string; probe?: { ok: boolean; output: string } }
 
 function sha256(path: string): string { return createHash("sha256").update(readFileSync(path)).digest("hex"); }
 
-export function systemStatus(manifest: Manifest, userDir: string, hashes: Record<string, string>, opts: { probe?: boolean } = {}): SystemStatus[] {
+/** `hashes` null means no template fingerprints exist at all; a system whose required files are present then reads unknown. */
+export function systemStatus(manifest: Manifest, userDir: string, hashes: Record<string, string> | null, opts: { probe?: boolean } = {}): SystemStatus[] {
   // A system with nothing to set up and no guide (maintainer tooling, extractor noise) is bookkeeping, not something a user acts on.
   return Object.entries(manifest.systems).filter(([, s]) => s.setup !== "none" || !!s.guide).sort(([a], [b]) => a.localeCompare(b)).map(([id, s]) => {
     const req = s.requires ?? [];
     const missing = req.filter((p) => !existsSync(join(userDir, p)));
-    const unchanged = req.filter((p) => existsSync(join(userDir, p)) && statSync(join(userDir, p)).isFile() && hashes[p] && sha256(join(userDir, p)) === hashes[p]);
+    const unchanged = req.filter((p) => existsSync(join(userDir, p)) && statSync(join(userDir, p)).isFile() && hashes?.[p] && sha256(join(userDir, p)) === hashes[p]);
     const untouched = missing.length + unchanged.length;
     let state: SystemState = "ready";
     if (s.setup === "required" && untouched > 0) state = "needs-setup";
     if (s.setup === "optional" && req.length > 0 && untouched === req.length) state = "optional-off";
     if (s.setup === "optional" && untouched > 0 && untouched < req.length) state = "needs-setup";
-    const next = state === "ready" ? "" : s.guide ? `follow ${s.guide}` : `fill in ${[...missing, ...unchanged].join(", ")}`;
+    if (state === "ready" && hashes === null && req.length > missing.length) state = "unknown";
+    const next = state === "ready" ? "" : state === "unknown" ? `no template fingerprints; check ${req.filter((p) => !missing.includes(p)).join(", ")} against ${s.guide ?? "the shipped templates"}` : s.guide ? `follow ${s.guide}` : `fill in ${[...missing, ...unchanged].join(", ")}`;
     const status: SystemStatus = { id, name: s.name, state, missing, unchanged, next, ...(s.external ? { external: s.external } : {}) };
     if (opts.probe && s.probe && state === "ready") {
       const r = spawnSync("sh", ["-c", s.probe], { cwd: CLAUDE_DIR, encoding: "utf8", timeout: 30_000 });
@@ -311,14 +315,19 @@ function main(argv: string[]): number {
 
   if (cmd === "status") {
     const userDir = resolve(flag(args, "--user") ?? join(CLAUDE_DIR, "LIFEOS", "USER"));
-    const hashes = existsSync(HASHES_PATH) ? JSON.parse(readFileSync(HASHES_PATH, "utf8")) as Record<string, string> : {};
+    // Fingerprints: --templates, else the shipped template-hashes.json, else the installed LifeOS skill's USER templates;
+    // with none of them, null, and status reads unknown rather than ready. public issue #2633, @rain77-work
+    const templatesDir = flag(args, "--templates"), shippedTemplates = join(CLAUDE_DIR, "skills", "LifeOS", "install", "USER");
+    const hashes = templatesDir ? templateHashes(manifest, resolve(templatesDir))
+      : existsSync(HASHES_PATH) ? JSON.parse(readFileSync(HASHES_PATH, "utf8")) as Record<string, string>
+      : existsSync(shippedTemplates) ? templateHashes(manifest, shippedTemplates) : null;
     const rows = systemStatus(manifest, userDir, hashes, { probe: args.includes("--probe") });
     if (json) { console.log(JSON.stringify(rows, null, 2)); }
     else {
-      const mark = { "ready": "✓", "needs-setup": "✗", "optional-off": "·" } as const;
+      const mark = { "ready": "✓", "needs-setup": "✗", "optional-off": "·", "unknown": "?" } as const;
       for (const r of rows) console.log(`${mark[r.state]} ${r.name.padEnd(26)} ${r.state.padEnd(13)} ${r.next}${r.external ? `\n    ⚠ ${r.external}` : ""}`);
-      const need = rows.filter((r) => r.state === "needs-setup").length;
-      console.log(`\n${rows.filter((r) => r.state === "ready").length} ready · ${need} need setup · ${rows.filter((r) => r.state === "optional-off").length} optional and off`);
+      const need = rows.filter((r) => r.state === "needs-setup").length, unknown = rows.filter((r) => r.state === "unknown").length;
+      console.log(`\n${rows.filter((r) => r.state === "ready").length} ready · ${need} need setup · ${rows.filter((r) => r.state === "optional-off").length} optional and off${unknown ? ` · ${unknown} unknown (no template fingerprints found)` : ""}`);
     }
     return args.includes("--strict") && rows.some((r) => r.state === "needs-setup") ? 1 : 0;
   }

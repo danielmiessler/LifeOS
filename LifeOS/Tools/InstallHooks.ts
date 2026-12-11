@@ -14,13 +14,16 @@
  *   (dry-run by default — reports added/skipped without writing)
  */
 
-import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep, win32 } from "node:path";
 import { homedir } from "node:os";
-import { mergeHooks, pruneRetiredHooks, refuseDevInstallWrites, repointHookRoots, rewriteHookRoots } from "./InstallEngine";
+import { hookKey, isIdentityTemplate, mergeHooks, pruneRetiredHooks, pruneSupersededHooks, refuseDevInstallWrites, renderTemplateText, repointHookRoots, rewriteHookRoots } from "./InstallEngine";
 import { detectEnv } from "./DetectEnv";
-import { atomicWriteText } from "./lib/atomic-write";
+import { overlayIdentity } from "./OverlaySystem";
+import { assertInstallerPath, copyInstallerFile, installerStat, unsafeConfigRootReason, writeInstallerFile } from "./lib/env-expand";
+
+type Hooks = Parameters<typeof rewriteHookRoots>[0];
 
 interface Args { configRoot: string; skillRoot: string; harness?: string; apply: boolean; allowDev: boolean; }
 
@@ -40,35 +43,66 @@ function parseArgs(): Args {
   };
 }
 
-function countFilesRec(dir: string): number {
-  if (!existsSync(dir)) return 0;
-  let n = 0;
-  for (const entry of readdirSync(dir)) {
-    const p = join(dir, entry);
-    if (statSync(p).isDirectory()) n += countFilesRec(p);
-    else n += 1;
-  }
-  return n;
+function payloadFiles(dir: string): string[] {
+  return readdirSync(dir, { recursive: true, withFileTypes: true }).flatMap((entry) => {
+    if (entry.isDirectory()) return [];
+    const path = join(entry.parentPath, entry.name);
+    if (!entry.isFile()) throw new Error(`hook payload is not a regular file: ${path}`);
+    return [path.slice(dir.length + 1)];
+  });
 }
 
-/** Config-root registrations whose executed hook file is absent after the copy. */
-export function wiredButMissingHooks(hooks: Record<string, unknown>, configRoot: string): string[] {
-  const root = `${resolve(configRoot)}/hooks/`;
-  const missing = new Set<string>();
-  for (const groups of Object.values(hooks)) {
-    if (!Array.isArray(groups)) continue;
-    for (const group of groups) {
-      if (!Array.isArray(group?.hooks)) continue;
-      for (const hook of group.hooks) {
-        if (typeof hook?.command !== "string") continue;
-        const tokens = hook.command.match(/(?:"[^"]*"|'[^']*'|\S+)/g) ?? [];
-        const first = tokens[0]?.replace(/^["']|["']$/g, "") ?? "";
-        const script = (/^(?:bun|node|bash|sh)$/.test(first) ? tokens[1] : tokens[0])?.replace(/^["']|["']$/g, "") ?? "";
-        if (script.startsWith(root) && /\.hook\.(?:ts|sh)$/.test(script) && !existsSync(script)) missing.add(script.slice(root.length));
-      }
+function hookEntries(hooks: Record<string, unknown>) {
+  return Object.entries(hooks).flatMap(([event, groups]) => Array.isArray(groups)
+    ? groups.flatMap((group) => Array.isArray(group?.hooks)
+      ? group.hooks.filter((hook) => hook && typeof hook.command === "string").map((hook) => ({ event, matcher: group.matcher ?? "", hook }))
+      : [])
+    : []);
+}
+
+export function hookRegistrationKeys(hooks: Hooks, configRoot: string): Set<string> {
+  return new Set(hookEntries(rewriteHookRoots(hooks, configRoot)).flatMap(({ event, matcher, hook }) => {
+    const targets = scriptTargets(hook.command, configRoot);
+    return targets.length ? [JSON.stringify([event, matcher, hookKey(hook, configRoot), targets])] : [];
+  }));
+}
+
+/** Read static shell words, retaining quoted and escaped characters as part of their word. */
+function scriptTargets(command: string, configRoot: string): string[] {
+  const windows = win32.isAbsolute(configRoot) && !configRoot.startsWith("/");
+  const slash = (path: string) => windows ? path.replace(/\\/g, "/") : path;
+  const absoluteRoot = windows
+    ? win32.normalize(configRoot)
+    : resolve(configRoot);
+  const root = `${slash(absoluteRoot).replace(/\/+$/, "")}/`;
+  const targets = new Set<string>();
+  const tokens = command.matchAll(/([;&|()\n]+)|((?:\\[\s\S]|"(?:\\.|[^"\\])*"|'[^']*'|\$\{[^}]*\}|[^\s;&|()'"\\])+)/g);
+  let atCommand = true;
+  for (const [, operator, raw] of tokens) {
+    if (operator) { atCommand = true; continue; }
+    if (!atCommand) continue;
+    const word = raw.replace(/"((?:\\.|[^"\\])*)"|'([^']*)'|\\([\s\S])/g, (_, double, single, escaped) =>
+      double !== undefined ? double.replace(/\\([\\"$`])/g, "$1") : single ?? escaped);
+    if (/^[A-Za-z_]\w*=/.test(word) || /^(?:if|elif|then|else|while|until|do|exec|command|env|time|!|\{)$/.test(word)) continue;
+    if (/^(?:bun|node|bash|sh|zsh|deno|timeout|gtimeout)$/.test(basename(slash(word))) || word.startsWith("-") || /^\d+[smh]?$/.test(word)) continue;
+    atCommand = false;
+    const script = word.replace(/^\$(?:\{LIFEOS_DIR\}|LIFEOS_DIR)(?=\/)/, () => join(configRoot, "LIFEOS"))
+      .replace(/^\$(?:\{(?:CLAUDE_CONFIG_DIR|CLAUDE_PLUGIN_ROOT)\}|CLAUDE_CONFIG_DIR|CLAUDE_PLUGIN_ROOT)(?=\/)/, () => configRoot);
+    const portable = slash(script);
+    if (portable.startsWith(root) && /^(?:hooks|LIFEOS\/TOOLS)\/.+\.(?:ts|js|sh)$/.test(portable.slice(root.length))) {
+      const relative = portable.slice(root.length);
+      targets.add(relative);
     }
   }
-  return [...missing].sort();
+  return [...targets];
+}
+
+const displayTarget = (path: string): string => path.replace(/^hooks\//, "");
+
+/** Config-root registrations whose executed files are absent after the copy. */
+export function wiredButMissingHooks(hooks: Record<string, unknown>, configRoot: string): string[] {
+  const paths = hookEntries(hooks).flatMap(({ hook }) => scriptTargets(hook.command, configRoot));
+  return [...new Set(paths.filter((path) => !installerStat(join(configRoot, path))?.isFile()).map(displayTarget))].sort();
 }
 
 function main(): void {
@@ -82,12 +116,14 @@ function main(): void {
       refused: "non-claude-code-harness",
       apply,
       harness: detectedHarness,
-      detail: "LifeOS hooks are Claude Code only. See INSTALL.md § Harness integration; non-Claude harnesses must not receive Claude hook files or settings registrations.",
+      detail: "Non-Claude harnesses must not receive Claude hook scripts or settings registrations. The core places hooks/lib library code for every install. See INSTALL.md § Harness integration.",
     }, null, 2));
     process.exit(1);
   }
 
   refuseDevInstallWrites(configRoot, [join(configRoot, "hooks"), join(configRoot, "settings.json")], allowDev);
+  const unsafe = unsafeConfigRootReason(process.env.HOME || homedir(), configRoot);
+  if (unsafe) throw new Error(unsafe);
 
   const hooksJsonPath = join(skillRoot, "install", "hooks", "hooks.json");
   if (!existsSync(hooksJsonPath)) {
@@ -108,9 +144,11 @@ function main(): void {
   // trust-gate): decline hooks → neither scripts nor settings entries land.
   const hooksPayloadDir = join(skillRoot, "install", "hooks");
   const hooksDestDir = join(configRoot, "hooks");
-  const hookFiles = countFilesRec(hooksPayloadDir);
+  const files = payloadFiles(hooksPayloadDir);
+  const hookFiles = files.length;
 
   const settingsPath = join(configRoot, "settings.json");
+  assertInstallerPath(settingsPath, configRoot);
   let settings: Record<string, unknown> = {};
   if (existsSync(settingsPath)) {
     try {
@@ -119,8 +157,7 @@ function main(): void {
       // ABORT on an unparseable EXISTING settings.json — never reset to {}.
       // The prior `catch { settings = {} }` silently dropped model / permissions /
       // env / statusLine and wrote a file containing ONLY "hooks", destroying the
-      // user's Claude Code config on the most common hand-edit error (a trailing
-      // comma). Fresh-install data loss. (Forge cross-vendor audit 2026-08-11)
+      // user's Claude Code config when a hand edit leaves invalid JSON.
       console.log(JSON.stringify({
         ok: false, apply, settingsPath,
         error: `settings.json exists but is not valid JSON: ${e instanceof Error ? e.message : String(e)}. Refusing to write — fix the file (a trailing comma or a comment is the usual cause) and re-run. Your settings were NOT modified.`,
@@ -134,11 +171,13 @@ function main(): void {
   const retirements = existsSync(retirementsPath)
     ? (JSON.parse(readFileSync(retirementsPath, "utf-8")).retirements ?? []).map((entry: { path: string }) => entry.path)
     : [];
-  const { hooks: retainedHooks, pruned } = pruneRetiredHooks(existingHooks as never, retirements, configRoot);
+  const { hooks: retainedHooks, pruned: retired } = pruneRetiredHooks(existingHooks as never, retirements, configRoot);
   // A custom-root profile installed before rewriteHookRoots still carries `$HOME/.claude` commands; the
   // dedup would keep them, so repoint our own entries at this root before merging.
   const { hooks: repairedHooks, repointed } = repointHookRoots(retainedHooks, incoming, configRoot, process.env.HOME || homedir());
-  const { merged, added, skipped } = mergeHooks(repairedHooks, incoming, configRoot);
+  const { merged: wired, added, skipped } = mergeHooks(repairedHooks, incoming, configRoot);
+  const { hooks: merged, pruned: superseded } = pruneSupersededHooks(wired, incoming, configRoot);
+  const pruned = retired + superseded;
 
   const report = { ok: true, apply, settingsPath, added, skipped, pruned, repointed, events: Object.keys(merged).length, hooksDestDir, hookFiles };
 
@@ -147,34 +186,84 @@ function main(): void {
     process.exit(0);
   }
 
-  // Back up settings.json before writing (only if it exists).
-  let backup: string | undefined;
-  if (existsSync(settingsPath)) {
-    backup = `${settingsPath}.lifeos-backup-${Date.now()}`;
-    copyFileSync(settingsPath, backup);
-  }
   // Deploy the hook scripts FIRST, THEN wire settings — the install is not
   // transactional across the two mutations, so ordering is the guard: a copy
   // failure must never leave settings.json pointing at hooks that aren't on
   // disk. The settings write below is the last mutation and is itself atomic
-  // (temp+rename), so a kill leaves settings either fully-old or fully-new,
-  // never wired-to-absent. (Forge cross-vendor audit 2026-08-11, [D])
+  // (temp+rename), so interruption leaves settings referencing a complete set of hooks.
   //
-  // Recursive copy of the whole payload hooks/ tree (*.hook.ts|sh + lib/**) into
-  // <configRoot>/hooks/. ADDITIVE, never clobbering (public issue #1491,
-  // @donovan-sec): `force: false` skips any file that already exists on disk — a
-  // pre-existing user hook with a colliding name is theirs, not ours. cpSync's
-  // default (force: true) silently overwrote every collision.
-  mkdirSync(hooksDestDir, { recursive: true });
-  const preExisting = countFilesRec(hooksDestDir);
-  cpSync(hooksPayloadDir, hooksDestDir, { recursive: true, force: false, errorOnExist: false });
-  const hookFilesCopied = countFilesRec(hooksDestDir) - preExisting;
+  const shippedMissing = new Set<string>();
+  const collisions = new Set<string>();
+  let identity: ReturnType<typeof overlayIdentity> | undefined;
+  const matchesPayload = (source: string, destination: string): boolean => {
+    try {
+      const shipped = readFileSync(source);
+      const deployed = readFileSync(destination);
+      if (shipped.equals(deployed)) return true;
+      if (!isIdentityTemplate(source)) return false;
+      const template = shipped.toString("utf8");
+      if (!shipped.equals(Buffer.from(template))) return false;
+      identity ??= overlayIdentity(configRoot, join(skillRoot, "install"));
+      if (identity.missing.length) return false;
+      const rendered = renderTemplateText(source, template, identity.vars);
+      return Buffer.from(rendered.text).equals(deployed);
+    } catch {
+      return false;
+    }
+  };
+  // Hooks can load libraries transitively or dynamically. The hook bundle is
+  // wired together, so every pre-existing shipped library must match.
+  for (const file of files.filter((path) => path.startsWith("lib" + sep))) {
+    const destination = join(hooksDestDir, file);
+    try {
+      assertInstallerPath(destination, configRoot);
+      const deployed = installerStat(destination);
+      if (deployed && (!deployed.isFile() || !matchesPayload(join(hooksPayloadDir, file), destination))) {
+        collisions.add(file);
+      }
+    } catch {
+      collisions.add(file);
+    }
+  }
+  const signature = ({ event, matcher, hook }: ReturnType<typeof hookEntries>[number]) => JSON.stringify([event, matcher, hook.command]);
+  const installed = new Set(hookEntries(existingHooks).map(signature));
+  const final = new Set(hookEntries(merged).map(signature));
+  for (const entry of hookEntries(incoming)) {
+    const { hook } = entry;
+    const identity = signature(entry);
+    const newlyWired = final.has(identity) && !installed.has(identity);
+    for (const path of scriptTargets(hook.command, configRoot)) {
+      const destination = join(configRoot, path);
+      assertInstallerPath(destination, configRoot);
+      const source = join(skillRoot, "install", path);
+      const shipped = installerStat(source)?.isFile();
+      const deployed = installerStat(destination)?.isFile();
+      if (!deployed && !(path.startsWith("hooks/") && shipped)) shippedMissing.add(displayTarget(path));
+      else if (newlyWired && (!shipped || (deployed && !matchesPayload(source, destination)))) collisions.add(displayTarget(path));
+    }
+  }
+  if (shippedMissing.size || collisions.size) {
+    console.log(JSON.stringify({ ...report, ok: false, written: false, shippedMissing: [...shippedMissing].sort(), collisions: [...collisions].sort(),
+      error: "shipped hook registrations have missing or conflicting scripts; resolve the reported paths before wiring hooks" }, null, 2));
+    process.exit(1);
+  }
+  let hookFilesCopied = 0;
+  for (const file of files) {
+    const destination = join(hooksDestDir, file);
+    assertInstallerPath(destination, configRoot);
+    if (installerStat(destination)) continue;
+    mkdirSync(dirname(destination), { recursive: true });
+    copyInstallerFile(join(hooksPayloadDir, file), destination, configRoot);
+    hookFilesCopied++;
+  }
   const skippedExisting = hookFiles - hookFilesCopied;
 
+  const backup = existsSync(settingsPath) ? `${settingsPath}.lifeos-backup-${Date.now()}` : undefined;
+  if (backup) copyInstallerFile(settingsPath, backup, configRoot);
   settings.hooks = merged;
   // Atomic — a kill mid-write would leave the user with no settings.json at all
   // (public PR #1643, @elhoim)
-  atomicWriteText(settingsPath, JSON.stringify(settings, null, 2) + "\n");
+  writeInstallerFile(settingsPath, JSON.stringify(settings, null, 2) + "\n", configRoot);
 
   // Copying hook scripts and merging the manifest are two independent operations;
   // a hook can land on disk without any settings entry naming it. Ask the shipped
@@ -200,14 +289,7 @@ function main(): void {
   }
 
   const missing = wiredButMissingHooks(merged, configRoot);
-  // A registration this payload ships whose script is still absent after the copy means the payload is
-  // incomplete and the install is broken, so it fails and InstallAll stops. A registration the user already
-  // had that points at a missing file is theirs: it is reported in `missing` and does not fail the step.
-  const shippedMissing = wiredButMissingHooks(incoming, configRoot);
-  const ok = shippedMissing.length === 0;
-  const failure = ok ? {} : { shippedMissing, error: `payload hooks.json wires ${shippedMissing.length} hook file(s) the payload did not provide: ${shippedMissing.join(", ")}` };
-  console.log(JSON.stringify({ ...report, ok, written: true, backup, hookFilesCopied, skippedExisting, unwired, missing, reconcile, ...failure }, null, 2));
-  process.exit(ok ? 0 : 1);
+  console.log(JSON.stringify({ ...report, written: true, backup, hookFilesCopied, skippedExisting, unwired, missing, reconcile }, null, 2));
 }
 
 if (import.meta.main) main();

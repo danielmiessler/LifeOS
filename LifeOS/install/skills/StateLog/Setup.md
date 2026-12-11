@@ -39,7 +39,7 @@ version: 1.0.0
 
 The letters and the 1-5 scale are the tool's defaults: H overall, M mood, E energy, S sleep, R relationships, F financial, C creativity, CF creative freedom, plus freshness counters W workout, K walk, A affirmation. The journal itself, `LIFEOS/USER/STATE/log.jsonl`, is created by the tool on your first entry; never edit it by hand.
 
-If you keep an affirmation practice, create `LIFEOS/USER/TELOS/AFFIRMATIONS.md` with an `## Active` section and a line starting `Streak:`; the assistant bumps that line on every `A`.
+If you keep an affirmation practice, create `LIFEOS/USER/TELOS/AFFIRMATIONS.md` with an `## Active` section and a line starting `Streak:`; `State.ts` rewrites that line on every `A`.
 
 ## Accounts and secrets
 

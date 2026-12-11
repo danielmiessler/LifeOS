@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.2.0
+ * @version 1.0.2.0
  * Triage.ts — groups enriched Errata entries into clusters and files one
  * Upgrades record per cluster that recurs or hurt badly. Errata stays the
  * evidence store; Upgrades stays the action queue (ISA § Principles). Every
@@ -15,10 +15,10 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { invariant } from "../TOOLS/Invariant";
-import { addUpgrade as addUpgradeReal, getUpgrade as getUpgradeReal, type UpgradeInput, type UpgradeRecord } from "../TOOLS/Upgrades";
+import { addUpgrade as addUpgradeReal, getUpgrade as getUpgradeReal, isAnswerRef, type UpgradeInput, type UpgradeRecord } from "../TOOLS/Upgrades";
 import { ErrataStore, TENANT_SOURCES } from "./Store";
 import type { Erratum } from "./Schema";
-import { loadSources, skillRows, skillRowsMarkdown, type JoinSources } from "./OutputJoin";
+import { cachedAttributions, loadSources, skillRows, skillRowsMarkdown, type JoinSources } from "./OutputJoin";
 import { readRuns } from "../TOOLS/OutputReconciler";
 
 /** What the reconciler last measured: skills that delivered outputs with no receipt, and when it measured. */
@@ -193,6 +193,8 @@ export function triage(store: ErrataStore, opts: TriageOptions = {}): TriageResu
       source: "errata",
       current_state: `${cls} × ${entries.length} in ${system}`,
       evidence: entries.map((e) => e.id),
+      // The cluster's complaints are the misses this record answers, so the fix can be proven on them (Review ISA ISC-239).
+      answers: entries.map((e) => e.id).filter(isAnswerRef),
       confidence: meanConfidence,
       target_surface: componentGuess,
     });
@@ -207,7 +209,9 @@ export function triage(store: ErrataStore, opts: TriageOptions = {}): TriageResu
 
   // assay-everywhere S10: per-skill delivered / complaints / false passes. Read-only; never breaks triage.
   try {
-    const md = skillRowsMarkdown(skillRows(store.list({}), opts.joinSources ?? loadSources()));
+    const all = store.list({}), src = opts.joinSources ?? loadSources();
+    // Cached attributions, so these false passes match `errata misses` without asking an engine (2026-10-29 review).
+    const md = skillRowsMarkdown(skillRows(all, src, {}, cachedAttributions(all, src)));
     if (md) lines.push(md);
   } catch (e) { console.error(`[Triage] per-skill rows skipped: ${e instanceof Error ? e.message : e}`); }
 

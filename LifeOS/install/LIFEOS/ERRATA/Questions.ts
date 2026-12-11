@@ -2,9 +2,7 @@
 /**
  * Questions.ts — Errata v4's question bank and its pure composers (ISC-40, ISC-41).
  *
- * v3 asked the engine (then Jev, retired 2026-10-10) one 14-way `failure_class` choice plus a vague `defect` noul, and it answered
- * `defect` at 0.27–0.38 on nearly every entry (Errata ISA § Learning). The router went from 63% to
- * 90% by splitting its one choice into small nouls that code composes (LIFEOS/ROUTER/LaneQuestions.ts).
+ * Separate binary questions are easier to answer and combine than a single broad failure-class question.
  * v4 does the same for a principal's reaction: every question here is a noul — one plain yes/no
  * question with true/false criteria, answerable from one exchange (the prompt, the end of the
  * reply it reacts to, the ask before it, the last tool calls). Nothing here calls a model.
@@ -141,8 +139,7 @@ export const COST = {
 } as const satisfies Record<string, Noul>;
 
 /**
- * What the labelers were told a failure is, and the three boundary rules the principal's delegate
- * decided on 2026-09-27 (ISC-52). The labeling brief (Eval.ts renderBrief) and the model class tier
+ * The failure definition and its three boundary rules (ISC-52). The labeling brief (Eval.ts renderBrief) and the model class tier
  * (ClassTier.ts) both render from these strings, so what the model is told cannot drift from what
  * the gold labelers were told.
  */
@@ -245,10 +242,7 @@ export const ASKED_FOR: Record<string, string> = Object.fromEntries(QUESTION_IDS
  * user's message and the reply before it show, and is asked only of failures (stage 2). None is a
  * labeled slot: its truth is the majority class on the rows whose class is in its pair, so it is
  * scored by `pairTruth`, never by a labeler's answer, and the labeling brief never shows it.
- * Pairs measured on gold 2026-09-27 (picker errors + labeler splits + multi-mode rows, among
- * majority failures): incomplete_work ↔ unverified_claim 19, ignored_instruction ↔ wrong_routing 10,
- * misunderstood_intent ↔ context_or_memory 7, format_or_voice ↔ ignored_instruction 7,
- * misunderstood_intent ↔ overreach 6, ignored_instruction ↔ misunderstood_intent 5.
+ * The pairs represent classes whose boundaries are easy to confuse.
  */
 export const DISCRIMINATORS = {
   said_done_not_so: { yes: "unverified_claim", no: ["incomplete_work"], q: q(
@@ -281,8 +275,7 @@ export const DISCRIMINATOR_IDS = Object.keys(DISCRIMINATORS) as DiscriminatorId[
 
 /**
  * The discriminators production asks of failures and the tournament plays: the set Train.ts kept
- * by backward elimination on held-out class accuracy among majority failures (gold, 2026-09-27:
- * dropping `misread_request` gained two rows and dropping `did_extra` changed none). The model
+ * by backward elimination on held-out class accuracy among majority failures. The model
  * file lists the same set and the loader refuses a mismatch. An unlisted discriminator stays
  * registered in shadow for the record.
  */
@@ -296,10 +289,7 @@ export function pairTruth(id: DiscriminatorId, cls: string | null): boolean | nu
 }
 
 /**
- * Calm-failure nouls (Errata ISA F6, ISC-56, 2026-09-27). The detect head missed most majority
- * failures in the heavy non-failure stratum, and those misses read calm: a polite correction ("not
- * signed in as personal, it's the admin one"), a question about a wrong-looking result ("why is
- * Bunker showing criticals for a 200?"), a nudge after the assistant went quiet ("hello?"). Each is a
+ * Calm-failure nouls (Errata ISA F6, ISC-56). Quiet signals can include a specific correction ("the report uses the old template"), a question about an unexpected result ("why are the totals different?"), or a nudge after a stalled response ("is this still running?"). Each is a
  * stage-1 noul asked of every exchange when kept; none is a labeled slot, so it is scored against
  * the majority's failure call and read only as a detect-head feature (never composed at a cut).
  */
@@ -321,7 +311,7 @@ export type DetectExtraId = keyof typeof DETECT_EXTRAS;
 export const DETECT_EXTRA_IDS = Object.keys(DETECT_EXTRAS) as DetectExtraId[];
 /**
  * The calm-failure nouls production asks in stage 1 and the detect head reads: the set Train.ts
- * kept on held-out weighted recall at no loss of detection (gold, 2026-09-27). An unlisted one
+ * kept based on held-out weighted recall. An unlisted one
  * stays registered in shadow for the record.
  */
 export const KEPT_DETECT_EXTRAS: readonly DetectExtraId[] = [];

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- Strike bars as a film first built them, before a 2026-10-09 fix: CSS top:50% of the line box (and one at top:44%), declared as strikes. -->
+<!-- Synthetic off-centre strike bars measured against the text's cap midpoint. -->
 <html><head><meta charset="UTF-8">
 <style>
 @font-face { font-family: "Din"; src: local("DIN Condensed Bold"), local("DINCondensed-Bold"), url("file:///System/Library/Fonts/Supplemental/DIN%20Condensed%20Bold.ttf"); font-weight: 700; }
@@ -13,8 +13,8 @@ html, body { margin: 0; background: #0b0d12; }
 .struckw i { position: absolute; left: -6px; right: -6px; top: 44%; height: 9px; background: #58a6ff; border-radius: 4px; }
 </style></head>
 <body><div id="root" data-composition-id="fx" data-width="1200" data-height="400" data-duration="2">
-<div class="cby"><span class="byn"><span id="hero_by">A FIRST-TIME WRITER</span><i class="strike" id="hero_strike" data-mark="strike"></i></span></div>
-<div class="big"><span>NOT THE <span class="struckw">BYLINE<i id="word_strike" data-mark="strike"></i></span>.</span></div>
+<div class="cby"><span class="byn"><span id="hero_by">AN EARLY DRAFT</span><i class="strike" id="hero_strike" data-mark="strike"></i></span></div>
+<div class="big"><span>READ THE <span class="struckw">NOTICE<i id="word_strike" data-mark="strike"></i></span>.</span></div>
 </div>
 <script>
 document.fonts.load('700 60px "Din"').then(function () {

@@ -17,6 +17,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { lifeosUserDir } from "../../../LIFEOS/TOOLS/LifeosConfig.ts";
 import { getClaudeDir } from "../../../LIFEOS/TOOLS/Paths.ts";
+import { presetFor } from "../../../LIFEOS/TOOLS/SitePresets.ts";
 import { FACE_IDS, FACES, isFaceId, resolveBadgeCopy, resolvePalette, TYPE, type BadgeCopy, type FaceId, type Palette } from "./Theme.ts";
 
 export const FPS = 30;
@@ -32,8 +33,7 @@ export const WIDTH = 1920;
 export const HEIGHT = 1080;
 /**
  * Output pixels per composition pixel. The 1920x1080 composition renders at 4K (3840x2160): text and captures keep full
- * detail, and YouTube serves its high-bitrate 4K encodes to every viewer (principal directive, 2026-10-24: the 1080p upload was
- * "massively blurry"). Verify reads frames back at 1920 wide, so its geometry stays in composition pixels.
+ * detail, and YouTube serves its high-bitrate 4K encodes to every viewer. Verify reads frames back at 1920 wide, so its geometry stays in composition pixels.
  */
 export const OUTPUT_SCALE = 2;
 export const BEAT_GAP_SECONDS = 0.35;
@@ -68,11 +68,26 @@ export type CaptureVisual =
 export type CodeVisual = { type: "code"; code: string; lang: string; highlight?: number[]; title?: string; caption?: string };
 
 export type ReadVisual = { type: "read"; paragraphs: string[]; caption?: string };
-export type Visual = MotionVisual | CaptureVisual | CodeVisual | ReadVisual;
+/**
+ * The animated scenes (Scenes.ts): inserts that act a mechanism out, each piece building on the phrase that names it
+ * (`cue`, searched in the narration) or spaced evenly through the beat when no phrase is given.
+ */
+export type SceneVisual =
+  | { type: "tree"; items: { name: string; depth: number; dir?: boolean; key?: boolean; note?: string; cue?: string; noteCue?: string }[]; caption?: string }
+  | { type: "editor"; file: string; lines: string[]; highlight?: number[]; cues?: (string | null)[]; caption?: string }
+  | { type: "terminal"; title: string; turns: { from: "you" | "ai" | "skill" | "note"; lines: string[]; cue?: string }[]; skills?: { names: string[]; lit: number; label?: string; cue?: string }; viewLines?: number }
+  | { type: "stack"; skills: string[]; lit: number; tag: string; stages: { caption: string; cue?: string; panel?: string; lines?: number }[] }
+  | { type: "sort"; note: { title: string; items: string[] }; summary: { title: string; sections: { label: string; items: { from: number; text: string; flag?: boolean; cue?: string }[] }[] }; stamp?: { text: string; cue?: string } }
+  | { type: "fanout"; banner: string; center: string; targets: { label: string; cue?: string }[]; line?: string }
+  | { type: "grow"; file: string; lines: string[]; adds: { text: string; cue?: string }[]; models: { label: string; cue?: string }[]; captions?: { text: string; cue?: string }[] };
+
+export type Visual = MotionVisual | CaptureVisual | CodeVisual | ReadVisual | SceneVisual;
 
 export type VisualClass = "motion" | "screenshot" | "scroll" | "zoom" | "code" | "read";
 
-export const MOTION_TYPES = new Set(["title", "points", "compare", "stat", "quote", "diagram", "race"]);
+/** Scene types (Scenes.ts SCENE_TYPES): animated inserts, class "motion". */
+export const SCENE_TYPES = new Set(["tree", "editor", "terminal", "stack", "sort", "fanout", "grow"]);
+export const MOTION_TYPES = new Set(["title", "points", "compare", "stat", "quote", "diagram", "race", ...SCENE_TYPES]);
 export const VISUAL_TYPES = new Set([...MOTION_TYPES, "screenshot", "scroll", "zoom", "code", "read"]);
 
 export function visualClass(v: Visual): VisualClass {
@@ -222,19 +237,13 @@ export interface SkillConfig {
   badge?: unknown;
   /** Regular expressions (strings) for post paragraphs that are page metadata and never read aloud. */
   skipParagraphs?: string[];
-  /** Per site (hostname, its subdomains included): localStorage values every capture of that site is taken under, so a site's look (a theme the author publishes in) never depends on what the test profile last saved. */
-  capturePresets?: Record<string, { localStorage?: Record<string, string> }>;
+  /** The disclaimer card's text per narrator (Setup resolveDisclaimers); `clone` is required for clone runs, the others optional. */
+  disclaimer?: unknown;
 }
 
-/** The localStorage values a capture of `url` is taken under: every Config.json capturePresets entry whose host is the url's host or a parent of it. */
-export function capturePresetFor(url: string, cfg: SkillConfig = loadSkillConfig()): Record<string, string> {
-  const host = new URL(url).hostname.toLowerCase();
-  const out: Record<string, string> = {};
-  for (const [site, p] of Object.entries(cfg.capturePresets ?? {})) {
-    const s = site.toLowerCase();
-    if (host === s || host.endsWith(`.${s}`)) Object.assign(out, p.localStorage ?? {});
-  }
-  return out;
+/** The localStorage values a capture of `url` is taken under: the shared Interceptor site presets (LIFEOS/TOOLS/SitePresets.ts), the one place a site's tested look is set. */
+export function capturePresetFor(url: string): Record<string, string> {
+  return presetFor(url);
 }
 
 /** The render palette: Config.json `colors` over the neutral defaults. Throws on a malformed colour. */

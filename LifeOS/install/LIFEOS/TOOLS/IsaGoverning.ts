@@ -19,6 +19,7 @@
  */
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { claimText } from "./lib/IsaClaims";
 
 /** Media and binary assets: content a page shows, never behavior an ISA criterion describes. */
 const ASSET_EXT = /\.(png|jpe?g|webp|gif|avif|svg|ico|bmp|tiff?|heic|mp4|webm|mov|m4v|mp3|wav|m4a|ogg|flac|pdf|woff2?|ttf|otf|eot)$/;
@@ -58,9 +59,11 @@ export function isCodeFile(path: string): boolean {
   const name = basename(path).toLowerCase();
   if (name.endsWith(".md") || name === "isa.html" || name === ".gitattributes" || name === ".gitignore" || ASSET_EXT.test(name)) return false;
   if (!isAbsolute(path)) return true;
-  const root = repoRootOf(path);
+  let real: string;
+  try { real = realish(path); } catch { return true; }
+  const root = repoRootOf(real);
   if (!root) return true;
-  const rel = resolve(path).slice(root.length + 1);
+  const rel = real.slice(root.length + 1);
   return !generatedPatterns(root).some((re) => re.test(rel));
 }
 
@@ -110,12 +113,16 @@ export function governingIsa(path: string): string | null {
 }
 
 /** A criterion id in any style an ISA uses: `ISC-12`, `ISC-A1`, `C50`, `F-3`, `C4.1` (the same shapes ISARender reads). */
-export const CRITERION_ID = /^(?:ISC-[\w.-]*\w|[A-Z]{1,6}-[A-Z0-9][\w-]*|[A-Z]{1,4}-?\d+(?:\.\d+)*)$/;
+export const CRITERION_ID = /^(?:ISC-[\w.-]*\w|[A-Z]{1,6}-[A-Z0-9][\w-]*(?:\.[\w-]+)*|[A-Z]{1,4}-?\d+[A-Z]?(?:\.\d+)*)$/;
 
 /** The ids of the criteria whose line a unified diff of an ISA adds, removes or changes (`- [ ] ISC-…`, `- [x] C50: …`). */
 export function changedCriteria(diff: string): Set<string> {
-  const ids = [...diff.matchAll(/^[+-]\s*-\s\[[ xX]\]\s+([A-Z][\w.-]*\w)(?=[:\s])/gm)].map((m) => m[1]!);
-  return new Set(ids.filter((id) => CRITERION_ID.test(id)));
+  const ids = new Set<string>();
+  for (const match of diff.matchAll(/^[+-][ \t]*(?:[-*+]|\d+[.)])[ \t]+\[(?:[ xX~-]|DEFERRED-VERIFY)\][ \t]*([^\r\n]+)/gm)) {
+    const id = claimText(match[1]!)?.id.toUpperCase();
+    if (id && CRITERION_ID.test(id)) ids.add(id);
+  }
+  return ids;
 }
 
 /** True when a unified diff of an ISA adds, removes or changes at least one criterion line. */

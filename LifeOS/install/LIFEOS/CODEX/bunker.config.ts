@@ -6,7 +6,7 @@
 // in the local monitor's jurisdiction and never compile to the cloud worker.
 //
 // Plain object literal, NOT `defineBunker()` — `LIFEOS/PULSE/Bunker/**` is a
-// containment zone and `LIFEOS/CODEX/` ships; see LIFEOS/HERMES/bunker.config.ts.
+// containment zone and `LIFEOS/CODEX/` ships, so importing from it would cross the zone.
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";

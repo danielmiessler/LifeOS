@@ -21,18 +21,22 @@ If you load it from a folder marketplace, fill in each line:
 | Skills-folder copies disabled in settings.json | Each `<name>@skills-dir` copy you disabled so the module never loads twice. | `LifeOSHooks@skills-dir` |
 | Consequence | What a saved edit does to an open session under this topology. For a folder marketplace: nothing until `/reload-plugins` in that session, and `claude plugin update` reports "nothing to update". | as shown |
 
-The release leaves out Claude Code's own plugin declarations (`.claude/types/claude-code.d.ts` and `claude-code-plugins.d.ts`); the module runs without them. To typecheck it, generate your own from the Claude Code build you run: its `plugin-authoring` skill provides that build's declarations when it loads; put them at `.claude/types/claude-code.d.ts`.
+The release leaves out Claude Code's own plugin declarations (`.claude/types/claude-code.d.ts` and `claude-code-plugins.d.ts`); the module runs without them. To typecheck it, generate your own from the Claude Code build you run: its `plugin-authoring` skill provides that build's declarations when it loads; put them at `.claude/types/claude-code.d.ts`. A build that declares its built-in tool inputs in a second file needs that file too: without it `BuiltinToolInputs` stays empty and `tsc` reports errors in `hooks/LifeOSHooks.ts` (for example a comparison against `"Bash"` with no overlap). Copy `claude-code-tools/index.d.ts`, which the engine lays beside the declarations under `.claude-plugin/types/`, to `.claude/types/claude-code-tools.d.ts` (public issue #2778, @drpaulobernardy).
 
 ## Accounts and secrets
 
 None. The plugin needs no key, token or account beyond your Claude Code login. Its one user setting is `forceBackground` in its plugin manifest (`.claude-plugin/plugin.json`, or the marketplace entry when the install keeps the manifest there), off by default.
 
+## Load it
+
+The release writes this folder's plugin manifest, `.claude-plugin/plugin.json`, so a release install loads the module from the skills folder as `LifeOSHooks@skills-dir` with no settings entry (`enabledPlugins` stays empty). The Claude desktop app's Code tab runs Claude Code against the same config folder, so the same path loads it there; the module arms in the app (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`), but draws nothing, because the app gives it no screen. To load the folder from anywhere else, pass `--plugin-dir <folder>` or put it in `CLAUDE_CODE_PLUGIN_DIRS`, separated by `:` (a comma-separated list loads nothing). An install that keeps the manifest in a folder-marketplace entry (`strict: false`, the Fill in table above) has no plugin.json here, so validate its marketplace folder instead (public issue #2666, @jacobo-ortiz).
+
 ## Prove it works
 
 ```bash
-claude plugin validate ~/.claude/skills/LifeOSHooks
+claude plugin validate ~/.claude/skills/LifeOSHooks   # a folder marketplace: claude plugin validate <marketplace folder>
 claude -p "Reply OK." --plugin-dir ~/.claude/skills/LifeOSHooks --debug-file "${TMPDIR:-/tmp}/lifeoshooks-probe.log" --max-turns 1
 grep -E "settled|failed to load" "${TMPDIR:-/tmp}/lifeoshooks-probe.log"
 ```
 
-Success: the validate command lists the hooked events with no error, and the debug log has a `settled` line and no `failed to load` line. In an open interactive session after a change, run `/reload-plugins` first when Config.md says the plugin loads from a marketplace.
+Success: the validate command reports no error, and the debug log has a `settled` line and no `failed to load` line. In an open interactive session after a change, run `/reload-plugins` first when Config.md says the plugin loads from a marketplace.

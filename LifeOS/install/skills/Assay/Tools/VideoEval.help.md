@@ -1,6 +1,6 @@
 # VideoEval.ts — the video eval set
 
-One command measures a rendered video against every dimension the principal named on 2026-10-24 (watermark, voice, script, typography, animation quantity, animation quality) plus format, encode, duration and PII. It writes one assay receipt bound to the video's sha256, cheapest tier first. Every judge it runs goes through Assay's transports: VisionJudge (OpenAI + Anthropic panel), VideoJudge (audio and video), and Proof's judgment layer.
+One command checks a rendered video for watermark, voice, script, typography, animation, format, encode, duration, and PII. It writes a receipt tied to the video's SHA-256, running cheaper checks first. Remote checks use Assay's VisionJudge, VideoJudge, and Proof transports.
 
 ## Commands
 
@@ -23,7 +23,7 @@ bun skills/Assay/Tools/VideoEval.ts list                            # every chec
 
 ## Provenance: which pipeline made these bytes
 
-Provenance is read from the record, never guessed (`LIFEOS/TOOLS/lib/RenderProvenance.ts`). Every producer writes one STATVS `render` row for its final file's sha256 the moment it writes it: VideoEssay `Run.ts` when its build stage passes (pipeline `VideoEssay`, the run's intent), the HyperFrames seam for every validated encode (`HyperFrames`, the intent, the project dir and a digest of its files), StoryFilm `Build.ts` (`StoryFilm`, `Produce.md`, its composition), and, where the video pipeline skill is installed, its compositor `Compose.ts` (the camera-footage pipeline, an optional `--intent`). A compositor output whose primary input is another pipeline's render, or that carries a VideoEssay or StoryFilm render anywhere, gets no camera row.
+Provenance is read from the record, never guessed (`LIFEOS/TOOLS/lib/RenderProvenance.ts`). Every producer writes one Replay `render` row for its final file's sha256 the moment it writes it: VideoEssay `Run.ts` when its build stage passes (pipeline `VideoEssay`, the run's intent), the HyperFrames seam for every validated encode (`HyperFrames`, the intent, the project dir and a digest of its files), StoryFilm `Build.ts` (`StoryFilm`, `Produce.md`, its composition), and, where the video pipeline skill is installed, its compositor `Compose.ts` (the camera-footage pipeline, an optional `--intent`). A compositor output whose primary input is another pipeline's render, or that carries a VideoEssay or StoryFilm render anywhere, gets no camera row.
 
 Under an intent, VideoEval admits only bytes whose newest render row names that intent's pipeline (`skills/<Pipeline>/Intents/*.md`). Bytes with no row (a remux, a crop, a covered badge, a re-encode) are refused under every intent with `ProvenanceRefused` (exit 2), naming the tool to re-run, and no receipt is written. An intent that lives outside the Intents folder of one of those pipelines (`skills/<VideoEssay|HyperFrames|StoryFilm>/Intents/`, plus the video pipeline skill's own where it is installed) is refused too. With no intent, a bare report still runs. The badge below stays a second, independent signal.
 
@@ -39,8 +39,8 @@ Some checks are protected: `duration`, `voice-identity`, `voice-wer`, `voice-pac
 |---|---|
 | VideoEssay Full, Explainer (and Produce, Script, Argue) | none |
 | VideoEssay Voice | `watermark-badge`, `watermark-zone`, `voice-identity`, `voice-pace`, `motion-share`, `motion-max-still`, `visual-variety` (`visual-cadence` still blocks) |
-| HyperFrames, StoryFilm | the checks that need a VideoEssay run (`duration`, `voice-identity`, `voice-wer`, `voice-pace`, `script-length`, `visual-variety`, `detail`, `card-corners`, `watermark-brand`, `watermark-badge`, `watermark-zone`); `script-intent` only when the intent also switches off `voice-loudness`, `voice-dead-air` and `voice-naturalness` (no narration); `type-rendered` only when no `--composition` is given; never the motion checks |
-| Camera-footage intents (the video pipeline skill, where installed) | what they declare, on bytes with no essay badge (origin refuses the rest) |
+| HyperFrames, StoryFilm | the checks that need a VideoEssay run (`duration`, `voice-identity`, `voice-wer`, `voice-pace`, `script-length`, `visual-variety`, `detail`, `card-corners`, `watermark-brand`, `watermark-badge`, `watermark-zone`); `script-intent` and `voice-fillers` only when the intent also switches off `voice-loudness`, `voice-dead-air` and `voice-naturalness` (no narration); `type-rendered` only when no `--composition` is given; never the motion checks |
+| Camera-footage intents (the video pipeline skill, where installed) | what they declare, on bytes with no essay badge (origin refuses the rest), except `voice-fillers` and `lip-sync`: recorded speech is where fillers and filmed mouths live |
 | any other intent | none |
 
 Unprotected checks (`format-4k`, `encode`, loudness, true peak, dead air, `type-config`, PII and the judges) stay each intent's own call, with its reason on the receipt.
@@ -57,15 +57,17 @@ Output: one line per check with its time and whether the memo served it, then th
 | `watermark-brand` | code | Config.json `cornerLogo` (its alpha) bottom-left at 32/32/72 px, NCC ≥ 0.8 on all 12 sampled frames |
 | `watermark-badge` | code | the DA avatar disc bottom-right (essay badge), NCC ≥ 0.8 on all 12 sampled frames |
 | `watermark-zone` | code | YouTube's bottom-right zone (x ≥ 1640, y ≥ 800 at 1080p) holds nothing but the badge and its tie: ≤ 0.2% of other pixels off the ground |
-| `voice-identity` | code | every chunk's `<chunk>.voice.json` (written by Narrate.ts at synthesis) names `[da.voices.main]`'s `fish_reference_id` and `fish_speed`; a chunk with no record passes only when its file name `<id>.<hash>.wav` carries Narrate's `chunkHash` of the beat's spoken text in today's `daVoice()` (voice id, model, speed), fails on another hash, and is unavailable when the text cannot be rebuilt. The hash binds the voice id, not the Fish reference behind it |
+| `voice-identity` | code | every chunk's `<chunk>.voice.json` (written by Narrate.ts at synthesis) names `[da.voices.main]`'s ElevenLabs `voice_id`; a chunk with no record passes only when its file name `<id>.<hash>.wav` carries Narrate's `chunkHash` of the beat's spoken text in today's `daVoice()` (voice id, model), fails on another hash, and is unavailable when the text cannot be rebuilt. The hash binds the voice id and model |
 | `voice-wer` | code | whisper WER ≤ 8% (Verify `speech`; Verify's own result when `Out/verify.json` measured these bytes) |
 | `voice-loudness` | code | −16 ± 2 LUFS essay, −14 ± 1 LUFS voice (Verify `loudnessCheck`) |
 | `voice-true-peak` | code | ≤ −0.5 dBTP |
-| `voice-pace` | code | median words/s within ±12% of 2.82 × fish_speed; every 12+-word beat within ±30% of the median |
+| `voice-pace` | code | median words/s within ±20% of 3.3 (eleven_v4 has no speed setting; the baseline is ONE 33-word live sample at 3.33 words/s, so tighten it once a real cut is measured); every 12+-word beat within ±30% of the median |
 | `voice-dead-air` | code | no silence over 1.5 s (−40 dB) between the first and last narrated word |
+| `voice-fillers` | code | standalone fillers (um, uh, er, ah, mm, hmm) per minute heard, per voice, measured from the audio (below). Heard on the finished bytes by FillerCut's filler census: `medium.en` with the filler prompt at temperature 0 and no fallback, four windows at a time on the GPU (mlx-whisper; py whisper only for a window the GPU faults on, and a pass with any CPU-heard window is a flag), on a fixed 90 s grid (whole file up to 10 min, else six grid windows, one per sixth of the grid, picked by the audio stream's sha256); runs of 3+ are whisper hallucinations and dropped. Protected: it catches a cut that kept its ums however the video was made |
+| `lip-sync` | code | every person on screen moves their mouth with the sound: strongest match of mouth motion against loudness within ±0.17 s of zero, ≥ 3.5 baseline deviations high (below). Camera footage of 120 s or more only |
 | `script-length` | code | rendered length within ±15% of `targetMinutes` |
 | `type-config` | code | every house type role in its face and case in the configuration (TypeRoles.json); no house system is unavailable |
-| `type-rendered` | code | the built composition the video came from (the stage dir `Out/render.json` names) opened in the seam's headless Chrome: every text node in an embedded face that a TypeRoles.json role holds, at that face's weight, in its role's case (upper, title); no block all lowercase; pre/code keep their literal case. On a HyperFrames film, `--composition <project dir>` names the project instead. Unavailable on a bare video with no `--composition`, when the stage or project changed after the render, or in a shell where the seam's macOS sandbox cannot start |
+| `type-rendered` | code | the built composition the video came from (the stage dir `Out/render.json` names) opened in the seam's headless Chrome: every text node in an embedded face that a TypeRoles.json role holds, at that face's weight, in its role's case (upper, title); no block all lowercase; pre/code keep their literal case. On a HyperFrames film, `--composition <project dir>` names the project instead. An intent whose `## Evals` declares `  - type-system: composition — <reason>` (HyperFrames and StoryFilm only; any other intent is refused) holds the film to the project's own `TypeRoles.json` instead of the house one, each face tied by the embedded bytes to the file it names. Because the film's author writes that file, it is validated first: every face file sits inside the project by a relative path (no symlink), carries a font header and has its own name, every role's case is upper, title or sentence, and no role claims a caps face; a declaration that fails any of these fails the check. A project with no `TypeRoles.json` is held to the house roles. Unavailable on a bare video with no `--composition`, when the stage or project changed after the render, or in a shell where the seam's macOS sandbox cannot start |
 | `motion-share` | code | moving ≥ 50% of the time: 4 fps, 480x270 gray, badge column (x ≥ 1560/1920) cut; a pair moves when its content differs by ≥ 0.05 luma levels after the frames are aligned. Slow camera drift (a Ken Burns move of ≤ 2 px of 480 and ≤ 1% zoom per sample, with the aligned frames matching block by block) and global brightness or contrast changes (a gain and offset solved with the alignment and dropped) are excluded |
 | `motion-max-still` | code | no still stretch over 4 s; drift and lighting changes over a held picture count as still |
 | `visual-cadence` | code | a change at least every 8 s of narration: a frame that differs from the last change frame by ≥ 1.5 levels after that frame is aligned to it (or keeps under half of it in view), so drift and brightness changes never add up to a change |
@@ -81,6 +83,32 @@ Output: one line per check with its time and whether the memo served it, then th
 | `visual-judge-typography` | judge | the same panel on four full frames of text beats (bare: four evenly spaced frames): hierarchy, size, legibility, casing, line breaks |
 | `pii` | judge | VideoPiiGate finds nothing; findings are flags for review (Verify's `Out/pii.json` when Verify measured these bytes, so the upload runs once) |
 
+### `lip-sync`: every filmed mouth moves with the sound
+
+The check scores picture and sound together on the finished video. Apple Vision finds each person using 12 sampled frames. For each face seen in at least half, the check compares mouth motion with sound loudness across lags within ±15 seconds. It scores the best-matching half of 20-second windows and compares them with lags of 3 seconds or more.
+
+| Reading | Result |
+|---|---|
+| Strongest match within ±0.17 s of zero, ≥ 3.5 baseline deviations high | the person is in sync |
+| A match ≥ 6 strong at any other lag | fail, with how late or early the picture is |
+| No clear match anywhere, video of 20 minutes or more | fail: sync could not be confirmed for someone on screen that long |
+| No clear match anywhere, shorter video | flag |
+| No person on screen | pass, saying so |
+
+The check skips non-camera footage and clips shorter than 120 seconds, where chance correlations are harder to distinguish from real sync. VideoRecheck applies the same conditions on hand-off, upload, and publish. Run it alone with `bun LIFEOS/TOOLS/lib/LipSync.ts <video>`.
+
+### `voice-fillers`: the bar fits who is talking
+
+The bar is measured from the audio, never declared (ISA 20261110-conversation-video-fixes ISC-1; the old `--speakers` flag is refused with one line on `VideoEval.ts`, `Run.ts eval` and `YouTubeUpload.ts`). With `min` the minutes the census heard, `voiceFillersVerdict` rules:
+
+1. **total ≤ max(2, 0.3 × min)** passes, and voices are not resolved.
+2. Otherwise each heard filler is attributed to a voice (`LIFEOS/TOOLS/lib/VoiceAttribution.ts` `measureVoices`): the candidate mixes are the render rows that recorded voice tracks (only `Compose.ts stack --audio mix` writes them: left = host, right = guest), newest first; the first whose every track is still at its path with its recorded sha256 and whose track sum aligns with the master wins. Each filler span of the master is found in that sum by waveform correlation, and the track clearly speaking there said it. It passes when **host ≤ max(2, 0.3 × min) AND total ≤ max(2, 1.0 × min)**.
+3. **Anything not proven the guest's counts to the host**: an overlap, a span no track clearly speaks, an unaligned span, a track with no role, a mix whose tracks carry one voice (a solo recording), and every filler when no recorded mix verifies.
+
+The detail line names the host count, the guest count, how many went to the host unproven (overlap, no clear voice, unaligned) and the host track's sha256 (first 12), so a swapped stack shows. Voices that cannot be measured (a decode error) leave the check unavailable, never passed.
+
+The check hashes the audio stream and candidate track metadata: mix hash and each track's role, hash, path, size, and modification time. The version includes VoiceAttribution.ts, FillerCut.ts, and MlxWhisper.ts so a receipt from before per-voice scoring cannot carry forward.
+
 Every judged rubric anchors levels 1, 3 and 5. A judged "no" is a flag until `LabelStore.earnedStatus({check_id: "<id>"})` reads earned; then it is an earned fail. The key is the check id, the one the label join writes, so a principal verdict joined to a receipt (`deriveJoinedLabels`) counts here. The receipt's `profile` lists every check that made its own call as a bare id (`profileRan`), so the join sees passes as well as failures. The memo stores the judge's raw answer (ok, detail, models, scores) and earning is applied on every read, so a question that earns blocks on a memo hit too. Each judged check's version covers the judge transports (VisionJudge.ts, JudgeCall.ts, VideoJudge.ts) and the panel's resolved model ids.
 
 On a bare video (no run dir) the visual judges sample their evidence evenly from the video itself, so they run on any render, not only a VideoEssay one.
@@ -91,7 +119,7 @@ Each check names the inputs it reads (the video stream's packet hash, the audio 
 
 Verify writes the video's and Script.json's sha256 into `Out/verify.json`. When they match, `format-4k`, `encode`, `voice-wer`, `detail` and `pii` take Verify's results instead of measuring again, so a VideoEssay pipeline render runs whisper and the PII upload once. `--fresh` turns this off with the memo.
 
-On the 2026-10-24 two-minute 4K cut (models-how-harnesses-what), measured 2026-10-25 after the review fixes: a cold code tier ran in 25–35 s, mostly whisper; a cold full set with judges in 55 s; a no-op re-run in 0.4 s; and the eval stage right after a Verify of the same bytes in 4.3 s.
+A repeat run can reuse results bound to the same bytes. A preceding Verify run can also supply reusable work.
 
 ## Exit codes
 

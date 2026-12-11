@@ -2,7 +2,7 @@
  * Optional overlay for the injection census (Atlas "injection" collector and
  * the /ic ingestion-coverage check).
  *
- * The shipped registry in LIFEOS/ATLAS/collectors/injection-surfaces.ts lists
+ * The shipped registry in LIFEOS/CENSUS/estate/collectors/injection-surfaces.ts lists
  * the structural places where other people's text can reach your assistant.
  * Add your own here: a feed you subscribe to, a shared inbox, a channel that
  * strangers can write into. Rows merge by id and can add or amend a shipped

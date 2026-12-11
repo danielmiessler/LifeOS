@@ -1,6 +1,6 @@
 # URL Verification Protocol
 
-Applies to every research intent in this skill: every URL is verified before it goes into results, because one broken link costs the whole report its credibility. This file is the one verifier; Standard, Extensive and Deep point here.
+Applies to every research intent in this skill: every URL is verified before it goes into results, because one broken link costs the whole report its credibility. This file is the one verifier; every intent points here.
 
 ## Why This Matters
 
@@ -31,7 +31,7 @@ bun skills/Research/Tools/VerifyUrls.ts --answer answer.md
    - **UNSUPPORTED** is not yet verified: read the page itself (raw fetch, or Interceptor for a page that renders with JavaScript) and keep the URL only if the page supports the claim.
    - **DEAD** (a non-2xx status, a login or "not found" page, or a redirect to the homepage) is removed. A not-found page is recognized by its title, its top headings, or the whole text of a near-empty page, never by article prose that merely discusses a 404 error.
 
-A URL that cannot be verified is left out. If the finding was `[HIGH]` on the strength of that URL, it drops to `[MED]` (`Intents/Verify.md` § Output format).
+A URL that cannot be verified is left out. If the finding was `[HIGH]` on the strength of that URL, it drops to `[MED]` (`Rules.md` § Confidence and corroboration).
 
 **Fallback:** if the parallel run fails (too many concurrent connections), split the pairs file and run the parts one after another.
 

@@ -1,10 +1,25 @@
 import {paletteEntries} from '../Observability/src/lib/palette/nav-manifest';
-const pageShortcuts:Record<string,string>={'/':'⌘1','/gauntlet':'⌘2','/velocity':'⌘3'};
+// ⌘1-⌘3 open the pages every install has: Home, Today and Life.
+const pageShortcuts:Record<string,string>={'/':'⌘1','/today':'⌘2','/life':'⌘3'};
 export const pages=paletteEntries.map(p=>({
   id:p.href,
   title:p.label==='TELOS'?p.label:p.label.charAt(0)+p.label.slice(1).toLowerCase(),
   shortcut:pageShortcuts[p.href],
+  module:p.module,
 }));
+// PULSE.toml [modules] switched off hide their tabs and palette pages here as they do in the web header
+// (use-enabled-modules.ts), with the same fail-open rule: no map, or a page with no module key, stays visible.
+export type ModuleMap=Record<string,boolean>;
+export function pageEnabled(page:{module?:string},modules:ModuleMap|null){return !modules||!page.module||modules[page.module]!==false;}
+export function enabledPages<T extends {module?:string}>(list:readonly T[],modules:ModuleMap|null){return list.filter(p=>pageEnabled(p,modules));}
+// The /api/config/modules body, or null for anything that is not {modules:{name:boolean}}.
+export function parseModules(body:unknown):ModuleMap|null{
+  const m=(body as {modules?:unknown}|null)?.modules;
+  if(!m||typeof m!=='object'||Array.isArray(m))return null;
+  const out:ModuleMap=Object.create(null);
+  for(const [k,v] of Object.entries(m)){if(typeof v!=='boolean')return null;out[k]=v;}
+  return out;
+}
 export const nativeCommands=[
   {id:'reload',label:'Reload current view',shortcut:'⌘R'},
   {id:'reconnect',label:'Reconnect to Pulse',shortcut:'⇧⌘R'},

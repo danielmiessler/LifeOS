@@ -1,8 +1,10 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { keepPreviousData } from "@tanstack/react-query";
 import { useApi } from "@/lib/api";
+import { sampleOf } from "@/lib/samples";
+import SampleMark from "@/components/SampleMark";
 import {
   Zap,
   Bot,
@@ -22,11 +24,14 @@ import type { LucideIcon } from "lucide-react";
 // MCP tools, web tools. Fed by /api/capabilities, which parses hook-written
 // JSONL (tool-activity, subagent-events). Zero tokens: pure log parsing.
 //
-// 2026-07-28 dynamic pass (principal directive): chips order themselves by recency —
+// Dynamic pass: chips order themselves by recency —
 // whatever fired last leads the strip — fresh use (<2 min) pulses, a
 // sparkline carries tool-call volume across the window, and capabilities
 // with zero use collapse into one quiet trailing group instead of a row of
 // dead zeros. The strip now READS as live ecosystem telemetry.
+//
+// On an install where no session has ever run, the answer is the shipped sample (Pulse ISA F67): the strip draws its
+// chips under the Sample mark, which leads the row.
 
 interface CapabilitiesData {
   generated_at: string;
@@ -91,7 +96,7 @@ function Sparkline({ buckets }: { buckets: number[] }) {
       <polyline
         points={points}
         fill="none"
-        stroke="#7dcfff"
+        stroke="var(--ash)"
         strokeWidth="1.5"
         strokeLinejoin="round"
         strokeLinecap="round"
@@ -101,7 +106,7 @@ function Sparkline({ buckets }: { buckets: number[] }) {
         cx={w}
         cy={h - 2 - (buckets[buckets.length - 1] / max) * (h - 4)}
         r="2"
-        fill="#7dcfff"
+        fill="var(--halo)"
       />
     </svg>
   );
@@ -115,26 +120,46 @@ interface ChipDef {
   count: number;
   lastUsed: number | null;
   tooltip?: string[];
+  /** The value as the tab line shows it (Pulse ISA F49): a bare count; the full value moves into the title. */
+  short?: string;
+  /** The full value, for the title, when `value` is not it. */
+  full?: string;
 }
 
-function Chip({ chip }: { chip: ChipDef }) {
+function Chip({ chip, inline = false, off = false }: { chip: ChipDef; inline?: boolean; off?: boolean }) {
   const fresh = chip.lastUsed != null && Date.now() - chip.lastUsed < FRESH_MS;
   const Icon = chip.icon;
+  if (inline) {
+    const title = [`${chip.label}: ${chip.full ?? chip.value}`, ...(chip.tooltip ?? [])].join("\n");
+    return (
+      // `off`: the chip does not fit the one line (it wrapped, or alone runs past the line's end); it is counted in "+N" and
+      // drawn invisible rather than cut part-way.
+      <div data-cap-chip={chip.key} title={title} aria-hidden={off || undefined} className="flex items-center gap-1.5 shrink-0 whitespace-nowrap h-6" style={off ? { visibility: "hidden" } : undefined}>
+        {fresh && <span className="w-[5px] h-[5px] rounded-full bg-hand shrink-0" />}
+        <Icon className={`w-3.5 h-3.5 shrink-0 ${fresh ? "text-halo" : "text-pewter"}`} strokeWidth={1.6} />
+        <span className="text-[12.5px] font-semibold text-ash">{chip.label}</span>
+        <span className="text-[12.5px] font-mono text-halo">{chip.short ?? chip.value}</span>
+        {chip.lastUsed != null && (
+          <span className={`text-[11.5px] font-mono ${fresh ? "text-hand" : "text-pewter"}`}>{agoShort(chip.lastUsed)}</span>
+        )}
+      </div>
+    );
+  }
   return (
     <div className="group relative flex items-center gap-1.5 shrink-0 whitespace-nowrap">
-      {fresh && <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse shrink-0" />}
-      <Icon className={`w-3.5 h-3.5 shrink-0 ${fresh ? "text-sky-300" : "text-sky-400"}`} />
-      <span className="text-[13px] text-ink-3 whitespace-nowrap">{chip.label}</span>
-      <span className="text-[13px] font-mono whitespace-nowrap text-ink-1 font-semibold">
+      {fresh && <span className="w-[5px] h-[5px] rounded-full bg-hand shrink-0" />}
+      <Icon className={`w-3.5 h-3.5 shrink-0 ${fresh ? "text-halo" : "text-pewter"}`} strokeWidth={1.6} />
+      <span className="text-[13px] font-semibold text-ash whitespace-nowrap">{chip.label}</span>
+      <span className="text-[13px] font-mono whitespace-nowrap text-halo">
         {chip.value}
       </span>
       {chip.lastUsed != null && (
-        <span className={`text-[11px] font-mono ${fresh ? "text-sky-300" : "text-ink-3"}`}>
+        <span className={`text-[12px] font-mono ${fresh ? "text-hand" : "text-pewter"}`}>
           {agoShort(chip.lastUsed)}
         </span>
       )}
       {chip.tooltip && chip.tooltip.length > 0 && (
-        <div className="absolute top-full left-0 mt-1.5 px-2.5 py-1.5 rounded-md glass-raised text-[13px] text-ink-2 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-30 min-w-[160px] max-w-[320px] whitespace-nowrap">
+        <div className="absolute top-full left-0 mt-1.5 px-2.5 py-1.5 rounded-md glass-raised text-[13px] text-ash opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-30 min-w-[160px] max-w-[320px] whitespace-nowrap">
           {chip.tooltip.map((line, i) => (
             <div key={i} className="leading-snug font-mono">
               {line}
@@ -146,8 +171,12 @@ function Chip({ chip }: { chip: ChipDef }) {
   );
 }
 
-export default function CapabilityStrip() {
+export default function CapabilityStrip({ inline = false }: { inline?: boolean } = {}) {
   const [windowMin, setWindowMin] = useState(60);
+  // Inline (the /agents tab line, Pulse ISA F49): one line of chips; any chip that does not fit is hidden whole
+  // and counted in a "+N" mark whose title names it, so nothing is cut through its text and nothing is lost.
+  const rowRef = useRef<HTMLDivElement>(null);
+  const [hidden, setHidden] = useState<string[]>([]);
 
   // Keeps the previous window's data on screen while a window switch loads, and a failed refetch keeps the last good data.
   const { data: fetched } = useApi<CapabilitiesData>(`/api/capabilities?window=${windowMin}`, {
@@ -155,6 +184,7 @@ export default function CapabilityStrip() {
     placeholderData: keepPreviousData,
   });
   const data = fetched ?? null;
+  const sample = sampleOf(data);
 
   const { active, quiet } = useMemo(() => {
     if (!data) return { active: [] as ChipDef[], quiet: [] as ChipDef[] };
@@ -176,6 +206,7 @@ export default function CapabilityStrip() {
                 .join(", ")}${data.skills.length > 2 ? "…" : ""})`
             : "0",
         count: t.skills,
+        short: `${t.skills}`,
         lastUsed: lu.skills ?? null,
         tooltip: data.skills.map((s) => `${s.name} ×${s.count}`),
       },
@@ -192,6 +223,7 @@ export default function CapabilityStrip() {
               }`
             : "0",
         count: t.agent_dispatches,
+        short: `${t.agent_dispatches}`,
         lastUsed: lu.agents ?? null,
         tooltip: [
           ...modelEntries.map(([m, c]) => `${m} ×${c}`),
@@ -207,6 +239,7 @@ export default function CapabilityStrip() {
             ? `${data.parallel.bursts} bursts, max ×${data.parallel.max_width}`
             : "0",
         count: data.parallel.bursts,
+        short: `×${data.parallel.max_width}`,
         // Bursts carry no per-event recency; they sort by count among peers.
         lastUsed: null,
         tooltip:
@@ -236,6 +269,7 @@ export default function CapabilityStrip() {
         label: "MCP",
         value: data.mcp.length > 0 ? data.mcp.map((m) => m.server).join(", ") : "0",
         count: data.mcp.reduce((s, m) => s + m.count, 0),
+        short: data.mcp.length > 1 ? `${data.mcp[0].server} +${data.mcp.length - 1}` : undefined,
         lastUsed: lu.mcp ?? null,
         tooltip: data.mcp.map((m) => `${m.server} ×${m.count}`),
       },
@@ -253,6 +287,7 @@ export default function CapabilityStrip() {
         label: "Tool calls",
         value: `${t.tool_calls} · ${t.sessions} sess`,
         count: t.tool_calls,
+        short: `${t.tool_calls.toLocaleString("en-US")}`,
         lastUsed: lu.tool_call ?? null,
         tooltip: data.tools.map((x) => `${x.name} ×${x.count}`),
       },
@@ -267,13 +302,75 @@ export default function CapabilityStrip() {
     return { active, quiet };
   }, [data]);
 
+  const chipKeys = active.map((x) => x.key).join(",");
+  useLayoutEffect(() => {
+    if (!inline) return;
+    const row = rowRef.current;
+    if (!row) return;
+    const measure = () => {
+      const kids = Array.from(row.querySelectorAll<HTMLElement>("[data-cap-chip]"));
+      const box = row.getBoundingClientRect();
+      const off = kids.filter((k) => { const b = k.getBoundingClientRect(); return b.top - box.top > 4 || b.right > box.right + 1; }).map((k) => k.dataset.capChip ?? "");
+      setHidden((prev) => (prev.join(",") === off.join(",") ? prev : off));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(row);
+    return () => ro.disconnect();
+  }, [inline, chipKeys]);
+
   if (!data) return null;
 
+  if (inline) {
+    const off = active.filter((x) => hidden.includes(x.key));
+    const moreTitle = [
+      ...off.map((x) => `${x.label}: ${x.full ?? x.value}`),
+      ...(quiet.length > 0 ? [`quiet: ${quiet.map((x) => x.label).join(" · ")}`] : []),
+    ].join("\n");
+    return (
+      <div data-cap-inline className="flex flex-wrap items-center gap-x-4 gap-y-1 min-w-0 flex-1 basis-[320px] pb-1.5 pt-1">
+        {/* On a phone the mark takes its own line, so it never narrows the one line the chips share (Pulse ISA F73). */}
+        {sample && <span className="inline-flex max-sm:basis-full"><SampleMark sample={sample} compact /></span>}
+        {data.series?.buckets?.length > 1 && (
+          <span title={`Capabilities: tool calls across the last ${WINDOWS.find((w) => w.minutes === windowMin)?.label}`} className="hidden sm:inline-flex shrink-0">
+            <Sparkline buckets={data.series.buckets} />
+          </span>
+        )}
+        <div ref={rowRef} className="flex flex-wrap items-center gap-x-4 h-6 overflow-hidden min-w-0 flex-1 basis-0">
+          {active.map((chip) => (
+            <Chip key={chip.key} chip={chip} inline off={hidden.includes(chip.key)} />
+          ))}
+        </div>
+        {moreTitle && (
+          <span data-cap-more title={moreTitle} className="shrink-0 text-[12px] font-mono text-pewter whitespace-nowrap cursor-help">
+            {off.length > 0 ? `+${off.length}` : "quiet"}
+          </span>
+        )}
+        <div className="flex items-center gap-2.5 shrink-0">
+          {WINDOWS.map((w) => (
+            <button
+              key={w.minutes}
+              onClick={() => setWindowMin(w.minutes)}
+              className={`border-b-2 text-[12.5px] font-mono transition-colors ${
+                windowMin === w.minutes
+                  ? "text-hand font-bold border-[color:var(--hand)]"
+                  : "text-ash border-transparent hover:text-halo"
+              }`}
+            >
+              {w.label}
+            </button>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="flex items-center flex-wrap gap-x-5 gap-y-1 px-4 py-1.5 bg-surface-1 border-b border-white/[0.04] shrink-0">
-      <span className="text-[13px] font-semibold text-ink-2 tracking-wide shrink-0 uppercase">
+    <div className="flex items-center flex-wrap gap-x-5 gap-y-1 px-4 py-1.5 border-b border-line-1 shrink-0 min-w-0">
+      <span className="text-[15.5px] font-bold text-halo shrink-0">
         Capabilities
       </span>
+      {sample && <SampleMark sample={sample} compact />}
 
       {data.series?.buckets?.length > 1 && <Sparkline buckets={data.series.buckets} />}
 
@@ -283,7 +380,7 @@ export default function CapabilityStrip() {
 
       {quiet.length > 0 && (
         <span
-          className="text-[12px] text-ink-3 opacity-60 shrink-0 whitespace-nowrap"
+          className="text-[12.5px] font-semibold text-pewter shrink-0 whitespace-nowrap"
           title="No use inside the selected window"
         >
           quiet: {quiet.map((c) => c.label).join(" · ")}
@@ -291,15 +388,15 @@ export default function CapabilityStrip() {
       )}
 
       {/* Window toggle */}
-      <div className="flex items-center gap-1 ml-auto shrink-0">
+      <div className="flex items-end gap-3 ml-auto shrink-0">
         {WINDOWS.map((w) => (
           <button
             key={w.minutes}
             onClick={() => setWindowMin(w.minutes)}
-            className={`px-1.5 py-0.5 rounded text-[13px] font-mono transition-colors ${
+            className={`pb-0.5 border-b-2 text-[13px] font-mono transition-colors ${
               windowMin === w.minutes
-                ? "bg-sky-500/15 text-sky-300"
-                : "text-ink-3 hover:text-ink-2"
+                ? "text-hand font-bold border-[color:var(--hand)]"
+                : "text-ash border-transparent hover:text-halo"
             }`}
           >
             {w.label}

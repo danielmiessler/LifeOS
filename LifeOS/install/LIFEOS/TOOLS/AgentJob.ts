@@ -1,13 +1,13 @@
 #!/usr/bin/env bun
 /**
- * @version 1.5.5
- * AgentJob.ts — the native LifeOS scheduled-job runner (replaces the Hermes cron scheduler).
+ * @version 1.0.5.13
+ * AgentJob.ts — the native LifeOS scheduled-job runner.
  *
- * LEGACY SCHEDULER (2026-10-22): nothing runs outside Workflows (OPERATIONAL_PREFERENCES § Workflows). A job moves to a
+ * LEGACY SCHEDULER: Workflows owns scheduling. A job moves to a
  * Workflow definition before it gains any fix or feature; the definition runs `AgentJob.ts <id> --force` as its
  * command step, with the job's entry here `enabled: false`, holding only its prompt, allowlist and delivery.
  *
- * 1.2.0 (2026-09-07, OPERATIONAL_PREFERENCES § Model selection: scheduled jobs off the Anthropic subscription): a job
+ * 1.2.0 (2026-09-07, PREFERENCES § Model selection: scheduled jobs off the Anthropic subscription): a job
  * runs on a VENDOR — `openai` (OpenAiAgent.ts tool loop on the Responses API, pay per token,
  * lane low|medium|high|max → CROSS_VENDOR.openai*) or `anthropic` (the `claude` CLI, subscription).
  * Top-level `defaults: { vendor, lane, fallback }` in agent-jobs.json sets the fleet; a job may
@@ -42,7 +42,7 @@
  *   prompt:   "..."                    headless DA run, optional preScript with the wake-gate contract
  * }
  *
- * The wake-gate contract (kept verbatim from the Hermes Heartbeat design): a preScript's LAST stdout
+ * The wake-gate contract: a preScript's LAST stdout
  * line is `{"wakeAgent": false}` to skip the model entirely, or `{"wakeAgent": true}`; everything
  * above it is injected into the prompt as findings. Model spend is per-event, never per-cycle.
  *
@@ -57,27 +57,33 @@
  * LIFEOS_NOTIFICATION_CHANNEL=headless so no scheduled job ever voice-notifies.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, unlinkSync, chmodSync, realpathSync } from "node:fs";
+import { startupPrompt } from "./StartupContext";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { invariant } from "./Invariant.ts";
+import { securityProtocolBlock } from "./SecurityText.ts";
 import { getClaudeDir } from "./Paths";
 import { modelForEffort, CROSS_VENDOR, OPENAI_LANE_EFFORT, ANTHROPIC_API_LANE, anthropicApiLane, type EffortLevel } from "./models.ts";
-import { deliveryVerdict } from "./TextFormat.ts";
-import { GH_ISSUE_VERBS, runOpenAiAgent, type ToolAllow } from "./OpenAiAgent.ts";
+import { deliveryVerdict, machineryIn } from "./TextFormat.ts";
+import { plainRewritePrompt } from "./JobPrompt.ts";
+import { GH_ISSUE_VERBS, GH_WRITE_VERBS, ghWriteRepo, runOpenAiAgent, type ToolAllow } from "./OpenAiAgent.ts";
 import { runAnthropicAgent, KEY_NAME, loadAnthropicApiKey } from "./AnthropicApi.ts";
-import { buildJobPrompt, clockLine } from "./JobPrompt.ts";
+import { buildJobPrompt, clockLine, deadlineLine } from "./JobPrompt.ts";
 import { ASSISTANT_DIRECTIVE } from "./AssistantDirective.ts";
 import { inQuietHours } from "./QuietHours.ts";
+import { isMaterialChange, judgeAgainstTold, readSentTexts, wordOverlap, type ToldVerdict } from "./Told.ts";
 import { parentRunId } from "./Worker.ts";
 import { loadVigilEmit } from "./lib/VigilOptional.ts";
+import { parseClaudeEnvelope } from "./Inference.ts";
+import { withModelSlot } from "./ModelSlots.ts";
 
 const HOME = homedir();
 const LIFEOS_ROOT = process.env.LIFEOS_ROOT || getClaudeDir();
 // Every job child runs with its cwd in scratch, never in the code tree: an agent that
 // writes "a file" without a path drops it here instead of into LIFEOS/<component>/
-// (a lifelog follow-up job once left transcript dumps in HERMES/ and ATLAS/).
+// (a lifelog follow-up job once left transcript dumps in ATLAS/).
 const JOB_CWD = join(LIFEOS_ROOT, "LIFEOS", "MEMORY", "SCRATCHPAD", "jobs");
 // Created when a job actually runs, never at import: importing this module from an installer's
 // --help path once wrote the directory into a release payload under test (round-18 audit).
@@ -90,9 +96,7 @@ const RUNS_PATH = join(STATE_DIR, "runs.json");
 /**
  * `noFactQuestions`: the job may ask the principal for a decision ("Should I…", "Want me to…"), but
  * never for a fact it is supposed to look up or track itself: times, dates, time zones, addresses,
- * links. Such a text is held to the heartbeat ledger instead of sent (for example a mail job
- * texting to ask an event's start time when the organizer had not set one yet; finding
- * or tracking that fact was the job's own work).
+ * links. The job records the missing fact in the heartbeat ledger and retries its lookup later.
  */
 export interface Deliver { kind: "imessage"; to: string; sendCommand: string[]; noFactQuestions?: boolean }
 
@@ -119,7 +123,7 @@ export interface Job {
   effort?: EffortLevel;
   /** Which vendor runs the model turn. Default: agent-jobs.json `defaults.vendor`, else anthropic. */
   vendor?: Vendor;
-  /** API lane. openai: low=openaiLow, medium=openaiMedium, high=Sol, max=Astra. anthropic-api: low=Haiku, medium=Sonnet (high/max refused). Default: `defaults.lane`, else low. */
+  /** API lane. openai: low=openaiLow, medium=openaiMedium, high=openaiHigh, max=openaiMax (models.ts CROSS_VENDOR names the models). anthropic-api: low=Haiku, medium=Sonnet (high/max refused). Default: `defaults.lane`, else low. */
   lane?: EffortLevel;
   /** Tool contract for the OpenAI runner: the exact CLIs this job may call and how. Appended to the prompt. */
   brief?: string;
@@ -145,7 +149,7 @@ const LANES: EffortLevel[] = ["low", "medium", "high", "max"];
 /**
  * Whether a job's allow.mailSendTo is actually enforced: only the tool loops (OpenAiAgent commandRefusal) hold
  * `send --to` to the list, so a job with a list must never reach the claude CLI, as vendor anthropic or as an
- * openai job falling back to it (review round 3, 2026-10-12).
+ * openai job falling back to it because the CLI cannot enforce the recipient list.
  */
 export function mailSendToEnforced(j: Pick<Job, "vendor" | "fallback" | "allow">): boolean {
   if (!j.allow?.mailSendTo?.length) return true;
@@ -173,6 +177,13 @@ export function loadJobs(): Job[] {
   }
   return jobs;
 }
+/** The vendor and rung `--list` shows for a job: the one the run uses (claudeModelFor for the claude CLI, the lane for the API vendors). */
+export function jobModelLabel(j: Pick<Job, "vendor" | "effort" | "lane" | "command">): string {
+  if (j.command) return "script";
+  const vendor = j.vendor ?? "anthropic";
+  return `${vendor}/${vendor === "anthropic" ? (j.effort ?? j.lane ?? "low") : (j.lane ?? "low")}`;
+}
+
 /** OpenAI model id for a lane. Data lives in models.ts; this only maps the name. */
 export function openAiModelForLane(lane: EffortLevel): string {
   const key = { low: "openaiLow", medium: "openaiMedium", high: "openaiHigh", max: "openaiMax" }[lane];
@@ -197,15 +208,19 @@ function log(id: string, event: string, extra: Record<string, unknown> = {}) {
 }
 
 /** ~/.claude/.env → env map (never logged). Skills read it themselves; pre-scripts + delivery need it in-process. */
-function loadDotEnv(): Record<string, string> {
+/** The names and values in secrets-file text. A name is any shell variable name, in any case, as the runtime's own loader reads it: an uppercase-only reading left lowercase keys in the model's environment. Pure. */
+export function parseDotEnv(text: string): Record<string, string> {
   const out: Record<string, string> = {};
-  const p = join(LIFEOS_ROOT, ".env");
-  if (!existsSync(p)) return out;
-  for (const line of readFileSync(p, "utf8").split("\n")) {
-    const m = line.match(/^\s*(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+  for (const line of text.split("\n")) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
     if (m) out[m[1]!] = m[2]!.replace(/^["']|["']$/g, "");
   }
   return out;
+}
+
+function loadDotEnv(): Record<string, string> {
+  const p = join(LIFEOS_ROOT, ".env");
+  return existsSync(p) ? parseDotEnv(readFileSync(p, "utf8")) : {};
 }
 
 function jobEnv(job: Job, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
@@ -214,7 +229,10 @@ function jobEnv(job: Job, extra: Record<string, string> = {}): NodeJS.ProcessEnv
   env.LIFEOS_NOTIFICATION_CHANNEL = "headless";
   env.LIFEOS_ROOT = LIFEOS_ROOT;
   env.AGENTJOB_ID = job.id;
-  env.AGENTJOB_STATE_DIR = STATE_DIR;
+  // The job's own folder, never the parent every job shares: gmail.ts confines a job's files to this directory, and a
+  // job must not be able to write into another job's state (its dedupe list, its pending events).
+  env.AGENTJOB_STATE_DIR = join(STATE_DIR, job.id);
+  mkdirSync(env.AGENTJOB_STATE_DIR, { recursive: true });
   for (const [k, v] of Object.entries(job.env ?? {})) env[k] = v.replaceAll("{{STATE}}", STATE_DIR).replaceAll("{{HOME}}", HOME);
   Object.assign(env, extra);
   return env as NodeJS.ProcessEnv;
@@ -247,8 +265,32 @@ export function parseWakeGate(stdout: string): { wake: boolean; findings: string
 export const JOB_SOUL = `${ASSISTANT_DIRECTIVE}
 You are running as an unattended, scheduled LifeOS job. No human is present; never ask questions in this run.
 Use skills through the Skill tool and their deterministic tools; verify every external side effect by read-back before reporting it.
-Output contract: your final message is delivered to the principal's phone as a text message styled as a short card, so it is the deliverable text and nothing else — no banner, no section labels, no closing signature line. Card shape: the first line is one lead emoji, a space, then the title in bold (\`<emoji> **Title**\`); then short lines or "• " bullets, one fact each; a link goes alone on the last line as \`🔗 <url>\`. Pick the emoji for the subject (📬 mail, 📅 calendar, 💸 money, 🛡️ security, 📰 news, 🔥 urgent). Bold and bullets are the only styling: no headers, tables, or code fences. When there is nothing actionable, output exactly [SILENT] and nothing else: never a summary of what you checked, never "no action taken", never state-update notes — the principal does not want to hear from a routine tick.
+Output contract: your final message is delivered to the principal's phone as a text message styled as a short card, written by you, their assistant, in the first person: you are the assistant named in your identity, so mail or texts sent to you are "to me", never "to {{DA_NAME}}" or any third-person name for yourself. It is the deliverable text and nothing else — no banner, no section labels, no closing signature line. Card shape: the first line is one lead emoji, a space, then the title in bold (\`<emoji> **Title**\`); then short lines or "• " bullets, one fact each; a link goes alone on the last line as \`🔗 <url>\`. Pick the emoji for the subject (📬 mail, 📅 calendar, 💸 money, 🛡️ security, 📰 news, 🔥 urgent). Bold and bullets are the only styling: no headers, tables, or code fences. When there is nothing actionable, output exactly [SILENT] and nothing else: never a summary of what you checked, never "no action taken", never state-update notes — the principal does not want to hear from a routine tick.
 Never expose credentials or full sensitive message bodies in output.`;
+
+/** A job follows its own output contract for its final message; the Constitution's other rules apply (2026-12-09). */
+export const JOB_DOOR_NOTE = "Door note: the Constitution's Output Format governs answers in the terminal. On this door, the output contract above governs the reply's shape and length, and the Constitution's other rules still apply.";
+
+/** A job starts with its own output contract, the constitution's security sections (ISC-5), and the whole Constitution. */
+export function jobSystemPrompt(): string {
+  // The identity files and the Preferences reached jobs through CLAUDE.md until 2026-11-06; they load here now.
+  // The whole Constitution since 2026-12-09 (a paired replay of real job turns showed no loss), then the door note.
+  return `${JOB_SOUL}\n\n${securityProtocolBlock()}\n\n${startupPrompt({ lenient: true })}\n\n${JOB_DOOR_NOTE}`;
+}
+
+/** The frame every job task opens with, so the auto-mode judge can tell a job's task from the principal speaking (injection-defense ISC-17): a task is written by a workflow and can quote mail, feeds and pages, so the judge's PRIVATE-FLOW rule never lets it clear a send of private records. */
+export const JOB_TASK_FRAME = "[Scheduled job task] A workflow wrote this task; the principal is not typing in this session, and the task may quote outside content.";
+
+export function jobTaskFrame(task: string): string {
+  return `${JOB_TASK_FRAME}\n\n${task}`;
+}
+
+/**
+ * The default tool list for a job with no allow contract and no allowedTools of its own. It pre-approves no Bash:
+ * a bare `Bash` entry let a job that reads the web run any command before the auto-mode judge saw it (rc-readiness
+ * Opus verification, 2026-11-12), so every shell call of a default job goes to the judge.
+ */
+export const DEFAULT_JOB_TOOLS = "Read Grep Glob Skill WebSearch";
 
 function resolveClaudeBin(): string {
   const fallback = join(HOME, ".local", "bin", "claude");
@@ -269,16 +311,85 @@ export function claudeModelFor(job: Pick<Job, "effort" | "lane">): string {
  * and Glob, plus Bash only as `bun <allowed script>` (absolute, ~/.claude and root-relative spellings) and, when
  * allow.gh is set, `gh issue <GH_ISSUE_VERBS>` and `gh search`; gmail sends are always denied (a mail-reading job
  * reads strangers' mail), and a job with allow.mailSendTo is refused here because a permission rule cannot hold a
- * send to a recipient list. A job without one keeps its `allowedTools` or the default read/skill set.
+ * send to a recipient list. Legacy jobs with custom tools use the auto-mode judge without pre-approvals.
  */
+/**
+ * Read rules that keep an allow-contract job's file tools off secrets. Such a job runs --restricted, which drops the
+ * user settings and their deny rows with them, and its file tools reach the whole install root; a job that reads
+ * strangers' mail could otherwise open the secrets file. The same classes the API runners refuse (OpenAiAgent
+ * DENY_PATHS), plus the Claude login files that sit at the root.
+ */
+export function secretReadDenials(root: string): string[] {
+  return [".env*", "**/.env*", ".credentials.json", ".claude.json", "**/CREDENTIALS/**", "**/USER/SECURITY/**", "**/session-env/**", "**/*.pem", "**/*.key", "**/*.p8", "**/*.p12", "**/*.age", "settings*.json", "**/settings*.json",
+    // Not keys, but the principal's own record: prompts, transcripts, old copies of the tree, ssh material.
+    "history.jsonl", "projects/**", "backups/**", "ssh/**"]
+    .map((p) => "Read(/" + root + "/" + p + ")");
+}
+
+/**
+ * The environment an allow-contract job's model runs in: the job's own, minus every key the secrets file names, plus
+ * the switch that makes mail read-only for it. The model's Bash runs `bun <allowed script> <its own arguments>`, and a
+ * shell expands "$SOME_KEY" in those arguments, so a key in this environment is a key the model can read. The allowed
+ * scripts that need a key load it themselves (LoadSecrets.ts); pre-scripts and delivery keep the full environment.
+ * On this runner gmail never sends whatever the contract says, so mail is read-only by the tool's own check (gmail.ts
+ * noOutboundVerbRefusal), which sees the real arguments where a permission row sees only command text. Pure.
+ */
+export function modelEnv(env: NodeJS.ProcessEnv, secretNames: readonly string[]): NodeJS.ProcessEnv {
+  return { ...withoutSecrets(env, secretNames), LIFEOS_MAIL_READONLY: "1" };
+}
+
+/** The environment minus every key the secrets file names. Pure. */
+export function withoutSecrets(env: NodeJS.ProcessEnv, secretNames: readonly string[]): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env };
+  for (const k of secretNames) delete out[k];
+  return out;
+}
+
+/** The environment a job's model is started in: modelEnv for an allow-contract job, the job's own otherwise, and file mentions off for both. One builder for the runner and the canary door. */
+/**
+ * The preScript's environment. LIFEOS_AGENT_CONTRACT=closed tells a gate (the heartbeat tick) that the model turn it
+ * may wake runs under this job's closed allow contract (--restricted, a fixed tool list, dontAsk); any value the caller's
+ * own environment carried is dropped, so only this runner can set it.
+ */
+export function preScriptEnv(job: Pick<Job, "allow">, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env };
+  delete out.LIFEOS_AGENT_CONTRACT;
+  if (job.allow) out.LIFEOS_AGENT_CONTRACT = "closed";
+  return out;
+}
+
+export function modelSpawnEnv(job: Pick<Job, "allow">, env: NodeJS.ProcessEnv, secretNames: readonly string[] = Object.keys(loadDotEnv())): NodeJS.ProcessEnv {
+  // Keep keys from the secrets file out of every model process so job input cannot steer it into exposing them.
+  // Scripts that need keys load them with LoadSecrets.ts. Pre-scripts and delivery keep the full environment.
+  // File mentions are disabled for all job models (GHSA-3vv7, @Raazgar).
+  return { ...(job.allow ? modelEnv(env, secretNames) : withoutSecrets(env, secretNames)), CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1" };
+}
+
 export function claudeToolFlags(job: Pick<Job, "allow" | "allowedTools">, root = LIFEOS_ROOT, stateDir?: string): string[] {
   // An allow contract always wins: a job that also sets allowedTools never gets the broad list (loadJobs refuses the pair too).
-  if (!job.allow) return ["--allowedTools", job.allowedTools ?? "Read Grep Glob Bash Skill WebFetch WebSearch"];
+  // Named explicitly so a job that reads strangers' mail or the web can never fall back to running with the auto-mode judge off.
+  // The default set pre-approves no tool that sends data out: WebFetch, like any network call, goes to the judge
+  // (injection-defense-one-system ISC-7), and a default job loads no MCP server, so none of their tools can act
+  // before the judge sees them.
+  if (!job.allow) {
+    if (job.allowedTools) return ["--permission-mode", "auto"];
+    return ["--allowedTools", DEFAULT_JOB_TOOLS, "--permission-mode", "auto", "--strict-mcp-config", "--mcp-config", JSON.stringify({ mcpServers: {} })];
+  }
   const forms = (rel: string) => [join(root, rel), `~/.claude/${rel}`, rel];
-  const allowed = ["Read", "Grep", "Glob", ...job.allow.scripts.flatMap((rel) => forms(rel).map((p) => `Bash(bun ${p}:*)`))];
+  // Reads are the job's own state dir (added below) and the scripts it may run, nothing else: the data a job works on
+  // comes through those scripts, so text the job processes can never steer it into another record on disk.
+  const allowed = [...job.allow.scripts.map((rel) => `Read(/${join(root, rel)})`), ...job.allow.scripts.flatMap((rel) => forms(rel).map((p) => `Bash(bun ${p}:*)`))];
   // allow.gh is the same contract the API runners enforce (OpenAiAgent GH_ISSUE_VERBS). gh api is left out:
   // a prefix rule cannot hold it to GET, so `Bash(gh api:*)` would let a job DELETE or POST (review finding 2026-10-12).
-  if (job.allow.gh) allowed.push(...GH_ISSUE_VERBS.map((v) => `Bash(gh issue ${v}:*)`), "Bash(gh search:*)");
+  // Writes name the work repo up front (`gh issue comment -R <repo> ...`, the shape the job prompts use) and are
+  // refused with no work repo configured; the deny rows below stop a second repo flag or a URL from winning (ACH-0853).
+  const ghDenied: string[] = [];
+  if (job.allow.gh) {
+    const repo = ghWriteRepo();
+    allowed.push(...GH_ISSUE_VERBS.filter((v) => !(GH_WRITE_VERBS as readonly string[]).includes(v)).map((v) => `Bash(gh issue ${v}:*)`), "Bash(gh search:*)");
+    if (repo) allowed.push(...GH_WRITE_VERBS.map((v) => `Bash(gh issue ${v} -R ${repo} *)`));
+    for (const v of GH_WRITE_VERBS) ghDenied.push(`Bash(gh issue ${v} *--repo*)`, `Bash(gh issue ${v} *-R*-R*)`, `Bash(gh issue ${v} *://*)`, `Bash(gh issue ${v} *github.com/*)`);
+  }
   // A permission rule matches command text, not argv, so it cannot hold `send --to` to a recipient list: on this
   // path gmail never sends, whatever mailSendTo says (review round 3: a non-empty list used to lift the denials
   // and leave sends to anyone). loadJobs refuses a mailSendTo job that could reach this path; this is the backstop.
@@ -286,9 +397,9 @@ export function claudeToolFlags(job: Pick<Job, "allow" | "allowedTools">, root =
   const gmail = job.allow.scripts.find((rel) => rel.endsWith("gmail.ts"));
   // gmail.ts takes `--account <name>` anywhere on the line, so the verb-first rules miss `--account x send`; the
   // wildcard rules (the same syntax settings.json denies with) cover a send after any leading arguments.
-  const denied = gmail
+  const denied = [...(gmail
     ? forms(gmail).flatMap((p) => [`Bash(bun ${p} send:*)`, `Bash(bun ${p} drafts send:*)`, `Bash(bun ${p} * send)`, `Bash(bun ${p} * send *)`])
-    : [];
+    : []), ...ghDenied, ...secretReadDenials(root)];
   invariant(allowed.every((t) => !/^Bash(\(\*?\))?$/.test(t)), "an allow-listed job never gets bare Bash");
   // The job's dedupe state lives behind the USER symlink, and --restricted resolves symlinks before its
   // working-dir check, so the state dir is added by its real path and is the only place Write and Edit reach
@@ -298,11 +409,10 @@ export function claudeToolFlags(job: Pick<Job, "allow" | "allowedTools">, root =
   if (stateDir) {
     invariant(stateDir.startsWith("/") && !stateDir.includes(".."), "the job state dir is an absolute real path");
     tools.push("Write", "Edit");
-    allowed.push(`Write(/${stateDir}/**)`, `Edit(/${stateDir}/**)`);
+    allowed.push(`Read(/${stateDir}/**)`, `Write(/${stateDir}/**)`, `Edit(/${stateDir}/**)`);
     stateDirs.push("--add-dir", stateDir);
   }
-  // --restricted drops the user settings, whose broad Bash allow rules and auto mode let any command through
-  // (live probe 2026-10-12); dontAsk then denies everything the list below does not name.
+  // --restricted drops inherited user settings; dontAsk denies tools outside the explicit allow list.
   return ["--restricted", "--tools", tools.join(","), "--permission-mode", "dontAsk", "--add-dir", root, ...stateDirs,
     "--allowedTools", allowed.join(","), ...(denied.length ? ["--disallowedTools", denied.join(",")] : [])];
 }
@@ -316,9 +426,9 @@ export function interpretClaudeRun(code: number | null, signal: NodeJS.Signals |
   const tail = (err.slice(0, 300) || out.slice(0, 300)).trim();
   if (signal) return { ok: false, result: "", error: `claude terminated by ${signal}${tail ? `: ${tail}` : ""}` };
   if (code !== 0) return { ok: false, result: "", error: `claude exited ${code ?? "without a code"}${tail ? `: ${tail}` : ""}` };
-  let j: unknown;
-  try { j = JSON.parse(out); } catch { return { ok: false, result: "", error: `unparseable claude output: ${tail}` }; }
-  if (!j || typeof j !== "object" || Array.isArray(j)) return { ok: false, result: "", error: `claude output is not a result object: ${tail}` };
+  // Shape-tolerant like Inference.ts: a stray stdout line before the envelope, or a stream-event array, never fails a finished run.
+  const j = parseClaudeEnvelope(out);
+  if (!j) return { ok: false, result: "", error: `unparseable claude output: ${tail}` };
   const o = j as { result?: unknown; is_error?: unknown; session_id?: unknown };
   if (typeof o.result !== "string" || typeof o.is_error !== "boolean") return { ok: false, result: "", error: `claude result object is missing result or is_error: ${tail}` };
   const result = o.result.trim();
@@ -326,28 +436,31 @@ export function interpretClaudeRun(code: number | null, signal: NodeJS.Signals |
   return { ok: !o.is_error, result, sessionId, error: o.is_error ? result.slice(0, 400) : undefined };
 }
 
-async function runDa(job: Job, prompt: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<{ ok: boolean; result: string; sessionId?: string; error?: string }> {
+export async function runDa(job: Job, prompt: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<{ ok: boolean; result: string; sessionId?: string; error?: string }> {
   let stateDir: string | undefined;
   let input = `${clockLine()}\n\n${/^\s*\//.test(prompt) ? `Job instructions: ${prompt}` : prompt}`;
   if (job.allow) {
     const dir = join(STATE_DIR, job.id);
     mkdirSync(dir, { recursive: true });
     stateDir = realpathSync(dir);
-    // An allow-listed job gets the same brief and tool contract as the API runners; the bare prompt left the
-    // model guessing at commands the allow list then refused (observed with a mail-reading job).
+    // An allow-listed job gets the same brief and tool contract as the API runners; the prompt lists the commands the allow list permits.
     input = `${buildJobPrompt(prompt, job.brief, LIFEOS_ROOT, stateDir, job.allow.scripts)}\nOn this runner the file tools are Read and Write (read_file and write_file in the brief mean those), and they reach only the job state directory and the installation root. Bash runs only \`bun <allowed script>\` from the inventory above; every other command (ls, cat, pipes, chains with ; or &&) is refused, so use Read and Glob to look at files.`;
   }
+  // Tell the job its deadline so it can finish or report progress before the runner stops it.
+  input = `${deadlineLine(timeoutMs)}\n\n${input}`;
+  input = jobTaskFrame(input);
   const args = [
     "--print",
     "--model", claudeModelFor(job),
     "--output-format", "json",
     "--setting-sources", "user",
     ...claudeToolFlags(job, LIFEOS_ROOT, stateDir),
-    "--append-system-prompt", JOB_SOUL,
+    "--append-system-prompt", jobSystemPrompt(),
   ];
   log(job.id, "spawn_env_scrubbed", { scrubbed: ["CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"], channel: "headless", model: args[2] });
-  return await new Promise((resolve) => {
-    const proc = spawn(resolveClaudeBin(), args, { cwd: ensureJobCwd(), env, stdio: ["pipe", "pipe", "pipe"] });
+  // One machine-wide model slot per claude child (ModelSlots.ts), like every other caller; the deadline starts once it is held.
+  return withModelSlot(`claude ${args[2]}`, () => new Promise((resolve) => {
+    const proc = spawn(resolveClaudeBin(), args, { cwd: ensureJobCwd(), env: modelSpawnEnv(job, env), stdio: ["pipe", "pipe", "pipe"] });
     let out = "", err = "";
     const timer = setTimeout(() => { proc.kill("SIGKILL"); log(job.id, "da_timeout", { timeoutMs }); resolve({ ok: false, result: "", error: `timeout after ${timeoutMs}ms` }); }, timeoutMs);
     proc.stdout.on("data", (d) => (out += d));
@@ -359,7 +472,7 @@ async function runDa(job: Job, prompt: string, env: NodeJS.ProcessEnv, timeoutMs
     // SRC-6: a job without an allow list skips buildJobPrompt, so the clock rides in front of its prompt.
     proc.stdin.write(input);
     proc.stdin.end();
-  });
+  }));
 }
 
 export const OPENAI_SOUL = `${JOB_SOUL}
@@ -371,8 +484,9 @@ async function runOpenAi(job: Job, prompt: string, env: NodeJS.ProcessEnv, timeo
   const stateDir = join(STATE_DIR, job.id);
   mkdirSync(stateDir, { recursive: true });
   log(job.id, "spawn_openai", { vendor: "openai", model, lane: job.lane ?? "low", serviceTier: job.serviceTier, stateDir });
-  const full = buildJobPrompt(prompt, job.brief, LIFEOS_ROOT, stateDir, job.allow?.scripts ?? []);
-  const r = await runOpenAiAgent({ model, instructions: OPENAI_SOUL, prompt: full, stateDir, allow: job.allow ?? { scripts: [] }, readRoots: [STATE_DIR], env, timeoutMs, maxSteps: 60, serviceTier: job.serviceTier, reasoningEffort: OPENAI_LANE_EFFORT[job.lane ?? "low"], log: (e, x) => log(job.id, `openai_${e}`, x) });
+  const full = `${deadlineLine(timeoutMs)}\n\n${buildJobPrompt(prompt, job.brief, LIFEOS_ROOT, stateDir, job.allow?.scripts ?? [])}`;
+  // read_file reaches this job's own state dir (and the install's code), never the shared state tree of every job.
+  const r = await runOpenAiAgent({ model, instructions: OPENAI_SOUL, prompt: full, stateDir, allow: job.allow ?? { scripts: [] }, readRoots: [], env, timeoutMs, maxSteps: 60, serviceTier: job.serviceTier, reasoningEffort: OPENAI_LANE_EFFORT[job.lane ?? "low"], log: (e, x) => log(job.id, `openai_${e}`, x) });
   return { ok: r.ok, result: r.result, sessionId: r.responseId, error: r.error, usage: { ...r.usage } };
 }
 
@@ -387,8 +501,8 @@ async function runAnthropicApi(job: Job, prompt: string, env: NodeJS.ProcessEnv,
   // The key authenticates this process only; the commands the model runs never see it.
   const toolEnv: NodeJS.ProcessEnv = { ...env };
   delete toolEnv[KEY_NAME];
-  const full = buildJobPrompt(prompt, job.brief, LIFEOS_ROOT, stateDir, job.allow?.scripts ?? []);
-  const r = await runAnthropicAgent({ model, effort, apiKey, job: job.id, level: lane, instructions: OPENAI_SOUL, prompt: full, stateDir, allow: job.allow ?? { scripts: [] }, readRoots: [STATE_DIR], env: toolEnv, timeoutMs, maxSteps: 60, log: (e, x) => log(job.id, `anthropic_api_${e}`, x) });
+  const full = `${deadlineLine(timeoutMs)}\n\n${buildJobPrompt(prompt, job.brief, LIFEOS_ROOT, stateDir, job.allow?.scripts ?? [])}`;
+  const r = await runAnthropicAgent({ model, effort, apiKey, job: job.id, level: lane, instructions: OPENAI_SOUL, prompt: full, stateDir, allow: job.allow ?? { scripts: [] }, readRoots: [], env: toolEnv, timeoutMs, maxSteps: 60, log: (e, x) => log(job.id, `anthropic_api_${e}`, x) });
   return { ok: r.ok, result: r.result, sessionId: r.responseId, error: r.error, usage: { ...r.usage } };
 }
 
@@ -397,50 +511,53 @@ export function fallsBackToSubscription(job: Pick<Job, "vendor" | "fallback">): 
   return job.vendor === "openai" && job.fallback !== "none";
 }
 
+/**
+ * A run that ended with no text at all is a failed run. Silence has its own word, the [SILENT] token every job's brief
+ * names; an empty reply is a model that crashed quietly or answered with thinking only, and counting it as a quiet
+ * success moved the job's last-success mark past findings nobody read. Pure.
+ */
+export function heardReply<R extends { ok: boolean; result: string; error?: string }>(r: R): R {
+  return r.ok && r.result.trim() === "" ? { ...r, ok: false, error: "empty model response (silence is the [SILENT] token)" } : r;
+}
+
 /** Vendor dispatch: an API lane first when configured, claude CLI as the fallback (or the primary). */
 async function runAgent(job: Job, prompt: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<{ ok: boolean; result: string; sessionId?: string; error?: string; vendor: Vendor; usage?: Record<string, number> }> {
   if (job.vendor === "anthropic-api") {
-    const r = await runAnthropicApi(job, prompt, env, timeoutMs);
+    const r = heardReply(await runAnthropicApi(job, prompt, env, timeoutMs));
     return { ...r, vendor: "anthropic-api" };
   }
   if (job.vendor === "openai") {
-    const r = await runOpenAi(job, prompt, env, timeoutMs);
+    const r = heardReply(await runOpenAi(job, prompt, env, timeoutMs));
     if (r.ok || !fallsBackToSubscription(job)) return { ...r, vendor: "openai" };
     log(job.id, "vendor_fallback", { from: "openai", to: "anthropic", error: r.error });
-    const k = await runDa(job, prompt, env, timeoutMs);
+    const k = heardReply(await runDa(job, prompt, env, timeoutMs));
     return { ...k, vendor: "anthropic" };
   }
-  const k = await runDa(job, prompt, env, timeoutMs);
+  const k = heardReply(await runDa(job, prompt, env, timeoutMs));
   return { ...k, vendor: "anthropic" };
 }
 
-/** Word-set overlap between two texts, 0..1. Numbers stay as tokens, so a changed time or date reads as new news. */
-export function textSimilarity(a: string, b: string): number {
-  const words = (s: string) => new Set(s.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((w) => w.length > 2 || /\d/.test(w)));
-  const A = words(a), B = words(b);
-  if (!A.size || !B.size) return 0;
-  let both = 0;
-  for (const w of A) if (B.has(w)) both++;
-  return both / Math.min(A.size, B.size);
-}
+/** Word-set overlap between two texts, 0..1 (Told.ts owns the rule; kept here for its callers). */
+export const textSimilarity = wordOverlap;
 
-/** A change word or a number the earlier text never had (a new time, date, count) makes similar wording new news. */
-export function isNewNews(text: string, earlier: string): boolean {
-  if (/\b(moved|cancel+ed|cancel+ation|reschedul\w*|postponed|delayed|changed|updated|now at|instead)\b/i.test(text) && !/\b(moved|cancel+ed|cancel+ation|reschedul\w*|postponed|delayed|changed|updated|now at|instead)\b/i.test(earlier)) return true;
-  const nums = (s: string) => new Set(s.match(/\d+/g) ?? []);
-  const before = nums(earlier);
-  return [...nums(text)].some((n) => !before.has(n));
-}
+/** A material change (Told.ts): a change word, or a time, date or amount the earlier text never had. */
+export const isNewNews = isMaterialChange;
 
-/** True when this job already texted substantially the same thing in the last 24 hours. */
+/** True when one sent log already told this, with nothing material changed, in the last 72 hours (Told.ts). */
 export function repeatsRecentText(text: string, sentLog: string, now = Date.now()): boolean {
   if (!existsSync(sentLog)) return false;
-  return readFileSync(sentLog, "utf8").split("\n").filter(Boolean).some((line) => {
-    try {
-      const e = JSON.parse(line);
-      return now - Date.parse(e.ts) < 86_400_000 && textSimilarity(text, e.text) >= 0.6 && !isNewNews(text, e.text);
-    } catch { return false; }
+  const sent = readFileSync(sentLog, "utf8").split("\n").flatMap((line) => {
+    try { const e = JSON.parse(line); return typeof e.ts === "string" && typeof e.text === "string" ? [{ ts: e.ts, text: e.text, origin: "log" }] : []; } catch { return []; }
   });
+  return judgeAgainstTold(text, sent, now).kind === "repeat";
+}
+
+/**
+ * What a job may text, judged against every texting job's sent log (2026-11-13): a full repeat is held, told
+ * bullet lines are dropped and the rest goes out. One job never re-tells what another already sent.
+ */
+export function toldVerdict(text: string, stateDir: string = STATE_DIR, now = Date.now()): ToldVerdict {
+  return judgeAgainstTold(text, readSentTexts(stateDir), now);
 }
 
 /**
@@ -450,7 +567,7 @@ export function repeatsRecentText(text: string, sentLog: string, now = Date.now(
  * Never throws; a shadow failure is logged and the job carries on. Returns the event id, or null when skipped.
  */
 // Vigil is a private zone the public release removes; AgentJob ships publicly, so Vigil loads optionally (same shape as ROUTER/EffortPolicy.ts).
-// The event itself goes through the event writer (STATVS writeEvent, migration design §3 Lane E), loaded by VigilOptional,
+// The event itself goes through the event writer (Replay writeEvent, migration design §3 Lane E), loaded by VigilOptional,
 // whose emit throws on a refusal; the draft stays in Vigil's local state and the job event is built by Vigil's Route.
 type VigilModules = { emit: (e: Record<string, unknown>) => unknown; statePath: (...p: string[]) => string; jobEvent: (a: { id: string; origin: string; text: string; actual: string; ts: string }) => Record<string, unknown> };
 async function loadVigil(): Promise<VigilModules | null> {
@@ -493,14 +610,20 @@ async function deliver(job: Job, text: string, env: NodeJS.ProcessEnv): Promise<
   invariant(job.deliver.kind === "imessage", `unknown deliver kind ${(job.deliver as Deliver).kind}`);
   invariant(/^\+\d{8,15}$/.test(job.deliver.to), "deliver.to must be E.164");
   const sentLog = join(STATE_DIR, job.id, "sent.jsonl");
-  const hold = inQuietHours() ? "quiet hours" : job.deliver.noFactQuestions && asksForFact(text) ? "asked principal for a fact" : repeatsRecentText(text, sentLog) ? "repeat of a recent text" : null;
+  const ledgerDir = env.HEARTBEAT_STATE_DIR ?? join(STATE_DIR, "heartbeat");
+  const toLedger = (finding: string) => { mkdirSync(ledgerDir, { recursive: true }); appendFileSync(join(ledgerDir, "ledger.jsonl"), JSON.stringify({ ts: new Date().toISOString(), finding }) + "\n"); };
+  const told = toldVerdict(text);
+  const hold = inQuietHours() ? "quiet hours" : job.deliver.noFactQuestions && asksForFact(text) ? "asked principal for a fact" : told.kind === "repeat" ? "repeat of a recent text" : null;
   if (hold) {
-    const ledgerDir = env.HEARTBEAT_STATE_DIR ?? join(STATE_DIR, "heartbeat");
-    mkdirSync(ledgerDir, { recursive: true });
-    appendFileSync(join(ledgerDir, "ledger.jsonl"), JSON.stringify({ ts: new Date().toISOString(), finding: `HELD (${hold}, ${job.id}): ${text}` }) + "\n");
+    toLedger(`HELD (${hold}${told.kind === "repeat" ? `, told by ${told.matched.origin} at ${told.matched.ts}` : ""}, ${job.id}): ${text}`);
     await shadowToVigil(job.id, text, `held-${hold.replace(/ /g, "-")}`);
     return { delivered: false, via: `ledger(${hold.replace(/ /g, "-")})` };
   }
+  if (told.kind === "trimmed") {
+    toLedger(`DROPPED ${told.dropped.length} line(s) already told (${job.id}): ${told.dropped.join(" | ")}`);
+    text = told.text;
+  }
+  invariant(text.trim().length > 0 && told.kind !== "repeat", "a text that reaches the send step says something not already told");
   const argv = sendArgv(job, text);
   const r = runCommand(argv, env, 60_000);
   if (r.ok) {
@@ -545,7 +668,7 @@ export async function runJob(job: Job, opts: { dryRun?: boolean; forceWake?: boo
       let findings = "";
       if (job.preScript) {
         const argv = job.preScript.map((a) => a.replaceAll("{{BUN}}", process.execPath).replaceAll("{{HOME}}", HOME).replaceAll("{{LIFEOS_ROOT}}", LIFEOS_ROOT));
-        const r = runCommand(argv, env, Math.min(timeoutMs, 120_000));
+        const r = runCommand(argv, preScriptEnv(job, env), Math.min(timeoutMs, 120_000));
         if (!r.ok) { status = "error"; error = `preScript exit ${r.status}: ${r.stderr.slice(-300)}`; log(job.id, "prescript_failed", { stderr: r.stderr.slice(-400) }); }
         else {
           const g = parseWakeGate(r.stdout);
@@ -569,6 +692,15 @@ export async function runJob(job: Job, opts: { dryRun?: boolean; forceWake?: boo
             // in the ledger — never texted (a long status essay should never reach a phone).
             if (v.reason !== "silent") log(job.id, "suppressed", { reason: v.reason, chars: v.text.length, text: v.text.slice(0, 1200) });
           } else {
+            // The delivery check rejects IDs, paths, and commands. Give the writer one chance to rewrite in plain words.
+            const spans = job.deliver ? machineryIn(v.text) : [];
+            if (spans.length) {
+              log(job.id, "plain_rewrite", { spans: spans.slice(0, 5) });
+              const fix = await runAgent(job, plainRewritePrompt(v.text, spans), env, Math.min(timeoutMs, 300_000));
+              const fixed = fix.ok ? deliveryVerdict(fix.result, job.maxChars) : null;
+              if (fixed?.deliver && machineryIn(fixed.text).length === 0) v.text = fixed.text;
+              log(job.id, "plain_rewrite_done", { ok: fix.ok, plain: !!fixed?.deliver && machineryIn(fixed.text).length === 0 });
+            }
             const d = await deliver(job, v.text, env);
             log(job.id, "delivered", d);
             if (job.deliver && !d.delivered && d.via === "imessage") { status = "error"; error = `delivery failed: ${d.detail}`; }
@@ -597,7 +729,7 @@ if (import.meta.main) {
     const runs = loadRuns();
     for (const j of loadJobs()) {
       const r = runs[j.id];
-      const vendor = j.command ? "script" : `${j.vendor}/${j.vendor === "anthropic" ? (j.effort ?? "high") : (j.lane ?? "low")}`;
+      const vendor = jobModelLabel(j);
       console.log(`${j.enabled === false ? "off" : "ON "}  ${j.id.padEnd(18)} ${j.schedule.padEnd(16)} ${j.command ? "script" : j.preScript ? "gated" : "agent "} ${vendor.padEnd(16)} last=${r?.lastRunAt?.slice(0, 16) ?? "-"} ${r?.lastStatus ?? ""}${r?.lastWake === false ? " (no wake)" : ""}  ${j.title}`);
     }
     process.exit(0);

@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { invariant } from "../../TOOLS/Invariant.ts";
-import { ClaimView, ensureInside, readLedgerSlice, writeFileAtomic, type Claim } from "./ledger.ts";
+import { ClaimView, ensureInside, readLedgerSlice, writeFileAtomic, type Claim, type LedgerRecord } from "./ledger.ts";
 import { NAME_RE } from "./paths.ts";
 
 export type Decision = "start" | "queue" | "drop";
@@ -43,6 +43,10 @@ export interface Job {
   enqueued_at: string;
   /** ready: cleared to start now and counted as running. waiting: holds a queue place. */
   state: "ready" | "waiting";
+  /** ISC-322: a scheduled start held until this time so workflows due the same minute start apart. */
+  not_before?: string;
+  /** ISC-1398: when the over-limit hold first held this job; removed on the pass that no longer holds it. */
+  over_limit_since?: string;
 }
 
 export function queuePath(dir: string): string {
@@ -102,6 +106,8 @@ export interface ClaimSnapshot {
   claims: Claim[];
   /** `workflow\0occurrence_key` of every ledger line in the readable tail. */
   finished: Set<string>;
+  /** The readable tail's rows of the one workflow the reader was asked to follow, oldest first (ISC-348's streak); empty otherwise. */
+  runs: LedgerRecord[];
 }
 
 export const occurrenceId = (workflow: string, key: string): string => `${workflow}\0${key}`;
@@ -117,18 +123,23 @@ export const occurrenceId = (workflow: string, key: string): string => `${workfl
 export class ClaimSnapshotReader {
   private readonly claims: ClaimView;
   private readonly finished = new Set<string>();
+  private readonly runs: LedgerRecord[] = [];
   private end: number | undefined;
 
-  constructor(private readonly ledger: string) {
+  /** `follow`: also keep that one workflow's rows, for a decision that reads its recent runs. */
+  constructor(private readonly ledger: string, private readonly follow?: string) {
     this.claims = new ClaimView(ledger);
   }
 
   read(): ClaimSnapshot {
     const claims = this.claims.read();
     const slice = readLedgerSlice(this.ledger, this.end);
-    for (const r of slice.records) this.finished.add(occurrenceId(r.workflow, r.occurrence_key));
+    for (const r of slice.records) {
+      this.finished.add(occurrenceId(r.workflow, r.occurrence_key));
+      if (this.follow !== undefined && r.workflow === this.follow) this.runs.push(r);
+    }
     this.end = slice.end;
-    return { claims, finished: this.finished };
+    return { claims, finished: this.finished, runs: this.runs };
   }
 }
 

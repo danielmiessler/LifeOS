@@ -3,7 +3,7 @@ name: FabricReference
 description: Reference document for Fabric pattern system. For full functionality, use the Fabric skill directly.
 created: 2025-12-17
 updated: 2026-10-14
-version: 1.2.3
+version: 1.0.2.4
 ---
 
 # Fabric Pattern System Reference
@@ -18,7 +18,7 @@ This document provides a quick reference. For full functionality, invoke the Fab
 
 ## Quick Reference
 
-**Patterns Location:** `~/.claude/skills/Fabric/Patterns/` (233 patterns at v8.24.0)
+**Patterns Location:** `~/.claude/skills/Fabric/Patterns/` (274 patterns, each a folder holding `system.md`)
 
 ### Invoke Fabric Skill
 
@@ -33,7 +33,7 @@ This document provides a quick reference. For full functionality, invoke the Fab
 ### Native Pattern Execution
 
 LifeOS executes patterns natively (no CLI spawning):
-1. Reads `Patterns/{pattern_name}/system.md`
+1. Checks `skills/Fabric/Intents/ExecutePattern.md` § Ported patterns: a pattern we have ported (57 of them, among them `summarize`, `analyze_claims` and `create_5_sentence_summary`) runs its own intent and the upstream prompt never runs. Any other pattern: reads `Patterns/{pattern_name}/system.md`
 2. Applies pattern instructions directly as prompt
 3. Returns structured output
 4. A summarize-family pattern (`summarize`, `create_5_sentence_summary`, `create_micro_summary`, `summarize_paper`, `summarize_lecture`, `summarize_meeting`, `summarize_debate`, `youtube_summary`) run on a URL or on text of 200 characters or more also fires the installed harvest skill on the same input, which writes a KNOWLEDGE note (Intents/ExecutePattern.md, Tool contract)

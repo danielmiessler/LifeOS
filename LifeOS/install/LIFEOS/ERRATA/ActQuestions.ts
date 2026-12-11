@@ -16,10 +16,8 @@
  * - `rec_recreates_retired`, `rec_contradicts_doctrine` (ISC-55): set beside the doctrine rules nearest
  *   it (retrieved by the coverage retriever), does the change bring back a kind of mechanism a rule
  *   retired, or require what a rule forbids? A yes to either drops it. They are two questions, not
- *   one: on the 2026-09-27 list the single combined question answered the retired-gate survivor at
- *   0.74 with the next highest at 0.51, while the re-creation question alone answered it 0.91 with
- *   every other recommendation at or under 0.06.
- * - `rec_mandates_optional` (ISC-55, 2026-09-27): does the change make mandatory what a rule leaves
+ *   one, so a recommendation can be tested independently for reviving a retired feature and violating a prohibition.
+ * - `rec_mandates_optional` (ISC-55): does the change make mandatory what a rule leaves
  *   optional, advisory or allowed to skip? A yes drops it. The contradiction question reads "forbids
  *   what a rule allows", which is not quite this shape: the "routing decisions must control execution"
  *   survivor made every router verdict binding beside the Route paragraph that keeps lower verdicts
@@ -63,7 +61,7 @@ export const SAME_ROOT_CAUSE = q(
 );
 
 export const REC_ALREADY_DONE = q(
-  "`recommendation` proposes a change to LifeOS. `existing` lists changes already queued or applied and the current head of the target file. Is the recommended change already made or already queued there, in substance if not in wording?",
+  "`recommendation` proposes a change to LifeOS. `existing` lists related changes already queued or applied. Does one of those changes cover the recommendation in substance?",
   "the change already exists or is already queued",
   "the change is new",
 );
@@ -183,7 +181,7 @@ export const DOCTRINE_DROP_OF: Record<DoctrineQuestion, DropReason> = {
 };
 /** The drop reasons the doctrine check (ISC-55) gives. */
 export const DOCTRINE_DROPS: readonly DropReason[] = Object.values(DOCTRINE_DROP_OF);
-export type Flag = "puts a model call inside a hook" | "conflicts with where a fix may live (SelfHealing)";
+export type Flag = "puts a model call inside a hook" | "conflicts with where a fix may live (SelfHealing)" | "may not address the exemplars (uncalibrated)";
 const CHECK_FIELD: Record<DoctrineQuestion, "recreates_retired" | "contradicts_doctrine" | "mandates_optional"> = {
   rec_recreates_retired: "recreates_retired", rec_contradicts_doctrine: "contradicts_doctrine", rec_mandates_optional: "mandates_optional",
 };
@@ -211,7 +209,8 @@ export function recommendationDrops(c: RecCheck, fixType: FixType, cuts: ActCuts
   const out: DropReason[] = [];
   if (yes("rec_already_done", c.already_done)) out.push("already implemented or queued");
   if (fixType === "enforce_rule" && yes("rec_more_prose", c.more_prose)) out.push("more prose where a rule already exists");
-  if (!yes("rec_addresses", c.addresses)) out.push("does not address the exemplars");
+  // The rec_addresses cutoff was calibrated on an earlier engine. Until it is calibrated on Clef-omni,
+  // recommendationFlags reports low scores and leaves recommendations in the result (Errata ISC-70).
   for (const id of doctrineYes(c, cuts, "nearest")) out.push(DOCTRINE_DROP_OF[id]);
   return out;
 }
@@ -224,13 +223,14 @@ export function recommendationFlags(c: RecCheck, cuts: ActCuts): Flag[] {
   const out: Flag[] = [];
   if (typeof cuts.rec_model_in_hook === "number" && c.model_in_hook >= cuts.rec_model_in_hook) out.push("puts a model call inside a hook");
   if (doctrineYes(c, cuts, "placement").length) out.push("conflicts with where a fix may live (SelfHealing)");
+  if (typeof cuts.rec_addresses === "number" && yesAt(c.addresses, cuts.rec_addresses) !== true) out.push("may not address the exemplars (uncalibrated)");
   return out;
 }
 
 // ── Calibration (ISC-54) ────────────────────────────────────────────────────
 
-/** The two cuts calibrated against blind labels; the recommendation checks stay provisional. */
-export const CALIBRATED_IDS = ["rule_covers", "same_root_cause"] as const;
+/** The cuts calibrated against blind labels: two on three model labelers (ISC-54), rec_addresses on the principal's (ISC-73). The other recommendation checks stay provisional. */
+export const CALIBRATED_IDS = ["rule_covers", "same_root_cause", "rec_addresses"] as const;
 export type CalibratedId = (typeof CALIBRATED_IDS)[number];
 export type ActCalibration = { id: CalibratedId; value: number; samples: number; agreement: number; balanced: number };
 type ThresholdRow = { value: number; calibrated?: string | null; model?: string | null; samples?: number; agreement?: number | null; balanced_accuracy?: number | null; mode?: string };

@@ -7,26 +7,20 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 }
 
 /**
- * @version 1.6.2
+ * @version 1.0.6.7
  * TRIGGER: UserPromptSubmit
  * DriftReminder — pre-write format contract for the LifeOS output format.
  *
- * WHY (2026-07-31, the principal): FormatGate went observation-only on 2026-07-11
- * (commit ea6965351) because a Stop hook fires AFTER the text is on screen and
- * can only block, which forces a doubled re-emit. Measured in format-gate.jsonl:
- * violations stayed near zero while it blocked and became a majority of turns
- * every day once it only logged. The teeth were the thing that worked.
+ * A Stop hook can only block after the answer is visible, forcing the answer to be emitted again.
  *
- * The principal's fix, and it is the right one: check BEFORE the answer is written,
- * not after. This hook is the only enforcement point that runs pre-generation,
+ * Run the format check before the answer is generated. This hook is the only enforcement point that runs pre-generation,
  * so it now emits a per-turn CONTRACT rather than an occasional nudge:
  *   - the line budget for THIS turn (lifted when the prompt asks for depth)
  *   - the structural rules (closer last, em-dash cap; the lone ◆ first line only
  *     where the rich-format mod draws the banner, never elsewhere — 1.6.0)
  *   - what the PREVIOUS response actually broke, measured
  *
- * Every turn, no rate limit. The old MIN_TURNS_BETWEEN_FIRES budget meant the
- * nudge was silent 4 turns out of 5, which is why 80% drift went unnoticed.
+ * Runs every turn so the contract is available before each reply.
  * FormatGate stays as the post-write recorder; this is the pre-write shaper.
  *
  * NOT scaffolding (BLE): every field is a measured number or a deterministic
@@ -36,15 +30,16 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  * Failure mode: any error logs to stderr and exits 0, never blocking prompts.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { statSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { firstBannedHit } from "./lib/banned-vocab";
 import { getLifeosDir, getSettingsPath } from "./lib/paths";
-import { hookDrawn, hookCovers } from "./lib/function-hooks"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
-import { EM_DASH_MAX, packedBulletPairs } from "./lib/format-caps"; // public issue #2166, @IvanLeontev-stack
+import { hookDrawn, composerCovers, readStamp } from "./lib/function-hooks"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { EM_DASH_MAX, packedBulletPairs, WORD_CAP, BULLET_MAX_WORDS, wordsAboveOpen, longBullets, boldLeadBullets, asksOutsideOpen } from "./lib/format-caps"; // public issue #2166, @IvanLeontev-stack
+import { hasVoiceTags, stripVoiceTags } from "../LIFEOS/TOOLS/VoiceTags";
 
 // Terminal telemetry only. Headless spawns (the texting bridge, scheduled jobs) must never receive these
-// notes — on 2026-09-04 a model-drift warning and a memory-freshness line were relayed into an iMessage reply.
+// notes, which otherwise can appear in delivered messages.
 export const HEADLESS = !!(process.env.LIFEOS_TEXTING_SESSION || process.env.LIFEOS_NOTIFICATION_CHANNEL === "headless");
 if (import.meta.main && HEADLESS) process.exit(0);
 
@@ -74,9 +69,9 @@ const STDIN_TIMEOUT_MS = 300;
 // Retained only so the persisted state schema stays readable across the 1.2.0
 // change; the contract itself fires every turn (that silence was the bug).
 const MIN_TURNS_BETWEEN_FIRES = 5;
-// System prompt § Output Format: "often 1-5 lines, and for a question with no
-// work attached, rarely more than about fifteen."
-const DEFAULT_LINE_CAP = 15;
+// Constitution § Output Format: at most about 100 words above ❓ OPEN, each bullet one row. Counted in
+// words since 2026-12-05 (rich-format ISA F18): a 15-line cap passed an answer of about 330 words.
+const DEFAULT_WORD_CAP = WORD_CAP;
 // The principal asking for depth lifts the cap. His explicit call outranks the
 // default; nothing else does.
 const DEPTH_RE = /\b(extensive|thorough|comprehensive|exhaustive|deep[\s-]?dive|in[\s-]depth|detailed|long[\s-]form|full (?:analysis|report|breakdown|write[\s-]?up)|go deep|be verbose|everything (?:you|we) (?:know|have))\b/i;
@@ -177,21 +172,34 @@ interface FormatMeasure {
   banner: boolean;
   closer: boolean;
   closerChars: number;
+  /** The closer carries at least one audio tag. Absent when there is no closer. */
+  closerTagged?: boolean;
   banned: string | null;
   packedBullets: number;
+  /** Words above ❓ OPEN (format-caps.wordsAboveOpen). */
+  words: number;
+  longBullets: number;
+  boldLeads: number;
+  asksOutsideOpen: number;
 }
 
-/** Fish speaks the closer verbatim — cap mirrors FormatGate.CLOSER_MAX_CHARS. */
+/** ElevenLabs speaks the closer verbatim — cap mirrors FormatGate.CLOSER_MAX_CHARS. */
 const CLOSER_MAX_CHARS = 110;
 
-/** Spoken chars: text after the `🗣️ <name>:` prefix on the LAST closer line. */
-function closerSpokenChars(text: string): number {
+/** The LAST closer line's text after the `🗣️ <name>:` prefix, tags included; null when there is no closer. */
+function closerText(text: string): string | null {
   const closers = text.split("\n").filter((l) => l.includes("🗣️"));
-  if (closers.length === 0) return 0;
-  return closers[closers.length - 1].replace(/^\s*🗣️\s*[^:]{0,24}:\s*/u, "").trim().length;
+  if (closers.length === 0) return null;
+  return closers[closers.length - 1].replace(/^\s*🗣️\s*[^:]{0,24}:\s*/u, "").trim();
 }
 
-function measure(text: string): FormatMeasure {
+/** Spoken chars: the closer with its audio tags removed, as FormatGate measures it (tags are performed, never spoken). */
+function closerSpokenChars(text: string): number {
+  const c = closerText(text);
+  return c === null ? 0 : stripVoiceTags(c).length;
+}
+
+export function measure(text: string): FormatMeasure {
   const prose = stripCode(text);
   return {
     lines: prose.split("\n").filter((l) => l.trim().length > 0).length,
@@ -199,21 +207,32 @@ function measure(text: string): FormatMeasure {
     banner: MODE_BANNERS.some((banner) => text.includes(banner)),
     closer: /🗣️/.test(text),
     closerChars: closerSpokenChars(text),
+    ...(closerText(text) === null ? {} : { closerTagged: hasVoiceTags(closerText(text)!) }),
     banned: firstBannedHit(text),
     packedBullets: packedBulletPairs(text),
+    words: wordsAboveOpen(text),
+    longBullets: longBullets(text),
+    boldLeads: boldLeadBullets(text),
+    asksOutsideOpen: asksOutsideOpen(text),
   };
 }
 
 /** What the previous response actually broke, measured. Empty when clean. */
-export function breaksIn(m: FormatMeasure, cap: number | null, drawn = false): string[] {
+export function breaksIn(m: FormatMeasure, cap: number | null, drawn = false, gaps = false): string[] {
   const out: string[] = [];
   // No banner check since 2026-10-01 (system prompt v3.16.0 retired the typed banner).
   if (!m.closer) out.push("no closer");
   if (m.closerChars > CLOSER_MAX_CHARS) out.push(`closer ${m.closerChars} chars (spoken cap ${CLOSER_MAX_CHARS})`);
+  // No voice-tag check since 2026-11-30: DA_IDENTITY says a tag goes on a closer only when the moment has a real feeling,
+  // so most closers carry none, and naming every untagged one pushed performed tags (interaction-upgrade ISA ISC-2).
   if (m.emDashes > EM_DASH_MAX) out.push(`${m.emDashes} em-dashes`);
   if (m.banned) out.push(`banned word '${m.banned}'`);
-  if (m.packedBullets > 0) out.push(`${m.packedBullets} bullets with no blank line before them`);
-  if (cap !== null && m.lines > cap) out.push(`${m.lines} lines (cap ${cap})`);
+  // Where the terminal draws the blank row between list items, a list typed tight is right, never a break.
+  if (!gaps && m.packedBullets > 0) out.push(`${m.packedBullets} bullets with no blank line before them`);
+  if (cap !== null && m.words > cap) out.push(`${m.words} words above ❓ OPEN (cap ${cap})`);
+  if (cap !== null && m.longBullets > 0) out.push(`${m.longBullets} bullets over one row (${BULLET_MAX_WORDS} words)`);
+  if (m.boldLeads > 0) out.push(`${m.boldLeads} bullets with a bolded lead-in`);
+  if (m.asksOutsideOpen > 0) out.push(`${m.asksOutsideOpen} asks outside ❓ OPEN`);
   return out;
 }
 
@@ -222,7 +241,7 @@ export function breaksIn(m: FormatMeasure, cap: number | null, drawn = false): s
  * the cap is lifted — his explicit call outranks the default (criterion 15).
  */
 function capFor(prompt: string): number | null {
-  return DEPTH_RE.test(prompt) ? null : DEFAULT_LINE_CAP;
+  return DEPTH_RE.test(prompt) ? null : DEFAULT_WORD_CAP;
 }
 
 /**
@@ -263,6 +282,40 @@ export function richFormatMarker(coreModule: string = join(import.meta.dir, ".."
 }
 
 /**
+ * Does the mod's own prompt section say it draws the blank row between list items (and the agents line)? Read from
+ * the mod, like the marker, so the contract follows what the terminal actually draws (interaction-upgrade ISA ISC-6).
+ */
+export function richFormatDrawsLists(coreModule: string = join(import.meta.dir, "..", "skills", "RichFormat", "hooks", "core.ts")): boolean {
+  try {
+    if (!existsSync(coreModule)) return false;
+    const text = (require(coreModule) as { FLOW_SECTION_TEXT?: unknown }).FLOW_SECTION_TEXT;
+    return typeof text === "string" && /draws the blank row between list items/.test(text);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when THIS session's terminal draws the blank row between list items, so the model types lists tight.
+ * A session keeps the mod it loaded when it started (a plugin edit reaches no open session), so one stamped before
+ * the drawing code last changed is never assumed to draw: it keeps typing the blank line, which the newer mod shows
+ * as one row and the older mod shows as written. Any doubt reads false.
+ */
+export function listGapsDrawn(
+  sessionId: string | undefined | null,
+  settingsPath: string = getSettingsPath(),
+  drawingModule: string = join(import.meta.dir, "..", "skills", "RichFormat", "hooks", "stream.ts"),
+): boolean {
+  if (!hookDrawn(sessionId) || !richFormatOn(settingsPath) || !richFormatDrawsLists()) return false;
+  try {
+    const started = Date.parse(readStamp(sessionId)?.ts ?? "");
+    return Number.isFinite(started) && started > statSync(drawingModule).mtimeMs;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The marker for THIS session, or null. The mod draws the banner only in an interactive
  * terminal session that loaded the function-hook runtime — exactly the sessions the
  * LifeOSHooks plugin stamps at session.start (`hookDrawn`; non-interactive sessions are
@@ -280,22 +333,25 @@ export function bannerMarker(sessionId: string | undefined | null, settingsPath:
  * lone marker line (system prompt, "The banner is drawn, never typed"); null means a
  * channel that cannot draw, where there is no marker and the answer opens on content.
  */
-export function contractLine(cap: number | null, last: FormatMeasure | null, drawn = false, marker: string | null = null): string {
+export function contractLine(cap: number | null, last: FormatMeasure | null, drawn = false, marker: string | null = null, gaps = false): string {
   const budget = cap === null
-    ? "depth requested, line cap lifted"
-    : `max ${cap} prose lines`;
+    ? "depth requested, word cap lifted"
+    : `max ${cap} words above ❓ OPEN, each bullet one row (≤${BULLET_MAX_WORDS} words), numbers side by side in a small table, asks only in ❓ OPEN`;
   const opening = marker
     ? `open a final answer with a lone ${marker} line, then a blank line (the terminal draws the LifeOS bar there; never on an interim note)`
     : "no banner, open on the answer";
+  const lists = gaps
+    ? "lists typed with no blank line between items and no 🤖 AGENTS line (the terminal draws both)"
+    : "a blank line between bullets";
   const structure = drawn
-    ? `${opening}; the ⚙️/🧠 lines are logged by the harness this session — never type them; 🗣️ closer last (≤${CLOSER_MAX_CHARS} chars — it is spoken aloud), max ${EM_DASH_MAX} em-dashes, a blank line between bullets`
-    : `${opening}; 🗣️ closer last (≤${CLOSER_MAX_CHARS} chars — it is spoken aloud), max ${EM_DASH_MAX} em-dashes, a blank line between bullets`;
+    ? `${opening}; the ⚙️/🧠 lines are logged by the harness this session — never type them; 🗣️ closer last (≤${CLOSER_MAX_CHARS} chars — it is spoken aloud), max ${EM_DASH_MAX} em-dashes, ${lists}`
+    : `${opening}; 🗣️ closer last (≤${CLOSER_MAX_CHARS} chars — it is spoken aloud), max ${EM_DASH_MAX} em-dashes, ${lists}`;
   const previous = last
     ? (() => {
-        const broke = breaksIn(last, cap, drawn);
+        const broke = breaksIn(last, cap, drawn, gaps);
         return broke.length
           ? ` Last response broke: ${broke.join(", ")}.`
-          : ` Last response was clean (${last.lines} lines).`;
+          : ` Last response was clean (${last.words} words).`;
       })()
     : "";
   return `FORMAT CONTRACT (check before writing, not after): ${budget}; ${structure}.${previous}`;
@@ -319,12 +375,11 @@ export function run(rawInput: Record<string, unknown>): string | null {
 
     const cap = capFor(prompt);
     const lastResponse = readSessionResponse(input.session_id ?? "");
-    let line = contractLine(cap, lastResponse ? measure(lastResponse) : null, hookDrawn(input.session_id), bannerMarker(input.session_id));
+    let line = contractLine(cap, lastResponse ? measure(lastResponse) : null, hookDrawn(input.session_id), bannerMarker(input.session_id), listGapsDrawn(input.session_id));
     // The delegation line (2026-09-15) is retired (2026-10-16 native-unblock ISC-16): whether to dispatch is
     // Claude Code's own call, and the check read the whole transcript on every prompt.
 
-    // Every turn, no rate limit and no dedupe. A contract that is silent 4
-    // turns out of 5 is how daily drift went unnoticed for weeks.
+    // Emit on every turn so each reply has the current contract.
     state.last_fired_turn = state.turn_count;
     state.last_text = line;
     saveState(state);
@@ -340,7 +395,7 @@ if (import.meta.main) {
   let parsed: Record<string, unknown> = {};
   try { parsed = raw.trim() ? JSON.parse(raw) : {}; } catch { /* empty */ }
   // Armed session: runs once inside HookBridge prompt-context instead.
-  if (hookCovers(typeof parsed.session_id === "string" ? parsed.session_id : "", "prompt-context")) process.exit(0);
+  if (composerCovers(typeof parsed.session_id === "string" ? parsed.session_id : "", "DriftReminder")) process.exit(0);
   const line = run(parsed);
   if (line) emit(line);
   process.exit(0);

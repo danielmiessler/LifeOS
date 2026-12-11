@@ -19,7 +19,7 @@
  * up front in lock order: another writer cannot land between the read and the
  * write, and a busy lock throws TelosLockTimeout before anything is written.
  *
- * @version 1.1.0
+ * @version 1.0.1.0
  *
  * 1.1.0: accept holds the ideal-state and store locks across read and write (review round 3).
  */

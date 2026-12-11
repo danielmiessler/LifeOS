@@ -1,5 +1,5 @@
 ---
-version: 1.0.1
+version: 1.0.0.1
 ---
 
 # Digital workers (more assistants beside your DA)
@@ -40,7 +40,7 @@ Use a simple lowercase name with letters and digits only, because the wizard str
 
 ## Accounts and secrets
 
-The registry and presets hold no secrets. A worker needs credentials only when its job needs them, and those are set up for that job: the DA wizard leaves the voice id empty, and a worker that speaks needs `FISH_API_KEY` in `~/.claude/.env` and a Fish voice model like any other assistant (see Voice.md). Access to mail, calendars or other accounts is configured by the skill that uses it, never in the registry. See CoreConfig.md for where keys go and how to check one without printing it.
+The registry and presets hold no secrets. A worker needs credentials only when its job needs them, and those are set up for that job: the DA wizard leaves the voice id empty, and a worker that speaks needs `ELEVENLABS_API_KEY` in `~/.claude/.env` and an ElevenLabs voice id like any other assistant (see Voice.md). Access to mail, calendars or other accounts is configured by the skill that uses it, never in the registry. See CoreConfig.md for where keys go and how to check one without printing it.
 
 ## Prove it works
 

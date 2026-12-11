@@ -2,7 +2,7 @@
 name: CardBenefits
 metadata:
   short-description: "Track credit-card perks, annual credits, points and miles; pick the right card for a purchase and plan travel redemptions from your own card data."
-version: 1.1.1
+version: 1.0.1.1
 evals:
   manual:
     reason: "Benefit eligibility and balances are account-specific and a safe verifier cannot exercise a live card account from a fixture."

@@ -76,9 +76,9 @@ bun skills/Fabric/Tools/StoicLensCheck.ts <file|-> [--source <text-file>] [--sec
 
 ## Gotchas
 
-- Quotations woven into a sentence drift from the text's wording to fit the grammar around them: in the 2026-10-25 suite run the post's "feels it fastest" came out as "feel it fastest". The `--source` check fails any quotation that is a near miss of the text, so the fix is to quote the exact words and rephrase the sentence around them.
-- On a thin fragment the pull is to give it a pedigree: in the 2026-10-25 head-to-head both readings named a definite Platonic or Stoic descent for a few lines that only resembled them, and one called voluntary discomfort un-Stoic, which the *Letters* of Seneca (18) and Musonius Rufus contradict. Grade each link (source, likely influence, resonance) and check a claimed departure against the whole school before writing it.
-- On a substantive passage the pull runs the other way: in the second 2026-10-25 head-to-head the port lost twice to a reading that named more philosophers and drew more distinctions. It had treated "lineage, tensions, and what I haven't asked" as a hint and dropped two sections, hedged a plainly Stoic draft into "likely influence", filled lineage with Covey, Bezos and a security paper, called "zero further attention" the Stoic teaching on first movements when the Stoics held attention only partly voluntary, and misstated what complete mediation checks. Calibrate confidence to the evidence both ways, keep lineage philosophical, and check technical claims.
+- Quotations woven into a sentence drift from the text's wording to fit the grammar around them: for example, a writer might change the invented source wording "a quiet hallway" to "the quiet hallway" to fit the surrounding sentence. The `--source` check fails any quotation that is a near miss of the text, so the fix is to quote the exact words and rephrase the sentence around them.
+- Grade each philosophical connection as a direct source, likely influence or resemblance. Check a claimed departure against the school's primary texts.
+- Treat requested sections as required. Distinguish philosophical lineage from contemporary analogies, calibrate confidence to the text, and check technical claims separately.
 - Closing on a remembered line from Marcus Aurelius or Seneca is where invented quotations slip in. Paraphrase with the work named unless the wording is certain.
 
 ## Output format

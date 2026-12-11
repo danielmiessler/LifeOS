@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 /**
- * @version 1.3.11
+ * @version 1.0.3.11
  * DAInterview.ts -- Interactive CLI wizard for creating DA identities
  *
  * Usage:
@@ -338,7 +338,7 @@ function runPhase3(data: InterviewData): InterviewData {
     "skip"
   );
   if (companionInput.toLowerCase() !== "skip" && companionInput !== "") {
-    data.companionName = ask("  Companion's name?", companionInput);
+    data.companionName = ask("  What is your companion called?", companionInput);
     data.companionSpecies = ask("  What kind of creature?", "Cat");
     data.companionPersonality = ask(
       "  Personality in a few words?",
@@ -466,10 +466,10 @@ core:
 
 # -- Voice ---------------------------------------------------------------
 voice:
-  provider: fish
+  provider: elevenlabs
   main:
-    fish_reference_id: ""
-    fish_speed: 1.0
+    voice_id: ""
+    volume: 1.0
 
 # -- Personality ---------------------------------------------------------
 personality:

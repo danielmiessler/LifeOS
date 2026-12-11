@@ -4,8 +4,6 @@ One ISA, a list, or every ISA on the install, checked against the current ISA te
 
 ## Ideal State
 
-- Before anything is written, the run reports where each named ISA stands: the maintainer-side `IsaUpgrade.ts check` output (or, where that tool is absent, a by-hand reading) with the count behind the template and the finding codes (`section-missing`, `ladder-missing`, `criterion-no-row`, `order`, `retired-section`, `no-criteria`, `harness-shape`, `stamp-unearned`).
-- Every finding a script can fix is fixed by the maintainer-side `IsaUpgrade.ts fix --write` where it is installed: invalid Test Strategy rows typed, `## Changelog` renamed `## Learning`, sections put in template order, and, when asked, a labelled `manual` row for each criterion with none.
 - Every finding that needs judgment is fixed from the ISA's own content: the Ideal State ladder (L3 one sentence written from the summit; L2 one sentence and exactly four bullets on project, system and Features ISAs; L1 on project and system ISAs), `## Harness` on project ISAs for software a person drives (a draft yaml block built from commands the repo really has, or `None — <reason>`), and real assert rows where a criterion is literal and the command was run and passed.
 - Every ISA that ends conforming carries the label `IsaCheck.ts stamp` writes: `isa_format: <template>` and `checkup: <date> upgraded <n>→0` (or `current 0→0` when it already conformed), so Pulse and the next run can see what version it meets and when it was checked.
 - The report names the before and after counts, how many ISAs were stamped, and every ISA left behind with its remaining codes and the reason (a peer's uncommitted edit, a stub with no recorded work, a judgment fix not yet made).
@@ -27,17 +25,14 @@ One ISA, a list, or every ISA on the install, checked against the current ISA te
 
 - **Dry run first.** `fix` without `--write` prints what it would change; read it before writing an estate.
 - **Shared trees.** The tool refuses dirty and untracked files on its own. Commit each repo's ISAs with explicit paths (`LIFEOS/TOOLS/CommitOwn.ts` in the private trees, `git commit --only` elsewhere), never `git add -A`.
-- **The format-upgrade tool is maintainer-side.** `LIFEOS/TOOLS/IsaUpgrade.ts` does not ship with the public install. Where it is absent, this intent runs without it: read each ISA against `LIFEOS/DOCUMENTATION/ISA/ISAFormat.md`, use `IsaCheck.ts conform` for the template check where that tool is present, and report the findings (section missing, ladder missing, criterion with no row, order, retired section) as a list. Nothing is rewritten in bulk; any fix is a hand edit that follows the judgment-fix rules here, and the stamp still comes only from `IsaCheck.ts stamp`.
-- **Closed ISAs stay closed.** An Edit or Write tool call on a `phase: complete` ISA makes the ISA sync hook reopen it. the maintainer-side `IsaUpgrade.ts` writes straight to disk for that reason; a judgment fix on a closed ISA does the same with a `bun -e` read-insert-write (function replacer or `split(a).join(b)`, never a replacement string containing `$`).
+- **Closed ISAs stay closed.** An Edit or Write tool call on a `phase: complete` ISA makes the ISA sync hook reopen it. a judgment fix on a closed ISA does the same with a `bun -e` read-insert-write (function replacer or `split(a).join(b)`, never a replacement string containing `$`).
 
 ## Tool contract
 
-Run from the config root. The `IsaUpgrade.ts` commands below exist only on the maintainer's install; on an install without `LIFEOS/TOOLS/IsaUpgrade.ts` see the safety gate above and check by reading.
+Run from the config root. Without it, see the safety gate above and check by reading.
 
 ```bash
-bun LIFEOS/TOOLS/IsaUpgrade.ts check <isa...> | --estate [--json]   # maintainer-side, not in the public release
 #   read-only: conform per ISA, tallied by finding code. Exit 0 all conform, 1 some behind, 2 usage
-bun LIFEOS/TOOLS/IsaUpgrade.ts fix <isa...> | --estate [--write] [--rows manual] [--stamp] [--json]   # maintainer-side, not in the public release
 #   mechanical fixes only; dry run without --write; --stamp needs --write and stamps every ISA that ends conforming
 #   per ISA: outcome (written | would-write | skipped | refused | unchanged | latest), before→after, left: <codes>
 bun skills/Development/Tools/IsaCheck.ts conform <isa> [--json]       # the template check itself
@@ -58,9 +53,9 @@ bun LIFEOS/TOOLS/IsaLadder.ts migrate <isa>   # folds a bare `## Goal` / `## Art
 
 ## Gotchas
 
-- **`conform` decides, never the stamp.** An ISA claiming `isa_format: 2.30.0` that no longer meets the template shows `stamp-unearned`; it clears on its own once the other findings are fixed (2026-10-13 estate upgrade).
+- **`conform` decides.** An ISA claiming `isa_format: 2.30.0` that no longer meets the template shows `stamp-unearned`. This clears when the other findings are fixed.
 - **`## Harness` is required on every non-task ISA by `conform`,** including LifeOS system ISAs and libraries; those take `None — <reason>`. Task ISAs never need it.
-- **A project root reached through a symlink breaks the `HEAD` comparison.** Resolve it with `realpathSync` before comparing against `HEAD`, or `git show` comes back empty and every file looks changed (2026-10-13; the install-specific path layout is in USER `CUSTOMIZATIONS/SKILLS/ISA/History.md`).
+- **Resolve a symlinked project root before comparing against `HEAD`.** `realpathSync` gets the real worktree path so `git show` can find the recorded files.
 - **Subagents cannot write ISAs the main session owns** (`SubagentShipGuard`): delegates build candidates in a scratch folder and the main session checks and installs them.
 
 ## Output format
@@ -71,7 +66,7 @@ A table of scopes (system, project, task) with ISAs before and after behind, the
 
 ```
 User: "are all our ISAs on the latest format?"
-→ check --estate → "1185 of 1227 conform to 2.30.0; 42 behind: 30 section-missing, 19 criterion-no-row …"
+→ check --estate → "100 of 120 conform to 2.30.0; 20 behind: 10 section-missing, 5 criterion-no-row …"
 ```
 
 ```

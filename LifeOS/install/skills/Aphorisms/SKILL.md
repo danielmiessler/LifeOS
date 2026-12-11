@@ -9,7 +9,7 @@ evals:
     falsifier: "the reviewer finds a returned quote is misattributed, irrelevant to the request, or repeats a recorded prior use"
 metadata:
   short-description: "Find, add, and organize aphorisms and quotes by author, theme, and prior use; research thinkers. Excludes creative writing and social posts."
-version: 1.1.28
+version: 1.0.1.33
 description: "Curated aphorism collection with CRUD: content-based matching, themed search, thinker research, and usage tracking to avoid repeating quotes. USE WHEN aphorism, quote, find a quote, research thinker, add aphorism, quote for newsletter, what did X say about, quote bank. NOT FOR creative writing, social posts, or the principal's own published words."
 ---
 
@@ -87,16 +87,16 @@ An uncertain author is written as Unknown or Disputed, and a quote with several 
 ```markdown
 ## Newsletter Usage History
 
-### 2025-11-20 · Edition "Overcoming Setbacks"
-- Recommended: Tim Grover ("You don't have to love the hard work..."), Muhammad Ali ("I hated every minute of training..."), Confucius ("He who learns but does not think, is lost!...")
-- Selected: Tim Grover ("You don't have to love the hard work..."), opening quote
+### 2031-01-01 · Fictional edition "Starting Again"
+- Recommended: Ines Calder ("Leave room for a second try"), Rowan Field ("Small repairs keep the bridge open")
+- Selected: Ines Calder ("Leave room for a second try"), opening quote
 ```
 
 A quote counts as used on a run's date when it is that run's Selected quote, or when it was recommended in a run whose Selected line is still `pending`.
 
 ## Taxonomy
 
-**Theme categories.** These twelve, plus any the user approved in PREFERENCES.md § Approved categories, are the only Theme Index headings `Aphorisms.ts check` accepts; what each covers:
+**Theme categories.** These twelve, plus any the user approved in the `## Approved categories` section of PREFERENCES.md, are the only Theme Index headings `Aphorisms.ts check` accepts; what each covers:
 
 - **Work Ethic & Excellence** - Craft, mastery, high standards, results
 - **Resilience & Strength** - Adversity, persistence, growth through challenge
@@ -111,14 +111,14 @@ A quote counts as used on a run's date when it is that run's Selected quote, or 
 - **Risk & Action** - Courage, failure acceptance, experimentation
 - **Adversity** - Challenges, setbacks, overcoming difficulty
 
-Write these names. The database's Initial Collection sub-headings still use older names ("Competition & Progress", "Investment & Self-Development", "Present Moment & Enjoyment"); those are section headings, not categories. A new category, such as "Wisdom & Truth-Seeking", is proposed to the user and approved before any entry or Theme Index line uses it; on approval it is added as a `- Category Name` bullet under `## Approved categories` in the user's PREFERENCES.md, never to this list.
+Write these names. Initial Collection sub-headings are section headings, not categories. A new category, such as "Wisdom & Truth-Seeking", is proposed to the user and approved before any entry or Theme Index line uses it; on approval it is added as a `- Category Name` bullet under `## Approved categories` in the user's PREFERENCES.md, never to this list.
 
 **Key thinkers** are the user's, listed with their focus and priority sources in PREFERENCES.md § Key thinkers; each has its own section in the database.
 
 ## Gotchas
 
-- **A thinker section can hold only its placeholder** (`*Quotes to be added from research*`) until ResearchThinker fills it (seen 2026-10-09). Examples that name Feynman or Einstein quotes describe a target collection, not any current contents.
-- **Recording must never wait for the pick.** The pick is usually made later, while drafting the edition, so a run that records only a same-session selection leaves the Newsletter Usage History empty across many runs. FindAphorism writes each delivered set as a run with `Selected: pending`; while few runs exist, freshness scores rest on little data. This install's history of the miss is in PREFERENCES.md § Install history.
+- **A thinker section can hold only its placeholder** (`*Quotes to be added from research*`) until ResearchThinker fills it.
+- **Recording must never wait for the pick.** The pick is usually made later, while drafting the edition, so a run that records only a same-session selection leaves the Newsletter Usage History empty across many runs. FindAphorism writes each delivered set as a run with `Selected: pending`; while few runs exist, freshness scores rest on little data.
 
 ## Examples
 

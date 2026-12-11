@@ -10,7 +10,7 @@
  *   calibrate     Calibrate like/dislike labels (the frozen bytes he rated)
  *   artdirection  ArtDirection verdicts: >= 7 accept, <= 4 reject, 5-6 dropped
  *   published     posts with status published in the last 12 months, and their post-specific
- *                 thumbnails: publication counts as approval (principal, 2026-10-10)
+ *                 thumbnails: publication counts as approval
  *
  * Errata rule (deterministic, every clause required):
  *   1. The row is the principal's own words: source "principal", and the complaint is not a

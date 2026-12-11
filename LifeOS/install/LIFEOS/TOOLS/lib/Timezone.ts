@@ -13,9 +13,17 @@ let cached: string | undefined;
 /** Forget the configured zone so the next call re-reads it (tests). The location zone is never cached: it is read on every call. */
 export function resetPrincipalTimezoneCache(): void { cached = undefined; }
 
-/** True when Intl accepts the zone; an unfilled template token or a typo is not a zone. */
+const zoneValidity = new Map<string, boolean>();
+
+/** Cache whether Intl accepts each zone so table reads reuse the validation across rows. */
 export function isValidTimezone(tz: string): boolean {
-  try { new Intl.DateTimeFormat(undefined, { timeZone: tz }); return true; } catch { return false; }
+  const known = zoneValidity.get(tz);
+  if (known !== undefined) return known;
+  let ok: boolean;
+  try { new Intl.DateTimeFormat(undefined, { timeZone: tz }); ok = true; } catch { ok = false; }
+  if (zoneValidity.size >= 256) zoneValidity.clear();
+  zoneValidity.set(tz, ok);
+  return ok;
 }
 
 /** Short display name for the configured zone ("PDT", "CEST"), for stamped timestamps. */
@@ -27,6 +35,7 @@ export function principalTimezoneShort(): string {
 export function principalTimezone(): string {
   const env = process.env.LIFEOS_TIMEZONE;
   if (env && isValidTimezone(env)) return env;
+  // The last known fix's zone wins, fresh or stale (Location ISA ISC-20): a stale fix is still the best guess.
   try { const here = lastTimezone(); if (here && isValidTimezone(here)) return here; } catch { /* no location: fall through */ }
   if (cached) return cached;
   try {
@@ -36,4 +45,30 @@ export function principalTimezone(): string {
     if (tz && isValidTimezone(tz)) return (cached = tz);
   } catch { /* no config yet: fall through to the machine's zone */ }
   return (cached = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
+}
+
+const dayFormatters = new Map<string, Intl.DateTimeFormat>();
+
+/**
+ * Calendar day ("YYYY-MM-DD") of an instant in a zone, default the principal's zone; null when the
+ * input does not parse. Usage and performance day buckets are cut with this, so "today" follows the
+ * principal and the two Pulse tabs agree (public PR #2294, @jacobo-ortiz; the helper reuses this
+ * resolver rather than adding a second one). A bare "YYYY-MM-DD" key has no instant and passes
+ * through unchanged. Hot loops resolve the zone once and pass it in: the default re-reads the
+ * location fix on every call.
+ */
+export function dayKey(timestamp: string | number | Date | null | undefined, tz: string = principalTimezone()): string | null {
+  if (timestamp === null || timestamp === undefined || timestamp === "") return null;
+  if (typeof timestamp === "string" && /^\d{4}-\d{2}-\d{2}$/.test(timestamp)) return timestamp;
+  const d = timestamp instanceof Date ? timestamp : new Date(timestamp);
+  if (Number.isNaN(d.getTime())) return null;
+  const zone = isValidTimezone(tz) ? tz : "UTC";
+  let f = dayFormatters.get(zone);
+  if (!f) {
+    f = new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" });
+    dayFormatters.set(zone, f);
+  }
+  const parts = f.formatToParts(d);
+  const part = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")}`;
 }

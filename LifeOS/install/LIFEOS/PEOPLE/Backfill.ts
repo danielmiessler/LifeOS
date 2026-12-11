@@ -23,7 +23,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { append, listSegments, statvsDir, type StatvsInput, type StatvsRow } from "../STATVS/index.ts";
+import { append, listSegments, replayDir, type ReplayInput, type ReplayRow } from "../REPLAY/index.ts";
 import { handlesOf } from "../RINGS/policy.ts";
 import { invariant } from "../TOOLS/Invariant.ts";
 import { daMailAccount, mailRecipients, mailRow } from "../TOOLS/gmail.ts";
@@ -55,7 +55,7 @@ export interface BackfillInput {
   /** Every store folder, from the live store and its snapshots, merged by folder name. */
   folders: StoreFolder[];
   /** The rows the history already reads (live and earlier backfill). */
-  rows: StatvsRow[];
+  rows: ReplayRow[];
   config: BridgeConfig;
   masks: Masks;
   /** The DA mailbox's Sent folder, or null when mail is not part of this run. */
@@ -69,7 +69,7 @@ export interface BackfillCounts {
   storeMessages: number; recordRows: number; recordUnattributed: number; mail: number; mailErrors: number;
   alreadyRecorded: number;
 }
-export interface BackfillPlan { rows: StatvsInput[]; counts: BackfillCounts }
+export interface BackfillPlan { rows: ReplayInput[]; counts: BackfillCounts }
 
 // ── reading the sources ─────────────────────────────────────────────────────────────────────────────────────────
 
@@ -121,7 +121,7 @@ export function readSentMail(max = 2000, account = daMailAccount()): SentMeta[] 
 export type Owner = { kind: "principal" } | { kind: "contact"; handle: string } | { kind: "group"; thread: string };
 
 /** Every thread id the record names: Relay rows' `thread`, a Linq `chatId`, and a `chat:<id>` send target. */
-export function recordThreads(rows: StatvsRow[]): Set<string> {
+export function recordThreads(rows: ReplayRow[]): Set<string> {
   const out = new Set<string>();
   for (const r of rows) {
     const d = r.data as Data;
@@ -167,7 +167,7 @@ export function planBackfill(input: BackfillInput): BackfillPlan {
     if ((d.event === "text_out" || d.event === "voice_out") && turn) live.add(`outturn:${turn}`);
     if (message) live.add(`msg:${message}`);
   }
-  const out: StatvsInput[] = [];
+  const out: ReplayInput[] = [];
   const planned = new Set<string>();
   /** Queue one row unless its fact is already recorded, live or by an earlier run, or already planned. */
   const add = (ts: string, data: Data, keys: string[]): boolean => {
@@ -308,7 +308,7 @@ export interface WriteResult { written: number; refused: number; spooled: number
 
 /** Append every planned row. Each is checked before it is written: a backfill row on the people stream, a key no
  *  earlier row holds, no own-channel value in it, and no raw address among its people or mail fields. */
-export function writeBackfill(plan: BackfillPlan, masks: Masks, existingKeys: Set<string>, sink: (row: StatvsInput) => { ok: boolean; refused?: string; spooled?: boolean } = append): WriteResult {
+export function writeBackfill(plan: BackfillPlan, masks: Masks, existingKeys: Set<string>, sink: (row: ReplayInput) => { ok: boolean; refused?: string; spooled?: boolean } = append): WriteResult {
   const res: WriteResult = { written: 0, refused: 0, spooled: 0 };
   const keys = new Set(existingKeys);
   // Every row is checked before the first is written, so a run that would break a rule writes nothing.
@@ -360,22 +360,22 @@ export function countsPerPerson(plan: BackfillPlan, projection: HistoryShards, i
 }
 
 /** The keys every earlier backfill row holds. */
-export const existingBackfillKeys = (rows: StatvsRow[]): Set<string> =>
+export const existingBackfillKeys = (rows: ReplayRow[]): Set<string> =>
   new Set(rows.filter(r => (r.data as Data).backfill === true).map(r => str((r.data as Data).key)).filter((k): k is string => !!k));
 
 /** The history writers' rows, read from their segments once: the backfill needs the rows from before rows carried a
  *  person, which the projection leaves out. A one-time read, never part of a lookup. */
-export function recordRows(dir = statvsDir()): StatvsRow[] {
+export function recordRows(dir = replayDir()): ReplayRow[] {
   const files = new Set(HISTORY_FILES);
   const streams = new Set<string>(HISTORY_STREAMS);
-  const rows: StatvsRow[] = [];
+  const rows: ReplayRow[] = [];
   for (const seg of listSegments(dir, ["personal"])) {
     if (!files.has(seg.rel.slice(seg.rel.lastIndexOf("/") + 1))) continue;
     let text: string;
     try { text = readFileSync(seg.abs, "utf8"); } catch { continue; }
     for (const line of text.split("\n")) {
       if (!line) continue;
-      try { const row = JSON.parse(line) as StatvsRow; if (row && typeof row === "object" && streams.has(row.stream) && row.data && typeof row.data === "object") rows.push(row); }
+      try { const row = JSON.parse(line) as ReplayRow; if (row && typeof row === "object" && streams.has(row.stream) && row.data && typeof row.data === "object") rows.push(row); }
       catch { /* a torn line is the record's to report */ }
     }
   }
@@ -384,7 +384,7 @@ export function recordRows(dir = statvsDir()): StatvsRow[] {
 
 // ── the run ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
-export interface RunOptions { dryRun: boolean; mail: boolean; ix: Index; stateDir?: string; statvsDir?: string; historyDir?: string }
+export interface RunOptions { dryRun: boolean; mail: boolean; ix: Index; stateDir?: string; replayDir?: string; historyDir?: string }
 export interface RunResult { plan: BackfillCounts; perPerson: PersonCount[]; write?: WriteResult }
 
 /** Plan, and unless dry, write and bring the history projection up to the record. A dry run counts against a scratch
@@ -395,14 +395,14 @@ export function runBackfill(o: RunOptions, sent: SentMeta[] | null): RunResult {
   const masks = masksFor(stateDir);
   const config = readBridgeConfig(stateDir);
   if (!masks || !config) throw new Error("the Relay bridge config cannot be read, so message text cannot be masked; nothing planned");
-  const recordDir = o.statvsDir ?? statvsDir();
+  const recordDir = o.replayDir ?? replayDir();
   const rows = recordRows(recordDir);
   const plan = planBackfill({ ix: o.ix, folders: readStore(stateDir), rows, config, masks, sent: o.mail ? sent : null });
   if (o.dryRun) {
     const dir = mkdtempSync(join(tmpdir(), "people-backfill-dry-"));
     const scratch = new HistoryShards(dir);
     try {
-      scratch.applyRows([...rows, ...plan.rows.map((r, i) => ({ ...(r as unknown as StatvsRow), id: `plan-${i}`, hlc: `plan-${String(i).padStart(8, "0")}`, ts: r.ts ?? "" }))]);
+      scratch.applyRows([...rows, ...plan.rows.map((r, i) => ({ ...(r as unknown as ReplayRow), id: `plan-${i}`, hlc: `plan-${String(i).padStart(8, "0")}`, ts: r.ts ?? "" }))]);
       return { plan: plan.counts, perPerson: countsPerPerson(plan, scratch, o.ix) };
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 /**
- * @version 1.7.0
+ * @version 1.0.7.0
  * add-bg - Add Background Color CLI
  *
  * Add a solid background color to transparent PNG images.

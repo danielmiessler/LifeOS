@@ -1,10 +1,11 @@
 /**
  * transcriptClass.ts — what a Claude Code transcript is (Tex ISA F19, ISC-237, ISC-238).
  *
- * A compaction call (compactor.ts firstTurn through inferenceSummarizer) and a principal text turn (thread.ts
- * prepareTurn) both open with the thread view as one `<chat>` block. What follows the FIRST `</chat>` tells their text
- * apart: a compaction's task header (compactor.ts LEAF_TASK_HEADER / MERGE_TASK_HEADER) or a text turn's `<turn>`
- * block. View lines have every frame tag defanged, so the first `</chat>` is the real close.
+ * A compaction call (compactor.ts firstTurn through inferenceSummarizer) opens with the thread view as one `<chat>`
+ * block. A principal text turn (thread.ts prepareTurn) opens with its `<turn>` block; one written before Relay ISC-434
+ * (2026-11-01) opened with the view too. What follows the FIRST `</chat>` tells a view-led text apart: a compaction's
+ * task header (compactor.ts LEAF_TASK_HEADER / MERGE_TASK_HEADER) or a text turn's `<turn>` block. View lines have
+ * every frame tag defanged, so the first `</chat>` is the real close.
  *
  * Text alone is never enough to call a file a compaction, because anyone can paste a leafTask into a session and the
  * lister's output is what a deletion works from. A compaction is a headless one-shot call, so the file must also show
@@ -47,6 +48,8 @@ export function isCompaction(cls: TranscriptClass): boolean {
  * compaction class here is a candidate that classifyTranscript still checks for provenance.
  */
 export function classifyFirstUserText(text: string): TranscriptClass {
+  // A text turn since ISC-434: its user turn opens with the bridge's <turn> block and holds no view.
+  if (text.startsWith(`${TURN_OPEN}\n`)) return "text-turn";
   if (!text.startsWith(VIEW_OPEN)) return "conversation";
   const close = text.indexOf(VIEW_CLOSE);
   if (close < 0) return "conversation";

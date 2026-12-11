@@ -8,7 +8,7 @@ A story file in; a verified film out. Intake, then the Storyboard beside the nar
 - `Beats.json` holds one beat per paragraph, verbatim, with scene indices from the story's `* * *` breaks, and title, author and voice from the frontmatter; read back, its beat count and scene count match the story as a reader would count them.
 - `Storyboard.json` meets the Storyboard intent's Ideal State and `StoryboardLint.ts` exits 0 before any painting; when the principal asked for the checkpoint, the storyboard was shown and they gave a go.
 - Narration was under way from the moment `Beats.json` existed. It ran beside the storyboard, its fresh-context review and the checkpoint, and then beside the bible and the shots, so time spent on the storyboard or waiting on the principal's go cost no narration time. The render waited for both the narration and every shot.
-- The run meets the Produce intent's Ideal State for this story, in the runs root (skill config `runsRoot`, never inside a git repo): `Out/verify.json` green, the review sheets viewed by me, the critique passed, and the film plus sheets in the downloads folder.
+- The run meets the Produce intent's Ideal State for this story: `Out/verify.json` green, the review sheets viewed by me, the critique passed, and the film plus sheets in the downloads folder.
 - The report names beats and scenes, the runtime, shots painted vs cached, each verify check with its numbers, what I saw on the contact sheet and motion strip, and the downloads paths, with any check that did not pass named first.
 - The film passed the Assay video eval set (`video-eval`) in Produce's verify stage, and the report names its verdict and any judged flags.
 
@@ -29,7 +29,7 @@ Needed before anything is built: the story file's path (a markdown file with par
 
 ## Gotchas
 
-The film reads the story verbatim, so any AI tell in the text is spoken aloud and lands harder than it does on a page, and a re-narration after a prose fix costs a full re-render (a first film once went out with narrator's asides in the read).
+The film reads the story verbatim, so any AI tell in the text is spoken aloud and lands harder than it does on a page, and a re-narration after a prose fix costs a full re-render.
 
 A story whose paragraphs are very long (over ~150 words) still gets one painting per paragraph; that is the format, not a defect.
 

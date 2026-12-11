@@ -4,7 +4,7 @@ Status: command -v dd-cli >/dev/null && dd-cli --version && test -f ~/.claude/LI
 
 ## What it does
 
-Order turns a plain request such as "order me ramen" or "reorder my usual" into a real DoorDash order through DoorDash's official command line tool, `dd-cli`. Searching and browsing menus are free and happen without asking. Spending money never does: before any charge the assistant shows the full itemized cart (items, fees, tax, tip, total), the card and the delivery address, and waits for your explicit yes on that total. Every order has a per-order ceiling (default $75) enforced in code, and the skill submits only through a wrapper that needs a confirmation token you type back yourself. After each order, a watcher you run in a second terminal texts you when the driver is nearby and when it lands. Amazon is a designed stub and not built. It needs a DoorDash account approved for the CLI (the CLI is waitlist-gated) and a Mac, since the login token lives in the macOS Keychain.
+Order turns a plain request such as "order me ramen" or "reorder my usual" into a real DoorDash order through DoorDash's official command line tool, `dd-cli`. Searching and browsing menus are free and happen without asking. Spending money never does: before any charge the assistant shows the full itemized cart (items, fees, tax, tip, total), the card and the delivery address, and waits for your explicit yes on that total. Every order has a per-order ceiling (default $75) enforced in code, and the skill submits only through a wrapper that needs a confirmation token you type back yourself. After each order, a watcher you run in a second terminal texts you when the driver is nearby and when it lands. Amazon order status, search, cart and ordering run through your own Amazon account signed in inside the Interceptor test browser, and only after you record your decision on Amazon's Agent Terms (below). DoorDash needs a DoorDash account approved for the CLI (the CLI is waitlist-gated) and a Mac, since the login token lives in the macOS Keychain.
 
 ## Fill in
 
@@ -34,6 +34,26 @@ Create `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Order/Config.md`. Smallest working exa
 | `--intent` template | DoorDash reviews this text on every command; keep it to the goal and leave out personal details |
 
 With no `Config.md` the submit wrapper refuses to run and says to set the skill up.
+
+For Amazon, add these lines to the same file:
+
+```markdown
+## Amazon
+
+- **Amazon agent terms:** identify as Agent/YourAssistantName
+- **Amazon ship-to:** `1 Example Rd` `00000`
+- **Amazon card:** Visa ending 4242
+```
+
+| Field | Meaning |
+|---|---|
+| Amazon agent terms | Your decision about the Agent Terms in Amazon's Conditions of Use, which say an assistant must name itself in its user agent string and must not pass as a person. Write `identify as Agent/<name>`, or `accepted, unidentified` if you choose to run without naming it and accept the risk to your account. With no line the Amazon tool does nothing. Read the terms yourself first; nobody writes this line for you |
+| Amazon ship-to | Pieces of your delivery address in backticks, such as the street line and ZIP. Checkout must show all of them or the order is refused |
+| Amazon card | Brand and last four of the card checkout must show |
+| Amazon order ceiling | Optional `$N`. Without it the Per-order ceiling applies to Amazon too |
+| Amazon no-ask ceiling | Optional `$N`. Without it every Amazon order waits for your confirmation |
+
+Sign in to Amazon once in the Interceptor test browser. No Amazon password is stored anywhere.
 
 ## Accounts and secrets
 

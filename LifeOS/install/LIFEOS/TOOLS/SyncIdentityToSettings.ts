@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.2.6
+ * @version 1.0.2.6
  * SyncIdentityToSettings.ts — Mirror PRINCIPAL_IDENTITY.md frontmatter
  * `preferences` block into settings.json `.preferences`.
  *

@@ -5,8 +5,7 @@
  *
  *   1. The ChatGPT backend usage endpoint (`/backend-api/codex/usage`, the same call the
  *      Codex TUI makes for `account/rateLimits/read`), authenticated with the access token and
- *      account id Codex keeps in `$CODEX_HOME/auth.json`. Verified live 2026-09-10: 200, one
- *      weekly window, `secondary_window: null`.
+ *      account id Codex keeps in `$CODEX_HOME/auth.json`.
  *   2. The newest `rate_limits` row in any Codex rollout log — `$CODEX_HOME/sessions/**` plus the
  *      isolated agent homes `$XDG_CACHE_HOME/lifeos-codex-homes/<agent>/sessions/**` — when the endpoint is
  *      unreachable or rejects the token (Codex refreshes its own token; this tool never does).

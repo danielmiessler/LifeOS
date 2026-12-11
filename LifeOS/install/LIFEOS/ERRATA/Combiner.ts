@@ -2,10 +2,9 @@
  * Combiner.ts — Errata v4's learned combiner at read time (ISA F6, ISC-44).
  *
  * The composers in Questions.ts turn noul answers into a diagnosis with hand-written rules and one
- * registry cut per question. Fed the labelers' own answers they score 91.8% on gold, so the rules
- * are sound; fed the engine's probabilities at fixed cuts they lose most of that, because a single cut
+ * registry cut per question. Fixed cuts can lose information from the engine's probability estimates because a single cut
  * throws away how far each probability sits from it and how the questions co-vary. The combiner
- * reads the probabilities directly, the way the router's learned heads do (LIFEOS/ROUTER/LaneQuestions.ts):
+ * reads the probabilities directly, the way the retired router's learned heads did:
  *
  * - a detect head (softmax over [not_failure, failure]) over the stage-1 answers plus cheap
  *   deterministic features of the prompt, so production can decide who gets stage 2 from stage 1;
@@ -23,20 +22,24 @@
  * the composer. Nothing here calls a model.
  */
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { lengthFeature } from "../ROUTER/LaneQuestions";
+import { lifeosPath } from "../TOOLS/Paths";
 import type { Exchange } from "./Exchanges";
 import { KEPT_DISCRIMINATORS, KNOWN_IDS, V3_CLASSES, composeFailure, composeFailureWithDiscriminators, prob, stageOf, toSlots, type Cuts, type Diagnosis, type DiscriminatorId } from "./Questions";
 import { frustrationRead } from "./Signals";
 import { validClassTierConfig, type ClassTierConfig } from "./ClassTier";
 
-export const MODEL_PATH = join(import.meta.dir, "triage-model.json");
+export const MODEL_PATH = lifeosPath("USER", "CONFIG", "errata-triage-model.json");
+
+/** Word-count feature, log-scaled into 0..1 (a 1,000-word prompt reads as 1). Moved from the retired ROUTER/LaneQuestions.ts. */
+export function lengthFeature(prompt: string): number {
+  const words = prompt.trim() ? prompt.trim().split(/\s+/).length : 0;
+  return Math.min(1, Math.log10(words + 1) / 3);
+}
 
 /**
- * Cheap deterministic features beside the nouls, each justified on gold round 1: the regex read is
- * an independent detection signal (79.6% weighted on its own) and its parts separate a profane
- * complaint from profane enthusiasm; length separates one-word approvals ("y", "do it") from
- * complaints; a session's first message cannot be reacting to a reply.
+ * Deterministic features complement the nouls. Pattern matches distinguish profane complaints
+ * from profane enthusiasm, and length helps identify brief approvals such as "go ahead".
+ * The first message in a session cannot be a reaction to a reply in that session.
  */
 export const EXTRA_FEATURES = ["length", "no_reply", "regex_fires", "regex_score", "regex_profanity", "regex_repeat", "regex_correction"] as const;
 export type ExtraFeature = (typeof EXTRA_FEATURES)[number];

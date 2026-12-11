@@ -1,7 +1,6 @@
 // The pinned cf, installed once per version into a LifeOS-owned cache and run by its full path.
-// `bunx <pin>` re-links one shared temp dir on every call, so two overlapping calls broke each
-// other about 1 in 6 times ("Failed to link cf: EEXIST", a dist module not found); three Vector
-// deploys failed on it in a row (2026-10-17). An installed bin is never re-linked by a caller.
+// Concurrent `bunx <pin>` calls can race while re-linking their shared temporary directory.
+// An installed bin is never re-linked by a caller.
 
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";

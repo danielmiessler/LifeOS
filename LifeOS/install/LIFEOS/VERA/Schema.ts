@@ -1,5 +1,5 @@
 /**
- * Vera Schema — typed claim ledger for person profiles.
+ * Vera Schema — typed claim ledger for person and company profiles.
  *
  * Design (ISA.md, articulated 2026-08-27):
  * - The profile is the artifact; every score is a projection over claim rows.
@@ -29,11 +29,17 @@ export const SOURCE_KINDS = [
 ] as const;
 export type SourceKind = (typeof SOURCE_KINDS)[number];
 
+/** Who a ledger is about: a Cortex People note or a Cortex Companies note (companies added 2026-11-25). */
+export const SUBJECT_KINDS = ["person", "company"] as const;
+export type SubjectKind = (typeof SUBJECT_KINDS)[number];
+
 export interface ClaimRow {
   /** Stable id: vc_<12 hex>. Never reused. */
   id: string;
-  /** Cortex kb-v3 People slug — the one identity namespace. */
-  person: string;
+  /** Cortex kb-v3 People slug. A row names exactly one of person or company. */
+  person?: string;
+  /** Cortex kb-v3 Companies slug, for a company's ledger. */
+  company?: string;
   /** The claim itself — one checkable or citable statement. */
   statement: string;
   /** Where this came from: URL, publication ref, or note slug. */
@@ -63,6 +69,11 @@ export interface ClaimRow {
   stated_p?: number;
   /** Optional provenance marker, e.g. "kb-import". */
   derivation?: string;
+  /**
+   * The id of an earlier row in the same ledger that this row replaces. The earlier row stays on record
+   * (the ledger is append-only history) but stops scoring and drops out of the claims list.
+   */
+  supersedes?: string;
 }
 
 /** A leaf score — always carries its own confidence machinery. */
@@ -105,8 +116,14 @@ export interface RowError { field: string; problem: string }
 /** Validate a candidate row. Returns [] when clean. */
 export function validateRow(row: Partial<ClaimRow>): RowError[] {
   const errs: RowError[] = [];
+  for (const f of ["person", "company"] as const) {
+    if (row[f] !== undefined && typeof row[f] !== "string") errs.push({ field: f, problem: "must be a slug string" });
+  }
+  const subjects = [row.person, row.company].filter((s) => typeof s === "string" && s !== "");
+  if (subjects.length === 0) errs.push({ field: "person", problem: "missing (a row names a person or a company)" });
+  if (subjects.length > 1) errs.push({ field: "company", problem: "a row names a person or a company, not both" });
   const req: (keyof ClaimRow)[] = [
-    "id", "person", "statement", "source", "source_kind",
+    "id", "statement", "source", "source_kind",
     "happened", "recorded", "axes", "kind", "confidence", "sensitivity",
   ];
   for (const f of req) {
@@ -134,11 +151,22 @@ export function validateRow(row: Partial<ClaimRow>): RowError[] {
     const v = row[f];
     if (v && !/^\d{4}-\d{2}-\d{2}/.test(v)) errs.push({ field: f, problem: "not an ISO date" });
   }
+  if (row.supersedes !== undefined) {
+    if (typeof row.supersedes !== "string" || !/^vc_[0-9a-f]{12}$/.test(row.supersedes)) errs.push({ field: "supersedes", problem: "not vc_<12 hex>" });
+    else if (row.supersedes === row.id) errs.push({ field: "supersedes", problem: "a row cannot supersede itself" });
+  }
   for (const f of ["statement", "source"] as const) {
     const v = row[f];
     if (v && looksSecret(v)) errs.push({ field: f, problem: "credential-shaped string refused" });
   }
   return errs;
+}
+
+/** The ledger a row belongs to. */
+export function subjectOf(row: Pick<ClaimRow, "person" | "company">): { kind: SubjectKind; slug: string } {
+  return typeof row.company === "string" && row.company !== ""
+    ? { kind: "company", slug: row.company }
+    : { kind: "person", slug: typeof row.person === "string" ? row.person : "" };
 }
 
 export function newClaimId(): string {

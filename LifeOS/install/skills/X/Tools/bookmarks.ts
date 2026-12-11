@@ -39,6 +39,15 @@ function basicAuth(): string {
 
 // --- PKCE Authorization ---
 
+type AuthorizationCallback = { status: "ignored" | "declined" | "missing-code" } | { status: "authorized"; code: string };
+
+export function readAuthorizationCallback(url: URL, state: string): AuthorizationCallback {
+  if (url.searchParams.get("state") !== state) return { status: "ignored" };
+  if (url.searchParams.has("error")) return { status: "declined" };
+  const code = url.searchParams.get("code");
+  return code ? { status: "authorized", code } : { status: "missing-code" };
+}
+
 async function authorize(): Promise<TokenData> {
   validateOAuth2();
   // Fail before opening a browser when there is nowhere to put the grant.
@@ -66,19 +75,23 @@ async function authorize(): Promise<TokenData> {
     const waitSeconds = Number(process.env.X_AUTHORIZE_TIMEOUT_S ?? 600);
     const timeout = setTimeout(() => { server.stop(); reject(new Error(`Authorization timed out (${waitSeconds}s)`)); }, waitSeconds * 1000);
     const server = Bun.serve({
+      hostname: "127.0.0.1",
       port: CALLBACK_PORT,
       fetch(req) {
         const url = new URL(req.url);
         if (url.pathname !== "/callback") return new Response("Not found", { status: 404 });
-        const error = url.searchParams.get("error");
-        if (error) { clearTimeout(timeout); server.stop(); reject(new Error(`Auth error: ${error}`)); return new Response(`Error: ${error}`, { headers: { "Content-Type": "text/html" } }); }
-        if (url.searchParams.get("state") !== state) { clearTimeout(timeout); server.stop(); reject(new Error("State mismatch")); return new Response("State mismatch", { headers: { "Content-Type": "text/html" } }); }
-        const c = url.searchParams.get("code");
-        if (!c) { clearTimeout(timeout); server.stop(); reject(new Error("No code")); return new Response("No code", { headers: { "Content-Type": "text/html" } }); }
+        const callback = readAuthorizationCallback(url, state);
+        if (callback.status === "ignored") return new Response("State mismatch", { status: 400 });
         clearTimeout(timeout);
+        if (callback.status !== "authorized") {
+          server.stop();
+          const message = callback.status === "declined" ? "Authorization declined" : "No code";
+          reject(new Error(message));
+          return new Response(message, { status: 400 });
+        }
         setTimeout(() => server.stop(), 500);
-        resolve(c);
-        return new Response("<h1>Authorized! Close this tab.</h1>", { headers: { "Content-Type": "text/html" } });
+        resolve(callback.code);
+        return new Response("Authorized. You may close this tab.");
       },
     });
     console.log(`Listening on http://localhost:${CALLBACK_PORT}/callback`);

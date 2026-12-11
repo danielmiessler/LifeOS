@@ -37,7 +37,7 @@
  *
  * Doc: LIFEOS/DOCUMENTATION/Assay/AssaySystem.md § Sends and publishes.
  *
- * @version 1.1.0
+ * @version 1.0.1.0
  */
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -46,10 +46,11 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { invariant } from "../Invariant.ts";
 import { getClaudeDir, getLifeosDir } from "../Paths.ts";
-import { receiptDir, receiptHeadSha, receiptId, receiptProblem, SHA_LOOKUP_MAX_FILES, mayPresentSha, shaIndexDir, unindexedReceipts, type ProofFinding, type ProofReceipt } from "./ProofReceipt.ts";
+import { receiptDir, receiptHeadSha, receiptId, receiptsBySha, SHA_LOOKUP_MAX_FILES, mayPresentSha, type ProofFinding, type ProofReceipt } from "./ProofReceipt.ts";
 import { identifyingShape, ledgerDir, readOutputLinesChecked, recordOutput, type OutputDecision, type OutputKind } from "./OutputLedger.ts";
 import { outputKind } from "./ProofKinds.ts";
 import { loadVigilEmit } from "./VigilOptional.ts";
+import { deadShortLinks, describeDead, shortLinkHost, type DeadLink } from "./ShortLinks.ts";
 
 export type SendDestination = "send" | "publish";
 /** The destination a proof ran at: a send's own, or "handoff" for a message addressed only to the principal. */
@@ -73,6 +74,11 @@ export type GateInput = {
    * still fails) and a hand-off receipt admits it. The caller decides this from config, never from the message text.
    */
   toPrincipal?: boolean;
+  /**
+   * The prose we wrote inside `body`, for the voice check: an email's text without its headers and quoted reply, an
+   * article without its title line. Defaults to the whole body. The tool computes it from the same fields it sends.
+   */
+  voiceText?: string;
 };
 
 export type GateItem = { role: "body" | "attachment"; sha256: string; receipt_id: string; file: string; decision: "allowed" | "allowed-labelled" | "overridden" };
@@ -98,6 +104,10 @@ export type GateDeps = {
   mintKey?: string;
   /** Where the override-minting hook would be installed. Default: the hooks directory of the Claude home. */
   hooksDir?: string;
+  /** Test seam: replaces the voice-audit lookup (voiceAuditFor), as runProofFn replaces the code tier. */
+  voiceAuditFn?: (text: string) => VoiceAudit | null;
+  /** Seam for the short-link check: the dead links a text names, as a sentence each. Default asks the host (ShortLinks.ts). */
+  shortLinkCheckFn?: (text: string) => Promise<string | null>;
   /** Test seam: replaces Proof's runProof. */
   runProofFn?: (o: { artifact: string; destination: ProofDestination; judgeManyFn: () => Promise<never> }) => Promise<unknown>;
 };
@@ -163,7 +173,8 @@ const tokenDir = (deps: GateDeps) => join(sendGateStateDir(deps), "tokens");
 export const MINT_KEY_SERVICE = "lifeos-sendgate-mint";
 const MINT_LOG = "mints.jsonl";
 
-const sessionIdOf = (deps: GateDeps): string => deps.sessionId ?? process.env.CLAUDE_SESSION_ID ?? "";
+// Read both Claude Code session variables so a block binds to its session and approval can release it.
+const sessionIdOf = (deps: GateDeps): string => deps.sessionId ?? (process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_CODE_SESSION_ID || "");
 
 /**
  * The HMAC key: the macOS login Keychain item `lifeos-sendgate-mint`. `create` makes it on the first mint; the consume
@@ -296,6 +307,185 @@ function consumeToken(shas: string[], channel: string, destination: SendDestinat
   return null;
 }
 
+// ── Voice audits: anything written in our voice comes from the writing system ──
+//
+// Text that leaves through a send or publish tool (a post, an email, a Discord message, an article, a video description)
+// speaks in the principal's voice or the DA's. Its text must have been through the
+// Writing skill's voice check (VoiceJudge.ts --short), whose blind AI-writing audit records a passing verdict here for the
+// exact text it read. The gate never runs that judge (no judge inside a gate, assay-everywhere ISC-15); it only reads the
+// record, and a missing record is one more reason to hold the post, which the principal's own override can release.
+// The record can only add a requirement: the code tier still runs on the exact bytes and a passing audit never softens it.
+// (post-voice-check ISA ISC-4: without it, a social post can go out without the writing system ever reading it.)
+
+/**
+ * Every channel is a voice channel unless it is named here: anything written as the principal is checked. A send
+ * tool added later is held without opting in. The exempt channels never carry the principal's
+ * voice: texts go out on the DA's own line as the DA, and an upstream GitHub report is labelled as the DA's and is
+ * mostly a patch. A message addressed only to the principal is a hand-off and is never held.
+ */
+export const VOICE_EXEMPT: ReadonlySet<string> = new Set(["imessage", "github"]);
+/** True when a send on this channel must carry a passing voice audit. */
+export const isVoiceChannel = (channel: string): boolean => !VOICE_EXEMPT.has(channel.toLowerCase());
+/** Voice channels whose text is a short post, checked with `--short` (reference posts beside the blind audit); the rest use `--blind`. */
+const POST_CHANNELS: ReadonlySet<string> = new Set(["x", "twitter", "linkedin", "bluesky", "instagram", "threads"]);
+/**
+ * The record a LinkedIn post needs: the voice check run with --linkedin, whose casual-register check decides beside the
+ * blind audit (post-voice-check ISA ISC-12): a post can pass the blind audit and still read as a press release.
+ */
+export const CASUAL_CHECK = "voicejudge-casual/1";
+export const CASUAL_CHANNELS: ReadonlySet<string> = new Set(["linkedin"]);
+export const VOICE_AUDIT_MAX_AGE_MS = 14 * 24 * 60 * 60_000;
+export type VoiceAudit = { ts: string; sha256: string; canon: string; passed: boolean; ai_probability: number; model: string; check: string; sig?: string };
+/** A post shorter than this many words is admitted only by an audit of exactly its text, never as part of a longer one. */
+export const VOICE_PART_MIN_WORDS = 8;
+
+/**
+ * The comparable form of post text: no URLs, no markdown or platform escapes, whitespace collapsed, a trailing ellipsis
+ * dropped, Unicode compatibility forms folded. A platform's formatting (LinkedIn's bold letters and escapes, a truncation)
+ * never makes audited text read as new text. Pure.
+ */
+export function canonPostText(text: string): string {
+  // NFKC folds the Unicode bold and italic letters LinkedIn styling uses back to plain letters.
+  return text.normalize("NFKC")
+    // A markdown link reads as its label, so a draft with [label](url), the [LABEL] form and the label alone compare equal.
+    .replace(/\[([^\]]+)\]\([^)\s]*\)/g, "$1")
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/[\\*_#>`~\[\]]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/(?:\.\.\.|…)$/, "")
+    .trim();
+}
+
+function voiceAuditFile(deps: Pick<GateDeps, "stateDir"> = {}): string {
+  return join(sendGateStateDir(deps), "voice-audits.jsonl");
+}
+
+/** The row's signature under the Keychain mint key: a row typed into the file by hand never verifies. */
+function voiceSig(r: Omit<VoiceAudit, "sig">, key: string): string {
+  return createHmac("sha256", key).update(JSON.stringify([r.ts, r.sha256, r.passed, r.ai_probability, r.model, r.check])).digest("hex");
+}
+
+/**
+ * True when `part` is all of `whole`, or a run of at least VOICE_PART_MIN_WORDS words inside it that starts on a word
+ * boundary and ends on one, except that a run from the very start may end mid-word (a platform's length truncation). Pure.
+ */
+export function coversPart(whole: string, part: string): boolean {
+  if (whole === part) return true;
+  if (part.split(" ").length < VOICE_PART_MIN_WORDS) return false;
+  for (let i = whole.indexOf(part); i !== -1; i = whole.indexOf(part, i + 1)) {
+    const before = i === 0 ? " " : whole[i - 1]!;
+    const after = i + part.length >= whole.length ? " " : whole[i + part.length]!;
+    if (/[\s]/.test(before) && (i === 0 || /[\s.,;:!?)"'…]/.test(after))) return true;
+  }
+  return false;
+}
+
+/** Records one voice-audit verdict for the exact text it read. Called by the Writing skill's voice check, never by a gate. */
+export function recordVoiceAudit(text: string, v: { passed: boolean; ai_probability: number; model: string; check: string }, deps: Pick<GateDeps, "stateDir" | "now" | "mintKey"> = {}): VoiceAudit {
+  const canon = canonPostText(text);
+  invariant(canon.length > 0, "a voice audit reads some text");
+  invariant(Number.isFinite(v.ai_probability) && v.ai_probability >= 0 && v.ai_probability <= 1, "ai_probability is 0..1");
+  const base = { ts: (deps.now ?? (() => new Date()))().toISOString(), sha256: sha256(canon), canon, passed: v.passed, ai_probability: v.ai_probability, model: v.model, check: v.check };
+  const key = mintKey(deps as GateDeps, true);
+  invariant(key !== null, "a voice audit is signed with the send gate key");
+  const row: VoiceAudit = { ...base, sig: voiceSig(base, key) };
+  privateDir(sendGateStateDir(deps));
+  const file = voiceAuditFile(deps);
+  appendFileSync(file, JSON.stringify(row) + "\n", { mode: 0o600 });
+  chmodSync(file, 0o600);
+  return row;
+}
+
+/**
+ * The voice audit that decides this post text, from signed rows of the last 14 days. A failing audit of exactly this
+ * text decides first, so re-running the check never erases a fail: the text has to change. Otherwise the newest passing
+ * audit that covers it (coversPart: the whole text, or a run of at least VOICE_PART_MIN_WORDS whole words inside it).
+ * With `check`, only a passing audit of that check admits the text; a failing audit of any check still decides first.
+ */
+export function voiceAuditFor(text: string, deps: Pick<GateDeps, "stateDir" | "now" | "mintKey"> = {}, check?: string): VoiceAudit | null {
+  const canon = canonPostText(text);
+  if (!canon) return null;
+  const file = voiceAuditFile(deps);
+  if (!existsSync(file)) return null;
+  const key = mintKey(deps as GateDeps);
+  if (key === null) return null;
+  const now = (deps.now ?? (() => new Date()))().getTime();
+  const sha = sha256(canon);
+  let fail: VoiceAudit | null = null;
+  let pass: VoiceAudit | null = null;
+  for (const line of readFileSync(file, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    let r: VoiceAudit;
+    try { r = JSON.parse(line) as VoiceAudit; } catch { continue; }
+    if (typeof r.canon !== "string" || typeof r.ts !== "string" || typeof r.passed !== "boolean" || typeof r.sig !== "string") continue;
+    const at = Date.parse(r.ts);
+    if (!Number.isFinite(at) || now - at > VOICE_AUDIT_MAX_AGE_MS || at > now + 60_000) continue;
+    const { sig, ...unsigned } = r;
+    const want = voiceSig(unsigned, key);
+    if (sig.length !== want.length || !timingSafeEqual(Buffer.from(sig), Buffer.from(want))) continue;
+    if (r.sha256 !== sha256(r.canon)) continue;
+    // Rows are compared in today's canonical form, so a row written before a canon change still matches its text.
+    const rc = canonPostText(r.canon);
+    if (!r.passed) { if ((r.sha256 === sha || rc === canon) && (!fail || r.ts >= fail.ts)) fail = r; continue; }
+    if (check !== undefined && r.check !== check) continue;
+    if (coversPart(rc, canon) && (!pass || r.ts >= pass.ts)) pass = r;
+  }
+  return fail ?? pass;
+}
+
+/**
+ * The prose we wrote in a message body. Left out: the quoted original under an "On <date> <who> wrote:" line, a block
+ * of ">" lines that ends the message (a reply's quote), and a forwarded message below its "Forwarded message" line.
+ * A ">" line we wrote inside our own text stays in. Pure.
+ */
+export function authoredProse(body: string): string {
+  const lines = body.split("\n");
+  let end = lines.length;
+  const cut = lines.findIndex((l) => /^On .{0,200}wrote:\s*$/.test(l) || /^-{5,}\s*Forwarded message\s*-{5,}\s*$/i.test(l.trim()));
+  if (cut >= 0) end = cut;
+  while (end > 0 && (/^\s*>/.test(lines[end - 1]!) || !lines[end - 1]!.trim())) end--;
+  // A body that is nothing but ">" lines is all ours (a blockquote we wrote), never all someone else's.
+  if (end === 0 && cut < 0) return body;
+  return lines.slice(0, end).join("\n");
+}
+
+/**
+ * The words of an HTML body: style and script blocks, a Gmail reply's quoted original and a forwarded message removed,
+ * then tags dropped and the common entities decoded. Only for a body that IS HTML; plain text is never tag-stripped. Pure.
+ */
+export function htmlText(html: string): string {
+  return html
+    .replace(/<(style|script)\b[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<div[^>]*class="[^"]*gmail_quote[\s\S]*$/i, " ")
+    .replace(/<blockquote[^>]*gmail_quote[\s\S]*?<\/blockquote>/gi, " ")
+    .replace(/<br\s*\/?>|<\/(p|div|li|h[1-6]|tr)>/gi, "\n")
+    .replace(/<\/?[a-zA-Z][^<>]*>/g, " ")
+    .replace(/&rsquo;|&lsquo;/g, "'").replace(/&rdquo;|&ldquo;/g, "\"").replace(/&mdash;/g, "—").replace(/&ndash;/g, "–").replace(/&hellip;/g, "…")
+    .replace(/&#(\d+);/g, (_m, n) => String.fromCodePoint(Number(n))).replace(/&#x([0-9a-f]+);/gi, (_m, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&#0?39;|&apos;/g, "'").replace(/&amp;/g, "&");
+}
+
+/** Why a voice-channel post or message is held, or null when the writing system has passed this text. Pure over the record. */
+export function voiceHold(input: Pick<GateInput, "channel" | "destination" | "body" | "toPrincipal" | "voiceText" | "kind">, deps: Pick<GateDeps, "stateDir" | "now" | "voiceAuditFn" | "mintKey"> = {}): string | null {
+  const channel = input.channel.toLowerCase();
+  if (input.toPrincipal === true || !isVoiceChannel(channel)) return null;
+  // Only written text has a voice: an image, audio or video body is checked by its own gates.
+  if (input.kind && !["text", "page", "doc"].includes(input.kind)) return null;
+  const whole = typeof input.body === "string" ? input.body : new TextDecoder().decode(input.body);
+  // A tool's voiceText that reduces to nothing while the body has words is read as the whole body: never an empty pass.
+  const text = input.voiceText !== undefined && canonPostText(input.voiceText) ? input.voiceText : whole;
+  if (!canonPostText(text)) return null;
+  const needs = CASUAL_CHANNELS.has(channel) ? CASUAL_CHECK : undefined;
+  const found = deps.voiceAuditFn ? deps.voiceAuditFn(text) : voiceAuditFor(text, deps, needs);
+  // A passing record of another check never admits a LinkedIn post; a failing record of any check still holds it.
+  const a = found && found.passed && needs !== undefined && found.check !== needs ? null : found;
+  if (!a) return `this text never went through the writing system's voice check${needs ? " for LinkedIn (the casual-register check)" : ""}: put exactly the text we wrote in a file and run bun skills/Writing/Tools/VoiceJudge.ts <file> ${POST_CHANNELS.has(channel) ? (needs ? "--short --linkedin" : "--short") : "--blind"}`;
+  if (!a.passed && a.check === CASUAL_CHECK) return `the writing system's voice check failed this exact text (AI-written p=${a.ai_probability.toFixed(2)}; a LinkedIn post must also read as the principal talking casually); rewrite it the way the principal would say it out loud, never by adding feeling, then check the new text`;
+  if (!a.passed) return `the writing system's voice check failed this exact text (reads as AI-written, p=${a.ai_probability.toFixed(2)}); cut or plainly restate the flagged lines, never add feeling, then check the new text`;
+  return null;
+}
+
 // ── The gate ─────────────────────────────────────────────────────────────────
 
 const KIND_EXT: Record<string, string> = { text: ".txt", page: ".html", doc: ".txt", image: ".png", audio: ".mp3", video: ".mp4", diff: ".txt" };
@@ -323,61 +513,10 @@ export const SEND_SCAN_BUDGET_MS = 8000;
 export { receiptHeadSha };
 
 export function earnedFailuresBySha(sha: string, dir: string = receiptDir(), budgetMs = 1000, maxFiles = SHA_LOOKUP_MAX_FILES, clock: () => number = () => performance.now()): EarnedScan {
-  const out: ProofFinding[] = [];
-  try {
-    if (!HEX64.test(sha)) return { findings: out, complete: false, why: "the bytes have no valid sha256" };
-    if (!existsSync(dir)) return { findings: out, complete: true }; // no store yet: nothing was ever recorded
-    const deadline = clock() + budgetMs;
-    // ISC-43: an indexed receipt can describe these bytes only if by-sha/<sha>/ points at it; a receipt the index does
-    // not list could describe any bytes, so it is read in full. Every receipt read gets the same checks as before.
-    const pointed = join(shaIndexDir(dir), sha);
-    const names = [...new Set([
-      ...(existsSync(pointed) ? readdirSync(pointed).filter((x) => HEX64.test(x)).map((x) => `${x}.json`) : []),
-      ...unindexedReceipts(dir),
-    ])];
-    if (names.length > maxFiles) return { findings: out, complete: false, why: `the receipt store holds ${names.length} receipts, past the ${maxFiles} the gate can read` };
-    for (const n of names) {
-      if (clock() > deadline) return { findings: out, complete: false, why: `the receipt scan ran past its ${budgetMs} ms budget` };
-      // Proof writes receipts pretty-printed with the top-level sha256 as the third key, inside the first few hundred
-      // bytes. When the head shows that key holding other bytes' sha, the receipt describes other bytes and the rest
-      // of it is never read (reading a very large store can run past the send budget and hold every send). A head with
-      // no such key (another layout, a torn file) falls through to the full read below.
-      const headSha = receiptHeadSha(join(dir, n));
-      if (headSha !== null && headSha !== sha) continue;
-      let text: string;
-      try { text = readFileSync(join(dir, n), "utf8"); } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === "ENOENT") continue; // removed between listing and read
-        return { findings: out, complete: false, why: `receipt ${n.slice(0, 8)} is unreadable` };
-      }
-      // A receipt for these bytes carries `"sha256": "<sha>"` verbatim, so a file without the sha text cannot match;
-      // skipping its parse changes no verdict and keeps a ~1 GB store inside the budget (a full parse of
-      // thousands of receipts can run past the budget and hold every send).
-      // JSON may spell the same sha with \u escapes, which the text test cannot see, so a file holding any escape is
-      // parsed too (S059 final review: an escaped sha skipped a receipt for these exact bytes). JSON.stringify writes
-      // \u only for control characters and lone surrogates, so this adds a parse for almost no stored receipt.
-      if (!text.includes(sha) && !text.includes("\\u")) continue;
-      let raw: unknown;
-      // A file that holds this sha but cannot be parsed, or parses as a receipt for these bytes that the validator
-      // rejects, may be the one record of an earned failure: the scan cannot say "none" past it (S059). Receipts are
-      // written by rename, so a torn one is damage or tampering, never a write in progress. The send is held until
-      // the file is repaired or removed.
-      try { raw = JSON.parse(text); } catch {
-        return { findings: out, complete: false, why: `receipt ${n.slice(0, 8)} holds these bytes' sha but is malformed and cannot be parsed` };
-      }
-      if (!raw || typeof raw !== "object" || (raw as { sha256?: unknown }).sha256 !== sha) {
-        // The head named these bytes but the parsed receipt names others: a duplicate key or a damaged file. The
-        // proof writer (JSON.stringify) never writes that, so the scan cannot call it "not these bytes" (S059).
-        if (headSha === sha) return { findings: out, complete: false, why: `receipt ${n.slice(0, 8)} names these bytes' sha in its head but parses as a receipt for other bytes` };
-        continue;
-      }
-      const problem = receiptProblem(raw);
-      if (problem !== null) return { findings: out, complete: false, why: `receipt ${n.slice(0, 8)} for these bytes is invalid: ${problem}` };
-      for (const f of (raw as ProofReceipt).findings ?? []) if (f.severity === "fail" && f.tier !== "code") out.push(f);
-    }
-    return { findings: out, complete: true };
-  } catch (e) {
-    return { findings: out, complete: false, why: `the receipt store could not be read: ${e instanceof Error ? e.message : String(e)}` };
-  }
+  const scan = receiptsBySha(sha, { dir, budgetMs, maxFiles, now: clock });
+  const findings = [...scan.receipts, ...scan.history].flatMap(({ receipt }) =>
+    receipt.findings.filter((finding) => finding.severity === "fail" && finding.tier !== "code"));
+  return scan.complete ? { findings, complete: true } : { findings, complete: false, why: scan.why };
 }
 
 async function proofItem(item: Item, destination: ProofDestination, deps: GateDeps): Promise<{ ok: true; receipt_id: string; flags: ProofFinding[]; reason: string; unmeasured: boolean } | { ok: false; reason: string; findings: ProofFinding[] }> {
@@ -388,7 +527,7 @@ async function proofItem(item: Item, destination: ProofDestination, deps: GateDe
     return runProof(o as never);
   });
   // Earned failures are collected from the store BEFORE this send writes its own code-only receipt for the same bytes.
-  // No file cap: the live store passed 5,000 receipts in 2026-10, and a capped scan holds the send (fail closed).
+  // Scan without a file cap so older receipts can still contribute evidence.
   // With the store indexed this reads only the receipts for these bytes plus any unindexed ones (ISC-43).
   const priorScan = earnedFailuresBySha(item.sha, receiptDir(), SEND_SCAN_BUDGET_MS, Number.POSITIVE_INFINITY);
   if (!priorScan.complete) return { ok: false, reason: `the earned-failure check could not finish (${priorScan.why}), so the send is held`, findings: priorScan.findings };
@@ -417,6 +556,22 @@ function pruneProofDir(dir: string, nowMs: number): void {
 /** The proof command for a file, in the exact form the principal or the DA can run. */
 export function proofCommand(file: string, destination: ProofDestination): string {
   return `bun skills/Assay/Tools/Proof.ts run --artifact ${file} --destination ${destination}`;
+}
+
+const TEXT_KINDS = new Set(["text", "page", "doc"]);
+/** Why the text cannot go out because of its short links, or null. Binary kinds carry no links to check. */
+async function shortLinkHold(input: GateInput, bytes: Uint8Array, kind: GateKind, deps: GateDeps): Promise<string | null> {
+  if (!TEXT_KINDS.has(kind) && typeof input.body !== "string") return null;
+  const text = typeof input.body === "string" ? input.body : new TextDecoder().decode(bytes);
+  if (deps.shortLinkCheckFn) return deps.shortLinkCheckFn(text);
+  try {
+    const host = shortLinkHost();
+    if (!host) return null;
+    const dead: DeadLink[] = await deadShortLinks(text, { host });
+    return dead.length ? `${dead.length} short link(s) do not resolve: ${describeDead(dead, host)}. Create each one first, then send again.` : null;
+  } catch (e) {
+    return `the short-link check could not run: ${(e as Error)?.message ?? e}`;
+  }
 }
 
 export async function sendGate(input: GateInput, deps: GateDeps = {}): Promise<GateResult> {
@@ -459,6 +614,25 @@ export async function sendGate(input: GateInput, deps: GateDeps = {}): Promise<G
 
     const done: { item: Item; r: Awaited<ReturnType<typeof proofItem>> }[] = [];
     for (const item of items) done.push({ item, r: await proofItem(item, proofDest, deps) });
+    // A post in our voice also needs the writing system's passing voice audit of this text (see voiceHold above).
+    // Where no principal override exists (a public install ships without the minter), a hold could never be released,
+    // so there the voice result is a printed flag instead.
+    const voice = voiceHold(input, deps);
+    const hold = voice && overrideMinterInstalled(deps) ? voice : null;
+    if (voice && !hold && done[0]!.r.ok) (done[0]!.r as { flags: ProofFinding[] }).flags.push({ check: "voice-system", tier: "code", severity: "flag", message: voice });
+    if (hold) {
+      const vf: ProofFinding = { check: "voice-system", tier: "code", severity: "fail", message: hold };
+      const r0 = done[0]!.r;
+      done[0] = { item: done[0]!.item, r: r0.ok ? { ok: false, reason: hold, findings: [vf] } : { ok: false, reason: `${r0.reason}; and ${hold}`, findings: [...r0.findings, vf] } };
+    }
+    // Verify that outward short links redirect before sending. Hold the send if verification is unavailable.
+    // Messages only to the principal are exempt.
+    const dead = input.toPrincipal === true ? null : await shortLinkHold(input, body.bytes, kind, deps);
+    if (dead) {
+      const sf: ProofFinding = { check: "short-links", tier: "code", severity: "fail", message: dead };
+      const r0 = done[0]!.r;
+      done[0] = { item: done[0]!.item, r: r0.ok ? { ok: false, reason: dead, findings: [sf] } : { ok: false, reason: `${r0.reason}; and ${dead}`, findings: [...r0.findings, sf] } };
+    }
     const failed = done.filter((d) => !d.r.ok);
     const flags = done.flatMap((d) => (d.r.ok ? d.r.flags : []));
     const unmeasured = done.some((d) => d.r.ok && d.r.unmeasured);
@@ -509,7 +683,10 @@ function recordBlockedSend(input: GateInput, blocked: Item[], reason: string, de
     try {
       const clip = `blocked by SendGate: ${reason.replace(/\s+/g, " ")}`.slice(0, 240);
       recordOutput({
-        session_id: sessionIdOf(deps) || "send-tool", boundary: input.destination, channel: input.channel,
+        session_id: deps.sessionId === undefined
+          ? (process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDE_SESSION_ID || "send-tool")
+          : (deps.sessionId || "send-tool"),
+        boundary: input.destination, channel: input.channel,
         kind: it.role === "body" ? (input.kind ?? "text") : ((outputKind(it.file) as OutputKind | null) ?? "text"), target: classTarget(input),
         artifact: it.file, receipt_id: null, decision: "blocked",
         reason: identifyingShape(clip) === null ? clip : "blocked by SendGate: the proof check failed",
@@ -541,7 +718,7 @@ export function formatBlocked(g: GateBlocked, tool: string, deps: Pick<GateDeps,
   if (g.file) lines.push(`Exact bytes checked: ${g.file}`);
   if (g.proofCommand) lines.push(`Clear it (fix the content, then the tool re-checks it): ${g.proofCommand}`);
   // The override path exists only where the hook that mints tokens is installed; a public install does not ship it.
-  if (g.sha256 && overrideMinterInstalled(deps)) lines.push("Only the principal can override: they say \"send it anyway\" in the session, then re-run the same command.");
+  if (g.sha256 && overrideMinterInstalled(deps)) lines.push(`Only the principal can release it: ask him in plain words whether to send it anyway, naming Block ${g.sha256.slice(0, 8)}; his yes in this session releases it, then re-run the same command.`);
   lines.push("Nothing was sent.");
   return lines.join("\n");
 }
@@ -569,7 +746,10 @@ export function recordSent(m: SentMeta, deps: GateDeps = {}): { ok: true } | { o
       return { ok: false, error: "proofed copy missing" };
     }
     const r = recordOutput({
-      session_id: m.session_id ?? process.env.CLAUDE_SESSION_ID ?? "send-tool", skill: m.skill ?? null,
+      session_id: m.session_id === undefined
+        ? (process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDE_SESSION_ID || "send-tool")
+        : (m.session_id || "send-tool"),
+      skill: m.skill ?? null,
       boundary: m.destination, channel: m.channel, kind: m.kind ?? (outputKind(file) as OutputKind | null) ?? "text", target: m.target ?? "other",
       artifact: file, receipt_id: m.receipt_id, decision: m.decision, reason: m.reason.slice(0, 200),
       approved_sha256: m.sha256, dir: deps.ledgerDir,

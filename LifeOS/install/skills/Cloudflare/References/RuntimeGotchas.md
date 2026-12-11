@@ -1,6 +1,23 @@
 # Cloudflare Runtime Gotchas
 
-Product- and runtime-specific failures that bite only some runs: Worker execution limits, static assets caching, D1 export and migrations, Durable Object containers, Astro, and when a Worker needs a Container at all. The gotchas every run needs stay in SKILL.md § Gotchas.
+Product- and runtime-specific failures that bite only some runs: choosing KV, D1 or a Durable Object for state, Worker execution limits, static assets caching, D1 export and migrations, Durable Object containers, Astro, and when a Worker needs a Container at all. The gotchas every run needs stay in SKILL.md § Gotchas.
+
+
+## Choosing where state lives: KV, D1 or a Durable Object
+
+Pick the store by the guarantee the code needs, never by the product name.
+
+| The code needs | Use | Why |
+|---|---|---|
+| Read-mostly data one writer updates (config, cached pages, feature flags) | KV | Reads are cached at the edge. Cloudflare's KV docs: other locations can see a change "up to 60 seconds or more" late, and one key takes 1 write per second. |
+| One exact yes or no across requests: "seen this event?", "claimed this minute?", a counter that must not lose updates | D1, one atomic statement | `INSERT … ON CONFLICT DO NOTHING` and checking `meta.changes`, or `ON CONFLICT DO UPDATE … RETURNING`, settles it in one step. |
+| One named thing that needs memory between requests, an ordered queue, its own timer, or live WebSockets (a room, a call, a run, a shard) | A Durable Object per thing | One instance per name, single-threaded, with private SQLite and alarms. |
+
+- **A check followed by a write is two steps, whatever the store.** KV read-then-put and D1 SELECT-then-UPDATE both let two requests pass the check. Fold the check into the write (D1) or route every request for that key through one object. A payment webhook that checks "seen this event?" and then records it has this race.
+- **Exactly-once needs one transaction.** When the work is more than one write (a webhook that calls an API, then updates rows), a claim taken before it can strand the item if the Worker stops, and a mark written after it can replay it over newer state; leases trade one for the other. Make the work itself safe to repeat (apply the object's current state) and use the dedup only to skip work.
+- **An object runs one request at a time, but it interleaves while it awaits a `fetch()`.** Single-threaded is not the same as one request start to finish; use `blockConcurrencyWhile` only for short state changes (its callback gets 30 seconds).
+- **A singleton object is a bottleneck by design.** Name objects after small things (one per call, per run, per hill), and keep a global one only where order across everything is the point.
+- **An awake object is billed by the second.** Duration counts while it sits in memory; a pending `setTimeout`, an open outbound connection or a standard-API WebSocket keeps it awake, and the hibernation WebSocket API does not.
 
 ## Background work limits
 
@@ -24,7 +41,7 @@ Product- and runtime-specific failures that bite only some runs: Worker executio
 
 ## Durable Object containers
 
-- **Durable Object containers need cf ≥ 1.0.0-beta.10 with its matching `@cloudflare/vite-plugin`.** beta.6 refuses every container-backed Durable Object export with "Container … must have exactly one Build Output config", whether the image is a Dockerfile or a registry reference. A project pinned to an older toolchain fails only on its container Workers; bump `cf`, `@cloudflare/vite-plugin` and `vite` together. CfEnv deploys with its own pinned cf (`CF_PACKAGE`, below beta.10 when this was written), so a container Worker also needs that pin moved (SKILL.md § How It Works).
+- **Durable Object containers need cf ≥ 1.0.0-beta.10 with its matching `@cloudflare/vite-plugin`.** beta.6 refuses every container-backed Durable Object export with "Container … must have exactly one Build Output config", whether the image is a Dockerfile or a registry reference. A project pinned to an older toolchain fails only on its container Workers; bump `cf`, `@cloudflare/vite-plugin` and `vite` together. Airlock deploys with its own pinned cf (`CF_PACKAGE`, below beta.10 when this was written), so a container Worker also needs that pin moved (SKILL.md § How It Works).
 - **A container application keeps the name it was created with.** Renaming a Worker in place leaves its container app and Durable Object namespace on the old name. cf names a container by the config's `defineContainer({ name })`, so a config that uses the new Worker's name creates a second application. Read the live names first (`GET /accounts/{id}/containers/applications`) and pin them in the config.
 
 ## Container vs isolate

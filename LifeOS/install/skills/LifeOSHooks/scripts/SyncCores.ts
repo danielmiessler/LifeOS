@@ -20,7 +20,6 @@ export const CORES: ReadonlyArray<[string, string]> = [
   ["hooks/lib/egress-shapes.ts", "hooks/lib/egress-shapes.ts"],
   ["hooks/lib/outbound-shapes.ts", "hooks/lib/outbound-shapes.ts"],
   ["hooks/lib/context-reduction-core.ts", "hooks/lib/context-reduction-core.ts"],
-  ["LIFEOS/TOOLS/InjectionShapes.ts", "hooks/lib/injection-shapes.ts"],
   ["hooks/lib/route-label.ts", "hooks/lib/route-label.ts"],
   ["hooks/lib/subagent-sandbox-wrap.ts", "hooks/lib/subagent-sandbox-wrap.ts"],
   ["hooks/lib/glyph-core.ts", "hooks/lib/glyph-core.ts"],

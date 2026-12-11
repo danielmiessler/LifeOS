@@ -20,7 +20,7 @@
  *   bun Tide.ts --json          # full state
  *   bun Tide.ts --station <id>  # force a specific NOAA station
  *
- * @version 1.0.4
+ * @version 1.0.0.4
  */
 
 import { mkdirSync, readFileSync, writeFileSync, statSync } from "node:fs";

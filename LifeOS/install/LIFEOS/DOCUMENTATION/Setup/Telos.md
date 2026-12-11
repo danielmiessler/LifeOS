@@ -1,5 +1,5 @@
 ---
-version: 1.0.1
+version: 1.0.0.1
 ---
 
 # TELOS (your goals and where you stand)

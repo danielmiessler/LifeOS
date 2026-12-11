@@ -1,9 +1,9 @@
 /**
- * @version 1.4.4
+ * @version 1.0.4.5
  * learning-readback.ts - Close the learning loop by reading learnings back into context
  *
  * PURPOSE:
- * The LifeOS learning system writes extensively (8,400+ files across 5 hooks) but
+ * LifeOS captures lessons in several hooks, but
  * previously had no readback mechanism. This library provides fast, compact
  * readers that LoadContext.hook.ts calls at session start to inject accumulated
  * knowledge back into the model's context.

@@ -1,6 +1,6 @@
 # cf CLI Reference
 
-Detail on Cloudflare's `cf` CLI behind the SKILL.md How It Works summary: the command map, discovery, output, auth order, local mode, extra capabilities, and the Code Mode MCP fallback. Every account-touching command here runs as `bun ~/.claude/LIFEOS/TOOLS/CfEnv.ts <cf args>`.
+Detail on Cloudflare's `cf` CLI behind the SKILL.md How It Works summary: the command map, discovery, output, auth order, local mode, extra capabilities, and the Code Mode MCP fallback. Every account-touching command here runs as `bun ~/.claude/LIFEOS/TOOLS/Airlock.ts <cf args>`.
 
 ## Decision rule (when to use which)
 
@@ -24,7 +24,7 @@ Cloudflare's agent-first CLI, built by the Wrangler team. It covers the whole Cl
 
 - **Discovery.** `cf cli search "<describe the task>"` returns five JSON matches; pick one and read its `--help`. `cf schema <command>` shows the API request behind it.
 - **Output.** Pretty JSON on stdout for structured results, raw bytes for binary ones. Filter with `jq`. `CF_QUIET=1` or `-q` removes progress output.
-- **Auth.** cf reads `CLOUDFLARE_API_TOKEN` (and `CLOUDFLARE_ACCOUNT_ID`) from its environment first, then an OAuth profile (`cf auth login`). The master token is the credential of record and CfEnv is how it reaches cf; an OAuth profile is a fallback only.
+- **Auth.** cf reads `CLOUDFLARE_API_TOKEN` (and `CLOUDFLARE_ACCOUNT_ID`) from its environment first, then an OAuth profile (`cf auth login`). The master token is the credential of record and Airlock is how it reaches cf; an OAuth profile is a fallback only.
 - **Local mode.** `--local` points a command at local resource simulations (state in `~/.config/cloudflare/state`), for testing D1/KV/R2 scripts without touching production.
 
 ## Capabilities beyond the decision table
@@ -37,4 +37,4 @@ Cloudflare's agent-first CLI, built by the Wrangler team. It covers the whole Cl
 
 ## Code Mode MCP fallback
 
-**Code Mode MCP** is a fallback for API reads only when it is connected and CfEnv is unavailable. The server (`https://mcp.cloudflare.com/mcp`) exposes the entire Cloudflare API through two tools: `search("<keywords>")` finds endpoints, and `execute("<METHOD> <path>")` calls one. It authenticates with its own OAuth on first use.
+**Code Mode MCP** is a fallback for API reads only when it is connected and Airlock is unavailable. The server (`https://mcp.cloudflare.com/mcp`) exposes the entire Cloudflare API through two tools: `search("<keywords>")` finds endpoints, and `execute("<METHOD> <path>")` calls one. It authenticates with its own OAuth on first use.

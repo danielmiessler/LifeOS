@@ -6,7 +6,7 @@ evals:
     falsifier: "the reviewer identifies a material tension omitted, collapsed, or misrepresented in the delivered synthesis"
 metadata:
   short-description: "Explore one question at tactical and strategic zoom levels, then synthesize scope and design tensions. Use IterativeDepth for different analytical lenses."
-version: 1.0.17
+version: 1.0.0.17
 description: "3-pass scope oscillation that holds a question constant while shifting zoom — narrow/tactical, wide/strategic, then synthesis — to surface design tensions, scope recommendations, and coherence assessments invisible at any single zoom level. USE WHEN aperture oscillation, oscillate scope, zoom in and out, tactical vs strategic, scope framing, design tension, system coherence check, local vs global design, wrong scope, scope negotiation. NOT FOR lens rotation across angles (use IterativeDepth)."
 ---
 

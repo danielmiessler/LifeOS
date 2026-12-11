@@ -1,0 +1,11 @@
+{
+  "_about": "SubRouter's switching rules. threshold: move a session off an account past this percent of any window. expiringWithinHours / expiringMinLeftPct: spend a week that is about to reset first. resetHolders: favour accounts holding resets when the others run low. exclude: slugs SubRouter never routes to. temporary: dated overrides, each with an 'until'.",
+  "rules": {
+    "threshold": 99,
+    "expiringWithinHours": 24,
+    "expiringMinLeftPct": 1,
+    "resetHolders": { "enabled": true, "othersRoomBelowPct": 50, "weight": 3 },
+    "exclude": []
+  },
+  "temporary": []
+}

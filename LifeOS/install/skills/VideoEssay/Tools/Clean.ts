@@ -4,6 +4,7 @@ import { basename, extname, join } from "node:path";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { alignWords } from "./Align.ts";
 import { PARAGRAPH_SPANS_FILE, argValue, ensureDir, isNarrator, isSynthesizedNarrator, readJson, resolveRunDir, runPaths, sha256, spansFromWords, VOICE_TARGET_LUFS, VOICE_TRUE_PEAK, writeJson, type ParagraphSpan, type ParagraphSpansRecord, type Post, type RunMeta, type Word } from "./Lib.ts";
+import { checkThreads } from "../../../LIFEOS/TOOLS/CpuBudget.ts";
 
 /**
  * The tight-cut engine an install provides for a recorded reading; Clean reads only these fields of its plan.
@@ -215,7 +216,7 @@ async function transcribeWords(wav: string, dir: string): Promise<{ words: Word[
   const out = ensureDir(join(dir, `.level-whisper-${sha256(readFileSync(wav)).slice(0, 12)}`));
   const json = join(out, `${basename(wav, extname(wav))}.json`);
   if (!existsSync(json)) {
-    const r = await capture(["whisper", wav, "--model", "small.en", "--language", "en", "--word_timestamps", "True", "--output_format", "json", "--output_dir", out, "--fp16", "False", "--verbose", "False"]);
+    const r = await capture(["whisper", wav, "--threads", String(checkThreads()), "--model", "small.en", "--language", "en", "--word_timestamps", "True", "--output_format", "json", "--output_dir", out, "--fp16", "False", "--verbose", "False"]);
     invariant(r.code === 0 && existsSync(json), `whisper failed on ${wav}: ${r.err.slice(-300)}`);
   }
   const transcript = readJson<{ segments: { words?: { word: string; start: number; end: number }[] }[] }>(json);
@@ -226,7 +227,7 @@ async function transcribeWords(wav: string, dir: string): Promise<{ words: Word[
 }
 
 /**
- * The paragraph spans on cleaned.wav. A synthesized take's (clone or DA) come from its Fish alignment (Ingest's
+ * The paragraph spans on cleaned.wav. A synthesized take's (clone or DA) come from its ElevenLabs alignment (Ingest's
  * paragraph-spans.json, bound by hash to the source.wav cleaned.wav was copied from). A recording's come from a
  * transcript of the cut, aligned to the post the same way Align does it.
  */

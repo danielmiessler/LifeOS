@@ -178,7 +178,7 @@ differs: .config/<tool>/<file>
 ✅ Backed up .config/editor
 ✅ Backed up .config/terminal
 ✅ Backed up .config/shell-tool
-Backup complete at: $DOTFILES_BACKUPS/<YYYYMMDD_HHMMSS>
+Backup complete at: $DOTFILES_BACKUPS/<YYYYMMDD_HHMMSS.xxxxxx>
 
 ⚠️  READY TO RESTORE DOTFILES
 
@@ -197,5 +197,5 @@ Backup complete at: $DOTFILES_BACKUPS/<YYYYMMDD_HHMMSS>
 === Post-Restore Actions ===
 1. Reload shell: source ~/.zshrc
 2. Restart terminal: exec zsh
-3. Backup preserved at: $DOTFILES_BACKUPS/<YYYYMMDD_HHMMSS>
+3. Backup preserved at: $DOTFILES_BACKUPS/<YYYYMMDD_HHMMSS.xxxxxx>
 ```

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0
+ * @version 1.0.0.2
  * AnthropicApi.ts — LifeOS's pay-per-token lane on the Anthropic Messages API, for unattended
  * work that must not ride the subscription (ISA 20261007-haiku-replaces-luna-terra, HAI-5).
  *
@@ -123,6 +123,8 @@ export async function postMessages(key: string, body: Record<string, unknown>, o
         headers: { "x-api-key": key, "anthropic-version": ANTHROPIC_VERSION, "content-type": "application/json" },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(left),
+        // Disable Bun's own fetch timeout so the signal above sets the deadline (R205).
+        timeout: false,
       });
     } catch (e) {
       last = { status: 0, error: String(e).slice(0, 300) };

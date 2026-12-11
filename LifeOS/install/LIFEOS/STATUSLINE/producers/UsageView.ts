@@ -1,10 +1,12 @@
 import { homedir } from "node:os";
+import { withFleetActivity, withFleetLoad } from "./LocalHosts";
 import { invariant } from "../../TOOLS/Invariant";
 import { privateExtension } from "../Private";
 import { overageLine } from "../../TOOLS/UsageOverage";
 import { mtime, readJson } from "../Cache";
 import { number, object, string, type JsonObject, type State } from "../State";
 import { intPart } from "../UsageMeter";
+import { sessionUse } from "../../FLEET/lib/use";
 import { parseIsoEpoch, resetTimeStr, splitReset } from "../Time";
 
 /** P5: show last-known-good usage until six hours old, then hide (bash USAGE_HARD_EXPIRY). */
@@ -13,7 +15,8 @@ export const USAGE_HARD_EXPIRY = 21600;
 export const USAGE_STALE_AFTER = 600;
 
 export type PayLabel = "POOL" | "API" | "DIRECT";
-export interface Payment { label: PayLabel; rows: string }
+/** `collapsed`: the SubRouter rows collapsed, present only when the open view is set (drawn when the open rows do not fit). */
+export interface Payment { label: PayLabel; rows: string; collapsed?: () => string }
 
 /** The payment kind from the environment alone: an API key or any base URL bills an API, else the direct login. */
 export function genericKind(env: Record<string, string | undefined>): PayLabel {
@@ -107,7 +110,11 @@ export function payment(state: State): Payment {
   s.pay = ext.paymentSection({
     env, home: env.HOME || homedir(),
     codex: env.LIFEOS_CODEX_USAGE_CACHE ? readJson(env.LIFEOS_CODEX_USAGE_CACHE) : state.cache.json("codex-usage.json"),
-    muse: env.LIFEOS_MUSE_USAGE_CACHE ? readJson(env.LIFEOS_MUSE_USAGE_CACHE) : state.cache.json("muse-usage.json"),
+    local: state.cache.json("local-hosts.json"),
+    fleet: withFleetActivity(withFleetLoad(state.cache.json("fleet-hosts.json"), state.cache.json("fleet-load.json"), state.nowMs / 1000), state.cache.json("fleet-activity.json"), state.nowMs / 1000),
+    antigravity: state.cache.json("antigravity-quota.json"),
+    // Fleet ISA ISC-1126: the machines this session uses, from the same root and reader as the FLEET chip.
+    fleetMine: sessionUse(state.sessionId, { root: state.root, nowMs: state.nowMs }).map((r) => r.host),
     sessionId: state.sessionId || undefined,
     live,
     fiveResetAt: native.fiveReset ? epochMs(native.fiveReset) : null,
@@ -159,6 +166,7 @@ export function usageView(state: State): UsageView {
   const native = nativeWindows(state.input);
   const raw = state.cache.json("usage.json");
   const cache = object(raw);
+  const week = object(cache.seven_day);
   const haveFile = mtime(state.cache.path("usage.json")) > 0;
   const fetched = cache.fetched_at;
   const dataAge = !haveFile ? 999999 : typeof fetched === "number" && Number.isInteger(fetched) ? state.now - fetched : state.now - mtime(state.cache.path("usage.json"));
@@ -182,8 +190,8 @@ export function usageView(state: State): UsageView {
       if (!native.extraEnabled && extra.is_enabled === true) { view.extraEnabled = true; view.extraLimit = num(extra.monthly_limit) || "0"; view.extraUsed = num(extra.used_credits) || "0"; }
       Object.assign(view, enrichment(cache));
     }
-  } else if (within && cache.five_hour) {
-    const five = object(cache.five_hour), week = object(cache.seven_day), extra = object(cache.extra_usage);
+  } else if (within && (cache.five_hour || Number.isFinite(week.utilization))) {
+    const five = object(cache.five_hour), extra = object(cache.extra_usage);
     const model = (k: string): string => (cache[k] ? (num(object(cache[k]).utilization) || "0") : "null");
     view = { ...base, state: "fresh", source: "oauth", fiveInt: intPart(num(five.utilization) || "0"), sevenInt: intPart(num(week.utilization) || "0"),
       fiveReset: string(five.resets_at), sevenReset: string(week.resets_at),
@@ -194,7 +202,7 @@ export function usageView(state: State): UsageView {
   // Native windows without a reset take the OAuth cache's.
   if (haveFile && (!view.fiveReset || !view.sevenReset)) {
     if (!view.fiveReset) view.fiveReset = string(object(cache.five_hour).resets_at);
-    if (!view.sevenReset) view.sevenReset = string(object(cache.seven_day).resets_at);
+    if (!view.sevenReset) view.sevenReset = string(week.resets_at);
   }
   s.usage = view;
   return view;

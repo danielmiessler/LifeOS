@@ -6,7 +6,7 @@ Read Cloudflare account state with the cf CLI: workers, versions, KV, R2, D1, DN
 
 - The answer comes from a cf command's JSON output this turn.
 - It is shown as a table for lists and trimmed JSON for single objects, with counts when the list is long.
-- Every account read ran through CfEnv, which passed the master token to that one cf process; discovery (`cf cli search`, `cf schema`, `--help`) ran as plain `cf`.
+- Every account read ran through Airlock, which passed the master token to that one cf process; discovery (`cf cli search`, `cf schema`, `--help`) ran as plain `cf`.
 - Nothing was written to the account.
 
 ## Anti-criteria
@@ -24,11 +24,11 @@ Read Cloudflare account state with the cf CLI: workers, versions, KV, R2, D1, DN
 
 ## Safety gates
 
-Run every command below as `bun ~/.claude/LIFEOS/TOOLS/CfEnv.ts <args after cf>`: it passes the master token to that one cf process. Discovery (`cf cli search`, `cf schema`, `--help`) needs no credentials and runs as plain `cf`. Never source `.env` into the session shell and never print the token.
+Run every command below as `bun ~/.claude/LIFEOS/TOOLS/Airlock.ts <args after cf>`: it passes the master token to that one cf process. Discovery (`cf cli search`, `cf schema`, `--help`) needs no credentials and runs as plain `cf`. Never source `.env` into the session shell and never print the token.
 
 ## Tool contract
 
-### Commands (verified against cf 1.0.0-beta.5, the version CfEnv pins as CF_PACKAGE)
+### Commands (verified against cf 1.0.0-beta.5, the version Airlock pins as CF_PACKAGE)
 
 Find anything not listed with `cf cli search "<task>"` (anonymous wording), then `<command> --help`. A plain `cf` may be newer than the pin, so when the pin moves, check a command against the pinned version with `bunx cf@<pinned version> <command> --help`.
 
@@ -45,9 +45,8 @@ Find anything not listed with `cf cli search "<task>"` (anonymous wording), then
 | Vectorize indexes | `cf vectorize list` |
 | Pages projects / deployments | `cf pages projects list`, `cf pages projects deployments list` |
 | Zone traffic | `cf analytics` |
-| Zone traffic + WAF + Worker analytics + active custom rules as one JSON | `bun ~/.claude/LIFEOS/TOOLS/TrafficSnapshot.ts --zone <zone> [--script <worker>] [--json]`; plan-gated datasets degrade per block; also feeds `bunker code-sweep` when Bunker is installed |
+| Zone traffic + WAF + Worker analytics + active custom rules as one JSON | `bun ~/.claude/LIFEOS/TOOLS/TrafficSnapshot.ts --zone <zone> [--script <worker>] [--json]`; plan-gated datasets degrade per block |
 | Worker logs and errors | `cf observability telemetry query` |
-> The Bunker CLI is maintainer-private and not in the public release; run code rows with `bun test ./<path>` and suite rows with `bun skills/Assay/Tools/EvalRunner.ts`.
 
 Add `-z <zone>` for zone-scoped commands. Pipe through `jq` to trim output.
 

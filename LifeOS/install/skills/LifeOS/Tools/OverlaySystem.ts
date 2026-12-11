@@ -4,28 +4,29 @@
  * that already exist, which copyMissing by contract cannot do.
  *
  * Ported from public PR #1771, @bnkath2o (posted by "Abe" on Ben's behalf). Fixes #1770.
- * Adaptation on the way in: an operator's CLAUDE.md and system prompt are BACKED UP to a
- * timestamped file before they are overlaid, so hand-edits to the constitution are
- * recoverable rather than silently lost. See overlayFile()'s backupFirst path.
+ * Adaptation on the way in: an operator's system prompt is BACKED UP to a timestamped
+ * file before it is overlaid, so hand-edits to the constitution are recoverable rather
+ * than silently lost. See overlayFile()'s backupFirst path.
  *
  * DeployCore is additive: `copyMissing` writes only when the destination is absent, so a
  * populated install can receive NEW files but never an UPDATED one. That is the right
  * contract for a fresh install and the wrong one for an update — `Intents/Update.md`
  * step 3 ("Re-overlay system") describes this tool, which did not previously exist.
  *
- * Scope is deliberately narrow. Only paths LifeOS owns are overwritten:
+ * SystemTrees.ts defines the tree destinations. SYSTEM_FILES below lists the
+ * individual files placed outside those trees.
  *
- *   hooks/ · skills/ · agents/ · commands/ ·
- *   LIFEOS/{TOOLS,DOCUMENTATION,ALGORITHM,RULES,PULSE,ATLAS,HERMES}/
- *   plus CLAUDE.md, LIFEOS/LIFEOS_SYSTEM_PROMPT.md and settings.system.json
+ * CLAUDE.md is no longer overlaid (retired 2026-11-08, Release ISA ISC-48): the `lifeos`
+ * launcher loads the startup files through LIFEOS/TOOLS/StartupContext.ts. A config-root
+ * CLAUDE.md that an earlier release placed from its template is backed up and removed
+ * (retireClaudeTemplate); one the user wrote is left exactly as it is.
  *
  * Never touched: USER/ (the principal's tree), LIFEOS/MEMORY/ (per-install state),
  * settings.json (hook registrations — InstallHooks owns that merge), node_modules, .git.
  *
- * Nothing is ever DELETED. A file is written only where the payload ships one at the same
- * relative path, so operator-authored hooks, skills and tools survive untouched. The one
- * removal path is the payload's own RETIREMENTS.json, and it MOVES paths aside into
- * `.retired-<ts>/` rather than deleting them.
+ * The overlay writes shipped paths, preserving operator-authored hooks, skills and tools.
+ * RETIREMENTS.json moves named paths into `.retired-<ts>/`. Replaced files and an external
+ * upgrade's prior local payload are backed up under `.lifeos-overlay-backups/<ts>/`.
  *
  * After the copies, the overlay finishes the job an update actually needs:
  *   1. retirements   — move payload-retired paths aside
@@ -42,16 +43,21 @@
  * (`--allow-dev` to override; exit 2), matching DeployCore's failure contract.
  *
  * Usage:
- *   bun OverlaySystem.ts [--config-root <dir>] [--skill-root <dir>] [--apply] [--allow-dev]
+ *   bun OverlaySystem.ts [--config-root <dir>] [--skill-root <dir>] [--skills all|core|<csv>] [--apply] [--allow-dev]
  */
 
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync, cpSync, type Stats } from "node:fs";
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, cpSync, type Stats } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
-import { refuseDevInstallWrites, substituteTree, type TemplateVars } from "./InstallEngine";
-import { deployNestedDependencies } from "./DeployCore";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { insideRenderProfile, loadRenderManifest, refuseDevInstallWrites, resolveIdentityVars, saveRenderManifest, substituteTree, type IdentityVars } from "./InstallEngine";
+import { dashboardNeedsBuild, deployNestedDependencies, restampDashboardAfterRender } from "./DeployCore";
+import { availableSkills, commandsForSkills, placedSkills, planSkills, preservesSkillPath } from "./SkillSelection";
 import { RETIRED_SYSTEM_TREES, SYSTEM_TREE_MAPPINGS } from "./SystemTrees";
+import { atomicWriteBytes, atomicWriteText, privateDirectory, unlinkedPath } from "./lib/atomic-write";
+
+export { REQUIRED_IDENTITY_TOKENS, resolveIdentityVars, SCAFFOLD_NAMES, type IdentityVars } from "./InstallEngine";
 
 /** Directories inside a system tree that are never overlaid, at any depth. */
 export const SKIP_DIRS = new Set(["node_modules", ".git", "MEMORY", "USER", ".next"]);
@@ -78,7 +84,9 @@ export function optInNotInstalled(payloadRel: string, dst: string): boolean {
 /** Only descendants of directories owned by the overlay may be retired. */
 export function isRetirablePath(path: string): boolean {
   if (!path || path.startsWith("/") || path.includes("\\") || path.split("/").some(part => !part || part === "." || part === "..")) return false;
-  if (/(?:^|\/)(?:CLAUDE\.md|LIFEOS_SYSTEM_PROMPT\.md|settings[^/]*\.json|\.env[^/]*)$/.test(path)) return false;
+  if (/(?:^|\/)(?:CLAUDE\.md|CONSTITUTION\.md|settings[^/]*\.json|\.env[^/]*)$/.test(path)) return false;
+  // An underscore skill is private: a public install never received the maintainer's, and the user's own are theirs.
+  if (/^skills\/_/.test(path)) return false;
   return SYSTEM_TREES.some(([, destination]) => path.startsWith(`${destination}/`)) || RETIRED_SYSTEM_TREES.some((tree) => path.startsWith(`${tree}/`));
 }
 
@@ -88,8 +96,7 @@ export function isRetirablePath(path: string): boolean {
  * and the system prompt), so we snapshot the existing copy before overwriting it.
  */
 const SYSTEM_FILES: Array<[string, string, boolean]> = [
-  ["LIFEOS/LIFEOS_SYSTEM_PROMPT.md", "LIFEOS/LIFEOS_SYSTEM_PROMPT.md", true],
-  ["skills/LifeOS/install/CLAUDE.template.md", "CLAUDE.md", true],
+  ["LIFEOS/CONSTITUTION.md", "LIFEOS/CONSTITUTION.md", true],
   // The system half of the settings layer. SessionStart regenerates settings.json
   // by merging settings.system.json + USER/CONFIG/settings.user.json, so leaving
   // the system layer stale meant an update shipped new hooks and defaults that the
@@ -127,8 +134,23 @@ const BACKUP_DIR = ".lifeos-overlay-backups";
 /** Backups live beside served system trees, never inside a destination such as PULSE/Observability/out. */
 export function overlayBackupPath(configRoot: string, destination: string, backupStamp = stamp()): string {
   const rel = relative(resolve(configRoot), resolve(destination));
-  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`)) throw new Error(`backup destination escapes config root: ${destination}`);
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error(`backup destination escapes config root: ${destination}`);
   return join(configRoot, BACKUP_DIR, backupStamp, rel + ".bak");
+}
+
+function prepareBackup(configRoot: string, destination: string, backupStamp: string): string {
+  if (backupStamp === "." || backupStamp === ".." || !/^[\w.-]+$/.test(backupStamp)) throw new Error("invalid overlay backup directory name");
+  const target = overlayBackupPath(configRoot, destination, backupStamp);
+  privateDirectory(configRoot, join(configRoot, BACKUP_DIR, backupStamp));
+  const backup = unlinkedPath(configRoot, target, true);
+  if (lstatSync(backup, { throwIfNoEntry: false })) throw new Error(`backup already exists: ${backup}`);
+  return backup;
+}
+
+function copyBackup(configRoot: string, destination: string, backupStamp: string): string {
+  const backup = prepareBackup(configRoot, destination, backupStamp);
+  copyFileSync(destination, backup, constants.COPYFILE_EXCL);
+  return backup;
 }
 
 interface OverlayResult {
@@ -180,7 +202,7 @@ export function insideRealRoot(target: string, root: string): boolean {
  * real path leaves configRoot (a symlinked directory or file pointing elsewhere) is
  * refused, never written through.
  */
-export function overlayTree(src: string, dst: string, what: string, apply: boolean, configRoot: string, backupStamp = stamp()): OverlayResult {
+export function overlayTree(src: string, dst: string, what: string, apply: boolean, configRoot: string, backupStamp = stamp(), selectedSkills?: ReadonlySet<string>, include?: (path: string, dir: boolean) => boolean): OverlayResult {
   const r: OverlayResult = { what, src, dst, present: existsSync(src), updated: 0, current: 0, created: 0, written: [], failures: [], backups: [] };
   if (!r.present) return r;
 
@@ -193,6 +215,7 @@ export function overlayTree(src: string, dst: string, what: string, apply: boole
       return;
     }
     for (const name of entries) {
+      if (s === src && selectedSkills && !selectedSkills.has(name)) continue;
       const sp = join(s, name);
       const dp = join(d, name);
       let st: Stats;
@@ -202,6 +225,7 @@ export function overlayTree(src: string, dst: string, what: string, apply: boole
         continue;
       }
       if (st.isSymbolicLink()) continue; // never follow or replace symlinks (USER is one)
+      if (include && !include(relative(dst, dp).split(sep).join("/"), st.isDirectory())) continue;
       if (st.isDirectory()) {
         if (SKIP_DIRS.has(name)) continue;
         walk(sp, dp);
@@ -213,6 +237,7 @@ export function overlayTree(src: string, dst: string, what: string, apply: boole
           r.failures.push(`refused ${dp}: a symlinked component leaves ${configRoot}`);
           continue;
         }
+        unlinkedPath(configRoot, dp);
       } catch (err) {
         r.failures.push(`refused ${dp}: boundary realpath failed: ${String(err)}`);
         continue;
@@ -229,17 +254,14 @@ export function overlayTree(src: string, dst: string, what: string, apply: boole
           // before overwriting. A failed backup ABORTS this file's overwrite —
           // losing the edit is the harm we are preventing, so refusing to
           // proceed is the safe direction (public issue #1891, @waveman2020-sudo).
-          const bak = overlayBackupPath(configRoot, dp, backupStamp);
           try {
-            mkdirSync(dirname(bak), { recursive: true });
-            cpSync(dp, bak);
-            r.backups.push(bak);
+            r.backups.push(copyBackup(configRoot, dp, backupStamp));
           } catch (err) {
             r.failures.push(`backup ${dp}: ${String(err)}`);
             continue;
           }
           try {
-            cpSync(sp, dp);
+            atomicWriteBytes(unlinkedPath(configRoot, dp), readFileSync(sp), st.mode & 0o777);
           } catch (err) {
             r.failures.push(`copy ${sp}: ${String(err)}`);
             continue;
@@ -250,8 +272,7 @@ export function overlayTree(src: string, dst: string, what: string, apply: boole
       } else {
         if (apply) {
           try {
-            mkdirSync(dirname(dp), { recursive: true });
-            cpSync(sp, dp);
+            atomicWriteBytes(unlinkedPath(configRoot, dp, true), readFileSync(sp), st.mode & 0o777);
           } catch (err) {
             r.failures.push(`copy ${sp}: ${String(err)}`);
             continue;
@@ -267,8 +288,8 @@ export function overlayTree(src: string, dst: string, what: string, apply: boole
   return r;
 }
 
-/** One system file to its configRoot path, under the same boundary rule as overlayTree: a symlinked dst that leaves configRoot is refused. */
-export function overlayFile(src: string, dst: string, what: string, apply: boolean, backupFirst: boolean, configRoot: string, backupStamp: string): OverlayResult {
+/** One system file to an unlinked path under configRoot. */
+export function overlayFile(src: string, dst: string, what: string, apply: boolean, backupFirst: boolean, configRoot: string, backupStamp: string, content?: string): OverlayResult {
   const r: OverlayResult = { what, src, dst, present: existsSync(src), updated: 0, current: 0, created: 0, written: [], failures: [], backups: [] };
   if (!r.present) return r;
   try {
@@ -276,24 +297,23 @@ export function overlayFile(src: string, dst: string, what: string, apply: boole
       r.failures.push(`refused ${dst}: a symlinked component leaves ${configRoot}`);
       return r;
     }
+    unlinkedPath(configRoot, dst);
   } catch (err) {
     r.failures.push(`refused ${dst}: boundary realpath failed: ${String(err)}`);
     return r;
   }
   const exists = existsSync(dst);
-  if (exists && sameBytes(src, dst)) {
+  if (exists && (content === undefined ? sameBytes(src, dst) : readFileSync(dst, "utf8") === content)) {
     r.current = 1;
     return r;
   }
   if (apply) {
     // Preserve an operator's hand-edited file before overwriting it (adaptation from the
-    // ported PR): CLAUDE.md especially is expected to carry local edits, and the overlay
-    // restores it from the template. A recoverable snapshot beats a silent clobber.
+    // ported PR): the constitution especially is expected to carry local edits, and the overlay
+    // restores it from the payload. A recoverable snapshot beats a silent clobber.
     if (exists && backupFirst) {
-      const bak = overlayBackupPath(configRoot, dst, backupStamp);
       try {
-        mkdirSync(dirname(bak), { recursive: true });
-        cpSync(dst, bak);
+        const bak = copyBackup(configRoot, dst, backupStamp);
         r.backupPath = bak;
         r.backups.push(bak); // uniform with overlayTree so one report field lists every snapshot
       } catch (err) {
@@ -302,8 +322,9 @@ export function overlayFile(src: string, dst: string, what: string, apply: boole
       }
     }
     try {
-      mkdirSync(dirname(dst), { recursive: true });
-      cpSync(src, dst);
+      const target = unlinkedPath(configRoot, dst, true);
+      if (content === undefined) atomicWriteBytes(target, readFileSync(src), lstatSync(src).mode & 0o777);
+      else atomicWriteText(target, content);
     } catch (err) {
       r.failures.push(`copy ${src}: ${String(err)}`);
       return r;
@@ -315,105 +336,145 @@ export function overlayFile(src: string, dst: string, what: string, apply: boole
   return r;
 }
 
-// ── identity substitution over the overlaid files (public issue #1851, @DRAZY) ──
+// ── the retired CLAUDE.md template (Release ISA ISC-48, 2026-11-08) ──
 
-/**
- * Minimal section-aware TOML reader: "section.key" → string value. The install
- * skill ships without dependencies, so it cannot import the runtime's
- * LifeosConfig.ts (which lives in the tree being overlaid and may itself be
- * mid-update). Only quoted scalars are read, which is all the identity keys are.
- */
-function tomlStrings(src: string): Map<string, string> {
-  const out = new Map<string, string>();
-  let section = "";
-  for (const raw of src.split("\n")) {
-    const line = raw.trim();
-    if (!line || line.startsWith("#")) continue;
-    const sec = line.match(/^\[([^\]]+)\]$/);
-    if (sec) { section = sec[1].trim(); continue; }
-    const kv = line.match(/^([A-Za-z0-9_]+)\s*=\s*"([^"]*)"/);
-    if (kv) out.set(section ? `${section}.${kv[1]}` : kv[1], kv[2]);
-  }
-  return out;
+// The overlay runs from the downloaded payload before ../../../LIFEOS exists, so the invariant helper is inlined.
+class InvariantViolation extends Error { constructor(m: string) { super(`invariant violated: ${m}`); this.name = "InvariantViolation"; } }
+function invariant(cond: unknown, msg: string): asserts cond { if (!cond) throw new InvariantViolation(msg); }
+
+const BOOTSTRAP_BANNER = /^> \*\*This is the INSTALLED copy of the LifeOS skill, not the distribution root\.\*\*\r?\n> Its `install\/` directory holds only bootstrap files\.[^\r\n]*\r?\n> `bash <configRoot>\/skills\/LifeOS\/install\/install\.sh`[^\r\n]*\r?\n> the payload tools[^\r\n]*\r?\n> Run every tool by its full path:[^\r\n]*\r?\n(?:\r?\n)?/m;
+
+/** Keep the full descriptor at the install root and the bootstrap descriptor inside the payload. */
+function overlayLifeOSDescriptor(skillRoot: string, installed: string, configRoot: string, apply: boolean, backupStamp: string): OverlayResult {
+  const full = join(skillRoot, "SKILL.md");
+  const nested = join(skillRoot, "install", "skills", "LifeOS", "SKILL.md");
+  const src = existsSync(full) ? full : nested;
+  const dst = join(installed, "SKILL.md");
+  const content = existsSync(src) ? readFileSync(src, "utf8").replace(BOOTSTRAP_BANNER, "") : undefined;
+  return overlayFile(src, dst, "LifeOS descriptor", apply, true, configRoot, backupStamp, content);
 }
 
-export interface IdentityVars {
-  vars: TemplateVars;
-  configPath: string;
-  /** Required tokens with no value at all (config absent, or the key absent or empty). */
-  missing: string[];
-  /** Required tokens whose value is still the shipped scaffold name: the Interview has not run yet. */
-  pending: string[];
-}
-
-/**
- * The tokens every install must render before it is identity-correct. Each one has a
- * value the Interview always captures (or the payload always ships). The voice ids are
- * deliberately NOT here: a Fish voice, a no-key install or a declined voice leaves them
- * unset, and a required-but-optional token used to block the whole substitution pass.
- */
-export const REQUIRED_IDENTITY_TOKENS: readonly string[] = [
-  "LIFEOS_VERSION", "PRINCIPAL_NAME", "PRINCIPAL_FULL_NAME", "DA_NAME", "DA_FULL_NAME",
-].map((n) => "{{" + n + "}}");
-
-/**
- * The names the shipped LIFEOS_CONFIG.toml scaffold carries before the Interview runs.
- * Mirrors the name entries of `SCAFFOLD_SENTINELS` in hooks/lib/identity.ts (this skill
- * runs before hooks/ exists, so it cannot import it; a test holds the two in step).
- * A sentinel is never rendered into the tree: once baked, the token is gone and the
- * Interview's real answer has nothing left to fill (upgrade record 20261014-162518).
- */
-export const SCAFFOLD_NAMES: ReadonlySet<string> = new Set(["Your Name", "Aria"]);
-
-/**
- * Resolve the identity placeholders from this install's own config — the same
- * source the Interview writes and Setup step 9(d) substitutes from. Returns the
- * unresolved REQUIRED keys in `missing` so the caller can refuse to substitute
- * (and say so loudly) rather than baking an empty string into the tree.
- * An empty `full_name = ""` (the shipped template default since 7.x) falls back to the name: `||`, never `??`,
- * or every upgrading install with the default left in place refuses to substitute (found by the upgrade boot, 2026-10-12).
- */
-export function resolveIdentityVars(configRoot: string, payloadInstall: string, explicitConfigPath?: string): IdentityVars {
-  const configPath = explicitConfigPath
-    || process.env.LIFEOS_CONFIG_PATH
-    || join(configRoot, "LIFEOS", "USER", "CONFIG", "LIFEOS_CONFIG.toml");
-  const vars: TemplateVars = {};
-  const missing: string[] = [];
-  const pending: string[] = [];
-
-  const versionSrc = join(payloadInstall, "LIFEOS", "VERSION");
-  if (existsSync(versionSrc)) {
-    try { vars["{{LIFEOS_VERSION}}"] = readFileSync(versionSrc, "utf8").trim(); } catch { /* reported via missing below */ }
-  }
-  if (!vars["{{LIFEOS_VERSION}}"]) missing.push("{{LIFEOS_VERSION}}");
-
-  let toml: Map<string, string>;
+/** Stage an external distribution before replacing the generic local payload. */
+export function refreshLocalPayload(src: string, dst: string, configRoot: string, backupStamp: string): string | undefined {
+  invariant(insideRealRoot(dst, configRoot), "the local release payload stays inside the config root");
+  mkdirSync(dirname(dst), { recursive: true });
+  const stage = mkdtempSync(join(dirname(dst), ".lifeos-payload-"));
+  const staged = join(stage, "install");
+  let backup: string | undefined;
   try {
-    toml = tomlStrings(readFileSync(configPath, "utf8"));
-  } catch {
-    return { vars, configPath, missing: [...missing, "{{PRINCIPAL_NAME}}", "{{PRINCIPAL_FULL_NAME}}", "{{DA_NAME}}", "{{DA_FULL_NAME}}"], pending };
+    cpSync(src, staged, { recursive: true, filter: (file) => {
+      const rel = relative(src, file);
+      return !rel.split(sep).some((name) => ["node_modules", ".git", ".next", "MEMORY"].includes(name))
+        && !lstatSync(file).isSymbolicLink();
+    } });
+    invariant(availableSkills(staged).length > 0, "an updated payload contains a skill catalog");
+    if (lstatSync(dst, { throwIfNoEntry: false })) {
+      backup = prepareBackup(configRoot, dst, backupStamp);
+      renameSync(dst, backup);
+    }
+    try {
+      renameSync(staged, dst);
+    } catch (err) {
+      if (backup) renameSync(backup, dst);
+      throw err;
+    }
+    return backup;
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
   }
-
-  const set = (token: string, value: string | undefined): void => {
-    const required = REQUIRED_IDENTITY_TOKENS.includes(token);
-    if (value && SCAFFOLD_NAMES.has(value.trim())) { if (required) pending.push(token); }
-    else if (value) vars[token] = value;
-    else if (required) missing.push(token);
-  };
-  const principal = toml.get("principal.name");
-  const da = toml.get("da.name");
-  set("{{PRINCIPAL_NAME}}", principal);
-  set("{{PRINCIPAL_FULL_NAME}}", toml.get("principal.full_name") || principal);
-  set("{{DA_NAME}}", da);
-  set("{{DA_FULL_NAME}}", toml.get("da.full_name") || da);
-  set("{{PRIMARY_VOICE_ID}}", toml.get("da.voices.main.voice_id") || toml.get("da.voices.main.fish_reference_id"));
-  set("{{SECONDARY_VOICE_ID}}", toml.get("da.voices.secondary.voice_id") || toml.get("da.voices.secondary.fish_reference_id"));
-  // The principal's own zone when the config names a real one; an unrendered token is
-  // left to substituteTree, which fills it from the machine.
-  const tz = toml.get("principal.timezone");
-  if (tz && !tz.includes("{")) vars["{{TIMEZONE}}"] = tz;
-  return { vars, configPath, missing, pending };
 }
+
+/**
+ * The title every CLAUDE.md template LifeOS placed opened with: `# LifeOS <version> — the Life Operating System`
+ * (7.x on), and `# LifeOS <version> — LifeOS (the Life Operating System)` before it. The version may still be the
+ * unrendered `{{LIFEOS_VERSION}}` token.
+ */
+const CLAUDE_TEMPLATE_TITLE = /^# LifeOS (?:v?\d+(?:\.\d+){2,3}|\{\{LIFEOS_VERSION\}\}) — (?:the Life Operating System|LifeOS \(the Life Operating System\))$/;
+const CLAUDE_TEMPLATE_BODIES = new Set([
+  [
+    "> **LifeOS is the AI harness that moves you from current state to ideal state.**", "",
+    "@LIFEOS/DOCUMENTATION/ARCHITECTURE_SUMMARY.md",
+    "# Identity @-imports below are activated by the agentic `/LifeOS setup` once the principal scaffolds USER files.",
+    "@LIFEOS/USER/TELOS/PRINCIPAL_TELOS.md",
+    "@LIFEOS/USER/PRINCIPAL/PRINCIPAL_IDENTITY.md",
+    "@LIFEOS/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md",
+    "@LIFEOS/USER/PROJECTS.md",
+    "@LIFEOS/USER/CONFIG/PREFERENCES.md", "",
+    "## Constitutional layer",
+  ].join("\n"),
+  [
+    "@LIFEOS/DOCUMENTATION/ARCHITECTURE_SUMMARY.md",
+    "<!-- @LIFEOS/USER/PRINCIPAL/PRINCIPAL_IDENTITY.md -->",
+    "<!-- @LIFEOS/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md -->",
+  ].join("\n"),
+  [
+    "# @LIFEOS/USER/PRINCIPAL/PRINCIPAL_IDENTITY.md",
+    "# @LIFEOS/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md",
+  ].join("\n"),
+]);
+// The full v8.761.0 public template body, with the five identity imports still dormant.
+const CLAUDE_V8_761_BODY_SHA256 = "8ae0647d490e8d2ca9b59fd7abcde0dfa7516b514ec9b642ec82e5e45384e7d4";
+const CLAUDE_V8_761_ACTIVE_IMPORT = /^(@LIFEOS\/USER\/(?:TELOS\/PRINCIPAL_TELOS|PRINCIPAL\/PRINCIPAL_IDENTITY|DIGITAL_ASSISTANT\/DA_IDENTITY|PROJECTS|CONFIG\/OPERATIONAL_PREFERENCES)\.md)$/gm;
+
+/**
+ * A complete known legacy template, with version, outer whitespace, and the old setup's import activation normalized.
+ */
+export function isLifeosClaudeTemplate(text: string): boolean {
+  const [title, ...body] = text.trim().replace(/\r\n/g, "\n").split("\n");
+  if (!CLAUDE_TEMPLATE_TITLE.test(title ?? "")) return false;
+  const content = body.join("\n").trim();
+  if (CLAUDE_TEMPLATE_BODIES.has(content)) return true;
+  const dormant = content.replace(CLAUDE_V8_761_ACTIVE_IMPORT, "# $1");
+  return createHash("sha256").update(dormant).digest("hex") === CLAUDE_V8_761_BODY_SHA256;
+}
+
+export interface ClaudeMdRetirement {
+  /** absent: no CLAUDE.md · kept: not a LifeOS template (or not a plain file), left untouched · would-retire: dry run · retired: backed up and removed · failed: see failures */
+  status: "absent" | "kept" | "would-retire" | "retired" | "failed";
+  path: string;
+  reason: string;
+  backupPath?: string;
+  failures: string[];
+}
+
+/**
+ * Back up and remove a config-root CLAUDE.md that an earlier release placed from its template. The install no longer
+ * ships one, and a leftover would keep @-importing the identity files the `lifeos` launcher now appends itself.
+ * A CLAUDE.md the user wrote, a symlink, or anything that is not a plain file inside the config root is left alone.
+ * The backup is written and byte-verified before the file is removed; a failed or mismatched backup keeps the file.
+ */
+export function retireClaudeTemplate(configRoot: string, apply: boolean, backupStamp: string): ClaudeMdRetirement {
+  const path = join(configRoot, "CLAUDE.md");
+  const r: ClaudeMdRetirement = { status: "kept", path, reason: "", failures: [] };
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (st === undefined) return { ...r, status: "absent", reason: "no CLAUDE.md in the config root" };
+  if (st.isSymbolicLink() || !st.isFile()) return { ...r, reason: "not a plain file (a symlink or directory the user set up); left untouched" };
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (err) {
+    return { ...r, status: "failed", reason: "unreadable", failures: [`read ${path}: ${String(err)}`] };
+  }
+  if (!isLifeosClaudeTemplate(text)) return { ...r, reason: "not a LifeOS template with a verified pristine body; left untouched" };
+  if (!apply) return { ...r, status: "would-retire", reason: "a LifeOS-written template; --apply backs it up and removes it" };
+  let bak: string;
+  try {
+    bak = copyBackup(configRoot, path, backupStamp);
+  } catch (err) {
+    return { ...r, status: "failed", reason: "backup failed; CLAUDE.md kept", failures: [`backup ${path}: ${String(err)}`] };
+  }
+  if (!sameBytes(path, bak)) return { ...r, status: "failed", reason: "backup does not match; CLAUDE.md kept", failures: [`backup ${bak} differs from ${path}`] };
+  // Removal is the one irreversible step: it may only run on a template file whose verified copy sits inside the config root.
+  invariant(isLifeosClaudeTemplate(readFileSync(bak, "utf8")) && insideRealRoot(bak, configRoot), `CLAUDE.md backup ${bak} is not a verified template copy inside ${configRoot}`);
+  try {
+    unlinkSync(path);
+  } catch (err) {
+    return { ...r, status: "failed", reason: "remove failed after backup", backupPath: bak, failures: [`remove ${path}: ${String(err)}`] };
+  }
+  return { ...r, status: "retired", reason: "a LifeOS-written template; backed up and removed", backupPath: bak };
+}
+
+// ── identity substitution over the overlaid files (public issue #1851, @DRAZY) ──
 
 /**
  * Re-render identity placeholders in the files THIS overlay just wrote.
@@ -424,7 +485,15 @@ export function resolveIdentityVars(configRoot: string, payloadInstall: string, 
  * overlay's own write list: nothing else on disk is touched, and the payload
  * copy under skills/LifeOS/install/ stays generic for the next install.
  */
-function substituteWritten(written: string[], ident: IdentityVars, apply: boolean): {
+export function overlayIdentity(configRoot: string, payloadInstall: string): IdentityVars {
+  const identity = resolveIdentityVars(configRoot, payloadInstall);
+  if (process.env.LIFEOS_CONFIG_PATH || lstatSync(identity.configPath, { throwIfNoEntry: false })) return identity;
+  // The upgrade chain scaffolds USER and runs RenderIdentity after the overlay.
+  const scaffold = join(payloadInstall, "USER", "CONFIG", "LIFEOS_CONFIG.toml");
+  return existsSync(scaffold) ? resolveIdentityVars(configRoot, payloadInstall, scaffold) : identity;
+}
+
+function substituteWritten(written: string[], ident: IdentityVars, apply: boolean, configRoot?: string): {
   files: number; excluded: number; applied: number; modified: number; skipped: boolean; instruction?: string;
 } {
   // substituteTree()'s directory skips do NOT apply when it is handed a single
@@ -446,7 +515,7 @@ function substituteWritten(written: string[], ident: IdentityVars, apply: boolea
       instruction:
         `IDENTITY SUBSTITUTION SKIPPED — could not resolve ${ident.missing.join(", ")} from ${ident.configPath}. `
         + `The ${written.length} overlaid file(s) still carry raw identity placeholders. `
-        + `Fix the config, then re-run this overlay or the Setup.md step 9(d) substitution pass over the config root, before using this install.`,
+        + `Fix the config, then re-run this overlay or bun Tools/RenderIdentity.ts --apply before using this install.`,
     };
   }
   // Scaffold names are not rendered (a baked sentinel leaves the Interview nothing to fill);
@@ -458,11 +527,14 @@ function substituteWritten(written: string[], ident: IdentityVars, apply: boolea
   if (!apply) return { files: written.length, excluded, applied: 0, modified: 0, skipped: false, ...(instruction ? { instruction } : {}) };
   let applied = 0;
   let modified = 0;
+  // Record every value written for the config root's pre-commit leak scan (public issue #2424, @udeepji).
+  const manifest = configRoot ? loadRenderManifest(configRoot) : undefined;
   for (const f of written) {
-    const r = substituteTree(f, ident.vars);
+    const r = substituteTree(f, ident.vars, { manifest, configRoot });
     applied += r.applied;
     modified += r.modified;
   }
+  if (configRoot && manifest && modified > 0) saveRenderManifest(configRoot, manifest);
   return { files: written.length, excluded, applied, modified, skipped: false, ...(instruction ? { instruction } : {}) };
 }
 
@@ -476,8 +548,47 @@ interface RetirementReport {
   skipped: string[];
   refused: string[];
   failures: string[];
+  bootstrapBackups?: string[];
   /** where the moved paths went, set once the first move lands */
   retiredDir?: string;
+}
+
+/** The snapshots explicitly handed off by bootstrap, newest first. */
+function readBootstrapBackups(record: string, configRoot: string, missing: string[] = []): string[] {
+  const stat = lstatSync(record, { throwIfNoEntry: false });
+  if (!stat) return [];
+  invariant(stat.isFile() && insideRealRoot(record, configRoot), "the bootstrap backup record is a file inside the config root");
+  const names = readFileSync(record, "utf8").trimEnd().split("\n").filter(Boolean);
+  return names.flatMap((name) => {
+    invariant(/^LifeOS\.backup-\d{8}-\d{6}(?:-\d+)?$/.test(name), "the bootstrap backup name is valid");
+    const backup = join(configRoot, ".lifeos-skill-backups", name);
+    const st = lstatSync(backup, { throwIfNoEntry: false });
+    // A backup the user removed is reported and skipped; it never blocks the other retirements or the upgrade.
+    if (!st) { missing.push(backup); return []; }
+    invariant(st.isDirectory() && insideRealRoot(backup, configRoot), `the bootstrap backup is a directory inside the config root: ${backup}`);
+    return [backup];
+  });
+}
+
+/** Refresh workflow scripts whose installed bytes still match the previous release. */
+function overlayWorkflows(payloadInstall: string, configRoot: string, apply: boolean, backupStamp: string): OverlayResult | undefined {
+  const src = join(payloadInstall, "workflows");
+  const dst = join(configRoot, "workflows");
+  if (!lstatSync(src, { throwIfNoEntry: false })?.isDirectory() || !lstatSync(dst, { throwIfNoEntry: false })?.isDirectory()) return;
+  const local = join(configRoot, "skills", "LifeOS", "install");
+  const prior = [local, ...readBootstrapBackups(join(local, ".lifeos-bootstrap-backups"), configRoot).map((backup) => join(backup, "install"))]
+    .filter((path) => existsSync(path) && realpathSync(path) !== realpathSync(payloadInstall));
+  return overlayTree(src, dst, "workflows", apply, configRoot, backupStamp, undefined, (rel, directory) => {
+    if (directory) return true;
+    try {
+      const live = unlinkedPath(configRoot, join(dst, rel));
+      if (!lstatSync(live, { throwIfNoEntry: false })?.isFile()) return false;
+      return prior.some((path) => {
+        const previous = unlinkedPath(configRoot, join(path, "workflows", rel));
+        return lstatSync(previous, { throwIfNoEntry: false })?.isFile() && sameBytes(previous, live);
+      });
+    } catch { return false; }
+  });
 }
 
 /**
@@ -487,20 +598,48 @@ interface RetirementReport {
  * LifeOS removed upstream lives on the user's disk forever — stale hooks kept
  * firing and retired tools kept resolving. A payload-shipped RETIREMENTS.json
  * makes removal explicit and auditable: entries are MOVED, never deleted, so a
- * wrong entry costs nothing. Accepts a bare array or `{ retirements: [...] }`.
+ * wrong entry costs nothing. Paths already replaced by bootstrap are copied
+ * from its snapshot so the archive is complete and the snapshot stays intact.
+ * Keep the entry points of installed skills and all files of installed skills
+ * dropped from the payload. Accepts a bare array or
+ * `{ retirements: [...] }`.
  */
 export function applyRetirements(payloadInstall: string, configRoot: string, apply: boolean): RetirementReport {
   const out: RetirementReport = { present: false, moved: [], skipped: [], refused: [], failures: [] };
-  const manifest = join(payloadInstall, "RETIREMENTS.json");
-  if (!existsSync(manifest)) return out;
-  out.present = true;
-  let entries: Retirement[];
+  const backupRecord = join(configRoot, "skills", "LifeOS", "install", ".lifeos-bootstrap-backups");
+  const hasRecord = Boolean(lstatSync(backupRecord, { throwIfNoEntry: false }));
+  const dropRecord = () => {
+    invariant(insideRealRoot(backupRecord, configRoot), "the completed bootstrap backup record stays inside the config root");
+    unlinkSync(backupRecord);
+  };
+  let bootstrapBackups: string[];
   try {
-    const parsed = JSON.parse(readFileSync(manifest, "utf8"));
-    entries = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.retirements) ? parsed.retirements : [];
+    const missing: string[] = [];
+    bootstrapBackups = readBootstrapBackups(backupRecord, configRoot, missing);
+    if (bootstrapBackups.length) out.bootstrapBackups = bootstrapBackups;
+    for (const m of missing) out.skipped.push(`${m} — bootstrap backup no longer exists; its files could not be archived`);
   } catch (err) {
-    out.failures.push(`parse ${manifest}: ${String(err)}`);
+    out.failures.push(`read bootstrap backups: ${String(err)}`);
     return out;
+  }
+  const manifest = join(payloadInstall, "RETIREMENTS.json");
+  let entries: Retirement[] = [];
+  out.present = existsSync(manifest);
+  if (!out.present && !bootstrapBackups.length) {
+    // Every recorded backup is gone: nothing is left to archive, so the record is spent and must not outlive this run.
+    if (apply && hasRecord) {
+      try { dropRecord(); } catch (err) { out.failures.push(`clear bootstrap backup record: ${String(err)}`); }
+    }
+    return out;
+  }
+  if (out.present) {
+    try {
+      const parsed = JSON.parse(readFileSync(manifest, "utf8"));
+      entries = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.retirements) ? parsed.retirements : [];
+    } catch (err) {
+      out.failures.push(`parse ${manifest}: ${String(err)}`);
+      return out;
+    }
   }
   // Include each shipped file and its ancestors so a directory retirement cannot
   // remove a newly shipped child. Compare names independently of the host volume.
@@ -516,7 +655,12 @@ export function applyRetirements(payloadInstall: string, configRoot: string, app
       }
     }
   };
-  collectShipped(payloadInstall);
+  if (entries.length) collectShipped(payloadInstall);
+  const placed = placedSkills(configRoot);
+  const installed = new Set(placed.map((name) => name.toLowerCase()));
+  const descriptors = new Set(placed.filter((name) => existsSync(join(configRoot, "skills", name, "SKILL.md")))
+    .map((name) => name.toLowerCase()));
+  const available = new Set(availableSkills(payloadInstall).map((name) => name.toLowerCase()));
   const retiredDir = join(configRoot, `.retired-${stamp()}`);
   const rootReal = resolve(configRoot);
   // Parents before children: the manifest lists a retired directory and files under it, and moving a child first
@@ -537,13 +681,16 @@ export function applyRetirements(payloadInstall: string, configRoot: string, app
       out.skipped.push(`${rel} — payload ships this path`);
       continue;
     }
+    if (preservesSkillPath(normalizedRel, installed, available, descriptors)) {
+      out.skipped.push(`${rel} — keeping an installed skill`);
+      continue;
+    }
     const target = resolve(join(configRoot, rel));
     if (target !== rootReal && !target.startsWith(rootReal + sep)) {
       out.refused.push(`${rel} — resolves outside ${configRoot}`);
       continue;
     }
-    // Symlink-dereferenced boundary check (the PurgeArchives/AppleHealthImport
-    // class — codified path-boundary rule; Astra review finding 1, 2026-08-17).
+    // Resolve symlinks before checking that the target stays inside the configuration root.
     try {
       if (!insideRealRoot(target, rootReal)) {
         out.refused.push(`${rel} — symlinked component escapes ${configRoot}`);
@@ -553,19 +700,40 @@ export function applyRetirements(payloadInstall: string, configRoot: string, app
       out.refused.push(`${rel} — boundary realpath failed: ${String(err)}`);
       continue;
     }
-    if (lstatSync(target, { throwIfNoEntry: false }) === undefined) {
-      out.skipped.push(`${rel} — already absent`);
-      continue;
-    }
-    if (!apply) { out.moved.push(`${rel} → ${join(retiredDir, rel)}`); continue; }
     try {
-      const dst = join(retiredDir, rel);
+      const dst = join(retiredDir, normalizedRel);
+      let source = target;
+      if (!lstatSync(target, { throwIfNoEntry: false })) {
+        const skillPath = /^skills\/LifeOS\/(?!install(?:\/|$))(.+)$/i.exec(normalizedRel)?.[1];
+        // A retired parent may already have brought this child into the archive.
+        const backup = skillPath && !lstatSync(dst, { throwIfNoEntry: false })
+          ? bootstrapBackups.find((dir) => lstatSync(join(dir, skillPath), { throwIfNoEntry: false }))
+          : undefined;
+        if (!backup || !skillPath) {
+          out.skipped.push(`${rel} — already absent`);
+          continue;
+        }
+        source = join(backup, skillPath);
+        invariant(insideRealRoot(source, backup), `the archived path stays inside the bootstrap backup: ${source}`);
+      }
+      if (!apply) { out.moved.push(`${rel} → ${dst}`); continue; }
+      invariant(!lstatSync(dst, { throwIfNoEntry: false }) && insideRealRoot(dst, configRoot),
+        `the retirement destination is unused and inside the config root: ${dst}`);
       mkdirSync(dirname(dst), { recursive: true });
-      renameSync(target, dst);
+      if (source === target) renameSync(source, dst);
+      else cpSync(source, dst, { recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true });
       out.moved.push(`${rel} → ${dst}`);
       out.retiredDir = retiredDir;
     } catch (err) {
       out.failures.push(`retire ${rel}: ${String(err)}`);
+    }
+  }
+  if (apply && hasRecord && !out.failures.length && !out.refused.length) {
+    try {
+      invariant(insideRealRoot(backupRecord, configRoot), "the completed bootstrap backup record stays inside the config root");
+      unlinkSync(backupRecord);
+    } catch (err) {
+      out.failures.push(`clear bootstrap backup record: ${String(err)}`);
     }
   }
   return out;
@@ -618,6 +786,68 @@ export function staleServices(launchAgentsDir: string, movedAside: string[]): St
   return found;
 }
 
+/**
+ * The Linux counterpart of staleServices (public issue #2615, @drpaulobernardy): systemd user units
+ * (`com.lifeos.*.service`) whose `ExecStart=` names a moved-aside or missing file. Same read-only contract and the same
+ * StaleService shape; `plist` holds the unit path. `%h`, `$HOME`, `${HOME}` and `~` expand to `home`.
+ */
+/** systemd quotes whole command words and uses C-style escapes within them. */
+function systemdWords(command: string): string[] {
+  const words: string[] = [];
+  const token = /"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^\s"'\\])+)/y;
+  const escapes: Record<string, string> = { a: "\x07", b: "\b", f: "\f", n: "\n", r: "\r", s: " ", t: "\t", v: "\v", "\\": "\\", '"': '"', "'": "'" };
+  let offset = 0;
+  while (offset < command.length) {
+    if (/\s/.test(command[offset]!)) { offset++; continue; }
+    token.lastIndex = offset;
+    const match = token.exec(command);
+    if (!match || (token.lastIndex < command.length && !/\s/.test(command[token.lastIndex]!))) return [];
+    offset = token.lastIndex;
+    const word = (match[1] ?? match[2] ?? match[3]!).replace(/\\(x[\da-f]{2}|u[\da-f]{4}|U[\da-f]{8}|[0-7]{3}|.)/gi, (escape, code: string) => {
+      if (Object.hasOwn(escapes, code)) return escapes[code]!;
+      const point = /^[xu]/i.test(code) ? Number.parseInt(code.slice(1), 16) : Number.parseInt(code, 8);
+      return Number.isInteger(point) && point <= 0x10ffff && code.length >= 3 ? String.fromCodePoint(point) : escape;
+    });
+    words.push(word);
+  }
+  return words;
+}
+
+export function staleSystemdServices(unitsDir: string, movedAside: string[], home: string = homedir()): StaleService[] {
+  let units: string[];
+  try { units = readdirSync(unitsDir).filter((name) => /^com\.lifeos\..+\.service$/.test(name)); }
+  catch { return []; }
+  const moved = new Set(movedAside.map((path) => resolve(path)));
+  const expand = (token: string): string | null => {
+    let t = token;
+    if (t.startsWith("%h/")) t = join(home, t.slice(3));
+    else if (t.startsWith("$HOME/")) t = join(home, t.slice(6));
+    else if (t.startsWith("${HOME}/")) t = join(home, t.slice(8));
+    else if (t.startsWith("~/")) t = join(home, t.slice(2));
+    return t.startsWith("/") ? t : null;
+  };
+  const found: StaleService[] = [];
+  for (const name of units) {
+    const unit = join(unitsDir, name);
+    let text: string;
+    try { text = readFileSync(unit, "utf8"); } catch { continue; }
+    const paths: string[] = [];
+    const logical = text.replace(/\\\r?\n(?:[ \t]*[#;][^\n]*\n)*/g, " ");
+    for (const line of logical.split("\n")) {
+      const m = /^\s*ExecStart\s*=\s*(.*)$/.exec(line);
+      if (!m) continue;
+      // Drop systemd's exec-prefix characters (-, @, +, !, :) from the command word, then read each argument as a path.
+      const words = systemdWords(m[1]!.trim().replace(/^[-@+!:]+/, ""));
+      for (const word of words) {
+        const path = expand(word);
+        if (path !== null && (moved.has(resolve(path)) || !existsSync(path)) && !paths.includes(path)) paths.push(path);
+      }
+    }
+    if (paths.length > 0) found.push({ label: name.replace(/\.service$/, ""), plist: unit, paths });
+  }
+  return found;
+}
+
 // ── completeness walk (VERSION gate) ──
 
 /**
@@ -627,12 +857,16 @@ export function staleServices(launchAgentsDir: string, movedAside: string[]): St
  * left the user with a marker that lied and an update that could never self-heal
  * (it would report "already current" forever).
  */
-export function completenessGaps(payloadInstall: string, configRoot: string): string[] {
+export function completenessGaps(payloadInstall: string, configRoot: string, rebuiltOut: ReadonlySet<string> = new Set(), selectedSkills?: ReadonlySet<string>): string[] {
   const gaps: string[] = [];
+  const commands = commandsForSkills(payloadInstall, new Set(placedSkills(configRoot)));
   const walk = (s: string, d: string, rel: string): void => {
+    // A build output the deploy just rebuilt names its files afresh; it is checked by its build, not by the payload (Pulse ISC-65.1).
+    if (rebuiltOut.has(resolve(d))) return;
     let entries: string[];
     try { entries = readdirSync(s); } catch { return; }
     for (const name of entries) {
+      if (rel === "skills" && selectedSkills && !selectedSkills.has(name)) continue;
       const sp = join(s, name);
       let st: Stats;
       try { st = lstatSync(sp); } catch { continue; }
@@ -643,7 +877,9 @@ export function completenessGaps(payloadInstall: string, configRoot: string): st
         continue;
       }
       if (!st.isFile()) continue;
-      if (!existsSync(join(d, name))) gaps.push(join(rel, name));
+      const file = join(rel, name);
+      if (file.startsWith("commands" + sep) && !commands.has(relative("commands", file).split(sep).join("/"))) continue;
+      if (!existsSync(join(d, name))) gaps.push(file);
     }
   };
   for (const [ps, ds] of SYSTEM_TREES) {
@@ -657,27 +893,30 @@ export function completenessGaps(payloadInstall: string, configRoot: string): st
   return gaps;
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const a = process.argv.slice(2);
   const apply = a.includes("--apply");
   const allowDev = a.includes("--allow-dev");
   const configRoot = resolve(arg(a, "--config-root") || process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"));
   const skillRoot = arg(a, "--skill-root") || join(configRoot, "skills", "LifeOS");
   const launchAgentsDir = resolve(arg(a, "--launch-agents-dir") || process.env.LIFEOS_LAUNCH_AGENTS_DIR || join(homedir(), "Library", "LaunchAgents"));
+  const systemdUnitsDir = resolve(arg(a, "--systemd-units-dir") || process.env.LIFEOS_SYSTEMD_UNITS_DIR || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "systemd", "user"));
   const payloadInstall = join(skillRoot, "install");
-  const backupStamp = stamp();
+  const backupStamp = `${stamp()}-${randomUUID()}`;
+  const selection = arg(a, "--skills");
 
   refuseDevInstallWrites(configRoot, [join(configRoot, "skills"), join(configRoot, "LIFEOS"), join(configRoot, "hooks")], allowDev);
+  if (a.includes("--skills") && selection === undefined) {
+    console.log(JSON.stringify({ ok: false, blockers: ["--skills needs a value"] }, null, 2));
+    process.exit(1);
+  }
   if (!existsSync(payloadInstall)) {
     console.log(JSON.stringify({ ok: false, blockers: [`payload absent: ${payloadInstall}`] }, null, 2));
     process.exit(1);
   }
 
-  // Payload-completeness preflight. On an installed system, skills/LifeOS/install/ holds
-  // only the bootstrap files (install.sh, templates) — the full system payload exists there
-  // only right after the bootstrap has fetched a release. Overlaying from a bootstrap-only
-  // dir would report every tree absent and exit ok:true having refreshed nothing, which
-  // presents a no-op as a successful update. Refuse instead, and say what to do.
+  // Older installs may have a bootstrap-only skill. Refuse an absent or partial
+  // payload before overlaying any trees or advancing VERSION.
   const missingTrees = SYSTEM_TREES.map(([ps]) => ps).filter((ps) => !existsSync(join(payloadInstall, ps)));
   if (missingTrees.length === SYSTEM_TREES.length) {
     console.log(JSON.stringify({
@@ -696,18 +935,52 @@ function main(): void {
     process.exit(1);
   }
 
+  const before = placedSkills(configRoot);
+  const skillPlan = planSkills(payloadInstall, selection ?? "core", { withCore: true, existing: before });
+  const selectedSkills = new Set(skillPlan.selected);
+  const added = skillPlan.selected.filter((name) => !before.includes(name));
+  const skillsDst = join(configRoot, "skills");
+  const skillsStat = lstatSync(skillsDst, { throwIfNoEntry: false });
+  if (skillsStat && !skillsStat.isDirectory()) {
+    skillPlan.blockers.push(`skill destination is not a real directory: ${skillsDst}`);
+  } else if (skillsStat) {
+    const names = readdirSync(skillsDst);
+    for (const name of selectedSkills) {
+      const collision = names.find((entry) => entry !== name && entry.toLowerCase() === name.toLowerCase());
+      if (collision) skillPlan.blockers.push(`payload skill ${name} collides with existing entry ${collision}`);
+      if (names.includes(name) && !lstatSync(join(skillsDst, name)).isDirectory()) {
+        skillPlan.blockers.push(`skill destination is not a real directory: ${join(skillsDst, name)}`);
+      }
+    }
+  }
+  const skillReport = { core: skillPlan.core, closure: skillPlan.closure, available: skillPlan.available, added };
+  if (skillPlan.blockers.length) {
+    console.log(JSON.stringify({ ok: false, skills: { ...skillReport, placed: before, added: [] }, blockers: skillPlan.blockers }, null, 2));
+    process.exit(1);
+  }
+
   const results: OverlayResult[] = [];
   const skippedTrees: string[] = [];
+  const installedSkill = join(skillsDst, "LifeOS");
+  const localPayload = join(installedSkill, "install");
+  const externalPayload = !existsSync(localPayload) || realpathSync(payloadInstall) !== realpathSync(localPayload);
+  const commands = commandsForSkills(payloadInstall, new Set([...before, ...selectedSkills]));
   for (const [ps, ds] of SYSTEM_TREES) {
     if (optInNotInstalled(ps, join(configRoot, ds))) {
       skippedTrees.push(`${ps} — enhancement not installed`);
       continue;
     }
-    results.push(overlayTree(join(payloadInstall, ps), join(configRoot, ds), ps, apply, configRoot, backupStamp));
+    results.push(overlayTree(join(payloadInstall, ps), join(configRoot, ds), ps, apply, configRoot, backupStamp,
+      ps === "skills" ? selectedSkills : undefined,
+      ps === "skills" ? (file) => file !== "LifeOS/SKILL.md"
+        : ps === "commands" ? (file, dir) => dir || commands.has(file) : undefined));
   }
+  results.push(overlayLifeOSDescriptor(skillRoot, installedSkill, configRoot, apply, backupStamp));
   for (const [ps, ds, backup] of SYSTEM_FILES) {
     results.push(overlayFile(join(payloadInstall, ps), join(configRoot, ds), ps, apply, backup, configRoot, backupStamp));
   }
+  const workflows = overlayWorkflows(payloadInstall, configRoot, apply, backupStamp);
+  if (workflows) results.push(workflows);
 
   const failures = results.flatMap((r) => r.failures);
   const updated = results.reduce((n, r) => n + r.updated, 0);
@@ -715,27 +988,51 @@ function main(): void {
   const current = results.reduce((n, r) => n + r.current, 0);
   const backups = results.flatMap((r) => r.backups);
 
+  // The install no longer ships a CLAUDE.md: a template an earlier release placed is backed up and removed, a user's own is kept.
+  const claudeMd = retireClaudeTemplate(configRoot, apply, backupStamp);
+  failures.push(...claudeMd.failures);
+
   // Retire what the payload says is gone (move-aside, never delete).
   const retirements = applyRetirements(payloadInstall, configRoot, apply);
   failures.push(...retirements.failures);
+  backups.push(...(retirements.bootstrapBackups ?? []));
   const movedAside = retirements.moved.map((entry) => entry.split(" → ")[0]!).filter(Boolean).map((rel) => join(configRoot, rel));
-  const stale = staleServices(launchAgentsDir, movedAside);
+  const stale = process.platform === "linux" ? staleSystemdServices(systemdUnitsDir, movedAside) : staleServices(launchAgentsDir, movedAside);
 
   // Re-render identity placeholders in exactly the files the overlay wrote — the
   // payload ships generic, so without this an update un-personalizes the tree.
-  const ident = resolveIdentityVars(configRoot, payloadInstall);
-  const substitution = substituteWritten(results.flatMap((r) => r.written), ident, apply);
+  const ident = overlayIdentity(configRoot, payloadInstall);
+  const dashboardDir = join(configRoot, "LIFEOS", "PULSE", "Observability");
+  const dashboardFresh = apply && insideRenderProfile(dashboardDir, configRoot) && existsSync(dashboardDir) && !dashboardNeedsBuild(dashboardDir);
+  const substitution = substituteWritten(results.flatMap((r) => r.written), ident, apply, configRoot);
+  if (apply) restampDashboardAfterRender(dashboardDir, dashboardFresh);
 
   // Nested package.json manifests (LIFEOS/PULSE, per-skill tools) — the update
   // path never ran them, so a refreshed tree could import packages nothing had
   // installed (public issue #1873, @GRyndStone).
-  const nestedDeps = deployNestedDependencies(payloadInstall, configRoot, apply);
+  const nestedDeps = await deployNestedDependencies(payloadInstall, configRoot, apply);
   failures.push(...nestedDeps.failures);
 
   // Completeness before VERSION: every payload file must have a counterpart on
   // disk. Only meaningful after a real apply — a dry-run legitimately shows the
   // whole delta as absent.
-  const gaps = apply ? completenessGaps(payloadInstall, configRoot) : [];
+  const rebuiltOut = new Set((nestedDeps.rebuilt ?? []).map((dir) => resolve(join(dir, "out"))));
+  const gaps = apply ? completenessGaps(payloadInstall, configRoot, rebuiltOut, selectedSkills) : [];
+  const placed = apply ? placedSkills(configRoot) : before;
+  if (apply) {
+    for (const name of before) if (!placed.includes(name)) failures.push(`placed skill ${name} went missing during the overlay`);
+    for (const name of selectedSkills) if (!placed.includes(name)) failures.push(`selected skill ${name} was not placed`);
+  }
+  let payloadRefreshed = false;
+  if (apply && externalPayload && failures.length === 0 && gaps.length === 0 && !substitution.skipped) {
+    try {
+      const backup = refreshLocalPayload(payloadInstall, localPayload, configRoot, backupStamp);
+      if (backup) backups.push(backup);
+      payloadRefreshed = true;
+    } catch (err) {
+      failures.push(`refresh local release payload: ${String(err)}`);
+    }
+  }
   const ok = failures.length === 0 && gaps.length === 0 && !substitution.skipped;
 
   // VERSION last, and only when everything else succeeded — a partial update must never
@@ -745,31 +1042,40 @@ function main(): void {
   const versionDst = join(configRoot, "LIFEOS", "VERSION");
   if (existsSync(versionSrc)) {
     version.to = readFileSync(versionSrc, "utf8").trim();
-    version.from = existsSync(versionDst) ? readFileSync(versionDst, "utf8").trim() : null;
-    if (apply && ok) {
-      try {
-        writeFileSync(versionDst, version.to);
+    try {
+      const marker = unlinkedPath(configRoot, versionDst);
+      const existing = lstatSync(marker, { throwIfNoEntry: false });
+      if (existing && !existing.isFile()) throw new Error(`not a regular file: ${marker}`);
+      version.from = existing ? readFileSync(marker, "utf8").trim() : null;
+      if (apply && ok) {
+        if (existing && version.to !== version.from) backups.push(copyBackup(configRoot, versionDst, backupStamp));
+        atomicWriteText(unlinkedPath(configRoot, versionDst, true), version.to);
         version.written = true;
-      } catch (err) {
-        failures.push(`write VERSION: ${String(err)}`);
       }
+    } catch (err) {
+      failures.push(`write VERSION: ${String(err)}`);
     }
   }
 
   const notes: string[] = [];
   if (!apply) notes.push("dry-run — re-run with --apply to overlay (VERSION is written only on a successful, complete apply)");
-  notes.push("USER/, LIFEOS/MEMORY/ and settings.json are never touched; nothing is ever deleted");
+  notes.push("USER/, LIFEOS/MEMORY/ and settings.json are never touched; nothing is removed without a verified copy kept");
   if (backups.length) {
     notes.push(
-      `backed up ${backups.length} operator file(s) before overlay: ${backups.join(", ")} — reconcile any hand-edits from the .bak, then run ActivateImports.ts --apply and read CLAUDE.md back to confirm the identity imports resolve`,
+      `backups for this upgrade: ${backups.join(", ")} — reconcile any hand-edits from these copies`,
     );
   }
   if (substitution.instruction) notes.push(substitution.instruction);
   if (gaps.length) {
     notes.push(`INCOMPLETE — ${gaps.length} payload file(s) have no counterpart in ${configRoot}; VERSION NOT written. Re-run the overlay, and if they persist re-fetch the release payload.`);
   }
+  if (claudeMd.status === "retired") notes.push(`CLAUDE.md was a LifeOS-written template: backed up to ${claudeMd.backupPath} and removed — the lifeos command loads the startup files now; reconcile any hand-edits from the backup`);
+  if (claudeMd.status === "would-retire") notes.push("CLAUDE.md is a LifeOS-written template: --apply backs it up and removes it (the lifeos command loads the startup files now)");
+  if (claudeMd.status === "kept") notes.push(`CLAUDE.md left untouched: ${claudeMd.reason}`);
   if (retirements.retiredDir) notes.push(`retired ${retirements.moved.length} path(s) into ${retirements.retiredDir} (moved, not deleted)`);
-  if (stale.length) notes.push(`stale LaunchAgent plist(s) found: ${stale.map((service) => service.label).join(", ")} — with the user's consent, boot each out and move its plist aside`);
+  if (stale.length) notes.push(process.platform === "linux"
+    ? `stale systemd user unit(s) found: ${stale.map((service) => service.label).join(", ")} — with the user's consent, disable each with systemctl --user disable --now and move its unit files aside`
+    : `stale LaunchAgent plist(s) found: ${stale.map((service) => service.label).join(", ")} — with the user's consent, boot each out and move its plist aside`);
 
   // Recomputed after the VERSION write, which can itself fail.
   const finalOk = failures.length === 0 && gaps.length === 0 && !substitution.skipped;
@@ -778,14 +1084,17 @@ function main(): void {
     dryRun: !apply,
     configRoot,
     payloadInstall,
+    localPayload: { path: localPayload, refresh: externalPayload, refreshed: payloadRefreshed },
     updated,
     created,
     alreadyCurrent: current,
     backups,
     substitution,
     retirements,
+    claudeMd,
     staleServices: stale,
     skippedTrees,
+    skills: { ...skillReport, placed, added: apply ? added.filter((name) => placed.includes(name)) : added },
     nestedDeps: { installed: nestedDeps.copied, actions: nestedDeps.actions, failures: nestedDeps.failures },
     completeness: { checked: apply, missing: gaps.slice(0, 25), missingTotal: gaps.length },
     version,
@@ -797,4 +1106,4 @@ function main(): void {
 }
 
 // Keep the overlay importable by its coverage tests without executing an update.
-if (import.meta.main) main();
+if (import.meta.main) await main();

@@ -3,13 +3,12 @@
  * (ISA 20261015-herdr-sidebar-status F4).
  *
  * Herdr draws its own working/blocked/done icon in front of each row, so the run-state glyph
- * that used to lead the name repeated a state and said nothing about the work ({{PRINCIPAL_NAME}},
- * 2026-10-15). Session names lead with a verb ("Fix Herdr Pane Title Sync"), so the verb
+ * that used to lead the name repeated a state and said nothing about the work. Session names lead with a verb ("Fix Herdr Pane Title Sync"), so the verb
  * decides; a name with no known verb falls back to a domain word anywhere in it, then to build.
  * A fixed table, not a model call: ISA-named sessions never pass through the namer.
  *
  * The icons are Nerd Font symbols, not emoji, because the old chart icon read poorly and custom symbols
- * draw cleaner. Both machines draw herdr with Hack Nerd Font. Every one is
+ * draw cleaner. The glyphs are supported by Hack Nerd Font. Every one is
  * from Font Awesome's original range (U+F000 to U+F2FF), which every Nerd Font version carries.
  * They are monochrome, so config.toml gives each kind its own colour; the icon rides its own
  * `$kind_<kind>` token so the colour lands on the icon and never on the name.

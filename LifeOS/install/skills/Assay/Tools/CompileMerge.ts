@@ -17,6 +17,12 @@
  * Nothing else changes: Glance registrations, splits, refusals, unbound and
  * disabled library checks stay reported items, never applied.
  *
+ * Merge executes nothing (review 2026-10-29). A proposal is text another party
+ * may have written, so no cell of it is ever run, here or under --dry-run. A
+ * compiled bash or bun-test row for a ticked criterion therefore lands as
+ * `manual` "EVAL OWED" with its command kept, unless the ISA already holds that
+ * exact row for the criterion; Bunker runs it once a person sets the type back.
+ *
  * Refusals (nothing written): the ISA's body changed since the proposal was
  * compiled (the header's `isa revision`), a criterion would end with two evals
  * (a surviving hand row or hand block beside the compiled one, or duplicate
@@ -33,7 +39,7 @@ import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 
 import { basename, dirname, join, resolve } from "node:path";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { isaRevision, parseIsaClaimsText } from "../../../LIFEOS/TOOLS/lib/IsaClaims.ts";
-import { DEPLOY_CALL_TOOL, isProbeType, MODEL_CALL_TOOL, parseEvalsText, parseTestStrategyDiagnostic, probeCwdOf } from "../../../LIFEOS/TOOLS/lib/IsaTestStrategy.ts";
+import { DEPLOY_CALL_TOOL, isProbeType, MODEL_CALL_TOOL, parseEvalsText, parseTestStrategyDiagnostic } from "../../../LIFEOS/TOOLS/lib/IsaTestStrategy.ts";
 import { isRemnant, PROPOSED_FILE, recordedShas, REMNANT_MARK } from "./Compile.ts";
 
 export { isRemnant, REMNANT_MARK };
@@ -228,19 +234,30 @@ export interface MergeResult {
   merged: string | null;
 }
 
-/** Runs one row command where Bunker would: ok on exit 0, else a short reason. Injected in tests. */
-export type RowRunner = (command: string, cwd: string) => { ok: boolean; reason: string };
+export interface MergeOptions { dryRun?: boolean }
 
-export interface MergeOptions { dryRun?: boolean; runRow?: RowRunner }
+/** Row types Bunker executes: on a ticked criterion, a new one of these is held as owed instead of landing unrun. */
+const CODE_TYPES = new Set(["bash", "bun-test"]);
 
-const RUN_TYPES = new Set(["bash", "bun-test"]);
-
-export const runRowCommand: RowRunner = (command, cwd) => {
-  const p = Bun.spawnSync(["bash", "-c", command], { cwd, stdout: "pipe", stderr: "pipe", timeout: 120_000 });
-  if (p.exitCode === 0) return { ok: true, reason: "" };
-  const first = `${p.stderr.toString()}\n${p.stdout.toString()}`.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
-  return { ok: false, reason: `exit ${p.exitCode ?? "timeout"}${first ? `: ${first.slice(0, 80)}` : ""}` };
-};
+/** `id\0type\0command` for each code row the ISA's Test Strategy already holds. Read-only. */
+function heldCodeRows(lines: string[]): Set<string> {
+  const out = new Set<string>();
+  const range = sectionRange(lines, /^##\s+Test Strategy\b/i);
+  if (!range) return out;
+  const table = lines.slice(range[0] + 1, range[1]).filter((l) => l.trim().startsWith("|"));
+  const headerAt = table.findIndex((l, i) => i + 1 < table.length && isSeparator(table[i + 1]!));
+  if (headerAt < 0) return out;
+  const fields = headerFields(cellsOf(table[headerAt]!));
+  const [isc, type, tool] = (["isc", "type", "tool"] as Field[]).map((f) => fields.indexOf(f));
+  if (isc! < 0 || type! < 0 || tool! < 0) return out;
+  for (const l of table.slice(headerAt + 2)) {
+    if (isSeparator(l)) continue;
+    const cells = cellsOf(l);
+    const t = (cells[type!] ?? "").toLowerCase();
+    if (CODE_TYPES.has(t)) out.add(`${cells[isc!] ?? ""}\0${t}\0${rowCommand(cells[tool!] ?? "")}`);
+  }
+  return out;
+}
 
 /** The shell command a proposal row's tool cell carries: wrapping backticks dropped, escaped pipes restored. */
 function rowCommand(tool: string): string {
@@ -284,21 +301,21 @@ export function mergeProposal(isaPathIn: string, opts: MergeOptions = {}): Merge
   for (const [id, n] of count(proposal.evals.map((e) => e.id))) if (n > 1) result.refusals.push(`${id}: the proposal carries ${n} evals; one eval per criterion`);
   if (result.refusals.length) return result;
 
-  // 0. A compiled code row never lands red on a ticked criterion. Run each one where Bunker would;
-  // a red one lands as `manual` "EVAL OWED" with its command kept, so the tick is not silently
-  // contradicted and ClaimGate is not handed a row that was never green (2026-10-12: in one project
-  // compiled rows required tests nobody wrote and blocked its deploys for days).
+  // 0. A compiled code row never lands unproven on a ticked criterion (ISC-60), and merge never
+  // runs proposal text to prove it (review 2026-10-29: a proposal's tool cell ran under bash -c,
+  // --dry-run included). A new bash or bun-test row for a ticked criterion lands as `manual`
+  // "EVAL OWED" with its command kept, so the tick is not contradicted by a row that was never green
+  // and ClaimGate does not treat it as proof. Preserve the existing row when its criterion, type,
+  // and command match so an identical recompile leaves the ISA unchanged.
   const ticked = new Set(parseIsaClaimsText(original, { path: isaPath }).claims.filter((c) => c.checked && !c.anti).map((c) => c.id));
-  const runRow = opts.runRow ?? runRowCommand;
-  const cwd = probeCwdOf(isaPath);
+  const held = heldCodeRows(original.split("\n"));
   for (const row of proposal.rows) {
     const type = (row.cells[1] ?? "").toLowerCase();
     const command = rowCommand(row.cells[4] ?? "");
-    if (!ticked.has(row.id) || !RUN_TYPES.has(type) || !command || DEPLOY_CALL_TOOL(command) || MODEL_CALL_TOOL(command)) continue;
-    const ran = runRow(command, cwd);
-    if (ran.ok) continue;
+    if (!ticked.has(row.id) || !CODE_TYPES.has(type) || !command || DEPLOY_CALL_TOOL(command) || MODEL_CALL_TOOL(command)) continue;
+    if (held.has(`${row.id}\0${type}\0${command}`)) continue;
     row.cells[1] = "manual";
-    row.cells[2] = `EVAL OWED: the compiled row was red at merge (${ran.reason.replace(/\|/g, "/")}); command kept for when it passes. ${row.cells[2] ?? ""}`.trim();
+    row.cells[2] = `EVAL OWED: compiled for a ticked criterion and not run at merge (merge never executes proposal text); command kept, set the type back to ${type} once it passes where Bunker runs it. ${row.cells[2] ?? ""}`.trim();
     result.applied.rowsOwed.push(row.id);
   }
 
@@ -442,7 +459,9 @@ export function mergeProposal(isaPathIn: string, opts: MergeOptions = {}): Merge
     else { renameSync(tmp, isaPath); result.written = true; }
     // ISC-45: keep what merge did not apply, under the ISA's new revision; remove only when nothing is left.
     const revision = isaRevision(merged).slice(0, proposal.revision.length);
-    result.proposalKept = writeRemnant(proposalPath, remnantText(basename(isaPath), revision, proposal.reported, "its Test Strategy rows and Evals blocks were merged into the ISA; the sections below were not applied"));
+    // The second look is about the evals just merged, so it is spent: it never keeps a remnant alive by itself.
+    const unapplied = Object.fromEntries(Object.entries(proposal.reported).filter(([name]) => !/^Second look\b/.test(name)));
+    result.proposalKept = writeRemnant(proposalPath, remnantText(basename(isaPath), revision, unapplied, "its Test Strategy rows and Evals blocks were merged into the ISA; the sections below were not applied"));
     result.ok = true;
     return result;
   } catch (e) {
@@ -458,7 +477,7 @@ export function mergeSummary(r: MergeResult): string {
   out.push(`compile merge: ${verb} ${r.isa}`);
   if (a.sectionsCreated.length) out.push(`  sections created: ${a.sectionsCreated.join(", ")}`);
   if (a.rowsAdded.length) out.push(`  rows: +${a.rowsAdded.join(", ")}${a.rowsRemoved.length ? ` (replaced ${a.rowsRemoved.join(", ")})` : ""}`);
-  if (a.rowsOwed.length) out.push(`  rows owed (red at merge on a ticked criterion, landed manual): ${a.rowsOwed.join(", ")}`);
+  if (a.rowsOwed.length) out.push(`  rows owed (new code row on a ticked criterion, never run at merge, landed manual): ${a.rowsOwed.join(", ")}`);
   if (a.blocksAdded.length) out.push(`  blocks added: ${a.blocksAdded.join(", ")}`);
   if (a.blocksReplaced.length) out.push(`  blocks replaced: ${a.blocksReplaced.join(", ")}`);
   if (a.ledgers.length) out.push(`  ledger lines: ${a.ledgers.join(", ")}`);

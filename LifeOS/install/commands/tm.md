@@ -2,7 +2,7 @@
 name: tm
 description: Interactive voice-narrated tutorial on the current conversation topic (or a named one). Shortcut for the Explain skill's Teach intent. USE WHEN /tm, teach me, tutorial, quiz me.
 argument-hint: [topic]
-version: 1.0.2
+version: 1.0.0.2
 ---
 
 # tm — Teach shortcut

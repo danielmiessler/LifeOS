@@ -7,14 +7,15 @@ Keeps the Broadcast LinkedIn token alive. Standard LinkedIn apps get no refresh 
 | Command | What it does | Exit codes |
 |---------|--------------|-----------|
 | `status` | Days left on the token — introspectToken when client creds present, stored metadata otherwise | 0 healthy · 1 expired/<10d/unknown |
-| `login` | Full interactive flow (one-time bootstrap, or after a full lapse) | |
+| `login [--no-open]` | Full interactive flow (one-time bootstrap, or after a full lapse); `--no-open` prints the consent URL instead of opening the default browser | |
 | `renew` | Silent re-auth now: localhost listener + background browser hit (`open -g`) | |
+| `sync` | Push the stored token to every worker named in `linkedin_token_workers` (Config.md) through Airlock; login, renew and ensure do this after every new token | 1 if any push failed |
 | `ensure [--days N]` | Renew only if fewer than N days remain (default 14); posts the outcome to Pulse when Pulse is running (optional; silently skipped otherwise) | 1 if renewal failed |
 
 ## Requirements
 
 - `LINKEDIN_CLIENT_ID` + `LINKEDIN_CLIENT_SECRET` in `~/.claude/.env`
-- `http://localhost:8917/callback` registered as an authorized redirect URL in the LinkedIn app (developer portal → Auth tab)
+- `http://localhost:3000/callback` registered as an authorized redirect URL in the LinkedIn app (developer portal → Auth tab)
 - For silent renew: the member logged into linkedin.com in the default browser AND the current token not yet expired
 
 ## Gotchas

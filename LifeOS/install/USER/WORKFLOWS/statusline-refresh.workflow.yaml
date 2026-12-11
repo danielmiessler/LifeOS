@@ -15,7 +15,7 @@ steps:
     side_effects: [ read, write ]
     timeout_ms: 55000
     env: [ LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
-    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:$PATH"; exec bun "${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}/STATUSLINE/Refresh.ts"' ]
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:$PATH"; exec bun "${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}/STATUSLINE/Refresh.ts"' ]
     output:
       type: object
       required: [ planned, ran, timedOut, failed ]

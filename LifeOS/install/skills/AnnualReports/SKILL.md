@@ -2,7 +2,7 @@
 name: AnnualReports
 metadata:
   short-description: "Find, fetch, update, and analyze cybersecurity annual reports and breach or threat trends. Excludes real-time feeds and live CVE lookup."
-version: 1.0.9
+version: 1.0.0.11
 evals:
   deterministic:
     - command: "bun skills/AnnualReports/Tools/UpdateSources.ts --dry-run | grep -Eq 'Total parsed: [1-9]'"

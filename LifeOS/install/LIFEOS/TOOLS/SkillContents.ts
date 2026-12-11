@@ -18,7 +18,7 @@
  *
  * Exit codes: 0 clean (or written), 1 a stale or missing line (check mode), 64 usage error.
  *
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'fs';

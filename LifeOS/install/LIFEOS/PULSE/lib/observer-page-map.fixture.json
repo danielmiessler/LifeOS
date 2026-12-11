@@ -1,0 +1,2402 @@
+{
+  "pages": {
+    "/": [
+      "/api/achilles/banner",
+      "/api/conduit/today",
+      "/api/config/modules",
+      "/api/homesecurity",
+      "/api/homesecurity/frame",
+      "/api/homesecurity/snapshot",
+      "/api/life/affirmation",
+      "/api/obfuscate",
+      "/api/onboarding/state",
+      "/api/personal-pages",
+      "/api/today",
+      "/api/wiki/search",
+      "/api/work/starts"
+    ],
+    "/achilles": [
+      "/api/achilles",
+      "/api/achilles/banner",
+      "/api/achilles/report",
+      "/api/onboarding/state",
+      "/api/telos/risks",
+      "/api/threatmodel",
+      "/api/work/starts"
+    ],
+    "/agents": [
+      "/api/algorithm",
+      "/api/capabilities",
+      "/api/dev",
+      "/api/events/recent",
+      "/api/fleet",
+      "/api/obfuscate",
+      "/api/observability/tool-failures",
+      "/api/observability/voice-events",
+      "/api/personal-pages",
+      "/api/teams",
+      "/api/work/links"
+    ],
+    "/air": [
+      "/api/life/air"
+    ],
+    "/algorithm": [
+      "/api/achilles/banner",
+      "/api/algorithm",
+      "/api/algorithm-tab",
+      "/api/algorithm-tab/file",
+      "/api/dev",
+      "/api/evals",
+      "/api/fleet",
+      "/api/personal-pages"
+    ],
+    "/apps": [
+      "/api/projects/apps",
+      "/api/projects/apps/*/icon"
+    ],
+    "/atlas": [
+      "/api/atlas",
+      "/api/atlas/insights"
+    ],
+    "/background": [
+      "/api/achilles/banner",
+      "/api/config/timezone",
+      "/api/cosmos",
+      "/api/dev",
+      "/api/fleet",
+      "/api/personal-pages",
+      "/api/teams"
+    ],
+    "/books": [
+      "/api/books"
+    ],
+    "/bunker": [
+      "/api/bunker",
+      "/api/bunker/asset",
+      "/api/bunker/codesweep",
+      "/api/bunker/cost",
+      "/api/bunker/security-scan",
+      "/api/bunker/sitehealth"
+    ],
+    "/business": [
+      "/api/dev",
+      "/api/fleet",
+      "/api/life/business",
+      "/api/personal-pages",
+      "/api/tab-freshness",
+      "/api/teams"
+    ],
+    "/conduit": [
+      "/api/conduit/insight",
+      "/api/conduit/recent",
+      "/api/conduit/sources",
+      "/api/conduit/today"
+    ],
+    "/content": [
+      "/api/content",
+      "/api/content/status",
+      "/api/content/stream",
+      "/api/corpus"
+    ],
+    "/corpus": [
+      "/api/corpus",
+      "/api/corpus/mentions"
+    ],
+    "/docs": [
+      "/api/achilles/banner",
+      "/api/dev",
+      "/api/fleet",
+      "/api/personal-pages",
+      "/api/teams",
+      "/api/wiki",
+      "/api/wiki/doc/*",
+      "/api/wiki/search"
+    ],
+    "/errata": [
+      "/api/onboarding/state",
+      "/api/review/complaints",
+      "/api/review/complaints/story",
+      "/api/work/starts"
+    ],
+    "/finances": [
+      "/api/achilles/banner",
+      "/api/config/modules",
+      "/api/life/finances",
+      "/api/life/finances/recurring",
+      "/api/life/finances/signups",
+      "/api/life/growth",
+      "/api/personal-pages"
+    ],
+    "/fleet": [
+      "/api/fleet"
+    ],
+    "/gear": [
+      "/api/assets"
+    ],
+    "/growth": [
+      "/api/config/modules",
+      "/api/life/goals",
+      "/api/life/growth",
+      "/api/personal-pages"
+    ],
+    "/health": [
+      "/api/achilles/banner",
+      "/api/life/health",
+      "/api/personal-pages",
+      "/api/tab-freshness"
+    ],
+    "/hillclimb": [
+      "/api/hillclimb"
+    ],
+    "/home-security": [
+      "/api/homesecurity"
+    ],
+    "/hooks": [
+      "/api/doctor",
+      "/api/onboarding/state",
+      "/api/wiki/hooks",
+      "/api/wiki/hooks/*"
+    ],
+    "/house": [
+      "/api/homesecurity",
+      "/api/homesecurity/clip",
+      "/api/homesecurity/events",
+      "/api/homesecurity/frame",
+      "/api/homesecurity/snapshot",
+      "/api/house",
+      "/api/house/efficiency"
+    ],
+    "/ledger": [
+      "/api/ledger"
+    ],
+    "/life": [
+      "/api/life/affirmation",
+      "/api/life/air",
+      "/api/life/business",
+      "/api/life/finances",
+      "/api/life/goals",
+      "/api/life/health",
+      "/api/life/home",
+      "/api/life/work",
+      "/api/onboarding/state",
+      "/api/personal-pages",
+      "/api/telos/overview",
+      "/api/user-index"
+    ],
+    "/local": [
+      "/api/local-intelligence",
+      "/api/local-intelligence/history"
+    ],
+    "/memory": [
+      "/api/memory",
+      "/api/memory/graph",
+      "/api/memory/proposals",
+      "/api/memory/vitals",
+      "/api/wiki",
+      "/api/wiki/doc/*",
+      "/api/wiki/knowledge/*/*",
+      "/api/wiki/search"
+    ],
+    "/memory/graph": [
+      "/api/achilles/banner",
+      "/api/memory",
+      "/api/memory/graph",
+      "/api/memory/proposals",
+      "/api/personal-pages",
+      "/api/wiki",
+      "/api/wiki/search"
+    ],
+    "/memory/health": [
+      "/api/achilles/banner",
+      "/api/memory/vitals",
+      "/api/personal-pages",
+      "/api/tab-freshness",
+      "/api/wiki",
+      "/api/wiki/search"
+    ],
+    "/memory/knowledge": [
+      "/api/memory",
+      "/api/memory/proposals",
+      "/api/wiki",
+      "/api/wiki/doc/*",
+      "/api/wiki/knowledge/*/*",
+      "/api/wiki/search"
+    ],
+    "/mine": [
+      "/api/personal-pages"
+    ],
+    "/performance": [
+      "/api/performance/anthropic-cost",
+      "/api/performance/cost",
+      "/api/performance/failures",
+      "/api/tab-freshness"
+    ],
+    "/prioritize": [
+      "/api/prioritize",
+      "/api/today"
+    ],
+    "/relay": [
+      "/api/relay/status"
+    ],
+    "/replay": [
+      "/api/replay",
+      "/api/replay/moment"
+    ],
+    "/review": [
+      "/api/memory/proposals",
+      "/api/onboarding/state",
+      "/api/review",
+      "/api/review/detail/*",
+      "/api/work/starts"
+    ],
+    "/risk": [
+      "/api/cassandra",
+      "/api/cassandra/relations/*",
+      "/api/cassandra/show/*"
+    ],
+    "/router": [
+      "/api/router"
+    ],
+    "/security": [
+      "/api/security",
+      "/api/security/attack-surface"
+    ],
+    "/share": [
+      "/api/share",
+      "/api/share/status"
+    ],
+    "/skills": [
+      "/api/wiki/skills",
+      "/api/wiki/skills/*"
+    ],
+    "/socrates": [
+      "/api/socrates",
+      "/api/telos/risks"
+    ],
+    "/styleguide": [
+      "/api/achilles/banner",
+      "/api/config/modules",
+      "/api/onboarding/state"
+    ],
+    "/synapse": [
+      "/api/achilles/banner",
+      "/api/synapse"
+    ],
+    "/system": [
+      "/api/doctor",
+      "/api/personal-pages",
+      "/api/pulse/health",
+      "/api/wiki",
+      "/api/wiki/doc/*",
+      "/api/wiki/graph",
+      "/api/wiki/knowledge/*/*",
+      "/api/wiki/search"
+    ],
+    "/system/graph": [
+      "/api/wiki",
+      "/api/wiki/graph",
+      "/api/wiki/search"
+    ],
+    "/telos": [
+      "/api/config/modules",
+      "/api/onboarding/state",
+      "/api/tab-freshness",
+      "/api/telos/file",
+      "/api/telos/overview",
+      "/api/telos/risks"
+    ],
+    "/telos/item": [
+      "/api/achilles/banner",
+      "/api/onboarding/state",
+      "/api/personal-pages",
+      "/api/telos/overview"
+    ],
+    "/today": [
+      "/api/achilles/banner",
+      "/api/conduit/today",
+      "/api/config/modules",
+      "/api/dev",
+      "/api/homesecurity",
+      "/api/homesecurity/frame",
+      "/api/homesecurity/snapshot",
+      "/api/life/affirmation",
+      "/api/obfuscate",
+      "/api/onboarding/state",
+      "/api/personal-pages",
+      "/api/teams",
+      "/api/today",
+      "/api/wiki/search",
+      "/api/work/starts"
+    ],
+    "/usage": [
+      "/api/usage/accounts",
+      "/api/usage/codex",
+      "/api/usage/models",
+      "/api/usage/overage",
+      "/api/usage/summary",
+      "/api/usage/trend"
+    ],
+    "/velocity": [
+      "/api/velocity/deeds",
+      "/api/velocity/meta",
+      "/api/velocity/presets",
+      "/api/velocity/prs",
+      "/api/velocity/query",
+      "/api/velocity/workshop"
+    ],
+    "/velocity/commits": [
+      "/api/velocity/meta",
+      "/api/velocity/presets",
+      "/api/velocity/query"
+    ],
+    "/velocity/prs": [
+      "/api/velocity/deeds",
+      "/api/velocity/prs"
+    ],
+    "/velocity/workshop": [
+      "/api/velocity/workshop"
+    ],
+    "/vera": [
+      "/api/vera"
+    ],
+    "/vigil": [
+      "/api/vigil"
+    ],
+    "/watcher": [
+      "/api/vigil/health",
+      "/api/vigil/running"
+    ],
+    "/work": [
+      "/api/achilles/banner",
+      "/api/algorithm",
+      "/api/life/work",
+      "/api/personal-pages",
+      "/api/prioritize",
+      "/api/projects",
+      "/api/projects/apps",
+      "/api/wiki/search",
+      "/api/work",
+      "/api/work/board",
+      "/api/work/card/*"
+    ],
+    "/workflows": [
+      "/api/security/attack-surface",
+      "/api/wiki/workers",
+      "/api/wiki/workers/*",
+      "/api/workflows",
+      "/api/workflows/activity",
+      "/api/workflows/definition",
+      "/api/workflows/graphs",
+      "/api/workflows/live",
+      "/api/workflows/pause-state",
+      "/api/workflows/run-values",
+      "/api/workflows/waiting"
+    ]
+  },
+  "routes": {
+    "/api/achilles": {
+      "private": [
+        "entries[].affected",
+        "entries[].cves",
+        "entries[].evidence",
+        "entries[].id",
+        "entries[].links",
+        "entries[].risk_ref",
+        "entries[].title",
+        "entries[].work_issue",
+        "exposure_line",
+        "open_by_life_risk",
+        "open_critical[]",
+        "stats.by_category",
+        "stats.open",
+        "stats.open_critical",
+        "stats.open_high"
+      ],
+      "open": []
+    },
+    "/api/achilles/banner": {
+      "private": [
+        "items[].id",
+        "items[].title"
+      ],
+      "open": []
+    },
+    "/api/achilles/report": {
+      "private": [
+        "exposure_line",
+        "markdown",
+        "path"
+      ],
+      "open": []
+    },
+    "/api/algorithm": {
+      "private": [
+        "agents[].task",
+        "algorithms[].agents[].name",
+        "algorithms[].criteria[].description",
+        "algorithms[].intent",
+        "algorithms[].ratings[].message",
+        "algorithms[].rawTask",
+        "algorithms[].sessionId",
+        "algorithms[].sessionUUID",
+        "algorithms[].taskDescription",
+        "pulseStrip[].message"
+      ],
+      "open": []
+    },
+    "/api/algorithm-tab": {
+      "private": [
+        "chain[].summary.markdown",
+        "summary.markdown"
+      ],
+      "open": []
+    },
+    "/api/algorithm-tab/file": {
+      "private": [
+        "content"
+      ],
+      "open": []
+    },
+    "/api/assets": {
+      "private": [
+        "assets[].detail",
+        "assets[].ip",
+        "assets[].name",
+        "error",
+        "firstDate",
+        "gear.sections[].category",
+        "gear.sections[].items[].detail",
+        "gear.sections[].items[].name",
+        "gear.sections[].items[].subgroup",
+        "gear.sections[].items[].use",
+        "gear.sections[].notes[]",
+        "gear.sections[].todos[]",
+        "lastDate",
+        "minutes",
+        "networkEndpoints",
+        "price"
+      ],
+      "open": []
+    },
+    "/api/atlas": {
+      "private": [
+        "assets[].attrs",
+        "assets[].canonical_key",
+        "assets[].display_name",
+        "error",
+        "lifecycle[].detail",
+        "unregistered[].display_name",
+        "unregistered[].served_by"
+      ],
+      "open": []
+    },
+    "/api/atlas/insights": {
+      "private": [
+        "metrics.blast_zones[].zone",
+        "narrative"
+      ],
+      "open": []
+    },
+    "/api/books": {
+      "private": [
+        "groups[].books[].author",
+        "groups[].books[].canonical",
+        "groups[].books[].note",
+        "groups[].books[].rating",
+        "groups[].books[].themes",
+        "groups[].books[].title",
+        "groups[].books[].year",
+        "groups[].category",
+        "lastUpdated",
+        "library.books[].authors",
+        "library.books[].cover",
+        "library.books[].dated",
+        "library.books[].seq",
+        "library.books[].series",
+        "library.books[].title",
+        "library.books[].url",
+        "library.books[].when",
+        "library.updated"
+      ],
+      "open": []
+    },
+    "/api/bunker": {
+      "private": [
+        "apps[].dir",
+        "apps[].isaPath",
+        "apps[].lastCommit.subject",
+        "apps[].name",
+        "apps[].probes[].check",
+        "apps[].probes[].detail",
+        "apps[].probes[].provisional.reason",
+        "apps[].probes[].tool",
+        "apps[].security.failing[].category",
+        "apps[].security.failing[].check",
+        "apps[].security.failing[].severity",
+        "apps[].security.fails",
+        "apps[].security.targets[]",
+        "apps[].unspannedFeatures[]",
+        "apps[].url"
+      ],
+      "open": []
+    },
+    "/api/bunker/asset": {
+      "private": [],
+      "open": []
+    },
+    "/api/bunker/codesweep": {
+      "private": [
+        "apps[].app",
+        "apps[].state.error",
+        "apps[].state.findings.corroborated",
+        "apps[].state.findings.raw",
+        "apps[].state.head",
+        "registered.length"
+      ],
+      "open": []
+    },
+    "/api/bunker/cost": {
+      "private": [
+        "marginalMonthly",
+        "plan",
+        "standaloneMonthly",
+        "workers[].name"
+      ],
+      "open": []
+    },
+    "/api/bunker/security-scan": {
+      "private": [
+        "bySeverity",
+        "failing[].category",
+        "failing[].check",
+        "failing[].severity",
+        "failing[].target",
+        "summary.fail"
+      ],
+      "open": []
+    },
+    "/api/bunker/sitehealth": {
+      "private": [
+        "apps[].name",
+        "apps[].url"
+      ],
+      "open": []
+    },
+    "/api/capabilities": {
+      "private": [
+        "mcp[].server",
+        "skills[].name",
+        "tools[].name"
+      ],
+      "open": []
+    },
+    "/api/cassandra": {
+      "private": [
+        "tree[].coverage[].reason",
+        "tree[].estate[].title",
+        "tree[].title",
+        "unparented[].title",
+        "validation[]"
+      ],
+      "open": []
+    },
+    "/api/cassandra/relations/*": {
+      "private": [
+        "nodes[].id",
+        "nodes[].title",
+        "nodes[].url"
+      ],
+      "open": []
+    },
+    "/api/cassandra/show/*": {
+      "private": [
+        "data_classes[]",
+        "mitigations[]",
+        "owner",
+        "response",
+        "scenario",
+        "threat"
+      ],
+      "open": []
+    },
+    "/api/conduit/insight": {
+      "private": [
+        "contentTypes[].evidence",
+        "contentTypes[].label",
+        "narrative"
+      ],
+      "open": []
+    },
+    "/api/conduit/recent": {
+      "private": [],
+      "open": []
+    },
+    "/api/conduit/sources": {
+      "private": [],
+      "open": []
+    },
+    "/api/conduit/today": {
+      "private": [
+        "blocks[].label",
+        "blocks[].minutes",
+        "consumptionMinutes",
+        "creationMinutes"
+      ],
+      "open": []
+    },
+    "/api/config/modules": {
+      "private": [],
+      "open": []
+    },
+    "/api/config/timezone": {
+      "private": [
+        "timezone"
+      ],
+      "open": []
+    },
+    "/api/content": {
+      "private": [
+        "items[].activity",
+        "items[].content_hash",
+        "items[].path",
+        "items[].title",
+        "items[].updated"
+      ],
+      "open": []
+    },
+    "/api/content/stream": {
+      "private": [
+        "items[].activity",
+        "items[].path",
+        "items[].title"
+      ],
+      "open": []
+    },
+    "/api/corpus": {
+      "private": [
+        "error",
+        "host",
+        "status.coverageScope",
+        "status.runs[].error",
+        "status.source_scans[].error",
+        "status.source_scans[].scope",
+        "status.tweets_with_metrics"
+      ],
+      "open": []
+    },
+    "/api/corpus/mentions": {
+      "private": [
+        "terms[].error",
+        "terms[].term"
+      ],
+      "open": []
+    },
+    "/api/cosmos": {
+      "private": [],
+      "open": []
+    },
+    "/api/dev": {
+      "private": [
+        "members[].lane",
+        "messages[].summary",
+        "recentTools[].summary",
+        "runs[].isas[].isa",
+        "runs[].isas[].title",
+        "runs[].rows",
+        "runs[].title",
+        "view.alerts[].detail",
+        "view.criteria.items[].text",
+        "view.decisions[].answer",
+        "view.decisions[].options",
+        "view.decisions[].question",
+        "view.decisions[].why",
+        "view.leadEdits",
+        "view.members[].files",
+        "view.members[].lastTool.summary",
+        "view.members[].name",
+        "view.messages[].text",
+        "view.recordHealth.files",
+        "view.run.title"
+      ],
+      "open": []
+    },
+    "/api/doctor": {
+      "private": [
+        "heartbeat.ranAt",
+        "manifest.capabilities[].checkedAt",
+        "manifest.capabilities[].detail",
+        "manifest.capabilities[].fixCmd",
+        "manifest.capabilities[].probeClass",
+        "manifest.capabilities[].ttlHours",
+        "manifest.hint",
+        "manifest.updatedAt",
+        "missing[]",
+        "reconcile.unwired[]"
+      ],
+      "open": []
+    },
+    "/api/evals": {
+      "private": [
+        "suites[].suite"
+      ],
+      "open": []
+    },
+    "/api/events/recent": {
+      "private": [
+        "actors[].name",
+        "actors[].sessionId",
+        "actors[].title",
+        "events[].error",
+        "events[].session_id",
+        "events[].tool_input_preview"
+      ],
+      "open": []
+    },
+    "/api/fleet": {
+      "private": [
+        "active[].label",
+        "machines[].chip",
+        "machines[].error",
+        "machines[].gpu.model",
+        "machines[].inference.why",
+        "machines[].jobs.why",
+        "machines[].model",
+        "machines[].name",
+        "machines[].skiff.reason",
+        "machines[].trouble.detail",
+        "runs[].label",
+        "shipJobs[].family",
+        "shipJobs[].label",
+        "skiffs[].error",
+        "work[].procs[].label"
+      ],
+      "open": []
+    },
+    "/api/hillclimb": {
+      "private": [
+        "climbs[].id",
+        "climbs[].metric",
+        "climbs[].series[].hypothesis",
+        "climbs[].stop.note",
+        "climbs[].target",
+        "errors.ledger",
+        "hills.error",
+        "hills.list[].evidence",
+        "hills.list[].target",
+        "ideas.proposals[].hypothesis",
+        "ideas.proposals[].target",
+        "ideas.review[].claim",
+        "ideas.review[].target"
+      ],
+      "open": []
+    },
+    "/api/homesecurity": {
+      "private": [
+        "cameras[].name",
+        "cameras[].placement",
+        "cameras[].recording.fps",
+        "cameras[].state",
+        "counts.cloud",
+        "counts.live",
+        "counts.login",
+        "counts.offline",
+        "counts.rtspOff",
+        "counts.total",
+        "events[]",
+        "events[].camera",
+        "events[].id",
+        "events[].label",
+        "events[].name",
+        "events[].start",
+        "events[].suspicious",
+        "known.cats",
+        "known.people",
+        "recorder.note",
+        "recorder.running"
+      ],
+      "open": [
+        "events[].label"
+      ]
+    },
+    "/api/homesecurity/clip": {
+      "private": [],
+      "open": []
+    },
+    "/api/homesecurity/events": {
+      "private": [
+        "events[].camera",
+        "events[].hasClip",
+        "events[].hasSnapshot",
+        "events[].label",
+        "events[].name",
+        "events[].start",
+        "events[].suspicious"
+      ],
+      "open": []
+    },
+    "/api/homesecurity/frame": {
+      "private": [
+        "capturedAt",
+        "image"
+      ],
+      "open": []
+    },
+    "/api/homesecurity/snapshot": {
+      "private": [],
+      "open": []
+    },
+    "/api/house": {
+      "private": [
+        "bed.lastHeard",
+        "bed.sides[].currentC",
+        "bed.sides[].currentLevel",
+        "bed.sides[].nextStartAt",
+        "bed.sides[].on",
+        "bed.sides[].side",
+        "bed.sides[].solo",
+        "bed.sides[].state",
+        "bed.sides[].targetC",
+        "bed.sides[].targetLevel",
+        "cameras.devices[].name",
+        "cameras.error",
+        "climate.error",
+        "climate.thermostats[].name",
+        "lights.error",
+        "lights.rooms[].name",
+        "vacuums.error",
+        "vacuums.robots[].floor",
+        "vacuums.robots[].name"
+      ],
+      "open": []
+    },
+    "/api/house/efficiency": {
+      "private": [
+        "lights.states[].label",
+        "live.at",
+        "live.batteryW",
+        "live.chargePct",
+        "live.gridW",
+        "live.loadW",
+        "live.solarW",
+        "liveError"
+      ],
+      "open": []
+    },
+    "/api/ledger": {
+      "private": [
+        "deploys[].domain",
+        "deploys[].note",
+        "deploys[].project",
+        "deploys[].repo",
+        "deploys[].target",
+        "registry.recent[].title"
+      ],
+      "open": []
+    },
+    "/api/life/affirmation": {
+      "private": [
+        "active",
+        "queue[]",
+        "started",
+        "streak",
+        "target",
+        "todayDone"
+      ],
+      "open": []
+    },
+    "/api/life/air": {
+      "private": [
+        "monitors[].AirNow",
+        "monitors[].Humidity",
+        "monitors[].aqi",
+        "monitors[].co2",
+        "monitors[].id",
+        "monitors[].name",
+        "monitors[].rh",
+        "monitors[].temp",
+        "offline[].id",
+        "offline[].lastSeen",
+        "offline[].name",
+        "worst_aqi",
+        "worst_label"
+      ],
+      "open": []
+    },
+    "/api/life/business": {
+      "private": [
+        "businessOverview[].body",
+        "companyOverview[].body",
+        "revenueAllSections[].body",
+        "revenueByProduct",
+        "revenueSummary"
+      ],
+      "open": []
+    },
+    "/api/life/finances": {
+      "private": [
+        "accounts.length",
+        "accounts[].body",
+        "accounts[].heading",
+        "cfo.ai[]",
+        "cfo.breakdown.buckets[].monthly_usd",
+        "cfo.breakdown.buckets[].name",
+        "cfo.breakdown.buckets[].note",
+        "cfo.breakdown.buckets[].unknown",
+        "cfo.delta.change_pct",
+        "cfo.discrepancies[].collector",
+        "cfo.sources[].detail",
+        "cfo.totals.monthly_known",
+        "cfo.totals.monthly_with_obligations",
+        "cfo.unledgered[].display",
+        "cut_candidates[].display",
+        "derived",
+        "evidence.date",
+        "evidence.deadline",
+        "goals[].body",
+        "goals[].heading",
+        "income.annual",
+        "income.history[].by_stream",
+        "income.history[].total",
+        "income.monthly",
+        "income.mrr_annual",
+        "income.mrr_monthly",
+        "income.streams[].annual",
+        "income.streams[].label",
+        "insights.ai_summary.ledger_blind_spots[].vendor",
+        "insights.by_category[].annual_usd",
+        "insights.by_category[].merchants",
+        "insights.by_category[].total_annualized",
+        "insights.top_ai_services",
+        "insights.top_bills",
+        "insights.top_infrastructure_services",
+        "investments[].body",
+        "investments[].heading",
+        "investments_closed.closedOn",
+        "investments_closed.notice",
+        "obligations[]",
+        "other[]",
+        "outbound.annual",
+        "outbound.monthly",
+        "outbound.obligations_annual",
+        "outbound.other_annual",
+        "outbound.vendors[]",
+        "outbound.vendors_annual",
+        "outbound[].annual_usd",
+        "outbound[].monthly_usd",
+        "outbound[].notes",
+        "outbound[].scope",
+        "overall",
+        "overall.effective_tax_rate",
+        "overall.history.months[].expenses",
+        "overall.trend[].income",
+        "overall.trend[].month",
+        "overall.trend[].net",
+        "overall.trend[].outbound",
+        "plan.flywheel[].stage",
+        "plan.flywheel[].text",
+        "plan.sections[].body",
+        "plan.sections[].heading",
+        "plan.targets.headers",
+        "plan.targets.rows",
+        "recovery.nearest_deadline.days_left",
+        "recovery.states[].state",
+        "recovery.top[].amount",
+        "recovery.top[].evidence.state",
+        "recovery.top[].title",
+        "recovery.totals.by_currency",
+        "sponsorships.agency",
+        "sponsorships.ar.overdue",
+        "sponsorships.ar.rows[].due_date",
+        "sponsorships.ar.rows[].net",
+        "sponsorships.ar.rows[].sponsorship",
+        "sponsorships.ar.totals",
+        "sponsorships.commission_rate",
+        "sponsorships.latest_month_deals[].account",
+        "sponsorships.latest_month_deals[].close_date",
+        "sponsorships.latest_month_deals[].product",
+        "sponsorships.latest_month_deals[].quantity",
+        "sponsorships.months[].by_product",
+        "sponsorships.months[].deals",
+        "sponsorships.months[].gross",
+        "sponsorships.summary[]",
+        "taxes[].body",
+        "taxes[].heading"
+      ],
+      "open": [
+        "overall.trend[].history",
+        "overall.trend[].month"
+      ]
+    },
+    "/api/life/finances/recurring": {
+      "private": [
+        "checks.books_subscriptions_t12",
+        "checks.stripe_subscriptions_t12",
+        "days[].mrr",
+        "days[].smooth",
+        "detail[]",
+        "live_subscription_mrr.list_mrr",
+        "live_subscription_mrr.net_mrr",
+        "months[].mrr.newsletter",
+        "months[].mrr.other",
+        "months[].mrr.products",
+        "months[].mrr.sponsorships",
+        "months[].products[]",
+        "started_by_month",
+        "subscribers.by_product[].ended_30d",
+        "subscribers.by_product[].list_mrr",
+        "subscribers.by_product[].mrr",
+        "subscribers.by_product[].started_30d",
+        "subscribers.by_product[].subscribers",
+        "subscribers.error",
+        "subscribers.moves_by_month",
+        "subscribers.retired[].moving_to",
+        "trials.by_product",
+        "trials.count",
+        "trials.newsletter",
+        "trials.products"
+      ],
+      "open": []
+    },
+    "/api/life/finances/signups": {
+      "private": [
+        "products[].report.by_channel[].signups",
+        "products[].report.by_channel[].subscribed",
+        "products[].report.signups[].channel",
+        "products[].report.signups[].created_at",
+        "products[].report.signups[].first_campaign",
+        "products[].report.signups[].first_ref",
+        "products[].report.signups[].last_campaign",
+        "products[].report.signups[].last_ref",
+        "products[].report.signups[].subscribed",
+        "products[].report.total_signups",
+        "report.signups"
+      ],
+      "open": []
+    },
+    "/api/life/goals": {
+      "private": [
+        "goals[].progress",
+        "goals[].text",
+        "mission[].body",
+        "mission[].heading"
+      ],
+      "open": []
+    },
+    "/api/life/growth": {
+      "private": [
+        "dailyTrend[].count",
+        "errors[]",
+        "newsletter.avgPerDay30d",
+        "newsletter.avgPerDay7d",
+        "newsletter.channels30d",
+        "newsletter.clickRate",
+        "newsletter.dailyTrend[].count",
+        "newsletter.free",
+        "newsletter.new30d",
+        "newsletter.new7d",
+        "newsletter.newToday",
+        "newsletter.openRate",
+        "newsletter.premium",
+        "newsletter.todayChannels",
+        "newsletter.totalActive",
+        "web.pageviews",
+        "web.visitors",
+        "youtube.recentVideos[].comments",
+        "youtube.recentVideos[].likes",
+        "youtube.recentVideos[].title",
+        "youtube.recentVideos[].views",
+        "youtube.subscribers",
+        "youtube.totalViews",
+        "youtube.videoCount"
+      ],
+      "open": []
+    },
+    "/api/life/health": {
+      "private": [
+        "conditions",
+        "files[].name",
+        "files[].sections[]",
+        "fitness",
+        "freshness.label",
+        "freshness.perFile[].name",
+        "history",
+        "labReports",
+        "labs.markers[].category",
+        "labs.markers[].name",
+        "labs.markers[].range",
+        "labs.panels[].count",
+        "labs.panels[].date",
+        "labs.panels[].dateLabel",
+        "labs.panels[].out",
+        "labs.panels[].source",
+        "live.current.day",
+        "live.current.last_night.oura_readiness_score",
+        "live.current.last_night.oura_sleep_score",
+        "live.current.last_night.sleep_duration_h",
+        "live.current.last_night.sleep_efficiency",
+        "live.daily[].activity",
+        "live.daily[].day",
+        "live.daily[].readiness",
+        "live.daily[].sleep",
+        "live.daily[].spo2",
+        "live.daily[].steps",
+        "live.days[].activeCal",
+        "live.days[].activeMin",
+        "live.days[].activity",
+        "live.days[].awakeH",
+        "live.days[].bdi",
+        "live.days[].bedtime",
+        "live.days[].day",
+        "live.days[].deepH",
+        "live.days[].hrv",
+        "live.days[].lightH",
+        "live.days[].readiness",
+        "live.days[].recoveryMin",
+        "live.days[].remH",
+        "live.days[].respRate",
+        "live.days[].restingHr",
+        "live.days[].sleepEff",
+        "live.days[].sleepH",
+        "live.days[].sleepHr",
+        "live.days[].sleepScore",
+        "live.days[].spo2",
+        "live.days[].src",
+        "live.days[].steps",
+        "live.days[].stressMin",
+        "live.days[].tempDev",
+        "live.days[].vo2max",
+        "live.days[].wake",
+        "live.days[].weightKg",
+        "live.journal[].C",
+        "live.journal[].CF",
+        "live.journal[].E",
+        "live.journal[].H",
+        "live.journal[].K",
+        "live.journal[].M",
+        "live.journal[].S",
+        "live.journal[].W",
+        "medications",
+        "metrics[]",
+        "nutrition",
+        "points[].date",
+        "points[].direction",
+        "points[].flag",
+        "points[].num",
+        "points[].out",
+        "points[].value",
+        "providers",
+        "routine",
+        "supplements[]"
+      ],
+      "open": []
+    },
+    "/api/life/home": {
+      "private": [
+        "current.calendar_load",
+        "current.energy",
+        "current.focus",
+        "current.last_meal",
+        "current.location",
+        "current.mood",
+        "current.sleep_last_night",
+        "current.top_intent",
+        "domains[].body",
+        "domains[].name",
+        "domains[].summary",
+        "nextActions[]",
+        "oneSentence",
+        "spark",
+        "topGoals[].text",
+        "updated",
+        "updatedBy"
+      ],
+      "open": []
+    },
+    "/api/life/work": {
+      "private": [
+        "activeWorkstreams",
+        "algorithmSessions[].slug",
+        "algorithmSessions[].task",
+        "currentFocus",
+        "currentProject",
+        "projects",
+        "projects[].name"
+      ],
+      "open": [
+        "projects.length"
+      ]
+    },
+    "/api/local-intelligence": {
+      "private": [
+        "[].items[].source",
+        "[].items[].summary",
+        "[].items[].title",
+        "[].items[].url",
+        "crimeKind",
+        "meta.city",
+        "meta.county",
+        "meta.errors",
+        "meta.sources_failed",
+        "meta.state",
+        "meta.zip"
+      ],
+      "open": []
+    },
+    "/api/local-intelligence/history": {
+      "private": [
+        "sections[].items[].source",
+        "sections[].items[].summary",
+        "sections[].items[].title",
+        "sections[].items[].url"
+      ],
+      "open": []
+    },
+    "/api/memory": {
+      "private": [
+        "daMemory.entries[]",
+        "health.actions[].text",
+        "health.findings[].evidence",
+        "health.findings[].message",
+        "principalMemory.entries[]",
+        "recentRuns[].itemPaths",
+        "reviewState.last_message_at"
+      ],
+      "open": []
+    },
+    "/api/memory/graph": {
+      "private": [
+        "nodes[].id",
+        "nodes[].tags",
+        "nodes[].title",
+        "themes[].tag"
+      ],
+      "open": []
+    },
+    "/api/memory/proposals": {
+      "private": [
+        "proposals[].edit",
+        "proposals[].rationale",
+        "proposals[].target_file",
+        "proposals[].ts"
+      ],
+      "open": []
+    },
+    "/api/memory/vitals": {
+      "private": [
+        "answers[].checks[].detail",
+        "answers[].checks[].readout",
+        "memories[].note"
+      ],
+      "open": []
+    },
+    "/api/obfuscate": {
+      "private": [],
+      "open": []
+    },
+    "/api/observability/tool-failures": {
+      "private": [],
+      "open": []
+    },
+    "/api/observability/voice-events": {
+      "private": [],
+      "open": []
+    },
+    "/api/onboarding/state": {
+      "private": [],
+      "open": []
+    },
+    "/api/performance/anthropic-cost": {
+      "private": [
+        "current.alerts[]",
+        "current.api_spend.month_used_usd",
+        "current.call_sites.bypass",
+        "current.call_sites.new_since_baseline[]",
+        "sites[].file",
+        "sites[].reason"
+      ],
+      "open": []
+    },
+    "/api/performance/cost": {
+      "private": [
+        "avgCostPerSession",
+        "byModel[].cost",
+        "costBreakdown.cacheRead",
+        "costBreakdown.cacheWrite",
+        "costBreakdown.input",
+        "costBreakdown.output",
+        "dailyCosts[].cost",
+        "derived",
+        "topSessions[].costTotal",
+        "topSessions[].firstTimestamp",
+        "topSessions[].project",
+        "topSessions[].sessionId",
+        "totalCost"
+      ],
+      "open": []
+    },
+    "/api/performance/failures": {
+      "private": [],
+      "open": []
+    },
+    "/api/personal-pages": {
+      "private": [
+        "pages[].href",
+        "pages[].slug",
+        "pages[].title"
+      ],
+      "open": []
+    },
+    "/api/prioritize": {
+      "private": [
+        "latest.errors[]",
+        "latest.inputs.achilles",
+        "latest.recommendations[].evidence[].label",
+        "latest.recommendations[].evidence[].ref",
+        "latest.recommendations[].evidence[].url",
+        "latest.recommendations[].next_action",
+        "latest.recommendations[].title",
+        "latest.recommendations[].why",
+        "latest.summary",
+        "reason",
+        "status.last_error"
+      ],
+      "open": []
+    },
+    "/api/projects": {
+      "private": [
+        "groups[].error",
+        "groups[].projects[].badges",
+        "groups[].projects[].deploy",
+        "groups[].projects[].href",
+        "groups[].projects[].isa.missing[]",
+        "groups[].projects[].name",
+        "groups[].projects[].path",
+        "groups[].projects[].stack",
+        "groups[].projects[].url"
+      ],
+      "open": []
+    },
+    "/api/projects/apps": {
+      "private": [
+        "apps[].about[]",
+        "apps[].bundle",
+        "apps[].changes[].notes[]",
+        "apps[].icon",
+        "apps[].iconLayers",
+        "apps[].iconLayers[]",
+        "apps[].install",
+        "apps[].isa.path",
+        "apps[].name",
+        "apps[].repo.github.url",
+        "apps[].repo.path",
+        "apps[].repo.url",
+        "apps[].summary",
+        "apps[].tagline",
+        "apps[].testflight",
+        "apps[].vision"
+      ],
+      "open": []
+    },
+    "/api/projects/apps/*/icon": {
+      "private": [
+        "image",
+        "png"
+      ],
+      "open": []
+    },
+    "/api/pulse/health": {
+      "private": [
+        "pid",
+        "port",
+        "subsystems.dashboard.indexPath",
+        "subsystems.voice[]"
+      ],
+      "open": []
+    },
+    "/api/relay/status": {
+      "private": [
+        "countersignSalted",
+        "lastInbound",
+        "lastInboundAt",
+        "lastReply",
+        "lastReplyAt",
+        "lockState",
+        "looseModes",
+        "pid",
+        "selfCheckProblems",
+        "senders"
+      ],
+      "open": []
+    },
+    "/api/replay": {
+      "private": [
+        "health.drill.unclaimedTop[].dir"
+      ],
+      "open": []
+    },
+    "/api/replay/moment": {
+      "private": [
+        "rows[].app",
+        "rows[].session",
+        "rows[].subject",
+        "rows[].title"
+      ],
+      "open": []
+    },
+    "/api/review": {
+      "private": [
+        "alarms[].detail",
+        "alarms[].suspects[]",
+        "alarms[].value",
+        "applied[].claim",
+        "applied[].ledger_id",
+        "applied[].proof_reason",
+        "applied[].verdict_sentence",
+        "closed[].category",
+        "closed[].claim",
+        "closed[].note",
+        "closed[].quote",
+        "closed[].reason",
+        "closed[].target_surface",
+        "decided[].title",
+        "decisions[].note",
+        "labels[].prompt",
+        "labels[].reply",
+        "open[].change",
+        "open[].evidence[]",
+        "open[].note",
+        "open[].prediction.metric",
+        "open[].title",
+        "open[].upgrade_id",
+        "queue[].category",
+        "queue[].claim",
+        "queue[].impact_why",
+        "queue[].ledger_id",
+        "queue[].patch_target",
+        "queue[].proposed_patch",
+        "queue[].quote",
+        "queue[].recommendation",
+        "queue[].target_surface",
+        "watches[].label",
+        "watches[].sentence"
+      ],
+      "open": []
+    },
+    "/api/review/complaints": {
+      "private": [
+        "anger[].angry",
+        "anger[].score",
+        "error",
+        "rows[].commit",
+        "rows[].id",
+        "rows[].issue",
+        "rows[].text",
+        "rows[].ts",
+        "rows[].upgrade_id"
+      ],
+      "open": []
+    },
+    "/api/review/complaints/story": {
+      "private": [
+        "error",
+        "story.problems[].detail",
+        "story.problems[].title",
+        "story.summary"
+      ],
+      "open": []
+    },
+    "/api/review/detail/*": {
+      "private": [
+        "current_state",
+        "evidence[]",
+        "falsifier",
+        "notes[]",
+        "recommendation"
+      ],
+      "open": []
+    },
+    "/api/router": {
+      "private": [
+        "card.versions[].diff[].line",
+        "card.versions[].label",
+        "card.versions[].section",
+        "claudeShare.markers[].label",
+        "comparison.marker.label",
+        "diff[].words[].run",
+        "markers[].label",
+        "mode.reason",
+        "pending[].label",
+        "pools.groups[].rows",
+        "pools.groups[].rows[].access",
+        "pools.groups[].rows[].capCents",
+        "pools.groups[].rows[].expiresAt",
+        "pools.groups[].rows[].name",
+        "pools.groups[].rows[].spentCents",
+        "pools.groups[].rows[].usdLeft",
+        "share.markers[].label"
+      ],
+      "open": []
+    },
+    "/api/security": {
+      "private": [
+        "denyList[]"
+      ],
+      "open": []
+    },
+    "/api/security/attack-surface": {
+      "private": [
+        "inventory.targets[].multiTenant",
+        "inventory.targets[].name",
+        "scan.findingCounts.critical",
+        "scan.findingCounts.high",
+        "scan.findingCounts.low",
+        "scan.findingCounts.medium",
+        "scan.findings.critical[].category",
+        "scan.findings.critical[].check",
+        "scan.findings.critical[].evidence",
+        "scan.findings.critical[].target",
+        "scan.findings.high[].category",
+        "scan.findings.high[].check",
+        "scan.findings.high[].evidence",
+        "scan.findings.high[].target",
+        "scan.findings.low[].category",
+        "scan.findings.low[].check",
+        "scan.findings.low[].evidence",
+        "scan.findings.low[].target",
+        "scan.findings.medium[].category",
+        "scan.findings.medium[].check",
+        "scan.findings.medium[].evidence",
+        "scan.findings.medium[].target",
+        "scan.summary.fail",
+        "scan.targetsScanned"
+      ],
+      "open": []
+    },
+    "/api/share": {
+      "private": [
+        "error",
+        "shares[].created_at",
+        "shares[].expires_at",
+        "shares[].filename",
+        "shares[].slug",
+        "shares[].url",
+        "shares[].views"
+      ],
+      "open": []
+    },
+    "/api/share/status": {
+      "private": [
+        "error",
+        "filename",
+        "link"
+      ],
+      "open": []
+    },
+    "/api/socrates": {
+      "private": [
+        "answers[].computed_from",
+        "answers[].evidence",
+        "answers[].instance_key",
+        "answers[].value",
+        "questions[].ideal",
+        "questions[].ruled_out",
+        "questions[].text"
+      ],
+      "open": []
+    },
+    "/api/synapse": {
+      "private": [
+        "alerts.length",
+        "alerts[].note",
+        "alerts[].title",
+        "alerts[].url",
+        "bookmarks.recent_issues[].url",
+        "errors",
+        "inputs[]",
+        "knowledge.recent[].category",
+        "knowledge.recent[].slug",
+        "knowledge.recent[].title",
+        "ledger.recent[].author",
+        "ledger.recent[].excerpt",
+        "ledger.recent[].id",
+        "ledger.recent[].note.slug",
+        "ledger.recent[].title",
+        "ledger.recent[].url",
+        "note.category"
+      ],
+      "open": []
+    },
+    "/api/tab-freshness": {
+      "private": [
+        "perFile[].date",
+        "perFile[].name"
+      ],
+      "open": []
+    },
+    "/api/teams": {
+      "private": [
+        "items[].feature",
+        "races[].arms[].outsideWrites",
+        "races[].ask",
+        "recentTools[].files",
+        "recentTools[].summary",
+        "runs[].ask",
+        "runs[].id",
+        "runs[].title",
+        "view.alerts[].detail",
+        "view.criteria.items[].text",
+        "view.decisions[].answer",
+        "view.decisions[].options",
+        "view.decisions[].question",
+        "view.decisions[].why",
+        "view.members[].lane",
+        "view.members[].lastTool.summary",
+        "view.messages[].summary",
+        "view.messages[].text",
+        "view.recordHealth.files",
+        "view.rooms[].title",
+        "view.run.ask",
+        "view.run.title"
+      ],
+      "open": []
+    },
+    "/api/telos/file": {
+      "private": [
+        "content",
+        "segments[].text"
+      ],
+      "open": []
+    },
+    "/api/telos/overview": {
+      "private": [
+        "budget[].label",
+        "budget[].note",
+        "budget[].of",
+        "budget[].pct",
+        "budget[].value",
+        "challenges[].note",
+        "challenges[].summary",
+        "challenges[].title",
+        "currentStateBullets[].label",
+        "currentStateBullets[].value",
+        "currentStateNarrative",
+        "dimensions[].cur",
+        "dimensions[].ideal",
+        "dimensions[].label",
+        "dimensions[].velo",
+        "goals[].delta",
+        "goals[].kpi",
+        "goals[].pct",
+        "goals[].summary",
+        "goals[].target",
+        "goals[].title",
+        "goals_no_strategy[].reason",
+        "goals_no_strategy[].title",
+        "idealState.horizon",
+        "idealState.note",
+        "idealStateBullets[].label",
+        "idealStateBullets[].value",
+        "idealStateNarrative",
+        "metrics[].label",
+        "metrics[].spark",
+        "metrics[].trend",
+        "metrics[].unit",
+        "metrics[].value",
+        "missions[].horizon",
+        "missions[].summary",
+        "missions[].title",
+        "narrativeSeed.addresses",
+        "narrativeSeed.current_work",
+        "narrativeSeed.days_into",
+        "narrativeSeed.moves_goal",
+        "narrativeSeed.push_name",
+        "narrativeSeed.serves_mission",
+        "narrativeSeed.via_strategy",
+        "owner.name",
+        "owner.streak",
+        "preferences.anime",
+        "preferences.aphorisms",
+        "preferences.books",
+        "preferences.characters",
+        "preferences.films",
+        "preferences.hobbies",
+        "preferences.literature",
+        "problems[].note",
+        "problems[].summary",
+        "problems[].title",
+        "projects[].id",
+        "projects[].strategy",
+        "projects[].title",
+        "projects[].work[].eta",
+        "projects[].work[].owner",
+        "projects[].work[].title",
+        "recommendations[].action",
+        "recommendations[].because",
+        "recommendations[].effort",
+        "recommendedNextAction",
+        "relation",
+        "snapshot[].label",
+        "snapshot[].of",
+        "snapshot[].v",
+        "stranded.work_no_goal[].age",
+        "stranded.work_no_goal[].title",
+        "strategies[].summary",
+        "strategies[].title",
+        "strategies_idle[].reason",
+        "strategies_idle[].title",
+        "subtabs[].cur",
+        "subtabs[].ideal",
+        "subtabs[].label",
+        "subtabs[].target",
+        "subtabs[].top",
+        "subtabs[].velo",
+        "synthesisParagraph",
+        "synthesisSegments[].text",
+        "team[].avatar",
+        "team[].name",
+        "team[].note",
+        "team[].role",
+        "workNarrative.summary",
+        "work[].strategy"
+      ],
+      "open": []
+    },
+    "/api/telos/risks": {
+      "private": [
+        "errors[]",
+        "respond.text",
+        "risks[].detect",
+        "risks[].domain",
+        "risks[].impact",
+        "risks[].level",
+        "risks[].likelihood",
+        "risks[].links[].kind",
+        "risks[].links[].raw",
+        "risks[].links[].ref",
+        "risks[].open_findings",
+        "risks[].owner",
+        "risks[].prevent",
+        "risks[].respond",
+        "risks[].review_by",
+        "risks[].scenario",
+        "risks[].score",
+        "risks[].title"
+      ],
+      "open": []
+    },
+    "/api/threatmodel": {
+      "private": [
+        "open",
+        "overdue_review",
+        "risks[].assets",
+        "risks[].data_classes",
+        "risks[].id",
+        "risks[].overdue",
+        "risks[].owner",
+        "risks[].response",
+        "risks[].review_by",
+        "risks[].scope",
+        "risks[].telos_ref",
+        "risks[].threat",
+        "risks[].title",
+        "risks[].updated"
+      ],
+      "open": []
+    },
+    "/api/today": {
+      "private": [
+        "agenda.allDay[].calendar",
+        "agenda.allDay[].title",
+        "agenda.events[].calendar",
+        "agenda.events[].end",
+        "agenda.events[].link",
+        "agenda.events[].start",
+        "agenda.events[].startLabel",
+        "agenda.events[].title",
+        "agenda.frames[].day",
+        "agenda.frames[].of",
+        "agenda.frames[].title",
+        "agenda.tomorrow[]",
+        "agenda.tomorrow[].calendar",
+        "agenda.tomorrow[].link",
+        "agenda.tomorrow[].startLabel",
+        "agenda.tomorrow[].title",
+        "blockers.counts.achilles_open",
+        "blockers.items[].count",
+        "blockers.items[].detail",
+        "blockers.items[].href",
+        "blockers.items[].owner",
+        "blockers.items[].severity",
+        "blockers.items[].source",
+        "blockers.items[].title",
+        "blockers.items[].ts",
+        "call.evidence[].label",
+        "call.evidence[].url",
+        "call.next_action",
+        "call.title",
+        "call.why",
+        "decisions[].change",
+        "decisions[].title",
+        "deliveries.as_of",
+        "deliveries.delivered[].delivered_on",
+        "deliveries.delivered[].items",
+        "deliveries.delivered[].items[].title",
+        "deliveries.delivered[].order_id",
+        "deliveries.items[].carrier",
+        "deliveries.items[].eta_start",
+        "deliveries.items[].items[].qty",
+        "deliveries.items[].items[].title",
+        "deliveries.items[].merchant",
+        "deliveries.items[].order_id",
+        "deliveries.items[].shipped",
+        "deliveries.items[].stage",
+        "deliveries.items[].status",
+        "errors[]",
+        "health.last_night.readiness",
+        "health.last_night.sleep_h",
+        "health.series[].date",
+        "health.series[].readiness",
+        "health.series[].sleep_h",
+        "horizons.goals[].by",
+        "horizons.goals[].days",
+        "horizons.goals[].id",
+        "horizons.goals[].moving",
+        "horizons.goals[].text",
+        "horizons.goals[].title",
+        "horizons.month[].count.have",
+        "horizons.month[].count.need",
+        "horizons.month[].days",
+        "horizons.month[].full",
+        "horizons.month[].sub",
+        "horizons.month[].text",
+        "horizons.month[].when",
+        "horizons.next",
+        "horizons.today[].count.have",
+        "horizons.today[].days",
+        "horizons.today[].full",
+        "horizons.today[].sub",
+        "horizons.today[].text",
+        "horizons.today[].when",
+        "horizons.week[].count.have",
+        "horizons.week[].days",
+        "horizons.week[].full",
+        "horizons.week[].sub",
+        "horizons.week[].text",
+        "horizons.week[].when",
+        "horizons[].count.have",
+        "horizons[].count.need",
+        "horizons[].days",
+        "horizons[].when",
+        "mood.dims[].ageHours",
+        "mood.dims[].note",
+        "mood.dims[].tier",
+        "mood.dims[].ts",
+        "mood.dims[].value",
+        "mood.needsCheckin",
+        "motion[].detail",
+        "motion[].href",
+        "motion[].title",
+        "todos.items[].days",
+        "todos.items[].detail",
+        "todos.items[].state",
+        "todos.items[].title",
+        "todos.items[].when",
+        "waiting[].number",
+        "waiting[].title",
+        "waiting[].url",
+        "week[].label",
+        "week[].title",
+        "week[].when"
+      ],
+      "open": []
+    },
+    "/api/usage/accounts": {
+      "private": [
+        "accounts[].email",
+        "accounts[].error",
+        "accounts[].extra.limit_cents",
+        "accounts[].extra.used_cents",
+        "accounts[].login",
+        "accounts[].org_label",
+        "recommendation.reason"
+      ],
+      "open": []
+    },
+    "/api/usage/codex": {
+      "private": [
+        "accounts[].email",
+        "accounts[].login",
+        "accounts[].plan",
+        "error"
+      ],
+      "open": []
+    },
+    "/api/usage/models": {
+      "private": [
+        "models[].costUsd"
+      ],
+      "open": []
+    },
+    "/api/usage/overage": {
+      "private": [
+        "armed.reason",
+        "byVendor[].costUsd",
+        "ceilingUsd",
+        "recent[].costUsd",
+        "remainingUsd",
+        "spentUsd"
+      ],
+      "open": []
+    },
+    "/api/usage/summary": {
+      "private": [
+        "month.costUsd",
+        "monthUsedUsd",
+        "today.costUsd",
+        "week.costUsd"
+      ],
+      "open": []
+    },
+    "/api/usage/trend": {
+      "private": [
+        "points[].costUsd"
+      ],
+      "open": []
+    },
+    "/api/user-index": {
+      "private": [],
+      "open": []
+    },
+    "/api/velocity/deeds": {
+      "private": [
+        "caps[].name",
+        "caps[].repo",
+        "errors[].repo",
+        "repos[].repo"
+      ],
+      "open": []
+    },
+    "/api/velocity/meta": {
+      "private": [
+        "authors",
+        "authorsLabel",
+        "authors[]",
+        "categories",
+        "categories[]",
+        "error",
+        "repos[].name",
+        "timezone"
+      ],
+      "open": []
+    },
+    "/api/velocity/presets": {
+      "private": [
+        "presets[].label"
+      ],
+      "open": []
+    },
+    "/api/velocity/prs": {
+      "private": [
+        "repos[].repo"
+      ],
+      "open": []
+    },
+    "/api/velocity/query": {
+      "private": [
+        "events[].label",
+        "events[].project",
+        "groups[]",
+        "movers.down[].project",
+        "movers.up[].project",
+        "movers[].project",
+        "rhythm.dows",
+        "rhythm.hours",
+        "rhythm.matrix",
+        "seriesGroups",
+        "seriesGroups[]",
+        "series[].parts",
+        "stalls[].category",
+        "stalls[].project",
+        "table[].group"
+      ],
+      "open": []
+    },
+    "/api/velocity/workshop": {
+      "private": [],
+      "open": []
+    },
+    "/api/vera": {
+      "private": [
+        "people[].analysis.analysis",
+        "people[].analysis.bullets[]",
+        "people[].branches[].composite.score",
+        "people[].claims",
+        "people[].leaves[].estimate",
+        "people[].leaves[].interval",
+        "people[].leaves[].n",
+        "people[].leaves[].trajectory",
+        "people[].recent[].happened",
+        "people[].recent[].id",
+        "people[].recent[].source",
+        "people[].recent[].statement",
+        "people[].slug",
+        "people[].title",
+        "people[].vera.coverage",
+        "people[].vera.n",
+        "people[].vera.score"
+      ],
+      "open": []
+    },
+    "/api/vigil": {
+      "private": [
+        "emitters[].last_read.error",
+        "emitters[].source",
+        "events[]",
+        "events[].dedup_key",
+        "events[].ref",
+        "events[].summary",
+        "events[].title",
+        "feed[].reason",
+        "feed[].source",
+        "feed[].subject.title",
+        "feed[].summary",
+        "feed[].title",
+        "health.tick_reason",
+        "ledger[].event.source",
+        "ledger[].event.title",
+        "ledger[].reason",
+        "pings.registered",
+        "pings.ticks[].error",
+        "pings.ticks[].pings[].error",
+        "pings.ticks[].pings[].name",
+        "stats.busiest_24h.source",
+        "stats.last_event.source",
+        "tick.reason"
+      ],
+      "open": [
+        "events[].kind",
+        "events[].severity",
+        "events[].ts"
+      ]
+    },
+    "/api/vigil/health": {
+      "private": [
+        "areas[].checks[].detail",
+        "areas[].checks[].readout",
+        "areas[].summary",
+        "caught[].summary",
+        "caught[].title"
+      ],
+      "open": []
+    },
+    "/api/vigil/running": {
+      "private": [
+        "findings[].detail",
+        "findings[].look",
+        "findings[].owner",
+        "findings[].pid",
+        "findings[].title",
+        "trees[].command",
+        "trees[].owner.dead-session",
+        "trees[].owner.label",
+        "trees[].owner.session",
+        "trees[].owner.tty",
+        "trees[].pid",
+        "trees[].pids"
+      ],
+      "open": [
+        "trees[].pids.length"
+      ]
+    },
+    "/api/wiki": {
+      "private": [
+        "recentChanges[].author",
+        "recentChanges[].category",
+        "recentChanges[].filePath",
+        "recentChanges[].lastModified",
+        "recentChanges[].quality",
+        "recentChanges[].slug",
+        "recentChanges[].title",
+        "recentChanges[].wordCount",
+        "stats.memory",
+        "stats.totalCompanies",
+        "stats.totalIdeas",
+        "stats.totalPeople",
+        "tree[]",
+        "tree[].children[].category",
+        "tree[].children[].label",
+        "tree[].children[].slug",
+        "unavailable.memory"
+      ],
+      "open": [
+        "tree[].children[].children[].label",
+        "tree[].children[].label",
+        "tree[].count",
+        "tree[].label"
+      ]
+    },
+    "/api/wiki/doc/*": {
+      "private": [
+        "backlinks",
+        "backlinks[].title",
+        "content",
+        "filePath",
+        "quality",
+        "slug",
+        "tags",
+        "tags[]",
+        "title"
+      ],
+      "open": [
+        "backlinks[]"
+      ]
+    },
+    "/api/wiki/graph": {
+      "private": [
+        "nodes[].id",
+        "nodes[].quality",
+        "nodes[].title"
+      ],
+      "open": []
+    },
+    "/api/wiki/hooks": {
+      "private": [
+        "hooks[].command",
+        "hooks[].fileName"
+      ],
+      "open": []
+    },
+    "/api/wiki/hooks/*": {
+      "private": [
+        "content",
+        "filePath"
+      ],
+      "open": []
+    },
+    "/api/wiki/knowledge/*/*": {
+      "private": [
+        "author",
+        "backlinks[].title",
+        "content",
+        "filePath",
+        "postDate",
+        "quality",
+        "rating",
+        "related",
+        "related[].title",
+        "source",
+        "sourceUrl",
+        "tags",
+        "tags[]",
+        "title",
+        "wikilinks[]"
+      ],
+      "open": []
+    },
+    "/api/wiki/search": {
+      "private": [
+        "results[].author",
+        "results[].excerpt",
+        "results[].slug",
+        "results[].sourceUrl",
+        "results[].title"
+      ],
+      "open": []
+    },
+    "/api/wiki/skills": {
+      "private": [
+        "skills[].description",
+        "skills[].dir",
+        "skills[].effort",
+        "skills[].name"
+      ],
+      "open": []
+    },
+    "/api/wiki/skills/*": {
+      "private": [
+        "content",
+        "description",
+        "effort",
+        "filePath",
+        "name"
+      ],
+      "open": []
+    },
+    "/api/wiki/workers": {
+      "private": [
+        "workers[].name"
+      ],
+      "open": []
+    },
+    "/api/wiki/workers/*": {
+      "private": [
+        "name",
+        "source",
+        "wrangler"
+      ],
+      "open": []
+    },
+    "/api/work": {
+      "private": [
+        "attention.goals_without_work[]",
+        "attention.stale_projects[]",
+        "config.repo",
+        "items[].assignees",
+        "items[].labels",
+        "items[].principal_stated_goal",
+        "items[].source",
+        "items[].title",
+        "items[].url",
+        "stale_reason"
+      ],
+      "open": []
+    },
+    "/api/work/board": {
+      "private": [
+        "columns[].cards[].blockReason",
+        "columns[].cards[].session",
+        "columns[].cards[].title",
+        "repo"
+      ],
+      "open": []
+    },
+    "/api/work/card/*": {
+      "private": [
+        "body",
+        "history[].agent",
+        "history[].outcome",
+        "history[].session",
+        "history[].start",
+        "title",
+        "url"
+      ],
+      "open": []
+    },
+    "/api/work/links": {
+      "private": [],
+      "open": []
+    },
+    "/api/work/starts": {
+      "private": [
+        "launches[].host",
+        "launches[].id",
+        "launches[].launch",
+        "launches[].shown"
+      ],
+      "open": []
+    },
+    "/api/workflows": {
+      "private": [
+        "errors[].message",
+        "errors[].source",
+        "findings[].sentence",
+        "records[].alsoInstalledAs",
+        "records[].apps[].name",
+        "records[].apps[].slug",
+        "records[].card.destination",
+        "records[].card.input",
+        "records[].card.output",
+        "records[].card.purpose",
+        "records[].card.sop",
+        "records[].card.steps[].label",
+        "records[].definedIn",
+        "records[].evidence.source",
+        "records[].group",
+        "records[].id",
+        "records[].linked[]",
+        "records[].name",
+        "records[].seenIn[]",
+        "records[].title",
+        "records[].trigger.expr",
+        "sops[].path",
+        "sops[].title",
+        "timezone"
+      ],
+      "open": []
+    },
+    "/api/workflows/activity": {
+      "private": [
+        "errors[].source",
+        "rows[].detail",
+        "rows[].events[]",
+        "rows[].recordId",
+        "rows[].runId",
+        "rows[].source",
+        "rows[].steps[].error",
+        "rows[].steps[].id"
+      ],
+      "open": []
+    },
+    "/api/workflows/definition": {
+      "private": [
+        "name",
+        "parse_error",
+        "path",
+        "steps[]",
+        "text"
+      ],
+      "open": []
+    },
+    "/api/workflows/graphs": {
+      "private": [
+        "definitions[].connections[].at",
+        "definitions[].connections[].ref",
+        "definitions[].description",
+        "definitions[].errors[]",
+        "definitions[].handoffs[].via",
+        "definitions[].input",
+        "definitions[].name",
+        "definitions[].path",
+        "definitions[].steps",
+        "definitions[].steps[].description",
+        "definitions[].steps[].input",
+        "definitions[].steps[].output",
+        "definitions[].steps[].prompt",
+        "definitions[].steps[].question",
+        "definitions[].steps[].uses",
+        "definitions[].steps[].workflow",
+        "definitions[].triggers[].at",
+        "definitions[].triggers[].cron",
+        "definitions[].triggers[].next",
+        "definitions[].triggers[].timezone",
+        "dir"
+      ],
+      "open": [
+        "definitions[].steps[].executor",
+        "definitions[].steps[].kind",
+        "definitions[].steps[].lane",
+        "definitions[].steps[].side_effects"
+      ]
+    },
+    "/api/workflows/live": {
+      "private": [
+        "runnable[].defaultReason",
+        "runnable[].label",
+        "runnable[].reason",
+        "running[].id",
+        "running[].label"
+      ],
+      "open": []
+    },
+    "/api/workflows/pause-state": {
+      "private": [],
+      "open": []
+    },
+    "/api/workflows/run-values": {
+      "private": [
+        "steps[].input",
+        "steps[].output",
+        "steps[].reason"
+      ],
+      "open": []
+    },
+    "/api/workflows/waiting": {
+      "private": [
+        "waiting[].prompt",
+        "waiting[].step_id",
+        "waiting[].workflow"
+      ],
+      "open": []
+    }
+  }
+}

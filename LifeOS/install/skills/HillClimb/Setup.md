@@ -24,7 +24,7 @@ Optional. Without it, `Intents/Ideate.md` runs with its defaults and no optional
 |-------|---------|
 | `The DA ideates first` | Before Ideate's proposer roster runs, the DA reads the train misses and records its own generation of candidate changes, which then enters the pool like any proposer's. Off when absent. |
 
-The installer puts a placeholder copy at `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/HillClimb/PREFERENCES.md`; if it is missing, `bun ~/.claude/skills/LifeOS/Tools/ScaffoldUser.ts --apply` copies any missing starter file into place and never overwrites one you have edited.
+The installer puts a placeholder copy at `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/HillClimb/PREFERENCES.example.md`, which no skill reads; copy it to `PREFERENCES.md` to use it; if it is missing, `bun ~/.claude/skills/LifeOS/Tools/ScaffoldUser.ts --apply` copies any missing starter file into place and never overwrites one you have edited.
 
 ### `~/.claude/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/HillClimb/History.md`
 

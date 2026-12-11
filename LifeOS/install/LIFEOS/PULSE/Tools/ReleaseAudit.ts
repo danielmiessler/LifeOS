@@ -184,7 +184,7 @@ for (const file of files) {
     // Public-repo attribution is not a leak. A github.com/<owner>/<repo> URL is
     // the canonical link for the owner's OPEN-SOURCE tools (fabric, SecLists,
     // LifeOS…) and legitimately ships inside those skills' own docs — a LifeOS
-    // release audit flagging Fabric's own repo link is noise, not a finding.
+    // release audit flagging an upstream skill's own repo link is noise, not a finding.
     // Strip these org URL paths before the identity scan so the repo link stops
     // reading as a leak, while a bare surname or personal domain still flags.
     // Same-class benign URL contexts (triaged identically on the 7.23.0/1/2
@@ -208,8 +208,8 @@ for (const file of files) {
     };
     // The emitted LifeOS/ payload nests the tree under install/ — normalize so
     // the exemptions reach BOTH audit lanes (staging .claude/ and emitted
-    // payload; Astra audit 2026-07-30 live-probed the payload lane re-flagging
-    // the sanctioned hits the map was built to retire).
+    // payload); without it the payload lane re-flags the sanctioned hits the
+    // exemption map exists to retire.
     const relForExempt = rel.replace(/^install\//, "");
     if (!(relForExempt in PROHIBITED_EXEMPT)) {
       for (const s of PROHIBITED_STRINGS) {
@@ -219,19 +219,17 @@ for (const file of files) {
         }
       }
     }
-    // Dead legacy-doc pointers (Astra audit ratchet, 2026-08-01 v7.26.0 cut):
-    // backticked ALLCAPS .md references like `MEMORYSYSTEM.md` are pre-rename
+    // Dead legacy-doc pointers: backticked ALLCAPS .md references like `MEMORYSYSTEM.md` are pre-rename
     // pointer rot — bare basenames evade G7's path-based ref integrity, and the
     // MEMORYSYSTEM.md one steered fresh installs to the memory system's
     // pre-Cortex identity. Scoped to backticked all-caps basenames (6+ letters)
     // whose basename exists nowhere in the audited tree; plain-prose historical
     // changelog mentions (no backticks) are deliberately not matched.
-    // Same rot class in CODE (Max 7.28.0 audit: a log message named THEHOOKSYSTEM.md
-    // after the path join was fixed — string sweeps must cover code, not just docs).
+    // Same rot class in CODE (a log message once named a retired doc after its path join
+    // was fixed — string sweeps must cover code, not just docs).
     // change-detection.ts is exempt: its legacy-name MATCHERS exist to classify
     // historical paths and are match-only by design.
-    // Hardening (Forge+Max 7.28.1, future-only): cover every JS/TS extension, not
-    // just .ts/.js; and exempt only THIS rule's own known literals in ReleaseAudit.ts
+    // Cover every JS/TS extension, not just .ts/.js; and exempt only THIS rule's own known literals in ReleaseAudit.ts
     // rather than blanket-exempting the whole file (which would blind the rule to a
     // real dead pointer added elsewhere in it later).
     const codeExt = /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(rel);
@@ -251,16 +249,14 @@ for (const file of files) {
         }
       }
     }
-    // Pasted live run-state in shipped docs (Astra audit ratchet, 2026-08-03 v7.29.0
-    // cut): point-in-time tool output pasted into DOCUMENTATION markdown carries the
+    // Pasted live run-state in shipped docs: point-in-time tool output pasted into DOCUMENTATION markdown carries the
     // operator's real machine state (corpus sizes, log volumes, latency numbers).
     // Deterministic signature: a NON-ZERO-millisecond ISO timestamp in body text —
     // synthetic examples use .000Z, generators stamp only frontmatter, but pasted
     // live output virtually always carries real fractional ms. Frontmatter is
     // stripped before the scan; FreshnessSystem.md is exempt (its purpose is
     // documenting stamp examples).
-    // Behavioral-telemetry ratings in shipped docs (Astra audit ratchet, 2026-08-03
-    // v7.29.1 cut): decimal N.N/10 literals in ALGORITHM/DOCUMENTATION markdown are
+    // Behavioral-telemetry ratings in shipped docs: decimal N.N/10 literals in ALGORITHM/DOCUMENTATION markdown are
     // measured satisfaction/severity telemetry from the operator's install (the
     // N.N/10 principal-rating class) — timestampless, so the live-output timestamp
     // signature below cannot see them. Integer scale mentions (10/10, 8/10) and
@@ -273,9 +269,9 @@ for (const file of files) {
         break;
       }
     }
-    // Same telemetry class in CODE COMMENTS (Max 7.29.3 audit ratchet: the md-scoped
-    // rules above were blind to .ts comments by construction — one of which was this
-    // very rule's own example literal, hence the self-reference guard). Scans only
+    // Same telemetry class in CODE COMMENTS (the md-scoped rules above are blind to .ts
+    // comments by construction, including this rule's own example literal, hence the
+    // self-reference guard). Scans only
     // comment lines of shipped code for decimal ratings and corpus-size figures
     // ("~N,NNN notes" class); skips comment lines of ReleaseAudit.ts itself, where
     // pattern descriptions are the rule talking about itself.

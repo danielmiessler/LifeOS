@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.79
+ * @version 1.0.1.91
  * IntegrityCheck.ts — Full-system integrity orchestrator for the LifeOS system.
  *
  * The deterministic backbone behind `/ic`. Runs one fast pass across every
@@ -18,9 +18,12 @@
  * runs.jsonl; an exit-0 run also writes last-pass.json, the bump gate's input.
  * HEAD is read BEFORE the checks start, and the pass stamp is refused when a core
  * path moved during the run. --no-stamp and --section runs write nothing at all
- * (no stamp, no run row, no layer-one snapshot). The previous stamp, or the last
+ * (no stamp, no run row, no layer-one snapshot, no routine Vigil or Replay event), with two
+ * stated exceptions: the send-gate tripwire still raises its critical alert when it finds a
+ * forged override, and the plugin lane validates in an OS temp scratch it removes before it
+ * returns (public issue #2810, @fish5421). The previous stamp, or the last
  * v* tag under --since-tag, anchors the change window: everything committed in both
- * repos (~/.claude + ~/.config/LIFEOS/USER) since then, aggregated into touched areas.
+ * repos (the config root and its linked USER repo) since then, aggregated into touched areas.
  *
  * Usage:
  *   bun IntegrityCheck.ts                    # human report, all checks, stamps
@@ -37,9 +40,11 @@
  *       stamping run whose stamp files could not be written (`stamped` reports what landed)
  */
 
+import { estatePath, readEstate } from '../CASSANDRA/Estate';
 import { readFileSync, existsSync, readdirSync, statSync, mkdirSync, writeFileSync, appendFileSync, lstatSync, readlinkSync, realpathSync, cpSync, mkdtempSync, rmSync, type Dirent } from 'fs';
 import { tmpdir } from 'os';
 import { assessHooksAlive } from "./HooksAlive";
+import { VERSION_SRC } from "./Version"; // four-level Major.Minor.Feature.Patch; legacy three-level still reads
 import { join, dirname, relative, resolve } from 'path';
 import { execFileSync, spawnSync } from 'child_process';
 import { createHash } from 'crypto';
@@ -49,9 +54,11 @@ import { homedir } from "node:os";
 // Inventory.ts, sources/validate.ts and ASSAY/Assay.ts are imported inside the one check each serves:
 // together they were most of this tool's start-up, paid again by every --section run and every spawned test.
 import { checkWorkflowDir, trackedWorkflowFiles } from "./WorkflowNames.ts";
-import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { getClaudeDir, snapshotOf } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { hasRegexEndAnchor } from "./lib/RegexEndAnchor"; // class of public issue #2063, @markb0
 import { findLeftoverTokens } from "./lib/DocLeftoverTokens";
+import { scanDeadAnchors } from "./lib/DeadAnchors";
+import { vendorSkillDirs } from "./lib/VendorSkills";
 import { checkTrustRootsCommitted as detectTrustRootDrift } from "./lib/TrustRootsCommitted";
 import { scanIssueRepoProvenance, ISSUE_WRITE_RE } from "./lib/IssueRepoProvenance";
 import { hasRealFetchCall } from "./lib/FetchCall";
@@ -65,15 +72,18 @@ import { lintPaths } from './IntentLint';
 import { auditOverrides } from './lib/SendGate.ts';
 import { invariant } from './Invariant';
 import { shellSteps, programName } from '../../hooks/lib/shell-commands';
+import { rewriteHookRoots } from '../../skills/LifeOS/Tools/InstallEngine';
 import { loadSkillDescriptions, namespaceTotals, contestedPhrases, pairwiseOverlap, hollowSkills, observableSkills, neverInvoked } from './SkillOverlap';
 
+/** Off-vocabulary Test Strategy rows when the count was last taken; the summary says GROWING above it. */
+const TS_VOCAB_BASELINE = { rows: 3346, at: '2026-09-09' };
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
 const CLAUDE_DIR = getClaudeDir();
 const LIFEOS_DIR = join(CLAUDE_DIR, 'LIFEOS');
 const TOOLS_DIR = join(LIFEOS_DIR, 'TOOLS');
 const DOC_DIR = join(LIFEOS_DIR, 'DOCUMENTATION');
 const STATE_DIR = join(LIFEOS_DIR, 'MEMORY', 'STATE', 'integrity');
-const USER_REPO = join(HOME, '.config', 'LIFEOS', 'USER');
+const USER_REPO = join(LIFEOS_DIR, 'USER');
 
 // ── Arg parsing (manual, zero deps — llcli style) ──
 // --help is printed in the main block from RUN_TABLE, so the check list is generated.
@@ -95,8 +105,12 @@ const runEntry = runEntryIdx > -1 ? Number(args[runEntryIdx + 1]) : null;
 const acceptDrop = args.includes('--accept-drop');
 // --since-tag: anchor the change window on the last v* tag instead of the last run stamp (ISC-33).
 const sinceTag = args.includes('--since-tag');
-const sectionIdx = args.indexOf('--section');
+// --only is the same flag as --section (ISA Test Strategy rows use both spellings).
+const sectionIdx = args.indexOf('--section') > -1 ? args.indexOf('--section') : args.indexOf('--only');
 const section = sectionIdx > -1 ? (args[sectionIdx + 1] ?? '') : null;
+// A --no-stamp or --section run is read-only: no check raises a routine event from it, the same as it writes no stamp.
+// A full run's workers get neither flag, so the stamping run still emits (public issue #2810, @fish5421).
+const readOnly = noStamp || section !== null;
 const runIdIdx = args.indexOf('--run-id');
 // --run-id <id>: tags last-run, last-pass and the runs.jsonl row, so an RC can prove its own stamp (ISC-32).
 const runId = runIdIdx > -1 ? (args[runIdIdx + 1] ?? '') : null;
@@ -121,6 +135,7 @@ interface CheckResult {
   infoCount: number;
   findings: Finding[];
   note?: string;          // one-line summary for the human report
+  ask?: string;           // set when the fix needs a principal decision; integrity-daily raises it to Vigil, not only the Upgrades queue
 }
 interface DerivedArtifact {
   path: string;
@@ -130,10 +145,16 @@ interface DerivedArtifact {
 }
 const checks: CheckResult[] = [];
 
-// Scan errors are distinct from blocking findings: a scan error means a check could NOT
-// run (missing dependency, unreadable source of truth) — the tool malfunctioned, not the
-// system. Any scan error forces exit 2, never exit 1. This keeps the 0/1/2 contract honest:
-// a real scan failure must never look like a clean-but-blocking result. (Forge audit 2026-07-06.)
+/**
+ * A check that found nothing because it had nothing to look at (its note starts with "skipped",
+ * e.g. no risk register on this install) measured nothing. It must never read as a green pass:
+ * the report shows it as NOT MEASURED and counts it in the verdict (public issue #2600, @matiasbarboza).
+ */
+export function isNotMeasured(c: { blockingCount: number; infoCount: number; note?: string }): boolean {
+  return c.blockingCount === 0 && c.infoCount === 0 && /^skipped\b/.test(c.note ?? '');
+}
+
+// A check that cannot run or read its inputs has no verdict. Any such scan error forces exit 2.
 export const scanErrors: string[] = [];
 function scanError(msg: string): void { scanErrors.push(msg); }
 
@@ -145,6 +166,21 @@ function scanError(msg: string): void { scanErrors.push(msg); }
 function readScanInput(lane: string, path: string): string | null {
   try { return readFileSync(path, 'utf8'); }
   catch (e: any) {
+    scanError(`${lane}: cannot read ${path.replace(HOME, '~')} (${e?.code ?? e?.message ?? e}) — coverage is incomplete`);
+    return null;
+  }
+}
+
+/**
+ * Read a file the check just enumerated. A file that vanished between the listing and the read
+ * (ENOENT: removed, or deleted but still tracked) is not a coverage loss and is skipped quietly.
+ * Any other failure (EACCES, EIO, ...) is a scan error, never a silent skip: a check that could
+ * not read its input must not report clean. public issue #2507, @drpaulobernardy
+ */
+export function readEnumerated(lane: string, path: string): string | null {
+  try { return readFileSync(path, 'utf8'); }
+  catch (e: any) {
+    if (e?.code === 'ENOENT') return null;
     scanError(`${lane}: cannot read ${path.replace(HOME, '~')} (${e?.code ?? e?.message ?? e}) — coverage is incomplete`);
     return null;
   }
@@ -276,10 +312,8 @@ const NOT_A_CHECKOUT = 'skipped: the config root is not a git checkout (tarball 
 /**
  * Ceiling on non-blocking findings per check.
  *
- * "Non-blocking" was read as "never has to be fixed," and the pile reached 497 items —
- * 445 of them from one miscalibrated class — while the verdict still said CLEAN. Nobody
- * ignored the findings; the check was built so ignoring them was the only option. A budget
- * turns info into a ratchet: today's count is the ceiling, and growth past it fails.
+ * Advisory findings can accumulate under a clean verdict. A per-check budget
+ * makes growth visible by failing when the count exceeds its ceiling.
  *
  * Raising a number here is a deliberate act with a reason. Absent = uncapped (yet).
  */
@@ -294,6 +328,7 @@ const INFO_BUDGET: Record<string, number> = {
   'regex-end-anchor': 0,
   'doc-leftover-tokens': 0,
   'trust-roots-committed': 0,
+  'local-allow-rows': 0,  // every finding blocks; an unreviewed allow row has no harmless state
   'issue-repo-provenance': 0,
   // 1, not 0: the check now has exactly two non-blocking states — no pin at all
   // (fresh install) and a deliberate, matching [integrity] ack. They are mutually
@@ -309,18 +344,14 @@ const INFO_BUDGET: Record<string, number> = {
   'assert-coverage': 1,   // one estate-summary line while the M3 retrofit burns down; tighten after
   'function-hooks': 0,    // the plugin either validates and matches its ISA or it does not
   'plugin-load': 0,       // the local plugins load from the folder marketplace or they do not
-  'ts-vocab': 1,          // one estate-summary line (ISC-34, 20260908-universal-eval-reeval); per-ISA detail under --verbose
+  'ts-vocab': 1,          // one estate summary (ISC-34); per-ISA detail under --verbose
   'workflow-definitions': 0, // ISC-90: an invalid definition has no non-blocking state
   'intent-contract-drift': 1, // advisory census: one summary line (GROWING past INTENT_DRIFT_BASELINE); per-skill detail under --verbose
   'intent-lint': 0,       // blocking since 2026-10-10: every lint error is a per-file BLOCKING finding, so no info line remains (1 while it was advisory)
 };
 
-// ISC-34 (20260908-universal-eval-reeval): the off-vocabulary Test Strategy rows
-// in the estate — rows whose `type` cell is not one of the parser's types, so
-// they are dropped with a reason and never run. Non-blocking by design (the
-// backlog predates the vocabulary), one summary line, per-ISA detail under
-// --verbose, and the baseline recorded here so growth is visible.
-const TS_VOCAB_BASELINE = { rows: 3346, at: '2026-09-09' };
+// ISC-34: Report the current off-vocabulary Test Strategy rows. The parser skips these rows.
+// The check is advisory, with per-ISA details under --verbose.
 async function checkTsVocab(): Promise<void> {
   try {
     const { censusData } = await import('./EvalCensus.ts');
@@ -363,10 +394,9 @@ function checkSkillOverlap(): void {
 // learned the new word, not one that argues with it.
 function checkDoctrineVocab(): void {
   const findings: Finding[] = [];
-  let algo = '';
-  try { algo = readFileSync(join(LIFEOS_DIR, 'ALGORITHM', 'LATEST'), 'utf8').trim(); } catch { scanError('doctrine-vocab: LIFEOS/ALGORITHM/LATEST unreadable'); return; }
+  // The Algorithm's Test Strategy contract lives in the Constitution § Run contracts since 2026-11-06.
   const files = [
-    join(LIFEOS_DIR, 'ALGORITHM', `v${algo}.md`),
+    join(LIFEOS_DIR, 'CONSTITUTION.md'),
     join(LIFEOS_DIR, 'DOCUMENTATION', 'ISA', 'ISAFormat.md'),
     join(LIFEOS_DIR, 'DOCUMENTATION', 'Testing', 'TestingDoctrine.md'),
     join(LIFEOS_DIR, 'DOCUMENTATION', 'Bunker', 'BunkerSystem.md'),
@@ -388,7 +418,7 @@ function checkDoctrineVocab(): void {
   record('doctrine-vocab', findings, `${files.length} doctrine surfaces · ${TERMS.length} contract terms`);
 }
 
-function record(name: string, findings: Finding[], note?: string): void {
+function record(name: string, findings: Finding[], note?: string, ask?: string): void {
   let blockingCount = findings.filter(f => f.blocking).length;
   const infoCount = findings.length - blockingCount;
   const budget = INFO_BUDGET[name];
@@ -399,10 +429,17 @@ function record(name: string, findings: Finding[], note?: string): void {
     });
     blockingCount++;
   }
-  checks.push({ name, ok: blockingCount === 0, blockingCount, infoCount, findings, note });
+  checks.push({ name, ok: blockingCount === 0, blockingCount, infoCount, findings, note, ...(ask ? { ask } : {}) });
 }
 
 // ── helpers ──
+/** Skill directory names git tracks under skills/ (a dir with a tracked SKILL.md), or null outside a git checkout. */
+function trackedSkillDirs(): string[] | null {
+  const r = spawnSync('git', ['-C', CLAUDE_DIR, 'ls-files', '-z', '--', 'skills/*/SKILL.md'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 30_000 });
+  if (r.status !== 0 || typeof r.stdout !== 'string') return null;
+  const dirs = new Set(r.stdout.split('\0').map((p) => p.split('/')).filter((p) => p.length === 3).map((p) => p[1]!));
+  return dirs.size ? [...dirs].filter((d) => existsSync(join(CLAUDE_DIR, 'skills', d, 'SKILL.md'))) : null;
+}
 /** find exits 1 when an entry vanished between its readdir and its stat (a lock or temp file the
  *  harness rotates mid-scan, e.g. history.jsonl.lock). That entry no longer exists, so nothing was
  *  left unchecked. True only when EVERY stderr line is such a vanish strictly under root and the path
@@ -430,6 +467,8 @@ export function findFiles(root: string, extraArgs: string[]): string[] {
       // system — their internal files are vendor-owned and get overwritten
       // on plugin updates, so their broken refs are not ours to fix.
       '-o', '-path', '*/Plugins/cache', '-o', '-path', '*/Plugins/marketplaces',
+      // A stock install's plugin folder is lowercase `plugins/` (public issue #2683, @glitchking1337).
+      '-o', '-path', join(CLAUDE_DIR, 'plugins', 'cache'), '-o', '-path', join(CLAUDE_DIR, 'plugins', 'marketplaces'),
       // Harness-synced payloads (claude.ai skill/plugin sync since Claude Code 2.1.274:
       // skills/synced/<org>_<user>/, Plugins/synced/) are vendor-owned and rewritten on
       // every sync — never the live system, never ours to fix. Gitignored for the same reason.
@@ -453,8 +492,7 @@ export function findFiles(root: string, extraArgs: string[]): string[] {
 }
 
 // ── email branding (every LifeOS email sender renders through EmailTemplate.ts) ──
-// A plain-text ping once reached the inbox with none of the house branding (the rule:
-// every email uses the same format). Hooks cannot see launchd jobs, so this is the enforcement
+// Scheduled jobs send outside the hooks, so this check enforces the shared email format across senders.
 // lane: any tracked .ts file that sends via the Gmail CLI (references gmail.ts AND
 // passes --subject) must import LIFEOS/TOOLS/EmailTemplate.ts. Blocking.
 function checkEmailBranding(): void {
@@ -463,7 +501,7 @@ function checkEmailBranding(): void {
   if (!isGitCheckout()) { record('email-branding', [], NOT_A_CHECKOUT); return; }
   try {
     // Tracked files only — rg over the working tree drags transcripts and
-    // file-history snapshots into the scan (OPERATIONAL_PREFERENCES § Miscellaneous).
+    // file-history snapshots into the scan (PREFERENCES § Miscellaneous).
     files = execFileSync('git', ['-C', CLAUDE_DIR, 'ls-files', '*.ts'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
       .split('\n').filter(Boolean);
   } catch (e: any) {
@@ -472,6 +510,7 @@ function checkEmailBranding(): void {
   }
   for (const rel of files) {
     if (rel.endsWith('.test.ts')) continue;
+    if (isInstallPayloadPath(rel)) continue;                      // upstream's staged copy, not this install's senders (#2683)
     if (rel.startsWith('hooks/')) continue;                       // guards reference send commands without sending
     if (rel === 'LIFEOS/TOOLS/gmail.ts' || rel === 'LIFEOS/TOOLS/EmailTemplate.ts') continue;
     // OpenAiAgent parses a job's gmail send flags to police recipients; it composes no email (2026-10-14).
@@ -479,7 +518,7 @@ function checkEmailBranding(): void {
     // OutputReconciler parses gmail send flags out of recorded tool activity to join sends to the ledger; it composes no email (2026-10-20).
     if (rel === 'LIFEOS/TOOLS/OutputReconciler.ts') continue;
     let src: string;
-    try { src = readFileSync(join(CLAUDE_DIR, rel), 'utf8'); } catch { continue; }
+    { const _r = readEnumerated('email_branding', join(CLAUDE_DIR, rel)); if (_r === null) continue; src = _r; }
     const isSender = src.includes('gmail.ts') && src.includes('--subject');
     if (isSender && !src.includes('EmailTemplate')) {
       findings.push({ detail: `${rel}: sends email via the Gmail CLI without rendering through LIFEOS/TOOLS/EmailTemplate.ts — every LifeOS email uses the branded template`, blocking: true });
@@ -490,11 +529,7 @@ function checkEmailBranding(): void {
 
 // ── ascent vocabulary (hand-spelled state names/glyphs in consumer surfaces) ──
 // The ONE table (ascent.ts) names every run state; every consumer resolves through it.
-// The class has drifted four times (private vocab → 07-27 fix; lucide icon twins →
-// deleted 07-28; hand-listed lanes ×2 → table policy 07-28; the board's "Done" label +
-// ClimbChart's literal "🏔️ summit" → 07-29, the principal's fourth flag). This gate makes the
-// fifth recurrence a blocking /ic failure: any ascent LABEL or ICON appearing as a
-// literal in a consumer file (Pulse src, hooks) fails — resolve through the table.
+// A literal state label or icon in a consumer can drift from the table and fails this check.
 // Colors are deliberately OUT of scope: the state hexes double as general palette
 // values (#565f89 is also the muted-text color), and a gate that cries wolf gets
 // demoted to non-blocking, which is how gates die. Comment lines are stripped so
@@ -531,9 +566,7 @@ function checkAscentVocabulary(): void {
       });
     }
   }
-  // DOC LANE (Astra audit 2026-07-30: the 9→6 fold landed in code while three
-  // LIVING doc contracts kept teaching the retired vocabulary — the code lane
-  // above is structurally blind to prose). Needles derive from
+  // Scan the docs too, because prose can still teach terms the code has retired. Needles derive from
   // LEGACY_ASCENT_ALIASES, so a future fold extends this automatically. Lines
   // that mark themselves historical are exempt; only current-truth prose fails.
   let docScanned = 0;
@@ -543,14 +576,12 @@ function checkAscentVocabulary(): void {
     if (retired.length > 0) {
       const latest = readFileSync(join(LIFEOS_DIR, 'ALGORITHM/LATEST'), 'utf8').trim();
       const livingDocs = [
-        join(LIFEOS_DIR, `ALGORITHM/v${latest}.md`),
+        join(LIFEOS_DIR, 'CONSTITUTION.md'),
         join(LIFEOS_DIR, 'DOCUMENTATION/ISA/ISAFormat.md'),
         join(LIFEOS_DIR, 'DOCUMENTATION/Pulse/TerminalTabs.md'),
         join(LIFEOS_DIR, 'DOCUMENTATION/Algorithm/AscentStates.md'),
       ];
-      // Any dated line reads as historical context (a hardcoded fold date would
-      // exempt nothing for future folds — Astra audit 2026-07-30). Coverage note,
-      // stated honestly: needles are Capitalized-only by design — lowercase
+      // Dates can mark historical context across vocabulary changes. Needles are capitalized because lowercase
       // mentions are usually key references in history tables, and the
       // metaphorical "marks the summit" would false-positive case-insensitively.
       // Lowercase current-truth drift is an accepted open lane.
@@ -561,7 +592,7 @@ function checkAscentVocabulary(): void {
       }));
       for (const doc of livingDocs) {
         let text = '';
-        try { text = readFileSync(doc, 'utf8'); } catch { continue; }
+        { const _r = readEnumerated('ascent_vocabulary', doc); if (_r === null) continue; text = _r; }
         docScanned++;
         text.split('\n').forEach((line, i) => {
           if (historical.test(line)) return;
@@ -579,12 +610,10 @@ function checkAscentVocabulary(): void {
   } catch (e: any) {
     scanError(`ascent-vocabulary doc lane: ${e.message}`);
   }
-  // RETIRED-ENUM DOC LANE (Astra audit 2026-08-07, 7.32.0 cut): NotificationSystem.md
-  // hand-listed the retired 8-station uppercase enum as the live /notify contract.
-  // The doc lane above only knows LEGACY_ASCENT_ALIASES keys and the phase-key lane
-  // is code-only, so a DOCUMENTATION page teaching the retired enum was invisible to
-  // both. Needle: any single doc line naming 3+ of the retired station names in
-  // ALL-CAPS (unmistakably the enum; lowercase would false-positive ordinary prose).
+  // Check for documentation that presents the retired station enum as current.
+  // The alias check above covers LEGACY_ASCENT_ALIASES keys and the phase-key
+  // check only scans code. Require at least three uppercase station names on
+  // a single line to distinguish an enum from ordinary prose.
   // Historical-context lines are exempt via the same regex as the doc lane.
   try {
     const RETIRED_STATIONS = ['OBSERVE', 'THINK', 'PLAN', 'BUILD', 'EXECUTE', 'VERIFY', 'LEARN', 'COMPLETE'];
@@ -605,13 +634,8 @@ function checkAscentVocabulary(): void {
   } catch (e: any) {
     scanError(`ascent-vocabulary retired-enum doc lane: ${e.message}`);
   }
-  // PHASE-KEY LANE (2026-07-30, 5th recurrence). The two lanes above catch
-  // hand-spelled LABELS and ICONS and are structurally blind to the third
-  // vocabulary the table owns: the ISA frontmatter `phase:` KEYS. That blind
-  // spot is what left `AlgorithmNudge`'s run-liveness gate holding the retired
-  // 8-station enum while live ISAs wrote marking/climbing — both ISA nudge rows
-  // silent for a week, unnoticed because nothing fails when a nudge doesn't fire.
-  // Doctrine (v8.17.2 § Telemetry): "Never hand-list phase names anywhere."
+  // PHASE-KEY LANE. State label and icon checks miss the frontmatter keys consumers also derive from ascent.ts.
+  // A retired phase list can silently suppress work nudges when a live ISA has a newer phase.
   // A literal enumerating 3+ phase keys IS a private vocabulary; resolve through
   // PHASE_TO_ASCENT / deriveAscent instead. Exempt: any literal whose statement
   // already references the table (a filter applied to derived keys is derivation,
@@ -632,14 +656,11 @@ function checkAscentVocabulary(): void {
           .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))  // block comments → blanks, line numbers preserved
           .replace(/(^|[^:])\/\/[^\n]*/g, (m, p1) => p1 + ' '.repeat(m.length - p1.length));
         // FOUR shapes, because the class is a private vocabulary, not one syntax:
-        //   [...]      array / Set literal (4 of the first 5 instances)
-        //   {...}      innermost brace block — an if-chain or a function body;
-        //              how the 3rd instance (in a private hook) hid, since
-        //              `if (p === "verify" || p === "execute")` has no bracket
+        //   [...]      array / Set literal
+        //   {...}      innermost brace block, such as an if-chain or a function body
         //   'a' | 'b'  string-union type, the natural TS spelling
         //   case 'a':  switch label cluster, which brace-matching alone misses
         //              because `{[^{}]*}` only ever sees the innermost block
-        // (shapes 3 and 4 from the Forge cross-vendor audit, 2026-07-30)
         //
         // CONTEXT REQUIREMENT — the thing that keeps this from crying wolf.
         // Phase keys are ordinary English (build, plan, learn, verify, complete,
@@ -750,13 +771,9 @@ function checkProseInCode(): void {
   record('prose-in-code', findings, note);
 }
 
-// ── no Python in LifeOS (OPERATIONAL_PREFERENCES § Miscellaneous) ──
-// An ask rule on .py edits covers files I author (settings permissions.ask). This
-// catches the other doors — a clone, a curl, a cp — so the invariant holds however
-// the file arrived. Exempt: third-party plugins, and the two adapters into hosts
-// that load Python and only Python (kitty embeds CPython for its tab bar and
-// watchers; Hermes loads plugins as Python modules). Blocking: the rule had prose
-// and nothing behind it for months, and the tree kept re-growing python.
+// ── no Python in LifeOS (PREFERENCES § Miscellaneous) ──
+// An ask rule covers edits. This check also catches Python brought in by copying or cloning.
+// Third-party plugins and adapters for Python-only hosts such as kitty are exempt.
 // ── hooks-alive (the always-on layer is actually firing in main sessions) ──
 // Every hook fails open, so a bug that silences the per-prompt hooks produces no
 // error anywhere; the fork-subagent misclassification (#1911) ran twenty days on
@@ -829,17 +846,29 @@ function checkHookLatency(): void {
   record("hook-latency", findings, rows ? summary.join("; ") : "no rows in the last 24h");
 }
 
+/** Claude Code's own plugin folder at the config root holds vendor plugin payloads. On a stock install it is
+ *  lowercase `plugins/`, which the case-sensitive `/Plugins/` exemption never matched, so every marketplace
+ *  plugin's .py file blocked /ic. Anchored at the config root, both spellings (public issue #2683, @glitchking1337). */
+export function isConfigRootPluginPath(p: string, configRoot: string): boolean {
+  return [join(configRoot, 'plugins'), join(configRoot, 'Plugins')].some((d) => p.startsWith(d + '/'));
+}
+
+/** The installer payload under skills/LifeOS/install/ is upstream's own copy of the tree, staged for the next
+ *  install; it carries what the live tree carries by design and is not this install's code (public issue #2683). */
+export function isInstallPayloadPath(rel: string): boolean {
+  return rel.startsWith('skills/LifeOS/install/');
+}
+
 function checkNoPython(): void {
   const findings: Finding[] = [];
   const EXEMPT = [
     /\/Plugins\//,
     /\/synced\//,                 // harness-synced skills (claude.ai sync), vendor-owned
-    /\/LIFEOS\/HERMES\/plugin\//,
     /\/LIFEOS\/DOCUMENTATION\/Terminal\/kitty\//,
     /\/LIFEOS\/MEMORY\//,
   ];
   const files = findFiles(CLAUDE_DIR, ["-name", "*.py", "-type", "f"])
-    .filter((p) => !EXEMPT.some((rx) => rx.test(p)));
+    .filter((p) => !EXEMPT.some((rx) => rx.test(p)) && !isConfigRootPluginPath(p, CLAUDE_DIR));
   for (const p of files) {
     findings.push({ detail: `Python file in the LifeOS tree: ${p.replace(CLAUDE_DIR, "~/.claude")} — rewrite as .ts`, blocking: true });
   }
@@ -871,22 +900,29 @@ function checkDerivedFreshness(): void {
     for (const dir of [join(root, 'hooks'), join(lifeos, 'PULSE', 'modules')]) {
       if (existsSync(dir)) surfaceFiles.push(...findFiles(dir, ['-type', 'f']));
     }
-    const ephemeral = /(?:^|\/)(?:response-[^/]*\.json|jev-turn\/|router-pick\/|memory-review\/|agent-jobs\/|guard-layer-two\/)|(?:^|\/)[a-fA-F0-9]{32,}(?:\/|$)/; // jev-turn/ is the on-disk scratch dir glance-signals.ts still writes (name kept; Jev retired 2026-10-10)
+    const ephemeral = /(?:^|\/)(?:response-[^/]*\.json|(?:jev-turn|router-pick|memory-review|agent-jobs|guard-layer-two)(?:\/|$))|(?:^|\/)[a-fA-F0-9]{32,}(?:\/|$)/; // jev-turn/ is the on-disk scratch dir glance-signals.ts still writes (name kept; Jev retired 2026-10-10)
     const references = new Set<string>();
-    const referenceRe = /MEMORY\/STATE\/[A-Za-z0-9._-]+/g;
+    // A trailing slash in the source marks a directory read, so a state dir a fresh install has not created yet is
+    // still read as a dir, not as a file missing from the manifest (public issue #2751, @gjaworski86).
+    const referenceRe = /MEMORY\/STATE\/[A-Za-z0-9._-]+\/?/g;
     for (const file of surfaceFiles.filter((p) => existsSync(p) && !p.endsWith('.test.ts') && !p.endsWith('.md'))) {
       for (const match of readFileSync(file, 'utf8').matchAll(referenceRe)) {
         const artifact = match[0];
-        if (artifact.endsWith('.') || ephemeral.test(artifact)) continue;
+        if (artifact.endsWith('.') || artifact.endsWith('/') || ephemeral.test(artifact)) continue;
         const diskPath = join(lifeos, artifact);
         if (existsSync(diskPath) && statSync(diskPath).isDirectory()) continue;
+        // What the reference is decides, not how it is spelled: a name with no file extension that is not on disk
+        // is a state directory a fresh install has not created yet ("MEMORY/STATE/memory-inject"), not a file
+        // missing from the manifest (public issue #2751, @gjaworski86).
+        if (!existsSync(diskPath) && !/\.[A-Za-z0-9]+$/.test(artifact.slice(artifact.lastIndexOf('/') + 1))) continue;
         references.add(artifact);
       }
     }
     for (const artifact of [...references].sort()) {
       if (!byPath.has(artifact)) findings.push({ detail: `${artifact}: surface read absent from derived-artifacts.json`, blocking: true });
     }
-    const writeCall = /\b(?:writeFileSync|appendFileSync|Bun\.write|createWriteStream)\b/;
+    // atomicWriteText/atomicWriteJSON (PULSE/lib/atomic-write.ts) are the shared atomic writers; a file using them writes.
+    const writeCall = /\b(?:writeFileSync|appendFileSync|Bun\.write|createWriteStream|atomicWriteText|atomicWriteJSON)\b/;
     for (const entry of manifest) {
       const writerPath = entry.writer ? join(root, entry.writer) : '';
       let hasWriter = false;
@@ -912,13 +948,8 @@ function checkDerivedFreshness(): void {
 }
 
 // ── config-root literal (every tool, hook and skill resolves the root through Paths.ts) ──
-// `join(homedir(), ".claude")` and its spellings hardcode the HOME profile, so an
-// install placed via CLAUDE_CONFIG_DIR / LIFEOS_SKILLS_DIR had 200 files still
-// reading and writing ~/.claude (public issue #1974, @sabo961 — the reported file was
-// fixed on 08-19, the class reproduced). The 2026-09-03 sweep replaced every call
-// site in LIFEOS/TOOLS + hooks; the 2026-09-27 pre-release audit found the class alive
-// in the subsystems and skills (and against the USER data root, SchedulerWatch.ts),
-// so the scan now covers every tracked .ts under LIFEOS/, skills/ and hooks/.
+// Hardcoded HOME paths bypass CLAUDE_CONFIG_DIR and LIFEOS_SKILLS_DIR (public issue #1974).
+// Scan tracked TypeScript throughout LIFEOS/, skills/ and hooks/.
 // LIFEOS/TOOLS + hooks stay zero-tolerance. Everywhere else is held to the checked-in
 // per-file baseline (LIFEOS/TOOLS/config-root-literal.baseline.json), which may only
 // shrink: a file over its ceiling blocks, and a ceiling raised against HEAD blocks.
@@ -935,7 +966,7 @@ const CONFIG_ROOT_LITERAL_EXEMPT = new Set<string>([
 const CONFIG_ROOT_BASELINE_REL = 'LIFEOS/TOOLS/config-root-literal.baseline.json';
 // A path the release excludes (containment zone) is budgeted in the private aggregate,
 // never by name: the baseline file ships, and a per-file key would name private code
-// in the public payload (the 8.3.0 cut: G18 caught a Vigil adapter key).
+// in the public payload.
 const isConfigRootPrivate = (rel: string): boolean => isContained(join(CLAUDE_DIR, rel), CLAUDE_DIR);
 function checkConfigRootLiteral(): void {
   const findings: Finding[] = [];
@@ -943,7 +974,7 @@ function checkConfigRootLiteral(): void {
   if (!isGitCheckout()) { record('config-root-literal', [], NOT_A_CHECKOUT); return; }
   try {
     tracked = execFileSync('git', ['-C', CLAUDE_DIR, 'ls-files', 'LIFEOS', 'skills', 'hooks'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
-      .split('\n').filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts') && !CONFIG_ROOT_LITERAL_EXEMPT.has(f));
+      .split('\n').filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts') && !CONFIG_ROOT_LITERAL_EXEMPT.has(f) && !isInstallPayloadPath(f));
   } catch (e: any) {
     scanError(`config-root-literal: git ls-files failed — ${e.message}`);
     return;
@@ -992,9 +1023,8 @@ function checkConfigRootLiteral(): void {
 // Issue bodies and comments carry private material. A tracked LIFEOS/ or hooks/ file
 // that writes issues must take its repo from loadWorkConfig() (work repo, verified
 // private by gh) or verifyPrivateRepo() (lib/PrivateRepo.ts), and never hand a
-// literal owner/name to --repo. Class found by the 2026-09-27 pre-release audit:
-// `achilles close` read work_repo.json raw; Cortex Distill filed with no visibility
-// check. Detector: lib/IssueRepoProvenance.ts. Blocking. Allowlist by path, with
+// literal owner/name to --repo. A raw config read supplies a destination without
+// proving its visibility. Detector: lib/IssueRepoProvenance.ts. Blocking. Allowlist by path, with
 // the reason — a public-repo tool (community triage) or a file that only names the
 // commands without running them.
 const ISSUE_PROVENANCE_ALLOWLIST: ReadonlyMap<string, string> = new Map([
@@ -1003,20 +1033,34 @@ const ISSUE_PROVENANCE_ALLOWLIST: ReadonlyMap<string, string> = new Map([
 function checkIssueRepoProvenance(): void {
   const findings: Finding[] = [];
   if (!isGitCheckout()) { record('issue-repo-provenance', [], NOT_A_CHECKOUT); return; }
-  let tracked: string[] = [];
+  const sourceFile = (path: string) => /\.tsx?$/.test(path) && !/\.test\.tsx?$/.test(path);
+  let tracked: string[];
   try {
-    tracked = execFileSync('git', ['-C', CLAUDE_DIR, 'ls-files', 'LIFEOS', 'hooks'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
-      .split('\n').filter((f) => (f.endsWith('.ts') || f.endsWith('.tsx')) && !f.endsWith('.test.ts'));
+    tracked = execFileSync('git', ['-C', CLAUDE_DIR, 'ls-files', '-z', '--', 'LIFEOS', 'hooks'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+      .split('\0').filter(sourceFile);
   } catch (e: any) {
     scanError(`issue-repo-provenance: git ls-files failed — ${e.message}`);
     return;
   }
+  // LinkUser seeds a config repo without adding the installed program to its index.
+  const dataRoots = ['USER', 'MEMORY'].map(dir => join(LIFEOS_DIR, dir));
+  const sourceCheckout = tracked.some(path => path.startsWith('LIFEOS/') &&
+    !dataRoots.some(dir => join(CLAUDE_DIR, path).startsWith(dir + '/')));
+  const files = sourceCheckout ? tracked : [LIFEOS_DIR, join(CLAUDE_DIR, 'hooks')]
+    .filter(dir => existsSync(dir))
+    .flatMap(dir => findFiles(dir, [
+      '(', '-path', dataRoots[0], '-o', '-path', dataRoots[1], ')', '-prune', '-o',
+      '-type', 'f', '(', '-name', '*.ts', '-o', '-name', '*.tsx', ')',
+    ]))
+    .map(path => relative(CLAUDE_DIR, path))
+    .filter(sourceFile);
+  const inventory = sourceCheckout ? 'tracked' : 'installed';
   for (const rel of ISSUE_PROVENANCE_ALLOWLIST.keys()) {
-    if (!tracked.includes(rel)) findings.push({ detail: `allowlist entry ${rel} is not a tracked file — drop it`, blocking: true });
+    if (!files.includes(rel)) findings.push({ detail: `allowlist entry ${rel} is not a ${inventory} file — drop it`, blocking: true });
   }
   let scanned = 0;
   let writers = 0;
-  for (const rel of tracked) {
+  for (const rel of files) {
     const abs = join(CLAUDE_DIR, rel);
     if (!existsSync(abs)) continue;
     scanned++;
@@ -1029,20 +1073,24 @@ function checkIssueRepoProvenance(): void {
     }
     if (ISSUE_WRITE_RE.test(text)) writers++;
   }
-  record('issue-repo-provenance', findings, `${scanned} tracked files under LIFEOS + hooks, ${writers} issue writer(s), ${ISSUE_PROVENANCE_ALLOWLIST.size} allowlisted`);
+  record('issue-repo-provenance', findings, `${scanned} ${inventory} files under LIFEOS + hooks, ${writers} issue writer(s), ${ISSUE_PROVENANCE_ALLOWLIST.size} allowlisted`);
 }
 
 // ── Check: trust-roots-committed (trusted roots change only by commit) ──
 // LIFEOS_TRUSTED_ROOTS decides what the auto-approver allows unprompted, and
 // LIFEOS_PROJECT_ROOTS where new .py is refused. Both live in the settings env,
-// which the DA can write. The value in force (settings.json, settings.local.json)
+// which the DA can write. The value in force (settings.json and the local layers)
 // and the working-tree overlay must equal HEAD of the USER repo's
 // CONFIG/settings.user.json, so widening trust needs a visible commit.
+// The local layer of a session in the config root is <claudeDir>/.claude/settings.local.json; until
+// 2026-11-17 this read only ~/.claude/settings.local.json, which is the local layer of a session
+// in $HOME and does not exist here, so the live layer went unread (SEC-1). Both are read now.
 // Detector: lib/TrustRootsCommitted.ts. Blocking; skips when USER is not a checkout.
 function checkTrustRootsCommitted(): void {
   const r = detectTrustRootDrift(join(LIFEOS_DIR, 'USER'), [
     { label: 'settings.json', path: join(CLAUDE_DIR, 'settings.json') },
-    { label: 'settings.local.json', path: join(CLAUDE_DIR, 'settings.local.json'), overrideOnly: true },
+    { label: '.claude/settings.local.json', path: join(CLAUDE_DIR, '.claude', 'settings.local.json'), overrideOnly: true },
+    { label: 'settings.local.json ($HOME sessions)', path: join(CLAUDE_DIR, 'settings.local.json'), overrideOnly: true },
   ]);
   if (r.kind === 'skip') { record('trust-roots-committed', [], r.reason); return; }
   const shown = (v: string | undefined) => (v === undefined ? '(unset)' : JSON.stringify(v.split(HOME).join('~')));
@@ -1054,6 +1102,125 @@ function checkTrustRootsCommitted(): void {
     })),
   ];
   record('trust-roots-committed', findings, `${r.sources.length} source(s) vs HEAD · ${r.drift.length} drift`);
+}
+
+// ── Check: local-allow-rows (no allow row settles calls from a layer nobody reviews) ──
+// The harness loads per-project settings.local.json, which MergeSettings does not write.
+// Local allow rules can settle calls before the auto-mode judge (SEC-1). Every allow row in a
+// project or local layer that the merged settings.json does not carry is a blocking finding until a human removes it
+// or accepts it in LIFEOS/USER/CONFIG/local-allow-accepted.json ([{ rule, reason, added }]). An accept counts only
+// once it is committed in the USER repo and still in the working tree, so the model cannot quietly accept its own row.
+// The layers come from SecretCanary's harnessLayers, the same list `SecretCanary.ts bypass` evaluates (ISC-4, ISC-5).
+export interface AcceptedLocalRow { rule: string; reason: string; added: string }
+export const LOCAL_ALLOW_ACCEPTED_REL = 'CONFIG/local-allow-accepted.json';
+
+/** Parse the accepted-rows file: an array of { rule, reason, added: YYYY-MM-DD }, each field a non-empty string. */
+export function parseAcceptedLocalRows(raw: string): { ok: true; rows: AcceptedLocalRow[] } | { ok: false; error: string } {
+  let v: unknown;
+  try { v = JSON.parse(raw); } catch (e) { return { ok: false, error: `not JSON (${String((e as Error).message).slice(0, 120)})` }; }
+  if (!Array.isArray(v)) return { ok: false, error: 'not an array' };
+  const rows: AcceptedLocalRow[] = [];
+  for (const [i, x] of v.entries()) {
+    const o = x as Record<string, unknown> | null;
+    if (!o || typeof o !== 'object' || typeof o.rule !== 'string' || !o.rule || typeof o.reason !== 'string' || !o.reason.trim()
+      || typeof o.added !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(o.added)) {
+      return { ok: false, error: `entry ${i} needs a non-empty rule, a reason and an added date (YYYY-MM-DD)` };
+    }
+    rows.push({ rule: o.rule, reason: o.reason, added: o.added });
+  }
+  return { ok: true, rows };
+}
+
+/**
+ * Whether the merged allow rows already carry a rule, so it widens nothing: the same string, the other spelling of the
+ * same prefix rule (`Bash(x *)` and `Bash(x:*)`), or a wildcard-free Bash command those rows already settle, as
+ * `settled` (SecretCanary's settledBy model) judges it. Any other rule, wildcard rules and non-Bash rules included,
+ * is not carried.
+ */
+export function carriedBy(rule: string, merged: ReadonlySet<string>, settled: (command: string) => boolean): boolean {
+  if (merged.has(rule)) return true;
+  const body = /^Bash\((.*)\)$/s.exec(rule)?.[1];
+  if (body === undefined) return false;
+  if (body.endsWith(' *') && merged.has(`Bash(${body.slice(0, -2)}:*)`)) return true;
+  if (body.endsWith(':*') && merged.has(`Bash(${body.slice(0, -2)} *)`)) return true;
+  return !body.includes('*') && settled(body);
+}
+
+/**
+ * One blocking finding per allow row in a project or local layer that the merged settings do not carry and that is
+ * not accepted. A row accepted in the working tree but not at HEAD gets its own finding: commit it to make it count.
+ */
+export function localAllowFindings(
+  layers: ReadonlyArray<{ label: string; allow: readonly string[] }>,
+  carried: (rule: string) => boolean,
+  accepted: { committed: ReadonlySet<string>; working: ReadonlySet<string> },
+): Finding[] {
+  const findings: Finding[] = [];
+  for (const layer of layers) {
+    for (const rule of layer.allow) {
+      if (carried(rule) || (accepted.committed.has(rule) && accepted.working.has(rule))) continue;
+      findings.push({
+        detail: accepted.working.has(rule)
+          ? `${layer.label} allow: ${rule} is accepted in the working tree of LIFEOS/USER/${LOCAL_ALLOW_ACCEPTED_REL} but not at HEAD — commit the USER repo so the accept is on record`
+          : `${layer.label} allow: ${rule} reaches past what the merged settings.json allows, so it settles matching calls before the auto-mode judge with no review — remove it from that file, or if it is harmless add { rule, reason, added } to LIFEOS/USER/${LOCAL_ALLOW_ACCEPTED_REL} and commit`,
+        blocking: true,
+      });
+    }
+  }
+  return findings;
+}
+
+async function checkLocalAllowRows(): Promise<void> {
+  const NAME = 'local-allow-rows';
+  const { harnessLayers, readLayers, settledBy } = await import('./SecretCanary.ts');
+  const findings: Finding[] = [];
+  const short = (p: string) => p.split(HOME).join('~');
+  // A session in ~/.claude and one in $HOME load different project and local layers; both are LifeOS sessions.
+  const seen = new Set<string>();
+  const layers = [...harnessLayers(CLAUDE_DIR, CLAUDE_DIR), ...harnessLayers(HOME, CLAUDE_DIR)]
+    .filter((l) => (l.scope === 'project' || l.scope === 'local') && !seen.has(resolve(l.path)) && seen.add(resolve(l.path)))
+    .map((l) => ({ ...l, label: short(l.path) }));
+  const user = readLayers(harnessLayers(CLAUDE_DIR, CLAUDE_DIR).filter((l) => l.scope === 'user'));
+  const extra = readLayers(layers);
+  for (const e of [...user.errors, ...extra.errors]) findings.push({ detail: `${NAME}: ${short(e)} — the rows in force cannot be checked`, blocking: true });
+  if (user.read.length === 0 && user.errors.length === 0) findings.push({ detail: `${NAME}: ${short(join(CLAUDE_DIR, 'settings.json'))} is missing — nothing to compare the local layers against`, blocking: true });
+  const merged = new Set(user.read.flatMap((r) => r.permissions.allow));
+
+  // The accepted list: working tree, and HEAD of the USER repo when USER is a checkout (a tarball install has no
+  // repo to commit to, so its working tree stands for both).
+  const userDir = join(LIFEOS_DIR, 'USER');
+  const working = new Set<string>(), committed = new Set<string>();
+  const acceptedPath = join(userDir, LOCAL_ALLOW_ACCEPTED_REL);
+  const take = (raw: string, into: Set<string>, where: string) => {
+    const p = parseAcceptedLocalRows(raw);
+    if (p.ok) for (const r of p.rows) into.add(r.rule);
+    else findings.push({ detail: `${NAME}: ${where} ${p.error}`, blocking: true });
+  };
+  if (existsSync(acceptedPath)) take(readFileSync(acceptedPath, 'utf8'), working, `LIFEOS/USER/${LOCAL_ALLOW_ACCEPTED_REL}`);
+  let isCheckout = false;
+  try { isCheckout = existsSync(userDir) && execFileSync('git', ['-C', realpathSync(userDir), 'rev-parse', '--is-inside-work-tree'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10_000 }).trim() === 'true'; }
+  catch { isCheckout = false; }
+  if (isCheckout) {
+    try {
+      take(execFileSync('git', ['-C', realpathSync(userDir), 'show', `HEAD:./${LOCAL_ALLOW_ACCEPTED_REL}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10_000 }), committed, `HEAD:${LOCAL_ALLOW_ACCEPTED_REL}`);
+    } catch (e) {
+      const stderr = String((e as { stderr?: unknown }).stderr ?? (e as Error).message);
+      // Nothing committed yet is an empty accept list; any other git failure means the accepts could not be verified.
+      if (!/does not exist|exists on disk, but not in|invalid object name|bad revision|unknown revision/i.test(stderr)) {
+        findings.push({ detail: `${NAME}: HEAD:${LOCAL_ALLOW_ACCEPTED_REL} could not be read (${stderr.trim().slice(0, 160)})`, blocking: true });
+      }
+    }
+  } else {
+    for (const r of working) committed.add(r);
+  }
+
+  const mergedRows = [...merged];
+  const carried = (rule: string) => carriedBy(rule, merged, (command) => settledBy('Bash', JSON.stringify({ command }), mergedRows) === 'allow-row');
+  findings.push(...localAllowFindings(extra.read.map((r) => ({ label: r.layer.label, allow: r.permissions.allow })), carried, { committed, working }));
+  const inLayers = new Set(extra.read.flatMap((r) => r.permissions.allow));
+  const rows = extra.read.reduce((n, r) => n + r.permissions.allow.length, 0);
+  const stale = [...working].filter((r) => !inLayers.has(r)).length;
+  record(NAME, findings, `${extra.read.length} project/local layer(s), ${rows} allow row(s), ${committed.size} accepted at HEAD${stale ? `, ${stale} accept(s) no longer in any layer` : ''}`);
 }
 
 // ── Check: regex-end-anchor (no Python end anchor in a JS/TS regex) ──
@@ -1088,12 +1255,10 @@ function checkRegexEndAnchor(): void {
 }
 
 // ── Check: doc-leftover-tokens (no string-replace debris in doc prose) ──
-// 2026-10-02: a bulk doc edit passed a replacer example through
-// String.prototype.replace as the replacement text and left the literal
-// "() => b" in eleven doc spots. Scans tracked
+// A bulk edit can leave literal replacement fragments in prose. Scans tracked
 // LIFEOS/DOCUMENTATION and skills markdown outside code fences (detector:
-// lib/DocLeftoverTokens.ts). skills/_BLOGGING/Patterns is vendored pattern
-// prompts, not ours, and is skipped. Blocking.
+// lib/DocLeftoverTokens.ts). The authored-doc scan excludes vendored pattern
+// prompts. Findings block.
 function checkDocLeftoverTokens(): void {
   const findings: Finding[] = [];
   if (!isGitCheckout()) { record('doc-leftover-tokens', [], NOT_A_CHECKOUT); return; }
@@ -1118,6 +1283,31 @@ function checkDocLeftoverTokens(): void {
 }
 
 
+// ── Check: dead-anchors (every cited section, repo path and tool file on a live surface resolves) ──
+// Scan live surfaces for cited headings, repository paths and tool files that do not resolve (lib/DeadAnchors.ts).
+// A missing target is blocking, including on doctrine surfaces.
+export const DEAD_ANCHORS_BLOCKING = true;
+export function deadAnchorBlocks(file: string): boolean {
+  void file;
+  return DEAD_ANCHORS_BLOCKING;
+}
+function checkDeadAnchors(): void {
+  try {
+    const r = scanDeadAnchors(CLAUDE_DIR);
+    const by = { section: 0, path: 0, tool: 0 };
+    let held = 0;
+    const findings: Finding[] = r.findings.map((d) => {
+      by[d.kind]++;
+      const blocking = deadAnchorBlocks(d.file);
+      if (DEAD_ANCHORS_BLOCKING && !blocking) held++;
+      return { detail: `${d.file}:${d.line} dead ${d.kind} anchor ${JSON.stringify(d.ref)}: ${d.detail}${d.suggest ? ` → likely ${d.suggest}` : ''}${!blocking && DEAD_ANCHORS_BLOCKING ? ' (awaiting the main session)' : ''}`, blocking };
+    });
+    record('dead-anchors', findings, `${r.surfaces} live surfaces, ${r.citations} citations, ${r.findings.length} dead (${by.section} section, ${by.path} path, ${by.tool} tool)${DEAD_ANCHORS_BLOCKING ? (held ? `, ${held} in doctrine files awaiting the main session` : '') : ' — report-first, not blocking'}`);
+  } catch (e: any) {
+    scanError(`dead-anchors: ${String(e?.message ?? e).slice(0, 160)}`);
+  }
+}
+
 // ── Check: statusline-eval-safety (no cache or API text runs as shell in the statusline) ──
 // GHSA-r4v7-4f75-h7ch, @krish-221: the statusline wrote weather/tide caches into a
 // sourced file inside '…' quotes and eval'd raw jq interpolations of API responses,
@@ -1139,10 +1329,8 @@ function checkStatuslineEvalSafety(): void {
 }
 
 // ── Check: symlink-loops (no directory symlink under the install resolves into its own ancestor) ──
-// 2026-09-10: a stray \`MEMORY/MEMORY -> MEMORY\` self-loop in the USER data repo (an \`ln -sf\`
-// without -n onto an existing dir symlink) made every \`bun test\` in the tree die with EMFILE
-// after ~7 s — bun follows symlinks during discovery and pathIgnorePatterns filters results
-// without pruning the walk, so the loop cannot be configured around; it has to not exist.
+// Bun follows directory symlinks during test discovery. An ancestor loop can exhaust file descriptors
+// because pathIgnorePatterns filters results without pruning the walk.
 // Walks the install and the USER data root (the LIFEOS/USER symlink target) without following
 // links; every directory symlink whose real target is the link's own parent or an ancestor of it
 // is a blocking finding. Non-loop symlinks (LIFEOS/USER, LIFEOS/MEMORY, project links) are fine.
@@ -1180,8 +1368,7 @@ function checkSymlinkLoops(): void {
 }
 
 // ── fetch timeouts (every outbound fetch in LIFEOS/TOOLS is bounded) ──
-// A scheduled pass once died on an unbounded fetch: with no
-// signal, a hung endpoint hangs the whole run. The check is file-level, not call-site —
+// The check is file-level, not call-site —
 // a signal assembled in a helper still counts, and that coarseness buys zero false
 // positives on option objects built away from the call. *.test.ts is exempt because
 // bun test enforces its own per-test timeout. Non-blocking with an INFO_BUDGET ratchet:
@@ -1191,11 +1378,12 @@ function checkSymlinkLoops(): void {
 // risk cannot quietly age past its review date.
 function checkRiskReview(): void {
   const findings: Finding[] = [];
-  const store = join(CLAUDE_DIR, 'LIFEOS', 'USER', 'SECURITY', 'THREATMODEL', 'risk-register.json');
-  if (!existsSync(store)) { record('risk-review', [], 'skipped — no risk register on this install'); return; }
+  // The estate file is read only through Cassandra's Estate.ts (Cassandra ISA ISC-5).
+  const read = readEstate<{ id: string; title: string; status: string; review_by?: string; threat?: string }>(estatePath(join(CLAUDE_DIR, 'LIFEOS', 'USER', 'SECURITY', 'THREATMODEL')));
+  if (read.state === 'absent') { record('risk-review', [], 'skipped — no risk register on this install'); return; }
   try {
-    const raw = JSON.parse(readFileSync(store, 'utf8'));
-    const risks = (Array.isArray(raw) ? raw : raw.risks ?? []) as Array<{ id: string; title: string; status: string; review_by?: string; threat?: string }>;
+    if (read.state === 'error') throw new Error(read.error);
+    const risks = read.risks;
     const today = new Date().toISOString().slice(0, 10);
     let open = 0;
     for (const r of risks) {
@@ -1215,15 +1403,17 @@ function checkRiskReview(): void {
 // from live plists and is machine-dependent, the row membership is not. The registry is
 // imported, not spawned, and filtered the way the `doc` command filters (per-instance
 // services never render as rows). Some registry entries exist only where a host file does
-// (Hermes home, workflows config, private skills), so like its siblings this needs the source
+// (workflows config, private skills), so like its siblings this needs the source
 // checkout; SERVICES_DOC_PATH points the check at a fixture doc for the test.
 async function checkServicesDoc(): Promise<void> {
   if (!isGitCheckout()) { record('services-doc', [], NOT_A_CHECKOUT); return; }
   const docPath = process.env.SERVICES_DOC_PATH ?? join(DOC_DIR, 'Services', 'BackgroundServices.md');
   if (!existsSync(docPath)) { record('services-doc', [], 'skipped — no BackgroundServices.md on this install'); return; }
   try {
-    const { allServices } = await import('./Services') as typeof import('./Services');
-    const generated = new Set(allServices().filter(s => !s.perInstance).map(s => s.label));
+    // The registry before the workflow filter, the same set `Services.ts doc` renders, so the expected rows never
+    // depend on this machine's workflow definitions (public issue #2749, @gjaworski86).
+    const { registryServices } = await import('./Services') as typeof import('./Services');
+    const generated = new Set(registryServices().filter(s => !s.perInstance).map(s => s.label));
     const documented = new Set<string>();
     for (const line of readFileSync(docPath, 'utf8').split('\n')) {
       const m = line.match(/^\| \*\*[^*]*\*\* `([^`]+)`/);
@@ -1233,8 +1423,12 @@ async function checkServicesDoc(): Promise<void> {
     for (const label of [...generated].sort()) {
       if (!documented.has(label)) findings.push({ detail: `${label} is in the Services.ts registry but not in the BackgroundServices.md table — regenerate with \`bun LIFEOS/TOOLS/Services.ts doc\``, blocking: true });
     }
+    // A row for a service this install's registry lacks names a conditional service whose installer the release does
+    // not ship (a maintainer-side or private-skill one). Only the maintainer can clear it, so it blocks on the
+    // maintainer tree and is reported as info on an install (public issue #2749, @gjaworski86).
+    const maintainerTree = existsSync(join(CLAUDE_DIR, 'skills', '_LIFEOS'));
     for (const label of [...documented].sort()) {
-      if (!generated.has(label)) findings.push({ detail: `${label} is in the BackgroundServices.md table but not printed by \`Services.ts doc\` — remove the row or add the service to SERVICES`, blocking: true });
+      if (!generated.has(label)) findings.push({ detail: `${label} is in the BackgroundServices.md table but not printed by \`Services.ts doc\` — ${maintainerTree ? 'remove the row or add the service to SERVICES' : 'its installer is not on this install (a maintainer-side service); nothing to do here'}`, blocking: maintainerTree });
     }
     record('services-doc', findings, findings.length === 0 ? `${generated.size} services, doc table matches the registry` : undefined);
   } catch (e: any) {
@@ -1443,8 +1637,8 @@ function checkFetchTimeouts(): void {
         });
       } else {
         // Bun's fetch aborts at 300s on its own unless the call passes `timeout: false`, so a
-        // longer AbortSignal.timeout is a bound that never fires (a long video's
-        // model watch pass died at exactly 300s under a 30-minute signal).
+        // longer AbortSignal.timeout is a bound that never fires (a 30-minute
+        // signal still aborts at exactly 300s).
         findings.push({
           detail: `${rel}:${p.line}: an AbortSignal.timeout of ${p.seconds}s never fires, because Bun aborts fetch at 300s by default — add \`timeout: false\` to this fetch's init`,
           blocking: false,
@@ -1483,9 +1677,7 @@ function checkReferences(): void {
   try {
     const rcPath = join(TOOLS_DIR, 'ReferenceCheck.ts');
     // No --stale. Staleness is an mtime heuristic ("target changed after the doc did")
-    // and it cannot tell a description that rotted from a pointer that is simply older
-    // than what it points at. Every one of the 418 findings it produced on 2026-07-27 was
-    // a routing reference — "see X", "the script is at X" — that mtime can never judge.
+    // and it cannot tell a description that rotted from a routing reference whose target was edited later.
     // A class that only emits noise does not belong in a verdict; `ReferenceCheck.ts
     // --stale` remains available for a manual look. missing/orphan stay: both are
     // deterministic and both are real. ReferenceCheck exits 1 when missing refs exist.
@@ -1502,7 +1694,7 @@ function checkReferences(): void {
   } catch (e: any) {
     // Delegation failure = the check could not RUN (ReferenceCheck missing/unparseable output).
     // That is a scan error (exit 2), NOT a blocking finding (exit 1) — never let a broken tool
-    // masquerade as a clean-but-blocking result. (Forge audit 2026-07-06.)
+    // masquerade as a clean-but-blocking result.
     scanError(`references: ReferenceCheck delegation failed — ${e.message}`);
     note = 'SCAN ERROR (delegation failed)';
   }
@@ -1516,11 +1708,11 @@ function checkVersionAnchors(): void {
   try { latest = readFileSync(join(LIFEOS_DIR, 'ALGORITHM', 'LATEST'), 'utf8').trim(); }
   catch { scanError('version_anchors: ALGORITHM/LATEST unreadable'); record('version_anchors', [], 'SCAN ERROR (no LATEST)'); return; }
 
-  const specRefRe = /(?:Algorithm|LIFEOS\/ALGORITHM)\/v(\d+\.\d+\.\d+)\.md/g;
+  const specRefRe = new RegExp(String.raw`(?:Algorithm|LIFEOS\/ALGORITHM)\/v(${VERSION_SRC})\.md`, 'g');
   const docFiles = findFiles(DOC_DIR, ['-name', '*.md', '-type', 'f']);
   for (const file of docFiles) {
     let content = '';
-    try { content = readFileSync(file, 'utf8'); } catch { continue; }
+    { const _r = readEnumerated('version_anchors', file); if (_r === null) continue; content = _r; }
     let m: RegExpExecArray | null;
     specRefRe.lastIndex = 0;
     while ((m = specRefRe.exec(content)) !== null) {
@@ -1529,25 +1721,21 @@ function checkVersionAnchors(): void {
       }
     }
   }
-  // The master architecture doc's current-versions line must agree with LATEST
-  // (Astra audit 2026-07-30: v8.17.1 shipped while this line said v8.17.0 — the
-  // spec-file-ref regex above never sees a bare "Algorithm vX.Y.Z" mention).
+  // Check the architecture document's current Algorithm version against LATEST.
+  // The check above only matches references to spec files.
   try {
     const master = readFileSync(join(DOC_DIR, 'LifeosSystemArchitecture.md'), 'utf8');
-    const vLine = master.match(/\*\*Version:\*\*[^\n]*Algorithm v(\d+\.\d+\.\d+)/);
+    const vLine = master.match(new RegExp(String.raw`\*\*Version:\*\*[^\n]*Algorithm v(${VERSION_SRC})`));
     if (vLine && vLine[1] !== latest) {
       findings.push({ detail: `LifeosSystemArchitecture.md current-versions line says Algorithm v${vLine[1]} ≠ LATEST v${latest}`, blocking: true });
     }
   } catch { scanError('version_anchors: LifeosSystemArchitecture.md unreadable'); }
-  // No "(currently vX.Y.Z)" hardcodes anywhere in DOCUMENTATION (Max audit
-  // 2026-08-09: the master doc's Algorithm row shipped "(currently v8.17.0"
-  // one cut stale beside its own regenerated derivative saying v8.18.0 — free
-  // prose restating a version is rot by construction; point at the source of
-  // truth instead).
-  const currentlyRe = /\(currently v\d+\.\d+\.\d+/g;
+  // A hardcoded "(currently vX.Y.Z)" in DOCUMENTATION can drift from the
+  // version source and any documents generated from it. Link to the version source.
+  const currentlyRe = new RegExp(String.raw`\(currently v${VERSION_SRC}`, 'g');
   for (const file of docFiles) {
     let content = '';
-    try { content = readFileSync(file, 'utf8'); } catch { continue; }
+    { const _r = readEnumerated('version_anchors', file); if (_r === null) continue; content = _r; }
     let c: RegExpExecArray | null;
     currentlyRe.lastIndex = 0;
     while ((c = currentlyRe.exec(content)) !== null) {
@@ -1573,11 +1761,8 @@ function checkVersionAnchors(): void {
 // produced this check's own first false positive.
 function checkMasterDocPaths(): void {
   const findings: Finding[] = [];
-  // Maintainer-tree check ONLY. The master doc names maintainer topology (test
-  // files, private state, USER files created per-install), so on a shipped
-  // install this check would red a fresh tree out of the box (Max audit of the
-  // 7.34.7 payload: 9 false blocks by simulation). skills/_LIFEOS never ships,
-  // so its absence identifies an installed tree — skip there, honestly labeled.
+  // The master doc names maintainer topology, including files that shipped installs omit.
+  // The absence of skills/_LIFEOS identifies a shipped install.
   if (!existsSync(join(CLAUDE_DIR, 'skills', '_LIFEOS'))) {
     record('master_doc_paths', [], 'skipped — maintainer-tree check (not applicable on an installed tree)');
     return;
@@ -1595,7 +1780,7 @@ function checkMasterDocPaths(): void {
     let m: RegExpExecArray | null;
     while ((m = PATH_RE.exec(lines[i])) !== null) {
       const p = m[0];
-      if (/\{|\*|<|YYYY|\$\{|\/v\d+\.\d+\.\d+\.md/.test(p)) continue; // brace-lists, globs, placeholders, versioned spec files (version_anchors owns those)
+      if (new RegExp(String.raw`\{|\*|<|YYYY|\$\{|\/v${VERSION_SRC}\.md`).test(p)) continue; // brace-lists, globs, placeholders, versioned spec files (version_anchors owns those)
       scanned++;
       if (!existsSync(join(CLAUDE_DIR, p))) {
         findings.push({ detail: `LifeosSystemArchitecture.md:${i + 1}: path ref \`${p}\` resolves to nothing in the live tree — fix the topology or add a dated removal marker on the line`, blocking: true });
@@ -1605,7 +1790,48 @@ function checkMasterDocPaths(): void {
   record('master_doc_paths', findings, `${scanned} path refs existence-checked in the master doc; ${findings.length} dead`);
 }
 
-// ── Check 3: hook_registration (bidirectional + parse-guard + exec-bit) ──
+/**
+ * The `.hook.ts` scripts a settings command runs as the command word itself, so the shell execs the file and needs
+ * its exec bit and shebang (`$HOME/.claude/hooks/X.hook.ts`, `FOO=1 "~/.claude/hooks/X.hook.ts"`, `a; hooks/X.hook.ts`).
+ * A script run through an interpreter (`bun …/X.hook.ts`) is not one. Each simple command of a list (`;`, `&&`, `||`,
+ * `|`, `&`, newline) is judged on its own, outside quotes; leading `VAR=value` words and an `exec` or `env` (with its
+ * options and assignments) are skipped to reach the command word. Pure (FUNCTIONHOOKS ISA ISC-241).
+ */
+export function directHookExecs(command: string): string[] {
+  const segments: string[] = [];
+  let quote: '"' | "'" | null = null;
+  let current = '';
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (quote) {
+      if (c === '\\' && quote === '"') { current += c + (command[i + 1] ?? ''); i++; continue; }
+      if (c === quote) quote = null;
+      current += c;
+      continue;
+    }
+    if (c === '\\') { current += c + (command[i + 1] ?? ''); i++; continue; }
+    if (c === '"' || c === "'") { quote = c; current += c; continue; }
+    if (c === ';' || c === '&' || c === '|' || c === '\n') { segments.push(current); current = ''; continue; }
+    current += c;
+  }
+  segments.push(current);
+  const found: string[] = [];
+  for (const seg of segments) {
+    const words = (seg.match(/(?:"[^"]*"|'[^']*'|\S)+/g) ?? []).map(w => w.replace(/["']/g, ''));
+    let i = 0;
+    const isAssignment = (w: string) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w);
+    while (i < words.length && isAssignment(words[i])) i++;
+    while (i < words.length && (words[i] === 'exec' || words[i] === 'env')) {
+      i++;
+      while (i < words.length && (isAssignment(words[i]) || words[i].startsWith('-'))) i++;
+    }
+    const head = words[i];
+    if (head && /\.hook\.ts$/.test(head)) found.push(head);
+  }
+  return found;
+}
+
+// ── Check 3: hook_registration (bidirectional + parse-guard + direct-exec) ──
 function checkHookRegistration(): void {
   const findings: Finding[] = [];
   const hooksDir = join(CLAUDE_DIR, 'hooks');
@@ -1615,8 +1841,26 @@ function checkHookRegistration(): void {
   catch { scanError('hook_registration: settings.json unreadable'); record('hook_registration', [], 'SCAN ERROR (no settings)'); return; }
 
   // settings.json must be valid JSON — a malformed settings.json breaks the whole harness.
-  try { JSON.parse(settings); }
+  let parsed: any = null;
+  try { parsed = JSON.parse(settings); }
   catch (e: any) { findings.push({ detail: `settings.json does not parse as JSON: ${e.message}`, blocking: true }); }
+
+  // Every command hook runs its script through `bun` (FUNCTIONHOOKS ISA ISC-241). A command that execs a .hook.ts
+  // directly needs the file's exec bit, and a file written mode 0644 then fails every invocation with
+  // "Permission denied" — no exec-bit sweep exists to repair it any more, so the registration form is the guard.
+  const events = parsed && typeof parsed === 'object' && parsed.hooks && typeof parsed.hooks === 'object' ? parsed.hooks : {};
+  for (const [event, groups] of Object.entries(events as Record<string, unknown>)) {
+    if (!Array.isArray(groups)) continue;
+    for (const g of groups) {
+      const entries = g && typeof g === 'object' && Array.isArray((g as any).hooks) ? (g as any).hooks : [];
+      for (const h of entries) {
+        const command = h && typeof h === 'object' && typeof h.command === 'string' ? h.command : '';
+        for (const script of directHookExecs(command)) {
+          findings.push({ detail: `${event}${(g as any).matcher ? ` [${(g as any).matcher}]` : ''}: settings.json execs ${script} directly — register it as \`bun ${script}\``, blocking: true });
+        }
+      }
+    }
+  }
 
   const registered = new Set<string>();
   const re = /([A-Za-z0-9_]+\.hook\.ts)/g;
@@ -1635,18 +1879,6 @@ function checkHookRegistration(): void {
   // registered but file missing → BLOCKING
   for (const r of registered) {
     if (!onDisk.has(r)) findings.push({ detail: `registered in settings.json but file missing: hooks/${r}`, blocking: true });
-    else {
-      // registered hooks with a shebang are exec'd directly by the harness — a missing +x bit is a silent no-fire.
-      try {
-        const st = statSync(join(hooksDir, r));
-        const isExec = (st.mode & 0o111) !== 0;
-        if (!isExec) findings.push({ detail: `registered hook not executable (chmod +x): hooks/${r}`, blocking: false });
-      } catch (e: any) {
-        // A stat failure on a registered hook means the exec-bit check couldn't
-        // run — surface it rather than silently drop the finding (#1508 #13).
-        findings.push({ detail: `registered hook ${r} could not be stat'd (exec-bit check skipped): ${e?.message ?? e}`, blocking: false });
-      }
-    }
   }
   // On disk but not in settings.json is NOT dormant when an aggregator calls it. The 2026
   // consolidation moved ten guards behind StopGates / PreToolGuard / MemoryTurnStart, and this
@@ -1693,7 +1925,7 @@ function checkHookRegistration(): void {
 // one missing registration, but the hole is that no gate compares the two at all.
 //
 // Blocking where the release is at stake (S071), info elsewhere. Legitimate divergence exists: a hook
-// the release classification keeps private, or one named in PRIVATE_ONLY_HOOKS, may sit in settings.json
+// the release classification keeps private may sit in settings.json
 // alone. A hook the release ships must be registered in settings.system.json on the same events, or a
 // fresh install runs without it. A guard the release registers (on a GUARD_EVENTS event) must be
 // registered here too.
@@ -1701,13 +1933,9 @@ function checkHookRegistration(): void {
 // An install without the release classifier tells its own hooks apart by where they come from: settings.json
 // is merged from settings.system.json and the user overlay (USER/CONFIG/settings.user.json), so a guard-event
 // registration that neither declares is a lost or hand-made one and blocks, while one the overlay declares is
-// the user's own and stays info. A settings.system.json with no `hooks` block is the public-install layout,
-// where InstallHooks writes the shipped hooks straight into settings.json; there nothing is compared to block on.
+// the user's own and stays info. In the public-install layout, InstallHooks writes the shipped hook manifest
+// directly into settings.json, so the installed manifest supplies the expected registrations.
 const GUARD_EVENTS = new Set<string>(['PreToolUse', 'PermissionRequest']);
-const PRIVATE_ONLY_HOOKS = new Set<string>([
-  // Syncs the maintainer's private work repo — meaningless on a public install.
-  'ULWorkSync.hook.ts', // maintainer-side
-]);
 
 /**
  * What one hook registration runs, as parity keys (S071 round 2: registrations are compared by what they run,
@@ -1750,13 +1978,28 @@ export function registrationForm(event: string, matcher: unknown, h: unknown): s
 function formEvent(form: string): string { return form.slice(0, form.indexOf(' [matcher ')); }
 /** The hook file a parity key names, or null for a key that is a command, URL or other hook. Pure. */
 function keyHookFile(key: string): string | null { return /^[A-Za-z0-9_.@+-]+$/.test(key) ? key : null; }
-/** How a parity key reads in a finding: `hooks/<file>` for a hook file, the key itself otherwise. Pure. */
-function keyLabel(key: string): string { return keyHookFile(key) !== null ? `hooks/${key}` : key; }
+/** Diagnostic labels omit command text, matcher text and URL credentials. */
+function keyLabel(key: string): string {
+  if (keyHookFile(key) !== null) {
+    return existsSync(join(CLAUDE_DIR, 'hooks', key)) ? `hooks/${key}` : 'command hook';
+  }
+  if (key.startsWith('http: ')) {
+    try {
+      const url = new URL(key.slice('http: '.length));
+      if (url.protocol === 'https:' || url.protocol === 'http:') return `HTTP hook at ${url.origin}`;
+    } catch { /* malformed endpoint */ }
+    return 'HTTP hook';
+  }
+  return key.startsWith('command: ') ? 'command hook' : 'hook';
+}
 
 async function checkSettingsParity(): Promise<void> {
   const findings: Finding[] = [];
   const livePath = join(CLAUDE_DIR, 'settings.json');
-  const shippedPath = join(CLAUDE_DIR, 'settings.system.json');
+  const systemPath = join(CLAUDE_DIR, 'settings.system.json');
+  const manifestPath = join(CLAUDE_DIR, 'hooks', 'hooks.json');
+  let shippedPath = systemPath;
+  let shippedLabel = 'settings.system.json';
 
   // Read the contract, not a snapshot: any {event: [{hooks:[{command}]}]} shape
   // parses, so this stays correct as registrations are added on either side.
@@ -1769,6 +2012,10 @@ async function checkSettingsParity(): Promise<void> {
   const readHooks = (p: string, overlay = false): Map<string, Set<string>> | null => {
     let parsed: any;
     try { parsed = JSON.parse(readFileSync(p, 'utf8')); } catch { return null; }
+    if (p === manifestPath) {
+      if (!parsed?.hooks || typeof parsed.hooks !== 'object' || Array.isArray(parsed.hooks)) return null;
+      parsed.hooks = rewriteHookRoots(parsed.hooks, CLAUDE_DIR);
+    }
     hookBlocks.set(p, parsed?.hooks != null);
     const byHook = new Map<string, Set<string>>();
     const forms = new Map<string, Set<string>>();
@@ -1791,12 +2038,21 @@ async function checkSettingsParity(): Promise<void> {
   };
 
   const live = readHooks(livePath);
-  const shipped = readHooks(shippedPath);
+  let shipped = readHooks(systemPath);
   if (!live || !shipped) {
     // A missing or unparseable file is a failed check, never a clean skip: parity cannot be shown, so the verdict cannot be green.
     const which = [!live ? 'settings.json' : '', !shipped ? 'settings.system.json' : ''].filter(Boolean).join(' and ');
     record('settings-parity', [{ detail: `${which} missing or unparseable — hook parity could not be checked`, blocking: true }], `UNAVAILABLE — ${which} missing or unparseable`);
     return;
+  }
+  if (!hookBlocks.get(systemPath) && existsSync(manifestPath)) {
+    shippedPath = manifestPath;
+    shippedLabel = 'hooks/hooks.json';
+    shipped = readHooks(manifestPath);
+    if (!shipped) {
+      record('settings-parity', [{ detail: 'hooks/hooks.json unreadable or unparseable — hook parity could not be checked', blocking: true }]);
+      return;
+    }
   }
 
   // Which hook files the release ships. No release classifier on this install (or it failed to load): which
@@ -1806,14 +2062,12 @@ async function checkSettingsParity(): Promise<void> {
   // Ship status per parity key: true or false from the classifier for a hook file, null (unknown) when there is no
   // classifier or the key is a command, URL or other hook the classifier cannot place.
   const shipStatus = (hook: string): boolean | null => {
-    if (PRIVATE_ONLY_HOOKS.has(hook)) return false;
     const file = keyHookFile(hook);
     return file === null || shipsPredicate === null ? null : shipsPredicate(join(CLAUDE_DIR, 'hooks', file));
   };
   const ships = (hook: string): boolean => shipStatus(hook) === true;
   const guardIn = (events: Iterable<string>): boolean => [...events].some(e => GUARD_EVENTS.has(e));
-  // Live guard events that neither settings.system.json nor the user overlay declares for this hook, counted
-  // only when ship status is unknown and settings.system.json is this tree's hook registry (has a hooks block).
+  // Live guard events that neither the shipped hook registry nor the overlay declares.
   const overlay = readHooks(join(LIFEOS_DIR, 'USER', 'CONFIG', 'settings.user.json'), true) ?? new Map<string, Set<string>>();
   const undeclaredGuard = (hook: string, liveEvents: Set<string>): boolean => {
     if (shipStatus(hook) !== null || !hookBlocks.get(shippedPath)) return false;
@@ -1822,15 +2076,15 @@ async function checkSettingsParity(): Promise<void> {
   };
 
   for (const [hook, events] of live) {
-    if (shipped.has(hook) || PRIVATE_ONLY_HOOKS.has(hook)) continue;
+    if (shipped.has(hook)) continue;
     const block = ships(hook) || undeclaredGuard(hook, events);
-    const why = ships(hook) ? ' (the release ships this hook)' : block ? ' (a guard event neither settings.system.json nor the user overlay declares)' : '';
-    findings.push({ detail: `${keyLabel(hook)} registered in settings.json (${[...events].sort().join(', ')}) but NOT in settings.system.json — dead on a fresh install${why}`, blocking: block });
+    const why = ships(hook) ? ' (the release ships this hook)' : block ? ' (a guard event neither the shipped hook registry nor the user overlay declares)' : '';
+    findings.push({ detail: `${keyLabel(hook)} registered in settings.json (${[...events].sort().join(', ')}) but absent from ${shippedLabel}${why}`, blocking: block });
   }
   for (const [hook, events] of shipped) {
     if (live.has(hook)) continue;
-    const block = !PRIVATE_ONLY_HOOKS.has(hook) && (ships(hook) || guardIn(events));
-    findings.push({ detail: `${keyLabel(hook)} registered in settings.system.json (${[...events].sort().join(', ')}) but NOT in settings.json — never fires on this machine`, blocking: block });
+    const block = ships(hook) || guardIn(events);
+    findings.push({ detail: `${keyLabel(hook)} registered in ${shippedLabel} (${[...events].sort().join(', ')}) but NOT in settings.json — never fires on this machine`, blocking: block });
   }
   // Same hook, different events: registered in both, so the checks above pass
   // while the hook still fires on one event here and another on a fresh install.
@@ -1840,8 +2094,8 @@ async function checkSettingsParity(): Promise<void> {
     const a = [...liveEvents].sort().join(',');
     const b = [...shippedEvents].sort().join(',');
     if (a !== b) {
-      const block = !PRIVATE_ONLY_HOOKS.has(hook) && (ships(hook) || guardIn(shippedEvents) || undeclaredGuard(hook, liveEvents));
-      findings.push({ detail: `${keyLabel(hook)} event drift — settings.json: [${a}] vs settings.system.json: [${b}]`, blocking: block });
+      const block = ships(hook) || guardIn(shippedEvents) || undeclaredGuard(hook, liveEvents);
+      findings.push({ detail: `${keyLabel(hook)} event drift — settings.json: [${a}] vs ${shippedLabel}: [${b}]`, blocking: block });
     }
   }
   // Same hook, same event, different registration (S071 round 3): a changed matcher (`*` → `Read` drops every
@@ -1865,27 +2119,18 @@ async function checkSettingsParity(): Promise<void> {
     // or any difference on a hook the release ships, is a guard that no longer runs as a fresh install runs it.
     const declared = overlayForms.get(hook) ?? new Set<string>();
     const undeclaredLive = onlyLive.filter(f => !declared.has(f));
-    const block = !PRIVATE_ONLY_HOOKS.has(hook)
-      && (((ships(hook) && (undeclaredLive.length > 0 || onlyShipped.length > 0)))
-        || [...undeclaredLive, ...onlyShipped].some(f => GUARD_EVENTS.has(formEvent(f))));
-    findings.push({ detail: `${keyLabel(hook)} registration drift — settings.json only: [${onlyLive.join(' | ') || 'none'}] vs settings.system.json only: [${onlyShipped.join(' | ') || 'none'}]`, blocking: block });
+    const block = (ships(hook) && (undeclaredLive.length > 0 || onlyShipped.length > 0))
+      || [...undeclaredLive, ...onlyShipped].some(f => GUARD_EVENTS.has(formEvent(f)));
+    findings.push({ detail: `${keyLabel(hook)} registration drift — ${onlyLive.length} only in settings.json, ${onlyShipped.length} only in ${shippedLabel}`, blocking: block });
   }
 
   record('settings-parity', findings, findings.length === 0 ? `${live.size} hooks in parity` : undefined);
 }
 
-// Spinner tips (settings.spinnerTipsOverride.tips) are always-on user-facing surface that
-// rots exactly like doc counts: a skill/command/hook added or removed leaves its tip stale
-// or absent, and nothing noticed until the principal read a wrong tip. This makes tip freshness a
-// deterministic /ic gate — the principal's 2026-08-12 directive: "clean up the custom tips
-// and adjust them, add them, and remove them accordingly to adding and removing
-// functionality." All anchors are structural (parity, versions, counts, _ALLCAPS/hook-file
-// existence, command coverage); zero semantic matching, so it cannot cry wolf and get
-// demoted. Source of truth is settings.user.json (settings.json is generated from it).
+// Spinner tips describe live skills, commands and hooks. Check their versions, counts, and referenced
+// command and hook names against the current install. settings.user.json is the source for generated settings.json.
 // ── standing-facts freshness ──
-// The card is injected on EVERY turn, so a stale line is worse than a missing one:
-// "Main loop is pinned to fable" was written 2026-08-17 and false 48h later when the
-// carrier changed, and it kept asserting itself into every prompt in between.
+// The card is injected on every turn. Verify standing facts so a changed setting stops appearing as current.
 function checkStandingFacts(): void {
   try {
     const { verifyCard } = require('./StandingFacts') as typeof import('./StandingFacts');
@@ -1910,20 +2155,24 @@ function checkStandingFacts(): void {
 
 function checkSpinnerTips(): void {
   const findings: Finding[] = [];
-  const userPath = join(USER_REPO, 'CONFIG', 'settings.user.json');
-  const livePath = join(CLAUDE_DIR, 'settings.json');
+  const userPath = process.env.SPINNER_SETTINGS_USER ?? join(USER_REPO, 'CONFIG', 'settings.user.json');
+  const livePath = process.env.SPINNER_SETTINGS_LIVE ?? join(CLAUDE_DIR, 'settings.json');
+  const shippedPath = process.env.SPINNER_TIPS_SHIPPED ?? join(CLAUDE_DIR, 'skills', 'LifeOS', 'install', 'settings.enhancements.json');
   const readTips = (p: string): string[] | null => {
     try { return JSON.parse(readFileSync(p, 'utf8'))?.spinnerTipsOverride?.tips ?? null; }
     catch { return null; }
   };
   const userTips = readTips(userPath);
   const liveTips = readTips(livePath);
-  if (!userTips) { record('spinner-tips', [], 'skipped — settings.user.json has no tips (public install)'); return; }
-  const tips = userTips;
+  // A default install's USER overlay holds no tips: the live ones are the installer-owned key the installer writes
+  // into settings.json, from the shipped settings.enhancements.json. Check those instead of skipping the whole
+  // check (public issue #2823, @Luo0oo).
+  const tips = userTips ?? liveTips ?? readTips(shippedPath);
+  if (!tips) { record('spinner-tips', [], 'skipped — no spinner tips in settings.user.json, settings.json or the shipped settings.enhancements.json'); return; }
   const all = tips.join('\n');
 
-  // 1. Source→generated parity: the merged settings.json must carry the same tips.
-  if (liveTips && JSON.stringify(liveTips) !== JSON.stringify(userTips)) {
+  // 1. Source→generated parity: the merged settings.json must carry the same tips as the USER source.
+  if (userTips && liveTips && JSON.stringify(liveTips) !== JSON.stringify(userTips)) {
     findings.push({ detail: `spinner tips in settings.json differ from settings.user.json source — regenerate via MergeSettings`, blocking: true });
   }
   // 2. Duplicates.
@@ -1935,16 +2184,18 @@ function checkSpinnerTips(): void {
   const liveOf = (re: RegExp, file: string): string | null => {
     try { return readFileSync(file, 'utf8').match(re)?.[1] ?? null; } catch { return null; }
   };
-  const lifeosV = liveOf(/# LifeOS (\d+\.\d+\.\d+)/, join(CLAUDE_DIR, 'CLAUDE.md'));
+  const lifeosV = liveOf(new RegExp(String.raw`^(${VERSION_SRC})\s*$`, 'm'), join(LIFEOS_DIR, 'VERSION'));
   let algoV: string | null = null;
   try { algoV = readFileSync(join(LIFEOS_DIR, 'ALGORITHM', 'LATEST'), 'utf8').trim(); } catch {}
   const archPath = join(DOC_DIR, 'ARCHITECTURE_SUMMARY.md');
-  const sysPromptV = liveOf(/System Prompt v(\d+\.\d+\.\d+)/, archPath);
-  const cortexV = liveOf(/Cortex \(Memory\) v(\d+\.\d+\.\d+)/, archPath);
-  if (lifeosV) versionAnchors.push({ label: /LifeOS (\d+\.\d+\.\d+)/g, live: lifeosV, name: 'LifeOS' });
-  if (algoV) versionAnchors.push({ label: /Algorithm v(\d+\.\d+\.\d+)/g, live: algoV, name: 'Algorithm' });
-  if (sysPromptV) versionAnchors.push({ label: /System Prompt v(\d+\.\d+\.\d+)/g, live: sysPromptV, name: 'System Prompt' });
-  if (cortexV) versionAnchors.push({ label: /Cortex \(Memory\) v(\d+\.\d+\.\d+)/g, live: cortexV, name: 'Cortex' });
+  // The Constitution (the system prompt, renamed 2026-11-05) carries its own version in frontmatter;
+  // ARCHITECTURE_SUMMARY stopped mirroring it, which left this anchor silently dead.
+  const sysPromptV = liveOf(new RegExp(String.raw`^version:\s*(${VERSION_SRC})\s*$`, 'm'), join(LIFEOS_DIR, 'CONSTITUTION.md'));
+  const cortexV = liveOf(new RegExp(String.raw`Cortex \(Memory\) v(${VERSION_SRC})`), archPath);
+  if (lifeosV) versionAnchors.push({ label: new RegExp(String.raw`LifeOS (${VERSION_SRC})`, 'g'), live: lifeosV, name: 'LifeOS' });
+  if (algoV) versionAnchors.push({ label: new RegExp(String.raw`Algorithm v(${VERSION_SRC})`, 'g'), live: algoV, name: 'Algorithm' });
+  if (sysPromptV) versionAnchors.push({ label: new RegExp(String.raw`(?:System Prompt|Constitution) v(${VERSION_SRC})`, 'g'), live: sysPromptV, name: 'Constitution' });
+  if (cortexV) versionAnchors.push({ label: new RegExp(String.raw`Cortex \(Memory\) v(${VERSION_SRC})`, 'g'), live: cortexV, name: 'Cortex' });
   for (const a of versionAnchors) {
     for (const t of tips) {
       a.label.lastIndex = 0;
@@ -1955,36 +2206,38 @@ function checkSpinnerTips(): void {
     }
   }
 
-  // 4. Count anchors — "N skills/intents/hooks/gates" must match live reality.
+  // 4. Count anchors — "N skills/intents/hooks" must match live reality.
   const skillDirs = existsSync(join(CLAUDE_DIR, 'skills'))
-    // A skill is a directory with a SKILL.md, the same rule Pulse's wiki lists by; skills/synced (the harness sync
-    // folder) is a directory but not a skill, and counting it put the tip one above what Pulse showed (2026-10-10).
-    ? readdirSync(join(CLAUDE_DIR, 'skills')).filter(d => existsSync(join(CLAUDE_DIR, 'skills', d, 'SKILL.md')))
+    // Count tracked directories with a SKILL.md. Local additions can be absent from the release snapshot.
+    ? trackedSkillDirs() ?? readdirSync(join(CLAUDE_DIR, 'skills')).filter(d => existsSync(join(CLAUDE_DIR, 'skills', d, 'SKILL.md')))
     : [];
   const publicSkills = skillDirs.filter(d => !d.startsWith('_')).length;
   const privateSkills = skillDirs.filter(d => d.startsWith('_')).length;
   const intentCount = findFiles(join(CLAUDE_DIR, 'skills'), ['-name', '*.md', '-path', '*/Intents/*', '-type', 'f']).length;
   const hookCount = existsSync(join(CLAUDE_DIR, 'hooks'))
     ? readdirSync(join(CLAUDE_DIR, 'hooks')).filter(f => f.endsWith('.hook.ts')).length : 0;
-  let gateCount = 0;
-  try {
-    const sr = readFileSync(join(CLAUDE_DIR, 'skills', '_LIFEOS', 'Tools', 'ShadowRelease.ts'), 'utf8');
-    gateCount = (sr.match(/type GateKey =[^;]+;/)?.[0].match(/"G\d+_/g) ?? []).length;
-  } catch {}
-  const countAnchors: Array<{ re: RegExp; live: number; unit: string }> = [
+  const countAnchors: Array<{ re: RegExp; live: number; unit: string; perSkill?: true }> = [
     { re: /\b(\d+) skills\b/g, live: skillDirs.length, unit: 'skills' },
     { re: /\b(\d+) public\b/g, live: publicSkills, unit: 'public skills' },
     { re: /\b(\d+) private\b/g, live: privateSkills, unit: 'private skills' },
-    { re: /\b(\d+) (?:intents|procedures|workflows)\b/g, live: intentCount, unit: 'intents' },
+    { re: /\b(\d+) (?:intents|procedures|workflows)\b/g, live: intentCount, unit: 'intents', perSkill: true },
     { re: /\b(\d+) hooks\b/g, live: hookCount, unit: 'hooks' },
   ];
-  if (gateCount > 0) countAnchors.push({ re: /\b(\d+) gates\b/g, live: gateCount, unit: 'gates' });
+  // "BeCreative has 7 intents" counts BeCreative's own intents, not the total across every skill: an intents count
+  // that a skill name directly precedes ("X has N", "X's N", "X N") is compared with that skill's Intents/
+  // (public issue #2823). "LifeOS: 100 skills, 500 intents" is an example of a total.
+  const scopedSkill = (before: string): string | undefined =>
+    skillDirs.find((d) => new RegExp(`(?<![A-Za-z0-9_])${d.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:'s)?(?:\\s+(?:has|ships|carries|holds))?\\s+$`).test(before));
   for (const a of countAnchors) {
     for (const t of tips) {
       a.re.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = a.re.exec(t)) !== null) {
-        if (parseInt(m[1], 10) !== a.live) findings.push({ detail: `stale count in tip: "${m[0]}" — live is ${a.live} ${a.unit}`, blocking: true });
+        const skill = a.perSkill ? scopedSkill(t.slice(0, m.index)) : undefined;
+        const intentsDir = skill ? join(CLAUDE_DIR, 'skills', skill, 'Intents') : '';
+        const live = skill ? (existsSync(intentsDir) ? findFiles(intentsDir, ['-name', '*.md', '-type', 'f']).length : 0) : a.live;
+        const unit = skill ? `${skill} intents` : a.unit;
+        if (parseInt(m[1], 10) !== live) findings.push({ detail: `stale count in tip: "${m[0]}" — live is ${live} ${unit}`, blocking: true });
       }
     }
   }
@@ -2004,8 +2257,10 @@ function checkSpinnerTips(): void {
 
   // 6. Command coverage — every commands/*.md must appear in ≥1 tip, so a new slash-command
   //    is not silently undiscoverable. Boundary-matched to avoid /cs matching /context-search.
+  //    Only for the USER tips this install writes: the installer-owned shipped tips are not the place an install
+  //    adds a tip for its own commands (public issue #2823).
   const cmdDir = join(CLAUDE_DIR, 'commands');
-  if (existsSync(cmdDir)) {
+  if (userTips && existsSync(cmdDir)) {
     for (const cmd of readdirSync(cmdDir).filter(f => f.endsWith('.md')).map(f => f.replace('.md', ''))) {
       const re = new RegExp('/' + cmd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9-])');
       if (!re.test(all)) findings.push({ detail: `command /${cmd} has no spinner tip — add one so it is discoverable`, blocking: false });
@@ -2178,8 +2433,7 @@ function checkHookWiring(): void {
       // Static imports, and literal dynamic imports (PreToolGuard loads its members with `import("./X.hook")`
       // so a member that fails to load refuses the call).
       const stat = [...src.matchAll(/(?:from\s+|import\(\s*)["']\.\/([A-Za-z0-9_]+\.hook)["']/g)].map(m => `${m[1]}.ts`);
-      // Members a dispatcher loads by name at runtime (PostToolObserver's MEMBERS_BY_TOOL,
-      // 2026-09-21): every quoted name inside that table is a member too.
+      // Quoted names in the PostToolObserver MEMBERS_BY_TOOL table are runtime dispatcher members.
       const table = /MEMBERS_BY_TOOL\s*=\s*\{([\s\S]*?)\}\s*as const/.exec(src);
       const dyn = table ? [...table[1].matchAll(/"([A-Za-z0-9_]+)"/g)].map(m => `${m[1]}.hook.ts`) : [];
       members = [...new Set([...stat, ...dyn])];
@@ -2243,7 +2497,7 @@ function checkFrontmatterUnits(name: string, dir: string, requireName: boolean):
   }
   for (const f of files) {
     let content = '';
-    try { content = readFileSync(join(dir, f), 'utf8'); } catch { continue; }
+    { const _r = readEnumerated('frontmatter', join(dir, f)); if (_r === null) continue; content = _r; }
     const fm = matchFrontmatter(content);
     if (!fm) { findings.push({ detail: `${name}/${f}: no frontmatter block`, blocking: true }); continue; }
     if (requireName && !/^name:\s*\S/m.test(fm[1])) findings.push({ detail: `${name}/${f}: missing frontmatter 'name:'`, blocking: true });
@@ -2273,7 +2527,7 @@ function checkAgentSharedBlocks(): void {
   const blocks = new Map<string, { file: string; sha: string }[]>();
   for (const f of files) {
     let content = '';
-    try { content = readFileSync(join(dir, f), 'utf8'); } catch { continue; }
+    { const _r = readEnumerated('agent_shared_blocks', join(dir, f)); if (_r === null) continue; content = _r; }
     for (const m of content.matchAll(SHARED_BLOCK_RE)) {
       const [, key, body] = m;
       const sha = createHash('sha256').update(body).digest('hex');
@@ -2305,7 +2559,7 @@ function checkClaudeImports(): void {
   let importCount = 0;
   for (const file of claudeMds) {
     let content = '';
-    try { content = readFileSync(file, 'utf8'); } catch { continue; }
+    { const _r = readEnumerated('claude_imports', file); if (_r === null) continue; content = _r; }
     for (const line of content.split('\n')) {
       const im = line.match(/^@([^\s]+)/);
       if (!im) continue;
@@ -2321,14 +2575,24 @@ function checkClaudeImports(): void {
   record('claude_imports', findings, `${claudeMds.length} CLAUDE.md files, ${importCount} @-imports`);
 }
 
-// ── Check 4a: claude-routing-only (CLAUDE.md is a routing table and never holds a rule) ──
+// ── Check 4: instruction-budget (turn-one context stays within the configured ceiling, ISC-10) ──
+function checkInstructionBudget(): void {
+  const { turnOneCheck } = require('./StartupContext') as typeof import('./StartupContext');
+  const check = turnOneCheck(CLAUDE_DIR);
+  const findings: Finding[] = check.status === 'over' || check.status === 'invalid' ? [{ detail: check.message, blocking: true }] : [];
+  record('instruction-budget', findings, check.status === 'unset' ? `${check.chars} chars, no ceiling set` : `${check.chars} of ${'ceiling' in check ? check.ceiling : '?'} chars`);
+}
+
+// ── Check 4a: claude-routing-only (an optional CLAUDE.md holds routing rather than rules) ──
 // A routing row says when to load a source and where it is. A directive word or a dated
-// attribution on a row or bullet means a rule moved in; its home is OPERATIONAL_PREFERENCES, the
+// attribution on a row or bullet means a rule moved in; its home is PREFERENCES, the
 // source's own header, or its system doc (LIFEOS/RULES/SelfHealing.md).
 function checkClaudeRoutingOnly(): void {
   const findings: Finding[] = [];
   const file = join(CLAUDE_DIR, 'CLAUDE.md');
   let content = '';
+  // A missing CLAUDE.md has no rows to check.
+  if (!existsSync(file)) { record('claude-routing-only', [], 'no CLAUDE.md: the map is Constitution § Context map'); return; }
   try { content = readFileSync(file, 'utf8'); } catch { record('claude-routing-only', [{ detail: 'CLAUDE.md: unreadable', blocking: true }]); return; }
   const DATED = /\([A-Z][a-z]+, \d{4}-\d{2}-\d{2}/;
   const DIRECTIVE = /(?<![\w-])(never|always|must|do not|don't)(?![\w-])/i; // "always-on" describes, it does not direct
@@ -2336,7 +2600,7 @@ function checkClaudeRoutingOnly(): void {
   content.split('\n').forEach((line, i) => {
     const isRow = /^\|/.test(line) && !/^\|[\s|:-]+\|?\s*$/.test(line) && !/^\|\s*When needed\s*\|/.test(line);
     const isBullet = /^\s*[-*] /.test(line);
-    if (DATED.test(line)) findings.push({ detail: `CLAUDE.md:${i + 1}: dated directive — move the rule to OPERATIONAL_PREFERENCES`, blocking: true });
+    if (DATED.test(line)) findings.push({ detail: `CLAUDE.md:${i + 1}: dated directive — move the rule to PREFERENCES`, blocking: true });
     else if ((isRow || isBullet) && DIRECTIVE.test(line)) findings.push({ detail: `CLAUDE.md:${i + 1}: rule word "${line.match(DIRECTIVE)![1]}" in a routing entry — move the rule to its home`, blocking: true });
     if (isRow || isBullet) rows++;
   });
@@ -2367,7 +2631,7 @@ function checkSkills(): void {
   for (const skillMd of skillMds) {
     const rel = skillMd.replace(CLAUDE_DIR + '/', '');
     let content = '';
-    try { content = readFileSync(skillMd, 'utf8'); } catch { continue; }
+    { const _r = readEnumerated('skills', skillMd); if (_r === null) continue; content = _r; }
     const fmMatch = matchFrontmatter(content);
     if (!fmMatch) { findings.push({ detail: `${rel}: no frontmatter block`, blocking: true }); continue; }
     const fm = fmMatch[1];
@@ -2418,7 +2682,7 @@ function isSignpostDir(dir: string): boolean {
 
 // ── Check 6: intents (referenced by their SKILL.md or Context.json, nested paths included) ──
 // Intents whose MUST/NEVER lines have neither a typed `contract:` nor a matching
-// SKILL.md line. Advisory census, never blocking (principal, 2026-09-23): the match is
+// SKILL.md line. Advisory census, never blocking: the match is
 // textual, so ordinary doctrine edits trip it, and the real enforcement is the
 // contract checked at tool run time (IntentContract.verify). One info line, marked
 // GROWING past the baseline so growth stays visible. Lower the baseline as intents
@@ -2441,17 +2705,18 @@ function checkIntentContractDrift(): void {
 }
 
 // ── intent-lint: every intent and SKILL.md against the intent anatomy standard ──
-// SkillSystem.md § Intent anatomy; ISA 20261009-intent-ideal-state ISC-18. Blocking since
-// 2026-10-10 (skill-quality run), when the migration landed and the SKILL.md summary rules
-// joined: every file with a lint error is its own BLOCKING finding. Setting this back to
-// false restores the advisory mode (one summary info line, per-file detail under --verbose).
+// SkillSystem.md § Intent anatomy and ISC-18. The intent and SKILL.md summary
+// rules produce a blocking finding for each invalid file. Setting this to false
+// switches to advisory mode with a summary and per-file detail under --verbose.
 export const INTENT_LINT_BLOCKING = true;
 function checkIntentLint(): void {
   const skillsDir = join(CLAUDE_DIR, 'skills');
   if (!existsSync(skillsDir)) { record('intent-lint', [], 'no skills directory'); return; }
   let result: ReturnType<typeof lintPaths>;
   try {
-    result = lintPaths([skillsDir]);
+    // Vendor-owned skill dirs (gitignored, written by the harness sync or an app) are their owner's, not ours to lint.
+    const vendor = vendorSkillDirs(skillsDir);
+    result = lintPaths(readdirSync(skillsDir, { withFileTypes: true }).filter((e) => e.isDirectory() && !vendor.includes(e.name) && existsSync(join(skillsDir, e.name, "SKILL.md"))).map((e) => join(skillsDir, e.name)));
   } catch (e) {
     scanError(`intent-lint: ${e instanceof Error ? e.message : String(e)}`);
     return;
@@ -2521,7 +2786,7 @@ async function checkWorkflowInventory(): Promise<void> {
   }
 }
 
-// Nothing runs outside Workflows (principal directive, 2026-10-22). Every scheduled or
+// Nothing runs outside Workflows. Every scheduled or
 // event-started launchd job, agent job or Pulse cron is a blocking finding until it is a typed definition, and an
 // inventory acknowledgement never silences it. Always-on services are listed, non-blocking, until their place is decided.
 async function checkOutsideWorkflows(): Promise<void> {
@@ -2536,6 +2801,120 @@ async function checkOutsideWorkflows(): Promise<void> {
   } catch (e) {
     scanError(`outside-workflows: ${String(e).slice(0, 120)}`);
     record('outside-workflows', findings, 'SCAN ERROR');
+  }
+}
+
+// Connected components (Census ISA ISC-130..132): declared links are well formed and name real components and
+// streams (blocking); a live component that writes no Replay stream and gives no reason is reported, not yet blocking.
+async function checkUnconnectedSystem(): Promise<void> {
+  const registerFile = join(CLAUDE_DIR, 'LIFEOS/CENSUS/systems.json');
+  if (!existsSync(registerFile)) return;
+  const findings: Finding[] = [];
+  try {
+    const { checkConnectedLive } = await import('../CENSUS/systems.ts');
+    const r = await checkConnectedLive(CLAUDE_DIR);
+    for (const f of r.findings) findings.push({ detail: `${f.code}: ${f.detail}`, blocking: f.blocking });
+    record('unconnected-system', findings, `${r.connected} of ${r.systems} live components write to Replay or say why not; ${findings.filter(f => f.blocking).length} blocking`);
+  } catch (e) {
+    scanError(`unconnected-system: ${String(e).slice(0, 120)}`);
+    record('unconnected-system', findings, 'SCAN ERROR');
+  }
+}
+
+// Input coverage (Replay ISA F21, ISC-415): every live input source a Replay stream declares (`inputs` in streams.ts)
+// writes a stream Vigil declares it reads (a Census `reads stream:<name>` link on system:vigil), and every declared
+// reader file exists. A live source without a reader blocks because its events would go unprocessed.
+async function checkInputCoverage(): Promise<void> {
+  const findings: Finding[] = [];
+  try {
+    const { inputCoverageLive } = await import('../REPLAY/lib/inputCoverage.ts');
+    const r = await inputCoverageLive(CLAUDE_DIR);
+    for (const s of r.unread) findings.push({ detail: `${s.source} writes stream ${s.stream} (reader ${s.reader}), which Vigil does not read: add {"rel": "reads", "to": "stream:${s.stream}"} to system:vigil in LIFEOS/CENSUS/systems.json once Vigil reads it`, blocking: true });
+    for (const p of r.problems) findings.push({ detail: p, blocking: true });
+    for (const s of r.sources.filter((x) => !x.system)) findings.push({ detail: `${s.source}: reader ${s.reader} sits under no Census component, so it counts as live`, blocking: false });
+    record('input-coverage', findings, `${r.sources.length} input sources, ${r.sources.filter((s) => s.live).length} live, ${r.unread.length} Vigil does not read`);
+  } catch (e) {
+    scanError(`input-coverage: ${String(e).slice(0, 120)}`);
+    record('input-coverage', findings, 'SCAN ERROR');
+  }
+}
+
+// One system (constitution § The One Loop; Census ISA F13): every top-level LIFEOS/ entry is owned by exactly one
+// component in the Census register, no job has two owners, and every component carries the principal's ratification.
+// A stray passes only until its date. Nothing outside the register silences it.
+async function checkUnownedSystem(): Promise<void> {
+  const registerFile = join(CLAUDE_DIR, 'LIFEOS/CENSUS/systems.json');
+  if (!existsSync(registerFile)) return;
+  const findings: Finding[] = [];
+  try {
+    const { checkLive } = await import('../CENSUS/systems.ts');
+    const r = checkLive(CLAUDE_DIR, join(CLAUDE_DIR, 'LIFEOS/MEMORY/UPGRADES'));
+    for (const f of r.findings) findings.push({ detail: `${f.code}: ${f.detail}`, blocking: f.blocking });
+    record('unowned-system', findings, `${r.systems} components own ${r.entries} LIFEOS entries; ${findings.filter(f => f.blocking).length} blocking, ${findings.filter(f => !f.blocking).length} strays or notes`);
+  } catch (e) {
+    scanError(`unowned-system: ${String(e).slice(0, 120)}`);
+    record('unowned-system', findings, 'SCAN ERROR');
+  }
+}
+
+
+// Release classification (Release ISA ISC-6, ISC-60; RC 9.3.344.0): every file under the release roots carries a
+// public or private rule, every public file is read into public.lock, and no shipped file imports one that will not
+// ship. rc.ts checked this only when an RC was cut, so 37 files born between two RCs sat undecided until the cut went
+// red. Run daily here, a new file is flagged the day it lands. The decision stays the principal's, so the check
+// carries an ask and integrity-daily raises it to Vigil. Installs without the private release tooling skip it.
+async function checkReleaseClassification(): Promise<void> {
+  const rc = join(CLAUDE_DIR, 'private-maintenance-tooling-not-included/Release/rc.ts');
+  if (!existsSync(rc)) return;
+  const findings: Finding[] = [];
+  try {
+    const r = spawnSync('bun', [rc, 'classify', '--json'], { cwd: CLAUDE_DIR, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 120_000 });
+    const j = JSON.parse(r.stdout || '{}') as {
+      unclassified?: { unit: string; files: string[] }[]; newPublic?: { unit: string; files: string[] }[]; stale?: string[];
+      parseErrors?: unknown[]; lintErrors?: unknown[]; imports?: { blocking?: { importer: string; line: number; target: string }[] };
+      payload?: { withheld?: string[] };
+    };
+    if (!Array.isArray(j.unclassified)) throw new Error(`rc.ts classify --json gave no report (exit ${r.status})`);
+    // Since Release ISC-6 (2026-11-21) a NEW-PUBLIC file ships and a STALE lock entry is dropped by the candidate itself,
+    // and an unruled file a shipped file loads ships too; neither needs a call. Only a withheld file waits on one.
+    const withheld = new Set(j.payload?.withheld ?? j.unclassified.flatMap((u) => u.files));
+    for (const u of j.unclassified) {
+      const held = u.files.filter((f) => withheld.has(f));
+      if (held.length) findings.push({ detail: `unclassified: ${u.unit} (${held.length} files) has no public or private rule in Release/classification.txt, so the release withholds it`, blocking: true });
+    }
+    for (const i of j.imports?.blocking ?? []) findings.push({ detail: `import: ${i.importer}:${i.line} loads ${i.target}, which the release does not ship`, blocking: true });
+    for (const e of [...(j.parseErrors ?? []), ...(j.lintErrors ?? [])]) findings.push({ detail: `rule error: ${JSON.stringify(e).slice(0, 200)}`, blocking: true });
+    const units = findings.filter((f) => f.detail.startsWith('unclassified:')).length;
+    record('release-classification', findings,
+      findings.length ? `${units} withheld units wait on a public or private call; the next RC ships without them` : 'every release-root file ships or is ruled',
+      units ? `Decide public or private for ${units} withheld units (rc.ts classify --suggest lists them) by adding their line to classification.txt` : undefined);
+  } catch (e) {
+    scanError(`release-classification: ${String(e).slice(0, 120)}`);
+    record('release-classification', findings, 'SCAN ERROR');
+  }
+}
+
+// Intent suites (assay-everywhere ISC-59, ISC-60, ISC-79): every intent changed since its suite last ran is listed with
+// the checks the edit dropped, compiled and compared only, never judged. The daily assay-intent-suites workflow re-runs
+// them; one still pending over a day with goldens means that re-run is not happening, which blocks.
+async function checkIntentSuites(): Promise<void> {
+  const tool = join(CLAUDE_DIR, 'skills/Assay/Tools/IntentSuite.ts');
+  if (!existsSync(tool)) return;
+  const findings: Finding[] = [];
+  try {
+    const { changed, status } = await import('../../skills/Assay/Tools/IntentSuite.ts');
+    const st = status();
+    const overdue = new Set(st.overdue.map((o: { skill: string; intent: string }) => `${o.skill}/${o.intent}`));
+    for (const c of changed()) {
+      const key = `${c.skill}/${c.intent}`;
+      const dropped = c.dropped.length ? `; the edit dropped ${c.dropped.length} check${c.dropped.length === 1 ? '' : 's'} (${c.dropped.map((d: { id: string }) => d.id).join(', ')})` : '';
+      findings.push({ detail: `${key} changed since its suite last ran (${c.goldens} golden${c.goldens === 1 ? '' : 's'} to re-run)${dropped}${overdue.has(key) ? '; pending over 24 hours, so the assay-intent-suites workflow is not re-running it' : ''}`, blocking: overdue.has(key) });
+    }
+    for (const m of st.missing) findings.push({ detail: `${m} compiles but has no saved suite yet (the next IntentSuite.ts save writes it)`, blocking: false });
+    record('intent-suites', findings, `${st.suites} suites · ${st.pending} pending · ${st.overdue.length} overdue · ${st.missing.length} missing`);
+  } catch (e) {
+    scanError(`intent-suites: ${String(e).slice(0, 120)}`);
+    record('intent-suites', findings, 'SCAN ERROR');
   }
 }
 
@@ -2586,7 +2965,8 @@ async function checkOutputCoverage(): Promise<void> {
   try {
     const rec = await import('./OutputReconciler.ts');
     const r = rec.reconcile({ sinceMs: rec.parseSince(process.env.LIFEOS_RECONCILER_SINCE ?? '24h'), home: process.env.LIFEOS_RECONCILER_HOME });
-    try { await rec.emitVigil(r); } catch { /* the outbox is best effort */ }
+    // --no-stamp and --section runs write nothing at all, the Vigil outbox included (public issue #2810, @fish5421).
+    if (!readOnly) { try { await rec.emitVigil(r); } catch { /* the outbox is best effort */ } }
     for (const skill of r.gaps) findings.push({ detail: `skill ${skill} has outputs and no receipts in the last 24h`, blocking: false });
     if (r.attributed_escapes > 0) findings.push({ detail: `${r.attributed_escapes} DA-produced output(s) reconciled with no ledger line (${r.by_channel.filter((c: { escapes: number }) => c.escapes > 0).map((c: { channel: string; escapes: number }) => `${c.channel} ${c.escapes}`).join(', ')})`, blocking: false });
     record('output-coverage', findings, `${r.reconciled} reconciled, ${r.receipted} receipted, coverage ${r.coverage === null ? 'n/a' : r.coverage + '%'}, ${r.escapes} escapes; ${rec.trendSummary(process.env.LIFEOS_RECONCILER_HOME)}`);
@@ -2596,7 +2976,7 @@ async function checkOutputCoverage(): Promise<void> {
   }
 }
 
-// Record coverage (STATVS ISA F16, step 1 dual-write): the quality loop's seven streams are written at their choke
+// Record coverage (Replay ISA F16, step 1 dual-write): the quality loop's seven streams are written at their choke
 // points, so the record can be checked against the stores it shadows. Two rules, both blocking:
 //   1. every skill run in execution.jsonl in the last 7 days, after the cutover (the first skill-run row on the record),
 //      has a skill-run row with the same run_id; runs from the last 5 minutes are skipped, the hook writes async;
@@ -2604,15 +2984,15 @@ async function checkOutputCoverage(): Promise<void> {
 //      row in the window that was written before it is measured from the day the streams were registered. A stream never
 //      written at all is reported (info) as one this install has not used yet, except skill-run when execution.jsonl
 //      shows skill runs: that one is measured from the later of registration and the install's first activity. Activity is any quality row on the record, any
-//      skill run in execution.jsonl, and the tool-activity log, which a hook writes on every tool call outside STATVS. A
+//      skill run in execution.jsonl, and the tool-activity log, which a hook writes on every tool call outside Replay. A
 //      stream counts as silent only when that activity ran past its cadence, so a fresh install with no activity, or one
 //      nobody has used since its last rows, passes, while a choke point that stops on an install still in use blocks.
-// A choke point that stopped writing also writes one Vigil event per stream per day through STATVS writeEventOnce.
+// A choke point that stopped writing also writes one Vigil event per stream per day through Replay writeEventOnce.
 // Reads only the quality writers' own daily segment files and stats the tool-activity log, never the whole record.
 // Seams for tests: STATVS_DIR, RECORD_COVERAGE_EXECUTION (the execution.jsonl path), RECORD_COVERAGE_ACTIVITY (the
 // tool-activity log path), RECORD_COVERAGE_NOW (ISO), VIGIL_STATE_DIR.
 export const QUALITY_CADENCE_HOURS: Readonly<Record<string, number>> = Object.freeze({
-  'skill-run': 24, 'tool-run': 24, output: 72, errata: 72, label: 168, receipt: 168, render: 336,
+  'skill-run': 24, 'tool-run': 24, 'tool-call': 24, 'turn-end': 24, output: 72, errata: 72, label: 168, receipt: 168, render: 336,
 });
 /** The day the seven streams were registered (streams.ts 1.3.0): a stream with no row is measured from here. */
 export const QUALITY_STREAMS_REGISTERED = '2026-10-25T08:00:00Z';
@@ -2628,9 +3008,9 @@ export type RecordCoverage = {
 
 /** The record-coverage reading. Reads only; checkRecordCoverage turns it into findings and events. */
 export async function recordCoverage(nowMs: number = Date.now()): Promise<RecordCoverage> {
-  const { statvsDir, writerSlug } = await import('../STATVS/lib/record');
-  const { QUALITY_WRITERS } = await import('../STATVS/lib/quality');
-  const base = join(statvsDir(), 'personal');
+  const { replayDir, writerSlug } = await import('../REPLAY/lib/record');
+  const { QUALITY_WRITERS } = await import('../REPLAY/lib/quality');
+  const base = join(replayDir(), 'personal');
   const maxCadence = Math.max(...Object.values(QUALITY_CADENCE_HOURS)) * 3_600_000;
   const fromDay = new Date(nowMs - Math.max(maxCadence, RUN_WINDOW_MS) - 86_400_000).toISOString().slice(0, 10);
   let allDays: string[] = [];
@@ -2723,11 +3103,11 @@ async function checkRecordCoverage(): Promise<void> {
         stopped.push({ stream: s.stream, summary: `The ${s.stream} stream has had no row for ${s.silent_hours} hours; its choke point writes at least every ${s.cadence_hours} hours.` });
       } else if (s.never) findings.push({ detail: `stream ${s.stream} has no rows yet (${s.silent_hours} h since registration, cadence ${s.cadence_hours} h)`, blocking: false });
     }
-    if (stopped.length) {
+    if (stopped.length && !readOnly) {   // --no-stamp and --section runs write nothing at all (public issue #2810, @fish5421)
       try {
-        const { writeEventOnce } = await import('../STATVS/lib/event');
+        const { writeEventOnce } = await import('../REPLAY/lib/event');
         for (const st of stopped) {
-          const r = writeEventOnce({ source: 'integrity', ts: new Date(nowMs).toISOString(), kind: 'infra', severity: 'medium', title: `STATVS ${st.stream} stream stopped writing`, summary: st.summary, ref: `statvs:${st.stream}`, url: null, privacy_class: 'personal', dedup_key: `statvs-choke-point:${st.stream}:${day}` });
+          const r = writeEventOnce({ source: 'integrity', ts: new Date(nowMs).toISOString(), kind: 'infra', severity: 'medium', title: `Replay ${st.stream} stream stopped writing`, summary: st.summary, ref: `statvs:${st.stream}`, url: null, privacy_class: 'personal', dedup_key: `statvs-choke-point:${st.stream}:${day}` });
           if (!r.ok) findings.push({ detail: `the Vigil event for ${st.stream} was refused: ${r.refused}`, blocking: false });
         }
       } catch (e) { findings.push({ detail: `the Vigil event for a stopped choke point was not written: ${String(e).slice(0, 120)}`, blocking: false }); }
@@ -2800,15 +3180,24 @@ async function checkWorkflowDefinitions(): Promise<void> {
 }
 
 // ── Check: carrier-probe freshness (CarrierProbe --check, zero spend) ──
-// The DISPATCH_EXECUTES_FABLE fact in models.ts underpins the Fable-carrier
-// rule, the statusline dispatch mapping, and Algorithm §Spend. It flipped
-// silently on a harness update once (2026-07-12); this gate keeps it probed.
+// Dispatch behavior can change with a harness update. Probe the fact that supports the Fable-carrier rule,
+// statusline dispatch mapping and Algorithm § Spend.
 function checkCarrierProbe(): void {
   const findings: Finding[] = [];
   try {
-    execFileSync('bun', [join(CLAUDE_DIR, 'LIFEOS', 'TOOLS', 'CarrierProbe.ts'), '--check'], { encoding: 'utf8' });
+    execFileSync('bun', [join(TOOLS_DIR, 'CarrierProbe.ts'), '--check'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (e: any) {
     const msg = (e.stderr || e.stdout || e.message || '').toString().trim().split('\n')[0];
+    if (e.status === 1 && msg.startsWith('CarrierProbe: NEVER RUN —')) {
+      try {
+        lstatSync(join(LIFEOS_DIR, 'MEMORY', 'STATE', 'carrier-probe.json'));
+      } catch (stateError: any) {
+        if (stateError.code === 'ENOENT') {
+          record('carrier-probe', [], 'skipped — pending first carrier probe');
+          return;
+        }
+      }
+    }
     findings.push({ detail: msg || 'CarrierProbe --check failed', blocking: true });
   }
   record('carrier-probe', findings, findings.length === 0 ? 'fact fresh' : undefined);
@@ -2837,18 +3226,16 @@ function checkModelSync(): void {
 // The 2026-07-26 rule-structure consolidation gave every rule exactly one file
 // (system prompt = constitution + pointers; LIFEOS/RULES/<Subject>.md = the sole
 // full statement; doctrine cites incidents by ID). Multi-homed rules drift into
-// contradictions the Context Hierarchy silently resolves against the newer rule
-// (the 2026-07-26 role-routing outranking incident). This check keeps rules
+// contradictions the Context Hierarchy silently resolves against the newer rule. This check keeps rules
 // single-homed mechanically: any run of RULE_SHINGLE_WORDS identical words
 // appearing in two different rule surfaces is a duplicate — the fix is one full
 // statement + a pointer, never a second copy.
 const RULE_SURFACES: readonly string[] = [
-  'LIFEOS/LIFEOS_SYSTEM_PROMPT.md',
+  'LIFEOS/CONSTITUTION.md',
   'CLAUDE.md',
-  'LIFEOS/ALGORITHM/LATEST', // sentinel — expands to the current doctrine file
-  'LIFEOS/ALGORITHM/AlgorithmReference.md',
+  'LIFEOS/ALGORITHM/LATEST', // sentinel — skipped below: the Algorithm lives in the Constitution, ALGORITHM/ holds history only
   'LIFEOS/RULES', // sentinel — expands to every .md in the dir
-  'LIFEOS/USER/CONFIG/OPERATIONAL_PREFERENCES.md',
+  'LIFEOS/USER/CONFIG/PREFERENCES.md',
 ];
 
 function ruleSurfaceFiles(): string[] {
@@ -2856,10 +3243,8 @@ function ruleSurfaceFiles(): string[] {
   for (const rel of RULE_SURFACES) {
     const abs = join(CLAUDE_DIR, rel);
     if (rel === 'LIFEOS/ALGORITHM/LATEST') {
-      if (!existsSync(abs)) continue;
-      const v = readFileSync(abs, 'utf8').trim();
-      const doctrine = join(CLAUDE_DIR, 'LIFEOS', 'ALGORITHM', `v${v}.md`);
-      if (existsSync(doctrine)) out.push(doctrine);
+      // The Algorithm's doctrine lives in the Constitution since 2026-11-06; its v-files are history, never a rule surface.
+      continue;
     } else if (rel === 'LIFEOS/RULES') {
       if (!existsSync(abs)) continue;
       for (const f of readdirSync(abs)) if (f.endsWith('.md')) out.push(join(abs, f));
@@ -2883,11 +3268,9 @@ function checkRuleDuplication(): void {
 }
 
 // ── Check: incident-replay corpus (executable immune memory) ──
-// Every applied self-healing patch ships a replay fixture proving the original
-// incident is still caught (test/regression/). A red fixture means a gate
-// regressed on the exact failure that created it — always blocking. The gates
-// rotted silently before this wire-up (the golden corpus's block-assertions
-// were vacuous for an unknown period — 2026-07-13 piped-stdio finding).
+// Every applied self-healing patch ships a replay fixture in test/regression/
+// to verify the gate still catches the failure. A failed replay blocks the check.
+// Exercise the gate with piped input so the expected block must actually occur.
 function checkReplayCorpus(): void {
   const findings: Finding[] = [];
   let note: string | undefined;
@@ -2944,8 +3327,8 @@ const RETIRED_TOKENS = ['TeamCreate', 'Task(subagent_type', 'Task({', 'max_turns
 // before this pass /ic never read it here. G19 read it only over the release payload, so a live
 // mention of a retired intent in hooks/ or LIFEOS/TOOLS/ (which the payload filters or rewrites)
 // passed every check. This pass loads every registry token and allow context and matches them
-// line by line exactly as G19 does (private-maintenance-tooling-not-included/Release/scan.ts: case-sensitive token, allow
-// contexts case-insensitive, the same removal-note markers), over the doc surfaces above plus
+// line by line exactly as G19 does (private-maintenance-tooling-not-included/Release/scan.ts: token and allow
+// contexts both case-insensitive, the same removal-note markers), over the doc surfaces above plus
 // hooks/ and LIFEOS/TOOLS/ with .ts included.
 // Verbatim copy of REMOVAL_NOTE_MARKERS in private-maintenance-tooling-not-included/Release/scan.ts (G19). A line carrying
 // one of these is a dated removal note, not a live reference.
@@ -2958,6 +3341,33 @@ const RETIRED_HISTORY_MARKER = /\bRETIRED\b/;
 // live surfaces. Exempt by shape, never by listing files.
 const RETIRED_TEST_FILE = /\.test\.ts$|\/tests?\//;
 const RETIRED_REPORT_CAP = 40;
+// A criterion line that names a retired capability as history, never as live: an "<old engine>-era" score,
+// "supersedes the <old> rule", dated evidence of a run that used the old tool, a backfill of an old store.
+export const RETIRED_CRITERION_HISTORY = /supersed|\b[\w-]+-era\b|evidence 20\d\d-|backfill|\bretir(?:e|ed|es|ing)\b|\.retired|\bamended\b/i;
+export const ISA_CRITERION_LINE = /^\s*- \[[ x]\] ISC-/;
+/**
+ * The ISAs both trees track, minus run history (MEMORY/), and the USER tree's own docs and config notes:
+ * where a ticked criterion or config note can keep referring to a retired capability.
+ * A tree that is not a git checkout contributes nothing.
+ */
+export function retiredLiveSurfaces(claudeDir: string): { isas: string[]; userDocs: string[] } {
+  const tracked = (repo: string, specs: string[]): string[] => {
+    try {
+      return execFileSync('git', ['-C', repo, 'ls-files', '--', ...specs], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] })
+        .split('\n').filter(Boolean).map(p => join(repo, p));
+    } catch { return []; }
+  };
+  let userRepo = '';
+  try { userRepo = realpathSync(join(claudeDir, 'LIFEOS', 'USER')); } catch { /* no USER tree */ }
+  const isas = [
+    ...tracked(claudeDir, ['*ISA.md']).filter(p => !p.includes('/LIFEOS/MEMORY/') && !p.includes('/LIFEOS_RELEASES/')),
+    ...(userRepo ? tracked(userRepo, ['*ISA.md']).filter(p => !p.startsWith(join(userRepo, 'MEMORY') + '/')) : []),
+  ];
+  const userDocs = userRepo ? tracked(userRepo, ['DOCUMENTATION/*.md', 'CONFIG/*.md', 'CONFIG/*.toml']).filter(p => !p.endsWith('ISA.md')) : [];
+  // One file can be reached by two paths (a system folder that is a symlink into USER); read it once.
+  const once = (ps: string[]) => { const seen = new Set<string>(); return ps.filter(p => { let r = p; try { r = realpathSync(p); } catch { /* keep */ } if (seen.has(r)) return false; seen.add(r); return true; }); };
+  return { isas: once(isas), userDocs: once(userDocs) };
+}
 interface RetiredCapabilityRow { id: string; token: RegExp; allow: RegExp[]; publicOnly: boolean }
 /** The retirement registry as compiled matchers; null when it cannot be read (a scan error is recorded). */
 function loadRetiredCapabilities(): RetiredCapabilityRow[] | null {
@@ -2976,7 +3386,7 @@ function loadRetiredCapabilities(): RetiredCapabilityRow[] | null {
   for (const c of parsed.capabilities) {
     if (typeof c?.token !== 'string' || c.token === '') continue;
     try {
-      rows.push({ id: String(c.id ?? c.token), token: new RegExp(c.token), allow: (Array.isArray(c.allow) ? c.allow : []).map((a: string) => new RegExp(a, 'i')), publicOnly: c.scope === 'public' });
+      rows.push({ id: String(c.id ?? c.token), token: new RegExp(c.token, 'i'), allow: (Array.isArray(c.allow) ? c.allow : []).map((a: string) => new RegExp(a, 'i')), publicOnly: c.scope === 'public' });
     } catch (e: any) { scanError(`retired-tokens: registry entry "${c.id}" has an invalid regex: ${e?.message ?? e}`); }
   }
   if (rows.length === 0) scanError('retired-tokens: RETIRED_CAPABILITIES.json yields no tokens');
@@ -3015,21 +3425,22 @@ async function checkRetiredTokens(): Promise<void> {
     join(CLAUDE_DIR, 'commands'),
   ];
   const files: string[] = [];
+  // agents/ and commands/ are optional on an install: one that is not there at all holds no docs, so it is skipped
+  // here rather than handed to findFiles, which stays fail-closed on a missing root (public issue #2741, @Luo0oo).
+  const optional = new Set([join(CLAUDE_DIR, 'agents'), join(CLAUDE_DIR, 'commands')]);
+  const absent = (p: string) => { try { lstatSync(p); return false; } catch (e: any) { return e?.code === 'ENOENT'; } };
   for (const root of docRoots) {
+    if (optional.has(root) && absent(root)) continue;
     files.push(...findFiles(root, ['-type', 'f', '(', '-name', '*.md', '-o', '-name', '*.hbs', ')']));
   }
-  files.push(join(CLAUDE_DIR, 'CLAUDE.md'), join(CLAUDE_DIR, 'LIFEOS', 'LIFEOS_SYSTEM_PROMPT.md'));
-  // Only the CURRENT doctrine file is live; old versions, modes/, and the changelog are history.
-  try {
-    const v = readFileSync(join(CLAUDE_DIR, 'LIFEOS', 'ALGORITHM', 'LATEST'), 'utf8').trim();
-    if (v) files.push(join(CLAUDE_DIR, 'LIFEOS', 'ALGORITHM', `v${v}.md`));
-  } catch { scanError('retired-tokens: could not read ALGORITHM/LATEST'); }
+  files.push(join(CLAUDE_DIR, 'LIFEOS', 'CONSTITUTION.md'));
+  // The Algorithm's doctrine is the Constitution (pushed above); every LIFEOS/ALGORITHM/v*.md and the changelog are history.
 
   // Harness-API tokens: doc surfaces only (unchanged).
   let scanned = 0;
   for (const f of files) {
     let text = '';
-    try { text = readFileSync(f, 'utf8'); } catch { continue; }
+    { const _r = readEnumerated('retired_tokens', f); if (_r === null) continue; text = _r; }
     if (text.slice(0, 1024).includes('RETIRED')) continue; // history marker — exempt
     scanned++;
     for (const token of RETIRED_TOKENS) {
@@ -3055,7 +3466,7 @@ async function checkRetiredTokens(): Promise<void> {
     const ships = registry.some(c => c.publicOnly) ? await releaseShipsPredicate() : null;
     for (const f of regFiles) {
       let text = '';
-      try { text = readFileSync(f, 'utf8'); } catch { continue; }
+      { const _r = readEnumerated('retired_tokens', f); if (_r === null) continue; text = _r; }
       if (RETIRED_HISTORY_MARKER.test(text.slice(0, 1024))) continue;
       regScanned++;
       const lines = text.split('\n');
@@ -3072,9 +3483,36 @@ async function checkRetiredTokens(): Promise<void> {
         }
       }
     }
+    // Every ISA's criterion lines and the USER tree's docs and config notes, by the same rules; an ISA is read
+    // only on its criterion lines, since its Decisions and Log are dated history by construction.
+    const live = retiredLiveSurfaces(CLAUDE_DIR);
+    const seen = new Set(regFiles.map(p => { try { return realpathSync(p); } catch { return p; } }));
+    const extra: [string, boolean][] = [...live.isas.map(f => [f, true] as [string, boolean]), ...live.userDocs.map(f => [f, false] as [string, boolean])];
+    for (const [f, criteriaOnly] of extra) {
+      let real = f; try { real = realpathSync(f); } catch { /* keep */ }
+      if (seen.has(real)) continue; // already read whole above
+      let text = '';
+      try { text = readFileSync(f, 'utf8'); } catch { continue; }
+      if (RETIRED_HISTORY_MARKER.test(text.slice(0, 1024))) continue;
+      regScanned++;
+      const lines = text.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        const l = lines[i]!;
+        if (criteriaOnly && (!ISA_CRITERION_LINE.test(l) || RETIRED_CRITERION_HISTORY.test(l))) continue;
+        if (RETIRED_REMOVAL_NOTE_MARKERS.test(l)) continue;
+        for (const cap of registry) {
+          if (!cap.token.test(l) || cap.allow.some(a => a.test(l))) continue;
+          regHits++;
+          if (regHits <= RETIRED_REPORT_CAP) {
+            const shown = f.startsWith(CLAUDE_DIR + '/') ? f.replace(CLAUDE_DIR + '/', '') : `USER/${f.split('/LIFEOS/USER/').pop() ?? f}`;
+            findings.push({ detail: `${shown}:${i + 1} names retired capability "${cap.id}" as live${criteriaOnly ? ' in a criterion' : ''} — rewrite it to what is true now, mark it as history, or add a narrow allow context to RETIRED_CAPABILITIES.json`, blocking: true });
+          }
+        }
+      }
+    }
     if (regHits > RETIRED_REPORT_CAP) findings.push({ detail: `…and ${regHits - RETIRED_REPORT_CAP} more retired-capability references not listed`, blocking: true });
   }
-  const regNote = registry ? ` · registry: ${registry.length} capabilities over ${regScanned} files (hooks/ and LIFEOS/TOOLS/ included), ${regHits} live hits` : ' · registry: not present';
+  const regNote = registry ? ` · registry: ${registry.length} capabilities over ${regScanned} files (hooks/, LIFEOS/TOOLS/, every ISA's criteria and the USER docs included), ${regHits} live hits` : ' · registry: not present';
   record('retired-tokens', findings, `${scanned} live files scanned, ${RETIRED_TOKENS.length} harness tokens${regNote}`);
 }
 
@@ -3097,7 +3535,7 @@ function checkStopGateParity(): void {
     let members = 0;
     for (const d of DISPATCHERS) {
       let src = '';
-      try { src = readFileSync(join(CLAUDE_DIR, 'hooks', `${d}.hook.ts`), 'utf8'); } catch { continue; }
+      { const _r = readEnumerated('stop_gate_parity', join(CLAUDE_DIR, 'hooks', `${d}.hook.ts`)); if (_r === null) continue; src = _r; }
       const gates = [...src.matchAll(/from ["']\.\/([A-Za-z0-9]+)\.hook["']/g)].map((m) => m[1]);
       members += gates.length;
       for (const g of gates) {
@@ -3105,12 +3543,9 @@ function checkStopGateParity(): void {
       }
     }
     if (members === 0) { scanError('dispatcher-parity: no member imports parsed from any dispatcher'); return; }
-    // Count-claim parity (a "52 on disk" literal survived two audit rounds
-    // while 58 shipped). Installed-tree carve-out (Max, 7.44.3 audit): the doc
-    // ships maintainer counts qualified by a "Public releases ship N" clause,
-    // so a claim passes when EITHER the claimed N or the qualified shipped N
-    // equals the live count — otherwise every public /ic run false-blocks on a
-    // doc that is right.
+    // The documentation can give a source-tree count and a qualified public
+    // release count. Accept either count when it matches the current tree so
+    // the check works in both a checkout and an installed release.
     const live = findFiles(join(CLAUDE_DIR, 'hooks'), ['-maxdepth', '1', '-name', '*.hook.ts']).length;
     const shipM = doc.match(/Public releases ship (\d+)/);
     const shipped = shipM ? Number(shipM[1]) : null;
@@ -3144,17 +3579,11 @@ function checkDocPrivateNoteRefs(): void {
 }
 
 // ── Check: retirement-registry (G19's registry is not starved) ──
-// G19 in ShadowRelease.ts blocks the cut when a RETIRED capability still reads
+// The retired-capability scan (G19) in private-maintenance-tooling-not-included/Release/scan.ts blocks the cut when a RETIRED capability still reads
 // as LIVE in the shipped payload. It is registry-driven: it only scans for the
-// tokens listed in RETIRED_CAPABILITIES.json. On 2026-07-25 that registry held
-// 4 entries while doctrine declared 49 retirements, so G19 passed three cuts in
-// one night while the payload advertised a deleted CLI, agents removed
-// 2026-06-10, a never-shipped command, and the whole retired mode/tier system.
-// The gate never failed — it was never fed.
-//
-// Registration was a manual step with nothing enforcing it, so it only happened
-// after an incident or a cross-vendor catch. This closes that: every
-// retirement DATE that doctrine declares must appear in the registry. Date is a
+// tokens listed in RETIRED_CAPABILITIES.json. An omitted entry leaves that
+// capability unchecked, so every retirement date that doctrine declares must
+// appear in the registry. Date is a
 // coarse but sound join key — it needs no prose parsing and cannot be gamed by
 // wording. A declared retirement with no registry entry means G19 is blind to
 // that whole capability, which is the exact hole this check exists to surface.
@@ -3186,14 +3615,14 @@ function checkRetirementRegistry(): void {
   const roots = [join(CLAUDE_DIR, 'LIFEOS', 'DOCUMENTATION'), join(CLAUDE_DIR, 'LIFEOS', 'RULES')];
   const files: string[] = [];
   for (const root of roots) files.push(...findFiles(root, ['-type', 'f', '-name', '*.md']));
-  files.push(join(CLAUDE_DIR, 'CLAUDE.md'), join(CLAUDE_DIR, 'LIFEOS', 'LIFEOS_SYSTEM_PROMPT.md'));
+  files.push(join(CLAUDE_DIR, 'LIFEOS', 'CONSTITUTION.md'));
 
   // date -> first place it was declared, so the finding names where to look.
   const declared = new Map<string, string>();
   const DECL = /\b[Rr]etired\s+(\d{4}-\d{2}-\d{2})/g;
   for (const f of files) {
     let text = '';
-    try { text = readFileSync(f, 'utf8'); } catch { continue; }
+    { const _r = readEnumerated('retirement_registry', f); if (_r === null) continue; text = _r; }
     for (const m of text.matchAll(DECL)) {
       const date = m[1];
       if (declared.has(date)) continue;
@@ -3244,14 +3673,9 @@ export function unregisteredRenames(texts: readonly { path: string; text: string
 }
 
 // ── Check: x_token_ownership (single-owner X OAuth chain) ──
-// The X bookmark pipeline died repeatedly
-// because local code and the cloud bookmarks-summarize worker each ran a
-// refresh chain of the same grant: X refresh tokens are single-use, so the
-// second chain's refresh trips reuse detection and X revokes the whole family.
-// The worker is the ONLY legitimate owner of the refresh chain (it lives in the
-// install's own USER customization tree, outside these roots). Any local .ts that
-// calls X's token endpoint with a refresh grant, or recreates the retired
-// local token store, reintroduces the exact failure class — block it.
+// X refresh tokens are single-use. Two clients refreshing the same grant can trigger reuse detection
+// and revoke the token family. The component that owns the grant refreshes it. This check blocks another
+// refresh chain or a second local token store in the scanned source roots.
 function checkXTokenOwnership(): void {
   const findings: Finding[] = [];
   const roots = [
@@ -3283,123 +3707,10 @@ function checkXTokenOwnership(): void {
   record('x_token_ownership', findings, `${scanned} ts files scanned`);
 }
 
-// ── Check: gate_counts (release-gate count drift) ──
-// The build-gate roster (GateKey in ShadowRelease.ts) has grown three times
-// (15 → 16 → 17); each growth left stale "N gates" counts in rc.md, the
-// shadow-release intent (retired 2026-10-11) and SKILL.md prose with no deterministic catch.
-// This check parses the GateKey union — the declared source of truth — and
-// flags any live numeric "N gates" mention that disagrees. Files whose first
-// 1KB contains "RETIRED" are history and exempt (same convention as
-// retired-tokens). Word-form counts ("seventeen") are invisible to this
-// check by design: write gate counts as digits.
-function checkGateCounts(): void {
-  const findings: Finding[] = [];
-  let gateCount = 0;
-  let gateNums: number[] = [];
-  // Same reason as checkRetirementRegistry: GateKey lives in the private release
-  // tooling. On a public install this raised a scan error for a file that is
-  // correctly absent.
-  if (!existsSync(join(CLAUDE_DIR, 'skills', '_LIFEOS'))) {
-    record('gate_counts', [], 'skipped — release tooling not installed');
-    return;
-  }
-  try {
-    const src = readFileSync(join(CLAUDE_DIR, 'skills', '_LIFEOS', 'Tools', 'ShadowRelease.ts'), 'utf8');
-    const typeLine = src.match(/type GateKey =[^;]+;/);
-    if (!typeLine) throw new Error('GateKey type not found');
-    gateNums = [...typeLine[0].matchAll(/"G(\d+)_/g)].map(m => parseInt(m[1], 10)).sort((a, b) => a - b);
-    gateCount = gateNums.length;
-    if (gateCount === 0) throw new Error('GateKey parsed to zero members');
-  } catch (e: any) {
-    scanError(`gate_counts: could not parse GateKey from ShadowRelease.ts — ${e?.message ?? e}`);
-    record('gate_counts', [], 'SCAN ERROR (no GateKey)');
-    return;
-  }
-  const roots = [
-    join(CLAUDE_DIR, 'skills', '_LIFEOS'),
-    join(CLAUDE_DIR, 'commands'),
-    join(CLAUDE_DIR, 'LIFEOS', 'DOCUMENTATION'),
-  ];
-  const files: string[] = [];
-  for (const root of roots) files.push(...findFiles(root, ['-name', '*.md', '-type', 'f']));
-  files.push(join(CLAUDE_DIR, 'CLAUDE.md'), join(CLAUDE_DIR, 'LIFEOS', 'LIFEOS_SYSTEM_PROMPT.md'));
-  // Up to two intervening lowercase words so "15 security scrub gates" is caught too.
-  // Negative lookbehind kills date fragments ("2026-07-16 after both gates").
-  const countRe = /(?<![\d-])\b(\d{1,2})[ -](?:[a-z-]+ ){0,2}gates?\b/g;
-  let scanned = 0;
-  for (const f of files) {
-    let text = '';
-    try { text = readFileSync(f, 'utf8'); } catch { continue; }
-    if (text.slice(0, 1024).includes('RETIRED')) continue; // history marker — exempt
-    scanned++;
-    let m: RegExpExecArray | null;
-    countRe.lastIndex = 0;
-    while ((m = countRe.exec(text)) !== null) {
-      const n = parseInt(m[1], 10);
-      // Only build-gate-plausible numbers are gated (≥10): small counts refer to
-      // other gate families (boundary gates, emit-time gates) with their own rosters.
-      if (n >= 10 && n !== gateCount) {
-        const line = text.slice(0, m.index).split('\n').length;
-        findings.push({ detail: `${f.replace(CLAUDE_DIR + '/', '')}:${line} says "${m[0]}" but GateKey declares ${gateCount} build gates`, blocking: true });
-      }
-    }
-  }
-  // Ranges drift independently of counts. "23 gates (G1–G14 + G17–G24)" passes the
-  // count check and is still wrong: the digits agree, the enumeration doesn't. Four
-  // surfaces carried three different stale ranges (…G24, …G21, …G20) while every count
-  // read 23 (2026-08-14, /rc contextual review). So compare the SET a range denotes
-  // against the GateKey roster, not the literal string — en-dash vs hyphen is noise.
-  const canonical = expandRanges(gateNums);
-  const rangeRe = /\bG\d+\s*[–-]\s*G\d+(?:\s*\+\s*G\d+\s*[–-]\s*G\d+)*/g;
-  for (const f of files) {
-    let text = '';
-    try { text = readFileSync(f, 'utf8'); } catch { continue; }
-    if (text.slice(0, 1024).includes('RETIRED')) continue;
-    let m: RegExpExecArray | null;
-    rangeRe.lastIndex = 0;
-    while ((m = rangeRe.exec(text)) !== null) {
-      // Only MULTI-RUN expressions ("Gx–Gy + Gz–Gw") are checked. That shape exists
-      // solely to enumerate the whole roster around its retired holes, so it is a
-      // completeness claim. A single run is a legitimate subset reference — "G1–G14"
-      // for the original containment gates, "G1-G3" for the boundary gates — and
-      // gating those would fire on correct prose.
-      const pairs = [...m[0].matchAll(/G(\d+)\s*[–-]\s*G(\d+)/g)];
-      if (pairs.length < 2) continue;
-      const nums = new Set<number>();
-      for (const pair of pairs) {
-        const [lo, hi] = [parseInt(pair[1], 10), parseInt(pair[2], 10)];
-        if (hi - lo > 200) continue; // nonsense span — not a gate range
-        for (let i = lo; i <= hi; i++) nums.add(i);
-      }
-      if (nums.size === 0) continue;
-      if (nums.size !== gateNums.length || gateNums.some(n => !nums.has(n))) {
-        const line = text.slice(0, m.index).split('\n').length;
-        findings.push({
-          detail: `${f.replace(CLAUDE_DIR + '/', '')}:${line} says "${m[0]}" but GateKey declares ${canonical}`,
-          blocking: true,
-        });
-      }
-    }
-  }
-  record('gate_counts', findings,
-    `GateKey=${gateCount} gates (${canonical}); ${scanned} live files scanned, ${findings.length} drifted counts/ranges`);
-}
-
-// Collapse a sorted gate roster into its canonical range expression ("G1–G14 + G17–G25").
-function expandRanges(nums: number[]): string {
-  const runs: [number, number][] = [];
-  for (const n of nums) {
-    const last = runs[runs.length - 1];
-    if (last && n === last[1] + 1) last[1] = n;
-    else runs.push([n, n]);
-  }
-  return runs.map(([lo, hi]) => (lo === hi ? `G${lo}` : `G${lo}–G${hi}`)).join(' + ');
-}
-
 // ── Change window (memory sweep anchor) ──
 // Every run stamps last-run.json + appends runs.jsonl. Before overwriting, the
 // previous stamp anchors a change window: everything committed in BOTH repos
-// (~/.claude system + ~/.config/LIFEOS/USER data) since the last /ic run,
+// (the config root and its linked USER repo) since the last /ic run,
 // aggregated into touched areas. This is the deterministic input for the
 // intent's contextual review — "we just reworked Pulse" shows up here as
 // LIFEOS/PULSE/... churn, telling the model where integrity drift is likeliest.
@@ -3412,26 +3723,32 @@ interface ChangeWindow {
   userCommits?: number;        // --since-tag: USER-repo commits since its own copy of the tag (commits counts ~/.claude only)
 }
 
-function gitChangedFiles(repo: string, sinceIso: string): string[] {
+export function gitChangedFiles(repo: string, sinceIso: string): string[] {
   try {
     const out = execFileSync('git', ['-C', repo, 'log', `--since=${sinceIso}`, '--name-only', '--pretty=format:'],
       { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
     return out.split('\n').filter(Boolean);
-  } catch { return []; }
+  } catch (e: any) {
+    // An empty window from a failed log is not "no changes". public issue #2507, @drpaulobernardy
+    scanError(`change window: git log failed in ${repo}: ${e?.message ?? e}`);
+    return [];
+  }
 }
-function gitCommitCount(repo: string, sinceIso: string): number {
+export function gitCommitCount(repo: string, sinceIso: string): number {
   try {
     const out = execFileSync('git', ['-C', repo, 'rev-list', '--count', `--since=${sinceIso}`, 'HEAD'], { encoding: 'utf8' });
     return parseInt(out.trim(), 10) || 0;
-  } catch { return 0; }
+  } catch (e: any) {
+    scanError(`change window: git rev-list failed in ${repo}: ${e?.message ?? e}`);
+    return 0;
+  }
 }
 
 // 13. skill-hygiene — every skill (public AND private) is publishable-clean code:
 // no deny-list identity strings, no home paths, no vendored deps tracked in git.
 // Delegates to SkillHygieneGate.ts (which consumes LIFEOS/USER/SECURITY/DENY_LIST.txt —
-// one pattern source of truth). Added 2026-07-23 with the private-skill
-// code/data-separation doctrine: sensitive data lives under LIFEOS/USER/, skills
-// reference it by path.
+// the shared pattern source). Sensitive data lives under LIFEOS/USER/ and
+// skills reference it by path.
 function checkSkillHygiene(): void {
   const gate = join(TOOLS_DIR, 'SkillHygieneGate.ts');
   if (!existsSync(gate)) { scanError('skill-hygiene: SkillHygieneGate.ts missing'); return; }
@@ -3448,9 +3765,8 @@ function checkSkillHygiene(): void {
   for (const d of parsed.vendoredDeps) {
     findings.push({ detail: `vendored deps tracked in git: ${d}`, blocking: true });
   }
-  // An ok:false payload with zero extracted findings must never read as a
-  // pass — fail closed on the shape (Astra landed-set review, 2026-08-14: the
-  // gate's CANNOT-VERIFY branch previously recorded as CLEAN here).
+  // An ok:false payload with zero extracted findings means the check could
+  // not verify the result, so record a scan error.
   if (parsed.ok === false && findings.length === 0) { scanError('skill-hygiene: gate returned ok:false with no parseable finding — treat as cannot-verify'); return; }
   record('skill-hygiene', findings, `${parsed.totalViolations} violations, ${parsed.allowedHits ?? 0} allowlisted`);
 }
@@ -3502,12 +3818,11 @@ export function pluginValidateFailure(r: { status: number | null; signal?: strin
 }
 
 /**
- * The manifest `claude plugin validate` must see for the plugin as it actually loads (LOSIntegrity
- * integrity#10, 2026-10-14). A folder that carries `.claude-plugin/plugin.json` loads, and validates, as
- * itself (a public install). A folder the local folder marketplace loads with `strict: false` holds no
- * plugin.json since 127737f604: its manifest is the marketplace entry, so the validator is handed that entry
- * as plugin.json (the same manifest ShadowRelease writes back for a release). Anything else has no manifest
- * that loads and is a finding, never a skip. Pure: `marketplaceText` is the marketplace.json text or null.
+ * Give `claude plugin validate` the manifest used to load the plugin. Use the folder's
+ * `.claude-plugin/plugin.json` when present. If the folder has no manifest and the local marketplace
+ * loads it with `strict: false`, pass the marketplace entry to the validator as `plugin.json`.
+ * Report a finding if neither source provides a loadable manifest. The function is pure. `marketplaceText` contains
+ * the marketplace.json text or null.
  */
 export function functionHooksManifest(
   pluginDir: string, marketplaceRoot: string, marketplaceText: string | null, folderHasManifest: boolean,
@@ -3522,6 +3837,19 @@ export function functionHooksManifest(
   if (entry.strict !== false) return { kind: 'none', why: `the marketplace entry ${entry.name ?? '?'} is strict, so it needs ${pluginDir}/.claude-plugin/plugin.json, which is missing` };
   const { source: _source, strict: _strict, ...rest } = entry;
   return { kind: 'entry', manifest: { $schema: 'https://anthropic.com/claude-code/plugin.schema.json', ...rest } };
+}
+
+/**
+ * The events `claude plugin validate` lists for the hooks module, or null when it printed no list. The validator
+ * prints "./<module>.ts hooks: a, b, c" (the earlier "Validating hooks: <path>" line must not match), and since Claude
+ * Code 2.1.3xx it may follow an event with a parenthetical note about it, e.g.
+ * "ui.render{component=AbovePrompt} (default matcher key: plugin)". The note describes the event; it is not part of
+ * its name, so it is dropped before the list is compared with the ISA's `hooked_events`. Pure.
+ */
+export function hookedEvents(validateOut: string): string[] | null {
+  const m = validateOut.match(/\.tsx? hooks:\s*([^\n]+)/);
+  if (!m) return null;
+  return m[1].split(',').map(s => s.replace(/\s*\([^()]*\)\s*$/, '').trim()).filter(Boolean);
 }
 
 /** One `claude plugin validate <dir>` run: its combined output and why it is not a pass (null when it is). */
@@ -3583,9 +3911,9 @@ function checkFunctionHooks(): void {
   if (target.kind === 'none') { validateFailure = `no manifest loads the plugin: ${target.why}`; }
   else ({ out, failure: validateFailure } = target.kind === 'folder' ? runPluginValidate(pluginDir) : validateWithEntryManifest(pluginDir, target.manifest));
   if (validateFailure) findings.push({ detail: validateFailure, blocking: true });
-  // The validator prints "./<module>.ts hooks: a, b, c"; the earlier "Validating hooks: <path>" line must not match.
-  const hooked = out.match(/\.tsx? hooks:\s*([^\n]+)/);
-  const actual = hooked ? hooked[1].split(',').map(s => s.trim()).filter(Boolean) : [];
+  const listed = hookedEvents(out);
+  const hooked = listed !== null;
+  const actual = listed ?? [];
   if (hooked && declared.length) {
     for (const ev of declared) if (!actual.includes(ev)) findings.push({ detail: `ISA declares hooked event ${ev} but the module does not hook it`, blocking: true });
     for (const ev of actual) if (!declared.includes(ev)) findings.push({ detail: `module hooks ${ev} but LIFEOS/FUNCTIONHOOKS/ISA.md (maintainer-side state of record, not in the release) hooked_events does not declare it`, blocking: true });
@@ -3594,7 +3922,8 @@ function checkFunctionHooks(): void {
   }
 
   try {
-    const drift = execFileSync('bun', ['-e', `import { driftedCores } from "${join(pluginDir, 'scripts', 'SyncCores.ts')}"; console.log(JSON.stringify(driftedCores()))`], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 30_000 }).trim();
+    const script = 'const { driftedCores } = await import(Bun.pathToFileURL(process.argv[1]).href); console.log(JSON.stringify(driftedCores()));';
+    const drift = execFileSync('bun', ['-e', script, '--', join(pluginDir, 'scripts', 'SyncCores.ts')], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 30_000 }).trim();
     for (const d of JSON.parse(drift.split('\n').pop() || '[]')) findings.push({ detail: `pure-core copy drifted from its source: ${d} (bun skills/LifeOSHooks/scripts/SyncCores.ts)`, blocking: true });
   } catch (e: any) { scanError(`function-hooks: parity check failed to run: ${e.message}`); }
 
@@ -3652,7 +3981,9 @@ function checkModTypes(): void {
   let running = process.env.IC_RUNNING_BUILD ?? '';
   if (!running) {
     try {
-      running = execFileSync('claude', ['--version'], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 15_000 }).match(/\d+\.\d+\.\d+/)?.[0] ?? '';
+      // Schedulers may omit user binary directories from PATH. Try the standard user locations next.
+      const claudeBin = process.env.CLAUDE_BIN || Bun.which('claude') || [join(homedir(), '.local', 'bin', 'claude'), join(homedir(), 'bin', 'claude')].find((p) => existsSync(p)) || 'claude';
+      running = execFileSync(claudeBin, ['--version'], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 15_000 }).match(/\d+\.\d+\.\d+/)?.[0] ?? '';
     } catch (e: any) { scanError(`mod-types: claude --version failed: ${e.message}`); return; }
     if (!running) { scanError('mod-types: claude --version printed no build'); return; }
   }
@@ -3660,9 +3991,8 @@ function checkModTypes(): void {
 }
 
 // plugin-load — an install that keeps a folder marketplace at `.claude-plugin/marketplace.json`
-// loads those plugins from it, never as `@skills-dir` copies. A skills-dir plugin is watched:
-// every save hot-reloads every open session and prints a reload line into each transcript
-// (2026-10-10). Settings drift back to the skills-dir load shows up here. Absent file → skip
+// loads those plugins from it. A plugin loaded from a watched skills directory can reload in open sessions on each save.
+// This check detects that load mode. Absent file → skip
 // (a public install loads its plugins from skills/ on purpose).
 function checkPluginLoad(): void {
   const mktPath = join(CLAUDE_DIR, '.claude-plugin', 'marketplace.json');
@@ -3677,8 +4007,9 @@ function checkPluginLoad(): void {
   const enabled = settings?.enabledPlugins ?? {};
   const known = settings?.extraKnownMarketplaces?.[name]?.source;
   if (!name) findings.push({ detail: '.claude-plugin/marketplace.json has no name', blocking: true });
-  else if (known?.source !== 'directory' || resolve(String(known?.path ?? '')) !== resolve(CLAUDE_DIR)) {
-    findings.push({ detail: `settings.json extraKnownMarketplaces.${name} is not the directory ${CLAUDE_DIR}`, blocking: true });
+  // The wiring names the install; in an RC snapshot that is the install the snapshot stands for (Paths.snapshotOf).
+  else if (known?.source !== 'directory' || resolve(String(known?.path ?? '')) !== resolve(snapshotOf() ?? CLAUDE_DIR)) {
+    findings.push({ detail: `settings.json extraKnownMarketplaces.${name} is not the directory ${snapshotOf() ?? CLAUDE_DIR}`, blocking: true });
   }
   const plugins: any[] = Array.isArray(mkt?.plugins) ? mkt.plugins : [];
   for (const p of plugins) {
@@ -3703,7 +4034,10 @@ function checkPluginLoad(): void {
  */
 function stalePluginFiles(sourceDir: string, pluginId: string): string[] {
   if (!existsSync(join(sourceDir, 'hooks'))) return [];
-  const recordPath = join(CLAUDE_DIR, 'plugins', 'installed_plugins.json');
+  // The install record is harness machine state, rewritten on every `claude plugin update`: judge the live install's
+  // copy, never the one a snapshot checkout carries from git (RC 8.822.0: the committed record still named 0.3.21, so
+  // the RC compared a stale cache dir while the live install loaded 0.3.26 and passed).
+  const recordPath = join(snapshotOf() ?? CLAUDE_DIR, 'plugins', 'installed_plugins.json');
   const raw = readScanInput('plugin-load', recordPath);
   if (raw === null) return [];
   let installPath = '';
@@ -3733,11 +4067,8 @@ function stalePluginFiles(sourceDir: string, pluginId: string): string[] {
 
 // 14. credential-registry — the incident-response credential registry still describes
 // reality: every key in .env has a curated blast-radius classification, and the generated
-// registry/orphan documents are current. Added 2026-07-24 after the hand-maintained
-// registry drifted to 22 of 124 keys — an unclassified credential is one nobody has
-// decided how bad losing would be, which is exactly what you don't want to discover
-// mid-incident. Drift findings are non-blocking, but INFO_BUDGET caps them at 1: a second
-// finding becomes a blocking one, so unbounded drift does stop a release.
+// registry/orphan documents are current. Unclassified credentials lack an incident-response decision.
+// INFO_BUDGET allows one advisory finding before drift blocks.
 function checkCredentialRegistry(): void {
   const gen = join(CLAUDE_DIR, 'skills', '_INCIDENT_RESPONSE', 'Tools', 'GenerateRegistry.ts');
   if (!existsSync(gen)) { record('credential-registry', [], 'skipped — incident-response skill not installed'); return; }
@@ -3753,18 +4084,17 @@ function checkCredentialRegistry(): void {
     note = 'drift — run GenerateRegistry.ts';
   }
   // Estate-wide leg: credentials Atlas knows about (worker secret bindings) that the registry
-  // has never classified. The 2026-07-24 join found 64 of these — a credential with no
-  // blast-radius decision is invisible to incident response even though it's deployed.
-  const atlas = join(LIFEOS_DIR, 'ATLAS', 'Atlas.ts');
+  // has never classified. Include them so incident response can assess deployed credentials too.
+  const atlas = join(LIFEOS_DIR, 'CENSUS', 'estate', 'Estate.ts');
   if (existsSync(atlas)) {
     try {
-      const out = execFileSync('bun', [atlas, 'sql',
-        "SELECT count(*) AS n FROM asset WHERE kind='credential' AND (attrs='{}' OR attrs IS NULL)"],
-        { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
-      const n = JSON.parse(out)[0]?.n ?? 0;
+      // Atlas keeps no database (its ISA F7); `atlas list --bare` names the assets whose attrs are empty.
+      const out = execFileSync('bun', [atlas, 'list', '--kind', 'credential', '--bare'],
+        { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 32 * 1024 * 1024 });
+      const n = (JSON.parse(out) as unknown[]).length;
       if (n > 0) {
         findings.push({
-          detail: `${n} credential(s) in the Atlas graph carry no attributes at all — not even where they live (bun LIFEOS/ATLAS/Atlas.ts sql "SELECT display_name FROM asset WHERE kind='credential' AND attrs='{}'"). A deployed-only secret should still arrive with its vendor and holder from its collector; an empty stub means some collector emitted an edge without the asset.`,
+          detail: `${n} credential(s) in the Atlas graph carry no attributes at all — not even where they live (bun LIFEOS/CENSUS/estate/Estate.ts list --kind credential --bare). A deployed-only secret should still arrive with its vendor and holder from its collector; an empty stub means some collector emitted an edge without the asset.`,
           blocking: false,
         });
         note += ` · ${n} unclassified in graph`;
@@ -3785,12 +4115,9 @@ function checkCredentialRegistry(): void {
 // Two legs, because the dead rule and the real hole look identical in a diff:
 //   - a deny/ask path guarded ONLY by Write(...) with no Edit twin is a REAL hole
 //   - a Write(...)/MultiEdit(...) entry that does have an Edit twin is dead weight
-// BOTH block as of 2026-07-27. The dead-weight leg shipped as info, and info is what an
-// audit ignores: on 2026-07-27 the same wrong fix landed a THIRD time (145c86cd5), from
-// the same false reading of the same file, while /ic sat at exit 0 reporting 30 of them.
-// The recurring half is the FINDING, not the config, so the finding has to be the thing
-// that stops. MergeSettings now prunes the shape out of the generated settings.json, so a
-// hit here is always a SOURCE layer someone is re-polluting — never the harness's problem.
+// Both findings block because inert entries can make a settings layer appear
+// to enforce a rule the harness ignores. MergeSettings prunes inert entries
+// from generated settings.json, so a finding points to a source layer.
 function checkPermissionRuleShape(): void {
   const layers: Array<[string, string]> = [
     ['settings.json', join(CLAUDE_DIR, 'settings.json')],
@@ -3820,8 +4147,8 @@ function checkPermissionRuleShape(): void {
           detail: covered
             // Carry the evidence in the finding: whoever reads this line is, on the
             // record, about to re-derive "Write and Edit are distinct surfaces" from
-            // the missing twin and re-add it. Name the probe that says otherwise.
-            ? `${label} ${bucket}: ${rule} is inert — file permissions match Edit(...) ONLY (live probe, commit b68b1a5c4); ${twin} already guards this path. DELETE it. Do not "restore" Write twins — that finding has been wrong 3x (07-16, 07-25, 07-27); a config-shape count is not a behavior probe.`
+            // Explain why the existing Edit rule is sufficient.
+            ? `${label} ${bucket}: ${rule} is inert — file permissions match Edit(...) only. ${twin} already guards this path. Remove the redundant Write rule.`
             : `${label} ${bucket}: ${rule} is inert and has NO ${twin} — this path is UNGUARDED; add ${twin} (not a Write rule).`,
           blocking: true,
         });
@@ -3834,95 +4161,56 @@ function checkPermissionRuleShape(): void {
       : `${scanned} settings layers, ${dead} inert Write/MultiEdit rule(s)`);
 }
 
-// 16. model-rung-pin — the main loop actually runs the rung doctrine claims it runs.
+// 16. model-rung-pin — the main loop runs the carrier doctrine names, and Fable is spent where doctrine spends it.
 //
-// Algorithm §Spend and OPERATIONAL_PREFERENCES § Model selection both state the main loop is
-// pinned to the top rung "by config, not by election". v8.17.0 shipped the `//model`
-// RATIONALE STRING into settings.json and never wrote the `model` key beside it, so every
-// session since ran a rung below doctrine while both documents asserted otherwise, and
-// nothing observed the gap until 2026-07-30. A comment explaining a pin is not a pin.
-/**
- * `[integrity] model_rung_ack` from the user config — the principal's on-record
- * "yes, I meant this pin". Read with a light parse rather than through
- * LifeosConfig, whose loader normalizes to a typed struct and drops sections it
- * does not know about. Missing file, missing section, or malformed line all
- * read as "no ack", which keeps the check blocking.
- *
- * public issue #1854, @DRAZY
- */
-function modelRungAck(): string | null {
-  try {
-    const text = readFileSync(join(CLAUDE_DIR, 'LIFEOS/USER/CONFIG/LIFEOS_CONFIG.toml'), 'utf8');
-    const afterHeader = text.split(/^\s*\[integrity\]\s*$/m)[1];
-    if (afterHeader === undefined) return null;
-    const section = afterHeader.split(/^\s*\[/m)[0];
-    const m = section.match(/^\s*model_rung_ack\s*=\s*["']([^"'\n]+)["']/m);
-    return m ? m[1].trim() : null;
-  } catch {
-    return null;
+// Router ISA F21 leaves the main loop unpinned so the subscription can pick its default. The router uses Fable for
+// thinking. Claude Code's advisor stays off by default because each call re-reads the session at the advisor's rate.
+// A saved Fable carrier or an advisorModel key raises an advisory and respects the principal's model choice.
+// A pinned model ID still blocks: it rots on the next lineup bump.
+
+/** The pure finding list for one settings object and the registry's top-rung alias. */
+export function modelRungFindings(settings: { model?: unknown; advisorModel?: unknown }, topRung: string): Finding[] {
+  const findings: Finding[] = [];
+  const model = typeof settings.model === "string" ? settings.model : undefined;
+  if (model !== undefined && /\d{6,}|claude-/.test(model)) {
+    findings.push({ detail: `settings.json pins a model ID ("${model}") rather than a tier alias; it will rot on the next lineup bump`, blocking: true });
   }
+  const base = model?.replace(/\[[^\]]*\]$/, "").replace(/^claude-/, "").split("-")[0];
+  if (model !== undefined && topRung && base === topRung) {
+    findings.push({ detail: `settings.json saves "${model}" as the carrier, so every turn spends the ${topRung} pool; doctrine keeps ${topRung} in the router's think legs (Router ISA F21). Fine if chosen with /model; /model default undoes it`, blocking: false });
+  }
+  // A saved carrier below the plan default is the silent downgrade this check was first written to catch.
+  if (model !== undefined && base && base !== topRung && base !== "opus" && base !== "default") {
+    findings.push({ detail: `settings.json saves "${model}" as the carrier, below the plan default (Opus), so every session runs a lower rung. Fine if chosen with /model; /model default undoes it`, blocking: false });
+  }
+  if (settings.advisorModel !== undefined) {
+    findings.push({ detail: `settings.json carries advisorModel="${String(settings.advisorModel)}": Claude Code's advisor re-reads the whole session at the advisor's rate on every call; doctrine uses think legs instead (Router ISA F21). /advisor off removes it`, blocking: false });
+  }
+  return findings;
 }
 
 function checkModelRungPin(): void {
-  const findings: Finding[] = [];
   const settingsPath = join(CLAUDE_DIR, 'settings.json');
-
   let settings: any;
   try { settings = JSON.parse(readFileSync(settingsPath, 'utf8')); }
   catch (e: any) { scanError(`model-rung-pin: settings.json unreadable — ${e.message}`); record('model-rung-pin', [], 'SCAN ERROR'); return; }
 
-  // The top rung's alias, resolved from the registry so a lineup bump never edits this.
-  // Anchored to the EFFORT_MODEL declaration: the file's doc comment above it contains a
-  // worked example reading `max: "opus"`, and an unanchored match reads the prose instead
-  // of the code — the same comment-mistaken-for-config fault this check exists to catch.
+  // The top rung's alias, resolved from the registry so a lineup bump never edits this. Anchored to the EFFORT_MODEL
+  // declaration: the doc comment above it carries a worked example, and an unanchored match reads the prose.
   let topRung = '';
   try {
     const models = readFileSync(join(CLAUDE_DIR, 'LIFEOS/TOOLS/models.ts'), 'utf8');
     const decl = models.split(/export const EFFORT_MODEL[^=]*=/)[1] ?? '';
     topRung = decl.split('}')[0]?.match(/\bmax:\s*"([a-z0-9-]+)"/)?.[1] ?? '';
   } catch { /* handled below */ }
+  if (!topRung) { record('model-rung-pin', [{ detail: 'could not resolve EFFORT_MODEL.max from LIFEOS/TOOLS/models.ts', blocking: true }], 'rung registry unreadable'); return; }
 
-  const ack = modelRungAck();
-
-  if (!topRung) {
-    findings.push({ detail: 'could not resolve EFFORT_MODEL.max from LIFEOS/TOOLS/models.ts', blocking: true });
-  } else if (settings.model === undefined) {
-    // Non-blocking: no pin is a legitimate starting state, not a regression. A
-    // fresh install has never had a pin to lose, and blocking here opened every
-    // new install red on a check about a silent DOWNGRADE (public issue #1854,
-    // @DRAZY). The v8.17.0 class — a pin that disagrees with the registry —
-    // still blocks below.
-    findings.push({
-      detail: `settings.json has no "model" key — the main loop runs the harness default, while doctrine claims the top rung (${topRung}). Pin it deliberately, or ack the choice with [integrity] model_rung_ack in LIFEOS/USER/CONFIG/LIFEOS_CONFIG.toml.`,
-      blocking: false,
-    });
-  } else if (String(settings.model).replace(/\[[^\]]*\]$/, '') !== topRung) {
-    // `fable[1m]` is still the alias — the bracket is a context-window suffix the
-    // harness resolves, not a pin (verified 2026-09-01: `--model fable[1m]` ran the
-    // current fable id). A mismatch is the original defect class and stays blocking — unless the
-    // principal has explicitly acked THIS pin. The ack names the model, so it
-    // goes stale the moment the pin changes and the check re-arms itself.
-    const acked = ack !== null && ack === settings.model;
-    findings.push({
-      detail: acked
-        ? `settings.json pins model="${settings.model}" against EFFORT_MODEL.max "${topRung}" — deliberate, acked by [integrity] model_rung_ack = "${ack}"`
-        : ack !== null
-          ? `settings.json pins model="${settings.model}" but EFFORT_MODEL.max is "${topRung}", and the [integrity] model_rung_ack is stale (acks "${ack}") — re-ack the current pin or fix it`
-          : `settings.json pins model="${settings.model}" but EFFORT_MODEL.max is "${topRung}" — config and the rung registry disagree`,
-      blocking: !acked,
-    });
-  }
-
-  // A pinned ID rots on the next lineup bump; the alias auto-tracks.
-  if (typeof settings.model === 'string' && /\d{6,}|claude-/.test(settings.model)) {
-    findings.push({ detail: `settings.json pins a model ID ("${settings.model}") rather than a tier alias — it will rot on the next lineup bump`, blocking: true });
-  }
-
+  const findings = modelRungFindings(settings, topRung);
   record('model-rung-pin', findings,
-    findings.length === 0 ? `main loop pinned to "${settings.model}" (top rung)`
-      : findings.some(f => f.blocking) ? 'doctrine and config disagree on the main-loop rung'
-      : settings.model === undefined ? 'no main-loop pin — harness default in effect'
-      : 'main-loop rung is off the top rung on purpose');
+    findings.some((f) => f.blocking) ? 'settings.json pins a model ID'
+      : findings.length ? `carrier or advisor set against Router ISA F21`
+      : settings.model === undefined ? 'no main-loop pin: plan default carries, no advisor'
+      : `main loop pinned to "${settings.model}", no advisor`);
 }
 
 /** The last v* tag reachable from HEAD in a repo, or null. */
@@ -3931,6 +4219,17 @@ function lastVersionTag(repo: string): string | null {
     return execFileSync('git', ['-C', repo, 'describe', '--tags', '--abbrev=0', '--match', 'v*'],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
   } catch { return null; }
+}
+
+function changeWindowUserRepo(): string | null {
+  try {
+    const repo = realpathSync(USER_REPO);
+    lstatSync(join(repo, '.git'));
+    return repo;
+  } catch (error: any) {
+    if (error.code !== 'ENOENT') scanError(`change window: cannot resolve the installed USER repo: ${error.message}`);
+    return null;
+  }
 }
 
 /**
@@ -3957,7 +4256,8 @@ function computeTagWindow(): ChangeWindow {
     } catch (e: any) { scanError(`--since-tag: log of ${tag}..HEAD failed in ${repo}: ${e?.message ?? e}`); return null; }
   };
   const sys = range(CLAUDE_DIR);
-  const usr = existsSync(join(USER_REPO, '.git')) ? range(USER_REPO) : null;
+  const userRepo = changeWindowUserRepo();
+  const usr = userRepo ? range(userRepo) : null;
   const areaCounts = new Map<string, number>();
   const bump = (prefix: string, file: string) => {
     const segs = file.split('/').filter(Boolean);
@@ -3988,12 +4288,13 @@ function computeChangeWindow(): ChangeWindow {
     areaCounts.set(area, (areaCounts.get(area) ?? 0) + 1);
   };
   for (const f of gitChangedFiles(CLAUDE_DIR, lastRun)) bump('', f);
-  for (const f of gitChangedFiles(USER_REPO, lastRun)) bump('USER-repo:', f);
+  const userRepo = changeWindowUserRepo();
+  if (userRepo) for (const f of gitChangedFiles(userRepo, lastRun)) bump('USER-repo:', f);
   const areas = [...areaCounts.entries()]
     .map(([path, files]) => ({ path, files }))
     .sort((a, b) => b.files - a.files)
     .slice(0, 15);
-  const commits = gitCommitCount(CLAUDE_DIR, lastRun) + gitCommitCount(USER_REPO, lastRun);
+  const commits = gitCommitCount(CLAUDE_DIR, lastRun) + (userRepo ? gitCommitCount(userRepo, lastRun) : 0);
   return { lastRun, commits, areas, anchor: 'run' };
 }
 
@@ -4239,8 +4540,7 @@ function checkLayerOneMonotone(): void {
 /**
  * Count PreToolGuard's exported deny guards: every top-level `export function` whose return type is
  * BlockResult (utilities such as countTeeth return something else and are not counted). A parameter
- * list may carry a default argument with its own parentheses (publishPreflightGuard's
- * `deps = defaultPreflightDeps()`), so the match balances two levels of parentheses instead of
+ * list may carry a default argument with its own parentheses (`deps = defaultDeps()`), so the match balances two levels of parentheses instead of
  * ending at the first `)`. Pure.
  */
 export function countBlockResultGuards(source: string): number {
@@ -4292,9 +4592,8 @@ export function planLayerOneWrite(p: {
   // An --accept-drop run (full or its own section) always rewrites the snapshot (ISC-29/60).
   if (p.acceptDrop) return true;
   // Otherwise only a stamping run (full, no --no-stamp) writes, and only a drop-free change
-  // (ISC-30): a drop holds the snapshot at its previous counts so the blocking finding repeats
-  // on every run. Attempting the write here tripped writeLayerOneSnapshot's invariant and turned
-  // the drop into a scan error that hid the finding (review 2026-10-12).
+  // (ISC-30). A drop holds the snapshot at its previous counts so the blocking finding repeats
+  // on every run. A write would violate the snapshot invariant and mask the finding with a scan error.
   return p.section === null && !p.noStamp && p.verdict.changed && p.verdict.drops.length === 0;
 }
 
@@ -4344,7 +4643,12 @@ async function checkAssertCoverage(): Promise<void> {
       const p = join(CLAUDE_DIR, 'LIFEOS', d.name, 'ISA.md');
       if (d.isDirectory() && existsSync(p)) paths.push(p);
     }
-    for (const root of [join(home, 'Projects'), join(home, 'LocalProjects')]) {
+    const userSettings = join(USER_REPO, 'CONFIG', 'settings.user.json');
+    let projectRoots: unknown;
+    try { projectRoots = JSON.parse(readFileSync(userSettings, 'utf8'))?.env?.LIFEOS_PROJECT_ROOTS; }
+    catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+    const roots = typeof projectRoots === 'string' ? projectRoots.split(':').map(p => p.trim()).filter(Boolean) : [];
+    for (const root of new Set(roots.map(p => p.replace(/^~(?=\/|$)/, home)))) {
       if (!existsSync(root)) continue;
       for (const d of readdirSync(root, { withFileTypes: true })) {
         if (!d.isDirectory()) continue;
@@ -4383,18 +4687,16 @@ async function checkAssertCoverage(): Promise<void> {
 // The release workflow scripts (/rc and /losintegrity) hand prompts to unnamed agents. No agent
 // may be told to push, tag, bump, ingest, preflight or publish: those stay in the main session
 // behind UpdateKaiRepo's gates and the principal's yes. Both scripts are held to RC_FORBIDDEN.
-// Every command-shaped string in ReleaseCandidate.mjs must be on RC_ALLOWED_HEADS; LOSIntegrity.mjs
-// may also name LOSI_EXTRA_HEADS, which never widens the RC set. A missing script fails closed
+// Every command-shaped string in a scanned workflow script must be on RC_ALLOWED_HEADS; LOSIntegrity.mjs
+// may also name LOSI_EXTRA_HEADS. A missing script fails closed
 // whenever the release tooling is installed (a public install has neither, and skips).
-const RC_WORKFLOW_REL = 'private-maintenance-tooling-not-included/Intents/ReleaseCandidate.mjs';
 const LOSI_WORKFLOW_REL = 'private-maintenance-tooling-not-included/Intents/LOSIntegrity.mjs';
 
 /** Shapes no RC workflow agent may ever be told to run. Mirrors the ISC-27 probe, plus the bump/commit/override doors. */
 export const RC_FORBIDDEN: { re: RegExp; why: string }[] = [
   { re: /\bbun\s+[^\s'"`]*UpdateKaiRepo/, why: 'runs UpdateKaiRepo (bump, tag and push belong to the main session)' },
   { re: /\bgit\s+(?:-C\s+\S+\s+)?(?:push|tag|commit|reset|stash|checkout|switch|rebase|merge|cherry-pick|revert|am|apply|clean|add|rm|mv|update-ref|update-index|notes)(?![\w-])/, why: 'a git write (push, tag, commit or a tree/index/ref change)' },
-  { re: /\brelease\.ts\s+(?:preflight|publish|audit)\b/, why: 'release.ts preflight, publish or audit runs from the main session only' },
-  { re: /\baudit\.ts\s+ingest\b/, why: 'verdict ingest is the main session’s deterministic step' },
+  { re: /\brc\.ts\s+publishable\b/, why: 'rc.ts publishable is CreateRelease’s gate, run by the main session only' },
   { re: /--accept(?![\w])/, why: 'an --accept flag (classify accept, --accept-drop) is the principal’s decision' },
   { re: /--confirm-(?:feature|major)\b/, why: 'a level confirmation is the principal’s decision' },
   { re: /--skip-integrity\b/, why: 'skips the integrity gate' },
@@ -4407,10 +4709,8 @@ export const RC_FORBIDDEN: { re: RegExp; why: string }[] = [
 export const RC_ALLOWED_HEADS = new Set<string>([
   // read-only checks the prepare phase runs
   'IntegrityCheck.ts', 'DenyListCheck.ts', 'ArchDecisionHarvest.ts', 'ClassifyChange.ts', 'ReferenceCheck.ts', 'trufflehog',
-  // the cut phase and its advisory legacy parity
-  'release.ts', 'release.ts classify', 'release.ts cut', 'ShadowRelease.ts', 'ReleaseAudit.ts', 'EmitSkill.ts',
-  // bare mentions of the ingest module and the script itself
-  'audit.ts', 'ReleaseCandidate.mjs',
+  // the release candidate tool
+  'rc.ts', 'rc.ts classify', 'rc.ts verify',
   // the time-limit wrapper; the command it wraps sits on the same line and is scanned too
   'Deadline.ts',
   // read-only git for the pin check
@@ -4418,7 +4718,7 @@ export const RC_ALLOWED_HEADS = new Set<string>([
   'git diff', 'git rev-list', 'git status', 'git ls-tree', 'git ls-files', 'git for-each-ref',
 ]);
 
-/** Heads LOSIntegrity.mjs may name beyond RC_ALLOWED_HEADS. Scanned only for that script; ReleaseCandidate.mjs never gets them. */
+/** Heads LOSIntegrity.mjs may name beyond RC_ALLOWED_HEADS. Scanned only for that script. */
 export const LOSI_EXTRA_HEADS: ReadonlySet<string> = new Set<string>([
   // the baseline legs /rc does not run: skill hygiene, the release and installer test suites
   'SkillHygieneGate.ts', 'bun test',
@@ -4430,7 +4730,6 @@ export const LOSI_EXTRA_HEADS: ReadonlySet<string> = new Set<string>([
 
 /** The workflow scripts rc-workflow-safety scans, each with the heads it may name beyond RC_ALLOWED_HEADS. */
 export const RC_WORKFLOW_SCRIPTS: ReadonlyArray<{ rel: string; extraHeads: ReadonlySet<string> }> = [
-  { rel: RC_WORKFLOW_REL, extraHeads: new Set<string>() },
   { rel: LOSI_WORKFLOW_REL, extraHeads: LOSI_EXTRA_HEADS },
 ];
 
@@ -4743,8 +5042,7 @@ export function readGitCommands(line: string): { steps: GitStep[]; quotelessArgs
 
 const BUN_SUBCOMMANDS = new Set(['test', 'run', 'x', 'install', 'add', 'build', 'pm', 'link', 'update', 'remove', 'upgrade', 'create', 'init', 'exec']);
 const SCRIPT_SUBCOMMANDS: Record<string, Set<string>> = {
-  'release.ts': new Set(['classify', 'cut', 'audit', 'preflight', 'publish', 'status', 'export', 'scan', 'references', 'contract', 'boot', 'ingest', 'verify', 'list', 'stage']),
-  'audit.ts': new Set(['ingest', 'finalize', 'stage', 'run', 'status']),
+  'rc.ts': new Set(['verify', 'publishable', 'classify', 'isolation']),
 };
 const OTHER_PROGRAMS = /\b(gh|curl|wget|rm|npx|bunx|ssh|scp|rsync|launchctl|osascript|wrangler|trufflehog|tee)\s+(?=\S)/g;
 
@@ -4812,7 +5110,7 @@ export function scanRcWorkflow(text: string, extraHeads: ReadonlySet<string> = n
 }
 
 function checkRcWorkflowSafety(): void {
-  if (!existsSync(join(CLAUDE_DIR, 'skills', '_LIFEOS', 'Release', 'release.ts'))) {
+  if (!existsSync(join(CLAUDE_DIR, 'skills', '_LIFEOS', 'Release', 'rc.ts'))) {
     record('rc-workflow-safety', [], 'skipped — release tooling not installed');
     return;
   }
@@ -4842,6 +5140,21 @@ function checkRcWorkflowSafety(): void {
 // --help prints exactly these. `match` is what --section accepts (the reported names, the
 // function's kebab name, and old aliases). `full: false` entries run only under --section.
 interface RunEntry { names: string[]; match: string[]; run: () => void | Promise<void>; full: boolean }
+// ── Check: replaced-live ──
+// Replaced.ts owns the replacement register. Check for live references to replaced capabilities,
+// unregistered replacements in the hot layer, malformed entries, and a roster past its cap.
+async function checkReplacedLive(): Promise<void> {
+  const findings: Finding[] = [];
+  try {
+    const { check } = await import('./Replaced.ts');
+    const r = check();
+    for (const f of r.findings) findings.push({ detail: f, blocking: true });
+    record('replaced-live', findings, `${r.rows} replaced or retired things · ${r.residueChecked} leftover paths checked · ${r.memoryEntries} memory entries read`);
+  } catch (e: any) {
+    scanError(`replaced-live: ${e?.message ?? e}`);
+  }
+}
+
 function entry(fn: Function, names: string[], opts: { run?: () => void | Promise<void>; aliases?: string[]; full?: boolean; match?: string[] } = {}): RunEntry {
   return {
     names,
@@ -4863,12 +5176,18 @@ export const RUN_TABLE: RunEntry[] = [
   entry(checkRuleDuplication, ['rule-duplication']),
   entry(checkReplayCorpus, ['replay-corpus']),
   entry(checkClaudeImports, ['claude_imports']),
+  entry(checkInstructionBudget, ['instruction-budget']),
   entry(checkClaudeRoutingOnly, ['claude-routing-only']),
   entry(checkHeaderMirror, ['header-mirror']),
   entry(checkSkills, ['skills']),
   entry(checkIntents, ['intents'], { aliases: ['workflows'] }), // the check's name before 2026-10-08
   entry(checkWorkflowInventory, ['workflow-inventory']),
   entry(checkOutsideWorkflows, ['outside-workflows']),
+  entry(checkUnownedSystem, ['unowned-system']),
+  entry(checkReleaseClassification, ['release-classification']),
+  entry(checkUnconnectedSystem, ['unconnected-system']),
+  entry(checkInputCoverage, ['input-coverage']),
+  entry(checkIntentSuites, ['intent-suites']),
   entry(checkWorkflowNames, ['workflow-names']),
   entry(checkWorkflowDefinitions, ['workflow-definitions']),
   entry(checkSendGateOverrides, ['send-gate-overrides']),
@@ -4878,11 +5197,11 @@ export const RUN_TABLE: RunEntry[] = [
   entry(checkIntentContractDrift, ['intent-contract-drift']),
   entry(checkIntentLint, ['intent-lint']),
   entry(checkRetiredTokens, ['retired-tokens']),
+  entry(checkReplacedLive, ['replaced-live']),
   entry(checkStopGateParity, ['dispatcher-parity']),
   entry(checkDocPrivateNoteRefs, ['doc-private-note-refs']),
   entry(checkDocLeftoverTokens, ['doc-leftover-tokens']),
   entry(checkRetirementRegistry, ['retirement-registry']),
-  entry(checkGateCounts, ['gate_counts']),
   entry(checkXTokenOwnership, ['x_token_ownership']),
   entry(checkFrontmatterUnits, ['commands', 'agents'], { run: () => {
     checkFrontmatterUnits('commands', join(CLAUDE_DIR, 'commands'), true);
@@ -4907,6 +5226,7 @@ export const RUN_TABLE: RunEntry[] = [
   entry(checkConfigRootLiteral, ['config-root-literal']),
   entry(checkRegexEndAnchor, ['regex-end-anchor']),
   entry(checkTrustRootsCommitted, ['trust-roots-committed']),
+  entry(checkLocalAllowRows, ['local-allow-rows']),
   entry(checkIssueRepoProvenance, ['issue-repo-provenance']),
   entry(checkStatuslineEvalSafety, ['statusline-eval-safety']),
   entry(checkSymlinkLoops, ['symlink-loops']),
@@ -4925,6 +5245,7 @@ export const RUN_TABLE: RunEntry[] = [
   entry(checkTsVocab, ['ts-vocab']),
   entry(checkDoctrineVocab, ['doctrine-vocab']),
   entry(checkSkillOverlap, ['skill-overlap']),
+  entry(checkDeadAnchors, ['dead-anchors']),
 ];
 /** Every check name a run can report, in run order: the --help list (ISC-51). */
 export const CHECK_NAMES: string[] = [...new Set(RUN_TABLE.flatMap(e => e.names))];
@@ -5096,6 +5417,13 @@ export function planStamp(p: { section: string | null; noStamp: boolean; exitCod
   return { writeRun, writePass: writeRun && p.exitCode === 0 && p.coreMoved === 0 && (p.dirty ?? 0) === 0 };
 }
 
+/**
+ * Keep up to ten scan errors per run, truncated to 300 characters each, so exit 2 can be diagnosed later.
+ */
+export function scanErrorDigest(errors: readonly string[]): string[] {
+  return errors.slice(0, 10).map(e => e.slice(0, 300));
+}
+
 /** What a stamping run actually wrote: `run` is last-run.json plus its runs.jsonl row, `pass` is last-pass.json. */
 export interface StampResult { run: boolean; pass: boolean; error: string | null }
 
@@ -5111,8 +5439,7 @@ export function writeStampFiles(dir: string, plan: ReturnType<typeof planStamp>,
     writeFileSync(join(dir, 'last-run.json'), JSON.stringify(runRecord) + '\n');
     appendFileSync(join(dir, 'runs.jsonl'), JSON.stringify(runRecord) + '\n');
     result.run = true;
-    // Fully-clean runs self-stamp the pass (2026-08-12: a hand-written stamp in a pipelined
-    // command shipped a bump past a 5-BLOCKING verdict — the human write is the error surface).
+    // Stamp only a fully clean run so the pass record always follows the actual verdict.
     if (plan.writePass) {
       writeFileSync(join(dir, 'last-pass.json'), JSON.stringify(passRecord) + '\n');
       result.pass = true;
@@ -5163,7 +5490,9 @@ const WORKER_TIMEOUT_MS = 10 * 60 * 1000;
 /** One RUN_TABLE entry in its own process. Its records, scan errors and time, or a scan error naming why it failed. */
 async function runWorker(i: number): Promise<{ records: CheckResult[]; errors: string[]; ms: number }> {
   const t = performance.now();
-  const proc = Bun.spawn([process.execPath, import.meta.path, '--run-entry', String(i), ...(verbose ? ['--verbose'] : [])], {
+  // A --no-stamp run's workers are --no-stamp too, so no check writes from inside a worker on a read-only run
+  // (public issue #2810, @fish5421).
+  const proc = Bun.spawn([process.execPath, import.meta.path, '--run-entry', String(i), ...(verbose ? ['--verbose'] : []), ...(noStamp ? ['--no-stamp'] : [])], {
     stdout: 'pipe', stderr: 'pipe', timeout: WORKER_TIMEOUT_MS,
   });
   const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
@@ -5202,8 +5531,7 @@ async function runConcurrently(durations: Record<string, number>): Promise<void>
     }
   };
   await Promise.all(Array.from({ length: limit }, lane));
-  // EINTR comes from the load of the whole pool, never from a single check run alone (a projects directory
-  // listed cleanly every time in isolation). Interrupted checks re-run one at a time once the pool is idle; a check
+  // Interrupted checks re-run one at a time once the pool is idle; a check
   // still interrupted after three tries keeps its scan error.
   for (const x of workers) {
     for (let tries = 0; tries < 3 && onlyEintr(results.get(x.i)!); tries++) {
@@ -5283,7 +5611,7 @@ async function main(): Promise<never> {
 
   const totalBlocking = checks.reduce((n, c) => n + c.blockingCount, 0);
   const totalInfo = checks.reduce((n, c) => n + c.infoCount, 0);
-  // Exit-code precedence (Forge audit 2026-07-06): scan error (2) outranks blocking (1) outranks clean (0).
+  // Exit-code precedence: scan error (2) outranks blocking (1) outranks clean (0).
   // A check that could not RUN is exit 2 — never collapsed into a blocking finding, so a broken
   // tool can never masquerade as a clean-but-blocking result.
   const checksExitCode = scanErrors.length > 0 ? 2 : totalBlocking > 0 ? 1 : 0;
@@ -5296,6 +5624,7 @@ async function main(): Promise<never> {
     runRecord: {
       ts, head: headAtStart, ...(headAtEnd !== headAtStart ? { headAtEnd, coreMovedMidRun: coreMovedMidRun.length } : {}),
       ...(runId ? { runId } : {}), exitCode: checksExitCode, blocking: totalBlocking, info: totalInfo, durations,
+      ...(scanErrors.length > 0 ? { scanErrors: scanErrorDigest(scanErrors) } : {}),
     },
   });
   // A stamp that did not land is a scan error: automation reading exit 0 or `stamped` must never
@@ -5319,7 +5648,8 @@ async function main(): Promise<never> {
       deepRequested: deep,
       ...(deep ? { deepHint: DEEP_HINT } : {}),
       changeWindow,
-      checks: checks.map(c => ({ name: c.name, ok: c.ok, blocking: c.blockingCount, info: c.infoCount, ms: durations[c.name], note: c.note, findings: c.findings })),
+      notMeasured: checks.filter(isNotMeasured).map(c => c.name),
+      checks: checks.map(c => ({ name: c.name, ok: c.ok, blocking: c.blockingCount, info: c.infoCount, ms: durations[c.name], note: c.note, ...(c.ask ? { ask: c.ask } : {}), notMeasured: isNotMeasured(c), findings: c.findings })),
     }, null, 2));
   } else {
     const G = '\x1b[32m', R = '\x1b[31m', Y = '\x1b[33m', DIM = '\x1b[2m', RST = '\x1b[0m';
@@ -5337,9 +5667,10 @@ async function main(): Promise<never> {
       console.log(`${DIM}Change window: no prior run stamp — first stamped run, full-tree scope${RST}\n${'─'.repeat(60)}`);
     }
     for (const c of checks) {
-      const icon = c.blockingCount > 0 ? `${R}✗${RST}` : c.infoCount > 0 ? `${Y}!${RST}` : `${G}✓${RST}`;
+      const unmeasured = isNotMeasured(c);
+      const icon = c.blockingCount > 0 ? `${R}✗${RST}` : c.infoCount > 0 ? `${Y}!${RST}` : unmeasured ? `${Y}⊘${RST}` : `${G}✓${RST}`;
       if (quiet && c.blockingCount === 0 && c.infoCount === 0) continue;
-      console.log(`${icon} ${c.name.padEnd(20)} ${DIM}${c.note ?? ''}${RST}`);
+      console.log(`${icon} ${c.name.padEnd(20)} ${DIM}${unmeasured ? 'NOT MEASURED: ' : ''}${c.note ?? ''}${RST}`);
       // Blocking findings always print. Non-blocking print only with --verbose (default rolls them to the note count).
       for (const f of c.findings) {
         if (!f.blocking && !verbose) continue;
@@ -5351,7 +5682,8 @@ async function main(): Promise<never> {
     for (const se of scanErrors) console.log(`${R}⚠ SCAN ERROR${RST} ${se}`);
     if (plan.writeRun && dirty.length > 0) console.log(`${Y}Pass stamp withheld:${RST} ${dirty.length} path(s) differ from HEAD, so the checks did not read HEAD's content (${dirty.slice(0, 5).join(', ')}${dirty.length > 5 ? ', …' : ''}). Commit or set them aside, then re-run.`);
     const verdict = scanErrors.length > 0 ? `${R}SCAN ERROR (exit 2)${RST}` : totalBlocking > 0 ? `${R}${totalBlocking} BLOCKING${RST}` : `${G}CLEAN${RST}`;
-    console.log(`Verdict: ${verdict}  ${DIM}(${totalInfo} non-blocking info)${RST}`);
+    const notMeasuredCount = checks.filter(isNotMeasured).length;
+    console.log(`Verdict: ${verdict}  ${DIM}(${totalInfo} non-blocking info${notMeasuredCount > 0 ? `, ${notMeasuredCount} NOT MEASURED` : ''})${RST}`);
     console.log(`${DIM}Head ${headAtStart.slice(0, 12) || 'n/a'}${runId ? ` · run ${runId}` : ''} · stamps: ${!plan.writeRun ? 'none (--section or --no-stamp)' : stamped.pass ? 'last-run + last-pass' : stamped.run ? 'last-run only' : 'none (write failed)'}${RST}`);
     console.log(`${DIM}Tier: deterministic (structural + reference integrity). Semantic drift — docs describing changed behavior — is only caught by /ic --deep.${RST}\n`);
     if (deep) console.log(`${DIM}--deep: ${DEEP_HINT}.${RST}\n`);

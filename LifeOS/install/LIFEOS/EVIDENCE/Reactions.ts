@@ -1,5 +1,5 @@
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Reactions.ts — how the next human prompt in a session reacted to the turn before it.
  *
  * Every field is a count, a flag or an enumerated label read from the two prompts at build time; the
@@ -7,10 +7,13 @@
  *
  *   frustration   frustrationRead(next).fires, the capture hook's own decision (ERRATA/Signals.ts)
  *   correction    correctionSignal(next): "signals" (Signals.ts tables) or "reformulation" ("no, I meant …")
- *   approval      the next prompt is a bare go-ahead: y, c, si, do it, ship it, continue …
+ *   approval      the next prompt is a bare go-ahead such as yes, sí or continue
  *   praise        a praise phrase or word with no negative signal and no frustration
  *   reask_jaccard word-set Jaccard of next vs own, null when either has under four words (TurnOutcomes rule)
  */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { getLifeosDir } from "../TOOLS/Paths";
 import { NEGATIVE_SIGNAL, POSITIVE_PHRASES, POSITIVE_PRAISE_WORDS, frustrationRead, normalize } from "../ERRATA/Signals";
 import { correctionSignal } from "../TOOLS/TurnOutcomes";
 
@@ -19,8 +22,19 @@ export interface Reaction {
   approval: 0 | 1; praise: 0 | 1; reask_jaccard: number | null; next_chars: number;
 }
 
-/** Bare go-ahead words (Vocabulary: y, c, si; plus the plain phrases). Slash forms included. */
-export const APPROVAL = /^\/?(y|yes|yep|yeah|yup|c|si|ok|okay|k|go|go ahead|do it|ship it|continue|proceed|sounds good|approved|lgtm)[\s.!]*$/i;
+/** Match short go-ahead replies, including slash-prefixed forms. */
+export const APPROVAL = /^\/?(y|yes|yep|yeah|yup|si|sí|ok|okay|k|go|go ahead|do it|ship it|continue|proceed|sounds good|approved|lgtm)[\s.!]*$/i;
+
+const approvalWord = (text: string): string => text.trim().replace(/^\//, "").replace(/[\s.!]+$/, "").toLowerCase();
+
+const approvalAliases = new Set<string>();
+try {
+  const config = join(getLifeosDir(), "USER", "CONFIG", "evidence.json");
+  const aliases: unknown = JSON.parse(readFileSync(config, "utf8"))?.approvalAliases;
+  if (Array.isArray(aliases)) {
+    for (const alias of aliases) if (typeof alias === "string" && approvalWord(alias)) approvalAliases.add(approvalWord(alias));
+  }
+} catch { /* Use built-in approval phrases when no aliases are configured. */ }
 
 /** Same tokenizer as TurnOutcomes.classifyOutcome (not exported there): lowercase, letters and digits, words over two characters. */
 export function words(text: string): Set<string> {
@@ -43,7 +57,7 @@ export function readReaction(own: string | null, next: string): Reaction {
     frustration: f.fires ? 1 : 0,
     frustration_score: f.score,
     correction: correctionSignal(next),
-    approval: APPROVAL.test(next.trim()) ? 1 : 0,
+    approval: APPROVAL.test(next.trim()) || approvalAliases.has(approvalWord(next)) ? 1 : 0,
     praise: (praiseWord || praisePhrase) && !NEGATIVE_SIGNAL.test(norm) && !f.fires ? 1 : 0,
     reask_jaccard: own === null ? null : jaccard(next, own),
     next_chars: next.length,

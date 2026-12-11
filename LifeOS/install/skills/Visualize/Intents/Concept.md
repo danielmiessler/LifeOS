@@ -5,6 +5,7 @@ Visualize a subject that is neither a codebase nor a physical plan (an idea, a s
 ## Ideal State
 
 - One page on exactly the asked subject. It answers the question the principal was asking, usually the one from the conversation it came out of, with no side topics.
+- A page that distills a document (its principles, ideas or argument) covers the document as a whole: every named idea, thinker and framing in it, and in the files it points to for its reasoning, is on the page or was left out on purpose. A page of only the rule-shaped lines misses why the rules exist.
 - The central idea is drawn, not just described. The main figure shows the mechanism, a map, a vector sum or a scale comparison, whichever makes the point visible. The prose around it is short and plain.
 - Every fact carries a source tag naming where it came from: a file or tool output read this session, a URL fetched this session, arithmetic done for the page (`computed`), the principal's words, or `general knowledge` (not checked this session). A footer explains the tags and lists the sources.
 - Numbers are real. Every figure comes from a tool, a source, or arithmetic shown on the page. Computed values are computed in code, never estimated in prose.
@@ -31,18 +32,21 @@ Give the page's path and a few lines of console summary: what the page shows and
 bun ~/.claude/skills/Visualize/Tools/Bake.ts --check <scratch>/<page>.html
 
 # 2. Look at it in a real renderer at desktop and phone width (serve the scratch dir over a local HTTP server; file:// does not load)
-bun ~/.claude/skills/Interceptor/Tools/VerifyViewport.ts shot <url> --width 1440 --full --out <scratch>/desktop.png
-bun ~/.claude/skills/Interceptor/Tools/VerifyViewport.ts shot <url> --width 390 --full --out <scratch>/phone.png
+bun ~/.claude/skills/Interceptor/Tools/Viewport.ts shot <url> --width 1440 --full --out <scratch>/desktop.png
+bun ~/.claude/skills/Interceptor/Tools/Viewport.ts shot <url> --width 390 --full --out <scratch>/phone.png
 
-# 3. Proof the scratch bytes against the ask, then copy them into place
-bun ~/.claude/skills/Assay/Tools/Proof.ts run --artifact <scratch>/<page>.html --ask <scratch>/ask.txt --skill Visualize
+# 3. Proof the scratch bytes against the ask, then copy them into place.
+#    The ask is the principal's own words. Without --ask, Proof reads their last prompt from the session; when that
+#    prompt is only a go-ahead ("y", "c"), pass --ask with their earlier prompts that asked for the page, copied
+#    verbatim. Never a paraphrase: a paraphrase can narrow the ask until a page that misses it passes (2026-11-08).
+bun ~/.claude/skills/Assay/Tools/Proof.ts run --artifact <scratch>/<page>.html --skill Visualize
 cp <scratch>/<page>.html ~/Downloads/<page>.html
 
 # 4. Only when the page goes to a host that blocks scripts (a share link, an email, a CSP-sandboxed file server): bake it, Proof the baked file, then upload that
 bun ~/.claude/skills/Visualize/Tools/Bake.ts <scratch>/<page>.html --out <scratch>/<page>-baked.html
 ```
 
-`Bake.ts` exits 1 on a syntax error or an error the page throws while rendering, 3 when the headless verifier is unavailable. Copy commands name each file by its literal path, because the delivery-folder guard refuses variables in `cp`.
+`Bake.ts` exits 1 on a syntax error or an error the page throws while rendering, 3 when the Interceptor test profile is unavailable. Copy commands name each file by its literal path, because the delivery-folder guard refuses variables in `cp`.
 
 ## Gotchas
 

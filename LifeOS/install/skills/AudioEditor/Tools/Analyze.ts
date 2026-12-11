@@ -12,20 +12,11 @@
  */
 
 import { existsSync } from "fs";
-import { inference } from "../../../LIFEOS/TOOLS/Inference.ts";
+import { analyzeWindow, type EditDecision } from "./AnalyzeWindow.ts";
 
 interface Chunk {
   text: string;
   timestamp: [number, number | null];
-}
-
-interface EditDecision {
-  type: string;
-  start: number;
-  end: number;
-  reason: string;
-  context: string;
-  confidence: number;
 }
 
 const args = process.argv.slice(2);
@@ -100,6 +91,7 @@ console.log(`Found ${pauseEdits.length} long pauses (>${pauseThreshold}s)`);
 const WINDOW_SIZE = 750;
 const OVERLAP = 150;
 const allEdits: EditDecision[] = [...pauseEdits];
+const failedWindows: number[] = [];
 
 // Build text windows with timestamp markers
 function buildWindow(startIdx: number, endIdx: number): string {
@@ -166,9 +158,9 @@ Classify problematic sections. Return a JSON array of edits. Each edit has:
 
 ## What to KEEP
 
-- Intentional parallel structures: "Here's the tools. Here's the decisions. Here's the sign-offs."
+- Intentional parallel structures: "We checked the labels. We checked the seals. We checked the dates."
 - Emphatic repetition: "massive, massive reduction", "really, really important"
-- Rhetorical lists: "You're the best trainer. You're the best coach."
+- Rhetorical lists: "You drew the map. You marked the trail."
 - Natural discourse markers in flowing speech
 - "blah blah blah" (intentional shorthand)
 - "I mean" when used naturally in a flowing sentence${aggressiveInstructions}
@@ -198,28 +190,13 @@ for (let windowStart = 0; windowStart < chunks.length; windowStart += WINDOW_SIZ
   );
 
   try {
-    const result = await inference({
-      systemPrompt,
-      userPrompt: `Analyze this transcript section and return the JSON array of edits:\n\n${windowText}`,
-      level: "medium",
-      timeout: 240_000,
-    });
-
-    if (!result.success) {
-      console.error(`\n  Inference error: ${result.error}`);
+    const analyzed = await analyzeWindow(systemPrompt, windowText);
+    if ("error" in analyzed) {
+      console.error(`\n  Window ${windowNum} failed: ${analyzed.error}`);
+      failedWindows.push(windowNum);
       continue;
     }
-
-    const text = result.output || "[]";
-
-    let edits: EditDecision[];
-    try {
-      const jsonMatch = text.match(/\[[\s\S]*\]/);
-      edits = jsonMatch ? JSON.parse(jsonMatch[0]) : [];
-    } catch {
-      console.error(` parse error`);
-      continue;
-    }
+    const edits = analyzed.edits;
 
     // Deduplicate against existing edits (from overlap regions)
     let added = 0;
@@ -236,7 +213,13 @@ for (let windowStart = 0; windowStart < chunks.length; windowStart += WINDOW_SIZ
     console.log(` ${added} edits`);
   } catch (err) {
     console.error(` error: ${err}`);
+    failedWindows.push(windowNum);
   }
+}
+
+if (failedWindows.length > 0) {
+  console.error(`\n${failedWindows.length} of ${totalWindows} windows failed (${failedWindows.join(", ")}); their edits are missing, so no edit list was written. Re-run the analysis.`);
+  process.exit(1);
 }
 
 // ===== Phase 3: Sort and merge overlapping edits =====

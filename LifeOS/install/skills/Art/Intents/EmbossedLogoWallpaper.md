@@ -102,7 +102,7 @@ open "<REFERENCE_WALLPAPER>"
 ```bash
 bun run ~/.claude/skills/Art/Tools/Generate.ts \
   --intent=EmbossedLogoWallpaper \
-  --model nano-banana-pro \
+  --model nano-banana \
   --prompt "[CONSTRUCTED_PROMPT]" \
   --size 4K \
   --aspect-ratio 16:9 \
@@ -110,10 +110,10 @@ bun run ~/.claude/skills/Art/Tools/Generate.ts \
   --output "$WALLPAPER_DIR"/<output-name>.png
 ```
 
-Open the generated image and check every Validation Checklist row:
+Check every Validation Checklist row on the generated image; open it in his Chrome only when his message this turn asked to see it:
 
 ```bash
-open -a "Google Chrome" "$WALLPAPER_DIR"/<output-name>.png
+bun LIFEOS/TOOLS/ShowPrincipal.ts --asked "$WALLPAPER_DIR"/<output-name>.png
 ```
 
 ```bash

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 0.1.0
+ * @version 0.0.1.0
  *
  * People - store.ts. The ONLY module that reads or writes the three store files.
  * ISA: LIFEOS/PEOPLE/ISA.md (maintainer-side state of record, not in the release) (ISC-1, ISC-5, ISC-37, ISC-41).
@@ -54,11 +54,14 @@ export const contactsPath = () => join(peopleDir(), "contacts.jsonl");
 export const interactionsPath = () => join(peopleDir(), "interactions.jsonl");
 export const runsPath = () => join(peopleDir(), "runs.jsonl");
 export const cacheDir = () => join(peopleDir(), "cache");
+/** The hand-kept contact list every merge reads as curated input (ISC-65). A scratch store reads its own copy, so no
+ *  test or drive reaches the live file. */
+export const curatedPath = () => process.env.PEOPLE_DIR ? join(peopleDir(), "CONTACTS.md") : join(lifeosUserDir(), "CONTACTS.md");
 
 // -- validation vocabulary ----------------------------------------------------
 
 const CLASSES: readonly PersonClass[] = ["personal", "business", "both", "unknown"];
-const SOURCES: readonly Source[] = ["addressbook", "email", "calendar", "curated", "stripe", "beehiiv", "people-cli"];
+const SOURCES: readonly Source[] = ["addressbook", "email", "calendar", "curated", "stripe", "beehiiv", "people-cli", "messages"];
 const KINDS: readonly InteractionKind[] = ["email", "calendar", "text", "call", "meeting", "note"];
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
 
@@ -276,6 +279,27 @@ function appendFresh(events: InteractionEvent[]): { added: number; total: number
   return { added: fresh.length, total: all.length };
 }
 
+/**
+ * Replace every event of one source with `events` (People ISA ISC-92): a source whose events are recomputed from an
+ * export each run, so a handle re-matched to another person moves with them and a day's count settles in place.
+ * Every other source's events are untouched.
+ */
+export function replaceSourceEvents(source: Source, events: InteractionEvent[]): { removed: number; added: number; total: number } {
+  assertEvents(events);
+  invariant(events.every((e) => e.source === source), `replaceSourceEvents(${source}) got an event of another source`);
+  return withStoreLock(() => {
+    const existing = readInteractions();
+    const others = existing.filter((e) => e.source !== source);
+    const seen = new Set<string>();
+    const mine = events.filter((e) => { const k = eventKey(e); if (seen.has(k)) return false; seen.add(k); return true; });
+    const all = [...others, ...mine];
+    const before = existing.filter((e) => e.source === source).map((e) => JSON.stringify(canonicalEvent(e))).sort().join("\n");
+    const after = mine.map((e) => JSON.stringify(canonicalEvent(e))).sort().join("\n");
+    if (before !== after) writeAtomic(interactionsPath(), all.map((e) => JSON.stringify(canonicalEvent(e))).join("\n") + "\n");
+    return { removed: existing.length - others.length, added: mine.length, total: all.length };
+  });
+}
+
 // -- runs.jsonl - the one writer (ISC-27, ISC-39) -----------------------------
 
 export function appendRun(run: TickRun): void {
@@ -310,7 +334,7 @@ export function readCacheJsonl<T>(name: string): T[] {
  * canonical store, bypassing writeContacts() and its invariants. Second, the
  * joined path's parent is compared against the cache directory AFTER
  * realpathSync() on both, because a lexical prefix check is bypassable through
- * a symlinked path component (OPERATIONAL_PREFERENCES, Code invariants).
+ * a symlinked path component (PREFERENCES, Code invariants).
  */
 function cacheFilePath(name: string): string {
   invariant(

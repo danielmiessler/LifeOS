@@ -14,6 +14,8 @@ Author a new v2 eval suite.
 - A judged suite keeps an adversarial fixture that passes its deterministic asserts and only the judge can catch.
 - For a capability suite, a reference solution exists proving each case is solvable.
 - A suite for video or motion output says how the motion reaches a judge: sampled frames through the image lane, or a blind describer's detailed description of the motion graded against the case's `reference:` the way the meaning ladder grades an image. A suite whose judge never saw the motion or a description of it is not a motion eval.
+- Everything in it that a model wrote was written by the smartest model we have: the rubric text, anchors, cases and adversarial fixtures come from the thinking lane (`bun LIFEOS/TOOLS/models.ts thinking` names it; the session itself when it runs on that model, otherwise a dispatch to it whose text the session writes down), and generated asserts and fixtures come from `Tools/IntentRubric.ts`, which asks at the author rung itself (`LIFEOS/DOCUMENTATION/Assay/AssaySystem.md` § Built slow, run fast).
+- A judged suite was read by the strongest model of another vendor before its first run counts: the reviewer got the criteria, the rubric and the adversarial fixture, and looked for an output that passes while missing the criterion. Each finding is adopted, rebutted or deferred in the owning ISA's Decisions.
 - Its quality survives the two-experts test: two domain experts reading a case would independently reach the same pass/fail verdict.
 
 ## Anti-criteria
@@ -23,10 +25,11 @@ Author a new v2 eval suite.
 - Suite cases published as worked examples, real case prompts pasted into public artifacts, or identity-bound suites in the public tree.
 - A case whose pass condition needs a tool call in the single-shot lane.
 - A case kept that never passes without a reference solution proving it solvable.
+- A rubric, anchor set, case or fixture written by a model below the top rung, or authoring handed down a rung to finish sooner. Building is the slow step; only the run is fast.
 
 ## Inputs
 
-**Suite or glance row.** A suite exists to generate output: each trial calls the agent under test and grades what comes back, which is why pass^k needs it. When the thing to judge already exists (a file, a rendered page, a diff, a log tail, a query result), it needs no suite. Write a `glance` row in the owning ISA's Test Strategy instead, with tool cell `glance:<question-file>#<question-id>` and a question file beside the ISA, shaped as a noul, choice, or score (CreateJudge). Output generated per trial takes a suite; state already on disk takes a glance row. Inside a suite the same shapes apply: an `llm-assert` is a noul and a fully anchored `llm-rubric` is a score, and both ask the judgment layer before the model judge.
+**Suite or glance row.** A suite exists to generate output: each trial calls the agent under test and grades what comes back, which is why pass^k needs it. When the thing to judge already exists (a file, a rendered page, a diff, a log tail, a query result), it needs no suite. Write a `glance` row in the owning ISA's Test Strategy instead, with tool cell `glance:<question-file>#<question-id>` and a question file beside the ISA, shaped as a noul, choice, or score (CreateJudge). Output generated per trial takes a suite; state already on disk takes a glance row, or an extract stage in the ISA's `## Evals` block when what settles the criterion is a value in that state rather than a judgment (SKILL.md § Choosing a check). Inside a suite the same shapes apply: an `llm-assert` is a noul and a fully anchored `llm-rubric` is a score, and both ask the judgment layer before the model judge.
 
 **Sourcing (Anthropic roadmap, encoded).**
 

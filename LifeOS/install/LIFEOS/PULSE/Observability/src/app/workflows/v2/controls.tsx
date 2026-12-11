@@ -9,8 +9,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Check, Link2, Pause, Play, X } from "lucide-react";
 import { checkInput, fieldsOf, parsePauseState, parseWaiting, postAction, type PauseState, type PendingApproval } from "./controls-model";
 import { getJson } from "./api";
+import { isObserverWithheld } from "@/lib/api";
 import type { Definition } from "./defs-model";
-import { principalTz } from "../principal-tz";
+import { principalTz } from "@/lib/principal-tz";
 
 type Msg = { kind: "ok" | "err"; text: string } | null;
 
@@ -90,7 +91,7 @@ export function ScheduleForm({ d, onChanged }: { d: Definition; onChanged: () =>
       onChanged();
     } else setMsg({ kind: "err", text: r.reason });
   };
-  const placeholder = { cron: "0 9 * * *", every: "90m, 2h, 1d", at: "2026-10-01T09:00:00-07:00", in: "20m, 2h", remove: "schedule, interval, once or a position" }[action];
+  const placeholder = { cron: "0 9 * * *", every: "90m, 2h, 1d", at: "2026-10-01T09:00:00Z", in: "20m, 2h", remove: "schedule, interval, once or a position" }[action];
   return (
     <form className="wfc-box" aria-label={`Schedule ${d.name}`} onSubmit={(e) => { e.preventDefault(); void save(); }}>
       <strong className="wfc-title">Schedule</strong>
@@ -111,7 +112,7 @@ export function ScheduleForm({ d, onChanged }: { d: Definition; onChanged: () =>
 
 export function RunsOnControl({ d, onChanged }: { d: Definition; onChanged: () => void }) {
   const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState<Msg>(d.runs_on === "cloud" ? { kind: "ok", text: 'On cloud. Any deploy waits for your "y"; nothing deploys from here.' } : null);
+  const [msg, setMsg] = useState<Msg>(d.runs_on === "cloud" ? { kind: "ok", text: 'On cloud. Nothing deploys from this page; deploy from the command line.' } : null);
   const change = async (target: string) => {
     setBusy(true);
     const r = await postAction("/api/workflows/runs-on", { name: d.name, runs_on: target });
@@ -129,7 +130,7 @@ export function RunsOnControl({ d, onChanged }: { d: Definition; onChanged: () =
         <select aria-label={`Where ${d.name} runs`} value={d.runs_on} disabled={busy} onChange={(e) => void change(e.target.value)}>
           <option value="local">local</option><option value="cloud">cloud</option>
         </select>
-        {d.runs_on === "cloud" && <span className="wfc-pending">deploy waiting for your “y”</span>}
+        {d.runs_on === "cloud" && <span className="wfc-pending">deploy not run yet</span>}
       </div>
       <Note msg={msg} />
     </div>
@@ -207,7 +208,11 @@ export function WaitingPanel({ tick }: { tick: number }) {
     try {
       const p = parseWaiting(await getJson("/api/workflows/waiting"));
       if (p.ok) { setRows(p.value); setProblem(null); } else setProblem(p.reason);
-    } catch (e) { setProblem(`/api/workflows/waiting failed: ${e instanceof Error ? e.message : String(e)}`); }
+    } catch (e) {
+      // Observer mode withholds who is waiting: nothing waiting is every install's normal state (Pulse ISA F73).
+      if (isObserverWithheld(e)) { setRows([]); setProblem(null); return; }
+      setProblem(`/api/workflows/waiting failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }, []);
   useEffect(() => { void load(); }, [load, tick]);
   const answer = async (w: PendingApproval, approved: boolean) => {
@@ -259,29 +264,29 @@ export function GlobalPauseIndicator({ tick }: { tick: number }) {
 export function ControlsStyles() {
   return (
     <style>{`
-.wfc-box{border:1px solid var(--line,#2a2a2a);border-radius:10px;padding:10px 12px;margin:8px 0;display:flex;flex-direction:column;gap:8px}
-.wfc-title{font-size:12px;letter-spacing:.02em;display:inline-flex;gap:6px;align-items:center}
+.wfc-box{border:0;border-top:1px solid var(--line-2);border-radius:0;padding:12px 0 6px;margin:8px 0;display:flex;flex-direction:column;gap:8px}
+.wfc-title{font-size:15px;font-weight:700;color:var(--halo);display:inline-flex;gap:6px;align-items:center}
 .wfc-inline{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-.wfc-box input,.wfc-box select{background:transparent;color:inherit;border:1px solid var(--line,#333);border-radius:6px;padding:4px 8px;font-size:12px;min-width:0}
-.wfc-box input:focus-visible,.wfc-box select:focus-visible,.wfc-btn:focus-visible{outline:2px solid #3b82f6;outline-offset:2px}
+.wfc-box input,.wfc-box select{background:transparent;color:inherit;border:1px solid var(--line-2);border-radius:6px;padding:4px 8px;font-size:12px;min-width:0}
+.wfc-box input:focus-visible,.wfc-box select:focus-visible,.wfc-btn:focus-visible{outline:2px solid var(--halo);outline-offset:2px}
 .wfc-field{display:flex;flex-direction:column;gap:4px;font-size:12px;max-width:420px}
 .wfc-field em{opacity:.6;font-style:normal}
-.wfc-btn{display:inline-flex;gap:4px;align-items:center;font-size:12px;padding:4px 10px;border-radius:6px;border:1px solid var(--line,#333);background:transparent;color:inherit;cursor:pointer;align-self:flex-start}
+.wfc-btn{display:inline-flex;gap:4px;align-items:center;font-size:12px;padding:4px 10px;border-radius:6px;border:1px solid var(--line-2);background:transparent;color:inherit;cursor:pointer;align-self:flex-start}
 .wfc-btn:disabled{opacity:.45;cursor:not-allowed}
 .wfc-small{padding:3px 8px}
 .wfc-note{font-size:12px;margin:0}
-.wfc-ok{color:var(--ok,#22c55e)}
-.wfc-err{color:var(--err,#ef4444);font-size:12px}
-.wfc-pending{font-size:11px;border:1px solid var(--warn,#f59e0b);color:var(--warn,#f59e0b);border-radius:999px;padding:2px 8px}
+.wfc-ok{color:var(--ok)}
+.wfc-err{color:var(--flare);font-size:12px}
+.wfc-pending{font-size:12px;font-weight:600;color:var(--warn)}
 .wfc-schemas{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px}
-.wfc-schemas pre{font-size:11px;margin:4px 0 0;padding:8px;border:1px solid var(--line,#333);border-radius:6px;overflow:auto;max-height:180px}
-.wfc-waiting{border:1px solid var(--warn,#f59e0b);border-radius:10px;padding:10px 12px;margin:10px 0;display:flex;flex-direction:column;gap:6px;background:rgba(245,158,11,.06)}
+.wfc-schemas pre{font-size:11px;margin:4px 0 0;padding:8px;border:1px solid var(--line-2);border-radius:6px;overflow:auto;max-height:180px}
+.wfc-waiting{border:0;border-top:1px solid var(--line-2);border-left:2px solid var(--hand);border-radius:0;padding:10px 0 10px 14px;margin:10px 0;display:flex;flex-direction:column;gap:6px;background:transparent}
 .wfc-wait-row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;font-size:13px}
 .wfc-wf{font-weight:600}
 .wfc-prompt{flex:1 1 240px;min-width:0}
-.wfc-approve{border-color:var(--ok,#22c55e)}
-.wfc-decline{border-color:var(--err,#ef4444)}
-.wfc-global-pause{display:inline-flex;white-space:nowrap;flex-shrink:0;line-height:1.2;gap:6px;align-items:center;font-size:12px;font-weight:600;padding:4px 10px;border-radius:999px;border:1px solid var(--warn,#f59e0b);color:var(--warn,#f59e0b)}
+.wfc-approve{border-color:var(--ok)}
+.wfc-decline{border-color:var(--line-2);color:var(--ash)}
+.wfc-global-pause{display:inline-flex;white-space:nowrap;flex-shrink:0;line-height:1.2;gap:6px;align-items:center;font-size:12.5px;font-weight:600;padding:4px 0;border-radius:0;border:0;color:var(--warn)}
 .wfc-pause-wrap{display:inline-flex;gap:6px;align-items:center}
 .wfc-actions{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px}
 `}</style>

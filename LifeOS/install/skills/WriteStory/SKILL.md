@@ -6,7 +6,7 @@ evals:
     falsifier: "the writer finds a proposed layer contradicts their material, flattens a character, or fails to advance the requested story work"
 metadata:
   short-description: "Develop fiction from the writer's own material: plot, character, theme, story bible, and prose from short stories to series. Excludes factual summaries."
-version: 1.3.3
+version: 1.0.3.8
 description: Scaffolds a story the writer already wants to tell, deriving structure, wound, theme, and prose from their own notes across seven narrative layers, short story to series. USE WHEN write story, fiction, novel, chapter, story bible, character arc, plot outline, creative writing, worldbuilding, draft story, help me write my story, develop my novel, layer my story, build out my book, I have notes for a story. NOT FOR narrative summaries of real content, or voice audits and AI-pattern cleanup (Writing).
 ---
 

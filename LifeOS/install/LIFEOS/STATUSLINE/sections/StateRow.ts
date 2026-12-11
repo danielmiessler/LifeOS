@@ -1,18 +1,18 @@
 import { join } from "node:path";
 import { GLYPHS, icon, type GlyphName } from "../Glyphs";
-import { BAND, C, RESET, band, rgb } from "../Ansi";
+import { BAND, C, RESET, T, band, rgb } from "../Ansi";
 import { readJson, readLastLine } from "../Cache";
 import { number, object, string, type State } from "../State";
 import { cellWidth, fit } from "../Width";
+import { DIMENSIONS } from "../../TOOLS/State";
 
 interface Dimension { label: string; value: string; tier: "unset" | "fresh" | "aging" | "stale"; age: string }
-const KEYS = ["H", "M", "E", "S", "R", "F", "C", "CF", "W", "K"] as const;
 const AMBER = rgb(251, 191, 36);
 // The rated dimensions drawn on the row, in order: the glyph each is drawn as, and the word the "Log …" nudge uses.
 // Each glyph takes its value's colour, never the table's, so the symbol and the number read as one band
 // (a red smiley beside a 4 would contradict the rating).
 // One colour per rating, 1 to 5: red, orange, yellow, light green, green. A 3 is fine (yellow, never an alarm) and 4 and 5 are the
-// preferred range, so both are green (principal directive, 2026-10-24). Readiness maps onto the same five by Oura's bands.
+// preferred range, so both are green. Readiness maps onto the same five by Oura's bands.
 export const RATING = [rgb(220, 38, 38), rgb(251, 146, 60), rgb(250, 204, 21), rgb(134, 239, 172), rgb(34, 197, 94)] as const;
 export const ratingColor = (value: string): string => value === "-" ? C.slate600 : RATING[Math.min(5, Math.max(1, Number(value) || 1)) - 1];
 export const readinessColor = (score: number): string => RATING[score >= 85 ? 4 : score >= 70 ? 3 : score >= 60 ? 2 : score >= 50 ? 1 : 0];
@@ -20,30 +20,37 @@ const SHOWN: Record<string, { glyph: GlyphName; word: string }> = {
   MOOD: { glyph: "mood", word: "mood" }, ENRG: { glyph: "energy", word: "energy" }, CREAT: { glyph: "creativity", word: "creativity" },
 };
 
-export function dimensions(current: unknown, now: number): Dimension[] {
+// The rows follow the State.ts roster: which letters exist, which are freshness counters, their default target, and
+// which one the "… due" nudge names. A letter changed there shows here without an edit (public issue #2627, @hjbrandt).
+function rowsByKey(current: unknown, now: number): Array<[string, Dimension]> {
   if (current === null || typeof current !== "object" || Array.isArray(current)) return [];
   const data = object(current), dims = object(data.dims), windows = object(data.windows), labels = object(data.labels);
-  const rows: Dimension[] = [];
-  for (const key of KEYS) {
+  const rows: Array<[string, Dimension]> = [];
+  for (const [key, spec] of Object.entries(DIMENSIONS)) {
     const dim = object(dims[key]), win = object(windows[key]);
     const label = string(labels[key], key);
-    if (dims[key] == null || (dim.value == null && key !== "W" && key !== "K")) {
-      rows.push({ label, value: "-", tier: "unset", age: "" });
+    const freshness = spec.kind === "freshness";
+    if (dims[key] == null || (dim.value == null && !freshness)) {
+      rows.push([key, { label, value: "-", tier: "unset", age: "" }]);
       continue;
     }
     const at = Date.parse(string(dim.ts).replace(/\.\d+/, "")) / 1000;
     if (!Number.isFinite(at)) break; // jq emits earlier rows, then fails at the malformed timestamp.
     const hours = (now - at) / 3600;
-    if (key === "W" || key === "K") {
-      const days = Math.floor(hours / 24), target = number(win.target, key === "K" ? 1 : 2);
-      rows.push({ label, value: `${days}d`, tier: days <= target ? "fresh" : days <= 2 * target ? "aging" : "stale", age: "" });
+    if (freshness) {
+      const days = Math.floor(hours / 24), target = number(win.target, spec.targetDays ?? 2);
+      rows.push([key, { label, value: `${days}d`, tier: days <= target ? "fresh" : days <= 2 * target ? "aging" : "stale", age: "" }]);
     } else {
       const tier = hours <= number(win.fresh, 24) ? "fresh" : hours <= number(win.stale, 72) ? "aging" : "stale";
       const age = tier === "fresh" ? "" : hours < 48 ? `${Math.round(hours)}h` : `${Math.floor(hours / 24)}d`;
-      rows.push({ label, value: String(dim.value), tier, age });
+      rows.push([key, { label, value: String(dim.value), tier, age }]);
     }
   }
   return rows;
+}
+
+export function dimensions(current: unknown, now: number): Dimension[] {
+  return rowsByKey(current, now).map(([, d]) => d);
 }
 
 // The current Oura readiness: the newest score in the hourly HealthSync day files, which Oura's own day tag names.
@@ -61,16 +68,14 @@ export function readiness(root: string, now: number): { value: number; age: stri
 }
 
 export function renderStateRow(state: State): string {
-  if (state.geometry.phone) return "";
   const current = readJson(join(state.root, "USER", "STATE", "current.json"));
   if (current === null) return "\n";
-  const dims = dimensions(current, state.now);
-  if (!dims.length) return "\n";
-  const values: string[] = [], bare: string[] = [], log: string[] = [];
-  let workout = false, walk = false;
-  for (const d of dims) {
-    if (d.label === "WKOUT") { workout = d.tier !== "fresh"; continue; }
-    if (d.label === "WALK") { walk = d.tier !== "fresh"; continue; }
+  const rows = rowsByKey(current, state.now);
+  if (!rows.length) return "\n";
+  const values: string[] = [], bare: string[] = [], log: string[] = [], due: string[] = [];
+  for (const [key, d] of rows) {
+    const spec = DIMENSIONS[key]!;
+    if (spec.kind === "freshness") { if (spec.nudge && d.tier !== "fresh") due.push(spec.name); continue; }
     const shown = SHOWN[d.label];
     if (!shown) continue;
     const color = ratingColor(d.value);
@@ -85,7 +90,7 @@ export function renderStateRow(state: State): string {
     values.push(`${bare[bare.length - 1]}${ready.age ? ` ${C.slate500}${ready.age}${RESET}` : ""}`);
   }
   let action = "", color: string = C.region, warning = "";
-  // The log is append-only and grows without bound (50 MB here): read only its last line, as the bash tail -1 did.
+  // The append-only log can grow large. Read only its last line.
   const healthLine = readLastLine(join(state.root, "MEMORY", "OBSERVABILITY", "memory-health.jsonl"));
   let health: Record<string, unknown> = {};
   try { health = object(JSON.parse(healthLine || "{}")); } catch { /* No usable final observation. */ }
@@ -103,14 +108,13 @@ export function renderStateRow(state: State): string {
   if (!action && overdue > 0) { action = `${overdue} issues overdue`; color = AMBER; }
   if (!action && object(readJson(join(state.root, "USER", "CACHE", "interview-due.json"))).due === true) { action = "Interview due"; color = AMBER; }
   if (!action && log.length) action = `Log ${log.join(", ")}`;
-  if (!action && workout) action = "Workout due";
-  if (!action && walk) action = "Walk due";
+  if (!action && due.length) action = `${due[0]!.charAt(0).toUpperCase()}${due[0]!.slice(1)} due`;
   if (!action && warning) { action = warning; color = AMBER; }
   if (!action && bleReason) { action = `BLE pass due: ${bleReason}`; color = AMBER; }
   // Fullest form first: a narrower pane drops the ages, then shortens the action, then drops it.
   const width = state.geometry.content;
   const row = (dims: string[], gap: string, text: string): string =>
-    dims.join(gap) + (text ? `${gap}${C.slate600}│${RESET} ${rgb(219, 234, 254)}→${RESET} ${color}${text}${RESET}` : "");
+    dims.join(gap) + (text ? `${gap}${C.slate600}│${RESET} ${T.text}→${RESET} ${color}${text}${RESET}` : "");
   const room = width - cellWidth(row(bare, " ", "")) - 5;
   const short = room >= 8 && cellWidth(action) > room ? `${Array.from(action).slice(0, room - 1).join("").trimEnd()}…` : action;
   const tag = `${icon("state")}${C.slate400}${state.geometry.density === 3 ? "CURRENT STATE:" : "STATE"}${RESET} `;

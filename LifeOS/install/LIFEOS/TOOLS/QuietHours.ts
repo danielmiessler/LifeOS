@@ -1,10 +1,9 @@
 /**
  * QuietHours — the one quiet-hours window for every system that texts the principal.
  *
- * The window lives in USER/CONFIG/heartbeat.json `quietHours` ({ start: "HH:mm", end: "HH:mm" },
- * in the principal's timezone, which follows his iPhone on a trip; LIFEOS/LOCATION). AgentJob and Vigil both read it here, so a night
- * text is held by the same rule whichever system sends it (night texts once landed
- * because only AgentJob checked).
+ * The window lives in USER/CONFIG/heartbeat.json `quietHours` ({ start: "HH:mm", end: "HH:mm" }).
+ * The timezone follows the configured location. AgentJob and Vigil share this check
+ * so both hold notifications during the same window.
  */
 import { readFileSync } from "node:fs";
 import { principalTimezone } from "./lib/Timezone";

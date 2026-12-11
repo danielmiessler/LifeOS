@@ -13,31 +13,34 @@
  * FINDINGS are what deserves a look: a scheduled launchd job still inside one run after three of its intervals
  * (launchd starts no new run meanwhile, so the job has stopped doing its work), an idle tree that is not a daemon
  * (an hour or more, under 0.01% of its wall time in CPU), an unowned tree, a dead session's tree, plus Vigil's own
- * verdicts (session stragglers, blind readers, overdue workflow runs). 2026-10-10, first live run: a short-interval
- * preview stage job had been stuck inside one run far past its interval, its `bunx cf` install hung. A KeepAlive daemon or an
- * app waiting for events is idle by design, so idle never counts against one.
+ * verdicts (session stragglers, blind readers, abandoned workflow runs). A KeepAlive daemon or an
+ * app waiting for events is idle by design. A launchd job whose schedule
+ * could not be verified is reported separately.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { isWorkShape, readProcs, type Proc } from "./SessionTree";
 
 export const LONG_S = 30 * 60;
 export const IDLE_MIN_S = 3600;
 /** CPU seconds per wall second under which a tree that old is idle: 0.01%. A hung install sits far below it. */
 export const IDLE_RATIO = 1e-4;
+/** A Model Context Protocol server process, by its command line. */
+export const MCP_SERVER = /mcp/i;
 
-/** A launchd job: scheduled (StartInterval or calendar) with its interval in seconds, or a daemon/app (null). */
-export interface Service { label: string; intervalS: number | null }
-export type Owner = { kind: "service"; label: string; intervalS: number | null; main: boolean } | { kind: "session"; session: string | null } | { kind: "dead-session"; session: string } | { kind: "terminal"; tty: string } | { kind: "none" };
-export type FindingKind = "overrun" | "idle" | "unowned" | "dead-session" | "straggler" | "blind-reader" | "workflow-overdue";
+/** A launchd job: scheduled with its interval in seconds, a daemon/app (null), or an unverified schedule. */
+export interface Service { label: string; intervalS: number | null; scheduleUnknown?: true }
+export type Owner = ({ kind: "service"; main: boolean } & Service) | { kind: "session"; session: string | null } | { kind: "dead-session"; session: string } | { kind: "terminal"; tty: string } | { kind: "none" };
+export type FindingKind = "overrun" | "idle" | "unknown-schedule" | "unowned" | "dead-session" | "straggler" | "blind-reader" | "workflow-abandoned";
 export interface Tree { pid: number; pids: number[]; command: string; ageS: number; cpuS: number; owner: Owner; idle: boolean }
 export interface Finding { kind: FindingKind; title: string; detail: string; ageS: number | null; pid: number | null; owner: string; look: string }
 export interface Verdicts { stragglers: { kind: string; label: string; ageS: number; session: string; pid: number | null }[]; blindReaders: { name: string; since: string; error: string | null }[]; overdueRuns: { run_id: string; workflow: string; started_at: string }[] }
 export interface Scan { generated_at: string; procs: number; trees: Tree[]; findings: Finding[]; verdicts_at: string | null; scan_ms: number }
 
 const exe = (command: string) => (command.split(/\s+/)[0] ?? "").split("/").pop() || "?";
+const appBundle = /^(\/[^\n]+?\.app)\/Contents\//;
 /** The command as a person reads it: executable plus the first argument that names something, clipped. */
 export const label = (command: string): string => {
   const words = command.split(/\s+/), first = exe(command), arg = words.slice(1).find((w) => w && !w.startsWith("-"));
@@ -56,17 +59,29 @@ export function scan(input: { procs: Proc[]; cpu: Map<number, number>; services:
   const claudeLive = (pid: number | undefined) => pid !== undefined && byPid.has(pid);
   const long = (p: Proc) => p.ageS >= LONG_S && isWorkShape(p.command);
 
+  // A session tag without CLAUDE_PID (a stdio MCP server inherits CLAUDE_CODE_SESSION_ID but not CLAUDE_PID) cannot say
+  // whether its session lives, so it decides nothing: the walk goes on to the session's claude, and the tree reads as a
+  // dead session only when no live claude, service or pid-carrying tag is found above it (public issue #2441).
   const ownerOf = (p: Proc): Owner => {
+    let pendingTag: string | null = null;
     for (let q: Proc | undefined = p, hops = 0; q && hops < 64; q = byPid.get(q.ppid), hops++) {
       const svc = input.services.get(q.pid);
-      if (svc) return { kind: "service", label: svc.label, intervalS: svc.intervalS, main: q === p };
-      if (exe(q.command) === "claude" && q !== p) return { kind: "session", session: p.session ?? null };
-      if (q.session) return claudeLive(q.claudePid) ? { kind: "session", session: q.session } : { kind: "dead-session", session: q.session };
-      if (q.tty && q.tty !== "??") return { kind: "terminal", tty: q.tty };
+      if (svc && !svc.scheduleUnknown) return { kind: "service", ...svc, main: q === p };
+      const app = q.command.match(appBundle)?.[1];
+      if (app) return { kind: "service", label: basename(app), intervalS: null, main: q === p };
+      if (svc) return { kind: "service", ...svc, main: q === p };
+      if (exe(q.command) === "claude" && q !== p) return { kind: "session", session: p.session ?? pendingTag };
+      if (q.session && q.claudePid === undefined) pendingTag ??= q.session;
+      else if (q.session) return claudeLive(q.claudePid) ? { kind: "session", session: q.session } : { kind: "dead-session", session: q.session };
+      else if (pendingTag === null && q.tty && q.tty !== "??") return { kind: "terminal", tty: q.tty };
       if (q.ppid <= 1) break;
     }
-    return { kind: "none" };
+    return pendingTag !== null ? { kind: "dead-session", session: pendingTag } : { kind: "none" };
   };
+  /** Verified daemons and live session MCP servers wait for calls. */
+  const waitsByDesign = (p: Proc, owner: Owner) =>
+    (owner.kind === "service" && owner.intervalS === null && !owner.scheduleUnknown) ||
+    (MCP_SERVER.test(p.command) && (owner.kind === "session" || owner.kind === "terminal"));
 
   const trees: Tree[] = [];
   for (const p of input.procs) {
@@ -75,7 +90,10 @@ export function scan(input: { procs: Proc[]; cpu: Map<number, number>; services:
     if (parent && long(parent)) continue; // counted inside its parent's tree
     const desc = descendants(p.pid), pids = [p.pid, ...desc.map((d) => d.pid)];
     const cpuS = pids.reduce((sum, pid) => sum + (input.cpu.get(pid) ?? 0), 0);
-    trees.push({ pid: p.pid, pids, command: label(p.command), ageS: p.ageS, cpuS: Math.round(cpuS * 100) / 100, owner: ownerOf(p), idle: p.ageS >= IDLE_MIN_S && cpuS / p.ageS < IDLE_RATIO });
+    const owner = ownerOf(p);
+    const scheduleUnknown = owner.kind === "service" && owner.scheduleUnknown;
+    const idle = p.ageS >= IDLE_MIN_S && cpuS / p.ageS < IDLE_RATIO && !scheduleUnknown && !waitsByDesign(p, owner);
+    trees.push({ pid: p.pid, pids, command: label(p.command), ageS: p.ageS, cpuS: Math.round(cpuS * 100) / 100, owner, idle });
   }
   trees.sort((a, b) => b.ageS - a.ageS);
 
@@ -85,13 +103,32 @@ export function scan(input: { procs: Proc[]; cpu: Map<number, number>; services:
     const owner = ownerText(t.owner);
     const svc = t.owner.kind === "service" ? t.owner : null;
     if (svc?.intervalS && svc.main && t.ageS >= Math.max(3 * svc.intervalS, LONG_S)) findings.push({ kind: "overrun", title: `Scheduled job overran: ${svc.label} is ${age(t.ageS)} into a run it starts every ${age(svc.intervalS)}`, detail: `${svc.label} runs every ${age(svc.intervalS)}, but this run started ${age(t.ageS)} ago and has used ${t.cpuS}s of CPU. launchd starts no new run while it lasts, so the job has done nothing since.`, ageS: t.ageS, pid: t.pid, owner, look: look(t) });
-    else if (t.idle && !(svc && !svc.intervalS)) findings.push({ kind: "idle", title: `Idle ${age(t.ageS)}: ${t.command}`, detail: `${t.pids.length} process${t.pids.length === 1 ? "" : "es"} owned by ${owner} have used ${t.cpuS}s of CPU in ${age(t.ageS)}, so it is probably stuck waiting on something that will not come.`, ageS: t.ageS, pid: t.pid, owner, look: look(t) });
+    else if (svc?.scheduleUnknown) findings.push({ kind: "unknown-schedule", title: `Unknown schedule: ${svc.label}`, detail: `The launchd schedule for ${svc.label} could not be verified.`, ageS: t.ageS, pid: t.pid, owner, look: look(t) });
+    else if (t.idle) findings.push({ kind: "idle", title: `Idle ${age(t.ageS)}: ${t.command}`, detail: `${t.pids.length} process${t.pids.length === 1 ? "" : "es"} owned by ${owner} have used ${t.cpuS}s of CPU in ${age(t.ageS)}, so it is probably stuck waiting on something that will not come.`, ageS: t.ageS, pid: t.pid, owner, look: look(t) });
     else if (t.owner.kind === "none") findings.push({ kind: "unowned", title: `Unowned ${age(t.ageS)}: ${t.command}`, detail: `No service, session or terminal owns this ${t.pids.length}-process tree, so nothing will ever stop it.`, ageS: t.ageS, pid: t.pid, owner, look: look(t) });
     else if (t.owner.kind === "dead-session") findings.push({ kind: "dead-session", title: `Left by a dead session: ${t.command}`, detail: `Session ${t.owner.session.slice(0, 8)} is gone and this has kept running for ${age(t.ageS)}.`, ageS: t.ageS, pid: t.pid, owner, look: look(t) });
   }
-  for (const s of input.verdicts.stragglers) findings.push({ kind: "straggler", title: `${s.kind}: ${s.label}`, detail: `SessionTree flags this in session ${s.session.slice(0, 8) || "unknown"}.`, ageS: s.ageS, pid: s.pid, owner: s.session ? `session ${s.session.slice(0, 8)}` : "unknown", look: `bun LIFEOS/TOOLS/SessionTree.ts show --session ${s.session || "<id>"}` });
+  const TURN_TITLE: Record<string, string> = { "silent-turn": "Looks hung", "silent-command": "Silent on a command", "long-turn": "Long turn" };
+  for (const s of input.verdicts.stragglers) findings.push({ kind: "straggler", title: TURN_TITLE[s.kind] ? `${TURN_TITLE[s.kind]}: session ${s.session.slice(0, 8)}, ${s.label}` : `${s.kind}: ${s.label}`, detail: `SessionTree flags this in session ${s.session.slice(0, 8) || "unknown"}.`, ageS: s.ageS, pid: s.pid, owner: s.session ? `session ${s.session.slice(0, 8)}` : "unknown", look: `bun LIFEOS/TOOLS/SessionTree.ts show --session ${s.session || "<id>"}` });
   for (const b of input.verdicts.blindReaders) findings.push({ kind: "blind-reader", title: `Vigil is blind to ${b.name}`, detail: `Every read has failed since ${b.since}. Last error: ${b.error ?? "unknown"}.`, ageS: Math.max(0, Math.round((now.getTime() - Date.parse(b.since)) / 1000)), pid: null, owner: "vigil", look: "Pulse /vigil recent pings" });
-  for (const r of input.verdicts.overdueRuns) findings.push({ kind: "workflow-overdue", title: `Workflow run past its deadline: ${r.workflow}`, detail: `Run ${r.run_id} has no result in the run ledger.`, ageS: Math.max(0, Math.round((now.getTime() - Date.parse(r.started_at)) / 1000)), pid: null, owner: `workflow ${r.workflow}`, look: `bun LIFEOS/WORKFLOWS/workflow.ts runs --active` });
+  // ISC-54: a run with no finish past its timeout is abandoned. Group abandoned runs into one finding.
+  const abandoned = new Map<string, { workflow: string; runs: string[]; oldest: number }>();
+  for (const r of input.verdicts.overdueRuns) {
+    const g = abandoned.get(r.workflow) ?? { workflow: r.workflow, runs: [], oldest: Infinity };
+    g.runs.push(r.run_id);
+    g.oldest = Math.min(g.oldest, Date.parse(r.started_at));
+    abandoned.set(r.workflow, g);
+  }
+  if (abandoned.size) {
+    const groups = [...abandoned.values()].sort((a, b) => b.runs.length - a.runs.length), runs = groups.reduce((n, g) => n + g.runs.length, 0);
+    const top = groups.slice(0, 5).map((g) => `${g.workflow} ×${g.runs.length}`).join(", ");
+    findings.push({
+      kind: "workflow-abandoned",
+      title: runs === 1 ? `Workflow run past its deadline: ${groups[0]!.workflow}` : `${runs} workflow runs past their deadline across ${groups.length} workflow${groups.length === 1 ? "" : "s"}`,
+      detail: `${runs === 1 ? "It" : "They"} started and wrote no finish row before the definition's timeout. The dispatcher closes a run whose runner died on its next pass, so one still here has a runner that is alive and hung. Stop it: bun LIFEOS/WORKFLOWS/workflow.ts stop <run-id>. Most: ${top}.`,
+      ageS: Math.max(0, Math.round((now.getTime() - Math.min(...groups.map((g) => g.oldest))) / 1000)), pid: null, owner: groups.length === 1 ? `workflow ${groups[0]!.workflow}` : "workflows", look: `bun LIFEOS/WORKFLOWS/workflow.ts runs --active`,
+    });
+  }
   findings.sort((a, b) => (b.ageS ?? 0) - (a.ageS ?? 0));
   return { generated_at: now.toISOString(), procs: input.procs.length, trees, findings, verdicts_at: input.verdictsAt ?? null, scan_ms: Math.round(performance.now() - started) };
 }
@@ -111,20 +148,35 @@ function readCpu(): Map<number, number> {
   return out;
 }
 
+export function serviceInterval(info: string, hasCalendarKey = false): number | null {
+  const interval = info.match(/^\s*run interval = ([1-9]\d*) seconds\s*$/m);
+  if (interval) return Number(interval[1]);
+  const calendar = /^\s*(?:StartCalendarInterval\s*=|calendar interval\s*=|com\.apple\.launchd\.calendarinterval(?:\s*=>|\s*$))/im;
+  return hasCalendarKey || calendar.test(info) ? 86400 : null;
+}
+
 /** Running launchd jobs by main pid. Only jobs whose main process is old enough to matter are asked for their schedule. */
-function readServices(oldPids: Set<number>): Map<number, Service> {
+export function readServices(oldPids: Set<number>): Map<number, Service> {
   const r = spawnSync("launchctl", ["list"], { encoding: "utf8" });
   const out = new Map<number, Service>(), uid = process.getuid?.() ?? 501;
   for (const line of (r.stdout ?? "").split("\n").slice(1)) {
     const [pid, , lbl] = line.split("\t");
     if (!pid || !/^\d+$/.test(pid) || !lbl) continue;
-    let intervalS: number | null = null;
+    const service: Service = { label: lbl, intervalS: null, scheduleUnknown: true };
     if (oldPids.has(Number(pid))) {
-      const info = spawnSync("launchctl", ["print", `gui/${uid}/${lbl}`], { encoding: "utf8", timeout: 5_000 }).stdout ?? "";
-      const m = info.match(/run interval = (\d+) seconds/);
-      intervalS = m ? Number(m[1]) : /calendarinterval|StartCalendarInterval/i.test(info) ? 86400 : null;
+      const result = spawnSync("launchctl", ["print", `gui/${uid}/${lbl}`], { encoding: "utf8", timeout: 5_000 });
+      if (result.status === 0) {
+        const info = result.stdout ?? "";
+        const plist = info.match(/^\s*path = (.+\.plist)\s*$/m)?.[1];
+        service.intervalS = serviceInterval(info);
+        if (service.intervalS === null && plist && isAbsolute(plist) && existsSync(plist)) {
+          const key = spawnSync("plutil", ["-extract", "StartCalendarInterval", "xml1", "-o", "-", plist], { encoding: "utf8", timeout: 5_000 });
+          service.intervalS = serviceInterval(info, key.status === 0);
+        }
+        delete service.scheduleUnknown;
+      }
     }
-    out.set(Number(pid), { label: lbl, intervalS });
+    out.set(Number(pid), service);
   }
   return out;
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.6
+ * @version 1.0.0.9
  * ProposalScope — the one deterministic answer to "who needs this rule loaded?"
  *
  * The memory reviewer classifies a proposal by KIND (what it is about: an
@@ -8,12 +8,8 @@
  * curated file a proposal belongs to. It says nothing about SCOPE — whether the
  * rule is global doctrine or scoped to one skill, one project, or one hook.
  *
- * Without a scope axis every rule-shaped signal lands in OPERATIONAL_PREFERENCES.md,
- * which is @-imported on EVERY turn. An audit (2026-07-31) found most entries in
- * that file's proposals tail were skill- or project-scoped (FTC disclosure →
- * the social-post skill, Discussions triage → the system skill, portal onboarding → a project),
- * some were already absorbed into the body, and few were genuinely global. The
- * always-on context was paying every turn to carry rules almost none of it needed.
+ * PREFERENCES.md is loaded on every turn. Classifying proposals by scope keeps skill and project rules
+ * with the work they govern and reserves the always-on file for global preferences.
  *
  * Scope is decided by NAME MATCH against what actually exists on disk — a real
  * skill directory, a real hook file, a real project row. That makes it precise
@@ -54,7 +50,11 @@ export function listHooks(): string[] {
     return readdirSync(join(CLAUDE_DIR, "hooks"))
       .filter((f) => f.endsWith(".hook.ts"))
       .map((f) => f.replace(/\.hook\.ts$/, ""));
-  } catch { return []; }
+  } catch (e) {
+    // an empty list from an error misroutes scoped rules to the global file (public issue #2708, @drpaulobernardy)
+    console.error(`ProposalScope: cannot read hooks/ (${e instanceof Error ? e.message : String(e)}); scoped rules may route global`);
+    return [];
+  }
 }
 
 /** Skill dir names present under skills/ (e.g. "Art", "Research"). */
@@ -63,7 +63,11 @@ export function listSkills(): string[] {
     return readdirSync(join(CLAUDE_DIR, "skills"), { withFileTypes: true })
       .filter((d) => d.isDirectory())
       .map((d) => d.name);
-  } catch { return []; }
+  } catch (e) {
+    // public issue #2708, @drpaulobernardy
+    console.error(`ProposalScope: cannot read skills/ (${e instanceof Error ? e.message : String(e)}); scoped rules may route global`);
+    return [];
+  }
 }
 
 /**
@@ -154,10 +158,7 @@ function onlyExemplified(text: string, name: string): boolean {
  */
 function isObligationSubject(text: string, name: string): boolean {
   const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  // Project and skill names are PROPER NOUNS — matched case-sensitively, always.
-  // Case-insensitive matching read "any status that appears in more than one UI
-  // surface must…" as a project owning the rule, which is how a
-  // universal doctrine line nearly got filed under one app.
+  // Match proper names case-sensitively to avoid assigning a general rule to a project that shares an ordinary word.
   const nameRe = new RegExp(`\\b${esc}(?:'s)?\\b`, "g");
   const OBLIGATION = /^[^.;]{0,60}?\s(?:must|should|needs? to|is required to|are required to|is never|are never|is always|are always|never|always)\b/i;
   let m: RegExpExecArray | null;

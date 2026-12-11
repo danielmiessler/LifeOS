@@ -1,5 +1,5 @@
 /**
- * @version 1.0.0
+ * @version 1.0.0.2
  * hook-stdin.ts — the one stdin reader for hook shims.
  *
  * Twenty-four hooks each carried their own copy of a 10-line stdin reader.
@@ -10,8 +10,9 @@
 const STDIN_CAP_BYTES = 10_000_000;
 
 export async function readStdinJson(timeoutMs = 2000): Promise<Record<string, unknown> | null> {
-  const raw = await readStdinText(timeoutMs);
-  const trimmed = raw.trim();
+  const { text, status } = await readStdin(timeoutMs, STDIN_CAP_BYTES);
+  if (status !== "complete") return null;
+  const trimmed = text.trim();
   if (!trimmed) return null;
   try {
     const parsed: unknown = JSON.parse(trimmed);
@@ -23,20 +24,44 @@ export async function readStdinJson(timeoutMs = 2000): Promise<Record<string, un
   }
 }
 
-export function readStdinText(timeoutMs = 2000): Promise<string> {
+/** A caller with an explicit cap can also detect failure by the oversized result (public issue #2867). */
+export async function readStdinText(timeoutMs = 2000, capBytes?: number): Promise<string> {
+  const limit = capBytes === undefined || !Number.isFinite(capBytes)
+    ? STDIN_CAP_BYTES
+    : Math.min(Math.max(0, Math.floor(capBytes)), STDIN_CAP_BYTES);
+  const { text, status } = await readStdin(timeoutMs, limit);
+  if (status === "complete") return text;
+  return status === "overflow" && capBytes !== undefined && text.length > capBytes ? text : "";
+}
+
+type ReadStatus = "complete" | "overflow" | "incomplete";
+
+function readStdin(timeoutMs: number, limit: number): Promise<{ text: string; status: ReadStatus }> {
   return new Promise((resolve) => {
-    let data = "";
-    const timer = setTimeout(() => resolve(data), timeoutMs);
-    process.stdin.on("data", (c: Buffer) => {
-      data += c.toString();
-      if (data.length > STDIN_CAP_BYTES) {
-        clearTimeout(timer);
-        try { process.stdin.pause(); } catch { /* closed */ }
-        resolve(data);
-      }
-    });
-    process.stdin.on("end", () => { clearTimeout(timer); resolve(data); });
-    process.stdin.on("error", () => { clearTimeout(timer); resolve(data); });
+    const stdin = process.stdin;
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    const finish = (status: ReadStatus) => {
+      clearTimeout(timer);
+      stdin.off("data", onData);
+      stdin.off("end", onEnd);
+      stdin.off("error", onError);
+      if (status !== "complete") stdin.pause();
+      const text = status === "incomplete" ? "" : Buffer.concat(chunks).toString("utf8");
+      resolve({ text, status });
+    };
+    const onData = (chunk: Buffer) => {
+      // Keep one extra byte to preserve the explicit-cap overflow signal for raw readers.
+      chunks.push(chunk.subarray(0, limit - bytes + 1));
+      bytes += chunk.length;
+      if (bytes > limit) finish("overflow");
+    };
+    const onEnd = () => finish("complete");
+    const onError = () => finish("incomplete");
+    const timer = setTimeout(onError, timeoutMs);
+    stdin.on("data", onData);
+    stdin.once("end", onEnd);
+    stdin.once("error", onError);
   });
 }
 

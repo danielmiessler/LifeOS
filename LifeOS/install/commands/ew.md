@@ -2,7 +2,7 @@
 name: ew
 description: Extract wisdom — content-adaptive sections, contrarian takes and quotes from a URL, YouTube link, file, pasted text, or "this". An optional depth word (instant, fast, basic, full, comprehensive) sets the level; full by default. Shortcut for the ExtractWisdom skill's Extract intent.
 argument-hint: "[instant|fast|basic|full|comprehensive] <url | youtube | file | text | \"this\">"
-version: 1.0.0
+version: 1.0.0.0
 ---
 
 # ew — Extract wisdom (quick)

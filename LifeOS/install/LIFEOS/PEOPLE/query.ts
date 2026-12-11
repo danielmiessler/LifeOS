@@ -16,6 +16,7 @@
 import { existsSync, statSync } from "node:fs";
 import { customerVerdict, type CustomerVerdict } from "./customer";
 import { INTERACTION_KINDS, rollup as ledgerRollup } from "./ledger";
+import { phoneKey } from "./merge";
 import { contactsPath, interactionsPath, readContacts, readInteractions, readRuns } from "./store";
 import {
   effectiveClass,
@@ -64,8 +65,9 @@ export function loadRecords(): PersonRecord[] {
  */
 export function rollupOf(r: PersonRecord): InteractionRollup {
   const fromLedger = ledger().rollups.get(r.id);
-  if (fromLedger) return fromLedger;
   const raw = r.interactions as (InteractionRollup & LegacyInteractions) | undefined;
+  // A merged person's cached rollup sums every linked id; the ledger's per-id rollup sees one. Keep the larger count (public issue #2555).
+  if (fromLedger && !(raw && typeof raw.total === "number" && raw.total + (raw.automated ?? 0) > fromLedger.total + fromLedger.automated)) return fromLedger;
   if (!raw) return { total: 0, automated: 0, byKind: {} };
   if (typeof raw.total === "number") return { ...raw, automated: raw.automated ?? 0, byKind: raw.byKind ?? {} };
   const total = (raw.sentTo ?? 0) + (raw.receivedFrom ?? 0);
@@ -157,6 +159,15 @@ export function answerFor(r: PersonRecord): WhoAnswer {
 export function findPeople(needle: string, records = loadRecords()): PersonRecord[] {
   const q = needle.trim().toLowerCase();
   if (!q) return [];
+  // A phone number matches by digits, whatever its formatting: a texter's
+  // `+15555550123` is the card's `(555) 555-0123` (ISC-60).
+  if (/^[\d\s+().-]+$/.test(q)) {
+    const key = phoneKey(q);
+    if (key) {
+      const byPhone = records.filter((r) => r.phones.some((p) => phoneKey(p) === key));
+      if (byPhone.length) return byPhone;
+    }
+  }
   const byEmail = records.filter((r) => r.emails.includes(q));
   if (byEmail.length) return byEmail;
   const byName = records.filter((r) => (r.name ?? "").toLowerCase() === q);
@@ -207,7 +218,7 @@ export type Stats = {
 
 /** Per-source freshness from runs.jsonl. Never-run and older than 48h both read STALE. */
 export function sourceFreshness(now = Date.now(), runs = readRuns()): SourceFreshness[] {
-  const names: SourceName[] = ["apple", "gmail", "calendar", "stripe", "beehiiv", "merge"];
+  const names: SourceName[] = ["apple", "gmail", "calendar", "messages", "stripe", "beehiiv", "merge"];
   return names.map((source) => {
     let lastOk: string | undefined;
     let lastStatus: SourceStatus | undefined;

@@ -2,13 +2,11 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ApiError, apiFetch, apiQuery, useApi } from "@/lib/api";
+import { ApiError, apiFetch, apiQuery, observerHidden, useApi } from "@/lib/api";
 import {
   Workflow,
-  ArrowRight,
   BookOpen,
   Braces,
-  Eye,
   FileText,
   GitCommitHorizontal,
   History,
@@ -24,15 +22,25 @@ import {
   PageHeader,
   Panel,
   PanelHeader,
-  StatTile,
   TabBar,
+  TickRule,
+  IndexRow,
   Pill,
   EmptyState,
-  dimStyle,
   type Dim,
   type TabSpec,
 } from "@/components/ui/chrome";
-import Md from "@/components/Md";
+import { Button } from "@/components/ui/button";
+import SampleMark from "@/components/SampleMark";
+import { partSample, sampleOf } from "@/lib/samples";import Md from "@/components/Md";
+import { ReadingSurface } from "@/components/ReadingSurface";
+import { VersionRing } from "./VersionRing";
+import { HaloDial, MiniTiles, Region, tint } from "@/app/atlas/atlasMarks";
+import ShippedMark from "@/app/skills/ShippedMark";
+import { useTemplateMode } from "@/lib/use-template-mode";
+import { SERIES } from "@/lib/halo-series";
+import { ACCENT, EvalSuiteCards, EvalsGlanceRegion, EvalsStrip, isVerifiedEval, RunsBand, StageStrip, Teeth, type EvalSuiteRow } from "./AlgorithmViews";
+import { STAGE_COLOR, stageBytes, type RunLite } from "./algorithmData";
 
 /**
  * Algorithm tab — the complete thinking chain, visible, summarized, editable.
@@ -41,10 +49,9 @@ import Md from "@/components/Md";
  * Algorithm system comprises — system prompt, context hooks, doctrine, ISA
  * system, run-layer hooks, on-demand rules — browsable and editable in one
  * place. Each file carries an AI-generated card: what it performs, when it
- * fires, how it affects the whole system. Doctrine edits run the REAL
- * versioning workflow (new v-file, changelog, LATEST, git commit); everything
- * else saves in place (TS syntax-gated for hooks) and git-commits in the
- * file's own repo.
+ * fires, how it affects the whole system. Editable files save in place
+ * (TS syntax-gated for hooks) and git-commit in the file's own repo; the
+ * Algorithm is read here and edited on the Constitution card.
  *
  * HOW IT WORKS is the simple explanation: one auto-generated plain-language
  * overview (server regenerates it whenever any chain file changes — the page
@@ -80,10 +87,13 @@ interface AlgoData {
   summary: { generated_at: string; level: string; stale: boolean; markdown: string } | null;
   generating: boolean;
   errors: Record<string, string> | null;
+  /** False when this install has no summary workflow, so no explanation is ever written. */
+  summary_available?: boolean;
 }
 interface FilePayload {
   id: string;
-  content: string;
+  /** Absent when observer mode withholds the file's text (Pulse ISA F73). */
+  content?: string;
   mtime: string;
   editable: boolean;
 }
@@ -104,7 +114,7 @@ const STAGE_META: Record<Stage, { label: string; dim: Dim; desc: string }> = {
 
 // The loop, as it actually runs. File chips jump to that file.
 const FLOW: { name: string; desc: string; dim: Dim; files: string[] }[] = [
-  { name: "Load", desc: "System prompt (constitutional, wins conflicts) + CLAUDE.md @-imports + hook-injected context and memory.", dim: "creative", files: ["system-prompt", "claude-md", "load-context-hook", "load-memory-hook"] },
+  { name: "Load", desc: "Constitution (the system prompt, wins conflicts) + identity files and Preferences via StartupContext.ts + hook-injected context and memory.", dim: "creative", files: ["system-prompt", "operational-preferences", "load-context-hook", "load-memory-hook"] },
   { name: "Judge", desc: "Trivial turn or a run? Discovered from the work, never a rubric. A principal depth directive outranks judgment.", dim: "freedom", files: ["doctrine", "nudge-hook"] },
   { name: "Articulate", desc: "Done gets written down first: an ISA whose criteria each name the probe that would falsify them, plus anti-criteria.", dim: "money", files: ["isa-format", "isa-skill"] },
   { name: "Climb", desc: "Build against the ISA. Skills, agents, research as needed; deterministic nudges fire the moment a question is answerable.", dim: "relationships", files: ["nudge-hook", "isasync-hook"] },
@@ -114,6 +124,22 @@ const FLOW: { name: string; desc: string; dim: Dim; files: string[] }[] = [
 ];
 
 const REFRESH_MS = 60_000;
+
+/** One colour per step of the loop, in the order the steps run. */
+const STEP_COLOR = [SERIES[4], SERIES[7], SERIES[2], SERIES[3], SERIES[5], SERIES[1], SERIES[4]];
+
+/**
+ * Markdown flow fixes for the file viewers, applied from outside the shared renderer: fenced blocks wrap
+ * inside their own block (a language-less fence otherwise renders as one multi-line inline code whose box
+ * spans the lines around it), and inline code becomes an atomic box that wraps inside itself, so a long
+ * path never lays one fragment over the text on the next line.
+ */
+const MD_FLOW =
+  "min-w-0 [&_pre]:whitespace-pre-wrap [&_pre]:[overflow-wrap:anywhere] [&_pre]:max-w-full " +
+  "[&_pre>code]:block [&_pre>code]:p-3 [&_pre>code]:rounded-md [&_pre>code]:leading-relaxed [&_pre>code]:overflow-visible " +
+  "[&_:not(pre)>code]:inline-block [&_:not(pre)>code]:max-w-full [&_:not(pre)>code]:py-0 [&_:not(pre)>code]:align-baseline [&_:not(pre)>code]:[overflow-wrap:anywhere] " +
+  "[&_li]:[overflow-wrap:anywhere] [&_p]:[overflow-wrap:anywhere] " +
+  "[&_table]:w-full [&_table]:table-fixed [&_td]:[overflow-wrap:anywhere] [&_th]:[overflow-wrap:anywhere] [&_td]:align-top";
 
 function ago(ts: string | null | undefined): string {
   if (!ts) return "—";
@@ -146,9 +172,29 @@ export default function AlgorithmPage() {
   const [regenerating, setRegenerating] = useState(false);
   const regenStartedRef = useRef(0);
   const tabQ = useApi<AlgoData>("/api/algorithm-tab", { refetchInterval: regenerating ? 5000 : REFRESH_MS });
-  const evalsQ = useApi<{ suites?: { suite: string; passed: boolean; pass_to_k: number; cases: unknown[] }[] }>("/api/evals", { refetchInterval: REFRESH_MS });
+  // The runs: every Algorithm run with its phase and criteria (the same feed the Work board reads).
+  const runsQ = useApi<{ algorithms?: RunLite[] }>("/api/algorithm", { refetchInterval: REFRESH_MS });
+  const runsSample = sampleOf(runsQ.data);
+  // A sampled run says whether it is live in `active` (the shipped body has no session process to probe), so a sample's
+  // live runs read live here; the reader's own runs keep the server's `alive` as before (Pulse ISA F67).
+  const runs = useMemo(() => {
+    const list = runsQ.data?.algorithms ?? [];
+    return runsSample ? list.map((r) => ({ ...r, alive: r.alive ?? (r as RunLite & { active?: boolean }).active === true })) : list;
+  }, [runsQ.data, runsSample]);
+  const evalsQ = useApi<{ suites?: EvalSuiteRow[] }>("/api/evals", { refetchInterval: REFRESH_MS });
   const data: AlgoData | null = tabQ.data ?? null;
   const evals = evalsQ.data ? evalsQ.data.suites ?? [] : null;
+  const regressedEvals = evals?.filter((s) => isVerifiedEval(s) && !s.passed).length ?? 0;
+  // Sources never set up arrive filled from the shipped sample (Pulse ISA F67, ISC-1325): the eval suites whole, and only
+  // the overview part of the chain answer. Each surface that draws one carries its mark.
+  const evalsSample = sampleOf(evalsQ.data);
+  const summarySample = partSample(tabQ.data, "summary");
+  // While the overview is the shipped sample, it also carries a sample card for each shipped chain file (Pulse ISA F67), so
+  // "What this does" reads as a filled example instead of a bare setup line; a file it has no card for gets one from its
+  // stage. The reader's own cards never come from here.
+  const sampleCards = summarySample ? ((data?.summary as { cards?: Record<string, string> } | null)?.cards ?? null) : null;
+  // On a first install the chain, its doctrine and its versions are the ones LifeOS ships: those cards say so.
+  const template = useTemplateMode();
   // Errors from actions (regenerate) clear on the next good refresh; a failed refresh shows until one succeeds.
   const [actionError, setActionError] = useState<string | null>(null);
   const error = actionError ?? (tabQ.isError ? errMsg(tabQ.error) : null);
@@ -164,11 +210,7 @@ export default function AlgorithmPage() {
   const [draft, setDraft] = useState("");
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-
-  // doctrine-specific state (versioned flow, lives inside the Files surface)
-  const [doctrineVersion, setDoctrineVersion] = useState<string | null>(null); // null = current
-  const [docBump, setDocBump] = useState<"patch" | "feature">("patch");
-  const [docNote, setDocNote] = useState("");
+  const [doctrineVersion, setDoctrineVersion] = useState<string | null>(null); // a frozen Algorithm version being read; null = current
 
   // The regenerate poll is the query's faster refetchInterval; it ends when the server says it is done or after 15 minutes.
   useEffect(() => {
@@ -241,34 +283,14 @@ export default function AlgorithmPage() {
     }
   };
 
-  const saveDoctrine = async () => {
-    setSaving(true);
-    setSaveMsg(null);
-    try {
-      const out = await apiFetch<any>("/api/algorithm-tab/doctrine", {
-        method: "POST",
-        body: JSON.stringify({ content: draft, bump: docBump, note: docNote }),
-      });
-      setSaveMsg(`v${out.previous} → v${out.version} · ${out.commit?.committed ? `commit ${out.commit.detail}` : out.commit?.detail}`);
-      setEditing(false);
-      setDocNote("");
-      setDoctrineVersion(null);
-      const fresh = await loadFile("doctrine");
-      setFile(fresh);
-      load();
-    } catch (e) {
-      setSaveMsg(errMsg(e));
-    } finally {
-      setSaving(false);
-    }
-  };
-
   const regenerate = async () => {
     regenStartedRef.current = Date.now();
     setRegenerating(true);
     try {
-      // 202 Accepted is the normal answer; the body is not needed.
-      await apiFetch<string>("/api/algorithm-tab/summary/regenerate", { method: "POST", parse: "text" });
+      // 202 Accepted is the normal answer; a 200 with configured: false says explanations are not set up here.
+      const out = await apiFetch<{ configured?: boolean; reason?: string } | undefined>("/api/algorithm-tab/summary/regenerate", { method: "POST" });
+      if (out && out.configured === false) setRegenerating(false);
+      await refetchTab();
     } catch (e) {
       setActionError(e instanceof ApiError ? errMsg(e).replace(/^HTTP (\d+)$/, "regenerate failed: HTTP $1") : errMsg(e));
       setRegenerating(false);
@@ -276,10 +298,7 @@ export default function AlgorithmPage() {
   };
 
   const editorClass =
-    "w-full h-[65vh] bg-surface-1 border border-line-2 rounded-lg p-4 text-[13px] leading-relaxed text-ink-1 mono resize-y focus:outline-none focus:border-line-3";
-
-  const nextPatch = data?.version.replace(/\.(\d+)$/, (_, p) => `.${Number(p) + 1}`);
-  const nextFeature = data?.version.replace(/^(\d+)\.(\d+)\..*$/, (_, a, f) => `${a}.${Number(f) + 1}.0`);
+    "w-full h-[65vh] bg-surface-1 border border-line-2 rounded-md p-4 text-[13px] leading-relaxed text-halo font-mono resize-y focus:outline-none focus:border-line-3";
 
   return (
     <PageShell className="max-w-[1400px]">
@@ -288,23 +307,62 @@ export default function AlgorithmPage() {
         title={
           <span className="flex items-center gap-3">
             Algorithm
-            {data && <Pill dim="money">v{data.version}</Pill>}
+            {data && <Pill dim="neutral" className="font-mono">v{data.version}</Pill>}
             {data?.generating && (
-              <span className="flex items-center gap-1.5 text-[11px] text-ink-3 normal-case tracking-normal">
+              <span className="flex items-center gap-1.5 font-mono text-[12px] text-pewter">
                 <RefreshCw className="w-3 h-3 animate-spin" /> refreshing explanations…
               </span>
             )}
           </span>
         }
         subtitle="Every rule, hook, and doctrine file the system thinks with — read it, understand it, edit it. The page keeps itself current: change anything and the explanations regenerate."
+        actions={runsSample ? <SampleMark sample={runsSample} /> : undefined}
       />
+
+      {/* The answer first: the live doctrine version on its 31-day ring, and the versions frozen before it. */}
+      {data && (
+        <div className="grid gap-x-14 gap-y-6 lg:grid-cols-[minmax(0,520px)_minmax(0,1fr)] items-center">
+          <VersionRing version={data.version} versions={data.versions} files={data.chain.length} now={Date.now()} />
+          <Region name="algo-versions" accent={ACCENT.versions} title="Versions" meta={`${data.versions.length >= 20 ? "20+" : data.versions.length} frozen · immutable`}
+            actions={template ? <ShippedMark what="doctrine versions" /> : undefined}>
+            {/* One version is one tick: a rule of one reads as a stray glyph, so it waits for a second version. */}
+            {data.versions.length > 1 && <TickRule total={Math.min(data.versions.length, 40)} lit={1} label={`${data.versions.length} versions, the current one lit`} />}
+            {data.versions.slice(0, 6).map((v, i) => (
+              <IndexRow
+                key={v.version}
+                rank={i === 0 ? 0 : i < 3 ? 1 : 2}
+                name={<span className="font-mono">v{v.version}{v.version === data.version ? <span className="ml-3 font-sans text-[12.5px] font-semibold text-hand">current</span> : null}</span>}
+                readout={ago(v.mtime)}
+              />
+            ))}
+            {/* A young chain has one or two versions: the card says what a version is and what the chain holds, so it is
+                not one row in an empty box. */}
+            {data.versions.length < 3 && (
+              <div data-versions-young className="flex flex-col gap-3 min-w-0">
+                <p className="m-0 text-[13px] leading-snug text-ash">Every edit to the doctrine freezes the text before it as a version you can open and read here; the live one is always on top.</p>
+                <MiniTiles name="algo-chain" tiles={[
+                  { k: "Files in the chain", v: String(data.chain.length), c: ACCENT.versions },
+                  { k: "Rules", v: Math.round(data.chain.reduce((n, c) => n + c.bytes, 0) / 1024) + " KB", c: SERIES[3] },
+                  { k: "Stages", v: String(data.stages.filter((s) => data.chain.some((c) => c.stage === s)).length), c: SERIES[2] },
+                ]} />
+              </div>
+            )}
+          </Region>
+        </div>
+      )}
+
+      {/* The runs: every run by phase, its criteria closed against open, and how runs moved week by week. */}
+      {/* A sampled band: the page header carries its one action, each card a compact mark, inside the calm-sample scope. */}
+      <div data-runs-sample={runsSample ? "" : undefined} data-sampled={runsSample ? "" : undefined} className="contents">
+        <RunsBand state={runsQ.isError && !runsQ.data ? "failed" : !runsQ.data ? "loading" : "ready"} runs={runs} now={new Date(runsQ.dataUpdatedAt || Date.now())} sample={runsSample} />
+      </div>
 
       <TabBar
         tabs={TABS}
         active={tab}
         onChange={switchTab}
         right={
-          <div className="flex items-center gap-2 text-[11px] text-ink-3">
+          <div className="flex items-center gap-2 font-mono text-[12px] text-pewter">
             <span
               className={error ? "inline-block w-1.5 h-1.5 rounded-full" : "inline-block w-1.5 h-1.5 rounded-full animate-pulse"}
               style={{ background: error ? "var(--err)" : "var(--ok)" }}
@@ -315,42 +373,53 @@ export default function AlgorithmPage() {
       />
 
       {error && <div className="text-warn text-sm">Couldn&apos;t reach the Algorithm API: {error}</div>}
-      {!data && !error && <div className="text-ink-3 text-sm">Loading…</div>}
+      {!data && !error && <div className="text-pewter text-sm">Loading…</div>}
 
       {/* ════ RULES & FILES — the primary surface ════ */}
       {data && tab === "files" && (
-        <div className="grid lg:grid-cols-[320px_1fr] gap-4 items-start">
+        <StageStrip
+          parts={stageBytes(data.stages, data.chain, Object.fromEntries(data.stages.map((s) => [s, STAGE_META[s].label])) as Record<Stage, string>)}
+          counts={Object.fromEntries(data.stages.map((s) => [s, data.chain.filter((c) => c.stage === s).length]))}
+        />
+      )}
+      {data && tab === "files" && (
+        <div className="grid lg:grid-cols-[340px_minmax(0,1fr)] gap-x-12 gap-y-8 items-start">
           {/* ── the chain, grouped ── */}
-          <div className="flex flex-col gap-3">
+          <div className="flex flex-col gap-5 min-w-0">
             {data.stages.map((stage) => {
               const files = data.chain.filter((c) => c.stage === stage);
               if (!files.length) return null;
               const meta = STAGE_META[stage];
               return (
-                <div key={stage}>
-                  <div className="flex items-center gap-2 mb-1.5 px-1">
-                    <Pill dim={meta.dim} className="text-[10px] uppercase tracking-wider">{meta.label}</Pill>
+                <Region key={stage} name={"stage-" + stage} accent={STAGE_COLOR[stage]} title={meta.label} meta={files.length}>
+                  {/* On a phone the stage's one-line description stays in the strip's legend; the list keeps only the files. */}
+                  <p className="hidden sm:block text-[12.5px] text-ash leading-snug -mt-2">{meta.desc}</p>
+                  <div className="flex flex-col">
+                    {files.map((f) => {
+                      const isSel = selectedId === f.id;
+                      return (
+                        <button
+                          key={f.id}
+                          onClick={() => selectFile(f.id)}
+                          aria-current={isSel ? "true" : undefined}
+                          className={`relative flex items-center gap-2 min-w-0 text-left pl-3 pr-1 min-h-[30px] transition-colors ${isSel ? "text-hand font-bold text-[15px]" : "text-bone font-medium text-[14px] hover:text-halo"}`}
+                          title={f.rel}
+                        >
+                          <span aria-hidden className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] rounded-[1px]" style={isSel ? { height: 16, background: "var(--hand)" } : { height: 9, background: STAGE_COLOR[stage] }} />
+                          {f.kind === "code" ? <Braces className="w-3.5 h-3.5 shrink-0 text-pewter" /> : <FileText className="w-3.5 h-3.5 shrink-0 text-pewter" />}
+                          {/* A long name wraps to a second line instead of ending in an ellipsis. */}
+                          <span className="flex-1 min-w-0 py-1 leading-snug [overflow-wrap:anywhere]">{f.name}</span>
+                          <span className="font-mono text-[12px] font-normal text-pewter">{kb(f.bytes)}B</span>
+                        </button>
+                      );
+                    })}
                   </div>
-                  <Panel className="p-1.5 flex flex-col gap-0.5">
-                    {files.map((f) => (
-                      <button
-                        key={f.id}
-                        onClick={() => selectFile(f.id)}
-                        className={`flex items-center gap-2 text-left px-2.5 py-2 rounded-lg text-[13px] transition-colors ${selectedId === f.id ? "bg-surface-3 text-ink-1" : "text-ink-2 hover:bg-surface-3"}`}
-                        title={f.rel}
-                      >
-                        {f.kind === "code" ? <Braces className="w-3.5 h-3.5 shrink-0 text-ink-3" /> : <FileText className="w-3.5 h-3.5 shrink-0 text-ink-3" />}
-                        <span className="flex-1 truncate">{f.name}</span>
-                        <span className="tabular-nums text-[10px] text-ink-3">{kb(f.bytes)}B</span>
-                      </button>
-                    ))}
-                  </Panel>
-                </div>
+                </Region>
               );
             })}
-            <p className="text-[11px] text-ink-3 px-1 leading-snug">
-              Everything is editable. Markdown saves bump freshness and git-commit in the file&apos;s own repo;
-              hook source is syntax-checked before it can reach disk; doctrine edits always cut a new version.
+            <p className="text-[12.5px] font-semibold text-pewter leading-snug">
+              Markdown saves bump freshness and git-commit in the file&apos;s own repo; hook source is
+              syntax-checked before it can reach disk. The Algorithm itself is part of the Constitution: edit it on the Constitution card.
             </p>
           </div>
 
@@ -359,30 +428,41 @@ export default function AlgorithmPage() {
             {selectedSpec && (
               <>
                 {/* per-file understanding card */}
-                <Panel>
-                  <PanelHeader
-                    icon={Sparkles}
-                    title={`${selectedSpec.name} — what this does`}
-                    meta={selectedSpec.summary ? `generated ${ago(selectedSpec.summary.generated_at)}` : undefined}
-                    actions={selectedSpec.summary?.stale ? <Pill dim="warn" title="File changed since this card was written — regenerating on the next pass">refreshing</Pill> : undefined}
-                  />
-                  <div className="text-[12px] text-ink-3 mb-2 leading-snug">
-                    {selectedSpec.role} <span className="text-ink-2">Loads: {selectedSpec.loaded}.</span>
-                  </div>
+                <ReadingSurface
+                  name="file-summary"
+                  eyebrow="What this does"
+                  icon={<Sparkles className="w-4 h-4" />}
+                  title={selectedSpec.name}
+                  meta={selectedSpec.summary ? `generated ${ago(selectedSpec.summary.generated_at)}` : undefined}
+                  actions={selectedSpec.summary?.stale ? <Pill dim="warn" title="File changed since this card was written — regenerating on the next pass">refreshing</Pill> : !selectedSpec.summary && summarySample ? <SampleMark sample={summarySample} compact /> : undefined}
+                  lead={<div data-literal><span className="text-bone font-semibold">{selectedSpec.role}</span> <span className="block mt-1 text-pewter">Loads: {selectedSpec.loaded}.</span></div>}
+                >
                   {selectedSpec.summary ? (
-                    <div className="text-[13px] leading-relaxed text-ink-1"><Md content={selectedSpec.summary.markdown} /></div>
+                    <div data-literal className={MD_FLOW}><Md content={selectedSpec.summary.markdown} /></div>
+                  ) : summarySample ? (
+                    <div data-sample-card data-sampled="" data-literal className={MD_FLOW}>
+                      {/* The file below is the real shipped one; only this explanation is the shipped example, and it says so. */}
+                      <p className="text-[12.5px] text-pewter">An example explanation that ships with Pulse. The file itself, below, is your own copy.</p>
+                      <Md content={sampleCards?.[selectedSpec.id] ?? `This file belongs to the ${STAGE_META[selectedSpec.stage].label.toLowerCase()} stage. ${STAGE_META[selectedSpec.stage].desc} Open it below to read it whole, or edit it in place.`} />
+                    </div>
+                  ) : data.summary_available === false ? (
+                    // No explanation workflow on this install, so no pass will write one: say what turns it on, calmly.
+                    <div className="text-[13px] text-ash flex items-center gap-2">
+                      <Sparkles className="w-3 h-3 shrink-0 text-pewter" />
+                      A plain-language card for each file appears here once explanations are set up on the How It Works tab.
+                    </div>
                   ) : (
-                    <div className="text-[12px] text-ink-3 flex items-center gap-2">
+                    <div className="text-[13px] text-pewter flex items-center gap-2">
                       <RefreshCw className={`w-3 h-3 ${data.generating ? "animate-spin" : ""}`} />
                       {data.generating ? "writing this file's summary…" : "summary not generated yet — it will appear on the next refresh pass"}
                     </div>
                   )}
-                </Panel>
+                </ReadingSurface>
 
                 {/* doctrine version chips */}
                 {isDoctrine && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] uppercase tracking-[0.14em] text-ink-3 mr-1">Versions</span>
+                  <div className="flex flex-wrap items-end gap-x-4 gap-y-1 border-b border-line-1">
+                    <span className="text-[12.5px] font-semibold text-pewter mr-1 pb-1.5">Versions</span>
                     {data.versions.slice(0, 12).map((v) => {
                       const isCurrent = v.version === data.version;
                       const isViewing = doctrineVersion ? v.version === doctrineVersion : isCurrent;
@@ -390,8 +470,8 @@ export default function AlgorithmPage() {
                         <button
                           key={v.version}
                           onClick={() => setDoctrineVersion(isCurrent ? null : v.version)}
-                          className="mono text-[11px] px-2 py-0.5 rounded-full transition-colors"
-                          style={dimStyle(isCurrent ? "money" : "neutral", isViewing)}
+                          aria-pressed={isViewing}
+                          className={`font-mono text-[12.5px] pb-1.5 -mb-px border-b-2 transition-colors ${isViewing ? "text-hand border-[color:var(--hand)]" : isCurrent ? "text-halo border-transparent hover:border-[color:var(--halo)]" : "text-ash border-transparent hover:text-halo"}`}
                           title={`frozen ${ago(v.mtime)}`}
                         >
                           v{v.version}{isCurrent ? " ·current" : ""}
@@ -401,61 +481,76 @@ export default function AlgorithmPage() {
                   </div>
                 )}
 
-                <Panel>
-                  <PanelHeader
-                    icon={selectedSpec.kind === "code" ? Braces : ScrollText}
-                    title={
+                <ReadingSurface
+                  name="file-reader"
+                  eyebrow={isDoctrine ? (doctrineVersion ? "Frozen snapshot" : "Live doctrine") : selectedSpec.kind === "code" ? "Hook source" : "The file"}
+                  measure={selectedSpec.kind === "code" || rawView || editing ? "none" : "82ch"}
+                  icon={selectedSpec.kind === "code" ? <Braces className="w-4 h-4" /> : <ScrollText className="w-4 h-4" />}
+                  title={
                       isDoctrine
                         ? doctrineVersion
                           ? `The Algorithm v${doctrineVersion} — frozen snapshot`
                           : `The Algorithm v${data.version} — live doctrine`
                         : selectedSpec.name
                     }
-                    meta={file ? `${selectedSpec.rel} · disk ${ago(file.mtime)}` : selectedSpec.rel}
+                    meta={<span data-literal>{file ? `${selectedSpec.rel} · disk ${ago(file.mtime)}` : selectedSpec.rel}</span>}
                     actions={
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {template && <ShippedMark what="rules and files" />}
                         {selectedSpec.kind === "markdown" && !editing && (
-                          <button onClick={() => setRawView(!rawView)} className="text-[12px] px-2.5 py-1 rounded-full" style={dimStyle("neutral", rawView)}>
+                          <Button variant="ghost" size="sm" onClick={() => setRawView(!rawView)} aria-pressed={rawView}>
                             {rawView ? "rendered" : "raw"}
-                          </button>
+                          </Button>
                         )}
-                        {!editing && (!isDoctrine || !doctrineVersion) && (
-                          <button
+                        {!editing && selectedSpec.editable && !doctrineVersion && !(file && observerHidden(file, "content")) && (
+                          <Button
+                            variant="outline"
+                            size="sm"
                             onClick={() => { setDraft(file?.content ?? ""); setEditing(true); setSaveMsg(null); }}
                             disabled={!file}
-                            className="flex items-center gap-1.5 text-[12px] px-2.5 py-1 rounded-full transition-opacity hover:opacity-80 disabled:opacity-50"
-                            style={dimStyle(isDoctrine ? "money" : "ok", true)}
                           >
-                            <Pencil className="w-3 h-3" /> {isDoctrine ? "edit → new version" : "edit"}
-                          </button>
+                            <Pencil className="w-3 h-3" /> edit
+                          </Button>
                         )}
                       </div>
                     }
-                  />
-
+                >
                   {isDoctrine && doctrineVersion && (
-                    <div className="text-[12px] text-ink-3 mb-3 flex items-center gap-2">
+                    <div className="text-[12.5px] font-semibold text-pewter mb-3 flex items-center gap-2">
                       <History className="w-3.5 h-3.5" />
                       Tagged versions are immutable — this is history, not the live file. Select v{data.version} to edit.
                     </div>
                   )}
 
                   {saveMsg && (
-                    <div className="text-[12px] mb-3 flex items-center gap-2" style={{ color: saveMsg.startsWith("Saved") || saveMsg.startsWith("v") ? "var(--ok)" : "var(--warn)" }}>
+                    <div className="font-mono text-[12.5px] mb-3 flex items-center gap-2" style={{ color: saveMsg.startsWith("Saved") || saveMsg.startsWith("v") ? "var(--ok)" : "var(--warn)" }}>
                       <GitCommitHorizontal className="w-3.5 h-3.5" /> {saveMsg}
                     </div>
                   )}
 
-                  {fileLoading && <div className="text-ink-3 text-sm">Loading…</div>}
+                  {fileLoading && <div className="text-pewter text-sm">Loading…</div>}
 
-                  {!editing && file && (
+                  {/* Observer mode withholds a file's text and ships no example of it (Pulse ISA F73): the card says so. */}
+                  {!editing && file && observerHidden(file, "content") && (
+                    <p className="text-[13.5px] text-pewter" data-observer-hidden="">The file's text is hidden while observer mode is on.</p>
+                  )}
+
+                  {!editing && file && typeof file.content === "string" && (
                     selectedSpec.kind === "code" || rawView ? (
-                      <pre className="text-[12px] leading-relaxed text-ink-2 mono whitespace-pre-wrap bg-surface-1 border border-line-1 rounded-lg p-4 overflow-x-auto max-h-[70vh] overflow-y-auto">
+                      <pre data-literal className="text-[12.5px] leading-relaxed text-bone font-mono whitespace-pre-wrap bg-surface-1 border border-line-1 rounded-md p-4 overflow-x-auto max-h-[70vh] overflow-y-auto">
                         {file.content}
                       </pre>
                     ) : (
-                      <div className="max-h-[70vh] overflow-y-auto pr-2">
-                        <Md content={file.content} />
+                      <div>
+                      <div>
+                        {/* The scroll area's text fades out (a mask, no painted fill) above a hairline, and the
+                            bottom padding lets the last line scroll clear of the fade, so the cut reads as
+                            "more below", not a broken page. */}
+                        <div data-literal className={`max-h-[70vh] overflow-y-auto overflow-x-hidden pr-2 pb-12 [mask-image:linear-gradient(to_bottom,black_calc(100%-3rem),transparent)] ${MD_FLOW}`}>
+                          <Md content={file.content} />
+                        </div>
+                      </div>
+                      <p className="mt-2 text-[12.5px] font-semibold text-pewter">The whole file scrolls inside this card.</p>
                       </div>
                     )
                   )}
@@ -463,62 +558,22 @@ export default function AlgorithmPage() {
                   {editing && (
                     <div className="flex flex-col gap-3">
                       <textarea className={editorClass} value={draft} onChange={(e) => setDraft(e.target.value)} spellCheck={false} />
-                      {isDoctrine ? (
-                        <>
-                          <div className="flex flex-wrap items-center gap-3">
-                            <div className="flex items-center gap-1.5">
-                              {(["patch", "feature"] as const).map((b) => (
-                                <button key={b} onClick={() => setDocBump(b)} className="text-[12px] px-2.5 py-1 rounded-full" style={dimStyle(b === "feature" ? "money" : "ok", docBump === b)}>
-                                  {b} → v{b === "patch" ? nextPatch : nextFeature}
-                                </button>
-                              ))}
-                            </div>
-                            <input
-                              value={docNote}
-                              onChange={(e) => setDocNote(e.target.value)}
-                              placeholder="Changelog note — what changed and why (required)"
-                              className="flex-1 min-w-[280px] bg-surface-1 border border-line-2 rounded-lg px-3 py-1.5 text-[13px] text-ink-1 focus:outline-none focus:border-line-3"
-                            />
-                            <button
-                              onClick={saveDoctrine}
-                              disabled={saving || docNote.trim().length < 10}
-                              className="flex items-center gap-1.5 text-[12px] px-3 py-1.5 rounded-full transition-opacity hover:opacity-80 disabled:opacity-40"
-                              style={dimStyle("ok", true)}
-                            >
-                              <GitCommitHorizontal className="w-3.5 h-3.5" /> {saving ? "cutting version…" : "save as new version"}
-                            </button>
-                            <button onClick={() => setEditing(false)} className="flex items-center gap-1 text-[12px] px-2.5 py-1.5 rounded-full text-ink-3 hover:text-ink-1">
-                              <X className="w-3.5 h-3.5" /> cancel
-                            </button>
-                          </div>
-                          <p className="text-[11px] text-ink-3">
-                            Saving runs the real workflow: writes <span className="mono">v&#123;next&#125;.md</span> (H1 bumped, prior versions untouched),
-                            prepends the changelog entry, updates <span className="mono">LATEST</span>, and git-commits all three.
-                          </p>
-                        </>
-                      ) : (
-                        <div className="flex items-center gap-3 flex-wrap">
-                          <button
-                            onClick={saveInPlace}
-                            disabled={saving}
-                            className="flex items-center gap-1.5 text-[12px] px-3 py-1.5 rounded-full transition-opacity hover:opacity-80 disabled:opacity-40"
-                            style={dimStyle("ok", true)}
-                          >
-                            <GitCommitHorizontal className="w-3.5 h-3.5" /> {saving ? "saving…" : "save & commit"}
-                          </button>
-                          <button onClick={() => setEditing(false)} className="flex items-center gap-1 text-[12px] px-2.5 py-1.5 rounded-full text-ink-3 hover:text-ink-1">
-                            <X className="w-3.5 h-3.5" /> cancel
-                          </button>
-                          <span className="text-[11px] text-ink-3">
-                            {selectedSpec.kind === "code"
-                              ? "Syntax-checked server-side — a hook that doesn't parse never reaches disk. Conflict-guarded (409 if changed on disk)."
-                              : "Conflict-guarded: if the file changed on disk since load, the save 409s instead of clobbering."}
-                          </span>
-                        </div>
-                      )}
+                      <div className="flex items-center gap-3 flex-wrap">
+                        <Button size="sm" onClick={saveInPlace} disabled={saving}>
+                          <GitCommitHorizontal className="w-3.5 h-3.5" /> {saving ? "saving…" : "save & commit"}
+                        </Button>
+                        <Button variant="ghost" size="sm" onClick={() => setEditing(false)}>
+                          <X className="w-3.5 h-3.5" /> cancel
+                        </Button>
+                        <span className="text-[12.5px] font-semibold text-pewter">
+                          {selectedSpec.kind === "code"
+                            ? "Syntax-checked server-side — a hook that doesn't parse never reaches disk. Conflict-guarded (409 if changed on disk)."
+                            : "Conflict-guarded: if the file changed on disk since load, the save 409s instead of clobbering."}
+                        </span>
+                      </div>
                     </div>
                   )}
-                </Panel>
+                </ReadingSurface>
               </>
             )}
           </div>
@@ -528,55 +583,42 @@ export default function AlgorithmPage() {
       {/* ════ HOW IT WORKS ════ */}
       {data && tab === "how" && (
         <>
-          <Panel>
-            <PanelHeader
-              icon={Sparkles}
-              title="How this system thinks — plain language, always current"
-              meta={data.summary ? `generated ${ago(data.summary.generated_at)} from the live files` : undefined}
-              actions={
-                <div className="flex items-center gap-2">
-                  {data.summary?.stale && (
-                    <Pill dim="warn" title="A chain file changed — the server is regenerating this automatically">refreshing</Pill>
-                  )}
-                  <button
-                    onClick={regenerate}
-                    disabled={regenerating || data.generating}
-                    className="flex items-center gap-1.5 text-[12px] px-2.5 py-1 rounded-full transition-opacity hover:opacity-80 disabled:opacity-50"
-                    style={dimStyle("blue", true)}
-                  >
-                    <RefreshCw className={`w-3 h-3 ${regenerating || data.generating ? "animate-spin" : ""}`} />
-                    {regenerating || data.generating ? "regenerating…" : "force regenerate"}
-                  </button>
-                </div>
-              }
-            />
-            {data.summary ? (
-              <Md content={data.summary.markdown} />
-            ) : (
-              <EmptyState
-                icon={Sparkles}
-                title="Writing the explanation…"
-                hint="The server generates this automatically from the live chain files. If it hasn't appeared in a few minutes, hit force regenerate."
+          <Region name="algo-loop" accent={SERIES[3]} title="The loop — how a message becomes verified work" meta={`${FLOW.length} steps`}>
+            {/* The loop as a dial: one sector per step in its colour, as wide as the rule files it reads, beside the steps
+                as beaded cards in the same colours. */}
+            <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)] gap-6 items-center min-w-0">
+              <div className="flex flex-col gap-4 min-w-0">
+              <HaloDial
+                name="algo-loop"
+                parts={FLOW.map((s, i) => ({ key: s.name, label: s.name, value: Math.max(1, s.files.filter((f) => data.chain.some((c) => c.id === f)).length), color: STEP_COLOR[i]! }))}
+                centre={FLOW.length}
+                sub="steps in the loop"
+                note={`${new Set(FLOW.flatMap((s) => s.files)).size} rule files`}
+                label={"The loop: " + FLOW.map((s) => s.name).join(", then ")}
               />
-            )}
-          </Panel>
-
-          <div>
-            <h2 className="text-sm uppercase tracking-[0.16em] text-ink-2 mb-3">The loop — how a message becomes verified work</h2>
-            <div className="flex flex-wrap items-stretch gap-2">
-              {FLOW.map((step, i) => (
-                <div key={step.name} className="contents">
-                  <div className="flex-1 min-w-[170px] rounded-lg p-3 flex flex-col" style={dimStyle(step.dim, true)}>
-                    <div className="text-[12px] font-semibold tracking-[0.12em] uppercase">{i + 1} · {step.name}</div>
-                    <div className="text-[11px] text-ink-3 mt-1 leading-snug flex-1">{step.desc}</div>
-                    <div className="flex flex-wrap gap-1 mt-2">
+              <p className="text-[12.5px] font-semibold text-pewter leading-snug">
+                Trivial turns skip straight from Judge to Respond — no ISA, no ceremony. Dynamic range is the design goal:
+                seconds on almost nothing, or agents + audits + days, discovered from the work and its evidence gates.
+              </p>
+              </div>
+              {/* A rail with one bead per step; the steps flow left to right on wide screens. */}
+              <ol className="grid gap-x-5 gap-y-5 sm:grid-cols-2 list-none m-0 p-0">
+                {FLOW.map((step, i) => (
+                  <li key={step.name} className="relative flex flex-col min-w-0 pt-4 pl-3 pb-2 border-t-2 rounded-b-md" style={{ borderColor: STEP_COLOR[i], background: `linear-gradient(180deg, ${tint(STEP_COLOR[i]!, 12)}, transparent 80%)` }}>
+                    <span aria-hidden className="absolute left-0 -top-[6px] w-[10px] h-[10px] rounded-full border-2" style={{ borderColor: STEP_COLOR[i], background: "var(--midnight)" }} />
+                    <div className="flex items-baseline gap-2 min-w-0">
+                      <span className="font-mono text-[12px]" style={{ color: STEP_COLOR[i] }}>{String(i + 1).padStart(2, "0")}</span>
+                      <span className="text-[15.5px] font-bold text-halo truncate">{step.name}</span>
+                    </div>
+                    <div className="text-[13px] text-ash mt-1 leading-snug flex-1">{step.desc}</div>
+                    <div className="flex flex-wrap gap-x-3 gap-y-1 mt-2">
                       {step.files.map((fid) => {
                         const f = data.chain.find((c) => c.id === fid);
                         return f ? (
                           <button
                             key={fid}
                             onClick={() => selectFile(fid)}
-                            className="mono text-[10px] px-1.5 py-0.5 rounded bg-surface-1 border border-line-2 text-ink-2 hover:text-ink-1 hover:border-line-3 transition-colors"
+                            className="font-mono text-[12px] text-bone underline decoration-[color:var(--line-2)] underline-offset-[3px] hover:text-halo hover:decoration-[color:var(--line-3)] transition-colors text-left"
                             title={f.rel}
                           >
                             {f.name}
@@ -584,56 +626,83 @@ export default function AlgorithmPage() {
                         ) : null;
                       })}
                     </div>
-                  </div>
-                  {i < FLOW.length - 1 && (
-                    <div className="hidden xl:flex items-center text-ink-3"><ArrowRight className="w-4 h-4" /></div>
-                  )}
-                </div>
-              ))}
+                  </li>
+                ))}
+              </ol>
             </div>
-            <p className="text-[12px] text-ink-3 mt-2">
-              Trivial turns skip straight from Judge to Respond — no ISA, no ceremony. Dynamic range is the design goal:
-              seconds on almost nothing, or agents + audits + days, discovered from the work and its evidence gates.
-            </p>
-          </div>
 
-          <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-3">
-            <StatTile icon={ScrollText} label="Criteria" value={data.claims.total} dim="money" sub="what must be true when a run completes" />
-            <StatTile icon={ShieldCheck} label="Hook" value={data.claims.hook} dim="err" sub="teeth that block mechanically — no honor system" />
-            <StatTile icon={Eye} label="Check" value={data.claims.check} dim="ok" sub="gates the run executes and records" />
-            <StatTile icon={FileText} label="Self" value={data.claims.self} dim="freedom" sub="honest self-attestation, watched for decay" />
-            <StatTile icon={History} label="Versions" value={data.versions.length >= 20 ? "20+" : data.versions.length} dim="relationships" sub={`current v${data.version} · every edit is a new frozen version`} />
+          </Region>
+
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-5 min-w-0">
+            <Region name="algo-teeth" accent={ACCENT.teeth} icon={<ShieldCheck className="w-4 h-4" />} title="The teeth" meta={`${data.claims.total} criteria`}>
+              <p className="text-[13px] text-ash">{`${data.claims.hook + data.claims.check} of ${data.claims.total} criteria are enforced by a hook or a recorded check`}</p>
+              <Teeth claims={data.claims} versions={data.versions.length} version={data.version} />
+            </Region>
+            {evals && <EvalsGlanceRegion suites={evals} sample={evalsSample} />}
           </div>
 
           {evals && evals.length > 0 && (
-            <div>
-              <h2 className="text-sm uppercase tracking-[0.16em] text-ink-2 mb-1">Evals — verification suites (elected, not required)</h2>
-              <p className="text-[12px] text-ink-3 mb-3">
-                pass^k across trials for the behavioural regression class the Algorithm elects. A config-change fires the configured dispositions suite automatically.
+            <Region
+                name="algo-evals"
+                accent={ACCENT.evals}
+                title="Evals — verification suites (elected, not required)"
+                meta={<>{evals.length} suites{regressedEvals > 0 ? <> · <span className="text-flare">{regressedEvals} regressed</span></> : null}</>}
+            >
+              {evalsSample && <SampleMark sample={evalsSample} />}
+              <EvalsStrip suites={evals} />
+              <p className="text-[12.5px] font-semibold text-pewter mb-4">
+                pass^k across trials for the behavioural regression class the Algorithm elects. A suite runs when someone runs it; nothing here fires on a config change.
               </p>
-              <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-3">
-                {evals.map((s) => (
-                  <div key={s.suite} className="rounded-lg border border-line-1 bg-surface-2 p-4">
-                    <div className="flex items-center gap-1.5 mb-2 text-[11px] uppercase tracking-wider text-ink-2 truncate">
-                      <ShieldCheck size={12} className="shrink-0" />
-                      <span className="truncate">{s.suite}</span>
-                    </div>
-                    <div className={`text-2xl font-semibold leading-none ${s.passed ? "text-emerald-400" : "text-red-400"}`}>
-                      {Math.round((s.pass_to_k ?? 0) * 100)}%
-                    </div>
-                    <div className="text-[11px] text-ink-3 mt-1.5">
-                      pass^k · {s.passed ? "passing" : "REGRESSED"} · {s.cases?.length ?? 0} cases
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
+              <EvalSuiteCards suites={evals} />
+            </Region>
           )}
+
+          <Region
+            name="algo-how"
+            accent={SERIES[4]}
+            icon={<Sparkles className="w-4 h-4" />}
+            title="How this system thinks — plain language, always current"
+            meta={data.summary ? `generated ${ago(data.summary.generated_at)} from the live files` : undefined}
+            actions={
+                <div className="flex items-center gap-2">
+                  {summarySample && <SampleMark sample={summarySample} />}
+                  {data.summary?.stale && (
+                    <Pill dim="warn" title="A chain file changed — the server is regenerating this automatically">refreshing</Pill>
+                  )}
+                  {data.summary_available !== false && (
+                    <Button variant="outline" size="sm" onClick={regenerate} disabled={regenerating || data.generating}>
+                      <RefreshCw className={`w-3 h-3 ${regenerating || data.generating ? "animate-spin" : ""}`} />
+                      {regenerating || data.generating ? "regenerating…" : "force regenerate"}
+                    </Button>
+                  )}
+                </div>
+              }
+          >
+            {data.summary ? (
+              <div data-literal className={MD_FLOW}><Md content={data.summary.markdown} /></div>
+            ) : (
+              data.summary_available === false ? (
+                <EmptyState
+                  icon={Sparkles}
+                  title="Plain-language explanations are not set up"
+                  hint="Once the explanation workflow is added to this install, this panel is written from your live rules and files."
+                />
+              ) : (
+                <EmptyState
+                  icon={Sparkles}
+                  title="Writing the explanation…"
+                  hint="The server generates this automatically from the live chain files. If it hasn't appeared in a few minutes, hit force regenerate."
+                />
+              )
+            )}
+          </Region>
+
+
         </>
       )}
 
       {data?.errors && (
-        <div className="text-[11px] text-ink-3">degraded probes: {Object.keys(data.errors).join(", ")}</div>
+        <div className="font-mono text-[12px] text-pewter">degraded probes: {Object.keys(data.errors).join(", ")}</div>
       )}
     </PageShell>
   );

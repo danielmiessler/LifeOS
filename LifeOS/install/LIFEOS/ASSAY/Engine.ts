@@ -2,8 +2,7 @@
 /**
  * Engine.ts — Assay's judgment engine client: Clef-omni on Cloudflare Workers AI.
  *
- * Replaces LIFEOS/TOOLS/Jev.ts (TypeSafe, retired 2026-10-10), principal 2026-10-10: "Remove Jev everywhere, it's all Clef now,
- * Clef-omni so we can do lots of different input types". Assay ISA M6, ISC-51.
+ * The engine accepts text and media inputs through Clef-omni (Assay ISA M6, ISC-51).
  *
  * This file is the VENDOR CLIENT only: the Workers AI endpoint, the question/answer shapes, the credentials,
  * the secret-shape refusal, the media limits and the raw HTTP call. Everything that makes an answer safe to act
@@ -16,10 +15,9 @@
  *   choice → one option from a set you define, a probability per option and a confidence
  *   score  → a position on ordered levels you describe, a probability per level and a confidence
  *   noul   → the probability that a yes/no question is yes
- * Clef-omni speaks the same System One question and answer format as Jev (retired 2026-10-10), so no caller changed shape.
+ * Clef-omni uses the existing System One question and answer formats so callers share one contract.
  *
- * DATA CLASS: Cloudflare Workers AI on our own account is a trusted vendor for this lane (OPERATIONAL_PREFERENCES
- * § Model selection, 2026-10-10). What never leaves on any lane is a secret VALUE: callEngine() refuses state or
+ * DATA CLASS: This lane uses Cloudflare Workers AI. callEngine() refuses state or
  * question text carrying a credential shape (hooks/lib/egress-shapes SECRET_VALUE_SHAPES) before any fetch, and
  * callers that send prose still run `redactForEngine` for secret shapes, emails and phones. Each attachment goes on
  * the wire as content_type and base64 only; any other field on it is dropped, and a secret shape in any of them
@@ -40,12 +38,11 @@
  *
  * Environment (each from the environment, else the canonical .env; never printed):
  *   CLOUDFLARE_ACCOUNT_ID   the account the engine runs on
- *   CLOUDFLARE_API_TOKEN    the one master Cloudflare token (OPERATIONAL_PREFERENCES § Cloudflare: never a second
- *                           Cloudflare credential). resolveCredentials() is the only reader; no other name is read.
+ *   CLOUDFLARE_API_TOKEN    token for the configured Workers AI account
  *
  * Exit codes: 0 ok · 1 error (missing credentials, API failure, bad arguments)
  *
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 
 import { existsSync, readFileSync } from "node:fs";
@@ -55,7 +52,7 @@ import { CROSS_VENDOR } from "../TOOLS/models";
 import { SECRET_VALUE_SHAPES } from "../../hooks/lib/egress-shapes";
 
 export const WORKERS_AI_ACCOUNTS = "https://api.cloudflare.com/client/v4/accounts";
-/** Measured live on Clef-omni (text state, 2026-10-10): median ~750 ms, p95 ~2 s. Hooks call on every prompt. */
+/** Bound engine calls on the prompt path, where delay affects every interaction. */
 export const DEFAULT_TIMEOUT_MS = 3000;
 /** Media calls upload and decode megabytes; not yet measured, so the bound is generous and the caller may tighten it. */
 export const DEFAULT_MEDIA_TIMEOUT_MS = 30_000;
@@ -147,7 +144,8 @@ export function resolveApiKey(env: NodeJS.ProcessEnv = process.env): string | nu
 
 // ── Redaction (send-side control for principal text) ─────────────────────────
 
-const EMAIL_RE = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
+// Unicode letters and digits, so josé@example.com and a%b@example.com are masked whole (public issue #2866, @drpaulobernardy).
+const EMAIL_RE = /[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+\.\p{L}{2,}/gu;
 const PHONE_RE = /(?<![\w.])(?:\+\d{8,15}|\+?1?[\s.-]?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4})(?![\w.])/g;
 const INTL_PHONE_RE = /\+\d[\d\s().-]{7,}\d/g; // international format e.g. +44 20 7946 0958
 const SECRET_RES: RegExp[] = [
@@ -169,7 +167,7 @@ const SECRET_RES: RegExp[] = [
   ...SECRET_VALUE_SHAPES.map((re) => new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g")),
 ];
 
-/** Strip secret shapes, emails and phone numbers; cap length. Pure. Same behaviour as redactForJev, retired 2026-10-10. */
+/** Strip secret shapes, emails and phone numbers; cap length. Pure. */
 export function redactForEngine(text: string, maxChars = 2000): string {
   let out = text;
   for (const re of SECRET_RES) out = out.replace(re, "[REDACTED]");
@@ -310,9 +308,14 @@ function probMap(v: unknown): v is Record<string, number> {
   return isObj(v) && Object.values(v).every(isProb);
 }
 
+/** Float slack on the score bounds: a probability-weighted position can land a rounding step past the top level. */
+const SCORE_EPSILON = 1e-9;
+
 /**
  * Why an answer does not match its question's type and the answer schema, or null when it does. Pure.
  * `confidence` is checked when present and not required: nothing in Assay acts on it, and existing consumer fixtures omit it.
+ * A choice must name one of the question's own criteria and a score must sit on its levels (0 to levels - 1, the score being a
+ * 0-indexed expected value): an answer for an option or level the question never offered is not an answer to it.
  */
 export function answerProblem(q: Question, a: unknown): string | null {
   if (!isObj(a)) return "answer is not an object";
@@ -320,10 +323,13 @@ export function answerProblem(q: Question, a: unknown): string | null {
   if (a.type === "noul") return isProb(a.noul) ? null : "noul is not a probability";
   if (a.type === "choice") {
     if (typeof a.choice !== "string") return "choice is not a string";
+    if (!isObj(q.criteria) || !Object.hasOwn(q.criteria, a.choice)) return `choice ${JSON.stringify(a.choice)} is not one of the question's options`;
     if (a.confidence !== undefined && !isProb(a.confidence)) return "confidence is not a probability";
     return probMap(a.probabilities) ? null : "probabilities is not a map of probabilities";
   }
   if (typeof a.score !== "number" || !Number.isFinite(a.score)) return "score is not a number";
+  const levels = Array.isArray(q.criteria) ? q.criteria.length : 0;
+  if (a.score < -SCORE_EPSILON || a.score > levels - 1 + SCORE_EPSILON) return `score ${a.score} is outside the question's levels (0 to ${levels - 1})`;
   if (a.confidence !== undefined && !isProb(a.confidence)) return "confidence is not a probability";
   return probMap(a.probabilities) ? null : "probabilities is not a map of probabilities";
 }

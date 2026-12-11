@@ -1,8 +1,9 @@
 /**
- * AudioTempo — change the pace of an MP3 without changing its pitch (ffmpeg `atempo`).
+ * AudioTempo — the shared ffmpeg resolver, plus a tempo and pitch filter for an MP3.
  *
- * Fish applies pace itself (fish_speed), so nothing here is in the speech path. This is the shared ffmpeg
- * resolver (VoiceMaster) and the post-synthesis tempo and pitch filter for any caller that needs one.
+ * Nothing in any speech path stretches audio: ElevenLabs v4 ignores a speed setting and every voice plays exactly as
+ * rendered (ElevenLabs voice ISA ISC-15). stretchMp3 is here only for a caller that deliberately re-times an MP3 it
+ * owns; no voice caller does. ffmpegPath is the part callers share.
  *
  * ffmpeg is resolved from PATH, then the Homebrew and /usr/local locations, because the VoiceServer runs under launchd
  * with a thin PATH. With no ffmpeg the audio comes back unchanged and `stretched` is false, so the caller can log it.

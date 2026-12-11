@@ -1,12 +1,8 @@
 /**
  * HooksAlive — is the always-on layer actually firing in main sessions?
  *
- * Every hook fails open, so a bug that silences the per-prompt hooks looks
- * like nothing at all: no error, no missing line anyone notices, just a
- * system running without its memory, retrieval, and ISA sync. That is how
- * the fork-subagent misclassification (public issue #1911) stayed invisible
- * for three days privately and twenty on the public build — every main
- * session was treated as a subagent and nine hooks early-exited.
+ * Hooks fail open, so a classification bug can silently disable memory, retrieval and ISA sync.
+ * Treating a main session as a subagent makes per-prompt hooks exit early (public issue #1911).
  *
  * The check is deterministic and needs no hook to cooperate: MemoryTurnStart
  * writes `MEMORY/STATE/memory-inject/<session>.json` on every prompt it

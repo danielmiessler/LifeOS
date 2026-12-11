@@ -1,5 +1,8 @@
 /**
- * @version 1.6.0
+ * @version 1.0.6.4
+ * 2026-11-06 (public PR #2575, @JuckZ): every Windows spelling of a path is judged in its canonical form (device
+ * prefix off, 8.3 short names expanded from the disk, trailing dots and the default stream dropped), and one with no
+ * canonical form is SYSTEM, never out of tree. POSIX paths take exactly the old route.
  * 1.6.0 (2026-10-14): realpathDeepest walks the path as written and follows each link before the `..` after it; one exported token normalization (hashWords, hashPhraseToken, saltedTokenHash) shared with DeriveDenyHashes, and every declared n-gram size is scanned.
  * 1.5.0 (2026-10-13, LOSIntegrity security ranks 11 + 12): classifyTarget judges the canonical path —
  * relative paths resolved, ".." normalized, the deepest existing ancestor realpathed (symlink aliases,
@@ -19,11 +22,13 @@
  */
 
 import { readFileSync, existsSync, realpathSync, lstatSync, readlinkSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 import { isContained, isPatternAllowlisted, relativeToClaudeRoot } from "./containment-zones";
 import { getClaudeDir } from "./paths";
+import { canonicalOnDisk, canonicalPath, isGuardedBy, isWithin, nativeDisk, nativePath, type DiskProbe } from "./portable-path";
+import type { PlatformPath } from "node:path";
 
 /**
  * The guarded roots (deny side), resolved at call time. Two, deduplicated: the
@@ -42,11 +47,23 @@ export function guardRoots(): string[] {
   return Array.from(new Set([getClaudeDir(), join(process.env.HOME ?? homedir(), ".claude")]));
 }
 
-/** The most specific guarded root containing `absolutePath`, or null when it is out of every tree. */
-export function rootFor(absolutePath: string): string | null {
+/**
+ * The most specific guarded root containing `absolutePath`, or null when it is out of every tree.
+ * `roots`, `p` and `disk` default to this host; tests pass `path.win32` and a fake disk.
+ */
+export function rootFor(
+  absolutePath: string,
+  roots: string[] = guardRoots(),
+  p: PlatformPath = nativePath,
+  disk: DiskProbe = nativeDisk,
+): string | null {
   let best: string | null = null;
-  for (const root of guardRoots()) {
-    const inside = absolutePath === root || absolutePath.startsWith(root + "/");
+  for (const root of roots) {
+    // A path test, not a string test: on Windows `root + "/"` prefixed no real path, so no tree was guarded
+    // (public PR #2573, @JuckZ). The deny-side test also folds every Windows spelling (`\\?\`, `\\.\`,
+    // 8.3 short names, trailing dots) and counts one with no canonical form as inside (PR #2575).
+    // An empty root still holds nothing, and a `..` climb out of the root is outside it.
+    const inside = isGuardedBy(absolutePath, root, p, disk);
     if (inside && (best === null || root.length > best.length)) best = root;
   }
   return best;
@@ -156,8 +173,9 @@ export const PATH_UNRESOLVED_PATTERN = "path-unresolved";
 export function classifyTarget(
   absolutePath: string,
   claudeRoot?: string,
+  host: GuardHost = nativeHost,
 ): { classification: GuardClassification; relPath: string; unresolved?: true } {
-  const { verdicts, unresolved } = classifyForms(absolutePath, claudeRoot);
+  const { verdicts, unresolved } = classifyForms(absolutePath, claudeRoot, host);
   if (unresolved) return { classification: "system", relPath: absolutePath, unresolved: true };
   let best: { classification: GuardClassification; relPath: string } = { classification: "out-of-tree", relPath: absolutePath };
   for (const v of verdicts) if (RANK[v.classification] > RANK[best.classification]) best = v;
@@ -169,7 +187,14 @@ const MAX_LINK_HOPS = 40;
 
 /** Path components as written: empty and `.` segments dropped, `..` KEPT for the physical walk. */
 function rawComponents(p: string): string[] {
-  return p.split("/").filter((c) => c !== "" && c !== ".");
+  // Windows takes a backslash and "/" alike; POSIX splits on "/" only, as it always did.
+  return p.split(sep === "\\" ? /[\\/]/ : "/").filter((c) => c !== "" && c !== ".");
+}
+
+/** The filesystem root `p` starts at (`/`, `C:\\`, `\\\\host\\share\\`), in native separators. */
+function fsRoot(p: string): string {
+  const r = parse(p).root;
+  return sep === "\\" ? r.replace(/\//g, sep) : r;
 }
 
 /**
@@ -186,15 +211,16 @@ function rawComponents(p: string): string[] {
  */
 export function realpathDeepest(p: string): string | null {
   if (!p) return null;
-  const start = isAbsolute(p) ? p : `${process.cwd()}/${p}`;
-  const queue = rawComponents(start);
-  let cur = "/";
+  const start = isAbsolute(p) ? p : `${process.cwd()}${sep}${p}`;
+  // Walk from the path's own root: on Windows a walk from "/" made "C:" a component that never exists.
+  let cur = fsRoot(start);
+  const queue = rawComponents(start.slice(parse(start).root.length));
   let exists = true;
   let hops = 0;
   while (queue.length > 0) {
     const c = queue.shift()!;
     if (c === "..") { cur = dirname(cur); continue; } // `cur` is physical while `exists`: its dirname is the real parent
-    const next = cur === "/" ? `/${c}` : `${cur}/${c}`;
+    const next = cur.endsWith(sep) ? `${cur}${c}` : `${cur}${sep}${c}`;
     if (!exists) { cur = next; continue; }
     let isLink = false;
     try {
@@ -211,43 +237,63 @@ export function realpathDeepest(p: string): string | null {
     let target: string;
     try { target = readlinkSync(next); } catch { return null; }
     // The link's target replaces it; a relative target resolves from the link's own directory (`cur`).
-    if (isAbsolute(target)) cur = "/";
-    queue.unshift(...rawComponents(target));
+    if (isAbsolute(target)) cur = fsRoot(target);
+    queue.unshift(...rawComponents(isAbsolute(target) ? target.slice(parse(target).root.length) : target));
   }
-  return cur;
+  // Windows: the walk keeps a component as spelled, so an 8.3 short name (`C:\ROOT~1`) or a `\\?\`
+  // prefix would survive into the answer. The existing part goes through realpathSync.native, which
+  // returns the long final path (public PR #2575, @JuckZ). No canonical form: the spelling as walked,
+  // which classifyForms then counts as guarded. POSIX returns the walk unchanged.
+  return sep === "\\" ? (canonicalOnDisk(cur) ?? cur) : cur;
 }
 
-function insideRoot(p: string, root: string): boolean {
-  return p === root || p.startsWith(root.endsWith("/") ? root : root + "/");
+/** The path module, disk and real-location walk classifyForms runs on; tests pass `path.win32` and fakes. */
+export interface GuardHost {
+  path: PlatformPath;
+  disk: DiskProbe;
+  realpath: (p: string) => string | null;
 }
+
+const nativeHost: GuardHost = { path: nativePath, disk: nativeDisk, realpath: realpathDeepest };
 
 /**
  * Every (form of the target) x (form of each root) verdict. Forms of the target: the lexical path
  * (relative resolved against the process cwd, `..` normalized) and its real location (the path as
  * written, walked with every link followed before the `..` after it). Forms of a
  * root: as written and realpathed. `unresolved` when the real location cannot be established.
+ * On Windows each form also has its canonical spelling on disk (device prefix off, short names
+ * expanded), and a target or root spelling with no canonical form is a SYSTEM verdict: guarded,
+ * never out of tree (public PR #2575, @JuckZ).
  */
 export function classifyForms(
   path: string,
   claudeRoot?: string,
+  host: GuardHost = nativeHost,
 ): { verdicts: Array<{ classification: GuardClassification; relPath: string }>; unresolved: boolean } {
   if (!path) return { verdicts: [], unresolved: false };
-  const lexical = resolve(path);
+  const lexical = host.path.resolve(path);
   // The physical walk takes the path as written: `..` applies after each link is followed.
-  const real = realpathDeepest(path);
+  const real = host.realpath(path);
   const targets = real && real !== lexical ? [lexical, real] : [lexical];
   const roots = claudeRoot ? [claudeRoot] : guardRoots();
   const rootForms = new Set<string>();
   for (const r of roots) {
-    rootForms.add(resolve(r));
-    const rr = realpathDeepest(r);
+    rootForms.add(host.path.resolve(r));
+    const rr = host.realpath(r);
     if (rr) rootForms.add(rr);
   }
   const verdicts: Array<{ classification: GuardClassification; relPath: string }> = [];
+  if (host.path.sep === "\\") {
+    const onDisk = (s: string): string | null => canonicalOnDisk(s, host.path, host.disk);
+    const uncanonical = (s: string): boolean => canonicalPath(s, host.path) === null || onDisk(s) === null;
+    if ([path, ...targets, ...rootForms].some(uncanonical)) verdicts.push({ classification: "system", relPath: path });
+    for (const r of [...rootForms]) { const c = onDisk(r); if (c !== null) rootForms.add(c); }
+    for (const t of [...targets]) { const c = onDisk(t); if (c !== null && !targets.includes(c)) targets.push(c); }
+  }
   for (const t of targets) {
     // The most specific root form containing this target form.
     let root: string | null = null;
-    for (const r of rootForms) if (insideRoot(t, r) && (root === null || r.length > root.length)) root = r;
+    for (const r of rootForms) if (isWithin(t, r, host.path) && (root === null || r.length > root.length)) root = r;
     if (root === null) continue;
     const rel = relativeToClaudeRoot(t, root);
     if (isContained(t, root) || isPatternAllowlisted(rel)) verdicts.push({ classification: "user", relPath: rel });
@@ -386,16 +432,25 @@ export function loadHashContext(
     const m = /^DENYLIST_SALT=(.+)$/m.exec(readFileSync(envPath, "utf-8"));
     if (!m) return null;
     const salt = m[1].trim().replace(/^["']|["']$/g, "");
+    if (!salt.trim()) return null;
     const data = JSON.parse(readFileSync(hashesPath, "utf-8"));
     if (!Array.isArray(data.hashes) || data.hashes.length === 0) return null;
-    const hashes: Set<string> = new Set(data.hashes);
-    const ngramSizes: unknown = data.ngramSizes ?? [1, 2];
+    const hexLen = typeof data.hashes[0] === "string" ? data.hashes[0].length : 0;
+    if (hexLen < 1 || hexLen > 64
+      || !data.hashes.every((hash) => typeof hash === "string" && hash.length === hexLen && !/[^0-9a-f]/i.test(hash))) return null;
+    if (data.algo !== undefined && data.algo !== `sha256-salted-trunc${hexLen}`) return null;
+    if (data.count !== undefined && data.count !== data.hashes.length) return null;
+    const ngramSizes: unknown = data.ngramSizes === undefined ? [1, 2] : data.ngramSizes;
     // An n-gram size the scan cannot honour is a filter that cannot be used (evaluateWrite then blocks).
     if (!Array.isArray(ngramSizes) || ngramSizes.length === 0
       || !ngramSizes.every((n) => Number.isInteger(n) && n >= 1 && n <= MAX_PHRASE_WORDS)) return null;
-    return { hashes, salt, ngramSizes: ngramSizes as number[], minLen: data.minLen ?? 4, hexLen: data.hashes[0].length };
+    const minLen = data.minLen === undefined ? 4 : data.minLen;
+    // The producer emits single-word tokens as short as four characters.
+    if (!Number.isInteger(minLen) || minLen < 1 || minLen > 4) return null;
+    const hashes = new Set<string>(data.hashes.map((hash: string) => hash.toLowerCase()));
+    return { hashes, salt, ngramSizes, minLen, hexLen };
   } catch {
-    return null; // fail-open: a broken hash file never breaks writes
+    return null; // evaluateWrite blocks when a derived filter exists but cannot be loaded.
   }
 }
 
@@ -510,7 +565,7 @@ export function evaluateWrite(
     };
   }
   // Private-skill SOURCE files are deny-scanned even when the containment zone marks
-  // them USER (2026-07-23 separation tooth) — unless the file is hygiene-allowlisted
+  // them USER unless the file is hygiene-allowlisted
   // (release tooling / the customer skill's own name) or pattern-allowlisted.
   const gateAsPrivateSkill =
     classification === "user" &&

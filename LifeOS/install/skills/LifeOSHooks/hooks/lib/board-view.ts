@@ -7,6 +7,8 @@
  * in a plain terminal (`toAnsi`), so a look can be checked before the module reloads.
  */
 
+import { blankLabelControls } from "./route-label";
+
 export interface Seg { text: string; color?: string; bg?: string; bold?: boolean; dim?: boolean; italic?: boolean }
 export type Row = Seg[];
 
@@ -74,8 +76,8 @@ export function pad(s: string, n: number): string {
 
 /** A section heading: a small bold label in its colour, then a hairline to the edge. */
 export function heading(label: string, color: string, width: number, note?: string): Row {
-  const head: Row = [{ text: "▍", color }, { text: label.toUpperCase(), color, bold: true }];
-  if (note) head.push({ text: `  ${note}`, color: C.muted });
+  const head: Row = [{ text: "▍", color }, { text: blankLabelControls(label).toUpperCase(), color, bold: true }];
+  if (note) head.push({ text: `  ${blankLabelControls(String(note))}`, color: C.muted });
   const used = cellWidth(rowText(head)) + 1;
   head.push({ text: " " + "─".repeat(Math.max(0, width - used)), color: C.track });
   return head;
@@ -92,20 +94,21 @@ export function modelColor(label: string): string {
 
 /** The ISA chip in the band head: `🧗 CLIMBING  example-slug  ███━━━━ 3/16`. */
 export function isaChip(icon: string, label: string, slug: string, progress: string): Row {
-  const m = /^(\d+)\s*\/\s*(\d+)$/.exec(progress.trim());
+  const shownProgress = blankLabelControls(progress).trim();
+  const m = /^(\d+)\s*\/\s*(\d+)$/.exec(shownProgress);
   const row: Row = [
-    { text: `${icon} ` },
-    { text: label.toUpperCase(), color: C.label, bold: true },
+    { text: `${blankLabelControls(icon)} ` },
+    { text: blankLabelControls(label).toUpperCase(), color: C.label, bold: true },
     { text: " · ", color: C.faint },
-    { text: slug, color: C.text },
+    { text: blankLabelControls(slug), color: C.text },
     { text: " " },
   ];
   if (m && Number(m[2]) > 0) {
     const pct = (Number(m[1]) / Number(m[2])) * 100;
     row.push(...meter(pct, 10, pct >= 100 ? C.ok : C.accent), { text: " " });
-    row.push({ text: progress.trim(), color: pct >= 100 ? C.ok : C.accent, bold: true });
-  } else if (progress.trim()) {
-    row.push({ text: progress.trim(), color: C.accent, bold: true });
+    row.push({ text: shownProgress, color: pct >= 100 ? C.ok : C.accent, bold: true });
+  } else if (shownProgress) {
+    row.push({ text: shownProgress, color: C.accent, bold: true });
   }
   return row;
 }
@@ -175,7 +178,7 @@ const isOpen = (r: { state: string }) => r.state === "running" || r.state === "s
 
 function oneLine(text: string): string {
   // Names, labels and reasons come from journals and agent output: control characters never reach the terminal.
-  return text.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim();
+  return blankLabelControls(text).replace(/\s+/g, " ").trim();
 }
 
 /** A finite number from untrusted input, else 0: a count never carries text into a row. */
@@ -334,6 +337,9 @@ export function workflowCardRows(run: WfRun | null | undefined, nowMs: number, c
     if (queued > 0) add(`⏸ ${queued} queued`, C.faint);
     if (more > 0) add(`⚠ ${more} more need attention`, WF_TONE.fault);
     if (fold.length > 1) rows.push(fold);
-    return rows.map((r) => clipRow(r.map((g) => (/[\u0000-\u001f\u007f-\u009f]/.test(g.text) ? { ...g, text: oneLine(g.text) } : g)), columns));
+    return rows.map((r) => clipRow(r.map((g) => {
+      const text = blankLabelControls(g.text);
+      return text === g.text ? g : { ...g, text: text.replace(/\s+/g, " ").trim() };
+    }), columns));
   } catch { return []; }
 }

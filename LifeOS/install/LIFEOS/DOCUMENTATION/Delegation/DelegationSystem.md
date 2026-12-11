@@ -3,7 +3,7 @@ name: DelegationReference
 description: Comprehensive delegation and agent parallelization patterns. Reference material extracted from SKILL.md for on-demand loading.
 created: 2025-12-17
 extracted_from: SKILL.md lines 535-627
-version: 1.8.0
+version: 1.0.8.3
 ---
 
 > **RETIRED 2026-07-21 (BLE capability-surfacing cleanup).** The Delegation skill and this
@@ -13,9 +13,9 @@ version: 1.8.0
 > turn, skills list their USE WHEN, agent types their descriptions, ToolSearch loads the
 > rest. What LifeOS keeps is only what the harness can't know: election rules and spend
 > facts (Algorithm §Spend), the fork-reviewer clause (criterion 11), dispatch/model rules
-> (OPERATIONAL_PREFERENCES § Model selection). The `retired-tokens` /ic check blocks this rot
+> (PREFERENCES § Model selection). The `retired-tokens` /ic check blocks this rot
 > class from returning. One exception is current: `## Dispatch practice` below (added 2026-09-24),
-> which Algorithm § Routing points to for how a leg is sent. Everything else is history.
+> which PREFERENCES § Routing points to for how a leg is sent. Everything else is history.
 
 # Delegation & Parallelization Reference
 
@@ -39,7 +39,7 @@ Agents that omit `model` inherit the session model (harness behavior — the Age
 
 | Task Type | Model | Why |
 |-----------|-------|-----|
-| *(This table is the Claude-tier ladder, the default for an install with no other vendor. Where `WORK_LADDER` in `LIFEOS/TOOLS/models.ts` names worker agents, send the leg to the worker for that level instead; `OPERATIONAL_PREFERENCES § Model selection` decides.)* | | |
+| *(This table is the Claude-tier ladder, the default for an install with no other vendor. Where `WORK_LADDER` in `LIFEOS/TOOLS/models.ts` names worker agents, send the leg to the worker for that level instead; `PREFERENCES § Model selection` decides.)* | | |
 | Deep reasoning, complex architecture, strategic decisions | `opus` | Maximum intelligence needed |
 | Standard implementation, moderate complexity, most coding | `sonnet` | Good balance of speed + capability |
 | Simple lookups, file reads, quick checks, parallel grunt work | the light worker, else `sonnet` | Fast and cheap. Never the smallest Claude tier: it cannot hold a brief, and as a worker wrapper it did the work itself and returned nothing |
@@ -54,7 +54,7 @@ Agent({ prompt: "Check if blue bar exists on website", subagent_type: "general-p
 Agent({ prompt: "Senior engineer, TDD. Implement the login form validation", subagent_type: "general-purpose" })
 
 // RIGHT - Opus for complex architectural planning
-Agent({ prompt: "System design / distributed systems. Design the distributed caching strategy", subagent_type: "general-purpose", model: "opus" })
+Agent({ prompt: "System design / distributed systems. Design the distributed caching strategy", subagent_type: "Fable" })
 ```
 
 **Rule of Thumb:**
@@ -80,7 +80,7 @@ Compose task-specific agents by writing the role/perspective/voice directly into
 - **Architecture/design** → Use `general-purpose` with a system-design / distributed-systems brief in the prompt
 - **Everything else** → Write a distinct inline brief per agent → `subagent_type: "general-purpose"`
 
-### History: Agent routing (Agent Teams as the default is retired; `TeamCreate` and `team_name` no longer exist, and routing is Algorithm § Routing)
+### History: Agent routing (Agent Teams as the default is retired; `TeamCreate` and `team_name` no longer exist, and routing is PREFERENCES § Routing)
 
 **Three Agent Systems — preference order:**
 
@@ -114,9 +114,9 @@ Compose task-specific agents by writing the role/perspective/voice directly into
 2. Launch each brief as `subagent_type: "general-purpose"`
 3. Each agent's voice is described in the brief
 
-**For research specifically:** Use the Research skill. Quick and Standard run each vendor's search as a tool call in the session, with no agent; Extensive and Deep fan out the dedicated researcher agents (ClaudeResearcher, GeminiResearcher, etc.) as parallel legs.
+**For research specifically:** Use the Research skill (Answer, Investigate, Prospect, Identify). Its quick and cross-checked depths run each vendor's search as a tool call in the session, with no agent; extensive depth and investigations fan out the dedicated researcher agents (ClaudeResearcher, GeminiResearcher, CodexResearcher, PerplexityResearcher) as parallel legs, with Grok only when the principal names it.
 
-**Before spawning any agent:** Router rules 27–28 (Algorithm § Routing) apply. A subagent on the session's own model earns its place only through parallel width, a fresh-eyes review, or context the session can't hold, and a skill (the how) or a tool (the doing) comes before a new agent (Router ISA F12, 2026-10-24).
+**Before spawning any agent:** PREFERENCES § Routing applies. A subagent on the session's own model earns its place only through parallel width, a fresh-eyes review, or context the session can't hold, and a skill (the how) or a tool (the doing) comes before a new agent (Router ISA F12, 2026-10-24).
 
 **Reference:** agent routing (`LIFEOS/DOCUMENTATION/Agents/AgentSystem.md`) | Managed Agents: https://www.anthropic.com/engineering/managed-agents
 
@@ -181,10 +181,10 @@ Timing: DEEP — comprehensive analysis.
 
 ## Dispatch practice
 
-Which lane a leg gets is Algorithm § Routing. These say how the leg is sent; they moved here from the routing rules on 2026-09-24.
+Which lane a leg gets is PREFERENCES § Routing. These say how the leg is sent; they moved here from the routing rules on 2026-09-24.
 
-- A leg goes down in one call: `bun ~/.claude/LIFEOS/TOOLS/Worker.ts <sol|astra> --slug <slug> --cwd <absolute task dir>`, in the background. Without `--cwd` the codex child runs in the caller's directory, and the helper refuses that when it is the LifeOS install. A Workflow agent waits on the run with `Worker.ts wait <sol|astra> --slug <slug>`.
-- The `Haiku` agent (at its routed effort, passed as the Agent tool's `effort` parameter) runs in session; the `Sol` wrapper only when the leg needs a Claude-side tool.
+- A leg goes down in one call: `bun ~/.claude/LIFEOS/TOOLS/Worker.ts <sol|astra|neon|carbon|argon|opus|sonnet> --slug <slug> --cwd <absolute task dir>`, in the background. Sol and Astra run on codex (CodexProgress.ts); Neon, Carbon and Argon on the Antigravity plan (agy) inside macOS Seatbelt, with the Gemini CLI on the API key as the fallback (GeminiProgress.ts). Without `--cwd` the child runs in the caller's directory, and the helper refuses that when it is the LifeOS install. A Workflow agent waits on the run with `Worker.ts wait <worker> --slug <slug>`. `--host <fleet machine|auto>` sends a Sol or Astra leg to a fleet machine, and is required for Opus and Sonnet, which run Claude Code only there; its files and record stay here (`Fleet/FleetSystem.md` § How a worker lane runs remotely).
+- Haiku runs in session as a native dispatch (`Agent({ subagent_type: "general-purpose", model: "haiku", effort })`, no agent file since 2026-11-20).
 - A worker facing an undecided choice returns `needs-judgment` instead of guessing.
 - Fully specified work gets a script, not a model.
 - Two stalls on one problem: re-dispatch one rung up. A stall at the top goes to the principal.

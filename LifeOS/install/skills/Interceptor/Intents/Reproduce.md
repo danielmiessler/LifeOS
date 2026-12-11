@@ -56,8 +56,10 @@ interceptor eval "(() => {
   const entries = performance.getEntriesByType('resource').filter(e => e.name.includes('.js') || e.name.includes('.css'));
   const failed = entries.filter(e => e.transferSize === 0 && e.decodedBodySize === 0);
   return JSON.stringify({ failedResources: failed.map(e => e.name) });
-})()" --main --context "$INTERCEPTOR_TEST_CONTEXT_ID"
+})()" --main --no-reload --context "$INTERCEPTOR_TEST_CONTEXT_ID"
 ```
+
+`--no-reload` matters on a reproduction: when a page's CSP blocks string eval, Interceptor's MAIN-world recovery reloads the tab, which discards the broken state you came to look at; with the flag it returns the CSP error instead.
 
 Then the network log:
 
@@ -65,7 +67,7 @@ Then the network log:
 interceptor net log --json --context "$INTERCEPTOR_TEST_CONTEXT_ID"
 ```
 
-Look for 404s on JS/CSS bundles (missing build artifacts, a common root cause of blank-screen deploys), failed API calls (500s, timeouts), CORS errors, and mixed content warnings.
+Look for 404s on JS/CSS bundles (missing build artifacts, a common root cause of blank-screen deploys), failed API calls (500s, timeouts), CORS errors, and mixed content warnings. Failed and aborted requests appear with status 0 and the error text, and requests made inside iframes are included. Narrow a long log with `--filter <substr>`, `--since 5m` and `--limit N`.
 
 ### 4. Page content
 

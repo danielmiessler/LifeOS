@@ -38,8 +38,8 @@
  *                           kind "optout" (a highlight ring that silently sits on the wrong text passed the gate
  *                           that way), examined once over every cover-ok in the root. A cover-ok that overlaps text
  *                           ink at a checked time with only a reason is also an "optout" finding, once per element:
- *                           what sits on text must name its target (strike bars with a reason sat low and
- *                           nothing measured them). data-textfit="ignore" still needs no reason.
+ *                           name the text target so the overlap can be measured. data-textfit="ignore" still
+ *                           needs no reason.
  *
  * Checks, per visible text fragment (computed opacity ≥ 0.5 up the chain, visibility visible, not display none):
  *   frame     ink box past the frame, or within 5% of an edge (title-safe: 54 px top/bottom, 96 px sides at 1080p;
@@ -1012,9 +1012,9 @@ export async function textFit(opts: TextFitOptions): Promise<TextFitResult> {
   const inst = await ensureInstalled();
   const profile = mkdtempSync(join(tmpdir(), "lifeos-hf-textfit-"));
   const chrome = Bun.spawn(sandboxed([
-    // Same launch as the seam's probe (probe.ts): Chrome's own sandbox cannot start inside sandbox-exec.
+    // Chrome's own sandbox cannot start inside sandbox-exec. Keep file URL origin checks enabled.
     inst.browserPath, "--headless", "--no-sandbox", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check",
-    "--disable-background-networking", "--disable-component-update", "--disable-sync", "--allow-file-access-from-files", "--hide-scrollbars",
+    "--disable-background-networking", "--disable-component-update", "--disable-sync", "--hide-scrollbars",
     "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost", `--window-size=${root.width},${root.height}`, "about:blank",
   ]), { stdout: "ignore", stderr: "pipe", stdin: "ignore" });
   let cdp: Cdp | undefined;

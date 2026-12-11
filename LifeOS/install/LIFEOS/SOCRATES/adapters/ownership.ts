@@ -3,7 +3,12 @@
  *
  * Registration expiry per owned zone via RDAP (rdap.org bootstrap), cert expiry
  * via a TLS connect. Zones come from the Atlas snapshot (kind=domain, apex
- * only). Per-domain instances under the assigned questions.
+ * only), minus the domains the principal decided to let go, which are listed
+ * with their decision in LIFEOS/USER/SOCRATES/released-domains.json. A released
+ * domain is not one he means to keep, so its planned lapse is not a finding
+ * (ACH-1072: a decommissioned domain's empty zone stays in the account until
+ * the registry deletes it, so it failed SOC-0007 daily after its planned
+ * lapse). Per-domain instances under the assigned questions.
  */
 
 import { existsSync, readFileSync } from "node:fs";
@@ -14,22 +19,43 @@ import type { Adapter } from "./types";
 import type { AnswerInput } from "../Store";
 import type { Question } from "../Registry";
 
-const VERSION = "ownership/1.0.0";
+const VERSION = "ownership/1.1.0";
 const SNAPSHOT = join(homedir(), ".local/state/lifeos/atlas/snapshot.json");
+const CLAUDE = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+const releasedPath = () =>
+  process.env.SOCRATES_RELEASED_DOMAINS ?? join(CLAUDE, "LIFEOS/USER/SOCRATES/released-domains.json");
 const WARN_DAYS = 45;
+
+type SnapshotAsset = { kind: string; status: string; canonical_key: string };
+
+/** Domains the principal decided to let lapse. Only an entry naming its decision date and evidence counts,
+ *  so a bare name typed into the file can never silence the check. Missing file: none released. */
+export function releasedDomains(path = releasedPath()): Set<string> {
+  if (!existsSync(path)) return new Set();
+  const j = JSON.parse(readFileSync(path, "utf8")) as { domains?: Array<{ domain?: string; decided?: string; evidence?: string }> };
+  return new Set(
+    (j.domains ?? [])
+      .filter((d) => d.domain && d.decided && /^\d{4}-\d{2}-\d{2}$/.test(d.decided) && d.evidence)
+      .map((d) => d.domain!.toLowerCase()),
+  );
+}
 
 function apexZones(): string[] {
   if (!existsSync(SNAPSHOT)) return [];
-  const snap = JSON.parse(readFileSync(SNAPSHOT, "utf8")) as { assets?: Array<{ kind: string; status: string; canonical_key: string }> };
-  const domains = (snap.assets ?? [])
+  const snap = JSON.parse(readFileSync(SNAPSHOT, "utf8")) as { assets?: SnapshotAsset[] };
+  return ownedZones(snap.assets ?? [], releasedDomains());
+}
+
+/** Apex zones Atlas sees as active that the principal still means to own. Pure, for tests. */
+export function ownedZones(assets: SnapshotAsset[], released: Set<string>): string[] {
+  const domains = assets
     .filter((a) => a.kind === "domain" && a.status === "active")
     .map((a) => a.canonical_key.replace(/^domain:/, ""))
     .filter((d) => !d.endsWith(".workers.dev"));
   // Apex = two labels (foo.tld), and must actually look like a domain — Atlas
-  // snapshots can carry junk display keys (a literal "9.95" survived the label
-  // count on first live run).
+  // snapshots can carry display keys such as decimal values that also contain a dot.
   const shape = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?\.[a-z]{2,}$/;
-  return [...new Set(domains.filter((d) => d.split(".").length === 2 && shape.test(d)))].sort();
+  return [...new Set(domains.filter((d) => d.split(".").length === 2 && shape.test(d) && !released.has(d)))].sort();
 }
 
 /** whois fallback for TLDs without RDAP coverage (.ai notably). Parses the expiry line. */
@@ -99,7 +125,7 @@ export const ownership: Adapter = {
             evidence: days === null ? "no expiry via RDAP or whois" : `registration expires in ${days}d (${source})`,
             computed_from: {
               touched: [source],
-              untouched: ["registrar auto-renew status (expiry, not renewal intent)", "trademarks", "app-store listings"],
+              untouched: ["registrar auto-renew status (expiry, not renewal intent)", "domains released by decision (USER released-domains.json)", "trademarks", "app-store listings"],
             },
             closer_version: VERSION,
           });

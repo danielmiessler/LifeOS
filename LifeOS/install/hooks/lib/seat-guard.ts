@@ -14,7 +14,7 @@ export const SEAT_IDLE_MIN = 10;
 /**
  * Minutes since this machine last saw keyboard or mouse input, or null when unreadable.
  * LIFEOS_SEAT_IDLE_MIN replaces the reading: Assay's replay sets it to the idle time a past turn ran under
- * (STATVS ISA ISC-52). Only the process that starts the hook can set it; a tool call cannot.
+ * (Replay ISA ISC-52). Only the process that starts the hook can set it; a tool call cannot.
  */
 export function machineIdleMinutes(): number | null {
   const injected = process.env.LIFEOS_SEAT_IDLE_MIN;

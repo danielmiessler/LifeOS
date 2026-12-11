@@ -2,7 +2,7 @@
 metadata:
   short-description: "Author and revise prose in the principal's voice; audit AI patterns and score with Pangram. Use DetectAI for detection only and WriteStory for fiction."
 name: Writing
-version: 1.3.1
+version: 1.0.3.8
 evals:
   suites: [voice-principal]
   deterministic:
@@ -54,17 +54,19 @@ Before executing, load the matching bundle with the deterministic loader:
 
 It returns the selected instructions, their mandatory dependencies and source hashes; follow every returned requirement. Required external references and audits still apply. Skill-local paths resolve from the skill root, `LIFEOS/` paths from the install root. An unchanged section already in context needs no second read; after compaction or a source change, reload the relevant bundle.
 
-For bundle reads, set the shell tool output budget to 30000 tokens, and a code-mode wrapper's output budget to 30000 too. A truncation warning anywhere, not only at the `END CONTEXTLOAD` marker, means the load did not succeed.
+For bundle reads, where the front door has a tool output budget you can set (Codex, a code-mode wrapper), set it to 30000 tokens; Claude Code's shell tool has none to set. A truncation warning anywhere, not only at the `END CONTEXTLOAD` marker, means the load did not succeed.
 
 `list` shows sections and bundles; `search "query"` searches the preserved guide. A failed search does not establish absence: inspect the index, broaden the query, or load `full`. If the loader fails, read `References/CompleteGuide.md` and every relevant intent file directly. Never proceed on a partial load.
 
 ## Data & Config
 
-The skill config is `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Writing/Config.md`. It names the voice directory (`voice_dir`, holding `Corpus.md`, `Exemplars.md`, `PostExemplars.md`, `VoiceProfile.md`, `VoiceProfile.json`), an optional published-content index (`corpus_cli`), the preview browser, and the few example phrases the gate and judge quote. With no config, `VoiceGate.ts` and `VoiceJudge.ts` stop with exit 2 and point at the guide. First-time set-up, field tables and a proof run: [`Setup.md`](Setup.md). The full key and file tables are in `References/CompleteGuide.md` § Data & Config, loaded by the `principal` bundle. `bun Tools/WritingConfig.ts status` reports what is configured.
+The skill config is `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Writing/Config.md`. It names the voice directory (`voice_dir`, holding `Corpus.md`, `Exemplars.md`, `PostExemplars.md`, `VoiceProfile.md`, `VoiceProfile.json`), an optional published-content index (`corpus_cli`), and the few example phrases the gate and judge quote. With no config, `VoiceGate.ts` and `VoiceJudge.ts` stop with exit 2 and point at the guide. First-time set-up, field tables and a proof run: [`Setup.md`](Setup.md). The full key and file tables are in `References/CompleteGuide.md` § Data & Config, loaded by the `principal` bundle. `bun Tools/WritingConfig.ts status` reports what is configured.
 
 The env key is `PANGRAM_API_KEY` (ScoreAI only).
 
 ## Gotchas
+
+- **This skill owns every piece of prose that goes out in the principal's voice or the DA's: posts, emails, Discord messages, articles.** No other skill writes that prose by hand. `Tools/VoiceJudge.ts` is the check (`--short` for a social post, `--short --linkedin` for a LinkedIn post, `--blind` for an email, a message or an article); it records its verdict for the exact text, and every send and publish tool (X, Broadcast, Substack, `gmail.ts`, the Discord sender, `YouTubeUpload.ts`, the podcast publisher, and any tool added later) refuses text with no passing record (`LIFEOS/TOOLS/lib/SendGate.ts`). A flagged line is cut or plainly restated, never fixed by adding feeling.
 
 The skill's gotchas live in `References/CompleteGuide.md` § Gotchas, a `required` section in `Context.json` that every bundle loads.
 

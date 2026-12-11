@@ -1,74 +1,73 @@
 ---
 name: Council
-evals:
-  manual:
-    reason: "the value of a debate depends on substantive disagreement and a defensible synthesis for the supplied decision"
-    falsifier: "the reviewer finds the transcript lacks relevant opposing arguments or the conclusion ignores material evidence"
 metadata:
-  short-description: "Run collaborative multi-agent debates with visible rounds to weigh options and find a path. Use RedTeam for adversarial attack."
-version: 1.2.2
-description: "Multi-agent collaborative debate producing visible round-by-round transcripts with real intellectual friction — members are topic-briefed custom agents, run as a 3-round DEBATE or a 1-round QUICK check, to find the best path. USE WHEN council, debate, multiple perspectives, weigh options, deliberate, get different views, what would experts say, pros and cons. NOT FOR pure adversarial attack (use RedTeam)."
+  short-description: "Put one decision to a strong model from each lab with the same brief, and get a verdict plus the disagreement that remains."
+version: 1.0.2.5
+description: "Puts one decision or question to one strong model from each lab (Anthropic, OpenAI, Google) with the same brief and no personas: a blind first round, cross-examination, an agreement map computed in code, and a verdict naming the recommended path and the disagreement that remains, run as a multi-round DEBATE or a one-round QUICK check. USE WHEN council, debate, multiple perspectives, weigh options, deliberate, get different views, what would experts say, what do the other models think, second opinions from other labs, pros and cons. NOT FOR pure adversarial attack (use RedTeam), or several critics reviewing a finished artifact (the CriticPanel workflow)."
 ---
 
 # Council
 
-Runs a multi-agent debate. Topic-briefed members discuss a topic over rounds, respond to each other's actual points, and surface insights through real intellectual friction. You get a visible round-by-round transcript plus a synthesis. DEBATE runs three rounds; QUICK runs one for a fast perspective check.
+Council puts one decision to one strong model from each lab and reports what they conclude, where they still split, and what would settle it. Every member gets the same brief: the same question, the same material, the same instructions, with no persona, role or stance. The members differ only in which lab trained them, so a disagreement between them is one the question produced, never one a script assigned.
 
-One model gives one frame and one set of blind spots, and "pros and cons" gives a flat list with no one pushing back; distinct experts who disagree on the merits expose the weak parts of an idea before you commit.
+`Tools/Council.ts` owns the moves. It sends the brief, keeps round one blind, shows members to each other only as letters during cross-examination, stops the rounds when positions stop moving, names any lab that did not answer, and computes the agreement map from the transcript. The session writes the verdict from that run, and `check` refuses a verdict that does not match it. DEBATE runs up to four rounds (five at depth `deep`); QUICK runs the blind round only.
 
 ## Ideal State
 
-- Every council is four different topic-specific member briefs, written before the first round runs, each giving a name, the member's role/expertise, the stance they hold, and what they'll push on; no member is a bare built-in agent type with no persona.
-- The members are split across vendors so the debate never shares one lineage's blind spots; a member that failed or did not run on its requested vendor is named in the transcript, never silently dropped or kept.
-- Every member argues from the full context the request supplied (the measured facts, files, quotes and constraints), so positions engage the actual decision rather than a generic version of it.
-- Members answer each other's actual points by name, and the transcript shows that friction round by round.
-- The output ends in a usable verdict (a recommended path for DEBATE, proceed / reconsider / escalate for QUICK) that states remaining disagreement instead of forcing consensus.
-- The answer delivered is the finished debate; no member's work is still running when it is handed over.
+- Every member of a council received the same system prompt, question and material, byte for byte, with no persona, role or stance; members differ only by the lab whose model answered.
+- A council has members from at least two labs, three by default, each named by the model that actually ran; a lab that failed, or whose call was answered by another lab, is named as missing with the reason, never substituted and never silently dropped.
+- Members argue from the material itself: the files the decision turns on reached every member whole, and the transcript lists them.
+- Every statement the verdict makes about agreement or disagreement matches the agreement map the tool computed from the transcript.
+- The output ends in a usable verdict (a recommended path for DEBATE; Proceed, Reconsider or Need full debate for QUICK) that names the strongest objection still standing and states remaining disagreement instead of forcing consensus.
+- The answer delivered is the finished council: `Council.ts check` passed on the run and its verdict, and no member's turn is still running.
 
 ## Intent Routing
 
 | Intent | Trigger | File |
 |--------|---------|------|
-| **Debate** | "council", "debate", full structured debate (3 rounds, transcript + synthesis) | `Intents/Debate.md` |
-| **Quick** | "quick council check", fast perspective check (1 round, initial positions only) | `Intents/Quick.md` |
+| **Debate** | "council", "debate", a decision worth cross-examination (blind round, then cross-examination until positions settle, transcript + verdict) | `Intents/Debate.md` |
+| **Quick** | "quick council check", fast independent positions (one blind round) | `Intents/Quick.md` |
 
 | File | Read when |
 |------|-----------|
-| `CouncilMembers.md` | writing member briefs, default perspective slots, and the launch command (vendor split, level, no fallback) |
-| `OutputFormat.md` | length, tone and naming rules for every member answer, in both intents |
-| `Setup.md` | first-time setup: the OpenAI login the second vendor needs, and a read-only check |
+| `CouncilMembers.md` | why members share one brief, which labs sit on a council, depth and level, and what a member sees in each round |
+| `OutputFormat.md` | the verdict and deliverable format, in both intents |
+| `Tools/Council.help.md` | every flag, the run file's fields, the stop rule and exit codes |
+| `Setup.md` | first-time setup: the OpenAI login and the Google key the second and third labs need, and a read-only check |
 
-Council is collaborative-adversarial (debate to find the best path) and produces visible transcripts; pure adversarial attack is not a Council intent — redirect to the RedTeam skill.
+Council weighs a decision. Pure adversarial attack is not a Council intent (the RedTeam skill), and neither is a panel of critics reviewing a finished artifact (the CriticPanel workflow).
 
 ## Data & Config
 
-User customizations live at `<configRoot>/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Council/` (`configRoot` is `$CLAUDE_CONFIG_DIR` when set, else `~/.claude`). When that directory exists, its PREFERENCES.md, configurations and resources override the defaults here; when it is absent, the defaults stand.
+User customizations live at `<configRoot>/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Council/` (`configRoot` is `$CLAUDE_CONFIG_DIR` when set, else `~/.claude`). When that directory exists, its PREFERENCES.md, configurations and resources override the defaults here; when it is absent, the defaults stand. `config.json` there may name the model a lab's seat runs (`seat_models`, lab to a `models.ts` registry key; `CouncilMembers.md` § The labs); with no file every seat runs its lab's strongest model.
 
-First-time setup for the vendor split is in [Setup.md](Setup.md).
+First-time setup for the three labs is in [Setup.md](Setup.md).
 
 ## Integration
 
 **Works well with:**
-- **RedTeam** - Pure adversarial attack after collaborative discussion
-- **Research** - Gather context before convening the council
+- **Research** - Gather the facts first and pass them as a context file; a member cannot look anything up
+- **RedTeam** - Pure adversarial attack on the path the council recommends
 
 ## Gotchas
 
-- There is no composition tool and no trait matrix. Members are inline briefs (`CouncilMembers.md` § The brief), each run as one direct call, with an `Agent` spawn only when the member must fetch something live; in the 2026-09-18 paired probe each subagent member cost about 100k tokens of injected context and one wrapped its answer in a report about itself (`CouncilMembers.md` § Launch).
-- More agents ≠ better debate. 4-6 well-briefed agents outperform 12 generic ones.
+- Members are direct model calls, never subagents. In the 2026-09-18 paired probe each subagent member cost about 100k tokens of injected context and one wrapped its answer in a report about itself, while the direct call held its shape on all four (`CouncilMembers.md` § Launch).
+- Personas were removed on 2026-11-15. A member given a stance ("believes push-first, will attack SSE") performs it, so the friction was scripted before anyone had thought. Do not bring them back as an option; when the wish is coverage of angles rather than independent judgment, that is IterativeDepth.
+- The question is the brief, and every member reads the same one. A leading question tilts all three the same way, and three models agreeing with a tilted brief looks exactly like consensus. State the decision neutrally and put the facts in context files; on the first proof run (2026-11-15) the question called one option "the new design", and Assay's grade of the deliverable flagged it. When an angle must be covered (security, cost), write it into the question for every member; a concern handed to one member is read by one lab and can no longer be told apart from that lab's own view.
+- The Google member runs on the Antigravity plan login first and is paid per token on `GOOGLE_API_KEY` only when the plan cannot serve the call; the Anthropic and OpenAI members run on subscription logins.
 
 ## Examples
 
 ```
 User: "Council: Should we use WebSockets or SSE?"
-→ Debate intent: a real-time architect, a frontend-DX advocate, an ops skeptic and a researcher
-→ A 3-round transcript ending in a recommended path, the strongest objection still standing, and what would flip it
+→ Debate intent: the question with both options, the service's requirements doc as context, three labs
+→ A verdict with the recommended path, where the three split, the strongest objection standing and what would flip it, over the checked transcript
 
 User: "Quick council check: Is this API design reasonable?"
-→ Quick intent: four API-relevant members
-→ One round of 30-50 word takes and a Proceed / Reconsider / Need full debate call
+→ Quick intent: the design file as context, one blind round
+→ Three independent positions and a Proceed / Reconsider / Need full debate call
 
 User: "Council: Is AI overhyped?"
-→ Debate intent: an AI builder, a security skeptic, a pragmatic engineer and an evidence analyst
-→ A 3-round transcript where at least one stance sharpens under challenge, with disagreements left standing
+→ Debate intent: the question as asked, no options
+→ A transcript where a position that moved says what moved it, and the split that survives cross-examination is stated, not smoothed over
 ```

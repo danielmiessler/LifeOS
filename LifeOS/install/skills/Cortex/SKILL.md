@@ -1,13 +1,13 @@
 ---
 name: Cortex
 metadata:
-  short-description: "Search and manage the typed Knowledge Archive; recall prior sessions, conversations, and ISAs."
-version: 2.2.1
+  short-description: "Search and manage typed Cortex notes and recall prior sessions, conversations, and ISAs."
+version: 2.0.2.11
 evals:
   manual:
     reason: "memory retrieval and archive management must be checked against the requested prior work and the authorized corpus"
     falsifier: "the reviewer finds the result misses a material relevant record, attributes content to the wrong source, or proposes an unauthorized write"
-description: LifeOS memory, prior-session recall, and learning capture. USE WHEN capture this learning, document this learning, what did we learn recently, recent learnings, cortex, knowledge, knowledge base, search knowledge, what do we know about, archive, harvest, knowledge status, develop note, add to knowledge, add a people or company note, ingest, contradictions, knowledge graph, retrieve, mine conversations, distill, weekly digest, cortex digest, context search, prior work, recall, remember, remember when we, previous sessions, context recovery, what did we do, what did we do with, we just worked on, didn't we already fix, why did we change, find session, search history, resume, pick up where we left off, cold start, yesterday's work, last week, the one about. NOT FOR published-content search, or mining one piece of content for the system.
+description: LifeOS memory, prior-session recall, and learning capture. USE WHEN capture this learning, document this learning, what did we learn recently, recent learnings, cortex, knowledge, knowledge base, search knowledge, what do we know about, archive, harvest, knowledge status, develop note, add to knowledge, add a people or company note, ingest, contradictions, knowledge graph, retrieve, mine conversations, distill, daily digest, weekly digest, cortex digest, harvest ideas, ideas from my captures, app ideas, money ideas, ideas from the last month, context search, prior work, recall, remember, remember when we, previous sessions, context recovery, what did we do, what did we do with, we just worked on, didn't we already fix, why did we change, find session, search history, resume, pick up where we left off, cold start, yesterday's work, last week, the one about. NOT FOR published-content search, or mining one piece of content for the system.
 argument-hint: [search|add|harvest|develop|ingest|distill|recall|contradictions|graph|retrieve|mine|<query>]
 ---
 
@@ -15,7 +15,7 @@ argument-hint: [search|add|harvest|develop|ingest|distill|recall|contradictions|
 
 **Contents:** Ideal State · Anti-criteria · Intent Routing · Tool contract · Data & Config · Gotchas · Examples
 
-Search and manage the typed Knowledge Archive, recall prior LifeOS work, or capture and digest problem-solving learnings. Every archive note is typed into one of six canonical entity domains (`KnowledgeSchema.ts` CANONICAL_TYPES): People (individuals, public figures, contacts with relationship context), Companies (organizations, businesses, teams with structure and positioning), Ideas (concepts, theses, frameworks, thought patterns across work and life), Research (findings, studies, deep-dive topics with source citations and evidence), Books (published works with claim summaries, key quotes, and implications), and Blogs (blog posts and articles with takeaways, relationships to other notes).
+Use Cortex to search and manage typed notes, recall prior LifeOS work, or capture and digest problem-solving learnings. Every archive note is typed into one of six canonical entity domains (`KnowledgeSchema.ts` CANONICAL_TYPES): People (individuals, public figures, contacts with relationship context), Companies (organizations, businesses, teams with structure and positioning), Ideas (concepts, theses, frameworks, thought patterns across work and life), Research (findings, studies, deep-dive topics with source citations and evidence), Books (published works with claim summaries, key quotes, and implications), and Blogs (blog posts and articles with takeaways, relationships to other notes).
 
 ## Ideal State
 
@@ -37,18 +37,18 @@ Search and manage the typed Knowledge Archive, recall prior LifeOS work, or capt
 
 | Request | Bundle | Delivers |
 |---|---|---|
-| `/knowledge` with no arguments | `status` | Health dashboard |
-| Archive search, `/knowledge <query>` or `/knowledge search <query>` | `search` | Notes matching the query |
-| `/knowledge add <type>` | `add` | A new note (People, Companies, Ideas, Research, Books, Blogs) |
-| `/knowledge harvest` | `harvest` | KnowledgeHarvester run over all sources |
-| `/knowledge develop` | `develop` | Seedlings surfaced and enriched |
-| `/knowledge ingest <url-or-file>` | `ingest` | A note from the source, with ripple updates to related notes |
-| `/knowledge contradictions` | `contradictions` | Conflicting claims across notes, reviewed |
-| `/knowledge graph [slug]` | `graph` | Graph stats, or a traversal from `/knowledge graph <slug>` |
-| `/knowledge retrieve <query>` | `retrieve` | Compressed context retrieval |
-| `/knowledge mine` | `mine` | Memory candidates mined from recent conversations |
-| `/knowledge distill` | `distill` | Weekly routed, cited digest of the archive |
-| `/cortex recall <query>`, `/cs`, or "we just worked on", "what did we do with", "remember when we", "didn't we already fix" | `recall` | Prior work (sessions, ISAs, conversations, commits) by topic or date phrase, with what was decided and why |
+| `/cortex` with no arguments | `status` | Health dashboard |
+| Archive search, `/cortex <query>` or `/cortex search <query>` | `search` | Notes matching the query |
+| `/cortex add <type>` | `add` | A new note (People, Companies, Ideas, Research, Books, Blogs) |
+| `/cortex harvest` | `harvest` | KnowledgeHarvester run over all sources |
+| `/cortex develop` | `develop` | Seedlings surfaced and enriched |
+| `/cortex ingest <url-or-file>` | `ingest` | A note from the source, with ripple updates to related notes |
+| `/cortex contradictions` | `contradictions` | Conflicting claims across notes, reviewed |
+| `/cortex graph [slug]` | `graph` | Graph stats, or a traversal from `/cortex graph <slug>` |
+| `/cortex retrieve <query>` | `retrieve` | Compressed context retrieval |
+| `/cortex mine` | `mine` | Memory candidates mined from recent conversations |
+| `/cortex distill [window]`, "harvest ideas from the last month", "app or money ideas in my captures" | `distill` | Hourly routed, cited digest of new notes, or every note in a window (`7d`, `2w`, `3m`), as harness, app, money and content ideas |
+| `/cortex recall <query>`, `/context-search`, or "we just worked on", "what did we do with", "remember when we", "didn't we already fix" | `recall` | Prior work (sessions, ISAs, conversations, commits) by topic or date phrase, with what was decided and why |
 | Uncertain routing or the whole reference | `full` | The complete guide |
 
 | Intent | Trigger | File |
@@ -58,7 +58,7 @@ Search and manage the typed Knowledge Archive, recall prior LifeOS work, or capt
 
 These two run from their intent files, not a `ContextLoad.ts` bundle; both work on the LEARNING store (`LIFEOS/MEMORY/LEARNING/`) and saved research, never the KNOWLEDGE archive.
 
-`/cortex <args>` and legacy `/knowledge <args>` route identically. Arguments that do not name a subcommand are archive searches.
+`/cortex <args>` searches the archive when its arguments do not name a subcommand.
 
 | File | Read when |
 |------|-----------|
@@ -71,7 +71,7 @@ Before executing any Cortex command, load its bundle from the Intent Routing tab
 
 It returns the selected command instructions and mandatory archive constraints together, with source hashes. Follow every returned requirement. When the loader fails, read `References/CompleteGuide.md` and the relevant command section directly. Paths in the preserved guide are relative to the skill root. Already-loaded, unchanged sections need no second read; after compaction or a source change, load the relevant bundle again.
 
-For bundle reads, set the shell tool output budget to 30000 tokens. With a code-mode wrapper, also set its output budget to 30000.
+For bundle reads, where the front door has a tool output budget you can set (Codex, a code-mode wrapper), set it to 30000 tokens; Claude Code's shell tool has none to set. Treat any truncation warning as a failed load.
 
 Use `list` to discover sections and bundles, and `search "query"` to search the preserved guide. When a search finds nothing, inspect the index, broaden the query, or load `full`.
 
@@ -87,7 +87,7 @@ The `distill` command reads its optional configuration from `LIFEOS/USER/CUSTOMI
 
 **Example 1: Recall prior work**
 ```
-User: "recall the invoice for the Texas trip"
+User: "recall the invoice for the example science fair"
 → recall bundle
 → Ranked prior sessions and ISAs with dates and paths, and what each one settled
 ```
@@ -108,7 +108,7 @@ User: "what do we know about prompt injection?"
 
 **Example 4: Ingest a source**
 ```
-User: "/knowledge ingest https://example.com/article"
+User: "/cortex ingest https://example.com/article"
 → Fetches the source, classifies entity type, creates primary note with typed related: links
 → Ripple pass proposes updates to existing related notes; user approves; MOCs regenerated
 ```

@@ -1,0 +1,26 @@
+# review-daily: the Review's daily pass. Shipped so a fresh install schedules the Review that the Pulse /review page reports on;
+# without it no review ever runs and the page waits for one (public issue #2766, @drpaulobernardy).
+# Validate: bun LIFEOS/WORKFLOWS/workflow.ts validate review-daily
+version: 2
+name: review-daily
+sop: REVIEW/README.md
+description: "Review daily: instruments first, then the failure-rate control chart, new failure clusters and due watches. Code only, silent unless something changed. Recommend-only; writes USER/REVIEW and Vigil events."
+runs_on: local
+alert: high
+triggers:
+  - type: manual
+  - type: schedule
+    cron: "45 6 * * *"
+    timezone: principal
+    missed_run: once
+steps:
+  run:
+    kind: command
+    description: "bun LIFEOS/REVIEW/Review.ts daily --json"
+    side_effects: [ read, write ]
+    timeout_ms: 900000
+    env: [ LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; exec bun "${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}/REVIEW/Review.ts" daily --json' ]
+    output: { type: object }
+concurrency: 1
+result: { $ref: steps.run.output }

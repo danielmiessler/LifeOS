@@ -1,13 +1,10 @@
 ---
-last_updated: 2026-05-13
-last_updated_by: da
-convention: lifeos-freshness-v1
 status: redirect
 ---
 
 # Optimize Loop Protocol — Moved
 
-> **RETIRED 2026-07-11.** The mode system is gone — `mode:` is never written on new
+> **Retired.** The mode system is gone — `mode:` is never written on new
 > ISAs (`LIFEOS/DOCUMENTATION/ISA/ISAFormat.md`). Nothing below is operative.
 >
 > **This file has moved.** Historical Optimize mode doctrine is at [`modes/optimize.md`](archive/modes/optimize.md).

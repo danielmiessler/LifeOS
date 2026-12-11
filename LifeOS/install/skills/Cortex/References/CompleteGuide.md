@@ -43,17 +43,17 @@ Search the Knowledge Archive for notes matching `$ARGUMENTS`.
 
 **Step 1 — Lexical search:**
 ```bash
-rg -i "$ARGUMENTS" ~/.claude/LIFEOS/MEMORY/KNOWLEDGE/ --type md -l
+rg -i "$ARGUMENTS" ~/.claude/LIFEOS/MEMORY/KNOWLEDGE/ --type md -l --glob '!_*'
 ```
 
 **Step 2 — Frontmatter search (tags and titles):**
 ```bash
-rg -i "title:.*$ARGUMENTS|tags:.*$ARGUMENTS" ~/.claude/LIFEOS/MEMORY/KNOWLEDGE/ --type md -l
+rg -i "title:.*$ARGUMENTS|tags:.*$ARGUMENTS" ~/.claude/LIFEOS/MEMORY/KNOWLEDGE/ --type md -l --glob '!_*'
 ```
 
 **Step 3 — Wikilink search:**
 ```bash
-rg "\[\[.*$ARGUMENTS.*\]\]" ~/.claude/LIFEOS/MEMORY/KNOWLEDGE/ --type md -l
+rg "\[\[.*$ARGUMENTS.*\]\]" ~/.claude/LIFEOS/MEMORY/KNOWLEDGE/ --type md -l --glob '!_*'
 ```
 
 Deduplicate results across all three. For each match, read the first 5 lines of frontmatter to show title, domain, status, tags.
@@ -94,7 +94,7 @@ bun ~/.claude/LIFEOS/TOOLS/KnowledgeHarvester.ts index
 1. **`related:` frontmatter array** — 2-4 typed entries linking to other Knowledge entries (any domain: People, Companies, Ideas, Research, Books, Blogs)
 2. **Body wikilinks** — 1-3 `[[slug]]` references woven into the prose where natural (Implications, Evidence, or Context sections)
 
-**9 relationship types** (pick the most accurate, prefer specific over generic):
+**26 relationship types**: ten knowledge relations, then sixteen ties (pick the most accurate, prefer specific over generic):
 
 | Type | Meaning |
 |------|---------|
@@ -107,6 +107,29 @@ bun ~/.claude/LIFEOS/TOOLS/KnowledgeHarvester.ts index
 | `caused-by` | Result of the linked note |
 | `preceded-by` | Came before temporally |
 | `derived-from` | Distilled from the linked source note (e.g. blog → idea) |
+| `alternative-to` | A rival offering or another way to the same outcome (write it on both notes) |
+| `funded` | Tie: this person or organization funded the linked one |
+| `paid` | Tie: paid the linked party for work or services |
+| `employs` | Tie: employs the linked person |
+| `owns` | Tie: owns, or holds a controlling stake in, the linked organization |
+| `board-member-of` | Tie: sits on the linked organization's board |
+| `agent-for` | Tie: is a registered agent (FARA or similar) for the linked party |
+| `lobbied-for` | Tie: lobbied on the linked party's behalf |
+| `advertised-for` | Tie: ran or bought ads for the linked party |
+| `published-for` | Tie: published content for or on behalf of the linked party |
+| `founded` | Tie: founded the linked organization |
+| `member-of` | Tie: is a member of the linked group or coalition |
+| `published-about` | Tie: published a report, letter or analysis about the linked party (the target, not a client) |
+| `short-position-in` | Tie: disclosed a short or put position in the linked company |
+| `lobbied-on` | Tie: lobbied the linked body (Congress, an agency); the target, not a client |
+| `regulates` | Tie: exercises regulatory or enforcement authority over the linked party |
+| `elects-directors-of` | Tie: has authority to elect or remove some of the linked organization's directors (not a seat on its board) |
+
+**Ties are facts about the world, so each one is dated and sourced.** A tie reads "this note `<type>` the linked note" and lives on the note of the party that acted (the funder's note carries `funded`). It carries `date:` (YYYY, YYYY-MM or YYYY-MM-DD), `until:` once it ended, and `source:` (the record it rests on), plus optional `confidence:` (high | medium | low) and `amount:`. The validator refuses a tie missing its date or source. Write ties with `KnowledgeGraph.ts tie`, which checks both notes exist and keeps the field's indent style:
+
+```bash
+bun ~/.claude/LIFEOS/TOOLS/KnowledgeGraph.ts tie <from> funded <to> --date 2024-03 --source <url> [--until 2025] [--confidence high] [--amount "$250,000"]
+```
 
 **Frontmatter format:**
 ```yaml
@@ -149,6 +172,8 @@ bun ~/.claude/LIFEOS/TOOLS/KnowledgeHarvester.ts harvest
 
 Optionally accept `--source` filter: `/knowledge harvest work` or `/knowledge harvest memory`.
 
+Harvested notes are staged in `KNOWLEDGE/_harvest-queue/<Domain>/` with `status: inbox`. List them with `KnowledgeHarvester.ts review`, then move them into `KNOWLEDGE/<Domain>/` with `promote <slug>` (or `promote --all`), which sets `status: seedling` so `develop` finds them, or delete them with `reject`.
+
 ---
 
 ## develop
@@ -190,7 +215,7 @@ Ingest a source into the Knowledge Archive. This is the key Karpathy-inspired up
 
 ### Fetch the source
 
-- **URL:** Read the source text itself: `fabric -u <url>`, or `curl -sL <url>` with the body extracted in a `.ts` file. Never WebFetch, which returns a small model's summary of the page instead of its text (principal directive 2026-09-29), so a note built from it is built from a summary.
+- **URL:** Read the source text itself: `fabric -u <url>`, or `curl -sL <url>` with the body extracted in a `.ts` file. Never WebFetch, which returns a small model's summary of the page instead of its text, so a note built from it is built from a summary.
 - **File path:** Use Read tool to read the local file.
 
 Summarize the source in 2-3 sentences. Identify key entities, claims, and insights.
@@ -341,6 +366,14 @@ Show all notes connected within 2 hops via tags, wikilinks, and typed relationsh
 bun ~/.claude/LIFEOS/TOOLS/KnowledgeGraph.ts related <slug>
 ```
 
+**How two people or organizations are connected, and when:**
+```bash
+bun ~/.claude/LIFEOS/TOOLS/KnowledgeGraph.ts connect <a> <b> [--hops 4] [--ties] [--json]   # shortest chains of typed links, each tie with its date and record; --ties walks ties only
+bun ~/.claude/LIFEOS/TOOLS/KnowledgeGraph.ts ties <slug> [--json]                 # every tie on or to a note, oldest first
+```
+
+`connect` walks typed `related:` links in both directions and leaves out tags and wikilinks, so a chain it returns is one somebody recorded on purpose.
+
 ---
 
 ## retrieve <query>
@@ -381,61 +414,53 @@ bun ~/.claude/LIFEOS/TOOLS/SessionHarvester.ts --mine --recent 10 --dry-run
 
 ## distill
 
-Weekly harvest of the archive into routed outputs. **Distill is a router, not a destination**: every item lands in the system of record that already owns it, and the digest is an index pointing at those destinations. It never creates or edits KNOWLEDGE notes (mutations belong to `develop`/`contradictions`/`ingest`), and it never re-surfaces an item a previous run already routed.
+Reads every note that lands in the archive (Synapse captures included, since each becomes a Cortex note) and files the ideas worth acting on. **Distill is a router, not a destination**: every idea lands in the system of record that already owns it, and the digest is an index pointing at those destinations. It never creates or edits KNOWLEDGE notes (mutations belong to `develop`/`contradictions`/`ingest`), and it never files an idea a previous run already routed.
 
-**Done looks like:** a dated digest at `~/.claude/LIFEOS/MEMORY/DIGESTS/YYYY-MM-DD-distill.md` with ≤10 items across three lanes, every item citing its source notes and linking its routed destination; ≤5 content-idea issues filed; ≤5 upgrades filed; all surfaced items marked in state. Overflow is named with a dropped-count, never silently truncated.
+**Two ways to run it:**
 
-### Step 1 — Gather (deterministic)
+- **Incremental** (`KnowledgeDistill.ts run` without a window): anchors on the notes from the past 7 days that no incremental run has read yet, and reads the rest of that week beside them as context, so an idea can join notes captured days apart.
+- **On demand over a window**: `/knowledge distill 30d`, "harvest ideas from the last month", "what app or money ideas are in my captures since October". The window takes `7d`, `2w`, `3m` or a bare number of days. Every note in the window is read, however many there are. A window run never changes what the next incremental run reads.
 
-```bash
-bun ~/.claude/LIFEOS/TOOLS/KnowledgeDistill.ts gather --days 7
-```
+**Five lanes**, each idea citing at least one note of its run:
 
-Returns JSON: in-window notes (created/updated, minus previously surfaced), hot tag clusters (window count vs archive baseline), seedling and contradiction stats.
+| Lane | What it holds | Where it goes |
+|---|---|---|
+| system | improvements to the AI harness | the Upgrades store |
+| app | an app, tool or site worth building | work-repo issue labeled `app-idea` |
+| money | a way to make money or grow the business | work-repo issue labeled `money-idea` |
+| content | a post, newsletter section or video | work-repo issue labeled `content-idea` |
+| health | archive-quality observations, contradiction pairs, seedling count, hot tags | the digest only |
 
-### Step 2 — Synthesize (the model leg)
+Repo and labels come from `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Cortex/DistillConfig.json` (`contentRepo`, `labels`, `caps`), never hardcoded here; the issue lanes file only into a repo that verifies private, and with no `contentRepo` they stay digest-only.
 
-Cluster the candidates into digest items. Quality bar per item: ≥2 source notes, a why-now line (recency, cluster growth, or TELOS relevance), and a one-sentence pitch in plain language. Three lanes:
+**Done looks like:** a digest at `~/.claude/LIFEOS/MEMORY/DIGESTS/YYYY-MM-DD-distill.md` (window runs: `…-distill-<N>d.md`) whose header says how many notes were read in how many chunks and names any chunk that failed; at most 2 filed per lane in a daily run and 5 in a window run, with up to 4 (daily) or 10 (window) listed per lane and the rest counted as dropped; every listed idea showing its pitch, why now, source notes and where it was routed.
 
-- **Content candidates** — ideas that could become a post, newsletter section, or video. Bias toward the principal's TELOS content goals.
-- **System improvements** — anything that smells like a LifeOS upgrade.
-- **Archive health** — contradiction pairs and seedling counts, report-only; deeper action routes to `/knowledge contradictions` or `/knowledge develop`.
-
-### Step 3 — Route to systems of record
-
-Content lane (≤5). The destination repo and label come from `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Cortex/DistillConfig.json` (`contentRepo`, `contentLabel`) — never hardcoded here:
-```bash
-gh issue create --repo <contentRepo> --label <contentLabel> \
-  --title "<pitch>" --body "<why-now + source note paths + suggested format>"
-```
-No config file → skip the issue lane and list content candidates in the digest only.
-
-System lane (≤5; dedupe is claim-hash based, duplicates exit 0 silently):
-```bash
-bun ~/.claude/LIFEOS/TOOLS/Upgrades.ts add --claim "<one sentence>" --source autonomous \
-  --recommendation "<proposed encoding>" --target <hook|doctrine|rule|skill|settings|context> \
-  --evidence "<source note path>"
-```
-
-### Step 4 — Digest + mark
-
-Write the digest file (lanes as sections; every item: pitch, sources, destination link or "empty — <reason>"), then:
+### Run it
 
 ```bash
-bun ~/.claude/LIFEOS/TOOLS/KnowledgeDistill.ts mark --digest <digest-path>
+bun ~/.claude/LIFEOS/TOOLS/KnowledgeDistill.ts run                      # the daily pass
+bun ~/.claude/LIFEOS/TOOLS/KnowledgeDistill.ts run --window 30d         # every note in the last 30 days
+bun ~/.claude/LIFEOS/TOOLS/KnowledgeDistill.ts run --window 3m --dry-run # the plan and ideas, nothing written or filed
 ```
 
-which records surfaced slugs and item hashes in `MEMORY/STATE/distill.json`.
+An on-demand window run in a session also puts its digest on share: render it with `bun LIFEOS/TOOLS/DocRender.ts <digest> --label "Distill <window>"`, upload it to the share service where one is installed, and give the link. A window of a few months is dozens of model calls (about one per 80 notes) and takes a few minutes; say the note count and the call count before starting a window over 90 days.
 
-### Headless / scheduled
+The model work rides `Inference.ts` (never a nested `claude` session): chunks of 80 notes, at most 4 at once, then one merge call that combines duplicate ideas across chunks. Cited paths outside the run are stripped, and an idea citing no note of the run is dropped. `gather --days N` and `mark --digest <path>` remain for hand-run passes; `status` shows the state counts in `MEMORY/STATE/distill.json`.
 
-`bun ~/.claude/LIFEOS/TOOLS/KnowledgeDistill.ts run --headless [--dry-run]` performs all four steps unattended (synthesis via `Inference.ts`, never a nested `claude` session). The weekly launchd job `com.lifeos.distill` (Sun 09:00) runs exactly this; it is a manual plist for now, since no installer ships yet (public issue #2248, @mj-deving). `--dry-run` prints the full routing plan and writes nothing.
+**Connect** reads the notes against each other rather than one at a time: what several people are converging on, notes from unrelated topics that explain each other, the common thread nobody names, and the take that cuts against the rest. `/knowledge distill connect 30d`, `/k connect`, "what are the connections in what I saved this week", "harvest the wisdom from the last week". Run it with a daily cadence (the day's notes against the past week, only findings a new note is part of; Pulse page only), weekly (7 days), or monthly (30 days, plus what held across the month and what faded). These are CLI modes you can run on demand. Cards are cached per note in `MEMORY/STATE/connect-cards.jsonl`. Each note becomes a signal card (who, claim, concepts) in calls of 40, then one call per 600 cards finds the sections, merged once when there is more than one group. A convergence needs 3 cited notes from 2 different voices, a bridge or an unnamed thread 2, an outlier 1; paths outside the run are stripped. It is report-only: a digest at `MEMORY/DIGESTS/YYYY-MM-DD-connect-<cadence>.md` (a weekly run over another window: `…-connect-<N>d.md`) and its Pulse page `/p/connect-<cadence>`, nothing filed, distill.json untouched; on weekly and monthly, `--notify` puts it on share and emails it to the principal, and a weekly run also sends one high Vigil event that texts the link.
+
+```bash
+bun ~/.claude/LIFEOS/TOOLS/KnowledgeDistill.ts connect --window 7d --dry-run   # cards and findings, nothing written
+bun ~/.claude/LIFEOS/TOOLS/KnowledgeDistill.ts connect --cadence weekly --notify  # digest, Pulse page, share link, email, Vigil event
+bun ~/.claude/LIFEOS/TOOLS/KnowledgeDistill.ts connect --cadence monthly --notify # digest, Pulse page, share link, email
+bun ~/.claude/LIFEOS/TOOLS/KnowledgeDistill.ts connect --cadence daily          # the day's notes against the week, Pulse page only
+```
 
 ---
 
 ## recall <query>
 
-Find prior LifeOS work — sessions, ISAs, conversations — by topic, partial words, or date phrases like "yesterday" or "last week". A deterministic Bun CLI searches five sources in parallel (work registry, session names, work dir names, ISA bodies, conversation jsonl), scores by token-overlap × recency, applies date filters, and returns ranked results with snippets.
+Find prior LifeOS work — sessions, ISAs, conversations — by topic, partial words, or date phrases like "yesterday" or "last week". A deterministic Bun CLI searches its sources in parallel (Memento episodes where Memento is installed, then the six its no-result line names: work registry, session names, work dir names, ISA bodies, project ISAs, and conversation jsonl from Claude sessions in every project dir and from the Codex front door), scores by token-overlap × recency, applies date filters, and returns ranked results with snippets.
 
 **Done looks like:** ranked prior-work results with snippets — presented as the pretty block standalone, or used silently to anchor a paired request. When the ask is about what happened ("we just worked on that", "what did we do with X", "remember when we fixed Y", "didn't we already fix this", "why did we change", "what happened with", "when did we work on"), the answer also reads the top 3-5 matches in full and states for each what was being done, what was decided and WHY, the outcome, and any open issues; reporting only what changed without why is a miss. When the question implies something is broken again, it says what might have regressed, and when the principal is frustrated it names that in one line and spends every other sentence on decisions, outcome and open issues.
 
@@ -445,7 +470,7 @@ bun run ~/.claude/skills/Cortex/Tools/ContextSearch.ts "$ARGUMENTS" --pretty --l
 
 Flag patterns: `--limit N` · `--since YYYY-MM-DD` · `--json | jq '.results[0]'`. Date phrases parse inline: `"yesterday markdown"` becomes a single-day since/until window plus token search for `markdown`.
 
-**Sources beyond the CLI.** `ContextSearch.ts` covers the work registry, session names, work dirs, ISA bodies and conversations. Artifacts are fragmented, so a what-happened recall also checks, in parallel:
+**Sources beyond the CLI.** `ContextSearch.ts` covers Memento episodes, the work registry, session names, work dirs, ISA bodies, project ISAs and conversations (Claude Code transcripts under every project dir in `~/.claude/projects/`, plus the Claude-shaped shadow transcripts the Codex bridge keeps per Codex session under `~/.claude/LIFEOS/USER/CODEX/transcripts/`; a result from the second root carries `harness: codex`). It does not read raw `~/.codex/sessions` rollouts, which hold injected instructions and prompts the bridge refused (public PR #2263, @mj-deving). Artifacts are fragmented, so a what-happened recall also checks, in parallel:
 
 | Source | Command |
 |---|---|
@@ -458,7 +483,7 @@ Search variants of the topic (status line, statusline, status-line). Order match
 
 **Usage modes:**
 
-1. **Standalone** (`/cs <topic>` or an explicit recall ask) — present the pretty block, then: "Context loaded on [topic]. Most recent: [X]. What would you like to do?"
+1. **Standalone** (`/context-search <topic>` or an explicit recall ask) — present the pretty block, then: "Context loaded on [topic]. Most recent: [X]. What would you like to do?"
 2. **Paired with a request** — run the search silently first, use top results to anchor the answer; Read a result's `path` when deeper detail helps. Don't dump the search block unless asked.
 
 **Recall gotchas (ported from the retired ContextSearch skill):**
@@ -466,9 +491,9 @@ Search variants of the topic (status line, statusline, status-line). Order match
 - Token-overlap scoring, not substring matching — queries hit sessions sharing ≥1 non-stopword token, so half-remembered phrasing works.
 - `today`/`yesterday`/`last week`/`N days ago`/`YYYY-MM-DD` parse out as bounded date filters; remaining tokens still score content.
 - JSONL date = first user-message timestamp, not file mtime (mtime drifts on re-read); session-names.json entries fall back to mtime.
-- JSONL search is restricted to this install's own conversation directory by design.
+- JSONL search covers two roots of this install, each with its own top 30: the Claude Code transcripts of every project dir under `projects/` (not only the current project's) and the Codex bridge's shadow transcripts. A missing Codex directory is skipped.
 - No persistent index — every query rescans (~1–2s total); an opt-in cached index is the v2 if scale demands.
-- `MEMORY/STATE/progress/` holds only old files (checked 2026-10-10): the newest is dated 2026-06-21, so a hit there is history, not a live project. Weigh it below WORK/ and transcripts, and give its date when citing it.
+- Treat `MEMORY/STATE/progress/` as archived state. Prefer WORK and transcripts for current context and cite the record's date.
 
 ---
 
@@ -481,7 +506,7 @@ Search variants of the topic (status line, statusline, status-line). Order match
 - **Algorithm LEARN phase writes directly.** The LEARN phase has the best context — it writes to KNOWLEDGE/ with proper schemas. Harvester reflections are disabled.
 - **Never delete notes without asking.** Pruning is automatic (90-day seedling expiry via harvester). Manual deletion requires the user's approval.
 - **Wikilinks use strict kebab-case.** `[[prompt-injection]]` not `[[Prompt Injection]]`.
-- **All harvested notes start as seedlings.** Only `/knowledge develop` promotes them.
+- **All harvested notes start as seedlings once promoted out of the queue.** Only `/knowledge develop` moves them past seedling.
 - **Temporal validity is optional.** Notes can have `valid_from`/`valid_until` frontmatter fields to track when facts were true. The contradiction detector uses these to skip non-overlapping time windows.
 
 ## Examples

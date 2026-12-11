@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.3
+ * @version 1.0.1.5
  * BillingPathAssertion — verify which credential path a `claude -p` run actually used.
  *
  * Anthropic's stream-json event feed exposes two forensic signals that prove,
@@ -15,9 +15,7 @@
  *       "five_hour"          -> Pro/Max 5-hour rolling window  (subscription)
  *       (no event emitted)   -> API key  (RPM/TPM tiers, never emits five_hour)
  *
- * An April 2026 billing incident happened because LifeOS lacked a check like this:
- * Pulse heartbeats believed they were billing OAuth while ANTHROPIC_API_KEY in
- * env silently won. This tool catches that class of leak at the FIRST run.
+ * This check detects when a direct API credential takes precedence during a subscription run.
  *
  * Reference: https://github.com/disler/max-your-cc-sub  (engineering walkthrough)
  *            https://code.claude.com/docs/en/authentication#authentication-precedence

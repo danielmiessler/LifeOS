@@ -21,7 +21,7 @@ Two files under `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Aphorisms/` in your config ro
 | `## Key thinkers` | A table of `Thinker`, `Focus`, `Priority sources`. Each thinker gets a section in `aphorisms.md`, and ResearchThinker starts from those sources. |
 | `## Approved categories` | One `- Category Name` bullet per theme category you approved beyond SKILL.md § Taxonomy, e.g. `- Wisdom & Truth-Seeking`. `Aphorisms.ts check` accepts these as Theme Index headings. |
 
-The installer puts a filled example at `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Aphorisms/PREFERENCES.md`; if it is missing, `bun ~/.claude/skills/LifeOS/Tools/ScaffoldUser.ts --apply` copies any missing starter file into place and never overwrites one you have edited.
+The installer puts a filled example at `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Aphorisms/PREFERENCES.example.md`, which no skill reads; copy it to `PREFERENCES.md` to use it; if it is missing, `bun ~/.claude/skills/LifeOS/Tools/ScaffoldUser.ts --apply` copies any missing starter file into place and never overwrites one you have edited.
 
 ## Accounts and secrets
 

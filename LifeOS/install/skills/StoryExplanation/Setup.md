@@ -89,4 +89,4 @@ Then check the model path. This one makes a small model call. It runs the skill'
 
 Success is a short first-person narrative about the bus change, one sentence per line, ending on what it means. A `command not found` means Fabric is not installed; an authentication error from a model vendor means `fabric --setup` needs a working key.
 
-Then ask the assistant: "/cse5" followed by the same paragraph. Success is exactly five numbered lines, one complete sentence each, with no commentary around them. If `Config.md` is missing the assistant says so once, points you at this file, and still answers in a plain first-person voice.
+Then send the assistant "CSE5: explain this in five lines" followed by the same paragraph. Success is exactly five numbered lines, one complete sentence each, with no commentary around them. If `Config.md` is missing the assistant says so once, points you at this file, and still answers in a plain first-person voice.

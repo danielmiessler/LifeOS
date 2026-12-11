@@ -9,6 +9,7 @@ Judge governance: calibrate a suite's judge against principal-labeled ground tru
 - An image record also binds the exact local artifact bytes, resolved case and reference, and the vision/meaning-ladder pipeline; a changed image, reference, model, or prompt makes it stale.
 - An earned record gives the suite the calibrated-cheap judge: with no judge keys, EvalRunner runs the judge at the level the earned record was measured at (SKILL.md § Gotchas, the judge default).
 - Each disagreement is diagnosed without changing the intended standard to improve agreement: the criterion may be ambiguous, the judge may be wrong, or the label may need the principal's review. The owning ISA records the assertion, both verdicts, which side moved (criterion, judge, or label), and why in a dated `· calibration` Articulation Log block.
+- A rubric, anchor or question rewritten after a disagreement is built the way a new one is, on the thinking lane with a second vendor's read (`LIFEOS/DOCUMENTATION/Assay/AssaySystem.md` § Built slow, run fast). Calibration measures the judge at its cheap run level and is never a reason to write the rubric on a cheap model.
 - A glance question that answered wrong, or a criterion that needed a question it lacked, ends as one more question plus a kept labelled case, never a longer rubric.
 - The report names which labeled set was used (calibration or reserved holdout) and the provenance of its labels.
 - Labels from a named rater other than the principal (for example, a collaborator's blind ratings) carry that rater's name in `label_source.labeler` and are reported as that rater's agreement. The record stays proxy: those labels never read as the principal's, never merge with assistant labels, and never make a record earned.
@@ -28,9 +29,8 @@ The calibration set:
 - 10–20 real outputs for the suite's judged assertions, pulled from `MEMORY/STATE/Evals-Results/<suite>/*/run.json` transcripts (real beats synthetic; supplement with 2–3 deliberately bad outputs so the set has both labels).
 - The principal's labels when supplied. If the principal delegates initial labeling, the assistant may supply a working baseline with an explicit labeler, delegation provenance, reason and review status on each entry. Keep an unmeasured working baseline in `Calibration/WorkingBaseline/`; selecting it for a calibration run uses `LIFEOS_CALIBRATION_DIR` and does not activate it for production suites.
 - The set file `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Assay/Calibration/<suite>.yaml`, shaped `{ isa: <path of the ISA that owns the criterion>, claim: <ISC-id>, entries: [...] }`. Text entries are `{output, assert, label: pass|fail, note?, moved?, why?}`. Image entries are `{image: {case_id, artifact, reference}, assert, label: pass|fail, note?, moved?, why?}`: `case_id`, local `artifact`, assertion, and effective reference must match a resolved image-suite case. The runner reads the artifact itself through ImageEvalRunner; cached blind descriptions and text substitutes cannot certify the image pipeline. `note` explains WHY and seeds the mining; `moved: claim|judge|label` and `why` are filled in after each disagreement is mined. `claim` is the legacy key name the code reads (`LIFEOS/TOOLS/lib/LabelStore.ts`); in both places it means the criterion. (A bare entries list still parses; it just cannot route its log block to an ISA.)
-- On the maintainer install, a `manual` row that has collected labels through `bunker attest` already has its set: `Calibration/seeds/<isa-hash>/<isc-id>.yaml` (`Calibrate.ts --residue` lists the judge-ready ones). Copy it to `<suite>.yaml`, write the judged assert the labels describe, and calibrate that.
+- Copy it to `<suite>.yaml`, write the judged assert the labels describe, and calibrate that.
 - Reserved labeled outputs, set aside before tuning the rubric, in a separate calibration directory under the same suite filename; `LIFEOS_CALIBRATION_DIR=<held-out-directory>` selects those labels while `-s <suite>` continues to resolve the actual suite. The tool does not enforce a train/holdout split; report which set was used and preserve that separation. Human review remains available even after the judge earns calibration.
-> The Bunker CLI is maintainer-private and not in the public release; run code rows with `bun test ./<path>` and suite rows with `bun skills/Assay/Tools/EvalRunner.ts`.
 
 Labels assess one named assertion, not the whole skill. Source-dependent assertions carry the actual source in `reference:` so the executing judge can assess grounding. Synthetic anchors establish clear starting boundaries; they do not replace representative real outputs or held-out evaluation. Repeated labels on the same artifact are not additional examples. Before activating delegated labels, inspect measured disagreements and report the label provenance alongside the result; principal review remains distinct from delegated labeling.
 
@@ -47,17 +47,7 @@ bun ${LIFEOS_DIR}/TOOLS/EvalCensus.ts --calibration-coverage [--json]           
 
 ### The miss loop (glance questions)
 
-> Maintainer-only: the miss, label and attest commands below are in the maintainer install, not the public release. On a public install, calibrate through a suite with a judged assert (the suite flow above) and supply your own seed file for the set.
-
-A glance question calibrates through labels on the exact state it judged, not through a suite. When a question answers wrong, or a criterion needed a question it did not have, the fix is one more question plus a kept case, recorded in one command:
-
-```bash
-bunker miss <isa> <isc> --kind noul|choice|score --id <id> --question <text> [--options a,b,c | --criteria low,mid,high] --state <file> pass|fail --note <why>
-bunker label <isa> <isc> --question <id> --state <file> pass|fail --note <why> [--by <who>] [--offline]
-bunker attest <isa> <isc> pass|fail [--note <why>]
-```
-
-`miss` adds the question to the criterion's question file (creating the file), registers it in shadow through the registry, and keeps the state as a labelled case keyed by its sha256. A noul takes neither list; a choice takes `--options`, its unordered set; a score takes `--criteria`, its ladder from low to high. `label` adds a labelled case to a question that already exists. `attest` labels a `manual` row, and those labels seed the question or judged assert that replaces it (§ Inputs, the seeds bullet). None of the three edits the ISA markdown, and no threshold is ever typed on the command line or in a question file: it lives in the registry.
+A glance question calibrates through labels on the exact state it judged, not through a suite. When a question answers wrong, or a criterion needed a question it did not have, the fix is one more question plus a kept case. Without the Bunker harness, calibrate through a suite with a judged assert (the suite flow above) and supply your own seed file for the set.
 
 A question leaves shadow only on the principal's call. `Assay.ts promote-noul --caller <name> --question <id> --seed <json>` refuses a noul without a registered label floor, a correctly answered negative, and balanced accuracy at the caller's enforce bar. `Assay.ts report --caller <name>` shows agreement against the labels first.
 

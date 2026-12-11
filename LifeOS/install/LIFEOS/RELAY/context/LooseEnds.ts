@@ -30,9 +30,10 @@
  *                pending file and remember them as surfaced
  *     --dry-run  find and print them; write no state, no pending, no event
  *
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 import { createHash } from "node:crypto";
+import { isCancelled } from "../../LOCATION/Plans";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { address, loadGateConfig, loadSenderClasses, mailboxAccounts, type SenderClass } from "../../TOOLS/JobGate";
@@ -325,7 +326,9 @@ function calendarLooseEnds(run: Runner, ctx: ScanContext, degraded: string[]): {
   if (!r.ok || !parsed) { degraded.push(`calendar list unreadable: ${clip(r.stderr || "bad output", 120)}`); return { items: [], state: "failed" }; }
   const partly = Array.isArray(parsed.degraded) && parsed.degraded.length > 0;
   if (partly) degraded.push(`calendar partly unreadable (${parsed.degraded!.length})`);
-  return { items: mergeEvents(parsed.items ?? []), state: partly ? "partial" : "ok" };
+  // A cancelled event is never a loose end (ISC-478, Location ISA F11). Place is not used here: these events are mostly
+  // past, and where he is now says nothing about where he was then.
+  return { items: mergeEvents((parsed.items ?? []).filter((e) => !isCancelled(e))), state: partly ? "partial" : "ok" };
 }
 
 function invites(events: CalEvent[], ctx: ScanContext): LooseEnd[] {

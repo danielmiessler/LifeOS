@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.0
+ * @version 1.0.1.0
  * StripeRead.ts — read-only Stripe lookups as one bare command, so they run the same from a terminal and from an
  * unattended session. A checked-in GET-only tool is easier to allow than ad-hoc inline scripts that load secrets.
  *

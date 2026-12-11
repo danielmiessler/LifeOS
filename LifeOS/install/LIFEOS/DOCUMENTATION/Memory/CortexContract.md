@@ -2,7 +2,7 @@
 last_updated: 2026-08-02T00:00:00Z
 last_updated_by: da
 convention: lifeos-freshness-v1
-version: 1.1.4
+version: 1.0.1.7
 status: implemented-local-contract
 ---
 
@@ -14,7 +14,7 @@ This page documents the implemented portable Cortex surface. The CLI implementat
 
 Cortex v1 is a **local Bun CLI over the existing file-backed memory system**. It is not an MCP server, HTTP service, daemon, cloud product, or second memory runtime. It does not add cross-device sync, remote mutation, external telemetry, Chroma, CMEM, or a vector index. It starts only when invoked and adds no standing process.
 
-`CortexAdapter.ts` ships an in-process factory for the recognized `claude`, `hermes`, `codex`, and `subagent` identities. Its status/search/timeline/get/export methods are read-only, and every remember/propose call remains read-only unless that individual call passes `{allowWrite:true}`. The source-neutral capture types and ingestion helper make capture integration possible, but they do **not** mean every LifeOS capture surface has been automatically migrated. The implemented privacy boundary currently covers reviewer input and reviewer debug/error artifacts, typed items entering `MemorySystem.add()` and its governed persistence paths, and canonical reads used by Cortex search, timeline, get, export, and rebuild. Other hooks and channel-specific capture writers keep their existing paths until explicitly integrated. No universal adapter daemon exists.
+`CortexAdapter.ts` ships an in-process factory for the recognized `claude`, `codex`, and `subagent` identities. Its status/search/timeline/get/export methods are read-only, and every remember/propose call remains read-only unless that individual call passes `{allowWrite:true}`. The source-neutral capture types and ingestion helper make capture integration possible, but they do **not** mean every LifeOS capture surface has been automatically migrated. The implemented privacy boundary currently covers reviewer input and reviewer debug/error artifacts, typed items entering `MemorySystem.add()` and its governed persistence paths, and canonical reads used by Cortex search, timeline, get, export, and rebuild. Other hooks and channel-specific capture writers keep their existing paths until explicitly integrated. No universal adapter daemon exists.
 
 ## Invocation and canonical root
 
@@ -48,7 +48,7 @@ Callers must use both process exit and envelope; parseable JSON alone does not i
 
 ## Commands
 
-All commands accept `--memory-root <dir>` and an optional recognized adapter identity: `--adapter claude|hermes|codex|subagent`. Unknown, duplicate, missing-value, or command-inapplicable options are rejected rather than ignored.
+All read commands accept `--memory-root <dir>` (the write commands `remember` and `propose` refuse it, since writes use the install's fixed memory paths; public issue #2642, @pareidox), and every command accepts an optional recognized adapter identity: `--adapter claude|codex|subagent`. Unknown, duplicate, missing-value, or command-inapplicable options are rejected rather than ignored.
 
 ### `status`
 
@@ -111,13 +111,13 @@ Read-only proof of rebuildability. The explicit flag is required. It normalizes 
 
 ```bash
 bun LIFEOS/TOOLS/Cortex.ts remember '<typed-item-json>' \
-  --adapter claude|hermes|codex|subagent --allow-write
+  --adapter claude|codex|subagent --allow-write
 
 bun LIFEOS/TOOLS/Cortex.ts propose '<typed-item-json>' \
-  --adapter claude|hermes|codex|subagent --allow-write
+  --adapter claude|codex|subagent --allow-write
 ```
 
-These are the only mutating contract commands. Both require a recognized explicit adapter **and** `--allow-write`; naming an adapter does not grant write permission by itself. Command and item discriminator are bound: `remember` accepts only `type:"memory"`, `type:"idea"`, or `type:"knowledge"`, while `propose` accepts only `type:"proposal"`. A mismatch is refused before `MemorySystem.add()` is called. Each command accepts exactly one JSON payload and delegates an authorized item to `MemorySystem.add()`. Existing mutation tiers, target pinning, proposal approval, audit logs, snapshots, source ownership, and shrink guards remain authoritative. A governance refusal is exit 5, not a partial success. `export` is not a write verb: it only emits selected content on stdout.
+These are the only mutating contract commands. Both require a recognized explicit adapter **and** `--allow-write`; naming an adapter does not grant write permission by itself. Command and item discriminator are bound: `remember` accepts only `type:"memory"`, `type:"idea"`, or `type:"knowledge"`, while `propose` accepts only `type:"proposal"`. A mismatch is refused before `MemorySystem.add()` is called. Each command accepts exactly one JSON payload and delegates an authorized item to `MemorySystem.add()`. Existing mutation tiers, target pinning, proposal approval, audit logs, snapshots, source ownership, and shrink guards remain authoritative. A governance refusal is exit 5, not a partial success. A `type:"memory"` entry (`op:"add"`, the default) must be one line starting with `NAME: `, `ROLE: `, `RELATION: ` or `PREFERENCE: ` (case-sensitive, space after the colon; `RULE: ` is retired), with at most 256 characters after the prefix and not instruction-shaped; anything else is refused with exit 5 and nothing is written (public issue #2641, @pareidox). `export` is not a write verb: it only emits selected content on stdout.
 
 ## Progressive cards and pagination
 
@@ -138,6 +138,10 @@ Search and timeline cards contain `id`, `type`, `created`, `updated`, `provenanc
 | Proposal target path | 4,096 characters |
 | Hot-memory set | 48 entries, 256 characters each |
 | Related links | 64 |
+| Canonical corpus files | 50,000 |
+| Canonical corpus records | 50,000 |
+| Canonical corpus per-file bytes | 8 MiB |
+| Canonical corpus total bytes | 128 MiB |
 
 Typed persistence rejects unknown fields, invalid enums or field types, non-finite/out-of-range confidence, control characters, frontmatter/comment injection, ambiguous session metadata, oversized arrays, and required text that becomes empty after privacy stripping. Bounds are refusal limits, not targets. A representative 1,500-record contract search is test-bounded below 1.5 seconds; the separate benchmark uses repeated measurements.
 
@@ -155,7 +159,7 @@ Explicit private spans use HTML-like tags: `public <private>never persist or exp
 
 The boundary is applied before reviewer inference, reviewer debug/error serialization, typed-item routing, canonical lexical ranking, graph expansion, get, export, and rebuild. Typed-item sanitization recursively covers content plus persistence-bearing metadata such as titles, names, rationale, session provenance, entries, and related slugs. Required fields emptied by stripping are rejected.
 
-The source-neutral `CaptureEnvelope` carries `source`, `channel`, `timestamps.captured_at` (plus optional `source_at`), optional `valid_from`/`valid_until`, optional `session_id`, and `content`. `ingestCaptureEnvelope(input, consumer)` is the actual ingestion helper: it calls `createCaptureEnvelope`, strips private content, then passes only the sanitized envelope to the supplied consumer. Fixtures cover Claude, Hermes, Codex, subagents, and a messaging channel. This proves the helper and envelope can represent those sources; only call sites that explicitly invoke the helper use it, and the fixtures do not claim that every existing source or hook has been migrated automatically.
+The source-neutral `CaptureEnvelope` carries `source`, `channel`, `timestamps.captured_at` (plus optional `source_at`), optional `valid_from`/`valid_until`, optional `session_id`, and `content`. `ingestCaptureEnvelope(input, consumer)` is the actual ingestion helper: it calls `createCaptureEnvelope`, strips private content, then passes only the sanitized envelope to the supplied consumer. Fixtures cover Claude, Relay, Codex, subagents, and a messaging channel. This proves the helper and envelope can represent those sources; only call sites that explicitly invoke the helper use it, and the fixtures do not claim that every existing source or hook has been migrated automatically.
 
 ### Native transcript retention limit
 
@@ -199,14 +203,14 @@ The machine-readable report includes `overall`, measured evidence, effective thr
 | Evidence | Default | Result when breached |
 |---|---:|---|
 | Reviewer success freshness | 7 days | WARN when stale |
-| In-progress reviewer terminal-row grace | 10 minutes | CRITICAL timeout |
+| In-progress reviewer terminal-row grace | 10 minutes | WARN timeout; CRITICAL when two or more latest runs in a row fail or time out |
 | Retrieval evidence freshness | 24 hours | WARN when missing/stale |
 | Pending proposal backlog | greater than 10 | WARN |
 | Observability stream growth | a stream's bytes in the last 24 hours exceed its budget (default 10 MiB per day, `USER/CONFIG/observability-budgets.json`) | WARN `observability-over-budget:<stream>` |
 | Observability liveness | no write anywhere under `MEMORY/OBSERVABILITY/` for more than 30 days | WARN `observability-stale` |
 | Adopted index freshness | greater than 7 days | WARN |
 
-Latest reviewer evidence wins over historical successes. A failed, parse-failed, timed-out, malformed, schema-incomplete, or invalid latest reviewer run is CRITICAL. A newer run directory without a terminal row after the 10-minute grace is a timeout. Malformed JSONL is surfaced rather than skipped to an older success. Invalid or future timestamps cannot prove freshness.
+Latest reviewer evidence wins over historical successes. One failed, parse-failed, or timed-out latest reviewer run warns, and two or more in a row (skips stepped over) is CRITICAL (public issue #2697, @rain77-work; the #1907 rule). A malformed, schema-incomplete, or invalid latest reviewer run is CRITICAL. A newer run directory without a terminal row after the 10-minute grace is a timeout. Malformed JSONL is surfaced rather than skipped to an older success. Invalid or future timestamps cannot prove freshness.
 
 Proposal evidence counts rows whose status is exactly `pending`; malformed proposal JSONL warns. Observability evidence measures each stream's bytes written in the last 24 hours (`LIFEOS/TOOLS/lib/JsonlGrowth.ts`) and the newest write time under `MEMORY/OBSERVABILITY/`. A nightly `observability-prune` workflow archives rows older than 30 days (7 for `bunker-runs`). Retrieval evidence comes from the latest valid `memory-retrievals.jsonl` row.
 

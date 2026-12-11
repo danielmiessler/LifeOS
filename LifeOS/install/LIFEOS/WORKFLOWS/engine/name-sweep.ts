@@ -106,7 +106,7 @@ export interface AllowEntry {
   rejects?: string[];   // tokens it must not allow, such as a longer or retired spelling (checked at load)
 }
 interface CompiledEntry extends AllowEntry { pathRe?: RegExp; tokenRe?: RegExp; lineRe?: RegExp; wholeFile: boolean }
-export interface Allowlist { entries: CompiledEntry[] }
+export interface Allowlist { entries: CompiledEntry[]; userScopeExcludes?: string[] }
 
 export function globToRegExp(glob: string): RegExp {
   let re = "";
@@ -126,8 +126,14 @@ export function globToRegExp(glob: string): RegExp {
 export function parseAllowlist(raw: unknown, where = "allowlist"): Allowlist {
   const entries = (raw as { entries?: unknown })?.entries;
   if (!Array.isArray(entries)) throw new Error(`${where}: entries[] missing`);
+  const exclusions = (raw as { userScopeExcludes?: unknown }).userScopeExcludes;
+  if (exclusions !== undefined && (!Array.isArray(exclusions) || exclusions.some((p: unknown) =>
+    typeof p !== "string" || !p || p.split("/").some((part) => !part || part === "." || part === "..")))) {
+    throw new Error(`${where}: userScopeExcludes must contain repo-relative directory paths`);
+  }
   const ids = new Set<string>();
   return {
+    ...(exclusions === undefined ? {} : { userScopeExcludes: exclusions as string[] }),
     entries: entries.map((e: Partial<AllowEntry>, i): CompiledEntry => {
       const at = `${where} entries[${i}]`;
       if (typeof e?.id !== "string" || !e.id) throw new Error(`${at}: id missing`);
@@ -790,19 +796,19 @@ const underPrefix = (rel: string, prefix: string) => prefix === "" || rel === pr
 const real = (p: string) => { const abs = resolve(p); return existsSync(abs) ? realpathSync(abs) : abs; };
 
 /**
- * `fleet` is the fleet repo; `user` is the USER repo minus `SOCRATES/` (the fleet is
- * its own repo, so it is never in the USER listing); anything else is a path, relative
+ * `fleet` is the fleet repo. `user` is the USER repo with any configured scope exclusions.
+ * Other scopes name a path, relative
  * to the system root or absolute. A path that exists is resolved through symlinks first
  * (`LIFEOS/USER/…` lands in the USER repo, the fleet directory under it, by either name,
  * in the fleet repo); one that does not exist is mapped by its spelling (`USER/…` and
  * `LIFEOS/USER/…` to the USER repo). The residue check refuses a scope that selects no
  * tracked file, so a misspelt path never reads as clean.
  */
-export function planScope(scope: string | undefined, roots: ResidueRoots): ScopePlan {
+export function planScope(scope: string | undefined, roots: ResidueRoots, userScopeExcludes: readonly string[] = []): ScopePlan {
   const none = () => false;
   if (scope === undefined) return { parts: [{ repo: "system", prefix: "" }, { repo: "user", prefix: "" }, { repo: "fleet", prefix: "" }], skip: none };
   if (scope === "fleet") return { parts: [{ repo: "fleet", prefix: "" }], skip: none };
-  if (scope === "user") return { parts: [{ repo: "user", prefix: "" }], skip: (repo, rel) => repo === "user" && underPrefix(rel, "SOCRATES") };
+  if (scope === "user") return { parts: [{ repo: "user", prefix: "" }], skip: (repo, rel) => repo === "user" && userScopeExcludes.some((prefix) => underPrefix(rel, prefix)) };
   const clean = (p: string) => p.replace(/^\.\//, "").replace(/\/+$/, "");
   const fleet = real(roots.fleet), user = real(roots.user), system = real(roots.system);
   const route = (abs: string): { repo: RepoName; rel: string } | null => {
@@ -844,7 +850,7 @@ function trackedFiles(root: string): string[] {
  * Tracked files in scope, per repo. Several scopes are a union (overlaps read once); each
  * scope must select at least one tracked file, or the whole check fails.
  */
-function filesInScopes(roots: ResidueRoots, scopes: string[] | undefined): Map<RepoName, string[]> {
+function filesInScopes(roots: ResidueRoots, scopes: string[] | undefined, userScopeExcludes?: string[]): Map<RepoName, string[]> {
   const listing = new Map<RepoName, string[]>();
   const tracked = (repo: RepoName) => {
     if (!listing.has(repo)) {
@@ -856,7 +862,7 @@ function filesInScopes(roots: ResidueRoots, scopes: string[] | undefined): Map<R
   };
   const chosen = new Map<RepoName, Set<string>>();
   for (const scope of scopes === undefined || scopes.length === 0 ? [undefined] : scopes) {
-    const plan = planScope(scope, roots);
+    const plan = planScope(scope, roots, userScopeExcludes);
     let selected = 0;
     for (const { repo, prefix } of plan.parts) {
       const set = chosen.get(repo) ?? new Set<string>();
@@ -877,7 +883,7 @@ export function residue(roots: ResidueRoots, opts: ResidueOptions): ResidueRepor
   const allow = (id: string) => { report.allowed[id] = (report.allowed[id] ?? 0) + 1; };
   // --match tests the whole line (or the whole path), never the shortened excerpt a hit carries for display.
   const keep = (hit: ResidueHit, whole: string) => { if (opts.match === undefined || whole.includes(opts.match)) report.hits.push(hit); };
-  for (const [repo, files] of filesInScopes(roots, scopes)) {
+  for (const [repo, files] of filesInScopes(roots, scopes, opts.allowlist.userScopeExcludes)) {
     const dir = roots[repo];
     const excluded = new Set<string>();
     for (const rel of files) if (exclusionFor(opts.allowlist, repo, rel)) excluded.add(rel);

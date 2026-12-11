@@ -32,7 +32,6 @@ bun skills/Assay/Tools/SuiteManager.ts validate <suite>
 bun skills/Assay/Tools/Calibrate.ts -s <suite> --json [--append-log]
 bun skills/Assay/Tools/Calibrate.ts --residue
 bun skills/Assay/Tools/EvalRunner.ts -s <suite> -t 5 --json
-bun LIFEOS/PULSE/Bunker/bin/bunker.ts miss <isa> <isc> --kind noul|choice|score --id <id> --question "<text>"  # maintainer-side: the Bunker harness does not ship
 bun LIFEOS/TOOLS/LabelBatch.ts next --n 10               # get principal labels when there are too few to earn
 bun LIFEOS/ASSAY/Assay.ts report --caller <name>
 bun LIFEOS/ERRATA/Errata.ts misses --json                 # false passes and retire candidates

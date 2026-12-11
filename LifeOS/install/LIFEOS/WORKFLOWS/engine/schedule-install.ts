@@ -3,9 +3,13 @@
  * Keeps launchd down to ONE Workflows job (ISA F27: ISC-311, ISC-312). A workflow's time triggers are evaluated by
  * the long-lived dispatcher (`dispatcher.ts serve`), so `installSchedule` no longer writes a per-workflow plist: it
  * checks the schedule still compiles (ISC-118, ISC-120), removes any legacy `com.lifeos.wf.<name>` job, and makes
- * sure the dispatcher is installed. Incident 2026-10-24: one launchd job per workflow (~2,750 starts an hour) made
- * macOS's dasd write ~5 GB a minute. The CLI's schedule verbs call `installSchedule` and `uninstallSchedule`;
- * nothing else in Workflows touches launchd.
+ * sure the dispatcher is installed. One launchd job avoids per-workflow scheduler overhead.
+ * The CLI's schedule verbs call `installSchedule` and `uninstallSchedule`.
+ *
+ * One platform switch (`schedulerFor`, ISA ISC-343) picks where that one dispatcher lives, and exactly one path runs:
+ * launchd on macOS (unchanged), a systemd --user service on Linux (`dispatcher-systemd.ts`, public issue #2460 and
+ * PR #2491), a Task Scheduler task on Windows (`dispatcher-wintask.ts`, public PR #2578). Off macOS no per-workflow
+ * job ever existed, so uninstalling a workflow there touches no scheduler at all.
  *
  * Every effect is injectable so tests never reach the real launchd: the
  * LaunchAgents directory, the services registry path, and the launchctl runner.
@@ -16,8 +20,10 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync } from "
 import { homedir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { invariant } from "../../TOOLS/Invariant.ts";
-import { defaultClaudeDir, expandPathFrom } from "../../TOOLS/Paths.ts";
+import { defaultClaudeDir, expandPathFrom, installBehindSlot, isSlotHome, slotsRootFor } from "../../TOOLS/Paths.ts";
 import { classifyServiceRow } from "../../TOOLS/Services.ts";
+import { ensureSystemd, installSystemd, uninstallSystemd, type Systemctl, type SystemdDispatcherOptions } from "./dispatcher-systemd.ts";
+import { ensureWinTask, installWinTask, uninstallWinTask, type WinRun, type WinTaskOptions } from "./dispatcher-wintask.ts";
 import { loadDefinitionFile } from "./format.ts";
 import { writeFileAtomic } from "./ledger.ts";
 import { definitionsDir, pathForName } from "./paths.ts";
@@ -74,14 +80,42 @@ export interface InstallOptions {
   load?: boolean;
   /** The environment the install-root variables are read from; the installing process's own by default. */
   env?: NodeJS.ProcessEnv;
+  /** The host the dispatcher is installed for; this process's platform by default. Tests set it to reach the other paths. */
+  platform?: NodeJS.Platform;
+  /** Linux: where the dispatcher's unit file goes (`~/.config/systemd/user` by default), and the systemctl runner. */
+  systemdUserDir?: string;
+  systemctl?: Systemctl;
+  /** Windows: the schtasks/PowerShell runner, and the directory the host logs to. */
+  winRun?: WinRun;
+  winLogsDir?: string;
+}
+
+export type Scheduler = "launchd" | "systemd" | "wintask";
+
+/** The one platform switch: launchd on macOS (and anything that is not Linux or Windows, as before), systemd on Linux, Task Scheduler on Windows. */
+export function schedulerFor(platform: NodeJS.Platform = process.platform): Scheduler {
+  return platform === "linux" ? "systemd" : platform === "win32" ? "wintask" : "launchd";
+}
+
+function systemdOptions(opts: InstallOptions & { home?: string }): SystemdDispatcherOptions {
+  const env = opts.env ?? process.env;
+  return { label: DISPATCHER_LABEL, dispatcher: join(HERE, "dispatcher.ts"), home: opts.home, extraEnv: installRootEnv(opts.env, opts.home), stateHome: env.XDG_STATE_HOME, unitDir: opts.systemdUserDir, systemctl: opts.systemctl, load: opts.load };
+}
+
+function winTaskOptions(opts: InstallOptions & { home?: string }): WinTaskOptions {
+  return { label: DISPATCHER_LABEL, dispatcher: join(HERE, "dispatcher.ts"), home: opts.home, extraEnv: installRootEnv(opts.env, opts.home), logsDir: opts.winLogsDir, run: opts.winRun, load: opts.load };
 }
 
 /**
  * The variables a LifeOS install uses to find its own root (Paths.ts: CLAUDE_CONFIG_DIR, then LIFEOS_DIR). launchd starts a
  * job with only the plist's environment, so an install in a non-default config directory would lose them and its jobs would
- * look for `$HOME/.claude`. Whatever the installing process was given is baked into every plist this file writes.
+ * look for `$HOME/.claude`. Whatever the installing process was given is baked into every plist this file writes, except a
+ * SubRouter slot home: that is one session's temporary config home, and a job outlives the session. The job gets the install
+ * the slot links to so jobs can still resolve LifeOS and its state after a temporary slot is removed.
  */
 export const INSTALL_ROOT_ENV = ["CLAUDE_CONFIG_DIR", "LIFEOS_DIR"] as const;
+
+const realOrSelf = (path: string): string => { try { return realpathSync(path); } catch { return path; } };
 
 export function installRootEnv(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): Record<string, string> {
   // A value that resolves to the default root changes nothing for the job, so it is left out and a default install's plists
@@ -90,10 +124,17 @@ export function installRootEnv(env: NodeJS.ProcessEnv = process.env, home: strin
     CLAUDE_CONFIG_DIR: defaultClaudeDir(home),
     LIFEOS_DIR: join(defaultClaudeDir(home), "LIFEOS"),
   };
+  const slots = slotsRootFor(env, home);
   const out: Record<string, string> = {};
   for (const key of INSTALL_ROOT_ENV) {
-    const value = env[key];
+    let value = env[key];
     if (typeof value !== "string" || value.length === 0) continue;
+    if (isSlotHome(expandPathFrom(value, home), slots)) {
+      // LIFEOS_DIR inside a slot follows the root, so only the root is carried over.
+      const install = key === "CLAUDE_CONFIG_DIR" ? installBehindSlot(expandPathFrom(value, home)) : null;
+      if (install === null || isSlotHome(install, slots) || install === realOrSelf(defaults[key])) continue;
+      value = install;
+    }
     if (expandPathFrom(value, home).replace(/\/+$/, "") === defaults[key]) continue;
     out[key] = value;
   }
@@ -174,7 +215,7 @@ export function installSchedule(name: string, opts: InstallOptions = {}): Instal
   const { def } = loadDefinitionFile(path);
   invariant(def.name === name, `Definition file name and workflow name differ: ${name} vs ${def.name}`);
   // Still compiled: it is the check that the schedule is valid on this host (PATH, zone), even though no plist is written.
-  const compiled = compileSchedule(def, { ...opts.compile, extraEnv: { LIFEOS_WORKFLOWS_DIR: defsDir, ...installRootEnv(opts.env), ...(opts.compile?.extraEnv ?? {}) } });
+  const compiled = compileSchedule(def, { ...opts.compile, extraEnv: { LIFEOS_WORKFLOWS_DIR: defsDir, ...installRootEnv(opts.env, opts.compile?.home), ...(opts.compile?.extraEnv ?? {}) } });
   uninstallSchedule(name, opts);
   const dispatcher = ensureDispatcher(opts);
   return { label: DISPATCHER_LABEL, plistPath: dispatcher.plistPath, loaded: dispatcher.loaded, calendar: compiled.calendar.length, interval: compiled.interval };
@@ -185,8 +226,11 @@ export function installSchedule(name: string, opts: InstallOptions = {}): Instal
  * running (a reinstall would kill the runs it holds as children). `loaded` is true whenever the job is loaded afterwards.
  */
 export function ensureDispatcher(opts: InstallOptions & { home?: string } = {}): InstallResult {
+  const scheduler = schedulerFor(opts.platform);
+  if (scheduler === "systemd") { const r = ensureSystemd(systemdOptions(opts)); return { label: DISPATCHER_LABEL, plistPath: r.unitPath, loaded: r.loaded, calendar: 0, interval: null }; }
+  if (scheduler === "wintask") { const r = ensureWinTask(winTaskOptions(opts)); return { label: DISPATCHER_LABEL, plistPath: r.taskPath, loaded: r.loaded, calendar: 0, interval: null }; }
   const plistPath = plistTarget(opts.launchAgentsDir ?? defaultAgentsDir(), DISPATCHER_LABEL);
-  const want = dispatcherPlist({ home: opts.home, extraEnv: installRootEnv(opts.env) });
+  const want = dispatcherPlist({ home: opts.home, extraEnv: installRootEnv(opts.env, opts.home) });
   const current = existsSync(plistPath) && readFileSync(plistPath, "utf8") === want;
   const running = opts.load !== false && (opts.launchctl ?? realLaunchctl)(["print", `${domain(opts.uid ?? process.getuid!())}/${DISPATCHER_LABEL}`]).code === 0;
   if (current && (running || opts.load === false)) return { label: DISPATCHER_LABEL, plistPath, loaded: running, calendar: 0, interval: null };
@@ -195,6 +239,8 @@ export function ensureDispatcher(opts: InstallOptions & { home?: string } = {}):
 
 export function uninstallSchedule(name: string, opts: InstallOptions = {}): { label: string; removedPlist: boolean; unregistered: boolean } {
   const label = labelFor(name);
+  // Off macOS no per-workflow job ever existed, and launchctl does not exist: only the registry row can be stale.
+  if (schedulerFor(opts.platform) !== "launchd") return { label, removedPlist: false, unregistered: unregisterService(opts.servicesPath ?? defaultServicesPath(), label) };
   const agents = opts.launchAgentsDir ?? defaultAgentsDir();
   const plistPath = plistTarget(agents, label);
   if (opts.load !== false) {
@@ -282,16 +328,18 @@ export function dispatcherPlist(opts: { home?: string; bun?: string; path?: stri
 }
 
 export function installDispatcher(opts: InstallOptions & { home?: string } = {}): InstallResult {
+  const scheduler = schedulerFor(opts.platform);
+  if (scheduler === "systemd") { const r = installSystemd(systemdOptions(opts)); return { label: DISPATCHER_LABEL, plistPath: r.unitPath, loaded: r.loaded, calendar: 0, interval: null }; }
+  if (scheduler === "wintask") { const r = installWinTask(winTaskOptions(opts)); return { label: DISPATCHER_LABEL, plistPath: r.taskPath, loaded: r.loaded, calendar: 0, interval: null }; }
   const agents = opts.launchAgentsDir ?? defaultAgentsDir();
   const plistPath = plistTarget(agents, DISPATCHER_LABEL);
-  writeFileAtomic(plistPath, dispatcherPlist({ home: opts.home, extraEnv: installRootEnv(opts.env) }));
+  writeFileAtomic(plistPath, dispatcherPlist({ home: opts.home, extraEnv: installRootEnv(opts.env, opts.home) }));
   let loaded = false;
   if (opts.load !== false) {
     const launchctl = opts.launchctl ?? realLaunchctl;
     const target = domain(opts.uid ?? process.getuid!());
     launchctl(["bootout", `${target}/${DISPATCHER_LABEL}`]);
-    // bootout returns before the old job has stopped; a bootstrap in that window fails with EIO (seen 2026-10-24, which
-    // left the fleet with no clock). Retry briefly: the one Workflows job must not stay unloaded.
+    // bootout returns before the old job stops. A bootstrap in that window can fail with EIO, so retry briefly.
     let boot = launchctl(["bootstrap", target, plistPath]);
     for (let i = 0; boot.code !== 0 && i < 10; i++) {
       Bun.sleepSync(500);
@@ -303,7 +351,10 @@ export function installDispatcher(opts: InstallOptions & { home?: string } = {})
   return { label: DISPATCHER_LABEL, plistPath, loaded, calendar: 0, interval: null };
 }
 
-export function uninstallDispatcher(opts: InstallOptions = {}): { label: string; removedPlist: boolean } {
+export function uninstallDispatcher(opts: InstallOptions & { home?: string } = {}): { label: string; removedPlist: boolean } {
+  const scheduler = schedulerFor(opts.platform);
+  if (scheduler === "systemd") return { label: DISPATCHER_LABEL, removedPlist: uninstallSystemd(systemdOptions(opts)).removed };
+  if (scheduler === "wintask") return { label: DISPATCHER_LABEL, removedPlist: uninstallWinTask(winTaskOptions(opts)).removed };
   const plistPath = plistTarget(opts.launchAgentsDir ?? defaultAgentsDir(), DISPATCHER_LABEL);
   if (opts.load !== false) (opts.launchctl ?? realLaunchctl)(["bootout", `${domain(opts.uid ?? process.getuid!())}/${DISPATCHER_LABEL}`]);
   const removedPlist = existsSync(plistPath);

@@ -16,6 +16,7 @@ import { DATA_ROOT } from "./paths.ts"
 import * as systemd from "../../TOOLS/lib/SystemdUser"
 import { installVerb } from "../../TOOLS/lib/InstallVerb"
 import { agentPath, writeAgent } from "../../TOOLS/lib/LaunchAgent"
+import { installRootEnv } from "../../WORKFLOWS/engine/schedule-install.ts"
 
 const LABEL = "com.lifeos.conduit"
 const PLIST = agentPath(LABEL)
@@ -41,7 +42,14 @@ function launchdPath(): string {
   return [...new Set([...current, ...base])].join(":")
 }
 
-function plistBody(intervalSec: number): string {
+/** The install-root variables (CLAUDE_CONFIG_DIR, LIFEOS_DIR) the installing process was given, as plist entries.
+ *  launchd starts the job with only the plist's environment, so an isolated install's job would otherwise resolve
+ *  `~/.claude`. A default install gets none, so its plist is unchanged (public issue #2481, @DolphusCY). */
+export function rootEnvEntries(env: NodeJS.ProcessEnv = process.env, home?: string): string {
+  return Object.entries(installRootEnv(env, home)).map(([k, v]) => `\n    <key>${k}</key><string>${escapeXml(v)}</string>`).join("")
+}
+
+export function plistBody(intervalSec: number, env: NodeJS.ProcessEnv = process.env): string {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -61,7 +69,7 @@ function plistBody(intervalSec: number): string {
   <key>StandardErrorPath</key><string>${escapeXml(join(LOG_DIR, "conduit.err.log"))}</string>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>PATH</key><string>${escapeXml(launchdPath())}</string>
+    <key>PATH</key><string>${escapeXml(launchdPath())}</string>${rootEnvEntries(env)}
   </dict>
 </dict>
 </plist>
@@ -132,8 +140,10 @@ async function linuxMain(a: string | undefined): Promise<void> {
   if (!(await systemd.install(spec, log))) process.exit(1)
 }
 
-const arg = installVerb(process.argv, "InstallConduit")
-if (systemd.isLinux()) await linuxMain(arg)
-else if (arg === "--uninstall") uninstall()
-else if (arg === "--status") status()
-else install()
+if (import.meta.main) {
+  const arg = installVerb(process.argv, "InstallConduit")
+  if (systemd.isLinux()) await linuxMain(arg)
+  else if (arg === "--uninstall") uninstall()
+  else if (arg === "--status") status()
+  else install()
+}

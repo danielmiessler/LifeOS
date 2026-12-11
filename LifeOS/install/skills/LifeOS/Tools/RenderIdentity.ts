@@ -13,22 +13,27 @@
  * which the real names had no token left to fill.
  *
  * The contract:
- *  - Values come only from `OverlaySystem.resolveIdentityVars` (LIFEOS_CONFIG.toml + LIFEOS/VERSION).
+ *  - Values come only from `resolveIdentityVars` (LIFEOS_CONFIG.toml + LIFEOS/VERSION).
  *  - A scaffold name is never rendered; it is reported as `pending`. InstallAll runs this before the
  *    Interview (pending names are expected there), and the Interview hand-off runs it again with
  *    `--strict` once the names are real.
  *  - It walks only LifeOS-owned roots, with the same directory skips as the Doctor's checker, so user
  *    transcripts (`projects/`), MEMORY and the redistribution payload are never touched.
+ *  - Under the `LIFEOS/USER` link it renders only files the shipped USER scaffold also ships (same
+ *    relative path). Everything else there is the user's own writing and stays byte-identical, even
+ *    when it holds a token (public issue #2417, @pybe).
  *  - Idempotent: a rendered token is gone, so a second run modifies nothing.
  *
  * Imports stay inside the skill: this runs from the install skill before hooks/ or LIFEOS/TOOLS exist.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
-import { checkSurvivingPlaceholders, refuseDevInstallWrites, substituteTree, type TemplateVars } from "./InstallEngine";
-import { resolveIdentityVars } from "./OverlaySystem";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { configuredTemplatesDir } from "./lib/skill-config";
+import { checkSurvivingPlaceholders, DOTTED_TOKENS, insideRenderProfile, loadRenderManifest, realPathLoose, refuseDevInstallWrites, resolveIdentityVars, saveRenderManifest, substituteTree, type TemplateVars } from "./InstallEngine";
+import { dashboardNeedsBuild, restampDashboardAfterRender } from "./DeployCore";
+import { unlinkedPath } from "./lib/atomic-write";
 
 class InvariantViolation extends Error { constructor(m: string) { super(`invariant violated: ${m}`); this.name = "InvariantViolation"; } }
 function invariant(cond: unknown, msg: string): asserts cond { if (!cond) throw new InvariantViolation(msg); }
@@ -41,15 +46,9 @@ export const RENDER_ROOTS: readonly string[] = ["CLAUDE.md", "settings.json", "h
  * holds the two lists in step, so a pass here is a pass there.
  */
 export const MODEL_FACING_ROOTS: readonly string[] = [
-  "hooks", "commands", "agents", "LIFEOS/ALGORITHM", "LIFEOS/LIFEOS_SYSTEM_PROMPT.md", "CLAUDE.md", "settings.json",
+  "hooks", "commands", "agents", "LIFEOS/ALGORITHM", "LIFEOS/CONSTITUTION.md", "CLAUDE.md", "settings.json",
 ];
 
-/** The prose forms substituteTree fills, keyed to the token whose value they take. */
-const DOTTED_TO_TOKEN: Readonly<Record<string, string>> = {
-  "{PRINCIPAL.NAME}": "{{PRINCIPAL_NAME}}", "{PRINCIPAL.FULL_NAME}": "{{PRINCIPAL_FULL_NAME}}",
-  "{DA_IDENTITY.NAME}": "{{DA_NAME}}", "{DA_IDENTITY.FULL_NAME}": "{{DA_FULL_NAME}}",
-  "{DA_IDENTITY.DISPLAY_NAME}": "{{DA_NAME}}", "{DA_IDENTITY.VOICEID}": "{{PRIMARY_VOICE_ID}}",
-};
 
 export interface Site { file: string; placeholder: string; count: number }
 
@@ -81,6 +80,12 @@ export interface RenderOpts {
   strict: boolean;
   /** Override for LIFEOS_CONFIG.toml; default `<configRoot>/LIFEOS/USER/CONFIG/LIFEOS_CONFIG.toml`. */
   configPath?: string;
+  /**
+   * The USER scaffold whose files may be rendered under the USER link. Default: the template tree
+   * ScaffoldUser copies from (`pulse_templates_dir` in the LifeOS skill's Config.md, else the shipped
+   * `install/USER` beside this tool). Public issue #2417, @pybe.
+   */
+  scaffoldUserDir?: string;
 }
 
 /** Identity placeholders currently on the Doctor's surfaces. */
@@ -88,7 +93,7 @@ export function modelFacingSurvivors(configRoot: string): { total: number; sites
   const sites: Site[] = [];
   for (const rel of MODEL_FACING_ROOTS) {
     const p = join(configRoot, rel);
-    if (!existsSync(p)) continue;
+    if (!existsSync(p) || !insideRenderProfile(p, configRoot)) continue;
     sites.push(...checkSurvivingPlaceholders(p).files);
   }
   return { total: sites.reduce((n, s) => n + s.count, 0), sites };
@@ -97,7 +102,7 @@ export function modelFacingSurvivors(configRoot: string): { total: number; sites
 /** True when a run with `vars` fills this placeholder ({{TIMEZONE}} always fills: substituteTree uses the machine's zone). */
 export function fillable(placeholder: string, vars: TemplateVars): boolean {
   if (placeholder === "{{TIMEZONE}}") return true;
-  const token = DOTTED_TO_TOKEN[placeholder] ?? placeholder;
+  const token = DOTTED_TOKENS[placeholder] ?? placeholder;
   return typeof vars[token] === "string" && vars[token].length > 0;
 }
 
@@ -111,13 +116,33 @@ export function renderIdentity(o: RenderOpts): RenderReport {
     invariant(v.length > 0, `identity var ${k} resolved to an empty value`);
   }
 
+  const userScaffoldDir = o.scaffoldUserDir
+    ?? configuredTemplatesDir(o.configRoot, process.env.HOME || homedir())?.dir
+    ?? join(import.meta.dir, "..", "install", "USER");
+  const payload = [join(o.configRoot, "skills", "LifeOS", "install"), join(import.meta.dir, "..", "install")]
+    .find((path) => lstatSync(join(path, "LIFEOS", "VERSION"), { throwIfNoEntry: false })?.isFile());
+  const profile = realPathLoose(o.configRoot);
+  const includeFile = payload ? (file: string): boolean => {
+    const rel = relative(file.startsWith(o.configRoot + sep) ? o.configRoot : profile, file);
+    if (rel.startsWith(join("LIFEOS", "USER") + sep)) return true; // The walker checks the USER scaffold separately.
+    try {
+      return lstatSync(unlinkedPath(payload, join(payload, rel)), { throwIfNoEntry: false })?.isFile() === true;
+    } catch { return false; }
+  } : undefined;
+
   let scanned = 0, modified = 0, applied = 0;
+  // Every value written is recorded for the config root's pre-commit leak scan (public issue #2424, @udeepji).
+  const manifest = o.apply ? loadRenderManifest(o.configRoot) : undefined;
+  const dashboardDir = join(o.configRoot, "LIFEOS", "PULSE", "Observability");
+  const dashboardFresh = o.apply && insideRenderProfile(dashboardDir, o.configRoot) && !dashboardNeedsBuild(dashboardDir);
   for (const rel of RENDER_ROOTS) {
     const p = join(o.configRoot, rel);
     if (!existsSync(p)) continue;
-    const r = substituteTree(p, ident.vars, { dryRun: !o.apply });
+    const r = substituteTree(p, ident.vars, { dryRun: !o.apply, includeFile, userScaffoldDir, manifest, configRoot: o.configRoot });
     scanned += r.scanned; modified += r.modified; applied += r.applied;
   }
+  if (manifest && modified > 0) saveRenderManifest(o.configRoot, manifest);
+  restampDashboardAfterRender(dashboardDir, dashboardFresh && modified > 0);
 
   const current = modelFacingSurvivors(o.configRoot);
   const survivors = o.apply ? current : (() => {

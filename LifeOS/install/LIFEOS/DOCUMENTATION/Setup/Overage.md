@@ -1,5 +1,5 @@
 ---
-version: 1.0.0
+version: 1.0.0.1
 ---
 
 # Overage lane
@@ -27,7 +27,7 @@ You can skip this system entirely. With no keys and no arm, nothing ever bills t
 { "ceilingUsd": 0 }
 ```
 
-`ceilingUsd` is the monthly ceiling in US dollars across both vendors. `0` or a missing file uses the built-in default of 1000. That default is high for most people, so set your own number, for example `{ "ceilingUsd": 100 }`.
+`ceilingUsd` is the monthly ceiling in US dollars across both vendors. The shipped `0` keeps the lane closed: billing and arming both refuse, and `status` warns that the ceiling is not a positive number. That is a safe working default if you skip this system. To open the lane, set your own positive number, for example `{ "ceilingUsd": 100 }`. A missing file, or a file with no `ceilingUsd` key, uses the built-in default of 1000, which is high for most people.
 
 ## Accounts and secrets
 
@@ -58,7 +58,7 @@ bun LIFEOS/TOOLS/Overage.ts status                       # armed or disarmed, sp
 bun LIFEOS/TOOLS/Overage.ts check --session <id>         # exit 0 only when a call may bill
 ```
 
-A healthy fresh install prints `emergency API lane: disarmed` and a line like `$0.00 of $1,000 · $1,000 left`. `check` exits 1 with `REFUSED: the emergency API lane is not armed` until you arm it; that refusal is the correct state. The same numbers show on Pulse `/usage` and on the status line's money row.
+A fresh install with the shipped `0` prints `emergency API lane: disarmed`, a line like `$0.00 of $0.00 · $0.00 left` and the zero-ceiling warning; once you set a ceiling the line reads like `$0.00 of $100 · $100 left`. `check` exits 1 with `REFUSED: the emergency API lane is not armed` until you arm it; that refusal is the correct state. The same numbers show on Pulse `/usage` and on the status line's money row.
 
 The only check that bills is a live call after arming, and it is the smallest one the tool can make:
 

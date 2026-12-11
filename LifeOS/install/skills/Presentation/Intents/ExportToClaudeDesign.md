@@ -23,9 +23,7 @@ in the install's `DesignSystem.md` (React components, synced via `/design-sync`)
 ### Re-sync the design system (components changed)
 
 Never reimplement the sync. Invoke the native `/design-sync` flow against
-the prototype package (the Claude Design slides-template prototype built
-2026-07-14; its path on this install is a private work directory, so resolve it
-from the maintainer's notes or Config.md rather than from this file).
+the Claude Design slides-template prototype configured for this installation in `Config.md`.
 It owns the read → plan → approve → write contract, render checks, and
 `@dsCard` manifest.
 
@@ -48,7 +46,4 @@ keeping a component library in sync, never making a deck (review 2026-10-11).
   mark any undocumented Design capability UNCONFIRMED.
 - Whether PPTX export preserves speaker notes is UNCONFIRMED — say so if
   asked, or ground-truth it by exporting once and opening the file.
-- `DesignSync list_projects` shows only projects writable under the current
-  session credential — an empty list does not mean the project is gone
-  (2026-07-14: two copies of one design-system project were created because a
-  second session couldn't see the first one's project).
+- `DesignSync list_projects` only shows projects writable with the current session credential. Verify access to the existing project before creating one to avoid duplicates.

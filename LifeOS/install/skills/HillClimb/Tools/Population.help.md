@@ -30,6 +30,11 @@ What the code guarantees:
 
 **Replay.** A roster depends on exactly these inputs: `--seed`, `--n`, `--preset`, `--vendors`, `--cases`, the used domains (`--used-domains`, plus the climb's `draws.jsonl` history with `--climb`), and `--single-vendor`. The same seed with the same inputs gives the same roster; change any input and the roster changes. Each concern draws from its own stream, so changing the cases moves only which misses each slot sees, and changing the used domains moves only the domains. Every roster prints a `replay` object listing those inputs and an `argv` that reproduces it without `--climb`. With `--climb`, the draw is appended to `<climb>/ideate/draws.jsonl` tagged with the climb's next generation number, which is printed as `generation`; that draw is the roster `generation` checks the proposals against. The default seed is `<climb>:roster:<next generation>`.
 
+**Sources.** Each slot also carries a `source`, where its raw material comes from: `misses` (the target's train misses), `knowledge` (Cortex notes), `person` (a KNOWLEDGE/People note), `conversation` (a Memento episode), `graveyard` (an open Upgrades record nobody tested) or `transplant` (a kept or archived experiment from another climb). Sources draw from their own stream as a shuffled cycle, so `--n` at or above the number of sources has every source, and one slot is always `misses`. `--sources a,b` limits the draw (misses is always added; an unknown name is refused). The source draw moves no other draw. `--material` draws each slot's material from its source (seed `<roster seed>:slot<n>`) and records it in the slot and the draw.
+
+### `material`
+Real items from one source's store, drawn uniformly with a printed seed: `--source knowledge|person|conversation|graveyard|transplant`, `--k` (2, or 1 for person), `--seed`, `--climb <id>` (transplant skips this climb). Each item is `{ref, title, text}` with text clipped to 900 characters. A store with nothing to give returns no items and an `empty` reason; `misses` has no store and always says so. The stores are read under `$HILLCLIMB_MEMORY_DIR`, else `<configRoot>/LIFEOS/MEMORY`.
+
 ### `pick`
 `--k` items drawn uniformly from `--from` (a comma list or `@file.json` array). `--below <p>` keeps only objects whose stated probability `p` is under the cutoff, filling from the rest only when the tail is short; the output says how many came from each.
 
@@ -60,4 +65,4 @@ Each proposal is compared (token Jaccard) with every earlier hypothesis in the c
 
 ## Storage
 
-`<HillClimb ledger>/<climb>/ideate/` (`draws.jsonl`, `gen-NNN.json`, `gen-NNN.void-<reason>.json`), realpath-confined inside the climb's own directory. The ledger root is `$HILLCLIMB_DIR`, else `<configRoot>/LIFEOS/MEMORY/STATE/HillClimb`.
+`<HillClimb ledger>/<climb>/ideate/` (`draws.jsonl` with each slot's source and any material, `gen-NNN.json`, `gen-NNN.void-<reason>.json`), realpath-confined inside the climb's own directory. The ledger root is `$HILLCLIMB_DIR`, else `<configRoot>/LIFEOS/MEMORY/STATE/HillClimb`.

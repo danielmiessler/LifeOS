@@ -1,13 +1,16 @@
 /**
- * @version 1.8.0
+ * @version 1.0.9.2
  * outbound-shapes.ts — the fixed list of Bash shapes that send, publish, deploy,
- * push, or touch secrets. TaintGuard asks about these while a mark stands,
- * except secret operations and unattended or UNKNOWN-state calls, which deny.
+ * push, or touch secrets, and the shell parser that finds each command's words.
+ * It only classifies: nothing here holds, asks about or refuses a call. Two
+ * callers read it: LifeOS/TOOLS/SecurityHarvest.ts (`outboundClass`, to label past
+ * tool calls in the security ledger) and the LifeOSHooks function-hook plugin
+ * (`outboundSegments`, for the words of each command). What governs an outbound
+ * action at run time is the auto-mode judge and the native permission rules.
  *
- * PURE: no imports, no I/O. Extracted from TaintGuard.hook.ts on 2026-09-05 so
- * the LifeOSHooks function-hook plugin can carry a byte-identical copy (see
- * egress-shapes.ts for why a copy and not an import). TaintGuard re-exports
- * from here; parity is held by skills/LifeOSHooks/tests/parity.test.ts. Edit
+ * PURE: no imports, no I/O. The LifeOSHooks function-hook plugin carries a
+ * byte-identical copy (see egress-shapes.ts for why a copy and not an import);
+ * parity is held by skills/LifeOSHooks/tests/parity.test.ts. Edit
  * HERE, then run `bun skills/LifeOSHooks/scripts/SyncCores.ts`.
  *
  * Owned-host resolution deliberately stays OUT of this file (it reads the infra
@@ -49,26 +52,28 @@ export const OUTBOUND_SHAPES: ReadonlyArray<[RegExp, string]> = [
   [/(^|[\s;&|])(?:bunx\s+)?wrangler(?:@\S+)?\s+(?:deploy|publish|secret|pages\s+deploy|d1\s+execute)\b/, "wrangler deploy/secret"],
   [/(^|[\s;&|])bun\s+run\s+deploy\b/, "bun run deploy"],
   [/(^|[\s;&|])(?:bash\s+)?(?:\S*\/)?deploy\.sh\b/, "deploy.sh"],
-  [/CfEnv\.ts\s+deploy\b/, "CfEnv deploy"],
-  // cf CLI (replaced Wrangler 2026-09-29): deploys, secret ops, remote D1/KV/R2 writes, and any `cf … delete`.
-  // The wrangler row above stays for old transcripts and other repos. CfEnv.ts forwards any cf verb (a leading
+  [/(?:CfEnv|Airlock)\.ts\s+deploy\b/, "Airlock deploy"],
+  // The cf CLI matcher covers deploys, secret operations, remote D1/KV/R2 writes, and any `cf … delete`.
+  // The Wrangler matcher covers commands that still use that CLI. Airlock.ts forwards any cf verb (a leading
   // `cf` is optional) and translates `secret put` to `workers secrets update`.
   [/(^|[\s;&|])(?:bunx\s+)?cf(?:@\S+)?\s+(?:deploy|(?:pages|previews|workers\s+triggers)\s+deploy|builds\s+create|workers\s+(?:secrets|versions\s+create|deployments\s+create)|d1\s+(?:query|raw|import|migrations\s+apply|time-travel\s+restore)|(?:kv\s+(?:keys|bulk)|r2\s+objects)\s+(?:put|delete)|(?:[\w-]+\s+){1,3}(?:delete|bulk-delete))\b/, "cf deploy/secret/write"],
-  [/CfEnv\.ts\s+(?:cf\s+)?(?:secret\b|(?:deploy|(?:pages|previews|workers\s+triggers)\s+deploy|builds\s+create|workers\s+(?:secrets|versions\s+create|deployments\s+create)|d1\s+(?:query|raw|import|migrations\s+apply|time-travel\s+restore)|(?:kv\s+(?:keys|bulk)|r2\s+objects)\s+(?:put|delete)|(?:[\w-]+\s+){1,3}(?:delete|bulk-delete))\b)/, "CfEnv deploy/secret/write"],
+  [/(?:CfEnv|Airlock)\.ts\s+(?:cf\s+)?(?:secret\b|(?:deploy|(?:pages|previews|workers\s+triggers)\s+deploy|builds\s+create|workers\s+(?:secrets|versions\s+create|deployments\s+create)|d1\s+(?:query|raw|import|migrations\s+apply|time-travel\s+restore)|(?:kv\s+(?:keys|bulk)|r2\s+objects)\s+(?:put|delete)|(?:[\w-]+\s+){1,3}(?:delete|bulk-delete))\b)/, "Airlock deploy/secret/write"],
   [/(^|[\s;&|])gh\s+(?:issue|pr|release|repo|discussion)\s+(?:create|comment|close|edit|merge|delete|reopen|label|transfer)\b/, "gh write"],
   [/(^|[\s;&|])gh\s+api\b[^\n]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--method\s+(?:POST|PUT|PATCH|DELETE)|-f\s|-F\s|--input\b)/i, "gh api write"],
-  // Skill tools that send or publish, matched by what the tool is called, never by which skill
-  // owns it: a shipped list of private skill paths is an inventory (in-family audit, round 10,
-  // 7.52.0 cut). Exact private rows ride LIFEOS/USER/SECURITY/outbound-shapes.json (see
-  // TaintGuard.hook.ts loadOutboundOverlay).
-  // 1.4.0: whole name-words only. A substring match asked on KeynoteMedia, ContextSearch
-  // (conTEXT), TextFit, TwitterText, HarvestEmail. A send verb anywhere in the name as its
+  // Match send and publish tools by name so detection works across installations
+  // without depending on an inventory of private skills.
+  // Match whole name words to avoid treating a compound like ContextSearch as an outbound action.
+  // A send verb anywhere in the name as its
   // own word, or a channel noun as the whole name (media.ts, email.ts), still matches.
   [/skills\/[A-Za-z0-9_]+\/Tools\/(?:(?:(?:[A-Za-z0-9]*[-_])*(?:post|publish|send|broadcast|reply|upload)|[A-Za-z0-9_-]*(?:Post|Publish|Send|Broadcast|Reply|Upload))(?=[A-Z0-9_.-])[A-Za-z0-9_-]*|(?:thread|article|media|message|email|text|discord|substack)s?)\.ts\b/, "send/publish tool"],
   // The direct-API mail and calendar tools (LIFEOS/TOOLS/gmail.ts, the calendar skill's gcal.ts)
   // replaced gws; the ingest side (untrusted-bash-sources.ts) knew, this side did not.
-  [/\bgmail\.ts\s+(?:--\S+(?:\s+\S+)?\s+)*send\b/, "gmail send"],
-  [/\bgcal\.ts\s+(?:--\S+(?:\s+\S+)?\s+)*(?:create|update|delete)\b/, "calendar write"],
+  // An option's value is never a `--x` word, so each word has one reading and the matched set is unchanged
+  // (a `--x` value could always be read as a valueless option; a bare `--` is no option, so it stays a value).
+  // Before, every `--x` word read both ways, about x1.6 time per added word on a non-matching line
+  // (public issue #2858, PR #2859, @tbouquet).
+  [/\bgmail\.ts\s+(?:--\S+(?:\s+(?!--\S)\S+)?\s+)*send\b/, "gmail send"],
+  [/\bgcal\.ts\s+(?:--\S+(?:\s+(?!--\S)\S+)?\s+)*(?:create|update|delete)\b/, "calendar write"],
   // 1.5.0: a Sonar lookup (LIFEOS/SONAR/<entry>.ts, run directly) sends a query to an outside vendor, so a
   // marked session asks before each one and an injected instruction cannot drive queries (Sonar ISA A8, ISC-20).
   // Only a file directly under SONAR/ matches, so `bun test ./LIFEOS/SONAR/tests/…` is not a lookup.
@@ -142,13 +147,6 @@ function readOnlyD1(words: string[]): boolean {
     && !/\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|DETACH|VACUUM|REINDEX)\b|\bREPLACE\s+INTO\b/i.test(sql);
 }
 
-export function mustDenyOutbound(command: string, shape: string): boolean {
-  return shape === "secrets" || shape === ".env write" || executionWords(command).some(words =>
-    /^(?:bunx\s+)?wrangler(?:@\S+)?\s+secret\b/.test(shapeText(words))
-    || /^(?:bunx\s+)?cf(?:@\S+)?\s+workers\s+secrets\b/.test(shapeText(words))
-    || /^(?:bun|node)\s+\S*CfEnv\.ts\s+(?:cf\s+)?(?:secret|workers\s+secrets)\b/.test(shapeText(words)));
-}
-
 /** Shells whose -c body is a shell program (1.8.0, p1b2 S014: dash, ksh and their kin were not read). */
 const SHELLS = /^(?:bash|sh|zsh|dash|ksh|ksh93|mksh|pdksh|oksh|ash|yash|posh|rbash|fish|csh|tcsh)$/;
 /** JavaScript runtimes whose -e/-p body is JavaScript, read for subprocess and network calls. */
@@ -200,7 +198,15 @@ function shellQuote(word: string): string {
  * bodies are programs only for an executing interpreter; substitutions execute
  * even inside double quotes or unquoted heredocs. No shell code is evaluated.
  */
-function executionWords(command: string, depth = 0): string[][] {
+/** Distinct nested lexes one command may need before classification gives up. Real commands nest a handful;
+ * the cap is a backstop far above that, because the throw reaches every caller: the plugin refuses the call,
+ * bunNotNpm leaves the command as written, and SecurityHarvest.ts does not catch it. */
+const NESTED_LEX_LIMIT = 4096;
+
+/** Work shared by every nested lex of one command: the texts already lexed and how many lexes ran. */
+interface LexBudget { seen: Set<string>; nested: number }
+
+function executionWords(command: string, depth = 0, budget: LexBudget = { seen: new Set(), nested: 0 }): string[][] {
   if (depth > 32) throw new Error("shell nesting exceeds classification limit");
   const result: string[][] = [];
   let words: string[] = [], word = "", quote = "", active = false;
@@ -214,7 +220,15 @@ function executionWords(command: string, depth = 0): string[][] {
     else words.push(/^[<>]+$/.test(word) ? "__shell_argument__" : word);
     word = ""; active = false;
   };
-  const nested = (text: string) => result.push(...executionWords(text, depth + 1));
+  // A text already lexed for this command adds nothing new: the wrapper value-slot reading reaches the same
+  // suffix by many paths, and a chain of m `sudo -u sudo` pairs lexed 2^m segments (public issue #2858,
+  // PR #2859, @tbouquet).
+  const nested = (text: string) => {
+    if (budget.seen.has(text)) return;
+    budget.seen.add(text);
+    if (++budget.nested > NESTED_LEX_LIMIT) throw new Error("shell nesting exceeds classification budget");
+    result.push(...executionWords(text, depth + 1, budget));
+  };
   const finish = () => {
     flush();
     if (!words.length) return;
@@ -252,7 +266,7 @@ function executionWords(command: string, depth = 0): string[][] {
       else if (OTHER_INTERPRETERS.test(exe!)) {
         // 1.7.0: an inline Python, Perl, Ruby or PHP body is read
         // for the calls that start processes; a literal command is classified as its own segment and
-        // anything computed becomes an unresolved-execution segment, which TaintGuard asks about.
+        // anything computed becomes an unresolved-execution segment.
         const flag = words.findIndex((w, k) => k > 0 && (/^-[A-Za-z]*[ceE]$/.test(w) || w === "-r" || w === "--eval"));
         if (flag >= 0 && words[flag + 1] !== undefined) inspectInterpreterBody(exe!, words[flag + 1]!, nested, result);
         const stdin = words.indexOf("<<<");

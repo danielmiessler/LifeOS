@@ -5,13 +5,16 @@
 // Pure logic: no engine imports. The engine still runs its markdown renderer over
 // what this returns; ANSI codes and spacing pass through it (probed 2026-10-09).
 
+import { agentsField, isAgentsLine } from './agents'
+import { answerState, declaredState, type AnswerStateName } from './answer-state-core'
 import { bannerParts, isCloserLine, type BandState, type BannerPart } from './banner'
 import { CHART_KINDS, drawChart, parseChart, type PartRole, type Row } from './charts'
 import { verifyMark } from './chips'
 import { isUnifiedDiff } from './diff'
-import { enrichCloser, enrichLine, type Section } from './enrich'
-import { drawFlowPainted, parseFlowChain } from './flow'
+import { enrichCloser, enrichLine, visibleWidth, type Section } from './enrich'
+import { displayWidth, drawFlowPainted, parseFlowChain } from './flow'
 import { glyphify } from './glyph-core'
+import { BOLD, DIM, FG } from './palette'
 import { drawTable, isDelimiterRow, isTableLine, MAX_TABLE_LINES, parseTable } from './table'
 import { calloutFor, styleFor, type Callout, type LabelStyle } from './style'
 import { MAX_CARDS_PER_FLUSH, parseWorkflowFence, WORKFLOW_KIND } from './workflow'
@@ -29,10 +32,21 @@ const WIDTH_LINE = /^\s*(?:[-*+]\s|\d{1,3}[.)]\s|\||(?:-{3,}|\*{3,}|_{3,})\s*$)/
 /** A list item at any indent. */
 const LIST_ITEM = /^\s*(?:[-*+]|\d{1,3}[.)])\s+\S/
 
+/** A thematic break spelled with spaces (`* * *`, `- - -`): it reads as a list item to LIST_ITEM, but is never one. */
+const THEMATIC = /^\s*(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/
+
 /** A fence opened 4 or more spaces deep (inside a list item): passed through, never drawn. */
 const DEEP_FENCE = /^ {4,}(`{3,}|~{3,})/
 
-const indentOf = (line: string): number => line.length - line.trimStart().length
+const indentOf = (line: string): number => {
+  let n = 0
+  for (const ch of line) {
+    if (ch === ' ') n++
+    else if (ch === '\t') n += 4
+    else break
+  }
+  return n
+}
 
 /** `line` with up to `n` leading spaces removed. */
 const dedented = (line: string, n = 0): string => line.slice(Math.min(n, line.length - line.trimStart().length))
@@ -104,6 +118,33 @@ export type StreamState = {
   rawTable?: boolean
   /** True once the rule is drawn for this message, so the closer does not draw a second. */
   ruled: boolean
+  /**
+   * Where the list spacing stands: `item` right after a list item (or its continuation) with no blank line since,
+   * `blank` once one blank line followed it, null outside a list. The next top-level item after `item` gets the blank
+   * row the mod draws; a second blank line after `blank` is dropped, so list items never sit two rows apart.
+   */
+  listGap?: 'item' | 'blank' | null
+  /** True once a typed `🤖 AGENTS:` line streamed outside a fence: the mod then adds no agents row. */
+  typedAgents?: boolean
+  /** True once the mod drew the agents row for this message, so a second closer does not draw another. */
+  agentsShown?: boolean
+  /** The message's source lines so far, so the closer's flush reads the whole answer's state (answer-state-core.ts). */
+  src?: string[]
+  /** True once the first content line has gone by; it is drawn bold when it declares a state. */
+  leadSeen?: boolean
+  /** True after a CHANGE, VERIFY or OPEN label until the next non-blank line: blank lines there draw no row. */
+  glued?: boolean
+  /** True when a blank line was held after a label; it is shown only if what follows is not a list item. */
+  gluedBlank?: boolean
+  /** Rows the current top-level list item has drawn so far (its wrap, its own paragraphs, its nested items). */
+  itemRows?: number
+  /** True once the state row is drawn for this message, so a second closer does not draw another. */
+  stateShown?: boolean
+  /**
+   * True when a blank row held after a label or list item is owed to a table or drawn fence still held at the end of the
+   * flush: a drawn block brings its own blank row, so it is paid only when the construct comes back as written.
+   */
+  blankOwed?: boolean
 }
 
 export function newStreamState(): StreamState {
@@ -116,6 +157,13 @@ export type StreamContext = {
   band: BandState | null
   /** Card lines by run id, fetched before the flush for each workflow fence it closes; a missing run shows as written. */
   cards?: ReadonlyMap<string, readonly string[]>
+  /** The turn's agents line from the bridge (hooks/agents.ts), fetched for the flush that holds the closer; absent adds no row. */
+  agents?: string | null
+  /**
+   * Set by the fullscreen redraw (hooks/settled.ts), which tells drawn rows from markdown by their SGR codes:
+   * every row a drawn fence or card produced then opens with FENCE_ROW, which also says its text is literal.
+   */
+  markDrawn?: boolean
 }
 
 /** True when this flush holds a rule marker or a closer outside a fence, so the caller fetches the ISA state. */
@@ -136,9 +184,41 @@ export function needsBand(state: StreamState, lines: readonly string[]): boolean
   return false
 }
 
-/** True when `width` would draw anything at all: the caller then reads the terminal size. */
+/**
+ * True when this flush holds a closer outside a fence and the message has no typed `🤖 AGENTS:` line before it, so the
+ * caller asks the bridge for the turn's agents line. Reads `state`, never changes it.
+ */
+export function needsAgents(state: StreamState, lines: readonly string[]): boolean {
+  if (state.agentsShown) return false
+  let typed = state.typedAgents === true
+  let fence = state.fence ? state.fence.marker : null
+  for (const line of lines) {
+    const m = FENCE_OPEN.exec(line)
+    if (fence) {
+      if (m && closes(fence, line)) fence = null
+      continue
+    }
+    if (m) {
+      fence = m[1]!
+      continue
+    }
+    if (isAgentsLine(line)) typed = true
+    else if (isCloserLine(line)) return !typed
+  }
+  return false
+}
+
+/**
+ * True when the drawing of this flush may read the width: the caller then reads the terminal size. That is a held drawn
+ * fence, VERIFY run or table this flush may release, and any line drawn or measured to the width: a fence, a list item,
+ * a rule, a table row, an indented line (an item's paragraph counts its rows), the rule marker and the closer (the LifeOS
+ * rule and the state row).
+ */
 export function needsWidth(state: StreamState, lines: readonly string[]): boolean {
-  return state.fence?.drawn === true || lines.some(l => FENCE_OPEN.test(l) || WIDTH_LINE.test(l)) || needsBand(state, lines)
+  if (state.fence?.drawn === true || state.verifyRun != null || state.table != null) return true
+  return lines.some(
+    l => FENCE_OPEN.test(l) || WIDTH_LINE.test(l) || THEMATIC.test(l) || isMarker(l) || isCloserLine(l) || (indentOf(l) >= 2 && l.trim() !== ''),
+  )
 }
 
 /**
@@ -253,6 +333,8 @@ function styleLine(state: StreamState, line: string, columns: number): string[] 
   if (label) {
     state.inVerify = line.startsWith('✅ VERIFY:')
     state.section = SECTION_OF[label.color]
+    state.glued = true
+    state.gluedBlank = false
     return [`${ESC}1m${LABEL_FG[label.color]}${line}${RESET_WEIGHT}${RESET_FG}`]
   }
   const callout = calloutFor(line)
@@ -294,21 +376,136 @@ function releaseVerify(state: StreamState, marked: boolean, ctx: StreamContext):
   state.inVerify = marked
   // Until the next label, a ✓ bullet is an ordinary bullet: the `verify` section would leave it undrawn.
   if (!marked) state.section = 'none'
-  return renderLines(state, held, false, ctx)
+  return walk(state, held, false, ctx, false)
 }
+
+/**
+ * Opens each row a drawn fence or card produced when the caller asked (StreamContext.markDrawn). The default
+ * background code changes nothing on screen and is emitted nowhere else, so it marks the row as literal text.
+ */
+export const FENCE_ROW = `${ESC}49m`
+
+/** `rows`, each led by FENCE_ROW when the caller asked drawn rows to be marked (StreamContext.markDrawn). */
+const marked = (rows: string[], ctx: StreamContext): string[] => (ctx.markDrawn ? rows.map(r => FENCE_ROW + r) : rows)
+
+/**
+ * Stand-ins resolved by renderLines (resolveGaps): HELD_BLANK is a blank row held after a label or a list item and shown
+ * once the next line says what follows; BLOCK_GAP is the blank row a drawn block opens with. A held blank right before a
+ * block's own is dropped, so no block ever sits two blank rows down. Both hold a newline, which no source line can.
+ */
+const HELD_BLANK = '\n held blank'
+const BLOCK_GAP = '\n block gap'
 
 /** Hand back a drawn block with a blank line each side, so markdown never folds it into a list item. */
 function block(rows: string[]): string[] {
-  return ['', ...rows, '']
+  return [BLOCK_GAP, ...rows, '']
 }
+
+/** `out` with its stand-ins drawn as blank rows: a held blank directly before a block's opening blank is dropped. */
+function resolveGaps(out: readonly string[]): string[] {
+  const shown: string[] = []
+  for (let i = 0; i < out.length; i++) {
+    if (out[i] === HELD_BLANK && out[i + 1] === BLOCK_GAP) continue
+    shown.push(out[i] === HELD_BLANK || out[i] === BLOCK_GAP ? '' : out[i]!)
+  }
+  return shown
+}
+
+/** The state row's lead phrase colour, by state (rich-format ISA F17). */
+const STATE_FG: Readonly<Record<AnswerStateName, string>> = {
+  stakes: FG.fail,
+  failed: FG.fail,
+  blocked: FG.caution,
+  question: FG.open,
+  running: FG.info,
+  done: FG.pass,
+}
+
+/**
+ * The state row drawn above the closer, or null when the answer read so far has no state (answer-state-core.ts): the
+ * label's lead phrase bold in the state's colour, its later parts dim (a part ending in ` not` red), then a dim rule
+ * to the content width. `source` ends at the closer line.
+ */
+export function drawStateRow(source: readonly string[], columns: number): string | null {
+  const s = answerState(source.join('\n'))
+  if (s.state === null || s.label === '') return null
+  const width = Math.max(columns - GUTTER, 10)
+  const [lead = '', ...rest] = s.label.split(' · ')
+  const shown = (): string => [lead, ...rest].join(' · ')
+  // Where the label does not fit with a two-cell rule, parts go lowest signal first (the checked count, then the not
+  // count, then whatever is last), so a question count outlasts the check counts; the lead phrase always stays.
+  while (rest.length > 0 && displayWidth(shown()) + 3 > width) {
+    const checked = rest.findIndex(p => p.endsWith(' checked'))
+    const not = rest.findIndex(p => p.endsWith(' not'))
+    rest.splice(checked >= 0 ? checked : not >= 0 ? not : rest.length - 1, 1)
+  }
+  // A done answer with a question for the principal: Done in the done colour, the question part in the question colour.
+  const leadFg = s.state === 'question' && s.declared === 'done' ? STATE_FG.done : STATE_FG[s.state]
+  let row = BOLD + leadFg + lead + RESET_WEIGHT + RESET_FG
+  for (const part of rest) {
+    const tone = part.endsWith(' not') ? FG.fail + part + RESET_FG : part.endsWith(' for you') ? STATE_FG.question + part + RESET_FG : DIM + part + RESET_WEIGHT
+    row += DIM + ' · ' + RESET_WEIGHT + tone
+  }
+  const fill = width - displayWidth(shown()) - 1
+  if (fill >= 2) row += ' ' + DIM + '─'.repeat(fill) + RESET_WEIGHT
+  return glyphify(row)
+}
+
+const SGR_CODE = /\x1b\[[0-9;:]*m/g
+
+/**
+ * Terminal rows drawn lines take at `columns`, measured as enrich.ts measures them when it wraps (visibleWidth): a row the
+ * mod wrapped fits its width and counts once, and a line the engine wraps natively counts every row it wraps to.
+ */
+function rowsOf(lines: readonly string[], columns: number): number {
+  const width = Math.max(columns - GUTTER, 10)
+  return lines.reduce((n, l) => n + Math.max(1, Math.ceil(visibleWidth(l.replace(SGR_CODE, '')) / width)), 0)
+}
+
+/** A list ends: no gap is pending and the next item counts its rows from zero. */
+function endList(state: StreamState): void {
+  state.listGap = null
+  state.itemRows = 0
+}
+
+/** What a lead may hold outside its code spans and still be drawn bold: no marker, bracket, escape or web address. */
+const LEAD_UNSAFE = /[*_~`\[\]<>\\@]|:\/\/|www\./i
+
+/**
+ * Whether a lead line can be drawn bold whole. The mod writes its colour codes before the engine reads the markdown,
+ * so a weight wrapped round emphasis, a link or a bare web address can end early or break the construct it touches.
+ * The mod reads no inline markdown to find out: a lead is bold only when it is plain words, with whole single-backtick
+ * code spans allowed (a code span keeps the weight, seen live 2026-12-04). Anything else is left exactly as written.
+ */
+const boldable = (rows: readonly string[]): boolean => {
+  const text = rows.join(' ')
+  return !text.includes('``') && !LEAD_UNSAFE.test(text.replace(/`[^`]*`/g, ' '))
+}
+
+/** A top-level list item (0 or 1 space deep), never a spaced thematic break. */
+const isTopItem = (line: string): boolean => LIST_ITEM.test(line) && !THEMATIC.test(line) && indentOf(line) <= 1
 
 /**
  * One flush: the lines the engine shows in place of `lines`. A held fence shows nothing
  * until it closes; on the message's final flush anything still held is handed back as written.
  */
 export function renderLines(state: StreamState, lines: readonly string[], final: boolean, ctx: StreamContext): string[] {
+  const out = walk(state, lines, final, ctx, true)
+  if (state.blankOwed) out.unshift(HELD_BLANK)
+  state.blankOwed = false
+  // A held blank before a table or drawn fence still held waits for it, so it is shown only if that comes back as written.
+  if (out.at(-1) === HELD_BLANK && (state.table != null || state.fence?.drawn === true)) {
+    out.pop()
+    state.blankOwed = true
+  }
+  return resolveGaps(out)
+}
+
+/** `renderLines`, with `record` false when a held VERIFY run is drawn again: its lines are in `state.src` already. */
+function walk(state: StreamState, lines: readonly string[], final: boolean, ctx: StreamContext, record: boolean): string[] {
   const out: string[] = []
   for (const line of lines) {
+    if (record) (state.src ??= []).push(line)
     if (state.verifyRun) {
       // The run ends at the next label, the rule marker or the closer; a blank line or a flat marked bullet keeps it.
       const ends = styleFor(line) !== null || isMarker(line) || isCloserLine(line)
@@ -327,12 +524,33 @@ export function renderLines(state: StreamState, lines: readonly string[], final:
           continue
         }
         const drawn = drawFence(f.kind, f.lines.slice(1), ctx.columns, ctx.cards)
-        out.push(...(drawn ? block(symbols(drawn)) : [...f.lines, line]))
+        out.push(...(drawn ? block(marked(symbols(drawn), ctx)) : [...f.lines, line]))
         continue
       }
       if (f.drawn) f.lines.push(line)
       else out.push(dedented(line, f.dedent))
       continue
+    }
+    // The first content line outside a fence: drawn bold when it declares a state (✅ ❓ ❌ ⏳), as declaredState reads it.
+    let lead = false
+    if (line.trim() !== '') {
+      if (!state.leadSeen && !isMarker(line)) {
+        state.leadSeen = true
+        // A fence is content: an answer that opens with one has no lead, as declaredState reads it.
+        lead = !FENCE_OPEN.test(line) && declaredState(line) !== null
+      }
+      // A blank line held after a label is shown only when what follows is not a list item.
+      if (state.glued) {
+        if (state.gluedBlank && !(LIST_ITEM.test(line) && !THEMATIC.test(line) && (indentOf(line) < 4 || state.inList))) out.push(HELD_BLANK)
+        state.glued = false
+        state.gluedBlank = false
+      }
+      // A blank line held after a list item is shown before anything but the next top-level item, which decides its own gap.
+      if (state.listGap === 'blank' && !isTopItem(line)) {
+        out.push(HELD_BLANK)
+        state.listGap = 'item'
+        state.itemRows = (state.itemRows ?? 0) + 1
+      }
     }
     if (state.table) {
       // A lone `|` line becomes a table only when a delimiter row follows it.
@@ -358,6 +576,7 @@ export function renderLines(state: StreamState, lines: readonly string[], final:
     }
     if (isTableLine(line)) {
       state.table = [line]
+      endList(state)
       continue
     }
     const deep = DEEP_FENCE.exec(line)
@@ -366,6 +585,11 @@ export function renderLines(state: StreamState, lines: readonly string[], final:
       // at this depth: it is moved to column 0, where the engine draws a real code block.
       const dedent = indentOf(line)
       state.fence = { marker: deep[1]!, kind: '', drawn: false, lines: [line], dedent }
+      // The fence belongs to the item above it: the item now takes several rows, so the next top-level item gets its gap.
+      if (state.listGap) {
+        state.listGap = 'item'
+        state.itemRows = (state.itemRows ?? 0) + 2
+      }
       out.push(line.slice(dedent))
       continue
     }
@@ -374,45 +598,101 @@ export function renderLines(state: StreamState, lines: readonly string[], final:
       const kind = (m[2] ?? '').toLowerCase()
       const drawn = DRAWN_KINDS.has(kind)
       state.fence = { marker: m[1]!, kind, drawn, lines: [line] }
+      endList(state)
       if (!drawn) out.push(line)
       continue
     }
     if (isMarker(line) && !state.ruled) {
       state.ruled = true
+      endList(state)
       out.push(drawRule(ctx.columns, ctx.band))
       continue
     }
     if (isCloserLine(line)) {
       state.inVerify = false
       state.section = 'none'
-      // The fallback when the answer opened without the marker: the rule above the closer.
-      if (!state.ruled) out.push(...block([drawRule(ctx.columns, ctx.band)]))
+      endList(state)
+      // The turn's agents line from the bridge, as its own field, unless the reply typed one.
+      const agents = !state.typedAgents && !state.agentsShown && ctx.agents ? glyphify(agentsField(ctx.agents)) : null
+      if (agents) state.agentsShown = true
+      // Where the answer stands, read from the whole answer up to this closer, on the row directly above it.
+      const stateRow = state.stateShown ? null : drawStateRow(state.src ?? [], ctx.columns)
+      if (stateRow) state.stateShown = true
+      // The fallback when the answer opened without the marker: the rule above the closer, the agents field above it.
+      if (!state.ruled) out.push(...block(agents ? [agents, '', drawRule(ctx.columns, ctx.band)] : [drawRule(ctx.columns, ctx.band)]))
+      else if (agents) out.push(...block([agents]))
+      if (stateRow) out.push(stateRow)
       state.ruled = true
       out.push(glyphify(enrichCloser(line)), CLOSER_SPACER)
       continue
     }
-    if (line.trim() !== '') {
+    // Set for a top-level item: whether an item came before it in this list, so the gap between them is decided here.
+    let top = false
+    let afterItem = false
+    let nested = false
+    if (line.trim() === '') {
+      // Blank lines after a label draw no row; after a list item one is held until the next line shows what it is.
+      if (state.glued) {
+        state.gluedBlank = true
+        continue
+      }
+      if (state.listGap === 'blank') continue
+      if (state.listGap === 'item') {
+        state.listGap = 'blank'
+        continue
+      }
+    } else {
       const indent = indentOf(line)
       if (LIST_ITEM.test(line)) {
         if (indent >= 4 && !state.inList) {
           // Four spaces deep with no list above it: an indented code block, left as written.
+          endList(state)
           out.push(line)
           continue
         }
         state.inList = true
+        if (THEMATIC.test(line)) {
+          endList(state)
+        } else if (indent <= 1) {
+          // Two top-level items (0 or 1 space deep) sit together when each takes one row, and one blank row apart when either wraps.
+          top = true
+          afterItem = state.listGap === 'item' || state.listGap === 'blank'
+          state.listGap = 'item'
+        } else {
+          // A nested item stays directly under its parent, and its rows count toward the parent's.
+          nested = true
+          state.listGap = 'item'
+        }
       } else if (indent >= 4 && !state.inList) {
+        endList(state)
         out.push(line)
         continue
       } else if (indent >= 2 && state.inList) {
         // A list item's own paragraph: the item above is drawn text now, so keep the
         // indent from reading as code by opening the line with an SGR code.
+        if (state.listGap) {
+          state.listGap = 'item'
+          state.itemRows = (state.itemRows ?? 0) + rowsOf([line], ctx.columns)
+        }
         out.push(RESET_FG + line)
         continue
-      } else if (indent === 0) {
-        state.inList = false
+      } else {
+        if (indent === 0) state.inList = false
+        endList(state)
+        if (isAgentsLine(line)) state.typedAgents = true
       }
     }
-    out.push(...symbols(styleLine(state, line, ctx.columns)))
+    let rows = styleLine(state, line, ctx.columns)
+    // The weight sits inside the row's own leading and trailing spaces, so a hard line break and the margin read as written.
+    if (lead && boldable(rows)) rows = rows.map(r => r.replace(/^([ \t]*)(.*?)([ \t]*)$/, (all, pre: string, mid: string, post: string) => (mid === '' ? all : pre + BOLD + mid + RESET_WEIGHT + post)))
+    if (top) {
+      const n = rowsOf(rows, ctx.columns)
+      if (afterItem && ((state.itemRows ?? 0) > 1 || n > 1)) out.push('')
+      state.itemRows = n
+    } else if (nested) {
+      state.itemRows = (state.itemRows ?? 0) + rowsOf(rows, ctx.columns)
+    }
+    out.push(...symbols(rows))
     if (state.inVerify && line.startsWith('✅ VERIFY:')) state.verifyRun = []
   }
   if (final && state.verifyRun) out.push(...releaseVerify(state, true, ctx))

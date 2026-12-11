@@ -5,7 +5,6 @@
  * those events into a plain phrase ("checking your calendar"), schedules the "still on it" texts, and pulls the
  * final result line back out of the stream. Pure except for the timers in ProgressReporter.
  */
-import { basename } from "node:path";
 
 export type AgentEvent =
   | { kind: "init"; sessionId: string }
@@ -46,7 +45,7 @@ const BASH_ACTIVITY: Array<[RegExp, string]> = [
   [/People\.ts|contacts/i, "a contact lookup"],
   [/\bdd-cli\b|doordash/i, "the order"],
   [/\bgh\s/, "the GitHub side"],
-  [/\bbun\s+test\b|\bbunker\b/, "the tests"],
+  [/\bbun\s+test\b/, "the tests"],
   [/\bgit\s/, "the repo"],
   [/\bcurl\b/, "a service check"],
 ];
@@ -67,10 +66,11 @@ export function describeActivity(e: AgentEvent): string | undefined {
     }
     case "WebSearch": return i.query ? `a web search for "${clip(String(i.query), 40)}"` : "a web search";
     case "WebFetch": { const h = host(i.url); return h ? h : "a web page"; }
-    case "Read": return i.file_path ? basename(String(i.file_path)) : "some files";
+    // Status texts name the activity without exposing local filenames.
+    case "Read": return "some reading";
     case "Grep": case "Glob": return "a file search";
     case "Edit": case "MultiEdit": case "Write": case "NotebookEdit":
-      return i.file_path ? basename(String(i.file_path)) : "the changes";
+      return "the changes";
     case "Skill": { const s = String(i.skill ?? "").replace(/^_+/, "").toLowerCase(); return s ? `the ${clip(s, 30)} skill` : "a skill"; }
     case "Agent": case "Task": return "a side task with a helper";
     default: return undefined; // TodoWrite, ToolSearch and the like say nothing useful
@@ -101,6 +101,9 @@ export interface ProgressOptions {
   seed?: number;
 }
 
+/** Delay status texts and cap their frequency and count. The typing indicator covers shorter turns. */
+export const PROGRESS_DEFAULTS = { firstAfterMs: 120_000, everyMs: 600_000, max: 3 } as const;
+
 /** Sends the first status after `firstAfterMs`, then one every `everyMs`, at most `max`, each naming the latest activity. */
 export class ProgressReporter {
   private activity: string | undefined;
@@ -113,9 +116,9 @@ export class ProgressReporter {
   private readonly now: () => number;
   private readonly seed: number;
   constructor(private readonly opts: ProgressOptions) {
-    this.firstAfterMs = opts.firstAfterMs ?? 45_000;
-    this.everyMs = opts.everyMs ?? 180_000;
-    this.max = opts.max ?? 8;
+    this.firstAfterMs = opts.firstAfterMs ?? PROGRESS_DEFAULTS.firstAfterMs;
+    this.everyMs = opts.everyMs ?? PROGRESS_DEFAULTS.everyMs;
+    this.max = opts.max ?? PROGRESS_DEFAULTS.max;
     this.now = opts.now ?? Date.now;
     this.seed = opts.seed ?? Math.floor(Math.random() * 12);
   }
@@ -138,8 +141,8 @@ export class ProgressReporter {
 /** What a stop may be aimed at: nothing, or the running work itself, never a thing in the world ("the dryer"). */
 const STOP_OBJECT = String.raw`(?:(?:the|that|this|your|it|all|everything)\s+)?(?:(?:fucking|damn|goddamn|whole)\s+)?(?:job|task|run|work|search|research|harvest|thing|one|it|that|this|everything|now)?`;
 /** A stop from the principal: cancels the running task instead of queueing behind it. A bare stop word counts, and
- *  so does a sentence that opens on one aimed at the work ("Stop the job; we're doing it ourself") or repeats an
- *  earlier stop ("I told you to stop that fucking task"); on 2026-10-17 both waited 35 minutes behind a harvest. */
+ *  so does a sentence that opens on one aimed at the work ("Stop the job; we'll handle it") or repeats an
+ *  earlier stop ("I told you to stop that task"); queued, either would wait behind the very work it means to stop. */
 export function isStopCommand(text: string): boolean {
   const t = text.trim();
   if (/^(?:nevermind|never mind)[\s.!]*$/i.test(t)) return true;

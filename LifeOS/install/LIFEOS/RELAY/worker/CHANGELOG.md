@@ -1,5 +1,99 @@
 # Changelog
 
+## 0.0.23.3 — 2026-12-02
+<!-- release: 5d085008f15319622a4cbdfb8d46550f2cd1fd82 -->
+<!-- isc: ISC-565 -->
+
+A call now always speaks in {{DA_NAME}}'s own voice, or the line declines it. If the voice setting is ever missing or stale, the line no longer answers in a generic Google voice.
+
+## 0.0.23.2 — 2026-12-02
+<!-- release: 5a46f1ae035fa38b88d5e8c2cad9abd9e797c6f1 -->
+
+Call lines now start with a word of context so {{DA_NAME}} never stumbles on his first word, and they use the voice's current delivery rules: a held register on every line and a calm manner on lines with no feeling of their own.
+
+## 0.0.23.1 — 2026-11-10
+<!-- release: 6a5b472ec0c4a64be502e77b27b7abbed8442007 -->
+<!-- isc: ISC-505 -->
+
+While {{DA_NAME}} checks something on a call he says one short line to you, like 'One sec, I'll look', and never explains why he is checking.
+
+## 0.0.23.0 — 2026-11-10
+<!-- release: 29ef53f2307eec2e64028ac2cff505176fb184e5 -->
+
+The first-install deploy now refuses unless Cloudflare confirms the Worker does not exist yet, so a second checkout can never replace a live Worker's secrets.
+
+## 0.0.22.0 — 2026-11-10
+<!-- release: 5ce0d1ab7a3c5dcfccde29ea634b114f1d34173d -->
+<!-- isc: ISC-505, ISC-506, ISC-507, ISC-508 -->
+
+{{DA_NAME}} talks like one person on calls: he says 'let me check your calendar' and never mentions the Mac or sending a request. An answer he looked up during a call is marked as real, so he no longer takes it back as made up. The offline notice reads like an assistant.
+
+## 0.20.1 — 2026-11-02
+<!-- release: ebdb9f2039f0ab4c51cf6f8273a5e455386c0d0d -->
+<!-- isc: ISC-477 -->
+
+The deploy now pushes the call voice, names and talker models before the code, so a newly declared secret no longer blocks it.
+
+## 0.20.0 — 2026-11-01
+<!-- release: 76cbef7099b548c7281e0c252c9f5d4a2f84f186 -->
+<!-- isc: ISC-460, ISC-461, ISC-462, ISC-463, ISC-464, ISC-465, ISC-466, ISC-467, ISC-468, ISC-469, ISC-470, ISC-471, ISC-472, ISC-473, ISC-474 -->
+
+Phone line remade. {{DA_NAME}} no longer goes silent or cuts off mid-word: the talker stops thinking inside its token cap, every reply's stop reason is recorded, and a failed reply is retried or answered with a recovery line. A filler plays if nothing has gone out 2.5 s after you speak. History holds only what you actually heard, so {{DA_NAME}} keeps his place after you talk over him. Call audio is 8 kHz mu-law WAV rendered the moment a line is queued, so Twilio no longer transcodes MP3 (one secret switches back to MP3). Fixed lines are cached. Audio links carry no words and die with the call. The passphrase gate counts every word, has a deadline, and locks the line after two failed calls. The Mac receives your own words, never the talker's paraphrase.
+
+## 0.19.0 — 2026-11-01
+<!-- release: dfe05b2664b7133435c6c6b77ebfef627ed816a7 -->
+<!-- isc: ISC-458 -->
+
+If the line goes quiet after {{DA_NAME}} asks for the passphrase, {{DA_NAME}} now asks again after six seconds instead of waiting in silence.
+
+## 0.18.2 — 2026-11-01
+<!-- release: 9a6b06b3bdf0772ff714d3b13b4c296f8f3e9d58 -->
+<!-- isc: ISC-457 -->
+
+Call audio is back to full quality; the lower-bitrate test sounded full of static.
+
+## 0.18.1 — 2026-11-01
+<!-- release: 44fcb23972efa131b8cd353df8851097f9823c8a -->
+<!-- isc: ISC-454, ISC-455, ISC-457 -->
+
+Calls no longer go quiet when Twilio thinks {{DA_NAME}} is still talking: your words always come through, each spoken line is a finished file with a fixed length, and Twilio reports when it thinks {{DA_NAME}} starts and stops talking.
+
+## 0.18.0 — 2026-11-01
+<!-- release: a9d87bd50736ad6e549e0ce4491b0e9f6060d2d7 -->
+<!-- isc: ISC-451 -->
+
+Calls now record when Twilio hears the caller start and stop speaking (lengths only, no words), so a call that goes quiet shows whether Twilio heard anything.
+
+## 0.17.4 — 2026-11-01
+<!-- release: 2e01eb9bde86b0a2cbce3d155130020e2a1d8800 -->
+<!-- isc: ISC-451, ISC-452 -->
+
+A phone call now records, without any words, what Twilio sends back and what happened to each spoken line, so a call that goes silent shows exactly where it stopped.
+
+## 0.17.3 — 2026-10-29
+<!-- release: 9fdf997092991a3f36b9292ae5df4d9026b31f64 -->
+<!-- isc: ISC-396 -->
+
+The call voice switches only once its ElevenLabs secrets are in place, so a failed upload can never silence calls.
+
+## 0.17.2 — 2026-10-29
+<!-- release: 1901f4f5af8a46f1ef10e4ee6102e8f73558c944 -->
+<!-- isc: ISC-396 -->
+
+A saved call voice from the Fish days migrates to the ElevenLabs voice on deploy.
+
+## 0.17.1 — 2026-10-29
+<!-- release: ac063d8329c40e00c43de8d77f38df6edbd2efc4 -->
+<!-- isc: ISC-396 -->
+
+A stale call voice from before the switch can no longer break incoming calls; deploy refreshes the ElevenLabs call voice.
+
+## 0.17.0 — 2026-10-29
+<!-- release: 61d4aee4a85a0b924d9bfc4aa5070c0dbefb0747 -->
+<!-- isc: ISC-396, ISC-404 -->
+
+Calls speak in {{DA_NAME}}'s ElevenLabs voice: every call line renders on ElevenLabs v4 Turbo with the pronunciation pass, unprocessed, replacing Fish.
+
 ## 0.15.0 — 2026-10-25
 <!-- release: 8bb63bf608c059ed0a425900aa78f96039447fb2 -->
 <!-- isc: ISC-412, ISC-413 -->
@@ -54,7 +148,7 @@ Saying your passphrase with a pause in the middle now works, and {{DA_NAME}} wai
 ## 0.7.0 — 2026-10-24
 <!-- release: df5b04bc8ec1ab659aab6a219cb7923234239e0a -->
 
-Calling {{DA_NAME}}'s 206 number now gets through: forwarded calls are let in on your number and checked by your passphrase.
+Calls forwarded from the configured number can proceed to passphrase verification.
 
 ## 0.6.2 — 2026-10-24
 <!-- release: 0f08d7d077abdd605baa9f4a77f42f09731ea3f1 -->

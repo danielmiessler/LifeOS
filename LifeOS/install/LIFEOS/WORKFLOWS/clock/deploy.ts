@@ -3,12 +3,12 @@
  * Builds and ships the `wf-clock` Worker (WORKFLOWS ISA F27, ISC-316, ISC-318).
  *
  *   bun LIFEOS/WORKFLOWS/clock/deploy.ts build            bundle into clock/out/ (no network)
- *   bun LIFEOS/WORKFLOWS/clock/deploy.ts deploy           build, then `cf deploy --prebuilt` through CfEnv (its review gate runs)
+ *   bun LIFEOS/WORKFLOWS/clock/deploy.ts deploy           build, then `cf deploy --prebuilt` through Airlock (its review gate runs)
  *   bun LIFEOS/WORKFLOWS/clock/deploy.ts secrets          set CLOCK_TOKEN (from the Keychain, created there once) and the Twilio keys
  *   bun LIFEOS/WORKFLOWS/clock/deploy.ts connect <url>    point this Mac's dispatcher at the deployed Worker
  *
  * The bundle is compiled from the engine source on disk with the same bundler as the runners (cloud/build.ts), so the
- * Worker's clock is the Mac's clock. The token lives in the login Keychain and reaches the Worker through CfEnv's stdin;
+ * Worker's clock is the Mac's clock. The token lives in the login Keychain and reaches the Worker through Airlock's stdin;
  * it is never an argument, a file or a log line.
  */
 import { spawnSync } from "node:child_process";
@@ -22,7 +22,7 @@ import { writeFileAtomic } from "../engine/ledger.ts";
 
 const DIR = import.meta.dir;
 const OUT = join(DIR, "out");
-const CF_ENV = resolve(DIR, "..", "..", "TOOLS", "CfEnv.ts");
+const AIRLOCK = resolve(DIR, "..", "..", "TOOLS", "Airlock.ts");
 export const WORKER_NAME = "wf-clock";
 const TWILIO_KEYS = ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_TO_NUMBER"];
 
@@ -71,7 +71,7 @@ function keychainToken(create: boolean): string | null {
 }
 
 function putSecret(name: string, stdin?: string): boolean {
-  const args = [CF_ENV, "secret", "put", name, "--name", WORKER_NAME, ...(stdin === undefined ? ["--from-env"] : [])];
+  const args = [AIRLOCK, "secret", "put", name, "--name", WORKER_NAME, ...(stdin === undefined ? ["--from-env"] : [])];
   const r = spawnSync("bun", args, { input: stdin, stdio: [stdin === undefined ? "ignore" : "pipe", "inherit", "inherit"] });
   return r.status === 0;
 }
@@ -87,7 +87,7 @@ async function main(argv: string[]): Promise<number> {
     case "deploy": {
       const r = await buildClock();
       console.log(`Built ${WORKER_NAME}: ${r.bytes} bytes`);
-      return spawnSync("bun", [CF_ENV, "deploy", "--prebuilt"], { cwd: r.dir, stdio: "inherit" }).status ?? 1;
+      return spawnSync("bun", [AIRLOCK, "deploy", "--prebuilt"], { cwd: r.dir, stdio: "inherit" }).status ?? 1;
     }
     case "secrets": {
       const token = keychainToken(true);

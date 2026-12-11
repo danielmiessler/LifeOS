@@ -49,17 +49,18 @@ export const DETAIL_ZOOM = 1;
 const MAX_COLUMNS = 8;
 
 /**
- * Pipeline palette (Maestro Cue's): every frame gets its own saturated colour,
- * carried by its label, trigger caps, step bars, handles and edges, so one
- * pipeline reads as one thing at any zoom. Picked by a hash of the frame key,
- * so a frame keeps its colour when a filter hides its neighbours.
+ * Pipeline palette (Maestro Cue's, retuned to Halo): every frame gets one of the
+ * Halo dimension tones, carried by its label, trigger caps, step bars, handles and
+ * edges, so one pipeline reads as one thing at any zoom. Never a status hue (jade,
+ * amber, flare belong to health). Picked by a hash of the frame key, so a frame
+ * keeps its colour when a filter hides its neighbours.
  */
 export const PIPELINE_COLORS = [
-  "#06b6d4", "#8b5cf6", "#f59e0b", "#ef4444", "#22c55e", "#ec4899",
-  "#3b82f6", "#f97316", "#14b8a6", "#a855f7", "#eab308", "#6366f1",
+  "var(--freedom)", "var(--rhythms)", "var(--relationships)", "var(--money)", "var(--creative)", "var(--bone)",
+  "var(--ash)", "var(--freedom)", "var(--rhythms)", "var(--relationships)", "var(--money)", "var(--creative)",
 ] as const;
-/** Skill intents are infrastructure, not a pipeline: slate, like Cue's command nodes. */
-export const SKILL_FRAME_COLOR = "#64748b";
+/** Skill intents are infrastructure, not a pipeline: pewter, like Cue's command nodes. */
+export const SKILL_FRAME_COLOR = "var(--pewter)";
 
 export function pipelineColor(key: string): string {
   let h = 2166136261;
@@ -260,7 +261,7 @@ export function layoutCanvas(input: LayoutInput): Layout {
       const selected = r.id === selectedId;
       const health = healthOf(r, findingsMap.get(r.id));
       const failing = health === "fail";
-      const edgeColor = failing ? "#f87171" : color;
+      const edgeColor = failing ? "var(--flare)" : color;
       const pillX = fx + FRAME_PAD_X;
       nodes.push({
         id: `t:${r.id}`,

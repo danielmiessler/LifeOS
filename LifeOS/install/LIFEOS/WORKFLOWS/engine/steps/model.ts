@@ -31,12 +31,17 @@ export function serviceTierFor(trigger: string): "flex" | undefined {
   return trigger === "manual" ? undefined : "flex";
 }
 
-/** Estimated dollars for one call. Flex is billed at half the standard rate. */
+/**
+ * Estimated dollars for one call, priced for the vendor of the model that answered: low and medium lanes are
+ * answered by Claude, high and max by OpenAI. Flex is an OpenAI service tier, billed at half the standard rate;
+ * a Claude reply is never discounted.
+ */
 export function estimateCost(model: string, usage: Usage | null, tier: "flex" | undefined): number | null {
-  const price = priceFor("openai", model);
+  const vendor = /^claude/i.test(model.trim()) ? "anthropic" : "openai";
+  const price = priceFor(vendor, model);
   if (!price || !usage) return null;
   const standard = (usage.input_tokens * price.input + usage.output_tokens * price.output) / 1_000_000;
-  return Number((tier === "flex" ? standard / 2 : standard).toFixed(6));
+  return Number((tier === "flex" && vendor === "openai" ? standard / 2 : standard).toFixed(6));
 }
 
 export function costOf(lane: string, model: string, usage: Usage | null, tier: "flex" | undefined): StepCost {
@@ -111,9 +116,14 @@ export async function executeModelStep(call: ModelStepCall, client: ModelClient)
 
 /* ── Live client: Inference.ts on the subscriptions ─────────────────────── */
 
-/** The Inference level a lane runs at: the openai lanes by rung; any other lane runs at medium. */
+/** The Inference level each lane a step may name runs at (format.ts LANES): the openai rungs, and sol and astra at high and max. */
+const LANE_LEVEL: Readonly<Record<string, EffortLevel>> = { openaiLow: "low", openaiMedium: "medium", openaiHigh: "high", openaiMax: "max", sol: "high", astra: "max" };
+
+/** The Inference level a lane runs at. A lane with no level throws: it must never run silently on another model. */
 export function laneLevel(lane: string): EffortLevel {
-  return ({ openaiLow: "low", openaiMedium: "medium", openaiHigh: "high", openaiMax: "max" } as Record<string, EffortLevel>)[lane] ?? "medium";
+  const level = LANE_LEVEL[lane];
+  invariant(level !== undefined, `Lane "${lane}" has no Inference level; add it to LANE_LEVEL in steps/model.ts`);
+  return level;
 }
 
 /**
@@ -140,6 +150,7 @@ async function completeWithInference(run: typeof inference, request: ModelReques
     systemPrompt: `${request.instructions}\n\nReply with one JSON value that conforms to this JSON Schema:\n${JSON.stringify(request.schema)}`,
     userPrompt: request.input,
     expectJson: true,
+    persistSession: false,
     timeout: LIVE_TIMEOUT_MS,
     ...(request.signal ? { signal: request.signal } : {}),
   });

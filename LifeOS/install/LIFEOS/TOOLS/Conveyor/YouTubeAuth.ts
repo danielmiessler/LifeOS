@@ -84,7 +84,7 @@ async function main(): Promise<void> {
   const SCOPES = [
     'https://www.googleapis.com/auth/youtube.upload',
     'https://www.googleapis.com/auth/youtube',
-    'https://www.googleapis.com/auth/youtube.force-ssl', // comments (commentThreads.insert) — added 2026-09-07
+    'https://www.googleapis.com/auth/youtube.force-ssl', // comments (commentThreads.insert)
   ].join(' ');
 
   const client = JSON.parse(readFileSync(CLIENT_PATH, 'utf-8')).installed;

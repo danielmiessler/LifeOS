@@ -2,6 +2,12 @@
 
 LifeOS runs with real authority on your machine — it reads your files, calls APIs with your keys, drives your browser, and executes code your AI writes. Security is therefore a first-class design constraint, not an afterthought. This document explains how to report a vulnerability, what LifeOS does to protect you, and how to build skills and contributions that stay safe.
 
+## Your Security Is Your Responsibility
+
+LifeOS is free and open source, provided as is, without warranty of any kind. It runs with access to your files, shell and accounts, so securing the machine it runs on is your responsibility.
+
+The installer asks you to confirm this before it changes anything, and it stops unless you say yes.
+
 ## Reporting a Vulnerability
 
 **Please report security issues privately — do not open a public issue for anything exploitable.**
@@ -91,7 +97,7 @@ HTTP libraries over `curl`, database drivers over concatenated SQL, native APIs 
 
 ```bash
 # command injection
-skill scrape 'https://example.com"; whoami #'
+skill scrape 'https://site.test"; whoami #'
 # SSRF
 skill scrape 'http://169.254.169.254/latest/meta-data/'
 # prompt injection

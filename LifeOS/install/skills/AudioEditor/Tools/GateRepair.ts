@@ -2,7 +2,7 @@
 /**
  * GateRepair — repairs hard noise-gate truncation artifacts ("ticking") in recorded speech.
  *
- * Defect model (incident 2026-07-13): a capture-chain noise gate (recorder filter or
+ * Defect model: a capture-chain noise gate (recorder filter or
  * macOS Voice Isolation) truncates audio to the noise floor instantly. Every gate
  * close/open is a step discontinuity; downstream leveling (+gain/compression) amplifies
  * each edge into an audible tick.

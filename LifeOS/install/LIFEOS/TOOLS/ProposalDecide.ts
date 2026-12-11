@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.2
+ * @version 1.0.0.4
  * ProposalDecide — the shipped exit path for human-gated memory proposals.
  *
  * The memory reviewer auto-applies rows at or above the confidence threshold.
@@ -12,7 +12,7 @@
  *
  * This CLI is a thin driver over the decision writers in
  * `LIFEOS/PULSE/lib/memory-proposals.ts`. The transitions, the target pinning,
- * and the observability logging all live there, so a Pulse or Hermes surface can
+ * and the observability logging all live there, so a Pulse or channel surface can
  * offer the same four decisions without reimplementing any of it.
  *
  * A row is addressed by its list index (1-based, as printed) or by its id.
@@ -84,6 +84,7 @@ function report(action: string, selector: string, result: DecisionResult): numbe
     console.log(`  applied to ${shortFile(row)}`);
   }
   if (row.resolution_note) console.log(`  note: ${row.resolution_note}`);
+  if (result.warning) console.error(`  warning: ${result.warning}`);
   return 0;
 }
 

@@ -52,15 +52,12 @@
  * new. Rare and human-invoked. The honest fix is a rebuild-from-ledger pass,
  * tracked in the originating ISA's Remaining Work rather than bodged here.
  *
- * Origin: Honcho parity review 2026-08-20 (tracked in the maintainer's private
- * work notes).
- *
- * @version 1.0.1
+ * @version 1.0.0.2
  */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, resolve as pathResolve } from "node:path";
-import { getClaudeDir } from "./Paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat — aliased resolve sites missed by the 09-03 sweep
+import { getClaudeDir } from "./Paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat — aliased path resolution requires the shared config root
 
 import { invariant } from "./Invariant";
 import type { LedgerRowBase } from "./lib/CortexLedgerCore";

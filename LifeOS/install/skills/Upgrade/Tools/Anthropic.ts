@@ -27,7 +27,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
 import { createHash } from 'crypto';
 import { join } from 'path';
-import { getClaudeDir, lifeosPath } from '../../../LIFEOS/TOOLS/Paths';
+import { getClaudeDir, lifeosPath, loadSecrets } from '../../../LIFEOS/TOOLS/Paths';
 
 /**
  * A GitHub source names its repo either as one "owner/name" slug in `repo` (a github.com/ prefix is allowed) or,
@@ -64,6 +64,7 @@ interface Source {
   note?: string;
   site?: string;          // human-facing page (feeds): shown instead of raw feed url
   link_pattern?: string;  // indexes: regex matching post URLs on the index page
+  max_links?: number;     // indexes: how many matching links one page may yield (default 25; a docs llms.txt needs hundreds)
 }
 
 interface Sources {
@@ -89,6 +90,7 @@ interface Update {
   version?: string;
   priority: 'HIGH' | 'MEDIUM' | 'LOW';
   recommendation?: string;
+  rebaseline?: boolean; // a hash-scheme re-baseline, not new content (#2841): always LOW
 }
 
 interface State {
@@ -112,16 +114,84 @@ const STATE_FILE = join(STATE_DIR, 'last-check.json');
 const SOURCES_FILE = join(SKILL_DIR, 'sources.json');
 
 // Parse args
-const args = process.argv.slice(2);
-const daysArg = args.find(a => !a.startsWith('--'));
-const DAYS = daysArg ? parseInt(daysArg) : 30; // Default to 30 days for comprehensive review
-const FORCE = args.includes('--force');
+// public issue #2290, @gjaworski86: --help, typos and unknown flags used to run a full scan and
+// move last-check.json forward; a non-numeric day count made new Date(NaN).toISOString() throw.
+export const USAGE = `Usage: bun Tools/Anthropic.ts [days] [--force]
+       bun Tools/Anthropic.ts --help
+
+  days     Look-back window in days, a positive integer (default 30)
+  --force  Re-report items even when unchanged since the last check
+  --help   Print this usage and exit (no fetch, no state saved)`;
+
+export type ParsedArgs =
+  | { days: number; force: boolean }
+  | { help: true }
+  | { error: string };
+
+/** Pure argv parser: accepts one positive integer day count, --force, and --help/-h; nothing else. */
+export function parseArgs(argv: string[]): ParsedArgs {
+  let days = 30; // Default to 30 days for comprehensive review
+  let force = false;
+  let daysSeen = false;
+  for (const a of argv) {
+    if (a === '--help' || a === '-h') return { help: true };
+  }
+  for (const a of argv) {
+    if (a === '--force') { force = true; continue; }
+    if (a.startsWith('-')) return { error: `Unknown option: ${a}` };
+    if (!/^[0-9]+$/.test(a) || Number(a) < 1 || !Number.isSafeInteger(Number(a))) {
+      return { error: `Days must be a positive integer, got: ${a}` };
+    }
+    if (daysSeen) return { error: `Only one day count is accepted, got: ${a}` };
+    daysSeen = true;
+    days = Number(a);
+  }
+  return { days, force };
+}
+
+const parsedArgs = parseArgs(process.argv.slice(2));
+// Help and error exits happen in main(), before any fetch or saveState; these are placeholders then.
+const DAYS = 'days' in parsedArgs ? parsedArgs.days : 30;
+const FORCE = 'force' in parsedArgs ? parsedArgs.force : false;
 const LOG_DIR = lifeosPath('MEMORY', 'STATE', 'Upgrade');
 const LOG_FILE = join(LOG_DIR, 'run-history.jsonl');
 
-// Utilities
-function hash(content: string): string {
-  return createHash('md5').update(content).digest('hex');
+// Change detection for blog, changelog and docs sources (public issue #2841, @gjaworski86). The old md5 of the
+// first 3-5 KB of raw HTML reported an update on every run when that prefix held a build id, and never saw an edit
+// past the prefix. The hash now covers the readable text: for HTML the text of <main> (else <body>) with scripts,
+// styles, comments and tags removed; for anything else (raw Markdown) the whole body; whitespace collapsed. The
+// "v2:" prefix lets a hash stored by the old scheme be recognised and re-baselined once at LOW.
+export const HASH_PREFIX = 'v2:';
+
+function innerOf(html: string, tag: string): string | null {
+  const m = html.match(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*)</${tag}>`, 'i'));
+  return m ? m[1] : null;
+}
+
+export function pageText(body: string): string {
+  if (!/<(?:!doctype\s+html|html|head|body)\b/i.test(body)) return body.replace(/\s+/g, ' ').trim();
+  const region = innerOf(body, 'main') ?? innerOf(body, 'body') ?? body;
+  return region
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style|noscript|template)\b[\s\S]*?<\/\1\s*>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function checkChange(body: string, lastHash: string | undefined): { hash: string; changed: boolean; rebaselined: boolean } {
+  const hash = HASH_PREFIX + createHash('sha256').update(pageText(body)).digest('hex');
+  return { hash, changed: hash !== lastHash, rebaselined: !!lastHash && !lastHash.startsWith(HASH_PREFIX) };
+}
+
+/** The one-time LOW entry that records a new-scheme hash over an old one without claiming new content (#2841). */
+function rebaselineUpdate(source: Source, category: string, type: Update['type'], hash: string): Update {
+  return {
+    source: source.name, category, type,
+    title: `${source.name}: change detection re-baselined`,
+    url: source.url!, date: new Date().toISOString().split('T')[0], hash, priority: 'LOW', rebaseline: true,
+    summary: 'Change detection now hashes the page text; this run only records the new baseline.',
+  };
 }
 
 const CONFIG_ROOT = getClaudeDir();
@@ -240,23 +310,29 @@ function getLastRunInfo(): { days_ago: number, last_timestamp: string } | null {
 }
 
 // Fetching functions
-async function fetchBlog(source: Source, state: State): Promise<Update[]> {
+const warnFetchFailure = (message: string, error: unknown): void => {
+  console.warn(`⚠️ ${message}: ${error instanceof Error ? error.message : String(error)}`);
+};
+type FetchFailure = typeof warnFetchFailure;
+
+async function fetchChecked(url: string, headers?: HeadersInit): Promise<Response> {
+  const response = await fetch(url, { headers, signal: AbortSignal.timeout(20_000) });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response;
+}
+
+async function fetchBlog(source: Source, state: State, onFailure: FetchFailure): Promise<Update[]> {
   try {
-    const response = await fetch(source.url!);
-    if (!response.ok) {
-      console.warn(`⚠️ Failed to fetch ${source.name}: ${response.status}`);
-      return [];
-    }
+    const response = await fetchChecked(source.url!);
 
     const html = await response.text();
-    const contentHash = hash(html.substring(0, 5000)); // Hash first 5KB
-
     const stateKey = `blog_${source.name.toLowerCase().replace(/\s+/g, '_')}`;
-    const lastHash = state.sources[stateKey]?.last_hash;
+    const { hash: contentHash, changed, rebaselined } = checkChange(html, state.sources[stateKey]?.last_hash);
 
-    if (!FORCE && lastHash === contentHash) {
+    if (!FORCE && !changed) {
       return []; // No changes
     }
+    if (!FORCE && rebaselined) return [rebaselineUpdate(source, 'blog', 'blog', contentHash)];
 
     // Extract title from HTML (basic parsing)
     const titleMatch = html.match(/<h1[^>]*>(.*?)<\/h1>/i) || html.match(/<title>(.*?)<\/title>/i);
@@ -275,7 +351,7 @@ async function fetchBlog(source: Source, state: State): Promise<Update[]> {
     }];
 
   } catch (error) {
-    console.warn(`⚠️ Error fetching blog ${source.name}:`, error);
+    onFailure(`Error fetching blog ${source.name}`, error);
     return [];
   }
 }
@@ -312,7 +388,7 @@ export async function pageUntil<T>(
   return out;
 }
 
-export async function fetchGitHubRepo(source: Source, state: State): Promise<Update[]> {
+export async function fetchGitHubRepo(source: Source, state: State, onFailure: FetchFailure = warnFetchFailure): Promise<Update[]> {
   const updates: Update[] = [];
   const token = process.env.GITHUB_TOKEN || '';
   const headers: Record<string, string> = {
@@ -320,6 +396,15 @@ export async function fetchGitHubRepo(source: Source, state: State): Promise<Upd
     'User-Agent': 'LifeOS-Anthropic-Monitor'
   };
   if (token) headers['Authorization'] = `token ${token}`;
+  const fetchPage = async (url: string, kind: 'commits' | 'releases', page: number): Promise<any[] | null> => {
+    try {
+      const response = await fetchChecked(url, headers);
+      return await response.json() as any[];
+    } catch (error) {
+      onFailure(`Error fetching GitHub ${kind} for ${source.name} (page ${page})`, error);
+      return null;
+    }
+  };
 
   try {
     // Check commits
@@ -330,10 +415,9 @@ export async function fetchGitHubRepo(source: Source, state: State): Promise<Upd
       // From a community issue on the public LifeOS repo (USER History.md).
       const { key: stateKey, legacy } = repoStateKey(source, 'commits');
       const lastSha = (state.sources[stateKey] ?? state.sources[legacy])?.last_sha;
-      const commits = await pageUntil<any>(async page => {
+      const commits = await pageUntil<any>(page => {
         const url = `https://api.github.com/repos/${repoSlug(source).slug}/commits?since=${since}&per_page=${PER_PAGE}&page=${page}`;
-        const response = await fetch(url, { headers });
-        return response.ok ? await response.json() as any[] : null;
+        return fetchPage(url, 'commits', page);
       }, commit => commit.sha === lastSha, FORCE ? 1 : MAX_PAGES);
       for (const commit of commits) {
         if (FORCE || commit.sha !== lastSha) {
@@ -371,10 +455,9 @@ export async function fetchGitHubRepo(source: Source, state: State): Promise<Upd
       // The releases API takes no `since`, so a first run (no last_version)
       // stops at the DAYS window instead of reporting every release.
       const windowStart = Date.now() - DAYS * 24 * 60 * 60 * 1000;
-      const releases = await pageUntil<any>(async page => {
+      const releases = await pageUntil<any>(page => {
         const url = `https://api.github.com/repos/${repoSlug(source).slug}/releases?per_page=${PER_PAGE}&page=${page}`;
-        const response = await fetch(url, { headers });
-        return response.ok ? await response.json() as any[] : null;
+        return fetchPage(url, 'releases', page);
       }, release => release.tag_name === lastVersion ||
         (!FORCE && !lastVersion && Date.parse(release.published_at) < windowStart),
       FORCE ? 1 : MAX_PAGES);
@@ -405,29 +488,24 @@ export async function fetchGitHubRepo(source: Source, state: State): Promise<Upd
     }
 
   } catch (error) {
-    console.warn(`⚠️ Error fetching GitHub repo ${source.name}:`, error);
+    onFailure(`Error fetching GitHub repo ${source.name}`, error);
   }
 
   return updates;
 }
 
-async function fetchChangelog(source: Source, state: State): Promise<Update[]> {
+async function fetchChangelog(source: Source, state: State, onFailure: FetchFailure): Promise<Update[]> {
   try {
-    const response = await fetch(source.url!);
-    if (!response.ok) {
-      console.warn(`⚠️ Failed to fetch ${source.name}: ${response.status}`);
-      return [];
-    }
+    const response = await fetchChecked(source.url!);
 
     const content = await response.text();
-    const contentHash = hash(content.substring(0, 3000)); // Hash first 3KB
-
     const stateKey = `changelog_${source.name.toLowerCase().replace(/\s+/g, '_')}`;
-    const lastHash = state.sources[stateKey]?.last_hash;
+    const { hash: contentHash, changed, rebaselined } = checkChange(content, state.sources[stateKey]?.last_hash);
 
-    if (!FORCE && lastHash === contentHash) {
+    if (!FORCE && !changed) {
       return []; // No changes
     }
+    if (!FORCE && rebaselined) return [rebaselineUpdate(source, 'changelog', 'changelog', contentHash)];
 
     // Extract first version/section
     const versionMatch = content.match(/##?\s*(v?[\d.]+|[\w\s]+)\s*\n/i);
@@ -446,28 +524,23 @@ async function fetchChangelog(source: Source, state: State): Promise<Update[]> {
     }];
 
   } catch (error) {
-    console.warn(`⚠️ Error fetching changelog ${source.name}:`, error);
+    onFailure(`Error fetching changelog ${source.name}`, error);
     return [];
   }
 }
 
-async function fetchDocs(source: Source, state: State): Promise<Update[]> {
+async function fetchDocs(source: Source, state: State, onFailure: FetchFailure): Promise<Update[]> {
   try {
-    const response = await fetch(source.url!);
-    if (!response.ok) {
-      console.warn(`⚠️ Failed to fetch ${source.name}: ${response.status}`);
-      return [];
-    }
+    const response = await fetchChecked(source.url!);
 
     const html = await response.text();
-    const contentHash = hash(html.substring(0, 3000)); // Hash first 3KB
-
     const stateKey = `docs_${source.name.toLowerCase().replace(/\s+/g, '_')}`;
-    const lastHash = state.sources[stateKey]?.last_hash;
+    const { hash: contentHash, changed, rebaselined } = checkChange(html, state.sources[stateKey]?.last_hash);
 
-    if (!FORCE && lastHash === contentHash) {
+    if (!FORCE && !changed) {
       return []; // No changes
     }
+    if (!FORCE && rebaselined) return [rebaselineUpdate(source, 'documentation', 'docs', contentHash)];
 
     return [{
       source: source.name,
@@ -482,7 +555,7 @@ async function fetchDocs(source: Source, state: State): Promise<Update[]> {
     }];
 
   } catch (error) {
-    console.warn(`⚠️ Error fetching docs ${source.name}:`, error);
+    onFailure(`Error fetching docs ${source.name}`, error);
     return [];
   }
 }
@@ -520,13 +593,9 @@ function parseFeed(xml: string, max = 10): { title: string; link: string; date: 
   return items;
 }
 
-async function fetchFeed(source: Source, state: State): Promise<Update[]> {
+async function fetchFeed(source: Source, state: State, onFailure: FetchFailure): Promise<Update[]> {
   try {
-    const response = await fetch(source.url!, { headers: { 'User-Agent': 'LifeOS-Upgrade-Monitor' } });
-    if (!response.ok) {
-      console.warn(`⚠️ Failed to fetch feed ${source.name}: ${response.status}`);
-      return [];
-    }
+    const response = await fetchChecked(source.url!, { 'User-Agent': 'LifeOS-Upgrade-Monitor' });
     const items = parseFeed(await response.text(), 10);
     if (items.length === 0) return [];
 
@@ -558,32 +627,39 @@ async function fetchFeed(source: Source, state: State): Promise<Update[]> {
     };
     return updates;
   } catch (error) {
-    console.warn(`⚠️ Error fetching feed ${source.name}:`, error);
+    onFailure(`Error fetching feed ${source.name}`, error);
     return [];
   }
 }
 
-async function fetchIndex(source: Source, state: State): Promise<Update[]> {
+/**
+ * The links on an index page that match `linkPattern`, canonical url -> link text, at most `max`.
+ * Reads HTML anchors and markdown links, so an llms.txt docs index works the same as a blog index page.
+ */
+export function extractIndexLinks(body: string, linkPattern: string, baseUrl: string, max = 25): Map<string, string> {
+  const pattern = new RegExp(linkPattern, 'i');
+  const self = baseUrl.replace(/\/$/, '');
+  const found = new Map<string, string>();
+  const hits: Array<[string, string]> = [];
+  for (const m of body.matchAll(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)) hits.push([m[1], m[2]]);
+  for (const m of body.matchAll(/\[([^\]\n]*)\]\((https?:\/\/[^)\s]+)\)/g)) hits.push([m[2], m[1]]);
+  for (const [raw, text] of hits) {
+    let href = raw;
+    if (href.startsWith('/')) { try { href = new URL(href, baseUrl).toString(); } catch { continue; } }
+    href = href.split('#')[0].split('?')[0].replace(/\/$/, '');
+    if (!pattern.test(href) || href === self) continue;
+    if (!found.has(href)) found.set(href, text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+    if (found.size >= max) break;
+  }
+  return found;
+}
+
+async function fetchIndex(source: Source, state: State, onFailure: FetchFailure): Promise<Update[]> {
   try {
-    const response = await fetch(source.url!, { headers: { 'User-Agent': 'LifeOS-Upgrade-Monitor' } });
-    if (!response.ok) {
-      console.warn(`⚠️ Failed to fetch index ${source.name}: ${response.status}`);
-      return [];
-    }
+    const response = await fetchChecked(source.url!, { 'User-Agent': 'LifeOS-Upgrade-Monitor' });
     const html = await response.text();
-    const pattern = new RegExp(source.link_pattern || '$^', 'i');
-    const found = new Map<string, string>(); // canonical url -> anchor text
-    const re = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(html)) !== null) {
-      let href = m[1];
-      if (href.startsWith('/')) { try { href = new URL(href, source.url!).toString(); } catch { continue; } }
-      href = href.split('#')[0].split('?')[0].replace(/\/$/, '');
-      if (!pattern.test(href)) continue;
-      if (href === source.url!.replace(/\/$/, '')) continue; // skip the index page itself
-      if (!found.has(href)) found.set(href, m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
-      if (found.size >= 25) break;
-    }
+    const maxLinks = source.max_links ?? 25;
+    const found = extractIndexLinks(html, source.link_pattern || '$^', source.url!, maxLinks);
     if (found.size === 0) return [];
 
     const stateKey = `index_${source.name.toLowerCase().replace(/\s+/g, '_')}`;
@@ -607,11 +683,11 @@ async function fetchIndex(source: Source, state: State): Promise<Update[]> {
     }
 
     // Self-persist the full seen-set (every link found this run + prior), capped
-    const newSeen = [...new Set([...found.keys(), ...seen])].slice(0, 80);
+    const newSeen = [...new Set([...found.keys(), ...seen])].slice(0, Math.max(80, maxLinks * 2));
     state.sources[stateKey] = { seen_links: newSeen, last_checked: new Date().toISOString() };
     return updates;
   } catch (error) {
-    console.warn(`⚠️ Error fetching index ${source.name}:`, error);
+    onFailure(`Error fetching index ${source.name}`, error);
     return [];
   }
 }
@@ -727,6 +803,7 @@ function generateRecommendation(update: Update): string {
 }
 
 function assessRelevance(update: Update): 'HIGH' | 'MEDIUM' | 'LOW' {
+  if (update.rebaseline) return 'LOW'; // #2841: a re-baseline is bookkeeping, never news
   const titleLower = update.title.toLowerCase();
 
   // HIGH relevance keywords
@@ -938,6 +1015,14 @@ function countSkills(): number {
 
 // Main execution
 async function main() {
+  if ('help' in parsedArgs) {
+    console.log(USAGE);
+    process.exit(0);
+  }
+  if ('error' in parsedArgs) {
+    console.error(`❌ ${parsedArgs.error}\n\n${USAGE}`);
+    process.exit(2);
+  }
   console.log('🔍 Checking Anthropic sources for updates...\n');
   console.log(`📅 Date: ${new Date().toISOString().split('T')[0]}`);
   console.log(`⏰ Looking back: ${DAYS} days`);
@@ -954,6 +1039,7 @@ async function main() {
 
   // Load configuration and state
   const sources = loadSources();
+  if (sources.github_repos.some((repo) => repo.check_commits || repo.check_releases)) loadSecrets(['GITHUB_TOKEN']);
   const state = loadState();
 
   console.log(`📊 Last state update: ${state.last_check_timestamp.split('T')[0]}\n`);
@@ -961,35 +1047,40 @@ async function main() {
 
   // Fetch all sources in parallel
   const fetchPromises: Promise<Update[]>[] = [];
+  let fetchFailed = false;
+  const onFailure: FetchFailure = (message, error) => {
+    fetchFailed = true;
+    warnFetchFailure(message, error);
+  };
 
   // Blogs
   for (const blog of sources.blogs) {
-    fetchPromises.push(fetchBlog(blog, state));
+    fetchPromises.push(fetchBlog(blog, state, onFailure));
   }
 
   // GitHub repos
   for (const repo of sources.github_repos) {
-    fetchPromises.push(fetchGitHubRepo(repo, state));
+    fetchPromises.push(fetchGitHubRepo(repo, state, onFailure));
   }
 
   // Changelogs
   for (const changelog of sources.changelogs) {
-    fetchPromises.push(fetchChangelog(changelog, state));
+    fetchPromises.push(fetchChangelog(changelog, state, onFailure));
   }
 
   // Documentation
   for (const docs of sources.documentation) {
-    fetchPromises.push(fetchDocs(docs, state));
+    fetchPromises.push(fetchDocs(docs, state, onFailure));
   }
 
   // Feeds (RSS/Atom — structured per-post)
   for (const feed of sources.feeds ?? []) {
-    fetchPromises.push(fetchFeed(feed, state));
+    fetchPromises.push(fetchFeed(feed, state, onFailure));
   }
 
   // Indexes (feedless HTML — link-diff)
   for (const index of sources.indexes ?? []) {
-    fetchPromises.push(fetchIndex(index, state));
+    fetchPromises.push(fetchIndex(index, state, onFailure));
   }
 
   // Wait for all fetches
@@ -999,6 +1090,12 @@ async function main() {
   console.log(`✅ Fetch complete. Found ${allUpdates.length} updates.\n`);
 
   if (allUpdates.length === 0) {
+    if (fetchFailed) {
+      console.log('⚠️ No updates reported. Some sources could not be checked.');
+      return;
+    }
+    saveState({ ...state, last_check_timestamp: new Date().toISOString() });
+    logRun(0, 0, 0, 0);
     console.log('✨ No new updates found. Everything is up to date!\n');
     console.log('📊 STATUS: All monitored sources checked, no changes detected');
     console.log('➡️ NEXT: Check again later or use --force to see all current content');
@@ -1083,7 +1180,7 @@ async function main() {
   console.log('_(Manual check recommended - automated scraping not performed)_\n');
 
   console.log('═'.repeat(80));
-  console.log('\n📊 STATUS: Report generated successfully');
+  console.log(fetchFailed ? '\n📊 STATUS: Report generated with source errors' : '\n📊 STATUS: Report generated successfully');
   console.log('➡️ NEXT: Review HIGH priority items and implement relevant recommendations');
   console.log('🎯 COMPLETED: Completed comprehensive Anthropic changes monitoring\n');
 

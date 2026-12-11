@@ -11,12 +11,8 @@
 #   --profile-directory argument. Exit 7 (resolved target IS Default/working) and exit 8
 #   (test context unset) NEVER trigger a launch.
 #
-# WHY IT NO LONGER LAUNCHES ON EVERY DISCONNECT (2026-09-06, the window storm):
-#   Preflight exit 5/6 means "the pinned context is not connected RIGHT NOW", which is
-#   also what a daemon restart, an extension reload, or a service-worker recycle looks
-#   like for a few seconds. The old script launched a new `--new-window` on the first
-#   miss, so every flap across five parallel sessions produced another blank window in
-#   the test profile. Three guards now sit between a miss and a launch, in order:
+# A failed preflight can mean a transient daemon, extension, or service-worker restart.
+# An immediate relaunch can create duplicate windows. Three guards run before launch:
 #     1. GRACE   — poll the gate for INTERCEPTOR_ENSURE_GRACE_S before deciding anything;
 #                  a transient disconnect recovers here with zero launches.
 #     2. WINDOW  — ask the macOS bridge whether a window of the test profile already
@@ -37,7 +33,7 @@
 #         EnsureTestProfile.sh && interceptor open <url> --context "$INTERCEPTOR_TEST_CONTEXT_ID"
 #
 # Tunables (env or preferences.env): INTERCEPTOR_ENSURE_POLL_S (2), INTERCEPTOR_ENSURE_GRACE_S (12),
-#   INTERCEPTOR_ENSURE_WINDOW_WAIT_S (30), INTERCEPTOR_ENSURE_CONNECT_WAIT_S (18),
+#   INTERCEPTOR_ENSURE_WINDOW_WAIT_S (30), INTERCEPTOR_ENSURE_CONNECT_WAIT_S (180),
 #   INTERCEPTOR_ENSURE_LAUNCH_COOLDOWN_S (90), INTERCEPTOR_TEST_CHROME_PROFILE_NAME (the profile's
 #   display name as Chrome shows it in window titles, e.g. "Interceptor"; unset = window probe skipped).
 # Test seams (never set outside Tests/): INTERCEPTOR_ENSURE_PREFS, INTERCEPTOR_ENSURE_PREFLIGHT,
@@ -64,7 +60,7 @@ LOCK="${INTERCEPTOR_ENSURE_LOCK_DIR:-/tmp/interceptor-ensure-launch.lock}"
 POLL_S="${INTERCEPTOR_ENSURE_POLL_S:-2}"
 GRACE_S="${INTERCEPTOR_ENSURE_GRACE_S:-12}"
 WINDOW_WAIT_S="${INTERCEPTOR_ENSURE_WINDOW_WAIT_S:-30}"
-CONNECT_WAIT_S="${INTERCEPTOR_ENSURE_CONNECT_WAIT_S:-18}"
+CONNECT_WAIT_S="${INTERCEPTOR_ENSURE_CONNECT_WAIT_S:-180}"
 COOLDOWN_S="${INTERCEPTOR_ENSURE_LAUNCH_COOLDOWN_S:-90}"
 BROWSER="${INTERCEPTOR_TEST_BROWSER:-Google Chrome}"
 PROFILE="${INTERCEPTOR_TEST_CHROME_PROFILE:-}"
@@ -79,8 +75,12 @@ log() { echo "[EnsureTestProfile] $*" >&2; }
 # context back to INTERCEPTOR_TEST_WINDOW_BOUNDS (Tools/PinTestWindow.sh; no-op when unset).
 # It is advisory: a pin failure never turns a READY into a failure.
 PIN="${INTERCEPTOR_ENSURE_PIN:-$DIR/PinTestWindow.sh}"
+# It also puts each site's tested look back (LIFEOS/TOOLS/SitePresets.ts): a theme an earlier
+# run toggled in the test profile never carries into this run. Advisory, like the pin.
+PRESETS="${INTERCEPTOR_ENSURE_PRESETS:-$DIR/../../../LIFEOS/TOOLS/SitePresets.ts}"
 ready() {
     [ -f "$PIN" ] && INTERCEPTOR_PIN_PREFS="$PREFS" bash "$PIN" || true
+    [ -f "$PRESETS" ] && (set -a; . "$PREFS" 2>/dev/null; set +a; bun "$PRESETS" apply) || true
     cat "$TMP" >&2
     if [ $# -gt 0 ]; then echo "READY ($1)"; else echo "READY"; fi
     exit 0
@@ -177,8 +177,8 @@ if [ "$win" -eq 0 ]; then
     log "the test-profile window is open, but the pinned context never connected within ${WINDOW_WAIT_S}s."
     log "  The extension in that window is dead, disabled, or re-registered under a new ID — a second window cannot fix that."
     log "  Check: interceptor diagnose --no-skills-hint   (extension: connected?)"
-    log "  Then, in the test-profile window: chrome://extensions → Interceptor → reload; if the card is disabled or missing,"
-    log "  Load Unpacked from the pinned Extension/ dir and set Context ID = \"interceptor-test\" in the popup (re-pin)."
+    log "  Then, in the test-profile window: chrome://extensions → Interceptor → reload; if the card is missing, add it from"
+    log "  the Chrome Web Store and set Context ID = \"interceptor-test\" in its popup."
     log "  Not launching — a duplicate window is the failure this script exists to prevent."
     exit 6
 fi
@@ -254,18 +254,22 @@ if ! bash "$LAUNCH" "about:blank" >/dev/null 2>&1; then
     log "LaunchTestProfile.sh failed to launch \"$PROFILE\" — surfacing."
     exit "$rc"
 fi
+# The new window opens beside the operator's last active window (their main display) and the
+# context-scoped pin cannot see it until the extension connects; place it home by its title now.
+[ -f "$PIN" ] && INTERCEPTOR_PIN_PREFS="$PREFS" bash "$PIN" --ax || true
 
 if wait_for_context "$CONNECT_WAIT_S"; then
     ready "auto-launched"
 fi
 bail_if_fatal
 
-# Launched, but the pinned context never connected within the window. Almost always UUID rot
-# (the extension was removed and re-added → its storage key was wiped → a NEW context UUID;
-# a plain Reload keeps it). Do NOT proceed on an unverified context.
+# Launched, but the pinned context never connected within the window. A cold profile start can
+# take two minutes to register, so this wait covers it; past that, the extension is off or its
+# context ID changed (removed and re-added → a NEW context UUID). Do NOT proceed on an
+# unverified context.
 cat "$TMP" >&2
 log "launched \"$PROFILE\" but the pinned test context did not connect within ${CONNECT_WAIT_S}s."
-log "  Most likely UUID rot: the Interceptor extension was removed + re-added and the test profile now has a NEW context ID."
+log "  Run \`interceptor contexts --verbose\`: if \"${INTERCEPTOR_TEST_CONTEXT_ID:-interceptor-test}\" is listed now, it was only slow; re-run. A different ID listed means the extension was removed + re-added and the profile has a NEW context ID."
 # Name and UUID share one storage key (public issue #2010, @dsather): neither survives Remove + Load
 # Unpacked; the name is simply re-typed, which is the whole reason to pin it. No auto-rebind exists.
 log "  Re-pin by hand (a name can be re-typed after a wipe; a UUID cannot):"

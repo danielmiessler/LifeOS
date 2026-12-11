@@ -22,7 +22,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadRegistry, type AchillesEntry } from "./Achilles";
-import { readTelosRisks } from "./TelosRisks";
+import { loadSources, tree as riskTree } from "../CASSANDRA/Cassandra";
 import { invariant } from "./Invariant";
 import { getClaudeDir } from "./Paths";
 import { emitVigilEvent, type VigilEvent } from "./lib/VigilOptional";
@@ -44,6 +44,8 @@ export interface AuditSummary { run_id: string; at: string; open_critical: numbe
 export interface AuditInputs { entries: AchillesEntry[]; estate: EstateRow[]; life: Array<{ id: string; title: string }>; unanswerable: string[];
   /** Set when the standing-question check did not produce readable output: the unanswerable count is then unknown, never zero. */
   unanswerable_unavailable?: string;
+  /** Life-risk cover from Cassandra, the risk register (Cassandra ISA ISC-30); absent when the register could not be read. */
+  cover?: { covered: number; legs: number; hot: string[]; uncovered: string[] };
   previous: AuditSummary | null }
 
 export function loadManifest(path = MANIFEST): Manifest {
@@ -121,6 +123,9 @@ export function buildReport(i: AuditInputs & { results: FinderResult[]; now: Dat
   const notRan = i.results.filter((r) => r.status !== "ran");
   const overdue = i.estate.filter((r) => r.status !== "closed" && r.review_by && Date.parse(r.review_by) < i.now.getTime());
   const lifeIds = [...new Set([...Object.keys(by_risk), ...Object.keys(p?.by_risk ?? {})])].sort();
+  // ISC-56: every owned asset no finder reached, read from the Atlas coverage leg's open entries (one per host).
+  const uncovered = open.filter((e) => typeof e.source_ref === "string" && e.source_ref.startsWith("atlas:coverage:")).map((e) => `- ${e.affected[0] ?? e.source_ref!.slice("atlas:coverage:".length)} (${e.id})`).sort();
+  const atlasRan = ran.has("atlas");
 
   const markdown = [
     "---", `run_id: ${i.runId}`, `at: ${summary.at}`, `duration_min: ${i.durationMin}`, "---",
@@ -129,6 +134,16 @@ export function buildReport(i: AuditInputs & { results: FinderResult[]; now: Dat
     `${summary.open_technical} open technical findings. Coverage is finders that ran this time over every finder in the manifest (${ranN} of ${total}).`, "",
     "## Open findings by risk", "",
     "| Estate risk | Life risk | Open | Critical/high | Linked | Coverage |", "|---|---|---|---|---|---|", ...rows, "",
+    "## Life-risk cover (Cassandra)", "",
+    ...(i.cover
+      ? [`${i.cover.covered} of ${i.cover.legs} prevent, detect and respond legs are covered with proof. Hot: ${i.cover.hot.join(", ") || "none"}. Critical or High risks with a leg that is not covered: ${i.cover.uncovered.join(", ") || "none"}. Full view: Pulse /risk.`]
+      : ["Unavailable: Cassandra could not read the register this time."]), "",
+    "## Coverage", "",
+    atlasRan
+      ? `Uncovered public hosts: ${uncovered.length}`
+      : "Uncovered public hosts: unknown. The Atlas coverage finder did not run this time; open entries from its last run follow.",
+    ...(atlasRan && uncovered.length ? ["", "Each is a public host we serve that no finder watches:"] : []),
+    ...uncovered, "",
     "## Finders", "", "| Finder | Mode | Status | Detail |", "|---|---|---|---|",
     ...i.results.map((r) => `| ${r.id} | ${r.mode} | ${r.status} | ${r.detail.replace(/\|/g, "\\|")} |`), "",
     "## Unanswerable questions", "", ...(i.unanswerable_unavailable
@@ -166,11 +181,20 @@ export function auditEvents(s: AuditSummary, results: FinderResult[], previous: 
 export function readInputs(o: { registryPath?: string; registerPath?: string; telosPath?: string; unanswerable?: () => string[] } = {}): AuditInputs {
   // The registry is read through Achilles, never by path (ISA ISC-1).
   const reg = loadRegistry(o.registryPath);
-  const est = JSON.parse(readFileSync(o.registerPath ?? join(SECURITY, "THREATMODEL/risk-register.json"), "utf8")) as { risks: EstateRow[] };
-  let life: AuditInputs["life"] = [];
+  // The risk section reads through Cassandra, the one owner of the register (Cassandra ISA ISC-5, ISC-30).
+  const src = loadSources(undefined, { telosPath: o.telosPath, registerPath: o.registerPath, registryPath: o.registryPath });
+  if (src.estate.state !== "ok") throw new Error(`estate register unreadable: ${src.estate.state === "error" ? src.estate.error : "absent"}`);
+  const est = { risks: src.estate.value as EstateRow[] };
+  const life: AuditInputs["life"] = src.life.risks.map((r) => ({ id: r.id, title: r.title }));
+  let cover: AuditInputs["cover"];
   try {
-    life = (readTelosRisks(o.telosPath).risks ?? []).map((r) => ({ id: r.id, title: r.title }));
-  } catch { life = []; }
+    const t = riskTree(src);
+    cover = {
+      covered: t.totals.covered, legs: t.totals.legs,
+      hot: t.risks.filter((r) => r.hot.hot).map((r) => r.id),
+      uncovered: t.risks.filter((r) => (r.level === "High" || r.level === "Critical") && (["prevent", "detect", "respond"] as const).some((l) => !["earned", "rehearsed", "partial", "outside"].includes(r.coverage[l].shown))).map((r) => r.id),
+    };
+  } catch { cover = undefined; }
   let unanswerable: string[] = [];
   let unanswerable_unavailable: string | undefined;
   try {
@@ -178,7 +202,7 @@ export function readInputs(o: { registryPath?: string; registerPath?: string; te
   } catch (e) {
     unanswerable_unavailable = e instanceof Error ? e.message.slice(0, 160) : "unreadable";
   }
-  return { entries: reg.entries, estate: est.risks, life, unanswerable, ...(unanswerable_unavailable ? { unanswerable_unavailable } : {}), previous: null };
+  return { entries: reg.entries, estate: est.risks, life, unanswerable, ...(unanswerable_unavailable ? { unanswerable_unavailable } : {}), ...(cover ? { cover } : {}), previous: null };
 }
 
 /**

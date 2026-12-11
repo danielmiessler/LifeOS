@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.4.0 (2026-10-14: watches every DeriveDenyHashes input via denyHashInputs())
+ * @version 1.0.4.0 (2026-10-14: watches every DeriveDenyHashes input via denyHashInputs())
  * DerivedSync.ts - Detect manual USER source edits and regenerate derived LifeOS artifacts.
  *
  * No-op runs are intentionally silent because launchd WatchPaths can fire often.
@@ -20,11 +20,12 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, type PlatformPath } from "node:path";
 import { homedir } from "node:os";
 import { mirrorAll } from "./HeaderMirror";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { denyHashInputs, isDenyHashInput } from "./DeriveDenyHashes";
+import { isWithin, nativePath } from "../../hooks/lib/portable-path";
 
 type SpawnReadable = ReadableStream<Uint8Array> | null;
 type SpawnProcess = {
@@ -145,7 +146,7 @@ export function watchedSourceFiles(): string[] {
     ...existingFile(sourcePath("PROJECTS.md")),
     ...existingFile(sourcePath("DEFINITIONS.md")),
     ...existingFile(sourcePath("CANONICAL_CONTENT.md")),
-    ...existingFile(sourcePath("CONFIG", "OPERATIONAL_PREFERENCES.md")),
+    ...existingFile(sourcePath("CONFIG", "PREFERENCES.md")),
     // Every input of the salted-hash leak filter, from DeriveDenyHashes own list:
     // a hand list here missed private identity, gear, network and the passphrase-class values.
     ...denyHashInputs(),
@@ -153,7 +154,7 @@ export function watchedSourceFiles(): string[] {
 
   const unique = new Set<string>();
   files.forEach((file) => {
-    if (!file.includes(`${USER_DIR}/Backups/`) && !file.includes(`${USER_DIR}/Archive/`)) {
+    if (!isWithin(file, sourcePath("Backups")) && !isWithin(file, sourcePath("Archive"))) {
       unique.add(file);
     }
   });
@@ -195,18 +196,20 @@ function writeState(state: StateFile): void {
 }
 
 function changedFiles(state: StateFile | null, hashes: Record<string, string>, force: boolean): string[] {
-  const paths = Object.keys(hashes).sort();
-  if (force) return paths;
-  if (!state) return paths;
-  return paths.filter((path) => state.fileHashes[path] !== hashes[path]);
+  const previous = state?.fileHashes ?? {};
+  const paths = new Set([...Object.keys(previous), ...Object.keys(hashes)]);
+  return [...paths].sort().filter((path) => force || previous[path] !== hashes[path]);
 }
 
 function isTelosSource(path: string): boolean {
   return path === sourcePath("TELOS", "TELOS.md");
 }
 
-function isStateSource(path: string): boolean {
-  return path.startsWith(sourcePath("TELOS", "IDEAL_STATE") + "/") || path.startsWith(sourcePath("TELOS", "CURRENT_STATE") + "/");
+function isStateSource(path: string, paths: PlatformPath): boolean {
+  return ["IDEAL_STATE", "CURRENT_STATE"].some((dir) => {
+    const root = sourcePath("TELOS", dir);
+    return isWithin(path, root, paths) && !isWithin(root, path, paths);
+  });
 }
 
 /** Inputs DeriveDenyHashes.ts reads (its own declared list): a change means the salted-hash leak
@@ -215,16 +218,18 @@ function isDenyCorpusSource(path: string): boolean {
   return isDenyHashInput(path);
 }
 
-/** The regenerations a set of changed watched sources calls for, in run order. */
-export function plannedActions(changed: string[]): PlannedAction[] {
+/** The regenerations a set of changed watched sources calls for, in run order.
+ *  Children launch on process.execPath, the bun that started DerivedSync, so a launcher with no bun on PATH
+ *  (a systemd user unit, say) still works (public issue #2356, @MatiasBarboza). */
+export function plannedActions(changed: string[], paths: PlatformPath = nativePath): PlannedAction[] {
   const actions: PlannedAction[] = [];
   const telosSources = changed.filter(isTelosSource);
-  const stateSources = changed.filter(isStateSource);
+  const stateSources = changed.filter((path) => isStateSource(path, paths));
 
   if (telosSources.length > 0) {
     actions.push({
       kind: "telos-summary",
-      cmd: ["bun", join(TOOLS_DIR, "GenerateTelosSummary.ts")],
+      cmd: [process.execPath, join(TOOLS_DIR, "GenerateTelosSummary.ts")],
       timeoutMs: DEFAULT_TIMEOUT_MS,
       triggeredBy: telosSources,
     });
@@ -233,7 +238,7 @@ export function plannedActions(changed: string[]): PlannedAction[] {
   if (stateSources.length > 0) {
     actions.push({
       kind: "lifeos-state",
-      cmd: ["bun", join(TOOLS_DIR, "UpdateLifeosState.ts")],
+      cmd: [process.execPath, join(TOOLS_DIR, "UpdateLifeosState.ts")],
       timeoutMs: DEFAULT_TIMEOUT_MS,
       triggeredBy: stateSources,
     });
@@ -243,7 +248,7 @@ export function plannedActions(changed: string[]): PlannedAction[] {
   if (denyCorpus.length > 0) {
     actions.push({
       kind: "deny-hashes",
-      cmd: ["bun", join(TOOLS_DIR, "DeriveDenyHashes.ts")],
+      cmd: [process.execPath, join(TOOLS_DIR, "DeriveDenyHashes.ts")],
       timeoutMs: DEFAULT_TIMEOUT_MS,
       triggeredBy: denyCorpus,
     });
@@ -251,11 +256,11 @@ export function plannedActions(changed: string[]): PlannedAction[] {
 
   // An interview stamps `last_reviewed` on USER markdown, so any such edit recomputes the
   // statusline's "Interview due" verdict, last, after the derived files it reads are current.
-  const reviewable = changed.filter((p) => p.startsWith(sourcePath() + "/") && p.endsWith(".md"));
+  const reviewable = changed.filter((p) => isWithin(p, USER_DIR, paths) && p.endsWith(".md"));
   if (reviewable.length > 0) {
     actions.push({
       kind: "interview-due",
-      cmd: ["bun", join(TOOLS_DIR, "InterviewDue.ts")],
+      cmd: [process.execPath, join(TOOLS_DIR, "InterviewDue.ts")],
       timeoutMs: DEFAULT_TIMEOUT_MS,
       triggeredBy: reviewable,
     });
@@ -410,7 +415,7 @@ async function runSync(dryRun: boolean, force: boolean): Promise<number> {
 
   const previousHashes = state?.fileHashes ?? {};
   const nextHashes: Record<string, string> = {};
-  for (const path of watched) {
+  for (const path of new Set([...watched, ...failedActionSources])) {
     if (failedActionSources.has(path)) {
       if (previousHashes[path]) nextHashes[path] = previousHashes[path];
     } else {

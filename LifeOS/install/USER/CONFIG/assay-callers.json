@@ -1,7 +1,9 @@
 {
   "defaults": {
     "min_labels": 10,
-    "provisional_threshold": 0.85
+    "provisional_threshold": 0.85,
+    "proof_allow_external_checks": false,
+    "agentic_judge_allow_private_review": false
   },
   "judge-calibration": {
     "mode": "shadow",
@@ -30,32 +32,6 @@
       },
       "kappa": {
         "value": 0.4,
-        "calibrated": null,
-        "model": null,
-        "samples": 0,
-        "agreement": null
-      }
-    },
-    "enforce_evidence": null
-  },
-  "lane-train": {
-    "mode": "shadow",
-    "note": "Registry home of the learned router's hand-off cut (LIFEOS/ROUTER/LaneTrain.ts handoffThreshold, moved out of code 2026-10-12): the lane head hands work off only when its P(hand-off) reaches `handoff`. LaneTrain cross-validates at this cut and stamps it into lane-model.json as handoff_threshold, which FrontDoor applies. Never calls the engine: the budget is zero; the refit asks under thinking-train.",
-    "ground_truth": {
-      "handoff": null
-    },
-    "ground_truth_note": "No engine question: the cut applies to the trained lane head's probability; gold is the three-labeler majority LaneTrain scores against.",
-    "corrective": {
-      "handoff": false
-    },
-    "fail": "open",
-    "budget": {
-      "calls_per_day": 0,
-      "tokens_per_day": 0
-    },
-    "thresholds": {
-      "handoff": {
-        "value": 0.5,
         "calibrated": null,
         "model": null,
         "samples": 0,

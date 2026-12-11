@@ -1,6 +1,6 @@
 ---
 provenance: template
-version: 1.0.0
+version: 1.0.0.0
 ---
 
 # Apple Health → LifeOS: Shortcut and ingest setup
@@ -28,7 +28,7 @@ The Shortcut must save to exactly this path on the Mac running LifeOS:
 ~/Library/Mobile Documents/iCloud~is~workflow~my~workflows/Documents/LifeOS/health-export.json
 ```
 
-That is iCloud Drive → Shortcuts → `LifeOS/health-export.json`. Create the
+That is iCloud Drive → Shortcuts → LifeOS → `health-export.json`. Create the
 `LifeOS` folder in the Shortcuts iCloud folder once; the Shortcut overwrites the
 file on every run. If iCloud has evicted the file, the sync tool asks
 `brctl download` for it before giving up.
@@ -38,17 +38,18 @@ file on every run. If iCloud has evicted the file, the sync tool asks
 One flat object. `exported_at` is an ISO timestamp used to pick the day the
 numbers belong to; every other key is a number (strings with commas are
 tolerated) and may be omitted when Health has nothing.
+The following readings are fictional and illustrate the export schema.
 
 ```json
 {
-  "exported_at": "2026-01-01T07:30:00-08:00",
-  "steps": 8421,
-  "active_energy_kcal": 512,
-  "exercise_minutes": 34,
-  "resting_hr": 56,
-  "hrv_ms": 48,
-  "weight_kg": 80.2,
-  "sleep_hours": 7.4
+  "exported_at": "2031-01-01T12:00:00Z",
+  "steps": 8000,
+  "active_energy_kcal": 500,
+  "exercise_minutes": 30,
+  "resting_hr": 60,
+  "hrv_ms": 50,
+  "weight_kg": 80,
+  "sleep_hours": 8
 }
 ```
 
@@ -64,7 +65,7 @@ day wins); every other key is replaced by the latest export.
 3. **Get Current Date** → **Format Date** (ISO 8601) → this is `exported_at`.
 4. **Dictionary** with the keys from § B, values from the steps above.
 5. Pass the Dictionary straight to **Save File**, destination iCloud Drive →
-   Shortcuts → `LifeOS/health-export.json`, Overwrite on.
+   Shortcuts → LifeOS → `health-export.json`, Overwrite on.
 6. Run it once by hand and confirm the file appears on the Mac at the § A path.
 
 ## D. Scheduling the Shortcut
@@ -77,7 +78,8 @@ Then let LifeOS pull on its own schedule (the health sync launchd job), or run
 it by hand:
 
 ```bash
-bun ~/.claude/LIFEOS/TOOLS/HealthSync.ts
+bun ~/.claude/LIFEOS/TOOLS/HealthSync.ts pull --source apple
+bun ~/.claude/LIFEOS/TOOLS/HealthSync.ts status
 ```
 
 ## E. The ingest Worker (REST transport)
@@ -104,7 +106,12 @@ Setup:
    and `HEALTH_DRAIN_TOKEN=<the token>`.
 3. In Health Auto Export, add an automation: REST API, your Worker's ingest URL,
    JSON, the metrics you want, daily.
-4. Run `HealthSync.ts` and check the status line for `apple: ok`.
+4. Pull the export and check the status line for `apple: ok`.
+
+   ```bash
+   bun ~/.claude/LIFEOS/TOOLS/HealthSync.ts pull --source apple
+   bun ~/.claude/LIFEOS/TOOLS/HealthSync.ts status
+   ```
 
 ## Related
 

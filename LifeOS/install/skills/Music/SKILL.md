@@ -1,12 +1,12 @@
 ---
 metadata:
-  short-description: "Use the user's written music taste to recommend tracks, discover artists, build playlists, and maintain the taste corpus. Use Spotify for account actions."
+  short-description: "Use the user's written music taste to recommend tracks, discover artists, build playlists, and maintain the taste corpus. Playlists go to the player named in Config.md."
 name: Music
 evals:
   manual:
     reason: "music recommendation and playlist fit require a listener's judgment against the current taste corpus"
     falsifier: "the reviewer finds that a recommendation conflicts with the stated taste constraints or the requested playlist does not meet its brief"
-version: 1.1.1
+version: 1.0.1.3
 description: Learns the user's music taste as a written corpus and uses it to build playlists, recommend tracks, and discover adjacent artists. USE WHEN my music, my music taste, what do I like, build me a playlist, make a playlist, playlist for focus or a drive, recommend music, songs like, what should I listen to, new bands, discover new artists, find bands like the ones I have, expand my taste, add to my music, add this band, my favorite bands, music reference, update my music list. NOT FOR song generation, audio editing (AudioEditor), video audio, audio or studio gear.
 ---
 
@@ -18,7 +18,7 @@ Holds the user's music taste as a durable corpus (favorite tracks, artists, and 
 
 - Every playlist, recommendation and discovery starts from a fresh read of the corpus, and nothing already in it is presented as new.
 - Every suggestion is tied to a named corpus anchor and labeled honestly: ⭐, 👂 or NEW, safe fit or stretch.
-- Every artist, track or album offered as new exists as named and is credited to the right artist, confirmed by a fetched source or a Spotify search hit; one that could not be confirmed is marked unverified, never stated as fact.
+- Every artist, track or album offered as new exists as named and is credited to the right artist, confirmed by a fetched source or an Apple Music catalog hit; one that could not be confirmed is marked unverified, never stated as fact.
 - New music lands in the corpus as an appended batch with a source tag, and the user's existing rows and hand-edits are never rewritten.
 - Suggestions follow the bias stated in the corpus Taste Profile, and the set still covers whichever poles of the user's taste the request names.
 
@@ -45,9 +45,9 @@ Read `<configRoot>/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Music/Config.md` first (`co
 - It opens with a `## Taste Profile`: the poles of the user's taste with anchor artists for each, and any stated bias (vocals, production, eras, things to avoid). That section is ground truth, never memory.
 - Two source tags: **⭐ favorite** (they love it) vs **👂 recommended** (someone said to listen; on probation).
 - Grows in batches: each new dump becomes a new `### Batch N` section under `## Tracks` or `## Artists / Bands`, with Artist as the second column, and a `## Counts` block closes the file.
-- A ⭐ row is more than a label: if the Hermes heartbeat artist scan (`LIFEOS/HERMES/Heartbeat/ArtistScan.ts`) runs, every ⭐ row's Artist cell becomes a live tour-date search. Star only what the user loves.
+- A ⭐ row is more than a label: if the artist-scan agent job (`LIFEOS/TOOLS/HeartbeatLoop/ArtistScan.ts`) runs, every ⭐ row's Artist cell becomes a live tour-date search. Star only what the user loves.
 
-No account or key is needed for the skill itself. Existence checks and playlist creation use the Spotify skill when it is installed (search needs its app keys, playlists also need its user sign-in); without it, suggestions are checked against a fetched web source and playlists are delivered as a pasteable list.
+No account or key is needed for the skill itself. Existence checks use Apple's public catalog search (no key) or another fetched source. Playlists go to the player Config.md names on its `Player:` line (Apple Music, Roon, or any other), delivered as a list to paste into it; a streaming service gets a playlist created in it only when Config.md names that service and a skill for it is installed. With no `Player:` line the pasteable list is the deliverable.
 
 ## Gotchas
 
@@ -59,7 +59,7 @@ No account or key is needed for the skill itself. Existence checks and playlist 
 ```
 User: "build me a focus playlist for deep work"
 → BuildPlaylist
-→ A tight numbered list (Track — Artist — Album) of ⭐ corpus tracks ordered for flow, to paste into any service, or a Spotify playlist via the Spotify skill
+→ A tight numbered list (Track — Artist — Album) of ⭐ corpus tracks ordered for flow, to paste into the player Config.md names
 ```
 
 **Example 2: Discover new artists**

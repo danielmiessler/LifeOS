@@ -13,7 +13,7 @@
  */
 
 import { createSocket, type Socket } from "dgram"
-import { appendFileSync, mkdirSync, existsSync, statSync, readFileSync } from "fs"
+import { appendFileSync, mkdirSync, existsSync, statSync, readFileSync, renameSync } from "fs"
 import { dirname, join } from "path"
 import { homedir } from "node:os";
 import { isInstructionShaped } from "../../TOOLS/InjectionShapes"
@@ -151,6 +151,12 @@ interface ModuleState {
   lastMessageAt: Date | null
   lastSender: string | null
   parseFailures: number
+  /** appendFileSync threw (disk full, permissions): the line was lost. */
+  writeFailures: number
+  /** Rotation threw (the rename failed): the log keeps growing past the threshold. */
+  rotateFailures: number
+  lastWriteError: string | null
+  lastRotateError: string | null
   /** Datagrams refused because the source address is not allowed. */
   droppedSender: number
   /** Datagrams refused because a sender exceeded its per-second ceiling. */
@@ -168,6 +174,10 @@ const state: ModuleState = {
   lastMessageAt: null,
   lastSender: null,
   parseFailures: 0,
+  writeFailures: 0,
+  rotateFailures: 0,
+  lastWriteError: null,
+  lastRotateError: null,
   droppedSender: 0,
   droppedRate: 0,
   instructionShaped: 0,
@@ -234,15 +244,35 @@ const parse = (raw: string): ParsedMessage => {
   }
 }
 
-const rotateIfNeeded = (): void => {
-  if (!existsSync(LOG_PATH)) return
+/**
+ * Rotate when the log passes the threshold. Returns the error message when the rename failed,
+ * null otherwise. The rotated name carries the time as well as the date, so a second rotation
+ * on the same day cannot rename over the first. public issue #2509, @drpaulobernardy
+ */
+export function rotateIfNeeded(path: string = LOG_PATH, maxSize: number = MAX_FILE_SIZE, now: Date = new Date()): string | null {
+  if (!existsSync(path)) return null
   try {
-    const s = statSync(LOG_PATH)
-    if (s.size < MAX_FILE_SIZE) return
-    const rotated = LOG_PATH + "." + new Date().toISOString().slice(0, 10)
-    require("fs").renameSync(LOG_PATH, rotated)
-  } catch {
-    // best-effort — rotation failure should not kill ingest
+    const s = statSync(path)
+    if (s.size < maxSize) return null
+    const rotated = path + "." + now.toISOString().replace(/[:.]/g, "-")
+    renameSync(path, rotated)
+    return null
+  } catch (err) {
+    return String((err as Error)?.message ?? err)
+  }
+}
+
+/**
+ * Rotate, then append one row. Rotation and write failures are told apart and returned, never
+ * folded into the parse-failure count: a full disk is not a malformed datagram.
+ */
+export function persistLine(line: string, path: string = LOG_PATH, maxSize: number = MAX_FILE_SIZE, now: Date = new Date()): { rotateError: string | null; writeError: string | null } {
+  const rotateError = rotateIfNeeded(path, maxSize, now)
+  try {
+    appendFileSync(path, line)
+    return { rotateError, writeError: null }
+  } catch (err) {
+    return { rotateError, writeError: String((err as Error)?.message ?? err) }
   }
 }
 
@@ -255,6 +285,10 @@ export async function start(): Promise<void> {
   // run's drop counts would read as ongoing abuse long after it stopped.
   state.messagesReceived = 0
   state.parseFailures = 0
+  state.writeFailures = 0
+  state.rotateFailures = 0
+  state.lastWriteError = null
+  state.lastRotateError = null
   state.droppedSender = 0
   state.droppedRate = 0
   state.instructionShaped = 0
@@ -292,9 +326,7 @@ export async function start(): Promise<void> {
       const suspicious = isInstructionShaped(parsed.msg) || isInstructionShaped(parsed.raw)
       if (suspicious) state.instructionShaped++
 
-      rotateIfNeeded()
-      appendFileSync(
-        LOG_PATH,
+      const { rotateError, writeError } = persistLine(
         JSON.stringify({
           ...parsed,
           sender: rinfo.address,
@@ -304,6 +336,16 @@ export async function start(): Promise<void> {
           ...(suspicious ? { instruction_shaped: true } : {}),
         }) + "\n",
       )
+      if (rotateError) {
+        state.rotateFailures++
+        state.lastRotateError = rotateError
+      }
+      if (writeError) {
+        state.writeFailures++
+        state.lastWriteError = writeError
+        console.error(`[${MODULE_NAME}] write failed: ${writeError}`)
+        return
+      }
       state.messagesReceived++
       state.lastMessageAt = new Date()
       state.lastSender = rinfo.address
@@ -336,7 +378,7 @@ export async function stop(): Promise<void> {
 
 export function health(): { status: string; details?: Record<string, unknown> } {
   return {
-    status: state.running ? "healthy" : "stopped",
+    status: !state.running ? "stopped" : state.writeFailures > 0 || state.rotateFailures > 0 ? "degraded" : "healthy",
     details: {
       port: state.port,
       uptime: state.startedAt
@@ -344,6 +386,10 @@ export function health(): { status: string; details?: Record<string, unknown> } 
         : 0,
       messages_received: state.messagesReceived,
       parse_failures: state.parseFailures,
+      write_failures: state.writeFailures,
+      rotate_failures: state.rotateFailures,
+      last_write_error: state.lastWriteError,
+      last_rotate_error: state.lastRotateError,
       // Refusals are surfaced, never silent: a listener quietly dropping
       // everything looks identical to a quiet network from the outside.
       dropped_sender_not_allowed: state.droppedSender,

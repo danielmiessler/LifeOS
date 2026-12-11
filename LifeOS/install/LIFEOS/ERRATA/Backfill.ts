@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Backfill.ts — one-time, repeatable import of the older signal stores into
  * the Errata ledger: ratings.jsonl (retired 2026-09-20), the FAILURES sentiment.json summaries, and
  * Upgrades records with source "correction". Every row carries a dedupe_key,
@@ -14,6 +14,7 @@
 import { existsSync, readFileSync, readdirSync } from "fs";
 import { join } from "path";
 import { invariant } from "../TOOLS/Invariant";
+import { loadLifeosConfig } from "../TOOLS/LifeosConfig";
 import { lifeosPath } from "../TOOLS/Paths";
 import { listUpgrades as listUpgradesReal, type UpgradeRecord } from "../TOOLS/Upgrades";
 import { ErrataStore } from "./Store";
@@ -51,9 +52,7 @@ function ratingKind(rating: number): Kind {
 
 /**
  * Every row that qualifies (rating<=3 or a non-empty comment). A synchronous
- * line split keeps this a single pass with no external process; the file is
- * ~1.6MB, well inside a single read, and only the fields the ledger needs
- * leave this function — never the surrounding transcript.
+ * line split keeps this a single pass with no external process. It returns only the fields used by the ledger.
  */
 function readRatingRows(path: string): RatingRow[] {
   if (!existsSync(path)) return [];
@@ -94,9 +93,17 @@ export function backfill(store: ErrataStore, opts: BackfillOptions = {}): Backfi
   const reporter = { id: "principal", role: "principal" as const };
 
   const result: BackfillResult = { ratings: 0, failures: 0, upgrades: 0, skipped: 0 };
-  // Captures before the 1.5.0 turn-anchoring fix may carry another session's response body (ISC-19).
-  const ANCHOR_FIX = "2026-08-17";
-  const legacyTags = (ts: string | undefined | null) => (ts && ts.slice(0, 10) < ANCHOR_FIX ? ["pre-turn-anchoring"] : []);
+  // Older imported captures may have been written before reliable turn anchoring (ISC-19).
+  let firstAnchoredDay: string | undefined;
+  try {
+    const config = loadLifeosConfig().integrations.errata;
+    if (config && typeof config === "object" && "turnAnchoringFirstDay" in config) {
+      const day = config.turnAnchoringFirstDay;
+      if (typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day)) firstAnchoredDay = day;
+    }
+  } catch { /* no cutover recorded for this installation */ }
+  const legacyTags = (ts: string | undefined | null) =>
+    firstAnchoredDay && ts && ts.slice(0, 10) < firstAnchoredDay ? ["pre-turn-anchoring"] : [];
 
   // (a) ratings.jsonl — retired 2026-09-20; import historical rows only
   for (const row of readRatingRows(ratingsPath)) {

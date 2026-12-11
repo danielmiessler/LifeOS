@@ -51,7 +51,7 @@ export function parseLibraryCards(rawHtml: string, limit: number): LibModel[] {
   const out: LibModel[] = [];
   for (const raw of cards) {
     const name = raw.match(/^([^"]+)"/)?.[1];
-    if (!name) continue;
+    if (!name || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(name)) continue; // scraped value: a plain library slug only, since it reaches a URL path and a printed pull command
     const card = raw.slice(0, raw.indexOf("</a>") >= 0 ? raw.indexOf("</a>") : raw.length);
     const description = strip(card.match(/<p class="max-w-lg[^"]*">(.*?)<\/p>/)?.[1] ?? "");
     const spans = [...card.matchAll(/<span class="inline-flex[^"]*">([^<]*)<\/span>/g)].map(

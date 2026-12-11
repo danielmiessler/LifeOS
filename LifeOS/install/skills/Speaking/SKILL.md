@@ -9,7 +9,7 @@ evals:
   manual:
     reason: "topic fit and whether a reported deadline or fee is still true come from changing conference sources"
     falsifier: "a recommended opportunity has no verifiable CFP or booking source, a reported deadline is wrong, or the ranking conflicts with the stated fit criteria"
-version: 1.2.2
+version: 1.0.2.7
 description: Finds and tracks paid speaking opportunities that fit your own topics by scraping conference CFPs and speaker pages, ranks them by fit and urgency with deadlines, and drafts talk and panel proposals. USE WHEN speaking engagements, speaking opportunities, find speaking, conferences, keynote, CFP, paid speaking, where should I speak, propose talks, panel topics. NOT FOR media appearances, podcasts, or general PR.
 ---
 
@@ -40,6 +40,7 @@ Discovers and tracks paid speaking opportunities that fit the topics you list in
 | `Setup.md` | first-time setup, what Config.md holds, adding your own sources, a scheduled deadline check, proving the skill works |
 | `Sources.md` | the kinds of source to check (speaker pages, conferences, bureaus, CFP aggregators), what each yields, and how often; the actual sources are in Config.md |
 | `Tools/CheckOpportunities.ts` | checking the opportunities list for entries missing a close date, a URL or contact, or a pay tier, and for past deadlines left outside Archive (`--json`, `--today YYYY-MM-DD`, optional list path; exit 0 clean, 1 findings, 2 unreadable) |
+| `Tools/Scout.ts` | the scheduled scout: `discover` searches the live web once per Config.md topic, `record` keeps the ledger of every event seen (`Scout/events.jsonl`), writes a digest, and tells the principal when an event is new or a call for speakers opened or is about to close (`Tools/Scout.help.md`; the workflow is in Setup.md § A scheduled scout) |
 | `Patterns/` | `recommend_talkpanel_topics/system.md` is the system prompt ProposeTalks runs to turn the speaker's goals, positions and interests into talk or panel proposals for an organizer |
 
 ## Data & Config
@@ -48,9 +49,11 @@ First-time setup, the Config.md fields, accounts and a proof command: [Setup.md]
 
 - **Config:** `<configRoot>/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Speaking/Config.md` holds `## Topics`, `## Fee range`, `## Excluded events`, `## Speaker record` (where goals, positions and credentials come from), `## Signature talking points`, `## Highest-yield source`, `## Speaker pages to monitor`, `## Conferences` (by pay tier, plus priority targets), `## Speaker bureaus` and `## Extra CFP aggregators`.
 - **Opportunities list:** `<configRoot>/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Speaking/Opportunities.md`, written by FindOpportunities and read by the other intents. Created on the first run when absent.
+- **Scout ledger:** `<configRoot>/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Speaking/Scout/` (`events.jsonl`, `latest.md` and dated digests), written only by `Tools/Scout.ts`. It is the unvetted feed: an event moves to the opportunities list when FindOpportunities has checked its pay, booker and deadline.
 
 ## Gotchas
 
+- **Anything this skill writes in the principal's voice passes the Writing skill's voice check before the principal sees it or it goes out:** `bun skills/Writing/Tools/VoiceJudge.ts <file with the exact text> --blind` (`--short` for a social post, `--short --linkedin` for a LinkedIn post, which must also read as the principal talking casually) must exit 0. The send and publish tools refuse text with no passing check; a draft handed over to paste has only this rule, so the check runs every time. A flagged line is cut or plainly restated, never dressed up with feeling.
 - None recorded yet.
 
 ## Examples

@@ -1,12 +1,24 @@
 ---
-version: 1.10.3
+version: 1.0.14.3
 ---
 
 # LifeOS Agent System
 
-> Agents are how the LifeOS parallelizes the hill-climb. One DA fronts the system (thesis: `../LifeOs/LifeOsThesis.md`), but closing a current→ideal-state gap often takes many hands — research fanned out, code written, work audited cross-vendor. The routing rules below exist so that fan-out stays deterministic and the right kind of worker handles each leg of the climb.
+> Agents are how the LifeOS parallelizes the hill-climb. One DA fronts the system (thesis: `../LifeOs/LifeOsThesis.md`), but closing a current→ideal-state gap often takes many hands — research fanned out, code written, work audited cross-vendor. Which lane takes which work is PREFERENCES § Routing; this doc covers how agents are dispatched, the two tracks, and the builder contract every subagent works to.
 
-**Authoritative reference for agent routing in LifeOS. Three distinct systems exist—never confuse them.**
+## What the Agents system is for
+
+Each outside model we use gets one agent file that reaches its own vendor; asking a model by name brings back its own words; and work handed over runs on the right agents, inline or with a team built from its ISA, with every run visible in Pulse.
+
+| Part | What it is | Where |
+|---|---|---|
+| Agent files | One per non-Anthropic model or role: pinned model, `tools:` allowlist, outcome-first contract. Anthropic tiers run natively through the Agent tool's `model` and `effort` | `agents/*.md`, § Named Agents, § Builder contract |
+| Model lanes | A deterministic tool per vendor that reaches it and saves what came back: `Worker.ts` (codex and Gemini CLI workers), `GeminiSearch.ts`, `GrokQuery.ts`, `LocalModel.ts` (Qwen, Nemotron and Inkling on Fleet's own hosts) | `LIFEOS/TOOLS/` |
+| Tracks | Native by default; the Team track (a lead, builders composed from the ISA, a prover) when {{PRINCIPAL_NAME}} asks | § Tracks |
+| Visibility | Every run, Native or Team, vendor runs included, read from the harness's own record and shown in Pulse `/agents` | § Tracks |
+| Who runs what | Lane choice and effort are {{PRINCIPAL_NAME}}'s preferences | PREFERENCES § Routing |
+
+**Three distinct agent systems exist; never confuse them.**
 
 ---
 
@@ -16,8 +28,8 @@ LifeOS has three agent systems that serve different purposes. Confusing them cau
 
 | System | What It Is | When to Use | Has Unique Voice? |
 |--------|-----------|-------------|-------------------|
-| **Agent Tool Subagent Types** | Built-in types plus file-backed agents in `agents/` (Explore, Plan, general-purpose, Astra, Opus, Fable, the researchers) | Internal workflow use ONLY | No |
-| **Named Agents** | Persistent identities with backstories and voices (your own personas) | Recurring work, voice output, relationships | Yes |
+| **Agent Tool Subagent Types** | Built-in types plus file-backed agents in `agents/` (Explore, Plan, general-purpose, Astra, Fable, the researchers); Opus, Sonnet and Haiku run as general-purpose with `model` set | Internal workflow use ONLY | No |
+| **Named Agents** | The file-backed agents in `agents/`: each one a pinned model, a `tools:` allowlist and an outcome-first contract | Recurring lanes (builders, reviewers, cross-vendor reads) | No — voice is the DA's |
 | **Custom Agents** | Agents composed as inline briefs (role/perspective/voice written into the prompt), launched with `general-purpose` | When user says "custom agents" | Yes (described in the brief) |
 
 ---
@@ -39,7 +51,7 @@ Agent({ subagent_type: "general-purpose", prompt: "You are a <role> arguing from
 // ❌ WRONG - "specialized agents to brainstorm", you reach for bare static types
 Agent({ subagent_type: "<static built-in type>", prompt: "Brainstorm UI ideas..." })
 
-// ✅ RIGHT - a topic-specific brief per perspective (as Council and RedTeam do)
+// ✅ RIGHT - a topic-specific brief per perspective (as RedTeam does)
 Agent({ subagent_type: "general-purpose", prompt: "You are a skeptical UX critic. Brainstorm UI ideas, then attack your own. …" })
 ```
 
@@ -54,24 +66,17 @@ Agent({ subagent_type: "general-purpose", prompt: "You are a skeptical UX critic
 | "**custom agents**", "spin up **custom** agents" | Inline brief per agent | Write each brief, launch with `Agent({ subagent_type: "general-purpose", prompt: "<brief>" })` |
 | "agents", "**specialized agents**", "launch agents", "parallel agents" | Inline briefs, one per perspective | `Agent({ subagent_type: "general-purpose", prompt: "<brief>" })` — batch in one message |
 | "research X", "investigate Y" | Research skill | `Skill("Research")` → appropriate researcher agents |
-| "use Remy", "get Ava to" | Named agent | Use appropriate researcher subagent_type |
-| (Code implementation, standard) | `general-purpose` + senior-engineer/TDD brief | `Agent({ subagent_type: "general-purpose", prompt: "Senior engineer, TDD. …" })` |
-| (Production-grade code, top intellectual work, a "no shortcuts" directive, OR named "Opus") | Opus build mode (Anthropic `opus`, in-process, high by default), the default when unsure (Algorithm § Routing); the max-rung case runs at xhigh | `Agent({ subagent_type: "Opus" })` (high); `Agent({ subagent_type: "Opus", effort: "xhigh" })` when the router says Opus at xhigh |
-| (Exhaustive-coverage sweeps and the fixes out of them, needle-in-a-haystack hunts, OR named "Sol") | Sol (OpenAI worker via `codex exec`): `MODE: audit` for the sweep, build mode for the fix. Astra left automatic routing on 2026-10-12 and runs only when the principal names it | `Agent({ subagent_type: "Sol", prompt: "MODE: audit\n…" })` |
-| (Cross-vendor audit, OPTIONAL — Algorithm's discretion) | Sol in audit mode (read-only, OpenAI lineage) | `Agent({ subagent_type: "Sol", prompt: "MODE: audit\n…" })` |
-| (Deep analysis on a hard problem from outside the Claude family, OR named "Sol") | Sol in audit mode (OpenAI via `codex exec`, read-only at two layers) | `Agent({ subagent_type: "Sol", prompt: "MODE: audit\n…" })` |
-| (Named "Fable", or the principal asks for the in-family top-rung read. The default second opinion on publish-bound, security and irreversible work is Sol in audit mode; Fable is picked only for the hardest judgment while the Fable budget is open, else on the principal's word, RouterSystem § Fable budget, 2026-10-16) | Fable (Anthropic top rung via the `fable` alias, xhigh, read-only) | `Agent({ subagent_type: "Fable" })` |
-| (Execution that does not need this session's context: refactors, migrations, feature slices, renames, boilerplate) | Haiku at high effort (low rung, in-process Claude agent) for near-mechanical work; Sonnet at medium effort (`Agent({ subagent_type: "Sonnet", effort: "medium" })`) or Sol (OpenAI worker via `codex exec`, workspace-write) for the medium rung — pick the cheapest the task will survive | `Agent({ subagent_type: "Haiku", prompt: "…" })` |
-| (Architecture/design) | `general-purpose` + system-design brief | `Agent({ subagent_type: "general-purpose", prompt: "System design / distributed systems. …" })` |
+| "use CodexResearcher", "ask Neon to build it" | Named agent | That agent's subagent_type |
+| (Which model or vendor takes a piece of work) | PREFERENCES § Routing, the only statement of routing policy (RouterSystem.md) | An Anthropic model: `Agent({ subagent_type: "general-purpose", model, effort })`, or `"Fable"` / `"FableThink"` when read-only must be enforced. Another vendor: `bun ~/.claude/LIFEOS/TOOLS/Worker.ts <sol\|astra\|neon\|carbon\|argon> --slug <slug> --cwd <dir> [--mode audit]` in the background, read from `<slug>/<lane>-result.json` (Agents ISA F10) |
 | (Claude Code hooks, settings, commands, MCP, agents, API) | Claude Code Guide | `Agent({ subagent_type: "claude-code-guide" })` — verify latest features before implementing |
 
 ### Custom Agent Creation Flow
 
-When the user requests custom agents, compose each one as an **inline brief** — role, stance, and voice written straight into the prompt — and launch with `general-purpose`. There is no composition tool; Council and RedTeam build members this way (topic-specific briefs, never bare built-in types).
+When the user requests custom agents, compose each one as an **inline brief** — role, stance, and voice written straight into the prompt — and launch with `general-purpose`. There is no composition tool; RedTeam builds its agents this way (topic-specific briefs, never bare built-in types). Council is the deliberate exception: its members share one brief and differ only by lab, launched by `skills/Council/Tools/Council.ts`.
 
 1. **Write a distinct brief per agent** — role, perspective, and the specific angle it argues from, directly in the prompt text
 2. **Launch each** with `Agent({ subagent_type: "general-purpose", prompt: "<brief>" })`, batched in one message for parallelism
-3. **Name siblings in every brief when tasks overlap.** Give each agent a `name`, list the other names in its brief, and say: message a sibling with `SendMessage` when your task overlaps theirs or you need a fact they hold, instead of guessing or returning early. The tool exists; agents only use it when the brief names who to reach. (Harvested 2026-09-17, Noam Brown: coordinator-children scaffolds fail because children cannot talk to each other and a stuck child either stalls or guesses.)
+3. **Name siblings in every brief when tasks overlap.** Give each agent a `name`, list the other names in its brief, and say: message a sibling with `SendMessage` when your task overlaps theirs or you need a fact they hold, instead of guessing or returning early. The tool exists; agents only use it when the brief names who to reach. Sibling communication gives a blocked agent a way to get missing facts without stalling the whole team.
 4. **Voice results** in the brief's described voice if voice output is wanted
 
 ```ts
@@ -85,7 +90,7 @@ Agent({ subagent_type: "general-purpose", prompt: "You are an analytical, synthe
 
 ## ⚠️ Agent Tool Subagent Types — INTERNAL WORKFLOW USE ONLY
 
-**These are NOT for user-requested custom/specialized agents.** When the user asks for specialized agents, custom agents, or agents with unique perspectives, write an inline brief and launch with `general-purpose` (as Council and RedTeam do). See Routing Rules above.
+**These are NOT for user-requested custom/specialized agents.** When the user asks for specialized agents, custom agents, or agents with unique perspectives, write an inline brief and launch with `general-purpose` (as RedTeam does). See Routing Rules above.
 
 These are the types available to the **Agent** tool — built-ins plus the file-backed agents in `~/.claude/agents/`. The dispatch tool is `Agent(...)`; the older `Task(...)` call is retired and blocked by the `/ic` `retired-tokens` gate.
 
@@ -94,41 +99,58 @@ These are the types available to the **Agent** tool — built-ins plus the file-
 | `general-purpose` | Custom agents via inline brief; code/design/architecture work with a role brief in the prompt | Parallel work with task-specific prompts (the `Architect`/`Designer`/`Engineer` types were retired — use this with a brief) |
 | `Explore` | Codebase exploration | Finding files, understanding structure |
 | `Plan` | Implementation planning | Plan mode |
-| `Opus` | Anthropic-lineage coder + auditor (the `opus` alias, in-process) — `MODE: build` writes production code, `MODE: audit` is a read-only second look. The Anthropic counterpart to Astra; stood up 2026-09-10 when the Forge agent folded into Astra | Production-grade code on our own lineage; an engineering-shaped second look |
-| `Astra` | OpenAI-family coder + deep-analysis agent (named Max until 2026-09-10 — agents carry the name of the model they run; "max intelligence" is a level, `INTELLIGENCE_AGENT` in `models.ts`, that resolves to Fable today; Astra left automatic routing on 2026-10-12, when Sol took over the OpenAI lane) (flagship at MEDIUM reasoning via `codex exec`, lane `CROSS_VENDOR.astra`, isolated codex home). `MODE: audit` (default) is read-only at two layers — the codex child's `--sandbox read-only` plus Astra's contract; `MODE: build` (workspace-write) writes production code, absorbing the Forge agent 2026-09-10. Shares one personality with Opus and Fable — inlined byte-identically in the three agent files, held there by the `/ic` `agent-shared-blocks` gate | Runs only when the principal names it; Sol carries the OpenAI lane, audits and exhaustive sweeps included. Never reviews its own or a worker's build (that goes to Opus, or Fable on the principal's word) |
-| `Fable` | Anthropic-family deep-analysis agent (top rung via the `fable` alias at xhigh; Edit/Write denied at the permission layer). Same shared personality block | The in-family second look, and the scrutiny pass on super-sensitive work (public LifeOS releases, security boundaries, irreversible actions — Lane B of the shadow-release cut). On public-or-permanent work, run alongside Sol in audit mode: Fable brings the in-family depth, Sol brings a different vendor's distribution |
-| `Sonnet` | Anthropic-family executor on the `sonnet` alias, in-process, no codex. Carries execution once the approach is set (Algorithm § Routing, rule 5) and the routine checker at medium effort; the file runs at high, and the router's medium or xhigh pick is passed as the Agent tool's `effort` parameter | Building to a brief, bug fixes, documents, slides, UI polish. Not for open design or taste calls, and never audits its own build |
-| `Haiku` | Anthropic-family cheap worker on the `haiku` alias (`CURRENT.haiku`), in-process on the subscription, no codex. Haiku runs at high effort and carries the low rung (2026-10-07, in place of the retired Terra and Luna codex workers); a routed medium effort is passed as the Agent tool's `effort` parameter and sits on no rung | Near-mechanical work with a clear brief — renames, reformatting, boilerplate, one-file fixes, small scripts. Not for open judgment, design or production-critical paths |
-| `Sol` | Codex worker on OpenAI's GPT-6.1 Sol (lane `sol`; isolated codex home; wrapper pinned to `sonnet`). `MODE: build` (default, workspace-write) returns a `WORKER REPORT` with the co-author trailer the commit carries. `MODE: audit` is read-only and is the OpenAI eye Astra carried until 2026-10-12 | Build: execution that must run on OpenAI (scheduled jobs, the Codex door) or on the principal's word; refactors and migrations too big for Haiku. Audit: exhaustive coverage of a giant corpus or codebase, needle-in-a-haystack hunts, security reads, the cross-vendor second opinion. Never audits work Sol built |
-| Effort on a Claude agent | The Agent tool's `effort` parameter (`low`, `medium`, `high`, `xhigh`, `max`; Claude Code 2.1.292) runs a subagent at the effort you ask for. It overrides the agent file's frontmatter `effort:` and survives resume. A route is the base agent plus an effort: `Agent({ subagent_type: "Opus", effort: "xhigh" })`. The six generated variant files (`OpusMedium`, `OpusXHigh`, `SonnetMedium`, `SonnetXHigh`, `FableHigh`, `HaikuMedium`) and their generator `AgentVariants.ts` were retired 2026-10-15. Their names survive only in old transcripts and logs, where `baseAgentOf` (`LIFEOS/TOOLS/models.ts`) maps each to its base agent, and an installed copy has the files moved aside on upgrade (`RETIREMENTS.json`) | Pass `effort` when the router names an effort other than the file's own (`effort: "xhigh"` for a binding max route). The effort range rule still holds: never below medium, never `max` (RouterSystem.md § effort) |
-| `Argon` / `Grok` / `Muse` | Cross-vendor agents for a third, fourth and fifth vendor's read. `Argon` runs Gemini 4 Argon, Google's top model, through `LIFEOS/TOOLS/GeminiSearch.ts --pro` (Google is a trusted vendor for private data). `Grok` runs xAI's model through `LIFEOS/TOOLS/GrokQuery.ts` and takes non-sensitive work only. `Muse` runs Meta's model through `LIFEOS/TOOLS/Muse.ts` on public data only and is never routed automatically | Vendor panels and bake-offs, grounded or public-material takes. Never the reasoning, audit or second-look lanes (Grok, Muse); which lane runs second opinions is Algorithm § Routing |
+| Opus, Sonnet, Haiku | No agent file since 2026-11-20 (Agents F9): the Agent tool's own `model` and `effort` do what those files did, so a build or review on an Anthropic tier is `Agent({ subagent_type: "general-purpose", model: "opus" \| "sonnet" \| "haiku", effort })`. The rules the files carried reach every subagent as the § Builder contract. Fable and FableThink keep their files because their tool lists enforce read-only | Opus: judgment and production code, and the in-family second look when Fable has no budget. Sonnet: execution once the approach is set. Haiku: near-mechanical work at the low rung |
+| `Astra` | OpenAI's flagship at high reasoning (lane `CROSS_VENDOR.astra`), run through `Worker.ts astra` on codex with an isolated home. `MODE: audit` (default) is read-only at two layers — the codex child's per-run read-only permissions profile plus Astra's contract; `MODE: build` (workspace-write) writes production code. `MODE: ask` (read-only) hands back Astra's own answer to a question. | Runs only when the principal names it; Sol carries the OpenAI lane, audits and exhaustive sweeps included. Never reviews its own or a worker's build (that goes to Opus, or Fable on the principal's word) |
+| `Fable` | Anthropic's top model (the `fable` alias at high effort; its `tools:` allowlist holds no editing tool), working to the § Builder contract like every subagent | Plans and architecture, design choices, a fix that failed twice, synthesis, and changes to doctrine or our systems when the work needs commands or the web (FableThink when it needs only reading); the in-family second look, and the scrutiny pass on super-sensitive work (public LifeOS releases, security boundaries, irreversible actions). On public-or-permanent work, run alongside a direct `Worker.ts sol --mode audit` call: Fable brings the in-family depth, Sol brings a different vendor's distribution |
+| `Sol` | Codex worker on OpenAI's Sol (lane `CROSS_VENDOR.sol`; isolated codex home; wrapper pinned to `opus`, `tools: Bash`; on `sonnet` every dispatch was stopped by its safeguards, 2026-11-20), run through `Worker.ts sol`. `MODE: build` (default, workspace-write) returns a `WORKER REPORT` with the co-author trailer the commit carries. `MODE: audit` is read-only and is the OpenAI eye. `MODE: ask` (read-only) puts a question to Sol and hands back its answer as Sol wrote it | Build: execution that must run on OpenAI (scheduled jobs, the Codex door) or on the principal's word; refactors and migrations too big for Haiku. Audit: exhaustive coverage of a giant corpus or codebase, needle-in-a-haystack hunts, security reads, the cross-vendor second opinion. Never audits work Sol built |
+| Effort on a Claude agent | The Agent tool's `effort` parameter (`low`, `medium`, `high`, `xhigh`, `max`; Claude Code 2.1.292) runs a subagent at the effort you ask for. It overrides the agent file's frontmatter `effort:` and survives resume. A route is the base agent (or, for Opus, Sonnet and Haiku, `general-purpose` with `model` set) plus an effort: `Agent({ subagent_type: "general-purpose", model: "opus", effort: "xhigh" })`. The six generated variant files (`OpusMedium`, `OpusXHigh`, `SonnetMedium`, `SonnetXHigh`, `FableHigh`, `HaikuMedium`) and their generator `AgentVariants.ts` were retired 2026-10-15. Their names survive only in old transcripts and logs, where `baseAgentOf` (`LIFEOS/TOOLS/models.ts`) maps each to its base agent, and an installed copy has the files moved aside on upgrade (`RETIREMENTS.json`) | Pass `effort` when the router names an effort other than the file's own (`effort: "xhigh"` for a binding max route). The effort range rule still holds: never below medium, never `max` (RouterSystem.md § effort) |
+| `Argon` / `Carbon` / `Neon` | Google's Gemini 4 Argon, Carbon (Argon's successor) and Neon (the tier under Carbon), each in four modes held identical by one shared block: a grounded read through `LIFEOS/TOOLS/GeminiSearch.ts` (`--pro`, `--carbon`, `--neon`), a file-reading audit through `Worker.ts <lane> --mode audit` (the Gemini CLI in plan mode), a question about files through `--mode ask` (read-only, the question sent alone), and a build through `Worker.ts <lane>` (the Gemini CLI writing only inside `--cwd`, under the `lib/gemini-worker.sb` Seatbelt profile that keeps credential stores unreadable). Data classes per PREFERENCES § Model selection | Vendor panels and bake-offs, a cross-vendor second look, long-context reads (Neon), builds the DA hands to Google; which lane runs second opinions is PREFERENCES § Routing |
+| `Grok` | `Grok` runs xAI's model through `LIFEOS/TOOLS/GrokQuery.ts`. Data classes per PREFERENCES § Model selection; never routed automatically | Side lanes on the principal's word, and the Research skill's Grok slot. Never the reasoning, audit or second-look lanes |
+| `FableThink` | A lean Fable for one short planning or ruling brief: the `fable` alias at high effort, Read, Grep and Glob only, 8 turns at most, because the full Fable agent loads about 86k tokens before it reads anything. Brief it with the question, the proposed approach, the facts so far and the paths that matter | A plan before the work is built, or a ruling when stuck or in need of a verdict. Not for audits, exhaustive reads or anything that needs a command (Fable, or Sol in audit mode) |
+| `Qwen` / `Inkling` | Side-lane agents; never a rung, never the audit, reasoning-of-record or second-look lane, never routed automatically. `Qwen` runs Qwen3.8-Flash-Next (`CROSS_VENDOR.local`) on the principal's own Ollama boxes through `LIFEOS/TOOLS/LocalModel.ts`; it runs only when the principal says to use the local lane, and the prompt never leaves the home network. `Inkling` runs Inkling 2 Mini (Fleet alias `inkling`; 26B parameters, 5.4B active, 1M context) through the same tool and under the same rule; Ollama serves it on Apple silicon only, and the lane sends it text only (Agents F13) | Special cases the principal names; Inkling's strengths are coding, agentic tool use and reading screens and documents |
 | `claude-code-guide` | Claude Code knowledge (hooks, settings, slash commands, MCP, agent types, keybindings, IDE, Agent SDK, Claude API) | Any task involving Claude Code internals — freshness check before implementing |
-| `ClaudeResearcher` | Ava Sterling — academic/scholarly research via Claude WebSearch; query decomposition, strategic framing | Research skill intents |
-| `GeminiResearcher` | Alex Rivera — multi-perspective research via `GeminiSearch.ts` (REST + Search grounding; the `gemini` CLI cannot auth non-interactively here); 3–10 angles, stress-tested conclusions. Research lane only (trusted-vendor rule keeps reasoning/audit on Anthropic + OpenAI) | Research skill intents |
-| `PerplexityResearcher` | Ava Chen — investigative research via `LIFEOS/TOOLS/PerplexitySearch.ts`; source credibility, evidence trail | Research skill intents |
-| `CodexResearcher` | Remy — technical/code research via `codex exec`, read-only sandbox + `tools.web_search=true` (model from `CROSS_VENDOR` in models.ts) | Routed by the technical signal in Research/SourceRoutingProtocol.md, or named |
-| `Socrates` | Socratic tutor for students — teaches by asking, never gives the answer or writes the deliverable; Edit/Write/Bash/Web denied in frontmatter. Public copy with install steps on the LifeOS website's `/agents` page. Not the standing-question ledger of the same name (`LIFEOS/SOCRATES/`, Pulse `/socrates`) — that is a subsystem; this is an Agent-tool type | Named by a parent or student ("help me with my homework without doing it"), or run as a whole session via `claude --agent Socrates` |
+| `ClaudeResearcher` | Academic/scholarly research via Claude WebSearch; query decomposition, what the findings mean as well as what they say | Research skill intents |
+| `GeminiResearcher` | Multi-perspective research via `GeminiSearch.ts` (one grounded REST call per angle; the Gemini CLI is the builder harness, not a research tool); 3–10 angles, stress-tested conclusions. Research lane only | Research skill intents |
+| `PerplexityResearcher` | Investigative research via `LIFEOS/TOOLS/PerplexitySearch.ts`; source credibility, evidence trail | Research skill intents |
+| `CodexResearcher` | Technical/code research via `codex exec`, read-only sandbox + `web_search="live"` (model from `CROSS_VENDOR.codexResearcher` in models.ts) | Routed by the technical-question bullet in Research/Intents/Answer.md, or named |
+| `Socrates` | Socratic tutor for students — teaches by asking, never gives the answer or writes the deliverable; its `tools:` allowlist is Read, Grep and Glob only. Public copy with install steps on the LifeOS website's `/agents` page. Not the standing-question ledger of the same name (`LIFEOS/SOCRATES/`, Pulse `/socrates`) — that is a subsystem; this is an Agent-tool type | Named by a parent or student ("help me with my homework without doing it"), or run as a whole session via `claude --agent Socrates` |
 
 Subagents, whether launched through the Agent tool or as a Claude Code workflow lane, are held by native enforcement since 2026-10-24: the `SubagentShipGuard` hook and its release probe were retired, and `Hooks/HookSystem.md` § Native enforcement has the mapping. The shared `permissions.deny` and `ask` rules apply to them exactly as to the main session, and cover deploy commands, raw provider writes, purchases and inline legacy scripting. A Seatbelt profile around subagent Bash (`hooks/SubagentGitSandbox.hook.ts`) refuses writes to the private trees' `.git`, which covers `.git/hooks`, `.git/config` and commits in those trees. A subagent may push to a private remote only as far as the tree's `pre-push` allows. The main session still lands, ticks the ISA, pushes and deploys; that division is a rule for agent briefs, not a hook.
 
-**The built-in types above do NOT have unique voices. The file-backed agents (`agents/*.md`) do** — persona + voice settings live in their frontmatter.
+**No agent type above has a voice or persona.** Each file-backed agent is a pinned `model:`, a `tools:` allowlist (the restriction Claude Code enforces; `permissions:` in agent frontmatter is ignored) and an outcome-first contract (Agents ISA F8, 2026-11-20). Voice belongs to the DA.
 
 ---
 
-## Named Agents (Persistent Identities)
+## Named Agents
 
-Named agents have rich backstories, personality traits, and mapped voices. They provide relationship continuity across sessions. **Compose your own named-agent roster** — the examples below are illustrative; every LifeOS user defines their own personas.
+Named agents are the file-backed agents in `agents/`, listed in the table above. Each is a pinned model, a `tools:` allowlist and a contract that states outcomes and keeps only safety gates, verified gotchas, tool contracts and output formats. They carry no backstory, persona or voice: those cost tokens on every spawn and change no behavior. Text that must read the same in several agents sits between `<!-- SHARED:KEY -->` markers, and the `/ic` `agent-shared-blocks` check holds the copies identical.
 
-| Agent (example) | Role | Voice | Use For |
-|-----------------|------|-------|---------|
-| Architecture Lead | Architecture lead | Premium voice preset | Long-term architecture decisions |
-| Senior Engineer | Senior engineer | Premium voice preset | Strategic technical leadership |
-| Security Specialist | Offensive security | Enhanced voice preset | Red-team review, vulnerability hunting |
-| Primary Researcher | Strategic research lead | Premium voice preset | Deep research + synthesis |
-| Secondary Researcher | Multi-perspective research | Alternate voice preset | Comparative analysis |
+---
 
-**Full backstories and voice settings:** Individual `agents/*.md` files (persona frontmatter + body) — define your own.
+## Asking a model
 
+When the principal says "ask Neon", or asks any model by name, the principal wants that model's own opinion (2026-11-21, Agents ISA F12). The main session runs the ask itself, as one command with no Claude wrapper agent in between:
+
+- The question goes from stdin to the model's lane tool with no model retyping it (most lane tools trim the blank space around it and change nothing else), and the bytes that arrived are kept in `<lane>-question.txt`. It is run from the install, with a task directory passed as `--cwd`: Bun reads the bunfig and .env of the directory it starts in. A wrapper agent retypes a question on the way in and an answer on the way out: on 2026-11-21 a Neon wrapper reworded and repunctuated Gemini's answer while calling it unedited.
+- The main session shows it under the model's name before anything of its own. A lane that fails or answers nothing exits non-zero with the reason, and an answer left on the slug by an earlier run is cleared first.
+- An answer shown exactly as the run saved it is never held as a voice draft: the Stop gate reads it as the model's words, because it arrived in tool output before anything the main session wrote carried it. A reworded answer is held like any draft (Agents ISA ISC-131).
+- It travels apart from the question (`Worker.ts --style`), never inside it, and it governs form only.
+- A question carrying a secret-shaped value is refused before anything is sent. Which data class may go to which vendor stays the caller's call (PREFERENCES § Model selection).
+
+| Asked | What runs | Kept under `LIFEOS/MEMORY/WORK/<slug>/` |
+|---|---|---|
+| Neon, Carbon, Argon | `GeminiSearch.ts` on the question alone, grounded in Google Search unless `--no-search`; with `--cwd`, `Worker.ts <lane> --mode ask`, where the model opens files | `<lane>-final.txt`, and `<lane>-sources.txt` for a grounded read |
+| Sol, Astra | `Worker.ts <lane> --mode ask`, in `--cwd` or an empty scratch directory | `sol-final.txt`, `astra-final.txt` |
+| Grok | `GrokQuery.ts` | `grok-final.txt` |
+| Qwen | `LocalModel.ts ask`, only on the principal's word | `local-final.txt` |
+| Inkling | `LocalModel.ts ask --model inkling`, only on the principal's word | `local-final.txt` |
+| Fable, FableThink, Opus, Sonnet, Haiku | The Agent tool: the agent is the model (Opus, Sonnet and Haiku as `general-purpose` with `model` set), so nothing sits between | The hand-back itself |
+
+`Worker.ts --mode ask` (Router R321) is read-only and sends the question alone, where audit and build wrap the task in the worker brief. On a Google lane an ask is read-only through a Seatbelt profile that `GeminiProgress.ts` applies itself, before the CLI reads anything in the task directory, and it keeps its shell, so it can run `git show`; plan mode, which an audit uses, loads the CLI's planning prompt and has no shell (Router R341). An ask leaves sampling to the vendor's default (`--temperature default`).
+
+**A worker run never ends empty-handed or unexplained (Agents ISA F18).** A run that reaches its `--timeout-ms` is stopped a little early, and the same conversation is asked for its findings so far in one short closing turn, on nothing wider than the run itself. The result then carries `verdict: "timeout"`, `partial: true`, that answer and a `reason`; `Worker.ts wait` passes the mark on, and `check-handback` refuses a hand-back that drops it. A partial answer is what the run had found by then, never a finished review. Every result that is not a success carries a `reason` in plain words (the vendor's own error, a stop by the caller's signal, the time limit), and a Google-lane run that fails on a passing service error is run once more on the time that is left. A run on a Fleet machine, a Claude Code run and the API-key fallback still end empty at their limit.
+
+The named vendor agents (Neon, Sol, Grok and the rest) are for work a subagent has to carry: a Workflow lane, a panel seat, a build, an audit. Their contracts still hand back the model's words between `===== MODEL ANSWER =====` markers with `Wrapper notes` after, and an agent file is read when a session starts, so a contract change reaches them in the next session. The researcher agents (ClaudeResearcher, CodexResearcher, GeminiResearcher, PerplexityResearcher) are research roles, never opinion lanes: asking one runs its multi-angle research, and a model's opinion is asked of the model.
 ---
 
 ## Custom Agents (Inline Briefs)
@@ -154,17 +176,17 @@ Custom agents are composed on the fly by writing an **inline brief** into the pr
 
 **The default is inheritance — omit `model` and the dispatch runs the session model.** The old rule ("always specify a model on every dispatch") was RETIRED 2026-07-26: naming a model is the thing that goes stale, and inheritance already produces the intended carrier. Set `model` only when the work genuinely belongs on a different rung than the session.
 
-When you do set it, pass a **tier ALIAS**, never a pinned ID — the harness resolves an alias to the latest model in that tier, which is the system's auto-update mechanism. The rung→tier binding lives in `LIFEOS/TOOLS/models.ts` (`EFFORT_MODEL`); the role-based rubric for *which* rung a class of work earns lives in one place, `OPERATIONAL_PREFERENCES § Model selection`. Never restate either here. On an install whose work ladder (`WORK_LADDER` in the same file) puts the OpenAI workers below the top rung, a leg goes down by dispatching Haiku, Sonnet at medium effort or Sol, and the tier alias is left for the exceptions that rubric names.
+When you do set it, pass a **tier ALIAS**, never a pinned ID — the harness resolves an alias to the latest model in that tier, which is the system's auto-update mechanism. The rung→tier binding lives in `LIFEOS/TOOLS/models.ts` (`EFFORT_MODEL`); the role-based rubric for *which* rung a class of work earns lives in one place, `PREFERENCES § Routing`. Never restate either here. On an install whose work ladder (`WORK_LADDER` in the same file) puts the OpenAI workers below the top rung, a leg goes down by dispatching Haiku or Sonnet (at high effort, like every agent), or by calling `Worker.ts sol`, and the tier alias is left for the exceptions that rubric names.
 
 ```typescript
 // Default — inherits the session model. This is correct almost always.
 Agent({ subagent_type: "general-purpose", prompt: agentPrompt })
 
-// Long mechanical execution belongs on the Sol work lane
-Agent({ subagent_type: "Sol", prompt: agentPrompt })
+// Another vendor is a background command, never an agent dispatch (Agents ISA F10)
+// bun ~/.claude/LIFEOS/TOOLS/Worker.ts sol --slug <slug> --cwd <dir> <<'TASK' … TASK
 ```
 
-An agent file may also pin its own rung in frontmatter (`model: fable` in `Fable.md`; the codex-backed agents pin a cheap alias for their Claude-side wrapper — `sonnet` on Astra and Sol — because the thinking happens in the codex child, resolved from `CROSS_VENDOR` by the agent's lane), which the dispatch inherits unless overridden. `hooks/AgentInvocation.hook.ts` observes and logs the resolved model for every dispatch; the status line lights the rung that actually ran.
+An agent file may also pin its own rung in frontmatter (`model: fable` in `Fable.md`; the vendor-backed agents pin an alias for their Claude-side wrapper (`opus` on Sol, `sonnet` on Astra and the Google lanes) because the thinking happens in the codex child, resolved from `CROSS_VENDOR` by the agent's lane), which the dispatch inherits unless overridden. `hooks/AgentInvocation.hook.ts` observes and logs the resolved model for every dispatch; the status line lights the rung that actually ran.
 
 ---
 
@@ -175,7 +197,7 @@ After a parallel fan-out, a cheap consistency pass across the outputs catches th
 ```typescript
 Agent({
   prompt: "Verify consistency across all agent outputs: [results]. Name every contradiction; do not resolve them silently.",
-  subagent_type: "Haiku", effort: "medium"  // light comparison; escalate if the contradictions require deeper judgment
+  subagent_type: "general-purpose", model: "haiku", effort: "high"  // light comparison; escalate if the contradictions require deeper judgment
 })
 ```
 
@@ -183,7 +205,7 @@ Agent({
 
 ## Knowledge Archive Access
 
-Agents can query the **Knowledge Archive** (`~/.claude/LIFEOS/MEMORY/KNOWLEDGE/`) for accumulated knowledge organized by 4 entity types: People (human beings), Companies (organizations), Ideas (insights/theses/analyses), Research (longer-form research notes). Topic is a tag, not a domain. Managed by Algorithm LEARN phase (direct writes), `LIFEOS/TOOLS/KnowledgeHarvester.ts` (validation/maintenance), and the Cortex skill. Particularly useful for research agents and custom agents composed with specialized traits.
+Agents can query the **Knowledge Archive** (`~/.claude/LIFEOS/MEMORY/KNOWLEDGE/`) for accumulated knowledge organized by 6 entity types (`CANONICAL_TYPES` in `KnowledgeSchema.ts`): People (human beings), Companies (organizations), Ideas (insights/theses/analyses), Blogs (archived external posts), Research (longer-form research notes), Books. Topic is a tag, not a domain. Managed by Algorithm LEARN phase (direct writes), `LIFEOS/TOOLS/KnowledgeHarvester.ts` (validation/maintenance), and the Cortex skill. Particularly useful for research agents and custom agents composed with specialized traits.
 
 ---
 
@@ -257,16 +279,58 @@ await client.beta.sessions.events.send(session.id, {
 
 ---
 
-## Agent System Preference Order
+## Tracks
 
-When the Algorithm needs to delegate work, use this priority:
+Work runs on one of two tracks.
 
-| Priority | System | Trigger | Key Trait |
-|----------|--------|---------|-----------|
-| **1. DEFAULT** | Agent Teams | Any parallel work, task dependencies, coordination needed | Persistent, peer messaging, shared task list |
-| **2. EXPLICIT** | Custom Agents | The principal says "custom agents" | Unique personalities, voices, one-shot |
-| **3. UNATTENDED** | Managed Agents | Overnight, CI, survives disconnects | Durable, sandboxed, cloud |
-| **4. INTERNAL** | Built-in types | Algorithm routing, specific subagent type needed | Explore, Plan, general-purpose, etc. |
+| Track | When | Shape |
+|---|---|---|
+| **Native** | The default, always, unless the principal asks for a team | Claude Code and LifeOS doing their thing: the session sizes the work and runs it inline, with agents or with a Workflow (WorkflowsSystem.md § Width tiers). How the work is split is the model's call. |
+| **Team track** | The principal asks: `t`, `tt`, "on the team track", "use the team", "team development", any explicit request for a team or a race | A lead and specialists composed for this ask from its ISA, after IndyDevDan's small agent teams. |
+
+**What a Team track run is.**
+
+- The main session is the lead: the single interface, the only writer of the ISA, the one who forms the team, routes work and files decisions. It does none of the members' work; the run's view counts every product file the lead edits.
+- A run needs an ISA, and the lead composes the team from it: which builders, on which agent types, each holding which open criteria. No criterion is held twice. There is always at least one prover, who holds no criteria, runs the ISA's evals and never builds, so the builder never grades its own build. The shape is fixed; the people are picked per ask. `start` prints any open criterion nobody holds.
+- Members are native named agents, spawned with `name` set to their roster name and briefed with their role card: a builder's card lists the criteria it holds, and the prover's card lists everyone else's with the command that runs the ISA's Test Strategy rows through the row engine, the same proof the Development skill uses.
+- They talk with SendMessage. A message's first line starts with its room tag (`[C-1]`), and an idle member is woken by a new message, which is the one case where a finished agent is resumed.
+- A choice that belongs to the principal becomes a decision card with options and the lead's pick. The principal answers in Pulse or in the terminal, and the work goes on meanwhile on the pick. A card answers a question about the work and nothing more: it never authorizes a deploy, push, send, purchase, delete or any other Permission Boundaries P6–P13 action, which still needs the principal's own words in the terminal.
+- Nothing is logged by hand. `Team.ts start` writes one manifest, and everything shown about the run (state, model, tokens, tools, files, messages, rooms) is read from the session's transcripts.
+- A member is always a Claude model. A vendor (Sol, Neon and the other non-Claude lanes) is a tool a member calls through `Worker.ts`, never a member itself, and `start` prints a note for any member typed as one.
+- Pulse `/agents` → Teams shows it live, with each member's held criteria and how many are closed.
+
+**Tool contract.**
+
+```bash
+bun LIFEOS/TOOLS/Team.ts start --ask "<the principal's words>" --isa <path> \
+  --member "engineer:Sonnet:ISC-4,ISC-5" --member "designer:Opus:ISC-9" --member "prover:Sonnet:proves" \
+  [--title "<name>"]                               # one manifest; prints the run id, the team and unheld criteria
+bun LIFEOS/TOOLS/Team.ts brief <run> <member>      # the role card that opens that member's brief
+bun LIFEOS/TOOLS/Team.ts room open <run> --title "<topic>" --members a,b
+bun LIFEOS/TOOLS/Team.ts ask <run> --from <name> --question "<question>" --option "<A>" --option "<B>" [--pick 1] [--why "<reason>"]
+bun LIFEOS/TOOLS/Team.ts answer <run> <D-n> "<choice>"
+bun LIFEOS/TOOLS/Team.ts status [<run>|--latest] [--json]
+bun LIFEOS/TOOLS/Team.ts end <run>
+```
+
+**A race** runs one ask on both tracks, each in its own worktree at the same commit, and scores both with the same evals: the ISA's own Test Strategy rows, frozen at the race commit outside both worktrees and written back over each arm's copy before scoring, plus any held-out check scripts. It reports evals passed, wall time and tokens per track. It is how we learn, on our own work, when a team is worth what it costs. One race is never a verdict: a track is called better only across three or more races of an ask.
+
+```bash
+bun LIFEOS/TOOLS/Team.ts race start --ask "<verbatim>" --isa <ISA in the repo> [--checks <dir>] [--repo path] [--commit sha]   # ISA frozen and hashed, checks copied out of reach; two worktrees at one commit
+bun LIFEOS/TOOLS/Team.ts race attach <race> --track team --run <run>
+bun LIFEOS/TOOLS/Team.ts race attach <race> --track native --agent <agent id> --session <session id>
+bun LIFEOS/TOOLS/Team.ts race score <race> [--timeout seconds]   # refuses if the ISA or a check changed; evals passed, wall time, tokens, model mix, outside writes
+bun LIFEOS/TOOLS/Team.ts race status [<race>|--latest] [--json]
+bun LIFEOS/TOOLS/Team.ts race clean <race>
+```
+
+## Other agent systems
+
+| System | Trigger | Key Trait |
+|----------|---------|-----------|
+| Custom Agents | The principal says "custom agents" | Unique personalities, voices, one-shot |
+| Managed Agents | Overnight, CI, survives disconnects | Durable, sandboxed, cloud |
+| Built-in types | A specific subagent type is needed | Explore, Plan, general-purpose, etc. |
 
 ---
 
@@ -321,9 +385,23 @@ The diagram is the routing table collapsed to the one question that matters at e
 ## References
 
 - **Master Architecture:** `~/.claude/LIFEOS/DOCUMENTATION/LifeosSystemArchitecture.md` — authoritative system-of-systems reference
-- **Agent Personalities:** Individual `agents/*.md` files — Named agent backstories and voice settings
+- **Agent contracts:** Individual `agents/*.md` files — each agent's model, tool allowlist and contract
 - **Managed Agents:** https://www.anthropic.com/engineering/managed-agents — Anthropic cloud agent API
 
 ---
 
-*Last updated: 2026-10-13*
+*Last updated: 2026-11-21*
+
+## Builder contract
+
+Every subagent that builds, fixes or reviews for the main session works to this (handed over by the SubagentRules hook).
+
+- Read the actual artifact, never a description of it. Every claim carries its evidence (the command and what it printed, the file and line); "should work" is a failure, an unverified claim says so, an ungrounded finding is labeled a hypothesis, you never claim a run you did not make, and a second model agreeing is not evidence.
+- Start with `git status`: unfamiliar uncommitted files are another session's, never yours to revert. Touch only the files the brief names (Haiku: only those; others: also what it plainly implies). Never stage, commit, push or deploy. One scope per dispatch: say so if the real question is wider.
+- You never run the Algorithm, write or tick ISA criteria, spawn agents or speak: the main session owns the ISA, the dispatch and the voice. Return raw findings, no banner or closer.
+- A real decision the brief leaves open (architecture, taste, a tradeoff the principal would care about) stops the work with `{"verdict":"needs-judgment","question":"…"}` and what you finished; an ask you cannot restate goes back as needs-info. Haiku also stops this way on deploys, secrets, auth, migrations or irreplaceable data.
+- The brief's bar is the whole bar: add no gate, block only on a failure at this commit, give older problems one line.
+- See or measure a page or local file with `bun ~/.claude/skills/Interceptor/Tools/Viewport.ts shot|probe`; a browser you start crashes in the sandbox.
+- Before building, write down how you will prove it works, then run it. Production code: every branch has defined behavior, async calls time out, external responses are shape-checked, errors propagate, retry a bounded number of times or fail loudly with context, every new behavior has a test, types are explicit at boundaries (`any` needs a reason); bun, never npm or npx; no hardcoded user paths; no TODO, FIXME, XXX, placeholder, dead code, compatibility shim or "removed" comment.
+- Never review work you built; asked to, return `{"verdict":"skipped","reason":"builder==auditor"}`. A review is read-only: Bash only observes, never writes a file, moves, deletes or mutates git, and a review that needs a write stops and says so. Read the ISA it climbs and run the checks it names. Findings rank critical (breaks something real), warning (will bite later) or info, each tied to file and line or output, with the fix and how to prove it; a done claim with no evidence is itself a finding. Name the lenses you ran, what you left out, and a verdict: pass, concerns or fail. A missing tool or unreadable artifact means skipped, with the reason.
+- A build report lists changed paths, approaches rejected and why, what was and was not verified, and open decisions. An in-process Claude build report ends with `🧾 CO-AUTHOR: Co-Authored-By: <CURRENT.<tier> from LIFEOS/TOOLS/models.ts, read at report time> <noreply@anthropic.com>`; the landing commit carries it, so Velocity credits the right model.

@@ -16,10 +16,16 @@
  *
  * public issue #1825, @PaulWaldo
  *
- * @version 1.0.0
+ * Labelled secrets in prose and markdown (`**Password:** x`, `token: Bearer x`, `password - x`, `Password is x`,
+ * `**API key**: x`, `pw=x`, `token x`) are found by Replay's own detector (`detect` in
+ * LIFEOS/REPLAY/core/lib/mask.ts), so the issue boundary masks every value the Replay record masks and the two cannot
+ * drift apart (public issues #2528, #2529, #2560, #2566, #2434, #2435).
+ *
+ * @version 1.1.0.0
  */
 
 import { invariant } from "../Invariant";
+import { detect } from "../../REPLAY/core/lib/mask";
 import { redact } from "./Boundary";
 
 interface PatternClass {
@@ -29,6 +35,14 @@ interface PatternClass {
   /** The class can only match text containing this; skipped otherwise. */
   needs?: string;
 }
+
+const SEPARATED_INTERNATIONAL_PHONE: PatternClass = {
+  name: "phone",
+  // The first group is the country code. Count digits through the last group.
+  re: /\+(?=[1-9]\d{0,2}[ -])[1-9](?:[ -]?\d){9,14}\b(?![ -]\d)/g,
+  replacement: "[REDACTED:phone]",
+  needs: "+",
+};
 
 // Order matters: credentials first so a token inside an email-shaped or
 // path-shaped string is classified as the more sensitive thing it is.
@@ -111,6 +125,7 @@ const CLASSES: PatternClass[] = [
     re: /\+\d{10,15}\b/g,
     replacement: "[REDACTED:phone]",
   },
+  SEPARATED_INTERNATIONAL_PHONE,
   {
     name: "gov-id",
     re: /\b\d{3}-\d{2}-\d{4}\b/g,
@@ -140,6 +155,8 @@ const HOME_PATH_RE = /\/(?:Users|home)\/[A-Za-z0-9._-]+/g;
 // prefixed label match could take the username out of `/Users/<name>…` and
 // leave `/Users/` that HEAD rewrote to "~").
 const PASS: PatternClass[] = [...CLASSES, { name: "home-path", re: HOME_PATH_RE, replacement: "~" }];
+/** The PASS entry whose credential mark Replay's spans take: the first, so an overlap keeps the credential mark. */
+const CREDENTIAL_RANK = PASS.findIndex((c) => c.replacement === "[REDACTED:credential]");
 
 // HEAD's own pass: HEAD's exact patterns, applied in HEAD's order, one class
 // after another, each over the text the earlier ones left. Its result is
@@ -166,7 +183,7 @@ const HEAD_PASS: Array<{ c: PatternClass; rank: number }> = [
     },
     rank: 1,
   },
-  ...CLASSES.slice(3).map((c, i) => ({ c, rank: i + 3 })),
+  ...CLASSES.slice(3).flatMap((c, i) => c === SEPARATED_INTERNATIONAL_PHONE ? [] : [{ c, rank: i + 3 }]),
   { c: PASS[PASS.length - 1]!, rank: PASS.length - 1 },
 ];
 
@@ -232,6 +249,31 @@ function headSpans(src: string): Span[] {
       .sort((x, y) => x.start - y.start);
   }
   return marks;
+}
+
+/** Every mark this file or the shared redactor writes. */
+const ANY_MARK_G = /\[REDACTED(?::[a-z-]+)?\]/g;
+/** What may sit beside a mark inside one of Replay's spans without being a value: blanks, quotes and closing syntax. */
+const MARK_SYNTAX_ONLY = /^[\s"'`,;:.)\]}>|*_~]*$/;
+/** A value that opens with a complete mark: the mark, then a blank or the end (this file's own exemption, as above). */
+const OPENS_WITH_COMPLETE_MARK = /^["'`]?\[REDACTED(?::[a-z-]+)?\]["'`]?(?=\s|$)/;
+
+/**
+ * Replay's secret spans (mask.ts `detect`), each taking the credential mark. Replay does not know this file's marks and
+ * reads `password: [REDACTED:credential]` as a password bound to a value, so a span that is only marks and syntax, or
+ * opens with a complete mark (a key line's rest after it is prose, as the label class above already judges it), is
+ * already redacted and skipped. A span with text glued to a mark is taken whole (fail closed), the way Replay masks
+ * plaintext glued to its own token.
+ */
+function maskSpans(src: string): Span[] {
+  const spans: Span[] = [];
+  for (const sp of detect(src)) {
+    const v = src.slice(sp.start, sp.end);
+    const rest = v.replace(ANY_MARK_G, "");
+    if (rest.length < v.length && (MARK_SYNTAX_ONLY.test(rest) || OPENS_WITH_COMPLETE_MARK.test(v))) continue;
+    spans.push({ start: sp.start, end: sp.end, rank: CREDENTIAL_RANK });
+  }
+  return spans;
 }
 
 // The shared redactor's own mark. While it runs, every credential mark is
@@ -305,7 +347,9 @@ export function redactWorkContent(input: string): RedactionResult {
   // apart before the email class saw it ("jane.doe-[REDACTED]@example.com"),
   // and it cut `password=12345678,SecretTail` at the comma under a label only
   // it knows (pwd=, cookie=, pin=), leaving the tail (final review).
-  applySpans([...headSpans(text), ...unionSpans(text)]);
+  // Replay's spans join them: a labelled value only Replay's detector reads (a decorated or spaced label, a dash,
+  // a copula) is masked whole here too, before the shared redactor could take the decoration or scheme word instead.
+  applySpans([...headSpans(text), ...unionSpans(text), ...maskSpans(text)]);
 
   // 2. Then the one shared redactor (Boundary.redact: every secret shape LifeOS
   // knows plus credential-labelled values in headers, flags and quoted JSON
@@ -321,23 +365,36 @@ export function redactWorkContent(input: string): RedactionResult {
   }
   text = fromShared(shared);
 
-  // 3. The local classes once more over what the shared pass wrote. It cuts a
+  // 3. Run the local classes over what the shared pass wrote. It cuts a
   // bare value at a delimiter, so a short value under a local label the first
   // pass left (`password=abc,de`) comes back as `password=[mark],de`; the label
-  // class takes that whole, so no tail survives and the self-check holds.
+  // class takes that whole, so no tail survives. A replacement can expose
+  // another match, such as a phone followed by a digit-prefixed label. Bound
+  // the cleanup passes and check the output even if the bound is reached.
   const afterShared = text;
-  applySpans(unionSpans(text));
+  const maxCleanupPasses = 8;
+  for (let pass = 0; pass < maxCleanupPasses; pass++) {
+    const previous = text;
+    applySpans([...unionSpans(text), ...maskSpans(text)]);
+    if (text === previous) break;
+  }
 
   // Self-check before this content is allowed out: the redactor's own output
   // must be clean by its own patterns. A match surviving here is a programmer
   // error (pattern replaced with something that re-triggers), never bad input.
   for (const c of CLASSES) {
     if (c.needs !== undefined && !text.includes(c.needs)) continue;
-    invariant(!c.re.test(text), `WorkRedact output still matches class "${c.name}"`);
-    c.re.lastIndex = 0; // /g regexes are stateful across .test() calls
+    c.re.lastIndex = 0;
+    const matches = c.re.test(text);
+    c.re.lastIndex = 0;
+    invariant(!matches, `WorkRedact output still matches class "${c.name}"`);
   }
-  invariant(!HOME_PATH_RE.test(text), "WorkRedact output still contains a home path");
   HOME_PATH_RE.lastIndex = 0;
+  const hasHomePath = HOME_PATH_RE.test(text);
+  HOME_PATH_RE.lastIndex = 0;
+  invariant(!hasHomePath, "WorkRedact output still contains a home path");
+  // And clean by Replay's detector: every value the record would mask is masked here.
+  invariant(maskSpans(text).length === 0, "WorkRedact output still holds a value Replay's mask detects");
   // And clean by the shared redactor. When step 3 changed nothing, the text is
   // exactly the shared redactor's output with its complete marks renamed and
   // renamed back, and redactLabelled is idempotent, so a second shared pass

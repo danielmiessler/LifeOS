@@ -21,9 +21,9 @@
  * (absent = open), `blocks` is a space-separated list of ISC ids, `answered` is YYYY-MM-DD.
  *
  * What the writers may do, and the whole of it:
- *   - answer: move the x to the chosen option(s), set status="answered" and answered="<date>" on
- *     the fence's info string (other attributes kept), and APPEND the question, the chosen value
- *     and label, the source and the verbatim note to `## Articulation Log` (a `### date time · refine`
+ *   - answer: mark the chosen options, or accept the verbatim --value for a text-only ask.
+ *     Set status="answered" and answered="<date>" on the fence's info string (other attributes kept).
+ *     APPEND the question, answer, source and verbatim note to `## Articulation Log` (a `### date time · refine`
  *     block; the Log's last block is reused when it is today's refine block; the section is created
  *     at the end when absent). No line written inside the block starts with `#`.
  *   - settle: stamp every still-open ask status="default-unratified" (the pick stays) and add one
@@ -34,9 +34,10 @@
  * Writes are atomic (temp file + rename) and assert their invariants first (Invariant.ts).
  * `--now` takes the wall clock literally when it is `YYYY-MM-DD[T ]HH:MM...`; otherwise the local clock. An impossible date or time is refused.
  * A CRLF ISA is read and written with its CRLFs kept; a file mixing CRLF and LF is refused for writing.
- * `--value` splits on commas except where a comma is part of an option's own value (`1,000`).
+ * For choice asks, `--value` splits on commas except where a comma belongs to an option value (`1,000`).
+ * A mixed ask records its selected options with `--value` and its free text with `--note`.
  *
- * @version 1.0.0
+ * @version 1.0.0.1
  */
 import { existsSync, readFileSync, realpathSync, renameSync, statSync, chmodSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
@@ -55,6 +56,8 @@ export interface Ask {
   id: string;
   question: string;
   options: AskOption[];
+  /** One placeholder per free-text field, including empty placeholders. */
+  textFields: string[];
   multi: boolean;
   /** Values of the picked (x-marked) options. */
   defaults: string[];
@@ -174,6 +177,7 @@ function buildAsk(lines: string[], f: Fence, ordinal: number, under: string | nu
   const spans = attrSpans(f.info);
   const question: string[] = [];
   const options: AskOption[] = [];
+  const textFields: string[] = [];
   const optionIdx: number[] = [];
   const used = new Set<string>();
   let controls = 0;
@@ -181,6 +185,7 @@ function buildAsk(lines: string[], f: Fence, ordinal: number, under: string | nu
     const line = lines[j].trim();
     if (!line) continue;
     const opt = line.match(OPTION_LINE);
+    const text = line.match(/^text:\s*(.*)$/i);
     if (opt) {
       const [valueOrLabel, label, note] = opt[2].split("|").map((x) => x.trim());
       let value = label === undefined ? slugOf(valueOrLabel) : valueOrLabel;
@@ -190,7 +195,8 @@ function buildAsk(lines: string[], f: Fence, ordinal: number, under: string | nu
       options.push({ value, label: label ?? valueOrLabel, note: note ?? "", picked: /x/i.test(opt[1]) });
       optionIdx.push(j);
       controls++;
-    } else if (/^text:/i.test(line)) {
+    } else if (text) {
+      textFields.push(text[1]);
       controls++;
     } else if (!controls) {
       question.push(line);
@@ -201,6 +207,7 @@ function buildAsk(lines: string[], f: Fence, ordinal: number, under: string | nu
     id: attrOf(spans, "id") || `ask-${ordinal}`,
     question: question.join(" "),
     options,
+    textFields,
     multi: lines.slice(f.open + 1, f.close).some((l) => /^\s*\[[ xX]\]\s/.test(l)),
     defaults: options.filter((o) => o.picked).map((o) => o.value),
     status: STATUSES.has(status) ? (status as AskStatus) : "open",
@@ -342,13 +349,12 @@ export function splitValues(raw: string, optionValues: string[]): string[] {
 
 // ── answer ────────────────────────────────────────────────────────────────────
 
-export interface AnswerOptions {
+export type AnswerOptions = {
   id: string;
-  values: string[];
   note?: string;
   source?: string;
   now?: string;
-}
+} & ({ values: string[]; value?: never } | { value: string; values?: never });
 
 export interface AnswerResult {
   isa: string;
@@ -360,16 +366,23 @@ export interface AnswerResult {
   source: string;
 }
 
-function answerEntry(ask: Ask, picked: AskOption[], source: string, note: string | undefined): string[] {
+function quoteLines(text: string): string[] {
+  return text.split("\n").map((line) => line === "" ? "  >" : `  > ${line}`);
+}
+
+function answerEntry(ask: Ask, picked: AskOption[], freeText: string | undefined, source: string, note: string | undefined): string[] {
   const out: string[] = [];
   const blocks = ask.blocks.length ? ` (blocks ${ask.blocks.join(" ")})` : "";
   out.push(`- Ask ${ask.id}${blocks}: ${ask.question}`);
-  out.push(`- Answer: ${picked.map((o) => `${o.value} · ${o.label}`).join("; ")}`);
+  if (freeText === undefined) {
+    out.push(`- Answer: ${picked.map((o) => `${o.value} · ${o.label}`).join("; ")}`);
+  } else {
+    out.push("- Answer, verbatim:", ...quoteLines(freeText.replace(/\r\n?/g, "\n")));
+  }
   out.push(`- Source: ${source}`);
   const verbatim = note?.replace(/\r\n?/g, "\n").replace(/\n+$/, "");
   if (verbatim && verbatim.trim()) {
-    out.push("- Note, verbatim:");
-    for (const l of verbatim.split("\n")) out.push(l === "" ? "  >" : `  > ${l}`);
+    out.push("- Note, verbatim:", ...quoteLines(verbatim));
   }
   return out;
 }
@@ -387,12 +400,19 @@ export function answerAsk(isaPath: string, opts: AnswerOptions): AnswerResult {
   if (hits.length > 1) throw new AsksRefusal(`${hits.length} asks share the id "${opts.id}"; rename one before answering`);
   const ask = hits[0];
 
-  const values = opts.values.map((v) => v.trim()).filter(Boolean);
-  if (!values.length) throw new AsksRefusal(`ask "${ask.id}" needs a --value (one of: ${ask.options.map((o) => o.value).join(", ")})`);
-  if (new Set(values).size !== values.length) throw new AsksRefusal(`--value repeats an option: ${values.join(",")}`);
-  const unknown = values.filter((v) => !ask.options.some((o) => o.value === v));
-  if (unknown.length) throw new AsksRefusal(`ask "${ask.id}" has no option "${unknown.join('", "')}" (options: ${ask.options.map((o) => o.value).join(", ")})`);
-  if (!ask.multi && values.length !== 1) throw new AsksRefusal(`ask "${ask.id}" is single choice; got ${values.length} values (${values.join(",")})`);
+  const textOnly = ask.options.length === 0 && ask.textFields.length > 0;
+  const optionValues = ask.options.map((o) => o.value);
+  const submitted = opts.values ?? (textOnly ? [opts.value] : splitValues(opts.value, optionValues));
+  const values = textOnly ? submitted : submitted.map((v) => v.trim()).filter(Boolean);
+  if (textOnly) {
+    if (values.length !== 1 || !values[0].trim()) throw new AsksRefusal(`ask "${ask.id}" needs one nonempty free-text --value`);
+  } else {
+    if (!values.length) throw new AsksRefusal(`ask "${ask.id}" needs a --value (one of: ${optionValues.join(", ")})`);
+    if (new Set(values).size !== values.length) throw new AsksRefusal(`--value repeats an option: ${values.join(",")}`);
+    const unknown = values.filter((v) => !optionValues.includes(v));
+    if (unknown.length) throw new AsksRefusal(`ask "${ask.id}" has no option "${unknown.join('", "')}" (options: ${optionValues.join(", ")})`);
+    if (!ask.multi && values.length !== 1) throw new AsksRefusal(`ask "${ask.id}" is single choice; got ${values.length} values (${values.join(",")})`);
+  }
 
   const logIdx = logIndex(parsed.lines, parsed.fenced);
   if (logIdx >= 0 && !isLastSection(parsed.lines, parsed.fenced, logIdx)) throw new AsksRefusal("## Articulation Log is not the last section; fix the ISA before answering");
@@ -413,7 +433,7 @@ export function answerAsk(isaPath: string, opts: AnswerOptions): AnswerResult {
 
   // 2. The Articulation Log: append only.
   const picked = ask.options.filter((o) => values.includes(o.value));
-  const entry = answerEntry(ask, picked, source, opts.note);
+  const entry = answerEntry(ask, picked, textOnly ? values[0] : undefined, source, opts.note);
   invariant(entry.every((l) => !/^\s*#/.test(l)), "an Articulation Log line would start with #");
   let text = lines2.join("\n");
   if (!text.endsWith("\n")) text += "\n";
@@ -437,8 +457,8 @@ export function answerAsk(isaPath: string, opts: AnswerOptions): AnswerResult {
   const mine = reparsed.asks.filter((a) => a.id === ask.id);
   invariant(mine.length === 1, `ask "${ask.id}" must still exist exactly once`);
   invariant(mine[0].status === "answered" && mine[0].answered === date, `ask "${ask.id}" must end answered on ${date}`);
-  invariant(sameSet(mine[0].defaults, values), `ask "${ask.id}" picks must equal the chosen values`);
-  invariant(ask.multi || mine[0].defaults.length === 1, "a single-choice ask must end with exactly one pick");
+  invariant(sameSet(mine[0].defaults, textOnly ? [] : values), `ask "${ask.id}" picks must equal the chosen values`);
+  invariant(textOnly || ask.multi || mine[0].defaults.length === 1, "a single-choice ask must end with exactly one pick");
   invariant(mine[0].options.length === ask.options.length, "answer must not add or drop options");
   invariant(reparsed.asks.length === parsed.asks.length, "answer must not add or drop asks");
   const newLogIdx = logIndex(reparsed.lines, reparsed.fenced);
@@ -455,7 +475,7 @@ export function answerAsk(isaPath: string, opts: AnswerOptions): AnswerResult {
   }
 
   commit(real, before, after, crlf);
-  return { isa: real, id: ask.id, values, labels: picked.map((o) => o.label), status: "answered", answered: date, source };
+  return { isa: real, id: ask.id, values, labels: textOnly ? ["Free text"] : picked.map((o) => o.label), status: "answered", answered: date, source };
 }
 
 // ── settle ────────────────────────────────────────────────────────────────────
@@ -547,6 +567,7 @@ function insertDecisions(lines: string[], bullets: string[]): string[] {
 const USAGE = [
   "usage: IsaAsks.ts list   <isa> [--open] [--json]",
   "       IsaAsks.ts answer <isa> --id <id> --value <v>[,<v>] [--note \"<verbatim>\"] [--source terminal|relay|pulse|voice] [--now <ISO>] [--json]",
+  "       A text-only ask takes one verbatim --value.",
   "       IsaAsks.ts settle <isa> [--now <ISO>] [--json]",
 ].join("\n");
 
@@ -588,9 +609,7 @@ export function main(argv: string[]): number {
       const id = str("--id");
       const value = str("--value");
       if (!id || value === undefined) return refuse("answer needs --id and --value");
-      const known = parseAsks(load(isa).text).find((a) => a.id === id);
-      const values = known ? splitValues(value, known.options.map((o) => o.value)) : value.split(",");
-      const r = answerAsk(isa, { id, values, note: str("--note"), source: str("--source"), now: str("--now") });
+      const r = answerAsk(isa, { id, value, note: str("--note"), source: str("--source"), now: str("--now") });
       if (json) console.log(JSON.stringify({ ok: true, ...r }));
       else console.log(`answered ${r.id}: ${r.values.map((v, k) => `${v} (${r.labels[k]})`).join("; ")} · ${r.answered} · logged`);
       return 0;

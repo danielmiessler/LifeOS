@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * MemoryIndexRefresh.hook.ts — async Stop hook that keeps the memory retriever's index fresh
  * off the prompt path.
  *

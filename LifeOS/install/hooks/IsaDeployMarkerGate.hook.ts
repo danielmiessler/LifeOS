@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 2.6.4
+ * @version 2.0.6.8
  * 2.6.2 (2026-10-15, security P1 batch 2 closing pass, S041/S042): parity with the live hook on the reviewed
  * inputs. A pointer must also equal the version line of the deploy that finished last in the session,
  * whichever project it belongs to, as the live hook required, so a newer deploy (a bare one, or another
@@ -57,7 +57,7 @@
  * by real path. A Read's file_path, a failed edit, or a call with no result no longer counts.
  * IsaDeployMarkerGate.hook.ts — ISA deploy-freshness teeth (two checks).
  *
- * CHECK 1 — stale pointer (v1.0.0, 2026-08-17, rl-redesign session 5):
+ * CHECK 1 — stale pointer:
  * ISAFoldGate keys on "ISA untouched", so a session that edits
  * the ISA early and keeps deploying afterward passes both gates while the
  * ISA's own `Latest deploy:` pointer goes stale. IF the session deployed
@@ -65,13 +65,9 @@
  * carries a `Latest deploy: <hex>` marker, the marker must equal the version-id prefix of the last
  * deploy from that ISA's directory. Mismatch blocks ONCE per session+ISA.
  *
- * CHECK 2 — deploy with no ISA write at all (v2.0.0, 2026-08-18, production app
- * incident): every prior tooth conditioned on something that only
- * exists once the session already engaged the ISA — it needed a
- * bound run in work.json, check 1 needs an ISA written this session, the
- * nudge layer is advisory. A session that deploys a repo WITH an ISA while
- * never touching that ISA was invisible to all of them, which is exactly how
- * four deploys shipped with zero record. Now: IF the session
+ * CHECK 2 — deploy with no ISA write:
+ * A session that never touches the ISA cannot leave a fold, pointer or reconcile marker for later checks.
+ * Check the deploy itself so a successful shipment is still recorded. If the session
  * deployed successfully AND a deploy command's directory contains ISA.md
  * AND that ISA was never written this session AND the final message
  * does not honestly address ISA state (ISA_ADDRESSED_RE), block ONCE per
@@ -109,14 +105,15 @@ import {
   type ResolvedStep, type ResolvedSteps,
 } from "./lib/shell-paths";
 import { invariant } from "../LIFEOS/TOOLS/Invariant";
-import { changedDuring, shellWrittenIsas, transcriptToolCalls, type ToolCall } from "./ISAFoldGate.hook";
+import { changedDuring, shellWrittenIsas } from "./ISAFoldGate.hook";
+import { transcriptToolCalls, type ToolCall } from "./lib/transcript-evidence";
 
 export { shellWrittenIsas };
 
 const STATE_DIR = lifeosPath("MEMORY", "STATE");
 const STATE_PATH = join(STATE_DIR, "isa-deploy-marker-gate.json");
 
-// Deploy success line. The cf CLI (Wrangler replaced 2026-09-29) prints the identical
+// Deploy success line. The cf CLI and Wrangler print the same
 // `Current Version ID: <uuid>` line — its deployWorker path carries Wrangler's logger
 // (verified in the cf 1.0.0-beta.5 dist). Read only from a deploy call's successful result (S041).
 const VERSION_RE = /Current Version ID: ([0-9a-f]{8})-[0-9a-f]{4}/gi;
@@ -145,11 +142,11 @@ const EXEC_CAPABLE: ReadonlySet<string> = new Set(["rg", "sort"]);
 const EXEC_OPTION = /^--(?:pre|hostname|comp|pager)/i;
 
 // What a deploy is, judged per simple command on the parsed argv. A provider CLI (wrangler, cf, or
-// CfEnv.ts forwarding to cf) with a deploy subcommand anywhere among its positional words (`deploy`,
+// Airlock.ts forwarding to cf) with a deploy subcommand anywhere among its positional words (`deploy`,
 // `pages deploy`, `versions deploy`, `workers triggers deploy`, `--env production deploy`) or
 // `deployments create`, or a program or script named for a deploy (`bun run deploy`,
 // `npm run deploy:prod`, `bash deploy.sh`, `make -C app deploy`).
-const PROVIDER_CLIS = new Set(["wrangler", "cf", "cfenv.ts"]);
+const PROVIDER_CLIS = new Set(["wrangler", "cf", "cfenv.ts", "airlock.ts"]);
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 const TASK_RUNNERS = new Set(["make", "just", "task"]);
 const DEPLOY_WORD = /(?:^|[-_.:/])deploy(?:[-_.:]|$)/i;
@@ -326,9 +323,8 @@ function spellsVersion(command: string, plain: ResolvedSteps): boolean {
 
 /**
  * Whether `command` runs a deploy, and the ISA.md files in the directories its deploy steps ran
- * from. Directories come from the shared resolver: an absolute or `~` cd as written, and a relative
- * cd against `startCwd` (the starting directory itself is not a deploy directory: the shell's cwd at
- * that call is unknown).
+ * from. Use the recorded shell directory until a parsed cd supplies the deploy directory.
+ * Relative directory changes resolve against that recorded start.
  */
 export function deployOf(command: string, startCwd: string | null): DeployRead {
   const isas = new Map<string, string>();
@@ -349,11 +345,12 @@ export function deployOf(command: string, startCwd: string | null): DeployRead {
   const subshell = opensSubshell(command);
   const scoped = plain.steps.some((s) => isCdStep(s) && (s.step.depth > 0 || subshell));
   for (const { i, sure } of marks) {
-    const may = new Set([...plain.steps[i]!.cwds, ...notStart(fromStart?.steps[i]?.cwds ?? [])]);
     const fromPlain = latestCdDirs(plain, i);
     const fromStarted = fromStart ? latestCdDirs(fromStart, i) : null;
+    const started = fromStart?.steps[i]?.cwds ?? [];
+    const may = new Set([...plain.steps[i]!.cwds, ...(!scoped && fromStarted?.length ? notStart(started) : started)]);
     const ambiguous = scoped || (fromPlain === null && fromStarted === null);
-    const ownerDirs = ambiguous ? may : new Set([...(fromPlain ?? []), ...notStart(fromStarted ?? [])]);
+    const ownerDirs = ambiguous ? may : new Set([...(fromPlain ?? []), ...(fromStarted?.length === 0 ? startForms : fromStarted ?? [])]);
     const step: DeployStep = { isas: isasIn(may), owner: isasIn(ownerDirs), ambiguous };
     withMaybe.push(step);
     if (!sure) continue;
@@ -454,9 +451,10 @@ export function sessionDeploys(calls: ToolCall[], startCwd: string | null): Sess
   for (const c of calls) {
     if (c.sidechain || c.name !== "Bash" || typeof c.input.command !== "string") continue;
     const command = c.input.command;
+    const callCwd = typeof c.cwd === "string" && isAbsolute(c.cwd) ? c.cwd : startCwd;
     const versions = c.answered ? [...c.resultText.matchAll(VERSION_RE)].map((m) => m[1]!.toLowerCase()) : [];
     if (!versions.length && cannotSpellDeploy(command)) continue;
-    const d = deployOf(command, startCwd);
+    const d = deployOf(command, callCwd);
     const steps = versions.length ? d.withMaybe : d.steps;
     const order0 = c.answered ? c.resultOrder : -1;
     if (versions.length && (d.tooDeep || !steps.length)) {
@@ -465,7 +463,7 @@ export function sessionDeploys(calls: ToolCall[], startCwd: string | null): Sess
       const distinct = [...new Set(versions)];
       const last = versions[versions.length - 1]!;
       if (!steps.length) {
-        const own = isasIn(lineDirs(command, startCwd));
+        const own = isasIn(lineDirs(command, callCwd));
         deploys.push({ isas: own, owner: own, ambiguous: true, versions: distinct, certain: false, last, unattributed: true, order: [order0, 0] });
       } else {
         // Nested past the walker: a deploy step may be missing, so none of the found ones is decided.
@@ -622,7 +620,7 @@ async function evaluate(input: GateInput, lenient: boolean): Promise<object | nu
   const read = transcriptToolCalls((input as { transcript_path?: unknown }).transcript_path, "session", { lenient });
   if (!read.ok) throw new Error(read.reason);
   const cwd = (input as { cwd?: unknown }).cwd;
-  const startCwd = typeof cwd === "string" && cwd ? cwd : process.cwd();
+  const startCwd = typeof cwd === "string" && isAbsolute(cwd) ? cwd : null;
 
   const { deploys, unattributed } = sessionDeploys(read.calls, startCwd);
   // ISAs whose pointer matched only an undecided version: a pass is then a deferral.
@@ -699,9 +697,8 @@ async function evaluate(input: GateInput, lenient: boolean): Promise<object | nu
       decision: "block",
       reason:
         `LifeOS: STALE ISA DEPLOY POINTER. ${p} says "Latest deploy: ${marker[1]}" ` +
-        `but ${whose} was ${said}. Work after the last ISA reconcile is the ` +
-        `exact staleness class the principal flagged: update the ISA's Resume header (deploy pointer + ` +
-        `what shipped since), commit, then restate. Fires once per ISA per session.`,
+        `but ${whose} was ${said}. Update the ISA's Resume header with the deploy pointer and what shipped since, ` +
+        `commit, then restate. Fires once per ISA per session.`,
     };
   }
   return pass();

@@ -199,6 +199,7 @@ export async function buildInsight(date: string): Promise<ConduitInsight> {
     // is safe headroom. The read is still ONE haiku call/hour; cost is unchanged, and
     // cadence — not speed — is what makes it sustainable. ISC-16 keeps LEVEL=low.
     timeout: 120000,
+    persistSession: false, // one-shot hourly read: nothing resumes it
   });
 
   // Never let a failed read clobber a good one. If inference fails but we already have
@@ -217,7 +218,7 @@ export async function buildInsight(date: string): Promise<ConduitInsight> {
     generatedAt: new Date().toISOString(),
     conduitVersion: CONDUIT_VERSION,
     level: LEVEL,
-    model: res.success ? "haiku-tier" : "(failed)",
+    model: res.success ? (res.executedModel ?? "haiku-tier") : "(failed)",
     since,
     eventsConsidered: events.length,
     narrative,

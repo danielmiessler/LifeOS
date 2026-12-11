@@ -9,7 +9,10 @@
   },
   "dependencies": {
     "@google/genai": "^1.40.0",
-    "openai": "^6.18.0",
     "replicate": "^1.4.0"
+  },
+  "overrides": {
+    "cross-spawn": "^7.1.0",
+    "protobufjs": "^7.5.5"
   }
 }

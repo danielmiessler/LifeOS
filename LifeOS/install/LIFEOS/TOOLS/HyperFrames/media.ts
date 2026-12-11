@@ -162,8 +162,7 @@ export function motionOf({ times, frames }: FrameSample): MotionResult {
 }
 
 /**
- * Blank-frame detection. A compositor that draws nothing (hardware GPU compositing on an affected Mac,
- * 2026-09-24: every frame fully transparent, encoded as black) gives frames of one flat colour.
+ * Blank-frame detection. A compositor that draws nothing produces frames of one flat colour.
  * A frame is flat when fewer than FLAT_MAX_VARIED of its pixels sit more than MOTION_PIXEL_DELTA
  * levels from the frame's mean. One flat frame can be a fade; every sampled frame flat is a failure.
  */

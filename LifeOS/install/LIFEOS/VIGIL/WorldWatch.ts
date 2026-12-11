@@ -3,7 +3,7 @@
  * event whose title, summary or labels name a watchlist term is tagged with the group and term and raised one severity step,
  * never above high. No model runs here: Surface already rated the item once, and the editor's one call per tick stays the only
  * judgment. The watchlist is USER data (`LIFEOS/USER/VIGIL/watchlist.json`); it holds themes and names, never amounts.
- * @version 0.1.0
+ * @version 0.0.1.0
  */
 import { existsSync, readFileSync } from "node:fs";
 import { invariant } from "../TOOLS/Invariant";

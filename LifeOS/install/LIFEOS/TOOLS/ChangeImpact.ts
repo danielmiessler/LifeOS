@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1
+ * @version 1.0.0.3
  * ChangeImpact.ts — did a behavior-defining change make the principal happier, and what else changed?
  *
  * Read-only. Compares the window before a cut with the window after it on the signals LifeOS already
@@ -17,6 +17,8 @@
  * Exit: 0 improved · 1 mixed, no-change, worse, underpowered or insufficient-data · 2 usage error.
  * stdout (--json): { ok, state, cut, days, before, after, era, suspects }
  */
+import { mdePct } from "../ASSAY/Impact";
+import { rateVerdict } from "../ASSAY/Impact";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
@@ -57,30 +59,23 @@ export function windowStats(from: number, to: number, d: { exchanges: Exchange[]
   };
 }
 
-/**
- * Minimum detectable relative change, in percent, between two Poisson counts: the smallest change a
- * two-sided test at α 0.05 with power 0.8 (z 1.96 + 0.84) could tell from chance, given the before
- * count and the two windows' denominators. Infinity when the before window has no events.
- */
-export function mdePct(beforeCount: number, beforeN: number, afterN: number): number {
-  if (beforeCount <= 0 || beforeN <= 0 || afterN <= 0) return Infinity;
-  const expectedAfter = beforeCount * afterN / beforeN;
-  return Math.round(1000 * 2.8 * Math.sqrt(1 / beforeCount + 1 / expectedAfter)) / 10;
-}
+// The detectable-change math is Assay`s: one copy for every before-and-after verdict (Assay ISA ISC-411).
+export { mdePct };
 
 export interface SignalChange { signal: "complaints" | "failures"; change_pct: number | null; mde_pct: number; detectable: boolean }
 
+function signalRates(before: WindowStats, after: WindowStats) {
+  return [
+    { signal: "complaints", ...rateVerdict({ events: before.complaints, n: before.exchanges }, { events: after.complaints, n: after.exchanges }) },
+    { signal: "failures", ...rateVerdict({ events: before.failures, n: before.failures_labeled }, { events: after.failures, n: after.failures_labeled }) },
+  ] as const;
+}
+
 /** Each signal's relative change against what its counts could detect. */
 export function signalChanges(before: WindowStats, after: WindowStats): SignalChange[] {
-  const one = (signal: SignalChange["signal"], b: number | null, a: number | null, k: number, nb: number, na: number): SignalChange => {
-    const change = b && a !== null ? Math.round(1000 * (a - b) / b) / 10 : null;
-    const mde = mdePct(k, nb, na);
-    return { signal, change_pct: change, mde_pct: mde, detectable: change !== null && Math.abs(change) >= mde };
-  };
-  return [
-    one("complaints", before.complaints_per_1000, after.complaints_per_1000, before.complaints, before.exchanges, after.exchanges),
-    one("failures", before.failures_per_1000, after.failures_per_1000, before.failures, before.failures_labeled, after.failures_labeled),
-  ];
+  return signalRates(before, after).map(({ signal, verdict, change_pct, mde_pct }) => ({
+    signal, change_pct, mde_pct, detectable: verdict === "lower" || verdict === "higher",
+  }));
 }
 
 /**
@@ -91,12 +86,11 @@ export function signalChanges(before: WindowStats, after: WindowStats): SignalCh
  */
 export function verdict(before: WindowStats, after: WindowStats, minExchanges = 200): State {
   if (before.exchanges < minExchanges || after.exchanges < minExchanges) return "insufficient-data";
-  const changes = signalChanges(before, after);
-  const votes = changes.filter((c) => c.detectable).map((c) => Math.sign(c.change_pct!));
-  if (votes.includes(-1) && votes.includes(1)) return "mixed";
-  if (votes.includes(-1)) return "improved";
-  if (votes.includes(1)) return "worse";
-  return changes.some((c) => c.change_pct) ? "underpowered" : "no-change";
+  const votes = signalRates(before, after).map((c) => c.verdict);
+  if (votes.includes("lower") && votes.includes("higher")) return "mixed";
+  if (votes.includes("lower")) return "improved";
+  if (votes.includes("higher")) return "worse";
+  return votes.includes("underpowered") ? "underpowered" : "no-change";
 }
 
 /** Corrections per 100 judged turns for two values of one era field (e.g. system_prompt 3.22.1 vs 4.0.0). */
@@ -111,7 +105,7 @@ export interface Suspect { repo: string; sha: string; ts: string; subject: strin
 
 /** 1 doctrine, identity and model pins (every turn reads them) · 2 routing and agents · 3 hooks. */
 export function tierOf(files: string[]): 1 | 2 | 3 {
-  if (files.some((f) => /(LIFEOS_SYSTEM_PROMPT\.md|^LIFEOS\/ALGORITHM\/|^CLAUDE\.md|OPERATIONAL_PREFERENCES\.md|^DIGITAL_ASSISTANT\/|PRINCIPAL_IDENTITY\.md|^settings\.json|models\.ts)$|^LIFEOS\/ALGORITHM\/|^DIGITAL_ASSISTANT\//.test(f))) return 1;
+  if (files.some((f) => /(CONSTITUTION\.md|^LIFEOS\/ALGORITHM\/|^CLAUDE\.md|CONFIG\/PREFERENCES\.md|^DIGITAL_ASSISTANT\/|PRINCIPAL_IDENTITY\.md|^settings\.json|models\.ts)$|^LIFEOS\/ALGORITHM\/|^DIGITAL_ASSISTANT\//.test(f))) return 1;
   if (files.some((f) => /^(LIFEOS\/ROUTER|agents)\//.test(f))) return 2;
   return 3;
 }
@@ -144,8 +138,8 @@ export function defaultRepos(): RepoSpec[] {
   try { userResolved = realpathSync(userLink); } catch { /* no USER tree: keep the link path */ }
   const user = process.env.LIFEOS_USER_REPO ?? userResolved;
   return [
-    { root: claude, paths: ["LIFEOS/LIFEOS_SYSTEM_PROMPT.md", "LIFEOS/ALGORITHM", "CLAUDE.md", "hooks", "agents", "settings.json", "LIFEOS/TOOLS/models.ts", "LIFEOS/ROUTER"] },
-    { root: user, paths: ["CONFIG/OPERATIONAL_PREFERENCES.md", "DIGITAL_ASSISTANT", "PRINCIPAL/PRINCIPAL_IDENTITY.md"] },
+    { root: claude, paths: ["LIFEOS/CONSTITUTION.md", "LIFEOS/ALGORITHM", "CLAUDE.md", "hooks", "agents", "settings.json", "LIFEOS/TOOLS/models.ts", "LIFEOS/ROUTER"] },
+    { root: user, paths: ["CONFIG/PREFERENCES.md", "DIGITAL_ASSISTANT", "PRINCIPAL/PRINCIPAL_IDENTITY.md"] },
   ];
 }
 

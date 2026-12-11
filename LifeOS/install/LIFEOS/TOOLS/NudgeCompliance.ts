@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1
+ * @version 1.0.0.1
  * NudgeCompliance.ts — are skill-routing nudges actually FOLLOWED, split by
  * session carrier rung (2026-08-18).
  *

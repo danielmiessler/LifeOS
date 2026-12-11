@@ -19,7 +19,7 @@ import { invariant } from "../TOOLS/Invariant";
 import { EngineError, type Questions } from "./Engine";
 import { glanceSeedLabels, principalAttested, type GlanceSeedLabel } from "../TOOLS/lib/Calibration.ts";
 import { deriveJoinedLabels, earnedStatus, labelsFor, PROOF_GLANCE_CALLER, PROOF_GLANCE_QUESTION, type EarnedStatus, type Label, type LabelInput } from "../TOOLS/lib/LabelStore.ts";
-import { currentFingerprint, liveEngineId, promotionRefusal, readFingerprintState, staleStamps, waiverActive, type StaleStamp } from "./Registry.ts";
+import { currentFingerprint, enforcedQuestions, isProductCaller, isProxyTruthSource, liveEngineId, promotionRefusal, readFingerprintState, staleStamps, waiverActive, standingValid, waiverAlerts, waiverState, type StaleStamp, type WaiverAlert } from "./Registry.ts";
 import { ask, checkModelDrift, DEFAULT_CONCURRENCY, defaultCallersPath, defaultLogPath, effectiveMode, judgeMany, loadCallers, loadRegistry, noulValue, readJsonl, readShadowHistory, safeCallerConfig, validateCallers, type CallerConfig, type CallerMode, type CallerThreshold, type CallersConfig, type ComparisonLine, type ManyItem, type RegistryDefaults, type ShadowLine } from "./Assay.ts";
 
 // ── Report: shadow log × dispatch log ────────────────────────────────────────
@@ -40,7 +40,7 @@ export type ReportRow = {
 export type ReportSummary = { rows: ReportRow[]; total: number; agree: number; confident: number; confident_agree: number };
 
 /**
- * Agent type → the lane word the advisor uses (lane-rules Lane: inline|haiku|sol|sonnet|opus|astra|fable).
+ * Agent type → the lane word the retired advisor used (inline|haiku|sol|sonnet|opus|astra|fable).
  * The generated effort variants (HaikuMedium, OpusXHigh …) name their base lane. Luna and Terra, retired
  * 2026-10-07, survive only in old dispatch history; their rungs are Haiku's now, so they read as haiku.
  * Unknown agents keep their name.
@@ -269,7 +269,30 @@ function formatOutcomeAgreement(id: string, a: OutcomeAgreement): string[] {
 
 /** Test seam for buildCallerReport: the adapters' inputs, read from their default stores when absent. */
 /** `engine` replaces the live engine id the stamp lines compare with (test seam). */
-export type ReportSources = { evalJudge?: EvalJudgeSample[]; outcome?: (caller: string, question: string) => OutcomeLabels; engine?: string; reviewDefect?: string[] };
+export type ReportSources = { evalJudge?: EvalJudgeSample[]; outcome?: (caller: string, question: string) => OutcomeLabels; engine?: string; reviewDefect?: string[]; labelPath?: string; now?: number };
+
+/**
+ * What a product caller's enforce rests on (ISA ISC-407). A product earns enforce from the principal's labels on its own model
+ * (the label store, read for `product.model`); it may also enforce on his dated waiver of at most 31 days, or on his standing
+ * decision (ISC-407.1), which this states as standing and not earned, beside what the labels say. Agreement with another model is never read here, so it can never appear as the reason a product acts.
+ */
+function productEnforceLines(caller: string, cfg: CallerConfig, labelPath?: string, now: number = Date.now()): string[] {
+  const p = cfg.product!;
+  const lines = [`product model: ${p.model} · its own call at ${p.call_sites.join(", ")} · Assay evaluates it and never asks or decides for it`];
+  const evidence = cfg.enforce_evidence;
+  const waiver = cfg.waiver ? waiverState(cfg.waiver, now) : null;
+  for (const question of Object.keys(cfg.thresholds).sort()) {
+    const e = earnedStatus({ caller, question }, { path: labelPath, engine: p.model });
+    const labels = `${e.n} principal right/wrong labels on ${p.model} at agreement ${e.agreement === null ? "none" : e.agreement.toFixed(2)} (needs ${e.min_labels} at ${e.bar})`;
+    if (effectiveMode(cfg, question) !== "enforce") { lines.push(`${question}: shadow · ${labels}`); continue; }
+    if (e.earned && evidence?.basis === "principal-labels") lines.push(`${question}: enforce, earned by principal labels · ${labels}`);
+    else if (evidence?.basis === "principal-standing" && standingValid(cfg.standing, now)) lines.push(`${question}: enforce, standing by the principal's decision of ${cfg.standing!.date} (${cfg.standing!.source}), not earned · ${labels}`);
+    else if (cfg.waiver && waiver === "active") lines.push(`${question}: enforce under the principal's waiver from ${cfg.waiver.date} until ${cfg.waiver.expires} · ${labels}; the labels must earn it by then`);
+    else if (e.earned) lines.push(`${question}: enforce, earned by principal labels (the evidence still names basis ${evidence?.basis ?? "none"}) · ${labels}`);
+    else lines.push(`${question}: enforce NOT earned · the waiver is ${waiver ?? "absent"} and ${labels}; the product must go back to shadow`);
+  }
+  return lines;
+}
 /** The judgment caller whose ground truth is {{PRINCIPAL_NAME}}'s case labels (ReviewCases.ts label); its lines come from ReviewEntry.ts. */
 const REVIEW_DEFECT_CALLER = "review-case-defect";
 
@@ -388,6 +411,8 @@ export function promoteNoul(caller: string, question: string, seedPath: string, 
   const { callers, defaults } = loadRegistry(callersPath);
   const cfg = callers[caller];
   invariant(!!cfg && cfg.mode === "shadow", "noul promotion requires a registered shadow caller");
+  // Seed balanced accuracy is agreement with a fixed seed, not the principal's verdict on the product's own model (ISC-407).
+  invariant(!isProductCaller(cfg), `noul promotion refused: ${caller} is a product model; it enforces only on principal labels or his dated waiver`);
   invariant(Object.keys(cfg.thresholds).length === 1 && !!cfg.thresholds[question], "noul promotion requires an isolated question caller");
   invariant(cfg.thresholds[question].min_labels ?? defaults.min_labels, `noul promotion refused: ${caller}.${question}: no label floor registered`);
   const seed = JSON.parse(readFileSync(seedPath, "utf8")) as NoulSeed;
@@ -418,13 +443,186 @@ export function recommendBalanced(points: SweepPoint[]): number | null {
   return plateauMidpoint(points, balancedAccuracy);
 }
 
-export function recommendRecallFloor(points: SweepPoint[], minRecall: number = 1): number | null {
+/**
+ * The highest swept threshold that keeps recall at or above `minRecall`. With only `points`, recall is the point estimate
+ * (tp / positives), the floor `tune` has always printed. With `opts.rows`, the labeled rows behind those points, it is the
+ * clustered Wilson 95% lower bound instead (ISA ISC-406): the threshold must keep recall high with 95% confidence, and copies of
+ * one event (one `cluster` key) count as one positive, so a story fetched from five feeds cannot pass as five independent catches.
+ */
+export function recommendRecallFloor(points: SweepPoint[], minRecall: number = 1, opts: { rows?: RecallRow[]; z?: number } = {}): number | null {
   let chosen: number | null = null;
   for (const point of points) {
+    if (opts.rows) {
+      const lower = clusteredRecall(opts.rows, point.threshold, opts.z).lower;
+      if (lower !== null && lower >= minRecall && (chosen === null || point.threshold > chosen)) chosen = point.threshold;
+      continue;
+    }
     const positives = point.tp + point.fn;
     if (positives > 0 && point.tp / positives >= minRecall && (chosen === null || point.threshold > chosen)) chosen = point.threshold;
   }
   return chosen;
+}
+
+// ── Recall mode: clustered Wilson lower bounds (ISA ISC-406) ───────────────────────────────────────────────────────────
+
+/** z for a two-sided 95% interval. */
+const WILSON_Z95 = 1.959963984540054;
+
+/** The Wilson score lower bound for a proportion `p` over `n` independent units; null when there are no units. */
+function wilsonLower(p: number, n: number, z: number = WILSON_Z95): number | null {
+  if (!(n > 0)) return null;
+  if (!Number.isFinite(p) || p < 0 || p > 1) throw new RangeError(`wilsonLower: proportion ${p} is not in [0, 1]`);
+  const z2 = z * z;
+  return Math.max(0, (p + z2 / (2 * n) - z * Math.sqrt((p * (1 - p)) / n + z2 / (4 * n * n))) / (1 + z2 / n));
+}
+
+/**
+ * The fewest independent positives whose Wilson lower bound can reach `minRecall` even with every one caught: the bound at perfect
+ * recall is n / (n + z²). Infinity when `minRecall` is 1, which no finite sample proves.
+ */
+function clustersNeeded(minRecall: number, z: number = WILSON_Z95): number {
+  if (minRecall >= 1) return Infinity;
+  if (minRecall <= 0) return 1;
+  return Math.max(1, Math.ceil((z * z * minRecall) / (1 - minRecall) - 1e-9));
+}
+
+/**
+ * One labeled row for recall tuning. `score` is the product's or engine's score (a row is let through when score >= threshold);
+ * `positive` is the label (a story some consumer should show). `cluster` groups copies of one event, such as a story hash; a row
+ * without one is its own cluster. `groups` are the named slices it belongs to (a Featured collection, say); a row may be in several.
+ */
+export type RecallRow = { score: number; positive: boolean; cluster?: string | null; groups?: string[] };
+
+/**
+ * Recall at `threshold` with each positive cluster as one unit: a cluster's share is the fraction of its positive rows let through,
+ * recall is the mean share over positive clusters, and the Wilson bound uses the cluster count as n. Pure.
+ */
+function clusteredRecall(rows: RecallRow[], threshold: number, z: number = WILSON_Z95): { positives: number; clusters: number; recall: number | null; lower: number | null } {
+  const byCluster = new Map<string, { n: number; caught: number }>();
+  rows.forEach((row, i) => {
+    if (!row.positive) return;
+    const key = typeof row.cluster === "string" && row.cluster.length > 0 ? `c:${row.cluster}` : `r:${i}`;
+    const c = byCluster.get(key) ?? { n: 0, caught: 0 };
+    c.n++;
+    if (row.score >= threshold) c.caught++;
+    byCluster.set(key, c);
+  });
+  const clusters = byCluster.size;
+  const positives = [...byCluster.values()].reduce((s, c) => s + c.n, 0);
+  if (clusters === 0) return { positives, clusters, recall: null, lower: null };
+  const recall = [...byCluster.values()].reduce((s, c) => s + c.caught / c.n, 0) / clusters;
+  return { positives, clusters, recall, lower: wilsonLower(recall, clusters, z) };
+}
+
+export type RecallSlice = {
+  group: string;
+  positives: number;
+  clusters: number;
+  recall: number | null;
+  lower: number | null;
+  /** True only when the clustered lower bound is at or above the target. */
+  clears: boolean;
+  /** False when even perfect recall on these clusters could not reach the target: too few positives. */
+  reachable: boolean;
+  clusters_needed: number;
+};
+export type RecallTuneReport = {
+  min_recall: number;
+  z: number;
+  /** The highest candidate threshold whose pooled clustered lower bound is at or above min_recall; null when none is. */
+  threshold: number | null;
+  /** The threshold the slices below were measured at: `threshold`, else the lowest candidate (the best any cut could do). */
+  measured_at: number | null;
+  /** Share of all rows (both classes) let through at measured_at. */
+  pass_rate: number | null;
+  /** The cut the point-estimate floor would pick (recommendRecallFloor without rows), and its clustered lower bound: what recall mode refuses to trust. */
+  point_floor: number | null;
+  point_floor_lower: number | null;
+  rows: number;
+  candidates: number;
+  pooled: RecallSlice;
+  groups: RecallSlice[];
+  notes: string[];
+};
+
+function recallSlice(group: string, rows: RecallRow[], threshold: number | null, minRecall: number, z: number): RecallSlice {
+  // The cluster count does not depend on the cut; with no cut there is no recall to state.
+  const r = clusteredRecall(rows, threshold ?? Infinity, z);
+  const recall = threshold === null ? null : r.recall, lower = threshold === null ? null : r.lower;
+  const needed = clustersNeeded(minRecall, z);
+  return { group, positives: r.positives, clusters: r.clusters, recall, lower, clears: lower !== null && lower >= minRecall, reachable: r.clusters >= needed, clusters_needed: needed };
+}
+
+/**
+ * Recall mode for `tune` (ISA ISC-406): over labeled rows, pick the highest threshold whose clustered Wilson 95% lower bound on
+ * recall is at least `minRecall`, and report that bound pooled and for every named group, saying when a group has too few positive
+ * clusters for any threshold to reach the target. Candidate thresholds are the distinct scores seen (a cut between two scores lets
+ * through the same rows as the higher one), or `opts.thresholds` when given (a sweep grid). Read-only and pure.
+ */
+function recallTune(rows: RecallRow[], minRecall: number, opts: { thresholds?: number[]; z?: number } = {}): RecallTuneReport {
+  if (!Number.isFinite(minRecall) || minRecall <= 0 || minRecall > 1) throw new RangeError(`--min-recall must be in (0, 1], got ${minRecall}`);
+  for (const [i, row] of rows.entries()) {
+    if (!Number.isFinite(row.score) || typeof row.positive !== "boolean") throw new RangeError(`recall row ${i + 1}: needs a finite score and a boolean label`);
+  }
+  const z = opts.z ?? WILSON_Z95;
+  const candidates = [...new Set((opts.thresholds ?? rows.map((r) => r.score)).filter(Number.isFinite))].sort((a, b) => a - b);
+  const points = candidates.map((threshold) => scoreThreshold(rows.map(asComparison), threshold));
+  const threshold = recommendRecallFloor(points, minRecall, { rows, z });
+  const pointFloor = recommendRecallFloor(points, minRecall);
+  const measuredAt = threshold ?? candidates[0] ?? null;
+  const notes: string[] = [];
+  const pooled = recallSlice("pooled", rows, measuredAt, minRecall, z);
+  const names = [...new Set(rows.flatMap((r) => r.groups ?? []))].sort();
+  const groups = names.map((g) => recallSlice(g, rows.filter((r) => r.groups?.includes(g)), measuredAt, minRecall, z));
+  if (pooled.clusters === 0) notes.push("no positive rows: recall cannot be measured");
+  if (threshold === null && pooled.clusters > 0) notes.push(pooled.reachable ? `no candidate threshold keeps the pooled lower bound at ${pct(minRecall)}` : `too few positives pooled: ${pooled.clusters} clusters, and reaching ${pct(minRecall)} needs at least ${pooled.clusters_needed}`);
+  for (const g of groups) if (!g.reachable) notes.push(`group ${g.group}: too few positives: ${g.clusters} clusters, and reaching ${pct(minRecall)} needs at least ${g.clusters_needed}`);
+  const passRate = measuredAt === null || rows.length === 0 ? null : rows.filter((r) => r.score >= measuredAt).length / rows.length;
+  return { min_recall: minRecall, z, threshold, measured_at: measuredAt, pass_rate: passRate, point_floor: pointFloor, point_floor_lower: pointFloor === null ? null : clusteredRecall(rows, pointFloor, z).lower, rows: rows.length, candidates: candidates.length, pooled, groups, notes };
+}
+
+/** A labeled recall row as the two fields scoreThreshold reads. */
+function asComparison(row: RecallRow): ComparisonLine {
+  return { jev_value: row.score, keyword_verdict: row.positive } as ComparisonLine;
+}
+
+/**
+ * Read labeled rows for recall mode from a JSONL file. Each line is an object; `keys` names the fields: score (number), label
+ * (boolean, or 1/0, or "yes"/"no"), and optionally a cluster key (story_hash, say) and a group key whose value is a string or an
+ * array of strings. A line that cannot be read is an error naming its line number, never its contents.
+ */
+function readRecallRows(path: string, keys: { score?: string; label?: string; cluster?: string; group?: string } = {}): RecallRow[] {
+  const scoreKey = keys.score ?? "score", labelKey = keys.label ?? "positive";
+  const out: RecallRow[] = [];
+  readFileSync(path, "utf8").split("\n").forEach((line, i) => {
+    if (!line.trim()) return;
+    let o: Record<string, unknown>;
+    try { o = JSON.parse(line) as Record<string, unknown>; } catch { throw new RangeError(`${path}: line ${i + 1} is not JSON`); }
+    out.push(recallRowOf(o, { score: scoreKey, label: labelKey, cluster: keys.cluster, group: keys.group }, `${path}: line ${i + 1}`));
+  });
+  return out;
+}
+
+function recallRowOf(o: Record<string, unknown>, keys: { score: string; label: string; cluster?: string; group?: string }, where: string): RecallRow {
+  const score = typeof o[keys.score] === "number" ? o[keys.score] as number : NaN;
+  const raw = o[keys.label];
+  const positive = raw === true || raw === 1 || raw === "yes" ? true : raw === false || raw === 0 || raw === "no" ? false : null;
+  if (!Number.isFinite(score) || positive === null) throw new RangeError(`${where}: needs a numeric "${keys.score}" and a yes/no "${keys.label}"`);
+  const c = keys.cluster ? o[keys.cluster] : undefined;
+  const g = keys.group ? o[keys.group] : undefined;
+  const groups = typeof g === "string" && g ? [g] : Array.isArray(g) ? g.filter((x): x is string => typeof x === "string" && x.length > 0) : undefined;
+  return { score, positive, ...(typeof c === "string" && c ? { cluster: c } : {}), ...(groups?.length ? { groups } : {}) };
+}
+
+/** The text form of a recall-mode report, one line per slice. */
+function formatRecallTune(r: RecallTuneReport): string[] {
+  const lines = [`  recall mode: min recall ${pct(r.min_recall)} on the clustered Wilson 95% lower bound · ${r.rows} rows · ${r.candidates} candidate thresholds`];
+  if (r.point_floor !== null && r.point_floor !== r.threshold) lines.push(`  point-estimate floor would be ${r.point_floor}, but its lower bound is ${pct(r.point_floor_lower)}`);
+  lines.push(r.threshold === null ? `  recall-mode threshold=n/a — none clears${r.measured_at === null ? "" : `; slices below are at the lowest candidate ${r.measured_at}`}` : `  recall-mode threshold=${r.threshold} pass rate=${pct(r.pass_rate)}`);
+  const slice = (s: RecallSlice) => `  ${s.group === "pooled" ? "pooled" : `group ${s.group}`}: recall=${pct(s.recall)} lower=${pct(s.lower)} clusters=${s.clusters} positives=${s.positives} → ${s.clears ? "clears" : s.reachable ? "does not clear" : `does not clear (too few positives; needs at least ${s.clusters_needed} clusters)`}`;
+  lines.push(slice(r.pooled), ...r.groups.map(slice));
+  for (const n of r.notes) lines.push(`  note: ${n}`);
+  return lines;
 }
 
 export function tuneBlockedBy(enforceBar: number | null, recommendedBalanced: number | null, sep: Separation, rows: number, model: string, registeredModel: string | null | undefined): string[] {
@@ -486,6 +684,7 @@ export function latencyDistribution(rows: ShadowLine[]): { count: number; p50: n
 export function buildCallerReport(caller: string, shadow: ShadowLine[], cfg: CallerConfig | null, dispatches: DispatchEvent[], since: number = Date.now() - 7 * 86_400_000, comparisons: ComparisonLine[] = [], sources: ReportSources = {}): string {
   if (!cfg) return `Caller "${caller}" is not registered in assay-callers.json — no agreement, no spend, no enforce.`;
   const lines = [`Judgment layer report — caller: ${caller} (${cfg.mode})`];
+  if (isProductCaller(cfg)) lines.push(...productEnforceLines(caller, cfg, sources.labelPath, sources.now));
   for (const st of staleStamps({ [caller]: cfg }, sources.engine ?? liveEngineId())) lines.push(formatStaleStamp(st));
   const rows = shadow.filter((s) => s.caller === caller);
   const days = new Map<string, { calls: number; tokens: number }>();
@@ -596,6 +795,18 @@ export function outageAlerts(shadow: ShadowLine[], callers: CallersConfig, now: 
   return out.sort((a, b) => b.errorRate - a.errorRate);
 }
 
+/** ISC-1123: waivers about to lapse, or lapsed while some enforced question has not earned its labels. */
+export function lapsingWaivers(callers: CallersConfig, now = Date.now()): WaiverAlert[] {
+  return waiverAlerts(callers, now).filter((w) => w.state === "ending" || enforcedQuestions(callers[w.caller]).some((q) => !earnedStatus({ caller: w.caller, question: q }).earned));
+}
+export function formatWaiver(w: WaiverAlert): string {
+  if (w.state === "ending") return `waiver ${w.caller}: ends ${w.expires} (${w.days_left} days left), labels have not earned enforce`;
+  // A product decides in its own pipeline, so a lapsed waiver leaves its gate running with no basis in the registry (ISC-1123.1).
+  return w.product
+    ? `waiver ${w.caller}: ${w.state} (${w.expires ?? "no date"}); the product still enforces in its own pipeline, unearned and unwaived`
+    : `waiver ${w.caller}: ${w.state} (${w.expires ?? "no date"}); enforce no longer acts`;
+}
+
 export function formatAlert(a: AlertLine): string {
   return `ALERT: ${a.caller} error rate ${(a.errorRate * 100).toFixed(1)}% over floor ${(a.floor * 100).toFixed(0)}% (${a.errors}/${a.calls} calls, 24h)`;
 }
@@ -677,7 +888,7 @@ export function formatStatusLine(s: CallerStatusLine): string {
 
 /**
  * One line per caller naming every question's effective mode, so a caller in enforce whose questions are all shadow
- * reads as what it is (eval-judge until 2026-09-30: "enforce" on the caller row while none of its asserts resolved).
+ * reads as what it is (an eval-judge caller row reading "enforce" while none of its asserts resolve).
  */
 export function formatEffectiveModes(caller: string, cfg: CallerConfig): string {
   const ids = Object.keys(cfg.thresholds).sort();
@@ -692,9 +903,10 @@ export function formatEffectiveModes(caller: string, cfg: CallerConfig): string 
  * `blocking` findings fail `status`. A "waived" finding is a label-floor shortfall on a row the principal's waiver covers
  * right now (Registry.waiverActive, the same rule decide() acts on): it is printed with its expiry and does not fail status.
  */
-export type StatusPolicyFinding = { caller: string; question: string; kind: "proxy-truth" | "label-floor" | "waived"; blocking: boolean; message: string };
+export type StatusPolicyFinding = { caller: string; question: string; kind: "proxy-truth" | "label-floor" | "waived" | "standing"; blocking: boolean; message: string };
 
-const proxyTruth = (source: string): boolean => /\bmodel(?:[- ]judge| caller)?\b|\bjudge(?:\.ts| assertion| text| model)\b|\bdeterministic\b|\bkeyword tables?\b|\bguard(?:'s)? own check\b/i.test(source);
+// The proxy-truth rule lives in Registry.ts so the product-caller validator in Assay.ts applies the same one.
+const proxyTruth = isProxyTruthSource;
 
 /**
  * Enforce rows must be backed by principal labels, not another model/code verdict, and must meet their registered label floor.
@@ -717,8 +929,10 @@ export function statusPolicyFindings(callers: CallersConfig, defaults: RegistryD
         continue;
       }
       const waiver = cfg.waiver;
-      if (threshold.samples < floor && waiver && waiverActive(waiver, now)) {
-        out.push({ caller, question, kind: "waived", blocking: false, message: `${caller}.${question}: enforce under the principal's waiver until ${waiver.expires} · label-floor samples=${threshold.samples} min_labels=${floor} · its labels must earn it by then, or decide() stops acting on it` });
+      if (isProductCaller(cfg) && cfg.enforce_evidence?.basis === "principal-standing" && standingValid(cfg.standing, now)) {
+        out.push({ caller, question, kind: "standing", blocking: false, message: `${caller}.${question}: enforce on the principal's standing decision of ${cfg.standing!.date} (${cfg.standing!.source}) · label-floor samples=${threshold.samples} min_labels=${floor} · not earned; his labels and the product's own audit measure it` });
+      } else if (threshold.samples < floor && waiver && waiverActive(waiver, now)) {
+        out.push({ caller, question, kind: "waived", blocking: false, message: `${caller}.${question}: enforce under the principal's waiver until ${waiver.expires} · label-floor samples=${threshold.samples} min_labels=${floor} · its labels must earn it by then, or ${isProductCaller(cfg) ? "the product goes back to shadow" : "decide() stops acting on it"}` });
       } else if (threshold.samples < floor) {
         out.push({ caller, question, kind: "label-floor", blocking: true, message: `${caller}.${question}: label-floor samples=${threshold.samples} min_labels=${floor} · registry edit: set thresholds.${question}.mode to "shadow" until at least ${floor} labels are recorded` });
       }
@@ -737,12 +951,14 @@ function arg(flag: string, argv: string[]): string | undefined {
 export async function main(argv: string[]): Promise<number> {
   const cmd = argv[0];
   if (!cmd || cmd === "-h" || cmd === "--help") {
-    console.log("Usage: bun LIFEOS/ASSAY/Assay.ts status | ask --state <text> --questions <json> [--caller name] | ask-many --states <jsonl> --questions <json> [--caller name] [--concurrency N] | report [--days N] [--caller name] | tune --caller <name> [--days N] [--step S] [--json] | promote-noul --caller <name> --question <id> --seed <json> | alerts | drift | callers [--check-docs] | replay --review <case id> [--k N] [--max-calls N] [--json] | suite --review [--k N] [--max-calls N] [--dry-run] [--vigil] [--json]\nSecret values are refused before any call — see LIFEOS/ASSAY/Engine.ts header.");
+    console.log("Usage: bun LIFEOS/ASSAY/Assay.ts status | ask (--state <text> | --state-json <file>) --questions <json> [--caller name] | ask-many --states <jsonl> --questions <json> [--caller name] [--concurrency N] | report [--days N] [--caller name] | tune --caller <name> [--days N] [--step S] [--min-recall r [--labels <jsonl>] [--score-key k] [--label-key k] [--cluster-key k] [--group-key k]] [--json] | promote-noul --caller <name> --question <id> --seed <json> | alerts | waivers [--json] [--vigil] | drift | callers [--check-docs] | replay --review <case id> [--k N] [--max-calls N] [--json] | suite --review [--k N] [--max-calls N] [--dry-run] [--vigil] [--json] | overview [--json] [--flags N] [--no-misses]\nSecret values are refused before any call — see LIFEOS/ASSAY/Engine.ts header.");
     return 0;
   }
   if (cmd === "replay" && argv.includes("--review")) return (await import("./ReviewEntry.ts")).replayMain(argv.slice(1));
-  if (cmd === "replay") { console.error("Assay: `replay <rewind fixture>` replayed recorded calls through the PreToolUse guard dispatcher, which was retired 2026-10-24 (ISA 20261024-native-security). `replay --review <case id>` still runs."); return 2; }
+  if (cmd === "replay" && argv.includes("--turn")) return (await import("./TurnReplay.ts")).turnReplayMain(argv.slice(1));
+  if (cmd === "replay") { console.error("Assay: `replay <rewind fixture>` replayed recorded calls through the PreToolUse guard dispatcher, which was retired 2026-10-24 (ISA 20261024-native-security). `replay --turn <fixture> --fix <file> --expect|--refute <regex>` replays a turn in two arms; `replay --review <case id>` still runs."); return 2; }
   if (cmd === "suite") return (await import("./ReviewEntry.ts")).suiteMain(argv.slice(1));
+  if (cmd === "overview") return (await import("./Overview.ts")).overviewMain(argv.slice(1));
   if (cmd === "status") {
     const { callers, defaults } = loadRegistry();
     const shadow = readShadowHistory();
@@ -761,7 +977,7 @@ export async function main(argv: string[]): Promise<number> {
     const rows = Object.values(callers).reduce((n, c) => n + Object.keys(c.thresholds ?? {}).length, 0);
     console.log(`engine ${engine}: ${stale.length}/${rows} threshold rows carry another engine's stamp or none (${stale.filter((s) => s.model === null).length} never cut)${stale.length ? "; re-cut them on the live engine before promoting" : ""}`);
     const fp = readFingerprintState();
-    console.log(fp && fp.engine === engine ? `engine fingerprint: ${fp.fingerprint} (canary ${fp.at}, ${fp.cases} questions${fp.previous ? `, was ${fp.previous.fingerprint}` : ""})` : `engine fingerprint: none for ${engine} (the assay-engine-fingerprint canary has not run on it)`);
+    console.log(fp && fp.engine === engine ? `engine fingerprint: ${fp.fingerprint} (canary ${fp.at}, ${fp.cases} questions${fp.previous ? `, was ${fp.previous.fingerprint}` : ""})` : `engine fingerprint: none for ${engine} (run \`bun LIFEOS/ASSAY/Fingerprint.ts run\` to fingerprint it)`);
     const findings = statusPolicyFindings(callers, defaults, argv.includes("--allow-proxy"));
     for (const finding of findings) (finding.blocking ? console.error : console.log)(finding.message);
     return findings.some((f) => f.blocking) ? 1 : 0;
@@ -774,9 +990,18 @@ export async function main(argv: string[]): Promise<number> {
     return 0;
   }
   if (cmd === "ask") {
-    const state = arg("--state", argv);
+    // --state-json <file> sends a named-field object state, which ask() already takes; --state stays plain text, so a
+    // text state that starts with "{" is never reinterpreted (public issue #2765, @drpaulobernardy).
+    const text = arg("--state", argv), jsonFile = arg("--state-json", argv);
     const q = arg("--questions", argv);
-    if (!state || !q) { console.error("ask needs --state and --questions"); return 1; }
+    if ((!text && !jsonFile) || !q) { console.error("ask needs --state <text> or --state-json <file>, and --questions"); return 1; }
+    if (text && jsonFile) { console.error("ask takes --state or --state-json, not both"); return 1; }
+    let state: string | object = text ?? "";
+    if (jsonFile) {
+      const parsed: unknown = JSON.parse(readFileSync(jsonFile, "utf8"));
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) { console.error(`--state-json ${jsonFile} must hold one JSON object of named fields`); return 1; }
+      state = parsed;
+    }
     const r = await ask(state, JSON.parse(q) as Questions, { caller: arg("--caller", argv) ?? "cli" });
     console.log(JSON.stringify(r, null, 1));
     return 0;
@@ -818,6 +1043,20 @@ export async function main(argv: string[]): Promise<number> {
     const days = Number(arg("--days", argv) ?? 7);
     const step = Number(arg("--step", argv) ?? 0.01);
     const json = argv.includes("--json");
+    // Recall mode (ISA ISC-406): --min-recall picks the highest cut whose clustered Wilson 95% lower bound clears r.
+    const minRecallArg = arg("--min-recall", argv);
+    const minRecall = minRecallArg === undefined ? null : Number(minRecallArg);
+    if (minRecall !== null && (!Number.isFinite(minRecall) || minRecall <= 0 || minRecall > 1)) { console.error("--min-recall needs a number in (0, 1]"); return 1; }
+    const recallKeys = { score: arg("--score-key", argv), label: arg("--label-key", argv), cluster: arg("--cluster-key", argv), group: arg("--group-key", argv) };
+    const labelsFile = arg("--labels", argv);
+    if (labelsFile) {
+      // A labeled file (a product's audit sample, a replay) needs no ledger join and no engine rows: it is scored as given.
+      if (minRecall === null) { console.error("tune --labels needs --min-recall <r>"); return 1; }
+      const report = recallTune(readRecallRows(labelsFile, recallKeys), minRecall);
+      if (json) console.log(JSON.stringify({ caller, labels: labelsFile, recall_mode: report }));
+      else { console.log(`caller=${caller} labels=${labelsFile}`); for (const line of formatRecallTune(report)) console.log(line); }
+      return 0;
+    }
     const cfg = safeCallerConfig(caller);
     if (!cfg) {
       const output = { caller, days, questions: [] as unknown[] };
@@ -830,9 +1069,14 @@ export async function main(argv: string[]): Promise<number> {
     const window = shadow.filter((row) => row.caller === caller && Date.parse(row.ts) >= since);
     const comparisons = [...new Set(Object.values(cfg.ground_truth).flatMap((truth) => truth?.ledger ? [truth.ledger] : []))]
       .flatMap((file) => readJsonl<ComparisonLine>(lifeosPath("MEMORY", "OBSERVABILITY", file)));
-    const questions: Array<{ question: string; model: string; rows: number; unmatched: number; separation: Separation; registered: number | null; registered_rate: number | null; registered_balanced: number | null; registered_recall: number | null; registered_fn: number | null; registered_fp: number | null; recommended: number | null; recommended_rate: number | null; recommended_balanced: number | null; recommended_recall: number | null; recommended_fn: number | null; recommended_fp: number | null; recall: number | null; fn: number | null; fp: number | null; recall_floor: number | null; recall_floor_recall: number | null; recall_floor_fn: number | null; recall_floor_fp: number | null; enforce_bar: number | null; clears: boolean; blocked_by: string[]; points: SweepPoint[] }> = [];
+    const questions: Array<{ question: string; model: string; rows: number; unmatched: number; separation: Separation; registered: number | null; registered_rate: number | null; registered_balanced: number | null; registered_recall: number | null; registered_fn: number | null; registered_fp: number | null; recommended: number | null; recommended_rate: number | null; recommended_balanced: number | null; recommended_recall: number | null; recommended_fn: number | null; recommended_fp: number | null; recall: number | null; fn: number | null; fp: number | null; recall_floor: number | null; recall_floor_recall: number | null; recall_floor_fn: number | null; recall_floor_fp: number | null; enforce_bar: number | null; clears: boolean; blocked_by: string[]; points: SweepPoint[]; recall_mode?: RecallTuneReport }> = [];
+    // A question tune cannot sweep is recorded with its reason, never passed over in silence: an empty result for a
+    // caller whose labels live in the LabelStore read like an empty window (public issue #2869, @drpaulobernardy).
+    const skipped: Array<{ question: string; skipped: string }> = [];
     for (const [question, truth] of Object.entries(cfg.ground_truth)) {
-      if (cfg.corrective[question] || !truth?.ledger) continue;
+      if (cfg.corrective[question]) { skipped.push({ question, skipped: "corrective" }); continue; }
+      if (!truth) { skipped.push({ question, skipped: "no ground truth" }); continue; }
+      if (!truth.ledger) { skipped.push({ question, skipped: "no comparison ledger (labels live in the LabelStore; tune does not read it yet)" }); continue; }
       const matched = joinGroundTruth(caller, question, window, comparisons, since);
       const comparisonRows = comparisonRowsInWindow(caller, question, comparisons, since);
       const unmatched = comparisonRows.filter((row) => !hasMatchingShadow(row, question, window)).length;
@@ -866,13 +1110,16 @@ export async function main(argv: string[]): Promise<number> {
           clears: blockedBy.length === 0,
           blocked_by: blockedBy,
           points,
+          // Ledger rows carry any cluster or group field the comparison writer added; absent, each row is its own cluster.
+          ...(minRecall === null ? {} : { recall_mode: recallTune(modelRows.map((row) => recallRowOf({ ...(row as unknown as Record<string, unknown>), score: row.jev_value, positive: row.keyword_verdict }, { score: "score", label: "positive", cluster: recallKeys.cluster, group: recallKeys.group }, `${caller}.${question}`)), minRecall, { thresholds: points.map((point) => point.threshold) }) }),
         });
       }
     }
     if (json) {
-      console.log(JSON.stringify({ caller, days, questions }));
+      console.log(JSON.stringify({ caller, days, questions, skipped }));
       return 0;
     }
+    for (const skip of skipped) console.log(`caller=${caller} question=${skip.question} skipped: ${skip.skipped}`);
     for (const result of questions) {
       const sep = result.separation;
       console.log(`caller=${caller} question=${result.question} model=${result.model} matched rows=${result.rows}`);
@@ -892,6 +1139,7 @@ export async function main(argv: string[]): Promise<number> {
       console.log(`  recommended threshold=${result.recommended === null ? "n/a" : result.recommended.toFixed(2)} agreement=${pct(result.recommended_rate)} balanced=${pct(result.recommended_balanced)} recall=${pct(result.recommended_recall)} fn=${result.recommended_fn ?? "n/a"} fp=${result.recommended_fp ?? "n/a"}`);
       if (result.recall_floor === null) console.log("  recall-floor threshold=n/a — no sampled threshold catches every positive");
       else console.log(`  recall-floor threshold=${result.recall_floor.toFixed(2)} recall=${pct(result.recall_floor_recall)} fp=${result.recall_floor_fp} (${sep.negatives ? ((result.recall_floor_fp! / sep.negatives) * 100).toFixed(1) : "n/a"}% of negatives)`);
+      if (result.recall_mode) for (const line of formatRecallTune(result.recall_mode)) console.log(line);
       if (result.enforce_bar !== null) console.log(`  enforce bar ${(result.enforce_bar * 100).toFixed(1)}% on balanced accuracy: ${result.clears ? "clears" : "does not clear"}; blocked_by=${result.blocked_by.length ? result.blocked_by.join("; ") : "none"}`);
     }
     return 0;
@@ -904,7 +1152,26 @@ export async function main(argv: string[]): Promise<number> {
     } catch (e) { console.error(`[Assay] caller registry invalid; alerts use default floors: ${(e as Error)?.message ?? e}`); }
     const alerts = outageAlerts(readShadowHistory(), callers);
     for (const alert of alerts) console.log(formatAlert(alert));
-    return alerts.length > 0 ? 1 : 0;
+    const lapsing = lapsingWaivers(callers);
+    for (const w of lapsing) console.log(formatWaiver(w));
+    return alerts.length + lapsing.length > 0 ? 1 : 0;
+  }
+  if (cmd === "waivers") {
+    // ISC-1123: daily, from the engine canary workflow; one event per lapsing waiver, deduped by its expiry.
+    const lapsing = lapsingWaivers(loadCallers());
+    if (argv.includes("--json")) console.log(JSON.stringify({ lapsing }));
+    else for (const w of lapsing) console.log(formatWaiver(w));
+    if (argv.includes("--vigil")) {
+      const { writeEventOnce } = await import("../REPLAY/lib/event.ts");
+      for (const w of lapsing) {
+        const sent = writeEventOnce({ id: crypto.randomUUID(), source: "assay", ts: new Date().toISOString(), kind: "ai", severity: "medium",
+          title: w.state === "ending" ? `Assay waiver ends in ${w.days_left} days: ${w.caller}` : `Assay waiver lapsed: ${w.caller} no longer acts`,
+          summary: `${formatWaiver(w)}. Renew it with your yes, or let it lapse; labels on /assay are what earn it for good.`,
+          ref: "LIFEOS/USER/CONFIG/assay-callers.json", url: null, privacy_class: "public", dedup_key: `assay:waiver:${w.caller}:${w.state}:${w.expires}` } as never) as { ok?: boolean; refused?: string };
+        if (sent && sent.ok === false && sent.refused) console.error(`waivers: Replay refused the event for ${w.caller}: ${sent.refused}`);
+      }
+    }
+    return 0;
   }
   if (cmd === "drift") {
     const callersPath = defaultCallersPath();

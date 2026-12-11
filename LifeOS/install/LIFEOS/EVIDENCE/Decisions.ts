@@ -1,9 +1,9 @@
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Decisions.ts — pairs each main-session turn with the router's pick and with what actually happened.
  *
  * Join, in order:
- *   turn_id     router row `turn` equals the harness promptId (true from commit df403d197 on)
+ *   turn_id     the router row's turn ID equals the harness prompt ID
  *   session_ts  older rows carry random turn UUIDs: the latest router row in the same session whose ts
  *               is at or before the prompt (plus JOIN_SLACK_MS for clock skew between the hook and the
  *               transcript writer) and after the previous turn's prompt, never a row already used
@@ -15,10 +15,9 @@
  */
 import type { Database } from "bun:sqlite";
 import { invariant } from "../TOOLS/Invariant";
-import { THINKING_SKILLS } from "../ROUTER/Depth";
+import { THINKING_SKILLS } from "../../hooks/lib/depth";
 
-/** Allowance for the router row landing just after the transcript's prompt timestamp. Measured on the
- *  exact (turn_id) joins of 2026-10-09: router ts minus prompt ts was p50 +0.6 s, max +2.2 s. */
+/** Allow for a router row recorded slightly after the prompt timestamp. */
 export const JOIN_SLACK_MS = 5_000;
 
 /** Bump when the join or match rules change, so the next build recomputes every decision row. */

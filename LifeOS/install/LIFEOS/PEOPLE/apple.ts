@@ -1,5 +1,5 @@
 /**
- * @version 0.1.0
+ * @version 0.0.1.0
  *
  * People — the Apple Contacts READ adapter (ISC-10, ISC-12, ISC-14).
  *

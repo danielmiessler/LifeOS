@@ -43,6 +43,18 @@ export const PROVENANCE_NAME = "provenance.json";
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const FS_SPECIFIER = /^(?:node:)?fs(?:\/promises)?$/;
 const DENY_NAMESPACE = "embedded-no-fs";
+/** ISC-342: ModelSlots is a machine-wide limiter for local model children (a lock directory and an AsyncLocalStorage);
+ *  a Worker has no machine to share, so the embedded runner gets a pass-through with the same exports. */
+const SLOTS_NAMESPACE = "embedded-no-slots";
+const MODEL_SLOTS = /(?:^|\/)ModelSlots(?:\.ts)?$/;
+const SLOTS_STUB = [
+  "export const BATCH_RESERVE = 2;",
+  "export const slotCeiling = () => 1;",
+  "export const slotDir = () => \"\";",
+  "export const batchCeiling = ceiling => Math.max(1, ceiling - BATCH_RESERVE);",
+  "export async function withModelSlot(_label, fn) { return fn(); }",
+  "export function slotStatus() { return { ceiling: 1, held: 0, slots: [] }; }",
+].join("\n");
 /** Bare builtin names some LifeOS tools import; workerd resolves the `node:` form, so the bundle carries that. */
 const BARE_BUILTIN = /^(?:assert|buffer|child_process|crypto|events|os|path|process|stream|string_decoder|url|util|zlib)$/;
 
@@ -137,6 +149,8 @@ function embeddedPlugin(read: (path: string) => Promise<Uint8Array>, compiled: M
     name: "workflows-embedded",
     setup(build) {
       build.onResolve({ filter: FS_SPECIFIER }, args => ({ path: args.path.replace(/^node:/, ""), namespace: DENY_NAMESPACE }));
+      build.onResolve({ filter: MODEL_SLOTS }, args => ({ path: args.path, namespace: SLOTS_NAMESPACE }));
+      build.onLoad({ filter: /.*/, namespace: SLOTS_NAMESPACE }, () => ({ contents: SLOTS_STUB, loader: "js" }));
       build.onLoad({ filter: /.*/, namespace: DENY_NAMESPACE }, async args => ({ contents: await deniedModule(args.path, baked), loader: "js" }));
       build.onLoad({ filter: /\.(?:ts|json)$/ }, async args => {
         const bytes = await read(args.path);
@@ -197,7 +211,7 @@ export async function buildEmbedded(outDir: string = EMBEDDED_OUT_DIR, opts: Emb
 
   const inputs = Object.keys((built as unknown as { metafile?: { inputs: Record<string, unknown> } }).metafile?.inputs ?? {});
   const lifeosInputs = inputs
-    .filter(p => !p.startsWith(`${DENY_NAMESPACE}:`))
+    .filter(p => !p.startsWith(`${DENY_NAMESPACE}:`) && !p.startsWith(`${SLOTS_NAMESPACE}:`))
     .map(p => resolve(p))
     .filter(p => !p.includes("/node_modules/") && p.startsWith(LIFEOS_DIR + "/"));
   const sourceHashes: Record<string, string> = {};
@@ -211,7 +225,7 @@ export async function buildEmbedded(outDir: string = EMBEDDED_OUT_DIR, opts: Emb
   const engineFiles = Object.keys(engineHashes).sort();
   if (!engineFiles.some(f => f.startsWith("WORKFLOWS/engine/"))) throw new Error("The bundle compiled no engine source; the embedded runner must be built from the current engine");
 
-  rmSync(outDir, { recursive: true, force: true });
+  // The output directory may be a host application's own; only the two artifacts below are written, nothing is removed.
   mkdirSync(outDir, { recursive: true });
   const bundle = join(outDir, BUNDLE_NAME);
   writeFileSync(bundle, code);

@@ -6,8 +6,7 @@
  * expires DEFAULT_SHADOW_DAYS after it started (the mode file's `set`, or the caller's first Glance row),
  * unless the caller's registry entry carries `shadow_until: "YYYY-MM-DD"`. One run emits at most one
  * Vigil digest event listing all expired switches, deduped per ISO week. It recommends promote or kill;
- * it never changes a mode (ISA 20261009-execution-evidence-loop ISC-13). Origin: effort routing sat in
- * shadow nine days after one sample tripped it, and all 25 Glance callers were in shadow with no date.
+ * it never changes a mode (ISC-13). An expiry gives each shadow switch a review point.
  *
  *   bun LIFEOS/TOOLS/ShadowExpiry.ts check [--json] [--emit]
  *
@@ -68,8 +67,8 @@ export function expiredEvent(switches: Switch[], now: number): Record<string, un
   };
 }
 
-/** assay.jsonl began 2026-09-20; earlier caller rows live in jev-decisions.jsonl (named for Jev, retired 2026-10-10), so both count. */
-const DEFAULT_GLANCE_LOGS = () => [lifeosPath("MEMORY", "OBSERVABILITY", "assay.jsonl"), lifeosPath("MEMORY", "OBSERVABILITY", "jev-decisions.jsonl")]; // stored ledger name, Jev retired 2026-10-10
+/** Read the current ledger and its legacy filename so old caller rows still count. */
+const DEFAULT_GLANCE_LOGS = () => [lifeosPath("MEMORY", "OBSERVABILITY", "assay.jsonl"), lifeosPath("MEMORY", "OBSERVABILITY", "jev-decisions.jsonl")];
 
 export async function check(opts: { registryPath?: string; glanceLogs?: string[]; now?: number; emit?: (e: Record<string, unknown>) => unknown } = {}) {
   const now = opts.now ?? Date.now();

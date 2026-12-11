@@ -1,0 +1,26 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "LifeOS",
+  "version": "0.3.43",
+  "description": "LifeOS in-process function hooks: pins the ascent strip, guards subagent briefs, can wrap subagent Bash in the git sandbox (opt-in)",
+  "author": {
+    "name": "LifeOS"
+  },
+  "skills": [
+    "./"
+  ],
+  "userConfig": {
+    "forceBackground": {
+      "type": "boolean",
+      "title": "Force background agents",
+      "description": "Rewrite every non-fast Agent dispatch to run in the background (the old Pulse agent-guard only warned). Off until the principal ratifies the change in how foreground results return.",
+      "default": false
+    },
+    "sounds": {
+      "type": "boolean",
+      "title": "Sounds",
+      "description": "A soft chime when an ISA completes, a deploy verifies, a pane needs you, or a long turn ends. Off unless turned on.",
+      "default": false
+    }
+  }
+}

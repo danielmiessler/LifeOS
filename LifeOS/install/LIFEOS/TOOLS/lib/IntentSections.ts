@@ -1,13 +1,13 @@
 /**
  * IntentSections — the one parser for skill intent files (SkillSystem.md § Intent anatomy).
  *
- * IntentLint, IntentPreserve, Proof (`--intent`), the intent voice hook and
+ * IntentLint, IntentPreserve, Proof (`--intent`) and
  * Assay rubric builders all read intents through this module, so "what an
  * intent says done is" has one definition.
  *
  * Read-only: parses text, writes nothing.
  *
- * @version 1.2.0
+ * @version 1.0.2.0
  */
 
 /** The H2 sections allowed after `## Ideal State` and `## Anti-criteria`. */
@@ -82,7 +82,12 @@ export function compilableBullet(bullet: string): boolean {
   return (text.match(/[A-Za-z][A-Za-z'-]*/g) ?? []).length >= 3;
 }
 
-const FENCE = /^\s*(```|~~~)/;
+const FENCE = /^\s*(`{3,}|~{3,})(.*)$/;
+
+function closesFence(open: string, fence: RegExpMatchArray): boolean {
+  const marker = fence[1]!;
+  return marker[0] === open[0] && marker.length >= open.length && !fence[2]!.trim();
+}
 
 /** Splits markdown into lines, marking which lines sit inside a fenced block. */
 export function fencedLines(text: string): { text: string; fenced: boolean }[] {
@@ -93,7 +98,7 @@ export function fencedLines(text: string): { text: string; fenced: boolean }[] {
     const m = raw.match(FENCE);
     if (m) {
       if (!inFence) { inFence = true; marker = m[1]; out.push({ text: raw, fenced: true }); continue; }
-      if (m[1] === marker) { out.push({ text: raw, fenced: true }); inFence = false; continue; }
+      if (closesFence(marker, m)) { out.push({ text: raw, fenced: true }); inFence = false; continue; }
     }
     out.push({ text: raw, fenced: inFence });
   }
@@ -121,7 +126,7 @@ export function fencedBlocks(text: string): FencedBlock[] {
       return;
     }
     open.block.end = line;
-    if (m && m[1] === open.marker) { blocks.push(open.block); open = null; return; }
+    if (m && closesFence(open.marker, m)) { blocks.push(open.block); open = null; return; }
     open.block.body.push({ text: raw, line });
   });
   if (open) blocks.push((open as { block: FencedBlock }).block);
@@ -196,7 +201,7 @@ export const VOICE_CURL = /localhost:31337\/notify/;
  * Matches the legacy text-notification line that sat beside the voice curl:
  * `Running the **X** intent in the **Y** skill` (also the older `workflow` / `from`
  * wording), or the plain-text form when it opens a line. Plain mentions mid-sentence
- * (docs describing the IntentVoice hook) do not match.
+ * (docs describing the retired intent voice) do not match.
  */
 export const RUNNING_LINE =
   /Running (?:the )?\*\*[^*\n]+\*\* (?:intent|workflow) (?:in|from) (?:the )?\*\*[^*\n]+\*\* skill|^\s*(?:>\s*)?Running the [\w-]+ (?:intent|workflow) in the [\w-]+ skill/;

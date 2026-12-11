@@ -1,5 +1,5 @@
 /**
- * @version 1.1.0
+ * @version 1.0.1.1
  * handoff-state.ts — what the hand-off gate (ProofGate, PreToolUse) tells the output recorder (OutputRecord, PostToolUse), (maintainer-side; not in the public release)
  * and the loud half of "fail open, loudly" (assay-everywhere ISC-13, ISC-32).
  *
@@ -14,7 +14,7 @@
  * Scan state (the OutputRecord backstop): one small 0600 file per session in the same directory, holding the time of the (maintainer-side; not in the public release)
  * last delivery-root scan and path -> mtime for files already accounted for. First scan only establishes the stamp.
  *
- * Events: `writeStatvsEvent` is the hooks' one door to STATVS `writeEvent` (ISAGate and VigilTaskSummary use it too).
+ * Events: `writeReplayEvent` is the hooks' one door to Replay `writeEvent` (ISAGate and VigilTaskSummary use it too).
  * `emitLoud` turns a gate error, a post-state mismatch or an unproofed landing into one event through it. Event text is
  * built from kind, extension, sha256 prefix (12 hex) and counts only (`describeFile`), never a basename, a path fragment
  * or a raw error string; `scrub` is the backstop that removes path-shaped, address-shaped and filename-shaped words,
@@ -101,38 +101,38 @@ export function takePending(key: string, dir = pendingDir()): Pending | null {
   finally { try { rmSync(p, { force: true }); } catch { /* already gone */ } }
 }
 
-// ── Events (STATVS) ──────────────────────────────────────────────────────────
+// ── Events (Replay) ──────────────────────────────────────────────────────────
 
-/** An emitter. It may return a write result: `{ ok: false }` (STATVS writeEvent's refusal) counts as not written. */
+/** An emitter. It may return a write result: `{ ok: false }` (Replay writeEvent's refusal) counts as not written. */
 export type VigilEmit = (event: Record<string, unknown>) => unknown | Promise<unknown>;
 
 /** What the hooks' event writer did with one event: written (or spooled), or the reason it was not. */
 export type HookEventWrite = { ok: true; event_id: string } | { ok: false; reason: string };
 
-/** STATVS's public API, by a computed path, so a payload without LIFEOS/STATVS still loads every hook that imports this file. */
-export const statvsIndexPath = (): string => join(import.meta.dir, "../../LIFEOS/STATVS/index.ts");
+/** Replay's public API, by a computed path, so a payload without LIFEOS/REPLAY still loads every hook that imports this file. */
+export const replayIndexPath = (): string => join(import.meta.dir, "../../LIFEOS/REPLAY/index.ts");
 
 type WriteEvent = (input: Record<string, unknown>) => { ok: boolean; event_id: string; refused?: string };
 
 /**
- * Write one event through STATVS `writeEvent` (STATVS migration design §2.1, §3 Lane E2): in p1 that is Vigil's legacy
+ * Write one event through Replay `writeEvent` (Replay migration design §2.1, §3 Lane E2): in p1 that is Vigil's legacy
  * outbox, plus the record while USER/STATVS/cutover.json has dual_write true. Synchronous, and it reports instead of
- * throwing: `{ ok: false, reason }` for a refusal or for an install without STATVS. Only a load failure of an installed
- * STATVS or an InvariantViolation from the writer escapes, and every caller already swallows those. Callers write after
- * their gate has decided, so the record never changes an allow or a deny (STATVS ISC-58).
+ * throwing: `{ ok: false, reason }` for a refusal or for an install without Replay. Only a load failure of an installed
+ * Replay or an InvariantViolation from the writer escapes, and every caller already swallows those. Callers write after
+ * their gate has decided, so the record never changes an allow or a deny (Replay ISC-58).
  */
-export function writeStatvsEvent(event: Record<string, unknown>, indexPath = statvsIndexPath()): HookEventWrite {
-  if (!existsSync(indexPath)) return { ok: false, reason: "STATVS is not installed" };
+export function writeReplayEvent(event: Record<string, unknown>, indexPath = replayIndexPath()): HookEventWrite {
+  if (!existsSync(indexPath)) return { ok: false, reason: "Replay is not installed" };
   const { writeEvent } = require(indexPath) as { writeEvent: WriteEvent };
   const r = writeEvent(event);
   return r.ok ? { ok: true, event_id: r.event_id } : { ok: false, reason: r.refused || "refused" };
 }
 
 /**
- * The real emitter: STATVS writeEvent. A refusal or a missing STATVS returns `{ ok: false }`, so emitLoud writes the local
+ * The real emitter: Replay writeEvent. A refusal or a missing Replay returns `{ ok: false }`, so emitLoud writes the local
  * fallback line and reports false: a monitoring gap is never a quiet no-op.
  */
-export const defaultEmit: VigilEmit = (event) => writeStatvsEvent(event);
+export const defaultEmit: VigilEmit = (event) => writeReplayEvent(event);
 
 /** The reason an emitter's result says the event was not written, or null when it was (any result but `{ ok: false }`). */
 function notWritten(result: unknown): string | null {
@@ -153,7 +153,9 @@ export function scrub(message: string, max = 300): string {
   const out: string[] = [];
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!;
-    if (/[\/\\]/.test(w) || w.startsWith("~")) {
+    // A "~" word is a path only when a user name follows it (~alice); every other home path has a slash. An approximate
+    // figure (~10 KB, ~3 min) is prose and stays (public issue #2566, @drpaulobernardy).
+    if (/[\/\\]/.test(w) || /^~[A-Za-z_]/.test(w)) {
       let j = i;
       let budget = 8;
       while (j < words.length - 1 && budget-- > 0 && !EXT_END.test(words[j]!) && !/['"`)\]][.,;:]?$/.test(words[j]!)) j++;
@@ -259,7 +261,7 @@ function bumpCount(dedup: string, nowMs: number): number {
 /**
  * Emit one Vigil event. Never throws; returns whether the emit completed. The dedup key carries the hour and a power-of-two
  * count bucket (1, 2, 4, 8...) and the summary carries the exact count, so a burst of failures in one hour surfaces as a few
- * events with rising counts. When STATVS is missing, the emitter returns `{ ok: false }` (a refusal) or emit rejects, the
+ * events with rising counts. When Replay is missing, the emitter returns `{ ok: false }` (a refusal) or emit rejects, the
  * event is appended to a local JSONL fallback and the result is false.
  */
 export async function emitLoud(e: LoudEvent, emit: VigilEmit = defaultEmit): Promise<boolean> {

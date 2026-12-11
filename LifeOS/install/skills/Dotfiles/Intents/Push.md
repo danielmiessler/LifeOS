@@ -53,8 +53,16 @@ wc -l ~/.zshrc .zshrc
 The repo decides what is a dotfile. Copy only the files git already tracks:
 
 ```bash
-git ls-files .config | sed 's|^\.config/||' > "$TMPDIR/dotfiles-tracked.txt"
-rsync -a --ignore-missing-args --files-from="$TMPDIR/dotfiles-tracked.txt" ~/.config/ .config/
+(
+  set -o pipefail
+  git ls-files -z -- .config/ |
+    while IFS= read -r -d '' tracked; do
+      if [[ -f "$HOME/$tracked" || -L "$HOME/$tracked" ]]; then
+        printf '%s\0' "${tracked#.config/}"
+      fi
+    done |
+    rsync -a --from0 --files-from=- "$HOME/.config/" .config/
+)
 ```
 
 Never sync the whole config directory. It also holds application data, credentials, OAuth files and session state, and a whole-directory copy lands all of it in the clone one staging command away from the remote (see SKILL.md § Gotchas).

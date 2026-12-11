@@ -3,16 +3,19 @@
 // invocation, traces on at a 10% sample. Applied through the script-settings endpoint, which
 // changes settings without uploading code or creating a version.
 //
-// Run it through CfEnv so the master token reaches this process and nothing else:
-//   bun ~/.claude/LIFEOS/TOOLS/CfEnv.ts observability-default audit [--json]
-//   bun ~/.claude/LIFEOS/TOOLS/CfEnv.ts observability-default apply [--dry-run] [--worker <name>]
+// Run it through Airlock so the master token reaches this process and nothing else:
+//   bun ~/.claude/LIFEOS/TOOLS/Airlock.ts observability-default audit [--json]
+//   bun ~/.claude/LIFEOS/TOOLS/Airlock.ts observability-default apply [--dry-run] [--worker <name>]
 //
 // `audit` is read-only: it lists every Worker whose live observability differs from the default
 // and exits 1 when any does. `apply` patches only the observability object; other settings
 // (logpush, tags, tail consumers, log destinations, persistence) are carried over untouched.
-// CfEnv also imports this module after every real deploy, because cf deploy uploads whatever
+// Airlock also imports this module after every real deploy, because cf deploy uploads whatever
 // cloudflare.config.ts says, and a config without traces would otherwise switch them off.
 
+import "./LoadSecrets.ts"; // keys from .env, not the shell (injection-defense ISC-7)
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { InvariantViolation, invariant } from "./Invariant";
 
 /** The default, in the API's snake_case shape. */
@@ -22,6 +25,36 @@ export const DEFAULT_OBSERVABILITY = {
   logs: { enabled: true, head_sampling_rate: 1, invocation_logs: true },
   traces: { enabled: true, head_sampling_rate: 0.1 },
 } as const;
+
+/**
+ * The target for a Worker that promises its users it keeps no request data. Workers Logs record
+ * request headers, `cf-connecting-ip` among them (verified 2026-10-29), so such a Worker runs with
+ * logs and traces off, and audit and apply hold it there exactly as they hold every other Worker
+ * at the default.
+ */
+export const PRIVATE_OBSERVABILITY = {
+  enabled: false,
+  logs: { enabled: false, invocation_logs: false },
+  traces: { enabled: false },
+} as const;
+
+export type ObservabilityTarget = { enabled: boolean; head_sampling_rate?: number; logs: Record<string, unknown>; traces: Record<string, unknown> };
+
+/**
+ * Workers held at PRIVATE_OBSERVABILITY, each with the reason, from
+ * USER/CONFIG/observability-private.json: `{ "workers": { "<name>": "<reason>" } }`. A missing file
+ * means none. A malformed file throws, so a typo can never quietly put a private Worker's logs back on.
+ */
+export function loadPrivateWorkers(path = resolve(import.meta.dir, "..", "USER", "CONFIG", "observability-private.json")): Set<string> {
+  if (!existsSync(path)) return new Set();
+  const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+  const workers = isObject(parsed) ? parsed.workers : undefined;
+  if (!isObject(workers)) throw new Error(`${path}: expected { "workers": { "<name>": "<reason>" } }`);
+  for (const [name, reason] of Object.entries(workers)) {
+    if (!name || typeof reason !== "string" || !reason.trim()) throw new Error(`${path}: ${name || "(empty name)"} needs a non-empty reason`);
+  }
+  return new Set(Object.keys(workers));
+}
 
 type Json = Record<string, unknown>;
 export type LiveObservability = Json & { logs?: Json; traces?: Json };
@@ -34,17 +67,17 @@ function isObject(v: unknown): v is Json {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-/** Live observability with the default laid over it; every field the default does not name is kept. */
-export function mergeObservability(current: unknown): LiveObservability {
+/** Live observability with the target laid over it; every field the target does not name is kept. */
+export function mergeObservability(current: unknown, target: ObservabilityTarget = DEFAULT_OBSERVABILITY): LiveObservability {
   const cur = isObject(current) ? current : {};
   const logs = isObject(cur.logs) ? cur.logs : {};
   const traces = isObject(cur.traces) ? cur.traces : {};
   return {
     ...cur,
-    enabled: DEFAULT_OBSERVABILITY.enabled,
-    head_sampling_rate: DEFAULT_OBSERVABILITY.head_sampling_rate,
-    logs: { ...logs, ...DEFAULT_OBSERVABILITY.logs },
-    traces: { ...traces, ...DEFAULT_OBSERVABILITY.traces },
+    enabled: target.enabled,
+    ...(target.head_sampling_rate === undefined ? {} : { head_sampling_rate: target.head_sampling_rate }),
+    logs: { ...logs, ...target.logs },
+    traces: { ...traces, ...target.traces },
   };
 }
 
@@ -53,26 +86,33 @@ export function mergeObservability(current: unknown): LiveObservability {
  * An absent top-level head_sampling_rate means 1 to the API, so absence there is no difference;
  * every other default field must be present with the exact value.
  */
-export function diffObservability(current: unknown): string[] {
+export function diffObservability(current: unknown, target: ObservabilityTarget = DEFAULT_OBSERVABILITY): string[] {
   const cur = isObject(current) ? current : {};
   const out: string[] = [];
+  // Cloudflare stores no observability object for a Worker deployed with it off, and an absent
+  // switch is off, so absence meets any target that wants a switch off (verified 2026-10-29).
   const check = (path: string, live: unknown, want: unknown, absentOk = false) => {
-    if (live === undefined && absentOk) return;
+    if (live === undefined && (absentOk || want === false)) return;
     if (live !== want) out.push(`${path}: ${JSON.stringify(live ?? null)} -> ${JSON.stringify(want)}`);
   };
-  check("enabled", cur.enabled, DEFAULT_OBSERVABILITY.enabled);
-  check("head_sampling_rate", cur.head_sampling_rate, DEFAULT_OBSERVABILITY.head_sampling_rate, true);
+  check("enabled", cur.enabled, target.enabled);
+  if (target.head_sampling_rate !== undefined) check("head_sampling_rate", cur.head_sampling_rate, target.head_sampling_rate, true);
   const logs = isObject(cur.logs) ? cur.logs : {};
-  for (const [k, v] of Object.entries(DEFAULT_OBSERVABILITY.logs)) check(`logs.${k}`, logs[k], v);
+  for (const [k, v] of Object.entries(target.logs)) check(`logs.${k}`, logs[k], v);
   const traces = isObject(cur.traces) ? cur.traces : {};
-  for (const [k, v] of Object.entries(DEFAULT_OBSERVABILITY.traces)) check(`traces.${k}`, traces[k], v);
+  for (const [k, v] of Object.entries(target.traces)) check(`traces.${k}`, traces[k], v);
   return out;
+}
+
+/** The target one Worker is held at: private when listed, the account default otherwise. */
+export function targetFor(worker: string, privateWorkers: Set<string>): ObservabilityTarget {
+  return privateWorkers.has(worker) ? PRIVATE_OBSERVABILITY : DEFAULT_OBSERVABILITY;
 }
 
 /**
  * What a cloudflare.config.ts says about observability, read from its text (cf configs are
  * TypeScript, so this is a pattern read, never an evaluation). `optOuts` names each block the
- * config switches off on purpose; those are the ones CfEnv warns about before overriding them.
+ * config switches off on purpose; those are the ones Airlock warns about before overriding them.
  */
 export function readConfigObservability(configText: string): { declared: boolean; optOuts: string[] } {
   const start = configText.search(/\bobservability\s*:\s*\{/);
@@ -104,7 +144,12 @@ function balancedBlock(text: string, open: number): string {
 }
 
 export type Fetcher = (url: string, init: RequestInit) => Promise<Response>;
-export type Api = { token: string; account: string; fetcher?: Fetcher; sleep?: (ms: number) => Promise<void> };
+/** `privateWorkers` defaults to loadPrivateWorkers(); tests pass their own set. */
+export type Api = { token: string; account: string; fetcher?: Fetcher; sleep?: (ms: number) => Promise<void>; privateWorkers?: Set<string> };
+
+function privateSet(api: Api): Set<string> {
+  return api.privateWorkers ?? loadPrivateWorkers();
+}
 
 type Envelope = { success?: boolean; errors?: { code?: number; message?: string }[]; result?: unknown; result_info?: { total_pages?: number; total_count?: number } };
 
@@ -176,33 +221,36 @@ export async function getObservability(api: Api, worker: string): Promise<LiveOb
 export type EnsureResult = { worker: string; changed: boolean; before: string[]; after: string[] };
 
 /**
- * Bring one Worker to the default. Reads live settings, patches only when they differ, and reads
- * back so the result reports what Cloudflare now holds, not what was sent.
+ * Bring one Worker to its target (the default, or private when listed). Reads live settings,
+ * patches only when they differ, and reads back so the result reports what Cloudflare now holds,
+ * not what was sent.
  */
 export async function ensureObservability(api: Api, worker: string, dryRun = false): Promise<EnsureResult> {
   invariant(worker.length > 0, "ensureObservability needs a worker name");
+  const target = targetFor(worker, privateSet(api));
   const live = await getObservability(api, worker);
-  const before = diffObservability(live);
+  const before = diffObservability(live, target);
   if (!before.length || dryRun) return { worker, changed: false, before, after: before };
-  const next = mergeObservability(live);
-  invariant(diffObservability(next).length === 0, "merged observability must equal the default on every default field");
+  const next = mergeObservability(live, target);
+  invariant(diffObservability(next, target).length === 0, "merged observability must equal the target on every target field");
   await call(api, "PATCH", `/workers/scripts/${encodeURIComponent(worker)}/script-settings`, { observability: next });
-  const after = diffObservability(await getObservability(api, worker));
+  const after = diffObservability(await getObservability(api, worker), target);
   return { worker, changed: true, before, after };
 }
 
 /**
- * The post-deploy step CfEnv runs on the Worker it just deployed. It never throws: the deploy has
- * already gone live, so a settings failure is reported as a `failed: …` status for CfEnv to warn
+ * The post-deploy step Airlock runs on the Worker it just deployed. It never throws: the deploy has
+ * already gone live, so a settings failure is reported as a `failed: …` status for Airlock to warn
  * about and write to the deploy ledger, never turned into a failed deploy.
  */
 export async function observabilityAfterDeploy(api: Api, worker: string): Promise<string> {
   if (!api.account) return "failed: no CLOUDFLARE_ACCOUNT_ID, so the default could not be applied";
   if (!worker) return "failed: no worker name, so the default could not be applied";
   try {
+    const isPrivate = privateSet(api).has(worker);
     const r = await ensureObservability(api, worker);
     if (r.after.length) return `failed: still differs after apply (${r.after.join(", ")})`;
-    return r.changed ? `restored (${r.before.join(", ")})` : "default";
+    return r.changed ? `restored (${r.before.join(", ")})` : isPrivate ? "private (logs and traces off)" : "default";
   } catch (e) {
     if (e instanceof InvariantViolation) throw e;
     return `failed: ${(e as Error).message}`;
@@ -226,10 +274,11 @@ export type AccountRow = { worker: string; logs: boolean; traces: boolean; diff:
 /** Read-only sweep of every Worker's live observability. */
 export async function auditAccount(api: Api, concurrency = 4): Promise<AccountRow[]> {
   const workers = await listWorkers(api);
+  const privateWorkers = privateSet(api);
   return mapLimit(workers, concurrency, async (worker) => {
     try {
       const live = await getObservability(api, worker);
-      return { worker, logs: live?.enabled === true && live.logs?.enabled === true, traces: live?.enabled === true && live.traces?.enabled === true, diff: diffObservability(live) };
+      return { worker, logs: live?.enabled === true && live.logs?.enabled === true, traces: live?.enabled === true && live.traces?.enabled === true, diff: diffObservability(live, targetFor(worker, privateWorkers)) };
     } catch (e) {
       if (e instanceof InvariantViolation) throw e;
       return { worker, logs: false, traces: false, diff: [], error: (e as Error).message };
@@ -240,6 +289,7 @@ export async function auditAccount(api: Api, concurrency = 4): Promise<AccountRo
 export type ApplyRow = EnsureResult & { error?: string };
 
 export async function applyAccount(api: Api, opts: { dryRun?: boolean; only?: string } = {}, concurrency = 4): Promise<ApplyRow[]> {
+  api = { ...api, privateWorkers: privateSet(api) };
   const workers = opts.only ? [opts.only] : await listWorkers(api);
   return mapLimit(workers, concurrency, async (worker) => {
     try {
@@ -255,7 +305,7 @@ function apiFromEnv(): Api {
   const token = process.env.CLOUDFLARE_API_TOKEN;
   const account = process.env.CLOUDFLARE_ACCOUNT_ID;
   if (!token || !account) {
-    console.error("Observability: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are missing. Run it as `CfEnv.ts observability-default <audit|apply>`.");
+    console.error("Observability: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are missing. Run it as `Airlock.ts observability-default <audit|apply>`.");
     process.exit(2);
   }
   return { token, account };
@@ -293,7 +343,7 @@ async function main(argv: string[]): Promise<number> {
     }
     return failed.length ? 1 : 0;
   }
-  console.error("usage: Observability.ts audit [--json] | apply [--dry-run] [--worker <name>] [--json]  (run through CfEnv.ts observability-default)");
+  console.error("usage: Observability.ts audit [--json] | apply [--dry-run] [--worker <name>] [--json]  (run through Airlock.ts observability-default)");
   return 2;
 }
 

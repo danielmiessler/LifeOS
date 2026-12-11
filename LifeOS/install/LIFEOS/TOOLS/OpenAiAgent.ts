@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.1
+ * @version 1.0.3.4
  * OpenAiAgent.ts — a small unattended agent loop on the OpenAI Responses API with function
  * tools, for scheduled LifeOS jobs that must not spend Anthropic subscription tokens.
  *
@@ -66,6 +66,8 @@ import { invariant } from "./Invariant.ts";
 import { confinedPath } from "./lib/Boundary.ts";
 import { getClaudeDir, getEnvPath, lifeosPath } from "./Paths";
 import { CROSS_VENDOR } from "./models";
+import { loadWorkConfig } from "../../hooks/lib/work-config";
+import { redactSecretValues } from "../../hooks/lib/egress-shapes";
 
 const LIFEOS_ROOT = process.env.LIFEOS_ROOT || getClaudeDir();
 const API = "https://api.openai.com/v1/responses";
@@ -74,7 +76,7 @@ const OUTPUT_CAP = 12_000;
 /** Paths no tool may read, run, or name, wherever they sit under the root. */
 export const DENY_PATHS: RegExp[] = [/(^|\/)\.env/, /\/CREDENTIALS\//, /\/USER\/SECURITY\//, /\/session-env\//, /\.(pem|key|p8|p12|age)$/i, /\/settings(\.[a-z]+)?\.json$/, /\/hooks\//, /\/Secrets\.ts$/];
 /** Scripts that are never runnable from a job, whatever the allowlist says. */
-export const DENY_SCRIPTS: RegExp[] = [/\/RELAY\/bridge\/send\.ts$/, /CfEnv\.ts$/, /Deploy[A-Za-z]*\.ts$/, /\/Secrets\.ts$/, /\/hooks\//, /UpdateKaiRepo/, /ShadowRelease/];
+export const DENY_SCRIPTS: RegExp[] = [/\/RELAY\/bridge\/send\.ts$/, /(?:CfEnv|Airlock)\.ts$/, /Deploy[A-Za-z]*\.ts$/, /\/Secrets\.ts$/, /\/hooks\//, /UpdateKaiRepo/, /\/skills\/[^/]+\/Release\//];
 /**
  * The only bun runtime options a job may put before its script, matched as whole tokens. None loads
  * or evaluates code, reads an env or config file, takes a value, or changes the working directory;
@@ -90,6 +92,16 @@ const MAIL_MUTATING = /^(send|trash|untrash|spam|unspam|modify|archive|inbox|sta
  * delete, transfer, lock, pin, reopen and the rest are refused.
  */
 export const GH_ISSUE_VERBS = ["list", "view", "create", "comment", "close", "edit"] as const;
+/** The verbs that write. A job's write names the work repo once, by -R, and an issue by number (ACH-0853). */
+export const GH_WRITE_VERBS = ["create", "comment", "close", "edit"] as const;
+
+/** The one repo a job may write issues to: the configured work repo, the same one work-closeout writes. Null when none is configured, which refuses every write. */
+export function ghWriteRepo(load: () => { enabled: boolean; repo: string | null } = loadWorkConfig): string | null {
+  try {
+    const c = load();
+    return c.enabled && c.repo && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(c.repo) ? c.repo : null;
+  } catch { return null; }
+}
 
 export interface ToolAllow {
   /** Scripts a job may run with bun, as paths relative to the install root (e.g. "LIFEOS/TOOLS/gmail.ts"), matched by exact realpath. Empty = no bun scripts. */
@@ -202,11 +214,48 @@ export function ghSpawnEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return env;
 }
 
+const SCRIPT_ENV = [
+  "HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "TZ",
+  "LIFEOS_ROOT", "LIFEOS_DIR", "LIFEOS_SKILLS_DIR", "CLAUDE_CONFIG_DIR", "LIFEOS_CONFIG_PATH",
+  "AGENTJOB_ID", "AGENTJOB_STATE_DIR", "AGENTJOB_LAST_SUCCESS", "LIFEOS_PARENT_RUN_ID",
+  "LIFEOS_NOTIFICATION_CHANNEL", "LIFEOS_MAIL_READONLY", "LIFEOS_NO_OUTBOUND", "CORTEX_HEALTH_NO_WRITE",
+];
+const GMAIL_SCRIPT_ENV = ["LIFEOS_DA_MAIL_ACCOUNT", "LIFEOS_EMAIL_COPY_TO", "GMAIL_USER"];
+
+function scriptSpawnEnv(base: NodeJS.ProcessEnv, script: string): NodeJS.ProcessEnv {
+  const names = /\/LIFEOS\/TOOLS\/gmail\.ts$/i.test(script) ? [...SCRIPT_ENV, ...GMAIL_SCRIPT_ENV] : SCRIPT_ENV;
+  const env: NodeJS.ProcessEnv = {};
+  for (const name of names) {
+    if (base[name] !== undefined) env[name] = base[name];
+  }
+  return env;
+}
+
 /** A `-R/--repo` value may name only github.com: `OWNER/REPO`, or `github.com/OWNER/REPO`. */
 function ghRepoHostAllowed(v: string): boolean {
   const parts = v.split("/");
   if (parts.length === 2) return true;
   return parts.length === 3 && parts[0]!.toLowerCase() === "github.com";
+}
+
+/**
+ * A gh issue write from a job names the work repo exactly once and an issue by number: never another repo, a second
+ * -R that would win, or a URL that gh would follow to another repo (ACH-0853).
+ */
+export function ghWriteRefusal(argv: string[], workRepo: string | null): string | null {
+  const verb = argv[2] ?? "";
+  if (!workRepo) return "gh issue writes are off: no work repo is configured";
+  const grammar = GH_GRAMMAR[`issue ${verb}`];
+  if (!grammar) return `gh issue ${verb} is not allowed`;
+  const parsed = parseGhFlags(argv.slice(3), grammar);
+  if ("error" in parsed) return parsed.error;
+  const norm = (v: string) => v.toLowerCase().replace(/^github\.com\//, "");
+  const repos = parsed.flags.filter((f) => f.name === "repo").map((f) => f.value);
+  if (repos.length !== 1) return `gh issue ${verb} must name the work repo once: -R ${workRepo}`;
+  if (norm(repos[0]!) !== norm(workRepo)) return `gh issue ${verb} may write only to the work repo ${workRepo}: ${repos[0]}`;
+  const bad = parsed.positionals.find((p) => !/^#?\d+$/.test(p));
+  if (bad !== undefined) return `gh issue ${verb} takes an issue number, never a URL or another reference: ${bad}`;
+  return null;
 }
 
 /** Flags whose value names a file the command reads or uploads: gmail.ts --body-file/--attach, gh --body-file/-F/--input. */
@@ -484,14 +533,15 @@ export function allowlistIdentities(entry: string, roots: string[]): string[] {
   return out;
 }
 
-export function commandRefusal(argv: string[], scriptRoots: string[], allow: ToolAllow, extraFileRoots: string[] = [], writableRoots: string[] = []): string | null {
+export function commandRefusal(argv: string[], scriptRoots: string[], allow: ToolAllow, extraFileRoots: string[] = [], writableRoots: string[] = [], workRepo: string | null = ghWriteRepo()): string | null {
   if (!Array.isArray(argv) || argv.length === 0 || argv.some((a) => typeof a !== "string")) return "argv must be a non-empty string array";
   // Every argument is a possible path, absolute or relative (the command runs with cwd LIFEOS_ROOT): `--body-file .env` is the same file as <root>/.env.
   if (argv.slice(1).some((a) => pathCandidates(a).some((p) => isDeniedPath(p)))) return "an argument names a protected path";
   // A file-bearing flag must point under an allowed root, after realpath, and never at a protected file.
   // (`gh api` is exempt only because its -F/--input are field flags the gh branch below refuses outright.)
   const ghApi = argv[0]!.split("/").pop() === "gh" && argv[1] === "api";
-  const fileRoots = [...scriptRoots, ...extraFileRoots];
+  // gh uploads a --body-file/-F/--attach file into an issue, so for gh only the job's own state folder may hold it (ACH-0853).
+  const fileRoots = argv[0]!.split("/").pop() === "gh" ? [...extraFileRoots] : [...scriptRoots, ...extraFileRoots];
   for (const v of ghApi ? [] : fileFlagValues(argv)) {
     const r = fileValueRefusal(v, fileRoots);
     if (r) return r;
@@ -584,6 +634,10 @@ export function commandRefusal(argv: string[], scriptRoots: string[], allow: Too
     }
     // The verb comes first (`gh issue view 5 -R o/r`), so a flag ahead of it cannot hide a refused verb.
     if (sub === "issue" && !(GH_ISSUE_VERBS as readonly string[]).includes(argv[2] ?? "")) return `gh issue may only ${GH_ISSUE_VERBS.join("|")}`;
+    if (sub === "issue" && (GH_WRITE_VERBS as readonly string[]).includes(argv[2] ?? "")) {
+      const w = ghWriteRefusal(argv, workRepo);
+      if (w) return w;
+    }
     // The checks above keep their specific messages; this parse is the one that decides (C7).
     return ghGrammarRefusal(argv, fileRoots);
   }
@@ -601,7 +655,10 @@ export const TOOL_DEFS: ReadonlyArray<{ name: string; description: string; param
 ];
 const TOOLS = TOOL_DEFS.map((t) => ({ type: "function", name: t.name, strict: true, description: t.description, parameters: t.parameters }));
 
-function cap(s: string, n = OUTPUT_CAP): string { return s.length > n ? s.slice(0, n) + `\n…[truncated ${s.length - n} chars]` : s; }
+function cap(s: string, n = OUTPUT_CAP): string {
+  const safe = redactSecretValues(s);
+  return safe.length > n ? safe.slice(0, n) + `\n…[truncated ${safe.length - n} chars]` : safe;
+}
 
 /** Run one tool call under the path, allowlist and secret-path guards. Returns the JSON string the model sees. */
 export function execTool(name: string, args: Record<string, unknown>, o: ToolContext): string {
@@ -617,7 +674,11 @@ export function execTool(name: string, args: Record<string, unknown>, o: ToolCon
     const run = resolvedRun(argv);
     if (!run) { o.log?.("tool_refused", { argv: argv.slice(0, 6), refusal: "unresolvable executable" }); return JSON.stringify({ refused: "executable could not be resolved to a trusted binary" }); }
     const baseEnv = o.env ?? process.env;
-    const childEnv = argv[0]!.split("/").pop() === "gh" ? ghSpawnEnv(baseEnv) : baseEnv;
+    const gh = argv[0]!.split("/").pop() === "gh";
+    const scriptIndex = bunScriptIndex(argv) - 1;
+    const childEnv = gh ? ghSpawnEnv(baseEnv) : scriptSpawnEnv(baseEnv, run.args[scriptIndex]!);
+    // Bun would otherwise reload the job's dotenv files from the install directory.
+    if (!gh && !run.args.slice(0, scriptIndex).includes("--no-env-file")) run.args.unshift("--no-env-file");
     const r = spawnSync(run.exe, run.args, { encoding: "utf8", cwd: LIFEOS_ROOT, env: childEnv, timeout: o.commandTimeoutMs ?? 120_000, input: (args.stdin as string) || undefined, maxBuffer: 16 * 1024 * 1024 });
     o.log?.("tool_run", { argv: argv.slice(0, 6), status: r.status, stdoutChars: (r.stdout ?? "").length });
     return JSON.stringify({ exit: r.status, stdout: cap(r.stdout ?? ""), stderr: cap(r.stderr ?? "", 2000), timedOut: !!r.error });
@@ -713,13 +774,14 @@ export async function runOpenAiAgent(o: AgentOptions): Promise<AgentResult> {
       let args: Record<string, unknown> = {};
       try { args = JSON.parse(c.arguments || "{}"); } catch { /* bad args → tool sees {} */ }
       let out: string;
-      try { out = execTool(c.name, args, o); } catch (e) { out = JSON.stringify({ error: String(e).slice(0, 500) }); }
+      try { out = execTool(c.name, args, o); } catch (e) { out = JSON.stringify({ error: redactSecretValues(String(e)).slice(0, 500) }); }
       transcript.push({ type: "function_call_output", call_id: c.call_id, output: out });
     }
   }
 }
 
-if (import.meta.main) {
+// No top-level await: the workflow engine bundle reaches this module through a require(), and Bun refuses a required module with top-level await.
+if (import.meta.main) void (async () => {
   const a = process.argv.slice(2);
   const flag = (n: string) => { const i = a.indexOf(n); return i >= 0 ? a[i + 1] : undefined; };
   const scripts = a.flatMap((x, i) => (x === "--allow-script" ? [a[i + 1]!] : []));
@@ -729,4 +791,4 @@ if (import.meta.main) {
   console.error(`[usage] ${JSON.stringify(r.usage)} steps=${r.steps}${r.error ? " error=" + r.error : ""}`);
   console.log(r.result);
   process.exit(r.ok ? 0 : 1);
-}
+})();

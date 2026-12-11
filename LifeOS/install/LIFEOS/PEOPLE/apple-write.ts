@@ -1,5 +1,5 @@
 /**
- * @version 0.1.0
+ * @version 0.0.1.0
  *
  * People — the Apple Contacts WRITE half (ISC-11, ISC-13, ISC-33).
  *

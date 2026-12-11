@@ -12,6 +12,7 @@
  */
 
 import { Fragment } from "react";
+import { readerText } from "@/lib/plain-text";
 import { EXECUTORS, EXECUTOR_META, isDeclared, runtimeTint, hexAlpha, type Card, type WorkflowRecord } from "./shared";
 
 type Stage = "trigger" | "input" | "transforms" | "output" | "destination";
@@ -39,9 +40,11 @@ const INFERRED_TITLE = "inferred from the code, not declared by a person";
 
 /** Breaks a path or dotted label only at "/" and "." so it never wraps mid-word. */
 export function PathText({ value }: { value: string }) {
+  // A path is shown as a reader reads it: no home folder, no "~/", no ".md", no closing slash (Pulse ISA ISC-830).
+  const shown = readerText(value);
   return (
     <>
-      {value.split(/(\s+)/).map((token, i) => {
+      {shown.split(/(\s+)/).map((token, i) => {
         if (!token.includes("/") && !token.startsWith("com.")) return <Fragment key={i}>{token}</Fragment>;
         return (
           <Fragment key={i}>
@@ -220,38 +223,3 @@ export function Strip({ r, compact = false }: { r: WorkflowRecord; compact?: boo
   );
 }
 
-/** Stage labels for a table of compact strips, spaced exactly like the strip below them. */
-export function StripHeads() {
-  return (
-    <span className="wf-strip wf-strip-heads" data-compact="1" aria-hidden>
-      {STAGES.map((stage, i) => (
-        <Fragment key={stage}>
-          {i > 0 && <span className="wf-connector wf-connector-head">→</span>}
-          <span className="wf-stage-wrap" data-stage={stage} style={{ flexGrow: STAGE_GROW[stage] }}>
-            {STAGE_LABEL[stage]}
-          </span>
-        </Fragment>
-      ))}
-    </span>
-  );
-}
-
-/** What the transform colours mean, for a table of compact strips. */
-export function ExecutorLegend() {
-  return (
-    <span className="wf-exec-legend" aria-label="Transform colours: who does each step">
-      <span className="wf-muted">steps done by</span>
-      {EXECUTORS.map((e) => {
-        const M = EXECUTOR_META[e];
-        const Icon = M.icon;
-        return (
-          <span key={e} className="wf-exec-legend-item" title={M.blurb}>
-            <span className="wf-exec-legend-swatch" style={{ background: hexAlpha(M.color, 0.18), borderColor: hexAlpha(M.color, 0.6), boxShadow: `inset 2px 0 0 ${M.color}` }} aria-hidden />
-            <Icon size={12} style={{ color: M.color }} aria-hidden />
-            {M.label}
-          </span>
-        );
-      })}
-    </span>
-  );
-}

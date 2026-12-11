@@ -29,7 +29,8 @@
  *   bun HillClimb.ts archive <id>
  *   bun HillClimb.ts plateau <id> [--window 3]
  *   bun HillClimb.ts stall <id> [--artifact n] [--grader n] [--harness n] [--structural n] [--variance n] [--note "<text>"]
- *   bun HillClimb.ts close <id> --stop plateau|target|budget|abort|reviewed [--reason "<text>"] [--window 3] [--holdout-run <run.json>] [--field pass_to_k|mean_score] [--upgrade <upgrade-id> | --no-upgrade]
+ *   bun HillClimb.ts close <id> --stop plateau|target|budget|abort|reviewed [--reason "<text>"] [--window 3] [--holdout-run <run.json>] [--field pass_to_k|mean_score] [--upgrade <upgrade-id> | --no-upgrade] [--no-event]
+ *   bun HillClimb.ts wins [--since YYYY-MM-DD] [--json]
  *   bun HillClimb.ts verify <id> [--days 14] [--dry-run]
  *   bun HillClimb.ts status <id> | list [--json]
  *
@@ -95,7 +96,7 @@
  * Paired samples whose times differ by more than 0.05 s are refused, the parent must be the incumbent
  * film (baseline, else the last kept one), and a bare --value is refused on such a climb.
  *
- * @version 1.4.0
+ * @version 1.0.4.0
  */
 
 import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
@@ -188,6 +189,8 @@ export interface Climb {
     holdout?: HoldoutResult | null; reads?: ReadCounts;
     /** 1.4.0: why the climb stopped, the budget as it stood, and every replaced baseline. */
     stop?: StopRecord; budget?: BudgetState; baseline_history?: BaselineReplacement[];
+    /** 2026-11-13 (ideation ISA F9): whether the climb won, by the rule in winOf. */
+    win?: WinRecord;
   } | null;
   verify: { at: string; verdict: VerifyVerdict; before: number | null; after: number | null } | null;
 }
@@ -1335,6 +1338,36 @@ export function keepRates(exps: Experiment[]): { by_kind: Record<string, Rate>; 
   return { by_kind: tally((e) => e.kind ?? "(untyped)"), by_origin: tally((e) => e.origin ?? "(none)") };
 }
 
+/**
+ * Keep rate by idea source (Population.ts SOURCES): each experiment's source is its origin's slot on the roster its
+ * generation recorded. Rows with no generation, or an origin the roster does not hold, are tallied apart, never guessed.
+ */
+export function sourceRates(id: string, exps: Experiment[]): Record<string, Rate> {
+  const dir = join(ledgerDir(), id, "ideate");
+  const bySource = new Map<number, Map<string, string>>();
+  const sourcesFor = (g: number): Map<string, string> => {
+    if (!bySource.has(g)) {
+      const m = new Map<string, string>();
+      const f = join(dir, `gen-${String(g).padStart(3, "0")}.json`);
+      if (existsSync(f)) {
+        const gen = JSON.parse(readFileSync(f, "utf-8")) as { roster?: { slots?: Array<{ origin: string; source?: string | null }> } | null };
+        for (const s of gen.roster?.slots ?? []) if (s.source) m.set(normOrigin(s.origin), s.source);
+      }
+      bySource.set(g, m);
+    }
+    return bySource.get(g)!;
+  };
+  const m: Record<string, Rate> = {};
+  for (const e of exps) {
+    const k = e.generation == null ? "(no generation)" : e.origin ? sourcesFor(e.generation).get(normOrigin(e.origin)) ?? "(unknown source)" : "(unknown source)";
+    m[k] ??= { tried: 0, kept: 0, rate: 0 };
+    m[k].tried++;
+    if (e.kept) m[k].kept++;
+  }
+  for (const r of Object.values(m)) r.rate = +(r.kept / r.tried).toFixed(4);
+  return m;
+}
+
 export interface DigestRow {
   n: number; hypothesis: string; kind: Kind | null; kind_as_proposed: string | null; origin: string | null; parents: number[];
   outcome: Outcome; train: number | null; train_delta: number | null; archived: boolean;
@@ -1476,6 +1509,7 @@ export function closeClimb(c: Climb, upgradeId: string | null, holdout: HoldoutR
     stop: { reason: stop.reason, note: stop.note?.trim() || null, at: new Date().toISOString() },
     budget: budgetState(c, exps), baseline_history: [...(c.baseline_history ?? [])],
   };
+  c.result.win = winOf(c, c.result);
   invariant(c.result.stop !== undefined && ((c.result.stop.reason !== "abort" && c.result.stop.reason !== "reviewed") || c.result.stop.note !== null), "a closed climb records why it stopped");
   c.status = "closed";
   c.closed_at = new Date().toISOString();
@@ -1484,11 +1518,82 @@ export function closeClimb(c: Climb, upgradeId: string | null, holdout: HoldoutR
   return c;
 }
 
+// ── wins (ideation ISA F9, 2026-11-13) ───────────────────────────────────────
+
+/** The least share of the remaining error a climb must remove to count as a win. */
+export const WIN_MIN_CUT = 0.15;
+export interface WinRecord { is: boolean; error_cut: number | null; held_out_n: number | null; reasons: string[] }
+
+/** The share of the remaining gap the climb closed, unrounded and capped at 1. A higher-is-better score measures the
+ *  gap to its top: the climb's recorded ceiling, else 1 for a score whose values sit in 0..1 (a guess by value; an
+ *  unbounded metric sets --ceiling to avoid it), else its relative change. A lower-is-better score measures the gap to
+ *  its floor: the recorded ceiling, which is the floor for that direction, else zero. Null where it is undefined. */
+export function errorCut(base: number, best: number, dir: Direction, ceiling: number | null = null): number | null {
+  if (![base, best].every(Number.isFinite)) return null;
+  const cap = (x: number) => Math.min(x, 1);
+  if (dir === "higher") {
+    const top = ceiling ?? (base >= 0 && base <= 1 && best <= 1 ? 1 : null);
+    if (top !== null) return top <= base ? null : cap((best - base) / (top - base));
+    return base === 0 ? null : cap((best - base) / Math.abs(base));
+  }
+  const floor = ceiling ?? 0;
+  return base > floor ? cap((base - best) / (base - floor)) : null;
+}
+
+/** A win: a kept change, a test delta in the metric's direction past the noise floor, a declared holdout that moved
+ *  the same way, and an error cut of at least WIN_MIN_CUT. Every reason a climb fell short is named. */
+export function winOf(c: Climb, res: NonNullable<Climb["result"]>): WinRecord {
+  const up = (d: number) => (c.metric.direction === "higher" ? d : -d);
+  const reasons: string[] = [];
+  // A result missing its numbers (an old or hand-edited ledger) never wins: NaN fails no comparison below.
+  if (![res.baseline, res.best, res.delta].every(Number.isFinite)) reasons.push("the result carries no baseline, best or delta");
+  // An abort records why climbing stopped. Each kept change has already passed the keep rule.
+  if (!res.kept) reasons.push("no change was kept");
+  if (up(res.delta) <= 0) reasons.push(`the test score did not move ${c.metric.direction}`);
+  if (res.noise === null) reasons.push("no noise floor was measured");
+  else if (Math.abs(res.delta) <= res.noise) reasons.push(`the delta ${res.delta} is inside the noise floor ${res.noise}`);
+  if (res.holdout && up(res.holdout.delta) <= 0) reasons.push(`the holdout did not confirm (delta ${res.holdout.delta})`);
+  const cut = errorCut(res.baseline, res.best, c.metric.direction, c.ceiling ?? null);
+  if (cut === null) reasons.push("the error cut is undefined on this scale");
+  else if (cut < WIN_MIN_CUT) reasons.push(`the error cut ${(cut * 100).toFixed(1)}% is under ${WIN_MIN_CUT * 100}%`);
+  // Held out means unseen by proposers: the holdout when declared, else the test split (proposers read train only).
+  const held = res.holdout?.n ?? c.split?.test.length ?? null;
+  return { is: reasons.length === 0, error_cut: cut === null ? null : +cut.toFixed(4), held_out_n: held || null, reasons };
+}
+
+/** The morning line for a win (Vigil routes medium to the digest); null for anything that did not win. */
+export function winEvent(c: Climb): { severity: "medium"; title: string; summary: string; dedup: string } | null {
+  const w = c.result?.win;
+  if (!c.result || !w?.is) return null;
+  const pct = Math.round((w.error_cut ?? 0) * 100);
+  return {
+    severity: "medium",
+    title: `HillClimb win: ${c.target}, ${pct}% of the gap closed`,
+    summary: `${c.target}: ${c.metric.name} ${c.result.baseline} → ${c.result.best}, ${pct}% of the remaining gap closed${w.held_out_n ? ` on ${w.held_out_n} held-out cases` : ""}${c.result.holdout ? `, holdout ${c.result.holdout.baseline} → ${c.result.holdout.final}` : ""}. Nothing changed live. Switch to it? Climb ${c.id}${c.upgrade_id ? `, Review record ${c.upgrade_id}` : ""}.`.slice(0, 900),
+    dedup: `hillclimb-win-${c.id}`,
+  };
+}
+
+/** Every closed climb that won, newest first, with the count and median error cut. Reads only the climb ledger. */
+export function listWins(since?: string): { count: number; median_error_cut: number | null; wins: Array<{ id: string; target: string; metric: string; baseline: number; best: number; error_cut: number | null; held_out_n: number | null; closed_at: string | null; upgrade_id: string | null }> } {
+  // A climb closed before wins existed is judged by the same rule on its recorded result.
+  const judged = listClimbs().filter((c) => c.result).map((c) => (c.result!.win ? c : { ...c, result: { ...c.result!, win: winOf(c, c.result!) } }));
+  const wins = judged
+    .filter((c) => c.result?.win?.is && (!since || (c.closed_at ?? "") >= since))
+    .sort((a, b) => (b.closed_at ?? "").localeCompare(a.closed_at ?? ""))
+    .map((c) => ({ id: c.id, target: c.target, metric: c.metric.name, baseline: c.result!.baseline, best: c.result!.best, error_cut: c.result!.win!.error_cut, held_out_n: c.result!.win!.held_out_n, closed_at: c.closed_at, upgrade_id: c.upgrade_id }));
+  const cuts = wins.map((w) => w.error_cut).filter((x): x is number => x !== null).sort((a, b) => a - b);
+  const median = cuts.length ? (cuts.length % 2 ? cuts[(cuts.length - 1) / 2] : +((cuts[cuts.length / 2 - 1] + cuts[cuts.length / 2]) / 2).toFixed(4)) : null;
+  return { count: wins.length, median_error_cut: median, wins };
+}
+
 /** Errata impact's own verdict words → the climb's. A lower complaint rate is the improvement. */
 export function mapImpact(v: string): VerifyVerdict {
   if (v === "lower") return "improved";
   if (v === "higher") return "worse";
   if (v === "unchanged") return "no-change";
+  // A move smaller than chance allows (Assay rateVerdict, Errata ISC-68) never verifies a climb.
+  if (v === "underpowered") return "insufficient-data";
   return "insufficient-data";
 }
 
@@ -1589,6 +1694,19 @@ const bunRunner: Runner = (argv) => {
   return { ok: p.exitCode === 0, stdout: p.stdout.toString(), err: p.stderr.toString().trim().slice(0, 200) || `exit ${p.exitCode}` };
 };
 
+/** Writes the win event through Replay. $HILLCLIMB_REPLAY_CMD replaces it (the event as JSON on stdin); a redirected
+ *  ledger ($HILLCLIMB_DIR, a test or scratch copy) with no override writes nothing to the real record. */
+function emitWinEvent(e: NonNullable<ReturnType<typeof winEvent>>): { ok: boolean; err: string } {
+  const override = process.env.HILLCLIMB_REPLAY_CMD;
+  if (override) {
+    const p = Bun.spawnSync(["sh", "-c", override], { stdin: new TextEncoder().encode(JSON.stringify({ source: "hillclimb", kind: "ai", ...e })), stdout: "pipe", stderr: "pipe" });
+    return { ok: p.exitCode === 0, err: p.stderr.toString().trim().slice(0, 200) || `exit ${p.exitCode}` };
+  }
+  if (process.env.HILLCLIMB_DIR) return { ok: false, err: "redirected ledger ($HILLCLIMB_DIR) and no $HILLCLIMB_REPLAY_CMD: skipped" };
+  const r = bunRunner(["LIFEOS/REPLAY/Replay.ts", "event", "--source", "hillclimb", "--kind", "ai", "--severity", e.severity, "--title", e.title, "--summary", e.summary, "--dedup", e.dedup]);
+  return { ok: r.ok, err: r.err };
+}
+
 /** Collects every source; a source that fails lands in `unavailable` by name and adds no hills. */
 export function collectSurvey(o: { since: string; run?: Runner; v4Dir?: string }): { inputs: SurveyInputs; unavailable: Array<{ source: string; reason: string }> } {
   const run = o.run ?? bunRunner;
@@ -1630,12 +1748,17 @@ function readRun(path: string): RunFile {
 const out = (x: unknown) => console.log(JSON.stringify(x, null, 2));
 /** Per-case maps print as their case count; the ledger keeps them in full. */
 const countCases = (x: unknown): unknown => JSON.parse(JSON.stringify(x, (k, v) => (k === "cases" && v && typeof v === "object" && !Array.isArray(v) ? Object.keys(v).length : v)));
-const fieldOf = (a: string[], c?: Climb): RunField => {
-  const f = flag(a, "--field");
-  if (a.includes("--field") && f !== "pass_to_k" && f !== "mean_score") { console.error("--field must be pass_to_k or mean_score"); process.exit(2); }
+const runField = (f: string | undefined, c?: Climb): RunField => {
+  if (f !== undefined && f !== "pass_to_k" && f !== "mean_score") { console.error("--field must be pass_to_k or mean_score"); process.exit(2); }
   // A baseline sets the field (a --force re-baseline may change it); every later read is held to it.
-  return c ? climbField(c, f ?? null) : (f as RunField | undefined) ?? "pass_to_k";
+  return c ? climbField(c, f ?? null) : f ?? "pass_to_k";
 };
+const fieldOf = (a: string[], c?: Climb): RunField => runField(flag(a, "--field") ?? (a.includes("--field") ? "" : undefined), c);
+const EXP_VALUE_OPTIONS = new Set([
+  "--from-run", "--from-critique", "--parent-critique", "--value", "--train", "--tag", "--kind",
+  "--kind-as-proposed", "--origin", "--parent", "--path", "--generation", "--proposal", "--hypothesis",
+  "--before", "--after", "--served-model", "--field", "--ref", "--checks", "--note", "--window",
+]);
 /** A run read is identified by its path and content hash, so the same run re-recorded counts as one distinct look. */
 const runSource = (p: string) => `${p} sha256:${sha256(readFileSync(p)).slice(0, 16)}`;
 function need<T>(v: T | undefined | null, what: string): T { if (v === undefined || v === null || (typeof v === "number" && !Number.isFinite(v))) { console.error(`missing or invalid ${what}`); process.exit(2); } return v; }
@@ -1729,65 +1852,78 @@ async function main(argv: string[]): Promise<number> {
     }
     case "exp": {
       const c = climbOr2(a[0]);
-      const runPath = flag(a, "--from-run");
-      const childFiles = flagAll(a, "--from-critique");
-      const parentFiles = flagAll(a, "--parent-critique");
+      const options = new Map<string, string[]>();
+      for (let i = 1; i < a.length; i++) {
+        const name = a[i]!;
+        const values = options.get(name) ?? [];
+        if (EXP_VALUE_OPTIONS.has(name)) {
+          const value = a[++i];
+          if (value === undefined) { console.error(`missing value for ${name}`); return 2; }
+          values.push(value);
+        }
+        options.set(name, values);
+      }
+      const first = (name: string) => options.get(name)?.[0];
+      const number = (name: string) => { const value = first(name); return value === undefined ? undefined : Number(value); };
+      const runPath = first("--from-run");
+      const childFiles = options.get("--from-critique") ?? [];
+      const parentFiles = options.get("--parent-critique") ?? [];
       // Screened out: cut before any test read (--train with no --value, or --screened). No test number exists to record.
-      const screened = !runPath && !childFiles.length && flag(a, "--value") === undefined && (flag(a, "--train") !== undefined || a.includes("--screened"));
-      if (screened && a.includes("--keep")) { console.error("a screened-out candidate was never read on test, so it cannot be kept; record it with --train <n> (or --screened) and no --keep"); return 2; }
-      if (!screened && a.includes("--keep") === a.includes("--revert")) { console.error("pass exactly one of --keep or --revert (a candidate cut before any test read takes --train <n> or --screened instead)"); return 2; }
-      if (a.includes("--screened") && (runPath || childFiles.length || flag(a, "--value") !== undefined)) { console.error("--screened means no test read; it takes no --value, --from-run or --from-critique"); return 2; }
-      const tag = flag(a, "--tag");
+      const screened = !runPath && !childFiles.length && !options.has("--value") && (options.has("--train") || options.has("--screened"));
+      const keep = options.has("--keep");
+      if (screened && keep) { console.error("a screened-out candidate was never read on test, so it cannot be kept; record it with --train <n> (or --screened) and no --keep"); return 2; }
+      if (!screened && keep === options.has("--revert")) { console.error("pass exactly one of --keep or --revert (a candidate cut before any test read takes --train <n> or --screened instead)"); return 2; }
+      if (options.has("--screened") && (runPath || childFiles.length || options.has("--value"))) { console.error("--screened means no test read; it takes no --value, --from-run or --from-critique"); return 2; }
+      const tag = first("--tag");
       if (tag !== undefined && tag !== "required" && tag !== "tune") { console.error("--tag must be required or tune"); return 2; }
       if ((childFiles.length > 0) !== (parentFiles.length > 0)) { console.error("a paired experiment needs both --from-critique (the candidate) and --parent-critique (the incumbent)"); return 2; }
-      if (childFiles.length && (runPath || flag(a, "--value") !== undefined)) { console.error("--from-critique replaces --from-run and --value; pass one source"); return 2; }
-      const kind = flag(a, "--kind");
+      if (childFiles.length && (runPath || options.has("--value"))) { console.error("--from-critique replaces --from-run and --value; pass one source"); return 2; }
+      const kind = first("--kind");
       if (kind !== undefined && !(KINDS as readonly string[]).includes(kind)) { console.error(`--kind must be one of ${KINDS.join("|")}`); return 2; }
-      const kindAs = flag(a, "--kind-as-proposed");
-      if (a.includes("--kind-as-proposed") && (!kindAs || kindAs.startsWith("--"))) { console.error("--kind-as-proposed needs the proposer's word for the kind"); return 2; }
-      const origin = flag(a, "--origin");
+      const kindAs = first("--kind-as-proposed");
+      if (options.has("--kind-as-proposed") && (!kindAs || kindAs.startsWith("--"))) { console.error("--kind-as-proposed needs the proposer's word for the kind"); return 2; }
+      const origin = first("--origin");
       if (origin !== undefined && (!origin.trim() || /[\r\n]/.test(origin))) { console.error("--origin is one non-empty line naming the proposer"); return 2; }
       const nExp = loadExperiments(c.id).length;
-      const parents = flagAll(a, "--parent").map(Number);
+      const parents = (options.get("--parent") ?? []).map(Number);
       if (!parents.every((p) => Number.isInteger(p) && p >= 0 && p <= nExp)) { console.error(`--parent names an experiment 0..${nExp} (0 is the baseline)`); return 2; }
-      const path = flag(a, "--path");
+      const path = first("--path");
       if (path !== undefined && !existsSync(path)) { console.error(`--path ${path} does not exist`); return 2; }
-      const genFlag = flag(a, "--generation");
-      const generation = genFlag === undefined ? null : Number(genFlag);
+      const generation = number("--generation") ?? null;
       if (generation !== null && !(Number.isInteger(generation) && generation >= 1)) { console.error("--generation is a positive integer (the Population.ts generation number)"); return 2; }
-      const proposal = flag(a, "--proposal") ?? null;
+      const proposal = first("--proposal") ?? null;
       if (proposal !== null && generation === null) { console.error("--proposal names a proposal within --generation <g>; pass both"); return 2; }
-      const hypothesis = need(flag(a, "--hypothesis"), "--hypothesis");
+      const hypothesis = need(first("--hypothesis"), "--hypothesis");
       // The membership check runs before anything is measured, so a refused claim reads nothing.
       if (generation !== null) generationOrigin(assertGenerationMember(c, generation, hypothesis, proposal), origin);
       assertKindAsProposed(kind ?? null, kindAs ?? null);
       assertBudget(c, loadExperiments(c.id), !screened);
       let simpler: { before: number; after: number } | null = null;
-      if (a.includes("--simpler")) {
-        const before = flag(a, "--before"); const after = flag(a, "--after");
+      if (options.has("--simpler")) {
+        const before = first("--before"); const after = first("--after");
         if (!before || !after || !existsSync(before) || !existsSync(after)) { console.error("--simpler needs --before <file|dir> and --after <file|dir>, both existing, so the tool can see material was removed"); return 2; }
         simpler = { before: materialSize(before), after: materialSize(after) };
       }
       let measured: { value: number | null; train?: number | null; served_model?: string | null; paired?: PairedCritique; cases?: Record<string, number>; read_source?: string; screened?: boolean };
       if (screened) {
-        const tr = num(a, "--train");
+        const tr = number("--train");
         if (tr !== undefined && !Number.isFinite(tr)) { console.error("--train must be a number"); return 2; }
-        measured = { value: null, train: tr ?? null, served_model: flag(a, "--served-model") ?? null, screened: true };
+        measured = { value: null, train: tr ?? null, served_model: first("--served-model") ?? null, screened: true };
       } else if (childFiles.length) {
         measured = { ...pairedInput(pairCritiques(readCritiquesOr2(parentFiles), readCritiquesOr2(childFiles))), read_source: `critique:${childFiles.join(",")}` };
       } else if (runPath) {
         if (!c.split) { console.error(`climb ${c.id} has no split; take the baseline with --from-run first`); return 2; }
-        const s = scoreRun(readRun(runPath), c.split, fieldOf(a, c));
+        const s = scoreRun(readRun(runPath), c.split, runField(first("--field"), c));
         measured = { value: s.test, train: s.train, served_model: s.served_model, cases: s.cases, read_source: runSource(runPath) };
-      } else measured = { value: need(num(a, "--value"), "--value"), train: num(a, "--train") ?? null, served_model: flag(a, "--served-model") ?? null };
+      } else measured = { value: need(number("--value"), "--value"), train: number("--train") ?? null, served_model: first("--served-model") ?? null };
       const instrument_sha = c.instrument ? instrumentHash(c.instrument.paths).sha256 : null;
       const x = recordExperiment(c, {
-        hypothesis, ...measured, keep: a.includes("--keep"), tag: (tag as Tag) ?? null,
-        ref: flag(a, "--ref"), checks: num(a, "--checks") ?? null, note: flag(a, "--note"), instrument_sha, spot_checked: a.includes("--spot-checked"),
+        hypothesis, ...measured, keep, tag: (tag as Tag) ?? null,
+        ref: first("--ref"), checks: number("--checks") ?? null, note: first("--note"), instrument_sha, spot_checked: options.has("--spot-checked"),
         kind: (kind as Kind | undefined) ?? null, kind_as_proposed: kindAs ?? null, origin: origin ?? null, parents, path: path ?? null, simpler, generation, proposal,
       });
       const exps = loadExperiments(c.id);
-      out(countCases({ ...x, best: bestValue(c, exps), noise: c.noise?.value ?? null, ...plateau(exps, num(a, "--window") ?? 3, c.stalls), budget: budgetState(c, exps) }));
+      out(countCases({ ...x, best: bestValue(c, exps), noise: c.noise?.value ?? null, ...plateau(exps, number("--window") ?? 3, c.stalls), budget: budgetState(c, exps) }));
       return 0;
     }
     case "screen": {
@@ -1858,7 +1994,22 @@ async function main(argv: string[]): Promise<number> {
         try { upgrade = (JSON.parse(r.stdout) as { id?: string }).id || null; } catch { upgrade = null; }
         if (!upgrade) console.error(`upgrade record not filed: ${r.err}`);
       }
-      out(countCases(closeClimb(c, upgrade, holdout, stop!)));
+      const closed = closeClimb(c, upgrade, holdout, stop!);
+      const ev = a.includes("--no-event") ? null : winEvent(closed);
+      if (ev) {
+        const r = emitWinEvent(ev);
+        if (!r.ok) console.error(`win event not written: ${r.err}`);
+      }
+      out(countCases(closed));
+      return 0;
+    }
+    case "wins": {
+      const w = listWins(flag(a, "--since"));
+      if (a.includes("--json")) out(w);
+      else {
+        console.log(`${w.count} win(s)${w.median_error_cut !== null ? `, median gap closed ${Math.round(w.median_error_cut * 100)}%` : ""}`);
+        for (const x of w.wins) console.log(`  ${(x.closed_at ?? "").slice(0, 10)}  ${x.target}: ${x.metric} ${x.baseline} → ${x.best} (${Math.round((x.error_cut ?? 0) * 100)}% of the gap closed${x.held_out_n ? `, ${x.held_out_n} held out` : ""})  ${x.id}`);
+      }
       return 0;
     }
     case "verify": {
@@ -1872,9 +2023,11 @@ async function main(argv: string[]): Promise<number> {
       const verdict = mapImpact(imp.verdict);
       if (a.includes("--dry-run")) { out({ verdict, before: imp.before.rate, after: imp.after.rate }); return 0; }
       const v = recordVerify(c, verdict, imp.before.rate, imp.after.rate);
-      if (verdict === "improved" && c.upgrade_id) {
-        const u = bunRunner(["LIFEOS/TOOLS/Upgrades.ts", "verify", c.upgrade_id, "--note", `HillClimb ${c.id}: complaint rate ${imp.before.rate} → ${imp.after.rate}`]);
-        if (!u.ok) console.error(`upgrade ${c.upgrade_id} not marked verified: ${u.err}`);
+      // An impact reading is a note on the Upgrades record, never its verified status: that needs a proof run on the
+      // miss the change answers (Review ISA ISC-120; bun LIFEOS/REVIEW/Review.ts prove <id>).
+      if (c.upgrade_id) {
+        const u = bunRunner(["LIFEOS/TOOLS/Upgrades.ts", "note", c.upgrade_id, "--note", `HillClimb ${c.id} verify: ${verdict}, ${c.skill} complaint rate ${imp.before.rate} → ${imp.after.rate} (an impact reading, not a proof)`]);
+        if (!u.ok) console.error(`upgrade ${c.upgrade_id} note not written: ${u.err}`);
       }
       out(v);
       return 0;
@@ -1884,7 +2037,7 @@ async function main(argv: string[]): Promise<number> {
       const exps = loadExperiments(c.id);
       out(countCases({
         climb: c, experiments: exps, best: c.baseline ? bestValue(c, exps) : null, preflight: preflight(c),
-        ...plateau(exps, num(a, "--window") ?? 3, c.stalls), rates: keepRates(exps), reads: readCounts(c.id), budget: budgetState(c, exps), archived: exps.filter((e) => e.archive).length,
+        ...plateau(exps, num(a, "--window") ?? 3, c.stalls), rates: { ...keepRates(exps), by_source: sourceRates(c.id, exps) }, reads: readCounts(c.id), budget: budgetState(c, exps), archived: exps.filter((e) => e.archive).length,
       }));
       return 0;
     }
@@ -1895,7 +2048,7 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
     default:
-      console.error("usage: HillClimb.ts survey|start|baseline|preflight|exp|screen|digest|archive|plateau|stall|close|verify|status|list (see header)");
+      console.error("usage: HillClimb.ts survey|start|baseline|preflight|exp|screen|digest|archive|plateau|stall|close|wins|verify|status|list (see header)");
       return 2;
   }
 }

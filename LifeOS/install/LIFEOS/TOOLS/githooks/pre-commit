@@ -54,4 +54,40 @@ scan="$(git rev-parse --show-toplevel)/LIFEOS/TOOLS/githooks/StagedLeakScan.ts"
 if [ -f "$scan" ]; then
   bun "$scan" || exit 1
 fi
+
+# Release findings this commit itself adds (Release ISA ISC-249): a shipped file whose new import loads a file the
+# release does not ship. (A hook staged without +x is no finding: the export sets +x on every shipped hook, ISC-253.) delta.ts judges the tree this commit would write
+# (it follows the GIT_INDEX_FILE git hands the hook) against HEAD, so a finding already in HEAD never refuses a
+# commit. Exit 1 is a finding, printed with its fix; any other non-zero means delta could not decide and, like the
+# checks above, refuses rather than passing the commit unchecked. A tree without delta.ts commits as before.
+delta="$(git rev-parse --show-toplevel)/private-maintenance-tooling-not-included/Release/delta.ts"
+if [ -f "$delta" ]; then
+  command -v bun >/dev/null 2>&1 ||
+    fail "bun is not on PATH, so the release delta cannot run; refusing to commit unchecked."
+  bun "$delta"
+  rc=$?
+  case $rc in
+    0) ;;
+    1) fail "this commit adds the release finding(s) above; fix them and commit again. Findings already in HEAD never block a commit." ;;
+    *) fail "the release delta could not decide (exit $rc); refusing to commit unchecked. Run: bun $delta" ;;
+  esac
+fi
+
+# Criterion IDs this commit newly duplicates in an ISA.md (shared-ISA ISC-7, at commit time as well as at merge).
+# IsaMerge.ts staged compares each staged ISA.md (the GIT_INDEX_FILE git hands the hook) with its HEAD version, and
+# mid-merge with MERGE_HEAD's, so an ID already duplicated there never refuses a commit; only a new one does. Exit 1
+# is a finding, printed as file, ID and lines; any other non-zero means it could not decide and refuses, like the
+# checks above. --no-env-file: the check reads git and nothing else. A tree without IsaMerge.ts commits as before.
+isamerge="$(git rev-parse --show-toplevel)/LIFEOS/TOOLS/IsaMerge.ts"
+if [ -f "$isamerge" ]; then
+  command -v bun >/dev/null 2>&1 ||
+    fail "bun is not on PATH, so the ISA duplicate-ID check cannot run; refusing to commit unchecked."
+  bun --no-env-file "$isamerge" staged
+  rc=$?
+  case $rc in
+    0) ;;
+    1) fail "this commit gives an ISA criterion ID (above) to a second, different criterion; renumber the new one to the next free ID. IDs already duplicated at HEAD never block a commit." ;;
+    *) fail "the ISA duplicate-ID check could not decide (exit $rc); refusing to commit unchecked. Run: bun $isamerge staged" ;;
+  esac
+fi
 exit 0

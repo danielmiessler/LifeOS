@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 /**
- * @version 1.3.16
+ * @version 1.0.3.20
  * Deep-merges a system settings JSON value with a user overlay.
  * Objects merge recursively while preserving system key order.
  * New user-only object keys are appended after system keys at each level.
@@ -9,22 +9,40 @@
  * Arrays can opt into append via { "__merge": "append", "values": [...] }.
  * Any key can be dropped from the output via { "__merge": "remove" } in the overlay.
  * Merge annotations are consumed and never emitted in the output.
+ *
+ * Where an annotation may stand: remove only as an object key's value, append only in place of
+ * a whole array. Inside an overlay array, each element is merged on its own, so an annotation at
+ * a key of an element (a hook group's `hooks` key, say) is interpreted; an element that IS an
+ * annotation has no form in the grammar and fails the merge with its path. Before anything is
+ * written or checked, a last guard (residualMergeKeys) refuses any output still carrying a
+ * __merge key, whatever path produced it: one in settings.json makes hooks[*].hooks[*]
+ * schema-invalid, and Claude Code can then reject the whole file (public issue #2497, @udeepji).
+ *
+ * By design, overlay hooks linger. While settings.system.json defines no hooks, the live
+ * settings.json's hooks are the base and the overlay's hook groups are appended to them on every
+ * merge (see carriedFromExisting). An overlay group that was merged once is part of that base
+ * from then on: editing it in settings.user.json appends the edited group beside the old one, and
+ * deleting it from settings.user.json leaves the old copy in place. To retire one, delete it from
+ * settings.user.json and from settings.json. A remove marker cannot do it, because the merge never
+ * drops an installed hook.
  */
 
 import { readFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { atomicWriteText } from "../PULSE/lib/atomic-write";
 import { homedir } from "node:os";
-import { getClaudeDir, lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { expandPathFrom, getClaudeDir, lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { invariant } from "./Invariant";
+import { redact } from "./lib/Boundary";
 
 /**
  * Snapshot of the last merge output, written alongside every successful
  * --output run. SettingsBackport diffs the live settings.json against THIS
  * (three-way base), not against a freshly computed merge — so source-file
  * edits that haven't been merged yet never read as "drift" and never get
- * clobbered back into the overlay (the 2026-07-11 hooks-BLE incident).
+ * clobbered back into the overlay.
  */
 export const MERGE_SNAPSHOT_PATH = lifeosPath("MEMORY", "STATE", "settings-merge-snapshot.json");
 
@@ -36,12 +54,13 @@ export type CliOptions = {
   systemPath: string;
   userPath: string;
   mode: CliMode;
+  allowDenyRemoval?: boolean;
 };
 
 type Difference = {
   path: string;
-  expected: any;
-  actual: any;
+  expectedType: string;
+  actualType: string;
 };
 
 type AppendAnnotation = {
@@ -119,21 +138,20 @@ export function applyArrayMerge(systemValue: any, userValue: AppendAnnotation): 
  * empty array — `"deny": []` — silently erased the entire system denylist, turning
  * the security layer off from install day with no signal. For the three permission
  * arrays only: an EMPTY user array is treated as "no opinion" (system list kept),
- * and a merge that nets fewer deny rules than the system half ships warns loudly.
- * Non-empty user arrays keep the documented replace semantics untouched.
+ * and any omitted system deny rule requires an explicit override. Compare
+ * membership because a same-length replacement can still remove a rule.
  */
-export function guardPermissionOverlays(system: any, user: any, merged: any): string[] {
+export function guardPermissionOverlays(system: any, user: any, merged: any, allowDenyRemoval = false): string[] {
   const warnings: string[] = [];
-  const systemPerms = system?.permissions;
+  const systemPerms = validatePermissionFields(system, "system");
   const userPerms = user?.permissions;
-  const mergedPerms = merged?.permissions;
-  if (!isObjectRecord(systemPerms) || !isObjectRecord(mergedPerms)) return warnings;
+  const mergedPerms = validatePermissionFields(merged, "merged");
 
   for (const arrayName of PERMISSION_ARRAYS) {
-    const systemArr = systemPerms[arrayName];
+    const systemArr = systemPerms?.[arrayName];
     if (!Array.isArray(systemArr) || systemArr.length === 0) continue;
     const userArr = isObjectRecord(userPerms) ? userPerms[arrayName] : undefined;
-    if (Array.isArray(userArr) && userArr.length === 0) {
+    if (mergedPerms && Array.isArray(userArr) && userArr.length === 0) {
       mergedPerms[arrayName] = cloneJsonValue(systemArr);
       warnings.push(
         `permissions.${arrayName}: user overlay is an empty array — treated as no-opinion, kept the ${systemArr.length} system rule(s). To append instead, use { "__merge": "append", "values": [...] }.`,
@@ -141,12 +159,14 @@ export function guardPermissionOverlays(system: any, user: any, merged: any): st
     }
   }
 
-  const mergedDeny = mergedPerms.deny;
-  const systemDeny = systemPerms.deny;
-  if (Array.isArray(systemDeny) && Array.isArray(mergedDeny) && mergedDeny.length < systemDeny.length) {
-    warnings.push(
-      `permissions.deny: merged output has ${mergedDeny.length} rule(s), fewer than the ${systemDeny.length} the system layer ships — the user overlay is removing deny rules. Verify this is intentional.`,
-    );
+  const systemDeny = systemPerms && hasOwnKey(systemPerms, "deny") ? systemPerms.deny : [];
+  const mergedDeny = mergedPerms && hasOwnKey(mergedPerms, "deny") ? mergedPerms.deny : [];
+  const kept = new Set(mergedDeny);
+  const removed = [...new Set(systemDeny)].filter((rule) => !kept.has(rule)).length;
+  if (removed > 0) {
+    const warning = `permissions.deny: the user overlay removes ${removed} shipped deny rule(s)`;
+    if (!allowDenyRemoval) throw new Error(`${warning}. Use --allow-deny-removal to accept this explicitly.`);
+    warnings.push(warning);
   }
 
   return warnings;
@@ -157,31 +177,128 @@ export function guardPermissionOverlays(system: any, user: any, merged: any): st
  * and spinner deployers) rather than into either source layer. The shipped settings.system.json
  * omits them on purpose, so a regeneration from system ⊕ user must carry them forward from the
  * existing output or the first SessionStart after the user creates an overlay silently removes
- * every hook (in-family audit, round 15, 7.52.0 cut). A layer that DOES define the key wins.
+ * every hook (in-family audit, round 15, 7.52.0 cut). A layer that DOES define the key wins,
+ * with one exception: hooks. See carriedFromExisting.
  */
 export const INSTALLER_OWNED_KEYS = ["hooks", "statusLine", "spinnerVerbs", "spinnerTipsOverride"] as const;
 
-/** system ⊕ user, plus the installer-owned keys of `existing` that neither layer defines. */
-export function mergeSettingsPreserving(system: any, user: any, existing: any): any {
-  const merged = mergeSettings(system, user);
-  if (existing && typeof existing === "object") {
-    for (const k of INSTALLER_OWNED_KEYS) {
-      const inLayer = (system && typeof system === "object" && k in system) || (user && typeof user === "object" && k in user);
-      if (!inLayer && k in existing) merged[k] = existing[k];
+/**
+ * True when the next merge takes the live settings.json's value of installer-owned key `k` as its
+ * base. That holds when settings.system.json does not define the key and, for every key but hooks,
+ * the overlay does not either. hooks are additive: an overlay `hooks` adds to the installed hooks and
+ * never replaces them, so the installed set stays the base even when the overlay defines hooks. One
+ * overlay hook used to replace the whole installed set, security hooks included (public issues
+ * #2588 @Alessandro-Improta, #2590 @dsather, #2466 @mj-deving). SettingsBackport reads this same
+ * rule to leave a hand edit under such a key in settings.json, where the merge already keeps it
+ * (public issues #2445 @IvanLeontev-stack, #2488 @m8ryx).
+ */
+export function carriedFromExisting(k: string | undefined, system: any, user: any): boolean {
+  if (k === undefined || !(INSTALLER_OWNED_KEYS as readonly string[]).includes(k)) return false;
+  if (isObjectRecord(system) && hasOwnKey(system, k)) return false;
+  if (k === "hooks") return true;
+  return !(isObjectRecord(user) && hasOwnKey(user, k));
+}
+
+/**
+ * The installed hooks with the overlay's hooks added. Each overlay event's matcher groups (a plain
+ * array or an append annotation) append to that event's installed groups, an identical group kept
+ * once; an event the install lacks is added. Nothing installed is ever dropped: a
+ * `{ "__merge": "remove" }` aimed at installed hooks is ignored and reported in `warnings`.
+ */
+export function mergeInstalledHooks(installed: any, overlay: any, warnings: string[] = []): any {
+  if (!isObjectRecord(installed)) return mergeSettings(undefined, overlay, "$.hooks");
+  const out = cloneJsonValue(installed);
+  if (!isObjectRecord(overlay) || isRemoveAnnotation(overlay)) {
+    warnings.push(`hooks: the overlay's hooks is not an object of events (${isRemoveAnnotation(overlay) ? "a remove marker" : typeof overlay}), so it was ignored and the installed hooks kept. An overlay can add hooks, never drop installed ones.`);
+    return out;
+  }
+  if (hasOwnKey(overlay, "__merge")) {
+    throw new Error('hooks in the overlay must be an object of events; a __merge annotation belongs on one event\'s array');
+  }
+  for (const event of Object.keys(overlay)) {
+    const value = overlay[event];
+    if (isRemoveAnnotation(value)) {
+      if (hasOwnKey(installed, event)) {
+        warnings.push(`hooks.${event}: { "__merge": "remove" } cannot drop installed hooks, so they were kept. Remove an installed hook from settings.json itself.`);
+      }
+      continue;
     }
+    const added = mergeSettings(undefined, value, `$.hooks.${event}`);
+    if (!Array.isArray(added)) {
+      throw new Error(`hooks.${event} in the overlay must be an array of matcher groups or an append annotation`);
+    }
+    const base = Array.isArray(out[event]) ? out[event] : [];
+    out[event] = applyArrayMerge(base, { __merge: "append", values: added });
+  }
+  return out;
+}
+
+/** Installed hook groups (as "Event: group") that `merged` no longer carries. Empty when nothing installed was lost. */
+export function lostInstalledHooks(installed: any, merged: any): string[] {
+  if (!isObjectRecord(installed)) return [];
+  const lost: string[] = [];
+  for (const event of Object.keys(installed)) {
+    const groups = Array.isArray(installed[event]) ? installed[event] : [];
+    const kept = isObjectRecord(merged) && Array.isArray(merged[event]) ? merged[event] : [];
+    for (const group of groups) {
+      if (!kept.some((g: any) => deepEqual(g, group))) lost.push(`${event}: ${JSON.stringify(group)}`);
+    }
+  }
+  return lost;
+}
+
+/**
+ * system ⊕ user, with each installer-owned key that carriedFromExisting names taken from `existing`
+ * (hooks: the existing hooks plus the overlay's). Notes about overlay input that was ignored go to
+ * `warnings`.
+ */
+export function mergeSettingsPreserving(system: any, user: any, existing: any, warnings: string[] = []): any {
+  if (!isObjectRecord(system)) throw new Error("system settings must be a JSON object");
+  if (!isObjectRecord(user)) throw new Error("user settings must be a JSON object");
+  const merged = mergeSettings(system, user);
+  if (!isObjectRecord(existing)) return merged;
+  for (const k of INSTALLER_OWNED_KEYS) {
+    if (!hasOwnKey(existing, k) || !carriedFromExisting(k, system, user)) continue;
+    const overlayDefines = isObjectRecord(user) && hasOwnKey(user, k);
+    merged[k] = overlayDefines ? mergeInstalledHooks(existing[k], user[k], warnings) : cloneJsonValue(existing[k]);
   }
   return merged;
 }
 
-export function mergeSettings(system: any, user: any): any {
+/**
+ * An overlay array's elements, each merged on its own so an annotation at a key inside one is
+ * consumed. An element that is itself an annotation has no form in the grammar (remove drops an
+ * object key, append stands in for a whole array), so it is refused with its path, never copied
+ * through (public issue #2497).
+ */
+function mergeArrayItems(items: any[], at: string): any[] {
+  return items.map((item, index) => {
+    const itemPath = `${at}[${index}]`;
+    if (isObjectRecord(item) && hasOwnKey(item, "__merge")) {
+      throw new Error(
+        `${itemPath}: a __merge annotation cannot be an array element. { "__merge": "remove" } drops an object key and { "__merge": "append", "values": [...] } stands in for a whole array; neither has an element form. To add hooks, list matcher groups; an installed hook is removed from settings.json itself, never through the overlay (public issue #2497).`,
+      );
+    }
+    return mergeSettings(undefined, item, itemPath);
+  });
+}
+
+/** system ⊕ user. `at` is the overlay path of `user`, used in error messages only. */
+export function mergeSettings(system: any, user: any, at = "$"): any {
   if (isAppendAnnotation(user)) {
-    return applyArrayMerge(system, user);
+    return applyArrayMerge(system, { __merge: "append", values: mergeArrayItems(user.values, `${at}.values`) });
   }
 
   if (hasInvalidMergeAnnotation(user)) {
     throw new Error(
-      '__merge annotations must use { "__merge": "append", "values": [...] }',
+      `${at}: __merge annotations must use { "__merge": "append", "values": [...] } or { "__merge": "remove" }`,
     );
+  }
+
+  // The key loops below skip a remove marker before recursing, so one that arrives here stands
+  // where no key can be dropped (the overlay's top level). Copying it would emit "__merge".
+  if (isRemoveAnnotation(user)) {
+    throw new Error(`${at}: { "__merge": "remove" } works only as an object key's value, where it drops that key`);
   }
 
   if (isObjectRecord(system) && isObjectRecord(user)) {
@@ -190,7 +307,7 @@ export function mergeSettings(system: any, user: any): any {
     for (const key of Object.keys(system)) {
       if (hasOwnKey(user, key)) {
         if (isRemoveAnnotation(user[key])) continue;
-        merged[key] = mergeSettings(system[key], user[key]);
+        merged[key] = mergeSettings(system[key], user[key], `${at}.${key}`);
       } else {
         merged[key] = cloneJsonValue(system[key]);
       }
@@ -199,14 +316,37 @@ export function mergeSettings(system: any, user: any): any {
     for (const key of Object.keys(user)) {
       if (isRemoveAnnotation(user[key])) continue;
       if (!hasOwnKey(system, key)) {
-        merged[key] = mergeSettings(undefined, user[key]);
+        merged[key] = mergeSettings(undefined, user[key], `${at}.${key}`);
       }
     }
 
     return merged;
   }
 
+  // An overlay-only object (or one replacing a scalar/array) still runs the key loop, so nested
+  // append/remove annotations are consumed, never emitted raw. public issue #2307
+  if (isObjectRecord(user)) return mergeSettings({}, user, at);
+
+  // Arrays replace, but each element is walked so annotations inside it are consumed or refused.
+  if (Array.isArray(user)) return mergeArrayItems(user, at);
+
   return cloneJsonValue(user);
+}
+
+/**
+ * The path of every object in `value` that carries a __merge key, at any depth. The last guard
+ * before settings.json is written or checked: it must come back empty whatever the inputs held,
+ * the carried installer-owned keys from the old settings.json included (public issue #2497).
+ */
+export function residualMergeKeys(value: any, at = "$"): string[] {
+  if (Array.isArray(value)) return value.flatMap((item, index) => residualMergeKeys(item, `${at}[${index}]`));
+  if (!isObjectRecord(value)) return [];
+  const found: string[] = [];
+  for (const key of Object.keys(value)) {
+    if (key === "__merge") found.push(at);
+    found.push(...residualMergeKeys(value[key], `${at}.${key}`));
+  }
+  return found;
 }
 
 /**
@@ -244,6 +384,72 @@ export function expandEnvHomeReferences(settings: any, home: string): void {
 }
 
 /**
+ * Relocated config root (GHSA-9mrq-6fc8-fmc7, @jdrolls). The shipped permission rules and
+ * autoMode prose name the root as `~/.claude`; on an install rooted elsewhere they match
+ * nothing, so the `.env` deny/ask guards, sandbox paths and root-removal guards protect the wrong
+ * directory. This rebases the SYSTEM layer's rules onto the real roots, in place, before the
+ * merge: a user overlay rule naming ~/.claude means that real directory and is left alone.
+ * At the default root it changes nothing. Same transform as the installer's
+ * skills/LifeOS/Tools/lib/env-expand.ts rebaseSettingsRoot (kept in step by
+ * MergeSettings.root.test.ts); duplicated because this runs at SessionStart and must not
+ * depend on where the installer skill lives. Returns how many strings changed.
+ */
+const DEFAULT_ROOT_TOKEN = /(^|[\s("'`=:,])(~|\$HOME|\$\{HOME\})\/\.claude(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/g;
+const PATH_RULE_TOOL = /^(?:Read|Edit|Write|Glob|Grep|NotebookEdit|NotebookRead)\(/;
+const DEFAULT_DATA_HOME_TOKEN = /(^|[\s("'`=:,])~\/\.config\/LIFEOS(?=\/)/g;
+export function rebaseSystemRoot(settings: any, home: string, configRoot: string, configuredDataHome?: string): number {
+  const trim = (p: string) => (p.length > 1 ? p.replace(/\/+$/, "") : p);
+  if (!home || !configRoot) return 0;
+  // A relative root resolves first, so "alt" never becomes Read(/alt/.env) (GHSA-9mrq follow-up, mirrors env-expand unsafeConfigRootReason).
+  const root = trim(path.resolve(configRoot)), h = trim(home);
+  // A root at or above home would widen every shipped ~/.claude rule to the whole home (Edit(~/**)) or beyond: refuse it.
+  if (root === "/" || root === h || h.startsWith(`${root}/`))
+    throw new Error(`rebaseSystemRoot: config root "${configRoot}" is the home directory or one of its ancestors; choose a dedicated directory such as ~/.claude-alt`);
+  const rel = root.startsWith(`${h}/`) ? root.slice(h.length + 1) : null;
+  const dataRoot = configuredDataHome ? trim(path.resolve(expandPathFrom(configuredDataHome, h))) : `${h}/.config/LIFEOS`;
+  const dataRel = dataRoot.startsWith(`${h}/`) ? dataRoot.slice(h.length + 1) : null;
+  const nested = rel?.startsWith(".claude/") ? rel.slice(".claude".length) : "";
+  const nestedData = dataRel?.startsWith(".config/LIFEOS/") ? dataRel.slice(".config/LIFEOS".length) : "";
+  const alreadyRebased = (value: string, start: number, suffix: string): boolean =>
+    suffix !== "" && value.startsWith(suffix, start) && /^(?:$|[/\s)"'`,*;:?!]|\.(?![A-Za-z0-9]))/.test(value.slice(start + suffix.length));
+  const rebase = (value: string, pathRule: boolean, mapDataHome: boolean) => {
+    if (mapDataHome && dataRoot !== `${h}/.config/LIFEOS`) {
+      const mapped = value.replace(DEFAULT_DATA_HOME_TOKEN, (match, lead: string, start: number) => {
+        if (alreadyRebased(value, start + match.length, nestedData)) return match;
+        return dataRel !== null ? `${lead}~/${dataRel}` : `${lead}${pathRule ? "/" : ""}${dataRoot}`;
+      });
+      if (mapped !== value) return mapped;
+    }
+    if (rel === ".claude") return value;
+    return value.replace(DEFAULT_ROOT_TOKEN, (match, lead: string, spelling: string, start: number) => {
+      if (alreadyRebased(value, start + match.length, nested)) return match;
+      return rel !== null ? `${lead}${spelling}/${rel}` : `${lead}${pathRule ? "/" : ""}${root}`;
+    });
+  };
+  let n = 0;
+  const walk = (list: unknown, kind: "permission" | "sandbox" | "prose") => {
+    if (!Array.isArray(list)) return;
+    for (let i = 0; i < list.length; i++) {
+      if (typeof list[i] !== "string") continue;
+      const next = rebase(list[i], kind === "permission" && PATH_RULE_TOOL.test(list[i]), kind !== "prose");
+      if (next !== list[i]) { list[i] = next; n++; }
+    }
+  };
+  if (isObjectRecord(settings?.permissions)) for (const k of ["allow", "deny", "ask"]) walk(settings.permissions[k], "permission");
+  if (isObjectRecord(settings?.autoMode)) for (const list of Object.values(settings.autoMode)) walk(list, "prose");
+  const filesystem = settings?.sandbox?.filesystem;
+  if (isObjectRecord(filesystem)) for (const k of ["allowWrite", "denyWrite", "denyRead"]) walk(filesystem[k], "sandbox");
+  return n;
+}
+
+/** True when this run regenerates the config root's own settings.json from its own system layer. */
+export function targetsOwnRoot(options: CliOptions): boolean {
+  const root = getClaudeDir();
+  return path.resolve(options.mode.path) === path.resolve(root, "settings.json") &&
+    path.resolve(options.systemPath) === path.resolve(root, "settings.system.json");
+}
+
+/**
  * Tool names the Claude Code harness accepts in permission rules.
  * Source: core tools always present + the deferred-tool registry surfaced via
  * ToolSearch. When the harness adds or removes a tool, update this set — a rule
@@ -263,6 +469,25 @@ export const KNOWN_TOOL_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 const PERMISSION_ARRAYS = ["allow", "ask", "deny"] as const;
+
+function validatePermissionFields(settings: Record<string, any>, layer: string): Record<string, any> | undefined {
+  if (!hasOwnKey(settings, "permissions")) return undefined;
+  const permissions = settings.permissions;
+  if (!isObjectRecord(permissions)) throw new Error(`${layer} settings: permissions must be an object`);
+  for (const key of [...PERMISSION_ARRAYS, "additionalDirectories"]) {
+    if (!hasOwnKey(permissions, key)) continue;
+    const value = permissions[key];
+    if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+      throw new Error(`${layer} settings: permissions.${key} must be a string array`);
+    }
+  }
+  for (const key of ["defaultMode", "disableBypassPermissionsMode"]) {
+    if (hasOwnKey(permissions, key) && typeof permissions[key] !== "string") {
+      throw new Error(`${layer} settings: permissions.${key} must be a string`);
+    }
+  }
+  return permissions;
+}
 
 export type DroppedRule = { array: string; rule: string; reason: string };
 
@@ -302,9 +527,11 @@ export function permissionRuleRejectionReason(rule: string): string | null {
 
   if (rule.startsWith("mcp__")) {
     const parts = rule.split("__");
-    // Valid shape: mcp__<server>__<tool-or-glob> => at least 3 parts, server
-    // segment non-empty and not itself a wildcard.
-    if (parts.length < 3 || parts[1].length === 0 || parts[1].includes("*")) {
+    // Valid shapes: mcp__<server> (every tool from that server, per the Claude
+    // Code permissions docs) or mcp__<server>__<tool-or-glob>. Either way the
+    // server segment is non-empty and not itself a wildcard. The bare form used
+    // to be pruned, which silently deleted deny rules (public PR #2484, @jackmaninov).
+    if (parts[1].length === 0 || parts[1].includes("*")) {
       return `mcp wildcard "${rule}" is not in tool position — globs are only allowed after a literal mcp__<server>__ prefix`;
     }
     return null;
@@ -421,6 +648,15 @@ export function deepEqual(left: any, right: any): boolean {
   return false;
 }
 
+function differenceAt(path: string, expected: unknown, actual: unknown): Difference {
+  const valueType = (value: unknown) => value === undefined ? "<missing>" : value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+  return { path, expectedType: valueType(expected), actualType: valueType(actual) };
+}
+
+function propertyPath(parent: string, key: string): string {
+  return /^[A-Za-z_$][\w$]*$/.test(key) ? `${parent}.${key}` : `${parent}[${JSON.stringify(key)}]`;
+}
+
 function collectDifferences(expected: any, actual: any, currentPath = "$"): Difference[] {
   if (deepEqual(expected, actual)) {
     return [];
@@ -428,7 +664,7 @@ function collectDifferences(expected: any, actual: any, currentPath = "$"): Diff
 
   if (Array.isArray(expected) || Array.isArray(actual)) {
     if (!Array.isArray(expected) || !Array.isArray(actual)) {
-      return [{ path: currentPath, expected, actual }];
+      return [differenceAt(currentPath, expected, actual)];
     }
 
     const differences: Difference[] = [];
@@ -436,9 +672,9 @@ function collectDifferences(expected: any, actual: any, currentPath = "$"): Diff
     for (let index = 0; index < length; index += 1) {
       const itemPath = `${currentPath}[${index}]`;
       if (index >= expected.length) {
-        differences.push({ path: itemPath, expected: undefined, actual: actual[index] });
+        differences.push(differenceAt(itemPath, undefined, actual[index]));
       } else if (index >= actual.length) {
-        differences.push({ path: itemPath, expected: expected[index], actual: undefined });
+        differences.push(differenceAt(itemPath, expected[index], undefined));
       } else {
         differences.push(...collectDifferences(expected[index], actual[index], itemPath));
       }
@@ -448,14 +684,14 @@ function collectDifferences(expected: any, actual: any, currentPath = "$"): Diff
 
   if (isObjectRecord(expected) || isObjectRecord(actual)) {
     if (!isObjectRecord(expected) || !isObjectRecord(actual)) {
-      return [{ path: currentPath, expected, actual }];
+      return [differenceAt(currentPath, expected, actual)];
     }
 
     const differences: Difference[] = [];
     for (const key of Object.keys(expected)) {
-      const keyPath = `${currentPath}.${key}`;
+      const keyPath = propertyPath(currentPath, key);
       if (!hasOwnKey(actual, key)) {
-        differences.push({ path: keyPath, expected: expected[key], actual: undefined });
+        differences.push(differenceAt(keyPath, expected[key], undefined));
       } else {
         differences.push(...collectDifferences(expected[key], actual[key], keyPath));
       }
@@ -463,17 +699,24 @@ function collectDifferences(expected: any, actual: any, currentPath = "$"): Diff
 
     for (const key of Object.keys(actual)) {
       if (!hasOwnKey(expected, key)) {
-        differences.push({ path: `${currentPath}.${key}`, expected: undefined, actual: actual[key] });
+        differences.push(differenceAt(propertyPath(currentPath, key), undefined, actual[key]));
       }
     }
 
     return differences;
   }
 
-  return [{ path: currentPath, expected, actual }];
+  return [differenceAt(currentPath, expected, actual)];
 }
 
 function validateRoundTripOrThrow(value: any): string {
+  const residual = residualMergeKeys(value);
+  if (residual.length > 0) {
+    throw new Error(
+      `refusing to emit settings carrying ${residual.length} __merge key(s), at ${residual.slice(0, 5).join(", ")}: a merge annotation in settings.json makes it schema-invalid and Claude Code can reject the whole file (public issue #2497). Remove it from the source layer, or from settings.json itself when an earlier merge left it there.`,
+    );
+  }
+
   let serialized: string;
 
   try {
@@ -491,24 +734,11 @@ function validateRoundTripOrThrow(value: any): string {
   return `${serialized}\n`;
 }
 
-function formatDifferenceValue(value: any): string {
-  if (value === undefined) {
-    return "<missing>";
-  }
-
-  const serialized = JSON.stringify(value);
-  if (serialized === undefined) {
-    return String(value);
-  }
-
-  return serialized;
-}
-
 function formatDifferences(differences: Difference[]): string {
   return differences
     .map(
       (difference) =>
-        `${difference.path}: expected ${formatDifferenceValue(difference.expected)}, actual ${formatDifferenceValue(difference.actual)}`,
+        `${redact(difference.path)}: expected ${difference.expectedType}, actual ${difference.actualType}`,
     )
     .join("\n");
 }
@@ -526,6 +756,7 @@ function usage(): string {
     "Usage:",
     "  bun MergeSettings.ts --system SYSTEM --user USER --output OUTPUT",
     "  bun MergeSettings.ts --system SYSTEM --user USER --check EXISTING",
+    "  --allow-deny-removal explicitly permits the overlay to remove shipped deny rules.",
   ].join("\n");
 }
 
@@ -534,6 +765,7 @@ function parseArgs(argv: string[]): CliOptions {
   let userPath: string | undefined;
   let outputPath: string | undefined;
   let checkPath: string | undefined;
+  let allowDenyRemoval = false;
 
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
@@ -563,6 +795,8 @@ function parseArgs(argv: string[]): CliOptions {
       }
       checkPath = value;
       index += 1;
+    } else if (flag === "--allow-deny-removal") {
+      allowDenyRemoval = true;
     } else {
       throw new Error(`Unknown flag: ${flag}\n${usage()}`);
     }
@@ -587,6 +821,7 @@ function parseArgs(argv: string[]): CliOptions {
   return {
     systemPath,
     userPath,
+    allowDenyRemoval,
     mode:
       outputPath !== undefined
         ? { kind: "output", path: outputPath }
@@ -623,6 +858,16 @@ export function backportBeforeOverwrite(options: CliOptions): string | null {
   return `refusing to overwrite ${options.mode.path}: backporting its hand edits failed (exit ${res.exitCode}${why ? `: ${why}` : ""}). Run bun LIFEOS/TOOLS/SettingsBackport.ts --dry-run to see the drift.`;
 }
 
+function readTextOrNull(file: string): string | null {
+  try { return readFileSync(file, "utf8"); } catch { return null; }
+}
+
+/** True when two paths name one file, symlinks followed; a path that does not resolve is compared as written. */
+export function sameFile(a: string, b: string): boolean {
+  const real = (p: string): string => { try { return realpathSync(p); } catch { return path.resolve(p); } };
+  return real(a) === real(b);
+}
+
 async function runCli(argv: string[]): Promise<number> {
   let options: CliOptions;
 
@@ -637,8 +882,7 @@ async function runCli(argv: string[]): Promise<number> {
   // <configRoot>/settings.user.json is a natural-but-wrong guess (both
   // settings.system.json and the generated settings.json live at the root),
   // and the merge reads only the canonical --user path — so a root-level copy
-  // is silently inert. On one install an entire overlay (deny rules, hooks)
-  // sat dead for days. Warn loudly whenever a root-level copy exists that is
+  // is silently inert, leaving its hooks and deny rules unapplied. Warn whenever a root-level copy exists that is
   // not the canonical file. This runs BEFORE the fresh-install no-op guard:
   // canonical-absent + root-stray-present is exactly the footgun case.
   const rootStray = path.join(getClaudeDir(), "settings.user.json");
@@ -670,8 +914,7 @@ async function runCli(argv: string[]): Promise<number> {
   try {
     // Regenerating the live settings.json first folds any hand edit made since the last merge
     // into the user overlay, whoever triggers the run, so the overwrite can never lose it.
-    // Before this only SessionStart ran the backport, and a mid-session regeneration dropped
-    // hooks added to settings.json alone (Moshi's removal on 09-28, a StopFailure hook 10-15).
+    // Backport before regeneration so edits made directly to settings.json survive a mid-session merge.
     const backportRefusal = backportBeforeOverwrite(options);
     if (backportRefusal) {
       process.stderr.write(`MergeSettings: ${backportRefusal}\n`);
@@ -679,16 +922,20 @@ async function runCli(argv: string[]): Promise<number> {
     }
     const system = await parseJsonFileOrThrow(options.systemPath);
     const user = await parseJsonFileOrThrow(options.userPath);
+    // A relocated install's own regeneration rebases the shipped rules onto its root, as
+    // InstallSettings did, so SessionStart never puts the ~/.claude literals back (GHSA-9mrq).
+    if (targetsOwnRoot(options)) rebaseSystemRoot(system, homedir(), getClaudeDir(), process.env.LIFEOS_CONFIG_DIR);
     // Both modes carry the installer-owned keys forward from the file at mode.path: --check
     // verifies what --output would write to that same file, so it must preserve them too.
     let existingOutput: unknown = null;
     if (existsSync(options.mode.path)) {
       try { existingOutput = await parseJsonFileOrThrow(options.mode.path); } catch { existingOutput = null; }
     }
-    const merged = mergeSettingsPreserving(system, user, existingOutput);
+    const hookWarnings: string[] = [];
+    const merged = mergeSettingsPreserving(system, user, existingOutput, hookWarnings);
 
-    const permWarnings = guardPermissionOverlays(system, user, merged);
-    for (const warning of permWarnings) {
+    const permWarnings = guardPermissionOverlays(system, user, merged, options.allowDenyRemoval);
+    for (const warning of [...hookWarnings, ...permWarnings]) {
       process.stderr.write(`⚠️  MergeSettings: ${warning}\n`);
     }
 
@@ -702,7 +949,7 @@ async function runCli(argv: string[]): Promise<number> {
         `⚠️  MergeSettings pruned ${dropped.length} invalid permission rule(s) the harness would reject:\n`,
       );
       for (const item of dropped) {
-        process.stderr.write(`   - permissions.${item.array}: ${item.rule}  (${item.reason})\n`);
+        process.stderr.write(`   - permissions.${item.array}: ${redact(item.rule)}  (${redact(item.reason)})\n`);
       }
       process.stderr.write(
         `   Fix these at the SOURCE (settings.system.json / settings.user.json) so the warning clears.\n`,
@@ -712,12 +959,21 @@ async function runCli(argv: string[]): Promise<number> {
     const outputJson = validateRoundTripOrThrow(merged);
 
     if (options.mode.kind === "output") {
+      // The installed hooks are the base whenever settings.system.json lacks hooks, so a merge that
+      // would drop one is a bug in this file, never a user choice: refuse the write.
+      if (carriedFromExisting("hooks", system, user) && isObjectRecord(existingOutput)) {
+        const lost = lostInstalledHooks((existingOutput as Record<string, any>).hooks, merged.hooks);
+        invariant(lost.length === 0, `the merge would drop ${lost.length} installed hook group(s) from ${options.mode.path}: ${lost.slice(0, 3).join("; ")}`);
+      }
       // Atomic: this runs at SessionStart under a 15s hook timeout, so a kill
       // mid-write must not leave settings.json truncated — that drops every
       // hook, permission rule and env var on the next launch.
       // public PR #1643, @elhoim
+      // An output that already holds these bytes is left alone. Every session start runs this merge, and rewriting
+      // an unchanged settings.json made Claude Code reload settings and fire ConfigChange in every open session
+      // (2026-11-21).
       try {
-        atomicWriteText(options.mode.path, outputJson);
+        if (readTextOrNull(options.mode.path) !== outputJson) atomicWriteText(options.mode.path, outputJson);
       } catch (error) {
         throw new Error(
           `Failed to write merged settings to ${options.mode.path}: ${formatErrorMessage(error)}`,
@@ -730,9 +986,11 @@ async function runCli(argv: string[]): Promise<number> {
       // Only when the output IS the config root's settings.json: a merge aimed at a scratch path
       // (a release-gate probe, a dry run) must not plant a snapshot anywhere, least of all inside
       // a payload under test (in-family audit, round 16, 7.52.0 cut).
-      if (path.resolve(options.mode.path) === path.resolve(getClaudeDir(), "settings.json")) {
+      // Compared with symlinks followed: a SubRouter slot's config root holds settings.json as a link to the install's,
+      // and a merge run from a slot session left the snapshot stale, so the next start backported the same drift again.
+      if (sameFile(options.mode.path, path.join(getClaudeDir(), "settings.json"))) {
         try {
-          atomicWriteText(MERGE_SNAPSHOT_PATH, outputJson);
+          if (readTextOrNull(MERGE_SNAPSHOT_PATH) !== outputJson) atomicWriteText(MERGE_SNAPSHOT_PATH, outputJson);
         } catch {
           process.stderr.write(`⚠️  could not write merge snapshot to ${MERGE_SNAPSHOT_PATH}\n`);
         }

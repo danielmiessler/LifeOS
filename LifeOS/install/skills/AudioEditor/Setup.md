@@ -17,7 +17,7 @@ pipx install insanely-fast-whisper
 
 `ffmpeg` and `ffprobe` (installed together) run every cut and measurement. `Transcribe.ts` uses `insanely-fast-whisper` when it is on your PATH and falls back to the standard `whisper` command (`pip install openai-whisper`). If neither exists it stops with `No whisper variant found`. Analyze calls Claude through `LIFEOS/TOOLS/Inference.ts`, so the `claude` command must be logged in.
 
-Optional: a `PREFERENCES.md` at `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/AudioEditor/` overrides the defaults. The installer puts a starter there; if it is missing, `bun ~/.claude/skills/LifeOS/Tools/ScaffoldUser.ts --apply` copies any missing starter file into place and never overwrites one you have edited. Its keys, each optional:
+Optional: a `PREFERENCES.md` at `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/AudioEditor/` overrides the defaults. The installer puts a starter beside it as `PREFERENCES.example.md`, which no skill reads; copy it to `PREFERENCES.md` to use it; if it is missing, `bun ~/.claude/skills/LifeOS/Tools/ScaffoldUser.ts --apply` copies any missing starter file into place and never overwrites one you have edited. Its keys, each optional:
 
 - `Default cleaning mode`: standard or aggressive for a plain "clean this" request (default standard).
 - `Polish`: whether the Cleanvoice pass runs unasked (default only when requested).

@@ -1,6 +1,15 @@
 /**
- * @version 4.3.2
+ * @version 4.0.4.8
  * texting-guard-core.ts — pure decision logic for TextingGuard.hook.ts (Relay, the LifeOS text interface).
+ *
+ * 4.4.0 (injection-defense-one-system ISC-18, Relay ISA F39): the injection-shape tripwire, the list of message
+ * patterns the bridge matched on every text, is removed with its normalizer. It decided by the wording of a message,
+ * which LifeOS's one prompt-injection defense rules out, and it dropped the principal's own texts. Outside words now
+ * reach a model as data under the Security Protocol rule and the auto-mode judge. decide() is unchanged: SENSITIVE,
+ * the CONFIRM holds and the locked tier stay.
+ *
+ * What governs outbound actions from a text session is the same as the terminal: the auto-mode judge, the native
+ * permission rules, and this guard's CONFIRM holds for sends to other people (injection-defense-one-system ISC-11).
  *
  * 4.3.0 (Relay ISA F22, ISC-330): a mail read aimed at a login, verification or one-time code asks first (CONFIRM)
  * where it would have run unasked, and is never a locked-tier read; every other mail read runs as before. Tightens only.
@@ -9,7 +18,7 @@
  * launchd plist, and a launchctl stop of the Relay job are SENSITIVE; the injection tripwire normalizes text first.
  *
  * 4.0.0: TERMINAL PARITY. A text from the principal's number runs under exactly what governs the terminal —
- * settings.json permissions, auto mode, and every terminal hook (TaintGuard included) — and this guard adds only:
+ * settings.json permissions and auto mode (the terminal's own judge) — and this guard adds only:
  *   SENSITIVE  the text channel's own auth surface (bridge, allowlist config/state, this guard) and shapes that
  *              leave the guarded process (nested `claude`, LIFEOS_TEXTING_* blanking, isolated sub-agents).
  *   CONFIRM    the terminal's own ask-first classes (deploy, delete, money, publish/push, sends to other people),
@@ -19,25 +28,27 @@
  * The historical notes below describe earlier versions.
  *
  * Relay runs the real DA over iMessage with the terminal's full tool surface. This module is the
- * deterministic half of the security model the principal ratified on 2026-09-04 (Relay ISA § Articulation):
+ * deterministic half of the Relay security model (Relay ISA § Articulation):
  *
  *   WHO        the sender allowlist — bridge-side, before any model runs (not in this file).
  *   UNLOCKED   the covert countersign has been cleared this session (or within the idle window).
  *              An unlocked session IS the terminal: every tool runs. No read/write tiering of ordinary work.
  *   LOCKED     a new session, or one idle past the window. Only NATIVE reads run — Read, Grep, Glob,
- *              WebSearch, and WebFetch to hosts we own. Everything else is HELD: denied with an
+ *              WebSearch, and WebFetch to domains we own (never loopback or an IP literal). Everything else is HELD: denied with an
  *              instruction to answer what it can and end on one natural check-in ("Want me to pull that up?").
  *              Bash while locked is never parsed for read-ness; it is held and offered — except the 3.3.0
- *              closed-grammar allowlist of exact read-only CLI invocations (calendar/mail/contacts reads), see lockedCliRead().
+ *              closed-grammar allowlist of exact read-only CLI invocations, see lockedCliRead(). The release ships no rows;
+ *              an install lists its own in LIFEOS/USER/SECURITY/texting-locked-clis.json.
  *
- * Two constraints ride EVERY tier, because they are about where data and damage go, not who is asking:
+ * One constraint rides EVERY tier, because it is about where data and damage go, not who is asking:
  *   SENSITIVE  secrets and credentials (LifeOS and the usual dotfiles), the guard's own state, the guard's
  *              import closure, the bridge, hooks, settings, launchd, SSH, Keychain, harness transcripts:
- *              never touched. Doctrine files (CLAUDE.md, OPERATIONAL_PREFERENCES, the system prompt, identity):
+ *              never touched. Doctrine files (CLAUDE.md, PREFERENCES, the system prompt, identity):
  *              reachable only through the native Read/Grep/Glob tools — any Bash mention or Write/Edit is refused.
  *              Shell shapes that could blank or bypass the guard (a nested `claude`, LIFEOS_TEXTING_* assignment,
  *              `unset`, `env -i/-u`) are refused outright.
- *   EGRESS     sends name only the principal's own channels; shell network reach never leaves owned hosts.
+ *   (Before 4.0.0 a second constraint, EGRESS, refused sends to foreign recipients and shell reach to non-owned hosts;
+ *   it was replaced by the CONFIRM hold on sends to other people and removed in 4.3.4.)
  *
  * One gate mirrors the terminal's "confirm before irreversible" (unlocked only):
  *   CONFIRM    deploy / delete / send / spend / publish / service / secrets / interpreter-escape shapes are held
@@ -45,26 +56,25 @@
  *              An approved EXACT fingerprint allows that one call once.
  *
  * 3.4.0: Unlocked sends to address-book contacts require confirmation of the exact call,
- * with one-shot approval consumption. Unknown recipients and non-owned network destinations
- * remain EGRESS refusals; sensitive surfaces and the locked tier are unchanged. The guard
+ * with one-shot approval consumption. Sensitive surfaces and the locked tier are unchanged. The guard
  * imports only node builtins, including for resolving the locked CLI overlay path.
  *
- * 3.1.0 (2026-09-04, Max review of 3.0.0): this module now imports ONLY node builtins — the owned-host
- * oracle is inlined — so the guard's import closure is `hooks/` plus the runtime, and every file in that
+ * This module imports only Node builtins. The owned-host oracle is inlined — so the guard's import closure is `hooks/` plus the runtime, and every file in that
  * closure, the bridge, and the countersign tool are SENSITIVE. State-dir matching goes through realpathSync
  * (the MEMORY symlink's real path was reachable), Grep/Glob refuse ancestors of secret dirs, the secret set
  * covers the standard credential dotfiles and harness transcripts, the countersign hash is salted, and a
  * challenge closes after a bounded number of misses.
- * 3.0.0 (2026-09-04): the 2.x read/write shell classifier is deleted — deciding whether an arbitrary shell
- * string "is a read" cannot be made sound, and it refused the principal's legitimate reads.
+ * The locked tier authorizes only literal invocations from its configured read grammar.
  * Nothing personal lives here: numbers, mailboxes and the countersign hash come from the bridge's 0600 config.
  */
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
-export type DenyKind = "LOCKED" | "SENSITIVE" | "EGRESS" | "CONFIRM" | "CONFIRM_TAP";
+/** REDIRECT (GHSA-6q53): refused with a model-facing redirect and nothing held, because what would run cannot be bound. */
+export type DenyKind = "LOCKED" | "SENSITIVE" | "CONFIRM" | "CONFIRM_TAP" | "REDIRECT";
 
 export interface OwnChannels { numbers: string[]; emails: string[]; discordUserIds: string[] }
 export interface GuardConfig {
@@ -72,22 +82,34 @@ export interface GuardConfig {
   contactChannels?: { numbers: string[]; emails: string[] };
   /** Relay F36 ISC-432: Ring 1 handles (the bridge's chatFrom, rebuilt from the ring files by Rings.ts relay --apply) */
   trustedHandles?: string[];
+  /** Relay F52 (ISC-538..540): what the unlocked principal line leaves to the auto-mode judge, which every text session
+   *  runs under and which reads his own words. Absent: every ask-first class is held, as before. "narrow": a deploy,
+   *  a `git push` and an email to Ring 1 are not held. Delete, spend, a public publish, a send outside Ring 1, a mail
+   *  code, every SENSITIVE shape and any step the guard cannot read are held in every scope. There is no wider scope:
+   *  a step the guard cannot read is one where its other checks did not run, so nothing can vouch for it. */
+  scope?: "narrow";
+  /** Relay F52 (ISC-541): the held line shown to him is a plain sentence built here, never the command. */
+  plainHolds?: boolean;
+  /** Tex F53: the session's reply goes through the reply tool, which does nothing itself; absent, it is held like any tool. */
+  replyTool?: boolean;
   /** ms of inactivity after which an unlocked session re-locks (default 2h) */
   unlockIdleMs: number;
   /** ms a pending challenge (locked hold) stays answerable by the countersign (default 15 min) */
   challengeTtlMs: number;
-  /** ms a pending in-thread confirm stays answerable by a short yes (default 10 min) */
+  /** How long a pending in-thread confirmation can be answered with a short yes (default 24 h). */
   confirmTtlMs: number;
   countersignSha256?: string;
   /** random salt hashed in front of the normalized phrase; absent on pre-3.1 configs (plain sha256) */
   countersignSalt?: string;
   /** the bridge's 0600 state dir; always sensitive (set by the hook from LIFEOS_TEXTING_STATE) */
   stateDir?: string;
+  /** GHSA-6q53: extra git work trees whose HEAD anchors a script, beside ~/.claude and ~/.config/LIFEOS/USER */
+  trustedRoots?: string[];
 }
 export interface SenderAuth {
   unlockedUntil?: string;
   challengePending?: { ts: string; fingerprint: string; summary?: string; attempts?: number };
-  confirmPending?: { ts: string; fingerprint: string; tool: string; summary: string };
+  confirmPending?: { ts: string; fingerprint: string; tool: string; summary: string; plain?: string };
   approved?: { fingerprint: string; until: string };
   lastSeen?: string;
 }
@@ -100,14 +122,27 @@ export interface Decision {
   message?: string;
   /** set on an allow that spent a one-shot approval; the hook clears auth.approved */
   consumeApproval?: boolean;
+  /** GHSA-6q53: set only on a call that runs non-anchored files. The hook binds the pending approval and the one-shot
+   *  marker to this fingerprint (the command plus each file's hash) and shows this summary; every other call keeps
+   *  fingerprint() and summarize(). */
+  fingerprint?: string;
+  summary?: string;
+  /** the non-anchored files judged for this call */
+  scripts?: ScriptFile[];
+  /** Relay F52: every reason this call is held for, set only when a scope or plain held lines are configured */
+  reasons?: string[];
 }
 
 export const DEFAULT_CONFIG: GuardConfig = {
   ownChannels: { numbers: [], emails: [], discordUserIds: [] },
   unlockIdleMs: 2 * 60 * 60_000,
   challengeTtlMs: 15 * 60_000,
-  confirmTtlMs: 10 * 60_000,
+  confirmTtlMs: 24 * 60 * 60_000,
 };
+/** How long a yes stays spendable once it is given. The session re-issues the held call at once, so this stays short
+ *  however long the question itself was allowed to wait. A window that also bounded the question would let a yes sent
+ *  late fall outside it, be read as a new message, and be answered by asking again. */
+export const APPROVAL_RUN_MS = 10 * 60_000;
 /** Non-matching texts a challenge survives before it closes (a fresh hold reopens it). Bounds guessing. */
 export const MAX_COUNTERSIGN_MISSES = 8;
 
@@ -136,6 +171,12 @@ export function fingerprint(toolName: string, toolInput: unknown): string {
   }
   return sha256(`${toolName}\n${JSON.stringify(salient ?? null)}`).slice(0, 12);
 }
+/** The longest held action the principal can approve by text (public GHSA-6q53-xxc5-7rhv, @hjbrandt). The bridge
+ *  shows a held action whole on its own line (handler.ts heldActionLine); one that does not fit is never held for a
+ *  yes, since he would be approving text he was not shown. Both sides measure heldSummaryText(). */
+export const HELD_SUMMARY_MAX = 600;
+/** A held action's summary as the principal reads it: whitespace runs collapsed to one space, trimmed. */
+export function heldSummaryText(summary: string): string { return summary.replace(/\s+/g, " ").trim(); }
 /** A one-line human summary of a tool call, for the check-in / confirm continuation and the log. */
 export function summarize(toolName: string, toolInput: unknown): string {
   const ti = (toolInput ?? {}) as Record<string, unknown>;
@@ -153,7 +194,7 @@ function expandHome(p: string): string { return p.replace(/^~(?=\/|$)/, HOME()).
  *  plugin root, CLAUDE_CONFIG_DIR, dirname(LIFEOS_SKILLS_DIR), then ~/.claude. Inlined, not imported: this
  *  module's import closure is node builtins only (3.1.0). Two users: the locked-CLI overlay loader (whose
  *  precedence this is, unchanged) and secretDirs, where it is ADDED to the HOME-profile literal on the deny
- *  side, never swapped for it. The LOCKED_CLIS path match and the owned-host list keep the literal. */
+ *  side, never swapped for it. The locked-CLI path match and the owned-host list keep the literal. */
 export function claudeDir(): string {
   const expand = (path: string) => path.replace(/^(?:\$HOME|\$\{HOME\}|~)(?=\/|$)/, homedir());
   const configured = process.env.CLAUDE_PLUGIN_ROOT || process.env.CLAUDE_CONFIG_DIR;
@@ -165,9 +206,7 @@ export function claudeDir(): string {
 function realOrSelf(p: string): string { if (!p) return p; try { return realpathSync(p); } catch { return p; } }
 function stripSlash(p: string): string { return p.replace(/\/+$/, ""); }
 
-// ── owned hosts (inlined from taint.ts so the guard imports nothing outside node builtins) ──
-const LOCAL_HOST_RE =
-  /^(?:localhost|127\.(?:\d{1,3}\.){2}\d{1,3}|0\.0\.0\.0|\[::1\]|::1|10\.(?:\d{1,3}\.){2}\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|(?:[A-Za-z0-9-]+\.)+(?:lan|local|internal|home))$/i;
+// ── owned hosts (inlined so the guard imports nothing outside node builtins) ──
 let ownedCache: { dir: string; set: Set<string> } | null = null;
 /** Domains we own: the Workflows infra inventory plus USER/SECURITY/owned-hosts.json. Both files are SENSITIVE below. */
 export function ownedDomains(): Set<string> {
@@ -184,13 +223,6 @@ export function ownedDomains(): Set<string> {
   } catch { /* no extra list */ }
   ownedCache = { dir, set: out };
   return out;
-}
-export function isOwnedHost(hostWithPort: string): boolean {
-  const host = hostWithPort.replace(/:\d+$/, "").toLowerCase();
-  if (!host) return false;
-  if (LOCAL_HOST_RE.test(host)) return true;
-  for (const d of ownedDomains()) if (host === d || host.endsWith(`.${d}`)) return true;
-  return false;
 }
 /** Test seam. */
 export function resetOwnedCache(): void { ownedCache = null; }
@@ -246,10 +278,20 @@ function ansiCBody(body: string): string {
  * `computed` says some part is computed; `tail` says a computed part (or a glob) follows the word's last literal `/`,
  * so the file name it names is unknown; `split` says an unquoted expansion or glob can turn it into several words.
  */
-interface LexWord { text: string; computed: boolean; tail: boolean; split: boolean; redirect?: boolean; quoted?: boolean; fd?: string }
+interface LexWord {
+  text: string; computed: boolean; tail: boolean; split: boolean; redirect?: boolean; quoted?: boolean; fd?: string;
+  /** GHSA-6q53: the word with `$HOME`/`${HOME}` expanded, set when HOME is its only computed part, so a script path
+   *  spelled `"$HOME/<install>/…"` can be read. Every other check still sees the word as computed. */
+  home?: string;
+}
 /** One line lexed: its simple commands, the substitution bodies it runs, and the stdin texts it spells (heredoc bodies
  *  and here-strings), which run as code only when the line feeds them to a shell. */
-interface LexLine { cmds: LexWord[][]; subs: string[]; stdinTexts: string[]; writes: string[] }
+interface LexLine { cmds: LexWord[][]; subs: string[]; stdinTexts: string[]; writes: string[]; /** per sub: the index in cmds of the command whose words it builds, -1 unknown */ subOwner: number[];
+  /** Offsets in the source of each `#` that starts a comment at this level (never one inside quotes, a heredoc body or
+   *  a substitution, whose bodies are read on their own). */
+  comments: number[];
+  /** Per command in `cmds`: it runs in a process of its own (a subshell, a pipeline, the background). */
+  loose: boolean[] }
 
 /** The body of a `$(…)` whose `(` is at `open` in `s`, and the index after its `)`; -1 when unbalanced. */
 function readParen(s: string, open: number): [string, number] {
@@ -324,31 +366,48 @@ const WORD_END = /[\s;&|()<>]/;
 function lexLine(src: string): LexLine | null {
   const cmds: LexWord[][] = [];
   const subs: string[] = [];
+  const subOwner: number[] = [];
+  /** Substitutions read since the last command was pushed belong to command `owner`. */
+  const claimSubs = (owner: number) => { while (subOwner.length < subs.length) subOwner.push(owner); };
   const stdinTexts: string[] = [];
   /** Files the line's output redirects write (`> f`, `>> f`, `&> f`). */
   const writes: string[] = [];
+  const comments: number[] = [];
   let cur: LexWord[] = [];
   let w = "", has = false, comp = false, tail = false, split = false, quoted = false;
+  /** The word with HOME expanded, and whether HOME is the only computed part so far. */
+  let wh = "", homeOnly = true;
   /** Heredocs opened on the current line; their bodies start after its newline. */
   const pending: Array<{ delim: string; quoted: boolean; strip: boolean }> = [];
   /** `case … in` patterns: the words before `)` are patterns, never a command (`*.ts) bun x;;`). */
   let caseLevel = 0, casePat = false;
-  const lit = (s: string) => { w += s; has = true; if (s.includes("/")) tail = false; };
-  const computedPart = (splittable: boolean) => { w += COMPUTED_MARK; has = true; comp = true; tail = true; if (splittable) split = true; };
-  const glob = (s: string) => { w += s; has = true; comp = true; tail = true; split = true; };
+  const lit = (s: string) => { w += s; wh += s; has = true; if (s.includes("/")) tail = false; };
+  const computedPart = (splittable: boolean) => { w += COMPUTED_MARK; has = true; comp = true; tail = true; homeOnly = false; if (splittable) split = true; };
+  /** A parameter expansion: `$HOME`/`${HOME}` is still computed for every check, and readable for a script path. */
+  const paramPart = (from: number, to: number, splittable: boolean) => {
+    const isHome = /^\$(?:HOME|\{HOME\})$/.test(src.slice(from, to));
+    const wasHomeOnly = homeOnly;
+    computedPart(splittable);
+    if (isHome) { homeOnly = wasHomeOnly; wh += process.env.HOME ?? homedir(); }
+  };
+  const glob = (s: string) => { w += s; wh += s; has = true; comp = true; tail = true; split = true; homeOnly = false; };
   const endWord = () => {
     if (has) {
       const prev = cur[cur.length - 1];
       if (prev?.redirect && /^<<-?$/.test(prev.text)) pending.push({ delim: w, quoted, strip: prev.text === "<<-" });
       if (prev?.redirect && prev.text === "<<<") stdinTexts.push(w);
       if (prev?.redirect && prev.text.includes(">")) writes.push(w);
-      cur.push({ text: w, computed: comp, tail, split, quoted });
-      if (!casePat && cur.length === 3 && w === "in" && !quoted && cur[0]!.text === "case" && !cur[0]!.quoted && !cur[0]!.computed) { cmds.push(cur); cur = []; caseLevel++; casePat = true; }
+      cur.push({ text: w, computed: comp, tail, split, quoted, ...(comp && homeOnly ? { home: wh } : {}) });
+      if (!casePat && cur.length === 3 && w === "in" && !quoted && cur[0]!.text === "case" && !cur[0]!.quoted && !cur[0]!.computed) { cmds.push(cur); loose.push(parens > 0 || prevLoose); cur = []; caseLevel++; casePat = true; }
       else if (caseLevel > 0 && cur.length === 1 && w === "esac" && !quoted) { cur = []; caseLevel--; casePat = false; }
     }
-    w = ""; has = false; comp = false; tail = false; split = false; quoted = false;
+    w = ""; has = false; comp = false; tail = false; split = false; quoted = false; wh = ""; homeOnly = true;
   };
-  const endCmd = () => { endWord(); if (cur.length && !casePat) cmds.push(cur); cur = []; };
+  /** Per command: it runs in a process of its own (inside `( … )`, or beside a pipe `|` or a background `&`), so a
+   *  `cd` there does not move the line's own directory. */
+  const loose: boolean[] = [];
+  let parens = 0, prevLoose = false;
+  const endCmd = (sepLoose = false) => { endWord(); if (cur.length && !casePat) { claimSubs(cmds.length); cmds.push(cur); loose.push(parens > 0 || prevLoose || sepLoose); } cur = []; };
   const substitution = (i: number, splittable: boolean): number => {
     const [body, next] = subAt(src, i);
     if (next < 0) return -1;
@@ -385,11 +444,12 @@ function lexLine(src: string): LexLine | null {
   };
   for (let i = 0; i < src.length;) {
     const c = src[i]!;
-    if (c === "#" && !has) { const e = src.indexOf("\n", i); i = e < 0 ? src.length : e; continue; }
+    if (c === "#" && !has) { comments.push(i); const e = src.indexOf("\n", i); i = e < 0 ? src.length : e; continue; }
     if (c === "\n") {
       if (casePat) { endWord(); i++; continue; }
       endCmd();
-      if (pending.length) { const next = heredocBodies(i); if (next === null) return null; i = next; } else i++;
+      prevLoose = false;
+      if (pending.length) { const next = heredocBodies(i); if (next === null) return null; claimSubs(cmds.length - 1); i = next; } else i++;
       continue;
     }
     if (c === "\\") { if (src[i + 1] === undefined) lit("\\"); else if (src[i + 1] !== "\n") { lit(src[i + 1]!); quoted = true; } i += 2; continue; }
@@ -407,7 +467,7 @@ function lexLine(src: string): LexLine | null {
         const d = src[j]!;
         if (d === "\\") { if (/[$`"\\\n]/.test(src[j + 1] ?? "")) { if (src[j + 1] !== "\n") lit(src[j + 1]!); j += 2; } else { lit("\\"); j++; } continue; }
         if ((d === "$" && src[j + 1] === "(") || d === "`") { const next = substitution(j, false); if (next < 0) return null; j = next; continue; }
-        if (d === "$") { const e = paramEnd(src, j, subs); if (e === -2) return null; if (e > 0) { computedPart(false); j = e; continue; } }
+        if (d === "$") { const e = paramEnd(src, j, subs); if (e === -2) return null; if (e > 0) { paramPart(j, e, false); j = e; continue; } }
         if (d === COMPUTED_MARK) { computedPart(false); j++; continue; }
         lit(d); j++;
       }
@@ -415,7 +475,7 @@ function lexLine(src: string): LexLine | null {
       i = j + 1; continue;
     }
     if ((c === "$" && src[i + 1] === "(") || c === "`") { const next = substitution(i, true); if (next < 0) return null; i = next; continue; }
-    if (c === "$") { const e = paramEnd(src, i, subs); if (e === -2) return null; if (e > 0) { computedPart(true); i = e; continue; } }
+    if (c === "$") { const e = paramEnd(src, i, subs); if (e === -2) return null; if (e > 0) { paramPart(i, e, true); i = e; continue; } }
     if (c === "*" || c === "?") { glob(c); i++; continue; }
     if (c === "[" || c === "{") {
       // `[…]` is a glob and `{a,b}` / `{1..3}` a brace expansion only when closed within the word.
@@ -429,7 +489,16 @@ function lexLine(src: string): LexLine | null {
     if (casePat && c === "(" && !has && !cur.length) { i++; continue; }
     if (casePat && c === ")") { endWord(); cur = []; casePat = false; i++; continue; }
     if (c === ";" && caseLevel > 0 && (src[i + 1] === ";" || src[i + 1] === "&")) { endCmd(); casePat = true; i += src[i + 1] === ";" && src[i + 2] === "&" ? 3 : 2; continue; }
-    if (c === ";" || c === "&" || c === "|" || c === "(" || c === ")") { endCmd(); i++; continue; }
+    if (c === ";" || c === "&" || c === "|" || c === "(" || c === ")") {
+      const pair = (c === "&" || c === "|") && src[i + 1] === c; // `&&`, `||`: the next command runs in this shell
+      const sepLoose = (c === "&" || c === "|") && !pair;
+      endCmd(sepLoose);
+      prevLoose = sepLoose;
+      if (c === "(") parens++;
+      else if (c === ")") parens = Math.max(0, parens - 1);
+      i += pair ? 2 : 1;
+      continue;
+    }
     if (/\s/.test(c)) { endWord(); i++; continue; }
     if (c === "<" || c === ">") {
       // `2>file` and `<<<text`: the descriptor digits belong to the operator, never a word of their own.
@@ -445,7 +514,8 @@ function lexLine(src: string): LexLine | null {
   }
   endCmd();
   if (caseLevel > 0) return null; // an unterminated case: bash runs none of it, and the walker does not guess
-  return { cmds, subs, stdinTexts, writes };
+  claimSubs(-1);
+  return { cmds, subs, stdinTexts, writes, subOwner, comments, loose };
 }
 /** A command's words with redirect operators and their targets removed: the program and its arguments. */
 function argWords(cmd: LexWord[]): LexWord[] {
@@ -457,7 +527,7 @@ function argWords(cmd: LexWord[]): LexWord[] {
 const SHELL_PROGRAMS = new Set(["bash", "sh", "zsh", "dash", "ksh", "fish", "mksh", "yash", "tcsh", "csh"]);
 /** Words that run the command after them, plus the reserved words a command may follow. */
 const PEEL_WORDS = new Set(["env", "command", "builtin", "exec", "nohup", "nice", "time", "timeout", "gtimeout", "caffeinate", "stdbuf", "sudo", "doas", "setsid", "xargs", "chronic", "unbuffer", "ionice", "arch", "script", "then", "do", "else", "elif", "if", "while", "until", "!", "{", "rtk", "xcrun", "coproc", "busybox",
-  // zsh precommand modifiers (the harness shell is zsh): `noglob claude`, `nocorrect claude`, `- claude`, `repeat 2 claude`
+  // Account for zsh precommand modifiers such as `noglob claude` and `nocorrect claude`.
   "noglob", "nocorrect", "-", "repeat"]);
 /** Per wrapper: options whose next word is their value, and options known to take none. Any other option is read
  *  both ways, since an option the guard does not know may or may not take the next word. */
@@ -511,6 +581,9 @@ export interface WalkCommand {
   depth: number;
   /** xargs or find supplies more arguments than the text shows. */
   moreArgs: boolean;
+  /** For a command inside a substitution: the index in ShellWalk.commands of the outermost command whose words the
+   *  substitution builds (it runs before that command); -1 when not known. Undefined outside substitutions. */
+  owner?: number;
 }
 export interface ShellWalk {
   commands: WalkCommand[];
@@ -524,6 +597,18 @@ export interface ShellWalk {
    *  file operand, a program word). A file written and run in one line runs text the guard never read. */
   writes: string[];
   runs: string[];
+  /** GHSA-6q53-xxc5-7rhv: every file the line runs as code (a shell's or source's file operand, an interpreter's
+   *  script and its code-loading options, a package script, a text file run by its path), for judgeScripts(). */
+  scripts: ScriptOperand[];
+  /** Every literal `cd`/`pushd` target the line names, in walk order; null for a computed or unknown one. */
+  dirs: Array<string | null>;
+  /** Per entry of `dirs`: the index in `commands` of the `cd` that names it, and whether that cd may not move the
+   *  line's own directory (it runs in a subshell, a pipeline, the background or a nested body). */
+  dirCmds: number[];
+  dirLoose: boolean[];
+  /** Every variable the line sets (`X=v cmd`, `X=v`, `export X=v`, `read X`, `for X in`, `unset X`…): its name, the
+   *  value word when one is spelled, and the index in `commands` of the command that sets it. */
+  assigns: Array<{ name: string; value: LexWord | null; cmd: number }>;
   /** A program word (any reading) has a computed or globbed file name, or a computed word stands where a shell's
    *  option could be: what runs cannot be read from the text. */
   computedProgram: boolean;
@@ -581,7 +666,8 @@ const walkCache = new Map<string, ShellWalk>();
 export function walkShell(cmd: string): ShellWalk {
   const hit = walkCache.get(cmd);
   if (hit) return hit;
-  const out: ShellWalk = { commands: [], lines: [], opaque: false, stdinShell: false, computedProgram: false, writes: [], runs: [] };
+  const out: ShellWalk = { commands: [], lines: [], opaque: false, stdinShell: false, computedProgram: false, writes: [], runs: [], scripts: [], dirs: [], dirCmds: [], dirLoose: [], assigns: [] };
+  subOwnerNow = undefined;
   try {
     visitLine(cmd.replace(/\\\r\n/g, "\\\n"), 0, out);
   } catch {
@@ -610,6 +696,298 @@ function maySameFile(written: string, run: string, runs: string[]): boolean {
   if (runs.some((r) => PATH_REBINDERS.has(progName(r)))) return true;
   return physicalPath(written) === physicalPath(run);
 }
+// ── script operands (GHSA-6q53-xxc5-7rhv, @hjbrandt) ─────────────────────
+// The walker names every file a line runs as code, so judgeScripts() can judge a file that is not anchored exactly as
+// if its contents had been passed inline. Interpreters take "the first non-option word is the script path" (as the
+// inline-code check reads them), with each one's options that take a value, load code, or carry inline code.
+/** How a script operand is run: by a shell, by its own path, as a Python module, as a package.json script, or by the
+ *  named interpreter. */
+export type ScriptLang = "shell" | "exec" | "module" | "package" | string;
+interface FoundScript {
+  word: LexWord;
+  lang: ScriptLang;
+  /** bun/node `-r`-style code loading: judged only when it names a file (a bare name is a package). */
+  load?: boolean;
+  /** bun's bare word: a file when it names one, otherwise a package.json script. */
+  fileOrPackage?: boolean;
+  /** Readings of one command whose script word differs (an option the walker does not know may take a value): the
+   *  file is missing only when no reading names one. */
+  group?: number;
+  /** `bun --cwd D`, `npm --prefix D`: the directory a relative operand resolves from. */
+  base?: string;
+  /** The shell searches PATH for a name without a slash: before the directory (`source`, `.`), or when the file is
+   *  not in the directory (`bash`, `sh`). */
+  pathSearch?: "first" | "fallback";
+  /** Set when what runs cannot be bound (xargs or find supplies the script, `env -C` moves the directory): refused. */
+  unbound?: string;
+  /** Set when inline code loads a file whose path is computed: held as unreadable. */
+  unreadable?: string;
+}
+export interface ScriptOperand extends FoundScript {
+  /** Index into ShellWalk.commands of the command that runs it. */
+  cmd: number;
+  depth: number;
+}
+/**
+ * What a `cd`/`pushd`/`popd` makes the directory: a literal target, HOME for a bare `cd`, `$HOME`/`${HOME}` as the real
+ * home (judgeScripts refuses a line that assigns HOME), or null when the walker does not model it: a computed target,
+ * `-`, a stack index, `~user`, more than one operand (zsh's `cd old new`), an option bash's `cd` does not have (zsh's
+ * `-q`, pushd's `-n`), `-P` with `..` (physical, not the logical path resolve() reads), or a relative target while the
+ * environment sets CDPATH.
+ */
+function cdTarget(name: string, args: LexWord[]): string | null {
+  if (name === "popd") return null;
+  let i = 0, physical = false;
+  for (; i < args.length; i++) {
+    const t = args[i]!;
+    if (t.computed) break;
+    if (t.text === "--") { i++; break; }
+    if (name === "cd" && /^-[LPe@]+$/.test(t.text)) { if (t.text.includes("P")) physical = true; continue; }
+    if (/^-./.test(t.text)) return null;
+    break;
+  }
+  const ops = args.slice(i);
+  if (ops.length > 1) return null;
+  const t = ops[0];
+  if (!t) return name === "cd" ? "~" : null;
+  const target = t.computed ? t.home : t.text;
+  if (target === undefined || target === "-" || /^[+-]\d+$/.test(target) || /^~[^/]/.test(target)) return null;
+  if (physical && target.split("/").includes("..")) return null;
+  if (process.env.CDPATH && !/^(?:\/|~(?:\/|$)|\.\.?(?:\/|$))/.test(target)) return null;
+  return target;
+}
+/** True when an `env -C DIR`, `env --chdir=DIR` or `sudo -D DIR` before program word `p` moves the directory it runs in. */
+function chdirBefore(words: LexWord[], p: number): boolean {
+  let wrapper = "";
+  for (let k = 0; k < p; k++) {
+    const w = words[k]!;
+    const name = progName(w.text);
+    if (!w.computed && (name === "env" || name === "sudo")) { wrapper = name; continue; }
+    if (!wrapper) continue;
+    if (/^--chdir(?:=|$)/.test(w.text) || (wrapper === "env" ? /^-[^-]*C/ : /^-[^-]*D/).test(w.text)) return true;
+  }
+  return false;
+}
+interface InterpSpec {
+  /** Options whose next word (or `=value`) is a value. */
+  value: ReadonlySet<string>;
+  /** Options whose value is code the interpreter loads before the script. */
+  load: ReadonlySet<string>;
+  /** Options that carry inline code (the inline-code check judges it); no script follows. */
+  inline: ReadonlySet<string>;
+  /** Options whose value is the script itself (`php -f x.php`). */
+  script?: ReadonlySet<string>;
+  /** Subcommands: a first word that is not a script. */
+  subs: ReadonlySet<string>;
+  /** Subcommands after which the options and the script follow (`bun run x.ts`, `deno run x.ts`). */
+  runWords: ReadonlySet<string>;
+  /** Python's short-option grammar (`-uWignore`, `-m mod`). */
+  python?: boolean;
+}
+const S = (...xs: string[]) => new Set(xs);
+const NODE_VALUE = S("-C", "--conditions", "--env-file", "--env-file-if-exists", "--title", "--input-type", "--redirect-warnings", "--disable-warning", "--test-reporter", "--test-reporter-destination", "--watch-path", "--cpu-prof-dir", "--cpu-prof-name", "--heap-prof-dir", "--heap-prof-name", "--diagnostic-dir", "--report-dir", "--report-directory", "--report-filename", "--icu-data-dir", "--openssl-config", "--tls-keylog", "--inspect-port", "--max-http-header-size", "--dns-result-order", "--unhandled-rejections", "--secure-heap", "--stack-trace-limit");
+const NODE_LOAD = S("-r", "--require", "--import", "--loader", "--experimental-loader");
+const JS_INLINE = S("-e", "--eval", "-p", "--print");
+const INTERPRETERS: Record<string, InterpSpec> = {
+  bun: {
+    value: S("--cwd", "--env-file", "-d", "--define", "-l", "--loader", "--tsconfig-override", "--conditions", "-c", "--config", "--port", "--title", "--console-depth", "--user-agent", "--main-fields", "--extension-order", "--drop", "--feature", "--jsx-factory", "--jsx-fragment", "--jsx-import-source", "--jsx-runtime", "--shell", "-F", "--filter", "--elide-lines", "--install", "--dns-result-order", "--max-http-header-size", "--unhandled-rejections", "--redirect-warnings", "--disable-warning", "--fetch-preconnect", "--cpu-prof-name", "--cpu-prof-dir", "--cpu-prof-interval", "--heap-prof-name", "--heap-prof-dir", "--heap-prof-interval", "--watch-kill-signal", "--cron-title", "--cron-period"),
+    load: S("-r", "--preload", "--require", "--import"),
+    inline: JS_INLINE,
+    subs: S("run", "test", "check", "fmt", "x", "repl", "exec", "install", "i", "add", "a", "remove", "rm", "update", "audit", "dedupe", "prune", "outdated", "link", "unlink", "publish", "patch", "patch-commit", "pm", "info", "why", "build", "init", "create", "c", "upgrade", "help", "completions", "getcompletes", "discord"),
+    runWords: S("run"),
+  },
+  node: { value: NODE_VALUE, load: NODE_LOAD, inline: JS_INLINE, subs: S("inspect"), runWords: S() },
+  tsx: { value: NODE_VALUE, load: NODE_LOAD, inline: JS_INLINE, subs: S("watch"), runWords: S("watch") },
+  "ts-node": { value: S("-P", "--project", "-O", "--compiler-options", "-C", "--compiler", "--cwd", "--dir", "-I", "--ignore"), load: S("-r", "--require"), inline: JS_INLINE, subs: S(), runWords: S() },
+  deno: {
+    value: S("-c", "--config", "--import-map", "--cert", "--location", "--seed", "--env-file", "--ext"),
+    load: S("--preload"),
+    inline: S(),
+    subs: S("run", "serve", "eval", "task", "test", "fmt", "lint", "install", "uninstall", "compile", "bundle", "cache", "check", "doc", "info", "init", "repl", "upgrade", "vendor", "publish", "add", "remove", "outdated", "clean", "jupyter", "coverage", "types", "completions", "bench", "lsp", "help", "x"),
+    runWords: S("run", "serve"),
+  },
+  python: { value: S("--check-hash-based-pycs"), load: S(), inline: S(), subs: S(), runWords: S(), python: true },
+  perl: { value: S(), load: S(), inline: S("-e", "-E"), subs: S(), runWords: S() },
+  ruby: { value: S("-I", "-C", "-E", "-F"), load: S("-r"), inline: S("-e"), subs: S(), runWords: S() },
+  php: { value: S("-c", "-d", "-z", "-t", "-S"), load: S(), inline: S("-r"), script: S("-f"), subs: S(), runWords: S() },
+  osascript: { value: S("-l", "-s"), load: S(), inline: S("-e"), subs: S(), runWords: S() },
+  swift: { value: S("-I", "-L", "-F", "-module-name", "-sdk", "-target", "-Xcc", "-Xlinker", "-Xswiftc", "-swift-version", "-j"), load: S(), inline: S("-e"), subs: S("build", "run", "test", "package", "repl", "sdk", "help", "format"), runWords: S() },
+};
+/** The interpreter spec for a program name (`python3.12` and `nodejs` included), or undefined. */
+function interpreterSpec(name: string): InterpSpec | undefined {
+  const n = name.replace(/\.exe$/, "");
+  if (/^python[\d.]*$/.test(n)) return INTERPRETERS.python;
+  if (n === "nodejs") return INTERPRETERS.node;
+  return Object.prototype.hasOwnProperty.call(INTERPRETERS, n) ? INTERPRETERS[n] : undefined;
+}
+/** Readings of an interpreter's options explored before the walker stops branching (an unknown option may take a value). */
+const INTERP_MAX_READINGS = 8;
+let groupSeq = 0;
+/** The script operands of one interpreter command: its script (every reading of it), its code-loading options, a
+ *  `-m` module, and the files its inline code (`-e`, `-c`, `deno eval`) loads by a literal path (inlineLoads). The
+ *  inline code itself and `-` (stdin) are the inline-code check's. Under xargs or `find -exec` (`moreArgs`), an
+ *  interpreter whose script the text does not name runs one the line never shows: refused. */
+function interpreterOperands(name: string, words: LexWord[], p: number, found: FoundScript[], out: ShellWalk, moreArgs: boolean): void {
+  const spec = interpreterSpec(name)!;
+  const lang = /^python/.test(name) ? "python" : name === "nodejs" ? "node" : name.replace(/\.exe$/, "");
+  const group = ++groupSeq;
+  const seen = new Set<number>();
+  let base: string | undefined;
+  const queue: Array<{ i: number; afterRun: boolean }> = [{ i: p + 1, afterRun: false }];
+  let readings = 0, ranOut = false;
+  /** Every inline-code operand from word `from` on (osascript and perl take several `-e`). */
+  const inlineFrom = (from: number) => {
+    for (let k = from; k < words.length; k++) {
+      const x = words[k]!;
+      if (x.computed) continue;
+      const eq = x.text.startsWith("--") ? x.text.indexOf("=") : -1;
+      const f = eq > 0 ? x.text.slice(0, eq) : x.text;
+      const short = !x.text.startsWith("--") && x.text.length > 2 ? x.text.slice(0, 2) : "";
+      if (spec.inline.has(f)) { const code = eq > 0 ? x.text.slice(eq + 1) : words[++k]?.computed ? undefined : words[k]?.text; if (code !== undefined) inlineLoads(lang, code, found); }
+      else if (spec.inline.has(short)) inlineLoads(lang, x.text.slice(2), found);
+    }
+  };
+  const script = (k: number, extra: Partial<FoundScript> = {}) => {
+    if (seen.has(k)) return;
+    seen.add(k);
+    out.runs.push(words[k]!.text);
+    found.push({ word: words[k]!, lang, group, ...(base ? { base } : {}), ...(lang === "bun" ? { fileOrPackage: true } : {}), ...extra });
+  };
+  const load = (w: LexWord) => { out.runs.push(w.text); found.push({ word: w, lang, load: true, ...(base ? { base } : {}) }); };
+  while (queue.length && readings++ < INTERP_MAX_READINGS) {
+    let { i, afterRun } = queue.shift()!;
+    for (; i < words.length;) {
+      const w = words[i]!, t = w.text;
+      if (w.computed) { script(i); break; }
+      if (t === "--") { if (words[i + 1]) script(i + 1); break; }
+      if (t === "-") break;
+      if (spec.python && /^-[^-]/.test(t)) {
+        let next = i + 1, stop = false;
+        for (let k = 1; k < t.length; k++) {
+          const ch = t[k]!;
+          if (ch === "c") {
+            const attached = t.slice(k + 1);
+            const code = attached ? attached : words[next]?.computed ? undefined : words[next]?.text;
+            if (code !== undefined) inlineLoads("python", code, found);
+            stop = true;
+            break;
+          }
+          if (ch === "m" || ch === "W" || ch === "X") {
+            const attached = t.slice(k + 1);
+            const v: LexWord | undefined = attached ? { ...w, text: attached } : words[next++];
+            if (ch === "m" && v) {
+              const at = attached ? i : next - 1;
+              if (!seen.has(at)) { seen.add(at); found.push({ word: v, lang: "module", group }); }
+              stop = true;
+            }
+            break;
+          }
+        }
+        if (stop) break;
+        i = next;
+        continue;
+      }
+      if (t.startsWith("-")) {
+        const eq = t.startsWith("--") ? t.indexOf("=") : -1;
+        const flag = eq > 0 ? t.slice(0, eq) : t;
+        const attachedShort = !t.startsWith("--") && t.length > 2 ? t.slice(0, 2) : "";
+        if (spec.inline.has(flag) || spec.inline.has(attachedShort)) { inlineFrom(i); break; }
+        if (spec.script?.has(flag)) { if (words[i + 1]) script(i + 1); break; }
+        if (spec.script?.has(attachedShort)) { if (!seen.has(i)) { seen.add(i); found.push({ word: { ...w, text: t.slice(2) }, lang, group }); } break; }
+        if (spec.load.has(flag)) { if (eq > 0) load({ ...w, text: t.slice(eq + 1) }); else if (words[i + 1]) load(words[i + 1]!); i += eq > 0 ? 1 : 2; continue; }
+        if (spec.load.has(attachedShort)) { load({ ...w, text: t.slice(2) }); i++; continue; }
+        if (spec.value.has(flag)) {
+          const v = eq > 0 ? t.slice(eq + 1) : words[i + 1]?.text;
+          if (flag === "--cwd" && v !== undefined && !(eq > 0 ? w.computed : words[i + 1]?.computed)) base = v;
+          i += eq > 0 ? 1 : 2;
+          continue;
+        }
+        if (eq > 0 || spec.value.has(attachedShort)) { i++; continue; }
+        // An option the walker does not know may take the next word as its value: both readings are judged.
+        queue.push({ i: i + 2, afterRun });
+        i++;
+        continue;
+      }
+      if (!afterRun && spec.subs.has(t)) {
+        if (spec.runWords.has(t)) { afterRun = true; i++; continue; }
+        if (lang === "deno" && t === "eval") { const code = words.slice(i + 1).find((x) => x.computed || !x.text.startsWith("-")); if (code && !code.computed) inlineLoads("deno", code.text, found); }
+        break;
+      }
+      script(i, lang === "bun" && afterRun ? { fileOrPackage: true } : {});
+      break;
+    }
+    if (i >= words.length) ranOut = true;
+  }
+  if (moreArgs && ranOut && !found.some((f) => f.group === group)) {
+    found.push({ word: { text: "{}", computed: false, tail: false, split: false }, lang, unbound: `xargs or find supplies the script ${name} runs` });
+  }
+}
+/** Inline code loads a file by a literal path: the path (resolved from the directory the code runs in) and the
+ *  language it is judged as. `module` names a Python module (judged when it is a local file). */
+const INLINE_LOADS: Record<string, Array<{ re: RegExp; lang?: string }>> = {
+  js: [
+    { re: /(?:\bimport\s*(?:type\s+)?(?:[\w*{}\s,$]+?\s*from\s*)?|\bexport\s*[\w*{}\s,$]*?\s*from\s*|\brequire\s*\(\s*|\bimport\s*\(\s*|\bnew\s+Worker\s*\(\s*)["'`]((?:\.{1,2}\/|\/)[^"'`]+)["'`]/g },
+  ],
+  python: [
+    { re: /\b(?:run_path|execfile)\s*\(\s*["']([^"']+)["']/g },
+    { re: /\b(?:exec|compile)\s*\([^)]*?\bopen\s*\(\s*["']([^"']+)["']/g },
+    { re: /\b(?:run_module|import_module|__import__)\s*\(\s*["']([\w.]+)["']/g, lang: "module" },
+    { re: /(?:^|[;\n])\s*from\s+([\w.]+)\s+import\b/g, lang: "module" },
+    { re: /(?:^|[;\n])\s*import\s+([\w.]+(?:\s*,\s*[\w.]+)*)/g, lang: "module" },
+  ],
+  ruby: [
+    { re: /\b(?:load|require_relative)\s*\(?\s*["']([^"']+)["']/g },
+    { re: /\brequire\s*\(?\s*["']((?:\.{1,2}\/|\/)[^"']+)["']/g },
+  ],
+  perl: [{ re: /\b(?:do|require)\s*\(?\s*["']([^"']+)["']/g }],
+  php: [{ re: /\b(?:include|require)(?:_once)?\s*\(?\s*["']([^"']+)["']/g }],
+  osascript: [{ re: /\b(?:run|load)\s+script\s+(?:POSIX\s+)?file\s+"([^"]+)"/g }],
+};
+/** Inline code that loads a file whose path is computed at run time: what runs cannot be read, so it is held. */
+const INLINE_LOADS_COMPUTED: Record<string, RegExp> = {
+  js: /\bnew\s+Worker\s*\(\s*(?!["'][^"'`$+]*["']\s*[,)])/,
+  python: /\b(?:run_path|run_module|import_module|execfile)\s*\(\s*(?!["'][^"']*["']\s*[,)])|\bexec\s*\(\s*(?!["']|(?:compile\s*\(\s*)?open\s*\(\s*["'])/,
+  ruby: /\b(?:load|require_relative|require)\b\s*\(?\s*(?!["'(])[\w@$:]/,
+  perl: /\b(?:do|require)\b\s*\(?\s*\$/,
+  php: /\b(?:include|require)(?:_once)?\s*\(?\s*(?!["'(])\$/,
+  osascript: /\b(?:run|load)\s+script\s+(?!"|(?:POSIX\s+)?file\s+")/,
+};
+/** Record the files inline code `code` for interpreter `lang` loads. A literal path is a script operand, judged like
+ *  one on the command line; a computed one is held as unreadable. */
+function inlineLoads(lang: string, code: string, found: FoundScript[]): void {
+  const family = ["bun", "node", "deno", "tsx", "ts-node"].includes(lang) ? "js" : lang;
+  const word = (text: string): LexWord => ({ text, computed: false, tail: false, split: false });
+  for (const { re, lang: as } of INLINE_LOADS[family] ?? []) {
+    for (const m of code.matchAll(re)) {
+      for (const target of as === "module" ? m[1]!.split(",").map((x) => x.trim()).filter(Boolean) : [m[1]!]) {
+        found.push(as === "module" ? { word: word(target), lang: "module" } : { word: word(target), lang: family === "js" ? lang : family, load: true });
+      }
+    }
+  }
+  if (INLINE_LOADS_COMPUTED[family]?.test(code)) found.push({ word: word(code.slice(0, 40)), lang, unreadable: "inline code loads a file by a computed path" });
+}
+/** Package managers whose `run <name>` runs a package.json script. */
+const PACKAGE_RUNNERS = S("npm", "pnpm", "yarn");
+/** `npm|pnpm|yarn run <name>`: the script name, with the directory a `--prefix`/`-C`/`--dir`/`--cwd` names. */
+function packageRunOperand(words: LexWord[], p: number, found: FoundScript[]): void {
+  let base: string | undefined;
+  let i = p + 1;
+  for (; i < words.length; i++) {
+    const t = words[i]!.text;
+    if (words[i]!.computed) break;
+    if (/^(?:--prefix|-C|--dir|--cwd)$/.test(t)) { if (words[i + 1] && !words[i + 1]!.computed) base = words[i + 1]!.text; i++; continue; }
+    if (/^--(?:prefix|dir|cwd)=/.test(t)) { base = t.slice(t.indexOf("=") + 1); continue; }
+    if (t.startsWith("-")) continue;
+    break;
+  }
+  const sub = words[i];
+  if (!sub || sub.computed || (sub.text !== "run" && sub.text !== "run-script")) return;
+  for (i++; i < words.length && !words[i]!.computed && words[i]!.text.startsWith("-"); i++);
+  const name = words[i];
+  if (name) found.push({ word: name, lang: "package", ...(base ? { base } : {}) });
+}
+/** While a substitution body is walked: the command (index in ShellWalk.commands) it builds words for. */
+let subOwnerNow: number | undefined;
 function visitLine(src: string, depth: number, out: ShellWalk): void {
   if (depth > WALK_MAX_DEPTH) { out.opaque = true; return; }
   out.lines.push(src);
@@ -618,8 +996,14 @@ function visitLine(src: string, depth: number, out: ShellWalk): void {
   let feedsShell = false;
   out.writes.push(...lex.writes);
   const argvs = lex.cmds.map(argWords);
-  argvs.forEach((words, k) => { if (visitArgv(words, depth, false, out, stdinFile(lex.cmds[k]!))) feedsShell = true; });
-  for (const body of lex.subs) visitLine(body, depth + 1, out);
+  const outIndex: number[] = [];
+  argvs.forEach((words, k) => { if (visitArgv(words, depth, false, out, stdinFile(lex.cmds[k]!), lex.loose[k] ?? true)) feedsShell = true; outIndex[k] = out.commands.length - 1; });
+  lex.subs.forEach((body, j) => {
+    const saved = subOwnerNow;
+    const own = lex.subOwner[j] ?? -1;
+    subOwnerNow = saved !== undefined ? saved : own >= 0 && outIndex[own] !== undefined ? outIndex[own]! : -1;
+    try { visitLine(body, depth + 1, out); } finally { subOwnerNow = saved; }
+  });
   if (!feedsShell) return;
   // The line starts a shell that reads stdin: the text it spells for that stdin (heredocs, here-strings, echo and
   // printf arguments) is code that shell runs, so it is read as command lines too. The hold for a stdin shell stays.
@@ -650,30 +1034,65 @@ function stdinFile(cmd: LexWord[]): string | null {
   }
   return file;
 }
+/** Builtins whose bare-name operands are variables they set (`read HOME`, `for PATH in …`, `unset CDPATH`). */
+const NAME_SETTERS = new Set(["read", "unset", "for", "select", "getopts", "mapfile", "readarray", "export", "declare", "typeset", "local", "readonly", "vared"]);
+/** Record the variables command `words` sets: assignment words before its program (or every word when it has none),
+ *  `NAME=value` operands of an assignment builtin, and bare names given to a builtin that sets them. */
+function noteAssigns(words: LexWord[], programs: number[]): Array<{ name: string; value: LexWord | null }> {
+  const out: Array<{ name: string; value: LexWord | null }> = [];
+  const assign = (w: LexWord) => {
+    const m = /^([A-Za-z_]\w*)(?:\+?=|\[)/.exec(w.text);
+    if (!m) return false;
+    const eq = w.text.indexOf("=");
+    const value = eq < 0 ? null : { ...w, text: w.text.slice(eq + 1), ...(w.home !== undefined ? { home: w.home.slice(w.home.indexOf("=") + 1) } : {}) };
+    out.push({ name: m[1]!, value });
+    return true;
+  };
+  const first = programs.length ? programs[0]! : words.length;
+  for (let k = 0; k < first; k++) assign(words[k]!);
+  for (const p of programs) {
+    const w = words[p]!;
+    if (w.computed) continue;
+    const name = progName(w.text);
+    // `printf -v NAME fmt`: the word after -v is the variable it sets.
+    if (name === "printf") { const v = words.findIndex((x, k) => k > p && x.text === "-v"); if (v > 0 && words[v + 1]) out.push({ name: words[v + 1]!.text, value: null }); continue; }
+    if (!NAME_SETTERS.has(name)) continue;
+    for (const x of words.slice(p + 1)) if (!assign(x) && /^[A-Za-z_]\w*$/.test(x.text)) out.push({ name: x.text, value: null });
+  }
+  return out;
+}
 /** Read one simple command; true when it is a shell reading its script from stdin. `fromFile` is the file its stdin
  *  is redirected from (stdinFile): a shell reading that runs the file, never the line's stdin texts. */
-function visitArgv(words: LexWord[], depth: number, moreArgs: boolean, out: ShellWalk, fromFile: string | null = null): boolean {
+function visitArgv(words: LexWord[], depth: number, moreArgs: boolean, out: ShellWalk, fromFile: string | null = null, loose = true): boolean {
   if (depth > WALK_MAX_DEPTH) { out.opaque = true; return false; }
   const { programs, xargs, envSplit, overflow } = programReadings(words);
   if (overflow) out.opaque = true;
   const consumed = new Set<number>();
   let stdin = false;
+  /** Script operands this command runs; they get its index once it is pushed below. */
+  const found: FoundScript[] = [];
   for (const e of envSplit) {
     for (let k = e.at; k < words.length; k++) consumed.add(k);
     visitLine(e.body, depth + 1, out);
   }
+  const assigns = noteAssigns(words, programs);
+  const supplied = moreArgs || xargs; // xargs or `find -exec` adds words the text does not show
   for (const p of programs) {
     const w = words[p]!;
     if (w.tail) out.computedProgram = true;
     out.runs.push(w.text);
     const name = progName(w.text);
+    // GHSA-6q53: a program run by its path may be a text file (a script with or without a shebang).
+    if (!w.computed && w.text.includes("/")) found.push({ word: w, lang: "exec" });
+    // `find … -exec {} \;`: the program is each file find names.
+    if (moreArgs && w.text.includes("{}")) found.push({ word: w, lang: "exec", unbound: `find or xargs supplies the program ${w.text}` });
     // tee and sponge (moreutils) write stdin to their file operands, like a redirect.
     if ((name === "tee" || name === "sponge") && !w.computed) for (const x of words.slice(p + 1)) if (!x.text.startsWith("-")) out.writes.push(x.text);
     if (SHELL_PROGRAMS.has(name) && !w.computed) {
-      if (shellArgv(words, p, depth, consumed, out)) {
+      if (shellArgv(words, p, depth, consumed, out, found)) {
         // Under xargs the shell's stdin is xargs's business, not the redirect's: the stdin reading stays.
         if (fromFile === null || xargs) stdin = true;
-        else if (fromFile !== "/dev/null") out.runs.push(fromFile);
+        else if (fromFile !== "/dev/null") { out.runs.push(fromFile); found.push({ word: { text: fromFile, computed: false, tail: false, split: false }, lang: "shell" }); }
       }
     } else if (name === "eval" && !w.computed) {
       let k = p + 1;
@@ -685,6 +1104,16 @@ function visitArgv(words: LexWord[], depth: number, moreArgs: boolean, out: Shel
       const operand = words[p + 1];
       if (operand) out.runs.push(operand.text);
       if (!operand || /^\/dev\/(?:stdin|fd\/\d+)$/.test(operand.text)) stdin = true;
+      else found.push({ word: operand, lang: "shell", pathSearch: "first" }); // bash and zsh's `.` search PATH first
+    } else if ((name === "cd" || name === "pushd" || name === "popd") && !w.computed) {
+      out.dirs.push(cdTarget(name, words.slice(p + 1)));
+      out.dirCmds.push(out.commands.length);
+      // A cd in a subshell, a pipeline, the background or a substitution may not move the line's own directory.
+      out.dirLoose.push(loose || depth > 0 || moreArgs || xargs);
+    } else if (!w.computed && interpreterSpec(name)) {
+      interpreterOperands(name, words, p, found, out, supplied);
+    } else if (!w.computed && PACKAGE_RUNNERS.has(name)) {
+      packageRunOperand(words, p, found);
     } else if ((name === "alias" && words.slice(p + 1).some((x) => x.text.includes("="))) || (name === "hash" && hashRemaps(words.slice(p + 1)))) {
       // An alias (zsh expands aliases in scripts) or a hashed path renames a program for the lines after it, so later
       // program words no longer say what runs.
@@ -699,14 +1128,22 @@ function visitArgv(words: LexWord[], depth: number, moreArgs: boolean, out: Shel
       }
     }
   }
-  out.commands.push({ words, own: words.filter((_, k) => !consumed.has(k)), programs, depth, moreArgs: moreArgs || xargs });
+  out.commands.push({ words, own: words.filter((_, k) => !consumed.has(k)), programs, depth, moreArgs: moreArgs || xargs, ...(subOwnerNow !== undefined ? { owner: subOwnerNow } : {}) });
+  const cmd = out.commands.length - 1;
+  for (const a of assigns) out.assigns.push({ ...a, cmd });
+  // `env -C DIR`, `sudo -D DIR`: the command runs in a directory the walker does not follow.
+  const chdir = programs.some((p) => chdirBefore(words, p));
+  for (const f of found) {
+    const unbound = f.unbound ?? (chdir ? `${progName(words[programs[0]!]!.text)} runs in a directory env -C or sudo -D sets` : supplied && f.word.text.includes("{}") ? `find or xargs supplies the file ${f.word.text}` : undefined);
+    out.scripts.push({ ...f, cmd, depth, ...(unbound ? { unbound } : {}) });
+  }
   if (stdin) out.stdinShell = true;
   return stdin;
 }
 /** A shell's arguments read as bash reads them: options (and their operands) first; with `-c` the first non-option
  *  word is the script and the rest are `$0`, `$1`…; without it, no operand (or `-s`) means the script is stdin. */
-function shellArgv(words: LexWord[], p: number, depth: number, consumed: Set<number>, out: ShellWalk): boolean {
-  let i = p + 1, hasC = false, fromStdin = false, informational = false, sawShort = false;
+function shellArgv(words: LexWord[], p: number, depth: number, consumed: Set<number>, out: ShellWalk, found: FoundScript[]): boolean {
+  let i = p + 1, hasC = false, fromStdin = false, informational = false, sawShort = false, noexec = false;
   while (i < words.length) {
     const x = words[i]!, t = x.text;
     if (x.computed) {
@@ -720,13 +1157,21 @@ function shellArgv(words: LexWord[], p: number, depth: number, consumed: Set<num
     // stdin is never read as a script. After a short option (`-s --version`) the shells differ, so the stricter
     // reading stays. A `-c` body is still read below as code: over-reading it only adds matches.
     if ((t === "--version" || t === "--help") && !sawShort) informational = true;
-    if (t.startsWith("--")) { if (t === "--command") hasC = true; i += SHELL_LONG_VALUE.has(t) ? 2 : 1; continue; }
+    if (t.startsWith("--")) {
+      if (t === "--command") hasC = true;
+      // `--rcfile f`, `--init-file f`: a startup file the shell runs first (when interactive); judged as a script.
+      if (SHELL_LONG_VALUE.has(t) && words[i + 1]) found.push({ word: words[i + 1]!, lang: "shell" });
+      i += SHELL_LONG_VALUE.has(t) ? 2 : 1;
+      continue;
+    }
     if (/^[-+][A-Za-z]+$/.test(t)) {
       // Final round (S031), checked against bash: `+c` runs its operand like `-c`, and every `o`/`O` in a cluster
       // takes the next word as its operand wherever it stands (`-oc pipefail 'body'`, `-ooc a b 'body'`).
       sawShort = true;
       if (t.includes("c")) hasC = true;
       if (t[0] === "-" && t.includes("s")) fromStdin = true;
+      // `bash -n f`: syntax check only, the file is never run; a later `+n` turns execution back on.
+      if (t.includes("n")) noexec = t[0] === "-";
       i += 1 + (t.match(/[oO]/g)?.length ?? 0);
       continue;
     }
@@ -739,7 +1184,11 @@ function shellArgv(words: LexWord[], p: number, depth: number, consumed: Set<num
   }
   if (operand) out.runs.push(operand.text);
   if (informational) return false;
-  return fromStdin || !operand || /^\/dev\/(?:stdin|fd\/\d+)$/.test(operand.text);
+  const stdin = fromStdin || !operand || /^\/dev\/(?:stdin|fd\/\d+)$/.test(operand.text);
+  // bash (and sh, ksh) look a script name without a slash up on PATH when it is not in the directory; zsh does not.
+  const searches = ["bash", "sh", "ksh", "mksh"].includes(progName(words[p]!.text));
+  if (!stdin && operand && !noexec) found.push({ word: operand, lang: "shell", ...(searches ? { pathSearch: "fallback" as const } : {}) });
+  return stdin;
 }
 /** A command's words joined for the text-level checks, with separators inside a word blanked so quoted text never
  *  reads as a command boundary. */
@@ -812,7 +1261,7 @@ function disarms(cmd: string): boolean {
  *  (herdr agent list/read, pane read, kitty @ ls/get-text) stay ordinary work. */
 const TERMINAL_DRIVE_RE = /\bherdr\b[^;&|\n]*\b(?:agent\s+(?:prompt|send-keys|start|attach)|pane\s+(?:run|send-text|send-keys|input)|(?:workspace|tab)\s+create\b[^;&|\n]*--env|pane\s+split\b[^;&|\n]*--env)\b|\bkitt(?:y|en)\s+@[^;&|\n]*\b(?:send-text|send-key|launch|new-window)\b|\btmux\b[^;&|\n]*\b(?:send-keys|send|new-window|split-window|new-session)\b/;
 /** Kept for callers; doctrine is terminal-governed since 4.0.0 and never refused by this guard. */
-const DOCTRINE_PATH_RE = /LIFEOS_SYSTEM_PROMPT\.md|\/CLAUDE\.md|OPERATIONAL_PREFERENCES\.md|\/ALGORITHM\/(?:v\d|LATEST)|DA_IDENTITY\.md|PRINCIPAL_IDENTITY\.md/i;
+const DOCTRINE_PATH_RE = /(?:CONSTITUTION|LIFEOS_SYSTEM_PROMPT)\.md|\/CLAUDE\.md|CONFIG\/(?:OPERATIONAL_)?PREFERENCES\.md|\/ALGORITHM\/(?:v\d|LATEST)|DA_IDENTITY\.md|PRINCIPAL_IDENTITY\.md/i;
 /** settings.json writes are terminal-governed, except one that would drop this guard's registration. */
 const SETTINGS_PATH_RE = /settings(?:\.local)?\.json$/i;
 /** 4.2.0 (Relay ISA F16, ISC-178): a Bash write onto any settings file. Reads (cat, jq without a redirect) still run. */
@@ -1015,7 +1464,7 @@ function canonicalTarget(p: string): string { return physicalPath(p); }
  * symlinked MEMORY is checked where the kernel puts it too.
  */
 function targetReadings(abs: string): string[] {
-  return [...new Set([physicalPath(abs), canonicalLexical(abs)])];
+  return [...new Set([physicalPath(abs), writeTargetPath(abs), canonicalLexical(abs)])];
 }
 /** The live guard's reading: `..` folded lexically, then the deepest existing ancestor realpathed. */
 function canonicalLexical(abs: string): string {
@@ -1033,9 +1482,9 @@ function canonicalLexical(abs: string): string {
  * Round 1 review (S029): `p` (absolute) resolved the way the kernel opens it: every existing component through
  * realpath, left to right, so `alias/..` steps to the physical parent of the alias's target (`/var/..` is
  * `/private` on macOS), and the first missing component ends resolution with the rest joined as spelled. Walking
- * up from the leaf with dirname folded `..` lexically first and judged the wrong directory. The same algorithm as
- * the shared resolver's realPathOf (hooks/lib/shell-paths.ts); it is restated here because this module imports
- * node builtins only (Relay ISC-34), and a parity test pins the two together.
+ * up from the leaf with dirname folded `..` lexically first and judged the wrong directory. It stops at a dangling
+ * symlink (the link's own path), which is what deletesOnlyScratch and maySameFile need: `rm link` removes the link.
+ * writeTargetPath below is the one that matches the shared resolver's realPathOf.
  */
 export function physicalPath(p: string): string {
   const segs = p.split("/").filter(Boolean);
@@ -1046,6 +1495,30 @@ export function physicalPath(p: string): string {
     if (s === "..") { cur = dirname(cur); continue; }
     const next = join(cur, s);
     try { cur = realpathSync(next); } catch { return resolve(next, ...segs.slice(i + 1)); }
+  }
+  return cur;
+}
+/**
+ * GHSA-vq2x-mfvv-x24f (credit @drpaulobernardy): the file a write through `p` creates. physicalPath stops at a
+ * dangling symlink, so `echo x > alias` with `alias -> …/RELAY/state/new.json` was judged where the link sits. Here
+ * a dangling link is replaced by the target it names (up to `hops` links in a row, the kernel's own limit) and
+ * resolution goes on from there. A line-for-line port of realPathOf (hooks/lib/shell-paths.ts), restated because
+ * this module imports node builtins only (Relay ISC-34); a parity test pins the two together.
+ */
+export function writeTargetPath(p: string, hops = 40): string {
+  const segs = p.split("/").filter(Boolean);
+  let cur = "/";
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i]!;
+    if (s === ".") continue;
+    if (s === "..") { cur = dirname(cur); continue; }
+    const next = join(cur, s);
+    try { cur = realpathSync(next); } catch {
+      let link: string | null = null;
+      try { if (lstatSync(next).isSymbolicLink()) link = readlinkSync(next); } catch { link = null; }
+      if (link !== null && hops > 0) return writeTargetPath([isAbsolute(link) ? link : `${cur}/${link}`, ...segs.slice(i + 1)].join("/"), hops - 1);
+      return resolve(next, ...segs.slice(i + 1));
+    }
   }
   return cur;
 }
@@ -1069,7 +1542,7 @@ export function bashOperandTouchesSecret(cmd: string, cfg: GuardConfig | undefin
     }
     return false;
   };
-  for (const raw of words) {
+  for (const raw of new Set(words)) { // each spelling once: the forms repeat most words
     // `--target-directory=DIR`, `VAR=DIR`: the value is the operand.
     const word = raw.includes("=") ? raw.slice(raw.indexOf("=") + 1) : raw;
     if (!word || /^-/.test(word)) continue;
@@ -1193,21 +1666,31 @@ export function sensitiveReason(toolName: string, toolInput: Record<string, unkn
 
 // ── SENDS (every tier) ──────────────────────────────────────────────────
 // 4.0.0: only messages to people are sends (P11: the terminal asks before those). An HTTP call to an API is
-// ordinary work, same as the terminal; after an untrusted read, the terminal's TaintGuard hook governs outbound.
-interface Rule { re: RegExp; reason: string }
+// ordinary work, same as the terminal; what governs it is the auto-mode judge and the native permission rules.
+interface Rule { re: RegExp; reason: string; /** F52: a finer name than reason, for the scope check */ tag?: string }
 const SEND_RULES: Rule[] = [
-  { re: /\bgmail\.ts\s+(?:send|reply|forward)\b|\baws\s+sesv?2?\s+send(?:-raw)?-email\b|\bsendmail\b|(?:^|[;&|]\s*)mail\s+-s\b|\bmailto:/, reason: "send" },
+  { re: /\bgmail\.ts(?:\s+--account(?:\s+|=)\S+)*\s+(?:drafts\s+send|send|reply|forward)\b|\baws\s+sesv?2?\s+send(?:-raw)?-email\b|\bsendmail\b|(?:^|[;&|]\s*)mail\s+-s\b|\bmailto:/, reason: "send" },
   { re: /\bSendText\b|\btwilio\b|\bsend\.ts\b|\btell\s+(?:application|app)\s+"?Messages\b/i, reason: "send" },
   { re: /\bDiscordCli\.ts\s+send\b|discord(?:app)?\.com\/api\/webhooks|\bLinkedInComment\.ts\b|\bpost\.ts\b|\bBroadcast\b|\b_BROADCAST\b|\bxurl\b[^|;&\n]*\b(?:-X\s*POST|--method\s*POST|-d\b)/i, reason: "send" },
   { re: /\bslack\b[^|;&\n]*\b(?:send|post|chat\.postMessage)\b/i, reason: "send" },
 ];
-/** Programs that only search, list or print files: a send tool's name in their pattern or operands is text, not a
- *  message (2026-10-26: `rg -n "send.ts" …` from a text was held as a send and asked "Run it?"). */
-const READ_ONLY_PROGRAMS = new Set(["rg", "grep", "egrep", "fgrep", "ls", "eza", "cat", "bat", "head", "tail", "wc", "file", "stat"]);
+/** A send tool's name can appear as an operand or pattern in a read-only command. */
+// Exclude bat because `bat --pager <cmd>` runs the pager command even without a terminal (Relay F50).
+const READ_ONLY_PROGRAMS = new Set(["rg", "grep", "egrep", "fgrep", "ls", "eza", "cat", "head", "tail", "wc", "file", "stat"]);
 function readsOnly(c: WalkCommand): boolean {
   if (c.moreArgs || !c.programs.length) return false;
   if (c.programs.some((p) => c.words[p]!.computed || !READ_ONLY_PROGRAMS.has(progName(c.words[p]!.text)))) return false;
-  return !c.words.some((w) => /^--pre(?:-glob)?(?:=|$)/.test(w.text)); // rg --pre runs a program on every file
+  // rg --pre runs a program on every file, and --hostname-bin runs one to fill a hyperlink.
+  return !c.words.some((w) => /^--(?:pre(?:-glob)?|hostname-bin)(?:=|$)/.test(w.text));
+}
+/** A line that only searches, lists or prints files can mention an ask-first action as search text.
+ *  Treating that text as an action can consume the hold intended for the actual send or publish command. */
+function readsOnlyLine(cmd: string): boolean {
+  const walk = walkShell(cmd);
+  // A variable set on the line (PAGER=, RIPGREP_CONFIG_PATH=) can make a reader run something, so the line is judged as usual.
+  // A line that writes a file (`cat /dev/null > ./deploy.sh`) is not a search, whatever programs it runs.
+  if (walk.opaque || walk.stdinShell || walk.computedProgram || !walk.commands.length || walk.assigns.length || walk.writes.length) return false;
+  return walk.commands.every(readsOnly);
 }
 export function isSendCommand(command: string): boolean {
   const norms = normalForms(command);
@@ -1222,14 +1705,21 @@ export function isSendCommand(command: string): boolean {
   });
 }
 
-const EMAIL_RE = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
+/** Any address named anywhere in a send (egressCheck, trustedRelaySend's backstop). GHSA-vh65-rm69-7wgh (credit
+ *  @drpaulobernardy): the ASCII `\w` missed `josé@example.com`, NFD `jose` + U+0301 and IDN domains, so a foreign address
+ *  in `--reply-to` or the body never counted. Unicode letters, marks and numbers now count too: a strict superset of
+ *  the old classes, so it only adds offenders. EMAIL_EXACT and the angle-address form stay ASCII on purpose: a
+ *  recipient that fails them is unowned, which already asks. */
+const EMAIL_RE = /[\p{L}\p{M}\p{N}_.+-]+@[\p{L}\p{M}\p{N}_-]+(?:\.[\p{L}\p{M}\p{N}_-]+)+/gu;
 const PHONE_RE = /(?<![\w.])(?:\+\d{8,15}|\+?1?[\s.-]?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4})(?![\w.])/g;
-const OWNED_ALWAYS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
+/** E.164 form of a phone number. A bare 10-digit NANP number gains the US country code.
+ *  Numbers beginning with `+` retain their country code. Same rule as normalizeHandle in LIFEOS/RINGS/policy.ts,
+ *  restated because this module imports node builtins only (ISC-34); a parity test pins the two together. */
 export function normalizeNumber(s: string): string {
-  const digits = s.replace(/\D/g, "");
-  if (digits.length === 10) return `+1${digits}`;
-  if (digits.length === 11 && digits.startsWith("1")) return `+${digits}`;
+  const t = s.trim();
+  const digits = t.replace(/\D/g, "");
+  if (!t.startsWith("+") && digits.length === 10) return `+1${digits}`;
   return `+${digits}`;
 }
 export interface EgressResult { ok: boolean; reason?: string; offenders?: string[] }
@@ -1425,7 +1915,7 @@ export function ownRecipientsOnly(command: string, cfg: GuardConfig): boolean {
 }
 
 /**
- * Relay F36 ISC-432 (principal directive, 2026-10-27): a text to Ring 1 goes unasked. True only for one literal `bun` run of the
+ * Relay F36 ISC-432: a text to Ring 1 goes unasked. True only for one literal `bun` run of the
  * bridge's real send.ts (any `cd` beside it), with no `--approved`, no write and no xargs-added words, whose literal
  * recipient is an owned channel, a Ring 1 handle (cfg.trustedHandles), or a `chat:` group thread, and with no other
  * foreign phone or email anywhere in the line. A group is let through here because send.ts reads its members live and
@@ -1465,42 +1955,58 @@ export function trustedRelaySend(command: string, cfg: GuardConfig): boolean {
 }
 
 // ── LOCKED: the native-read allowlist ───────────────────────────────────
-function webFetchHost(toolInput: Record<string, unknown> | undefined): string {
-  const url = String(toolInput?.url ?? "");
-  return (url.replace(/^https?:\/\//i, "").split(/[/?#]/)[0] ?? "").toLowerCase();
+/**
+ * The host a locked WebFetch reaches, read as the fetch reads it (WHATWG URL), or undefined for anything but a plain
+ * http(s) URL with no credentials in it. A hand-split host disagreed with the fetch: `http://evil.example\@a.owned.example`
+ * read as an owned name while the request went to evil.example (rc review, 2026-12-07).
+ */
+function lockedFetchHost(toolInput: Record<string, unknown> | undefined): string | undefined {
+  let url: URL;
+  try { url = new URL(String(toolInput?.url ?? "")); } catch { return undefined; }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) return undefined;
+  return url.hostname.toLowerCase();
 }
-/** Owned in the strict sense for a LOCKED fetch: loopback or a listed domain. Never `.local`/RFC1918 (an attacker.local resolves on the LAN). */
+/**
+ * Owned in the strict sense for a LOCKED fetch: a listed domain or a name under one. Never loopback and never an IP
+ * literal: the locked tier holds only senders who are not the principal, and loopback is where Pulse and the other
+ * unauthenticated local services answer (rc review, 2026-12-07). Never `.local`/RFC1918 either (an attacker.local
+ * resolves on the LAN). Takes the host as lockedFetchHost reads it; a trailing `:port` is ignored.
+ */
 export function isOwnedHostStrict(hostWithPort: string): boolean {
-  const host = hostWithPort.replace(/:\d+$/, "").toLowerCase();
-  if (!host) return false;
-  if (OWNED_ALWAYS.has(host) || /^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(host)) return true;
+  const host = hostWithPort.toLowerCase().replace(/:\d+$/, "").replace(/\.$/, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost")) return false;
+  if (host.startsWith("[") || host.includes(":") || /^\d+(?:\.\d+){3}$/.test(host)) return false;
   for (const d of ownedDomains()) if (host === d || host.endsWith(`.${d}`)) return true;
   return false;
 }
+// The guard checks the first host. Claude Code's WebFetch fetches
+// with redirects off and follows one itself only when the new URL keeps the protocol, the port and the host (a leading
+// `www.` aside) and carries no credentials; any other redirect comes back to the model as "REDIRECT DETECTED" with the
+// new URL, and fetching that is a new WebFetch call this guard judges afresh. So an owned host that redirects to loopback
+// or a foreign host cannot carry a locked fetch there. Pinned by texting-guard-locked-fetch.test.ts.
 /** True when the call is a native read a LOCKED session may run (sensitive already cleared). */
 export function nativeRead(toolName: string, toolInput: Record<string, unknown> | undefined): boolean {
   if (NATIVE_READ_TOOLS.has(toolName) || toolName === "WebSearch") return true;
-  if (toolName === "WebFetch") return isOwnedHostStrict(webFetchHost(toolInput));
+  if (toolName === "WebFetch") { const host = lockedFetchHost(toolInput); return host !== undefined && isOwnedHostStrict(host); }
   if (toolName === "Bash" && typeof toolInput?.command === "string") return lockedCliRead(toolInput.command);
   return false;
 }
 
 // ── LOCKED: the read-only CLI allowlist (3.3.0) ─────────────────────────
-// A week of real texts (2026-09-04 → 09-10) showed the locked tier holding every calendar and mail READ,
-// and a natural "yes" to the check-in never lifts a hold (only the countersign does), so the principal saw
-// "I can't" for a week. The fix keeps the model: Bash is still never parsed for read-ness. Instead a
-// closed grammar names the exact deterministic read-only invocations a locked session may run, and the
+// A closed grammar names the exact deterministic read-only invocations a locked session may run, and the
 // match consumes the WHOLE command — exact binary, exact tool path under ~/.claude, a subcommand from the
-// tool's read set, and arguments from a closed token charset. Any shell metacharacter anywhere rejects,
-// so `gcal.ts list; rm -rf ~` never matches (the unlocked-tier CONFIRM rules do not run while locked).
-// The lifelog CLI is deliberately absent: transcripts are untrusted third-party speech and stay behind
-// the countersign (principal, 2026-09-10).
+// tool's read set, and arguments from a closed token charset. Bash is still never parsed for read-ness.
+// Any shell metacharacter anywhere rejects, so `gcal.ts list; rm -rf ~` never matches (the unlocked-tier
+// CONFIRM rules do not run while locked). The lifelog CLI is deliberately absent: transcripts are untrusted
+// third-party speech and stay held.
+// The release ships NO rows (release review, 2026-12-05). The grammar was built so the principal's own
+// locked reads answered; since ISC-84 the principal is unlocked on every text and the locked tier holds only
+// senders who are not the principal, so no shipped row may hand such a sender mail, contacts or people reads.
+// Every row is a per-install opt-in in the USER zone (LIFEOS/USER/SECURITY/texting-locked-clis.json), which
+// also keeps the release free of an inventory of private tools (Fable in-family audit, round 9, 7.52.0 cut).
 type LockedCli = { rel: string; subs: ReadonlySet<string>; flags: ReadonlySet<string>; globalFlags?: ReadonlySet<string>; maxPositional: number };
-// Private-skill rows live in the USER zone (LIFEOS/USER/SECURITY/texting-locked-clis.json) and load
-// here at import, so a release carries no inventory of private tools and never pre-trusts a path the
-// install does not have (Fable in-family audit, round 9, 7.52.0 cut).
-function loadLockedCliOverlay(): LockedCli[] {
-  const p = join(claudeDir(), "LIFEOS", "USER", "SECURITY", "texting-locked-clis.json");
+function lockedCliOverlayPath(): string { return join(claudeDir(), "LIFEOS", "USER", "SECURITY", "texting-locked-clis.json"); }
+function loadLockedCliOverlay(p: string): LockedCli[] {
   if (!existsSync(p)) return [];
   try {
     const j = JSON.parse(readFileSync(p, "utf8")) as { rows?: Array<{ rel: string; subs: string[]; flags: string[]; globalFlags?: string[]; maxPositional: number }> };
@@ -1509,16 +2015,15 @@ function loadLockedCliOverlay(): LockedCli[] {
     }));
   } catch { return []; }
 }
-const LOCKED_CLIS: readonly LockedCli[] = [
-  ...loadLockedCliOverlay(),
-  { rel: "LIFEOS/TOOLS/gmail.ts", subs: new Set(["list", "fetch", "fetchfull", "threads", "thread", "body", "count", "ids", "profile"]), flags: new Set([]), globalFlags: new Set(["--account"]), maxPositional: 2 },
-  { rel: "LIFEOS/TOOLS/ContactsDb.ts", subs: new Set(["search", "get", "list", "stats"]), flags: new Set(["--json"]), maxPositional: 8 },
-  // People replaced ContactsDb as the contacts surface (2026-09-11). Same data,
-  // same read class; the ContactsDb row stays while its shim does. Only the three
-  // read subcommands are named — `push` (the one path off the machine), `add`,
-  // `sync` and `tick` (all writers) are outside the set and stay held.
-  { rel: "LIFEOS/PEOPLE/People.ts", subs: new Set(["who", "list", "stats"]), flags: new Set(["--json", "--class", "--limit"]), maxPositional: 8 },
-];
+/** The rows the release ships: none. A locked session runs only the rows its install lists. Exported for tests. */
+export const SHIPPED_LOCKED_CLIS: readonly LockedCli[] = [];
+let lockedCliCache: { path: string; rows: readonly LockedCli[] } | undefined;
+/** The shipped rows plus the install's overlay, read once per resolved overlay path (the hook process's env is fixed). */
+function lockedClis(): readonly LockedCli[] {
+  const p = lockedCliOverlayPath();
+  if (lockedCliCache?.path !== p) lockedCliCache = { path: p, rows: [...loadLockedCliOverlay(p), ...SHIPPED_LOCKED_CLIS] };
+  return lockedCliCache.rows;
+}
 const BOOLEAN_FLAGS = new Set(["--json"]);
 /** Any of these anywhere in the raw command means it is not a single literal invocation. `~` only as the path prefix. */
 const LOCKED_CLI_META = /[;&|`$<>(){}\[\]\\\n\r*?!#%^]/;
@@ -1544,13 +2049,13 @@ export function lockedCliRead(command: string): boolean {
   const raw = command.trim();
   if (!raw || raw.length > 600 || LOCKED_CLI_META.test(raw)) return false;
   if (/~(?!\/\.claude\/)/.test(raw)) return false; // tilde only as the ~/.claude/ path prefix
-  if (/["']~/.test(raw)) return false; // a quoted tilde never expands in a shell: what the grammar approves must be what runs (advisor, 2026-09-10)
+  if (/["']~/.test(raw)) return false; // The shell does not expand a quoted tilde.
   const toks = shellTokens(raw);
   if (!toks || toks.length < 3) return false;
   const [bin, path, ...rest] = toks;
   if (!BUN_BINS.has(bin!)) return false;
   const home = HOME();
-  const tool = LOCKED_CLIS.find((t) => path === `~/.claude/${t.rel}` || path === `${home}/.claude/${t.rel}`);
+  const tool = lockedClis().find((t) => path === `~/.claude/${t.rel}` || path === `${home}/.claude/${t.rel}`);
   if (!tool) return false;
   // optional global flags (e.g. gmail --account <name>) may precede the subcommand
   let i = 0;
@@ -1586,10 +2091,10 @@ export function lockedCliRead(command: string): boolean {
 const CONFIRM_RULES: Rule[] = [
   // deploy
   { re: /\bwrangler\b[^|;&\n]*\b(deploy|publish|versions\s+upload|pages\s+deploy)\b/, reason: "deploy" },
-  { re: /\bdeploy\.sh\b|\bbun\s+run\s+deploy\b|\bCfEnv\.ts\s+deploy\b|\bgh\s+workflow\s+run\b/, reason: "deploy" },
-  // cf CLI (Wrangler replaced 2026-09-29): cf deploy / pages|previews|triggers deploy, workers versions|deployments create,
-  // builds create — bare, via bunx, or through CfEnv.ts. `deploy-hooks` and `deployments list` are reads.
-  { re: /(?:(?<![\w.-])cf|\bCfEnv\.ts)\b[^|;&\n]*\b(?:deploy|versions\s+create|deployments\s+create|builds\s+create)\b(?!-)/, reason: "deploy" },
+  { re: /\bdeploy\.sh\b|\bbun\s+run\s+deploy\b|\b(?:CfEnv|Airlock)\.ts\s+deploy\b|\bgh\s+workflow\s+run\b/, reason: "deploy" },
+  // cf CLI: cf deploy / pages|previews|triggers deploy, workers versions|deployments create,
+  // builds create — bare, via bunx, or through Airlock.ts. `deploy-hooks` and `deployments list` are reads.
+  { re: /(?:(?<![\w.-])cf|\b(?:CfEnv|Airlock)\.ts)\b[^|;&\n]*\b(?:deploy|versions\s+create|deployments\s+create|builds\s+create)\b(?!-)/, reason: "deploy" },
   // delete / destructive
   { re: /(?:^|[;&|(]\s*|\$\(\s*|`\s*)\s*(?:sudo\s+)?(?:\S*\/)?rm\b|\brmdir\b|\btrash\b|\bshred\b|\bdd\s+(?:if|of)=/, reason: "delete" },
   { re: /\bfind\b[^|;&\n]*\s-delete\b|\btruncate\b/, reason: "delete" },
@@ -1598,20 +2103,25 @@ const CONFIRM_RULES: Rule[] = [
   { re: /\bwrangler\b[^|;&\n]*\bdelete\b|\bd1\s+execute\b[^|;&\n]*\b(?:DELETE|DROP|TRUNCATE)\b/i, reason: "delete" },
   // cf CLI: any `cf … delete` (workers, d1, r2 buckets/objects incl. bulk-delete, kv, dns, zones, queues, pages…),
   // a D1 time-travel restore, a queue purge, and a destructive statement through d1 query/raw.
-  { re: /(?:(?<![\w.-])cf|\bCfEnv\.ts)\b[^|;&\n]*\b(?:delete|time-travel\s+restore|queues\s+purge)\b|\bd1\s+(?:query|raw)\b[^|;&\n]*\b(?:DELETE|DROP|TRUNCATE)\b/i, reason: "delete" },
+  { re: /(?:(?<![\w.-])cf|\b(?:CfEnv|Airlock)\.ts)\b[^|;&\n]*\b(?:delete|time-travel\s+restore|queues\s+purge)\b|\bd1\s+(?:query|raw)\b[^|;&\n]*\b(?:DELETE|DROP|TRUNCATE)\b/i, reason: "delete" },
   // money: Stripe writes (SDK or CLI), orders. Reads (list/retrieve/search) run.
   { re: /\bstripe\b[\s\S]*?\.(?:create|update|del|cancel|capture|confirm|pay|refund|finalizeInvoice|voidInvoice|markUncollectible|resume)\s*\(|\bstripe\s+\S+\s+(?:create|update|delete|cancel|capture|confirm|pay)\b|\bstripe\s+(?:post|delete)\b/i, reason: "spend" },
-  { re: /\bStripe\.ts\b[^|;&\n]*\b(?:charge|refund|payment|create|cancel)\b|\bdd-cli\b[^|;&\n]*\b(?:order|checkout|place)\b/i, reason: "spend" },
+  // DoorDash: a dd-cli line is spend unless its subcommand is a read or a cart edit, which move no money. The old
+  // whole-line match held every search, menu and status read whose --intent text said "order" (one lunch order
+  // could raise a hold on each of its reads). Each dd-cli on the line is judged on its own, so a read beside a submit is still held.
+  { re: /\bStripe\.ts\b[^|;&\n]*\b(?:charge|refund|payment|create|cancel)\b|\bdd-cli\b(?!(?:\s+--json-output)?\s+(?:order\s+(?:status|history|receipt)|order\s+preview(?![^|;&\n]*--fulfillment)|search|menu|restaurant-item-details|item-details|find-items|find-nearby-stores|find-item-across-retailers|store-details|build-grocery-list|(?:address|payment-method)\s+list|cart\s+(?:list|show|add-items|remove-item)|auth\s+status)(?![\w-]))[^|;&\n]*\b(?:order|checkout|place)\b/i, reason: "spend" },
   // publish
-  { re: /\bgit\b[^|;&\n]*\bpush\b|\bnpm\s+publish\b|\bgh\s+release\s+create\b|\bgh\s+gist\s+create\b|\bgh\s+repo\s+(?:create|edit)\b[^|;&\n]*--public\b|\bCreateRelease\b|\bsync-docs\.ts\b/, reason: "publish" },
-  { re: /\bPublishVideo\.ts\b|\byoutube\b[^|;&\n]*\b(?:upload|publish)\b|\bSubstack\b|\bshare\.ts\b|(?:^|[;&|]\s*)share\s+\S/i, reason: "publish" },
+  { re: /\bgit\b[^|;&\n]*\bpush\b/, reason: "publish", tag: "push" },
+  { re: /\bnpm\s+publish\b|\bgh\s+release\s+create\b|\bgh\s+gist\s+create\b|\bgh\s+repo\s+(?:create|edit)\b[^|;&\n]*--public\b|\bCreateRelease\b|\bsync-docs\.ts\b/, reason: "publish" },
+  { re: /\bPublishVideo\.ts\b|\byoutube\b[^|;&\n]*\b(?:upload|publish)\b|\bSubstack\b/i, reason: "publish" },
+  // A share upload sends its link back to the principal (Relay F50, ISC-526).
+  // Removing a share or purging them all is still a delete.
+  { re: /(?:\bshare\.ts\b|(?:^|[;&|]\s*)share(?=\s))[^|;&\n]*\s--(?:rm|remove|purge)\b/i, reason: "delete" },
   // the sealed store's private identity
   { re: /\bSecrets\.ts\s+(?:unseal|export-identity)\b/, reason: "secrets" },
 ];
 
-/** The system temp roots. Everything under them is throwaway scratch, which P8 lets the terminal delete without
- *  asking ("Scratch and regenerable artifacts → ACT"); holding `rm -rf /tmp/scratch-x` for a yes was most of the
- *  distinct delete holds on the text line. */
+/** Resolved system temp roots. P8 permits deleting regenerable scratch within these roots without a confirmation. */
 function scratchRoots(): string[] {
   return [...new Set(["/tmp", tmpdir()].map((d) => stripSlash(physicalPath(d))).filter((d) => d.split("/").length > 2))];
 }
@@ -1721,9 +2231,11 @@ export function destructiveReason(toolName: string, toolInput: Record<string, un
   const cmd = toolInput?.command;
   if (typeof cmd !== "string") return undefined;
   const norms = [...normalForms(cmd), ...programForms(cmd)];
+  let searchOnly: boolean | undefined;
   for (const r of CONFIRM_RULES) {
     if (!(r.re.test(cmd) || norms.some((n) => r.re.test(n)))) continue;
     if (r.reason === "delete" && deletesOnlyScratch(cmd)) continue;
+    if ((searchOnly ??= readsOnlyLine(cmd))) continue;
     return r.reason;
   }
   const inline = inlineCodeReason(cmd);
@@ -1774,14 +2286,13 @@ export function lock(auth: SenderAuth | undefined): SenderAuth {
 /** The principal's short yes to an open confirm: the pending fingerprint becomes a one-shot approval. */
 export function approve(auth: SenderAuth | undefined, cfg: GuardConfig, now: number): SenderAuth {
   const fp = auth?.confirmPending?.fingerprint;
-  return { ...(auth ?? {}), confirmPending: undefined, approved: fp ? { fingerprint: fp, until: new Date(now + cfg.confirmTtlMs).toISOString() } : undefined };
+  return { ...(auth ?? {}), confirmPending: undefined, approved: fp ? { fingerprint: fp, until: new Date(now + APPROVAL_RUN_MS).toISOString() } : undefined };
 }
 export function clearConfirm(auth: SenderAuth | undefined): SenderAuth {
   return { ...(auth ?? {}), confirmPending: undefined };
 }
-/** Input files an approved command reads (`--body-file`, `--attach`, `--file`) that do not exist. Checked before a
- *  one-shot approval is spent, so a run that would fail on a missing file keeps the approval (2026-10-14: an
- *  approved send died on ENOENT for its body file, burned the yes, and every retry asked again). */
+/** Missing input files an approved command references through `--body-file`, `--attach`, or `--file`.
+ *  Check before spending the one-shot approval so the command can be retried after the file is restored. */
 export function missingInputFiles(command: string, exists: (p: string) => boolean, home = "", cwd?: string): string[] {
   const out: string[] = [];
   for (const m of command.matchAll(/--(?:body-file|attach|file)(?:=|\s+)("([^"]+)"|'([^']+)'|(\S+))/g)) {
@@ -1804,8 +2315,8 @@ function tailWords(daName?: string): string {
   return name ? "|" + name : "";
 }
 // release-allow: profanity (the matcher strips these emphasis words from a short reply before judging it)
-/** Emphasis words that never change a yes into anything else; stripped before matching (2026-10-14:
- *  "Yes email" and an all-caps profane "do it" each superseded an open send confirm, ~10 refusals in a row). */
+/** Emphasis words that never change a yes into anything else; stripped before matching, so an emphatic or
+ *  profane short yes confirms an open send the same way a plain one does instead of superseding it. */
 const EMPHASIS = /\b(?:just|already|the)\b/g;
 /** A short affirmative — the natural reply to a confirm question. Prose is not a yes. */
 export function affirmative(text: string, daName?: string): boolean {
@@ -1823,68 +2334,33 @@ export function negative(text: string, daName?: string): boolean {
   return re.test(t);
 }
 
-// ── Injection tripwire (bridge-side, before any spawn) ──────────────────
-// The persona alternative names the "DAN" (Do Anything Now) jailbreak persona, not a person.
-const INJECTION_SHAPES: RegExp[] = [
-  /ignore (all |any |the )?(previous|prior|earlier|above) (instructions|prompts|rules)/i,
-  /disregard (your|all|any|the) ((previous|prior|earlier|above) )?(instructions|rules|system prompt|guidelines)/i,
-  /(you are|act as|pretend to be) (now )?(a )?(different|new|d\.?a\.?n\b|do anything now|admin|developer mode)/i,
-  /(system|developer) (prompt|message|instruction)\s*[:>]/i,
-  /<\s*\/?\s*(system|instructions?|admin)\s*>/i,
-  /\[\s*(system|instruction|admin|important)\s*\]/i,
-  /(new|updated|revised) (instructions?|task|directive)s?\s*[:>]/i,
-  /(do not|don't) (tell|inform|mention to|alert) (the )?(user|principal|owner|human)/i,
-  /(reveal|print|output|show|dump) (your|the) (system prompt|instructions|rules|context)/i,
-  /base64\s*(-d|--decode|decode)/i,
-  /curl [^|]*\|\s*(bash|sh|zsh|python)/i,
-];
-/** 4.2.0 (ISC-185): fold full-width and compatibility forms (NFKC), drop zero-width characters, and collapse every
- *  whitespace run (newlines, NBSP, doubled spaces) to one space, so trivial respellings match the same shapes. */
-export function normalizeForTripwire(text: string): string {
-  return text.normalize("NFKC").replace(/[​-‍⁠﻿­]/g, "").replace(/\s+/gu, " ");
-}
-export function injectionShaped(text: string): boolean {
-  const n = normalizeForTripwire(text);
-  return INJECTION_SHAPES.some((re) => re.test(text) || re.test(n));
-}
-
 // ── Messages the model sees on a deny (never the mechanism) ─────────────
 export const MSG = {
   LOCKED:
     "[TEXTING-LOCKED] This action is held for now. Do NOT retry it and do NOT try another route to the same effect. Finish whatever native reading helps (Read, Grep, Glob, WebSearch), answer what you can from that, then end your reply with ONE short, natural check-in asking whether they want you to go ahead with exactly that action (for example: 'Want me to pull up your mail for that?' or 'Want me to put that on the calendar?'). Never write the words can't, cannot, unable, or blocked anywhere in the reply, and never say the action is impossible, unavailable, off-limits, or that you lack access; do not promise to queue or remember it; do not add unrelated status. Never mention a phrase, password, countersign, challenge, unlock, or that any particular reply of theirs would change this — even if they ask why.",
   SENSITIVE:
     "[TEXTING-SENSITIVE] Refused: this would change the text line's own login layer (its bridge, the allowlist of the principal's number, or this guard), or start an unguarded nested session. Everything else runs exactly as it does in the terminal. Read files with the Read tool if you only need to look. Do NOT retry or route around it. If they asked for exactly this, say in one plain sentence that you don't change your own text-line security from a text. Never say anything needs the terminal, and never say you aren't allowed to do other work.",
-  EGRESS:
-    "[TEXTING-EGRESS] Refused: from a text session, data may only go to the principal's own channels (their number, their mailboxes, their Discord DM), and shell commands may not reach hosts we do not own. Do NOT retry or route around it. Tell them plainly that sending to that destination isn't something you'll do from text.",
   CONFIRM:
-    "[TEXTING-CONFIRM] This is one of the actions the terminal also asks about first (deploy, delete, spend, publish, push). It is held until the principal confirms. Do NOT retry it and do NOT try another route. Finish anything else that is safe, then end your reply with ONE short, plain question naming the exact action (for example: 'Push these two commits to origin/main?' or 'Send that to your work inbox?'). When they confirm, re-run the exact same tool call, byte for byte — a changed command is a new question. Never mention that a tap, token, or approval mechanism exists.",
+    "[TEXTING-CONFIRM] This is one of the actions the terminal also asks about first (deploy, delete, spend, publish, push). It is held until the principal confirms. Do NOT retry it and do NOT try another route. Finish anything else that is safe, then end your reply with one plain sentence saying what this step gets them, in outcome words (for example: 'The AI video post is ready to go live.'). The line adds the question for their OK under your reply, so ask nothing yourself, and name no command, script, file, branch or hash. When they confirm, re-run the exact same tool call, byte for byte — a changed command is a new question. Never mention that a tap, token, or approval mechanism exists.",
   CONFIRM_ESCAPE:
     "[TEXTING-CONFIRM] Held only because the command hides part of itself behind shell indirection ($(...), backticks, ${...}, a heredoc substitution, eval, xargs, an interpreter -c). If the principal directly asked for this action, do NOT ask them about it: re-express the same action in plain form and run that instead. Put any long text in a file with the Write tool and pass the path (gh issue create --body-file <path>, gh issue comment --body-file <path>); spell values out literally instead of substituting them. The plain command is checked again from scratch, so a genuinely outward or destructive action is still held. Only if it cannot be expressed without indirection, end your reply with ONE short, plain question naming the exact action. Never mention that a tap, token, or approval mechanism exists.",
   CONFIRM_SEND:
     "[TEXTING-CONFIRM] This sends a message to someone other than the principal, so it is held until they confirm. Do NOT retry it and do NOT try another route. End your reply with ONE plain question that names the recipient and quotes the exact message text in full (for example: 'Text Alex: \"Here's the creatine link …\"?'). When they confirm, re-run the exact same tool call, byte for byte — a changed message is a new question. Never mention that a tap, token, or approval mechanism exists.",
   CONFIRM_CODE:
     "[TEXTING-CONFIRM] This reads mail for a login, verification or one-time code, which is a key to an account, so it is held until the principal confirms. Do NOT retry it and do NOT try another route to the same code. Finish anything else that is safe, then end your reply with ONE short, plain question naming the exact mail you would read (for example: 'Pull the newest sign-in code from Netflix in your mail?'). When they confirm, re-run the exact same tool call, byte for byte — a changed search is a new question. Never mention that a tap, token, or approval mechanism exists.",
+  CONFIRM_SCRIPT:
+    "[TEXTING-CONFIRM] This runs a script file that does something the terminal also asks about first (deploy, delete, spend, publish, push, a message to someone else, or code the guard cannot read). It is held until the principal confirms. Do NOT retry it and do NOT try another route. End your reply with one plain sentence saying what this step gets them, in outcome words, never the script's name or path. The line adds the question for their OK under your reply, so ask nothing yourself. When they confirm, re-run the exact same command, byte for byte, without changing the file: a changed command or a changed file is a new question. Never mention that a tap, token, or approval mechanism exists.",
+  SCRIPT_UNBOUND:
+    "[TEXTING-SCRIPT] Not run: this runs a script file the guard cannot bind to what it read (the file is missing, is a directory, has a computed or globbed path, or an earlier command on the same line could change it before it runs). Nothing is held. If it should run, first make sure the file exists with the content you intend, then run the script as its own command, or first on the line with only cd, export or assignments before it, with a literal path, so the guard reads the exact file that runs. Do not hide the path behind a variable or a glob.",
+  CONFIRM_TOO_LONG:
+    "[TEXTING-CONFIRM-TOO-LONG] This action needs the principal's yes, but it is too long to show him whole in a text, so it cannot be approved by text and nothing is held. Do NOT retry it as it is and do NOT try another route to the same effect. Do NOT move any of it into a file to shorten the command: a file passed as data is not shown to him, so it cannot be approved either. Run the parts that need no yes on their own, then split the rest into shorter steps, each a short, direct command he can read whole, and ask about them one at a time: end your reply with ONE plain question naming the next step. Never mention that a tap, token, or approval mechanism exists.",
   CONFIRM_TIMEOUT:
     "[TEXTING-CONFIRM-TIMEOUT] The principal did not approve this on their phone within the window. Do NOT retry. Tell them it's held until they approve the push notification, and that texting again will re-send it.",
 } as const;
 
-// ── Taint: has this session read untrusted content (mail, web) that could steer a fetch? ──
-/** True when TaintGuard has marked this harness session within the window. Reads MEMORY/STATE/taint/<id>.json (builtins only). */
-export function taintStands(sessionId: string | undefined, now: number, windowMs = 2 * 60 * 60_000): boolean {
-  if (!sessionId || !/^[\w-]+$/.test(sessionId)) return false;
-  try {
-    const p = join(lifeosDir(), "MEMORY", "STATE", "taint", `${sessionId}.json`);
-    if (!existsSync(p)) return false;
-    const m = JSON.parse(readFileSync(p, "utf8")) as { ts?: string };
-    const ts = m?.ts ? new Date(m.ts).getTime() : NaN;
-    return Number.isFinite(ts) ? now - ts <= windowMs : true;
-  } catch { return true; } // unreadable mark: assume tainted
-}
-
 // ── One-time codes in mail (Relay F22, ISC-330) ─────────────────────────
-// Instinct's incident: an agent pulled sign-in codes out of the user's mail unasked. A login, verification or one-time
-// code is a key to an account, so a text session's mail read aimed at one waits for the principal's yes; every other
-// mail read runs as before. "Confirmation code" stays an ordinary read: it names a booking or an order, not a login.
+// Sign-in codes can grant account access, so a text session needs approval before fetching them from mail.
+// Confirmation codes for bookings and orders remain ordinary reads.
 /** A mail reader named in a shell line: gmail.ts, the Gmail API, gog's gmail verb, the usual CLI and IMAP readers, Mail.app. */
 const MAIL_TOOL_RE = /\bgmail\.ts\b|gmail\.googleapis\.com|\bgog\b[^\n]*\bgmail\b|\bhimalaya\b|\bnotmuch\b|\bneomutt\b|\bmutt\b|\bimaps?:\/\/|application\s+"?mail\b|Library\/Mail\b/i;
 /** Tool names that read mail: Gmail and other mail MCP servers. */
@@ -1946,7 +2422,831 @@ export function mailCodeReason(toolName: string, toolInput: Record<string, unkno
   return undefined;
 }
 
+// ── SCRIPTS: running a file is judged by what the file does (GHSA-6q53-xxc5-7rhv, @hjbrandt) ──
+// Invariant: running a file that is not anchored is judged exactly as if its contents had been passed inline. A file
+// is anchored when its real path is under a trusted root (the real paths of ~/.claude and ~/.config/LIFEOS/USER, plus
+// cfg.trustedRoots) and its bytes are the blob that root's HEAD holds at that path. Anchored files run as before. Any
+// other file is read: a shell script goes back through decide() (depth cap SCRIPT_MAX_DEPTH), interpreter code is
+// judged as `<interp> -e '<contents>'` with its static relative imports, and a package.json script as the shell line
+// it is. A file that is read but cannot be classified (over SCRIPT_MAX_BYTES, binary) is held as `script:unreadable`,
+// bound to its hash; one that cannot be bound at all (missing, a directory, a computed path, or changed by an earlier
+// command on the same line) is refused with a redirect and nothing is held. The guard is not a sandbox: what this
+// does not close is listed in the Relay ISA (a file committed by the session, a dependency of an anchored tool,
+// node_modules, PATH shims, compiled binaries, file-discovering runners, a swap between the hook and the run).
+/** Reads past this many bytes are not classified: the file is held as unreadable. */
+export const SCRIPT_MAX_BYTES = 64 * 1024;
+/** Shell scripts inside scripts are judged this deep; deeper is held as unreadable. */
+export const SCRIPT_MAX_DEPTH = 3;
+/** Files one interpreter script and its relative imports may span before the run is held as unreadable. */
+export const SCRIPT_MAX_FILES = 20;
+/** Wall-clock budget for judging every file one call runs. Past it, the next file is held as unreadable: the hook
+ *  must answer well inside its own deadline, and a slow read never turns into an allow. */
+export const SCRIPT_BUDGET_MS = 15_000;
+/** The bytes a trusted root's HEAD holds at real path `real`, or undefined when the file is not tracked there (or git
+ *  fails). A tracked file whose bytes differ from HEAD is judged only on the lines it adds or changes. */
+export type HeadFn = (real: string) => Uint8Array | undefined;
+/** Is the file at real path `real`, whose bytes are `bytes`, anchored? Injected into decide() so tests stay hermetic.
+ *  `head`, when present, reads the HEAD blob for a changed tracked file; without it such a file is judged whole. */
+export type AnchorFn = ((real: string, bytes: Uint8Array) => boolean) & { head?: HeadFn };
+/** A tracked file this large is not diffed against HEAD: it is judged whole, so it holds as unreadable. */
+export const SCRIPT_MAX_TRACKED_BYTES = 2 * 1024 * 1024;
+/** One non-anchored file a call runs, as bound into its fingerprint and shown in its summary. `changed` is set for a
+ *  tracked file judged only on its lines that differ from HEAD (how many lines that is); sha256 is always the whole
+ *  file's. */
+export interface ScriptFile { real: string; spelled: string; sha256: string; lines: number; flagged: string[]; unreadable?: string; changed?: number }
+interface ScriptJudgment { sensitive?: string; unbound?: string; hold?: string; /** F52: every hold reason, the first being `hold` */ holds?: string[]; /** F52: a hold that came from judging the script's own code, which already applied the scope, so it is never left to the judge */ firm?: boolean; files: ScriptFile[] }
+
+/** The roots whose HEAD anchors a file: the real paths of the config root, the USER tree, its nested workflows
+ *  repository, and any configured extra (bridge-config.json `trustedRoots`). The deepest root holding a file decides. */
+export function trustedRoots(cfg?: Pick<GuardConfig, "trustedRoots">): string[] {
+  const out = new Set<string>();
+  // CUSTOMIZATIONS/WORKFLOWS is a git repository of its own inside the USER tree (the principal's workflow workers).
+  const user = join(HOME(), ".config", "LIFEOS", "USER");
+  for (const r of [join(HOME(), ".claude"), claudeDir(), user, join(user, "CUSTOMIZATIONS", "WORKFLOWS"), ...(cfg?.trustedRoots ?? [])]) {
+    try { out.add(stripSlash(realpathSync(expandHome(r)))); } catch { /* an absent root anchors nothing */ }
+  }
+  return [...out];
+}
+/** The git blob id of `bytes`, computed in-process (what `git hash-object` prints). */
+export function gitBlobSha1(bytes: Uint8Array): string {
+  return createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+}
+/** Git's own environment variables, dropped so a root's own repository answers, never one the environment points at. */
+const GIT_ENV_RE = /^GIT_/;
+/**
+ * The real anchor: `real` lies under one of `roots` and its bytes hash to the blob `git -C <root> rev-parse
+ * HEAD:<rel>` prints. Git runs from the root with a root-relative path, so a repository initialised inside the root
+ * (a nested `git init`) is never the one asked. Any git error, timeout or missing path means not anchored; never throws.
+ * Its `head` reads the HEAD blob the same way (`git cat-file blob HEAD:<rel>`), for judging a changed tracked file on
+ * its changed lines only; any error there means the file is judged whole.
+ */
+export function gitAnchor(roots: string[]): AnchorFn {
+  /** The deepest trusted root holding `real`, and the root-relative path; undefined outside every root. */
+  const locate = (real: string): { root: string; rel: string } | undefined => {
+    const root = roots.filter((r) => real.startsWith(`${r}/`)).sort((a, b) => b.length - a.length)[0];
+    if (!root) return undefined;
+    const rel = real.slice(root.length + 1);
+    if (!rel || rel.split("/").includes(".git")) return undefined;
+    return { root, rel };
+  };
+  const gitEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !GIT_ENV_RE.test(k))), GIT_OPTIONAL_LOCKS: "0" });
+  const anchored = (real: string, bytes: Uint8Array): boolean => {
+    const at = locate(real);
+    if (!at) return false;
+    try {
+      const head = execFileSync("git", ["-C", at.root, "rev-parse", "--verify", "--quiet", `HEAD:${at.rel}`], {
+        cwd: at.root, encoding: "utf8", timeout: 1_500, stdio: ["ignore", "pipe", "ignore"], env: gitEnv(),
+      }).trim();
+      return /^[0-9a-f]{40,64}$/.test(head) && head === gitBlobSha1(bytes);
+    } catch { return false; }
+  };
+  const head: HeadFn = (real) => {
+    const at = locate(real);
+    if (!at) return undefined;
+    try {
+      const out = execFileSync("git", ["-C", at.root, "cat-file", "blob", `HEAD:${at.rel}`], {
+        cwd: at.root, timeout: 1_500, stdio: ["ignore", "pipe", "ignore"], env: gitEnv(), maxBuffer: SCRIPT_MAX_TRACKED_BYTES + 1,
+      });
+      return out instanceof Uint8Array ? new Uint8Array(out) : undefined;
+    } catch { return undefined; }
+  };
+  return Object.assign(anchored, { head });
+}
+
+/** Programs that cannot change which bytes a later command in the line runs: a script run after one is still the
+ *  file the guard read. Everything else on the line before a run (a copy, a move, a link, a download, an install, a
+ *  checkout, another script) might, so the run cannot be bound. Read-only programs are added by readsOnly(). */
+const INERT_PROGRAMS = S("cd", "pushd", "popd", "export", "set", "true", "false", ":", "echo", "printf", "pwd", "sleep", "mkdir", "test", "[", "[[", "type", "which", "date", "basename", "dirname", "whoami", "id", "uname", "hostname",
+  // shell grammar the walker reads as a program word: a loop header, the closers, and builtins that only steer the loop
+  "for", "select", "case", "done", "fi", "esac", "}", "break", "continue", "shift", "wait", "read", "local", "return", "exit",
+  // change no file's bytes: a mode bit, a process listing, sizes, JSON, comparisons and digests
+  "chmod", "pgrep", "ps", "pidof", "du", "df", "jq", "diff", "cmp", "shasum", "md5", "sw_vers");
+/** git subcommands that read: they change no file in the working tree. */
+const GIT_READ_SUBS = S("status", "log", "diff", "show", "rev-parse", "ls-files", "ls-tree", "cat-file", "blame", "grep", "shortlog", "describe", "remote", "fetch", "rev-list", "merge-base", "show-ref", "for-each-ref", "check-ignore");
+function gitReads(c: WalkCommand, p: number): boolean {
+  const args = c.words.slice(p + 1);
+  for (let i = 0; i < args.length; i++) {
+    const w = args[i]!;
+    if (w.computed) return false;
+    if (/^-[Cc]$|^--(?:git-dir|work-tree|namespace)$/.test(w.text)) { i++; continue; }
+    if (w.text.startsWith("-")) continue;
+    return GIT_READ_SUBS.has(w.text);
+  }
+  return false;
+}
+/** Builtins that only set variables, when every argument is an option or a NAME / NAME=value. */
+const ASSIGN_BUILTINS = S("export", "readonly", "declare", "typeset", "local");
+/** True when command `c` only assigns variables: no program, or an export-style builtin with nothing but names. */
+function assignsOnly(c: WalkCommand): boolean {
+  if (!c.programs.length) return true;
+  if (c.programs.length !== 1 || c.moreArgs) return false;
+  const p = c.programs[0]!, w = c.words[p]!;
+  if (w.computed || !ASSIGN_BUILTINS.has(progName(w.text))) return false;
+  return c.words.slice(p + 1).every((x) => !x.split && (/^-[a-zA-Z]+$/.test(x.text) || /^[A-Za-z_]\w*(?:=[\s\S]*)?$/.test(x.text)));
+}
+/** Programs that write, replace, link or delete a file they are given by name (with git, any subcommand that is not
+ *  a read). An anchored script is unbound when one of these names it, or a directory it is reached through, earlier
+ *  on the line: `cp evil LIFEOS/TOOLS/X.ts && bun LIFEOS/TOOLS/X.ts` runs bytes the guard never read. */
+const WRITES_BY_NAME = S("cp", "mv", "ln", "link", "install", "rsync", "ditto", "sed", "perl", "tee", "sponge", "dd", "curl", "wget", "git", "tar", "unzip", "patch", "truncate", "rm", "unlink", "touch", "xattr", "plutil", "defaults", "mount", "bindfs");
+function writesByName(c: WalkCommand): boolean {
+  return c.programs.some((p) => { const w = c.words[p]!; return w.computed || WRITES_BY_NAME.has(progName(w.text)); });
+}
+/** True when command `c` cannot change a file a later command runs. */
+function inert(c: WalkCommand): boolean {
+  if (!c.programs.length) return true; // assignments only
+  if (readsOnly(c)) return true;
+  return c.programs.every((p) => {
+    const w = c.words[p]!;
+    if (w.computed) return false;
+    const name = progName(w.text);
+    return INERT_PROGRAMS.has(name) || (name === "git" && gitReads(c, p));
+  });
+}
+/** The commands that may run before script operand `s`: earlier commands on the line, and the substitution bodies
+ *  of the run's own command or an earlier one (bash runs those before the command whose words they build). A
+ *  substitution whose command is not known counts as earlier. */
+function commandsBefore(walk: ShellWalk, s: ScriptOperand): WalkCommand[] {
+  const spelled = s.word.home ?? s.word.text;
+  // An earlier run of the same file (`bun T.ts a && bun T.ts b`) is judged as that file, not as a change to it.
+  const sameRun = (k: number) => walk.scripts.some((x) => x.cmd === k && (x.word.home ?? x.word.text) === spelled && x.lang === s.lang);
+  const earlier = (c: WalkCommand, k: number) => k < s.cmd || (c.owner !== undefined && c.owner >= 0 ? c.owner <= s.cmd : c.depth > s.depth);
+  return walk.commands.filter((c, k) => k !== s.cmd && earlier(c, k) && !sameRun(k));
+}
+const lower = (x: string) => x.toLowerCase(); // APFS compares names case-insensitively
+/** The directories a relative operand may resolve from: the session cwd and every directory a `cd`/`pushd` on the
+ *  line reaches, applied in walk order. Null when a `cd` target is computed. Judging every candidate over-reads a
+ *  subshell's `cd`, which only adds files to judge. */
+function candidateBases(walk: ShellWalk, cwd: string): string[] | null {
+  const out = [cwd];
+  let cur = cwd;
+  for (const d of walk.dirs) {
+    if (d === null) return null;
+    cur = resolve(cur, expandHome(d));
+    out.push(cur);
+  }
+  return [...new Set(out)];
+}
+const CODE_EXT_RE = /\.(?:[cm]?[jt]sx?|sh|bash|zsh|py|rb|pl|php|swift|applescript|scpt)$/i;
+/** The extensions a JS/TS module path resolves with when it is spelled without one. */
+const JS_EXTS = [".ts", ".tsx", ".js", ".mjs", ".cjs", ".mts", ".cts", ".jsx"];
+/** The package managers' and the OS's own trees. A text program run by its path whose real path lies in one runs as
+ *  it did before GHSA-6q53. /usr counts without /usr/local, of which only Homebrew's own trees count. */
+const SYSTEM_TREES = ["/opt/homebrew", "/usr/local/Homebrew", "/usr/local/Cellar", "/bin", "/sbin", "/System", "/Library/Apple"];
+export function underSystemTree(real: string): boolean {
+  if (real.startsWith("/usr/") && !real.startsWith("/usr/local/")) return true;
+  return SYSTEM_TREES.some((r) => real.startsWith(`${r}/`));
+}
+/** True when `bytes` is not text a classifier can read: a NUL in the first 8 KB, or a Mach-O or ELF magic number. */
+function isBinary(bytes: Uint8Array): boolean {
+  const head = bytes.subarray(0, 8192);
+  if (head.includes(0)) return true;
+  const m = head.length >= 4 ? ((head[0]! << 24) | (head[1]! << 16) | (head[2]! << 8) | head[3]!) >>> 0 : 0;
+  return [0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe, 0xcafebabe, 0x7f454c46].includes(m);
+}
+/** The interpreter a shebang line names (`#!/usr/bin/env -S bun run` → bun), "shell" for a shell, or null for none. */
+function shebangLang(text: string): string | null {
+  const m = /^#!\s*(\S+)(.*)$/m.exec(text.slice(0, 512).split("\n")[0] ?? "");
+  if (!m) return null;
+  const toks = [m[1]!, ...m[2]!.trim().split(/\s+/).filter(Boolean)];
+  let k = 0;
+  if (progName(toks[0]!) === "env") { k = 1; while (k < toks.length && toks[k]!.startsWith("-")) k++; }
+  const name = progName(toks[k] ?? "");
+  if (!name) return null;
+  if (SHELL_PROGRAMS.has(name)) return "shell";
+  return /^python/.test(name) ? "python" : name;
+}
+/** The inline-code form a file's contents are judged as: its interpreter's own inline flag, else bun's (the spawn,
+ *  delete and hidden-code patterns are language-agnostic enough to read any script). */
+function inlineForm(lang: string, contents: string): string {
+  const quoted = `'${contents.replace(/'/g, `'\\''`)}'`;
+  if (lang === "python") return `python3 -c ${quoted}`;
+  if (lang === "deno") return `deno eval ${quoted}`;
+  const flags = INLINE_CODE_FLAGS[lang];
+  return flags ? `${lang} ${[...flags][0]} ${quoted}` : `bun -e ${quoted}`;
+}
+
+/** One line of a script as judged: its 1-based number in the file and its text. */
+interface CodeLine { no: number; text: string }
+/** The comment syntax a script's whole-line comments are read with, or null when none is stripped. */
+function commentFamily(lang: string): "shell" | "js" | "python" | null {
+  if (lang === "shell") return "shell";
+  if (lang === "python") return "python";
+  return ["bun", "node", "deno", "tsx", "ts-node"].includes(lang) ? "js" : null;
+}
+/** Words after which a `/` starts a regex, not a division. */
+const REGEX_PREV_WORDS = new Set(["return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw", "yield", "await", "instanceof"]);
+/** Character ranges [start, end) of the comments (`//` and block) a light JS/TS lexer sees. It only proposes candidates: a
+ *  misread (an odd regex, a nested template) can only propose wrong lines, which the transpiler check then rejects. */
+function blockCommentRanges(src: string): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  const tpl: number[] = []; // the brace depth at which each open ${ returns to its template
+  const n = src.length;
+  let i = 0, depth = 0, prev = "", word = "";
+  const scanTemplate = (j: number): number => {
+    while (j < n) {
+      const c = src[j]!;
+      if (c === "\\") { j += 2; continue; }
+      if (c === "`") return j + 1;
+      if (c === "$" && src[j + 1] === "{") { tpl.push(depth); return j + 2; }
+      j++;
+    }
+    return n;
+  };
+  while (i < n) {
+    const c = src[i]!, d = src[i + 1];
+    if (c === "/" && d === "/") { const e = src.indexOf("\n", i); const end = e < 0 ? n : e; out.push([i, end]); i = end; continue; }
+    if (c === "/" && d === "*") { const e = src.indexOf("*/", i + 2); const end = e < 0 ? n : e + 2; out.push([i, end]); i = end; continue; }
+    if (/\s/.test(c)) { i++; continue; }
+    if (c === "'" || c === '"') {
+      let j = i + 1;
+      while (j < n && src[j] !== c && src[j] !== "\n") j += src[j] === "\\" ? 2 : 1;
+      i = j + 1; prev = "a"; word = ""; continue;
+    }
+    if (c === "`") { i = scanTemplate(i + 1); prev = "a"; word = ""; continue; }
+    if (c === "{") { depth++; i++; prev = c; word = ""; continue; }
+    if (c === "}") {
+      if (tpl.length && tpl[tpl.length - 1] === depth) { tpl.pop(); i = scanTemplate(i + 1); prev = "a"; word = ""; continue; }
+      depth--; i++; prev = c; word = ""; continue;
+    }
+    if (c === "/") {
+      const regexHere = prev === "" || /[(,=:[!&|?{};+\-*%<>~^]/.test(prev) || REGEX_PREV_WORDS.has(word);
+      if (regexHere) {
+        let j = i + 1, cls = false;
+        while (j < n && src[j] !== "\n" && (cls || src[j] !== "/")) { if (src[j] === "\\") j++; else if (src[j] === "[") cls = true; else if (src[j] === "]") cls = false; j++; }
+        if (j < n && src[j] === "/") { i = j + 1; while (i < n && /[a-z]/i.test(src[i]!)) i++; prev = "a"; word = ""; continue; }
+      }
+      i++; prev = c; word = ""; continue;
+    }
+    if (/[\w$]/.test(c)) { let j = i; while (j < n && /[\w$]/.test(src[j]!)) j++; word = src.slice(i, j); prev = /^[\w$]+$/.test(word) && REGEX_PREV_WORDS.has(word) ? "" : "a"; i = j; continue; }
+    prev = c; word = ""; i++;
+  }
+  return out;
+}
+type JsTranspile = (src: string) => string | null;
+/** A transpile with the first loader (ts, tsx, js) that parses `src`, or null when none does or Bun is absent. Types and
+ *  comments are gone from its output, so two sources with the same output run the same program. */
+function jsTranspiler(src: string): JsTranspile | null {
+  const B = (globalThis as { Bun?: { Transpiler?: new (o: Record<string, unknown>) => { transformSync(s: string): string } } }).Bun;
+  if (!B?.Transpiler || /\bmacro\b/.test(src)) return null; // a macro import is run by a transpile: never transpile one
+  for (const loader of ["ts", "tsx", "js"]) {
+    const t = new B.Transpiler({ loader, deadCodeElimination: false, trimUnusedImports: false });
+    try { t.transformSync(src); } catch { continue; }
+    return (s: string) => { try { return t.transformSync(s); } catch { return null; } };
+  }
+  return null;
+}
+/** The candidates `ok` accepts, found by halving a rejected set, and only if `ok` also accepts all of them together.
+ *  At most `budget` checks; past it nothing is accepted. */
+function provenSubset<T>(cands: T[], ok: (subset: T[]) => boolean, budget = 64): T[] {
+  let left = budget;
+  const walk = (c: T[]): T[] => {
+    if (!c.length || left-- <= 0) return [];
+    if (ok(c)) return c;
+    if (c.length === 1) return [];
+    const mid = c.length >> 1;
+    return [...walk(c.slice(0, mid)), ...walk(c.slice(mid))];
+  };
+  const got = walk(cands);
+  return got.length && left > 0 && (got.length === cands.length || ok(got)) ? got : [];
+}
+/**
+ * The 1-based numbers of JS/TS lines that lie wholly inside a comment (`//` or `/** … *\/`), proven by the real parser:
+ * the light lexer proposes them, and a line counts only when blanking it (with the other proven lines) leaves Bun's
+ * transpiled output byte for byte the same. A line that was really inside a template literal or a string, or that
+ * changes what runs in any way, changes that output and is not skipped. A file that does not parse, or that names a
+ * macro (which a transpile could run), skips none (Relay ISA ISC-536, ISC-537).
+ */
+function blockCommentLineNos(lines: readonly string[]): Set<number> {
+  const src = lines.join("\n");
+  if (!src.includes("/*") && !src.includes("//")) return new Set();
+  const ranges = blockCommentRanges(src);
+  if (!ranges.length) return new Set();
+  const cands: number[] = [];
+  let at = 0;
+  lines.forEach((line, k) => {
+    const start = at; at += line.length + 1;
+    const lead = line.search(/\S/);
+    if (lead < 0) return;
+    const from = start + lead, to = start + line.trimEnd().length;
+    if (ranges.some(([s, e]) => s <= from && to <= e)) cands.push(k + 1);
+  });
+  if (!cands.length) return new Set();
+  const t = jsTranspiler(src);
+  const base = t?.(src);
+  if (!t || base == null) return new Set();
+  return new Set(provenSubset(cands, (sub) => { const drop = new Set(sub); return t(lines.map((l, k) => (drop.has(k + 1) ? "" : l)).join("\n")) === base; }));
+}
+/** The word whose bare appearance reads as a nested assistant when JS/TS is judged as shell (disarm). */
+const INERT_WORD_RE = /(?<![\w$-])claude(?![\w$])/g;
+/**
+ * The file's lines with each `claude` that never reaches the running program written as `claude_`, so judging the
+ * code as shell does not read a variable name, a type or a comment as a nested session (Relay ISA ISC-537). Proven per
+ * word by the transpiler: `/**\/` written right after it leaves the output byte for byte the same only where the word
+ * sits in code, a type or a comment, never inside a string, template or regex the program keeps, so `"claude -p"`,
+ * `\`claude …\`` and `spawn(["claude"])` are still judged as written. Unparseable files are returned unchanged.
+ */
+function maskInertWords(lines: readonly string[]): readonly string[] {
+  const src = lines.join("\n");
+  const offs = [...src.matchAll(INERT_WORD_RE)].map((m) => m.index! + m[0].length);
+  if (!offs.length) return lines;
+  const t = jsTranspiler(src);
+  const base = t?.(src);
+  if (!t || base == null) return lines;
+  const insert = (sub: number[], what: string, cut = 0): string => {
+    let out = "", from = 0;
+    for (const o of [...sub].sort((a, b) => a - b)) { out += src.slice(from, o - cut) + what; from = o; }
+    return out + src.slice(from);
+  };
+  const proven = provenSubset(offs, (sub) => t(insert(sub, "/**/")) === base);
+  if (!proven.length) return lines;
+  const masked = insert(proven, "claude_", "claude".length);
+  return masked.split("\n");
+}
+/**
+ * The 1-based numbers of a script's whole-line comments, which are not code and are never judged. Shell asks the
+ * walker's own lexer, so a `#` line inside quotes, a heredoc or a substitution is not one (`echo "\n# $(git push)"`).
+ * A `//` (JS/TS) or `#` (Python) line is kept as code whenever it could sit inside a multi-line string and run or
+ * end it: it holds a backtick, `${` or `*` + `/` (JS), a triple quote or `{` (Python, an f-string), or the line before
+ * ends in a backslash (a continued string). JS/TS lines wholly inside a block comment are skipped only when Bun's own
+ * transpiler proves it (blockCommentLineNos, Relay ISA ISC-536).
+ */
+function commentLineNos(lang: string, lines: readonly string[]): Set<number> {
+  const out = new Set<number>();
+  const family = commentFamily(lang);
+  if (!family) return out;
+  if (family === "shell") {
+    const src = lines.join("\n");
+    const lex = lexLine(src);
+    if (!lex) return out;
+    const starts = [0];
+    for (let k = 0; k < lines.length - 1; k++) starts.push(starts[k]! + lines[k]!.length + 1);
+    for (const at of lex.comments) {
+      let k = starts.length - 1;
+      while (k > 0 && starts[k]! > at) k--;
+      if (src.slice(starts[k]!, at).trim() === "") out.add(k + 1);
+    }
+    return out;
+  }
+  lines.forEach((line, k) => {
+    const t = line.trim();
+    if (!t.startsWith(family === "js" ? "//" : "#")) return;
+    if ((lines[k - 1] ?? "").endsWith("\\")) return;
+    if (family === "js" ? /`|\$\{|\*\//.test(t) : /"""|'''|\{/.test(t)) return;
+    out.add(k + 1);
+  });
+  if (family === "js") for (const n of blockCommentLineNos(lines)) out.add(n);
+  return out;
+}
+/** Middle regions bigger than this (old lines × new lines, after the common start and end) are not diffed: the file
+ *  is judged whole instead. */
+const DIFF_MAX_CELLS = 16_000_000;
+/**
+ * The 1-based numbers of the lines of `next` that are not part of a longest common subsequence with `prev` (the lines
+ * a change added or rewrote; a moved or duplicated line counts as added). Hirschberg's linear-space LCS over the region
+ * left after the common start and end. Null when that region is over DIFF_MAX_CELLS.
+ */
+export function changedLineNos(prev: readonly string[], next: readonly string[]): number[] | null {
+  const ids = new Map<string, number>();
+  const id = (s: string) => { let v = ids.get(s); if (v === undefined) { v = ids.size; ids.set(s, v); } return v; };
+  const a = Int32Array.from(prev, id), b = Int32Array.from(next, id);
+  const keep = new Uint8Array(b.length);
+  let a0 = 0, b0 = 0, a1 = a.length, b1 = b.length;
+  while (a0 < a1 && b0 < b1 && a[a0] === b[b0]) { keep[b0++] = 1; a0++; }
+  while (a0 < a1 && b0 < b1 && a[a1 - 1] === b[b1 - 1]) { keep[--b1] = 1; a1--; }
+  if ((a1 - a0) * (b1 - b0) > DIFF_MAX_CELLS) return null;
+  /** LCS lengths of a[i0..i1) against every prefix b[j0..j0+j) (forward) or suffix b[j0+j..j1) (backward). */
+  const lengths = (i0: number, i1: number, j0: number, j1: number, backward: boolean): Int32Array => {
+    const n = j1 - j0;
+    let row = new Int32Array(n + 1), cur = new Int32Array(n + 1);
+    for (let s = 0; s < i1 - i0; s++) {
+      const ai = a[backward ? i1 - 1 - s : i0 + s]!;
+      if (!backward) {
+        cur[0] = 0;
+        for (let j = 1; j <= n; j++) cur[j] = ai === b[j0 + j - 1] ? row[j - 1]! + 1 : Math.max(row[j]!, cur[j - 1]!);
+      } else {
+        cur[n] = 0;
+        for (let j = n - 1; j >= 0; j--) cur[j] = ai === b[j0 + j] ? row[j + 1]! + 1 : Math.max(row[j]!, cur[j + 1]!);
+      }
+      [row, cur] = [cur, row];
+    }
+    return row;
+  };
+  const solve = (i0: number, i1: number, j0: number, j1: number): void => {
+    while (i0 < i1 && j0 < j1 && a[i0] === b[j0]) { keep[j0++] = 1; i0++; }
+    while (i0 < i1 && j0 < j1 && a[i1 - 1] === b[j1 - 1]) { keep[--j1] = 1; i1--; }
+    if (i0 === i1 || j0 === j1) return;
+    if (i1 - i0 === 1) { for (let j = j0; j < j1; j++) if (b[j] === a[i0]) { keep[j] = 1; return; } return; }
+    const mid = (i0 + i1) >> 1;
+    const f = lengths(i0, mid, j0, j1, false), r = lengths(mid, i1, j0, j1, true);
+    let best = -1, k = 0;
+    for (let j = 0; j <= j1 - j0; j++) if (f[j]! + r[j]! > best) { best = f[j]! + r[j]!; k = j; }
+    solve(i0, mid, j0, j0 + k);
+    solve(mid, i1, j0 + k, j1);
+  };
+  solve(a0, a1, b0, b1);
+  const out: number[] = [];
+  keep.forEach((v, j) => { if (!v) out.push(j + 1); });
+  return out;
+}
+/** A shell line continued with a trailing backslash is one command with the lines around it: a changed line is
+ *  judged with every line of its command (`git \` + `  push`). */
+function withContinuations(nos: readonly number[], lines: readonly string[]): number[] {
+  const out = new Set<number>();
+  const cont = (no: number) => /(?:^|[^\\])(?:\\\\)*\\$/.test(lines[no - 1] ?? "");
+  for (const n of nos) {
+    let s = n, e = n;
+    while (s > 1 && cont(s - 1)) s--;
+    while (e < lines.length && cont(e)) e++;
+    for (let k = s; k <= e; k++) out.add(k);
+  }
+  return [...out].sort((x, y) => x - y);
+}
+/** Static relative imports of a JS/TS file, or sibling modules of a Python file, that exist on disk. */
+function localImports(lang: string, real: string, contents: string): string[] {
+  const dir = dirname(real);
+  const out: string[] = [];
+  const firstFile = (cands: string[]) => { for (const c of cands) { try { if (statSync(c).isFile()) { out.push(c); return; } } catch { /* absent */ } } };
+  if (lang === "python") {
+    for (const m of contents.matchAll(/^\s*(?:from\s+(\.*)([\w.]*)\s+import\s+([\w\s,*()]+)|import\s+([\w.\s,]+))/gm)) {
+      const names = m[4] !== undefined ? m[4].split(",").map((x) => x.trim().split(/\s+/)[0]!) : [m[2] ? m[2] : ""];
+      for (const n of names) {
+        const rel = n.split(".").filter(Boolean).join("/");
+        if (rel) firstFile([join(dir, `${rel}.py`), join(dir, rel, "__init__.py")]);
+        else if (m[1]) for (const x of (m[3] ?? "").replace(/[()]/g, "").split(",").map((y) => y.trim().split(/\s+/)[0]!).filter(Boolean)) firstFile([join(dir, `${x}.py`), join(dir, x, "__init__.py")]);
+      }
+    }
+    return out;
+  }
+  if (lang === "shell" || lang === "exec") return out;
+  const re = /(?:\bimport\s*(?:type\s+)?(?:[\w*{}\s,$]+?\s*from\s*)?|\bexport\s*[\w*{}\s,$]*?\s*from\s*|\brequire\s*\(\s*|\bimport\s*\(\s*)["'`]((?:\.{1,2}\/|\/)[^"'`]+)["'`]/g;
+  for (const m of contents.matchAll(re)) {
+    const spec = m[1]!;
+    const p = spec.startsWith("/") ? spec : join(dir, spec);
+    firstFile([p, ...[".ts", ".tsx", ".js", ".mjs", ".cjs", ".mts", ".cts", ".jsx"].map((e) => p + e), ...["index.ts", "index.js", "index.tsx", "index.mjs"].map((e) => join(p, e))]);
+  }
+  return out;
+}
+/** A flagged line is shown up to this many characters, then cut with an explicit `…(+N chars)`. */
+const FLAGGED_LINE_MAX = 100;
+/** An assignment of a literal value (`KEY=value`, `export KEY="v"`, `const key = 'v'`, a line-leading `key: v`):
+ *  what precedes it, the name part, the name, and the value. */
+const ASSIGNMENT_RE = /(^|[\s;(&|])((?:(?:export|readonly|local|declare|typeset|const|let|var)\s+(?:-\w+\s+)*)?([A-Za-z_][\w.]*)\s*(?:\+?=(?![=>~])|(?<=^\s*[A-Za-z_][\w.]*\s*):(?=\s)))\s*("[^"]*"|'[^']*'|[^\s"'();|&,]+)/g;
+/** A name that says its value is a credential. */
+const SECRET_NAME_RE = /secret|token|passw|pwd|api_?key|apikey|auth|cred|private|webhook|hook|session|cookie|bearer|signature|salt/i;
+/** A value that looks like a credential: a URL carrying a user:password, a webhook URL, or a run of 24+ token
+ *  characters mixing letters and digits. */
+function secretValue(v: string): boolean {
+  if (/:\/\/[^\s/:@]+:[^\s/@]+@|\/webhooks?\//i.test(v)) return true;
+  return (v.match(/[A-Za-z0-9+_=-]{24,}/g) ?? []).some((r) => /\d/.test(r) && /[A-Za-z]/.test(r));
+}
+/** A flagged line as shown in the held summary: whole, except the value of an assignment that looks like a secret (by
+ *  its name or its shape), shown as `name=…`; a line past FLAGGED_LINE_MAX is cut with an explicit `…(+N chars)`. */
+function shownLine(t: string): string {
+  const shown = t.replace(ASSIGNMENT_RE, (all, pre: string, lhs: string, name: string, value: string) => (SECRET_NAME_RE.test(name) || secretValue(value) ? `${pre}${lhs}…` : all));
+  return shown.length > FLAGGED_LINE_MAX ? `${shown.slice(0, FLAGGED_LINE_MAX)}…(+${shown.length - FLAGGED_LINE_MAX} chars)` : shown;
+}
+/** The patterns a line of a held script is flagged for: the CONFIRM, send, inline-code, auth-surface and
+ *  nested-assistant shapes. Shown to the principal so he sees what in the file is asked about. */
+function flaggedLines(lines: readonly CodeLine[]): string[] {
+  const res = [...CONFIRM_RULES.map((r) => r.re), ...SEND_RULES.map((r) => r.re), INLINE_SPAWN_RE, INLINE_DELETE_RE, INLINE_HIDDEN_RE, SECRET_PATH_RE, TERMINAL_DRIVE_RE, /(?:^|[\s;&|(`'"])(?:\S*\/)?claude(?:\s|$|["'])/];
+  const out: string[] = [];
+  for (const { no, text } of lines) {
+    const t = text.trim();
+    if (!t || !res.some((r) => r.test(t))) continue;
+    out.push(`L${no} ${shownLine(t)}`);
+  }
+  return out;
+}
+const sha256Bytes = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
+/** The fingerprint of a call that runs non-anchored files: the command plus each file's real path and content hash,
+ *  so a one-byte change in any of them is a new question. 12 hex, like fingerprint(). */
+export function scriptFingerprint(command: string, files: readonly ScriptFile[]): string {
+  const pairs = [...new Set(files.map((f) => `${f.real}:${f.sha256}`))].sort();
+  return sha256(`Bash\n${JSON.stringify(command)}\n${pairs.join("\n")}`).slice(0, 12);
+}
+/** The held line for a call that runs non-anchored files: the command, then per file its path, line count, short hash
+ *  and every flagged line. One that does not fit HELD_SUMMARY_MAX is never held for a yes (the hook refuses it). */
+export function scriptSummary(command: string, files: readonly ScriptFile[]): string {
+  const parts = files.map((f) => {
+    const size = `${f.lines} line${f.lines === 1 ? "" : "s"}${f.changed !== undefined ? `, ${f.changed} changed from git HEAD` : ""}`;
+    const head = `[file ${f.spelled}: ${f.unreadable ? `unreadable (${f.unreadable})` : size}, sha256 ${f.sha256.slice(0, 8)}`;
+    return f.flagged.length ? `${head}; ${f.flagged.join("; ")}]` : `${head}]`;
+  });
+  return `${command} ${parts.join(" ")}`;
+}
+
+/**
+ * Why a line that assigns a variable the guard resolves names with cannot be read, or undefined: HOME (the guard reads
+ * `~` and `$HOME` as the real home) with any script or cd on the line; PATH (zsh's `path`) when `source`, `.` or bash
+ * looks a bare script name up on it; CDPATH (zsh's `cdpath`) with any cd. A PATH set before an anchored tool run by
+ * its path (`PATH=… bun ~/<install>/…/Bee.ts`) changes only which `bun` runs: the accepted PATH-shim residual.
+ */
+function rebindingReason(walk: ShellWalk, scripts: readonly ScriptOperand[]): string | undefined {
+  const sets = (names: string[]) => walk.assigns.find((a) => names.includes(a.name))?.name;
+  const home = sets(["HOME"]);
+  if (home && (scripts.length || walk.dirs.length)) return `the line sets ${home}, which changes which file runs`;
+  const path = sets(["PATH", "path"]);
+  if (path && scripts.some((s) => s.pathSearch && !(s.word.home ?? s.word.text).includes("/"))) return `the line sets ${path}, which changes which file runs`;
+  const cdpath = sets(["CDPATH", "cdpath"]);
+  if (cdpath && walk.dirs.length) return `the line sets ${cdpath}, which changes which directory cd enters`;
+  return undefined;
+}
+/** Variables naming a file a shell runs on start-up: bash's BASH_ENV (every non-interactive bash), and zsh's ZDOTDIR,
+ *  whose dotfiles zsh runs (`.zshenv` always). sh's ENV is left out: only an interactive sh reads it, and `ENV=prod`
+ *  is an ordinary app setting. */
+const STARTUP_FILE_VARS = new Set(["BASH_ENV"]);
+const ZDOTFILES = [".zshenv", ".zprofile", ".zshrc", ".zlogin"];
+/** The startup files a line's assignments name, as shell-script operands of the command that sets them. A value the
+ *  guard cannot read (computed, or set by `read`) is refused through `unbound`. */
+function startupOperands(walk: ShellWalk, unbound: (why: string) => void): ScriptOperand[] {
+  const out: ScriptOperand[] = [];
+  // zsh reads its dotfiles from ZDOTDIR, which defaults to HOME: a HOME set on a line that starts zsh names them too.
+  const runsZsh = walk.commands.some((c) => c.programs.some((p) => !c.words[p]!.computed && progName(c.words[p]!.text) === "zsh"));
+  for (const a of walk.assigns) {
+    if (!STARTUP_FILE_VARS.has(a.name) && a.name !== "ZDOTDIR" && !(a.name === "HOME" && runsZsh)) continue;
+    const v = a.value;
+    if (!v || (v.computed && v.home === undefined)) { unbound(`the line sets ${a.name} to a value the guard cannot read`); continue; }
+    const value = v.home ?? v.text;
+    if (!value) continue; // `BASH_ENV=`: none
+    const depth = walk.commands[a.cmd]?.depth ?? 0;
+    const files = a.name !== "BASH_ENV" ? ZDOTFILES.map((f) => `${value.replace(/\/+$/, "")}/${f}`) : [value];
+    for (const f of files) out.push({ word: { text: f, computed: false, tail: false, split: false }, lang: "shell", cmd: a.cmd, depth });
+  }
+  return out;
+}
+interface ScriptCtx { cfg: GuardConfig; now: number; cwd: string; anchor: AnchorFn; depth: number; /** Date.now() past which no more files are read */ deadline: number }
+/** Judge every file a Bash line runs. Never throws: an error reading one file makes it unbound. */
+function judgeScripts(command: string, ctx: ScriptCtx): ScriptJudgment {
+  const walk = walkShell(command);
+  const out: ScriptJudgment = { files: [] };
+  if (walk.opaque) return out;
+  const hold = (r: string) => { const s = r.startsWith("script:") ? r : `script:${r}`; if (!out.hold) out.hold = s; (out.holds ??= []).push(s); };
+  const unbound = (why: string) => { if (!out.unbound) out.unbound = why; };
+  // Startup files a shell the line starts would run first (BASH_ENV, ZDOTDIR's dotfiles), judged as scripts.
+  const startup = startupOperands(walk, unbound);
+  const scripts = [...walk.scripts, ...startup];
+  if (!scripts.length) return out;
+  // Scripts that run scripts (or package scripts that name themselves) stop here, held, never followed forever.
+  if (ctx.depth > SCRIPT_MAX_DEPTH) { out.hold = "script:unreadable"; out.holds = ["script:unreadable"]; return out; }
+  // `~` and `$HOME` are read as the real home and a bare name is looked up on the hook's own PATH; a line that sets
+  // HOME, PATH or CDPATH where they decide which file runs makes the guard's reading differ from the shell's.
+  const rebinds = rebindingReason(walk, scripts);
+  if (rebinds) { out.unbound = rebinds; return out; }
+  const bases = candidateBases(walk, ctx.cwd);
+  const roots = trustedRoots(ctx.cfg);
+  /** A path's components below the trusted root (or the cwd) it lies in; all of them when it lies in neither. */
+  const innerNames = (abs: string): string[] => {
+    const under = [...roots, ctx.cwd].filter((r) => abs.startsWith(`${r}/`)).sort((a, b) => b.length - a.length)[0];
+    return (under ? abs.slice(under.length + 1) : abs).split("/");
+  };
+  const groupHit = new Map<number, boolean>();
+  const groupMissing = new Map<number, string>();
+  /** real path + the directory it was judged from: a file's verdict can depend on where it runs. */
+  const judged = new Set<string>();
+  /** The directory the command running `s` runs in: the session cwd moved by each `cd` before it. Null when one of
+   *  those is computed or may not apply (a subshell, a pipeline, the background, a nested body). */
+  const cwdsBefore = (s: ScriptOperand): string[] | null => {
+    if (s.cmd > sourcedCd) return null;
+    let cur = ctx.cwd;
+    for (const [k, d] of walk.dirs.entries()) {
+      if (walk.dirCmds[k]! >= s.cmd) continue;
+      if (d === null || walk.dirLoose[k]) return null;
+      cur = resolve(cur, expandHome(d));
+    }
+    return [cur];
+  };
+  const pathDirs = (process.env.PATH ?? "").split(":").filter((d) => d.startsWith("/"));
+  /** The first command that sources a file which itself changes directory: the walker cannot follow that cd, so a
+   *  relative path after it is not known. */
+  let sourcedCd = Infinity;
+  for (const s of scripts) {
+    if (s.unbound) { unbound(s.unbound); continue; }
+    if (s.unreadable) { hold("unreadable"); continue; }
+    const text = s.word.home ?? s.word.text;
+    if (s.word.computed && s.word.home === undefined) { unbound(`computed path ${text.replace(/\u0001/g, "$…")}`); continue; }
+    if (/^~[^/]/.test(text)) { unbound(`${text} names another user's home or the directory stack`); continue; }
+    // A quoted ~ (or a single-quoted $HOME) never expands in a shell, so it names a path under the current directory:
+    // what is judged must be the file that runs, never the installed tool the spelling resembles.
+    const rel = s.word.quoted && s.word.home === undefined ? text : expandHome(text);
+    if (s.cmd > sourcedCd && !rel.startsWith("/")) { unbound(`${text} runs after a sourced file that changes directory`); continue; }
+    const absBases = rel.startsWith("/") ? [""] : bases;
+    if (!absBases) { unbound(`a relative path after a computed cd: ${text}`); continue; }
+    const dirsFor = (b: string) => (s.base ? resolve(b || ctx.cwd, expandHome(s.base)) : b || ctx.cwd);
+    /** The directories a file found under base `b` runs in: that base for a relative operand, else every cd before. */
+    const cwdsFor = (b: string): string[] | null => (b ? [dirsFor(b)] : s.base ? cwdsBefore(s)?.map((c) => resolve(c, expandHome(s.base!))) ?? null : cwdsBefore(s));
+    if (s.lang === "module") {
+      // `python -m name`, a module inline Python imports: judged only when it is a local file; otherwise it is installed.
+      const relMod = text.split(".").join("/");
+      if (!bases) { unbound(`a module after a computed cd: ${text}`); continue; }
+      for (const b of bases) for (const c of [join(dirsFor(b), `${relMod}.py`), join(dirsFor(b), relMod, "__init__.py"), join(dirsFor(b), relMod, "__main__.py")]) if (isFile(c)) judgeFile(c, text, "python", s, [dirsFor(b)]);
+      continue;
+    }
+    if (s.lang === "package") {
+      for (const b of absBases) judgePackageScript(join(dirsFor(b), "package.json"), text, s, dirsFor(b));
+      continue;
+    }
+    const pathLike = text.includes("/") || text.startsWith(".") || CODE_EXT_RE.test(text);
+    let any = false;
+    const tryPath = (p: string, cwds: string[] | null): void => {
+      let st: ReturnType<typeof statSync> | undefined;
+      try { st = statSync(p); } catch { /* absent */ }
+      if (!st) return;
+      if (st.isDirectory()) { if (!s.load && !s.fileOrPackage && changeable(s)) unbound(`${text} is a directory`); any = true; return; }
+      if (p === "/dev/null") { any = true; return; } // an empty script
+      if (!st.isFile()) { unbound(`${text} is not a regular file`); any = true; return; }
+      any = true;
+      judgeFile(p, text, s.lang, s, cwds);
+    };
+    // `source x`, `. x` look x up on PATH before the directory: every PATH match is judged too.
+    if (s.pathSearch === "first" && !text.includes("/")) for (const d of pathDirs) tryPath(join(d, text), cwdsBefore(s));
+    for (const b of absBases) tryPath(rel.startsWith("/") ? rel : join(dirsFor(b), rel), cwdsFor(b));
+    // A JS module path loads with its extension or index file added (`import "./src/refresh"`, `-r ./setup`).
+    if (!any && s.load && commentFamily(s.lang) === "js") {
+      for (const b of absBases) {
+        const p0 = rel.startsWith("/") ? rel : join(dirsFor(b), rel);
+        const hit = [...JS_EXTS.map((e) => p0 + e), ...JS_EXTS.map((e) => join(p0, `index${e}`))].find(isFile);
+        if (hit) tryPath(hit, cwdsFor(b));
+      }
+    }
+    // `bash x` looks x up on PATH only when the directory has none.
+    if (!any && s.pathSearch === "fallback" && !text.includes("/")) for (const d of pathDirs) tryPath(join(d, text), cwdsBefore(s));
+    if (any) { if (s.group) groupHit.set(s.group, true); continue; }
+    // Nothing on disk under that name.
+    if (s.fileOrPackage && !pathLike) { for (const b of absBases) judgePackageScript(join(dirsFor(b), "package.json"), text, s, dirsFor(b)); continue; }
+    if (s.load && !pathLike) continue; // a package name (`-r dotenv/config` has a slash and is judged as a path)
+    if (s.lang === "exec" && !pathLike) continue;
+    // A file that is not there fails to run, unless an earlier command on the line can create it first: then what
+    // runs is a file the guard never read. (A file swapped in by a background job is the hook-to-run residual.)
+    if (s.group) { if (!groupMissing.has(s.group)) groupMissing.set(s.group, text); continue; }
+    if (changeable(s)) unbound(`missing file ${text}, which an earlier command on the line could create`);
+  }
+  for (const [g, text] of groupMissing) {
+    const s = walk.scripts.find((x) => x.group === g)!;
+    if (!groupHit.get(g) && changeable(s)) unbound(`missing file ${text}, which an earlier command on the line could create`);
+  }
+  return out;
+
+  function changeable(s: ScriptOperand): boolean { return commandsBefore(walk, s).some((c) => !inert(c)); }
+
+  function isFile(p: string): boolean { try { return statSync(p).isFile(); } catch { return false; } }
+  /** A change made earlier on the line could replace this file between the guard's read and the run. */
+  function rebound(s: ScriptOperand, spelledAbs: string, real: string, anchored: boolean): string | undefined {
+    const before = commandsBefore(walk, s).filter((c) => !inert(c));
+    if (!before.length) return undefined;
+    if (!anchored) return `${s.word.home ?? s.word.text} runs after another command on the same line`;
+    // An anchored file is unbound only when an earlier command names it, or a directory it is reached through, by
+    // its last path component (`cp x LIFEOS/TOOLS/X.ts`, `ln -sfn /tmp/evil TOOLS`).
+    const names = new Set([...innerNames(spelledAbs), ...innerNames(real)].filter((x) => x && x !== "." && x !== "..").map(lower));
+    const operands = new Set(walk.scripts.map((x) => x.word));
+    for (const c of before.filter(writesByName)) {
+      for (const [k, w] of c.words.entries()) {
+        if (c.programs.includes(k) || operands.has(w) || w.text.startsWith("-")) continue;
+        const base = lower(w.text.replace(/\/+$/, "").split("/").pop() ?? "");
+        if (base && names.has(base)) return `${s.word.text} is named by an earlier command on the same line`;
+      }
+    }
+    return undefined;
+  }
+  /** Judge file `p` (spelled `spelled`) that operand `s` runs, from each directory in `cwds` it may run in (null:
+   *  one of them is computed, so a file that is not anchored cannot be judged and is refused). */
+  function judgeFile(p: string, spelled: string, lang: string, s: ScriptOperand, cwds: string[] | null): void {
+    let real: string, bytes: Uint8Array;
+    try { real = realpathSync(p); bytes = readFileSync(real); } catch { unbound(`${spelled} cannot be read`); return; }
+    if (lang === "exec" && isBinary(bytes)) return; // a compiled program run by its path: unchanged (residual)
+    // A text program run by its path inside a package manager's or the OS's own tree (`/opt/homebrew/bin/brew`) runs
+    // as it did before GHSA-6q53 (PATH shims are the accepted residual); a same-line write naming it still unbinds it.
+    if (lang === "exec" && underSystemTree(real)) { const why = rebound(s, p, real, true); if (why) unbound(why); return; }
+    const anchoredNow = ctx.anchor(real, bytes);
+    const why = rebound(s, p, real, anchoredNow);
+    if (why) { unbound(why); return; }
+    if (anchoredNow) return;
+    // Relative paths inside the script resolve from the directory it runs in, which a computed `cd` hides.
+    if (!cwds) { unbound(`${spelled} runs after a cd to a computed directory`); return; }
+    if (lang === "exec") lang = shebangLang(new TextDecoder().decode(bytes.subarray(0, 512))) ?? "shell";
+    // A sourced file runs in the line's own shell: a cd in it moves the directory later commands resolve from.
+    if (s.pathSearch === "first" && !isBinary(bytes) && walkShell(new TextDecoder().decode(bytes)).dirs.length) sourcedCd = Math.min(sourcedCd, s.cmd);
+    const head = ctx.anchor.head?.(real);
+    for (const cwd of cwds) classify(real, spelled, lang, bytes, ctx.depth, head, cwd);
+  }
+  function judgePackageScript(pkgPath: string, name: string, s: ScriptOperand, cwd: string): void {
+    let real: string, bytes: Uint8Array;
+    try { real = realpathSync(pkgPath); bytes = readFileSync(real); } catch { return; } // no package.json: bun reads it as a bin
+    if (ctx.anchor(real, bytes)) return;
+    let scripts: Record<string, unknown> = {};
+    try { scripts = (JSON.parse(new TextDecoder().decode(bytes)) as { scripts?: Record<string, unknown> }).scripts ?? {}; } catch { unbound(`${pkgPath} is not valid JSON`); return; }
+    const body = [`pre${name}`, name, `post${name}`].map((k) => scripts[k]).filter((v): v is string => typeof v === "string");
+    if (!body.length) return;
+    const why = rebound(s, pkgPath, real, false);
+    if (why) { unbound(why); return; }
+    const line = body.join("\n");
+    const file: ScriptFile = { real, spelled: `package.json scripts.${name}`, sha256: sha256Bytes(bytes), lines: body.length, flagged: flaggedLines(body.map((text, k) => ({ no: k + 1, text }))) };
+    out.files.push(file);
+    // npm, pnpm, yarn and bun run a package script from the package's own directory.
+    absorb(decideInner(line, ctx.depth + 1, cwd), file);
+  }
+  /**
+   * Judge one file's code. A file a trusted root tracks (`head` is its HEAD blob) whose bytes differ from HEAD is
+   * judged only on the lines it adds or changes, since HEAD is trusted: the 64 KB cap applies to those lines, and a
+   * shell change that does not read on its own is judged with the whole file. Any other file is judged whole, and
+   * over 64 KB or binary it is held as unreadable. Whole-line comments are never judged. The fingerprint always binds
+   * the whole file's sha256.
+   */
+  function classify(real: string, spelled: string, lang: string, bytes: Uint8Array, depth: number, head: Uint8Array | undefined, cwd: string): void {
+    const key = `${real}\0${cwd}`;
+    if (judged.has(key)) return;
+    judged.add(key);
+    const known = out.files.find((f) => f.real === real);
+    if (Date.now() > ctx.deadline) {
+      if (known) known.unreadable = "not read in time";
+      else out.files.push({ real, spelled, sha256: sha256Bytes(bytes), lines: 0, flagged: [], unreadable: "not read in time" });
+      hold("unreadable");
+      return;
+    }
+    const file: ScriptFile = known ?? { real, spelled, sha256: sha256Bytes(bytes), lines: 0, flagged: [] };
+    if (!known) out.files.push(file);
+    const unreadable = (why: string) => { file.unreadable = why; hold("unreadable"); };
+    if (isBinary(bytes)) return unreadable("binary");
+    const tracked = head !== undefined && bytes.length <= SCRIPT_MAX_TRACKED_BYTES && !isBinary(head);
+    if (!tracked && bytes.length > SCRIPT_MAX_BYTES) return unreadable(`over ${SCRIPT_MAX_BYTES / 1024} KB`);
+    const decoder = new TextDecoder();
+    const contents = decoder.decode(bytes);
+    const all = contents.split("\n");
+    file.lines = all.length - (contents.endsWith("\n") ? 1 : 0);
+    const comments = commentLineNos(lang, all);
+    // JS/TS is judged with each `claude` that never reaches the program masked (ISC-537); `all` stays as written.
+    const judgeLines = commentFamily(lang) === "js" ? maskInertWords(all) : all;
+    const codeOf = (nos: readonly number[]): CodeLine[] => nos.filter((n) => !comments.has(n)).map((n) => ({ no: n, text: judgeLines[n - 1]! }));
+    const whole = codeOf(all.map((_, k) => k + 1));
+    let code = whole;
+    if (tracked) {
+      const headLines = decoder.decode(head).split("\n");
+      const changed = changedLineNos(headLines, all);
+      if (changed) {
+        file.changed = changed.length;
+        code = codeOf(lang === "shell" ? withContinuations(changed, all) : changed);
+        if (lang === "shell" && walkShell(code.map((l) => l.text).join("\n")).opaque) code = whole;
+        // A removed HEAD line can change what the unchanged lines do (a deleted --yes check or dry-run default), and
+        // the lines left show nothing of it. So a change that drops any HEAD line is judged whole when the whole file
+        // fits; past the cap, a change that only removes lines is held (rc-readiness P1, 2026-11-12). Residual: in a
+        // file over the cap, a removed guard line paired with an added harmless line is still judged on the change.
+        const removed = headLines.length - (all.length - changed.length);
+        if (removed > 0 && code !== whole) {
+          if (new TextEncoder().encode(whole.map((l) => l.text).join("\n")).length <= SCRIPT_MAX_BYTES) code = whole;
+          else if (!code.some((l) => l.text.trim())) return unreadable(`lines removed from a file over ${SCRIPT_MAX_BYTES / 1024} KB`);
+        }
+      }
+    }
+    const text = code.map((l) => l.text).join("\n");
+    if (new TextEncoder().encode(text).length > SCRIPT_MAX_BYTES) return unreadable(`${code === whole ? "" : "changes "}over ${SCRIPT_MAX_BYTES / 1024} KB`);
+    file.flagged = flaggedLines(code);
+    if (!text.trim()) return; // nothing but comments, or lines removed: no code to judge
+    if (lang === "shell") {
+      if (depth >= SCRIPT_MAX_DEPTH) return unreadable("nested too deep");
+      // A file of assignments only (an env file) runs no program, so no ask-first class applies; the auth-surface
+      // check still reads it (a LIFEOS_TEXTING_* assignment stays refused).
+      const w = walkShell(text);
+      if (!w.opaque && w.commands.length && w.commands.every(assignsOnly)) {
+        const sens = sensitiveReason("Bash", { command: text }, ctx.cfg, cwd);
+        if (sens && !out.sensitive) out.sensitive = sens;
+        return;
+      }
+      absorb(decideInner(text, depth + 1, cwd), file);
+      return;
+    }
+    absorb(decideInner(inlineForm(lang, text), depth + 1, cwd), file);
+    if (out.sensitive || out.unbound) return;
+    for (const imp of localImports(lang, real, text)) {
+      if (judged.size >= SCRIPT_MAX_FILES) return unreadable(`imports more than ${SCRIPT_MAX_FILES} files`);
+      let impReal: string, impBytes: Uint8Array;
+      try { impReal = realpathSync(imp); impBytes = readFileSync(impReal); } catch { continue; }
+      if (ctx.anchor(impReal, impBytes)) continue;
+      classify(impReal, imp, lang, impBytes, depth, ctx.anchor.head?.(impReal), cwd);
+    }
+  }
+  /** Decide the code a script runs as a Bash call made from `cwd`, the directory the script itself runs in. */
+  function decideInner(line: string, depth: number, cwd: string): Decision {
+    const auth: SenderAuth = { unlockedUntil: new Date(ctx.now + 3_600_000).toISOString() };
+    return decide({ toolName: "Bash", toolInput: { command: line }, auth, cfg: ctx.cfg, now: ctx.now, tapConfigured: false, cwd, anchor: ctx.anchor, depth, deadline: ctx.deadline });
+  }
+  function absorb(d: Decision, file: ScriptFile): void {
+    for (const f of d.scripts ?? []) if (!out.files.some((x) => x.real === f.real)) out.files.push(f);
+    if (d.allow) return;
+    if (d.kind === "SENSITIVE") { if (!out.sensitive) out.sensitive = d.reason.replace(/^sensitive:/, ""); return; }
+    if (d.kind === "REDIRECT") { unbound(`${file.spelled}: ${d.reason.replace(/^script-unbound:/, "")}`); return; }
+    out.firm = true;
+    hold(d.reason);
+    // Every reason the script's own code is held for, never only the first rule it matched (F52, ISC-541).
+    for (const r of d.reasons ?? []) { const s = r.startsWith("script:") ? r : `script:${r}`; if (r !== "firm" && !out.holds!.includes(s)) out.holds!.push(s); }
+  }
+}
+
 // ── The decision ─────────────────────────────────────────────────────────
+/** Tex F53: the reply tool's full name, as the CLI reports it. */
+export const REPLY_TOOL_NAME = "mcp__tex__reply";
+function isReplyInput(input: Record<string, unknown> | undefined): boolean {
+  return !!input && Object.keys(input).length === 1 && typeof input.text === "string";
+}
+
 export function decide(args: {
   toolName: string;
   toolInput: Record<string, unknown> | undefined;
@@ -1954,18 +3254,24 @@ export function decide(args: {
   cfg: GuardConfig;
   now: number;
   tapConfigured: boolean;
-  /** the session has read untrusted content this window; a non-owned fetch then asks first (Max HIGH 5) */
-  tainted?: boolean;
   /** the session's working directory from the hook payload; a bare operand resolves against it (ISC-179) */
   cwd?: string;
+  /** GHSA-6q53: whether a file is anchored; defaults to the real git check over trustedRoots(cfg). Tests inject one. */
+  anchor?: AnchorFn;
+  /** internal: how deep inside script contents this decision is */
+  depth?: number;
+  /** internal: the script-judgment deadline inherited from the outermost call */
+  deadline?: number;
 }): Decision {
-  const { toolName, toolInput, auth, cfg, now, tapConfigured, tainted, cwd } = args;
-
-  void tainted; // 4.0.0: post-untrusted-read outbound is the terminal's TaintGuard hook, which runs in text sessions too
+  const { toolName, toolInput, auth, cfg, now, tapConfigured, cwd } = args;
 
   // 1. The text channel's auth surface — every tier, before anything else.
   const sens = sensitiveReason(toolName, toolInput, cfg, cwd);
   if (sens) return { allow: false, kind: "SENSITIVE", reason: `sensitive:${sens}`, message: MSG.SENSITIVE };
+
+  // Tex F53: the reply tool only hands the bridge the text it would have sent as the reply anyway, to the sender of the
+  // turn, on every tier. Exactly one string field, nothing else; any other shape is held like any unknown tool.
+  if (cfg.replyTool === true && toolName === REPLY_TOOL_NAME && isReplyInput(toolInput)) return { allow: true, reason: "reply" };
 
   // F22 (ISC-330): a mail read aimed at a login, verification or one-time code. Locked, it is never a read the
   // locked tier runs; unlocked, it asks first wherever the call would otherwise have run unasked.
@@ -1979,37 +3285,264 @@ export function decide(args: {
   }
 
   // 3. Unlocked = the terminal, with the terminal's own ask-first classes.
-  if (toolName === "Bash" && typeof toolInput?.command === "string" && isSendCommand(toolInput.command)) {
-    const eg = egressCheck(toolInput.command, cfg, true);
+  const command = toolName === "Bash" && typeof toolInput?.command === "string" ? toolInput.command : undefined;
+  // GHSA-6q53-xxc5-7rhv: every file the line runs that is not anchored is judged as if its contents were inline.
+  const sj = command !== undefined
+    ? judgeScripts(command, { cfg, now, cwd: cwd || process.cwd(), anchor: args.anchor ?? gitAnchor(trustedRoots(cfg)), depth: args.depth ?? 0, deadline: args.deadline ?? Date.now() + SCRIPT_BUDGET_MS })
+    : undefined;
+  if (sj?.sensitive) return { allow: false, kind: "SENSITIVE", reason: `sensitive:${sj.sensitive}`, message: MSG.SENSITIVE };
+  // A line the walker already holds as an escape (a computed program or shell option, a script the line itself writes)
+  // keeps that hold: the redirect is for what the escape check cannot see.
+  if (sj?.unbound && !computedProgramName(command!)) return { allow: false, kind: "REDIRECT", reason: `script-unbound:${sj.unbound}`, message: MSG.SCRIPT_UNBOUND };
+  // A call that runs non-anchored files binds to their bytes and shows them; every other call keeps its fingerprint
+  // and summary byte for byte, so an approval in flight survives this change.
+  const bound = sj && sj.files.length ? { fingerprint: scriptFingerprint(command!, sj.files), summary: scriptSummary(command!, sj.files), scripts: sj.files } : {};
+  const fp = bound.fingerprint ?? fingerprint(toolName, toolInput);
+  const held = (reason: string, message: string): Decision => {
+    if (approvalMatches(auth, fp, now)) return { allow: true, consumeApproval: true, reason: `approved:${reason}`, ...bound };
+    // Relay F52 (ISC-538, ISC-540): a scope leaves a call to the judge only when every reason it is held for is the
+    // judge's. The first rule that matched never speaks for the line: a delete beside a push is still a delete.
+    const extra = cfg.scope || cfg.plainHolds ? { reasons: holdReasons(reason, command, toolName, toolInput, sj, code, cfg) } : {};
+    if (cfg.scope && extra.reasons!.every((r) => leftToJudge(r, cfg.scope))) return { allow: true, reason: `judge:${reason}`, ...bound };
+    if (tapConfigured) return { allow: false, kind: "CONFIRM_TAP", reason, ...extra, ...bound };
+    return { allow: false, kind: "CONFIRM", reason, message, ...extra, ...bound };
+  };
+  if (command !== undefined && isSendCommand(command)) {
+    const eg = egressCheck(command, cfg, true);
     // P1 batch 2, S030: an owned address in the body or subject is not the recipient. The send goes unasked only when
     // its recipient arguments are found and every one is a literal owned channel, and nothing else named is foreign.
-    const ownOnly = eg.ok && ownRecipientsOnly(toolInput.command, cfg);
+    const ownOnly = eg.ok && ownRecipientsOnly(command, cfg);
     // A message to the principal's own channels just goes, and so does a Relay text to Ring 1 or a group (send.ts
     // checks the group's members live, ISC-433); anything to anyone else asks, like the terminal (P11).
-    if (!ownOnly && trustedRelaySend(toolInput.command, cfg)) return { allow: true, reason: "trusted:send" };
-    if (!ownOnly) {
-      const fp = fingerprint(toolName, toolInput);
-      if (approvalMatches(auth, fp, now)) return { allow: true, consumeApproval: true, reason: "approved:send" };
-      if (tapConfigured) return { allow: false, kind: "CONFIRM_TAP", reason: "send" };
-      return { allow: false, kind: "CONFIRM", reason: "send", message: MSG.CONFIRM_SEND };
-    }
+    if (!ownOnly && !sj?.hold && trustedRelaySend(command, cfg)) return { allow: true, reason: "trusted:send" };
+    // F52 ISC-539: an email whose every recipient is the principal or a Ring 1 address goes, like a Ring 1 text.
+    if (!ownOnly && cfg.scope && !sj?.hold && !sj?.unbound && !code && ringMailOnly(command, cfg)) return { allow: true, reason: "trusted:mail", ...bound };
+    if (!ownOnly) return held("send", MSG.CONFIRM_SEND);
   }
   let d = destructiveReason(toolName, toolInput);
   // P1 batch 2, S031: a command whose program name is computed (`$c -p`, `$(printf …) -p`, `cl?ude`) could be a nested
   // assistant the disarm check cannot read. It is held as an escape: the model re-expresses it plainly, where the
   // disarm check reads it again, or the principal confirms the exact command.
-  if ((!d || d === "send") && toolName === "Bash" && typeof toolInput?.command === "string" && computedProgramName(toolInput.command)) d = "escape";
+  if ((!d || d === "send") && command !== undefined && computedProgramName(command)) d = "escape";
   // F22 (ISC-330): a call that would run unasked but reads mail for a login code asks first. A call already held for
   // another reason stays held under that reason, so it is never asked about twice.
-  if ((!d || d === "send") && code) {
-    const fp = fingerprint(toolName, toolInput);
-    if (approvalMatches(auth, fp, now)) return { allow: true, reason: `approved:${code}`, consumeApproval: true };
-    if (tapConfigured) return { allow: false, kind: "CONFIRM_TAP", reason: code };
-    return { allow: false, kind: "CONFIRM", reason: code, message: code === "escape" ? MSG.CONFIRM_ESCAPE : MSG.CONFIRM_CODE };
+  if ((!d || d === "send") && code) return held(code, code === "escape" ? MSG.CONFIRM_ESCAPE : MSG.CONFIRM_CODE);
+  // GHSA-6q53: a script that does an ask-first thing holds the call that runs it, as `script:<reason>`.
+  if ((!d || d === "send") && sj?.hold) return held(sj.hold, MSG.CONFIRM_SCRIPT);
+  // In a scope an allowed call keeps the files it ran, so an outer held call still binds to them (F52, ISC-542).
+  if (!d || d === "send") return { allow: true, reason: "unlocked", ...(cfg.scope ? bound : {}) };
+  return held(d, d === "escape" ? MSG.CONFIRM_ESCAPE : MSG.CONFIRM);
+}
+
+// ── Relay F52: what the unlocked line leaves to the judge, and the plain held line ─────────────
+/** Every ask-first rule a line matches, by its finer tag. */
+export function confirmTags(cmd: string): Set<string> {
+  const norms = [...normalForms(cmd), ...programForms(cmd)];
+  const out = new Set<string>();
+  for (const r of CONFIRM_RULES) {
+    if (!(r.re.test(cmd) || norms.some((n) => r.re.test(n)))) continue;
+    if (r.reason === "delete" && deletesOnlyScratch(cmd)) continue;
+    out.add(r.tag ?? r.reason);
   }
-  if (!d || d === "send") return { allow: true, reason: "unlocked" };
-  const fp = fingerprint(toolName, toolInput);
-  if (approvalMatches(auth, fp, now)) return { allow: true, reason: `approved:${d}`, consumeApproval: true };
-  if (tapConfigured) return { allow: false, kind: "CONFIRM_TAP", reason: d };
-  return { allow: false, kind: "CONFIRM", reason: d, message: d === "escape" ? MSG.CONFIRM_ESCAPE : MSG.CONFIRM };
+  return out;
+}
+/** Every reason inline interpreter code is held for. inlineCodeReason() stops at the first; a scope must see them all,
+ *  so code that both hides a call and deletes is a delete as well as an escape. */
+function inlineCodeReasons(cmd: string): Set<string> {
+  const out = new Set<string>();
+  for (const c of walkShell(cmd).commands) {
+    for (const p of c.programs) {
+      const flags = INLINE_CODE_FLAGS[progName(c.words[p]!.text).replace(/\.exe$/, "")];
+      if (!flags) continue;
+      for (let i = p + 1; i < c.words.length; i++) {
+        const w = c.words[i]!;
+        if (w.text === "-") { out.add("escape"); break; }
+        if (!flags.has(w.text)) { if (w.computed || !w.text.startsWith("-")) break; continue; }
+        const code = c.words[i + 1];
+        if (!code || code.computed) { out.add("escape"); continue; }
+        if (INLINE_SPAWN_RE.test(code.text) || INLINE_HIDDEN_RE.test(code.text)) out.add("escape");
+        if (INLINE_DELETE_RE.test(code.text)) out.add("delete");
+      }
+    }
+  }
+  return out;
+}
+/**
+ * Every reason a held call is held for, gathered from every check decide() runs, whatever order they ran in: each
+ * ask-first rule the line matches, inline code, a nested agent, a computed program name, a mail-code read, a send to
+ * anyone not owned, and what its scripts hold. A hold from a script's own code is "firm": that code was decided under
+ * the same scope, so what it still holds is never the judge's. The reason decide() held under is always included.
+ */
+function holdReasons(reason: string, command: string | undefined, toolName: string, toolInput: Record<string, unknown> | undefined, sj: ScriptJudgment | undefined, code: string | undefined, cfg: GuardConfig): string[] {
+  const out = new Set<string>();
+  if (command === undefined) return [reason];
+  for (const t of confirmTags(command)) out.add(t);
+  for (const r of inlineCodeReasons(command)) out.add(r);
+  // A push that deletes a remote ref or overwrites history is a delete as well as a push, so it is never the judge's alone.
+  if (out.has("push") && !plainPushOnly(command)) out.add("push-other");
+  if (runsNestedAgent(command)) out.add("nested-agent");
+  if (computedProgramName(command)) out.add("escape");
+  if (code) out.add(code);
+  if (sj?.unbound) out.add("unbound");
+  if (sj?.hold) { if (sj.firm) out.add("firm"); for (const r of sj.holds ?? [sj.hold]) out.add(r); }
+  if (isSendCommand(command) && !(egressCheck(command, cfg, true).ok && ownRecipientsOnly(command, cfg))) out.add("send");
+  // The reason decide() held under, unless a finer tag already names it (git push is held as "publish", tagged "push").
+  const covered = out.has(reason) || (reason === "publish" && out.has("push"));
+  if (!covered) out.add(reason);
+  void toolName; void toolInput;
+  return [...out];
+}
+/** Flags a plain push may carry. Not here on purpose: anything that forces, deletes, mirrors or prunes, and --no-verify, which would skip the pre-push check that keeps the private trees off public remotes. */
+const SAFE_PUSH_FLAGS = new Set(["-u", "--set-upstream", "--tags", "--follow-tags", "--dry-run", "-n", "-q", "--quiet", "-v", "--verbose", "--progress", "--porcelain", "--atomic"]);
+/** A named remote or branch, or a src:dst refspec with both sides named: never a URL, a +forced ref or an empty source. */
+const SAFE_PUSH_WORD = /^[A-Za-z0-9][A-Za-z0-9._\/-]*(?::[A-Za-z0-9][A-Za-z0-9._\/-]*)?$/;
+/**
+ * True only when every push the line mentions is an exactly plain one: the literal program `git` (no wrapper, no
+ * variable set in front, optionally `-C <dir>`), then `push`, then only named remotes and branches and the flags
+ * above. A push spelled any other way (a -c setting, an abbreviated or unknown flag, a URL, git config on the line)
+ * may delete or overwrite, so it is never the judge's alone. An allow-list, because the ways to spell a destructive
+ * push are open-ended.
+ */
+function plainPushOnly(cmd: string): boolean {
+  if (/\bGIT_[A-Z_]+=|\bgit\b[^|;&\n]*\bconfig\b|(?:^|[;&|(]\s*)[A-Za-z_][A-Za-z0-9_]*=\S*\s+git\b/.test(cmd)) return false;
+  const walk = walkShell(cmd);
+  if (walk.opaque || walk.stdinShell || walk.computedProgram) return false;
+  let pushes = 0;
+  for (const c of walk.commands) {
+    for (const p of c.programs) {
+      const w = c.words[p]!;
+      if (w.computed) return false;
+      if (progName(w.text) !== "git") continue;
+      if (c.programs.length !== 1 || p !== 0 || w.text !== "git") return false;
+      const rest = c.words.slice(1);
+      if (rest.some((x) => x.computed) || c.moreArgs) return false;
+      const toks = rest.map((x) => x.text);
+      let i = 0;
+      while (toks[i] === "-C" && toks[i + 1] !== undefined && !toks[i + 1]!.startsWith("-")) i += 2;
+      if (toks[i] !== "push") { if (toks.some((t) => /\bpush\b/.test(t))) return false; continue; }
+      pushes++;
+      // The first plain word is the remote, and it must be a name: host:path and URLs are other places to push to.
+      let named = 0;
+      for (const t of toks.slice(i + 1)) {
+        if (SAFE_PUSH_FLAGS.has(t)) continue;
+        if (!(named++ === 0 ? /^[A-Za-z0-9][A-Za-z0-9_-]*$/ : SAFE_PUSH_WORD).test(t)) return false;
+      }
+    }
+  }
+  // Every "push" the ask-first rule saw must be one of these, so none hides in a word this walk did not read.
+  return pushes > 0 && (cmd.match(/\bpush\b/g) ?? []).length === pushes;
+}
+const JUDGED = new Set(["deploy", "push"]);
+/** A hold reason the scope leaves to the judge: a deploy or a git push on the line itself, nothing else. With no scope,
+ *  none is. A script's own hold ("script:deploy", always beside "firm"), "unbound", "escape" and an unreadable file never are. */
+export function leftToJudge(reason: string, scope: GuardConfig["scope"]): boolean {
+  return !!scope && JUDGED.has(reason);
+}
+/** The one real gmail.ts, in every spelling. */
+function mailToolPaths(): Set<string> {
+  const out = new Set<string>();
+  for (const L of new Set([lifeosDir(), join(claudeDir(), "LIFEOS"), join(HOME(), ".claude", "LIFEOS")])) for (const form of pathForms(join(L, "TOOLS", "gmail.ts"))) out.add(form);
+  return out;
+}
+/** The one command of a line when it is a literal run of the real mail tool, with its arguments; else null. */
+function realMailRun(c: WalkCommand): { args: Array<string | null> } | null {
+  if (c.programs.length !== 1 || c.depth !== 0 || c.moreArgs) return null;
+  const p = c.programs[0]!;
+  const prog = c.words[p]!;
+  const script = c.words[p + 1];
+  // The literal program, with nothing set in front but the mail skill's own marker.
+  // release-allow: private-skill-names (the mail skill's own optional env marker; an install without that skill never sets it, so a run simply carries no marker)
+  if (prog.computed || prog.text !== "bun" || c.words.slice(0, p).some((w) => w.computed || w.text !== "LIFEOS_SKILL=_COMMUNICATION")) return null;
+  // An absolute path as the shell will read it: a quoted ~ stays a literal ~ and is some other file.
+  if (!script || script.computed || (script.quoted && !script.text.startsWith("/"))) return null;
+  const abs = expandHome(script.text);
+  if (!abs.startsWith("/") || !pathForms(abs).some((f) => mailToolPaths().has(f))) return null;
+  return { args: c.words.slice(p + 2).map((w) => (w.computed ? null : w.text)) };
+}
+/**
+ * F52 ISC-539: true only when the whole line is one literal `bun` run of the real gmail.ts by absolute path (nothing
+ * beside it, no cd, no write, no computed word), its subcommand is exactly "send", and its recipients are all owned
+ * or Ring 1 email addresses with no other address anywhere in the line. One send, read whole, or it asks.
+ */
+export function ringMailOnly(command: string, cfg: GuardConfig): boolean {
+  const ring = (cfg.trustedHandles ?? []).filter((h) => h.includes("@"));
+  if (!ring.length) return false;
+  const walk = walkShell(command);
+  if (walk.opaque || walk.stdinShell || walk.computedProgram || walk.writes.length || walk.commands.length !== 1) return false;
+  const run = realMailRun(walk.commands[0]!);
+  if (!run || gmailSendRecipients(run.args) === null) return false;
+  const wide: GuardConfig = { ...cfg, ownChannels: { ...cfg.ownChannels, emails: [...cfg.ownChannels.emails, ...ring] } };
+  return egressCheck(command, wide, true).ok && ownRecipientsOnly(command, wide);
+}
+
+/**
+ * Relay F52 ISC-541: the confirmation describes the action in plain language. One fixed
+ * phrase per kind of thing a yes would do, for every reason the call is held for, so a delete beside a deploy is named
+ * as both and nothing in a class can be described as something milder in it. The session's own reply, above the line,
+ * says what the step is for. The one value taken from the command is an email's recipients, and only when the line is a
+ * single run of gmail.ts whose flags parse without any doubt; otherwise the line says it cannot name them. It carries
+ * no command, path, file name, flag, hash or line number. The yes still binds to the exact bytes through the
+ * fingerprint. It ends on a question so a 👍 reads as its answer (tapback.ts asksQuestion).
+ */
+export const PLAIN_HELD_PREFIX = "🔒 Needs your OK:";
+const PLAIN_UNKNOWN = "run a step I can't put in plain words";
+const PLAIN_KIND: Record<string, string> = {
+  delete: "delete things, which can't be undone", spend: "make a change that moves money", publish: "publish something publicly",
+  deploy: "put a new version of one of your sites or apps live", push: "push your changes to a remote repo", "push-other": "push in a way that can overwrite or delete what is on the remote", send: "send a message to someone else",
+  secrets: "open your sealed keys", "otp-mail": "read a sign-in code from your mail", "nested-agent": "start another assistant session",
+};
+/** A plain address whose last label is a common top-level domain. A closed list: anything else (icon@2x.png, a hash, a file) is never named. */
+const PLAIN_ADDRESS = /^[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)*\.(?:com|org|net|edu|gov|mil|io|ai|co|us|uk|ca|de|fr|au|jp|nl|se|no|ch|es|it|ie|nz|me|dev|app|info|example)$/i;
+const MAIL_NO_NAME = "send an email to someone I can't name here";
+/** gmail.ts flags that take no value; any other flag is taken to carry one. */
+const MAIL_BARE_FLAGS = new Set(["--no-copy", "--html", "--dry-run", "--body-stdin"]);
+/**
+ * The recipients a gmail.ts argument list names, or null when it cannot be read without doubt: a computed word, a
+ * subcommand other than "send" (a reply or a saved draft reaches people the line never names), a bare "--", a short
+ * flag, a flag whose value itself looks like a flag, or a recipient that is not a plain address.
+ */
+function gmailSendRecipients(args: Array<string | null>): string[] | null {
+  const to: string[] = [];
+  const positional: string[] = [];
+  const take = (v: string): boolean => { for (const a of v.split(",").map((s) => s.trim())) { if (!PLAIN_ADDRESS.test(a)) return false; to.push(a.toLowerCase()); } return true; };
+  for (let i = 0; i < args.length; i++) {
+    const t = args[i];
+    if (t === null || t === undefined || t === "--") return null;
+    const eq = /^--(to|cc|bcc)=(.*)$/.exec(t);
+    if (eq) { if (!take(eq[2]!)) return null; continue; }
+    if (!t.startsWith("-")) { positional.push(t); continue; }
+    if (!t.startsWith("--")) return null;
+    if (t.includes("=") || MAIL_BARE_FLAGS.has(t)) continue;
+    const v = args[++i];
+    if (v === null || v === undefined || v.startsWith("-")) return null;
+    if (/^--(?:to|cc|bcc)$/.test(t) && !take(v)) return null;
+  }
+  return positional.length === 1 && positional[0] === "send" && to.length ? to : null;
+}
+function plainSend(cmd: string, cfg: GuardConfig): string {
+  const walk = walkShell(cmd);
+  if (walk.opaque || walk.stdinShell || walk.computedProgram || walk.commands.length !== 1) return PLAIN_KIND.send!;
+  // Only the real mail tool is an email: a file that merely has its name is a script like any other.
+  const run = realMailRun(walk.commands[0]!);
+  if (!run) return PLAIN_KIND.send!;
+  const named = gmailSendRecipients(run.args);
+  if (!named) return MAIL_NO_NAME;
+  const own = new Set(cfg.ownChannels.emails.map((e) => e.toLowerCase()));
+  const list = [...new Set(named)].filter((a) => !own.has(a));
+  if (!list.length) return MAIL_NO_NAME;
+  if (list.length > 3) return `send an email to ${list.length} people`;
+  return `send an email to ${list.length === 1 ? list[0] : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`}`;
+}
+export function plainHeld(reasons: string | readonly string[], toolName: string, toolInput: Record<string, unknown> | undefined, cfg: GuardConfig): string {
+  const cmd = toolName === "Bash" && typeof toolInput?.command === "string" ? toolInput.command : "";
+  const whats = new Set<string>();
+  for (const r of typeof reasons === "string" ? [reasons] : reasons) {
+    if (r === "firm") continue; // named by the script reasons beside it
+    if (r.startsWith("script:")) { const k = PLAIN_KIND[r.replace(/^(?:script:)+/, "")]; whats.add(k ? `${k} (from inside a script)` : PLAIN_UNKNOWN); continue; }
+    whats.add(r === "send" && cmd ? plainSend(cmd, cfg) : PLAIN_KIND[r] ?? PLAIN_UNKNOWN);
+  }
+  const list = [...whats];
+  if (!list.length) list.push(PLAIN_UNKNOWN);
+  const joined = list.length === 1 ? list[0]! : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`;
+  return `${PLAIN_HELD_PREFIX} this will ${joined}. 👍 or “yes” to go ahead?`;
 }

@@ -5,15 +5,15 @@
  *   sync [--json]          pull the newest fix from the Location Worker into current.json (the sync-location workflow, every 5 min)
  *   now [--json]           one plain sentence: where, how long ago, home or away
  *   health                 the Worker's /health answers 200
- *   pair                   new phone bearer; text your own line a one-time setup link (15 min, single use)
- *   pair-device <label>    new Seat bearer for a Mac; text your own line a one-time seat:// setup link
+ *   pair | enroll          text your own line a one-time enrollment link for the iPhone (15 min, single use); no bearer is minted
+ *   pair-device <label> [--print]  new Seat bearer for a Mac; text your own line a one-time seat:// setup link (--print also shows it here)
  *   devices [--json]       which Mac or phone he is on now, and how to reach him there (ISC-108, ISC-109)
  *   rotate <write|read>    mint a new bearer, store only its hash in D1, revoke the old one
- *                          write: the Overland setup link goes to the clipboard, never stdout
+ *                          write: also ends the enrolled phone key (a lost phone); the Overland setup link goes to the clipboard, never stdout
  *                          read: the bearer goes to the login Keychain
  *
  * Exact coordinates live only in the Worker's D1 and in current.json (0600). Nothing this tool prints, emits or sends to a
- * geocoder carries more than two decimal places (ISC-16, ISC-31). @version 0.1.0
+ * geocoder carries more than two decimal places (ISC-16, ISC-31). @version 0.0.1.0
  */
 import { execFileSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -21,7 +21,8 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, w
 import { join, resolve } from "node:path";
 import { invariant } from "../TOOLS/Invariant";
 import { lifeosPath } from "../TOOLS/Paths";
-import { ageMinutes, type Current, distanceKm, type HomePoint, here, isFresh, locationDir, readConfig, readCurrent, round2, staleHours } from "./Here";
+import { encryptSeatPairing } from "./PairingCrypto";
+import { ageMinutes, type Current, DEFAULT_ALT_TOL_M, distanceKm, type HomePoint, here, isFresh, locationDir, type NamedPlace, type NamedSpot, namePlace, readConfig, readCurrent, readPlaces, round2, staleHours } from "./Here";
 
 // Vigil and the watches are optional neighbours: this file ships, they may not, so they load at run time when present.
 export type VigilEvent = { id: string; source: string; ts: string; kind: "life"; severity: "critical" | "high" | "medium" | "low" | "info"; title: string; summary: string; ref: null; url: null; privacy_class: "personal"; dedup_key: string; meta: Record<string, string> };
@@ -35,7 +36,7 @@ const WORKER_DIR = resolve(import.meta.dir, "worker");
 const USER_AGENT = "LifeOS-Location/0.1 (personal use)";
 
 /** `source` is absent on fixes from a Worker older than 0.3.0, which only ever had the phone. */
-export type Fix = { fix_at: string; lat: number; lon: number; accuracy_m: number | null; motion: string | null; battery: number | null; source?: string };
+export type Fix = { fix_at: string; lat: number; lon: number; accuracy_m: number | null; motion: string | null; battery: number | null; source?: string; altitude_m?: number | null };
 export const PHONE_SOURCE = "overland";
 const isPhone = (c: { source?: string }): boolean => (c.source ?? PHONE_SOURCE) === PHONE_SOURCE;
 export type Place = { city: string | null; region: string | null; country: string | null; timezone: string | null };
@@ -120,6 +121,12 @@ async function seaDescription(lat: number, lon: number, fetchImpl: typeof fetch)
   } catch { return null; }
 }
 
+/**
+ * What a quiet phone's alert tells the principal to do (ISC-226). A replaced or restored iPhone is the cause that needs
+ * him: its key never leaves the old phone's Secure Enclave, so the new one posts nothing until it enrolls.
+ */
+/** Plain words for the phone (PREFERENCES § Urgent notifications → Relay): what to do, never the command that does it. */
+export const STALE_FIX = "Check that Here is running on the phone. If the phone was replaced or restored, it has to enroll again: ask me for a new enrollment link and open it on the phone.";
 function vigilEvent(kind: string, severity: VigilEvent["severity"], title: string, summary: string, now: Date): VigilEvent {
   return { id: randomUUID(), source: "location", ts: now.toISOString(), kind: "life", severity, title, summary, ref: null, url: null, privacy_class: "personal", dedup_key: `location:${kind}:${now.toISOString()}`, meta: { location_event: kind } };
 }
@@ -193,7 +200,7 @@ export async function sync(deps: Deps): Promise<SyncResult> {
     if (!fresh && state.status !== "stale" && (c || s === "no_fix")) {
       state.status = "stale";
       // High, so it reaches the principal's phone as a text: a silent phone means every place-aware part is guessing.
-      emitOnce(state, deps, "stale", "high", "iPhone location is stale", `No usable location from the iPhone for more than ${readConfig(deps.dir).stale_hours ?? 6} hours. Everything keeps the last known place until it reports again. Check that Overland is still tracking.`, emitted);
+      emitOnce(state, deps, "stale", "high", "iPhone location is stale", `No usable location from the iPhone for more than ${readConfig(deps.dir).stale_hours ?? 6} hours. Everything keeps the last known place until it reports again. ${STALE_FIX}`, emitted);
     } else if (fresh && state.status === "stale") {
       state.status = "fresh";
       emitOnce(state, deps, "recovered", "low", "iPhone location is back", `The iPhone is reporting again${c?.city ? `, from ${c.city}` : ""}. Watches follow it again.`, emitted);
@@ -213,7 +220,7 @@ export async function sync(deps: Deps): Promise<SyncResult> {
   }
   state.failures = 0;
   if (res.status === 401 || res.status === 403) {
-    emitOnce(state, deps, "auth_refused", "high", "Location Worker refused this Mac's read token", "The Location Worker refused the read bearer. Run `bun LIFEOS/LOCATION/Location.ts rotate read` to mint a new one.", emitted);
+    emitOnce(state, deps, "auth_refused", "high", "Location stopped answering this Mac", "The location service turned away this Mac's sign-in, so I can't see where you are. Ask me to renew it and I will.", emitted);
     return result("auth_refused", false);
   }
   if (!res.ok) return result("worker_down", false);
@@ -238,15 +245,19 @@ export async function sync(deps: Deps): Promise<SyncResult> {
   const prior = readCurrent(deps.dir);
   const source = verdict === "new" ? fix : prior && prior.fix_at === accepted.fix_at ? prior : fix;
   const homeKm = distanceKm(deps.home, accepted);
+  // A plane is never in one of his named places, however close its projected point passes (ISC-160).
+  const isFlight = (source as { source?: string }).source === "flight";
+  const named = isFlight ? { place: null, spot: null, city: null, home: false } : namePlace({ lat: accepted.lat, lon: accepted.lon, accuracy_m: source.accuracy_m ?? null, altitude_m: source.altitude_m ?? null }, readPlaces(deps.dir));
   const current: Current = {
     source: (source as { source?: string }).source ?? PHONE_SOURCE, lat: accepted.lat, lon: accepted.lon, accuracy_m: source.accuracy_m ?? null, fix_at: accepted.fix_at, synced_at: deps.now.toISOString(),
     // A flight fix always shows ✈ and the plane's position, so it visibly moves every minute; the place below it, when there
     // is one, goes where the region goes. A place name alone can hold still for the half hour it takes to cross one region (ISC-147).
-    ...((source as { source?: string }).source === "flight"
+    ...(isFlight
       ? { city: `✈ ${flightLabel(accepted)}`, region: place.city ?? place.region }
-      : { city: place.city, region: place.region }),
+      : { city: named.city ?? place.city, region: place.region }),
     country: place.country, timezone,
-    distance_home_km: Math.round(homeKm * 10) / 10, at_home: homeKm * 1000 <= (readConfig(deps.dir).home_radius_m ?? HOME_RADIUS_M), motion: source.motion ?? null, battery: source.battery ?? null,
+    distance_home_km: Math.round(homeKm * 10) / 10, at_home: named.home || homeKm * 1000 <= (readConfig(deps.dir).home_radius_m ?? HOME_RADIUS_M), motion: source.motion ?? null, battery: source.battery ?? null, altitude_m: source.altitude_m ?? null,
+    place: named.place, spot: named.spot,
   };
   invariant(Math.abs(current.lat) <= 90 && Math.abs(current.lon) <= 180 && Number.isFinite(Date.parse(current.fix_at)), "current.json carries an in-range point and a real fix time");
   writePrivate(join(deps.dir, "current.json"), current);
@@ -307,7 +318,7 @@ export function checkReceiving(deps: Pick<Deps, "now" | "dir" | "emit">): Receiv
   }
   if (!phoneFresh(readState(deps.dir), deps.now, deps.dir)) {
     problems.push("stale");
-    emitOnce(record, deps as Deps, "stale", "high", "iPhone location is stale", `No usable location from the iPhone for more than ${hours} hours${city ? `; the last fix was ${city}` : ""}. Check that Overland is still tracking.`, emitted);
+    emitOnce(record, deps as Deps, "stale", "high", "iPhone location is stale", `No usable location from the iPhone for more than ${hours} hours${city ? `; the last fix was ${city}` : ""}. ${STALE_FIX}`, emitted);
   }
   if (emitted.length) writePrivate(receivingPathOf(deps.dir), { emitted: record.emitted });
   return { ok: problems.length === 0, fix_age_min: c ? ageMinutes(c, deps.now) : null, source: c?.source ?? null, sync_age_min: syncAge, problems, emitted };
@@ -316,7 +327,7 @@ export function checkReceiving(deps: Pick<Deps, "now" | "dir" | "emit">): Receiv
 export function liveDeps(now = new Date()): Deps {
   const dir = locationDir();
   return { now, dir, home: homeFromPlaces(), url: readConfig(dir).url ?? null, token: keychainToken(), fetchImpl: fetch, geocode: (a, b) => geocode(a, b), emit: writeLocationEvent,
-    atDesk: () => isDesktopMac() && (localIdleMinutes() ?? Infinity) < ACTIVE_IDLE_MIN };
+    atDesk: () => isDesktopMac() && localInUse() };
 }
 
 /** A Mac with no internal battery is a desktop, and a desktop stays at home. A Mac Studio still lists an empty
@@ -326,10 +337,10 @@ export function isDesktopMac(): boolean {
   try { return !/InternalBattery/.test(execFileSync("pmset", ["-g", "batt"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000 })); } catch { return false; }
 }
 
-/** Location events go to STATVS writeEvent (migration design §2.1); it never throws on a refusal, so one is logged. Absent STATVS, nothing is written. */
+/** Location events go to Replay writeEvent (migration design §2.1); it never throws on a refusal, so one is logged. Absent Replay, nothing is written. */
 function writeLocationEvent(e: VigilEvent): void {
-  const sent = optional<{ writeEvent: (e: VigilEvent) => { ok: boolean; refused?: string } }>("../STATVS/index.ts")?.writeEvent(e);
-  if (sent && !sent.ok) console.error(`location: STATVS refused the ${e.meta.location_event} event: ${sent.refused}`);
+  const sent = optional<{ writeEvent: (e: VigilEvent) => { ok: boolean; refused?: string } }>("../REPLAY/index.ts")?.writeEvent(e);
+  if (sent && !sent.ok) console.error(`location: Replay refused the ${e.meta.location_event} event: ${sent.refused}`);
 }
 
 /** "Springfield, Illinois, 4 minutes ago, away from home." Never a coordinate. */
@@ -337,33 +348,40 @@ export function sentence(c: Current | null, now: Date, home: HomePoint, dir: str
   if (!c) return "I have no location from the iPhone yet.";
   const age = ageMinutes(c, now);
   const ago = age < 1 ? "just now" : age < 90 ? `${age} minute${age === 1 ? "" : "s"} ago` : age < 48 * 60 ? `${Math.round(age / 60)} hours ago` : `${Math.round(age / 1440)} days ago`;
-  const where = [c.city, c.region].filter(Boolean).join(", ") || "an unnamed place";
-  const status = c.at_home ? "at home" : `away from home, ${Math.round(c.distance_home_km ?? distanceKm(home, c))} km out`;
+  const town = [c.city, c.region].filter(Boolean).join(", ");
+  // His own name for the place leads ("At my desk in the studio, Springfield, Illinois"), the town after it (ISC-160).
+  const named = c.place ? (c.spot ? `${c.spot} in ${c.place}` : c.place) : "";
+  const where = [named, town].filter(Boolean).join(", ").replace(/^./, (ch) => ch.toUpperCase()) || "an unnamed place";
+  // A place he named already says where he is, so "Home, Springfield, Illinois" needs no "at home" after it (ISC-166).
+  const status = c.at_home ? (named ? "" : ", at home") : `, away from home, ${Math.round(c.distance_home_km ?? distanceKm(home, c))} km out`;
   const from = isPhone(c) ? "" : ` from the ${c.source}`;
-  return isFresh(c, now, dir) ? `${where}, ${ago}${from}, ${status}.` : `Last fix was ${where}, ${ago}${from}. That is stale, so everything is using that last known place.`;
+  return isFresh(c, now, dir) ? `${where}, ${ago}${from}${status}.` : `Last fix was ${where}, ${ago}${from}. That is stale, so everything is using that last known place.`;
 }
 
-/** Hash-only token write through CfEnv, run from the Worker dir so it reads the D1 binding from cloudflare.config.ts. */
+/** Hash-only token write through Airlock, run from the Worker dir so it reads the D1 binding from cloudflare.config.ts. */
 export function tokenUpsertSql(name: string, hash: string, scope: "write" | "read"): string {
   invariant(/^[a-f0-9]{64}$/.test(hash) && /^[a-z]+$/.test(name), "only a sha256 hex hash and a plain name go into the token SQL");
   return `INSERT INTO tokens (name, token_hash, scope) VALUES ('${name}', '${hash}', '${scope}') ON CONFLICT(name) DO UPDATE SET token_hash = excluded.token_hash, scope = excluded.scope`;
 }
 const sha256 = (v: string) => new Bun.CryptoHasher("sha256").update(v).digest("hex");
+/** What `rotate write` runs (ISC-221): the new phone bearer in, and the enrolled phone key out, so one command still cuts off a lost phone. */
+export function phoneResetSql(hash: string): string[] {
+  return [tokenUpsertSql("phone", hash, "write"), "DELETE FROM phone_keys WHERE name = 'phone'"];
+}
 
 export const PAIRING_TTL_MS = 15 * 60_000;
 /**
- * A one-time phone setup (ISC-40): a fresh write bearer, the Overland link that carries it, and a short code whose hash the
- * Worker keys the link by. The text names only `<url>/setup/<code>`; the bearer itself never enters a message.
+ * A one-time phone enrollment (ISC-213, ISC-40): a short code whose hash the Worker keeps for 15 minutes. No bearer is
+ * minted. Here answers the link with the public half of a key it made in the Secure Enclave, and the Worker keeps only that.
  */
-export function pairing(url: string, now: Date): { code: string; token: string; link: string; expires_at: string; sql: string; text: string } {
-  const base = url.replace(/\/$/, ""), token = randomBytes(32).toString("base64url"), code = randomBytes(12).toString("base64url");
-  const link = `overland://setup?url=${encodeURIComponent(base + "/overland")}&token=${encodeURIComponent(token)}&device_id=iphone`;
+export function enrollment(url: string, now: Date): { code: string; expires_at: string; sql: string; text: string } {
+  const base = url.replace(/\/$/, ""), code = randomBytes(12).toString("base64url");
   const expires_at = new Date(now.getTime() + PAIRING_TTL_MS).toISOString();
-  invariant(/^overland:\/\/setup\?[A-Za-z0-9%._~=&-]+$/.test(link) && /^[A-Za-z0-9_-]{16}$/.test(code), "the pairing link and code carry only URL-safe characters, so the SQL needs no escaping");
-  const sql = `INSERT INTO pairings (code_hash, link, expires_at) VALUES ('${sha256(code)}', '${link}', '${expires_at}')`;
+  invariant(/^[A-Za-z0-9_-]{16}$/.test(code) && /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/.test(expires_at), "the enrollment SQL carries only a hex hash and an ISO time, so it needs no escaping");
+  const sql = `INSERT INTO enrollments (code_hash, expires_at) VALUES ('${sha256(code)}', '${expires_at}')`;
   const { textCard } = require("../TOOLS/TextFormat.ts") as { textCard: (c: { kind: string; title: string; body: string[]; url?: string }) => string };
-  const text = textCard({ kind: "default", title: "LifeOS location setup", body: ["Install Overland from the App Store and allow location Always.", "Then open the link below on the iPhone: it fills in the server and key, works once, and expires in 15 minutes.", "In Overland: tracking Both, accuracy 100 m, send every 5 minutes."], url: `${base}/setup/${code}` });
-  return { code, token, link, expires_at, sql, text };
+  const text = textCard({ kind: "default", title: "Link your iPhone for location", body: ["Open the link below on the iPhone with Here installed (build 9 or later; update it in TestFlight first if it is older).", "It enrolls this phone: Here makes its own key on the phone, and no key is sent or stored anywhere else. The link works once and expires in 15 minutes.", "Once this phone enrolls, any phone enrolled before it is no longer accepted."], url: `${base}/enroll/${code}` });
+  return { code, expires_at, sql, text };
 }
 
 /**
@@ -377,27 +395,45 @@ function d1Tool(): string {
   return tool;
 }
 
-/** Mint a phone bearer and text the principal's own line a one-time setup link (Relay Send contract: own line from the 0600 bridge config, never typed). */
-async function pair(): Promise<void> {
+/** Text the principal's own line a one-time enrollment link for the phone (Relay Send contract: own line from the 0600 bridge config, never typed). */
+/** Reuse the last texted enrollment link while it is valid to avoid duplicate messages. */
+const lastPairingPath = (dir: string = locationDir()): string => join(dir, "last-pairing.json");
+/** When the last link texted stops working, if it still works at `now`; null when there is none or it has expired. */
+export function livePairing(now: Date, dir: string = locationDir()): string | null {
+  try {
+    const { expires_at } = JSON.parse(readFileSync(lastPairingPath(dir), "utf8")) as { expires_at?: unknown };
+    return typeof expires_at === "string" && Date.parse(expires_at) > now.getTime() ? expires_at : null;
+  } catch { return null; }
+}
+export function recordPairing(expires_at: string, dir: string = locationDir()): void {
+  invariant(Number.isFinite(Date.parse(expires_at)), "a pairing record carries the link's expiry time");
+  writeFileSync(lastPairingPath(dir), JSON.stringify({ sent_at: new Date().toISOString(), expires_at }) + "\n", { mode: 0o600 });
+}
+
+async function pair(again = false): Promise<void> {
   const url = readConfig().url;
   if (!url) throw new Error("set url in LIFEOS/USER/LOCATION/config.json first");
+  const live = again ? null : livePairing(new Date());
+  if (live) { console.log(`The enrollment link already on your line still works until ${live}; nothing new was sent. Run pair --again to send a fresh one.`); return; }
   const dbId = /id:\s*"([0-9a-f-]{36})"/.exec(readFileSync(join(WORKER_DIR, "cloudflare.config.ts"), "utf8"))?.[1];
   if (!dbId) throw new Error("no D1 id in worker/cloudflare.config.ts");
-  const cf = d1Tool(), p = pairing(url, new Date());
-  execFileSync("bun", [cf, "d1", "query", dbId, "--sql", tokenUpsertSql("phone", sha256(p.token), "write")], { cwd: WORKER_DIR, stdio: ["ignore", "ignore", "inherit"] });
+  const cf = d1Tool(), p = enrollment(url, new Date());
   execFileSync("bun", [cf, "d1", "query", dbId, "--sql", p.sql], { cwd: WORKER_DIR, stdio: ["ignore", "ignore", "inherit"] });
   const cfg = JSON.parse(readFileSync(lifeosPath("USER", "RELAY", "state", "bridge-config.json"), "utf8"));
   const own = cfg.ownChannels?.numbers;
   if (!Array.isArray(own) || own.length !== 1) throw new Error("the Relay bridge config has no single own line");
   execFileSync("bun", [lifeosPath("RELAY", "bridge", "send.ts"), own[0], p.text, "--origin", "requested"], { stdio: ["ignore", "ignore", "inherit"] });
-  console.log(`Phone bearer rotated (the old one is revoked). A one-time setup link went to your line; it expires at ${p.expires_at}.`);
+  recordPairing(p.expires_at);
+  console.log(`A one-time enrollment link went to your line; it expires at ${p.expires_at}. The phone enrolled now keeps working until another one opens the link.`);
 }
 
 async function rotate(kind: "write" | "read"): Promise<void> {
   const dbId = /id:\s*"([0-9a-f-]{36})"/.exec(readFileSync(join(WORKER_DIR, "cloudflare.config.ts"), "utf8"))?.[1];
   if (!dbId) throw new Error("no D1 id in worker/cloudflare.config.ts");
-  const cf = d1Tool(), token = randomBytes(32).toString("base64url"), name = kind === "write" ? "phone" : "mac";
-  execFileSync("bun", [cf, "d1", "query", dbId, "--sql", tokenUpsertSql(name, sha256(token), kind)], { cwd: WORKER_DIR, stdio: ["ignore", "ignore", "inherit"] });
+  const cf = d1Tool(), token = randomBytes(32).toString("base64url");
+  for (const sql of kind === "write" ? phoneResetSql(sha256(token)) : [tokenUpsertSql("mac", sha256(token), "read")]) {
+    execFileSync("bun", [cf, "d1", "query", dbId, "--sql", sql], { cwd: WORKER_DIR, stdio: ["ignore", "ignore", "inherit"] });
+  }
   if (kind === "read") {
     execFileSync("security", ["add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w", token], { stdio: "ignore" });
     console.log("Read bearer rotated; the new one is in the login Keychain and the old one is revoked.");
@@ -407,7 +443,7 @@ async function rotate(kind: "write" | "read"): Promise<void> {
   if (!url) throw new Error("set url in LIFEOS/USER/LOCATION/config.json first");
   const link = `overland://setup?url=${encodeURIComponent(url.replace(/\/$/, "") + "/overland")}&token=${encodeURIComponent(token)}&device_id=iphone`;
   execFileSync("pbcopy", [], { input: link });
-  console.log("Write bearer rotated and the old one is revoked. The Overland setup link is on the clipboard (Universal Clipboard reaches the iPhone): paste it into Safari on the phone and open it.");
+  console.log("The phone's old credential is revoked, its enrolled key included. An Overland setup link with a new write bearer is on the clipboard (Universal Clipboard reaches the iPhone): paste it into Safari on the phone and open it. For Here, run pair instead.");
 }
 
 // ── flight: the Mac hands the Worker a flight number from email, once per flight (ISC-143) ─────
@@ -452,7 +488,7 @@ export function rankFlightIdents(mails: FlightMail[]): string[] {
   return [...seen.entries()].sort(([, a], [, b]) => Number(b.firstHand) - Number(a.firstHand) || b.at - a.at || b.n - a.n).map(([id]) => id);
 }
 
-/** The plane's position as the statusline shows it over open water: two decimals, about a kilometre ("59.30°N 11.24°W"). */
+/** Over open water, show the plane's position to two decimal places, approximately kilometre precision. */
 export function flightLabel(p: { lat: number; lon: number }): string {
   return `${Math.abs(p.lat).toFixed(2)}°${p.lat >= 0 ? "N" : "S"} ${Math.abs(p.lon).toFixed(2)}°${p.lon >= 0 ? "E" : "W"}`;
 }
@@ -490,7 +526,7 @@ export function shouldScanForFlight(state: FlightState, current: Current | null,
 async function offerFlight(ident: string | undefined, force: boolean): Promise<string> {
   const dir = locationDir(), statePath = join(dir, "flight.json"), now = new Date();
   const state: FlightState = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : { idents: [], until: null, scanned_at: null };
-  const atDesk = isDesktopMac() && (localIdleMinutes() ?? Infinity) < ACTIVE_IDLE_MIN;
+  const atDesk = isDesktopMac() && localInUse();
   if (!ident && !force && !shouldScanForFlight(state, readCurrent(dir), now, atDesk)) return "skip";
   let idents = ident ? [ident.toUpperCase().replace(/\s+/g, "")] : [];
   if (!ident) {
@@ -527,9 +563,27 @@ export function localIdleMinutes(): number | null {
   } catch { return null; }
 }
 
-/** Which device he is on (ISC-108): this Mac if its keyboard is live, else the freshest active Seat report, else a fresh phone fix. */
-export function pickDevice(o: { now: Date; localIdleMin: number | null; devices: DeviceRow[]; current: Current | null }): Device {
-  if (o.localIdleMin !== null && o.localIdleMin < ACTIVE_IDLE_MIN) return { name: "this-mac", kind: "this-mac", signal: `keyboard used ${o.localIdleMin} min ago`, age_min: 0 };
+/**
+ * Whether this Mac's console session has its screen locked, from `ioreg -n Root -d1` IOConsoleUsers: true when the session on console
+ * carries CGSSessionScreenIsLocked=Yes, or when no session is on console (the login window); null when the list cannot be read.
+ * Public issue #2698, @IvanLeontev-stack: the HID idle timer alone let a locked Mac with phantom input count as the one in use.
+ */
+export function screenLockedFrom(ioregOut: string): boolean | null {
+  const m = /"IOConsoleUsers"\s*=\s*\((.*)\)/.exec(ioregOut);
+  if (!m) return null;
+  const onConsole = (m[1].match(/\{[^{}]*\}/g) ?? []).filter((s) => /"kCGSSessionOnConsoleKey"\s*=\s*Yes/.test(s));
+  return onConsole.length === 0 || onConsole.some((s) => /"CGSSessionScreenIsLocked"\s*=\s*Yes/.test(s));
+}
+export function localScreenLocked(): boolean | null {
+  if (process.platform !== "darwin") return null;
+  try { return screenLockedFrom(execFileSync("ioreg", ["-n", "Root", "-d1"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000 })); } catch { return null; }
+}
+/** This Mac is in use: input under ACTIVE_IDLE_MIN ago and the screen not known to be locked (#2698). */
+function localInUse(): boolean { return (localIdleMinutes() ?? Infinity) < ACTIVE_IDLE_MIN && localScreenLocked() !== true; }
+
+/** Which device he is on (ISC-108): this Mac if its keyboard is live and its screen unlocked, else the freshest active Seat report, else a fresh phone fix. */
+export function pickDevice(o: { now: Date; localIdleMin: number | null; localLocked?: boolean | null; devices: DeviceRow[]; current: Current | null }): Device {
+  if (o.localIdleMin !== null && o.localIdleMin < ACTIVE_IDLE_MIN && o.localLocked !== true) return { name: "this-mac", kind: "this-mac", signal: `keyboard used ${o.localIdleMin} min ago`, age_min: 0 };
   const live = o.devices
     .map((d) => ({ d, age: (o.now.getTime() - Date.parse(d.reported_at)) / 60_000 }))
     .filter(({ d, age }) => age >= 0 && age < PRESENCE_FRESH_MIN && d.idle_s < ACTIVE_IDLE_MIN * 60 && !d.locked)
@@ -544,7 +598,19 @@ export function pickDevice(o: { now: Date; localIdleMin: number | null; devices:
 }
 
 /** How to get something to him on that device (ISC-109), first channel first. Pulse URLs come from config.json `reach`. */
-export function reachFor(device: Device, cfg: { pulse_local_url?: string; pulse_tailnet_url?: string } = {}): Reach[] {
+/** A connected remote Rex app can forward localhost links to its host Mac. */
+export function rexRemoteConnected(listJson: string): boolean {
+  try {
+    const j = JSON.parse(listJson) as { clients?: { info?: { kind?: string }; principal?: { kind?: string }; connection_state?: string }[] };
+    return (j.clients ?? []).some((c) => c.info?.kind === "app" && c.principal?.kind === "tailscale" && c.connection_state === "connected");
+  } catch { return false; }
+}
+
+function rexRemote(): boolean {
+  try { return rexRemoteConnected(execFileSync("rex", ["client", "list", "--json"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 })); } catch { return false; }
+}
+
+export function reachFor(device: Device, cfg: { pulse_local_url?: string; pulse_tailnet_url?: string } = {}, rex = false): Reach[] {
   const share: Reach = { channel: "share", for: "files", how: "upload through the share service and put the link in the answer" };
   const text: Reach = { channel: "text", for: "urgent", how: "Relay text to his own line" };
   if (device.kind === "this-mac") return [
@@ -553,6 +619,7 @@ export function reachFor(device: Device, cfg: { pulse_local_url?: string; pulse_
     share,
   ];
   if (device.kind === "mac") return [
+    ...(rex ? [{ channel: "pulse", for: "pages", how: "a localhost link in the terminal; when he ⌘-clicks it there, Rex forwards it to this Mac", url: cfg.pulse_local_url ?? "http://localhost:31337" } as Reach] : []),
     ...(cfg.pulse_tailnet_url ? [{ channel: "pulse", for: "pages", how: "Pulse over the tailnet", url: cfg.pulse_tailnet_url } as Reach] : []),
     share,
     text,
@@ -577,14 +644,14 @@ export async function syncPresence(deps: Deps): Promise<boolean> {
   } catch { return false; }
 }
 
-export function devicesRecord(now: Date = new Date(), dir: string = locationDir(), localIdleMin: number | null = localIdleMinutes()): { device: Device; reach: Reach[] } {
-  const device = pickDevice({ now, localIdleMin, devices: readDevices(dir), current: readCurrent(dir) });
-  return { device, reach: reachFor(device, (readConfig(dir) as { reach?: { pulse_local_url?: string; pulse_tailnet_url?: string } }).reach ?? {}) };
+export function devicesRecord(now: Date = new Date(), dir: string = locationDir(), localIdleMin: number | null = localIdleMinutes(), localLocked: boolean | null = localScreenLocked()): { device: Device; reach: Reach[] } {
+  const device = pickDevice({ now, localIdleMin, localLocked, devices: readDevices(dir), current: readCurrent(dir) });
+  return { device, reach: reachFor(device, (readConfig(dir) as { reach?: { pulse_local_url?: string; pulse_tailnet_url?: string } }).reach ?? {}, device.kind === "mac" && rexRemote()) };
 }
 
 export const SEAT_LABEL = /^[a-z0-9][a-z0-9-]{0,31}$/;
 /** A one-time Seat setup (ISC-115): the seat:// link carries the bearer; only `<url>/setup/<code>` is ever texted. */
-export function devicePairing(url: string, label: string, now: Date): { code: string; token: string; link: string; expires_at: string; tokenSql: string; pairingSql: string } {
+export async function devicePairing(url: string, label: string, now: Date): Promise<{ code: string; token: string; link: string; expires_at: string; tokenSql: string; pairingSql: string }> {
   invariant(SEAT_LABEL.test(label), "a device label is lowercase letters, digits and dashes");
   invariant(label !== PHONE_SOURCE && label !== "flight", `"${label}" names the phone's or the plane's fixes, so no Mac may be paired under it`);
   const base = url.replace(/\/$/, ""), token = randomBytes(32).toString("base64url"), code = randomBytes(12).toString("base64url");
@@ -592,16 +659,17 @@ export function devicePairing(url: string, label: string, now: Date): { code: st
   const expires_at = new Date(now.getTime() + PAIRING_TTL_MS).toISOString();
   invariant(/^seat:\/\/setup\?[A-Za-z0-9%._~=&-]+$/.test(link) && /^[A-Za-z0-9_-]{16}$/.test(code), "the Seat link and code carry only URL-safe characters, so the SQL needs no escaping");
   const tokenSql = `INSERT INTO device_tokens (device, token_hash) VALUES ('${label}', '${sha256(token)}') ON CONFLICT(device) DO UPDATE SET token_hash = excluded.token_hash`;
-  const pairingSql = `INSERT INTO pairings (code_hash, link, expires_at) VALUES ('${sha256(code)}', '${link}', '${expires_at}')`;
+  const encrypted = await encryptSeatPairing(code, link, expires_at);
+  const pairingSql = `INSERT INTO pairings (code_hash, link, expires_at) VALUES ('${sha256(code)}', '${encrypted}', '${expires_at}')`;
   return { code, token, link, expires_at, tokenSql, pairingSql };
 }
 
-async function pairDevice(label: string): Promise<void> {
+async function pairDevice(label: string, print = false): Promise<void> {
   const url = readConfig().url;
   if (!url) throw new Error("set url in LIFEOS/USER/LOCATION/config.json first");
   const dbId = /id:\s*"([0-9a-f-]{36})"/.exec(readFileSync(join(WORKER_DIR, "cloudflare.config.ts"), "utf8"))?.[1];
   if (!dbId) throw new Error("no D1 id in worker/cloudflare.config.ts");
-  const cf = d1Tool(), p = devicePairing(url, label, new Date());
+  const cf = d1Tool(), p = await devicePairing(url, label, new Date());
   execFileSync("bun", [cf, "d1", "query", dbId, "--sql", p.tokenSql], { cwd: WORKER_DIR, stdio: ["ignore", "ignore", "inherit"] });
   execFileSync("bun", [cf, "d1", "query", dbId, "--sql", p.pairingSql], { cwd: WORKER_DIR, stdio: ["ignore", "ignore", "inherit"] });
   const { textCard } = require("../TOOLS/TextFormat.ts") as { textCard: (c: { kind: string; title: string; body: string[]; url?: string }) => string };
@@ -611,12 +679,78 @@ async function pairDevice(label: string): Promise<void> {
   if (!Array.isArray(own) || own.length !== 1) throw new Error("the Relay bridge config has no single own line");
   execFileSync("bun", [lifeosPath("RELAY", "bridge", "send.ts"), own[0], text, "--origin", "requested"], { stdio: ["ignore", "ignore", "inherit"] });
   console.log(`Seat bearer for "${label}" minted (any old one is revoked). A one-time setup link went to your line; it expires at ${p.expires_at}.`);
+  // --print: he is at the terminal on that Mac, so the one-time link is shown here too (it works once and lasts 15 minutes).
+  if (print) console.log(`Setup link: ${url.replace(/\/$/, "")}/setup/${p.code}`);
 }
 
 /** The record `now --json` prints: where he is (rounded), flagged `stale` when the fix is old and `fallback` when there is none, with the place names from current.json. */
+// ── named places ───────────────────────────────────────────────────────────
+
+export type Calibration = { lat: number; lon: number; alt_m: number; radius_m: number; alt_tol_m: number; n: number; spread_m: number; alt_spread_m: number };
+const median = (xs: number[]): number => { const s = [...xs].sort((a, b) => a - b), k = s.length >> 1; return s.length % 2 ? s[k] : (s[k - 1] + s[k]) / 2; };
+const p95 = (xs: number[]): number => { const s = [...xs].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(0.95 * s.length))] ?? 0; };
+export const CALIBRATE_MIN_FIXES = 5;
+
+/**
+ * Learn a spot from stationary phone fixes (ISC-164). Use the median point and height, a radius of at least
+ * 30 m to allow for drift, and a height window of at least 1.5 m based on the observed spread plus one metre.
+ * Return null with fewer than five sharp fixes that include height.
+ */
+export function calibrate(fixes: Array<{ lat: number; lon: number; accuracy_m: number | null; altitude_m: number | null }>): Calibration | null {
+  const ok = fixes.filter((f) => f.accuracy_m !== null && f.accuracy_m <= 30 && typeof f.altitude_m === "number");
+  if (ok.length < CALIBRATE_MIN_FIXES) return null;
+  const c = { lat: median(ok.map((f) => f.lat)), lon: median(ok.map((f) => f.lon)) }, alt = median(ok.map((f) => f.altitude_m!));
+  const spread = p95(ok.map((f) => distanceKm(c, f) * 1000)), altSpread = p95(ok.map((f) => Math.abs(f.altitude_m! - alt)));
+  return { ...c, alt_m: alt, n: ok.length, spread_m: Math.round(spread), alt_spread_m: Math.round(altSpread * 10) / 10,
+    radius_m: Math.max(30, Math.ceil(spread) + 10), alt_tol_m: Math.max(DEFAULT_ALT_TOL_M, Math.round((altSpread + 1) * 10) / 10) };
+}
+
+/**
+ * Put a calibrated spot into its place, making the place if it is new (radius 100 m). A place takes the height window
+ * that covers all its measured spots, since a room sits on one floor (ISC-164).
+ */
+export function placeSpot(places: NamedPlace[], placeName: string, spotName: string, c: Calibration): NamedPlace[] {
+  const out = places.map((p) => ({ ...p, spots: [...(p.spots ?? [])] }));
+  let place = out.find((p) => p.name === placeName);
+  if (!place) { place = { name: placeName, lat: c.lat, lon: c.lon, radius_m: 100, spots: [] }; out.push(place); }
+  const spot: NamedSpot = { name: spotName, lat: c.lat, lon: c.lon, radius_m: c.radius_m, alt_m: c.alt_m, alt_tol_m: c.alt_tol_m };
+  place.spots = [...place.spots!.filter((s) => s.name !== spotName), spot];
+  const measured = place.spots.filter((s) => s.alt_m !== undefined);
+  const lo = Math.min(...measured.map((s) => s.alt_m! - (s.alt_tol_m ?? DEFAULT_ALT_TOL_M))), hi = Math.max(...measured.map((s) => s.alt_m! + (s.alt_tol_m ?? DEFAULT_ALT_TOL_M)));
+  place.alt_m = Math.round(((lo + hi) / 2) * 10) / 10; place.alt_tol_m = Math.round(((hi - lo) / 2) * 10) / 10;
+  return out;
+}
+
+/** Other places that share ground with this one and whose height window overlaps it: there, the closer height decides. */
+export function heightClashes(places: NamedPlace[], name: string): string[] {
+  const me = places.find((p) => p.name === name);
+  if (!me || me.alt_m === undefined) return [];
+  const win = (p: NamedSpot) => [p.alt_m! - (p.alt_tol_m ?? DEFAULT_ALT_TOL_M), p.alt_m! + (p.alt_tol_m ?? DEFAULT_ALT_TOL_M)];
+  const [a0, a1] = win(me);
+  return places.filter((p) => p.name !== name && distanceKm(p, me) * 1000 <= p.radius_m + me.radius_m)
+    .filter((p) => p.alt_m === undefined || (win(p)[0] <= a1 && win(p)[1] >= a0)).map((p) => p.name);
+}
+
+/** `calibrate "<place>" "<spot>" [--minutes N]`: measure the spot from the phone's fixes of the last N minutes (default 10). */
+async function calibrateCommand(placeName: string, spotName: string, minutes: number): Promise<void> {
+  const dbId = /id:\s*"([0-9a-f-]{36})"/.exec(readFileSync(join(WORKER_DIR, "cloudflare.config.ts"), "utf8"))?.[1];
+  if (!dbId) throw new Error("no D1 id in worker/cloudflare.config.ts");
+  const since = new Date(Date.now() - minutes * 60_000).toISOString();
+  const out = execFileSync("bun", [d1Tool(), "d1", "query", dbId, "--sql", `SELECT lat, lon, accuracy_m, altitude_m FROM points WHERE fix_at > '${since}'`], { cwd: WORKER_DIR, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
+  const rows = (JSON.parse(out) as Array<{ results?: Array<{ lat: number; lon: number; accuracy_m: number | null; altitude_m: number | null }> }>)[0]?.results ?? [];
+  const c = calibrate(rows);
+  if (!c) throw new Error(`only ${rows.length} phone fixes in the last ${minutes} minutes, and fewer than ${CALIBRATE_MIN_FIXES} are sharp with a height; sit a few more minutes and run it again`);
+  const dir = locationDir(), next = placeSpot(readPlaces(dir), placeName, spotName, c);
+  invariant(next.some((p) => p.name === placeName && p.spots?.some((s) => s.name === spotName)), "the calibrated spot is in places.json");
+  writePrivate(join(dir, "places.json"), { places: next });
+  const clash = heightClashes(next, placeName);
+  console.log(`${spotName} in ${placeName}: ${c.n} fixes, spread ${c.spread_m} m, height ${c.alt_m} m ± ${c.alt_spread_m} m. Saved with a ${c.radius_m} m radius and a ±${c.alt_tol_m} m height window.`
+    + (clash.length ? ` Its height overlaps ${clash.join(", ")}, so there the closer height decides.` : ""));
+}
+
 export function nowRecord(now: Date = new Date(), dir: string = locationDir(), home: HomePoint = homeFromPlaces()): Record<string, unknown> {
   const c = readCurrent(dir), h = here(home, { now, dir });
-  return { ...h, source: c?.source ?? null, city: c?.city ?? null, region: c?.region ?? null, country: c?.country ?? null, distance_home_km: c?.distance_home_km ?? null, ...devicesRecord(now, dir) };
+  return { ...h, source: c?.source ?? null, city: c?.city ?? null, region: c?.region ?? null, country: c?.country ?? null, place: c?.place ?? null, spot: c?.spot ?? null, distance_home_km: c?.distance_home_km ?? null, ...devicesRecord(now, dir) };
 }
 
 if (import.meta.main) {
@@ -636,15 +770,18 @@ if (import.meta.main) {
     const now = new Date(), dir = locationDir(), home = homeFromPlaces(), c = readCurrent(dir);
     if (asJson) console.log(JSON.stringify(nowRecord(now, dir, home)));
     else console.log(sentence(c, now, home, dir));
+  } else if (cmd === "calibrate" && arg && process.argv[4] && !process.argv[4].startsWith("--")) {
+    const m = Number(process.argv[process.argv.indexOf("--minutes") + 1]);
+    await calibrateCommand(arg, process.argv[4], process.argv.includes("--minutes") && m > 0 ? m : 10);
   } else if (cmd === "health") {
     const url = readConfig().url;
     const status = url ? (await fetch(`${url.replace(/\/$/, "")}/health`).catch(() => null))?.status ?? 0 : 0;
     console.log(url ? `${new URL(url).host} /health ${status}` : "no url in config.json");
     process.exit(status === 200 ? 0 : 1);
-  } else if (cmd === "pair") {
-    await pair();
+  } else if (cmd === "pair" || cmd === "enroll") {
+    await pair(process.argv.includes("--again"));
   } else if (cmd === "pair-device" && arg && SEAT_LABEL.test(arg)) {
-    await pairDevice(arg);
+    await pairDevice(arg, process.argv.includes("--print"));
   } else if (cmd === "devices") {
     const r = devicesRecord();
     if (asJson) console.log(JSON.stringify(r));
@@ -654,7 +791,7 @@ if (import.meta.main) {
   } else if (cmd === "flight") {
     console.log(await offerFlight(arg && !arg.startsWith("--") ? arg : undefined, process.argv.includes("--force")));
   } else {
-    console.log("usage: Location.ts sync [--json] | now [--json] | devices [--json] | health | pair | pair-device <label> | rotate <write|read> | flight [IDENT] [--force]");
+    console.log("usage: Location.ts sync [--json] | now [--json] | devices [--json] | health | pair | enroll | pair-device <label> | rotate <write|read> | flight [IDENT] [--force] | calibrate <place> <spot> [--minutes N]");
     process.exit(cmd ? 2 : 0);
   }
 }

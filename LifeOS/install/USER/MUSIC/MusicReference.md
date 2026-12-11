@@ -1,6 +1,6 @@
 ---
 provenance: template
-version: 1.1.0
+version: 1.0.1.0
 last_updated: 2026-01-01
 ---
 
@@ -25,7 +25,7 @@ you want every suggestion to honor.
 Source tags are read by machines as well as you:
 
 - A row tagged with the star emoji is a confirmed favorite. If you run the
-  Hermes heartbeat's artist scan (`LIFEOS/HERMES/Heartbeat/ArtistScan.ts`), every
+  artist-scan agent job (`LIFEOS/TOOLS/HeartbeatLoop/ArtistScan.ts`), every
   starred table row's second column (Artist) becomes a live tour-date search, so
   keep Artist in the second column and star only artists you want show alerts for.
 - A row tagged 👂 is a candidate: recommended or found by the skill, not yet confirmed.

@@ -11,13 +11,14 @@
  * (`stamp-unearned`). Only `IsaCheck.ts stamp` writes `isa_format`, and only
  * when conform is clean. Read-only.
  *
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 import { existsSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { h2Sections, parseLadder } from "../IsaLadder";
 import { parseIsaClaimsText } from "./IsaClaims";
 import { parseTestStrategyText } from "./IsaTestStrategy";
+import { ANY_VERSION_RE, compareVersions as compareLifeosVersions, parseVersion } from "../Version";
 
 /** The current ISA template. Moves only with ISAFormat.md's `template_version:`. */
 export const ISA_TEMPLATE_VERSION = "2.30.0";
@@ -25,23 +26,23 @@ export const ISA_TEMPLATE_VERSION = "2.30.0";
 /** The version that introduced the integer stamp `isa_format: 3`; `3` reads as this. */
 export const LEGACY_FORMAT_3 = "2.29.0";
 
-const SEMVER = /^\d+\.\d+\.\d+$/;
 
 /**
  * Read an `isa_format:` value. Quotes are stripped. `3` is the legacy alias for
- * 2.29.0; an `x.y.z` value is itself; absent or empty means no stamp (known);
+ * 2.29.0; a four-level `M.N.F.P` value, or a legacy three-level `x.y.z` one, is itself; absent or empty means no stamp (known);
  * anything else is unknown.
  */
 export function parseIsaFormat(raw: string | undefined): { version: string | null; known: boolean } {
   const v = (raw ?? "").trim().replace(/^["']|["']$/g, "").trim();
   if (v === "") return { version: null, known: true };
   if (v === "3") return { version: LEGACY_FORMAT_3, known: true };
-  if (SEMVER.test(v)) return { version: v, known: true };
+  if (ANY_VERSION_RE.test(v)) return { version: v, known: true };
   return { version: null, known: false };
 }
 
-/** Numeric compare per dotted part: -1, 0 or 1. `2.4.0` < `2.29.0`. */
+/** Numeric compare per dotted part: -1, 0 or 1. `2.4.0` < `2.29.0`. Two LifeOS versions compare as Major.Minor.Feature.Patch, a legacy three-level one reading as M.0.F.P (`2.29.0` = `2.0.29.0`). */
 export function compareVersions(a: string, b: string): number {
+  if (parseVersion(a) && parseVersion(b)) return compareLifeosVersions(a, b);
   const pa = a.split(".").map(Number);
   const pb = b.split(".").map(Number);
   for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
@@ -100,6 +101,7 @@ const ORDER: { name: string; aliases: string[] }[] = [
   { name: "Verification", aliases: ["verification", "log"] },
   { name: "Remaining Work", aliases: ["remaining work"] },
   { name: "Evals", aliases: ["evals"] },
+  { name: "Model", aliases: ["model"] },
   { name: "Articulation Log", aliases: ["articulation log"] },
 ];
 
@@ -115,20 +117,15 @@ function rankOf(title: string): number {
   return ORDER.findIndex((s) => s.aliases.includes(t));
 }
 
-function frontmatterOf(text: string): Record<string, string> {
-  const m = text.match(/^---\n([\s\S]*?)\n---/);
-  const out: Record<string, string> = {};
-  if (!m) return out;
-  for (const line of m[1]!.split("\n")) {
+function splitFrontmatter(text: string): { fm: Record<string, string>; body: string } {
+  const m = text.match(/^---[^\S\r\n]*\r?\n([\s\S]*?)^---[^\S\r\n]*(?:\r?\n|$)/m);
+  const fm: Record<string, string> = {};
+  if (!m || m.index !== 0) return { fm, body: text };
+  for (const line of m[1]!.split(/\r?\n/)) {
     const kv = line.match(/^([A-Za-z_][\w]*):\s*(.*)$/);
-    if (kv) out[kv[1]!] = kv[2]!.trim();
+    if (kv) fm[kv[1]!] = kv[2]!.trim();
   }
-  return out;
-}
-
-function bodyOf(text: string): string {
-  const m = text.match(/^---\n[\s\S]*?\n---\n?/);
-  return m ? text.slice(m[0].length) : text;
+  return { fm, body: text.slice(m[0].length) };
 }
 
 /** Section text with HTML comments removed; empty means the section counts as missing. */
@@ -154,8 +151,7 @@ function stripAnchorPrefix(a: string): string {
 
 /** Does this ISA meet the current template? Computed from its sections, never from its stamp. */
 export function conform(content: string, isaPath: string): ConformResult {
-  const fm = frontmatterOf(content);
-  const body = bodyOf(content);
+  const { fm, body } = splitFrontmatter(content);
   const project = !isTaskIsa(isaPath);
   const found: ConformMissing[] = [];
   const secs = h2Sections(body);
@@ -227,7 +223,7 @@ export function conform(content: string, isaPath: string): ConformResult {
 
   // The stamp and the checkup key.
   const stamp = parseIsaFormat(fm.isa_format);
-  if (!stamp.known) found.push({ code: "stamp-unknown", detail: `isa_format: ${fm.isa_format} is not a version (want x.y.z, or the legacy 3)` });
+  if (!stamp.known) found.push({ code: "stamp-unknown", detail: `isa_format: ${fm.isa_format} is not a version (want Major.Minor.Feature.Patch, a legacy x.y.z, or the legacy 3)` });
   else if (stamp.version !== null && found.length) found.push({ code: "stamp-unearned", detail: `isa_format claims ${stamp.version} but the ISA does not meet template ${ISA_TEMPLATE_VERSION}` });
   const checkup = fm.checkup !== undefined ? fm.checkup.replace(/^["']|["']$/g, "") : null;
   if (checkup !== null && !CHECKUP_RE.test(checkup)) found.push({ code: "checkup-shape", detail: `checkup: "${checkup}" is not YYYY-MM-DD <verdict> <n>→<m>` });

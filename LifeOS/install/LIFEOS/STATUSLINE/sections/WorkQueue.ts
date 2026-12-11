@@ -1,9 +1,9 @@
 import { GLYPHS, icon } from "../Glyphs";
-import { BAND, C, RESET, band, rgb } from "../Ansi";
+import { BAND, C, RESET, T, band, rgb } from "../Ansi";
 import { number, object, string, type State } from "../State";
 import { cellWidth, ellipsize, pack, type Segment } from "../Width";
 
-const NUM = rgb(219, 234, 254), WORD = C.slate400, AMBER = rgb(251, 191, 36), SEP = ` ${C.slate600}│${RESET} `;
+const NUM = T.text, WORD = C.slate400, AMBER = rgb(251, 191, 36), SEP = ` ${C.slate600}│${RESET} `;
 const STALE_S = 3600;
 /** An ungraded capture older than this means the Synapse router has stopped; the router runs every 30 minutes. */
 export const STUCK_MIN = 90;

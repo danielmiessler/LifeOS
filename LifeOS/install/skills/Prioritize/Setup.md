@@ -1,10 +1,12 @@
 # Prioritize
 
+**Contents:** What it does · Fill in · Accounts and secrets · Prove it works
+
 Status: test -f ~/.claude/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Prioritize/Config.json && bun ~/.claude/skills/Prioritize/Tools/Prioritize.ts digest | tail -2 · optional
 
 ## What it does
 
-Prioritize answers "what should I work on next" from everything your LifeOS is already seeing: your open work queue, bookmarks and stories graded by Synapse, new Cortex notes, open upgrade records, live Achilles security entries, and your TELOS goals. A collector reads local copies of those sources only, fingerprints them, and does nothing if nothing changed. When something did change it makes one low-cost OpenAI call that returns a short focus summary and ranked recommendations. Each recommendation names its next action and cites real inputs; anything it cannot ground in the digest is dropped. The results show on the Pulse `/prioritize` page. It is display-only: it never creates issues, edits goals or sends messages, and you can dismiss any recommendation. It needs a running Pulse, an OpenAI key for the unattended lane, and at least one of the input sources; a source that is missing or stale is reported and the others still feed the run.
+Prioritize answers "what should I work on next" from everything your LifeOS is already seeing: your open work queue, bookmarks and stories graded by Synapse, new Cortex notes, live Achilles security entries, and your TELOS goals. A collector reads local copies of those sources only, fingerprints them, and does nothing if nothing changed. When something did change it makes one low-cost OpenAI call that returns a short focus summary and ranked recommendations. Each recommendation names its next action and cites real inputs; anything it cannot ground in the digest is dropped. The results show on the Pulse `/prioritize` page. It is display-only: it never creates issues, edits goals or sends messages, and you can dismiss any recommendation. It needs a running Pulse, an OpenAI key for the unattended lane, and at least one of the input sources; a source that is missing or stale is reported and the others still feed the run.
 
 ## Fill in
 
@@ -48,9 +50,9 @@ Prioritize reads these sources, all read-only. A missing source costs only that 
 |---|---|---|
 | Work queue | `LIFEOS/PULSE/state/work-cache.json`, a JSON file you or your Pulse module write (shape below) | The whole work source errors, security entries included, because both share it; the other sources still run |
 | Security entries | `LIFEOS/TOOLS/Achilles.ts open-crit --json` (the vulnerability registry) | A warning is recorded; open critical and high security entries do not appear |
+| Resolved security entries | `LIFEOS/TOOLS/Achilles.ts list --json`, critical and high entries closed in the last 14 days | An error is recorded; a news note about an already-settled flaw can be recommended again |
 | Captures | Pulse `/api/synapse` on a running Pulse (`PULSE_URL` to change the address) | The capture source errors; the rest continue |
 | Knowledge notes | `LIFEOS/TOOLS/KnowledgeQuery.ts` | The knowledge source errors; the rest continue |
-| Upgrade records | `LIFEOS/TOOLS/Upgrades.ts` | The upgrade source errors; the rest continue |
 | Goals | `LIFEOS/USER/TELOS/PRINCIPAL_TELOS.md` with goals numbered G0, G1, ... and `LIFEOS/TOOLS/WorkSweep.ts` (its `parseActiveGoalsFrom` reads them) | No goals appear, so goal-leverage ranking has nothing to use |
 
 The work queue file looks like this. Only open items outside the `Complete` column are read.
@@ -82,7 +84,7 @@ The state Prioritize writes is under `LIFEOS/MEMORY/STATE/prioritize/` and the t
 
 - An OpenAI API key in `~/.claude/.env` as `OPENAI_API_KEY_OPTIN`, which `Inference.ts` uses for unattended work. Get it from your OpenAI account's API keys page.
 - Pulse running locally. The default address is `http://localhost:31337`; set `PULSE_URL` to change it.
-- To refresh every two hours, schedule `bun ~/.claude/skills/Prioritize/Tools/Prioritize.ts run` every 120 minutes with the scheduler your LifeOS uses. It exits 0 on a deliberate skip.
+- To refresh hourly, schedule `bun ~/.claude/skills/Prioritize/Tools/Prioritize.ts run` every 60 minutes with the scheduler your LifeOS uses; an hour with unchanged inputs skips the model call. It exits 0 on a deliberate skip.
 
 ## Prove it works
 

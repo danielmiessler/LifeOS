@@ -252,7 +252,7 @@ export function check(input: string): Result {
 
 export class RenderUnavailable extends Error {}
 
-const PUPPETEER = { headless: "new", args: ["--no-sandbox", "--disable-gpu"] };
+const PUPPETEER = { headless: "new", args: ["--disable-gpu"] };
 const MERMAID = { securityLevel: "strict" };
 
 async function mmdc(bin: string, dir: string, input: string, output: string, timeoutMs: number): Promise<{ code: number; err: string }> {
@@ -276,9 +276,8 @@ function firstError(err: string): string {
 }
 
 /** Renders every diagram through mmdc. Returns one problem per diagram that fails to parse. */
-export async function renderMermaid(diagrams: Mermaid[], timeoutMs = 120_000): Promise<string[]> {
+export async function renderMermaid(diagrams: Mermaid[], timeoutMs = 120_000, bin = Bun.which("mmdc")): Promise<string[]> {
   if (diagrams.length === 0) return [];
-  const bin = Bun.which("mmdc");
   if (!bin) throw new RenderUnavailable("mmdc not found; install @mermaid-js/mermaid-cli or pass --no-render");
   const dir = mkdtempSync(join(tmpdir(), "designdoc-"));
   try {

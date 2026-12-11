@@ -12,6 +12,7 @@
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { getClaudeDir } from "../../../LIFEOS/TOOLS/Paths.ts";
+import { safeFetch } from "../../../LIFEOS/TOOLS/lib/SafeFetch.ts";
 
 const SKILL_DIR = join(import.meta.dir, "..");
 
@@ -187,7 +188,7 @@ if (import.meta.main) {
     const url = rest[0];
     if (!url || !/^https?:\/\//.test(url)) usage();
     try {
-      const res = await fetch(url, { redirect: "follow", headers: { "user-agent": "LifeOS-Aphorisms/1.0" } });
+      const res = await safeFetch(url, { redirect: "follow", headers: { "user-agent": "LifeOS-Aphorisms/1.0" } }, { timeoutMs: 20_000 });
       if (!res.ok) { console.error(`fetch ${url}: HTTP ${res.status}`); process.exit(3); }
       const { title, text } = await extractText(await res.text());
       if (!text) { console.error(`fetch ${url}: no article text found`); process.exit(3); }

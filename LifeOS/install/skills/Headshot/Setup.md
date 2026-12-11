@@ -38,6 +38,7 @@ Generated headshots are written to `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Headshot/g
 
 - A Google AI Studio account. Create an API key at https://aistudio.google.com/apikey and make sure the project can use the Gemini image model (billing may be required).
 - Env key `GOOGLE_API_KEY` in `~/.claude/.env`, set to that key.
+- The image client `@google/genai`, which `Headshot.ts` imports. Install it once with `cd ~/.claude/skills/Headshot/Tools && bun install`; the Art tools' install does not reach Headshot's import path (public issue #2781, @jeroensangers).
 - Optional: ImageMagick (`magick`) for the pick-sheet montage.
 
 ## Prove it works

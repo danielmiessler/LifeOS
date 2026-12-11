@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import sharp from "sharp";
+import { deviceOk, hostOk, identityOk, type TailnetAccess } from "../lib/tailnet-identity.ts";
 
 type Frame = { x: number; y: number; width: number; height: number };
 type Tile = { identifier: string; name: string; frame: Frame };
@@ -122,17 +123,51 @@ async function capture(): Promise<PreviewResult> {
 
 let cached: PreviewResult | undefined;
 let pending: Promise<PreviewResult> | undefined;
-export function permittedPreviewRequest(req: Request): boolean {
+/**
+ * True when the request reached Pulse through `tailscale serve` from the principal: the proxy set
+ * X-Forwarded-For to one of his listed devices and Tailscale-User-Login to his login, and the Host
+ * is one of this machine's tailnet names. A loaded access list is required; any problem refuses.
+ */
+export function tailnetPreviewCaller(req: Request, access?: TailnetAccess): boolean {
+  if (!access || access.problem !== null) return false;
+  const h = req.headers;
+  return h.get("x-forwarded-for") !== null && deviceOk(h, access.deviceIps)
+    && identityOk(h, access.principalLogin) && hostOk(h, access.hosts);
+}
+
+/** Headers a forwarding proxy adds (tailscale serve, cloudflared, a reverse proxy). A browser on this Mac sends none. */
+const PROXY_HEADERS = ["x-forwarded-for", "forwarded", "x-real-ip", "cf-connecting-ip", "tailscale-user-login"] as const;
+
+/**
+ * A caller on this Mac: a loopback Host and no forwarding header. The Host names where a request was addressed, not
+ * where it came from, so a proxy that keeps the client's Host (or a client that sets it) could otherwise pass for local
+ * (rc review, 2026-12-07); a proxied caller is judged only by tailnetPreviewCaller.
+ */
+function localPreviewCaller(req: Request, url: URL): boolean {
+  return ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) && PROXY_HEADERS.every(h => !req.headers.has(h));
+}
+
+/**
+ * Camera pictures go to a same-origin page on this Mac, or, when the caller passes the tailnet
+ * access list, to the same page opened on one of the principal's own tailnet devices (Pulse ISA
+ * ISC-679, 2026-12-05). The preview header, same-origin checks and the LAN opt-in refusal hold for both.
+ */
+export function permittedPreviewRequest(req: Request, access?: TailnetAccess): boolean {
   const url = new URL(req.url);
-  return ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+  return (localPreviewCaller(req, url) || tailnetPreviewCaller(req, access))
     && req.headers.get("x-pulse-camera-preview") === "1"
     && (!req.headers.has("origin") || req.headers.get("origin") === url.origin)
     && (!req.headers.has("sec-fetch-site") || req.headers.get("sec-fetch-site") === "same-origin")
     && process.env.LIFEOS_PULSE_BIND_ALL?.trim() !== "1";
 }
 
-export async function handleCameraPreviews(req: Request): Promise<Response> {
+/** True when the Interceptor tool the previews are captured through is on this machine's PATH. */
+export const interceptorInstalled = (): boolean => Bun.which("interceptor") !== null;
+
+export async function handleCameraPreviews(req: Request, installed: () => boolean = interceptorInstalled): Promise<Response> {
   if (!permittedPreviewRequest(req)) return new Response("forbidden", { status: 403, headers });
+  // Without the capture tool no preview was ever set up: say so as a state, not as a failed capture.
+  if (!installed()) return Response.json({ configured: false, reason: "Camera previews are not set up on this machine: they need the Interceptor tool and the macOS Home app." }, { headers });
   if (!cached || Date.now() - Date.parse(cached.capturedAt) > 12000) {
     pending ??= capture().then(result => { cached = result; return result; }).finally(() => { pending = undefined; });
     await pending;

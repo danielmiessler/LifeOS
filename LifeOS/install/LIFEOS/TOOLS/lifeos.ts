@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.7.36
+ * @version 1.0.7.46
  * lifeos — the LifeOS launcher CLI
  * (Canonical name `lifeos`; alias it to whatever you like — public PR #1631, @elhoim.)
  *
@@ -9,12 +9,14 @@
  *
  * Usage:
  *   lifeos             Launch Claude (default profile)
- *   lifeos -m bd       Launch with Bright Data MCP
- *   lifeos -m bd,ap    Launch with multiple MCPs
+ *   lifeos -m <mcp>    Launch with specific MCP(s)
  *   lifeos -r / --resume  Resume a session (picker, or pass a session ID)
- *   lifeos --local     Stay in current directory (don't cd to ~/.claude; project CLAUDE.md files load only this way — public issue #2176, @selinium)
+ *   lifeos --local     Stay in current directory even when start_in_config_root is enabled
  *   lifeos -- <flags...>  Forward everything after -- verbatim to `claude`
- *   lifeos update      Update Claude Code
+ *   lifeos update      Update LifeOS
+ *   lifeos update claude  Update Claude Code
+ *   lifeos add <Skill>[,<Skill>...] | --list | --all
+ *   lifeos uninstall [--apply]  Preview, then run, skills/LifeOS/Tools/Uninstall.ts for this config root
  *   lifeos version     Show version info
  *   lifeos profiles    List available profiles
  *   lifeos mcp list    List available MCPs
@@ -22,11 +24,18 @@
  */
 
 import { spawn, spawnSync } from "bun";
-import { existsSync, readFileSync, writeFileSync, readdirSync, symlinkSync, unlinkSync, lstatSync } from "fs";
+import { randomUUID } from "node:crypto";
+import { connect, type Socket } from "node:net";
+import { connect as connectTls } from "node:tls";
+import { closeSync, constants, existsSync, openSync, readFileSync, writeFileSync, readdirSync, symlinkSync, unlinkSync, lstatSync, renameSync, statSync, mkdirSync } from "fs";
 import { homedir } from "os";
-import { join, basename } from "path";
+import { join, basename, dirname, resolve } from "path";
 import { PULSE_BASE } from "../PULSE/endpoint";
-import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1943 @MarnuLombard
+import { expandPath, getClaudeDir, getLifeosDir, isSlotHome, slotsRootFor } from "./Paths"; // public issue #1974 @sabo961, PR #1943 @MarnuLombard
+import { startupPrompt } from "./StartupContext";
+import { loadLifeosConfig, type LifeosLauncher } from "./LifeosConfig";
+import { invariant } from "./Invariant";
+import { assertSafeDestination } from "./lib/NoFollowWrite";
 
 // ============================================================================
 // Configuration
@@ -44,8 +53,6 @@ const WALLPAPER_DIR = join(homedir(), "Projects", "Wallpaper");
 const MCP_SHORTCUTS: Record<string, string> = {
   bd: "Brightdata-MCP.json",
   brightdata: "Brightdata-MCP.json",
-  ap: "Apify-MCP.json",
-  apify: "Apify-MCP.json",
   dev: "dev-work.mcp.json",
   sec: "security.mcp.json",
   security: "security.mcp.json",
@@ -62,7 +69,7 @@ const PROFILE_DESCRIPTIONS: Record<string, string> = {
   minimal: "Essential MCPs (content, daemon)",
   "dev-work": "Development tools (Shadcn, Codex, Supabase)",
   security: "Security tools (httpx, naabu)",
-  research: "Research tools (Brightdata, Apify)",
+  research: "Research tools (Brightdata)",
   full: "All available MCPs",
 };
 
@@ -109,8 +116,7 @@ export function inMainCheckoutWithWorktrees(): boolean {
     if (top.length === 0) return false;
     // "In use" means the dir actually CONTAINS worktrees. The harness creates
     // an empty .claude/worktrees as a side effect of one-off agent isolation;
-    // an empty dir must not lock --local out of the main checkout (caught
-    // live on this install while porting).
+    // an empty directory must leave the main checkout available to --local.
     const wtDir = join(top, ".claude", "worktrees");
     return existsSync(wtDir) && readdirSync(wtDir).length > 0;
   } catch {
@@ -121,6 +127,41 @@ export function inMainCheckoutWithWorktrees(): boolean {
 function error(message: string): never {
   console.error(`❌ ${message}`);
   process.exit(1);
+}
+
+function launcherSettings(): LifeosLauncher {
+  const path = process.env.LIFEOS_CONFIG_PATH ?? join(getLifeosDir(), "USER", "CONFIG", "LIFEOS_CONFIG.toml");
+  const defaults = { startInConfigRoot: false, subscriptionOnly: false, updateWithGit: false };
+  if (!existsSync(path)) return defaults;
+  // A config that is still being filled in (no timezone yet, no voice) must not stop the launcher:
+  // the launcher keys fall back to the customer defaults and the config's own check reports the gap elsewhere.
+  try { return loadLifeosConfig({ path }).launcher; } catch (fullError) {
+    // The rest of the config can be incomplete; the launcher keys are still honoured when they parse,
+    // so an explicit subscription_only = true never silently turns into API billing.
+    try {
+      const raw = (Bun.TOML.parse(readFileSync(path, "utf8")) as { launcher?: Record<string, unknown> }).launcher ?? {};
+      const flag = (key: string): boolean => {
+        const v = raw[key];
+        if (v === undefined || typeof v === "boolean") return v === true;
+        if (v === "true" || v === "false") { console.error(`⚠️  [launcher] ${key} should be true or false without quotes (${path})`); return v === "true"; }
+        console.error(`⚠️  [launcher] ${key} must be true or false; using false (${path})`);
+        return false;
+      };
+      return { startInConfigRoot: flag("start_in_config_root"), subscriptionOnly: flag("subscription_only"), updateWithGit: flag("update_with_git") };
+    } catch {
+      console.error(`⚠️  Could not read ${path} (${(fullError as Error).message.split("\n")[0]}); launching with the default settings.`);
+      return defaults;
+    }
+  }
+}
+
+function claudeLaunchEnv(subscriptionOnly: boolean) {
+  const env: Record<string, string | undefined> = { ...process.env, CLAUDE_CODE_WORKFLOWS: "1" };
+  // Subscription-only launches use OAuth (`claude /login`). Other launches
+  // keep an inherited ANTHROPIC_API_KEY available for API billing.
+  if (subscriptionOnly) delete env.ANTHROPIC_API_KEY;
+  parkSubrouter(env);
+  return env;
 }
 
 // A Core-only install declines the hooks tree, so ../../hooks/lib/identity may
@@ -171,51 +212,78 @@ async function getStartupCatchphrase(): Promise<string> {
   }
 }
 
-async function notifyVoice(message: string) {
-  // Fire and forget voice notification using Qwen3-TTS with personality
+// Resolves once a POST is written to the server, never waiting for the answer: the voice server speaks before it
+// answers, and the launcher is about to become Claude Code (becomeClaude), which would cut off a request still on its
+// way out. A raw socket write is used because it is done when the bytes are in the kernel, which survives the process
+// being replaced; fetch is not. http and https, IPv6 literals and query strings all go through. A server that is down
+// or slow never holds the launch past capMs, and the socket is closed when the cap ends the wait.
+export function postAndLeave(url: string, body: string, capMs: number = 300): Promise<void> {
+  return new Promise((resolve) => {
+    let socket: Socket | undefined;
+    let settled = false;
+    const done = () => { if (!settled) { settled = true; clearTimeout(cap); resolve(); } };
+    const cap = setTimeout(() => { socket?.destroy(); done(); }, capMs);
+    try {
+      const u = new URL(url);
+      const secure = u.protocol === "https:";
+      if (!secure && u.protocol !== "http:") return done();
+      const host = u.hostname.replace(/^\[|\]$/g, "");
+      const port = Number(u.port) || (secure ? 443 : 80);
+      const request = `POST ${u.pathname}${u.search} HTTP/1.1\r\nHost: ${u.host}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`;
+      const send = () => socket!.write(request, done);
+      socket = secure ? connectTls({ host, port, servername: /^[\d.]+$|:/.test(host) ? undefined : host }, send) : connect(port, host, send);
+      socket.unref();
+      socket.setTimeout(5000, () => socket?.destroy());
+      socket.on("error", done);
+      socket.on("data", () => {});
+      socket.on("end", () => socket?.destroy());
+    } catch { done(); }
+  });
+}
+
+// leave: the caller is about to replace this process (cmdLaunch), so the request must be on the wire before it
+// returns. Other callers keep an ordinary fetch.
+async function notifyVoice(message: string, leave: boolean = false): Promise<void> {
   const identity = await getIdentity();
   const personality = identity.personality;
+  const send = (url: string, body: string): Promise<void> => leave
+    ? postAndLeave(url, body)
+    : (fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body, signal: AbortSignal.timeout(5000) }).catch(() => {}), Promise.resolve());
 
   if (!personality?.baseVoice) {
     // Fall back to simple notify if no personality configured
-    fetch(`${PULSE_BASE}/notify`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message, play: true }),
-      signal: AbortSignal.timeout(5000),
-    }).catch(() => {});
-    return;
+    return send(`${PULSE_BASE}/notify`, JSON.stringify({ message, play: true }));
   }
 
-  fetch(VOICE_SERVER, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      message,
-      personality: {
-        name: identity.name.toLowerCase(),
-        base_voice: personality.baseVoice,
-        enthusiasm: personality.enthusiasm,
-        energy: personality.energy,
-        expressiveness: personality.expressiveness,
-        resilience: personality.resilience,
-        composure: personality.composure,
-        optimism: personality.optimism,
-        warmth: personality.warmth,
-        formality: personality.formality,
-        directness: personality.directness,
-        precision: personality.precision,
-        curiosity: personality.curiosity,
-        playfulness: personality.playfulness,
-      },
-    }),
-    signal: AbortSignal.timeout(5000),
-  }).catch(() => {}); // Silently ignore errors
+  return send(VOICE_SERVER, JSON.stringify({
+    message,
+    personality: {
+      name: identity.name.toLowerCase(),
+      base_voice: personality.baseVoice,
+      enthusiasm: personality.enthusiasm,
+      energy: personality.energy,
+      expressiveness: personality.expressiveness,
+      resilience: personality.resilience,
+      composure: personality.composure,
+      optimism: personality.optimism,
+      warmth: personality.warmth,
+      formality: personality.formality,
+      directness: personality.directness,
+      precision: personality.precision,
+      curiosity: personality.curiosity,
+      playfulness: personality.playfulness,
+    },
+  }));
 }
 
-function displayBanner() {
-  if (existsSync(BANNER_SCRIPT)) {
-    spawnSync(["bun", BANNER_SCRIPT], { stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+// The banner is its own process, so it draws while this one assembles the system prompt and loads the identity.
+// Wait for the banner before other terminal output so the two cannot interleave.
+function startBanner(): Promise<unknown> {
+  if (!existsSync(BANNER_SCRIPT)) return Promise.resolve();
+  try {
+    return spawn(["bun", BANNER_SCRIPT], { stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exited.catch(() => {});
+  } catch {
+    return Promise.resolve();
   }
 }
 
@@ -225,9 +293,47 @@ function requireClaudeCli() {
   if (Bun.which("claude")) return;
   console.error("❌ Claude Code CLI not found on PATH — `lifeos` wraps the `claude` binary.");
   console.error("   Either install Claude Code (https://claude.com/claude-code), or launch your");
-  console.error("   own harness with its system-prompt flag pointed at LIFEOS/LIFEOS_SYSTEM_PROMPT.md");
+  console.error("   own harness with its system-prompt flag pointed at LIFEOS/CONSTITUTION.md");
   console.error("   (see INSTALL.md § Launch command for the non-Claude-Code launch shape).");
   process.exit(1);
+}
+
+// The `claude` this launcher starts. An optional account-router shim, when one is installed anywhere
+// on PATH, is the one to run, whatever sits ahead of it, so a reordered PATH cannot bypass it; the
+// shim finds the real binary itself. The shim's finder loads only when it is on disk, so a standard
+// install runs plain `claude`.
+const FIND_SHIM_FILE = join(import.meta.dir, "..", "SUBROUTER", "src", "find-shim.ts");
+type FindShim = (pathEnv: string) => string | null;
+
+// The router is parked: Claude Code refuses Code Mode for any session behind a gateway, so every session this
+// launcher starts runs direct. The shim honours SUBROUTER_OFF=1 and execs the real binary with no base URL.
+// Set this to false to route again.
+export const SUBROUTER_PARKED = true;
+export function parkSubrouter(env: Record<string, string | undefined>, parked: boolean = SUBROUTER_PARKED): void {
+  if (parked) env.SUBROUTER_OFF = "1";
+}
+
+// An interactive launch asks the shim for a slot: its own config home on its own account, which SubRouter moves alone
+// and keeps fresh, with Code Mode on (SubRouter ISA F12, ISC-190). SUBROUTER_OFF=1 keeps it off the relay either way,
+// and when SubRouter does not answer within about a second the session starts in the default home, as before. An
+// explicit SUBROUTER_SLOT (0 to opt out) is left as the caller set it.
+export function slotIntent(env: Record<string, string | undefined>): void {
+  if (env.SUBROUTER_SLOT === undefined) env.SUBROUTER_SLOT = "1";
+}
+
+// A launch from inside a slot session inherits that session's CLAUDE_CONFIG_DIR, a slot home SubRouter reaps when that
+// session ends. It is never this launch's own config home, so an interactive launch drops it and asks for a slot of its
+// own (or starts in the default home), instead of pinConfigRoot treating it as an explicit choice. The slots root is
+// SubRouter's (SUBROUTER_SLOTS_DIR, else ~/.claude-slots: SUBROUTER/src/config.ts).
+export function dropSlotHome(env: Record<string, string | undefined>, slotsDir: string = slotsRootFor(env, env.HOME || homedir())): void {
+  if (isSlotHome(env.CLAUDE_CONFIG_DIR, slotsDir)) delete env.CLAUDE_CONFIG_DIR;
+}
+
+export function claudeCommand(pathEnv: string = process.env.PATH ?? "", subrouterInstalled: boolean = existsSync(FIND_SHIM_FILE)): string {
+  if (!subrouterInstalled) return "claude";
+  const mod = require(FIND_SHIM_FILE) as { findShim?: unknown };
+  if (typeof mod.findShim !== "function") throw new Error(`lifeos: ${FIND_SHIM_FILE} loaded but exports no findShim function`);
+  return (mod.findShim as FindShim)(pathEnv) ?? "claude";
 }
 
 function getCurrentVersion(): string | null {
@@ -335,14 +441,22 @@ function setMcpProfile(profile: string) {
   log("Restart Claude Code to apply", "⚠️");
 }
 
-function setMcpCustom(mcpNames: string[]) {
+function isMcpConfigured(file: string): boolean {
+  return statSync(join(MCP_DIR, file), { throwIfNoEntry: false })?.isFile() ?? false;
+}
+
+function resolveMcpFiles(mcpNames: string[]): string[] {
   const files: string[] = [];
 
   for (const name of mcpNames) {
-    const file = MCP_SHORTCUTS[name.toLowerCase()];
-    if (file && existsSync(join(MCP_DIR, file))) {
+    const shortcut = name.toLowerCase();
+    const file = MCP_SHORTCUTS[shortcut];
+    if (file && isMcpConfigured(file)) {
       files.push(file);
     } else if (file) {
+      if (shortcut === "bd" || shortcut === "brightdata" || shortcut === "research") {
+        error(`MCP mode '${name}' is not set up (missing ${file}).`);
+      }
       // public issue #2156, @tzioup: stop before the write, or .mcp.json is
       // replaced with an empty config and exits 0.
       error(`MCP '${name}' maps to ${file}, which is not in ${MCP_DIR}; .mcp.json left untouched`);
@@ -360,6 +474,11 @@ function setMcpCustom(mcpNames: string[]) {
     }
   }
 
+  return files;
+}
+
+function setMcpCustom(mcpNames: string[], files: string[]) {
+  invariant(files.length > 0 && files.length === mcpNames.length, "Each requested MCP must resolve before writing .mcp.json");
   const merged = mergeMcpConfigs(files);
 
   // Remove symlink if exists, write new file
@@ -378,8 +497,11 @@ function setMcpCustom(mcpNames: string[]) {
 // Wallpaper Management
 // ============================================================================
 
+function isWallpaperConfigured(): boolean {
+  return statSync(WALLPAPER_DIR, { throwIfNoEntry: false })?.isDirectory() ?? false;
+}
+
 function getWallpapers(): string[] {
-  if (!existsSync(WALLPAPER_DIR)) return [];
   return readdirSync(WALLPAPER_DIR)
     .filter((f) => /\.(png|jpg|jpeg|webp)$/i.test(f))
     .sort();
@@ -465,11 +587,11 @@ function setWallpaper(filename: string): boolean {
 }
 
 /**
- * `k doctor` — the capability check. Doctor.ts and the statusline both advise
+ * `lifeos doctor` — the capability check. Doctor.ts and the statusline both advise
  * running "lifeos doctor" on a capability regression, but there was no such
  * subcommand: the only working invocation was the more obscure
  * `bun LIFEOS/TOOLS/Doctor.ts`. Extra args are forwarded verbatim, so
- * `k doctor --network` and `k doctor decline <name>` work too.
+ * `lifeos doctor --network` and `lifeos doctor decline <name>` work too.
  * public PR #1637, @elhoim
  */
 function cmdDoctor(args: string[]) {
@@ -481,6 +603,7 @@ function cmdDoctor(args: string[]) {
 }
 
 function cmdWallpaper(args: string[]) {
+  if (!isWallpaperConfigured()) error(`Wallpaper mode is not set up (missing ${WALLPAPER_DIR}).`);
   const wallpapers = getWallpapers();
 
   if (wallpapers.length === 0) {
@@ -495,8 +618,8 @@ function cmdWallpaper(args: string[]) {
       console.log(`  ${i + 1}. ${getWallpaperName(w)}`);
     });
     console.log();
-    log("Usage: k -w <name>", "💡");
-    log("Example: k -w circuit-board", "💡");
+    log("Usage: lifeos -w <name>", "💡");
+    log("Example: lifeos -w circuit-board", "💡");
     return;
   }
 
@@ -531,34 +654,115 @@ function cmdWallpaper(args: string[]) {
 // public issue #2255, @coygeek: a missing system prompt used to be dropped silently, so the
 // session ran without the constitutional layer and nothing said so. An explicit -s path that
 // does not exist is a hard error; a missing default warns loudly and continues.
+/** Write a private file through a temporary sibling renamed into place, so a reader never sees it half written. */
+export function writeAtomic(path: string, text: string): void {
+  // A fresh install has no MEMORY/STATE yet; the first launch must not die on a missing directory.
+  const dir = dirname(path);
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  const target = assertSafeDestination(path);
+  const tmp = `${target}.${randomUUID()}.tmp`;
+  const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  try {
+    try { writeFileSync(fd, text); } finally { closeSync(fd); }
+    if (assertSafeDestination(path) !== target) throw new Error(`startup prompt directory changed: ${dir}`);
+    renameSync(tmp, target);
+  } catch (error) {
+    try { unlinkSync(tmp); } catch { /* preserve the original write or rename error */ }
+    throw error;
+  }
+}
+
+/** The first-prompt file, read once and deleted: its text as claude's opening prompt, or nothing when it is empty. */
+export function takeFirstPrompt(path: string): string[] {
+  if (!existsSync(path)) throw new Error(`first prompt file not found: ${path}`);
+  const first = readFileSync(path, "utf8").trim();
+  unlinkSync(path);
+  return first ? [first] : [];
+}
+
+/** The opening prompt as claude argv: after a bare "--", so text that starts with a dash is never read as a flag. */
+export function firstPromptArgs(path: string): string[] {
+  const prompt = takeFirstPrompt(path);
+  return prompt.length ? ["--", ...prompt] : [];
+}
+
+/**
+ * The one-time first-run note: FirstRun.ts writes it with fixed wording when setup finishes, and the first
+ * launch after that appends it to the system prompt and deletes it, so it reaches exactly one session.
+ * Returns "" when there is none. Never fails a launch: an unreadable note is dropped.
+ */
+export function takeFirstRunNote(root: string): string {
+  const path = join(root, "LIFEOS", "MEMORY", "STATE", "first-run-note.md");
+  if (!existsSync(path)) return "";
+  let text = "";
+  try { text = readFileSync(path, "utf8").trim(); } catch { text = ""; }
+  try { unlinkSync(path); } catch { /* a note that cannot be removed would repeat; leave it for the next launch to retry */ }
+  return text;
+}
+
 function systemPromptArgs(explicit?: string): string[] {
-  const file = explicit ?? join(CLAUDE_DIR, "LIFEOS", "LIFEOS_SYSTEM_PROMPT.md");
-  if (existsSync(file)) return ["--append-system-prompt-file", file];
+  // The constitution was LIFEOS_SYSTEM_PROMPT.md until 2026-11-05. Aliases written before then pass
+  // the old name with -s; the overlay never deletes that file, so it would load stale doctrine forever.
+  // An old-name path whose CONSTITUTION.md sibling exists resolves to the sibling.
+  const renamed = explicit && basename(explicit) === "LIFEOS_SYSTEM_PROMPT.md" ? join(dirname(explicit), "CONSTITUTION.md") : undefined;
+  const file = renamed && existsSync(renamed) ? renamed : explicit ?? join(CLAUDE_DIR, "LIFEOS", "CONSTITUTION.md");
+  // There is no CLAUDE.md since 2026-11-06, so the launcher loads the identity files and the Preferences itself:
+  // one private file holding this system prompt followed by them (StartupContext.ts owns the list).
+  if (existsSync(file)) {
+    const merged = join(CLAUDE_DIR, "LIFEOS", "MEMORY", "STATE", "startup-prompt.md");
+    // Written to a private temporary file and renamed into place: launches that start together (Pulse starts, Work ISA
+    // ISC-139) never read a prompt another launch is halfway through writing.
+    const note = takeFirstRunNote(CLAUDE_DIR);
+    writeAtomic(merged, `${readFileSync(file, "utf8")}\n\n${startupPrompt({ root: CLAUDE_DIR, constitution: false })}${note ? `\n\n${note}` : ""}`);
+    return ["--append-system-prompt-file", merged];
+  }
   if (explicit !== undefined) {
     console.error(`lifeos: system prompt not found: ${explicit}`);
     process.exit(1);
   }
-  console.error(`lifeos: warning: default system prompt not found (${file}); this session has no LifeOS system prompt`);
+  console.error(`lifeos: warning: default system prompt not found (${file}); this session has no LifeOS constitution`);
   return [];
 }
 
-async function cmdLaunch(options: { mcp?: string; resume?: boolean; resumeId?: string; local?: boolean; systemPrompt?: string; passthrough?: string[] }) {
-  // CLAUDE.md is now static — no build step needed.
+// The launcher becomes Claude Code instead of running it as a child, so the shell that ran the launcher is Claude's
+// parent. A terminal that brings programs back after its server restarts (Rex session restore) resumes only a program a
+// shell started; under a launcher parent it reads as wrapped and comes back as an empty shell (session-restore ISA
+// ISC-26). Returns only when the process could not be replaced: no execve in this runtime (Windows, an old bun), the
+// command is not on PATH, or the call failed. The caller then starts Claude as a child, as before.
+type Execve = (file: string, args: string[], env: Record<string, string>) => void;
+const runtimeExecve: Execve | null = typeof (process as { execve?: unknown }).execve === "function"
+  ? (file, args, env) => (process as unknown as { execve: Execve }).execve(file, args, env)
+  : null;
+export function becomeClaude(args: string[], env: Record<string, string | undefined>, execve: Execve | null = runtimeExecve): void {
+  if (!execve || !args[0]) return;
+  const clean: Record<string, string> = Object.create(null);
+  for (const [key, value] of Object.entries(env)) if (value !== undefined) clean[key] = value;
+  const file = args[0].includes("/") ? args[0] : Bun.which(args[0], { PATH: clean.PATH ?? "" });
+  if (!file) return;
+  try { execve(file, args, clean); } catch { /* not replaced: the caller starts Claude as a child */ }
+}
+
+async function cmdLaunch(options: { mcp?: string; resume?: boolean; resumeId?: string; local?: boolean; systemPrompt?: string; passthrough?: string[]; quiet?: boolean; firstPromptFile?: string }) {
+  // No global CLAUDE.md since 2026-11-06 — startup context is assembled in systemPromptArgs(); no build step needed.
   // Algorithm spec is loaded on-demand when Algorithm mode triggers.
   // (InstantiatePAI.ts is retired — kept for reference only)
 
+  const mcpNames = options.mcp?.split(",").map((s) => s.trim());
+  const mcpFiles = mcpNames && resolveMcpFiles(mcpNames);
   requireClaudeCli();
-  displayBanner();
-  const args = ["claude"];
+  const settings = launcherSettings();
+  const banner = startBanner();
+  const args = [claudeCommand()];
 
   // LifeOS System Prompt — constitutional rules appended to Claude Code's system prompt
   // These rules get highest instruction authority (system prompt layer > CLAUDE.md layer)
   args.push(...systemPromptArgs(options.systemPrompt));
+  const catchphrase = getStartupCatchphrase().catch(() => `${FALLBACK_IDENTITY.name} here, ready to go.`);
+  await banner; // nothing below writes to the terminal before the banner has finished drawing
 
   // Handle MCP configuration
-  if (options.mcp) {
-    const mcpNames = options.mcp.split(",").map((s) => s.trim());
-    setMcpCustom(mcpNames);
+  if (mcpNames && mcpFiles) {
+    setMcpCustom(mcpNames, mcpFiles);
   }
 
   // Add flags
@@ -578,7 +782,8 @@ async function cmdLaunch(options: { mcp?: string; resume?: boolean; resumeId?: s
   // CURRENT directory. If that's a repo's main checkout (not a worktree) and
   // the repo uses .claude/worktrees, the whole session would run on whatever
   // stale branch the root is parked on. Refuse unless explicitly overridden.
-  if (options.local && process.env.LIFEOS_ALLOW_ROOT !== "1" && inMainCheckoutWithWorktrees()) {
+  // Staying in the launch directory is the default now, so the worktree guard applies whenever we stay, not only with --local.
+  if (!(settings.startInConfigRoot && !options.local) && process.env.LIFEOS_ALLOW_ROOT !== "1" && inMainCheckoutWithWorktrees()) {
     error(
       "You're in the main checkout root, not a worktree.\n" +
         "   A --local session here runs on whatever branch the root is parked on.\n" +
@@ -586,8 +791,7 @@ async function cmdLaunch(options: { mcp?: string; resume?: boolean; resumeId?: s
     );
   }
 
-  // Change to LifeOS directory unless --local flag is set
-  if (!options.local) {
+  if (settings.startInConfigRoot && !options.local) {
     process.chdir(CLAUDE_DIR);
   }
 
@@ -598,32 +802,126 @@ async function cmdLaunch(options: { mcp?: string; resume?: boolean; resumeId?: s
     args.push(...options.passthrough);
   }
 
-  // Voice notification, plain text: no emotion marker, so the greeting gets the
-  // same delivery as the spoken closer. On v4 a marker becomes a performed audio
-  // tag, and "[🎯 focused]" made the greeting sound hyped (2026-09-28).
+  // A first prompt handed over in a file (Work ISA ISC-139: a session started from Pulse names its item this way):
+  // read once and deleted, then given to claude as its opening prompt, so the text never passes through a shell.
+  if (options.firstPromptFile) {
+    // After a bare "--" so a prompt that starts with a dash is passed as text.
+    try { args.push(...firstPromptArgs(options.firstPromptFile)); } catch (e) { error(e instanceof Error ? e.message : String(e)); }
+  }
+
+  // Send the greeting as plain text so it uses the same delivery as the spoken closer.
+  // The v4 voice engine performs emotion markers as audio directions.
   // Reads daidentity.startupCatchphrase from settings.json so the user's
   // install-time catchphrase is actually honored. Falls back to the
   // historical "<name> here, ready to go." default when unset.
-  void notifyVoice(await getStartupCatchphrase());
+  if (!options.quiet) await notifyVoice(await catchphrase, true);
 
-  // Launch Claude
-  // BILLING: subscription, not API. Strip ANTHROPIC_API_KEY before spawn so the
-  // interactive session uses OAuth (`claude /login`) instead of API-key billing.
-  // Mirrors the protection in cmdPrompt() — same hazard, same fix.
-  const launchEnv = { ...process.env };
-  delete launchEnv.ANTHROPIC_API_KEY;
-  launchEnv.CLAUDE_CODE_WORKFLOWS = "1";
+  const launchEnv = claudeLaunchEnv(settings.subscriptionOnly);
+  slotIntent(launchEnv);
+  dropSlotHome(launchEnv);
   pinConfigRoot(launchEnv);
+  becomeClaude(args, launchEnv);
+  // Still here: this runtime could not replace the process, so Claude runs as a child.
   const proc = spawn(args, {
     stdio: ["inherit", "inherit", "inherit"],
     env: launchEnv,
   });
 
-  // Wait for Claude to exit
-  await proc.exited;
+  // Wait for Claude to exit, and exit with its status, as the replaced launcher does.
+  process.exit(await proc.exited);
 }
 
-async function cmdUpdate() {
+/** `lifeos add --list`: one line per skill in the release, its one-line summary, and a mark on the placed ones. */
+export function skillListing(available: readonly string[], summaries: Readonly<Record<string, string | null>>, placed: readonly string[]): string {
+  if (!available.length) return "No skills in this release's payload.";
+  const here = new Set(placed);
+  const width = Math.max(...available.map((name) => name.length));
+  return [
+    "Skills in this release (✓ = placed). Add one with: lifeos add <Skill>",
+    ...available.map((name) => `${here.has(name) ? "✓" : " "} ${name.padEnd(width)}  ${summaries[name] ?? "(its SKILL.md has no description)"}`),
+    `Placed skills: ${placed.join(", ") || "none"}`,
+  ].join("\n");
+}
+
+function cmdUninstall(args: string[]) {
+  const configRoot = resolve(CLAUDE_DIR);
+  const tool = join(configRoot, "skills", "LifeOS", "Tools", "Uninstall.ts");
+  if (!existsSync(tool)) error(`LifeOS uninstall is unavailable (missing ${tool}).`);
+  const proc = spawnSync([process.execPath, "--no-env-file", tool, "--config-root", configRoot, ...args],
+    { stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+  process.exit(proc.exitCode ?? 1);
+}
+
+function cmdAdd(args: string[]) {
+  const selection = args[0];
+  if (args.length !== 1 || !selection ||
+      (selection.startsWith("-") && selection !== "--list" && selection !== "--all")) {
+    error("Usage: lifeos add <Skill>[,<Skill>...] | lifeos add --list | lifeos add --all");
+  }
+  const configRoot = resolve(CLAUDE_DIR);
+  const skillRoot = join(configRoot, "skills", "LifeOS");
+  const deploy = join(skillRoot, "Tools", "DeployCore.ts");
+  if (!existsSync(deploy)) error(`LifeOS skill placement is unavailable (missing ${deploy}).`);
+  const flags = selection === "--list" ? ["--list"] : ["--skills", selection === "--all" ? "all" : selection, "--apply"];
+  const proc = spawnSync([process.execPath, "--no-env-file", deploy, "--config-root", configRoot, "--skill-root", skillRoot, "--skills-only", ...flags],
+    { stdout: "pipe", stderr: "pipe" });
+  let report: { available?: string[]; summaries?: Record<string, string | null>; placed?: string[]; selected?: string[]; blockers?: string[]; failures?: string[] };
+  try {
+    report = JSON.parse(proc.stdout.toString());
+  } catch {
+    error(proc.stderr.toString().trim() || proc.stdout.toString().trim() || "LifeOS skill placement did not produce a report.");
+  }
+  if (proc.exitCode !== 0) {
+    error([...(report.blockers ?? []), ...(report.failures ?? [])].join("\n") || "LifeOS skill placement failed.");
+  }
+  if (selection === "--list") {
+    console.log(skillListing(report.available ?? [], report.summaries ?? {}, report.placed ?? []));
+  } else {
+    const placed = new Set(report.placed);
+    invariant(report.selected?.every((name) => placed.has(name)), "successful placement reports every selected skill as placed");
+    log(`Placed skills: ${(report.selected ?? []).join(", ")}`);
+  }
+}
+
+function cmdUpdateLifeos() {
+  const configRoot = resolve(CLAUDE_DIR);
+  const override = process.env.LIFEOS_SKILLS_DIR && resolve(expandPath(process.env.LIFEOS_SKILLS_DIR));
+  const skillsDir = override && dirname(override) === configRoot ? override : join(configRoot, "skills");
+  const skillRoot = join(skillsDir, "LifeOS");
+  const installer = join(skillRoot, "install", "install.sh");
+  // A source checkout says so in its own config ([launcher] update_with_git); the overlay would write over tracked files.
+  // An unreadable config cannot say whether this is a source checkout, so update refuses rather than guess.
+  const cfgPath = process.env.LIFEOS_CONFIG_PATH ?? join(getLifeosDir(), "USER", "CONFIG", "LIFEOS_CONFIG.toml");
+  if (existsSync(cfgPath)) {
+    try { Bun.TOML.parse(readFileSync(cfgPath, "utf8")); } catch (err) {
+      error(`Cannot read ${cfgPath} (${(err as Error).message.split("\n")[0]}). Fix it, then run lifeos update again.`);
+    }
+  }
+  if (launcherSettings().updateWithGit) error("This config root is a LifeOS source checkout ([launcher] update_with_git = true). Update it with git.");
+  if (!existsSync(installer)) error(`LifeOS update is not set up (missing ${installer}).`);
+  invariant(dirname(skillsDir) === configRoot, "The LifeOS bootstrap and overlay must target the same config root");
+
+  const before = statSync(skillRoot);
+  const options = {
+    stdin: "inherit", stdout: "inherit", stderr: "inherit",
+    env: { ...process.env, CLAUDE_CONFIG_DIR: configRoot, LIFEOS_SKILLS_DIR: skillsDir, LIFEOS_NO_LAUNCH: "1" },
+  } as const;
+  // The bootstrap recognizes the installed skill and asks for responsibility on its terminal.
+  const fetchRelease = spawnSync(["bash", installer], options);
+  if (fetchRelease.exitCode !== 0) process.exit(fetchRelease.exitCode ?? 1);
+
+  // A fetched release replaces the skill directory. The bootstrap can also exit
+  // successfully without replacing it, for example on a dry run.
+  const after = statSync(skillRoot);
+  if (after.ino === before.ino && after.dev === before.dev) return;
+
+  const overlay = spawnSync(["bun", "Tools/InstallAll.ts", "--yes", "--config-root", configRoot], { ...options, cwd: skillRoot });
+  if (overlay.exitCode !== 0) process.exit(overlay.exitCode ?? 1);
+  const doctor = spawnSync(["bun", join(configRoot, "LIFEOS", "TOOLS", "Doctor.ts")], { ...options, cwd: configRoot });
+  if (doctor.exitCode !== 0) process.exit(doctor.exitCode ?? 1);
+}
+
+async function cmdUpdateClaude() {
   log("Checking for updates...", "🔍");
 
   const current = getCurrentVersion();
@@ -648,7 +946,7 @@ async function cmdUpdate() {
 
   // Step 1: Update Bun
   log("Step 1/2: Updating Bun...", "📦");
-  const bunResult = spawnSync(["brew", "upgrade", "bun"]);
+  const bunResult = spawnSync(["bun", "upgrade"]);
   if (bunResult.exitCode !== 0) {
     log("Bun update skipped (may already be latest)", "⚠️");
   } else {
@@ -676,23 +974,24 @@ export function claudeInstallScript(): string {
 }
 
 async function cmdVersion() {
-  log("Checking versions...", "🔍");
+  const marker = join(getLifeosDir(), "VERSION");
+  const lifeosVersion = existsSync(marker) ? readFileSync(marker, "utf8").trim() : "";
+  log(`LifeOS: ${lifeosVersion || "version unavailable"}`);
 
   const current = getCurrentVersion();
-  const latest = await getLatestVersion();
-
   if (!current) {
-    error("Could not detect current version");
+    error("Claude Code version unavailable");
   }
 
-  console.log(`Current: v${current}`);
+  console.log(`Claude Code: v${current}`);
+  const latest = await getLatestVersion();
   if (latest) {
-    console.log(`Latest:  v${latest}`);
+    console.log(`Latest Claude Code: v${latest}`);
     const cmp = compareVersions(current, latest);
     if (cmp >= 0) {
       log("Up to date", "✅");
     } else {
-      log("Update available (run 'k update')", "⚠️");
+      log("Update available (run 'lifeos update claude')", "⚠️");
     }
   } else {
     log("Could not fetch latest version", "⚠️");
@@ -716,7 +1015,7 @@ function cmdProfiles() {
   }
 
   console.log();
-  log("Usage: k mcp set <profile>", "💡");
+  log("Usage: lifeos mcp set <profile>", "💡");
 }
 
 function cmdMcpList() {
@@ -735,37 +1034,38 @@ function cmdMcpList() {
   }
 
   console.log();
-  log("Profiles (use with 'k mcp set'):", "📁");
+  log("Profiles (use with 'lifeos mcp set'):", "📁");
   const profiles = getMcpProfiles();
   for (const profile of profiles) {
     const desc = PROFILE_DESCRIPTIONS[profile] || "";
     console.log(`  ${profile}${desc ? ` - ${desc}` : ""}`);
   }
 
-  console.log();
-  log("Examples:", "💡");
-  console.log("  k -m bd          # Bright Data only");
-  console.log("  k -m bd,ap       # Bright Data + Apify");
-  console.log("  k mcp set research  # Full research profile");
+  const examples = [
+    isMcpConfigured(MCP_SHORTCUTS.bd) && "  lifeos -m bd          # Bright Data only",
+    isMcpConfigured(MCP_SHORTCUTS.research) && "  lifeos mcp set research  # Full research profile",
+  ].filter(Boolean);
+  if (examples.length) console.log(`\n💡 Examples:\n${examples.join("\n")}`);
 }
 
-async function cmdPrompt(prompt: string) {
+async function cmdPrompt(prompt: string, local: boolean) {
   // One-shot prompt execution
   // NOTE: No --dangerously-skip-permissions - rely on settings.json permissions
-  // BILLING: subscription, not API. Removed --bare (forces ANTHROPIC_API_KEY),
-  // strip the key from inherited env.
+  // Keep --bare off so subscription-only launches can use OAuth.
   requireClaudeCli();
-  const args = ["claude", "-p", prompt];
+  const settings = launcherSettings();
+  // Headless runs never show the trust dialog, so repository settings are never loaded (ACH-0801).
+  const args = [claudeCommand(), "-p", "--setting-sources", "user", prompt];
 
   // Same constitutional layer as interactive launches — without this, one-shots
-  // ran bare Claude Code (CLAUDE.md only, no output format, no security protocol).
+  // ran bare Claude Code (no constitution, no output format, no security protocol).
   args.push(...systemPromptArgs());
 
-  process.chdir(CLAUDE_DIR);
+  if (settings.startInConfigRoot && !local) {
+    process.chdir(CLAUDE_DIR);
+  }
 
-  const env: Record<string, string> = { ...process.env } as Record<string, string>;
-  delete env.ANTHROPIC_API_KEY;
-  env.CLAUDE_CODE_WORKFLOWS = "1";
+  const env = claudeLaunchEnv(settings.subscriptionOnly);
   pinConfigRoot(env);
   const proc = spawn(args, {
     stdio: ["inherit", "inherit", "inherit"],
@@ -776,56 +1076,89 @@ async function cmdPrompt(prompt: string) {
   process.exit(exitCode);
 }
 
-function cmdHelp() {
-  console.log(`
-lifeos — LifeOS launcher CLI (v2.2.0)
+/** The installed LifeOS version, read from LIFEOS/VERSION, the same marker `lifeos version` shows. */
+export function lifeosVersion(lifeosDir: string = getLifeosDir()): string {
+  const marker = join(lifeosDir, "VERSION");
+  return existsSync(marker) ? readFileSync(marker, "utf8").trim() : "";
+}
+
+/**
+ * The help text, built from what this install holds: MCP lines appear only when MCPs/ holds a profile or an MCP,
+ * and the Bright Data, research and wallpaper lines only when each is set up.
+ */
+export function helpText(o: { version: string; mcp: boolean; brightData: boolean; research: boolean; wallpaper: boolean }): string {
+  const lines = (...parts: Array<string | false>) => parts.filter((part): part is string => part !== false).join("\n");
+  return `
+lifeos — LifeOS launcher (LifeOS ${o.version || "version unavailable"})
 
 USAGE:
-  lifeos                   Launch Claude (no MCPs, max performance)
-  lifeos -m <mcp>          Launch with specific MCP(s)
-  lifeos -m bd,ap          Launch with multiple MCPs
-  lifeos -r, --resume [id]  Resume a session (interactive picker, or a specific session ID)
-  lifeos -s, --system-prompt  System prompt file to append (default: LIFEOS_SYSTEM_PROMPT.md)
-  lifeos -l, --local       Stay in current directory (don't cd to ~/.claude)
-  lifeos -- <flags...>     Forward everything after -- straight to \`claude\`
+${lines(
+  "  lifeos                   Launch Claude with LifeOS loaded",
+  o.mcp && "  lifeos -m <mcp>          Launch with specific MCP(s) (comma-separated)",
+  o.mcp && o.brightData && "  lifeos -m bd,dev         Launch with multiple MCPs",
+  "  lifeos -r, --resume [id]  Resume a session (interactive picker, or a specific session ID)",
+  "  lifeos -s, --system-prompt <file>  System prompt file to append (default: CONSTITUTION.md)",
+  "  lifeos -l, --local       Stay in the launch directory even if start_in_config_root is enabled",
+  "  lifeos --quiet           Launch without the spoken greeting",
+  "  lifeos --first-prompt-file <file>  Open the session with the text in <file> as the first prompt (the file is read once and deleted)",
+  "  lifeos -- <flags...>     Forward everything after -- straight to \`claude\`",
+)}
 
 COMMANDS:
-  lifeos update            Update Claude Code to latest version
-  lifeos version, -v       Show version information
-  lifeos profiles          List available MCP profiles
-  lifeos mcp list          List all available MCPs
-  lifeos mcp set <profile>  Set MCP profile permanently
-  lifeos prompt "<text>"   One-shot prompt execution
-  lifeos -w, --wallpaper   List/switch wallpapers (Kitty + macOS)
-  lifeos doctor [args]     Run the capability check (args forwarded to Doctor.ts)
-  lifeos help, -h          Show this help
-
+${lines(
+  "  lifeos update            Update LifeOS",
+  "  lifeos update claude     Update Claude Code and Bun",
+  "  lifeos add --list        List the skills in this release, one line each, with the placed ones marked",
+  "  lifeos add <Skill>[,<Skill>...] | --all   Add shipped skills, with the skills and commands they need",
+  "  lifeos version, -v       Show LifeOS and Claude Code versions",
+  o.mcp && "  lifeos profiles          List available MCP profiles",
+  o.mcp && "  lifeos mcp list          List all available MCPs",
+  o.mcp && "  lifeos mcp set <profile>  Set MCP profile permanently",
+  "  lifeos prompt \"<text>\", -p \"<text>\"   One-shot prompt execution",
+  o.wallpaper && "  lifeos -w, --wallpaper   List/switch wallpapers (Kitty + macOS)",
+  "  lifeos doctor [args]     Run the capability check (args forwarded to Doctor.ts)",
+  "  lifeos uninstall [--apply]  Preview removing LifeOS; --apply moves it to a trash folder (args forwarded to Uninstall.ts)",
+  "  lifeos help, -h          Show this help",
+)}
+${o.mcp ? `
 MCP SHORTCUTS:
-  bd, brightdata           Bright Data scraping
-  ap, apify                Apify automation
-  dev                      Development tools
-  sec, security            Security tools
-  research                 Research tools (BD + Apify)
-  full                     All MCPs
-  min, minimal             Essential MCPs only
-  none                     No MCPs
-
+${lines(
+  o.brightData && "  bd, brightdata           Bright Data scraping",
+  "  dev                      Development tools",
+  "  sec, security            Security tools",
+  o.research && "  research                 Research tools (Bright Data)",
+  "  full                     All MCPs",
+  "  min, minimal             Essential MCPs only",
+  "  none                     No MCPs",
+)}
+` : ""}
 EXAMPLES:
-  lifeos                   Start with current profile
-  lifeos -m bd             Start with Bright Data
-  lifeos -m bd,ap          Start with multiple MCPs
-  lifeos -r                Resume a session (picker), or 'lifeos -r <id>' for a specific one
-  lifeos mcp set research  Switch to research profile
-  lifeos update            Update Claude Code
-  lifeos prompt "What time is it?"  One-shot prompt
-  lifeos -w                List available wallpapers
-  lifeos -w circuit-board  Switch wallpaper (Kitty + macOS)
-  lifeos -r -- --fork-session  Resume, forwarding --fork-session to claude
+${lines(
+  "  lifeos                   Start LifeOS",
+  o.mcp && o.brightData && "  lifeos -m bd             Start with Bright Data",
+  "  lifeos -r                Resume a session (picker), or 'lifeos -r <id>' for a specific one",
+  o.mcp && o.research && "  lifeos mcp set research  Switch to research profile",
+  "  lifeos add --list        See what else this release can add",
+  "  lifeos update            Update LifeOS",
+  "  lifeos prompt \"What time is it?\"  One-shot prompt",
+  o.wallpaper && "  lifeos -w                List available wallpapers",
+  "  lifeos -r -- --fork-session  Resume, forwarding --fork-session to claude",
+)}
 
 NOTE:
   Flags this CLI doesn't know are ignored, not rejected. To hand a native
   Claude Code flag to the underlying \`claude\` process, put it after \`--\`.
-`);
+`;
+}
+
+function cmdHelp() {
+  console.log(helpText({
+    version: lifeosVersion(),
+    mcp: getMcpProfiles().length + getIndividualMcps().length > 0,
+    brightData: isMcpConfigured(MCP_SHORTCUTS.bd),
+    research: isMcpConfigured(MCP_SHORTCUTS.research),
+    wallpaper: isWallpaperConfigured(),
+  }));
 }
 
 // ============================================================================
@@ -841,7 +1174,7 @@ async function main() {
     return;
   }
 
-  // `k` is aliased to `bun <this file>`, and bun CONSUMES a `--` that sits
+  // The launcher runs through `bun <this file>`, and bun CONSUMES a `--` that sits
   // immediately after the script path — verified: `-- --fork-session` arrives as
   // ["--fork-session"], while `-r -- --fork-session` keeps its separator. Only
   // that first one is eaten. So a leading dash-flag we don't model is the tail of
@@ -850,7 +1183,7 @@ async function main() {
   // (public issue #1690, @catchingknives).
   const KNOWN_FLAGS = new Set([
     "-m", "--mcp", "-r", "--resume", "-s", "--system-prompt", "-l", "--local",
-    "-v", "--version", "-h", "--help", "-p", "-w", "--wallpaper", "--",
+    "-v", "--version", "-h", "--help", "-p", "-w", "--wallpaper", "--", "--quiet", "--first-prompt-file",
   ]);
   if (args[0].startsWith("-") && !KNOWN_FLAGS.has(args[0])) {
     await cmdLaunch({ passthrough: args });
@@ -869,7 +1202,11 @@ async function main() {
   let promptText: string | undefined;
   let wallpaperArgs: string[] = [];
   let doctorArgs: string[] = [];
+  let addArgs: string[] = [];
+  let uninstallArgs: string[] = [];
   let passthrough: string[] = [];
+  let quiet = false;
+  let firstPromptFile: string | undefined;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -889,8 +1226,8 @@ async function main() {
       case "-r":
       case "--resume":
         resume = true;
-        // Optional session ID: `k -r <session-id>` resumes that session
-        // directly; bare `k -r` opens the interactive picker.
+        // Optional session ID: `lifeos -r <session-id>` resumes that session
+        // directly; bare `lifeos -r` opens the interactive picker.
         if (args[i + 1] && !args[i + 1].startsWith("-")) {
           resumeId = args[++i];
         }
@@ -902,6 +1239,12 @@ async function main() {
       case "-l":
       case "--local":
         local = true;
+        break;
+      case "--quiet":
+        quiet = true;
+        break;
+      case "--first-prompt-file":
+        firstPromptFile = args[++i];
         break;
       case "-v":
       case "--version":
@@ -915,6 +1258,7 @@ async function main() {
         break;
       case "update":
         command = "update";
+        subCommand = args[i + 1] === "claude" ? args[++i] : undefined;
         break;
       case "profiles":
         command = "profiles";
@@ -941,6 +1285,16 @@ async function main() {
         doctorArgs = args.slice(i + 1);
         i = args.length; // Exit loop
         break;
+      case "add":
+        command = "add";
+        addArgs = args.slice(i + 1);
+        i = args.length;
+        break;
+      case "uninstall":
+        command = "uninstall";
+        uninstallArgs = args.slice(i + 1);
+        i = args.length;
+        break;
       case "--":
         // Everything after a bare `--` is forwarded verbatim to `claude`.
         passthrough = args.slice(i + 1);
@@ -962,8 +1316,18 @@ async function main() {
     case "help":
       cmdHelp();
       break;
-    case "update":
-      await cmdUpdate();
+    case "update": {
+      const extra = process.argv.slice(process.argv.indexOf("update") + 1).filter((a) => a !== "claude");
+      if (extra.length) error(`lifeos update takes no options (got: ${extra.join(" ")}). Run 'lifeos update' or 'lifeos update claude'.`);
+      if (subCommand === "claude") await cmdUpdateClaude();
+      else cmdUpdateLifeos();
+    }
+      break;
+    case "add":
+      cmdAdd(addArgs);
+      break;
+    case "uninstall":
+      cmdUninstall(uninstallArgs);
       break;
     case "profiles":
       cmdProfiles();
@@ -974,14 +1338,14 @@ async function main() {
       } else if (subCommand === "set" && subArg) {
         setMcpProfile(subArg);
       } else {
-        error("Usage: k mcp list | k mcp set <profile>");
+        error("Usage: lifeos mcp list | lifeos mcp set <profile>");
       }
       break;
     case "prompt":
       if (!promptText) {
-        error("Usage: k prompt \"your prompt here\"");
+        error("Usage: lifeos prompt \"your prompt here\"");
       }
-      await cmdPrompt(promptText);
+      await cmdPrompt(promptText, local);
       break;
     case "wallpaper":
       cmdWallpaper(wallpaperArgs);
@@ -991,7 +1355,7 @@ async function main() {
       break;
     default:
       // Launch with options
-      await cmdLaunch({ mcp, resume, resumeId, local, systemPrompt, passthrough });
+      await cmdLaunch({ mcp, resume, resumeId, local, systemPrompt, passthrough, quiet, firstPromptFile });
   }
 }
 

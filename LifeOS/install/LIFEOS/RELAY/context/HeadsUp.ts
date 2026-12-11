@@ -10,7 +10,7 @@
  *          (the `checkOn` of every `followup-*` workflow that is due), and loose ends (F23, ISC-349..356: once per
  *          principal-local day after 09:00, LooseEnds.ts reads mail and calendar for a reply owed, an unsigned
  *          document, an unanswered invite or a meeting with no follow-up; each surfaced once). It also wakes for a held candidate whose
- *          wake time has come. When nothing fired it writes exactly one quiet STATVS event, calls no model, and
+ *          wake time has come. When nothing fired it writes exactly one quiet Replay event, calls no model, and
  *          prints {"wake": false}.
  *   judge  One model call through LIFEOS/TOOLS/Inference.ts on the Claude subscription (medium, Sonnet), with no
  *          tools at all, given the one-pager (USER/RELAY/context/onepager.md, when present), the gate output and
@@ -20,7 +20,7 @@
  *          (advisory while the caller is shadow). A candidate whose landing time is later, or that an earned
  *          judgment says no to, is held with its wake time ("not now"). Past the daily cap of three non-critical
  *          heads-ups, a non-critical candidate is held to the next day; a critical one still goes. Every
- *          candidate that goes is written with STATVS writeEvent() for Vigil to decide. This file never texts
+ *          candidate that goes is written with Replay writeEvent() for Vigil to decide. This file never texts
  *          or mails anyone and never imports the Relay bridge.
  *
  * Judgment caller: `textus-headsup` — Assay's judgment layer, LIFEOS/DOCUMENTATION/Assay/AssaySystem.md
@@ -39,7 +39,7 @@
  *   bun HeadsUp.ts tick  [--json]   gate, then judge when it woke
  *   bun HeadsUp.ts held             list held candidates (read-only)
  *
- * @version 1.1.0 (F23 loose ends: a fourth gate)
+ * @version 1.0.1.0 (F23 loose ends: a fourth gate)
  */
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -53,15 +53,16 @@ import { PRIVATE_SKILL_NAMES } from "../../TOOLS/CodeDataBoundary";
 import { getClaudeDir, lifeosPath } from "../../TOOLS/Paths";
 import { getDAName, getPrincipalName } from "../../../hooks/lib/identity";
 import { principalTimezone } from "../../TOOLS/lib/Timezone";
-import { writeEvent, type EventInput, type WriteEventResult } from "../../STATVS/lib/event";
-import { credentialRefusal } from "../../STATVS/lib/refuse";
+import { writeEvent, type EventInput, type WriteEventResult } from "../../REPLAY/lib/event";
+import { credentialRefusal } from "../../REPLAY/lib/refuse";
+import { splitByPlaceCached } from "../../LOCATION/Plans";
 import { KINDS as LOOSE_END_KINDS, scanLooseEnds, type LooseEndsConfig, type SourceState } from "./LooseEnds";
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 
 /** The Assay judgment-layer caller name (ISC-307). */
 export const CALLER = "textus-headsup";
-/** The STATVS event source every heads-up row carries; a heads-up text is an event from this source. */
+/** The Replay event source every heads-up row carries; a heads-up text is an event from this source. */
 export const HEADSUP_SOURCE = "textus-headsup";
 /** Non-critical heads-ups handed to Vigil per principal-local day (ISA fog default: three, no quiet window). */
 export const DAILY_CAP = 3;
@@ -336,7 +337,10 @@ export function calendarGate(d: Resolved, state: GateState): GateOutput {
   try { parsed = JSON.parse(r.stdout); } catch { parsed = null; }
   if (!r.ok || !parsed) return { name: "calendar", fired: false, lines: [], degraded: `calendar list unreadable: ${(r.stderr || "bad output").trim().slice(0, 160)}` };
   const lines: string[] = [];
-  for (const ev of parsed.items ?? []) {
+  // Only events where he is: a calendar entry in a place he is not at, or a "Cancelled:" one, is never a heads-up (ISC-478,
+  // Location ISA F11). Cache only, so the gate never waits on a geocoder; an unlooked-up place stays a plan.
+  const items = splitByPlaceCached((parsed.items ?? []) as any[], now, { tz: d.tz }).here as Array<Record<string, any>>;
+  for (const ev of items) {
     const start = ev?.start?.dateTime;
     if (typeof start !== "string" || Number.isNaN(Date.parse(start))) continue; // all-day events are not a signal
     const startMs = Date.parse(start);
@@ -464,7 +468,7 @@ export interface GateStepResult { wake: boolean; gates: GateOutput[]; due: numbe
 
 /**
  * The gate step: run every gate, save what fired for the judge step, and wake only when a gate fired or a held
- * candidate is due. A quiet tick writes exactly one STATVS event and calls no model (ISC-301).
+ * candidate is due. A quiet tick writes exactly one Replay event and calls no model (ISC-301).
  */
 export async function gateStep(deps: Deps = {}, opts: { peek?: boolean } = {}): Promise<GateStepResult> {
   const d = resolveDeps(deps);
@@ -531,14 +535,17 @@ export function buildUserPrompt(o: { now: Date; tz: string; onePager: string | n
   return parts.join("\n\n");
 }
 
-/** Pull the candidate list out of a model answer: {candidates: [...]} or a bare array. */
-export function candidatesFrom(parsed: unknown, output: string): unknown[] {
+/**
+ * Pull the candidate list out of a model answer: {candidates: [...]} or a bare array. An answer with neither (valid JSON
+ * without a candidates list, prose, nothing) is null, never an empty list: the caller treats it as a failed call.
+ */
+export function candidatesFrom(parsed: unknown, output: string): unknown[] | null {
   const pick = (v: unknown): unknown[] | null => Array.isArray(v) ? v : v && typeof v === "object" && Array.isArray((v as { candidates?: unknown }).candidates) ? (v as { candidates: unknown[] }).candidates : null;
   const direct = pick(parsed);
   if (direct) return direct;
   const m = output.match(/\{[\s\S]*\}|\[[\s\S]*\]/);
-  if (m) { try { return pick(JSON.parse(m[0])) ?? []; } catch { /* fall through */ } }
-  return [];
+  if (m) { try { return pick(JSON.parse(m[0])); } catch { /* fall through */ } }
+  return null;
 }
 
 export type Validation = { ok: true; candidate: Omit<Candidate, "id" | "createdAt" | "gates"> & { replaces?: string } } | { ok: false; missing: string[] };
@@ -620,9 +627,17 @@ export async function judgeStep(deps: Deps = {}): Promise<JudgeStepResult> {
     return out;
   }
 
+  const answered = candidatesFrom(r.parsed, r.output);
+  if (answered === null) {
+    out.ok = false;
+    out.error = "the heads-up model answered in the wrong shape (no candidates list)";
+    out.event_ids.push(runEvent(d, now, out, `The heads-up model call returned a wrong-shape answer, not a verdict; pending signals and held candidates are kept for the next tick.`, "medium"));
+    return out;
+  }
+
   const firedGates = gates.map((g) => g.name);
   const valid: Candidate[] = [];
-  for (const raw of candidatesFrom(r.parsed, r.output).slice(0, MAX_CANDIDATES * 2)) {
+  for (const raw of answered.slice(0, MAX_CANDIDATES * 2)) {
     const v = validateCandidate(raw);
     if (!v.ok) {
       out.dropped.push({ missing: v.missing });
@@ -683,7 +698,7 @@ export async function judgeStep(deps: Deps = {}): Promise<JudgeStepResult> {
   return out;
 }
 
-/** The STATVS event a candidate becomes: Vigil reads the title and the text, and decides whether {{PRINCIPAL_NAME}} gets it. */
+/** The Replay event a candidate becomes: Vigil reads the title and the text, and decides whether {{PRINCIPAL_NAME}} gets it. */
 export function candidateEvent(c: Candidate, now: Date): EventInput {
   return {
     source: HEADSUP_SOURCE, ts: now.toISOString(), kind: "life", severity: SEVERITY[c.urgency],
@@ -734,7 +749,7 @@ export function findHeadsUp(outboundText: string, opts: { now?: Date; days?: num
   return null;
 }
 
-/** True for a STATVS/Vigil event this module wrote for a candidate. */
+/** True for a REPLAY/Vigil event this module wrote for a candidate. */
 export const isHeadsUpEvent = (e: { source?: string; meta?: Record<string, unknown> }): boolean => e.source === HEADSUP_SOURCE && typeof e.meta?.headsup_id === "string";
 
 // ── CLI ───────────────────────────────────────────────────────────────────────

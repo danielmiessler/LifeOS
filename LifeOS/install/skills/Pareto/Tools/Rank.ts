@@ -10,7 +10,7 @@
  * Every item also carries an era (past | current) and a frontier_candidate flag.
  *
  * @author LifeOS System
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 
 import type { Collection, Item } from "./Collect.ts";

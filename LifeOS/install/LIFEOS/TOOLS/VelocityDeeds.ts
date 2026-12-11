@@ -6,15 +6,14 @@
  *   bun LIFEOS/TOOLS/VelocityDeeds.ts            # discover the repo set, run deeds on each, write deeds.json
  *   bun LIFEOS/TOOLS/VelocityDeeds.ts --print    # also print one line per repo
  *
- * Reads the `deeds` block of USER/CONFIG/velocity.json: { owner, since, exclude[], roots[], clone_dir, limit }.
+ * Reads the `deeds` block of USER/CONFIG/velocity.json: { owner, since, exclude[], allowPrivate[], roots[], clone_dir, limit }.
  * The repo set is the owner's GitHub repos pushed inside the window, minus forks and the exclusion list.
  * A repo with a local checkout under `roots` is read there after a fetch and fast-forward; a public repo
  * without one goes to deeds as github.com/<owner>/<repo>; a private repo without one is shallow-cloned into
  * `clone_dir`. Deeds caches every judged commit by sha, so an hourly run only pays for new commits.
  *
- * Privacy: the exclusion list is the only thing standing between a private tree and a model call, so a
- * config without it refuses to run. Nothing here names a repo, an owner or a path; all of it is USER config.
- * Ships publicly: no identity here.
+ * A private repository is eligible for model analysis only when its exact name is in USER config's `deeds.allowPrivate`.
+ * The exclusion list still takes precedence.
  */
 
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
@@ -37,6 +36,8 @@ export interface DeedsConfig {
   since: string;
   /** Regexes matched against the GitHub repo name. A match is never targeted, never sent to a model. */
   exclude: string[];
+  /** Exact repository names under `owner` approved for private analysis. */
+  allowPrivate?: string[];
   /** Where local checkouts live. Separate from the Commits view's roots on purpose. */
   roots: string[];
   /** Where private repos without a local checkout are shallow-cloned. */
@@ -85,8 +86,9 @@ export function hasDeedsConfig(path: string): boolean {
 export function loadDeedsConfig(path: string, ghBin: string): DeedsConfig {
   const doc = existsSync(path) ? JSON.parse(readFileSync(path, "utf-8")) : {};
   const d = (doc.deeds ?? {}) as Partial<DeedsConfig>;
-  // A missing exclusion list would send private trees to a model. Fail loud, never default to "none".
+  // Keep the configured exclusion policy for all repository types.
   invariant(Array.isArray(d.exclude) && d.exclude.length > 0, "velocity.json deeds.exclude must list the repos that never go to a model");
+  invariant(d.allowPrivate === undefined || (Array.isArray(d.allowPrivate) && d.allowPrivate.every((name) => typeof name === "string" && /^[\w.-]+$/.test(name))), "velocity.json deeds.allowPrivate must contain exact repository names");
   let owner = d.owner;
   if (!owner) {
     const r = Bun.spawnSync([ghBin, "api", "user", "--jq", ".login"], { timeout: 30_000 });
@@ -94,7 +96,7 @@ export function loadDeedsConfig(path: string, ghBin: string): DeedsConfig {
   }
   invariant(owner, "velocity.json deeds.owner is unset and gh could not name the signed-in user");
   return {
-    owner, since: d.since ?? "90d", exclude: d.exclude, roots: d.roots ?? doc.roots ?? ["~/Projects"],
+    owner, since: d.since ?? "90d", exclude: d.exclude, ...(d.allowPrivate ? { allowPrivate: d.allowPrivate } : {}), roots: d.roots ?? doc.roots ?? ["~/Projects"],
     clone_dir: d.clone_dir ?? "~/.cache/deeds/private", limit: d.limit ?? 300,
   };
 }
@@ -130,7 +132,9 @@ export function discoverTargets(cfg: DeedsConfig, ghBin: string, now: Date = new
   if (!Array.isArray(list) || list.length === 0) throw new TypedError("gh_failed", `gh repo list returned no repos for ${cfg.owner}`);
   const exclude = cfg.exclude.map((s) => new RegExp(s));
   const from = windowStart(cfg.since, now).getTime();
+  const privateRepos = new Set((cfg.allowPrivate ?? []).map((name) => name.toLowerCase()));
   return list
+    .filter((g) => g.isPrivate === false || (g.isPrivate === true && privateRepos.has(g.name.toLowerCase())))
     .filter((g) => !g.isFork && !g.isArchived && Date.parse(g.pushedAt) >= from && !exclude.some((re) => re.test(g.name)))
     .map((g) => ({ owner: cfg.owner, name: g.name, public: !g.isPrivate, defaultBranch: g.defaultBranchRef?.name ?? "main" }))
     .sort((a, b) => a.name.localeCompare(b.name));

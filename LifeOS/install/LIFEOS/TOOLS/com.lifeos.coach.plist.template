@@ -9,8 +9,7 @@
   the public LifeOS release.
 
   Behavior:
-    Runs the CoachLoop miner once daily at 06:30 PT (StartCalendarInterval) —
-    before the principal's day, after the overnight deriver.
+    Runs the CoachLoop miner daily at the local time set by InstallCoach.
     HEADLESS: LIFEOS_NOTIFICATION_CHANNEL=headless is set so the run is
     structurally silent; it makes zero VoiceServer calls and surfaces only via
     the Pulse /upgrades queue (Coach source filter) (CL-6). The standalone /coach
@@ -36,9 +35,9 @@
   <key>StartCalendarInterval</key>
   <dict>
     <key>Hour</key>
-    <integer>6</integer>
+    <integer>0</integer>
     <key>Minute</key>
-    <integer>30</integer>
+    <integer>0</integer>
   </dict>
 
   <key>ThrottleInterval</key>

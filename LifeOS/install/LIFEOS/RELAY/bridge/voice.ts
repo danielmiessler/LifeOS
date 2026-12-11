@@ -26,7 +26,7 @@ export function speakable(text: string): string {
   return out;
 }
 
-/** The voice note is a short spoken version of the text reply, never the whole reply read aloud (the principal, 2026-09-24). */
+/** The voice note is a short spoken version of the text reply, never the whole reply read aloud. */
 export const SPOKEN_MAX_CHARS = 240;
 export const SPOKEN_INSTRUCTION = `[This reply also goes out as a voice note. Write the text reply as usual, then add ONE final line starting with "SPOKEN:" holding a much shorter spoken version: one or two plain sentences, under ${SPOKEN_MAX_CHARS} characters, no emoji, no URLs, the answer first.]`;
 
@@ -65,11 +65,15 @@ const lifeosTool = (name: string): string => join(import.meta.dir, "../../TOOLS"
 
 /** The local Whisper turn for one clip: the text file it writes, read back. Injected in tests. */
 export type WhisperRun = (argv: string[], outFile: string) => Promise<string>;
-const runWhisper: WhisperRun = async (argv, outFile) => { await execFileP(argv[0], argv.slice(1), { timeout: 180_000 }); return readFileSync(outFile, "utf8"); };
+export const runWhisper: WhisperRun = async (argv, outFile) => {
+  const [binary, ...args] = argv;
+  if (!binary) throw new Error("missing mlx_whisper binary");
+  await execFileP(binary, args, { timeout: 180_000 });
+  return readFileSync(outFile, "utf8");
+};
 
 /**
- * Voice notes are transcribed on this Mac with mlx_whisper (large-v3-turbo, already cached), never a paid API
- * (2026-10-12). The audio never leaves the machine.
+ * Transcribe voice notes locally with mlx_whisper so the audio stays on the machine.
  */
 export async function transcribeAudio(path: string, deps: { run?: WhisperRun } = {}): Promise<string> {
   const { mkdtempSync } = await import("node:fs");
@@ -89,16 +93,13 @@ export async function transcribeAudio(path: string, deps: { run?: WhisperRun } =
   }
 }
 
-/** Voice notes speak in the DA's Fish voice (role "main"); the key is FISH_API_KEY. Fish is the only engine (Fish voice ISA phase 2). */
+/** Voice notes speak in the DA's ElevenLabs voice (role "main"); the key is ELEVENLABS_API_KEY. The clip is sent exactly as rendered: no mastering, gain or re-encode (ElevenLabs voice ISA ISC-15). */
 export async function synthesizeSpeech(text: string, deps: { fetch?: typeof fetch; key?: string } = {}): Promise<{ buffer: Buffer; mimeType: "audio/mpeg" }> {
-  const { fishSpeak } = await import(lifeosTool("FishTTS.ts"));
-  const key = deps.key ?? process.env.FISH_API_KEY ?? loadEnv().FISH_API_KEY;
-  if (!key) throw new Error("FISH_API_KEY missing");
-  // Fish applies the profile's pace natively (fish_speed), so there is no post-synthesis stretch. Drama 3 tags in the text pass through.
-  const raw: Uint8Array = await fishSpeak(speakable(text), { voice: "main", apiKey: key, fetch: deps.fetch, mp3Bitrate: 192 });
-  if (raw.length <= 1000) throw new Error("speech synthesis returned too little audio");
-  // Broadcast finish (steady loudness, presence), the same as the spoken closers; a failed master sends the raw clip.
-  const { masterVoice } = await import(lifeosTool("VoiceMaster.ts"));
-  const { audio } = await masterVoice(raw);
+  const { elevenSpeak } = await import(lifeosTool("ElevenTTS.ts"));
+  const key = deps.key ?? process.env.ELEVENLABS_API_KEY ?? loadEnv().ELEVENLABS_API_KEY;
+  if (!key) throw new Error("ELEVENLABS_API_KEY missing");
+  // v4 performs [square-bracket] audio tags in the text and ignores speed, so the clip is the model's own pace.
+  const audio: Uint8Array = await elevenSpeak(speakable(text), { voice: "main", apiKey: key, fetch: deps.fetch });
+  if (audio.length <= 1000) throw new Error("speech synthesis returned too little audio");
   return { buffer: Buffer.from(audio), mimeType: "audio/mpeg" };
 }

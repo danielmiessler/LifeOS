@@ -2,13 +2,13 @@
 
 **Contents:** What it does · Fill in · Accounts and secrets · Prove it works
 
-Status: `bun ~/.claude/LIFEOS/TOOLS/CfEnv.ts auth whoami` · optional
+Status: `bun ~/.claude/LIFEOS/TOOLS/Airlock.ts auth whoami` · optional
 
 ## What it does
 
-Cloudflare deploys and manages Workers, Pages, KV, R2, D1, DNS and Queues with Cloudflare's `cf` CLI, and builds MCP servers as Workers. Every call that touches your account goes through `LIFEOS/TOOLS/CfEnv.ts`, which reads your API token from `~/.claude/.env`, hands it to one `cf` process, and refuses any command outside a short allowlist. Before a real deploy CfEnv runs the LifeOS code review (§ Deploy review below) and checks that no live secret would be dropped. Afterwards it checks that each declared domain draws a link card on X and LinkedIn (a public fetch, no account needed; a broken card makes CfEnv exit non-zero even though the deploy is already live) and records the deploy.
+Cloudflare deploys and manages Workers, Pages, KV, R2, D1, DNS and Queues with Cloudflare's `cf` CLI, and builds MCP servers as Workers. Every call that touches your account goes through `LIFEOS/TOOLS/Airlock.ts`, which reads your API token from `~/.claude/.env`, hands it to one `cf` process, and refuses any command outside a short allowlist. Before a real deploy Airlock runs the LifeOS code review (§ Deploy review below) and checks that no live secret would be dropped. Afterwards it checks that each declared domain draws a link card on X and LinkedIn (a public fetch, no account needed; a broken card makes Airlock exit non-zero even though the deploy is already live) and records the deploy.
 
-It needs a Cloudflare account, the `cf` CLI (`bun add -g cf@latest`, used for discovery and local work; CfEnv runs its own pinned cf for every account call), a project you deploy from that is a git repository with at least one commit, and a reachable reviewer model for the deploy review.
+It needs a Cloudflare account, the `cf` CLI (`bun add -g cf@latest`, used for discovery and local work; Airlock runs its own pinned cf for every account call), a project you deploy from that is a git repository with at least one commit, and a reachable reviewer model for the deploy review.
 
 ## Fill in
 
@@ -50,7 +50,7 @@ scanner_registration: add the hostname to ~/tools/scan-targets.json, then run bu
 
 Each optional command is your own tool. A minimal worked example of each, on made-up paths:
 
-- **Zone baseline.** `~/tools/apply-zone-baseline.ts` lists your zones through `bun ~/.claude/LIFEOS/TOOLS/CfEnv.ts zones list`, and for each one missing the baseline sets Always Use HTTPS and HSTS through the zone settings API. It is safe to run twice.
+- **Zone baseline.** `~/tools/apply-zone-baseline.ts` lists your zones through `bun ~/.claude/LIFEOS/TOOLS/Airlock.ts zones list`, and for each one missing the baseline sets Always Use HTTPS and HSTS through the zone settings API. It is safe to run twice.
 - **Dev-URL check.** A scheduled workflow runs nightly, requests `https://<worker>.<subdomain>.workers.dev/` for each worker that has a custom domain, and writes one line per worker to `~/tools/check-dev-urls.log`; anything other than 404 or 410 is a finding.
 - **Scanner registration.** `~/tools/scan-targets.json` holds `[{"host": "app.example.com", "protectedPaths": ["/admin"]}]`; registering a new app appends one entry and reloads the scanner.
 
@@ -79,7 +79,7 @@ Open a Cloudflare account, then add two keys to `~/.claude/.env`:
 | `CLOUDFLARE_API_TOKEN` | Cloudflare dashboard → Manage Account → Account API Tokens → Create Token. Grant only the scopes your deploys use. A Workers site with a D1 database on its own domain needs Workers Scripts edit, Workers Routes edit, D1 edit and Zone DNS edit; add KV, R2, Pages or Queues only when you deploy them. |
 | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare dashboard → Workers & Pages → Account details, or any zone's Overview page. |
 
-If your install seals the env file (`~/.claude/.env.age` exists), re-seal it after editing: `bun ~/.claude/LIFEOS/TOOLS/Secrets.ts seal`. CfEnv stops with exit 2 when `CLOUDFLARE_API_TOKEN` is missing. Never source `.env` into your shell and never rely on `cf auth login`; the token in `.env` is the credential of record.
+If your install seals the env file (`~/.claude/.env.age` exists), re-seal it after editing: `bun ~/.claude/LIFEOS/TOOLS/Secrets.ts seal`. Airlock stops with exit 2 when `CLOUDFLARE_API_TOKEN` is missing. Never source `.env` into your shell and never rely on `cf auth login`; the token in `.env` is the credential of record.
 
 To prove the token's scope without trusting `/user/tokens/verify` (an Account API Token usually lacks the `User Details: Read` it needs, so it fails on a valid token), use the scope-matching probe in `Intents/Troubleshoot.md` § Auth errors during deploy.
 
@@ -100,16 +100,16 @@ The review fails closed. A missing or signed-out reviewer stops the deploy befor
 
 ```
 review: NOT RUN — reviewer unavailable (openai-codex: codex CLI not found). Deploy stopped: an unreviewed change does not ship by default.
-CfEnv: deploy stopped by the code review above.
+Airlock: deploy stopped by the code review above.
 ```
 
-Uncommitted files print `review: BLOCKED — N uncommitted path(s) …`, and a directory that is not a git repository prints `CfEnv: code review did not run (exit N); deploy stopped.` Two waivers exist, each taking a reason that the review records. The reason is the deployer's own words for this deploy, never a stock string:
+Uncommitted files print `review: BLOCKED — N uncommitted path(s) …`, and a directory that is not a git repository prints `Airlock: code review did not run (exit N); deploy stopped.` Waivers take effect only with the principal's grant: the stopped review prints `Waiver <sha8>`, and the principal's own "y" to that line mints a one-use, 15-minute grant for that exact state (`LIFEOS/TOOLS/lib/WaiverGrant.ts`). Each flag still takes a reason the review records:
 
-- `--allow-dirty "<reason>"` ships uncommitted files; the model review still runs.
-- `--waive-blockers "<reason>"` ships past model blockers, a reviewer outage or a missing repository, unreviewed. The next deploy reviews the waived span again.
+- `--allow-dirty "<reason>"` ships uncommitted files the deploy bundles; the model review still runs. Uncommitted files outside what the deploy ships never block it.
+- `--waive-blockers "<reason>"` rules on model blockers the principal judged wrong (recorded `ruled`, the base moves), or ships past a reviewer outage or an over-ceiling diff unreviewed (recorded `waived`; the next deploy reviews that span again).
 
 ```bash
-bun ~/.claude/LIFEOS/TOOLS/CfEnv.ts deploy --waive-blockers "<why this ships unreviewed>"
+bun ~/.claude/LIFEOS/TOOLS/Airlock.ts deploy --waive-blockers "<why this ships unreviewed>"
 ```
 
 ## Prove it works
@@ -117,16 +117,16 @@ bun ~/.claude/LIFEOS/TOOLS/CfEnv.ts deploy --waive-blockers "<why this ships unr
 Needs no Cloudflare account and writes nothing:
 
 ```bash
-bun ~/.claude/LIFEOS/TOOLS/CfEnv.ts tail
+bun ~/.claude/LIFEOS/TOOLS/Airlock.ts tail
 ```
 
-Success is exit 2 and the line `CfEnv: verb "tail" not in allowlist.` followed by the allowed verbs. That proves the allowlist guard is in place before any credential is read.
+Success is exit 2 and the line `Airlock: verb "tail" not in allowlist.` followed by the allowed verbs. That proves the allowlist guard is in place before any credential is read.
 
 With the token in place, these two read-only calls prove the credential path:
 
 ```bash
-bun ~/.claude/LIFEOS/TOOLS/CfEnv.ts auth whoami
-bun ~/.claude/LIFEOS/TOOLS/CfEnv.ts workers list
+bun ~/.claude/LIFEOS/TOOLS/Airlock.ts auth whoami
+bun ~/.claude/LIFEOS/TOOLS/Airlock.ts workers list
 ```
 
 `auth whoami` prints JSON with `"authenticated": true`, `"authSource": "CLOUDFLARE_API_TOKEN environment variable"` and `"tokenValid": true`, and `workers list` returns your account's Workers (an empty list on a new account).

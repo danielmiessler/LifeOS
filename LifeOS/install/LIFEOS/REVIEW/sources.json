@@ -12,6 +12,6 @@
     { "id": "deriver", "reader": "hypotheses", "prefix": "hypothesis", "path": "LIFEOS/MEMORY/WISDOM/FRAMES/_hypotheses/*.md", "what": "Pending LearningPatternSynthesis hypotheses (status hypothesis, not expired)" },
     { "id": "model-advisor", "reader": "modelAdvisor", "prefix": "model-advisor", "path": "~/.local/state/lifeos/vigil/outbox.jsonl", "what": "The week's model advisor recommendations (its medium Vigil events)" },
     { "id": "shadow-expiry", "reader": "shadowExpiry", "prefix": "shadow-expiry", "path": "~/.local/state/lifeos/vigil/outbox.jsonl", "what": "The week's ShadowExpiry recommendations (its Vigil events)" },
-    { "id": "vigil-advocate", "reader": "vigilAdvocate", "prefix": "vigil-advocate", "path": "LIFEOS/MEMORY/STATVS/", "what": "The continuous advocate's recommendations: changes its research, prepare and background runs proposed and did not make (STATVS stream vigil-log, kind recommendation)" }
+    { "id": "vigil-advocate", "reader": "vigilAdvocate", "prefix": "vigil-advocate", "path": "LIFEOS/MEMORY/STATVS/", "what": "The continuous advocate's recommendations: changes its research, prepare and background runs proposed and did not make (Replay stream vigil-log, kind recommendation)" }
   ]
 }

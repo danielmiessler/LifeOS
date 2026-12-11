@@ -5,7 +5,7 @@
 ## Ideal State
 
 - `Meaning/Visuals.json` existed before `Script.json` was written: `Meaning.ts` mapped `## The Argument`, directed every paragraph group with a written rationale, and its two-vendor review passed; a failed review was fixed in the essay or the plan before scripting.
-- Each directed insert appears, exactly as compiled, on the beat whose sentence carries its claim, and no beat straddles a directed insert's paragraph edge; the other beats in that span, beats under a `none` choice, and unrenderable concepts are the script's call, held to the rules under Output format, and `ScriptLint.ts` checks this whenever `Meaning/Visuals.json` exists.
+- Each directed insert appears, exactly as compiled (a `concept` insert may instead be carried by an animated scene that acts it out), on the beat whose sentence carries its claim, and no beat straddles a directed insert's paragraph edge; the other beats in that span, beats under a `none` choice, and unrenderable concepts are the script's call, held to the rules under Output format, and `ScriptLint.ts` checks this whenever `Meaning/Visuals.json` exists.
 - `Script.json` follows `References/ScriptSchema.md` and the rules under Output format, and `bun Tools/ScriptLint.ts --run <slug> --require-classes motion,screenshot,scroll,zoom,code` exits 0; a class is dropped from the requirement only when the content genuinely has nothing for it, and that is said.
 - The script has 15–35 beats, each with narration and a typed visual; all five classes are present when the content supports them; it has chapters; its runtime is within 25% of target.
 - Read once as a viewer, every beat changes the picture when the idea changes, and nothing moves while the viewer is meant to be reading.

@@ -10,11 +10,13 @@
  * Exit codes: 0 success · 1 user error · 2 API/system error.
  */
 
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import { applyEnvUpdates } from "./EnvText.ts";
 import { getEnvPath } from "../../../LIFEOS/TOOLS/Paths.ts";
+import { atomicWrite } from "../../../LIFEOS/TOOLS/lib/Boundary.ts";
 
-const ENV_PATH = getEnvPath();
+const ENV_PATH = resolve(getEnvPath());
 const REDIRECT_URI = "http://127.0.0.1:8888/callback";
 const SCOPES = [
   "playlist-read-private",
@@ -46,9 +48,11 @@ function loadEnv(): Record<string, string> {
 }
 
 /** Append or replace KEY=value lines in ~/.claude/.env (never clobbers other lines). */
-function persistEnv(updates: Record<string, string>): void {
-  const text = applyEnvUpdates(existsSync(ENV_PATH) ? readFileSync(ENV_PATH, "utf8") : "", updates);
-  writeFileSync(ENV_PATH, text);
+export function persistEnv(file: string, updates: Record<string, string>): void {
+  const exists = existsSync(file);
+  const target = exists ? realpathSync(file) : file;
+  const text = applyEnvUpdates(exists ? readFileSync(target, "utf8") : "", updates);
+  atomicWrite(target, text);
 }
 
 // ---------- args ----------
@@ -96,7 +100,7 @@ async function getAccessToken(env: Record<string, string>, allowClientCreds = fa
       id, secret,
     );
     if (data.refresh_token && data.refresh_token !== env.SPOTIFY_REFRESH_TOKEN) {
-      persistEnv({ SPOTIFY_REFRESH_TOKEN: data.refresh_token });
+      persistEnv(ENV_PATH, { SPOTIFY_REFRESH_TOKEN: data.refresh_token });
     }
     return data.access_token;
   }
@@ -209,7 +213,7 @@ async function main() {
         new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: REDIRECT_URI }),
         id, secret,
       );
-      persistEnv({ SPOTIFY_CLIENT_ID: id, SPOTIFY_CLIENT_SECRET: secret, SPOTIFY_REFRESH_TOKEN: data.refresh_token });
+      persistEnv(ENV_PATH, { SPOTIFY_CLIENT_ID: id, SPOTIFY_CLIENT_SECRET: secret, SPOTIFY_REFRESH_TOKEN: data.refresh_token });
       const me = await api(data.access_token, "GET", "/me");
       console.log(`Authorized as ${me.display_name ?? me.id} (${me.product ?? "unknown tier"}). Refresh token saved to ${ENV_PATH}.`);
       return;
@@ -370,4 +374,4 @@ async function main() {
   }
 }
 
-main();
+if (import.meta.main) await main();

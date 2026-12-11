@@ -32,7 +32,8 @@ type Block =
   | { type: "cut"; stamp: string; quote: string; note: string }
   | { type: "table"; headers: string[]; rows: string[][] }
   | { type: "callout"; html: string }
-  | { type: "group"; label: string; detail?: string };
+  | { type: "group"; label: string; detail?: string }
+  | { type: "prompt"; id?: string; badge?: string; title: string; text: string; breaks?: string; great?: string; note?: string };
 
 interface Section { title: string; intro?: string; blocks: Block[] }
 interface Doc {
@@ -91,6 +92,28 @@ const FONT_DIRS = [join(homedir(), "Library/Fonts"), "/Library/Fonts", "/System/
 
 function esc(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/** The markup a content field may carry: formatting only. No attribute survives except an http(s), mailto or #anchor href. */
+const ALLOWED_TAGS = new Set("p br b strong i em u s code kbd mark small sub sup span ul ol li blockquote h3 h4 hr pre a".split(" "));
+
+/**
+ * A content field that carries markup (prose, callouts, notes, sources, cells, intros, summary, subtitle, footer), made
+ * safe to place in the page: allowed formatting tags are rebuilt bare, every other tag (script, img, iframe, style, an
+ * event handler on any tag) is shown as text, and text outside tags is escaped. Entities already in the text stay. Pure.
+ */
+function inline(s: string): string {
+  return String(s ?? "").split(/(<[^<>]*>)/g).map((part, i) => {
+    if (i % 2 === 0) return part.replace(/&(?!(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]*);)/gi, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const m = /^<(\/?)([a-z][a-z0-9]*)\b([^<>]*)>$/i.exec(part);
+    const tag = m?.[2]?.toLowerCase();
+    if (!m || !tag || !ALLOWED_TAGS.has(tag)) return esc(part);
+    if (m[1]) return `</${tag}>`;
+    if (tag !== "a") return `<${tag}>`;
+    const href = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(m[3] ?? "");
+    const url = (href?.[1] ?? href?.[2] ?? "").trim();
+    return /^(https?:|mailto:|#)/i.test(url) ? `<a href="${url.replace(/&(?!amp;)/g, "&amp;").replace(/"/g, "&quot;")}">` : "<a>";
+  }).join("");
 }
 
 function fontFace(reg: Register): string {
@@ -156,7 +179,18 @@ ul.lead b{color:var(--fg)}
 table{border-collapse:collapse;width:100%;font-size:14.5px}
 th{font-family:${reg.monoStack};font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--dim);text-align:left;padding:8px 14px 8px 0;border-bottom:1px solid var(--fg)}
 td{padding:9px 14px 9px 0;border-bottom:1px solid var(--line);vertical-align:top;font-variant-numeric:tabular-nums}
+a{color:var(--fg);text-decoration:underline;text-decoration-color:var(--accent);text-decoration-thickness:1px;text-underline-offset:3px}
+a:hover{color:var(--accent)}
 .prose{max-width:62ch}.prose p{margin:0 0 12px}
+.pr{border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:18px 20px 16px;margin:20px 0}
+.pr .hd{display:flex;gap:12px;align-items:baseline;flex-wrap:wrap}
+.pr .num{font-family:${reg.monoStack};color:var(--accent);font-size:13px;letter-spacing:.08em}
+.pr h3{margin:0;font-family:${reg.displayStack};font-size:22px;font-weight:600;flex:1 1 auto}
+.pr .who{font-family:${reg.monoStack};font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--accent2);border:1px solid var(--accent2);border-radius:999px;padding:2px 9px}
+.pr pre{white-space:pre-wrap;overflow-wrap:anywhere;font-family:${reg.monoStack};font-size:13.5px;line-height:1.6;color:var(--fg);background:var(--ink);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:12px 0 10px}
+.pr .meta p{margin:5px 0;font-size:14.5px;color:var(--dim)}
+.pr .meta b{color:var(--fg)}
+.pr button.copy{font-family:${reg.monoStack};font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--ink);background:var(--accent);border:0;border-radius:999px;padding:5px 14px;cursor:pointer}
 .foot{margin-top:52px;color:var(--dim);font-size:13px;border-top:1px solid var(--line);padding-top:16px}
 @media(max-width:560px){.ex{grid-template-columns:1fr;gap:6px}.cut{grid-template-columns:1fr}.cut .stamp{justify-self:start}}
 `.trim();
@@ -167,9 +201,9 @@ td{padding:9px 14px 9px 0;border-bottom:1px solid var(--line);vertical-align:top
 function renderBlock(b: Block, reg: Register): string {
   switch (b.type) {
     case "prose":
-      return `<div class="prose">${b.html}</div>`;
+      return `<div class="prose">${inline(b.html)}</div>`;
     case "callout":
-      return `<div class="callout">${b.html}</div>`;
+      return `<div class="callout">${inline(b.html)}</div>`;
     case "group":
       return `<p class="group"><b>${esc(b.label)}</b>${b.detail ? ` · ${esc(b.detail)}` : ""}</p>`;
     case "quote": {
@@ -180,22 +214,32 @@ function renderBlock(b: Block, reg: Register): string {
       const body = b.quote
         ? `<p class="q"><span class="om">“</span>${esc(b.quote)}<span class="om">”</span></p>`
         : "";
-      const text = b.text ? `<p>${b.text}</p>` : "";
-      const note = b.note ? `<p class="src">${b.note}</p>` : "";
-      const src = b.source ? `<p class="src">${b.source}</p>` : "";
+      const text = b.text ? `<p>${inline(b.text)}</p>` : "";
+      const note = b.note ? `<p class="src">${inline(b.note)}</p>` : "";
+      const src = b.source ? `<p class="src">${inline(b.source)}</p>` : "";
       return `<div class="ex"><div class="id">${id}${badge ? `<span class="badge-wrap"></span>${badge}` : ""}</div><div>${body}${text}${note}${src}</div></div>`;
+    }
+    case "prompt": {
+      const who = b.badge ? `<span class="who">${esc(b.badge)}</span>` : "";
+      const num = b.id ? `<span class="num">${esc(b.id)}</span>` : "";
+      const meta = [
+        b.breaks ? `<p><b>Breaks:</b> ${esc(b.breaks)}</p>` : "",
+        b.great ? `<p><b>A great answer has:</b> ${esc(b.great)}</p>` : "",
+        b.note ? `<p><b>Note:</b> ${esc(b.note)}</p>` : "",
+      ].join("");
+      return `<div class="pr"><div class="hd">${num}<h3>${esc(b.title)}</h3>${who}<button class="copy" type="button">Copy</button></div><pre>${esc(b.text)}</pre><div class="meta">${meta}</div></div>`;
     }
     case "list":
       return `<ul class="lead">${b.items
-        .map((i) => `<li><p><b>${esc(i.lead)}</b> ${i.text}</p></li>`)
+        .map((i) => `<li><p><b>${esc(i.lead)}</b> ${inline(i.text)}</p></li>`)
         .join("")}</ul>`;
     case "cut":
-      return `<div class="cut"><div class="stamp">${esc(b.stamp)}</div><div><span class="q">“${esc(b.quote)}”</span><p>${b.note}</p></div></div>`;
+      return `<div class="cut"><div class="stamp">${esc(b.stamp)}</div><div><span class="q">“${esc(b.quote)}”</span><p>${inline(b.note)}</p></div></div>`;
     case "table":
       return `<div class="tablewrap"><table><thead><tr>${b.headers
         .map((h) => `<th>${esc(h)}</th>`)
         .join("")}</tr></thead><tbody>${b.rows
-        .map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`)
+        .map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join("")}</tr>`)
         .join("")}</tbody></table></div>`;
   }
 }
@@ -211,7 +255,7 @@ function render(doc: Doc, reg: Register): string {
     .map((s, i) => {
       const n = numbered ? `<span class="n">${String(i + 1).padStart(2, "0")}</span>` : "";
       return `<section><h2>${n}${esc(s.title)}</h2><hr class="rule">${
-        s.intro ? `<p class="intro">${s.intro}</p>` : ""
+        s.intro ? `<p class="intro">${inline(s.intro)}</p>` : ""
       }${s.blocks.map((b) => renderBlock(b, reg)).join("\n")}</section>`;
     })
     .join("\n");
@@ -223,13 +267,17 @@ ${css(reg)}
 <div class="page">
 ${doc.eyebrow ? `<p class="eyebrow">${esc(doc.eyebrow)}</p>` : ""}
 <h1>${h1}</h1>
-${doc.subtitle ? `<p class="subtitle">${doc.subtitle}</p>` : ""}
-${doc.summary ? `<div class="slab">${doc.summary.label ? `<p class="eyebrow" style="margin-bottom:8px">${esc(doc.summary.label)}</p>` : ""}<p>${doc.summary.html}</p></div>` : ""}
+${doc.subtitle ? `<p class="subtitle">${inline(doc.subtitle)}</p>` : ""}
+${doc.summary ? `<div class="slab">${doc.summary.label ? `<p class="eyebrow" style="margin-bottom:8px">${esc(doc.summary.label)}</p>` : ""}<p>${inline(doc.summary.html)}</p></div>` : ""}
 ${sections}
-${doc.footer ? `<p class="foot">${doc.footer}</p>` : ""}
+${doc.footer ? `<p class="foot">${inline(doc.footer)}</p>` : ""}
 </div>
-`;
+${doc.sections.some((s) => s.blocks.some((b) => b.type === "prompt")) ? COPY_SCRIPT : ""}`;
 }
+
+// One listener for every prompt card's Copy button; emitted only when a page carries a prompt block.
+const COPY_SCRIPT = `<script>document.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest("button.copy");if(!b)return;var p=b.closest(".pr").querySelector("pre");navigator.clipboard.writeText(p.textContent).then(function(){b.textContent="Copied";setTimeout(function(){b.textContent="Copy"},1200)})})</script>
+`;
 
 // ---------- CLI ----------
 
@@ -285,5 +333,9 @@ if (!doc.title || !Array.isArray(doc.sections)) {
   process.exit(2);
 }
 const html = render(doc, reg);
-writeFileSync(out, html);
+// the page carries no charset (the artifact viewer supplies the document head), and a viewer that serves it bare
+// reads it as Latin-1, so every non-ASCII character is written as an escape: an entity in markup, a CSS escape in styles
+const ascii = html.split(/(<style[^>]*>[\s\S]*?<\/style>)/i).map((part, i) =>
+  i % 2 ? part.replace(/[^\x00-\x7F]/gu, (c) => "\\" + c.codePointAt(0)!.toString(16) + " ") : part.replace(/[^\x00-\x7F]/gu, (c) => "&#" + c.codePointAt(0) + ";")).join("");
+writeFileSync(out, ascii);
 console.log(`${out} (${Math.round(html.length / 1024)}KB, register=${reg.name}, fonts=${reg.embedFonts.map((f) => f.family).join("+") || "system"})`);

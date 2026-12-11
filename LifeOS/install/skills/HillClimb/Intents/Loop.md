@@ -28,7 +28,7 @@ Supervised iteration on one target: full Algorithm passes, each building on the 
 
 ## Safety gates
 
-- **Doctrine hold, held diff included (SKILL.md § Safety gates).** A change to the system prompt, the Algorithm, CLAUDE.md, the operational-rules file, the identity files, hooks or skills is shown to the principal as a diff and held for their yes before it is applied. A loop the principal asked for may edit its named `--target` directly, but not those files unless the target is one of them, and then only as a held diff.
+- **Doctrine hold, held diff included (SKILL.md § Safety gates).** A change to the Constitution (which holds the Algorithm), the Preferences, the identity files, hooks or skills is shown to the principal as a diff and held for their yes before it is applied. A loop the principal asked for may edit its named `--target` directly, but not those files unless the target is one of them, and then only as a held diff.
 
 ## Tool contract
 

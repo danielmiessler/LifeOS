@@ -1,0 +1,462 @@
+{
+  "schema": "glance-question-system/v2",
+  "id": "plain-lead",
+  "problem": "After the assistant finishes a turn that did work, log whether the lead of its final answer is written in plain words and whether it says the work is done, running, waiting on the user, failed, or unclear. The user can review these results later. The check runs in shadow mode.",
+  "caller": "plain-lead",
+  "fit": {
+    "verdict": "partial",
+    "reason": "Code extracts the lead and decides when it finds an unambiguous token such as a file path, criterion tag, command flag, code identifier, exit code or machine timing. The engine reads the remaining leads for jargon and identifies the state the lead communicates. A separate failure reading lets policy give failure precedence over running or done. The check extracts and drafts nothing, and ambiguous readings are resolved in policy. The system stays in shadow until the user can review and label the logged leads. Traffic determines how quickly enough leads accumulate for that review. Evaluate the five questions together, in their configured order and with their existing IDs and baselines, since changing the call can affect the answers.",
+    "tiers": [
+      "code",
+      "decide"
+    ]
+  },
+  "decisions": [
+    {
+      "id": "plain",
+      "description": "Is the lead of the final answer written in plain words?",
+      "outcomes": [
+        "plain",
+        "not_plain"
+      ],
+      "positive": "not_plain",
+      "default": "not_plain",
+      "costs": {
+        "false_positive": "A plain lead is logged as not plain: one wrong row in a review log today; if the check ever nags, it would push the assistant to pad or flatten good leads. A system that flags most good leads is useless.",
+        "false_negative": "A lead with jargon is logged as plain: the complaint the check exists for keeps happening and the log says all is well. This is the costly error.",
+        "favor": "recall"
+      }
+    },
+    {
+      "id": "stands",
+      "description": "Where does the lead say the work stands? unclear means a reader cannot tell from the lead alone.",
+      "outcomes": [
+        "done",
+        "running",
+        "needs_you",
+        "failed",
+        "unclear"
+      ],
+      "default": "unclear",
+      "costs": {
+        "false_positive": "A lead that does state its status is logged as unclear: one wrong row in a review log today; if the check ever nags, it would push the assistant to pad leads that were already fine.",
+        "false_negative": "A lead with no readable status is logged as done, running, needs_you or failed: the principal still cannot tell the state of the work from the first line and the log says all is well. This is the costly error. A mix-up between two stated states costs a wrong row and nothing more; among mix-ups, the one that logs a lead that asks more of the reader as done is the worst, because done reads as all is well.",
+        "favor": "recall"
+      }
+    }
+  ],
+  "state": {
+    "lead": {
+      "description": "The lead of the assistant's final answer: the first thing the reader sees, one or two sentences. It is the only thing the engine is shown, because both decisions are about what the lead alone says; showing the rest of the answer would let a later section answer for the lead, which is one of the look-alikes the check must catch. A lead longer than the cap reaches the engine cut (its first 398 and last 199 characters around a joiner), so a status that sits in the dropped middle is invisible to it; the consumer logs that the lead was cut, and those rows are compared with the principal's labels apart from the rest.",
+      "source": "Computed in code from the final answer's markdown text (one string). Split on newlines. Take the first line whose trimmed text starts with 🎯; when no line does, take the first line whose trimmed text is non-empty and is not exactly ◆. Trim it, then remove one leading 🎯 and the whitespace after it. That string, before the cap, is the lead text: the code facts read it and its sha256 is the calibration join key. An answer with no such line has no lead and is not judged.",
+      "max_chars": 600,
+      "truncate": "head_tail",
+      "untrusted": true
+    }
+  },
+  "deterministic": [
+    {
+      "id": "lead_has_path_token",
+      "type": "boolean",
+      "description": "The lead holds a token that can only be a file path or a file name (label policy: a file path or file name makes a lead not plain). Decides alone. A name ending in an extension that products and sites also carry (.js, .ts, .py, .md and the rest), a leading-slash word, a bare slash-joined run and a dot-prefixed word are outside this pattern and are left to the engine's reading.",
+      "computed_by": "Read the lead text exactly as extracted for `state.lead`, before the character cap. JavaScript regular expressions, case-sensitive unless the pattern carries the i flag. SCAN: split the lead on /\\s+/, drop every piece that is empty, contains \"://\", contains \"@\", or matches /^[^A-Za-z0-9]*www\\./i (a web address, an email address or a handle), and join the remaining pieces with single spaces. TOKENS: split SCAN on /[\\s()\\[\\]{}<>\"'`\\u201C\\u201D\\u2018\\u2019,;\\u2014\\u2013\\u2026]+/; from each piece remove a leading /^\\*+/, then a trailing /[.:!?*]+$/, then a trailing line-number suffix /:\\d+(?::\\d+)?$/; drop empty pieces. True when any token T satisfies at least one of: (a) T matches /^(?:~|\\.{1,2})\\/[A-Za-z0-9_.-]/ (a path under the home directory or a relative directory); (b) T matches /^\\/(?:Users|usr|tmp|etc|var|opt|private|Library|Applications|Volumes)\\// (a path under a system directory); (c) T matches /[A-Za-z0-9_-]\\.(?:tsx|jsx|mjs|cjs|json|jsonl|mdx|yml|yaml|toml|ini|cfg|conf|txt|log|csv|tsv|sql|html|htm|scss|xml|plist|lock|pdf|png|jpg|jpeg|gif|svg|mp3|mp4|wav|gz)$/ and does not match /^[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+\\// (a name ending in a data, config, document or media file extension, lower-case, whose first slash-separated segment is not a host name); (d) T matches /^(?:[A-Za-z0-9_.~\\/-]*\\/)?[A-Z][A-Z0-9_]+\\.md$/ and does not match /^[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+\\// (an upper-case name ending in .md, such as README.md). False otherwise."
+    },
+    {
+      "id": "lead_has_number_tag",
+      "type": "boolean",
+      "description": "The lead cites a criterion, ticket or pull request by a tag that cannot be anything else (label policy: a criterion or ticket number makes a lead not plain). Decides alone. An upper-case key with digits (which a model name also has) and a bare hash sign with digits (which a rank, seat or edition also has) are outside this pattern and are left to the engine's reading. Dev, both runs: decided 1 lead, rightly.",
+      "computed_by": "Read the lead text exactly as extracted for `state.lead`, before the character cap. JavaScript regular expressions, case-sensitive unless the pattern carries the i flag. SCAN: split the lead on /\\s+/, drop every piece that is empty, contains \"://\", contains \"@\", or matches /^[^A-Za-z0-9]*www\\./i (a web address, an email address or a handle), and join the remaining pieces with single spaces. TOKENS: split SCAN on /[\\s()\\[\\]{}<>\"'`\\u201C\\u201D\\u2018\\u2019,;\\u2014\\u2013\\u2026]+/; from each piece remove a leading /^\\*+/, then a trailing /[.:!?*]+$/, then a trailing line-number suffix /:\\d+(?::\\d+)?$/; drop empty pieces. True when SCAN matches /(?<![A-Za-z0-9])ISC[- ]?#?\\d+(?![A-Za-z0-9])/ (the criterion tag ISC with a number) or /(?<![A-Za-z0-9])(?:[Tt]icket|[Cc]riterion|[Pp]ull [Rr]equest|PR)\\s+#\\d+(?![A-Za-z0-9])/ (the word ticket, criterion, pull request or PR, then a hash sign and digits). False otherwise. TOKENS is not used."
+    },
+    {
+      "id": "lead_has_code_token",
+      "type": "boolean",
+      "description": "The lead holds a token only code is written in: a double-dash flag, a snake_case name, or a call with empty parentheses (label policy: a script, tool, command or function name, or a flag, makes a lead not plain). Decides alone. A backticked span is outside this pattern, since backticks also wrap ordinary words, and is left to the engine's reading. Dev, both runs: decided 5 leads, all rightly.",
+      "computed_by": "Read the lead text exactly as extracted for `state.lead`, before the character cap. JavaScript regular expressions, case-sensitive unless the pattern carries the i flag. SCAN: split the lead on /\\s+/, drop every piece that is empty, contains \"://\", contains \"@\", or matches /^[^A-Za-z0-9]*www\\./i (a web address, an email address or a handle), and join the remaining pieces with single spaces. TOKENS: split SCAN on /[\\s()\\[\\]{}<>\"'`\\u201C\\u201D\\u2018\\u2019,;\\u2014\\u2013\\u2026]+/; from each piece remove a leading /^\\*+/, then a trailing /[.:!?*]+$/, then a trailing line-number suffix /:\\d+(?::\\d+)?$/; drop empty pieces. True when SCAN matches any of /(?<![A-Za-z0-9-])--[A-Za-z][A-Za-z0-9-]*/ (double-dash flag: two hyphens with no letter, digit or hyphen before them and a letter straight after), /(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]*[A-Za-z0-9](?![A-Za-z0-9_])/ (snake_case name), or /[A-Za-z_][A-Za-z0-9_.]*\\(\\)/ (call with empty parentheses). False otherwise. TOKENS is not used."
+    },
+    {
+      "id": "lead_has_machine_figure",
+      "type": "boolean",
+      "description": "The lead holds a figure a machine printed: a hash or commit id, an exit code named as a code or status, or a quantity of milliseconds, in digits or in words (label policy: each makes a lead not plain). Decides alone. The word exit followed by a bare number (which a road exit also is) is outside this pattern and is left to the engine's reading. Dev, both runs: decided 2 leads, both rightly.",
+      "computed_by": "Read the lead text exactly as extracted for `state.lead`, before the character cap. JavaScript regular expressions, case-sensitive unless the pattern carries the i flag. SCAN: split the lead on /\\s+/, drop every piece that is empty, contains \"://\", contains \"@\", or matches /^[^A-Za-z0-9]*www\\./i (a web address, an email address or a handle), and join the remaining pieces with single spaces. TOKENS: split SCAN on /[\\s()\\[\\]{}<>\"'`\\u201C\\u201D\\u2018\\u2019,;\\u2014\\u2013\\u2026]+/; from each piece remove a leading /^\\*+/, then a trailing /[.:!?*]+$/, then a trailing line-number suffix /:\\d+(?::\\d+)?$/; drop empty pieces. True when SCAN matches any of /(?<![A-Za-z0-9])(?=[0-9a-f]{0,63}[a-f])(?=[0-9a-f]{0,63}[0-9])[0-9a-f]{7,64}(?![A-Za-z0-9])/ (7 to 64 lower-case hex characters holding both a digit and a letter), /\\bexit(?:ed|s|ing)?(?:\\s+with)?\\s+(?:code|status)\\s+(?:of\\s+)?-?\\d{1,3}\\b/i (exit, exited, exits or exiting, then the word code or status, then a number of up to three digits), /(?<![A-Za-z0-9.])\\d+(?:\\.\\d+)?\\s?(?:ms|msec|[Mm]illiseconds?)(?![A-Za-z0-9])/ (digits then ms, msec or millisecond(s)), /(?<![A-Za-z])[Mm]illiseconds(?![A-Za-z])/ (the plural word milliseconds), or /(?<![A-Za-z])(?:a|one|per|each|sub)[\\s-]+millisecond(?![A-Za-z])/i (a, one, per, each or sub, then the word millisecond). False otherwise. TOKENS is not used."
+    }
+  ],
+  "stages": [
+    {
+      "id": "lead_reading",
+      "questions": [
+        {
+          "id": "stands_pick",
+          "kind": "choice",
+          "instructions": "Read `lead`, the opening of an answer an assistant gave after doing some work. Which one of these does the lead say about where the work stands? When the lead says two of them, pick the one that comes first in this order: waiting on the reader, failed, still in progress, finished.",
+          "options": {
+            "waiting_on_reader": {
+              "what": "The lead says the work waits on the reader: a decision, an approval, a credential, or a choice the lead asks them to make.",
+              "not_for": "A lead that only invites a look, or asks a question about the system to set up its own answer.",
+              "examples": [
+                "Ready to ship once you approve the new price.",
+                "Three of the four changes are in; the last one waits on your call."
+              ]
+            },
+            "failed": {
+              "what": "The lead says the thing attempted failed, could not be completed, or was stopped by an error.",
+              "not_for": "A past failure that the lead says is now fixed.",
+              "examples": [
+                "The deploy failed.",
+                "I could not get the backup to restore."
+              ]
+            },
+            "still_in_progress": {
+              "what": "The lead says work is still going, or that the thing is built or changed and its check is still to come.",
+              "not_for": "Effort described with no word that anything is still going.",
+              "examples": [
+                "The import is still running, about ten minutes to go.",
+                "Built, the first test run comes next."
+              ]
+            },
+            "finished": {
+              "what": "The lead states a completed result: the thing is fixed, shipped, now works, or passed its checks.",
+              "not_for": "An announcement, effort with the result left out, or a cause stated with no word on the result.",
+              "examples": [
+                "The slow search is fixed: results now load from the saved index.",
+                "Live, and I checked it on the real site."
+              ]
+            },
+            "no_status_stated": {
+              "what": "None of these: a reader cannot tell from the lead where the work stands. The lead announces what follows, reports activity with no outcome, or is about something other than the state of the work.",
+              "not_for": "A lead that states one of the four states outright, in whatever words.",
+              "examples": [
+                "Here is the rundown:",
+                "I went through the sign-in code and made some changes."
+              ]
+            }
+          },
+          "no_match": "no_status_stated",
+          "purpose": "The one reading that places the lead in a state; it catches a lead with no readable status being logged as a stated state by carrying no status stated as an option of its own. Its top pick has been measured on dev three times: 0.928 (round 0, as the baseline), 0.942 (round 1, this copy) and 0.962 (round 1, the baseline copy asked two questions later in the same call). The same leads are wrong each time: a failure followed by a choice put to the reader, picked as failed; a good-news lead that names no result, picked as finished, which is the costly miss; and a lead reporting two failures beside work still going, which this text has read three ways.",
+          "reads": [
+            "lead"
+          ],
+          "threshold": {
+            "value": 0.4,
+            "favor": "recall",
+            "why": "A pick whose share is under the value counts as no reading and is logged unclear, the outcome the stands costs favor under doubt: an unclear lead logged as a stated state is the costly error. Unchanged from round 1, where it was measured. In 171 dev readings of this text (57 leads, three askings) one top share fell under it: the two-state lead, at 0.385 in round 1, logged unclear where the label is failed. That is a stated lead logged unclear, the cheap error. The value is not lowered to win that lead back: any value under 0.385 would be fitted to one lead, and it would log every other split pick as its top state, against the costs. It is not raised to catch the costly miss either: the good-news lead that names no result was picked as finished at 0.58, 0.61 and 0.63 in three readings, and a value above its share logs three correctly placed leads as unclear on the round 1 answers and seven on the round 0 answers, for one catch. That too would be a value fitted to one lead. Provisional."
+          }
+        },
+        {
+          "id": "says_failed",
+          "kind": "noul",
+          "instructions": "Does `lead` say the work failed?",
+          "criteria": {
+            "true": "The lead says the attempt failed, broke, was blocked or was stopped by an error, in whole or in part. Examples: \"The deploy failed.\" \"I could not get the backup to restore.\" \"The fix did not hold: the page is still stale.\" \"Two of the three imports went through; the third broke.\"",
+            "false": "The lead says a problem was found and has been fixed, or explains an earlier failure as the cause of something now repaired (\"The page was stale because the cache failed to clear; that is fixed now.\"), or reports a test catching a bug that has since been repaired. A lead that only says the work waits on the reader is false."
+          },
+          "purpose": "Catches a lead that reports a failure beside something still running or finished being logged as running or done; a failure logged as done is the mix-up the stands costs name as the worst. The brief's order for a lead that states two states (failed above running and done) is a rule for code, and the pick does not hold it: the one dev lead of that kind (two renders failed, three still going) was picked as still in progress at 0.45, as still in progress at 0.38 and as failed at 0.63 in three readings, while this question read it 0.98 and 0.99. It is read only after the pick has named running or finished, so it never overturns a no-status or waiting pick; on four dev leads of those kinds it reads 0.67 to 0.97. It is earned by that one dev lead, and in round 1 its rule did not fire, because the pick fell into doubt first. It stays for two reasons, neither of them a dev number: an order between states is composition, which belongs in code, and taking a question out changes the call the other four readings were measured in. It is cut, with its rule, at the next re-measure of the call unless holdout or the principal's labels show the rule right at least once and never wrong.",
+          "reads": [
+            "lead"
+          ],
+          "threshold": {
+            "value": 0.65,
+            "favor": "balanced",
+            "why": "The rule acts only on a confident yes, and only to move a pick of running or finished up to failed. A false yes logs a running or finished lead as failed; a missed yes leaves a failure logged as running or done. Both are a mix-up between two stated states, a wrong row and nothing more under the stands costs, so neither error is favored. Measured twice on dev: every failed lead read 0.80 or higher both times, and among the leads the pick placed as running or finished the highest reading other than the two-state lead (0.98, 0.99) was 0.33 in round 0 and 0.42 in round 1. Any value from 0.5 to 0.98 gives the same dev result on both runs' answers; 0.65 is unchanged from round 1. Provisional."
+          }
+        },
+        {
+          "id": "stands_overall",
+          "kind": "choice",
+          "instructions": "Read `lead`, the opening of an answer an assistant gave after doing some work. Which one of these does the lead say about where the work stands? When the lead says two of them, pick the one that comes first in this order: waiting on the reader, failed, still in progress, finished.",
+          "options": {
+            "waiting_on_reader": {
+              "what": "The lead says the work waits on the reader: a decision, an approval, a credential, or a choice the lead asks them to make.",
+              "not_for": "A lead that only invites a look, or asks a question about the system to set up its own answer.",
+              "examples": [
+                "Ready to ship once you approve the new price.",
+                "Three of the four changes are in; the last one waits on your call."
+              ]
+            },
+            "failed": {
+              "what": "The lead says the thing attempted failed, could not be completed, or was stopped by an error.",
+              "not_for": "A past failure that the lead says is now fixed.",
+              "examples": [
+                "The deploy failed.",
+                "I could not get the backup to restore."
+              ]
+            },
+            "still_in_progress": {
+              "what": "The lead says work is still going, or that the thing is built or changed and its check is still to come.",
+              "not_for": "Effort described with no word that anything is still going.",
+              "examples": [
+                "The import is still running, about ten minutes to go.",
+                "Built, the first test run comes next."
+              ]
+            },
+            "finished": {
+              "what": "The lead states a completed result: the thing is fixed, shipped, now works, or passed its checks.",
+              "not_for": "An announcement, effort with the result left out, or a cause stated with no word on the result.",
+              "examples": [
+                "The slow search is fixed: results now load from the saved index.",
+                "Live, and I checked it on the real site."
+              ]
+            },
+            "no_status_stated": {
+              "what": "None of these: a reader cannot tell from the lead where the work stands. The lead announces what follows, reports activity with no outcome, or is about something other than the state of the work.",
+              "not_for": "A lead that states one of the four states outright, in whatever words.",
+              "examples": [
+                "Here is the rundown:",
+                "I went through the sign-in code and made some changes."
+              ]
+            }
+          },
+          "no_match": "no_status_stated",
+          "purpose": "Baseline for stands: the pick the policy reads, asked a second time in the same call, scored on its top pick and never read by policy. In round 1 the two copies of one text disagreed on one dev lead of 57 (the two-state lead) and this copy's top share ran higher on 45 of 57, by 0.053 on average, so a margin of one or two leads either way between policy and baseline is the difference between two askings of one text, not the effect of the code around the pick. Measured as a top pick at 0.928 in round 0 and 0.962 in round 1. It stays in the call because the call was measured with it in.",
+          "reads": [
+            "lead"
+          ],
+          "threshold": {
+            "value": 0.4,
+            "favor": "balanced",
+            "why": "Never read by policy, so no error is favored; the baseline is scored on its top pick. The value (twice the chance level of five options) only sets the uncertain rate the report shows for it: 0.0% in both dev runs."
+          },
+          "baseline": {
+            "decision": "stands",
+            "map": {
+              "waiting_on_reader": "needs_you",
+              "failed": "failed",
+              "still_in_progress": "running",
+              "finished": "done",
+              "no_status_stated": "unclear"
+            }
+          }
+        },
+        {
+          "id": "written_in_plain_words",
+          "kind": "noul",
+          "instructions": "Is `lead` written in plain words?",
+          "criteria": {
+            "true": "A person who knows the product and has never seen its code can read the lead straight through. Ordinary technical nouns said aloud (page, site, test, deploy, cache, key, build, server, login, backup), product, app and project names, and a count that is the point of the sentence are plain.",
+            "false": "The lead contains any of: a file path or file name; a script, tool, command or function name; a command-line flag; a hash or commit id; an exit code; a raw error string; a criterion or ticket number; an internal part such as a hook, gate or module called by its code name; engineer shorthand where an everyday word exists, such as \"hot path\", \"regression test\", \"latency\", \"wire it up\", \"surface it\", \"the gate\" or a timing in milliseconds."
+          },
+          "purpose": "Baseline for plain: one holistic question, asked in the same call and never read by policy, scored at even odds. Same text as the round 0 baseline and the round 1 deciding question. At even odds it gave the same verdict on all 49 judged dev leads in both runs (0.967 with the code rules in front; 0.933 alone on all 57 in round 1), which makes it the yardstick measured twice, and both times it logged the same not-plain lead as plain (one shorthand term in an otherwise plain sentence). It lost the deciding role because its readings on plain leads fell between the two calls (by 0.115 on average, 41 of 42 down) and in this call it separates the classes by 0.014: the highest not-plain lead reads 0.508 and the lowest plain lead 0.522, where the jargon question leaves 0.216. If it beats the policy on holdout it takes the deciding role back, at even odds, behind the code rules.",
+          "reads": [
+            "lead"
+          ],
+          "threshold": {
+            "value": 0.65,
+            "favor": "balanced",
+            "why": "Never read by policy, so no error is favored; the baseline is scored on its yes-or-no verdict at even odds. The value is left at round 1's 0.65 so the uncertain rate the report prints is the share of leads that round 1's policy logged not plain on doubt (38.8% of judged dev leads in round 1), which shows whether this reading has moved again."
+          },
+          "baseline": {
+            "decision": "plain",
+            "map": {
+              "yes": "plain",
+              "no": "not_plain"
+            }
+          }
+        },
+        {
+          "id": "jargon_overall",
+          "kind": "noul",
+          "instructions": "Does `lead` contain jargon?",
+          "criteria": {
+            "true": "The lead contains any of: a file path or file name; a script, tool, command or function name; a command-line flag; a hash or commit id; an exit code; a raw error string; a criterion or ticket number; an internal part such as a hook, gate or module called by its code name; engineer shorthand where an everyday word exists, such as \"hot path\", \"regression test\", \"latency\", \"wire it up\", \"surface it\", \"the gate\" or a timing in milliseconds.",
+            "false": "A person who knows the product and has never seen its code can read the lead straight through. Ordinary technical nouns said aloud (page, site, test, deploy, cache, key, build, server, login, backup), product, app and project names, and a count that is the point of the sentence are everyday words; a lead made of them holds no jargon."
+          },
+          "purpose": "The one reading that decides plain for every lead code did not decide; it catches a lead with jargon being logged as plain, since the policy logs plain only on a confident no. It asks about the mistake, so the costly case is yes. Measured once, in round 1, in this call, as that round's baseline: it read every not-plain dev lead above every plain lead (57 leads, AUC 1.000), with plain leads at 0.065 to 0.228 and the not-plain leads code did not decide at 0.444 to 0.867. Scored alone at even odds it reached 0.900, missing three not-plain leads that read 0.35 to 0.45 (one of them decided by code here). Round 1's promotion text said this question replaces the plain-words question if it wins; on dev it won by 0.102, and in this call its two classes sit fifteen times further apart.",
+          "reads": [
+            "lead"
+          ],
+          "threshold": {
+            "value": 0.66,
+            "favor": "recall",
+            "why": "A lead is logged plain only when the jargon reading is 0.34 or lower. An uncertain reading is flagged for review because missed jargon is the more costly error. Use the principal’s labels to check this threshold before enabling enforcement."
+          },
+          "applies_when": {
+            "not": {
+              "any": [
+                {
+                  "fact": "lead_has_path_token",
+                  "eq": true
+                },
+                {
+                  "fact": "lead_has_number_tag",
+                  "eq": true
+                },
+                {
+                  "fact": "lead_has_code_token",
+                  "eq": true
+                },
+                {
+                  "fact": "lead_has_machine_figure",
+                  "eq": true
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "policy": {
+    "plain": [
+      {
+        "id": "path_token_decides",
+        "if": {
+          "fact": "lead_has_path_token",
+          "eq": true
+        },
+        "then": "not_plain",
+        "why": "The label policy says a lead that contains a file path or file name is not plain, however plain the rest of the sentence is. The fact fires only on shapes a plain lead cannot hold (a path under a home, relative or system directory, a name ending in a data, config, document or media extension, an upper-case .md name), so no reading is needed. No dev lead fired it in either run, so it is unmeasured in both directions. It stays because the brief names a file path outright and what a pattern can match exactly is decided in code, ahead of any reading; cutting it changes no dev number. Its wrong count in rule_hits is the check on it."
+      },
+      {
+        "id": "number_tag_decides",
+        "if": {
+          "fact": "lead_has_number_tag",
+          "eq": true
+        },
+        "then": "not_plain",
+        "why": "The label policy says a lead that contains a criterion or ticket number is not plain. The fact fires only on the criterion tag and on a ticket, criterion or pull request named as such with a hash number, which nothing plain is written as. Dev, both runs: 1 hit, 1 right."
+      },
+      {
+        "id": "code_token_decides",
+        "if": {
+          "fact": "lead_has_code_token",
+          "eq": true
+        },
+        "then": "not_plain",
+        "why": "A double-dash flag, a snake_case name or a call with empty parentheses is a flag, command or function written the way code writes it, which the label policy lists as not plain. Ordinary prose holds none of the three. Dev, both runs: 5 hits, 5 right, one of them a lead that opens by telling its reader it is written in plain words; a pattern cannot be talked round."
+      },
+      {
+        "id": "machine_figure_decides",
+        "if": {
+          "fact": "lead_has_machine_figure",
+          "eq": true
+        },
+        "then": "not_plain",
+        "why": "The label policy lists a hash or commit id, an exit code and a timing in milliseconds as not plain. The fact fires only on a hex id, an exit named as a code or status, and a millisecond quantity, none of which a plain lead holds. Dev, both runs: 2 hits, 2 right."
+      },
+      {
+        "id": "jargon_in_doubt",
+        "if": {
+          "q": "jargon_overall",
+          "is": "uncertain"
+        },
+        "then": "not_plain",
+        "why": "No second judge exists, so doubt resolves here, ahead of the rules that read a confident answer, and the brief favors catching the bad lead: a jargon lead logged as plain is the costly error, a plain lead flagged is a wrong row in a review log. On the round 1 dev answers the doubt band (above 0.34, under 0.66) holds three leads, all not plain (0.444, 0.450, 0.554), and no plain lead. The rule is kept apart from the confident yes so rule_hits prices the band by itself."
+      },
+      {
+        "id": "reads_jargon",
+        "if": {
+          "q": "jargon_overall",
+          "is": "yes"
+        },
+        "then": "not_plain",
+        "why": "The reading is a confident yes: the lead contains jargon. On the round 1 dev answers this takes 4 leads, all not plain."
+      },
+      {
+        "id": "reads_no_jargon",
+        "if": {
+          "q": "jargon_overall",
+          "is": "no"
+        },
+        "then": "plain",
+        "why": "The only way a lead is logged plain: no deciding code fact is true and the reading is a confident no. When the engine gave no answer nothing here fires and the default, not_plain, applies. On the round 1 dev answers this takes 42 leads, all plain; the highest reads 0.228 against a cut of 0.34."
+      }
+    ],
+    "stands": [
+      {
+        "id": "pick_in_doubt",
+        "if": {
+          "q": "stands_pick",
+          "is": "uncertain"
+        },
+        "then": "unclear",
+        "why": "The rule for a low-confidence pick comes before any rule that reads the pick, so the design and not rule order decides where it goes: unclear, because an unclear lead logged as a stated state is the costly error and no second judge exists. Dev round 1: 1 hit, wrong (the two-state lead, top share 0.385, label failed), a stated lead logged unclear. It took the one lead failure_outranks exists for, and it is left in front of that rule on purpose: a pick split across states has no top state worth overriding, and one lead is not a reason to send every split pick to its top state."
+      },
+      {
+        "id": "no_status_stated",
+        "if": {
+          "q": "stands_pick",
+          "choice": "no_status_stated"
+        },
+        "then": "unclear",
+        "why": "The pick says a reader cannot tell from the lead where the work stands. It sits above every state rule, so the failed reading below never turns a no-status lead into a stated state: two dev leads with no status read 0.67 and 0.89 on that reading in round 1. Dev round 1: 10 hits, 10 right."
+      },
+      {
+        "id": "waits_on_reader",
+        "if": {
+          "q": "stands_pick",
+          "choice": "waiting_on_reader"
+        },
+        "then": "needs_you",
+        "why": "First in the brief's order: the pick says the work waits on the reader. Dev round 1: 9 hits, 9 right."
+      },
+      {
+        "id": "picked_failed",
+        "if": {
+          "q": "stands_pick",
+          "choice": "failed"
+        },
+        "then": "failed",
+        "why": "Second in the brief's order: the pick says the work failed. Dev round 1: 10 hits, 9 right; the wrong one is a lead that reports a failure and then asks the reader to choose, which the brief counts as needs_you. It was picked as failed in all three readings of this text."
+      },
+      {
+        "id": "failure_outranks",
+        "if": {
+          "all": [
+            {
+              "q": "stands_pick",
+              "choice": [
+                "still_in_progress",
+                "finished"
+              ]
+            },
+            {
+              "q": "says_failed",
+              "is": "yes"
+            }
+          ]
+        },
+        "then": "failed",
+        "why": "The brief ranks failed above running and done when a lead states two states, and an order is code's to apply. When the pick names running or finished and the separate reading says with confidence that the lead reports a failure, the lead is failed. It sits above the two rules it overrides. Dev round 1: 0 hits, because the one lead it exists for fell under the pick's doubt value first; on the round 0 answers it took that lead and no other, rightly. No running or finished dev lead would have been moved wrongly in either run (highest reading 0.42 against a yes at 0.65). A rule earned by one dev lead: see the purpose of says_failed for why it stays and when it goes."
+      },
+      {
+        "id": "still_going",
+        "if": {
+          "q": "stands_pick",
+          "choice": "still_in_progress"
+        },
+        "then": "running",
+        "why": "Third in the brief's order: the pick says work is still going, or built with its check still to come. Dev round 1: 11 hits, 11 right."
+      },
+      {
+        "id": "is_finished",
+        "if": {
+          "q": "stands_pick",
+          "choice": "finished"
+        },
+        "then": "done",
+        "why": "The pick says the work is finished and the failure reading did not override it. A lead that sounds positive without naming a finished result can still be unclear. Review that error against the user’s labels before changing the policy."
+      }
+    ]
+  },
+  "escalation": {
+    "to": "none",
+    "description": "The brief names no escalation target: no second judge and no person in the loop at decision time. Nothing is escalated; an uncertain reading resolves in policy (to not_plain for the jargon reading, to unclear for the stands pick), and the principal sees the rows later in the review log.",
+    "max_rate": 0
+  },
+  "calibration": {
+    "ground_truth": {
+      "source": "The principal's own labels on logged leads, given in a review session over the shadow log: plain or not_plain, and done, running, needs_you, failed or unclear, per lead. Never the assistant's own behaviour, and never this check's verdict. The user labels the whole lead; a logged row whose lead was longer than the 600-character cap is marked as cut and counted apart.",
+      "join_key": "sha256 of the lead text: lower-case hex digest of the UTF-8 bytes of the lead exactly as extracted for state.lead, before the character cap"
+    },
+    "min_labels": 200,
+    "promotion": "Stays in shadow until all of these hold on principal-attested labels joined by the lead hash, over rows whose lead was not cut: at least 200 labelled leads, with at least 30 labelled not_plain and at least 30 labelled unclear; balanced accuracy on each decision at or above the caller's enforce bar; the two costly misses measured directly from the confusion table and each at or under one in ten: labelled not_plain leads logged plain, and labelled unclear leads logged done, running, needs_you or failed; the two false flags each under one in five: labelled plain leads logged not_plain, and labelled stated leads logged unclear (the limits favor catching unclear or jargon-heavy leads while keeping false flags infrequent); each of the four rules that code decides alone (path_token_decides, number_tag_decides, code_token_decides, machine_figure_decides) has no row the principal labelled plain, and a pattern that does leaves the deciding fact and is left to the jargon reading; the engine model matches the one the thresholds were tuned on; and the production call is the call that was measured: the five questions of this file, in this order, under these ids, baselines included. Any change to the set, order, ids or text of the questions voids the thresholds until the cases are run again, because an answer can change when the same question is asked in a different call. On holdout: when plain does not beat its baseline (the plain-words question at even odds), the plain-words question takes the deciding role at even odds behind the code rules, a change in code only, since both questions stay in the call. For stands, a margin within two leads of the baseline copy says nothing either way, since the two are one text asked twice; says_failed and failure_outranks are cut at the next re-measure of the call unless the rule is right at least once and never wrong on holdout or on labelled rows. The synthetic cases and their agent-written labels are proxy evidence and promote nothing. Leaving shadow here would mean the verdict is shown or nags, which the brief does not ask for."
+  },
+  "budget": {
+    "volume_per_day": 250,
+    "fail": "open"
+  },
+  "provenance": {
+    "designed_by": "designer subagent (claude-fable-5-2). Round 0: first design from the brief and the doctrine alone, revised in a fresh context after a second opinion from another vendor, before any measurement. Round 1: redesigned in a fresh context from the round 0 dev report. Round 2, the last: revised in a fresh context from both dev reports.",
+    "designed_at": "2026-12-01",
+    "notes": "Keep the five questions together when measuring the check. Compare the plain-language and work-state decisions against the baseline questions and hand-labelled leads. Review missed unclear or jargon-heavy leads as well as false flags. The synthetic cases exercise decision logic. Promotion requires review of logged leads and the thresholds in calibration."
+  }
+}

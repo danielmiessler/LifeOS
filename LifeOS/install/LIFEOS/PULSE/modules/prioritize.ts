@@ -1,3 +1,4 @@
+import { callerRefusedResponse, moduleCallerRefusal } from "../lib/module-caller.ts";
 import { PRIVATE_SKILL_NAMES } from "../../TOOLS/CodeDataBoundary.ts";
 /**
  * Prioritize Pulse module — recommendations service for work prioritization.
@@ -100,6 +101,9 @@ interface PrioritizeResponse {
   latest: LatestJson | null;
   status: StatusJson | null;
   dismissed_count: number;
+  /** False, with a plain-words reason, until the first run has written anything. */
+  configured?: false;
+  reason?: string;
 }
 
 async function handleGet(): Promise<Response> {
@@ -110,11 +114,15 @@ async function handleGet(): Promise<Response> {
 
   const filtered = filterByDismissed(latest, dismissed);
 
-  return Response.json({
+  const body: PrioritizeResponse = {
     latest: filtered,
     status,
     dismissed_count: Object.keys(dismissed).length,
-  } as PrioritizeResponse);
+    ...(latest === null && status === null
+      ? { configured: false as const, reason: "No recommendations yet. They appear here after the first Prioritize run." }
+      : {}),
+  };
+  return Response.json(body);
 }
 
 async function handleDismiss(req: Request): Promise<Response> {
@@ -164,7 +172,8 @@ async function handleUndismiss(req: Request): Promise<Response> {
   }
 }
 
-async function handleRun(): Promise<Response> {
+/** Start one Prioritize run in the background. Without `force` the tool's fingerprint gate skips the model when nothing changed (Today ISC-660). */
+export function startRun(force: boolean): { ok: boolean; unavailable?: string } {
   const home = process.env.HOME || process.env.USERPROFILE || homedir();
   const toolPath = join(
     home,
@@ -177,19 +186,23 @@ async function handleRun(): Promise<Response> {
 
   // prioritize skill is a private skill; a public install has no file here. Say so instead of
   // reporting started:true for a child that dies on a missing path (7.52.0 in-family audit).
-  if (!existsSync(toolPath)) return Response.json({ ok: false, unavailable: "Prioritize skill not installed" }, { status: 503 });
+  if (!existsSync(toolPath)) return { ok: false, unavailable: "Prioritize skill not installed" };
 
   const env = { ...process.env, LIFEOS_NOTIFICATION_CHANNEL: "headless" };
 
   // Async spawn: the run takes ~20s and must never block the Pulse server. The tool's own lock
   // makes a second click while a run is in flight a no-op.
-  const proc = Bun.spawn(["bun", toolPath, "run", "--force"], {
+  const proc = Bun.spawn(["bun", toolPath, "run", ...(force ? ["--force"] : [])], {
     env,
     stdio: ["ignore", "ignore", "ignore"],
   });
   proc.unref();
+  return { ok: true };
+}
 
-  return Response.json({ ok: true, started: true });
+async function handleRun(): Promise<Response> {
+  const r = startRun(true);
+  return r.ok ? Response.json({ ok: true, started: true }) : Response.json(r, { status: 503 });
 }
 
 export async function start(): Promise<void> {
@@ -223,8 +236,12 @@ export function health(): { status: string; details?: Record<string, unknown> } 
 
 export async function handleRequest(
   req: Request,
-  pathname: string
+  pathname: string,
+  peerAddress?: string | null
 ): Promise<Response | null> {
+  if (!pathname.startsWith("/api/prioritize")) return null;
+  const refusal = moduleCallerRefusal(req, peerAddress);
+  if (refusal) return callerRefusedResponse(refusal);
   const sub = pathname.replace(/^\/api\/prioritize/, "") || "/";
 
   if (sub === "/" || sub === "") {

@@ -1,8 +1,8 @@
 /**
  * EnvKey.ts — legacy env-key resolution for DA-neutral key names.
  *
- * Shipped code names its env keys with neutral tokens (`DA_LINE_PASSPHRASE`,
- * `ANTHROPIC_API_KEY_OPTIN_DA_BILLING`, `ELEVENLABS_PRINCIPAL_VOICE_CLONE_ID`).
+ * Shipped code names its env keys with neutral tokens: a `DA` or `PRINCIPAL` segment stands
+ * for the DA's name or the principal's first name (for example `SERVICE_PRINCIPAL_TOKEN`).
  * An existing install may still carry the older per-name form, where the `DA`
  * segment was the DA's name and the `PRINCIPAL` segment was the principal's
  * first name. That legacy name is computed here at runtime from the configured
@@ -12,9 +12,9 @@
  * Usage at a call site keeps the canonical key visible as a literal (the env
  * template generator only sees `process.env.<KEY>` reads):
  *
- *   const v = process.env.DA_LINE_PASSPHRASE ?? readLegacyEnv("DA_LINE_PASSPHRASE")
+ *   const v = process.env.SERVICE_PRINCIPAL_TOKEN ?? readLegacyEnv("SERVICE_PRINCIPAL_TOKEN")
  *
- * File-based readers (DALine.ts reads `.env` text directly) use
+ * File-based readers that read `.env` text directly use
  * `resolveEnvKeyIn(key, text)` to pick whichever candidate the file holds.
  */
 

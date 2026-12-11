@@ -16,7 +16,7 @@
  *
  * Overrides (tests, other installs): IDEALSTATE_STATE_DIR, IDEALSTATE_USER_DIR.
  *
- * @version 1.1.0
+ * @version 1.0.1.0
  *
  * 1.1.0: withLocks, lockOrder, updateState and writeFileLocked; writeState holds
  * its file's lock (review round 3).

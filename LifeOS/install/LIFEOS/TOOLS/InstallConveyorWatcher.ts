@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.8
+ * @version 1.0.3.9
  * InstallConveyorWatcher.ts — Materialize com.lifeos.conveyor-watcher.plist.template and bootstrap it.
  *
  *   bun ~/.claude/LIFEOS/TOOLS/InstallConveyorWatcher.ts             # install
@@ -20,6 +20,7 @@ import * as systemd from "./lib/SystemdUser";
 import { homedir } from "node:os";
 import { getClaudeDir, lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { installVerb } from "./lib/InstallVerb";
+import { withRootEnv } from "./lib/PlistRootEnv";
 
 declare const Bun: { spawn: (cmd: string[], opts?: any) => any };
 
@@ -64,6 +65,7 @@ async function install(): Promise<void> {
   console.log(`[InstallConveyorWatcher] detected bun at ${bunPath}`);
   const template = readFileSync(TEMPLATE_PATH, "utf-8");
   const materialized = template
+    .replace(/\{\{HOME\}\}\/\.claude/g, getClaudeDir()) // the resolved install root before bare {{HOME}} (public issue #2812, @ronaldomt)
     .replace(/\{\{HOME\}\}/g, HOME)
     .replace(/\{\{BUN\}\}/g, bunPath)
     .replace(/\{\{BUN_DIR\}\}/g, bunDir);
@@ -75,7 +77,7 @@ async function install(): Promise<void> {
     await launchctl(["bootout", `gui/${u}`, TARGET_PLIST]);
   }
 
-  writeFileSync(TARGET_PLIST, materialized);
+  writeFileSync(TARGET_PLIST, withRootEnv(materialized)); // the install-root variables (public issue #2812, @ronaldomt)
   console.log(`[InstallConveyorWatcher] wrote ${TARGET_PLIST}`);
 
   const r = await launchctl(["bootstrap", `gui/${u}`, TARGET_PLIST]);

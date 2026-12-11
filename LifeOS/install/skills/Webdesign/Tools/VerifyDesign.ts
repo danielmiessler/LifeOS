@@ -11,7 +11,7 @@ the operator's own window).
 What it does NOT verify, and says so in its JSON under not_verified:
 - The viewport. --viewport is validated and echoed with applied: false; the page is
   captured at the test window's current size. For a real width check use
-  skills/Interceptor/Tools/VerifyViewport.ts.
+  skills/Interceptor/Tools/Viewport.ts.
 - Colour contrast. The a11y pass is tree heuristics (names, alt text, labels,
   heading order), not axe-core and not WCAG AA contrast.
 
@@ -45,9 +45,16 @@ type A11yResult = {
 };
 
 function resolveInterceptorBin(): string {
-  const found = Bun.spawnSync(["which", "interceptor"]);
-  const bin = found.stdout.toString().trim();
-  if (found.exitCode !== 0 || bin.length === 0) {
+  // win32 has no `which`; Bun.which reads PATH and PATHEXT. Other platforms keep the
+  // spawned lookup (public issue #2295, @Simonvm9114).
+  let bin: string;
+  if (process.platform === "win32") {
+    bin = Bun.which("interceptor") ?? "";
+  } else {
+    const found = Bun.spawnSync(["which", "interceptor"]);
+    bin = found.exitCode === 0 ? found.stdout.toString().trim() : "";
+  }
+  if (bin.length === 0) {
     console.error("interceptor CLI not found on PATH — install the Interceptor skill (see ~/.claude/skills/Interceptor/SKILL.md)");
     process.exit(127);
   }
@@ -65,7 +72,7 @@ const CAPTURE_SH = join(import.meta.dir, "..", "..", "Interceptor", "Tools", "Ca
 
 /** What this check never verifies; printed in every result so a pass is not read as more than it is. */
 export const NOT_VERIFIED = [
-  "viewport: --viewport is echoed, not applied; the capture is at the test window's current size (use Interceptor/Tools/VerifyViewport.ts for widths)",
+  "viewport: --viewport is echoed, not applied; the capture is at the test window's current size (use Interceptor/Tools/Viewport.ts for widths)",
   "contrast: colour contrast (WCAG AA) is not checked; the a11y pass covers names, alt text, labels and heading order only",
 ] as const;
 

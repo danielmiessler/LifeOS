@@ -1,9 +1,10 @@
 /**
- * Health — are the measuring instruments alive? Checked before any number is trusted, because a dead
- * job makes every downstream number wrong without anyone noticing (errata-triage, 2026-10-05..07).
+ * Health — are the measuring instruments alive? Checked before any number is trusted, because a stalled job can leave its downstream measurements stale.
  *
- * @version 1.1.0
+ * @version 1.2.0.0
  */
+import { readFileSync } from "node:fs";
+import { proofState, type ProofLog, type ProvableLike } from "./Proof";
 export type InstrumentState = "ok" | "failing" | "stale" | "never";
 export interface Instrument { id: string; kind: "agent-job" | "workflow" | "data" | "glance"; state: InstrumentState; last: string | null; detail: string }
 export interface Job { id: string; kind: "agent-job" | "workflow"; maxHours: number }
@@ -76,4 +77,60 @@ export function glanceHealth(statusText: string, now: Date, opts: { maxErrorPct?
 /** Instruments whose state differs from the last run's; only these reach Vigil. "never" is not news. */
 export function healthChanges(prev: Record<string, InstrumentState>, current: Instrument[]): Instrument[] {
   return current.filter((i) => i.state !== "never" && (prev[i.id] ?? "ok") !== i.state);
+}
+
+/**
+ * The fewest of the principal's complaints in the window that must carry any answer (a commit, an Upgrades record, a
+ * fix or a closing reason) before loop-flow reads ok (ISC-260). Half, because a complaint acted on in its own session
+ * gains a commit link the next day, so a working loop answers most complaints. A share below half means most complaints are unresolved.
+ */
+export const MIN_ANSWERED_SHARE = 0.5;
+
+/** The slice of Journey.journey() loop-flow reads: complaints in the window and the share with any answer. */
+export interface ComplaintFlow { total: number; answered_rate: number | null; window_days: number }
+
+/**
+ * Whether the improvement loop closes complaints (ISC-106, ISC-107, ISC-123, ISC-260). A change counts as
+ * closed only when proved on its miss (F18). The share is proved over
+ * provable: a change that cannot be replayed (owed) is counted apart, never in the denominator, and a provable
+ * backlog with nothing proved reads stale. The window is changes applied or proved in the last `verifiedDays`.
+ * Since F22 it also reads the principal's complaints (`complaints`, from Journey): under MIN_ANSWERED_SHARE of them
+ * answered reads stale, and with no complaint reading at all it reads stale too, so Upgrades counts alone never read ok.
+ */
+export function flowHealth(upgrades: Array<ProvableLike & { created: string; notes?: string[] }>, now: Date, opts: { verifiedDays?: number; filedDays?: number; minShare?: number; log?: ProofLog; complaints?: ComplaintFlow | null; minAnswered?: number } = {}): Instrument {
+  const verifiedDays = opts.verifiedDays ?? 28, filedDays = opts.filedDays ?? 7, minShare = opts.minShare ?? 0.1;
+  const since = (days: number) => now.getTime() - days * 86_400_000;
+  const movedAt = (u: { notes?: string[] }, to: string) => (u.notes ?? []).map((n) => new RegExp(`^(\\S+) — ${to}\\b`).exec(n)?.[1]).filter((t): t is string => !!t).map(Date.parse).filter((t) => !Number.isNaN(t));
+  const inWindow = upgrades.filter((u) => ["applied", "verified"].some((to) => movedAt(u, to).some((t) => t >= since(verifiedDays))));
+  const by = { proved: 0, provable: 0, owed: 0 };
+  for (const u of inWindow) {
+    const s = proofState(u, opts.log ?? {}).state;
+    if (s === "proved") by.proved++; else if (s === "provable") by.provable++; else if (s === "owed") by.owed++;
+  }
+  const provable = by.proved + by.provable;
+  const filed = upgrades.filter((u) => Date.parse(u.created) >= since(filedDays)).length;
+  const c = opts.complaints, minAnswered = opts.minAnswered ?? MIN_ANSWERED_SHARE;
+  const answeredPct = (r: number) => `${Math.round(r * 100)}%`;
+  const stalled = [
+    !c && "no complaint reading",
+    c && c.total > 0 && c.answered_rate !== null && c.answered_rate < minAnswered && `${answeredPct(c.answered_rate)} of ${c.total} complaints answered, under ${answeredPct(minAnswered)}`,
+    by.proved === 0 && (provable ? `nothing proved in ${verifiedDays} days with ${by.provable} provable` : `nothing proved in ${verifiedDays} days and nothing provable`),
+    by.proved > 0 && provable >= 10 && by.proved < provable * minShare && `under ${Math.round(minShare * 100)}% of provable changes proved`,
+    filed === 0 && `nothing filed in ${filedDays} days`,
+  ].filter(Boolean);
+  return {
+    id: "loop-flow", kind: "data", state: stalled.length ? "stale" : "ok", last: now.toISOString(),
+    detail: `${c ? (c.total && c.answered_rate !== null ? `${answeredPct(c.answered_rate)} of ${c.total} complaints answered in ${c.window_days}d, ` : `no complaints in ${c.window_days}d, `) : ""}${by.proved} of ${provable} provable changes proved in ${verifiedDays}d (${by.owed} owed, counted apart), ${filed} filed in ${filedDays}d${stalled.length ? `: ${stalled.join(", ")}` : ""}`,
+  };
+}
+
+/** The doctrine every session loads is real doctrine (ISC-108): the Algorithm's home (DoctrineCheck ALGORITHM_HOME,
+ *  the Constitution since 2026-11-06) exists and passes doctrineRefusal(). */
+export function doctrineHealth(doctrinePath: string, refusal: (content: string) => string | null): Instrument {
+  const base = { id: "doctrine", kind: "data" as const, last: null };
+  const name = doctrinePath.split("/").pop();
+  let content: string;
+  try { content = readFileSync(doctrinePath, "utf8"); } catch { return { ...base, state: "failing", detail: `${name}, the Algorithm's home, does not exist` }; }
+  const why = refusal(content);
+  return why ? { ...base, state: "failing", detail: `${name} is not doctrine: ${why}` } : { ...base, state: "ok", detail: `${name} is doctrine` };
 }

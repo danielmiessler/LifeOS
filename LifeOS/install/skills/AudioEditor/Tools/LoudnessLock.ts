@@ -9,9 +9,7 @@
  * plus a within-file spread report (worst sustained speech span vs integrated) —
  * a file can pass integrated while carrying a hot embedded clip next to quiet
  * speech, and the spread line is what makes that visible. Report-only by
- * design: measured 2026-08-28, no bucket-scale threshold separates that defect
- * (−6.0 LU worst span) from natural soft asides in a correctly leveled file
- * (−5.4 LU) — the structural control is --level being the pipeline default.
+ * design: bucket-level spread overlaps with natural asides, so use `--level` in the export pipeline.
  *   bun LoudnessLock.ts <media>                       # exit 0 = within tolerance
  *
  * Normalize mode: two-pass ffmpeg loudnorm (linear when possible), video stream
@@ -22,8 +20,7 @@
  * --level: adaptive speech leveling (dynaudnorm, ~7.5s gaussian window, gain-only,
  * +12dB cap, silence-thresholded) BEFORE the linear lock. Fixes within-file
  * imbalance — raw mic speech sitting LU below a mastered embedded clip — which
- * uniform program normalization preserves by design. The maintainer-side
- * talking-head video pipeline (not in the public release) passes this by default.
+ * uniform program normalization preserves by design.
  *
  * Exit codes: 0 = pass, 1 = fail/out-of-tolerance, 2 = error.
  */
@@ -43,11 +40,10 @@ const TP = parseFloat(opt("--tp", "-1"));
 const ABR = opt("--abr", "256k");
 const LEVEL = args.includes("--level");
 const TOL = 0.5;
-// Gain-only leveler: 500ms frames × 15-frame gaussian ≈ 7.5s window (levels
-// phrases and sections, not syllables — g=31 left phrase-scale dips audible,
-// measured 2026-08-28); m=4 caps boost at +12dB; t≈−34dBFS peak threshold
-// keeps pauses/noise floor unamplified; overlap smooths gain steps. No
-// compress factor: s>0 measurably WORSENED speech LRA on real footage.
+// The gain-only leveler uses a 15-frame Gaussian window at 500 ms per frame
+// to smooth syllable-level changes while still responding to phrase-level dips.
+// m=4 caps boost at +12 dB, and the peak threshold near −34 dBFS keeps pauses
+// and the noise floor from being amplified. Overlap smooths the gain steps.
 const LEVEL_AF = "dynaudnorm=f=500:g=15:p=0.95:m=4:t=0.02:o=0.3";
 if (!file) { console.error("usage: LoudnessLock.ts <media> [--out out.mp4] [--target -14] [--tp -1] [--abr 256k] [--level]"); process.exit(2); }
 
@@ -69,10 +65,9 @@ const verdict = (i: number, tp: number) => Math.abs(i - TARGET) <= TOL && tp <= 
 // Within-file spread: MOMENTARY (400ms) loudness sampled ~10Hz via ebur128,
 // speech-gated at integrated−15, bucketed to 10s; buckets with <40% gated
 // samples are skipped as silence/music-bed. Momentary, not short-term: 3s
-// windows smear pauses into speech and false-flag sparse-speech spans
-// (measured 2026-08-28 — an S-based gate flagged a span whose gated
-// integrated was fine). Returns the worst sustained speech bucket relative
-// to integrated — the number integrated hides.
+// windows can smear pauses into speech and flag a sparse span even when
+// its gated integrated loudness is fine. Returns the worst sustained speech
+// bucket relative to integrated loudness.
 function spreadReport(f: string, integrated: number) {
   const r = spawnSync("ffmpeg", ["-hide_banner", "-nostats", "-i", f, "-af", "ebur128", "-f", "null", "-"], { maxBuffer: 1 << 27 });
   const out = r.stderr?.toString() || "";
@@ -145,7 +140,7 @@ console.log(pass ? `LOCKED — output within ${TOL} LU of ${TARGET} LUFS, TP ≤
 // A locked video is a camera-footage export's final write (the video pipeline skill's ExportReliably), so it carries the
 // camera-footage render row the release gates read, unless its source was rendered by another pipeline (an essay or
 // film), whose derivative it is.
-// release-allow: private-skill-names (_VIDEO below is the camera-footage pipeline value in a STATVS render row, not a path; nothing is resolved from it)
+// release-allow: private-skill-names (_VIDEO below is the camera-footage pipeline value in a Replay render row, not a path; nothing is resolved from it)
 if (pass && hasVideo) {
   const inherited = videoInheritanceProblem([{ file, role: "primary" }]);
   const r = inherited ? { ok: false as const, why: inherited } : recordRenderOf(OUT, { pipeline: "_VIDEO" });

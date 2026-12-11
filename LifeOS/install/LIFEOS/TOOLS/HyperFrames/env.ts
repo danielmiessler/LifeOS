@@ -17,6 +17,7 @@ export const FIXED_ENV: Readonly<Record<string, string>> = {
   HYPERFRAMES_SKIP_SKILLS: "1", // no GitHub skills-registry check
   HYPERFRAMES_NO_UPDATE_CHECK: "1", // no npm version check, no self-update
   HYPERFRAMES_NO_AUTO_INSTALL: "1", // no background install of optional packages (@google/genai, onnxruntime)
+  HYPERFRAMES_CHROME_SANDBOX: "0", // 0.10 turns Chrome's own seatbelt sandbox on by default on macOS, and it cannot start inside the seam's sandbox-exec (SIGTRAP); the network sandbox is the seam's guard
   CI: "1", // no post-render feedback prompt
   NO_COLOR: "1", // plain logs
 };

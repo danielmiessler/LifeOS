@@ -157,17 +157,14 @@ Reach: GET /health → field "version" ; GET /api/lots → header "RateLimit-Rem
 ## Test Strategy
 
 <!-- ISAGate parses THIS table with LIFEOS/TOOLS/lib/IsaTestStrategy.ts, which ships with the runtime. The header row names the columns, in this canonical order:
-     isc | type | check | threshold | tool | anchors_to, then the optional
-     severity | tier | stage, each written as an empty cell when unused (ISC-39's
-     tier cell puts it on the `build` lane, run only by `bunker test --deep`).
+     isc | type | check | threshold | tool | anchors_to, then the optional severity | tier | stage, each written as an empty cell when unused.
      `type` MUST be one of the real PROBE_TYPES: bash | bun-test | bun-property |
-     curl | manual | screenshot | eval. An invented type or a non-table (YAML)
+     curl | manual | screenshot | model | eval. An invented type or a non-table (YAML)
      block parses to ZERO probes — the exact zero-probe-green defect this example
      used to teach. Every criterion needs ≥1 row of any type (v2.24.0 H8): runnable
-     types (bash/bun-test/bun-property/curl) execute, eval dispatches to
+     types (bash/bun-test/bun-property/curl/model) execute, eval dispatches to
      EvalRunner, and manual is the visible, ledgered exception that satisfies
      the gate — a criterion with zero rows is what H8 blocks. -->
-> The Bunker CLI is maintainer-private and not in the public release; run code rows with `bun test ./<path>` and suite rows with `bun skills/Assay/Tools/EvalRunner.ts`.
 
 | isc | type | check | threshold | tool | anchors_to | severity | tier |
 |-----|------|-------|-----------|------|------------|----------|------|
@@ -178,7 +175,7 @@ Reach: GET /health → field "version" ; GET /api/lots → header "RateLimit-Rem
 | ISC-26 | bun-test | auto-release fires on day 8 | transfer within 60s of cron | `bun test test/auto-release.test.ts -t "day-8"` | derived: escrow-timeout |  |  |
 | ISC-36 | curl | social-graph endpoints do not exist | 404 | `test "$(curl -s -o /dev/null -w '%{http_code}' -m 10 https://beanline.example.com/api/follow)" = "404"` | literal |  |  |
 | ISC-37 | bash | every image URL returns WebP | 100% image/webp | `bash scripts/image-format-audit.sh` | derived: image-policy |  |  |
-| ISC-38 | screenshot | zero third-party requests on browse page | 0 | Interceptor network panel at /browse | derived: privacy |  |  |
+| ISC-38 | screenshot | zero third-party requests on browse page | 0 | `bun ~/.claude/skills/Interceptor/Tools/Viewport.ts probe http://localhost:5173/browse --widths 1440 --expr 'performance.getEntriesByType("resource").filter((e) => /^https?:/.test(e.name) && new URL(e.name).host !== location.host).length' \| rg -q '"value": 0[,}]?$'` | derived: privacy |  |  |
 | ISC-7 | manual | quality-lead approval time per lot | p95 ≤ 600s | ops telemetry weekly aggregate (recognize-on-encounter) | derived: ops-sla |  |  |
 | ISC-1 | bash | live version meta matches HEAD | match | `curl -sf https://beanline.example.com \| grep -q "content=\"$(git rev-parse --short HEAD)\""` | literal |  |  |
 | ISC-2 | bash | strict TypeScript build has no errors | exit 0 | bun run build | literal |  |  |
@@ -284,7 +281,7 @@ teardown: bun scripts/stop-dev.ts
 
 ### 2026-01-08 10:00 · discuss — initial discovery
 Q: Who is the seller, precisely? → A: "Verified roasters first. Importers maybe later. Not farms — customs is a different product."
-Q: Auction or fixed price? → A: "Fixed. Auctions optimize for scarcity theater; this is a liquidity product." (Recommended: fixed — accepted)
+Q: Auction or fixed price? → A: "Fixed. Auctions optimize for scarcity theater; this is a liquidity product." (asked open; withheld pick: fixed — matched)
 Q: Who ships? → A: "Sellers. The moment we touch logistics we're a freight company."
 Open flag: dispute-resolution flow — needs the Stripe escrow docs read before it can sharpen.
 

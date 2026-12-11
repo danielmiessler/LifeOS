@@ -356,6 +356,35 @@ export function suppliedReviewProblem(review: Review, args: ReviewArgs, judges: 
   return null;
 }
 
+/**
+ * The review a plan gets when the lint alone has already failed it and a revision follows. A critical lint defect fails the
+ * verdict whatever the judges say, so the two max-tier judges are not asked: the revision fixes the lint defects first and
+ * the judges read the plan once it can pass. The review says so in its reasons and carries no judge verdicts.
+ */
+export function lintFailedReview(args: ReviewArgs, lint: Defect[], judges: readonly JudgeLane[] = JUDGE_LANES, bar = REVIEW_BAR): BoundReview {
+  const criticals = lint.filter(d => d.severity === "critical");
+  const defects = [...lint].sort((a, b) => SEV_RANK[a.severity] - SEV_RANK[b.severity]);
+  const reasons = [
+    `${criticals.length} critical defect(s): ${[...new Set(criticals.map(d => d.name))].join(", ")}`,
+    "the judges were not asked: the lint fails the plan whatever they would say, so the revision fixes these first",
+  ];
+  return { version: 1, bar, median: null, verdict: "fail", reasons, notes: [], judges: [], defects, binding: reviewBinding(args, judges, bar) };
+}
+
+/**
+ * One review inside the revise loop: lint first, and the judges only when the lint leaves the plan able to pass. A failed lint
+ * skips them only when a further revision follows (or the review is a polish, kept only on a pass), because the last round's
+ * review is what the user reads and keeps the judges' full report.
+ */
+async function reviewRound(args: ReviseArgs, direction: Direction, model: ModelCall, lintFailEndsRound: boolean): Promise<Review> {
+  const round: ReviewArgs = { ...args, direction };
+  if (lintFailEndsRound) {
+    const lint = lintDirection(direction, args.map, args.doc, args.faces, args.demos);
+    if (lint.some(d => d.severity === "critical")) return lintFailedReview(round, lint, args.judges, args.bar);
+  }
+  return reviewDirection(round, model, args.judges, args.bar);
+}
+
 export async function reviewDirection(args: ReviewArgs, model: ModelCall, judges: readonly JudgeLane[] = JUDGE_LANES, bar = REVIEW_BAR): Promise<Review> {
   const lint = lintDirection(args.direction, args.map, args.doc, args.faces, args.demos);
   const user = reviewUserPrompt(args.doc, args.map, args.direction, args.unitSpans, { faces: args.faces, demos: args.demos });
@@ -409,7 +438,7 @@ export async function reviseLoop(args: ReviseArgs, model: ModelCall): Promise<Re
     const problem = suppliedReviewProblem(supplied, { ...args, direction }, args.judges, args.bar);
     if (problem) { say(`supplied review not accepted (${problem}); running a fresh review`); supplied = undefined; }
   }
-  let review = supplied ?? await reviewDirection({ ...args, direction }, model, args.judges, args.bar);
+  let review = supplied ?? await reviewRound(args, direction, model, args.maxRounds >= 1);
   let shortfall: string | undefined;
 
   const record = (k: number, d: Direction, r: Review) => {
@@ -427,7 +456,7 @@ export async function reviseLoop(args: ReviseArgs, model: ModelCall): Promise<Re
     const next = await directMap({ ...args, previous: direction, defects: judged }, model, args.authorLane);
     if (!next.ok) { shortfall = `revision ${k} produced no valid Direction: ${next.errors.slice(0, 5).join("; ")}`; say(shortfall); break; }
     direction = next.value;
-    review = await reviewDirection({ ...args, direction }, model, args.judges, args.bar);
+    review = await reviewRound(args, direction, model, k < args.maxRounds);
     record(k, direction, review);
   }
 
@@ -464,7 +493,7 @@ async function polishRound(
     say(note);
     return { record: { against: against.length, kept: false, note } };
   }
-  const review = await reviewDirection({ ...args, direction: next.value }, model, args.judges, args.bar);
+  const review = await reviewRound(args, next.value, model, true);
   const directionPath = join(args.roundsDir, "polish.direction.json"), reviewPath = join(args.roundsDir, "polish.review.json");
   writeDirection(directionPath, next.value, ctx);
   writeReview(reviewPath, review);

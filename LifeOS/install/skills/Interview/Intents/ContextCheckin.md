@@ -7,7 +7,7 @@ The default `/interview` on a populated system: a peer conversation that reviews
 ## Ideal State
 
 - Every item was read before it was asked about: the freshness readers, the evidence panel and, where the work-hub skill is installed, the open work-issue registry were loaded first, and each prompt quotes the file, section or entry it asks about (the source file for a derived one).
-- Every interview question reaches the principal through the harness's question tool (`AskUserQuestion` in Claude Code), with the claim and evidence in the question, the drafted edit as the first option marked "(Recommended)", and keep/skip as the others; plain-text questions are only for channels with no such tool (principal directive, 2026-10-15).
+- Every interview question reaches the principal through the harness's question tool (`AskUserQuestion` in Claude Code), with the claim and evidence in the question, the drafted edit as the first option marked "(Recommended)", and keep/skip as the others; plain-text questions are only for channels with no such tool.
 - The interview opens on the sharpest claim-vs-evidence contradiction with dates on both sides, falls back to file age only when no live evidence exists, and says which claims are checkable and which rest on a dead source.
 - Every file and TELOS section behind the `InterviewDue.ts` reasons is reviewed (edited, or read back and confirmed so its marker bumped) before the wrap, unless the principal gave a stop signal.
 - Every approved edit keeps IDs stable (a typed ID is never renumbered, a drop leaves a tombstone, a new entry takes the next sequential ID) and bumps its review marker; a file reviewed and confirmed without an edit is bumped too.
@@ -25,7 +25,7 @@ The default `/interview` on a populated system: a peer conversation that reviews
 
 ## Inputs
 
-The constitutional context files are the seven that load at session start: TELOS plus DA_IDENTITY, PRINCIPAL_IDENTITY, PROJECTS, LIFEOS_SYSTEM_PROMPT, PRINCIPAL_TELOS and ARCHITECTURE_SUMMARY. The CURRENT_STATE and IDEAL_STATE dimension files join them as state items.
+The constitutional context files are the seven that load at session start: TELOS plus DA_IDENTITY, PRINCIPAL_IDENTITY, PROJECTS, CONSTITUTION, PRINCIPAL_TELOS and ARCHITECTURE_SUMMARY. The CURRENT_STATE and IDEAL_STATE dimension files join them as state items.
 
 For every stale item whose `domain` is non-null, the file's claims and the observed data go side by side before the question. The evidence panel (`StateEvidence.ts --markdown`) carries the observed side: sleep hours, efficiency, HRV, resting HR, steps (Oura); creation vs consumption minutes and top apps (Conduit); sessions and commit cadence (work registry + git); recurring burn (expenses).
 
@@ -74,7 +74,7 @@ curl -s http://localhost:31337/api/telos/freshness | jq # per-section TELOS
 
 ### Agenda and reading
 
-**The agenda is the verdict.** `bun ~/.claude/LIFEOS/TOOLS/InterviewDue.ts` prints the reasons the 🎤 chip is on: N constitutional files, N state files, domains whose data ran past their claims. Every file and TELOS section behind those reasons is on the agenda (principal directive, 2026-09-06); `--mark-done` enforces it at the wrap.
+**The agenda is the verdict.** `bun ~/.claude/LIFEOS/TOOLS/InterviewDue.ts` prints the reasons the 🎤 chip is on: N constitutional files, N state files, domains whose data ran past their claims. Every file and TELOS section behind those reasons is on the agenda; `--mark-done` enforces it at the wrap.
 
 - TELOS sections: pass the line range — start at `section.line + 2` (skip heading + marker), continue until the next `## ` heading.
 - Constitutional files: read the full file (most are <300 lines).
@@ -90,16 +90,18 @@ Typed-ID entries keep their ID and change only the entry text. Prose sections an
 # TELOS section — section-level marker
 bun ~/.claude/LIFEOS/TOOLS/TelosFreshness.ts --bump <slug>
 
-# Constitutional file OR state dimension file — review marker
-# (NOT bumpContextTimestamp; that's for writes)
-bun -e "import { bumpReviewedTimestamp } from '$HOME/.claude/LIFEOS/TOOLS/TelosFreshness.ts'; console.log(bumpReviewedTimestamp('<absolute-path>', 'user'))"
+# Approved edit to a constitutional, CURRENT_STATE or IDEAL_STATE file
+bun -e 'import { stampContextWrite, bumpReviewedTimestamp } from "./LIFEOS/TOOLS/TelosFreshness.ts"; const path = process.argv[1]; console.log(stampContextWrite(path, "user"), bumpReviewedTimestamp(path, "user"));' "$target"
+
+# Review only
+bun -e 'import { bumpReviewedTimestamp } from "./LIFEOS/TOOLS/TelosFreshness.ts"; console.log(bumpReviewedTimestamp(process.argv[1], "user"));' "$target"
 ```
 
-Bump on every approved edit: `bumpTelosTimestamp` (the `--bump` CLI) for TELOS sections, `bumpReviewedTimestamp` for constitutional and state dimension files. A ratified-or-declined-with-review walk of a CURRENT_STATE/IDEAL_STATE file counts as a review even when no edit landed (the principal looked and said "still right"). `bumpContextTimestamp` is for file writes (auto-generators, migrations) and does not count as review.
+Run the file commands from the config root with `target` set to the file's absolute path. For an approved edit, `stampContextWrite` records the user's write and marks a template as customized, then `bumpReviewedTimestamp` records the review. A ratified-or-declined-with-review walk of a CURRENT_STATE/IDEAL_STATE file with no edit calls only `bumpReviewedTimestamp`. TELOS section edits continue to use `bumpTelosTimestamp` via `--bump`.
 
 ### State check-in and ideal-state gap
 
-One question, early in the wrap: the principal's current short-form state — the 1-5 journal, higher is better, 3 fine (H overall, M mood, S sleep, R relationships, F financial, CF creative freedom; principal directive 2026-08-16). If `<configRoot>/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Interview/PREFERENCES.md` § State check-in priority names a dimension, ask it first; without that file every dimension carries equal weight. If the statusline segment shows a `?` (stale >36h) on any dimension, lead with those.
+One question, early in the wrap: the principal's current short-form state — the 1-5 journal, higher is better, 3 fine (H overall, M mood, S sleep, R relationships, F financial, CF creative freedom). If `<configRoot>/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Interview/PREFERENCES.md` § State check-in priority names a dimension, ask it first; without that file every dimension carries equal weight. If the statusline segment shows a `?` (stale >36h) on any dimension, lead with those.
 
 Log each answered dimension through the state tool (never guess an unanswered one). A workout or walk mentioned anywhere in the conversation also earns a reset:
 
@@ -137,7 +139,7 @@ Invalidate the Pulse freshness cache:
 curl -s -m 5 -X POST http://localhost:31337/api/freshness/invalidate > /dev/null 2>&1 &
 ```
 
-**Company-context sync.** Installs with a company-context gateway skill (a private skill, not in the public release payload) push any ratified company-relevant slice — business goals, work strategies or projects, company state — to that tenant as a draft revision, selectively; personal material never crosses. Installs without it skip this step.
+**Company-context sync.** Installs with a company-context gateway skill push any ratified company-relevant slice — business goals, work strategies or projects, company state — to that tenant as a draft revision, selectively; personal material never crosses. Installs without it skip this step.
 
 ## Output format
 
@@ -179,7 +181,7 @@ If everything is fresh:
 | DA_IDENTITY.md | Personality, autonomy boundaries, anything new about the working dynamic. A changed DA name or voice goes to `LIFEOS_CONFIG.toml` `[da]` / `[da.voices.main]`, never this file, then `skills/LifeOS/Tools/RenderIdentity.ts --apply --strict`. |
 | PRINCIPAL_IDENTITY.md | Role, focus, online presence, as the Quick Reference states them. A changed name, pronunciation or timezone goes to `LIFEOS_CONFIG.toml` `[principal]`, never this file. |
 | PROJECTS.md | New projects to add, finished projects to retire, whether routing aliases still match how the principal refers to things. |
-| LIFEOS_SYSTEM_PROMPT.md | Constitutional rules. Default to surfacing rather than editing: this is the most load-bearing file in the system. |
+| CONSTITUTION.md | Constitutional rules. Default to surfacing rather than editing: this is the most load-bearing file in the system. |
 | PRINCIPAL_TELOS.md / ARCHITECTURE_SUMMARY.md (auto-generated) | Never edited directly; the review goes to the source file and says so: *"PRINCIPAL_TELOS derives from TELOS.md — going there. TELOS.md last touched {N}d ago."* |
 | State files, evidence-mapped and populated (HEALTH, FINANCIAL, and the TELOS `## Current State` section) | Claim vs evidence in the Evidence lead shape. I draft the corrected text from the data; the principal ratifies, edits, or declines. Every landed edit updates any inline dates. |
 | State files, evidence-backed but placeholder-dead (ACTIVITY, CONSUMPTION, SNAPSHOT — TBD since scaffolding) | A full draft generated from the evidence (Conduit for ACTIVITY/CONSUMPTION, the health cache for SNAPSHOT's sleep/energy rows) and **ratify or retire** per file. Adopting means I keep drafting it at each interview. Retiring means moving it to `TELOS/Backups/` and noting it in Decisions — never leaving a corpse that reads as claims. |
@@ -188,7 +190,7 @@ If everything is fresh:
 
 ### State check-in and ideal-state leg
 
-> "Quick state check — mood, sleep, overall, creative freedom? 1-5, e.g. `M4 S2 H3 CF4`, or skip." (One question-tool call, one question per dimension, up to four, with options 2, 3, 4 and 5; the tool caps options at four, so a 1 or a note arrives through Other.)
+> "Quick state check — mood, sleep, overall, creative freedom? 1-5, e.g. `M4 S2 H3 CF4`, or skip." (One question-tool call, one question, whose options are only "Skip" and "Fine across the board" (logs 3 for each dimension named); the shorthand itself is typed through Other and logged as written. Never offer the scores as picker options: the tool caps options at four and numbers them 1-4 on screen, so a pressed 1 would record a 2 (public issue #2582, @Piroshki).)
 
 > "**IDEAL_STATE/HEALTH.md** targets {metric} {target}. Measured: 30d average {v} (through {date}), flat. Still the target, or re-baseline — and if still, does anything in the plan change?"
 

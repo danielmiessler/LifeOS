@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.0
+ * @version 1.0.1.2
  * AtlasEventCapture.hook.ts — mutation hints for the Atlas asset graph.
  *
  * TRIGGER: PostToolUse (Bash, Write, Edit, MultiEdit)
@@ -11,61 +11,41 @@
  * targeted re-collect of the hinted source, and the collector re-pulls truth from
  * the source of authority. A missed or malformed hint costs nothing: hourly full
  * reconciliation heals everything. (Atlas doctrine: hint, never fact.)
+ *
+ * The matcher (which sources a call hints) lives in hooks/lib/post-tool-relevance.ts
+ * (2026-11-09, FUNCTIONHOOKS ISC-238): PostToolObserver asks it before importing this
+ * file, and this file asks the same function, so the two cannot disagree.
  */
 
 import { appendFileSync, mkdirSync } from "node:fs";
 import { readStdinJson } from "./lib/hook-stdin";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { atlasSources } from "./lib/post-tool-relevance";
+
+export { CLOUDFLARE_MUTATION_RE } from "./lib/post-tool-relevance";
 
 const ATLAS_DIR = join(homedir(), ".local/state/lifeos/atlas");
 const EVENTS_PATH = join(ATLAS_DIR, "events.jsonl");
-
-/** A Bash command that deploys or deletes Cloudflare infra: Wrangler, the cf CLI that replaced it on
- * 2026-09-29 (bare, bunx, pinned, or forwarded by CfEnv.ts), and the deploy scripts. */
-export const CLOUDFLARE_MUTATION_RE =
-  /wrangler(@\S+)?\s+(deploy|delete|pages\s+deploy)|deploy\.sh|CfEnv\.ts\s+deploy|(?:(?<![\w.-])cf(?:@\S+)?|\bCfEnv\.ts)\s+(?:[\w-]+\s+){0,3}(?:deploy|delete|bulk-delete)\b(?!-)/;
 
 type AtlasInput = { tool_name?: string; tool_input?: { command?: string; file_path?: string } };
 
 /** Append Atlas hints for a mutating tool call. Never emits model context. */
 export function run(input: AtlasInput): null {
-const tool = input.tool_name ?? "";
-const cmd = input.tool_input?.command ?? "";
-const filePath = input.tool_input?.file_path ?? "";
-
-/** (source, matcher) pairs — first match wins per category, multiple sources can fire. */
-const sources = new Set<string>();
-
-if (tool === "Bash") {
-  if (CLOUDFLARE_MUTATION_RE.test(cmd)) sources.add("cloudflare");
-  if (/\bdns_records\b|zones\/.*\/dns/.test(cmd)) sources.add("cloudflare");
-  if (/\bgh\s+repo\s+(create|delete|rename|archive)/.test(cmd)) sources.add("github");
-  if (/launchctl\s+(load|unload|bootstrap|bootout)/.test(cmd)) sources.add("launchd");
-  // Linux sibling of the launchctl match above, for the systemd collector.
-  // ported from public PR #1743, @schmetti-dev
-  if (/systemctl\s+--user\s+(enable|disable|start|stop|daemon-reload)/.test(cmd)) sources.add("systemd");
-} else if (["Write", "Edit", "MultiEdit"].includes(tool)) {
-  if (/\/PROJECTS\.md$/.test(filePath)) sources.add("projects");
-  if (/\/GEAR\.md$/.test(filePath)) sources.add("gear");
-  if (/infra-inventory\.ts$/.test(filePath)) sources.add("infra-inventory");
-  if (/Library\/LaunchAgents\/com\.(lifeos|pai)\./.test(filePath)) sources.add("launchd");
-  // Linux sibling — a unit file edited directly under systemd's user dir.
-  if (/\.config\/systemd\/user\/com\.(lifeos|pai)\./.test(filePath)) sources.add("systemd");
-}
-
-if (sources.size > 0) {
-  try {
-    mkdirSync(ATLAS_DIR, { recursive: true });
-    const ts = new Date().toISOString();
-    for (const source of sources) {
-      appendFileSync(EVENTS_PATH, `${JSON.stringify({ ts, source, tool })}\n`);
+  const tool = input.tool_name ?? "";
+  const sources = atlasSources(input);
+  if (sources.size > 0) {
+    try {
+      mkdirSync(ATLAS_DIR, { recursive: true });
+      const ts = new Date().toISOString();
+      for (const source of sources) {
+        appendFileSync(EVENTS_PATH, `${JSON.stringify({ ts, source, tool })}\n`);
+      }
+    } catch {
+      // Never block the tool call over a hint. Reconciliation heals.
     }
-  } catch {
-    // Never block the tool call over a hint. Reconciliation heals.
   }
-}
-return null;
+  return null;
 }
 
 if (import.meta.main) {

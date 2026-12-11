@@ -8,7 +8,7 @@ A 4K 16:9 branded wallpaper for a terminal background and the desktop, with a <b
 
 ## Ideal State
 
-- A 16:9 wallpaper at 4K exists in `$WALLPAPER_DIR` under the user's kebab-case output name, generated with nano-banana-pro with the selected logo from `$LOGO_DIR` passed as `--reference-image`.
+- A 16:9 wallpaper at 4K exists in `$WALLPAPER_DIR` under the user's kebab-case output name, generated with nano-banana with the selected logo from `$LOGO_DIR` passed as `--reference-image`.
 - The generation prompt describes the selected logo file's primary shapes and forms, key geometric elements, and aspect ratio and proportions, as read from the file itself before the prompt was written.
 - The logo shape is recognizable but integrated, an integral design element (emblazoned, embossed, woven or negative space) rather than pasted on or overlaid; with no specific direction it is woven, matches the closest existing wallpaper style, and uses the primary <brand> logo if available.
 - The logo's topology matches the reference stroke for stroke: no open mark closed into a loop, no isolated element dropped, no stroke added. Perspective and 3D scenes break this most often (SKILL.md Gotchas, 2026-06-11).
@@ -113,7 +113,7 @@ CRITICAL:
 ```bash
 bun run ~/.claude/skills/Art/Tools/Generate.ts \
   --intent=LogoWallpaper \
-  --model nano-banana-pro \
+  --model nano-banana \
   --prompt "[CONSTRUCTED_PROMPT]" \
   --size 4K \
   --aspect-ratio 16:9 \

@@ -9,7 +9,7 @@
  *
  * CLI: bun WindowBounds.ts <pid>   → JSON array of {id, name, layer, x, y, width, height}
  *
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 import { dlopen, FFIType, ptr, CString } from "bun:ffi";
 

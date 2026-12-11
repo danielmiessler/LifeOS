@@ -18,28 +18,31 @@ import type {
   Inventory,
   Runtime,
   Severity,
-  WorkflowRecord,
+  WorkflowRecord as InventoryRecord,
 } from "../../../../../WORKFLOWS/types";
 import { parseApps } from "./v2/api";
 import { fmtClock, fmtDateParts, zonedDayKey } from "@/lib/time";
 
-export type { Card, Executor, Finding, Inventory, Runtime, Severity, WorkflowRecord };
+export type { Card, Executor, Finding, Inventory, Runtime, Severity };
+export type WorkflowRecord = InventoryRecord & { needsMigration?: boolean };
 
 /* ── Runtimes: one colour each, used for grouping everywhere on the page ── */
 
-export const SCHEDULED_RUNTIMES = ["launchd", "agent-job", "pulse-cron", "cloud", "project-cron", "workflow"] as const satisfies readonly Runtime[];
+export const SCHEDULED_RUNTIMES = ["launchd", "systemd", "agent-job", "pulse-cron", "cloud", "project-cron", "workflow"] as const satisfies readonly Runtime[];
 export const ALL_RUNTIMES: readonly Runtime[] = [...SCHEDULED_RUNTIMES, "skill"];
 
-/* Cool and neutral hues only, so a runtime never reads as a health colour
-   (green / amber / red belong to status). */
+/* Neutral beads only (halo, bone, ash, pewter): a runtime is a grouping, not an accent, so it never adds
+   a third hue beside chartreuse and flare, and never reads as a health colour. The label carries the
+   meaning; the bead's brightness only separates neighbours. */
 export const RUNTIME_META: Record<Runtime, { label: string; color: string; blurb: string }> = {
-  launchd: { label: "launchd", color: "#7DD3FC", blurb: "macOS services" },
-  "agent-job": { label: "agent jobs", color: "#B794F4", blurb: "scheduled agent runs" },
-  "pulse-cron": { label: "Pulse cron", color: "#2DD4BF", blurb: "jobs inside the Pulse daemon" },
-  cloud: { label: "Cloud (Cloudflare)", color: "#F472B6", blurb: "Cloudflare Workers: actions, pipelines, flows and apps" },
-  "project-cron": { label: "project cron", color: "#E0A458", blurb: "crons in project repos" },
-  skill: { label: "skills", color: "#94A3B8", blurb: "on-demand skill intents" },
-  workflow: { label: "typed workflows", color: "#818CF8", blurb: "typed Workflows definitions" },
+  launchd: { label: "launchd", color: "var(--halo)", blurb: "macOS services" },
+  systemd: { label: "systemd", color: "var(--halo)", blurb: "Linux user units" },
+  "agent-job": { label: "agent jobs", color: "var(--ash)", blurb: "scheduled agent runs" },
+  "pulse-cron": { label: "Pulse cron", color: "var(--bone)", blurb: "jobs inside the Pulse daemon" },
+  cloud: { label: "Cloud (Cloudflare)", color: "var(--pewter)", blurb: "Cloudflare Workers: actions, pipelines, flows and apps" },
+  "project-cron": { label: "project cron", color: "var(--ash)", blurb: "crons in project repos" },
+  skill: { label: "skills", color: "var(--pewter)", blurb: "on-demand skill intents" },
+  workflow: { label: "typed workflows", color: "var(--halo)", blurb: "typed Workflows definitions" },
 };
 
 export function runtimeTint(rt: Runtime, alpha: number): string {
@@ -51,14 +54,16 @@ export function runtimeTint(rt: Runtime, alpha: number): string {
 export const EXECUTORS: readonly Executor[] = ["code", "judgment", "model", "human", "unknown"];
 
 export const EXECUTOR_META: Record<Executor, { label: string; color: string; icon: LucideIcon; blurb: string }> = {
-  code: { label: "code", color: "#60A5FA", icon: CodeXml, blurb: "deterministic code" },
-  judgment: { label: "judgment", color: "#FCD34D", icon: Scale, blurb: "a Glance judgment" },
-  model: { label: "model", color: "#E879F9", icon: Sparkles, blurb: "a language model" },
-  human: { label: "human", color: "#FB923C", icon: UserRound, blurb: "a person" },
-  unknown: { label: "unknown", color: "#7C8BA1", icon: CircleQuestionMark, blurb: "not stated" },
+  code: { label: "code", color: "var(--freedom)", icon: CodeXml, blurb: "deterministic code" },
+  judgment: { label: "judgment", color: "var(--money)", icon: Scale, blurb: "a structured judgment step" },
+  model: { label: "model", color: "var(--relationships)", icon: Sparkles, blurb: "a language model" },
+  human: { label: "human", color: "var(--creative)", icon: UserRound, blurb: "a person" },
+  unknown: { label: "unknown", color: "var(--pewter)", icon: CircleQuestionMark, blurb: "not stated" },
 };
 
+/** A colour at an alpha. Takes a hex or any CSS colour (the Halo palettes are var() tokens). */
 export function hexAlpha(hex: string, alpha: number): string {
+  if (!hex.startsWith("#")) return `color-mix(in srgb, ${hex} ${Math.round(alpha * 1000) / 10}%, transparent)`;
   const n = parseInt(hex.slice(1), 16);
   return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${alpha})`;
 }
@@ -94,6 +99,12 @@ export function findingsByRecord(findings: Finding[]): Map<string, Finding[]> {
 export const SEVERITY_ORDER: Record<Severity, number> = { high: 0, medium: 1, low: 2 };
 export const SEVERITY_HEALTH: Record<Severity, Health> = { high: "fail", medium: "warn", low: "unknown" };
 
+function migrationOnly(r: WorkflowRecord, open: Finding[]): boolean {
+  return r.enabled && r.trigger.kind !== "daemon" && r.evidence.lastStatus !== "error" &&
+    open.some((f) => f.kind === "outside-workflows") &&
+    open.every((f) => f.kind === "outside-workflows" || f.severity === "low");
+}
+
 /**
  * Status dot for one record. Acknowledged findings are the adoption baseline:
  * they show on the card but never repaint the row. An open finding paints the
@@ -104,6 +115,7 @@ export function healthOf(r: WorkflowRecord, findings: Finding[] | undefined): He
   if (!r.enabled) return "off";
   if (r.evidence.lastStatus === "error") return "fail";
   const open = (findings ?? []).filter((f) => !f.acknowledged);
+  if (migrationOnly(r, open)) return "unknown";
   if (open.length > 0) {
     const worst = open.reduce((a, b) => (SEVERITY_ORDER[b.severity] < SEVERITY_ORDER[a.severity] ? b : a));
     return SEVERITY_HEALTH[worst.severity];
@@ -117,6 +129,7 @@ export function healthOf(r: WorkflowRecord, findings: Finding[] | undefined): He
 
 export const EVIDENCE_PHRASE: Record<WorkflowRecord["evidence"]["kind"], string> = {
   "launchd-exit": "launchd's last exit code",
+  "systemd-result": "systemd's last result",
   "run-log": "the job's run log",
   "state-file": "Pulse's job state",
   "log-mtime": "the time its log last changed",
@@ -130,6 +143,11 @@ export function lastRunNote(r: WorkflowRecord): string {
     if (ev.lastStatus === "ok") return "exit 0 last time launchd ran it";
     if (ev.lastStatus === "error") return "nonzero exit last time launchd ran it";
     return "launchd has no exit status for it (not loaded)";
+  }
+  if (ev.kind === "systemd-result") {
+    if (ev.lastStatus === "ok") return "systemd reports its last run succeeded";
+    if (ev.lastStatus === "error") return "systemd reports its last run failed";
+    return "systemd has no result for it yet";
   }
   if (ev.kind === "none") return "no run record";
   if (!ev.lastRunAt) return `no run yet in ${EVIDENCE_PHRASE[ev.kind]}`;
@@ -178,7 +196,7 @@ export function relativeAgo(iso: string | null, now: number): string {
  */
 const validIso = (iso: string | null): iso is string => !!iso && Number.isFinite(Date.parse(iso));
 
-/** The principal's zone, 24-hour clock: "2026-09-24 08:05". */
+/** The configured local date and 24-hour clock, for example "2031-04-10 09:00". */
 export function clock24(iso: string | null): string {
   return validIso(iso) ? `${zonedDayKey(iso)} ${fmtClock(iso)}` : "—";
 }
@@ -188,12 +206,12 @@ export function hhmm(iso: string | null): string {
   return validIso(iso) ? fmtClock(iso) : "—";
 }
 
-/** The principal's calendar day: "2026-09-24". */
+/** The configured local calendar day, for example "2031-04-10". */
 export function dayKeyTz(iso: string): string {
   return validIso(iso) ? zonedDayKey(iso) : "—";
 }
 
-/** The principal's day header: "Thu 2026-09-24". */
+/** The configured local day header, for example "Thu 2031-04-10". */
 export function dayLabelTz(iso: string): string {
   return validIso(iso) ? `${fmtDateParts(iso, { weekday: "short" })} ${zonedDayKey(iso)}` : "—";
 }
@@ -201,6 +219,21 @@ export function dayLabelTz(iso: string): string {
 /* ── Response-shape guard: the page trusts nothing it has not checked ── */
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * "Runs outside Workflows" is migration guidance, not a fault. When a typed workflow of the same name already
+ * exists (a shipped starter, paused), the remaining step is the user's choice, so the finding reads low
+ * instead of painting the job red; with no typed counterpart it keeps the severity the inventory gave it.
+ */
+export function relaxMigrationFindings(findings: Finding[], records: WorkflowRecord[]): Finding[] {
+  const typed = new Set(records.filter((r) => r.runtime === "workflow").map((r) => r.name));
+  const byId = new Map(records.map((r) => [r.id, r] as const));
+  return findings.map((f) =>
+    f.kind === "outside-workflows" && f.severity !== "low" && f.ids.length > 0 && f.ids.every((id) => { const r = byId.get(id); return !!r && typed.has(r.name); })
+      ? { ...f, severity: "low" as const }
+      : f,
+  );
+}
 
 /**
  * Checks the load-bearing shape of an /api/workflows payload. Returns the
@@ -235,9 +268,23 @@ export function parseInventory(raw: unknown): { ok: true; inv: Inventory; droppe
       dropped++;
     }
   }
-  const findings = (raw.findings as unknown[]).filter(
-    (f): f is Finding => isObj(f) && Array.isArray(f.ids) && typeof f.sentence === "string" && typeof f.severity === "string" && f.severity in SEVERITY_ORDER,
+  const findings = relaxMigrationFindings(
+    (raw.findings as unknown[]).filter(
+      (f): f is Finding => isObj(f) && Array.isArray(f.ids) && typeof f.sentence === "string" && typeof f.severity === "string" && f.severity in SEVERITY_ORDER,
+    ),
+    records,
   );
+  const byRecord = findingsByRecord(findings);
+  const migration = new Set<string>();
+  const healthy = records.filter((r) => {
+    const open = (byRecord.get(r.id) ?? []).filter((f) => !f.acknowledged);
+    r.needsMigration = migrationOnly(r, open);
+    if (r.needsMigration) migration.add(r.id);
+    return r.enabled && r.trigger.kind === "schedule" && r.evidence.lastStatus !== "error" &&
+      (r.needsMigration || open.every((f) => f.severity === "low"));
+  }).length;
+  const attention = findings.filter((f) => !f.acknowledged &&
+    !(f.kind === "outside-workflows" && f.ids.length > 0 && f.ids.every((id) => migration.has(id)))).length;
   const s = raw.summary as Record<string, unknown>;
   const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
   const rec = (v: unknown) => (isObj(v) ? v : {});
@@ -253,8 +300,8 @@ export function parseInventory(raw: unknown): { ok: true; inv: Inventory; droppe
       byRuntime: Object.fromEntries(ALL_RUNTIMES.map((k) => [k, num(byRuntimeRaw[k])])) as Record<Runtime, number>,
       scheduled: num(s.scheduled),
       onDemand: num(s.onDemand),
-      healthy: num(s.healthy),
-      attention: num(s.attention),
+      healthy,
+      attention,
       cardCoverage: num(s.cardCoverage),
       executorMix: Object.fromEntries(EXECUTORS.map((k) => [k, num(mixRaw[k])])) as Record<Executor, number>,
     },
@@ -293,30 +340,6 @@ export function SeverityMark({ severity }: { severity: Severity }) {
     <span className="wf-sev" data-severity={severity}>
       <HealthGlyph health={SEVERITY_HEALTH[severity]} title={`${severity} severity`} />
       <span>{severity}</span>
-    </span>
-  );
-}
-
-export function RuntimeSwatch({ runtime, size = 8 }: { runtime: Runtime; size?: number }) {
-  return (
-    <span
-      aria-hidden
-      style={{ width: size, height: size, borderRadius: 2, background: RUNTIME_META[runtime].color, flex: "none", display: "inline-block" }}
-    />
-  );
-}
-
-/** Six tick marks, filled for each declared slot, plus the "4/6" count. */
-export function Completeness({ card }: { card: Card }) {
-  const n = slotsDeclared(card);
-  return (
-    <span className="wf-complete" title={`${n} of 6 card slots filled${card.inferred.length ? ` · ${card.inferred.length} inferred` : ""}${card.undeclared.length ? ` · missing: ${card.undeclared.join(", ")}` : ""}`}>
-      <span className="wf-complete-ticks" aria-hidden>
-        {SLOTS.map((s) => (
-          <span key={s} data-on={isDeclared(card, s) ? "1" : "0"} />
-        ))}
-      </span>
-      <span className="mono">{n}/6</span>
     </span>
   );
 }

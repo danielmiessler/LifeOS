@@ -11,12 +11,16 @@
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { getLifeosDir } from "../Paths";
+import { getLifeosDir, lifeosPath } from "../Paths";
 import { invariant } from "../Invariant";
+import { readJson } from "../TextStore";
 
-export interface ModelUse { ts: string; model: string; output: number }
+/** `effort` is the reasoning effort the call was sent at, when the caller set one (Router ISA R200). */
+export interface ModelUse { ts: string; model: string; output: number; effort?: string }
 
 const SESSION = /^[A-Za-z0-9_-]{1,128}$/;
+/** Reasoning-effort words any vendor uses (Claude, codex); the ladder draws only the five it has codes for. */
+const EFFORT = /^(none|minimal|low|medium|high|xhigh|max|ultra)$/;
 
 export const modelUseDir = (): string => join(getLifeosDir(), "MEMORY", "STATE", "model-use");
 
@@ -26,8 +30,11 @@ export function sessionOf(env: Record<string, string | undefined> = process.env)
   return SESSION.test(id) ? id : null;
 }
 
-/** Append one call to this session's log. A missing session or an unwritable log records nothing. */
-export function recordModelUse(model: string, outputTokens: number, env: Record<string, string | undefined> = process.env): void {
+/**
+ * Append one call to this session's log. A missing session or an unwritable log records nothing. `effort` is the
+ * reasoning effort the call was sent at; a caller that set none passes nothing and the ladder draws no tag for it.
+ */
+export function recordModelUse(model: string, outputTokens: number, env: Record<string, string | undefined> = process.env, effort?: string): void {
   // Under bun test, mocked vendor calls would light the live session's ladder; only a test-supplied env records.
   if (env === process.env && env.NODE_ENV === "test") return;
   const session = sessionOf(env);
@@ -38,7 +45,8 @@ export function recordModelUse(model: string, outputTokens: number, env: Record<
     invariant(output >= 0, "output tokens must be non-negative");
     const dir = modelUseDir();
     mkdirSync(dir, { recursive: true });
-    appendFileSync(join(dir, `${session}.jsonl`), JSON.stringify({ ts: new Date().toISOString(), model, output } satisfies ModelUse) + "\n");
+    const level = typeof effort === "string" && EFFORT.test(effort) ? effort : undefined;
+    appendFileSync(join(dir, `${session}.jsonl`), JSON.stringify({ ts: new Date().toISOString(), model, output, ...(level ? { effort: level } : {}) } satisfies ModelUse) + "\n");
   } catch { /* observability never breaks the call it observes */ }
 }
 
@@ -52,24 +60,44 @@ export function readModelUse(session: string): ModelUse[] {
     if (!line) continue;
     try {
       const e = JSON.parse(line) as Partial<ModelUse>;
-      if (typeof e.model === "string" && e.model && typeof e.output === "number" && e.output >= 0) out.push({ ts: String(e.ts ?? ""), model: e.model, output: e.output });
+      if (typeof e.model === "string" && e.model && typeof e.output === "number" && e.output >= 0) out.push({ ts: String(e.ts ?? ""), model: e.model, output: e.output, ...(typeof e.effort === "string" && EFFORT.test(e.effort) ? { effort: e.effort } : {}) });
     } catch { /* a torn line from a concurrent append */ }
   }
   return out;
+}
+
+/** Optional statusline placement for Neon, read from USER/CONFIG/ladder-rank.json. */
+function neonRankAfter(): "low" | "medium" | "high" | "max" | undefined {
+  try {
+    const anchor = readJson<{ neonRankAfter?: unknown } | null>(lifeosPath("USER", "CONFIG", "ladder-rank.json"), null)?.neonRankAfter;
+    if (anchor === "low" || anchor === "medium" || anchor === "high" || anchor === "max") return anchor;
+  } catch { /* an unreadable config leaves the normal ranking in place */ }
+  return undefined;
 }
 
 /**
  * The one roster of non-Claude ladder lanes: how a model id maps to its lane, and the label, colours and draw slot the
  * statusline ladder uses (the Claude rungs sit at slots 40, 50, 80 and 100 in STATUSLINE/sections/Ladder.ts). A lane is
  * drawn only while some models.ts id still maps to it, so retiring a model's last id takes it off the ladder with no edit
- * here (Terra, retired 2026-10-08, was still drawn until this roster replaced four hand-kept copies, 2026-10-12).
+ * here.
  * Adding a model is one entry here. Claude ids map to no lane; ModelMix gives them their effort rung. A lane marked
- * `drawLast` is drawn rightmost, as the smartest, whatever the ladder-rank scores say.
+ * `drawLast` is drawn rightmost, as the smartest, whatever the ladder-rank scores say. A configured
+ * `rankAfter` places the lane just right of its anchor rung. Otherwise its score determines its rank.
  */
 export const LANE_ROSTER = [
+  // Match Neon before the broader Gemini matcher.
+  { lane: "neon", label: "NEON", slot: 11, rgb: [185, 245, 70], dim: [140, 170, 90], matches: (m: string) => m.includes("gemini-4-neon"), get rankAfter() { return neonRankAfter(); } },
+  // Carbon sits ahead of the gemini catch-all so its tokens are never drawn as Argon's (2026-11-11).
+  { lane: "carbon", label: "CARBON", slot: 12, rgb: [40, 210, 170], dim: [75, 165, 145], matches: (m: string) => m.includes("gemini-4-carbon") },
   { lane: "gemini", label: "ARGON", slot: 10, rgb: [215, 105, 35], dim: [165, 110, 70], matches: (m: string) => m.includes("gemini") },
   { lane: "grok", label: "GROK", slot: 20, rgb: [210, 175, 30], dim: [160, 140, 70], matches: (m: string) => m.includes("grok") },
-  { lane: "muse", label: "MUSE", slot: 30, rgb: [255, 158, 100], dim: [170, 125, 100], matches: (m: string) => m.startsWith("muse-") },
+  // Local lanes (Router ISA R185): the top three mainstream models on our Ollama hosts, drawn while the local-host cache
+  // shows an up host with one installed.
+  { lane: "nemotron", label: "NEMOTRON", slot: 32, rgb: [118, 185, 0], dim: [110, 145, 70], matches: (m: string) => m.startsWith("nemotron-3.5-super"), local: true },
+  { lane: "qwen", label: "QWEN", slot: 34, rgb: [140, 120, 240], dim: [120, 110, 175], matches: (m: string) => m.startsWith("qwen3.8-flash-next"), local: true },
+  // Inkling 2 Mini (Agents F13, Fleet alias `inkling`): without a lane here the ladder and the Fleet SERVING cell never
+  // name it, though the local lane serves it.
+  { lane: "inkling", label: "INKLING", slot: 38, rgb: [255, 170, 210], dim: [175, 130, 155], matches: (m: string) => m.startsWith("inkling-"), local: true },
   { lane: "luna", label: "LUNA", slot: 60, rgb: [185, 195, 215], dim: [140, 150, 170], matches: (m: string) => m.startsWith("gpt-") && m.includes("-luna") },
   { lane: "sol", label: "SOL", slot: 70, rgb: [50, 160, 210], dim: [70, 130, 165], matches: (m: string) => m.startsWith("gpt-") && m.includes("-sol") },
   { lane: "astra", label: "ASTRA", slot: 90, rgb: [95, 200, 215], dim: [85, 160, 175], matches: (m: string) => m.startsWith("gpt-") && m.includes("-astra") },

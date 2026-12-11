@@ -21,8 +21,8 @@
  *                       run time from the identity files. Two tiers, decided by data:
  *                         private  — street, phone, ZIP, household and contact names,
  *                                    anything the release sanitizer does NOT rewrite → blocks
- *                         public   — a term the release sanitizer (ShadowRelease
- *                                    TOKEN_SANITIZATION_MAP) rewrites on every cut → info
+ *                         public   — a term the release sanitizer (the release
+ *                                    rewrite map) rewrites on every cut → info
  *                       A public repo slug (`handle/repo`) is a product fact and allowed.
  *                       Containment-allowlisted files are exempt; tests report as info.
  *   home-path-in-code   no absolute `/Users/<login>/` in tracked code outside tests.
@@ -33,39 +33,75 @@
  * Exit:   0 clean · 1 blocking findings · 2 scan error
  *         A directory that cannot be listed, or a tracked text file that cannot be read, is a
  *         coverage gap (Report.unreadable): the scan is INCOMPLETE and exits 2 even when nothing
- *         blocking turned up, because an unread path is not a clean one (LOSIntegrity security
- *         rank 19, 2026-10-13). The paths go to stderr, where IntegrityCheck reads a scan error.
- * Wired into: IntegrityCheck (/ic, blocking). Release cuts run the same untracked sweep
- * via ShadowRelease G26 on the staging side.
+ *         blocking turned up, because every in-scope path must be read for a complete scan.
+ *         The paths go to stderr, where IntegrityCheck reads a scan error.
+ * Wired into: IntegrityCheck (/ic, blocking). Release cuts export from git objects, so
+ * untracked files never reach the payload.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { getClaudeDir } from "./Paths.ts";
+import { getClaudeDir, lifeosPath, snapshotOf } from "./Paths.ts";
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
 import { confinedPath } from "./lib/Boundary";
+import { PATTERN_ALLOWLIST_FILES } from "../../hooks/lib/containment-zones";
 
-// Private integration names are centralized at this code/data enforcement boundary.
-// Defaults preserve local routes; deployments may configure alternative skill names.
-export const PRIVATE_SKILL_NAMES = {
-  calendar: process.env.LIFEOS_PRIVATE_SKILL_CALENDAR ?? "_CALENDAR",
-  cfo: process.env.LIFEOS_PRIVATE_SKILL_CFO ?? "_CFO",
-  communication: process.env.LIFEOS_PRIVATE_SKILL_COMMUNICATION ?? "_COMMUNICATION",
-  contacts: process.env.LIFEOS_PRIVATE_SKILL_CONTACTS ?? "_CONTACTPHOTOS",
-  home: process.env.LIFEOS_PRIVATE_SKILL_HOME ?? "_HOME",
-  inbox: process.env.LIFEOS_PRIVATE_SKILL_INBOX ?? "_INBOX",
-  lifelog: process.env.LIFEOS_PRIVATE_SKILL_LIFELOG ?? "_LIFELOG",
-  localintelligence: process.env.LIFEOS_PRIVATE_SKILL_LOCALINTELLIGENCE ?? "_LOCALINTELLIGENCE",
-  network: process.env.LIFEOS_PRIVATE_SKILL_NETWORK ?? "_NETWORK",
-  prioritize: process.env.LIFEOS_PRIVATE_SKILL_PRIORITIZE ?? "Prioritize",
-  social: process.env.LIFEOS_PRIVATE_SKILL_SOCIAL ?? "X",
-  video: process.env.LIFEOS_PRIVATE_SKILL_VIDEO ?? "_VIDEO",
-} as const;
+/**
+ * The roles a private integration skill can fill. Which skill directory fills each role is this install's own fact,
+ * so it lives in USER config (privateSkillsConfigPath), never here: a fresh install has no such file and every role
+ * is empty. The empty string means no skill fills the role; a reader checks for it before building a path.
+ */
+export const PRIVATE_SKILL_ROLES = [
+  "calendar", "cfo", "communication", "contacts", "energy", "home", "inbox", "lifelog", "localintelligence", "network", "prioritize", "social", "video",
+] as const;
+export type PrivateSkillRole = (typeof PRIVATE_SKILL_ROLES)[number];
+
+/** USER config: one JSON object, role → skill directory name under skills/ (e.g. {"calendar": "MyCalendar"}). */
+export const privateSkillsConfigPath = (): string => lifeosPath("USER", "CONFIG", "private-skills.json");
+const SKILL_DIR_NAME = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/;
+const privateSkillEnvKey = (role: PrivateSkillRole): string => `LIFEOS_PRIVATE_SKILL_${role.toUpperCase()}`;
+
+/**
+ * Each role's skill directory name: LIFEOS_PRIVATE_SKILL_<ROLE> when set, else the USER config's entry, else "".
+ * A config that is not a JSON object, names a role that does not exist, or gives a value that is not a plain
+ * directory name throws with the path and the problem; a missing file is a fresh install and reads as all empty.
+ */
+export function loadPrivateSkillNames(configPath: string = privateSkillsConfigPath(), env: Record<string, string | undefined> = process.env): Record<PrivateSkillRole, string> {
+  let configured: Record<string, unknown> = {};
+  if (existsSync(configPath)) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(readFileSync(configPath, "utf8")); } catch (e) { throw new Error(`${configPath}: not valid JSON (${e instanceof Error ? e.message : String(e)})`); }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${configPath}: must be a JSON object of role to skill directory name`);
+    configured = parsed as Record<string, unknown>;
+    const unknownRoles = Object.keys(configured).filter((k) => !(PRIVATE_SKILL_ROLES as readonly string[]).includes(k));
+    if (unknownRoles.length) throw new Error(`${configPath}: unknown role ${unknownRoles.join(", ")} (roles: ${PRIVATE_SKILL_ROLES.join(", ")})`);
+  }
+  const out = {} as Record<PrivateSkillRole, string>;
+  for (const role of PRIVATE_SKILL_ROLES) {
+    const fromEnv = env[privateSkillEnvKey(role)];
+    const value = fromEnv ?? configured[role] ?? "";
+    if (typeof value !== "string" || (value !== "" && !SKILL_DIR_NAME.test(value))) {
+      throw new Error(`${fromEnv !== undefined ? privateSkillEnvKey(role) : configPath + " (" + role + ")"}: ${JSON.stringify(value)} is not a skill directory name`);
+    }
+    out[role] = value;
+  }
+  return out;
+}
+
+/**
+ * This install's private skill directory names. "" = no skill fills that role. Each read goes back to the environment
+ * and the USER config, so a config edit (or a test's own setting) holds without reloading the module.
+ */
+export const PRIVATE_SKILL_NAMES: Readonly<Record<PrivateSkillRole, string>> = Object.freeze(
+  Object.defineProperties({} as Record<PrivateSkillRole, string>, Object.fromEntries(
+    PRIVATE_SKILL_ROLES.map((role) => [role, { enumerable: true, get: (): string => loadPrivateSkillNames()[role] }]),
+  )),
+);
 
 export type Check = "untracked-in-code" | "identity-in-code" | "home-path-in-code" | "symlink-in-code";
 export type Finding = { check: Check; file: string; detail: string; info?: boolean };
 /** `unreadable`: root-relative paths the scan could not list or read; non-empty means the scan is incomplete. */
-export type Report = { findings: Finding[]; declaredRuntime: number; scanned: number; terms: Terms; unreadable: Unreadable[] };
+export type Report = { findings: Finding[]; declaredRuntime: number; scanned: number; terms: { private: { length: number }; public: { length: number } }; unreadable: Unreadable[] };
 export type Unreadable = { path: string; reason: string };
 
 /** Code roots: everything the release ships from. USER and MEMORY are data by definition. */
@@ -101,7 +137,22 @@ const LOGIN = basename(HOME);
 const reasonOf = (e: unknown): string => (e as NodeJS.ErrnoException)?.code ?? (e instanceof Error ? e.message : String(e));
 
 /** Every file under `dir`; a directory that cannot be listed goes to `gaps`, never silently dropped. */
-function walk(dir: string, out: string[], gaps: Unreadable[], links: string[] = []): string[] {
+/** A snapshot's root and the install it stands for (Paths.snapshotOf), so a link to the install's own path reads in place. */
+type Mirror = { root: string; install: string } | null;
+
+/**
+ * In a snapshot, a link whose real target is the install's same path is that path in place: the snapshot carries the
+ * install's ignored machine state as links, and the walk must see what the install's own walk would see.
+ */
+function inPlace(p: string, mirror: Mirror): "dir" | "file" | null {
+  if (!mirror) return null;
+  try {
+    if (realpathSync(p) !== join(mirror.install, relative(mirror.root, p))) return null;
+    return statSync(p).isDirectory() ? "dir" : "file";
+  } catch { return null; }
+}
+
+function walk(dir: string, out: string[], gaps: Unreadable[], links: string[] = [], mirror: Mirror = null): string[] {
   let entries: import("node:fs").Dirent[];
   try { entries = readdirSync(dir, { withFileTypes: true }); } catch (e) { gaps.push({ path: dir, reason: reasonOf(e) }); return out; }
   for (const e of entries) {
@@ -109,10 +160,12 @@ function walk(dir: string, out: string[], gaps: Unreadable[], links: string[] = 
     // A symlink is never followed (its content is not scanned here) but never skipped silently either: every one is
     // inventoried so run() can validate where it points, artifact-named ones included. The artifact exclusion only
     // stops the walk descending into a real build directory; a link named node_modules can point anywhere.
-    if (e.isSymbolicLink()) { links.push(p); continue; }
-    // A Cargo crate's target/ is its build output, the same as dist/ for a bundle.
-    if (e.isDirectory()) { if (!ARTIFACT_DIRS.has(e.name) && e.name !== ".git" && !(e.name === "target" && existsSync(join(dir, "Cargo.toml")))) walk(p, out, gaps, links); }
-    else if (e.isFile()) out.push(p);
+    const kind = e.isSymbolicLink() ? inPlace(p, mirror) : e.isDirectory() ? "dir" : e.isFile() ? "file" : null;
+    if (e.isSymbolicLink() && !kind) { links.push(p); continue; }
+    // A Cargo crate's target/ is its build output, the same as dist/ for a bundle; so is an Xcode project that
+    // xcodegen builds from a project.yml beside it (LIFEOS/LOCATION/ios, RC 9.3.199.0 re-cut).
+    if (kind === "dir") { if (!ARTIFACT_DIRS.has(e.name) && e.name !== ".git" && !(e.name === "target" && existsSync(join(dir, "Cargo.toml"))) && !(e.name.endsWith(".xcodeproj") && existsSync(join(dir, "project.yml")))) walk(p, out, gaps, links, mirror); }
+    else if (kind === "file") out.push(p);
   }
   return out;
 }
@@ -123,8 +176,11 @@ function walk(dir: string, out: string[], gaps: Unreadable[], links: string[] = 
  * finding; a dangling link cannot be checked at all, so it is a coverage gap.
  */
 export function checkSymlink(root: string, rel: string, gaps: Unreadable[]): Finding | null {
+  // In an RC snapshot the repo root it stands for is the install (Paths.snapshotOf), so a link the install keeps
+  // inside its own root (LIFEOS/.env -> ../.env) stays confined when the snapshot follows it there.
+  const install = snapshotOf();
   const rootReal = realpathSync(root);
-  const within = (p: string, base: string) => p === base || p.startsWith(base + sep);
+  const within = (p: string, base: string) => p === base || p.startsWith(base + sep) || (base === rootReal && install !== null && (p === install || p.startsWith(install + sep)));
   const dataTrees = ["LIFEOS/USER", "LIFEOS/MEMORY"].map((d) => { try { return realpathSync(join(root, d)); } catch { return join(rootReal, d); } });
   let real: string;
   try { real = realpathSync(join(root, rel)); } catch (e) {
@@ -159,6 +215,8 @@ function codeFiles(root: string, gaps: Unreadable[], symlinks: string[] = []): s
   const files: string[] = [];
   const links: string[] = [];
   const dirGaps: Unreadable[] = [];
+  const install = snapshotOf();
+  const mirror: Mirror = install ? { root, install } : null;
   for (const r of CODE_ROOTS) {
     const dir = join(root, r);
     // lstat, not existsSync: a code root that is itself a symlink (dangling or not) is inventoried and validated
@@ -171,10 +229,11 @@ function codeFiles(root: string, gaps: Unreadable[], symlinks: string[] = []): s
       for (const e of readdirSync(dir, { withFileTypes: true })) {
         if (SKIP_UNDER_LIFEOS.has(e.name)) continue;
         const p = join(dir, e.name);
-        if (e.isSymbolicLink()) { links.push(p); continue; }
-        if (e.isDirectory()) walk(p, files, dirGaps, links); else if (e.isFile()) files.push(p);
+        const kind = e.isSymbolicLink() ? inPlace(p, mirror) : e.isDirectory() ? "dir" : e.isFile() ? "file" : null;
+        if (e.isSymbolicLink() && !kind) { links.push(p); continue; }
+        if (kind === "dir") walk(p, files, dirGaps, links, mirror); else if (kind === "file") files.push(p);
       }
-    } else walk(dir, files, dirGaps, links);
+    } else walk(dir, files, dirGaps, links, mirror);
   }
   for (const g of dirGaps) gaps.push({ path: relative(root, g.path), reason: g.reason });
   for (const l of links) symlinks.push(relative(root, l));
@@ -230,26 +289,16 @@ export function identityTerms(opts: { principalIdentity?: string; contacts?: str
 
 /**
  * Needles the release sanitizer rewrites. The map lives in the release-rewrites file (LIFEOS_RELEASE_REWRITES, else
- * LIFEOS/USER/SECURITY/release-rewrites.json, the same path ShadowRelease reads), parsed as data. The older in-source
- * TOKEN_SANITIZATION_MAP array in ShadowRelease.ts is still read when a tree carries one. Nothing is executed.
+ * LIFEOS/USER/SECURITY/release-rewrites.json, the same file the release export reads), parsed as data. Nothing is executed.
  */
+const rewritesFile = (root: string) => process.env.LIFEOS_RELEASE_REWRITES || join(root, "LIFEOS", "USER", "SECURITY", "release-rewrites.json");
 export function sanitizedNeedles(root: string): Set<string> {
   const out = new Set<string>();
-  const rewrites = process.env.LIFEOS_RELEASE_REWRITES || join(root, "LIFEOS", "USER", "SECURITY", "release-rewrites.json");
+  const rewrites = rewritesFile(root);
   try {
     const tokens = (JSON.parse(readFileSync(rewrites, "utf8")) as { tokens?: unknown }).tokens;
     if (Array.isArray(tokens)) for (const t of tokens) { const n = (t as { needle?: unknown } | null)?.needle; if (typeof n === "string" && n) out.add(n); }
   } catch { /* no rewrites file: no needle is known to be rewritten */ }
-  const p = join(root, "skills", "_" + "LIFEOS", "Tools", "ShadowRelease.ts");
-  if (existsSync(p)) {
-    const src = readFileSync(p, "utf8");
-    const start = src.indexOf("TOKEN_SANITIZATION_MAP: Array");
-    if (start >= 0) {
-      const end = src.indexOf("\n];", start);
-      const block = src.slice(start, end < 0 ? undefined : end);
-      for (const m of block.matchAll(/^\s*\["((?:[^"\\]|\\.)+)",\s*"/gm)) out.add(m[1]!);
-    }
-  }
   return out;
 }
 
@@ -284,13 +333,6 @@ function loadTerms(root: string, identityFile: string | undefined, gaps: Unreada
   return { private: all.private.filter((t) => !isSanitized(t)), public: [...all.public, ...all.private.filter(isSanitized)], consented: all.consented ?? [] };
 }
 
-function containmentAllowlist(root: string): Set<string> {
-  try {
-    const mod = require(join(root, "hooks/lib/containment-zones.ts")) as { PATTERN_ALLOWLIST_FILES?: readonly string[] };
-    return new Set(mod.PATTERN_ALLOWLIST_FILES ?? []);
-  } catch { return new Set(); }
-}
-
 const TEXT_EXT = new Set([".ts", ".tsx", ".js", ".mjs", ".sh", ".md", ".json", ".yaml", ".yml", ".toml", ".txt", ".html", ".css", ".ps1", ".plist", ".template"]);
 const isTest = (rel: string) => /\.test\.tsx?$|\/tests?\/|\/Fixtures\//i.test(rel);
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -298,7 +340,7 @@ const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const termRegex = (t: string) => new RegExp(`(?<![A-Za-z0-9_/.-])${escape(t)}(?![A-Za-z0-9_-]|\\s*/)`);
 
 /**
- * The files the release ships, from the maintainer's public.lock (written by `release.ts classify`), or null
+ * The files the release ships, from the maintainer's public.lock (written by the release classify step), or null
  * where no lock exists. A public term left standing blocks only in a file that ships; with no lock every file
  * is treated as shipping.
  */
@@ -325,15 +367,17 @@ export function run(root: string, opts: { identityFile?: string } = {}): Report 
   }
 
   const shipped = shippedSet(root);
+  // Neither the release lock nor the rewrites file: a user install that cuts no release, so an unrewritten public term
+  // there has no release to ship in and only informs. Private terms still block. (public issue #2741, @Luo0oo)
+  const noRelease = !shipped && !existsSync(rewritesFile(root));
   const terms = loadTerms(root, opts.identityFile, unreadable);
   const consented = new Set(terms.consented ?? []);
   const stripNeedles = needleStripper(root);
-  const allow = containmentAllowlist(root);
+  const allow = new Set(PATTERN_ALLOWLIST_FILES);
   const privateRes = terms.private.map((t) => ({ t, re: termRegex(t) }));
   const publicRes = terms.public.map((t) => ({ t, re: termRegex(t) }));
   const homeRe = new RegExp(`/Users/${escape(LOGIN)}/`);
-  // The substring test comes first: a term absent from the text cannot match its regex, and the lookbehind
-  // regex alone cost about 1.5 s per term across the tree, most of the /ic run (2026-10-17).
+  // Skip the regex when the literal substring is absent.
   const hit = (text: string, list: typeof privateRes) => { for (const { t, re } of list) if (text.includes(t) && re.test(text)) return { t, line: text.split("\n").findIndex((l) => re.test(l)) + 1 }; return null; };
   for (const rel of files) {
     if (!known.has(rel) || !TEXT_EXT.has(extname(rel)) || allow.has(rel)) continue;
@@ -341,29 +385,30 @@ export function run(root: string, opts: { identityFile?: string } = {}): Report 
     try { text = readFileSync(join(root, rel), "utf8"); } catch (e) { unreadable.push({ path: rel, reason: reasonOf(e) }); continue; }
     const test = isTest(rel);
     const where = test ? "a test fixture" : "code";
-    if (homeRe.test(text)) findings.push({ check: "home-path-in-code", file: rel, detail: `absolute home path /Users/${LOGIN}/ in ${where} — use ~ / $HOME / CLAUDE_CONFIG_DIR`, info: test });
+    if (homeRe.test(text)) findings.push({ check: "home-path-in-code", file: rel, detail: `absolute home path in ${where} — use ~ / $HOME / CLAUDE_CONFIG_DIR`, info: test });
     const priv = hit(text, privateRes);
-    if (priv) { findings.push({ check: "identity-in-code", file: `${rel}:${priv.line}`, detail: `private identity term "${priv.t}" in ${where} — identity belongs in LIFEOS/USER, read at run time`, info: test }); continue; }
+    if (priv) { findings.push({ check: "identity-in-code", file: `${rel}:${priv.line}`, detail: `private identity term in ${where} — identity belongs in LIFEOS/USER, read at run time`, info: test }); continue; }
     // A public term is safe only where the release sanitizer rewrites it: once every needle the sanitizer carries is
     // cut out of the text, a term still standing ships in the release, so it blocks like a private one. Credited
     // contributors are public by consent. Nothing here trusts a term merely for being derived as public.
-    let info: { t: string; line: number } | null = null, residualText: string | null = null;
+    let infoLine: number | null = null, residualText: string | null = null;
     for (const { t, re } of publicRes) {
       if (!text.includes(t) || !re.test(text)) continue;
       const line = text.split("\n").findIndex((l) => re.test(l)) + 1;
       if (!consented.has(t)) {
         residualText ??= stripNeedles(text);
-        if (re.test(residualText) && (!shipped || shipped.has(rel))) {
+        if (re.test(residualText) && !noRelease && (!shipped || shipped.has(rel))) {
           const at = text.split("\n").findIndex((l) => re.test(stripNeedles(l))) + 1;
-          findings.push({ check: "identity-in-code", file: `${rel}:${at || line}`, detail: `identity term "${t}" in ${where} is not rewritten by the release sanitizer (no matching needle in the release-rewrites file) — it would ship; identity belongs in LIFEOS/USER, read at run time`, info: test });
-          info = null; break;
+          findings.push({ check: "identity-in-code", file: `${rel}:${at || line}`, detail: `identity term in ${where} is not rewritten by the release sanitizer (no matching needle in the release-rewrites file) — it would ship; identity belongs in LIFEOS/USER, read at run time`, info: test });
+          infoLine = null; break;
         }
       }
-      info ??= { t, line };
+      infoLine ??= line;
     }
-    if (info) findings.push({ check: "identity-in-code", file: `${rel}:${info.line}`, detail: `public identity term "${info.t}" in ${where} — rewritten by the release sanitizer; prefer getPrincipalName()/getDAName()`, info: true });
+    if (infoLine !== null) findings.push({ check: "identity-in-code", file: `${rel}:${infoLine}`, detail: `public identity term in ${where} — ${noRelease ? "no release lock or rewrites file here, so nothing ships" : "rewritten by the release sanitizer"}; prefer getPrincipalName()/getDAName()`, info: true });
   }
-  return { findings, declaredRuntime, scanned: files.length, terms, unreadable };
+  // Preserve the count fields used by IntegrityCheck without exposing the inventory.
+  return { findings, declaredRuntime, scanned: files.length, terms: { private: { length: terms.private.length }, public: { length: terms.public.length } }, unreadable };
 }
 
 /** 2 when any path went unread (coverage gap), else 1 on a blocking finding, else 0. */

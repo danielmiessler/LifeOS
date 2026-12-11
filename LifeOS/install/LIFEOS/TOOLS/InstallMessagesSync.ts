@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1
+ * @version 1.0.1.0
  * InstallMessagesSync.ts - Compile the Messages reader, materialize com.lifeos.messages.plist.template, bootstrap it.
  *
  *   bun ~/.claude/LIFEOS/TOOLS/InstallMessagesSync.ts             # build + install
@@ -11,14 +11,17 @@
  * An ad-hoc signature pins that grant to the binary's hash, so a rebuild voids
  * it. When a code-signing certificate is in the keychain the binary is signed
  * with it instead: the grant then follows the identifier and certificate and
- * survives rebuilds. An install that finds the binary keeps it unless --rebuild.
+ * survives rebuilds. An install that finds the binary keeps it unless --rebuild. A rebuild never writes over
+ * the live binary until the new one is signed with the same designated requirement, and after a rebuild the
+ * installer runs the reader through launchd once and reports whether it can read Messages.
  */
 
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { getClaudeDir, lifeosPath } from "./Paths";
+import { durableClaudeDir, lifeosPath } from "./Paths";
 import { installVerb } from "./lib/InstallVerb";
+import { rebuildReader } from "./Messages/ReaderRebuild";
 
 const HOME = homedir();
 const LABEL = "com.lifeos.messages";
@@ -52,23 +55,21 @@ if (process.argv.includes("--uninstall")) {
   process.exit(0);
 }
 
+let rebuilt = false;
 if (!existsSync(BIN) || process.argv.includes("--rebuild")) {
   mkdirSync(dirname(BIN), { recursive: true });
-  const build = await sh([process.execPath, "build", "--compile", SOURCE, "--outfile", BIN]);
-  if (build.exit !== 0) { console.error(`build failed: ${build.out}`); process.exit(1); }
-  // Gotcha: bun's compiled binary carries a broken ad-hoc signature and launchd
-  // kills it with OS_REASON_CODESIGNING; re-sign before it ever runs, with a
-  // keychain certificate when one exists so the Full Disk Access grant outlives the build.
-  const identity = (await sh(["security", "find-identity", "-p", "codesigning", "-v"])).out.match(/^\s*\d+\)\s+([0-9A-F]{40})\s+"(?:Developer ID Application|Apple Development):/m)?.[1] ?? "-";
-  const sign = await sh(["codesign", "--force", "--sign", identity, "--identifier", LABEL, BIN]);
-  const verify = await sh(["codesign", "--verify", BIN]);
-  if (sign.exit !== 0 || verify.exit !== 0) { console.error(`codesign failed: ${sign.out}${verify.out}`); process.exit(1); }
-  console.log(identity === "-"
+  // Compile beside the live binary, sign with the certificate it carries, prove the designated requirement
+  // matches, then rename over it: a failure anywhere leaves the working reader untouched (People ISA F16).
+  const r = await rebuildReader({ sh, bunPath: process.execPath, source: SOURCE, bin: BIN, label: LABEL });
+  if (!r.ok) { console.error(r.error); process.exit(1); }
+  rebuilt = true;
+  console.log(r.adhoc
     ? `Built ${BIN}, signed ad hoc: (re)grant Full Disk Access to it after every rebuild.`
-    : `Built ${BIN}, signed with certificate ${identity.slice(0, 8)}: grant Full Disk Access once and later rebuilds keep it.`);
+    : `Built ${BIN}, signed with certificate ${r.identity.slice(0, 8)}: grant Full Disk Access once and later rebuilds keep it.`);
 }
 
-const plist = readFileSync(TEMPLATE, "utf8").replaceAll("{{BIN}}", BIN).replaceAll("{{CLAUDE_DIR}}", getClaudeDir()).replaceAll("{{HOME}}", HOME);
+// The root is the durable one, never a session's slot home: the job outlives the session (Workflows ISC-605).
+const plist = readFileSync(TEMPLATE, "utf8").replaceAll("{{BIN}}", BIN).replaceAll("{{CLAUDE_DIR}}", durableClaudeDir()).replaceAll("{{HOME}}", HOME);
 const unfilled = plist.match(/\{\{[A-Z_]+\}\}/);
 if (unfilled) { console.error(`template placeholder ${unfilled[0]} left unfilled in ${TEMPLATE}`); process.exit(1); }
 mkdirSync(dirname(TARGET), { recursive: true });
@@ -76,5 +77,21 @@ writeFileSync(TARGET, plist);
 await sh(["launchctl", "bootout", domain, TARGET]); // idempotent reinstall
 const boot = await sh(["launchctl", "bootstrap", domain, TARGET]);
 if (boot.exit !== 0) { console.error(`bootstrap failed: ${boot.out}`); process.exit(1); }
-console.log(`Installed ${LABEL} (every 300s) → ${TARGET}`);
+console.log(`Installed ${LABEL} (schedule-less; the messages workflow starts it every 5 min) → ${TARGET}`);
 console.log(`Full Disk Access: System Settings → Privacy & Security → Full Disk Access → + → ${BIN}`);
+
+// After a rebuild, prove the outcome: launchd's reader (whose grant is the one that counts) can read Messages.
+if (rebuilt) {
+  const log = lifeosPath("MEMORY", "OBSERVABILITY", "messages-reader.jsonl");
+  const since = new Date().toISOString();
+  await sh(["launchctl", "kickstart", `${domain}/${LABEL}`]);
+  let status: string | undefined;
+  for (let i = 0; i < 20 && !status; i++) {
+    await Bun.sleep(1500);
+    const last = existsSync(log) ? readFileSync(log, "utf8").trimEnd().split("\n").pop() : undefined;
+    const row = last ? (JSON.parse(last) as { ts: string; status: string }) : undefined;
+    if (row && row.ts > since) status = row.status;
+  }
+  if (status === "ok" || status === "initialized") console.log(`Reader check: ${status}, it reads Messages.`);
+  else { console.error(`Reader check: ${status ?? "no run within 30 s"}. Full Disk Access does not apply to this binary: toggle it off and on for ${BIN}.`); process.exit(1); }
+}

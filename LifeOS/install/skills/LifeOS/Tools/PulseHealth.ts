@@ -68,8 +68,16 @@ export function h2Headings(text: string): string[] {
   return out;
 }
 
-/** GenerateTelosSummary's section key: dash suffix and trailing parentheticals dropped, lowercased, plural-tolerant. */
-const headingKey = (h: string): string => h.replace(/\s*[—–-].*$/, "").replace(/\s*\(.*\)\s*$/, "").trim().toLowerCase().replace(/s$/, "");
+/**
+ * A heading's section key: trailing parentheticals and a dash or colon suffix dropped, lowercased, plural-tolerant.
+ * The parenthetical goes first so a dash inside it cannot cut the key mid-parenthetical (public issue #2786,
+ * @cristbc; PR #2790, @isihussain); a colon cuts like a dash (public issue #2773, @hjbrandt).
+ */
+export const headingKey = (h: string): string =>
+  h.replace(/\s*\(.*\)\s*$/, "").replace(/\s*[—–:-].*$/, "").replace(/\s*\(.*\)\s*$/, "").trim().toLowerCase().replace(/s$/, "");
+
+/** A template H2 marked "(sample …)" or "(suggested …)" is an example, not a section a USER file owes (public issue #2773, @hjbrandt). */
+const isSampleHeading = (h: string): boolean => /\([^)]*\b(sample|suggested)\b[^)]*\)/i.test(h);
 
 /**
  * Template sections a USER file lacks: for every `*.md` in the template tree (recursively, symlinks skipped) whose USER
@@ -90,7 +98,7 @@ export function sectionDrift(tplDir: string, userDir: string): SectionDrift[] {
       const userFile = join(userDir, r);
       if (!existsSync(userFile) || !statSync(userFile).isFile()) continue;
       const have = new Set(h2Headings(readFileSync(userFile, "utf8")).map(headingKey));
-      const missing = h2Headings(readFileSync(join(tplDir, r), "utf8")).filter((h) => !have.has(headingKey(h)));
+      const missing = h2Headings(readFileSync(join(tplDir, r), "utf8")).filter((h) => !isSampleHeading(h) && !have.has(headingKey(h)));
       if (missing.length) drift.push({ file: r, missing });
     }
   };

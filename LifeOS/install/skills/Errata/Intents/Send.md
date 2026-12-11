@@ -15,18 +15,20 @@ A piece of feedback about LifeOS itself, recorded locally and, on the person's y
 - Never contacts GitHub, or any network service, before the person's yes on the exact text's hash; the draft and the scrub are local.
 - Never files under any account but the person's own `gh` login, and never with text that differs from what they approved.
 - Never files feedback whose target is this install rather than LifeOS itself; that stays in the local ledger.
+- Never drafts anything exploitable (a guard, hook, sandbox, secret or texting-guard bypass, an injection, a leaked credential) as a public issue or comment. Before `draft`, judge whether the feedback describes something exploitable; if it does, run no `draft` and point the person to the private advisory form, `https://github.com/danielmiessler/LifeOS/security/advisories/new` (SECURITY.md). `draft` and `file` screen for the same class and refuse with exit 3 and that link (public issue #2659, @hjbrandt).
 
 ## Safety gates
 
 - **Approval is bound to the bytes.** `file` takes the sha256 the person just saw; if the rebuilt draft hashes differently, nothing is filed and the draft is shown again.
+- **Exploitable goes private.** A `security` refusal is final for the public route. `--not-security` passes a false hit only after the person says, in their own message, that nothing in it is exploitable; never on the session's own judgment.
 - **The yes is the person's message, never the hash.** `file` runs only after a principal message that arrives after the `draft` output, never in the same turn as `draft`. A session that ran `draft` can read the hash, so the hash alone proves no one said yes (`Tools/Send.help.md` § Approval boundary).
 
 ## Tool contract
 
 ```bash
 bun skills/Errata/Tools/Er.ts --product --channel feedback-command <text>     # records; prints the erratum id
-bun skills/Errata/Tools/Send.ts draft <id> [--summary-file <path>] [--comment-on <n>] [--json]   # local only: target, title, body, sha256, removed[]
-bun skills/Errata/Tools/Send.ts file <id> --confirm <sha256> [--comment-on <n>] [--json]   # dedupe on the approved title, then gh
+bun skills/Errata/Tools/Send.ts draft <id> [--summary-file <path>] [--comment-on <n>] [--not-security] [--json]   # local only: security screen, then target, title, body, sha256, removed[]
+bun skills/Errata/Tools/Send.ts file <id> --confirm <sha256> [--comment-on <n>] [--not-security] [--json]   # security screen, dedupe on the approved title, then gh
 ```
 
 ### Intent-to-Flag Mapping
@@ -37,3 +39,5 @@ bun skills/Errata/Tools/Send.ts file <id> --confirm <sha256> [--comment-on <n>] 
 | "yes, file it" | `file <id> --confirm <sha256>` | Duplicate search on the approved title, then files under their gh |
 | "add it to that existing issue" | `draft <id> --comment-on <n>`, show it, then on yes `file <id> --confirm <new sha256> --comment-on <n>` | Comments on issue n instead of opening a new one; the target is inside the hash, so a hash approved for a new issue never authorizes a comment |
 | "just keep it local" | (stop after `draft`) | The erratum stays in the local ledger only |
+| feedback that describes something exploitable | (no `draft`) | Stays local; the person gets the private advisory form link instead |
+| "it's not a security issue, file it" (after a `security` refusal) | `draft <id> --not-security`, then on yes `file <id> --confirm <sha256> --not-security` | Drafts past a false hit of the screen, on the person's word only |

@@ -24,7 +24,7 @@ slug: split-fixture
 
 | id | feature |
 |---|---|
-| F1 | export + import |
+| ISC-9 | The export and the import both round-trip a file. |
 
 ## Test Strategy
 

@@ -42,10 +42,9 @@ export const stagedFaces = (): StagedFace[] => FACE_IDS.map((id) => ({ id, famil
 export const family = (id: FaceId): string => `"${FACES[id].family}"`;
 
 /**
- * Type roles, px at 1080p. `tracking` is em, `features` the font-feature-settings value. `house` names the role in the
- * house type system every video shares (the user's HyperFrames `TypeRoles.json`: Advocate for display lines and
- * captions, Concourse for kickers and body, Triplicate for code and data, Valkyrie only for quotations; {{PRINCIPAL_NAME}},
- * 2026-10-16 and 2026-10-24), and Verify's `type` check refuses a render whose face or case leaves that role.
+ * Type roles at 1080p. `tracking` is in em and `features` is the font-feature-settings value.
+ * `house` names the role resolved from HyperFrames `TypeRoles.json`. Verify checks the
+ * rendered face and case against that role.
  * `transform` is applied to the source text: "title" is Title Case (houseTitleCase), and nothing is ever set in all
  * lowercase. Code keeps its literal case.
  */
@@ -317,14 +316,41 @@ export const VOICE_LAYOUT = {
 } as const;
 
 /**
- * The voice-clone credit a clone run's badge carries: a plain, vendor-neutral label. Narration is synthesized
- * on Fish Audio (Narrate.ts), so crediting any vendor's name or logo here would misattribute the voice; the
- * badge discloses that the voice is an AI clone and names no company. `logoH` is the credit band's unit: a
- * band is 3 × logoH tall.
+ * The voice-clone credit a clone run's badge carries: a plain text label that says the voice is an AI clone and names
+ * the vendor that made it. Narration is synthesized on ElevenLabs (Narrate.ts), so the credit names ElevenLabs and
+ * needs no logo file. The label fits the credit band like a read-by line (PagePresence READ_BY_MAX_CHARS, 24).
+ * `logoH` is the credit band's unit: a band is 3 × logoH tall.
  */
 export const VOICE_CREDIT = {
-  label: "AI VOICE CLONE",
+  label: "AI CLONE · ELEVENLABS",
   logoH: 16,
+} as const;
+
+/**
+ * The disclaimer card a voice run opens on (Style.md § Disclaimer card): the run's configured text (Config.json
+ * `disclaimer.<narrator>`, required for a clone run, optional for the others) under a green check mark, on the run's own
+ * paper, whole from frame 0 and held `hold` seconds, then out on the exit curve while the page returns by the ink swap.
+ * It is an overlay: the narration, word timings, highlight and inserts keep their times underneath it.
+ *
+ * The mark is drawn, never a glyph: a `ground` disc `mark` px across with a `tick` stroke through `check` (points in a
+ * `box`-unit square, stroke `stroke` units, round caps). White on the disc is 5:1 and the disc is 4.4:1 on the default
+ * paper, so the mark clears the 3:1 floor for a non-text graphic. The text is the bold sans at `size` px on `leading`, centred and
+ * balanced inside `measure` px, `gap` px under the mark; the block centres on the optical centre. `maxChars` bounds the
+ * configured text so it sets in at most three lines that stay clear of the badge keep-out.
+ */
+export const DISCLAIMER = {
+  hold: 4,
+  mark: 168,
+  box: 100,
+  check: [[27, 52], [44, 69], [74, 35]] as readonly (readonly [number, number])[],
+  stroke: 10,
+  gap: 44,
+  size: 80,
+  leading: 1.15,
+  measure: 1240,
+  maxChars: 80,
+  ground: "#15803D",
+  tick: "#FFFFFF",
 } as const;
 
 /** A variant's signal rect in frame pixels. */

@@ -78,7 +78,7 @@ rows = [
   ["state_icon", { token = "agent", bold = true, fg = "#c0caf5" }, { token = "$model", fg = "#828bb8" }],
   # Amber, straight under the name: a finished agent that left questions for you.
   # Cleared by the next prompt.
-  [{ token = "$open", fg = "#e0af68", bold = true }],
+  [{ token = "$open", fg = "#ff9e64", bold = true }],
   [{ token = "$session", fg = "#c0caf5" }],
   [{ token = "$doing", fg = "#c0caf5" }],
   # `$workers` names background codex legs (`→ Sol ×2`), which Claude Code's agent display
@@ -87,7 +87,7 @@ rows = [
   # `state_text` shows the label LifeOS hooks report for each state ("working since 21:19",
   # "needs you · Push to origin"). Blocked is amber and bold: it is the row that needs you.
   # `$ctx` is reported only past 60%, so a healthy context takes no room.
-  [{ token = "state_text", fg = "#828bb8", rules = [{ starts_with = "needs you", fg = "#e0af68", bold = true }, { equals = "blocked", fg = "#e0af68", bold = true }] }, { token = "$ctx", fg = "#828bb8", rules = [{ contains = "nearly full", fg = "#e0af68", bold = true }, { contains = "filling", fg = "#7dcfff" }] }],
+  [{ token = "state_text", fg = "#828bb8", rules = [{ starts_with = "needs you", fg = "#ff9e64", bold = true }, { equals = "blocked", fg = "#ff9e64", bold = true }] }, { token = "$ctx", fg = "#828bb8", rules = [{ contains = "nearly full", fg = "#ff9e64", bold = true }, { contains = "filling", fg = "#7dcfff" }] }],
 ]
 
 # Codex panes run no LifeOS hooks, so none of the `$` tokens above reach them.
@@ -96,13 +96,23 @@ rows = [
 codex = [
   ["state_icon", { token = "agent", bold = true, fg = "#c0caf5" }],
   [{ token = "terminal_title_stripped", fg = "#c0caf5" }],
-  [{ token = "state_text", fg = "#828bb8", rules = [{ equals = "blocked", fg = "#e0af68", bold = true }] }],
+  [{ token = "state_text", fg = "#828bb8", rules = [{ equals = "blocked", fg = "#ff9e64", bold = true }] }],
 ]
 
 [ui.sidebar.spaces]
 # Herdr's gap is whole rows, so the choice is 0 or 1. Zero reads cramped under two-line titles.
 row_gap = 1
 rows = [
+  # State band (2026-11-08): herdr has no row backgrounds, so a solid full-block band in the
+  # state's colour sits straight above the name. Exactly one is set (hooks/lib/herdr-tabs.ts
+  # stateTokens): red a block, error or problem; orange a question or something for {{PRINCIPAL_NAME}} to
+  # do; blue active and running; green done.
+  [
+    { token = "$band_red", fg = "#f7768e" },
+    { token = "$band_orange", fg = "#ff9e64" },
+    { token = "$band_blue", fg = "#7aa2f7" },
+    { token = "$band_green", fg = "#9ece6a" },
+  ],
   # Line one: the kind-of-work symbol and the session name, as ONE token (2026-10-16). Herdr puts
   # ` · ` between any two text tokens on a row and has no setting to drop it, so the symbol
   # (hooks/lib/work-kind.ts, a Nerd Font glyph) leads the workspace label itself and shares
@@ -120,12 +130,12 @@ rows = [
   # `⏳ your call 3m`) whose colour warms with the wait: amber, then orange, red after 15m.
   [
     { token = "$st_working", fg = "#7aa2f7", bold = true },
-    { token = "$st_bg", fg = "#7dcfff" },
+    { token = "$st_bg", fg = "#7aa2f7" },
     { token = "$st_done", fg = "#9ece6a", bold = true },
     { token = "$st_failed", fg = "#f7768e", bold = true },
-    { token = "$wait_new", fg = "#e0af68", bold = true },
+    { token = "$wait_new", fg = "#ff9e64", bold = true },
     { token = "$wait", fg = "#ff9e64", bold = true },
-    { token = "$wait_late", fg = "#f7768e", bold = true },
+    { token = "$wait_late", fg = "#ff9e64", bold = true },
   ],
   # `$due` is the deadline a time suffix set, `$landed` the last commit the session made.
   [
@@ -159,6 +169,6 @@ accent = "#3B82F6"
 # cursor, kept a different hue so the two never blur.
 active_row_bg = "#34497e"
 selection_bg = "#4f3d7e"
-red = "#e0af68"      # blocked, needs input
-yellow = "#7dcfff"   # working (ascending)
-teal = "#34d399"     # done, not seen yet (cairn)
+red = "#ff9e64"      # blocked on you: an approval or question, so orange
+yellow = "#7aa2f7"   # working: blue
+teal = "#9ece6a"     # done, not seen yet: green

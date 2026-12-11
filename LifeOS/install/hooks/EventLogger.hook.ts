@@ -1,11 +1,17 @@
 #!/usr/bin/env bun
 /**
- * @version 1.2.0
- * 1.2.0 (2026-10-25, STATVS ISA F16 step 1, dual-write): the record gets one `skill-run` row per Skill call (skill,
+ * @version 1.0.3.3
+ * Replay ISA F22: every tool call, success or
+ *   failure, main session or subagent, also writes one `tool-call` row through LIFEOS/REPLAY/lib/timeline.ts: the tool,
+ *   the harness's duration_ms, ok/error/interrupted, whether it went to the background and its task id (Bash
+ *   backgroundTaskId, an async Agent's agentId) so its completion joins, the programs a Bash call ran, a redacted
+ *   description, the agent id and the resolved model. Never the command or other arguments. The record engine now
+ *   loads on every call; the hook is async on PostToolUse, so the tool never waits on it.
+ * 1.2.0 (2026-10-25, Replay ISA F16 step 1, dual-write): the record gets one `skill-run` row per Skill call (skill,
  *   intent when the args name one of the skill's intent files, session, the run line's run_id, an args digest) and one
  *   `tool-run` row per Bash call that runs a LifeOS tool with bun (a .ts under skills/<S>/Tools/ or LIFEOS/TOOLS/), with
  *   the exit code and the harness's duration_ms, on success (PostToolUse) and failure (PostToolUseFailure). Both go
- *   through LIFEOS/STATVS/lib/quality.ts, imported only when a call qualifies, so every other tool call pays one string
+ *   through LIFEOS/REPLAY/lib/quality.ts, imported only when a call qualifies, so every other tool call pays one string
  *   test; execution.jsonl and tool-activity.jsonl keep writing exactly as before, and a record fault is logged and never
  *   fails the hook.
  * 1.1.1 (2026-10-14): the skill run line is appended through
@@ -35,16 +41,11 @@
  *   5. ConfigAudit.hook.ts          → ConfigChange →
  *      MEMORY/OBSERVABILITY/config-changes.jsonl.
  *
- * 2026-10-09 (intent anatomy, ISA 20261009-intent-ideal-state ISC-6): PostToolUse
- * also runs the intent voice (lib/intent-voice.ts). A main-session Read of
- * skills/<Skill>/Intents/<Intent>.md during that skill's execution says "Running
- * the <Intent> intent in the <Skill> skill" once, replacing the per-intent curl
- * blocks. The POST is awaited under a short timeout before exit; this hook is
- * registered async on PostToolUse, so the wait never holds the tool.
+ * 2026-12-01 (interaction-upgrade ISA ISC-9): the intent voice ("Running the <Intent> intent in
+ * the <Skill> skill") is gone. No skill or intent is announced aloud.
  *
  * DISPATCH:
- *   PostToolUse        → tool-activity ALWAYS, + skill-execution when tool==Skill,
- *                        + intent voice when tool==Read of an intent file
+ *   PostToolUse        → tool-activity ALWAYS, + skill-execution for Skill and Codex skill loads
  *   PostToolUseFailure → tool-failure
  *   StopFailure        → stop-failure
  *   ConfigChange       → config-audit
@@ -66,7 +67,6 @@
 
 import {
   mkdirSync,
-  readFileSync,
   renameSync,
   statSync,
   writeFileSync,
@@ -82,10 +82,6 @@ import { appendPrivateLine, appendPrivateRecord, capture, captureGroundTruth, di
 import { resolveBun } from './lib/resolve-bin';
 import { getISOTimestamp, getPSTDate, getYearMonth } from './lib/time';
 import { invariant } from '../LIFEOS/TOOLS/Invariant';
-import { PULSE_BASE } from '../LIFEOS/PULSE/endpoint';
-import { maybeAnnounceIntent, postIntentVoice } from './lib/intent-voice';
-import { isDesktopChannel, logSkippedVoice } from './lib/notification-channel';
-import { readPick } from './lib/router-pick';
 import { bumpLastToolActivity, bumpLastToolActivityByUUID } from './lib/isa-utils';
 import {
   buildExecutionLine,
@@ -129,6 +125,7 @@ interface ToolUseInput {
   tool_name?: string;
   tool_input?: Record<string, unknown>;
   tool_response?: unknown;
+  codex_skill_load?: string;
   /** Tool execution time in milliseconds (harness field; excludes permission-prompt and hook time). */
   duration_ms?: number;
   // Present ONLY when the call originates from a subagent; absent in the main
@@ -161,17 +158,16 @@ export const SKILL_ARGS_KEEP = 200;
 // execution.jsonl is the ONE skill-run record. Besides the original fields it
 // carries session_id, turn, a generated run_id, parent_run_id and
 // prior_run_id_same_turn. Unknown values stay null; nothing here guesses.
-//   turn          — the router turn id of the prompt being worked, read through
-//                   readPick (hooks/lib/router-pick.ts) with its staleness guard:
-//                   a pick older than TURN_MAX_AGE_MS belongs to an earlier
-//                   prompt the advisor did not overwrite, so it reads as null.
+//   turn          — always null since 2026-11-10: it was the router turn id from
+//                   the per-turn router pick, which nothing has written since
+//                   the front door left; the pick reader was cut with the router.
 //   parent_run_id — ONLY an explicit carrier: LIFEOS_PARENT_RUN_ID in the
 //                   environment, set by whatever spawned this session for a
 //                   run it owns. Sequence is not parentage, so absent carrier
 //                   means null (F-W7 / A4).
-//   prior_run_id_same_turn — the previous run recorded for this session when it
-//                   shares a known turn with this one: an ordering fact, never
-//                   a claim of nesting. Run state is one small file per session.
+//   prior_run_id_same_turn — null for the same reason: it linked runs that shared a
+//                   known turn, and no turn is known. Run state is one small file
+//                   per session, read by hooks/lib/run-attribution.ts.
 //   NESTING THROUGH AGENTS (ISC-25, checked 2026-09-30): a Skill called from inside a
 //                   subagent arrives with session_id identical to the parent's plus agent_id and
 //                   agent_type, and NOTHING that names the parent run or the Agent call that spawned
@@ -183,29 +179,14 @@ export const SKILL_ARGS_KEEP = 200;
 //                   (a headless child process) must set; no spawner in this tree sets it today.
 const SAFE_SESSION = /^[A-Za-z0-9_-]{1,128}$/;
 const RUN_ID = /^run_[0-9a-f-]{36}$/;
-const TURN_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const RUN_STATE_DIR = (): string => process.env.LIFEOS_RUN_STATE_DIR || lifeosPath('MEMORY', 'STATE', 'run-state');
 
-interface RunState { run_id: string; turn: string | null; skill: string; ts: string }
-
-function currentTurn(session: string | null, now = Date.now()): string | null {
-  if (!session || !SAFE_SESSION.test(session)) return null;
-  const pick = readPick(session, now - TURN_MAX_AGE_MS);
-  return pick && typeof pick.turn === 'string' && pick.turn.length > 0 ? pick.turn : null;
-}
+interface RunState { run_id: string; skill: string; ts: string }
 
 /** The explicit parent carrier, or null. A malformed value is ignored rather than recorded as a parent. */
 function explicitParent(): string | null {
   const v = process.env.LIFEOS_PARENT_RUN_ID;
   return typeof v === 'string' && RUN_ID.test(v) ? v : null;
-}
-
-function readRunState(session: string | null): RunState | null {
-  if (!session || !SAFE_SESSION.test(session)) return null;
-  try {
-    const s = JSON.parse(readFileSync(join(RUN_STATE_DIR(), session + '.json'), 'utf8')) as RunState;
-    return typeof s.run_id === 'string' && s.run_id ? s : null;
-  } catch { return null; }
 }
 
 function writeRunState(session: string | null, state: RunState): void {
@@ -220,27 +201,61 @@ function writeRunState(session: string | null, state: RunState): void {
 
 function buildRunLine(data: ToolUseInput, skill: string, args: string, ts: string): Record<string, unknown> {
   const session = typeof data.session_id === 'string' && data.session_id ? data.session_id : null;
-  const turn = currentTurn(session);
-  const prior = readRunState(session);
   const run_id = 'run_' + randomUUID();
   const parent_run_id = explicitParent();
-  const prior_run_id_same_turn = prior && turn !== null && prior.turn === turn ? prior.run_id : null;
   invariant(skill.length > 0 && RUN_ID.test(run_id), 'a run line names a skill and carries a run id');
-  invariant(parent_run_id !== run_id && prior_run_id_same_turn !== run_id, 'a run is never its own parent or predecessor');
-  try { writeRunState(session, { run_id, turn, skill, ts }); } catch { /* state is best effort; the line still lands */ }
+  invariant(parent_run_id !== run_id, 'a run is never its own parent');
+  try { writeRunState(session, { run_id, skill, ts }); } catch { /* state is best effort; the line still lands */ }
   return {
     ...buildExecutionLine(skill, args, ts),
     session_id: session,
-    turn,
+    turn: null,
     run_id,
     parent_run_id,
-    prior_run_id_same_turn,
+    prior_run_id_same_turn: null,
     ...(typeof data.agent_id === 'string' ? { agent_id: data.agent_id } : {}),
     ...(typeof data.agent_type === 'string' ? { agent_type: data.agent_type } : {}),
   };
 }
 
-function handlePostToolUse(raw: string): StatvsWork | null {
+function activityDetails(toolName: string, data: ToolUseInput): {
+  tool_input_preview: string;
+  ground_truth?: Record<string, unknown>;
+} {
+  const input = data.tool_input ?? {};
+  const response = data.tool_response && typeof data.tool_response === 'object'
+    ? data.tool_response as Record<string, unknown>
+    : {};
+  const metadata: Record<string, unknown> = {};
+  let groundTruth: Record<string, unknown> | undefined;
+  const filePath = input.file_path ?? input.notebook_path;
+  const fileTool = ['Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit'].includes(toolName);
+  if (fileTool && typeof filePath === 'string') {
+    const path = capture(filePath, 500);
+    const pathKey = toolName === 'NotebookEdit' ? 'notebook_path' : 'file_path';
+    metadata[pathKey] = path;
+    // Supply only metadata to the shared helper so it can still add its repository snapshot.
+    groundTruth = captureGroundTruth(toolName, { file_path: path }, undefined) ?? { [pathKey]: path };
+    if (typeof input.content === 'string') groundTruth.content_bytes = Buffer.byteLength(input.content);
+    if (typeof input.old_string === 'string') groundTruth.removed_bytes = Buffer.byteLength(input.old_string);
+    if (typeof input.new_string === 'string') groundTruth.added_bytes = Buffer.byteLength(input.new_string);
+    if (Array.isArray(input.edits)) groundTruth.edit_count = input.edits.length;
+  } else if (toolName === 'Bash') {
+    if (typeof input.command === 'string') metadata.command = '[REDACTED]';
+    groundTruth = { exit_code: exitCodeOf(data, 'success') };
+    if (typeof response.stdout === 'string') groundTruth.stdout_bytes = Buffer.byteLength(response.stdout);
+    if (typeof response.stderr === 'string') groundTruth.stderr_bytes = Buffer.byteLength(response.stderr);
+  } else if (toolName === 'Skill' && typeof input.skill === 'string') {
+    metadata.skill = input.skill;
+  }
+  const includePreview = process.env.LIFEOS_TOOL_CONTENT_PREVIEWS === '1' && toolName !== 'Bash' && !fileTool;
+  return {
+    tool_input_preview: previewJson(includePreview ? input : metadata, 300),
+    ...(groundTruth ? { ground_truth: groundTruth } : {}),
+  };
+}
+
+function handlePostToolUse(raw: string, endedAt: string): ReplayWork | null {
   // ── ToolActivityTracker logic (ALWAYS) ────────────────────────────────
   let data: ToolUseInput;
   try {
@@ -249,16 +264,10 @@ function handlePostToolUse(raw: string): StatvsWork | null {
     console.error('[ToolActivityTracker]', e instanceof Error ? e.message : String(e));
     return null;
   }
-  const work: StatvsWork = { skillRun: null, toolRuns: toolRunsFor(data, 'success') };
+  const work: ReplayWork = { skillRun: null, toolRuns: toolRunsFor(data, 'success'), toolCall: safeToolCall(data, 'success', endedAt) };
 
   try {
     const toolName = data.tool_name || 'unknown';
-
-    const inputPreview = data.tool_input ? previewJson(data.tool_input, 300) : '';
-
-    const groundTruth = data.tool_input
-      ? captureGroundTruth(toolName, data.tool_input, data.tool_response)
-      : undefined;
 
     const event = {
       timestamp: getISOTimestamp(),
@@ -267,11 +276,12 @@ function handlePostToolUse(raw: string): StatvsWork | null {
       type: 'tool_use',
       session_id: data.session_id,
       tool_name: toolName,
-      tool_input_preview: inputPreview,
+      outcome: 'ok',
+      ...(typeof data.duration_ms === 'number' && Number.isFinite(data.duration_ms) && data.duration_ms >= 0 ? { duration_ms: data.duration_ms } : {}),
+      ...activityDetails(toolName, data),
       // Subagent attribution when present (public issue #1806, @xmasyx).
       ...(typeof data.agent_id === 'string' ? { agent_id: data.agent_id } : {}),
       ...(typeof data.agent_type === 'string' ? { agent_type: data.agent_type } : {}),
-      ...(groundTruth ? { ground_truth: groundTruth } : {}),
     };
 
     appendPrivateLine(ACTIVITY_FILE, event);
@@ -318,14 +328,16 @@ function handlePostToolUse(raw: string): StatvsWork | null {
     console.error('[ToolActivityTracker]', e instanceof Error ? e.message : String(e));
   }
 
-  // ── SkillExecutionLog logic (ADDITIONAL, only when tool_name === "Skill") ──
+  // ── SkillExecutionLog logic ──
   // Runs regardless of any failure above — the two writes are independent, and
   // downstream reads execution.jsonl separately from tool-activity.jsonl.
-  if (data.tool_name === 'Skill') {
+  const isSkillTool = data.tool_name === 'Skill';
+  const codexSkill = data.tool_name === 'Bash' && typeof data.codex_skill_load === 'string' ? data.codex_skill_load : null;
+  if (isSkillTool || codexSkill) {
     try {
-      const skill = extractSkillName(data.tool_input);
+      const skill = isSkillTool ? extractSkillName(data.tool_input) : codexSkill;
       if (skill) {
-        const args = extractSkillArgs(data.tool_input);
+        const args = isSkillTool ? extractSkillArgs(data.tool_input) : '';
         const ts = isoZTimestamp(getISOTimestamp());
         const line = buildRunLine(data, skill, capture(args, SKILL_ARGS_KEEP), ts);
         appendSkillJsonLine(EXECUTION_FILE, line);
@@ -339,14 +351,19 @@ function handlePostToolUse(raw: string): StatvsWork | null {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// STATVS dual-write: skill-run and tool-run rows (STATVS ISA F16, step 1)
+// Replay dual-write: skill-run and tool-run rows (Replay ISA F16, step 1)
 // ═════════════════════════════════════════════════════════════════════════
-// The record module (LIFEOS/STATVS/lib/quality.ts, which loads the record engine) is imported only when a call owes a
+// The record module (LIFEOS/REPLAY/lib/quality.ts, which loads the record engine) is imported only when a call owes a
 // row: a Skill call, or a Bash call that runs a LifeOS tool with bun. Every other call pays toolRunsFor's string test.
 
 export interface SkillRunRow { skill: string; intent?: string; session_id?: string; run_id?: string; args_hash?: string }
 export interface ToolRunRow { tool: string; exit_code: number; ms: number; session_id?: string; skill?: string }
-interface StatvsWork { skillRun: SkillRunRow | null; toolRuns: ToolRunRow[] }
+/** The timeline row for one call; the shape lib/timeline.ts recordToolCall takes (ToolCallRecord). */
+export interface ToolCallRow {
+  session_id: string; tool: string; ms: number | null; outcome: 'ok' | 'error' | 'interrupted'; background: boolean; ended_at: string;
+  tool_use_id?: string; task_id?: string; agent_id?: string; agent_type?: string; exit_code?: number; bins?: string[]; description?: string; model?: string;
+}
+interface ReplayWork { skillRun: SkillRunRow | null; toolRuns: ToolRunRow[]; toolCall: ToolCallRow | null }
 
 const ID_SHAPE = /^[^\s\u0000-\u001f]{1,160}$/;
 const INTENT_WORD = /^[A-Z][A-Za-z0-9]{1,63}$/;
@@ -437,38 +454,100 @@ export function toolRunsFor(data: { session_id?: unknown; tool_name?: unknown; t
   return runs.map((r) => ({ tool: r.tool, exit_code, ms: Math.round(data.duration_ms as number), ...(session ? { session_id: session } : {}), ...(r.skill ? { skill: r.skill } : {}) }));
 }
 
-/** Append the rows a call owes. Never throws: the record's own refusals are logged by quality.ts, anything else here. */
-async function writeStatvs(work: StatvsWork | null): Promise<void> {
-  if (!work || (!work.skillRun && work.toolRuns.length === 0)) return;
+/** sandbox-exec options that take a value: the profile, a profile file, a named profile, a parameter. */
+const SANDBOX_VALUE_FLAGS = new Set(['-p', '-f', '-n', '-D']);
+
+/**
+ * Programs a Bash command runs, distinct and in order, at most MAX_BINS, through the shared shell parser. A sandboxed
+ * call (the harness wraps a subagent's command as `sandbox-exec -p <profile> <shell> -c <command>`) is unwrapped, so it
+ * names the programs the command ran rather than the sandbox.
+ */
+export function bashBins(command: string, depth = 0): string[] {
+  const sh = require('./lib/shell-commands') as typeof import('./lib/shell-commands');
+  const out: string[] = [];
+  const add = (name: string): void => {
+    if (out.length < MAX_BINS && /^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$/.test(name) && !out.includes(name)) out.push(name);
+  };
+  for (const c of sh.simpleCommands(command).commands) {
+    const name = sh.programName(c.argv[0]);
+    if (name === 'sandbox-exec' && depth < 2) {
+      let i = 1;
+      while (i < c.argv.length && c.argv[i]!.startsWith('-') && c.argv[i] !== '--') i += SANDBOX_VALUE_FLAGS.has(c.argv[i]!) ? 2 : 1;
+      if (c.argv[i] === '--') i++;
+      const inner = c.argv.slice(i);
+      const script = inner.length >= 3 && inner[1] === '-c' && /^(?:ba|z|da|k)?sh$/.test(sh.programName(inner[0])) ? inner[2]! : null;
+      if (script !== null) for (const b of bashBins(script, depth + 1)) add(b);
+      else if (inner[0]) add(sh.programName(inner[0]));
+      continue;
+    }
+    add(name);
+  }
+  return out;
+}
+export const MAX_BINS = 5;
+const DESCRIPTION_KEEP = 160;
+
+/**
+ * The tool-call row one call owes (Replay ISA F22), or null without a usable session id. Everything here is read from
+ * the payload: the harness's own duration (null when absent, never a made-up 0), the background flag from the input's
+ * run_in_background or the response's background task id or async launch, and only names and a redacted description,
+ * never the command or other arguments.
+ */
+export function toolCallFor(data: ToolUseInput & { tool_use_id?: unknown; error?: unknown; is_interrupt?: unknown }, outcome: 'success' | 'failure', endedAt: string): ToolCallRow | null {
+  const session = typeof data.session_id === 'string' && SAFE_SESSION.test(data.session_id) ? data.session_id : null;
+  const tool = typeof data.tool_name === 'string' && ID_SHAPE.test(data.tool_name) ? data.tool_name : null;
+  if (!session || !tool) return null;
+  const input = (data.tool_input && typeof data.tool_input === 'object' ? data.tool_input : {}) as Record<string, unknown>;
+  const response = (data.tool_response && typeof data.tool_response === 'object' ? data.tool_response : {}) as Record<string, unknown>;
+  const ms = typeof data.duration_ms === 'number' && Number.isFinite(data.duration_ms) && data.duration_ms >= 0 ? data.duration_ms : null;
+  const asyncAgent = response.isAsync === true || response.status === 'async_launched';
+  const taskId = [response.backgroundTaskId, asyncAgent ? response.agentId : undefined, response.taskId, response.task_id]
+    .find((v): v is string => typeof v === 'string' && ID_SHAPE.test(v));
+  const background = input.run_in_background === true || typeof response.backgroundTaskId === 'string' || asyncAgent;
+  const row: ToolCallRow = {
+    session_id: session, tool, ms, background, ended_at: endedAt,
+    outcome: outcome === 'success' ? 'ok' : data.is_interrupt === true ? 'interrupted' : 'error',
+  };
+  if (typeof data.tool_use_id === 'string' && ID_SHAPE.test(data.tool_use_id)) row.tool_use_id = data.tool_use_id;
+  if (background && taskId) row.task_id = taskId;
+  if (typeof data.agent_id === 'string' && ID_SHAPE.test(data.agent_id)) row.agent_id = data.agent_id;
+  if (typeof data.agent_type === 'string' && ID_SHAPE.test(data.agent_type)) row.agent_type = data.agent_type;
+  if (tool === 'Bash') {
+    row.exit_code = exitCodeOf(data, outcome);
+    if (typeof input.command === 'string') {
+      try { const bins = bashBins(input.command); if (bins.length) row.bins = bins; }
+      catch (e) { console.error('[EventLogger] tool-call bins not parsed:', e instanceof Error ? e.message : String(e)); }
+    }
+  }
+  if (typeof input.description === 'string' && input.description.trim()) row.description = capture(input.description, DESCRIPTION_KEEP);
+  if (typeof response.resolvedModel === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,79}$/.test(response.resolvedModel)) row.model = response.resolvedModel;
+  return row;
+}
+
+/** toolCallFor that never throws: a fault costs the row, logged, never the hook. */
+function safeToolCall(data: Parameters<typeof toolCallFor>[0], outcome: 'success' | 'failure', endedAt: string): ToolCallRow | null {
+  try { return toolCallFor(data, outcome, endedAt); }
+  catch (e) { console.error('[EventLogger] tool-call row not built:', e instanceof Error ? e.message : String(e)); return null; }
+}
+
+/** Append the rows a call owes. Never throws: the record's own refusals are logged by quality.ts and timeline.ts, anything else here. */
+async function writeReplay(work: ReplayWork | null): Promise<void> {
+  if (!work) return;
+  if (work.toolCall) {
+    try {
+      const t = await import('../LIFEOS/REPLAY/lib/timeline.ts');
+      t.recordToolCall(work.toolCall);
+    } catch (e) {
+      console.error('[EventLogger] tool-call row not written:', e instanceof Error ? e.message : String(e));
+    }
+  }
+  if (!work.skillRun && work.toolRuns.length === 0) return;
   try {
-    const q = await import('../LIFEOS/STATVS/lib/quality.ts');
+    const q = await import('../LIFEOS/REPLAY/lib/quality.ts');
     if (work.skillRun) q.recordSkillRun(work.skillRun);
     for (const t of work.toolRuns) q.recordToolRun(t);
   } catch (e) {
-    console.error('[EventLogger] STATVS row not written:', e instanceof Error ? e.message : String(e));
-  }
-}
-
-// ── Intent voice (PostToolUse, Read only) ────────────────────────────────────
-// One announcement per intent per execution, replacing the per-intent curl blocks.
-// All gating (main session, recent Skill call, dedupe, desktop channel) lives in
-// lib/intent-voice.ts. Fail-open: any fault is logged to stderr and swallowed.
-const INTENT_VOICE_STATE_DIR = lifeosPath('MEMORY', 'STATE', 'intent-voice');
-
-async function announceIntentIfDue(raw: string): Promise<void> {
-  try {
-    const data = JSON.parse(raw) as ToolUseInput;
-    if (data.tool_name !== 'Read') return;
-    await maybeAnnounceIntent(data, {
-      now: Date.now(),
-      executionFile: EXECUTION_FILE,
-      stateDir: INTENT_VOICE_STATE_DIR,
-      isDesktop: isDesktopChannel,
-      post: (message) => postIntentVoice(PULSE_BASE, message),
-      onChannelSkip: (message, sessionId) => logSkippedVoice({ hookLabel: 'IntentVoice', message, sessionId }),
-    });
-  } catch (e) {
-    console.error('[IntentVoice]', e instanceof Error ? e.message : String(e));
+    console.error('[EventLogger] Replay row not written:', e instanceof Error ? e.message : String(e));
   }
 }
 
@@ -485,6 +564,8 @@ interface ToolFailureInput {
   error?: string;
   is_interrupt?: boolean;
   duration_ms?: number;
+  agent_id?: string;
+  agent_type?: string;
 }
 
 interface ToolFailureEvent {
@@ -494,15 +575,19 @@ interface ToolFailureEvent {
   tool_name: string;
   error: string;
   tool_input_preview: string;
+  /** Present when a subagent made the call, so Pulse can credit the failure to it (the tool-activity rows carry the same two). */
+  agent_id?: string;
+  agent_type?: string;
 }
 
 const FAILURES_FILE = join(OBS_DIR, 'tool-failures.jsonl');
 
-function handlePostToolUseFailure(raw: string): StatvsWork | null {
-  let work: StatvsWork | null = null;
+function handlePostToolUseFailure(raw: string, endedAt: string): ReplayWork | null {
+  let work: ReplayWork | null = null;
   try {
     const data: ToolFailureInput = JSON.parse(raw);
-    try { work = { skillRun: null, toolRuns: toolRunsFor(data, 'failure') }; } catch { /* the failure log still lands */ }
+    const toolCall = safeToolCall(data, 'failure', endedAt);
+    try { work = { skillRun: null, toolRuns: toolRunsFor(data, 'failure'), toolCall }; } catch { work = { skillRun: null, toolRuns: [], toolCall }; }
     const toolName = data.tool_name || 'unknown';
     const error = data.error || 'unknown error';
 
@@ -518,6 +603,8 @@ function handlePostToolUseFailure(raw: string): StatvsWork | null {
       error: cleanError.slice(0, 1000),
       tool_input_preview: inputPreview,
     };
+    if (typeof data.agent_id === 'string' && ID_SHAPE.test(data.agent_id)) event.agent_id = data.agent_id;
+    if (typeof data.agent_type === 'string' && ID_SHAPE.test(data.agent_type)) event.agent_type = data.agent_type;
 
     appendPrivateLine(FAILURES_FILE, event);
     console.error(`[ToolFailureTracker] Logged failure: ${toolName} — ${cleanError.slice(0, 80)}`);
@@ -528,7 +615,7 @@ function handlePostToolUseFailure(raw: string): StatvsWork | null {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// 4. StopFailure: StopFailureHandler (log-only; no voice per 2026-06-11)
+// 4. StopFailure: StopFailureHandler (log-only)
 // ═════════════════════════════════════════════════════════════════════════
 
 interface StopFailureInput {
@@ -635,6 +722,8 @@ function handleConfigChange(raw: string): void {
 // ═════════════════════════════════════════════════════════════════════════
 
 async function main(): Promise<void> {
+  // When the hook saw the call end: the tool-call row's time, taken before stdin is read.
+  const endedAt = new Date().toISOString();
   try {
     const raw = await readStdin();
     if (!raw.trim()) { process.exit(0); }
@@ -651,12 +740,12 @@ async function main(): Promise<void> {
 
     switch (eventName) {
       case 'PostToolUse': {
-        const work = handlePostToolUse(raw);
-        await Promise.all([announceIntentIfDue(raw), writeStatvs(work)]);
+        const work = handlePostToolUse(raw, endedAt);
+        await writeReplay(work);
         break;
       }
       case 'PostToolUseFailure':
-        await writeStatvs(handlePostToolUseFailure(raw));
+        await writeReplay(handlePostToolUseFailure(raw, endedAt));
         break;
       case 'StopFailure':
         handleStopFailure(raw);

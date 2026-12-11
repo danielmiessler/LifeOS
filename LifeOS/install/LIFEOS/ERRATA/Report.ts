@@ -1,5 +1,5 @@
 /**
- * @version 1.0.0
+ * @version 1.0.1.0
  * Report.ts — Errata's own state, told once a day (current-ideal-delta F5).
  *
  * Errata reports to Vigil like every other LifeOS system: one roll-up event a day with counts by system and kind
@@ -17,7 +17,7 @@ import { emitVigilEvent, vigilEvent, type VigilEvent } from "../TOOLS/lib/VigilO
 import { landedImpacts, type LandedReport } from "./Landed";
 import { loadSources } from "./OutputJoin";
 import { ERRATA_STATE_DIR, ErrataStore, TENANT_SOURCES, stateDirFor } from "./Store";
-import type { Erratum, Status } from "./Schema";
+import { incidentMirrorOf, type Erratum, type Status } from "./Schema";
 
 /** The shared file contract the Current State region reads: counts and ids only. */
 export interface ErrataState {
@@ -65,7 +65,11 @@ const tally = (values: string[]): Record<string, number> => {
   return out;
 };
 
-/** The ledger's state over the window. Rows the evidence projector inferred (`detected`) are never counted. Pure. */
+/**
+ * The ledger's state over the window. Rows the evidence projector inferred (`detected`) are never counted. The stuck
+ * count leaves out incident mirrors (incidentMirrorOf): the incident record owns them and the pipeline never enriches
+ * or triages them (Errata ISA ISC-241). Pure.
+ */
 export function errataState(rows: Erratum[], landed: LandedReport, now: Date): ErrataState {
   const from = now.getTime() - WINDOW_DAYS * 86_400_000, stuckBefore = now.getTime() - STUCK_HOURS * 3_600_000;
   const counted = rows.filter((e) => e.source !== "detected");
@@ -77,7 +81,7 @@ export function errataState(rows: Erratum[], landed: LandedReport, now: Date): E
     total: recent.length,
     by_system: tally(recent.map((e) => e.system)),
     by_kind: byKind,
-    stuck: counted.filter((e) => WAITING.has(e.status) && !NOT_PIPELINED.has(e.source) && Date.parse(e.ts) < stuckBefore).length,
+    stuck: counted.filter((e) => WAITING.has(e.status) && !NOT_PIPELINED.has(e.source) && incidentMirrorOf(e) === null && Date.parse(e.ts) < stuckBefore).length,
     praise: byKind.praise ?? 0,
     landed_rose: [...new Set(landed.impacts.filter((i) => i.impact.verdict === "higher").map((i) => i.upgrade_id))].sort(),
   };

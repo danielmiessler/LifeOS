@@ -6,7 +6,7 @@
  * A consumer is any file that reaches a model through the registry: `CROSS_VENDOR.<lane>`,
  * `CROSS_VENDOR["<lane>"]`, `CURRENT.<tier>`, `currentModel("<tier>")`, `--lane <lane>`, or an
  * agent whose frontmatter resolves to the lane or tier. A model id typed anywhere else is drift,
- * and `UpdateModels.ts --check` fails on it. (principal directive, 2026-09-22)
+ * and `UpdateModels.ts --check` fails on it.
  */
 
 import { spawnSync } from "node:child_process";

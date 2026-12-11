@@ -1,6 +1,6 @@
 /**
  * CortexLedgerCore — the append-only event ledger behind the hot-layer memory
- * files (log-plus-projection, design run 20260816-cortex-ledger-design).
+ * files, which are projections of the event log.
  *
  * The invariant this file carries: **curated ⟺ folded** — every autonomically
  * curated byte of a fold-owned memory file is a deterministic render of ledger
@@ -31,7 +31,7 @@
  * CORTEX_LEDGER_ROOT overrides the root for tests only.
  *
  * The generic primitives (sha256, canonical JSON, the chain step, the O_EXCL
- * lock, torn-tail quarantine) come from LedgerCore, shared with STATVS (STATVS
+ * lock, torn-tail quarantine) come from LedgerCore, shared with Replay (Replay
  * ISA ISC-26). Cortex keeps its own on-disk names: the quarantine file is
  * `torn-<stamp>.txt` in the ledger dir, the temp file is `<events>.tmp`, and
  * the incident row goes to ledger-incidents.jsonl. The lock never takes over a
@@ -51,7 +51,7 @@ import {
   writeSync,
   appendFileSync,
 } from "node:fs";
-import { getClaudeDir } from "../Paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat — aliased resolve sites missed by the 09-03 sweep
+import { getClaudeDir } from "../Paths"; // public issues #1665 and #1584
 import { dirname, resolve as pathResolve } from "node:path";
 import { invariant, InvariantViolation } from "../Invariant";
 import { sha256, rowHash, withFileLock, quarantineTornTail as quarantineTail } from "./LedgerCore";

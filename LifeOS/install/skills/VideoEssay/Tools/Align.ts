@@ -2,6 +2,7 @@
 import { join } from "node:path";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { argValue, ensureDir, readJson, resolveRunDir, runPaths, writeJson, type Post, type Word } from "./Lib.ts";
+import { checkThreads } from "../../../LIFEOS/TOOLS/CpuBudget.ts";
 
 const units = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(" ");
 const tens = "zero ten twenty thirty forty fifty sixty seventy eighty ninety".split(" ");
@@ -86,7 +87,7 @@ export async function align(runDir: string, model = "small.en"): Promise<Alignme
   const probe = Bun.spawn(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", paths.narrationWav], { stdout: "pipe", stderr: "pipe" });
   const [duration, probeCode] = await Promise.all([new Response(probe.stdout).text(), probe.exited]);
   invariant(probeCode === 0 && Number(duration) > 0, "narration duration unavailable");
-  const p = Bun.spawn(["whisper", paths.narrationWav, "--model", model, "--language", "en", "--word_timestamps", "True", "--output_format", "json", "--output_dir", out, "--fp16", "False", "--verbose", "False"], { stdout: "ignore", stderr: "pipe" });
+  const p = Bun.spawn(["whisper", paths.narrationWav, "--threads", String(checkThreads()), "--model", model, "--language", "en", "--word_timestamps", "True", "--output_format", "json", "--output_dir", out, "--fp16", "False", "--verbose", "False"], { stdout: "ignore", stderr: "pipe" });
   const [err, code] = await Promise.all([new Response(p.stderr).text(), p.exited]);
   invariant(code === 0, `whisper failed: ${err.slice(-400)}`);
   const transcript = readJson<{ segments: { words: { word: string; start: number; end: number }[] }[] }>(join(out, "narration.json"));

@@ -4,20 +4,22 @@
  * (ISC-71). None of these writes a definition file; that is definitions.ts.
  */
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { parse, parseDocument } from "yaml";
 import { invariant } from "../../TOOLS/Invariant.ts";
 import { parseDefinitionText, type DefinitionV2, type StepV2 } from "./format.ts";
+import { standingFor } from "./standing.ts";
 import { message } from "./format.ts";
 import { readClaims, readLedger, RUN_STATUSES, appendRecord, stopMarkerPath, writeFileAtomic, type Claim, type LedgerRecord, type LedgerStep } from "./ledger.ts";
 import { definitionsDir, DEFINITION_SUFFIX, ledgerPath, NAME_RE, pathForName } from "./paths.ts";
+import { dispatcherStateDir } from "./failing-hold.ts";
 import { resolveActions, runDefinition } from "./runner.ts";
 
 /* ── Events (ISC-71) ────────────────────────────────────────────────────── */
 
-export const EVENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+export { EVENT_NAME_RE } from "./events.ts";
+import { recordEvent } from "./events.ts";
 
 export interface EventRecord {
   schema: 1;
@@ -27,29 +29,24 @@ export interface EventRecord {
   emitted_at: string;
 }
 
-/** Where emitted events wait for the dispatcher: `events/` beside the ledger. */
-export const eventsDir = (ledger: string = ledgerPath()): string => join(dirname(ledger), "events");
+/** Where emitted events wait. Producers and the dispatcher share this path so queued events are picked up. */
+export const eventsDir = (ledger: string = ledgerPath()): string => join(dispatcherStateDir(ledger), "events");
 
-/** Writes one event file. The dispatcher reads `events/*.event.json` and starts every enabled workflow with a matching event trigger. */
+/** Writes one event into the dispatcher's inbox as `<id>.json`; the next tick starts every enabled workflow with a matching event trigger and moves the file to `done/`. */
 export function emitEvent(name: string, input: unknown, opts: { ledger?: string; now?: Date } = {}): { event: EventRecord; path: string } {
-  invariant(EVENT_NAME_RE.test(name), `"${name}" is not an event name`);
-  const now = opts.now ?? new Date();
-  const event: EventRecord = { schema: 1, id: randomUUID(), name, input, emitted_at: now.toISOString() };
-  const dir = eventsDir(opts.ledger);
-  mkdirSync(dir, { recursive: true });
-  const path = join(dir, `${event.emitted_at.replace(/[:.]/g, "-")}-${event.id}.event.json`);
-  writeFileAtomic(path, `${JSON.stringify(event)}\n`);
-  return { event, path };
+  const { id, path, at } = recordEvent(dispatcherStateDir(opts.ledger ?? ledgerPath()), name, input, opts.now ? { now: opts.now } : {});
+  return { event: { schema: 1, id, name, input, emitted_at: at }, path };
 }
 
 export function pendingEvents(ledger: string = ledgerPath()): EventRecord[] {
   const dir = eventsDir(ledger);
   if (!existsSync(dir)) return [];
   const out: EventRecord[] = [];
-  for (const file of readdirSync(dir).filter(f => f.endsWith(".event.json")).sort()) {
+  for (const file of readdirSync(dir).filter(f => f.endsWith(".json")).sort()) {
     try {
-      const parsed = JSON.parse(readFileSync(join(dir, file), "utf8")) as EventRecord;
-      if (parsed.schema === 1 && typeof parsed.name === "string" && typeof parsed.id === "string") out.push(parsed);
+      // The inbox also holds events other writers recorded (dispatcher.ts event, Vigil), which carry `at` and no schema.
+      const parsed = JSON.parse(readFileSync(join(dir, file), "utf8")) as Partial<EventRecord> & { at?: string };
+      if (typeof parsed.name === "string" && typeof parsed.id === "string") out.push({ schema: 1, id: parsed.id, name: parsed.name, input: parsed.input, emitted_at: parsed.emitted_at ?? parsed.at ?? "" });
     } catch {
       /* a half-written event is not an event yet */
     }
@@ -63,7 +60,7 @@ export function eventTargets(name: string, home: string = definitionsDir()): str
   const out: string[] = [];
   for (const file of readdirSync(home).filter(f => f.endsWith(DEFINITION_SUFFIX)).sort()) {
     try {
-      const def = parseDefinitionText(readFileSync(join(home, file), "utf8"), join(home, file));
+      const def = parseDefinitionText(readFileSync(join(home, file), "utf8"), join(home, file), { standing: standingFor(join(home, file)) });
       if (def.enabled === false) continue;
       if (def.triggers.some(t => t.type === "event" && t.name === name && t.enabled !== false)) out.push(def.name);
     } catch {
@@ -236,6 +233,68 @@ export function stopRun(runId: string, ledger: string = ledgerPath(), now: Date 
   return { ok: true, run_id: runId, workflow: claim.workflow, requested: true, closed: true };
 }
 
+/* ── Dead runs (running-work watch M5, reopens ISC-80) ──────────────────── */
+
+/** ps elapsed time [[dd-]hh:]mm:ss in seconds, or null. */
+export function etimeSeconds(s: string): number | null {
+  const m = s.trim().match(/^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/);
+  if (!m) return null;
+  return Number(m[1] ?? 0) * 86400 + Number(m[2] ?? 0) * 3600 + Number(m[3]) * 60 + Number(m[4]);
+}
+
+/**
+ * The pids, out of `pids`, that belong to a runner still alive: the pid exists AND its process started no later than the
+ * run did (with START_SLACK_S of slack). A pid macOS has since handed to another program started after the run, so it reads
+ * dead for this run even though the process exists.
+ */
+export const START_SLACK_S = 120;
+export function liveRunners(runs: { pid: number; startedMs: number }[], now: number = Date.now(), ps: (pids: number[]) => string = psEtimes): Set<number> {
+  const alive = new Set<number>();
+  if (!runs.length) return alive;
+  const ages = new Map<number, number>();
+  for (const line of ps(runs.map(r => r.pid)).split("\n")) {
+    const [pid, etime] = line.trim().split(/\s+/);
+    const age = etimeSeconds(etime ?? "");
+    if (pid && age !== null) ages.set(Number(pid), age);
+  }
+  for (const r of runs) {
+    const age = ages.get(r.pid);
+    if (age !== undefined && now - age * 1000 <= r.startedMs + START_SLACK_S * 1000) alive.add(r.pid);
+  }
+  return alive;
+}
+function psEtimes(pids: number[]): string {
+  const r = Bun.spawnSync(["ps", "-o", "pid=,etime=", "-p", pids.join(",")], { stdout: "pipe", stderr: "ignore" });
+  return r.stdout.toString();
+}
+
+export interface DeadRunsResult { closed: { run_id: string; workflow: string; started_at: string }[]; errors: string[] }
+
+/**
+ * Closes every in-flight run that is past its deadline and whose runner is gone, as `stopped` with the reason in its error
+ * (stopped, never abandoned: a streak of old dead runs written now must not read as fresh failures and hold a healthy
+ * workflow). A run past its deadline whose runner is still alive is left open: that one is hung, and the running-work
+ * watch reports it. The owner of the run ledger cleans its own record; nothing else writes it.
+ */
+export function closeDeadRuns(ledger: string = ledgerPath(), now: Date = new Date(), ps: (pids: number[]) => string = psEtimes): DeadRunsResult {
+  const claims = new Map(readClaims(ledger).map(c => [c.run_id, c]));
+  const overdue = activeRuns(ledger, undefined, now.getTime()).filter(r => r.overdue);
+  const withPid = overdue.flatMap(r => { const c = claims.get(r.run_id); return c?.pid ? [{ pid: c.pid, startedMs: Date.parse(r.started_at) }] : []; });
+  const alive = liveRunners(withPid, now.getTime(), ps);
+  const out: DeadRunsResult = { closed: [], errors: [] };
+  for (const r of overdue) {
+    const claim = claims.get(r.run_id);
+    if (!claim || (claim.pid && alive.has(claim.pid))) continue;
+    const record = stoppedRecord(claim, now);
+    if (typeof record === "string") { out.errors.push(`${r.run_id}: ${record}`); continue; }
+    record.error = `Closed by the running-work watch: the run was past its deadline and its runner${claim.pid ? ` (pid ${claim.pid})` : ""} was gone.`;
+    invariant(record.run_id === r.run_id && record.status === "stopped", "a dead run is closed as itself, stopped");
+    appendRecord(ledger, record);
+    out.closed.push({ run_id: r.run_id, workflow: r.workflow, started_at: r.started_at });
+  }
+  return out;
+}
+
 /* ── Test with fixtures (ISC-75) ────────────────────────────────────────── */
 
 export interface Fixture {
@@ -325,7 +384,7 @@ export async function testDefinition(name: string, home: string = definitionsDir
   const text = readFileSync(path, "utf8");
   let def: DefinitionV2;
   try {
-    def = parseDefinitionText(text, path);
+    def = parseDefinitionText(text, path, { standing: standingFor(path) });
   } catch (error) {
     return { ok: false, error: message(error), fixtures_path: loaded.path, results: [] };
   }

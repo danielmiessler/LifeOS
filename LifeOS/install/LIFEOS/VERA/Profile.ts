@@ -10,9 +10,9 @@
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type AxesTree, type ClaimRow, type LeafScore } from "./Schema";
-import { DEFAULT_CONFIG, type ScoringConfig, branchComposites, composite, scoreTree, scoreable } from "./Scoring";
-import { analysisCoversPrivacy, analysisPath, ledgerFingerprint, personDir } from "./Store";
+import { type AxesTree, type ClaimRow, type LeafScore, type SubjectKind } from "./Schema";
+import { DEFAULT_CONFIG, type ScoringConfig, branchComposites, composite, scoreTree, scoreable, supersededIds } from "./Scoring";
+import { analysisCoversPrivacy, analysisPath, ledgerFingerprint, subjectDir } from "./Store";
 import { renderOutputSection } from "./Output";
 
 const BAR_WIDTH = 20;
@@ -47,6 +47,7 @@ export function renderProfile(
   axes: AxesTree,
   cfg: ScoringConfig = DEFAULT_CONFIG,
   now = Date.now(),
+  kind: SubjectKind = rows.some((r) => r.company) ? "company" : "person",
 ): string {
   const pub = scoreable(rows); // personal rows never render
   const scores = scoreTree(rows, axes, cfg, now);
@@ -69,8 +70,10 @@ export function renderProfile(
   lines.push(`> interval and never subtracts. The VERA composite runs 1-100, where 100`);
   lines.push(`> is a perfectly kind, perfectly intelligent ASI — humans top out well below.`);
   lines.push("");
+  // Analysis and the public-output record exist for people only; a company profile is its scores and claims.
+  const isCompany = kind === "company";
   const analysisFile = analysisPath(_slug);
-  if (existsSync(analysisFile)) {
+  if (!isCompany && existsSync(analysisFile)) {
     try {
       const a = JSON.parse(readFileSync(analysisFile, "utf8")) as { analysis: string; bullets: string[]; fingerprint?: string; personal_stamp?: string };
       lines.push(`## Analysis`);
@@ -92,7 +95,7 @@ export function renderProfile(
       }
     } catch { /* analysis optional */ }
   }
-  const output = renderOutputSection(_slug);
+  const output = isCompany ? "" : renderOutputSection(_slug);
   if (output) lines.push(output);
   lines.push(`## Shape`);
   lines.push("");
@@ -133,11 +136,25 @@ export function renderProfile(
     }
     lines.push("");
   }
+  const gone = supersededIds(rows);
+  const replaced = rows.filter((r) => r.sensitivity === "public" && gone.has(r.id));
+  if (replaced.length) {
+    lines.push(`## Superseded`);
+    lines.push("");
+    lines.push("> Still in the ledger and in git, no longer scored and not rendered: a later row replaces each. Read the ledger for the text.");
+    lines.push("");
+    for (const r of replaced) {
+      const by = rows.find((x) => x.supersedes === r.id);
+      lines.push(`- ${r.id} (${r.happened}, ${r.kind}) superseded by ${by?.id}`);
+    }
+    lines.push("");
+  }
   return lines.join("\n");
 }
 
-export function writeProfile(slug: string, title: string, rows: ClaimRow[], axes: AxesTree, cfg: ScoringConfig = DEFAULT_CONFIG, now = Date.now()): string {
-  const p = join(personDir(slug), "Profile.md");
-  writeFileSync(p, renderProfile(slug, title, rows, axes, cfg, now) + "\n");
+/** `kind` defaults from the rows; callers that know the subject pass it, so an empty company ledger never resolves to people/. */
+export function writeProfile(slug: string, title: string, rows: ClaimRow[], axes: AxesTree, cfg: ScoringConfig = DEFAULT_CONFIG, now = Date.now(), kind: SubjectKind = rows.some((r) => r.company) ? "company" : "person"): string {
+  const p = join(subjectDir(slug, kind), "Profile.md");
+  writeFileSync(p, renderProfile(slug, title, rows, axes, cfg, now, kind) + "\n");
   return p;
 }

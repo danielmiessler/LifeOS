@@ -1,11 +1,7 @@
 /**
  * GPU canary: does hardware compositing in the pinned headless Chrome actually put pixels on a page?
  *
- * Why: HyperFrames' own GPU probe reads the WebGL renderer string only. On 2026-09-24 a Mac's
- * GPU driver started failing every CPU wire mapping (kernel: `IOGPUSysMemory::retainCPUWireMapping
- * failed`, `AGXk: map block failed for cpu`). The renderer string still said
- * "ANGLE Metal Renderer: Apple <chip>", HyperFrames chose hardware, and every screenshot came back
- * fully transparent: black renders and black snapshots for every project, with exit 0.
+ * Why: HyperFrames' own GPU probe reads the WebGL renderer string only. A GPU driver can advertise hardware support through the renderer string while frames are transparent and the render still exits successfully.
  * The same page under SwiftShader rendered correctly.
  *
  * The canary opens a one-colour page in the pinned Chrome with HyperFrames' own macOS hardware

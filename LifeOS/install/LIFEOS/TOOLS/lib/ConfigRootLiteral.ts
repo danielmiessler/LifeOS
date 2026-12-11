@@ -16,8 +16,8 @@
  * (LIFEOS/TOOLS/config-root-literal.baseline.json) that may only shrink: a file
  * over its own count blocks, and every private path is budgeted as one aggregate
  * so the public file never names it. "Private" is `skills/_*` by default; the /ic
- * lane passes the containment-zone test, so release-excluded subsystems (Vigil,
- * Bunker) fold into the aggregate too.
+ * lane passes the containment-zone test, so release-excluded subsystems such as
+ * Bunker fold into the aggregate too.
  */
 
 const ROOT = String.raw`(?:\.claude|\.config\/LIFEOS)`;

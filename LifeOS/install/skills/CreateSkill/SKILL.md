@@ -11,7 +11,7 @@ evals:
   manual:
     reason: "a maintainer judges whether generated skill instructions are useful and correctly scoped"
     falsifier: "the maintainer rejects the reviewed generated skill artifact"
-version: 1.2.4
+version: 1.0.2.11
 description: "Mandatory orchestrator for all LifeOS skill work: scaffold, edit, validate, canonicalize, test, and improve any skill; handrolling skill files is forbidden. USE WHEN create skill, new skill, make a skill, build a skill, set up a skill, private skill, make a X skill, add an intent, add a tool, edit/change/update/rename a skill, skill frontmatter, validate skill, check skill, canonicalize, scaffold skill, test skill, improve skill, optimize description, skill not triggering, overtriggering. NOT FOR TypeScript CLI generation (CreateCLI)."
 ---
 
@@ -67,10 +67,10 @@ User customizations live at `<configRoot>/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Crea
 ## Gotchas
 
 - **No hook enforces "no handrolling" any more.** `SkillCreationGuard` (retired 2026-10-24) used to block a `Write` that created a new `skills/<Name>/SKILL.md` without a `CreateSkill` call in the session transcript, and it never saw Edit, MultiEdit, Bash creation (`cat >`, heredoc, `tee`), or new intents and tools. Today `/ic` catches a hand-rolled skill after the fact, and the rest is on you.
-- **Reading these intents and working from them without the `Skill("CreateSkill")` call is handrolling.** `skills/CLAUDE.md` requires invoking the skill. The skill that mandates Gotchas sections went without one until 2026-06-13; the standard applies to this skill too.
-- **A new SKILL.md reaches the AlgorithmNudge skill index without a writer bump.** The hook's fallback (`checkAndBumpSkillGenerationIfChanged` in `hooks/AlgorithmNudge.hook.ts`) walks `skills/*/SKILL.md` mtimes on each run and bumps the generation itself, so nothing here calls `bumpSkillGeneration()` (read 2026-10-09; this replaces the old note asking for the call to be wired).
+- **Reading these intents and working from them without the `Skill("CreateSkill")` call is handrolling.** The skill that mandates Gotchas sections went without one until 2026-06-13; the standard applies to this skill too.
+- **A new SKILL.md reaches the AlgorithmNudge skill index without a writer bump.** `checkAndBumpSkillGenerationIfChanged` in `hooks/AlgorithmNudge.hook.ts` checks skill entrypoint modification times and refreshes the index on change.
 - **`bun test <bare relative path>` drops every child process's stdout and stderr** (Bun 1.3.6). Always prefix: `bun test ./skills/<Skill>`.
-- **Parallel rewrites inside one skill break its cross-file pointers.** In a skill-quality pilot, parallel rewrite units in one skill broke each other's cross-file § pointers and left sibling templates inconsistent. Rewrite SKILL.md first, then the intents, then make one pass over the whole skill for cross-file consistency.
+- **Rewrite related files in order.** Start with SKILL.md, update the intents, then verify references and sibling templates together.
 
 ## Examples
 

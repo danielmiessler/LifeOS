@@ -11,21 +11,22 @@
  * Persists SuiteResult-shaped results to MEMORY/STATE/Evals-Results/<suite>/ so
  * latest.json, trend derivation, and EvalState.md all work unchanged.
  *
- *   bun ImageEvalRunner.ts -s <suite> [--json]
+ *   bun ImageEvalRunner.ts -s <suite> [--asset-root <directory>] [--allow-identity] [--public] [--json]
  *
  * Suite YAML (Suites/ roots, same resolution as text):
  *   name: thumbnail-quality
  *   type: capability
  *   cases:
  *     - id: current_thumb
- *       image: "~/path/to.png"          # ~ expanded; relative to suite file otherwise
+ *       image: "examples/sample.png"   # bundled under the suite directory
  *       assert:
  *         - { type: dimensions, value: "1280x720", weight: 2 }
  *         - { type: vision-rubric, value: "...", anchors: {...}, weight: 2, trials: 2 }
  */
 
-import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readFileSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { confinedPath } from '../../../LIFEOS/TOOLS/lib/Boundary.ts';
 import { assayUserDir } from '../../../LIFEOS/TOOLS/Paths.ts';
 import { homedir } from 'node:os';
 import { parse as parseYaml } from 'yaml';
@@ -100,9 +101,11 @@ function resolveSuite(name: string): string | null {
   return null;
 }
 
-function resolveImage(img: string, suitePath: string): string {
-  const raw = img.replace(/^~\//, `${homedir()}/`);
-  return raw.startsWith('/') ? raw : join(suitePath, '..', raw);
+export function resolveSuiteMedia(asset: string, suitePath: string, extraRoot?: string): string | null {
+  const root = dirname(suitePath);
+  const raw = asset.replace(/^~\//, `${homedir()}/`);
+  const path = confinedPath(root, raw) ?? (extraRoot ? confinedPath(extraRoot, resolve(root, raw)) : null);
+  return path && statSync(path, { throwIfNoEntry: false })?.isFile() ? path : null;
 }
 
 type ImageCheck = ImageCase['assert'][number];
@@ -198,6 +201,9 @@ export function imageSuiteVerdict(
 export interface ImageRunDeps {
   suite?: ImageSuite;
   suitePath?: string;
+  assetRoot?: string;
+  allowIdentity?: boolean;
+  publicMaterial?: boolean;
   resultsDir?: string;
   deterministic?: typeof evaluateImageAssert;
   rubric?: typeof judgeImageRubric;
@@ -217,6 +223,10 @@ export async function runImageSuite(name: string, deps: ImageRunDeps = {}): Prom
   if (!validation.ok) return { suite: name, type: suite.type ?? 'unknown', passed: false, score: 0, pass_to_k: 0, pass_at_k: 0, summary: `Invalid suite: ${validation.errors.join('; ')}`, run_id: 'error', infra_errors: 1, verifier_unavailable: true, cases: [] };
   const trialShapeErrors = suite.cases.map(caseTrialShapeError).filter((error): error is string => error !== null);
   if (trialShapeErrors.length) return { suite: name, type: suite.type ?? 'unknown', passed: false, score: 0, pass_to_k: 0, pass_at_k: 0, summary: `Invalid suite: ${trialShapeErrors.join('; ')}`, run_id: 'error', infra_errors: 1, verifier_unavailable: true, cases: [] };
+  const assets = suite.cases.map((c) => deps.suite ? resolve(dirname(path ?? join(process.cwd(), name)), c.image.replace(/^~\//, `${homedir()}/`)) : resolveSuiteMedia(c.image, path!, deps.assetRoot));
+  if (assets.some((p) => !p)) return { suite: name, type: suite.type ?? 'unknown', passed: false, score: 0, pass_to_k: 0, pass_at_k: 0, summary: 'Suite assets must be files inside the suite directory or the operator-approved asset root.', run_id: 'error', infra_errors: 1, verifier_unavailable: true, cases: [] };
+  const allowIdentity = suite.allow_identity === true && (deps.suite !== undefined || deps.allowIdentity === true);
+  const publicMaterial = suite.public_material === true && (deps.suite !== undefined || deps.publicMaterial === true);
   const threshold = suite.pass_threshold ?? 0.75;
   const runId = `run_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const started = Date.now();
@@ -226,15 +236,15 @@ export async function runImageSuite(name: string, deps: ImageRunDeps = {}): Prom
   const calibrationSuiteDirs = defaultSuiteDirs();
   const calibration = defaultJudgeLevel(name, undefined, calibrationSuiteDirs);
   const ladderLevel = suite.judge_model ? judgeLevelForModel(suite.judge_model) : suite.judge_level ?? calibration.level;
-  const overridden = !!(deps.suite || deps.suitePath || deps.deterministic || deps.rubric || deps.ladder);
+  const overridden = Object.keys(deps).length > 0;
   const judgeCalibrated = !overridden && !suite.judge_model && calibration.calibrated && ladderLevel === calibration.level;
 
-  for (const c of suite.cases) {
-    const img = resolveImage(c.image, path ?? join(process.cwd(), `${name}.yaml`));
-    const results = await applyImageAsserts(img, c, { suite: name, allowIdentity: suite.allow_identity, publicMaterial: suite.public_material, level: ladderLevel,
+  for (const [index, c] of suite.cases.entries()) {
+    const img = assets[index]!;
+    const results = await applyImageAsserts(img, c, { suite: name, allowIdentity, publicMaterial, level: ladderLevel,
       deterministic: deps.deterministic, rubric: deps.rubric, ladder: deps.ladder });
     const models = results.some((r) => !r.skipped && (r.type === 'meaning-ladder' || r.type === 'not-meaning-ladder'))
-      ? ladderModels(c.generated_by, suite.public_material ?? false) : undefined;
+      ? ladderModels(c.generated_by, publicMaterial) : undefined;
     const verdict = scoreAssertions(results, threshold);
     const score = verdict.score;
     const unavailable = results.some((r) => r.unavailable);
@@ -307,13 +317,14 @@ export async function runImageSuite(name: string, deps: ImageRunDeps = {}): Prom
 }
 
 if (import.meta.main) {
-  const { values } = parseArgs({ args: Bun.argv.slice(2), options: { suite: { type: 'string', short: 's' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } } });
+  const { values } = parseArgs({ args: Bun.argv.slice(2), options: { suite: { type: 'string', short: 's' }, 'asset-root': { type: 'string' }, 'allow-identity': { type: 'boolean' }, public: { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } } });
   if (values.help || !values.suite) {
     console.log(`ImageEvalRunner — visual suite runner\n\n  bun ImageEvalRunner.ts -s <suite> [--json]`);
     process.exit(values.help ? 0 : 1);
   }
   console.log(`\nRunning image suite: ${values.suite}\n`);
-  const r = await runImageSuite(values.suite);
+  const controls = { ...(values['asset-root'] ? { assetRoot: values['asset-root'] } : {}), ...(values['allow-identity'] ? { allowIdentity: true } : {}), ...(values.public ? { publicMaterial: true } : {}) };
+  const r = await runImageSuite(values.suite, controls);
   if (values.json) console.log(JSON.stringify(r, null, 2));
   else console.log(`\n📊 ${r.verifier_unavailable ? '⚠️ NO VERDICT' : r.passed ? '✅ PASSED' : '❌ BELOW THRESHOLD'}: ${r.suite} — ${r.summary}`);
   process.exit(r.verifier_unavailable ? 2 : r.passed ? 0 : 1);

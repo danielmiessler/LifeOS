@@ -8,7 +8,7 @@
  * Usage: bun LIFEOS/TOOLS/FastMode.ts [toggle|on|off|status]   (default toggle)
  * Prints one JSON line: {"fastMode": true|false, "changed": bool}.
  *
- * @version 1.0.1
+ * @version 1.0.0.1
  */
 
 import { readFileSync, renameSync, writeFileSync } from "fs";

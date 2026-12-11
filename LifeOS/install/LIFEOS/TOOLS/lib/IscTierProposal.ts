@@ -1,6 +1,8 @@
 /**
- * IscTierProposal — the on-disk contract between `IscTier.ts propose` and
- * `IscTier.ts apply`, plus the question-file shape both of them speak.
+ * IscTierProposal — the on-disk proposal contract and question-file shape. Its
+ * writer and applier, the IscTier propose and apply path, were retired 2026-11-15
+ * (verification-layer cuts); `IscTierTriage.ts` is the live consumer and still
+ * renders proposals in this shape.
  *
  * Born in 20260922-isc-eval-tiers F3 (ISC-14 … ISC-17). The migration from a
  * `manual` Test Strategy row to a `bash` or `glance` row is a two-step motion
@@ -175,7 +177,7 @@ export interface DraftedAssert {
  * Where a codable draft is allowed to come from (ISC-33). There is no fourth
  * source, and in particular no keyword grep: `rg -l <a word from the criterion> .`
  * matches the ISA that states the criterion, so it passes on every repo and proves
- * nothing. Eighteen of those were written into a production app ISA and reverted.
+ * nothing.
  */
 export type AssertSource = "claim-command" | "named-test" | "url-status";
 
@@ -236,7 +238,7 @@ export function isTextGrep(command: string): boolean {
 
 /**
  * The five lines a Sol leg needs to write the assert this draft could not be.
- * Not prose: the fields are what BriefGate looks for — a boundary to test, the
+ * Not prose: the fields a decided brief carries — a boundary to test, the
  * commands allowed, what TRUE means, and the command that proves it landed.
  */
 export interface SolBrief {
@@ -411,8 +413,7 @@ export interface Mutation {
    * A score or choice mutation falls back to appending the other answer's
    * name to UNCHANGED state when no sentence names the criterion. The engine then
    * moves, but it moves because a bare word was appended, not because the
-   * evidence went away — a tautology wearing a sensitivity verdict. Two
-   * project rows passed that way. When this is false the row is unverified,
+   * evidence went away — a tautology wearing a sensitivity verdict. When this is false the row is unverified,
    * never sensitive.
    */
   effective: boolean;
@@ -468,12 +469,8 @@ export function mutateText(text: string, q: IscQuestionFile, baseline?: string):
  * only when the engine started out saying the property IS present.
  *
  * A noul that already answered "no" has never demonstrated it can say yes, so
- * deleting the evidence and watching it stay "no" proves nothing — and on the
- * live production app ISA every such row grew MORE confident after the mutation
- * (0.66 → 0.87, 0.54 → 0.94), which is the engine being right and the test
- * being pointed the wrong way. Calling those questions "insensitive" would be a
- * false finding. They are untested, and usually because the producer is aimed
- * at the wrong state.
+ * deleting the evidence and watching it stay "no" proves nothing. Treat that
+ * case as untested and check that the producer is aimed at the intended state.
  *
  * Same trap for a score already sitting on the lowest rung: dropping it to the
  * lowest rung is a no-op.
@@ -527,11 +524,8 @@ export function massOnBaseline(answer: { type: string; [k: string]: unknown }, b
 
 // ── State shaping ───────────────────────────────────────────────────────────
 //
-// An HTTP producer hands back a whole page, and the first 8 KB of a page is
-// almost entirely <head>: meta tags, inlined CSS, a script bundle. Every
-// Website question asked against that answered "no" and the mutation pass could
-// not tell the two states apart, because the criterion's subject was never in the
-// window. The fix is to send what a reader would see — the visible text — and,
+// The start of an HTML response often contains metadata and scripts ahead of the
+// criterion's evidence. Send the visible text a reader would see and,
 // when the criterion names something distinctive, the window around it.
 
 /** How the state handed to the engine was derived. Absent means it went through as the producer emitted it. */

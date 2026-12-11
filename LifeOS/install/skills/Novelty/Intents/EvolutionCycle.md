@@ -27,4 +27,4 @@ Return the phenomenon and evidence boundary; survivor portfolio with causal core
 
 ## Tool contract
 
-**A run is a Workflow at the tier its parts set** (Router ISA F8, Algorithm § Routing; OPERATIONAL_PREFERENCES § Workflows is the opt-in): the parts this intent runs at the same time become lanes of a script written for that run, the dependent steps stay in order, and the main session stays the only writer of the deliverable.
+**A run is a Workflow at the tier its parts set** (`LIFEOS/DOCUMENTATION/Workflows/WorkflowsSystem.md` § Width tiers; PREFERENCES § Workflows is the opt-in): the parts this intent runs at the same time become lanes of a script written for that run, the dependent steps stay in order, and the main session stays the only writer of the deliverable.

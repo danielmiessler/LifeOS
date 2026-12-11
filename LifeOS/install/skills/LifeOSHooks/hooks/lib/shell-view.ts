@@ -12,7 +12,12 @@ const CONTROL = /[\u0000-\u001f\u007f-\u009f؜‎‏‪-‮⁦-⁩]/g;
 
 /** One line, controls blanked, whitespace collapsed. */
 export function clean(text: string): string {
-  return text.replace(CONTROL, " ").replace(/\s+/g, " ").trim();
+  return blankControls(text).replace(/\s+/g, " ").trim();
+}
+
+/** Controls blanked, spacing kept: a log line whose padding is its layout (the ⑂ ROUTER label) (public issue #2861, @tbouquet). */
+export function blankControls(text: string): string {
+  return text.replace(CONTROL, " ");
 }
 
 /**

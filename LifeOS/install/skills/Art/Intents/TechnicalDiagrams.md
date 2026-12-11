@@ -9,11 +9,11 @@ Excalidraw-style technical diagrams with three-tier typography and the install p
 - The deliverable is a static image (the default) or an animated GIF that draws itself (Tool contract § Animated Option (GIF)); the animated path is taken when the request says animated, animate, GIF, or "draws itself", or when the diagram explains a sequence whose order is the point.
 - Every label, value and arrow is factually right for the input and spelled exactly as the source spells it. One reversed arrow, misspelled label or garbled digit fails the diagram.
 - A diagram whose value depends on exact text or numbers (bit layouts, hex values, worked sums, code identifiers, measured figures) is built from vector text with `Tools/AnimatedDiagram.ts`, whose `-poster.png` is the static deliverable, so no image model renders a digit or identifier.
-- A 24-item story explanation of the input content existed before the diagram was composed (`/cse 24`; that command and the StoryExplanation skill are maintainer-side and not in the public release payload, so a public install writes the 24 numbered items itself), and the composition (static or animated) was constructed from it.
+- A 24-item story explanation of the input content existed before the diagram was composed, and the composition (static or animated) was constructed from it.
 - The generation prompt carries every element of the diagram look: the palette ground (§ Palette), the three typography tiers, the title and subtitle (unless a blog header), 1-3 insights, architect-style object styling, and the bold directives under Gotchas.
 - The ground is the flat palette ground with no grid, texture or decoration.
 - The type shows three distinct tiers: an elegant wedge-serif italic title over a regular subtitle, geometric sans labels, and 1-3 condensed italic insights wrapped in asterisks.
-- The title and subtitle sit top-left, left-justified. When the diagram is a blog header whose page already has the title, the image carries no title or subtitle at all. A figure inside a post's body is not a blog header: it keeps its title and subtitle, and `AnimatedDiagram.ts build` refuses a spec without them unless it sets `untitled: "blog-header"` or `"deck"` (2026-10-25: three in-post diagrams shipped as bare flowcharts after copying an untitled spec).
+- Place the title and subtitle at top left. A blog header can omit them when the page already carries the title. Figures in the post body need their own title and subtitle. `AnimatedDiagram.ts build` requires them unless the spec sets `untitled: "blog-header"` or `"deck"`.
 - The trimmed image is landscape (aspect at least 1.4, generated at 16:9 or 21:9) with the diagram spanning the full frame width.
 - The DA-name signature sits in the bottom-right of the art, visible, with no blank strip beside it.
 - Structure is bold black ink. The primary accent marks key components and insights, the secondary accent marks flows, and colour covers at most about a fifth of the inked area; the rest is black and grey.
@@ -33,7 +33,7 @@ Excalidraw-style technical diagrams with three-tier typography and the install p
 - Generic or ugly fonts.
 - Cartoony or overly casual shapes or styling.
 - Over-coloring (everything in the two accent colours).
-- Thin, pastel, bleached output, which Nano Banana Pro defaults to and the user rejected; the prompt never uses "light", "faint", "pastel", "thin", "sketchy" or "rough" to describe the wanted style, because they bias the model toward washed-out output (negations the BOLD directives require, such as "NOT pastel", stay).
+- Washed-out lines or colour. Describe the intended result with positive instructions for bold linework and saturated colour. Keep the negative instructions required by the BOLD directives.
 - Never put `--remove-bg` or rembg anywhere near the animated path; the ground is drawn into the frames on purpose.
 - Never critique the animated path's MP4 in place of the GIF: Deliver checks that the critique's bytes are the bytes it ships.
 
@@ -47,15 +47,16 @@ The input content the diagram explains, and where the image will be used (blog h
 
 | User says | Flag |
 |-----------|------|
-| (default), "best", "high quality" | `--model nano-banana-pro` |
-| "fast", "quick", "draft" | `--model nano-banana` (faster, slightly lower quality) |
+| (default) | `--model nano-banana --thinking high` (a diagram is label-dense; high thinking keeps the labels right) |
+| "fast", "quick", "draft" | `--size 1K --thinking minimal` (seconds; upscale the winner with `--upscale`) |
+| labels that must stay editable, or a wrong word that should be a one-line fix | `--svg` (a layered SVG with live text beside its preview) |
 | "flux", "stylistic variety", or a diagram that stays bleached | `--model flux` |
-| "draft", "preview" / (default) / "high res", "print", "large" | `--size 1K` / `--size 2K` / `--size 4K` (nano-banana-pro only). `flux` and `nano-banana` take the aspect ratio as `--size` instead (`--size 16:9`) and no resolution tier; `References/Models.md` lists the valid values per model, and the wrong form fails validation. |
+| "draft", "preview" / (default) / "high res", "print", "large" | `--size 1K` / `--size 2K` / `--size 4K` (`8K` on nano-banana only). `flux` takes the aspect ratio as `--size` instead (`--size 16:9`) and no resolution tier; `References/Models.md` lists the valid values per model, and the wrong form fails validation. |
 | "wide", "slide", "presentation" (default for diagrams) | `--aspect-ratio 16:9` |
 | "ultrawide", "panoramic", wide system diagrams | `--aspect-ratio 21:9` |
 | "square" (social, compact) | Not offered: the trimmed image must be landscape (aspect at least 1.4) and Generate.ts fails anything narrower, so say so and use `--aspect-ratio 16:9` with a compact composition |
 | "blog", "website" | `--thumbnail` (transparent + thumb versions; thin linework: SKILL.md Gotchas on `--remove-bg`) |
-| "transparent" | `--remove-bg` |
+| "transparent" | `--remove-bg` (on nano-banana the model returns its own alpha, so thin linework is safe; never `--matting rembg` on a diagram) |
 | "variations", "options" | `--creative-variations 3` |
 
 ### Generate Command
@@ -71,13 +72,13 @@ bun run ~/.claude/skills/Art/Tools/Generate.ts \
   --output /path/to/diagram.png
 ```
 
-Full page width and the DA-name signature (principal directive, 2026-09-27): technical images render at the full width of the post column, so generate at `--aspect-ratio 16:9` (or 21:9) with the diagram spanning the whole frame width. Every technical image is signed with the DA name in the bottom-right of the artwork, visible, never out in empty canvas beside it. Generate.ts does both for `--intent=TechnicalDiagrams`: it trims to the art, stamps the signature inside it (`--no-signature` opts out), and fails any result whose trimmed aspect is below 1.4.
+Full page width and the DA-name signature: technical images render at the full width of the post column, so generate at `--aspect-ratio 16:9` (or 21:9) with the diagram spanning the whole frame width. Every technical image is signed with the DA name in the bottom-right of the artwork, visible, never out in empty canvas beside it. Generate.ts does both for `--intent=TechnicalDiagrams`: it trims to the art, stamps the signature inside it (`--no-signature` opts out), and fails any result whose trimmed aspect is below 1.4.
 
 ### Animated Option (GIF)
 
 The same diagram, drawn on in the order the argument runs, delivered as a looping GIF. It is built as vector strokes from a spec by `Tools/AnimatedDiagram.ts` (contract: `Tools/AnimatedDiagram.help.md`) and rendered through the HyperFrames seam. No image model draws it, so every label is exact text. The same build gives the exact-text static diagram: its `Out/<slug>-poster.png` is the complete diagram.
 
-The composition comes from the same 24-item story explanation as the static path (written by hand where `/cse` is not installed). Write it as `<project>/diagram.json` (spec fields in the help file), then:
+The composition comes from the same 24-item story explanation as the static path (written by hand where the StoryExplanation skill is not installed). Write it as `<project>/diagram.json` (spec fields in the help file), then:
 
 ```bash
 AD=~/.claude/skills/Art/Tools/AnimatedDiagram.ts
@@ -155,7 +156,7 @@ Everyday objects, when the visual needs them, are technically drawn by an archit
 
 ### Bold, high-contrast, saturated
 
-Nano Banana Pro defaults to thin/pastel, which the user rejected; the prompt pushes hard for bold, saturated, crisp.
+Prompt for bold, saturated, crisp details so the Nano Banana models have a clear target.
 
 Every technical-diagram prompt repeats the following directives, more than once if needed, because without them the output comes back bleached and is rejected:
 
@@ -169,18 +170,18 @@ Every technical-diagram prompt repeats the following directives, more than once 
 - Hand-drawn imperfection is OK but strokes MUST be **BOLD and DELIBERATE**, never thin and uncertain
 - Explicitly **reject** the words "light", "faint", "pastel", "thin", "sketchy", "rough" from the prompt — they bias the model toward washed-out output
 
-When a diagram comes back bleached, thin, or pastel: regenerate immediately with stronger directives. For stubborn cases, switch to `--model flux` — Flux tends to produce crisper, more finished technical illustration than nano-banana-pro.
+When a diagram comes back bleached, thin, or pastel: regenerate immediately with stronger directives. For stubborn cases, switch to `--model flux` — Flux tends to produce crisper, more finished technical illustration than the Nano Banana models.
 
 ### Named registers
 
-- **A register the principal names replaces the palette ground (2026-09-04, a profile hero image).** The principal rejected the warm-paper notebook version for its brown colour and asked for a dark-mono blueprint with engineering fonts, as a PNG from authored SVG in dark and light variants. AnimatedDiagram's `theme` field puts a diagram on a page's own colours, and its `-poster.png` is a static plate.
+- **Use the requested visual register.** AnimatedDiagram's `theme` field can match the destination page's colours. Use its `-poster.png` as a static plate.
 
 ### Animated GIF path
 
 - **For a deck, match the deck's diagrams:** no title (`untitled: "deck"`), no signature, `strokeScale` about 1.8 and `typeScale` about 1.5, 3:2 for split slides and 21:9 (1920x824) for full ones. The Presentation skill's KeynoteArt intent places the GIF, and every Lecture build sets it to start on slide entry, so it never waits for a click.
 - **Fonts come from `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Art/DiagramFonts.json`.** A missing role uses a generic family. The palette comes from `DiagramTheme.json` beside it (`AnimatedDiagram.help.md` § Palette). A configured file that is missing fails the build by name. The signature face lives in a system `.ttc` that cannot embed. Extract it once with `fonttools ttLib -y 0 <SignPainter.ttc> -o <cache>/SignPainter-HouseScript.ttf`, and repeat that on a new machine.
 - **GIF size grows with width × duration × moving pixels.** Flow dashes repaint every frame. If a GIF runs past about 5 MB, drop `--fps` to 12 or `--width` to 1000 before you cut content.
-- **The first frame is the GIF's face (principal, 2026-10-01, a Keynote deck export).** A loop starting on bare paper failed every critique on an empty frame 0. A loop starting on the underdrawing made every animated slide in the Keynote export look faded out. `gif` therefore rotates the loop to open on the complete hold, and the underdrawing (`ghost`, on by default) keeps the redraw from ever showing bare paper.
+- **The first frame is the GIF's face.** A loop starting on bare paper failed every critique on an empty frame 0. A loop starting on the underdrawing made every animated slide in the Keynote export look faded out. `gif` therefore rotates the loop to open on the complete hold, and the underdrawing (`ghost`, on by default) keeps the redraw from ever showing bare paper.
 - **The critique panel reads mid-build frames as unfinished (2026-10-01, first test GIF).** In `Brief.json`, state that frames before the hold show a partial build on purpose. Otherwise the panel scores every mid-build frame as "unfinished".
 - **Quantising drifts the paper by a few levels per channel**, which shows as a faint box on a slide of the ground colour. `gif` pins the paper into the palette; check a corner pixel of the GIF if you change the ground.
 - **GIF has a 256-colour palette.** Flat fills and ink survive it; gradients and soft shadows band. The tool uses neither, so keep it that way.

@@ -1,10 +1,10 @@
 ---
-last_updated: 2026-10-20
+last_updated: 2026-12-04
 last_updated_by: da
 last_reviewed: 2026-07-02
 last_reviewed_by: da
 convention: lifeos-freshness-v1
-version: 1.8.5
+version: 1.0.9.2
 ---
 
 # Pulse — the Life Dashboard
@@ -31,21 +31,20 @@ Each subsystem runs in its own crash-isolated loop within the single Pulse proce
 | Subsystem | Description | Source |
 |--------|-------------|--------|
 | **Cron** | Scheduled jobs -- the original heartbeat loop | `pulse.ts` |
-| **Voice** | Fish Audio TTS notifications | `VoiceServer/voice.ts` |
+| **Voice** | ElevenLabs TTS notifications | `VoiceServer/voice.ts` |
 | **Observability** | Data APIs + Observatory dashboard + security management APIs (absorbed from observability-server.ts) | `Observability/observability.ts` |
 | **Worker** | GitHub Issues work polling for LifeOS Workers (optional) | `checks/github-work.ts` |
-| **Assistant** 🔒 | Digital Assistant identity, heartbeat, scheduling, growth. **Private — the whole `LIFEOS/PULSE/Assistant/` tree is excluded from the public release** (`ShadowRelease.ts` staging exclude); the DA *concept* ships via `DOCUMENTATION/Pulse/DaSubsystem.md`, the implementation does not. | `Assistant/module.ts` |
 
 **Modules** (`LIFEOS/PULSE/modules/`; every module listed here ships in the public release):
 
 | Module | Description | Source |
 |--------|-------------|--------|
-| **Algorithm** | The thinking-chain surface (2026-07-14). Serves `GET /api/algorithm-tab` (version, chain catalog, criteria/teeth counts parsed live from the doctrine, version history, cached AI summary with content-hash staleness), `GET/POST /api/algorithm-tab/file` (whitelisted chain files — view all, in-place edit for the editable set with freshness-frontmatter bump + git commit in the file's real repo, mtime-conflict 409), `POST /api/algorithm-tab/doctrine` (the REAL versioned workflow: new frozen `v{next}.md` with H1 bumped, changelog entry prepended, `LATEST` updated, one commit — existing v-files immutable by construction), and `POST /api/algorithm-tab/summary/regenerate` (async — shells `Inference.ts --level high` over the chain, caches to `MEMORY/STATE/algorithm-tab-summary.json`; 202 + `generating` flag because Bun.serve's 10s idleTimeout kills long synchronous responses). Rendered by the `/algorithm` page (System nav): AI summary + loop visual + chain map, doctrine editor with version history, rules viewer/editor. File access is a fixed server-side whitelist keyed by id — client paths never accepted; git via arg-array spawn only. | `modules/algorithm-tab.ts` |
+| **Algorithm** | The thinking-chain surface (2026-07-14). Serves `GET /api/algorithm-tab` (version, chain catalog, criteria/teeth counts parsed live from the doctrine, version history, cached AI summary with content-hash staleness), `GET/POST /api/algorithm-tab/file` (whitelisted chain files — view all, in-place edit for the editable set with freshness-frontmatter bump + git commit in the file's real repo, mtime-conflict 409), `POST /api/algorithm-tab/doctrine` (the REAL versioned workflow: new frozen `v{next}.md` with H1 bumped, changelog entry prepended, `LATEST` updated, one commit of only those three files through CommitOwn, plus a Replay event; a text that is not doctrine is refused with 422 and a refused commit rolls all three files back — existing v-files immutable by construction), and `POST /api/algorithm-tab/summary/regenerate` (starts the `algorithm-tab-summary` workflow, which runs every 30 minutes and calls a model only for cards whose content hash moved; it writes `MEMORY/STATE/algorithm-tab-summary.json`, and the GET only reads that file with its age and `stale`, never calling a model; Pulse ISA ISC-56). Rendered by the `/algorithm` page (System nav): AI summary + loop visual + chain map, doctrine editor with version history, rules viewer/editor. File access is a fixed server-side whitelist keyed by id — client paths never accepted; commits only through CommitOwn. | `modules/algorithm-tab.ts` |
 | **Assets** | Read-only unified inventory surface over the existing asset stores. Holds zero data — parses the source files on every request. | `modules/assets.ts` |
-| **Atlas** | Read-only surface over the Atlas asset graph (current state of everything owned). Powers the `/atlas` tab. | `modules/atlas.ts` |
+| **Atlas** | Read-only map of the owned estate, drawn from Census's estate kinds. Powers the `/atlas` tab. | `modules/atlas.ts` |
 | **Share** | The file-sharing library: list, upload, copy link, download, delete — every mutation runs the Share project CLI (resolved from `SHARE_CLI` → `~/.bun/bin/share` → PATH); the public worker stays read-only. Powers the `/share` tab. | `modules/share.ts` |
-| **Books** | Read-only surface over `USER/BOOKS.md`. Parses the USER file per request. | `modules/books.ts` |
-| **Bunker** | Feeds the `/bunker` tab. Reads the snapshot the scheduled Bunker monitor writes to the user tree (`USER/PULSE/Bunker/snapshot.json`) and never runs a scan itself; the Bunker CLI (`LIFEOS/PULSE/Bunker` — private implementation, NOT in the public release payload; the module no-ops without it) is the source of truth. A snapshot older than two monitor cycles is served as stale, with the reason. Every app whose deploy config names a Cloudflare Worker also gets one built-in critical `CRASH` row in each monitor sweep: it fails when the Worker crashed at least 6 times, in at least 3 different hours, within the last 6 hours (counts come from one `CfEnv.ts workers-crashes` read per sweep), and it pages as uptime. If that read fails, the crash rows are skipped and one medium Vigil event per UTC day says so. | `modules/bunker.ts` |
+| **Books** | Read-only surface over `USER/BOOKS.md`, plus `library` (every book read, from the `readingList()` of the reading-list provider named by `[books] reading_list_tool` in `USER/CONFIG/PULSE.user.toml`; null when no provider is named, or the provider or its data is absent). Parses the USER file per request. | `modules/books.ts` |
+| **Bunker** | Feeds the `/bunker` tab. Reads the snapshot the scheduled Bunker monitor writes to the user tree (`USER/PULSE/Bunker/snapshot.json`) and never runs a scan itself; the Bunker CLI is the source of truth. A snapshot older than two monitor cycles is served as stale, with the reason. Every app whose deploy config names a Cloudflare Worker also gets one built-in critical `CRASH` row in each monitor sweep: it fails when the Worker crashed at least 6 times, in at least 3 different hours, within the last 6 hours (counts come from one `Airlock.ts workers-crashes` read per sweep), and it pages as uptime. If that read fails, the crash rows are skipped and one medium Vigil event per UTC day says so. | `modules/bunker.ts` |
 | **Conduit** | Read-only dashboard over Conduit's daily records. Reads only from `USER/CONDUIT` — capture itself is the launchd job. | `modules/conduit.ts` |
 | **Content** | Feeds the CONTENT tab (Conveyor board) from the content ledger at `MEMORY/STATE/content-pipeline/events.jsonl`. Cards are typed: the content type (`TOOLS/Conveyor/ContentTypes.ts`) decides the `MAKE` steps and `SHIP` legs a card carries; `POST /api/content/:id/type` re-types an inbox/prep card, `POST /api/content/:id/run` queues the type's named run. | `modules/content.ts` |
 | **Doctor** | Read-only System Health surface (2026-07-12, #1461). Serves `GET /api/doctor` → `{ manifest, heartbeat, reconcile }` from the advisory caches written by `LIFEOS/TOOLS/Doctor.ts`; shells `Doctor.ts --reconcile` (30s cache). Holds zero truth of its own. Rendered by `SystemHealthPanel.tsx` on the **System → Hooks** page: capability states + fix commands, doctor heartbeat age (red past 7 days — a dead checker must be loud), and hook reconciliation. Diagnostic register, no scores. | `modules/doctor.ts` |
@@ -54,38 +53,43 @@ Each subsystem runs in its own crash-isolated loop within the single Pulse proce
 | **Hooks** | Skill-guard validation — the Pulse HTTP hook route `/hooks/skill-guard`; `/hooks/agent-guard` remains as a route but is no longer registered (2026-10-01). | `modules/hooks.ts` |
 | **Hypotheses** | API for the proactive deriver review queue. Parses the hypothesis files the nightly `LearningPatternSynthesis.ts --hypothesize` run writes. | `modules/hypotheses.ts` |
 | **Ledger** | Read-only surface over the change-tracking system (versions, update registry, deploy events). Composes from local files, each probe fail-soft. | `modules/ledger.ts` |
-| **LocalIntelligence** | Read-only over the _LOCALINTELLIGENCE skill output — civic digest for the LOCAL tab. | `modules/local-intelligence.ts` |
-| **Memory** | Exposes the autonomic-memory subsystem state — cadence, queue, and the live loop rendered into the dashboard. | `modules/memory.ts` |
+| **LocalIntelligence** | Read-only over the local-intelligence skill's output — civic digest for the LOCAL tab. | `modules/local-intelligence.ts` |
+| **Memory** | Exposes the autonomic-memory subsystem state — cadence, queue, and the live loop rendered into the dashboard. `GET /api/memory/vitals` serves the health of relationship memory (cadence, health and learning as counts, dates and states, from `LIFEOS/TOOLS/MemoryVitals.ts`) from a saved copy a worker thread builds; the page is `/memory/health`, reached from the Cortex sidebar. | `modules/memory.ts` |
+| **Replay** | `/replay`: whether the record can be trusted right now and what was going on at any moment. `GET /api/replay` serves the trust checks, the writers' 30-day footprint, the rebuild scoreboard and the proofs; `GET /api/replay/moment?at=&minutes=` serves one window (at most 120 minutes) as envelopes. Both are saved copies a worker thread builds from `LIFEOS/REPLAY/lib/health.ts` and `moment.ts`; under obfuscation the moment drops personal titles and every session id on the server. Read-only: problems show their command to copy. | `modules/replay.ts` |
 | **MenuBar** | Single aggregated payload behind the rich Pulse menu bar. Serves one route. | `modules/menubar.ts` |
-| **PersonalPages** | The principal's own standalone HTML pages. `GET /p` lists every page and `GET /p/<slug>` serves `USER/PULSE/pages/<slug>.html` as-is (slugs are lowercase letters, digits and hyphens). Empty by default: dropping an `.html` file in that directory adds it with no code or nav change. Reachable over loopback and the private tailnet, serves static HTML only, holds no secret, and is deliberately outside the nav manifest. | `modules/personal-pages.ts` |
-| **Projects** | Read-only surface over the project source files, grouped and served per request. Holds zero data. Each project row also carries its ISA's standing against the current ISA template (`isa`: latest or not, what is missing, last checkup), computed from `<path>/ISA.md` at request time. | `modules/projects.ts` |
+| **NavUse** | The most-used bar on top of the nav, counted on the server so every device draws the same one: `GET /api/nav/top` (pins first, then ranked slots), `POST /api/nav/visit` (`{ href }`), `POST /api/nav/pin` (`{ href, pinned }`), `POST /api/nav/order` (`{ hrefs }`, the order the person arranged the bar in) and `POST /api/nav/hide` (`{ href, hidden }`, a page taken off the bar for good until put back or pinned). Visits append to `state/nav-visits.jsonl`; slots, pins, order and hidden pages sit in `state/nav-bar.json`. Always loaded. | `modules/nav-use.ts` |
+| **PersonalPages** | The principal's own pages. `GET /p` lists every page and `GET /p/<slug>` serves `USER/PULSE/pages/<slug>.html` as-is, or, when `<slug>.ts` is there, runs it with bun and serves what it prints (rebuilt on view, cached 15 s; a failed build serves the last good copy or the `.html`). `GET /api/personal-pages` lists them with the nav group each asks for (`// nav: <group>` in a builder, `<meta name="pulse-nav" content="<group>">` in HTML); the nav adds those to their group, and each answers at its own address `/<slug>` (the dashboard's `/mine` shell drawn there, the page inside it, under its own name; a slug a dashboard page holds keeps `/mine?p=<slug>`, and `/mine` alone lists the pages) (Pulse ISA ISC-1342). Empty by default, outside the nav manifest, reachable over loopback and the configured private tailnet. A builder is install-owned code, and its output is visible to callers permitted by the Pulse host guard. | `modules/personal-pages.ts` |
+| **Projects** | Read-only surface over the project source files, grouped and served per request. Its only stored data is the saved Apps copy and the App Store Connect record ids kept beside it; the Apple apps group carries just its count. Each project row also carries its ISA's standing against the current ISA template (`isa`: latest or not, what is missing, last checkup), computed from `<path>/ISA.md` at request time and kept until that file's modification time changes. It also answers `GET /api/projects/apps` (one card per Apple app, built from `PROJECTS.md` and each app's repo; a TestFlight app's link, none for tvOS, comes from its App Store Connect record id, looked up by the build through `TOOLS/lib/AppStoreConnect.ts` and kept in `store-ids.json` in the cache folder) and `GET /api/projects/apps/<slug>/icon` (PNG, 404 when there is none), the data behind `/apps`. Both read a saved copy (`cards.json` plus icon PNGs in `~/Library/Caches/LifeOS/pulse-apps`, or `PULSE_APPS_CACHE`) built by a background process, at boot or on request, when it is missing or stale (a watched file changed, or it is over an hour old); only the first load with no copy waits for the build. Helpers: `modules/apple-apps.ts`, `modules/apple-apps-build.ts`. | `modules/projects.ts` |
 | **Scheduled** | Unified view of every recurring job LifeOS runs, wherever it runs — reconciles what `Services.ts` knows with what is actually installed. | `modules/scheduled.ts` |
 | **Siri** | Siri→DA voice turn endpoint. The iPhone leg is a stock Shortcuts shortcut. | `modules/siri.ts` |
 | **Synapse** | Read-only surface over the Synapse input router (capture / grade / route). Composes live numbers from four independent fail-soft probes. | `modules/synapse.ts` |
 | **Syslog** | UDP syslog listener for UniFi debug logs, bound to unprivileged port 5514. | `modules/syslog.ts` |
-| **Today** | The daily front door, rendered at `/` (the default page) and `/today` (2026-10-03). `GET /api/today` composes one payload from sources Pulse already owns: the calendar tool (agenda in 24-hour time, now/next, multi-day frames such as a trip), the Work board + Achilles + Vigil (blockers, by severity), the Work board ranked for a human (fires first, then the principal lane from `USER/WORK/config.yaml` `AGENT_LABEL`), Prioritize (the one recommended move plus deterministic context), HealthSync Oura files (last night + 7-day series) and the State journal (mood with freshness). `POST /api/today/checkin` is its one write: the principal's own rating through `State.ts log`. The day, greeting and agenda clock follow the principal's current zone (`principalTimezone()`), not the zone the daemon started in. Every probe is fail-soft into `errors`. TELOS moved from `/` to `/telos`. | `modules/today.ts` |
+| **Today** | The daily front door, rendered at `/` (the default page) and `/today` (2026-10-03). `GET /api/today` composes one payload from sources Pulse already owns: the calendar tool (agenda in 24-hour time, now/next, multi-day frames such as a trip), the Work board + Achilles + Vigil (blockers, by severity), the Work board ranked for a human (fires first, then the principal lane from `USER/WORK/config.yaml` `AGENT_LABEL`), Prioritize (the one recommended move plus deterministic context), HealthSync Oura files (last night + 7-day series), the State journal (mood with freshness) and the Order skill's deliveries snapshot (what is on its way, and what arrived in the last 14 days). `POST /api/today/checkin` is its one write: the principal's own rating through `State.ts log`. The day, greeting and agenda clock follow the principal's current zone (`principalTimezone()`), not the zone the daemon started in. Every probe is fail-soft into `errors`. TELOS moved from `/` to `/telos`. | `modules/today.ts` |
 | **TabFreshness** | Universal per-tab data-source freshness for the dashboard — every tab declares where its data comes from and how stale it is. A tab whose sources move at runtime (Business, which follows the active company directory) registers a resolver function instead of a fixed list. | `modules/tab-freshness.ts` |
 | **Telos** | Read-only consumer of the TelosFreshness library — TELOS staleness surfacing. | `modules/telos.ts` |
 | **ThreatModel** | Read-only surface over the private risk register (likelihood × impact, owners, review cadence). | `modules/threatmodel.ts` |
 | **Upgrades** | API for the unified system-improvement queue — one queue, five sources, one lifecycle. | `modules/upgrades.ts` |
 | **Usage** | Read-only surface over Anthropic subscription + token/cost usage and the Codex plan. Per-account polling (`GET /api/usage/accounts`) is an optional extension, `modules/usage-accounts.ts`, which the public release leaves out. Without it nothing polls and the accounts list is empty. | `modules/usage.ts` |
 | **UserIndex** | LifeOS `USER/` indexer — walks the tree, parses frontmatter + body of every `.md`, emits typed JSON; `fs.watch` live refresh. Powers `/life`, `/health`, `/finances` and the Daemon publish feed. | `modules/user-index.ts` |
-| **Velocity** | The shipping-analytics query engine over `MEMORY/STATE/velocity/` (one record per commit across every configured repo, written by `LIFEOS/TOOLS/ShippingVelocity.ts`, hourly via `com.lifeos.velocity`). `GET /api/velocity/meta` (repos, categories, model timeline, authors), `GET /api/velocity/query?range&bucket&group&project&category&author&model&cls` (series, per-group table with previous-window deltas, rhythm matrix, records, movers, stalls, per-model rates, events), `GET /api/velocity/presets` (compare presets from model switches and feature tags), `GET /api/velocity/deeds?range` (caps, fixes and tends as three separate numbers, weekly trend, per-repo table, every cap by name), `POST /api/velocity/refresh`. Never runs git on GET. Config: `USER/CONFIG/velocity.json`. Powers the `/velocity` tab in three views: Deeds is the default view (`/velocity`), Commits (`/velocity/commits`) keeps the eight tabs (Overview, Projects, Models, Categories, Rhythm, Output, Compare, Events, all driven by one filter bar), and PRs (`/velocity/prs`) shows merged pull requests over the same repos and weeks. | `modules/velocity.ts` |
+| **Velocity** | The shipping-analytics query engine over `MEMORY/STATE/velocity/` (one record per commit across every configured repo, written by `LIFEOS/TOOLS/ShippingVelocity.ts`, hourly via `com.lifeos.velocity`). `GET /api/velocity/meta` (repos, categories, model timeline, authors), `GET /api/velocity/query?range&bucket&group&project&category&author&model&cls` (series, per-group table with previous-window deltas, rhythm matrix, records, movers, stalls, per-model rates, events), `GET /api/velocity/presets` (compare presets from model switches and feature tags), `GET /api/velocity/deeds?range` (caps, fixes and tends as three separate numbers, weekly trend, per-repo table, every cap by name), `GET /api/velocity/workshop?range` (the direct band, per model the principal typed to: prompts, redirects (mid-turn prompts and ESC aborts, shown apart), questions and corrections per 100 prompts, tool errors per 100 tool calls, p90 minutes of agent work per prompt, tool calls per prompt and tool mix with Bash split by first command, agent-hours; the delegate band, per model that worked from a brief (subagents, workflow agents, headless jobs, codex exec, and Replay `worker-run` rows such as Neon, Sol and Astra, a run recorded in both places counted once): runs by source, agent-hours, p90 minutes per run, tool calls per run, tool errors per 100 and failed share, null where the run's record does not carry it; agent-hours per day direct against delegated, delegated share, agent-minutes per prompt, turnaround p50 and p90 (gaps over 2 hours left out), commits per 100 prompts by month; projects started against projects active 5+ days a month; read from `MEMORY/STATE/velocity/agents/agents.json`, which `LIFEOS/TOOLS/VelocityAgents.ts` builds incrementally from the Claude Code and Codex transcripts, the isolated codex homes and Replay's worker-run stream in the same hourly `velocity` workflow, never from a transcript on GET), `POST /api/velocity/refresh`. Never runs git on GET. Config: `USER/CONFIG/velocity.json`. Powers the `/velocity` tab in four views: Deeds is the default view (`/velocity`), Commits (`/velocity/commits`) keeps the eight tabs (Overview, Projects, Models, Categories, Rhythm, Output, Compare, Events, all driven by one filter bar), PRs (`/velocity/prs`) shows merged pull requests over the same repos and weeks, and Workshop (`/velocity/workshop`, with `/velocity/agents` and `/velocity/leverage` still landing on it) shows how much agent work each prompt buys and where it leaks. | `modules/velocity.ts` |
 | **Wiki** | Backend API for the Documentation, Knowledge, Skills, and Hooks browsers. | `modules/wiki.ts` |
 | **Work** | Agent-visible Kanban over GitHub Issues, backed by the private repo bound in `USER/WORK/work_repo.json` (read by `hooks/lib/work-config.ts`). | `modules/work.ts` |
 | **Workflows** | Backend for the Workflows tab: the inventory of everything LifeOS runs on a clock plus the Workflows v2 definition editor (`/api/workflows`, `/definition`, `/graphs`, `/live`, `/activity`, `/pause`, `/answer`, `/new`, `/remove`, `/link`), built on `LIFEOS/WORKFLOWS/`. Helpers: `modules/workflowsV2.ts`, `modules/workflowApps.ts`. | `modules/workflows.ts` |
-| **Vigil** | Read-only local event surface for the monitoring layer: `GET /api/vigil`, `/api/vigil/banner`, `/api/vigil/running` (a 30-second cached scan of everything long-running from `LIFEOS/TOOLS/RunningScan.ts`, drawn by the `/running` page). | `modules/vigil.ts` |
+| **Vigil** | Read-only local event surface for the monitoring layer: `GET /api/vigil`, `/api/vigil/banner`, `/api/vigil/running` (a 30-second cached scan of everything long-running from `LIFEOS/TOOLS/RunningScan.ts`), and `/api/vigil/health` (one verdict on whether LifeOS is healthy, from `LIFEOS/VIGIL/Health.ts`, cached 10 seconds). The `/watcher` page draws both: the verdict line, six areas (machine, running work, scheduled work, watchers, services, storage) with every check's reading, what the watcher caught in the last day, then the long-running work. `/running` forwards to it. | `modules/vigil.ts` |
 | **Socrates** | Read-only board over the redacted standing-question snapshot: `GET /api/socrates`, `/api/socrates/banner`. Doc: `Socrates/SocratesSystem.md`. | `modules/socrates.ts` |
 | **Achilles** | Read-only surface over the vulnerability registry: `GET /api/achilles`, `/banner`, `/report`; mutations go through the CLI. | `modules/achilles.ts` |
+| **Cassandra** | Read-only surface over the risk register: `GET /api/cassandra`, `/api/cassandra/show/<id>`, `/api/cassandra/relations/<id>`. Every number comes from `Cassandra.ts`; nothing here writes the register. Observer mode (or `?observer=1`) strips health and finance text server-side. Rendered by the `/risk` page. | `modules/cassandra.ts` |
 | **Vera** | Read-only surface over the redacted person-profile snapshot: `GET /api/vera`. | `modules/vera.ts` |
 | **Relay** | Read-only status card for the texting bridge: `GET /api/relay/status`. | `modules/relay.ts` |
 | **Prioritize** | Recommendations service: `GET /api/prioritize` (dismissed ids filtered), `POST /api/prioritize/dismiss`, `/undismiss`, `/run`. | `modules/prioritize.ts` |
-| **Review** | Daily, weekly and monthly self-review plus the Upgrades queue (folded in from `/upgrades` on 2026-10-10): `GET /api/review`, `/api/review/detail/:id`, `POST /api/review/decide`, `/label`. | `modules/review.ts` |
-| **IdealState** | Read-only recommend-only ideal-state loop: `GET /api/ideal-state/recommendations`, `/gap`. | `modules/ideal-state.ts` |
+| **Review** | Daily, weekly and monthly self-review plus the Upgrades queue (folded in from `/upgrades` on 2026-10-10): `GET /api/review`, `/api/review/detail/:id`, `POST /api/review/decide`, `/label`. A decision that settles by plan shows Open the plan on `/review`, never Yes or No (Review ISA ISC-263). `GET /api/review/complaints[?days=N or ?from=YYYY-MM-DD&to=YYYY-MM-DD]` serves where every complaint the principal made stands (`LIFEOS/REVIEW/Journey.ts`: stage totals, answered and fixed shares, the anger series by day, the rows) with the stage order and labels, and answers a failed read as an empty Journey with an `error` line; `POST /api/review/complaints/verdict` `{ id, fixed }` records the principal's Fixed or Not fixed through Journey's `setVerdict`, behind the module's caller check; `GET /api/review/complaints/story` (same window parameters) serves that window's story of primary problems (`LIFEOS/REVIEW/ComplaintStory.ts`), answering 202 while one is being built. These power `/errata` ("Where every complaint stands", Pulse ISA F64), next to Review in the AI group of the nav. | `modules/review.ts` |
+| **HillClimb** | Read-only board over HillClimb (Pulse ISA F35): `GET /api/hillclimb` serves every climb in the ledger (baseline, best, experiment series, kept, budget, stop, win only by HillClimb's own rule, idle after 14 days), the survey's hills with the applied-but-unchecked upgrades folded into one count, and the ideas (proposals no experiment tested yet, plus open Upgrades records HillClimb filed, decided on `/review`). The ledger and records are read in a child (`modules/hillclimb-read.ts`) every 30 s and the survey in another every 10 min, so a request serves the last snapshot. Powers `/hillclimb` (Running, Hills, Ideas, History). Climbs start from the HillClimb skill; the page writes nothing. | `modules/hillclimb.ts` |
+| **Fleet** | Read-only view of the machines and their throwaway VMs (skiffs) behind `/fleet`: `GET /api/fleet` serves every enrolled machine with its hardware, load, capabilities and skiff readiness from Fleet's own check state (plus that state's age), the skiffs out now and recent skiff runs from Fleet's skiff list and Replay's skiff-run rows, what each machine is running now with a short trail and a day of ship jobs, and counts. The payload never carries an address or SSH host. Skiffs are listed live at most every 30 s and runs are folded in a child process, so a request serves the last read. Doc: `Fleet/FleetSystem.md`. | `modules/fleet.ts` |
+| **Fleet** | Read-only board over Fleet (Pulse ISA F34): `GET /api/fleet` serves every enrolled machine with its hardware, load, capabilities and skiff readiness from Fleet's check state, the live skiffs, what each ship is running right now (`FLEET/lib/activity.ts`) and skiff runs folded from Replay; it never carries an SSH host or an address. Powers `/fleet`. | `modules/fleet.ts` |
+| **IdealState** | Read-only recommend-only ideal-state loop: `GET /api/ideal-state/recommendations`, `/gap`, and `/lanes` (the Loop's four lanes for the `/state` page, `LIFEOS/LOOP/Lanes.ts`, 60 s cache). | `modules/ideal-state.ts` |
 | **Corpus** | Feeds the CORPUS page from the principal's indexed published work (`GET /api/corpus`, `POST /api/corpus/search`, `GET /api/corpus/status`); answers `configured: false` when the private client is absent. | `modules/corpus.ts` |
-| **Hermes** | Read and edit surface over the Hermes sidecar's core files, addressed by id: `GET/PUT /api/hermes/file/:id`, `POST /api/hermes/remount`. | `modules/hermes.ts` |
-| **Talk** | Session plumbing for the live voice window beside a Claude Code session: `POST /talk/handoff` and `GET /talk/inbox` (SSE) carry what the principal settles aloud into the session, and `POST /talk/progress` and `GET /talk/events` (SSE) carry the session's progress back. Loopback only. The voice page and its third-party conversational agent are gone, so `GET /talk` always answers HTTP 410 until Talk is rebuilt on Fish. Every route answers 410 while Talk is off, which is the default because it fails closed unless its config says `enabled: true`. Doc: `VoiceMode/VoiceMode.md`. | `modules/talk.ts` |
-| **GPT-Live** | Outbound booking-call bridge (`POST /api/voicellm/live/calls`, loopback only). Twilio ConversationRelay hears the business (Deepgram nova-3), Haiku writes the replies, and the business hears the DA's Fish voice, never a Twilio voice: the bridge sends no text frames, only `play` frames, one per sentence, each pointing at `/api/voicellm/live/media/say`, a link signed per call and per line that renders the line through the shared Fish client and answers only while that call is active. A call needs `FISH_API_KEY` and `[da.voices.main] fish_reference_id` besides the Twilio, `VOICELLM_API_KEY` and Anthropic settings. Every call opens by saying it is an AI assistant and that the call is transcribed, enforced by the server: a call whose `disclosureLine` does not name an AI or does not say the call is transcribed is refused, that line is the first thing played and cannot be talked over, and every call prompt starts with `AI_HONESTY_RULES` (never claim to be human). | `modules/gptlive.ts` |
+| **Talk** | Session plumbing for the live voice window beside a Claude Code session: `POST /talk/handoff` and `GET /talk/inbox` (SSE) carry what the principal settles aloud into the session, and `POST /talk/progress` and `GET /talk/events` (SSE) carry the session's progress back. Loopback only. The voice page and its third-party conversational agent are gone, so `GET /talk` always answers HTTP 410 until Talk is rebuilt on a conversational voice host. Every route answers 410 while Talk is off, which is the default because it fails closed unless its config says `enabled: true`. Doc: `VoiceMode/VoiceMode.md`. | `modules/talk.ts` |
+| **GPT-Live** | Outbound booking-call bridge (`POST /api/voicellm/live/calls`, loopback only). Twilio ConversationRelay hears the business (Deepgram nova-3), Haiku writes the replies, and the business hears the DA's ElevenLabs voice, never a Twilio voice: the bridge sends no text frames, only `play` frames, one per sentence, each pointing at `/api/voicellm/live/media/say`, a link signed per call and per line that renders the line through the shared `ElevenTTS.ts` client and answers only while that call is active. A call needs `ELEVENLABS_API_KEY` and `[da.voices.main] voice_id` besides the Twilio, `VOICELLM_API_KEY` and Anthropic settings. Every call opens by saying it is an AI assistant and that the call is transcribed, enforced by the server: a call whose `disclosureLine` does not name an AI or does not say the call is transcribed is refused, that line is the first thing played and cannot be talked over, and every call prompt starts with `AI_HONESTY_RULES` (never claim to be human). | `modules/gptlive.ts` |
 
 ---
 
@@ -185,10 +189,10 @@ In addition to `[[job]]` entries, `PULSE.toml` contains configuration sections f
 
 | Section | Purpose | Key Fields |
 |---------|---------|------------|
-| `[voice]` | Fish Audio TTS | `enabled`, `default_voice_enabled` |
+| `[voice]` | ElevenLabs TTS | `enabled`, `default_voice_enabled` |
 | `[observability]` | Observatory dashboard + data/security APIs | `enabled`, `dashboard_dir` (default `Observability/out`, relative to `LIFEOS/PULSE/`) |
 | `[modules]` | The one switch for each Pulse surface (`work`, `content`, `vigil`, `socrates`, ...). Every key has a default in `lib/modules.ts`; the older `[section].enabled` flags still win over it | one boolean per module |
-| `[hooks]` | Hook validation | `enabled`, `skill_guard`, `agent_guard` |
+| `[hooks]` | Hook validation | `enabled`, `blocked_skills` (skill names the skill-guard route refuses) |
 
 ### Example
 
@@ -236,7 +240,7 @@ Script jobs are the default and should be preferred. Most checks follow a patter
 
 ### Claude Jobs (`type = "claude"`)
 
-Spawn `claude` headless via the `LIFEOS/TOOLS/Inference.ts` flag pattern (`--print --model X --tools '' --output-format text --safe-mode --system-prompt ''`) with `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` deleted from the subprocess env so OAuth/keychain billing applies. The prompt is piped via stdin. Output format is plain text. The process has a 5-minute timeout with the same `collectProc()` deadline-race semantics as script jobs (public issue #1546). **NEVER use `claude --bare`** — the `--bare` flag forces `ANTHROPIC_API_KEY` auth and bypasses OAuth/keychain (per the constitutional rule in `LIFEOS_SYSTEM_PROMPT.md` "Operational Rules" — a real billing incident drove this rule).
+Spawn `claude` headless via the `LIFEOS/TOOLS/Inference.ts` flag pattern (`--print --model X --tools '' --output-format text --safe-mode --system-prompt ''`) with `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` deleted from the subprocess env so OAuth/keychain billing applies. The prompt is piped via stdin. Output format is plain text. The process has a 5-minute timeout with the same `collectProc()` deadline-race semantics as script jobs (public issue #1546). **NEVER use `claude --bare`** — the `--bare` flag forces `ANTHROPIC_API_KEY` auth and bypasses OAuth/keychain (per the constitutional rule in `CONSTITUTION.md` "Operational Rules").
 
 Cost: Token-dependent. Use the configured model's current vendor price; a Sonnet job processing a morning brief costs more than a lightweight direct-model job.
 
@@ -250,7 +254,7 @@ When a job produces output, it is dispatched to one of four targets:
 
 | Target | Destination | Max Length | Notes |
 |--------|-------------|------------|-------|
-| `voice` | Internal voice module (`http://localhost:31337/notify`) | 500 chars | Suppressed by default: scheduled jobs do not speak, so the output only reaches the log. Set `PULSE_CRON_VOICE=1` in Pulse's environment to have it spoken aloud via Fish Audio (same process, internal function call) |
+| `voice` | Internal voice module (`http://localhost:31337/notify`) | 500 chars | Suppressed by default: scheduled jobs do not speak, so the output only reaches the log. Set `PULSE_CRON_VOICE=1` in Pulse's environment to have it spoken aloud via ElevenLabs (same process, internal function call) |
 | `ntfy` | ntfy.sh push notification | 4096 chars | Requires `NTFY_TOPIC` in `.env` |
 | `email` | Email notification | 50,000 chars | Sent to `GMAIL_USER` through the Google Workspace CLI (`gws`), which LifeOS does not bundle; without `gws` or `GMAIL_USER` the dispatch is skipped with a warning |
 | `log` | stdout (already logged by main loop) | unlimited | Default; no external dispatch |
@@ -342,7 +346,6 @@ Individual check scripts may maintain their own state files in `state/`:
 
 | File | Used By | Purpose |
 |------|---------|---------|
-| `email-seen.json` | `checks/email.ts` (maintainer-side; not in the public release) | Dedup list of seen email IDs (max 200) |
 | `github-seen.json` | `checks/github.ts` | Dedup list of seen PR keys (max 500) |
 | `pulse.pid` | `pulse.ts` | Current process ID |
 
@@ -360,6 +363,7 @@ Pulse ships a supervisor unit for both supported platforms. On macOS it is manag
 | Restart on crash | `KeepAlive = true` | `Restart=on-failure` | Auto-restarts the daemon |
 | Restart throttle | `ThrottleInterval = 30` | `RestartSec=30` | Minimum 30 seconds between restart attempts |
 | Working directory | `WorkingDirectory` | `WorkingDirectory=` | `~/.claude/LIFEOS/PULSE` |
+| Scheduling class | `ProcessType = Interactive` | none | launchd schedules Pulse like an app instead of applying its light CPU and I/O limits to a background daemon, so the dashboard answers on a loaded Mac |
 
 The systemd unit is templated — `__BUN_PATH__` and `__HOME__` are substituted at install time.
 
@@ -371,7 +375,7 @@ Logs go to `LIFEOS/PULSE/logs/pulse-stdout.log` and `pulse-stderr.log` under bot
 2. Pulse writes its PID to `state/pulse.pid`.
 3. Loads `PULSE.toml` and `state/state.json`.
 4. Initializes all enabled subsystem modules (voice, hooks, observability, siri).
-5. Starts the HTTP server on port 31337.
+5. Starts the HTTP server on port 31337. No module's start holds the port closed: the wiki index builds in batches that yield to the event loop and the work board's first GitHub read is not awaited (Pulse ISA ISC-716).
 6. Leaves the menu bar app (`LifeOS Pulse.app`) to its own launchd agent (`com.lifeos.pulse-menubar`); Pulse never spawns it, because that produced duplicate menu bar icons.
 7. Logs enabled job/module count and names.
 8. Enters the cron heartbeat loop.
@@ -446,16 +450,6 @@ Set `enabled = false` in `PULSE.toml` and restart. The job's state is preserved 
 
 ## Check Scripts
 
-### email.ts -- Email Triage
-
-**Schedule:** Every 5 minutes
-**Output:** voice
-**Cost:** $0 when no new emails; vendor-priced when model triage runs
-
-Two-layer design:
-1. **Layer 1 (free):** Fetches unread emails via the inbox skill's `Manage.ts` tool. Deduplicates against a seen list (`state/email-seen.json`, max 200 entries). If no new emails, outputs `NO_URGENT`.
-2. **Layer 2 (cheap):** Sends new email subjects/senders to the configured triage model for urgency assessment. Only flags genuinely urgent items: security incidents, 24-hour deadlines, explicit ASAP requests, financial/medical alerts. Newsletters, meeting invites, and routine updates are not urgent.
-
 ### calendar.ts -- Calendar Reminders
 
 **Schedule:** Every 10 minutes
@@ -516,7 +510,7 @@ Pulse does the same useful work in ~1,050 lines across 9 files, with no abstract
 
 Pulse also replaces the ScheduledTasks system, which used individual shell scripts and multiple launchd plists for each task. Pulse consolidates all scheduled work into a single daemon with a single plist and a single configuration file.
 
-As of v2.0, Pulse also absorbed four previously standalone services into its module system: VoiceServer (Fish Audio TTS, formerly port 8888), the Observability server (data APIs + Observatory dashboard), TelegramBot (grammY polling), and the iMessage bot (SQLite polling). Each runs as a crash-isolated module under the single Pulse process on port 31337. (The Telegram module has since been removed, 2026-07-15; the iMessage module was removed 2026-09-21; texting is Relay.)
+As of v2.0, Pulse also absorbed four previously standalone services into its module system: VoiceServer (ElevenLabs TTS, formerly port 8888), the Observability server (data APIs + Observatory dashboard), TelegramBot (grammY polling), and the iMessage bot (SQLite polling). Each runs as a crash-isolated module under the single Pulse process on port 31337. (The Telegram module has since been removed, 2026-07-15; the iMessage module was removed 2026-09-21; texting is Relay.)
 
 ---
 
@@ -577,7 +571,6 @@ Run a check script directly to verify it works:
 cd ~/.claude/LIFEOS/PULSE
 bun run checks/health.ts
 bun run checks/calendar.ts
-bun run checks/email.ts   # maintainer-side; not in the public release
 bun run checks/github.ts
 ```
 
@@ -599,16 +592,18 @@ bun run checks/github.ts
 │   ├── wiki.ts               # Wiki/docs API — indexer, search, backlinks, graph
 │   ├── user-index.ts         # LifeOS biography indexer (LIFEOS/USER tree)
 │   ├── syslog.ts             # System log aggregation
+│   ├── live.ts               # Change push to open pages (SSE, /api/live)
+│   ├── campaigns-overview.worker.ts  # Campaign overview built off the main thread (Bun Worker)
 ├── Assistant/
 │   └── module.ts             # Digital Assistant identity, heartbeat, scheduling (private — DA-specific)
 ├── VoiceServer/
-│   └── voice.ts              # Fish Audio TTS notifications
+│   └── voice.ts              # ElevenLabs TTS notifications
 ├── Observability/
 │   ├── observability.ts      # Data APIs + Observatory dashboard + security APIs
+│   ├── teams-routes.ts       # Team track routes (/api/teams)
 │   ├── src/                  # Next.js 15.5 dashboard source
 │   └── out/                  # Static export served by Pulse
 ├── checks/
-│   ├── email.ts              # Email triage -- Gmail API + model-based urgency (maintainer-side; not in the public release)
 │   ├── calendar.ts           # Calendar reminders -- Google Calendar API
 │   ├── github.ts             # GitHub PR monitor -- REST API + dedup
 │   ├── github-work.ts        # GitHub Issues work polling for LifeOS Workers (optional)
@@ -680,11 +675,16 @@ Pulse includes an integrated HTTP hook validation server as the `hooks` module (
 ### Behavior
 
 - **Fail-open:** If Pulse is unreachable, Claude Code treats hooks as non-blocking success. This is acceptable for skill-guard (minor annoyance) and agent-guard (warning only; unregistered since 2026-10-01). These Pulse HTTP routes are the ONLY implementation — the standalone `.hook.ts` files (`SkillGuard.hook.ts`, `AgentExecutionGuard.hook.ts`) were deleted.
-- **Security hooks stay as command hooks:** `Safety.hook.ts` runs in-process (no network) for its permission classification. HTTP hooks would fail-open on connection failure, which is unacceptable for security operations.
+- **Security hooks stay as command hooks:** any hook that gates an action runs in-process (no network), because an HTTP hook fails open when the connection fails. The per-call `Safety.hook.ts` that once did this was removed 2026-10-24; the git hooks and the subagent Seatbelt are the command-level controls now (`Security/README.md`).
 - **Port:** 31337 (shared with all Pulse modules), bound to 127.0.0.1 only.
-- **Remote reach over Tailscale:** Pulse never binds the tailnet itself. `tailscale serve --bg --tcp=31337 tcp://127.0.0.1:31337` forwards the machine's tailnet IP (and MagicDNS name) to loopback, so `http://<tailnet-ip>:31337/vigil` works from any device on the tailnet and from nowhere else. Pulse has no login of its own: any device that can reach the port on the tailnet gets every route, the write routes included (file edits, workflow create and remove, scheduled jobs, which can run scripts). The only request check is the Host and cross-site-write guard. Before running the recipe, add a Tailscale ACL that limits this port to your own devices, and leave out shared nodes. The Host guard accepts this machine's own tailnet IPs (`ownTailnetAddresses()` in `lib/host-guard.ts`), since a literal IP Host is not a rebinding shape. Use `--tcp`, not `--http`: HTTP serve answers only to the MagicDNS name and 404s the bare IP. Turn it off with `tailscale serve --tcp=31337 off`. On macOS the CLI is `/Applications/Tailscale.app/Contents/MacOS/Tailscale`.
+- **Remote reach over Tailscale (Pulse ISA F28):** Pulse never binds the tailnet itself. Publish it with `tailscale serve --bg --http=31337 http://127.0.0.1:31337` and open it as `http://<machine>.<tailnet>.ts.net:31337/`. HTTP serve proxies each request and adds who is calling: `Tailscale-User-Login` (cleared first, so a client cannot supply its own) and `X-Forwarded-For` set to the caller's tailnet IP (replaced, never appended). What Pulse enforces, in `callerRefusal` (`lib/host-guard.ts`) ahead of every route:
+  - A request carrying `X-Forwarded-For` came through serve, and it reaches no route, read or write, unless all three of HerdrBridge's checks pass (`identityOk`, `deviceOk` and `hostOk`, kept in `lib/tailnet-identity.ts` and re-exported by the bridge): the Host is this machine's MagicDNS name (full or short) on port 31337, the login is the principal's, and the tailnet IP belongs to one of the principal's allowed devices (phones, tablets and Macs, never servers or tagged nodes). Anything else gets 403 before a handler runs. Every method is held, not just the writes, because a GET that starts work would otherwise pass.
+  - A request without `X-Forwarded-For` came from a process on this Mac (a CLI, a hook, the menu-bar app, a Rex port forward to `localhost:<port>`) and keeps the old checks only: the anti-rebinding Host check and the cross-site-write guard.
+  - Cloudflare tunnel requests (sentinel Host) are confined to the bearer-authenticated `/api/siri/` and `/api/voicellm/` paths before this gate, and skip it.
+  - Under `LIFEOS_PULSE_BIND_ALL=1` LAN peers reach Pulse directly, so their headers prove nothing and the Host check is off. A non-loopback peer is admitted by its socket address only: one of the principal's allowed devices in the same access list (or this Mac's own tailnet address), while this Mac holds a tailnet address, with one of Pulse's own Host names. Every other LAN caller gets 403 on every route, pages and static files included, except the bearer-authenticated `POST /api/siri/turn` (`lanCallerRefusal` in `lib/host-guard.ts`). A plain LAN phone with no tailnet is therefore refused; reach Pulse over the tailnet instead. Loopback peers keep the serve identity gate above.
 
-- **Herdr web bridge (opt-in, separate service).** Driving herdr agent panes from a phone browser never rides this port, because Pulse has no login. `LIFEOS/PULSE/HerdrBridge/` runs its own loopback listener (`com.lifeos.herdr-bridge`). It is published only by `tailscale serve --http`, which supplies the caller's Tailscale login and tailnet IP. The bridge refuses any request that lacks the principal's login, comes from a device outside the recorded allowlist (phones and Macs by default), or carries a foreign Host or Origin. Its only child process is the herdr binary. Install, remove or check it with `bun LIFEOS/PULSE/HerdrBridge/manage.ts install|uninstall|status`; install records the tailnet names and allowed devices into `USER/CONFIG/herdr-bridge.json`, so re-run it after adding a phone. The dashboard's `/herdr` page forwards to it when Pulse was opened by its tailnet name.
+  Never publish Pulse with `--tcp`. TCP serve forwards raw bytes with no headers, so a tailnet caller arrives from loopback exactly like a local process, may send any Host, and gets every route, writes included; no check inside Pulse can tell the two apart. The cost of `--http`: serve answers only to the MagicDNS name, so a bare-IP URL (`http://100.x.y.z:31337/`) returns 404 and bookmarks must move to the name. Turn it off with `tailscale serve --http=31337 off`. A Tailscale ACL that limits port 31337 to your own devices is still worth adding as a second wall. On macOS the CLI is `/Applications/Tailscale.app/Contents/MacOS/Tailscale`.
+
 
 ### Hook Configuration
 
@@ -701,12 +701,12 @@ The shipped Pulse CSS names Butterick font families (practicaltypography.com) fo
 | Role | Font Family | CSS Name | Usage |
 |------|------------|----------|-------|
 | **Body sans** | Concourse T3 | `concourse-t3` | All body text, paragraphs, UI labels |
-| **Display headings** | Advocate C14 | `advocate-c14` | Section headers, nav labels, page titles |
-| **Narrow headings** | Advocate N34 | `advocate-n34` | h2 headings, subheadings |
+| **Display headings** | Advocate C14 | `advocate-c14` | Nav labels, the header wordmark, h4-h6 headings |
+| **Narrow headings** | Advocate N34 | `advocate-n34` | h1 page titles, h2 headings |
 | **Tab/branding** | Advocate C41 | `advocate-c41` | Logo text, branding elements |
 | **Caps labels** | Heliotrope Caps | `heliotrope-caps` | Uppercase section labels, h3 |
 | **Serif text** | Heliotrope T3 | `heliotrope-t3` | Serif body text |
-| **Serif accent** | Valkyrie Text | `valkyrie-text` | h1 headings, identity cards, prose |
+| **Serif accent** | Valkyrie Text | `valkyrie-text` | Identity cards, TELOS and Today prose |
 | **Monospace** | Triplicate A Code | `triplicate-a-code` | Code blocks, data values, cron expressions |
 | **Serif body** | Equity Text | `equity-text` | Blockquotes, editorial content |
 | **Caps sans** | Concourse C3 | `concourse-c3` | Small caps, category labels |
@@ -715,7 +715,7 @@ The shipped Pulse CSS names Butterick font families (practicaltypography.com) fo
 
 ```css
 body     { font-family: 'concourse-t3', sans-serif; }
-h1       { font-family: 'valkyrie-text', Georgia, serif; }
+h1       { font-family: 'advocate-n34', 'concourse-t3', sans-serif; }
 h2       { font-family: 'advocate-n34', sans-serif; }
 h3       { font-family: 'heliotrope-caps', sans-serif; }
 h4-h6    { font-family: 'advocate-c14', sans-serif; }
@@ -724,12 +724,12 @@ code     { font-family: 'triplicate-a-code', monospace; }
 
 ### Font Files
 
-Font files live in `Pulse/Observability/public/fonts/` and are loaded via `@font-face` in `globals.css`. The font files are not shipped: each install supplies its own licensed Butterick fonts here, and without them the CSS falls back to the generic families in the stacks above.
+Font files live in `LIFEOS/PULSE/Observability/public/fonts/` and are loaded via `@font-face` in `globals.css`. The font files are not shipped: each install supplies its own licensed Butterick fonts here, and without them the CSS falls back to the generic families in the stacks above.
 
 New Pulse surfaces use the role families above rather than adding their own web fonts or monospace faces, so every page reads as one system.
 
 ---
-- **Inferred-vs-actual display rule** — anywhere Pulse (or another surface) shows a DA-inferred estimate that could be mistaken for a real user rating/measurement (e.g. book quality bands), it must render visually distinct from verified/actual values — muted styling plus an explicit 'inferred'/'estimated' label, never a bare number that reads as authoritative. <!-- applied: 2026-10-13T08:59:40.301Z -->
+- **Inferred-vs-actual display rule** — anywhere Pulse (or another surface) shows a DA-inferred estimate that could be mistaken for a real user rating/measurement (e.g. book quality bands), it must render visually distinct from verified/actual values — muted styling plus an explicit 'inferred'/'estimated' label, never a bare number that reads as authoritative.
 
 ## Observability Module -- Observatory Dashboard & Security APIs
 
@@ -765,21 +765,23 @@ The observability module serves all dashboard data. Full API reference with all 
 | Category | Endpoints | Purpose |
 |----------|-----------|---------|
 | Core Observability | `/api/observability/*`, `/api/events/recent` | Session state, events, voice logs, tool failures |
-| Algorithm & Sessions | `/api/algorithm`, `/api/algorithm/stream` (SSE), `/api/agents` | Work sessions, subagents, learning signals. `/api/novelty` + `/api/ladder` handlers retained UI-less — surfaces archived as future work 2026-07-08 |
-| Life Dashboard | `/api/life/home`, `/api/life/health`, `/api/life/finances`, `/api/life/business`, `/api/life/work`, `/api/life/goals` | Narrative + domain data powering the `/life` biography dashboard |
+| Algorithm & Sessions | `/api/algorithm`, `/api/algorithm/stream` (SSE), `/api/agents` | Work sessions, subagents, learning signals. `/api/novelty` handler retained UI-less (surface archived as future work 2026-07-08) |
+| Life Dashboard | `/api/life/home`, `/api/life/health`, `/api/life/finances`, `/api/life/finances/recurring` (MRR and ARR by category from `recurring.json`, the Finances Recurring tab), `/api/life/business`, `/api/life/work`, `/api/life/goals` | Narrative + domain data powering the `/life` biography dashboard |
 | LifeOS Index | `/api/user-index[?filter=stats\|publish\|stale\|gaps]` | Typed JSON of USER/ tree produced by `modules/user-index.ts` — spec: `LIFEOS/DOCUMENTATION/LifeOs/LifeOsSchema.md` |
-| Security | `/api/security`, `/api/security/hooks-detail`, `/api/security/attack-surface` | Three-layer security model, deny list, hook detail, deployed-estate scan (the `/patterns` + `/rules` POST endpoints are retired — HTTP 410) |
-| Knowledge | `/api/knowledge`, `/api/knowledge/:domain/:slug` | Knowledge archive read/write |
+| Security | `/api/security`, `/api/security/attack-surface` | Three-layer security model, deny list, deployed-estate scan (the hardcoded hooks list and `/api/security/hooks-detail` were removed 2026-10-29, Pulse ISA ISC-58) (the `/patterns` + `/rules` POST endpoints are retired — HTTP 410) |
 | Wiki | `/api/wiki`, `/api/wiki/search`, `/api/wiki/graph` | System docs, full-text search, knowledge graph (wikilink-based; CLI `KnowledgeGraph.ts` provides richer graph with tags + related fields) |
 | DA | `/assistant/*` | Identity, tasks, diary, opinions, personality |
-| Voice | `/notify`, `/voice` | Fish Audio TTS notifications |
+| Voice | `/notify`, `/voice` | ElevenLabs TTS notifications |
 | Config | `/api/config/modules`, `/api/config/timezone` | The resolved `[modules]` map from PULSE.toml, and the principal's current zone (a fresh location fix, else config) that every dashboard clock reads through `src/lib/principal-tz-sync.tsx`, rechecked every 10 minutes |
-| Obfuscation | `GET /api/obfuscate`, `POST /api/obfuscate` (`{ action: "toggle" \| "on" \| "off" \| "auto" }`, default toggle) | The shared stream-safe switch from `LIFEOS/TOOLS/Obfuscate.ts`: on while OBS is running or after `ob`. Every tab polls the GET to turn on Observer mode, and the Observer button posts to it; the statusline reads the same state to name accounts by nickname instead of email |
+| Obfuscation | `GET /api/obfuscate`, `POST /api/obfuscate` (`{ action: "toggle" \| "on" \| "off" \| "auto" }`, default toggle) | The shared stream-safe switch from `LIFEOS/TOOLS/Obfuscate.ts`: on while OBS is running or after `ob`. It turns on Observer mode (next row); tabs learn of a flip from the `observer` event on `/api/live`, their poll of the GET, or coming back into view, and the Observer button posts to it; the statusline reads the same state to name accounts by nickname instead of email |
+| Observer mode | Every `/api` GET while the switch is on, or whenever the Host is `observer.localhost` (any port) | Observer mode works on the data, not the pixels (Pulse ISA F73). The daemon projects each JSON `/api` GET answer through its route's policy in the one table `lib/observer-policy.ts` before it leaves (`lib/observer-project.ts`): `open` is served as is, `withhold` withholds the whole answer, `parts` withholds named composite parts (the same part keys `samples/registry.ts` samples by), and `fields` serves only the listed field paths. A route missing from the table is withheld whole, so a new route fails closed. A projected answer carries the header `X-Pulse-Observer: projected` and `observer: { projected: true, withheld }` naming what it withheld; a non-JSON answer on a route that is not open is refused with 423, and so is every write but a short allowlist. The dashboard's `apiFetch` fills each withheld answer, part or field from that route's shipped sample under an "Example data" mark, or draws an opaque placeholder where no sample exists, so every page keeps its real layout and its real system data while no private value reaches the browser. A flip covers the open page and reloads it with an empty cache. |
+| Debug profile | `GET /api/debug/profile?seconds=N` | Which functions kept Pulse's main thread busy over N seconds (1 to 120, default 20), from `lib/profile.ts`. Loopback only and never through the tailnet proxy, because it names source files. The first 180 s after boot are profiled once into `logs/pulse-profile.json`, and `lib/block-watch.ts` logs any timer callback over 200 ms and any event-loop stall over 300 ms, naming the line that set the timer and the request that began just before |
 | Hook Validation | `/hooks/skill-guard` | PreToolUse HTTP hook for Skill validation (the agent-guard route is kept but unregistered since 2026-10-01) |
 | Synapse | `/api/synapse` | Input routing composite: stats from your own amber-ledger worker (the Synapse capture ledger each install deploys on its own Cloudflare account, found by name in your Workflows config), KNOWLEDGE save counts, X-bookmark counts (KV + local), per-path sheet sends — served by `modules/synapse.ts`, 60s cache |
 | Ledger | `/api/ledger` | Change-tracking read surface: current versions (umbrella + Algorithm + system prompt), SYSTEMUPDATES registry rollups + latest entries, estate deploy events (`deploys.jsonl`), integrity stamp, version drift — served by `modules/ledger.ts`, 60s cache, all probes fail-soft. Page `/ledger` (systemNav, 2026-07-19). Canonical doc: `LIFEOS/DOCUMENTATION/Ledger/LedgerSystem.md` |
 | Gear | `/api/assets` | Inventory surface over `USER/GEAR.md` (structured `gear.sections`: categories → subgroups → items, prose notes, TODO stubs) + named topology-snapshot devices — served by `modules/assets.ts`, parsed per request, zero data in code. Page `/gear` (tier1 GEAR tab, 2026-07-16; `/assets` redirects) |
 | Algorithm | `/api/algorithm-tab[/file\|/doctrine\|/summary/regenerate]` | Thinking-chain surface: doctrine (versioned edits), rules files (view/edit + commit), live criteria/teeth counts, AI workflow summary — served by `modules/algorithm-tab.ts`. Distinct from `/api/algorithm` (observability work sessions). |
+| Campaigns | `/api/campaigns` | Page `/campaigns` (componentNav, 2026-11-07). |
 
 ### Adding a Dashboard Page (Tab) — the convention
 
@@ -787,8 +789,8 @@ Every Pulse page is two halves: a **data module** in the Bun server and a **stat
 
 1. **Data module** — `PULSE/modules/<name>.ts` exporting `start()`, `handleRequest(req, pathname): Promise<Response|null>`, `health()`. The module owns ALL data access: file reads, worker fetches, cloud API calls. Secrets (bearer tokens, CF tokens) live only here — never in the page. Fail-soft per probe (independent try/catch, `errors` map in the payload), cache hot responses (~60s). SYSTEM-tree rule: no principal-identifying hostnames/IDs in the module — resolve instance values at runtime from USER-zone configs (`SystemFileGuard` enforces this at write time).
 2. **Wire into `pulse.ts`** — module variable + `loadModules()` import/start + a route block `if (xModule && pathname.startsWith("/api/x"))` BEFORE the observability `/api/*` catch-all (mirror the books/synapse blocks).
-3. **Page** — `Observability/src/app/<name>/page.tsx`, a `"use client"` component that reads `/api/<name>` through `useApi` from `src/lib/api.ts` (the dashboard's one data-access layer, a TanStack Query hook: pages that read the same path share one request, a revisited tab paints from cache, and polling pauses while the browser tab is hidden; writes use `useApiMutation`, and no page calls raw `fetch`) and holds ZERO data. Clocks come from `src/lib/time.ts`, which formats in the principal's current zone. House style (unified design system, 2026-07-11): build the page from the chrome kit in `src/components/ui/chrome.tsx` — `<PageShell>` + `<PageHeader>` (serif title + subtitle), `Panel`/`PanelHeader` for cards, `StatTile` for numbers, `TabBar`/`Pill` for switchers and chips. Colors come ONLY from the global tokens in `globals.css` (`--ground/--surface-1..3/--line-1..3/--ink-1..3/--accent-blue/--ok/--warn/--err` + the six dimension vars; Tailwind utilities `bg-surface-2`, `border-line-2`, `text-ink-2`, `text-dim-health`, …). No page defines its own palette; no slate/zinc/hex chrome. Token opacity modifiers (`bg-surface-2/50`) don't work — use solid classes or rgba().
-4. **Nav** — add to `src/lib/palette/nav-manifest.ts` (single source of truth for AppHeader AND the ⌘K palette): `tier1Nav` for Life sections, `componentNav` for named subsystems and `internalNav` for system internals (the second row, permanent on every page; the SYSTEM mode-switch is gone), `metaNav` for always-pinned meta tabs (currently AGENTS, pinned in the header's right cluster on every page). Set the entry's `module` to its `PULSE.toml` `[modules]` key so a disabled module's tab leaves the nav and the palette. Rows `flex-wrap` — items roll to additional lines when they overflow; never clip behind hidden scroll.
+3. **Page** — `Observability/src/app/<name>/page.tsx`, a `"use client"` component that reads `/api/<name>` through `useApi` from `src/lib/api.ts` (the dashboard's one data-access layer, a TanStack Query hook: pages that read the same path share one request, a revisited tab paints from cache, and polling pauses while the browser tab is hidden; writes use `useApiMutation`, and no page calls raw `fetch`) and holds ZERO data. Clocks come from `src/lib/time.ts`, which formats in the principal's current zone. House style (unified design system, 2026-07-11): build the page from the chrome kit in `src/components/ui/chrome.tsx` — `<PageShell>` + `<PageHeader>` (Advocate title + subtitle), `Panel`/`PanelHeader` for cards, `StatTile` for numbers, `TabBar`/`Pill` for switchers and chips. Colors come ONLY from the global tokens in `globals.css` (`--ground/--surface-1..3/--line-1..3/--ink-1..3/--accent-blue/--ok/--warn/--err` + the six dimension vars; Tailwind utilities `bg-surface-2`, `border-line-2`, `text-ink-2`, `text-dim-health`, …). No page defines its own palette; no slate/zinc/hex chrome. Token opacity modifiers (`bg-surface-2/50`) don't work — use solid classes or rgba().
+4. **Nav** — add to `src/lib/palette/nav-manifest.ts` (single source of truth for AppHeader AND the ⌘K palette): put the page in one of the six `navGroups` (life, work, knowledge, security, system, ai) with an icon and a plain-line `description`, and use `pinnedNav` for the always-pinned meta tab (currently AGENTS, pinned in the header's right cluster on every page). Set the entry's `module` to its `PULSE.toml` `[modules]` key so a disabled module's tab leaves the nav and the palette.
 5. **Freshness** — register the tab's data sources in `modules/tab-freshness.ts` REGISTRY so the freshness pill resolves.
 6. **Deploy** — `bun run build` in Observability, then restart Pulse (Deployment Procedure above) to load the new module.
 
@@ -866,7 +868,7 @@ Most evaluations return NO_ACTION. Cost: 48 Sonnet calls a day at the vendor’s
 
 ### Scheduled Tasks
 
-Tasks are stored in `Pulse/Assistant/state/scheduled-tasks.jsonl`. Types:
+Tasks are stored in `LIFEOS/PULSE/Assistant/state/scheduled-tasks.jsonl`. Types:
 - **once** -- fires at a specific time, then completes
 - **recurring** -- fires on cron schedule until cancelled or expired
 
@@ -910,7 +912,7 @@ Registry tracks primary + worker DAs. Primary owns interactive channels (termina
 | `/assistant/personality` | GET | Personality traits |
 | `/assistant/personality/traits` | PATCH | Adjust personality traits |
 | `/assistant/avatar` | GET | The DA avatar image |
-| `/assistant/cron` | GET / POST | List or create jobs in the user-tier cron file (`PULSE.user.toml`) |
+| `/assistant/cron` | GET / POST | List or create jobs in `PULSE.user.toml`. Creation is subject to the host and cross-site write guards |
 | `/assistant/cron/:name` | PATCH / DELETE | Edit or remove one of those jobs |
 
 ### Tools
@@ -966,6 +968,16 @@ flowchart TD
 The loop's whole job is to decide, cheaply and often, whether there's anything worth saying — and to go quiet when there isn't.
 
 ---
+
+## First-Boot Samples
+
+A fresh install has none of the user's data, so every page draws invented sample data instead of an empty state. Each sampled card carries a small Sample mark, and each page has one action that starts the step making the data the reader's own: an import, the interview, or connecting a source (Pulse ISA F67).
+
+- **How it works.** A route that has no data answers `configured: false`, or files the parts it lacks under `unavailable`. The dashboard's `apiFetch` (`Observability/src/lib/api.ts`) then lays in the invented body from `samples/bodies/<source>.ts`. `samples/registry.ts` maps each source to its routes, its parts and its setup step. Pages draw marks with `SampleMark` and `SampleChip`, and use the helpers `own()`, `notSetUp()`, `sampleOf()` and `partSample()` in `Observability/src/lib/samples.ts`.
+- **Per source, never all at once.** The moment a source holds the reader's own data, that source's sample goes and the others stay. A sample is never counted as real data by a count, rollup, Vigil event or Today card.
+- **Calm.** A container marked `data-sampled` (spread `sampledScope(sample)`) gets calm tones in place of alarm colours, so sample data never looks like a fault.
+- **Real install data stays real.** Pages that read this machine or what ships with the install (/watcher's live readings, the /workflows list, /skills, /hooks) show it unmarked. Only the parts with no data until something runs are sampled, such as run history and check results.
+- **Every data surface ships a sanitized template.** Whatever reads user data needs a sample body that is invented and carries none of the principal's own content. The release boot's fresh leg reports how many routes are sampled.
 
 ## Related Documentation
 

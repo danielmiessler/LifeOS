@@ -6,7 +6,7 @@ evals:
     falsifier: "An answer changes the returned entity, scope, taxonomy or figures; presents a forecast or score as an observed event; invents undisclosed data; or drops returned freshness or quota metadata."
 metadata:
   short-description: "Query curated cybersecurity funding, M&A, companies, investors, market maps, and deal activity. Excludes vulnerabilities, security news, and investment advice."
-version: 1.1.2
+version: 1.0.1.3
 description: Query curated cybersecurity market and company intelligence. USE WHEN security market data OR cybersecurity funding OR cyber M&A OR security-company/investor research OR market maps OR deal activity OR Return on Security OR The Signal. NOT FOR vulnerability research, security news, or investment advice.
 ---
 

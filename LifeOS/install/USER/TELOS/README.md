@@ -24,10 +24,10 @@ you can leave on each section to record when it was last reviewed.
 | File | What it is |
 |------|------------|
 | `TELOS.md` | **The canonical TELOS.** All sections in one file. Edit this one. |
-| `PRINCIPAL_TELOS.md` | **Auto-generated summary** of `TELOS.md`. Loaded into every session via CLAUDE.md. Never edit by hand. |
+| `PRINCIPAL_TELOS.md` | **Auto-generated summary** of `TELOS.md`. Loaded on demand (the Constitution's § Context map routes goal and priority questions to it). Never edit by hand. |
 | `LIFEOS_STATE.json` | **Generated** by `LIFEOS/TOOLS/UpdateLifeosState.ts` from `CURRENT_STATE/` and `IDEAL_STATE/`: one `pct` per dimension, read by the statusline and the Pulse rings. Never edit by hand; a dimension whose files are still templates reads `null` ("not captured"). |
 | `SPARKS.md` | **Yours.** Things that refuel you, as bold-lead bullets under H3 categories; the /life Spark card shows one at random. A `## Sparks` section in `TELOS.md` takes precedence. |
-| `BOOKS.md` | **Yours.** Plain bullets under headings work as-is; Pulse reads `USER/BOOKS.md` first (the `- title:` pseudo-YAML shape) and falls back to this file. Keep one, not both. |
+| `BOOKS.md` | **Yours.** Plain bullets under headings work as-is; Pulse reads the first of these that holds books: `USER/BOOKS.md` (the `- title:` pseudo-YAML shape), then the `## Books` section of `TELOS.md`, then this file. Keep one, not all three. |
 
 ## Legacy per-topic files
 

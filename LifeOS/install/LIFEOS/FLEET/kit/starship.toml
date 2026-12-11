@@ -1,0 +1,41 @@
+# Prompt for machines reached over SSH, a piece of the official Fleet install (LIFEOS/FLEET/kit, Fleet ISA F18):
+# the main Mac's prompt (its ~/.config/starship/starship.toml) with the machine name in the first block.
+format = """
+[ $hostname ](bold bg:#7aa2f7 fg:#1f2335)\
+[](fg:#7aa2f7 bg:#9d7cd8)\
+$directory\
+[](fg:#9d7cd8 bg:#1d2230)\
+$time\
+[ ](fg:#1d2230)\
+\n$character"""
+
+[directory]
+style = "fg:#e3e5e5 bg:#9d7cd8"
+format = "[ $path ]($style)"
+truncation_length = 3
+truncation_symbol = "…/"
+
+[directory.substitutions]
+"Documents" = " 󰈙 "
+"Desktop" = "   "
+"Downloads" = "  "
+"Music" = "  "
+"Pictures" = "  "
+"~" = "  "
+"Screenshots" = " 󰄀 "
+"Development" = "  "
+
+[time]
+disabled = true
+time_format = "%R"
+style = "bg:#1d2230"
+format = '[[   $time ](fg:#a0a9cb bg:#1d2230)]($style)'
+
+[character]
+success_symbol = "[❯](bold fg:#7aa2f7)"
+error_symbol = "[❯](bold fg:#f7768e)"
+vimcmd_symbol = "[❮](bold fg:#bb9af7)"
+
+[hostname]
+ssh_only = false
+format = "$hostname"

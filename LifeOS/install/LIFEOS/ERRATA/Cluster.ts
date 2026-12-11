@@ -12,8 +12,7 @@
  * their covering rule stay out: a rule written since already answers them.
  *
  * A rule bucket is one cluster: its key already names the root cause (that rule was ignored) and
- * the fix (enforce it). Splitting it by root cause was tried on a real corpus on 2026-09-27 and
- * shattered a single rule's failures into singletons, because the reasons a rule is
+ * the fix (enforce it). Splitting further can isolate failures that have the same remedy, because the reasons a rule is
  * ignored vary while the fix does not. A class × component bucket is coarse (a large share of
  * defects name no component), so it is split: each member is paired with its PAIRS_PER_MEMBER nearest
  * neighbours by TF-IDF cosine of complaint and reply (pairs grow linearly, at most PAIRS_PER_MEMBER
@@ -155,7 +154,7 @@ export function pairState(a: Exchange, b: Exchange): string {
 
 // ── Stored pair answers ─────────────────────────────────────────────────────
 
-/** One stored same_root_cause answer; `model` names the engine that answered (rows before 2026-09-27 lack it). */
+/** One stored same_root_cause answer; `model` names the engine that answered (older rows can omit it). */
 export type PairRow = { a: string; b: string; ts: string; p?: number; model?: string; error?: string };
 export const pairsPath = (dir = v4Dir()): string => join(dir, "pairs.jsonl");
 

@@ -26,7 +26,7 @@ function escapeHtml(value: string): string {
   });
 }
 
-// GHSA-f3j2-2rq6-34g4, @elhoim: sanitize raw HTML before rendering harvested notes.
+// GHSA-f3j2-2rq6-34g4: sanitize raw HTML before rendering harvested notes.
 const wikiSchema: typeof defaultSchema = {
   ...defaultSchema,
   attributes: {
@@ -60,40 +60,35 @@ function stripFrontmatter(content: string): string {
 const components: Components = {
   h1: ({ children }) => (
     <h1
-      className="text-2xl font-bold tracking-wide text-ink-1 mb-6 pb-3 border-b border-line-2"
-      style={{ fontFamily: "'advocate-c14', sans-serif" }}
+      className="text-[30px] font-light text-halo leading-tight mb-6 pb-3 border-b border-line-2"
     >
       {children}
     </h1>
   ),
   h2: ({ children }) => (
     <h2
-      className="text-xl font-semibold tracking-wide text-ink-1 mt-8 mb-4"
-      style={{ fontFamily: "'advocate-c14', sans-serif" }}
+      className="text-[20px] font-bold text-halo mt-9 mb-4 pb-1.5 border-b border-line-1"
     >
       {children}
     </h2>
   ),
   h3: ({ children }) => (
     <h3
-      className="text-lg font-semibold text-ink-1 mt-6 mb-3"
-      style={{ fontFamily: "'concourse-t3', sans-serif" }}
+      className="text-[17px] font-bold text-halo mt-6 mb-3"
     >
       {children}
     </h3>
   ),
   h4: ({ children }) => (
     <h4
-      className="text-base font-semibold text-ink-2 mt-5 mb-2"
-      style={{ fontFamily: "'concourse-t3', sans-serif" }}
+      className="text-[15.5px] font-bold text-bone mt-5 mb-2"
     >
       {children}
     </h4>
   ),
   p: ({ children }) => (
     <p
-      className="text-sm text-ink-2 leading-relaxed mb-4"
-      style={{ fontFamily: "'concourse-t3', sans-serif" }}
+      className="text-[15px] font-medium text-bone leading-relaxed mb-4"
     >
       {children}
     </p>
@@ -105,8 +100,7 @@ const components: Components = {
       return (
         <Link
           href={`/system?doc=${slug}`}
-          className="inline-flex items-center px-1.5 py-0.5 text-xs rounded bg-sky-500/10 border border-sky-500/20 text-sky-400 hover:bg-sky-500/20 hover:text-sky-300 transition-colors"
-          style={{ fontFamily: "'concourse-t3', sans-serif" }}
+          className="text-halo font-semibold underline decoration-[color:var(--slate)] decoration-dotted underline-offset-[3px] hover:decoration-[color:var(--halo)] transition-colors"
         >
           {children}
         </Link>
@@ -119,7 +113,7 @@ const components: Components = {
           href={href}
           target="_blank"
           rel="noopener noreferrer"
-          className="text-sky-400 hover:text-sky-300 underline underline-offset-2 transition-colors"
+          className="text-halo underline decoration-[color:var(--slate)] underline-offset-2 hover:decoration-[color:var(--halo)] transition-colors"
         >
           {children}
         </a>
@@ -127,7 +121,7 @@ const components: Components = {
     }
     // Internal link
     return (
-      <Link href={href || "#"} className="text-sky-400 hover:text-sky-300 underline underline-offset-2 transition-colors">
+      <Link href={href || "#"} className="text-halo underline decoration-[color:var(--slate)] underline-offset-2 hover:decoration-[color:var(--halo)] transition-colors">
         {children}
       </Link>
     );
@@ -136,46 +130,44 @@ const components: Components = {
     const isBlock = className?.startsWith("language-");
     if (isBlock) {
       return (
-        <code className={`${className} text-xs`} {...props}>
+        <code className={`${className} text-[12.5px] font-mono`} {...props}>
           {children}
         </code>
       );
     }
     return (
-      <code className="px-1.5 py-0.5 text-xs rounded bg-surface-3 text-sky-300 border border-line-2">
+      <code className="px-1.5 py-0.5 font-mono text-[12.5px] rounded-sm bg-surface-1 text-bone">
         {children}
       </code>
     );
   },
   pre: ({ children }) => (
-    <pre className="rounded-lg bg-surface-1 border border-line-2 p-4 mb-4 overflow-x-auto text-xs leading-relaxed">
+    <pre className="rounded-md glass-sunken p-4 mb-4 overflow-x-auto text-[12.5px] font-mono leading-relaxed">
       {children}
     </pre>
   ),
   table: ({ children }) => (
     <div className="overflow-x-auto mb-4">
-      <table className="w-full text-xs border-collapse rounded-lg overflow-hidden bg-surface-2 border border-line-2">
+      <table className="w-full text-[14px] border-collapse">
         {children}
       </table>
     </div>
   ),
   thead: ({ children }) => (
-    <thead className="bg-surface-1">
+    <thead>
       {children}
     </thead>
   ),
   th: ({ children }) => (
     <th
-      className="px-3 py-2 text-left text-sky-400 font-medium tracking-wide border-b border-line-2"
-      style={{ fontFamily: "'concourse-t3', sans-serif" }}
+      className="px-3 py-1.5 text-left text-[12.5px] font-semibold text-pewter border-b border-line-2"
     >
       {children}
     </th>
   ),
   td: ({ children }) => (
     <td
-      className="px-3 py-2 text-ink-2 border-b border-line-1"
-      style={{ fontFamily: "'concourse-t3', sans-serif" }}
+      className="px-3 py-1.5 font-medium text-ash border-b border-line-1"
     >
       {children}
     </td>
@@ -186,7 +178,7 @@ const components: Components = {
     </tr>
   ),
   blockquote: ({ children }) => (
-    <blockquote className="border-l-2 border-purple-500/50 pl-4 py-1 my-4 bg-purple-500/5 rounded-r italic text-ink-2">
+    <blockquote className="border-l-2 border-line-3 pl-4 py-1 my-4 italic text-ash">
       {children}
     </blockquote>
   ),
@@ -196,13 +188,12 @@ const components: Components = {
     </ul>
   ),
   ol: ({ children }) => (
-    <ol className="list-decimal space-y-1 mb-4 pl-6 text-sm text-ink-2 marker:text-sky-500">
+    <ol className="list-decimal space-y-1 mb-4 pl-6 text-[15px] font-medium text-bone marker:text-pewter marker:font-mono">
       {children}
     </ol>
   ),
   li: ({ children }) => (
-    <li className="text-sm text-ink-2 leading-relaxed relative pl-3 before:content-['▸'] before:absolute before:left-0 before:text-sky-500/60 before:text-[13px] before:top-[3px]"
-      style={{ fontFamily: "'concourse-t3', sans-serif" }}
+    <li className="text-[15px] font-medium text-bone leading-relaxed relative pl-3 before:content-[''] before:absolute before:left-0 before:top-[11px] before:w-[5px] before:h-[1.5px] before:bg-[color:var(--ash)]"
     >
       {children}
     </li>
@@ -210,14 +201,17 @@ const components: Components = {
   hr: () => (
     <hr className="border-line-2 my-6" />
   ),
-  img: ({ src, alt }) => (
-    <img src={src} alt={alt || ""} className="rounded-lg border border-line-2 max-w-full my-4" />
-  ),
+  img: ({ src, alt }) => {
+    const path = typeof src === "string" ? src.trim() : undefined;
+    // Render local images only. A remote image would contact a third party when the note opens.
+    if (!path || /[\u0000-\u001f\u007f]/.test(path) || /^(?:[a-z][a-z0-9+.-]*:|[\\/]{2})/i.test(path)) return alt || null;
+    return <img src={path} alt={alt || ""} className="rounded-md border border-line-1 max-w-full my-4" />;
+  },
   strong: ({ children }) => (
-    <strong className="text-ink-1 font-semibold">{children}</strong>
+    <strong className="text-halo font-bold">{children}</strong>
   ),
   em: ({ children }) => (
-    <em className="text-ink-2 italic">{children}</em>
+    <em className="text-ash italic">{children}</em>
   ),
 };
 

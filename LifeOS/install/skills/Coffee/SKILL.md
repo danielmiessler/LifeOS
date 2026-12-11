@@ -2,7 +2,7 @@
 name: Coffee
 metadata:
   short-description: "Recommend and log coffee matched to the user's written taste profile and brewing gear; advise on brewing. Use Restaurants for cafe visits; excludes purchases."
-version: 1.1.0
+version: 1.0.1.0
 evals:
   manual:
     reason: "Coffee recommendations depend on the user's current corpus, brewing gear, and taste feedback rather than a deterministic fixture."

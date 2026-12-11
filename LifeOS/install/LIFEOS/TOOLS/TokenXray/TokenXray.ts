@@ -6,7 +6,7 @@
  * nothing leaves the machine.
  *
  * Subcommands:
- *   cost       — billed token totals priced at Opus 4.7 list rates
+ *   cost       — billed token totals, main thread and subagents, priced per model at list rates (models.ts pricingFor)
  *   breakdown  — headline table: tokens AND wall-clock per activity
  *   split      — main thread vs sidecar subagents
  *   reread     — per-activity cumulative input (the re-read multiplier)
@@ -22,6 +22,8 @@ import { readFileSync, statSync } from "fs";
 import { globSync } from "fs";
 import { join } from "path";
 import { getEncoding } from "js-tiktoken";
+import { makeUsageLedger } from "../lib/UsageLedger";
+import { messageCost, priceFor } from "../UsageAggregator";
 import { getClaudeDir, lifeosPath } from "../Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
 const enc = getEncoding("cl100k_base");
@@ -109,7 +111,8 @@ function mainLogs(): string[] {
 }
 
 function sideLogs(): string[] {
-  return glob(join(getClaudeDir(), "projects", "*", "*", "subagents", "*.jsonl"));
+  // Agent transcripts at any depth: subagents/agent-*.jsonl and subagents/workflows/<wf>/agent-*.jsonl (public issue #2594, @xmasyx).
+  return glob(join(getClaudeDir(), "projects", "*", "*", "subagents", "**", "agent-*.jsonl"));
 }
 
 function fmtNum(n: number, w = 0): string {
@@ -139,24 +142,17 @@ function hms(s: number): string {
 /**
  * One API call is written to the transcript as SEVERAL JSONL records — one per
  * content block — and each carries a `usage`, so summing every block found
- * multiplies real spend. Across this machine's 17k transcripts, 199,192 assistant
- * records collapse to 93,017 API calls: a 2.65x over-count (the reporter measured
- * ~2.1x against `ccusage`). `requestId` identifies the call, so it is the key.
+ * overcounts usage. `requestId` identifies the call, so it is the key.
  *
- * The catch, measured on the same corpus: those records are STREAMING PARTIALS,
- * not copies. `output_tokens` grows across a call's records in 19,218 of 32,933
- * multi-record calls — `[2, 2, 216]` — with the final record carrying the true
- * total (last === max in 32,930 of them). Counting the FIRST record and skipping
- * the rest therefore trades a 2.65x over-count for a 2.8x UNDER-count on output.
- * Input-side fields do not stream (they vary in ~0.02% of calls, and their sums
- * are identical either way), but one rule for every field is simpler than three.
+ * Later streaming records can report higher cumulative output counts. Use the
+ * high-water mark for each field to count each call once and include its final usage.
  *
  * So the rule is not "count once", it is "count the high-water mark once": each
  * record contributes only the part of the value not already counted for its
  * requestId. Idempotent for copies, correct for partials, one pass.
  *
  * Records with no `requestId` count in full — trading an over-count for an
- * under-count is not a fix. (28 such records locally.)
+ * under-count is not a fix.
  *
  * The ledger belongs to one command run, never to the module, so two queries in a
  * process cannot leak state into each other.
@@ -164,25 +160,7 @@ function hms(s: number): string {
  * Community fix: PR #1894 by @asdf8675309. The dedup key is the PR's; the
  * high-water-mark rule replaces its first-wins Set, which the partials break.
  */
-export function makeUsageLedger() {
-  const counted = new Map<string, number>();
-  return {
-    /** The part of `value` not yet counted for this record's call. */
-    delta(o: Record<string, unknown>, field: string, value: number): number {
-      const rid = o.requestId;
-      if (typeof rid !== "string" || rid.length === 0) return value;
-      const key = `${rid}\u0000${field}`;
-      const prior = counted.get(key) ?? 0;
-      if (value <= prior) return 0;
-      counted.set(key, value);
-      return value - prior;
-    },
-    /** True exactly once per call — for counting calls and events, not tokens. */
-    firstRecord(o: Record<string, unknown>): boolean {
-      return this.delta(o, "\u0000call", 1) === 1;
-    },
-  };
-}
+export { makeUsageLedger }; // the rule lives in ../lib/UsageLedger, shared with AgentTokenRollup (public issue #2594, @xmasyx)
 
 interface CostTotals {
   rows: { key: string; label: string; tokens: number; cost: number }[];
@@ -191,37 +169,41 @@ interface CostTotals {
   no_caching: number;
 }
 
-function computeCostTotals(): CostTotals {
-  const T: Record<string, number> = {
-    cache_read: 0,
-    uncached: 0,
-    output: 0,
-    write_1h: 0,
-    write_5m: 0,
-  };
+/**
+ * Billed totals over the given transcripts: each call counted once across every file, and priced at its own
+ * model's list rate (models.ts pricingFor via UsageAggregator.priceFor; an id the table lacks prices as the
+ * current Opus row). Public issue #2594, @xmasyx.
+ */
+export function computeCostTotalsFor(files: string[]): CostTotals {
+  const T: Record<string, number> = { cache_read: 0, uncached: 0, output: 0, write_1h: 0, write_5m: 0 };
+  const C: Record<string, number> = { cache_read: 0, uncached: 0, output: 0, write_1h: 0, write_5m: 0 };
+  let noCaching = 0;
+  const M = 1_000_000;
   const led = makeUsageLedger(); // count each call once, not once per block (PR #1894)
-  for (const f of mainLogs()) {
+  for (const f of files) {
     for (const o of readJsonl(f)) {
       const m = o.message as Record<string, unknown> | undefined;
       if (!m || typeof m !== "object" || m.role !== "assistant") continue;
+      if (m.model === "<synthetic>") continue;
+      const p = priceFor(typeof m.model === "string" ? m.model : "");
       const u = (m.usage as Record<string, unknown>) ?? {};
       const cc = (u.cache_creation as Record<string, unknown>) ?? {};
-      T.cache_read += led.delta(o, "cache_read", Number(u.cache_read_input_tokens ?? 0));
-      T.uncached += led.delta(o, "uncached", Number(u.input_tokens ?? 0));
-      T.output += led.delta(o, "output", Number(u.output_tokens ?? 0));
-      T.write_1h += led.delta(o, "write_1h", Number(cc.ephemeral_1h_input_tokens ?? 0));
-      T.write_5m += led.delta(o, "write_5m", Number(cc.ephemeral_5m_input_tokens ?? 0));
+      const d: Record<string, number> = {
+        cache_read: led.delta(o, "cache_read", Number(u.cache_read_input_tokens ?? 0)),
+        uncached: led.delta(o, "uncached", Number(u.input_tokens ?? 0)),
+        output: led.delta(o, "output", Number(u.output_tokens ?? 0)),
+        write_1h: led.delta(o, "write_1h", Number(cc.ephemeral_1h_input_tokens ?? 0)),
+        write_5m: led.delta(o, "write_5m", Number(cc.ephemeral_5m_input_tokens ?? 0)),
+      };
+      const rate: Record<string, number> = { cache_read: p.cr, uncached: p.in, output: p.out, write_1h: p.cw1h, write_5m: p.cw5m };
+      for (const k of Object.keys(d)) {
+        T[k] += d[k];
+        C[k] += (d[k] / M) * rate[k];
+      }
+      noCaching += ((d.cache_read + d.write_1h + d.write_5m + d.uncached) / M) * p.in + (d.output / M) * p.out;
     }
   }
 
-  const M = 1_000_000;
-  const rates: Record<string, number> = {
-    uncached: 5.0,
-    cache_read: 0.5,
-    write_5m: 6.25,
-    write_1h: 10.0,
-    output: 25.0,
-  };
   const labels: Record<string, string> = {
     cache_read: "cache reads",
     write_1h: "cache writes (1h)",
@@ -234,14 +216,15 @@ function computeCostTotals(): CostTotals {
   let total = 0;
   const rows: CostTotals["rows"] = [];
   for (const k of order) {
-    const c = (T[k] / M) * rates[k];
-    total += c;
-    rows.push({ key: k, label: labels[k], tokens: T[k], cost: c });
+    total += C[k];
+    rows.push({ key: k, label: labels[k], tokens: T[k], cost: C[k] });
   }
   const grand = Object.values(T).reduce((a, b) => a + b, 0);
-  const inp = T.cache_read + T.write_1h + T.write_5m + T.uncached;
-  const no_caching = (inp / M) * 5 + (T.output / M) * 25;
-  return { rows, total, grand, no_caching };
+  return { rows, total, grand, no_caching: noCaching };
+}
+
+function computeCostTotals(): CostTotals {
+  return computeCostTotalsFor([...mainLogs(), ...sideLogs()]);
 }
 
 function runCost(jsonOut: boolean): void {
@@ -263,7 +246,7 @@ function runCost(jsonOut: boolean): void {
   }
   console.log(`${"TOTAL".padEnd(26)} ${fmtNum(grand, 14)} tok  $${fmtMoney(total).padStart(9)}`);
   console.log("");
-  console.log(`if there were NO caching (all input at full $5/M): $${fmtMoney(no_caching)}`);
+  console.log(`if there were NO caching (all input at each model's full input rate): $${fmtMoney(no_caching)}`);
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -550,6 +533,8 @@ interface SplitResult {
   files: number;
   calls: number;
   billed: Record<string, number>;
+  /** USD, each call priced at its own model's rate (public issue #2594, @xmasyx). */
+  cost: number;
   content: Record<string, number>;
   model_out: Map<string, number>;
   model_calls: Map<string, number>;
@@ -558,11 +543,12 @@ interface SplitResult {
   per_session: number[];
 }
 
-function analyze(files: string[]): SplitResult {
+export function analyze(files: string[]): SplitResult {
   const R: SplitResult = {
     files: files.length,
     calls: 0,
     billed: { cache_read: 0, cache_write: 0, uncached: 0, output: 0 },
+    cost: 0,
     content: { user_prompt: 0, assistant_text: 0, tool_calls: 0, tool_results: 0 },
     model_out: new Map(),
     model_calls: new Map(),
@@ -595,6 +581,9 @@ function analyze(files: string[]): SplitResult {
         R.billed.cache_write += led.delta(o, "cache_write", cw);
         const dOut = led.delta(o, "output", ot);
         R.billed.output += dOut;
+        // A call's cost climbs with its streamed records like its tokens do, so the same high-water rule counts it once,
+        // at this call's model rate instead of a fixed Opus table. public issue #2594, @xmasyx
+        R.cost += led.delta(o, "cost", messageCost(model, u));
         bump(R.model_out, model, dOut);
         // `calls` and the per-call distributions are per API call, so a call gets
         // one row; later records of it overwrite that row with the final numbers.
@@ -634,15 +623,6 @@ function analyze(files: string[]): SplitResult {
     R.per_session.push(fc);
   }
   return R;
-}
-
-function rateCost(b: Record<string, number>): number {
-  return (
-    (b.cache_read / 1e6) * 0.5 +
-    (b.cache_write / 1e6) * 10 +
-    (b.uncached / 1e6) * 5 +
-    (b.output / 1e6) * 25
-  );
 }
 
 function mean(xs: number[]): number {
@@ -693,7 +673,7 @@ function reportSplit(name: string, R: SplitResult): void {
     })
     .join(", ");
   console.log(`  model output split: ${msplit}`);
-  console.log(`  >> Opus-4.7-rate cost = $${fmtMoney(rateCost(b))}`);
+  console.log(`  >> cost (each call at its model's rate) = $${fmtMoney(R.cost)}`);
 }
 
 function runSplit(jsonOut: boolean): void {
@@ -703,6 +683,7 @@ function runSplit(jsonOut: boolean): void {
     files: M.files + S.files,
     calls: M.calls + S.calls,
     billed: { cache_read: 0, cache_write: 0, uncached: 0, output: 0 },
+    cost: M.cost + S.cost,
     content: { user_prompt: 0, assistant_text: 0, tool_calls: 0, tool_results: 0 },
     model_out: new Map(),
     model_calls: new Map(),
@@ -722,7 +703,7 @@ function runSplit(jsonOut: boolean): void {
       billed: R.billed,
       content: R.content,
       model_out: Object.fromEntries(R.model_out),
-      cost_usd: rateCost(R.billed),
+      cost_usd: R.cost,
     });
     console.log(
       JSON.stringify(
@@ -741,7 +722,7 @@ function runSplit(jsonOut: boolean): void {
                 ? (100 * Object.values(S.billed).reduce((a, b) => a + b, 0)) /
                   Object.values(C.billed).reduce((a, b) => a + b, 0)
                 : 0,
-            cost: rateCost(C.billed) > 0 ? (100 * rateCost(S.billed)) / rateCost(C.billed) : 0,
+            cost: C.cost > 0 ? (100 * S.cost) / C.cost : 0,
           },
         },
         null,
@@ -764,7 +745,7 @@ function runSplit(jsonOut: boolean): void {
   console.log(
     `sidecar share of: calls=${((100 * S.calls) / Math.max(1, C.calls)).toFixed(1)}%  ` +
       `billed-tokens=${((100 * billedAllS) / Math.max(1, billedAllC)).toFixed(1)}%  ` +
-      `cost=${((100 * rateCost(S.billed)) / Math.max(1, rateCost(C.billed))).toFixed(1)}%`,
+      `cost=${(C.cost > 0 ? (100 * S.cost) / C.cost : 0).toFixed(1)}%`,
   );
 }
 
@@ -942,7 +923,7 @@ USAGE
   bun TokenXray.ts <subcommand> [--json]
 
 SUBCOMMANDS
-  cost        Billed token totals at Opus 4.7 rates (exact, from API usage blocks)
+  cost        Billed token totals, main thread and subagents, priced per model (exact, from API usage blocks)
   breakdown   Tokens AND wall-clock per activity (tiktoken-sized, ±15%)
   split       Main thread vs sidecar subagents
   reread      Per-activity cumulative input (the re-read multiplier)

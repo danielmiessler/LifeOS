@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 0.1.0
+ * @version 0.0.1.2
  * ReviewNoise — how noisy the pre-deploy reviewer is in production, measured from what happened to each of its blocks
  * (review-miss-evals ISA, F6 ISC-36 and F6b ISC-37). The way Anthropic measures its reviewer's noise: by what people do
  * with each comment, fixed it or dismissed it. No reviewer call, no model call, no network: review records plus git.
@@ -26,8 +26,11 @@
  * WHAT COUNTS (ISC-36)
  *   model read      pass, blocked, waived or accepted with a reviewerModel, not roundCap. covered called no model, skipped none.
  *   blocking review a model read with at least one blocker finding: status blocked, or waived/accepted (a waiver is a block
- *                   a human shipped past). blockRate = blocking / model reads.
- *   blocker waiver  a waived/accepted record that a model read with at least one blocker. `unreviewed` waivers (over the batch
+ *                   a human shipped past). blockRate = blocking / model reads. A blocker Review.ts's code pre-pass wrote
+ *                   (`source: "code"`) is exact, not the model's, and never makes a block here.
+ *   by catch        every finding on a fresh pass or blocked record, counted by its `catch` (the cheapest check that would
+ *                   catch its class); records from before `catch` existed count as unknown (verification-layer ISC-10).
+ *   blocker waiver  a ruled/waived/accepted record that a model read with at least one blocker. `unreviewed` waivers (over the batch
  *                   ceiling) and outage waivers called no model and are not waivers of a model's block.
  *   excluded        roundCap blocks, blocks with no reviewerModel and over-ceiling blocks ("diff too large") are no model
  *                   block and appear only as counts in `excluded`.
@@ -50,13 +53,14 @@
  * USAGE:
  *   bun ReviewNoise.ts signals [--json]     per-key block rate, waivers, acted/dismissed/pending (zero reviewer calls, writes nothing)
  *   bun ReviewNoise.ts retention [--json]   rebuild the retention-case view from the records and git, and print it
+ *   bun ReviewNoise.ts drift [--json] [--vigil]   the current reviewer's block rate against the previous one's; --vigil raises a medium event on a drift (ISC-55)
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { invariant } from "./Invariant";
-import { stateDir, type Finding, type ReviewRecord } from "./Review";
+import { CATCH_KINDS, catchOf, stateDir, type Finding, type FindingCatch, type ReviewRecord } from "./Review";
 import { casesPath, type LabelSpan } from "./ReviewCases";
 import { rebuildInput } from "./ReviewReplay";
 import { LINE_SLACK } from "./ReviewSuite";
@@ -123,13 +127,14 @@ export const reviewerKey: ReviewerKeyFn = (rec) => `${rec.reviewerModel ?? "no m
 
 // ── classification ─────────────────────────────────────────────────────────────
 
-const blockersOf = (r: ReviewRecord): Finding[] => r.findings.filter((f) => f.severity === "blocker");
+/** A model's blockers. A blocker Review.ts's code pre-pass wrote (`source: "code"`) is exact, not the model's noise. */
+const blockersOf = (r: ReviewRecord): Finding[] => r.findings.filter((f) => f.severity === "blocker" && f.source !== "code");
 const isOverCeiling = (r: ReviewRecord) => r.findings.some((f) => f.severity === "blocker" && /^diff too large/.test(f.summary));
 /** A review a model read and found at least one blocker in: blocked, or shipped past on a waiver. */
-const isModelBlocking = (r: ReviewRecord) => !!r.reviewerModel && !r.roundCap && !r.unreviewed && !isOverCeiling(r) && blockersOf(r).length > 0 && (r.status === "blocked" || r.status === "waived" || r.status === "accepted");
+const isModelBlocking = (r: ReviewRecord) => !!r.reviewerModel && !r.roundCap && !r.unreviewed && !isOverCeiling(r) && blockersOf(r).length > 0 && (r.status === "blocked" || r.status === "waived" || r.status === "ruled" || r.status === "accepted");
 const isWaiver = (r: ReviewRecord) => isModelBlocking(r) && r.status !== "blocked";
 const isModelBlock = (r: ReviewRecord) => isModelBlocking(r) && r.status === "blocked";
-const isModelRead = (r: ReviewRecord) => !!r.reviewerModel && !r.roundCap && !r.unreviewed && !isOverCeiling(r) && (r.status === "pass" || r.status === "blocked" || r.status === "waived" || r.status === "accepted");
+const isModelRead = (r: ReviewRecord) => !!r.reviewerModel && !r.roundCap && !r.unreviewed && !isOverCeiling(r) && (r.status === "pass" || r.status === "blocked" || r.status === "waived" || r.status === "ruled" || r.status === "accepted");
 const scopeCovers = (passScope: string, blockScope: string) => passScope === blockScope || passScope === "." || blockScope.startsWith(`${passScope}/`);
 const FULL = /^[0-9a-f]{40}$/;
 
@@ -228,6 +233,29 @@ export interface Signals {
   excluded: { roundCap: number; noModel: number; overCeiling: number; covered: number };
   unmeasurableReasons: Record<string, number>;
   records: number;
+  /** Findings by `catch`, the cheapest check that would catch their class (verification-layer ISC-10). */
+  byCatch: Record<FindingCatch, CatchCount>;
+}
+/** Findings with one `catch` value: all of them, by severity, and how many Review.ts's code pre-pass wrote. */
+export interface CatchCount { findings: number; blocker: number; major: number; minor: number; code: number }
+
+/**
+ * Every finding on a fresh review (pass or blocked), counted by `catch`; a finding from before catch existed, or with a
+ * value outside the set, counts as unknown. Ruled and waived records copy a blocked record's findings, and round-cap and
+ * over-ceiling findings are about the review, not the code, so none of those is counted.
+ */
+export function countByCatch(recs: ReviewRecord[]): Record<FindingCatch, CatchCount> {
+  const out = Object.fromEntries([...CATCH_KINDS, "unknown"].map((k) => [k, { findings: 0, blocker: 0, major: 0, minor: 0, code: 0 }])) as Record<FindingCatch, CatchCount>;
+  for (const r of recs) {
+    if ((r.status !== "pass" && r.status !== "blocked") || r.roundCap || isOverCeiling(r)) continue;
+    for (const f of r.findings) {
+      const c = out[catchOf(f.catch)];
+      c.findings++;
+      c[f.severity]++;
+      if (f.source === "code") c.code++;
+    }
+  }
+  return out;
 }
 
 const rate = (n: number, d: number) => (d > 0 ? n / d : null);
@@ -267,7 +295,48 @@ export function computeSignals(recs: NoiseRecord[] = readNoiseRecords(), opts: {
   const keys = [...by.values()].map(seal).sort((a, b) => b.reviews - a.reviews || (a.key < b.key ? -1 : 1));
   const total = blank("all");
   for (const s of keys) for (const f of ["reviews", "blocking", "waivers", "blocks", "waived", "pending", "acted", "dismissed", "unmeasurable"] as const) total[f] += s[f];
-  return { keys, total: seal(total), excluded, unmeasurableReasons, records: recs.length };
+  return { keys, total: seal(total), excluded, unmeasurableReasons, records: recs.length, byCatch: countByCatch(recs) };
+}
+
+// ── ISC-55: block-rate drift ───────────────────────────────────────────────────
+
+/** A new reviewer that blocks this much more often than the one before it, over at least this many model reads each, is raised. */
+export const DRIFT_MIN_READS = 30;
+export const DRIFT_POINTS = 0.2;
+export interface ModelRate { model: string; reads: number; blocking: number; rate: number }
+export interface Drift { current: ModelRate | null; previous: ModelRate | null; drift: boolean }
+
+/**
+ * Compare the current and previous reviewer models' block rates over each model's last `window` reads.
+ */
+export function blockDrift(recs: NoiseRecord[] = readNoiseRecords(), window = 200): Drift {
+  const reads = recs.filter((r) => isModelRead(r) && !!r.reviewerModel && !r.reviewerModel.includes("appeal")).sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
+  if (!reads.length) return { current: null, previous: null, drift: false };
+  const mostRead = (xs: NoiseRecord[]) => { const c = new Map<string, number>(); for (const r of xs) c.set(r.reviewerModel!, (c.get(r.reviewerModel!) ?? 0) + 1); return [...c].sort((a, b) => b[1] - a[1])[0]?.[0]; };
+  const rateOf = (model: string): ModelRate => {
+    const mine = reads.filter((r) => r.reviewerModel === model).slice(-window);
+    const blocking = mine.filter(isModelBlocking).length;
+    return { model, reads: mine.length, blocking, rate: mine.length ? blocking / mine.length : 0 };
+  };
+  // Choose by frequency so occasional fallback reads and early canary reads do not define either model.
+  const currentModel = mostRead(reads.slice(-50))!;
+  const prevModel = mostRead(reads.filter((r) => r.reviewerModel !== currentModel).slice(-window * 2));
+  const current = rateOf(currentModel), previous = prevModel ? rateOf(prevModel) : null;
+  const drift = !!previous && current.reads >= DRIFT_MIN_READS && previous.reads >= DRIFT_MIN_READS && current.rate - previous.rate >= DRIFT_POINTS;
+  return { current, previous, drift };
+}
+
+/** The Vigil event for a drift: medium, written once per reviewer model in 30 days (the dedup key names it). */
+export function driftEvent(d: Drift, now = new Date().toISOString()) {
+  invariant(d.drift && !!d.current && !!d.previous, "a drift event is only written for a measured drift");
+  const pctOf = (x: number) => `${Math.round(x * 100)}%`;
+  return {
+    id: crypto.randomUUID(), source: "assay", ts: now, kind: "ai" as const, severity: "medium" as const,
+    title: `Deploy reviewer blocks far more often since moving to ${d.current!.model}`,
+    summary: `${d.current!.model} blocked ${pctOf(d.current!.rate)} of its last ${d.current!.reads} reviews; ${d.previous!.model} blocked ${pctOf(d.previous!.rate)} of its last ${d.previous!.reads}.`,
+    ref: "LIFEOS/TOOLS/ReviewNoise.ts", url: null, privacy_class: "public" as const,
+    dedup_key: `review-drift:${d.current!.model}`, meta: { current_model: d.current!.model, current_rate: d.current!.rate, current_reads: d.current!.reads, previous_model: d.previous!.model, previous_rate: d.previous!.rate, previous_reads: d.previous!.reads, min_reads: DRIFT_MIN_READS, points: DRIFT_POINTS },
+  };
 }
 
 // ── ISC-37: retention cases ────────────────────────────────────────────────────
@@ -353,6 +422,16 @@ if (import.meta.main) {
     }
     console.log(`  excluded (no model block): ${s.excluded.roundCap} round-cap, ${s.excluded.noModel} no model, ${s.excluded.overCeiling} over-ceiling; ${s.excluded.covered} covered (no model read)`);
     for (const [why, n] of Object.entries(s.unmeasurableReasons).sort((a, b) => b[1] - a[1])) console.log(`  unmeasurable: ${n} × ${why}`);
+    console.log(`  findings by catch (cheapest check that would catch the class):`);
+    for (const [k, c] of Object.entries(s.byCatch)) console.log(`    ${k.padEnd(8)}${String(c.findings).padStart(5)}  (${c.blocker} blocker, ${c.major} major, ${c.minor} minor; ${c.code} by code)`);
+  } else if (cmd === "drift") {
+    const d = blockDrift();
+    if (rest.includes("--vigil") && d.drift) {
+      const sent = (await import("../REPLAY/index")).writeEventOnce(driftEvent(d), { windowDays: 30 }) as { ok: boolean; refused?: string };
+      if (!sent.ok && sent.refused) console.error(`drift: Replay refused the event: ${sent.refused}`);
+    }
+    if (json) { console.log(JSON.stringify(d, null, 2)); process.exit(0); }
+    console.log(d.current ? `Reviewer ${d.current.model}: ${pct(d.current.rate)} of ${d.current.reads} reads blocked${d.previous ? `; before it ${d.previous.model}: ${pct(d.previous.rate)} of ${d.previous.reads}` : ""}. ${d.drift ? "DRIFT" : "no drift"}.` : "No model reads yet.");
   } else if (cmd === "retention") {
     const r = buildRetention();
     const p = writeRetention(r.cases);
@@ -360,5 +439,5 @@ if (import.meta.main) {
     console.log(`Retention cases: ${r.cases.length} → ${p}`);
     for (const c of r.cases) console.log(`  ${c.id}  ${c.review.ts.slice(0, 10)}  ${c.label.map((l) => `${l.file}:${l.lines.join(",")}`).join("; ").slice(0, 100)}  [${c.reviewerKey}]`);
     for (const [why, n] of Object.entries(r.skipped).sort((a, b) => b[1] - a[1])) console.log(`  skipped ${n} × ${why}`);
-  } else { console.error("usage: bun ReviewNoise.ts signals|retention [--json]"); process.exit(2); }
+  } else { console.error("usage: bun ReviewNoise.ts signals|retention|drift [--json] [--vigil]"); process.exit(2); }
 }

@@ -42,14 +42,14 @@
 ```bash
 bun run ~/.claude/skills/Art/Tools/Generate.ts \
   --intent=Aphorisms \
-  --model nano-banana-pro \
+  --model nano-banana \
   --prompt "[YOUR PROMPT]" \
   --size 2K \
   --aspect-ratio 1:1 \
   --output /path/to/aphorism.png
 ```
 
-**Model Recommendation:** nano-banana-pro — the default. Use flux only when you want stylistic variety; flux takes the aspect ratio as `--size` (`--model flux --size 1:1`, no `--aspect-ratio`), and `--size 2K` fails validation for it (`References/Models.md`).
+**Model Recommendation:** nano-banana — the default. Use flux only when you want stylistic variety; flux takes the aspect ratio as `--size` (`--model flux --size 1:1`, no `--aspect-ratio`), and `--size 2K` fails validation for it (`References/Models.md`).
 
 ## Gotchas
 

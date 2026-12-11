@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.10
+ * @version 1.0.3.12
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -12,7 +12,8 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 /**
  * CommitmentSweep.ts — Daily sweep over Type:commitment issues.
  *
- * Triggered by ~/Library/LaunchAgents/com.lifeos.commitmentsweep.plist at 7am PT.
+ * Runs daily through the installed launchd job on macOS or the systemd user timer from InstallCommitmentSweep.ts
+ * on Linux (public issue #2725).
  * Also runnable on-demand:
  *
  *   bun ~/.claude/LIFEOS/TOOLS/CommitmentSweep.ts             # apply

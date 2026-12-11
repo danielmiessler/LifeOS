@@ -15,12 +15,12 @@ One file. Without it, Unify still works when you name the inputs; with no inputs
 ```markdown
 Summit for the default LifeOS set:
 
-The One Loop: move the user from current state to ideal state, and measure every step. Source: `LIFEOS/LIFEOS_SYSTEM_PROMPT.md` § The One Loop.
+The One Loop: move the user from current state to ideal state, and measure every step. Source: `LIFEOS/CONSTITUTION.md` § The One Loop.
 
 Default input set (no inputs named):
 
-- `LIFEOS/LIFEOS_SYSTEM_PROMPT.md`
-- `CLAUDE.md`
+- `LIFEOS/CONSTITUTION.md`
+- `LIFEOS/USER/CONFIG/PREFERENCES.md`
 - `LIFEOS/DOCUMENTATION/CoreComponents.md`
 
 Standing exclusions:
@@ -50,4 +50,4 @@ Success prints `configured`. The skill's report checker confirms the shipped cod
 bun ~/.claude/skills/Unify/Tools/CheckReport.ts --help
 ```
 
-Success prints the line `Usage: bun skills/Unify/Tools/CheckReport.ts <report.md> [--max-recs N] [--json]` and exits 0. After a real run, pass the saved report to the same tool to check its shape. Then ask your assistant, "Unify the three files `CLAUDE.md`, `LIFEOS/LIFEOS_SYSTEM_PROMPT.md` and `LIFEOS/DOCUMENTATION/CoreComponents.md`" (named inputs, so it works even without Config.md). A working run answers with the eight-part report starting at "The verdict" and ending with a lens trail, and it edits nothing. With the Config.md present, "Run Unify" with no inputs analyzes the default set.
+Success prints the line `Usage: bun skills/Unify/Tools/CheckReport.ts <report.md> [--max-recs N] [--json]` and exits 0. After a real run, pass the saved report to the same tool to check its shape. Then ask your assistant, "Unify the three files `LIFEOS/USER/CONFIG/PREFERENCES.md`, `LIFEOS/CONSTITUTION.md` and `LIFEOS/DOCUMENTATION/CoreComponents.md`" (named inputs, so it works even without Config.md). A working run answers with the eight-part report starting at "The verdict" and ending with a lens trail, and it edits nothing. With the Config.md present, "Run Unify" with no inputs analyzes the default set.

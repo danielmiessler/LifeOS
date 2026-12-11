@@ -1,16 +1,22 @@
 /**
  * Example Pulse Module
  *
- * Copy this file and rename it to create your own custom module.
- * Register it in PULSE.toml under [modules].
+ * Copy this file and rename it to create your own module. Pulse loads modules
+ * from a fixed list in pulse.ts, so a new file is never picked up on its own.
+ * Wiring one takes three edits (LIFEOS/DOCUMENTATION/Pulse/PulseSystem.md,
+ * "Adding a Dashboard Page"):
+ *   1. pulse.ts: import and start it in loadModules(), and add a route block
+ *      for /api/<name> before the observability /api/* catch-all.
+ *   2. lib/modules.ts: give it an on/off key in MODULE_DEFAULTS. PULSE.toml
+ *      [modules] only switches a module pulse.ts already loads.
+ *   3. For a page: the page under Observability/src/app/ and its nav entry.
+ * Pulse imports no code from the USER tree. A static page needs no module at
+ * all: drop it in LIFEOS/USER/PULSE/pages/ and it is served at /p (public
+ * issue #2344, @AntSentry).
  *
  * A module must export: start(), stop(), health(), and handleRequest()
  */
 
-import { join } from "path"
-import { homedir } from "node:os";
-
-const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
 const MODULE_NAME = "example"
 
 interface ModuleState {
@@ -55,16 +61,19 @@ export function health(): { status: string; details?: Record<string, unknown> } 
   }
 }
 
-export async function handleRequest(
-  path: string,
-  body: Record<string, unknown>
-): Promise<Response> {
-  // Handle HTTP requests routed to your module
-  // Pulse routes /api/{module_name}/* to handleRequest
-
-  if (path === "/status") {
+/**
+ * Handle an HTTP request routed to your module. pulse.ts calls this from the route block you add
+ * for /api/{module_name}, passing the request and the full pathname. Answer null for a path that
+ * is not yours so pulse.ts keeps routing.
+ */
+export async function handleRequest(req: Request, pathname: string): Promise<Response | null> {
+  if (pathname === `/api/${MODULE_NAME}/status` && req.method === "GET") {
     return Response.json(health())
   }
 
-  return Response.json({ error: "Not found" }, { status: 404 })
+  if (pathname.startsWith(`/api/${MODULE_NAME}`)) {
+    return Response.json({ error: "Not found" }, { status: 404 })
+  }
+
+  return null
 }

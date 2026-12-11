@@ -37,9 +37,4 @@ Every format also fails on any phrase in the default cliche list, which the tool
 
 ## Tests
 
-```bash
-# Fixture tests live in the maintainer source tree and are not in the public release.
-bun test ./skills/StoryExplanation
-```
-
 The tests also run the checker over the worked examples in `Intents/Cse.md`, `Intents/CreateAbridged.md` and `Intents/Cse5.md`, so an example that drifts from its own contract fails.

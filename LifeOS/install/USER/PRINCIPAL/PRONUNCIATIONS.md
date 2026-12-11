@@ -13,6 +13,11 @@ Run `/interview` to capture words the DA must say correctly, or edit the JSON
 directly. Matching is literal, so add each inflection you really say
 (`is live`, `went live`), not just the base word.
 
+A key that starts with `*` matches anywhere instead: inside a longer word, a
+domain or a handle, and in any letter case. Use it for a name, so one line covers
+the name alone, its possessive, and the name inside your site's address:
+`"*yourname": "how it sounds"`.
+
 ## Names
 
 | Word | Pronunciation | Notes |

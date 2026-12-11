@@ -1,8 +1,8 @@
 ---
 name: StoryFilm
-version: 1.1.4
+version: 1.0.1.19
 metadata:
-  short-description: "Turns a story markdown file into a narrated animated film with one painting per beat, Fish Audio narration, and a verified HyperFrames render."
+  short-description: "Turns a story markdown file into a narrated animated film with one painting per beat, ElevenLabs narration, and a verified HyperFrames render."
 evals:
   deterministic:
     - command: "bun LIFEOS/TOOLS/SkillHygieneGate.ts --skill StoryFilm"
@@ -10,7 +10,7 @@ evals:
   manual:
     reason: "character consistency across shots and whether the film reads as made rather than assembled need a viewer"
     falsifier: "the reviewer finds a character who changes face between shots, a painting that fights its beat, or a caption out of step with the voice"
-description: "Turns a story markdown file into a narrated animated film, a new reading format where the listener is read to and sees the story as it is told: beats from paragraphs, a bible so every character and place looks the same in every shot, one painting per beat in one style, Fish Audio narration in the story's voice with word timings, a HyperFrames film with camera moves, dissolves, scene breaks, a caption line and title cards, read back and verified. USE WHEN animated reading, story film, film this story, animate this story, illustrated audiobook, narrated story video, turn this story into a movie, storyboard this story, paint the shots, render the story film. NOT FOR the principal's own recordings, argument-first video essays, one-off motion graphics (Remotion), single illustrations (Art), writing the story itself (WriteStory)."
+description: "Turns a story markdown file into a narrated animated film, a new reading format where the listener is read to and sees the story as it is told: beats from paragraphs, a bible so every character and place looks the same in every shot, one painting per beat in one style, ElevenLabs narration in the story's voice with word timings, a HyperFrames film with camera moves, dissolves, scene breaks, a caption line and title cards, read back and verified. USE WHEN animated reading, story film, film this story, animate this story, illustrated audiobook, narrated story video, turn this story into a movie, storyboard this story, paint the shots, render the story film. NOT FOR the principal's own recordings, argument-first video essays, one-off motion graphics (HyperFrames), single illustrations (Art), writing the story itself (WriteStory)."
 ---
 
 # StoryFilm
@@ -37,7 +37,7 @@ A story goes in; a verified film of it comes out. One creative stage (the storyb
 |------|-----------|
 | `References/StoryboardSchema.md` | writing or editing `Storyboard.json` |
 | `ISA.md` | changing what the skill does: its ideal state, criteria and decisions |
-| `Setup.md` | first-time setup: Fish Audio and Google keys, ffmpeg and the other programs, optional Config.json |
+| `Setup.md` | first-time setup: ElevenLabs and Google keys, ffmpeg and the other programs, optional Config.json |
 
 `Full` is Intake → Storyboard → Produce. The storyboard is the review checkpoint when the principal wants one: it is cheap to change and forty paintings are not. Skip it by saying so ("straight through").
 
@@ -53,11 +53,13 @@ A story goes in; a verified film of it comes out. One creative stage (the storyb
   Out/film.mp4  render.json  render.log  verify.json  Critique.json  frames/  caption-check/  review/{contact-sheet,motion-strip}.png
 ```
 
+The HyperFrames stage (`Out/composition/`) is rebuilt from the run on every build, so `versions restore` into the stage is for re-rendering that exact version through the seam; changes meant to last go in the run's own inputs (`Beats.json`, `Storyboard.json`, the bible).
+
 ## Data & Config
 
 First-time setup (accounts, keys, files to fill in): [Setup.md](Setup.md).
 
-- Voice: `--voice`, else the story's `audio_voice` frontmatter, else the DA's main voice from `LIFEOS_CONFIG.toml`. The value is a role (`main`, `presenter`, `principal`), `fish:<reference id>`, or the `voice_id` of a `[da.voices.*]` profile that has a `fish_reference_id`; any other id stops with an error naming where to add one. Narration is Fish Audio Drama 3 (`FishTTS.ts`) and takes no model flag; the DA's own voice reads at its configured `fish_speed`, any other voice at natural pace. Key: `FISH_API_KEY` in the env file; the `principal` role also needs `FISH_PRINCIPAL_VOICE_ID`.
+- Voice: `--voice`, else the story's `audio_voice` frontmatter, else the DA's main voice from `LIFEOS_CONFIG.toml`. The value is a role (`main`, `presenter`, `principal`), `eleven:<voice id>`, or the `voice_id` of a `[da.voices.*]` profile; any other id stops with an error naming where to add one. Narration is ElevenLabs eleven_v4 (`ElevenTTS.ts`) and takes no model flag; every voice reads at the model's own pace, because v4 ignores speed and the narration track is never stretched, normalized or limited. Key: `ELEVENLABS_API_KEY` in the env file; the `principal` role also needs `ELEVENLABS_PRINCIPAL_VOICE_ID`.
 - Images: the `geminiImage` lane in `LIFEOS/TOOLS/models.ts` on `GOOGLE_API_KEY`, 16:9 at 2K, reference images attached per shot.
 - `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/StoryFilm/Config.json`: `runsRoot` (default `~/StoryFilms`; `LIFEOS_STORYFILM_DIR` overrides), `fonts.serif` / `fonts.serifItalic` (paths to licensed faces; `path.ttc#<index>` names one face of a collection), embedded into each composition as @font-face data. No font configured means the default serif, Source Serif 4 roman and italic (SIL Open Font License), installed by `Setup.ts` as the pinned `@fontsource/source-serif-4` dependency.
 - `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/StoryFilm/PREFERENCES.md`: the principal's casting and register taste for the Storyboard intent. `Config.json` `provingRun` names the run slug the skill ISA's proving-run checks use (`Setup.ts --proving-run` prints it).
@@ -66,9 +68,9 @@ First-time setup (accounts, keys, files to fill in): [Setup.md](Setup.md).
 
 ## Gotchas
 
-- **The image model copies whatever is in the style plate, including things that are not style (2026-09-17, first run).** A violet dot in the plate put a stray bead on a character sheet. Keep the plate's subject empty (the prompt asks for an empty interior) and say in each bible desc what the character must NOT carry.
-- **The story file can change under a run.** Intake reads the frontmatter once; a voice or prose edit in the source after intake is invisible until `Intake.ts` runs again (2026-09-17: the narrator was re-cast in the story file after the first intake, and the first film went out in the old voice). Re-run Intake before any re-narration and diff the beat count.
-- **`bun test <bare path>` drops child-process output (Bun 1.3.6).** Always `bun test ./skills/StoryFilm/Tools`.
+- The image model can copy visible objects from a style plate into character art. Use an empty scene and state which objects must stay out of character sheets.
+- Intake reads the story's frontmatter once. After edits to the voice or prose, rerun Intake before narration and compare the beat count.
+- **A painted shot can be split, repaired and enlarged without repainting it.** `~/.claude/LIFEOS/TOOLS/ImageOps.ts` (contract: `ImageOps.help.md` beside it; what the model can do: `skills/Art/References/Models/NanoBanana3.md`): `layers --parallax` turns a painting into registered layers with a depth per layer for the shot's camera move; `edit --where "<region>"` fixes one part of a painting and puts the painting's own pixels back everywhere else, so the bible's look cannot drift; `upscale` gives a slow push-in a 4K or 8K plate.
 
 ## Examples
 

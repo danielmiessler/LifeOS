@@ -19,7 +19,7 @@
     operator's, after a backup, and the schedule takes over an hour later.
 
     Headless by contract — LIFEOS_NOTIFICATION_CHANNEL=headless silences every
-    voice-firing hook (OPERATIONAL_PREFERENCES § Background work: no terminal, no voice).
+    voice-firing hook (PREFERENCES § Background work: no terminal, no voice).
     The tick module imports no notification client either, so there is nothing here
     that could speak even if the variable were lost (ISC-4).
 

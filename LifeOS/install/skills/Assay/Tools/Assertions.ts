@@ -74,7 +74,7 @@ export interface AssertResult {
   /** Semantic uncertainty is a miss, including for a negated assertion. */
   unknown?: boolean;
   /** Pixel rubric execution provenance, never inferred from the requested model. */
-  judge?: { provider: 'google' | 'openai' | 'anthropic' | 'panel'; requested_model: string; executed_model?: string; fallback_from?: 'openai'; /** Per-vendor verdicts when a two-vendor panel judged. */ panel?: { provider: 'openai' | 'anthropic'; requested_model: string; executed_model?: string; score: number; passed: boolean; reason: string }[] };
+  judge?: { provider: 'google' | 'openai' | 'anthropic' | 'panel'; requested_model: string; executed_model?: string; fallback_from?: 'openai'; /** Per-vendor verdicts when a panel judged; a motion panel (video suites) also says how each seat was shown the clip. */ panel?: { provider: 'openai' | 'anthropic' | 'google'; requested_model: string; executed_model?: string; score: number; passed: boolean; reason: string; raw_score?: number; evidence?: { kind: 'frames' | 'video'; rate: number; frames?: number; factor?: number } }[] };
   /**
    * Per-call verdicts for a repeated judged assertion. ImageEvalRunner uses
    * these to derive case pass^k/pass@k without treating an averaged score as

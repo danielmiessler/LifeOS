@@ -83,7 +83,7 @@ export function splitSentences(paragraph: string): string[] {
     .filter((s) => s.length > 0);
 }
 
-const words = (s: string): string[] => s.match(/[A-Za-z][A-Za-z'’-]*/g) ?? [];
+const words = (s: string): string[] => s.match(/\p{L}[\p{L}\p{M}'’-]*/gu) ?? [];
 
 // ------------------------------------------------------------------ lexicons
 
@@ -199,7 +199,7 @@ const countMatches = (text: string, needles: string[]): number => {
   const lower = text.toLowerCase();
   let n = 0;
   for (const needle of needles) {
-    const re = new RegExp(`(?<![a-z])${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z])`, "g");
+    const re = new RegExp(`(?<![\\p{L}\\p{M}])${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{M}])`, "gu");
     n += (lower.match(re) ?? []).length;
   }
   return n;

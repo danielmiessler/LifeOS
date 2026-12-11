@@ -7,7 +7,7 @@
  *   recent:<N>d   every OPEN ISA (phase not complete/completed/done/archived/retired)
  *                 whose file changed in the last N days
  *
- * The approved M4 scope is `projects,recent:14d` (the principal, 2026-10-10). Results
+ * The approved M4 scope is `projects,recent:14d`. Results
  * are deduped by realpath, so a PROJECTS.md pointer and a recent hit on the
  * same file are one entry carrying both sources. CompileEstate (which ISAs to
  * compile) and EvalCensus --without-eval (ISC-37's probe) both read scope from
@@ -20,6 +20,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { getClaudeDir, lifeosPath } from "../Paths.ts";
+import { loadLifeosConfig } from "../LifeosConfig.ts";
 
 export type ScopeTerm = { kind: "projects" } | { kind: "recent"; days: number };
 
@@ -44,8 +45,20 @@ export function parseScope(spec: string): ScopeTerm[] {
 export function scopeRoots(env: NodeJS.ProcessEnv = process.env): string[] {
   const o = env.LIFEOS_EVAL_CENSUS_ROOTS;
   if (o) return o.split(":").filter(Boolean);
-  const home = homedir();
-  return [getClaudeDir(), join(home, "Projects"), join(home, "LocalProjects"), lifeosPath("USER")];
+  const install = getClaudeDir();
+  const roots = [install, lifeosPath("USER")];
+  try {
+    const config = loadLifeosConfig({ path: env.LIFEOS_CONFIG_PATH });
+    const discovery = config.integrations.eval_census as { roots?: unknown } | undefined;
+    if (Array.isArray(discovery?.roots)) {
+      for (const path of discovery.roots) {
+        if (typeof path === "string" && path.trim()) {
+          roots.push(resolve(install, path.trim().replace(/^~(?=\/|$)/, homedir())));
+        }
+      }
+    }
+  } catch { /* No config: scan the install's own roots only. */ }
+  return [...new Set(roots)];
 }
 
 const SKIP_DIR = /\/(node_modules|LIFEOS_RELEASES|\.git|_ephemeral)\//;
@@ -77,26 +90,34 @@ export function isOpen(text: string): boolean {
 export interface ProjectRef { project: string; raw: string; path: string; exists: boolean }
 
 /**
- * ISA pointers in the PROJECTS.md routing tables: every backticked path ending
- * in `.md` whose basename is ISA.md (or `*.isa.md`, for fixtures) in a table
- * row's last cell. `~/` resolves against `home`; a relative path against the
- * config root, the convention the table uses for in-tree ISAs.
+ * Project directories and explicit ISA pointers in the PROJECTS.md routing table.
+ * Legacy tables can name a separate ISA column or put explicit ISAs in the last cell.
+ * `~/` resolves against `home` and relative paths against the config root.
  */
 export function projectIsaRefs(markdown: string, opts: { home?: string; claudeDir?: string } = {}): ProjectRef[] {
   const home = opts.home ?? homedir();
   const claudeDir = opts.claudeDir ?? getClaudeDir();
   const out: ProjectRef[] = [];
+  let pathColumn = -1, isaColumn = -1;
   for (const line of markdown.split("\n")) {
     const t = line.trim();
-    if (!t.startsWith("|") || /^\|\s*:?-{2,}/.test(t)) continue;
-    const cells = t.split(/(?<!\\)\|/).slice(1, -1);
+    if (!t.startsWith("|")) { pathColumn = isaColumn = -1; continue; }
+    if (/^\|\s*:?-{2,}/.test(t)) continue;
+    const cells = t.replace(/^\||\|$/g, "").split(/(?<!\\)\|/);
     if (cells.length < 2) continue;
-    const last = cells[cells.length - 1]!;
     const project = cells[0]!.replace(/\*\*/g, "").trim();
-    for (const m of last.matchAll(/`([^`]+?\.md)`/g)) {
+    if (project.toLowerCase() === "project" && cells.some((c) => c.trim().toLowerCase() === "path")) {
+      pathColumn = cells.findIndex((c) => c.trim().toLowerCase() === "path");
+      isaColumn = cells.findIndex((c) => /^isa(?:\s*\/|\s*$)/i.test(c.trim()));
+      continue;
+    }
+    const column = isaColumn >= 0 ? isaColumn : pathColumn >= 0 ? pathColumn : cells.length - 1;
+    for (const m of (cells[column] ?? "").matchAll(/`([^`]+)`/g)) {
       const raw = m[1]!.trim();
-      if (!/(^|\/)ISA\.md$|\.isa\.md$/.test(raw)) continue;
-      const path = raw.startsWith("~/") ? join(home, raw.slice(2)) : isAbsolute(raw) ? raw : join(claudeDir, raw);
+      const explicit = /(^|\/)ISA\.md$|\.isa\.md$/.test(raw);
+      if (!raw || (!explicit && column !== pathColumn)) continue;
+      const projectPath = raw.startsWith("~/") ? join(home, raw.slice(2)) : isAbsolute(raw) ? raw : join(claudeDir, raw);
+      const path = explicit ? projectPath : join(projectPath, "ISA.md");
       out.push({ project, raw, path, exists: existsSync(path) });
     }
   }

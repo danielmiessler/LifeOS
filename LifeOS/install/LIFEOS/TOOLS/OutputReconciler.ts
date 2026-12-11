@@ -19,7 +19,7 @@
  *              (read from the tail; the file can grow very large). A file the DA wrote is "attributed".
  *   pushes     `update by push` entries in the reflogs of remote-tracking refs, repos under ~/Projects and ~/.claude. A repo's worktrees
  *              share one reflog, so a push is one event per git common directory, not per checkout. A push before the recorder started
- *              writing push lines (RECORDING_STARTED) is history, counted in `history_before_recording`, never an escape.
+ *              writing push lines (the first ledger entry for that channel) is history, counted in `history_before_recording`, never an escape.
  *   deploys    MEMORY/SYSTEMUPDATES/deploys.jsonl (the Ledger deploy record)
  *   sends      every gated sender's CLI run as a Bash call in tool-activity (gmail.ts send, RELAY/bridge/send.ts, X post.ts and
  *              article.ts publish, DiscordCli.ts send, Broadcast Broadcast.ts post|edit, LinkedInComment.ts, OmnyPublish.ts,
@@ -40,7 +40,7 @@
  * Usage: bun OutputReconciler.ts --since 24h [--json] [--no-emit] [--no-trend]
  *        bun OutputReconciler.ts trend [--last 10] [--json]
  *
- * @version 1.4.5
+ * @version 1.0.4.7
  */
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
@@ -84,7 +84,7 @@ type Ev = {
 export type SourceStatus = { present: boolean; events: number };
 export type SkillRow = { skill: string; outputs: number; receipted: number; coverage: number; gap: boolean; /** Seen in the run ledger, with no output line in the window. */ no_outputs: boolean };
 export type EscapeRow = { channel: Channel; kind: EventKind; ext: string | null; sha_prefix: string | null; attributed: boolean };
-export type ChannelRow = { channel: Channel; reconciled: number; receipted: number; ledgered: number; escapes: number };
+export type ChannelRow = { channel: Channel; reconciled: number; receipted: number; ledgered: number; escapes: number; /** Events seen on a channel no installed recorder writes lines for (#2696); never in reconciled or escapes. */ unrecorded?: number };
 
 export type Report = {
   since: string;
@@ -105,8 +105,10 @@ export type Report = {
   gaps: string[];
   escape_rows: EscapeRow[];
   sources: Record<"files" | "writes" | "pushes" | "deploys" | "sends" | "runs", SourceStatus>;
-  /** Pushes and deploys older than the moment their recorder started writing lines (RECORDING_STARTED): history, not escapes, not in the denominator. */
+  /** Pushes and deploys older than the moment their recorder started writing lines (the first ledger entry for that channel): history, not escapes, not in the denominator. */
   history_before_recording: { "git-push": number; deploy: number };
+  /** Whether the output recorder hook is installed, and how many file, push and deploy events were left out because it is not (#2696). */
+  unrecorded: { recorder: boolean; events: number };
   /** What the collectors could not read. A failed git read is missing coverage; it must never read as "nothing pushed". */
   collection: { repos: number; git_read_failures: number };
   /** What the delivery-root walk covered. When not complete, files beyond the bound or in unreadable directories are not in the denominator. */
@@ -192,15 +194,21 @@ export type Options = {
   emit?: (r: Report) => void;
   /** Test seam: the file-system calls the delivery walk makes, so a test can count what is listed per root. */
   fs?: ScanFs;
-  /** Test seam: when each recorder started writing lines, ms epoch; default RECORDING_STARTED. */
+  /** Test seam: when each recorder started writing lines, ms epoch; default the first ledger entry. */
   recordingStarted?: Partial<Record<"git-push" | "deploy", number>>;
+  /** Test seam: whether the output recorder hook is installed; default recorderInstalled(). */
+  recorderPresent?: boolean;
 };
 
 /**
- * When the OutputRecord hook started writing a line for each channel (the date of the earliest line in the ledger). (maintainer-side; not in the public release)
- * An event older than this is history: no recorder existed to write its line, so it can never match one and is not an escape.
+ * Whether the maintainer-side OutputRecord hook (not in the public release), the only writer of hand-off file, git-push and deploy lines, is installed beside this tool.
+ * Public issue #2696, @gjaworski86: a public install has no recorder, so those events can never match a line; counted, they made
+ * coverage structurally 0% and raised a medium Vigil event every day. Without it they are reported as unrecorded instead.
  */
-export const RECORDING_STARTED: Record<"git-push" | "deploy", number> = { "git-push": Date.parse("2026-10-01T05:35:00Z"), deploy: Date.parse("2026-10-01T05:33:00Z") };
+export function recorderInstalled(): boolean {
+  return existsSync(join(import.meta.dir, "..", "..", "hooks", "OutputRecord.hook.ts")); // maintainer-side hook, not in the public release
+}
+
 /** A directory a Bash copy wrote into is walked once, bounded. */
 const NAMED_DIR_MAX_DEPTH = 4;
 const NAMED_DIR_MAX_ENTRIES = 5_000;
@@ -673,7 +681,18 @@ export function reconcile(opts: Options = {}): Report {
 
   // (c) pushes
   const repos = opts.repos ?? discoverRepos(home);
-  const floor = { ...RECORDING_STARTED, ...(opts.recordingStarted ?? {}) };
+  // Match across the same tolerance used below for events and ledger entries.
+  const floor = { "git-push": Infinity, deploy: Infinity };
+  for (const line of ledger) {
+    const ts = Date.parse(line.ts);
+    if (!Number.isFinite(ts)) continue;
+    if (PUSH_CHANNELS.has(line.channel)) floor["git-push"] = Math.min(floor["git-push"], ts);
+    if (line.boundary === "deploy" || DEPLOY_CHANNELS.has(line.channel)) floor.deploy = Math.min(floor.deploy, ts);
+  }
+  for (const channel of ["git-push", "deploy"] as const) {
+    floor[channel] = opts.recordingStarted?.[channel] ??
+      (Number.isFinite(floor[channel]) ? floor[channel] - MATCH_WINDOW_MS : 0);
+  }
   const history = { "git-push": 0, deploy: 0 };
   const pushRead = readPushes(repos, sinceMs);
   const allPushes = pushRead.pushes;
@@ -720,17 +739,22 @@ export function reconcile(opts: Options = {}): Report {
     }
   }
 
-  const matched = events.filter((e) => e.line);
+  // #2696: with no recorder installed, file, push and deploy events can never have a line; they leave the denominator as unrecorded.
+  const recorder = opts.recorderPresent ?? recorderInstalled();
+  const isUnrecorded = (e: Ev): boolean => !recorder && e.kind !== "send";
+  const unrecorded = events.filter(isUnrecorded);
+  const counted = events.filter((e) => !isUnrecorded(e));
+  const matched = counted.filter((e) => e.line);
   const receipted = matched.filter((e) => e.line!.receipt_id);
-  const escapes = events.filter((e) => !e.line);
+  const escapes = counted.filter((e) => !e.line);
   const fixed: Channel[] = ["downloads", "desktop", "documents", "icloud", "cloud", "custom", "git-push", "deploy", "mail"];
   const channels: Channel[] = [...fixed, ...[...new Set(events.map((e) => e.channel))].filter((c) => !fixed.includes(c)).sort()];
   const by_channel: ChannelRow[] = channels
     .map((c) => {
-      const es = events.filter((e) => e.channel === c);
-      return { channel: c, reconciled: es.length, receipted: es.filter((e) => e.line?.receipt_id).length, ledgered: es.filter((e) => e.line).length, escapes: es.filter((e) => !e.line).length };
+      const es = counted.filter((e) => e.channel === c), un = unrecorded.filter((e) => e.channel === c).length;
+      return { channel: c, reconciled: es.length, receipted: es.filter((e) => e.line?.receipt_id).length, ledgered: es.filter((e) => e.line).length, escapes: es.filter((e) => !e.line).length, ...(un > 0 ? { unrecorded: un } : {}) };
     })
-    .filter((r) => r.reconciled > 0);
+    .filter((r) => r.reconciled > 0 || (r.unrecorded ?? 0) > 0);
 
   const skillMap = new Map<string, { outputs: number; receipted: number }>();
   for (const e of matched) {
@@ -755,15 +779,15 @@ export function reconcile(opts: Options = {}): Report {
   const report: Report = {
     since: new Date(sinceMs).toISOString(),
     until: now.toISOString(),
-    reconciled: events.length,
+    reconciled: counted.length,
     receipted: receipted.length,
     ledgered: matched.length,
     escapes: escapes.length,
     attributed_escapes: escapes.filter((e) => e.attributed).length,
     unattributed_escapes: escapes.filter((e) => !e.attributed).length,
     gate_only,
-    coverage: pct(receipted.length, events.length),
-    ledgered_coverage: pct(matched.length, events.length),
+    coverage: pct(receipted.length, counted.length),
+    ledgered_coverage: pct(matched.length, counted.length),
     by_channel,
     per_skill,
     gaps: per_skill.filter((s) => s.gap).map((s) => s.skill),
@@ -778,6 +802,7 @@ export function reconcile(opts: Options = {}): Report {
       runs: { present: runs.present, events: runs.skills.size },
     },
     history_before_recording: history,
+    unrecorded: { recorder, events: unrecorded.length },
     collection: { repos: repos.length, git_read_failures: pushRead.failed },
     scan: {
       visited: scan.visited + named.visited, overflow: scan.overflow || named.overflow, unreadable_dirs: scan.unreadable_dirs + named.unreadable, truncated_dirs: scan.truncated_dirs, complete: scan.complete && named.cut.size === 0, roots: roots.length,
@@ -810,8 +835,8 @@ export function coverageGaps(r: Report): string[] {
   return gaps;
 }
 
-/** Where the event builder's adapter module is looked up, in order: STATVS/adapters (the migration moves them there in p2), then VIGIL/adapters. */
-export const adapterDirs = (): string[] => [join(import.meta.dir, "../STATVS/adapters"), join(vigilDir(), "adapters")];
+/** Where the event builder's adapter module is looked up, in order: REPLAY/adapters (the migration moves them there in p2), then VIGIL/adapters. */
+export const adapterDirs = (): string[] => [join(import.meta.dir, "../REPLAY/adapters"), join(vigilDir(), "adapters")];
 
 /**
  * One adapter module from the first directory that holds it, or null when none does (a public install). The load fails
@@ -839,7 +864,7 @@ export async function emitVigil(r: Report): Promise<void> {
     r.attributed_escapes > 0 ? "escapes" : short.length > 0 ? "incomplete" : "clean",
     r.attributed_escapes > 0 || short.length > 0 ? "medium" : "info",
     `Output coverage ${r.coverage === null ? "n/a" : `${r.coverage}%`}, ${r.attributed_escapes} escape${r.attributed_escapes === 1 ? "" : "s"}${short.length > 0 ? ", coverage incomplete" : ""}`,
-    `${short.length > 0 ? `Coverage incomplete: ${short.join("; ")}. ` : ""}${r.reconciled} reconciled, ${r.receipted} receipted, ${r.ledgered} ledgered, ${r.escapes} unmatched (${r.attributed_escapes} DA-attributed, ${r.unattributed_escapes} unattributed files). ${r.history_before_recording["git-push"] + r.history_before_recording.deploy} pushes and deploys predate the recorder (history, not counted).${gaps}`,
+    `${short.length > 0 ? `Coverage incomplete: ${short.join("; ")}. ` : ""}${r.reconciled} reconciled, ${r.receipted} receipted, ${r.ledgered} ledgered, ${r.escapes} unmatched (${r.attributed_escapes} DA-attributed, ${r.unattributed_escapes} unattributed files). ${r.history_before_recording["git-push"] + r.history_before_recording.deploy} pushes and deploys predate the recorder (history, not counted).${r.unrecorded.recorder ? "" : ` The output recorder is not installed, so ${r.unrecorded.events} file, push and deploy event${r.unrecorded.events === 1 ? "" : "s"} are unrecorded (not counted); coverage measures sends only.`}${gaps}`,
     "ai",
     null,
     r.until.slice(0, 10),
@@ -864,7 +889,8 @@ export function formatReport(r: Report): string {
   L.push(`reconciled ${r.reconciled}, receipted ${r.receipted}, ledgered ${r.ledgered}, escapes ${r.escapes} (${r.attributed_escapes} DA-attributed, ${r.unattributed_escapes} unattributed), gate-only ${r.gate_only}`);
   L.push(`coverage (receipted / reconciled): ${r.coverage === null ? "n/a" : r.coverage + "%"}   ledgered / reconciled: ${r.ledgered_coverage === null ? "n/a" : r.ledgered_coverage + "%"}`);
   L.push("by channel:");
-  for (const c of r.by_channel) L.push(`  ${c.channel.padEnd(10)} reconciled ${c.reconciled}  receipted ${c.receipted}  ledgered ${c.ledgered}  escapes ${c.escapes}`);
+  for (const c of r.by_channel) L.push(`  ${c.channel.padEnd(10)} reconciled ${c.reconciled}  receipted ${c.receipted}  ledgered ${c.ledgered}  escapes ${c.escapes}${c.unrecorded ? `  unrecorded ${c.unrecorded}` : ""}`);
+  if (!r.unrecorded.recorder) L.push(`output recorder not installed: ${r.unrecorded.events} file, push and deploy event(s) unrecorded, not counted; coverage measures sends only`);
   L.push("per skill:");
   for (const s of r.per_skill) L.push(s.no_outputs ? `  ${s.skill.padEnd(24)} no outputs recorded` : `  ${s.skill.padEnd(24)} outputs ${s.outputs}  receipted ${s.receipted}  ${s.coverage}%${s.gap ? "  GAP" : ""}`);
   if (r.gaps.length) L.push(`gaps (outputs, no receipts): ${r.gaps.join(", ")}`);

@@ -1,10 +1,6 @@
 ---
-last_updated: 2026-10-20T02:40:00.000Z
-last_updated_by: da
-last_reviewed: 2026-08-08
-last_reviewed_by: da
 convention: lifeos-freshness-v1
-version: 1.5.0
+version: 1.0.6.10
 ---
 
 # Hook System
@@ -16,7 +12,8 @@ and the Codex bridge invalidates on PostCompact. Corrections update independentl
 of principal/assistant memory; an empty correction snapshot withdraws the old one.
 Pending chunks remain queued when another block changes.
 
-Automatic retrieval ignores conversational glue, duplicate terms, and substring
+Automatic retrieval ignores conversational glue (the built-in list plus any words
+in the install's optional `USER/CONFIG/glue-words.txt`), duplicate terms, and substring
 matches inside unrelated words. Acknowledgements need no new retrieval: the active
 task is already in the conversation. Explicit memory queries still search the
 corpus. Formatting feedback reads the complete answer belonging to that session;
@@ -30,14 +27,111 @@ event telemetry records added context bytes, not quota usage or private content.
 **Event-Driven Automation Infrastructure**
 
 **Location:** `~/.claude/hooks/`
-**Configuration:** `~/.claude/settings.json` (GENERATED — merged from `settings.system.json` + `LIFEOS/USER/CONFIG/settings.user.json` by `MergeSettings.ts`; for events the user file defines as a plain array — UserPromptSubmit, PostToolUse, PreToolUse, Stop, SessionEnd — the user array REPLACES the system array, so `settings.json` is the only registration truth. `settings.user.json` does not exist on a fresh install — `MergeSettings` no-ops cleanly until you create it to carry user-side overrides)
-**Status:** Active — hook counts below are hand-maintained (the `UpdateCounts.ts` count-cache write was removed 2026-05-06; statusline/Banner read live via `GetCounts.ts`)
+**Configuration:** `~/.claude/settings.json` (GENERATED — merged from `settings.system.json` + `LIFEOS/USER/CONFIG/settings.user.json` by `MergeSettings.ts`; the user overlay holds each hook event as an append annotation (`{"__merge":"append"}`) carrying only its private extras, so the system list stays first and `settings.json` is the only registration truth. `settings.user.json` does not exist on a fresh install — `MergeSettings` no-ops cleanly until you create it to carry user-side overrides)
+**Status:** Active — the one registry is the generated table in § Hook registry below; no hook list or count in this doc is hand-kept (the `UpdateCounts.ts` count-cache write was removed 2026-05-06; Banner reads live via `GetCounts.ts`)
 
-> **Registration (2026-09-30).** On a Claude Code install the hooks are registered through the plugin hook manifest (a `hooks.json` the release build generates), which `skills/LifeOS/Tools/InstallHooks.ts` merges into the generated `settings.json`; the installer adds `TurnOutcome` there. A maintainer install may register further private hooks through its USER overlay. The counts belong to each install: `ls hooks/*.hook.ts` lists what is on disk, and the `hooks` key of `settings.json` lists what is registered. Dispatcher-only modules remain live through `StopGates`, `MemoryTurnStart`, and `PostToolObserver` (`PreToolGuard`, the former PreToolUse dispatcher, was deleted 2026-10-24). `StopGates` runs `IsaCodeSyncGate`, `VerificationGate`, `FormatGate`, `ISAFoldGate`, `ISAGate`, `DeployRegistrationGate`, and `IsaDeployMarkerGate` in that order, followed by any private gates from the optional private gate extension (absent from public installs). Details per event follow.
+> **Registration (2026-09-30).** On a Claude Code install the hooks are registered through the plugin hook manifest (a `hooks.json` the release build generates), which `skills/LifeOS/Tools/InstallHooks.ts` merges into the generated `settings.json`; the installer adds `TurnOutcome` there. A maintainer install may register further private hooks through its USER overlay. What runs belongs to each install: § Hook registry lists every registration in `settings.json`, every dispatcher member (`StopGates`, `MemoryTurnStart`, `PostToolObserver`; `PreToolGuard`, the former PreToolUse dispatcher, was deleted 2026-10-24), the LifeOSHooks plugin, the Codex bridge and the Relay bridge, and the files on disk that nothing runs. Details per event follow.
 
-> **Output gates and records (2026-09-30).** Three hooks carry the Assay hand-off and send path. `OutputRecord` (PostToolUse, composed inside `PostToolObserver` for Write, Edit, MultiEdit, Bash, Artifact, ArtifactData and ArtifactComments, and registered directly on PostToolUseFailure (Bash) and Stop) writes one output line for every file handed to the principal, from the bytes that landed. Its backstop runs a fast change-driven scan of Downloads and Desktop after each call; the daily reconciler walks Downloads and Desktop and checks other roots only by the paths the activity log names. An unknown kind is recorded as "other". `ReplyRecord` (Stop and UserPromptSubmit) logs a substantial reply (300 words or more, or a fenced block over 40 lines) as an output and proofs it at the next prompt; it never blocks. `SendOverride` (UserPromptSubmit) lets only the principal's own explicit prompt mint the one-use token that releases a blocked send. `McpSendGate` was deleted 2026-10-25: MCP sends are held by native `ask` rules, and `LIFEOS/TOOLS/lib/McpWriteVerbs.ts` keeps the one rule that classifies an `mcp__` tool as a write (a read verb and no write verb anywhere is a read) for the output reconciler, plus `gatedInput()` for `OutputRecord`. The gates also cover every `Artifact*` tool, and raw sender commands in Bash are denied so a send goes only through a gated tool. Blocked calls write a line too: `ProofGate` and `SendGate` record the `blocked` decision (`Assay/Records.md`). (maintainer-side; not in the public release)
+> **Output gates and records (2026-09-30).** Three hooks carry the Assay hand-off and send path. Its backstop runs a fast change-driven scan of Downloads and Desktop after each call; the daily reconciler walks Downloads and Desktop and checks other roots only by the paths the activity log names. An unknown kind is recorded as "other". The gates also cover every `Artifact*` tool, and raw sender commands in Bash are denied so a send goes only through a gated tool. Blocked calls write a line too: `ProofGate` and `SendGate` record the `blocked` decision (`Assay/Records.md`).
 
-> **Historical — retired 2026-09-21:** `AdvisorTelemetry`, `TaskGovernance`, `ComplexityRatchet`, `ReminderRouter`, `ConfigEvalFire`, `ISACloseGate`, `RouteGate`, `DepthGate`, `WritingGate`, `StopJevAdvisor`, and `route-obligation.ts` were deleted. These hooks held a turn to ask the model to behave differently, or only logged, which `LIFEOS/RULES/SelfHealing.md` line 21 rules out; hooks are for a checkable property of an artifact or a gate on an irreversible act.
+> **Historical — retired 2026-09-21:** `AdvisorTelemetry`, `TaskGovernance`, `ComplexityRatchet`, `ReminderRouter`, `ConfigEvalFire`, `ISACloseGate`, `RouteGate`, `DepthGate`, `WritingGate`, the stop-time advisory hook, and `route-obligation.ts` were deleted. These hooks only logged or held a turn to ask the model to behave differently. `LIFEOS/RULES/SelfHealing.md` limits hooks to checking properties of artifacts and gating irreversible acts.
+
+---
+
+## Hook registry
+
+Every hook that runs, one row per event and file, generated from the code that runs it (Hooks ISA ISC-234). This table replaced the three hand-kept registries that drifted from the live registrations: the per-event "Current Hooks" JSON blocks, the Quick Reference card's hooks-by-event list, and the dispatcher list in the Registration note. Regenerate it after any registration change with `bun LIFEOS/TOOLS/HookRegistry.ts --write`; `bun LIFEOS/TOOLS/HookRegistry.ts --check` exits 1 when this table differs from fresh output. The job column is each file's header comment, so a wrong job is fixed in the file, then regenerated.
+
+<!-- hook-registry:start -->
+<!-- Generated by `bun LIFEOS/TOOLS/HookRegistry.ts --write` from settings.json, the dispatchers' member lists, the LifeOSHooks plugin, the Codex bridge and the Relay bridge. Do not edit by hand: `--check` fails when this block differs from fresh output. -->
+
+Doors: `settings.json` is a command hook the harness spawns; `via X` runs inside dispatcher X's process and `spawned by X` is started by X; `LifeOSHooks plugin` runs in-process (its host bridge verbs named), and a command hook the plugin covers stands down for that session; `Codex bridge` re-runs the settings registration under Codex; `Relay bridge` registers or imports it for a text session. Blocks means the code can emit a block, a deny or exit 2 on that event; an `async` registration and a member whose dispatcher only collects text can only advise. Matching hooks on one event run in parallel, so row order is registration order, not a sequence.
+
+| Event | File | Job | Blocks or advises | Door |
+|---|---|---|---|---|
+| SessionStart | `hooks/KittyEnvPersist.hook.ts` | Kitty terminal env persistence + tab reset (SessionStart) | advises | settings.json |
+| SessionStart | `hooks/LoadContext.hook.ts` | Inject LifeOS dynamic context into Claude's Context (SessionStart) | advises | settings.json · Codex bridge |
+| SessionStart | `LIFEOS/TOOLS/FreshnessCache.ts` | render-path cache for constitutional-file freshness. | advises (async) | settings.json · Codex bridge |
+| SessionStart | `LIFEOS/TOOLS/SettingsBackport.ts` | propagate direct edits on the GENERATED settings.json back into the SOURCE overlay so SessionStart regeneration never steps on them. | advises (async) | settings.json |
+| SessionStart | `LIFEOS/TOOLS/MergeSettings.ts` | Deep-merges a system settings JSON value with a user overlay. | advises (async) | settings.json |
+| SessionStart | `hooks/AccountSwitchNotice.hook.ts` | SessionStart hint, registered in settings.system.json; silent on an install with no account pool. | advises | settings.json · Codex bridge |
+| UserPromptSubmit | `hooks/SessionTitle.hook.ts` | Claude Code's own session title follows ours. | advises | settings.json · Codex bridge |
+| UserPromptSubmit | `hooks/PromptProcessing.hook.ts` | Tab Title + Session Naming | advises (async) | settings.json · Codex bridge |
+| UserPromptSubmit | `hooks/SatisfactionCapture.hook.ts` | Implicit & Explicit Satisfaction Rating | advises (async) | settings.json · Codex bridge |
+| UserPromptSubmit | `hooks/VersionDrift.hook.ts` | deterministic version-drift tooth (UserPromptSubmit). | advises | settings.json · Codex bridge |
+| UserPromptSubmit | `hooks/DriftReminder.hook.ts` | pre-write format contract for the LifeOS output format. | advises | settings.json · Codex bridge |
+| UserPromptSubmit | `hooks/MemoryTurnStart.hook.ts` | the ONE UserPromptSubmit memory hook. | advises | settings.json · Codex bridge |
+| UserPromptSubmit | `hooks/LoadMemory.hook.ts` | UserPromptSubmit hook that injects the two hot-layer memory files (PRINCIPAL_MEMORY.md, DA_MEMORY.md) as additionalContext on every prompt, so the Claude Code CLI session sees the … | advises | via MemoryTurnStart · Codex bridge |
+| UserPromptSubmit | `hooks/MemoryDeltaSurface.hook.ts` | UserPromptSubmit hook that makes the autonomic memory loop VISIBLE in every response. | advises | via MemoryTurnStart · Codex bridge |
+| UserPromptSubmit | `hooks/AlgorithmNudge.hook.ts` | the Algorithm live nudge layer ("Events ask the rest"). | advises | settings.json · Codex bridge |
+| UserPromptSubmit | `hooks/TimeContext.hook.ts` | inject a LIVE, per-turn wall-clock line on UserPromptSubmit so the assistant always knows the current time, date, and day of week. | advises | settings.json · Codex bridge |
+| UserPromptSubmit | `hooks/VoiceMode.hook.ts` | voice mode's per-prompt half (UserPromptSubmit). | advises | settings.json · Codex bridge |
+| UserPromptSubmit | `hooks/ModelDriftGuard.hook.ts` | warn when the model serving this session is not the configured one. | advises | settings.json · Codex bridge |
+| UserPromptSubmit | `hooks/TurnRecord.hook.ts` | UserPromptSubmit, async: one Replay `turn` row per human prompt (Replay ISA ISC-85), tying the prompt to both repos' full commits and uncommitted changes, the model and effort it … | advises (async) | settings.json · Codex bridge |
+| PreToolUse (Agent) | `hooks/AgentInvocation.hook.ts` | Agent (Task) subagent lifecycle tracker. | advises | settings.json · Codex bridge |
+| PreToolUse (AskUserQuestion) | `hooks/TabState.hook.ts` | Unified Kitty tab-state hook (PreToolUse + PostToolUse + PermissionRequest + Stop + StopFailure) | advises | settings.json |
+| PermissionRequest | `hooks/TabState.hook.ts` | Unified Kitty tab-state hook (PreToolUse + PostToolUse + PermissionRequest + Stop + StopFailure) | advises | settings.json |
+| PostToolUse (Agent) | `hooks/AgentInvocation.hook.ts` | Agent (Task) subagent lifecycle tracker. | advises | settings.json · Codex bridge |
+| PostToolUse (AskUserQuestion) | `hooks/TabState.hook.ts` | Unified Kitty tab-state hook (PreToolUse + PostToolUse + PermissionRequest + Stop + StopFailure) | advises | settings.json |
+| PostToolUse | `hooks/PostToolObserver.hook.ts` | the ONE sync catchall PostToolUse hook. | advises | settings.json · Codex bridge |
+| PostToolUse | `hooks/AlgorithmNudge.hook.ts` | the Algorithm live nudge layer ("Events ask the rest"). | advises | via PostToolObserver · Codex bridge |
+| PostToolUse | `hooks/SystemChangeSurface.hook.ts` | makes self-modification VISIBLE in the response. | advises | via PostToolObserver · Codex bridge |
+| PostToolUse (Read, Write, Edit, MultiEdit) | `hooks/ISASync.hook.ts` | ISA → work.json sync via PostToolUse | advises | via PostToolObserver · Codex bridge |
+| PostToolUse (Write, Edit, MultiEdit) | `hooks/CheckpointPerISC.hook.ts` | auto git commit on every ISC `[ ]`->`[x]` transition | advises | via PostToolObserver · Codex bridge |
+| PostToolUse (Write, Edit, MultiEdit, Bash) | `hooks/AtlasEventCapture.hook.ts` | mutation hints for the Atlas asset graph. | advises | via PostToolObserver · Codex bridge |
+| PostToolUse (Write, Edit, MultiEdit) | `hooks/KnowledgeWriteGuard.hook.ts` | schema feedback at the moment a note is written. | advises | via PostToolObserver · Codex bridge |
+| PostToolUse | `hooks/EventLogger.hook.ts` | Unified observability event logger | advises (async) | settings.json · Codex bridge |
+| PostToolUseFailure | `hooks/EventLogger.hook.ts` | Unified observability event logger | advises | settings.json |
+| PostToolUseFailure | `hooks/AlgorithmNudge.hook.ts` | the Algorithm live nudge layer ("Events ask the rest"). | advises | settings.json |
+| Notification | `hooks/BlockerText.hook.ts` | texts {{PRINCIPAL_NAME}} when a session is held on a critical blocker while he is away (Vigil ISA F19). | advises (async) | settings.json |
+| SubagentStart | `hooks/SubagentRules.hook.ts` | SubagentStart: hands every subagent the Preferences' repo, environment and code rules. | advises | settings.json · Codex bridge |
+| Stop | `hooks/LastResponseCache.hook.ts` | Cache last response for RatingCapture bridge | advises | settings.json · Codex bridge |
+| Stop | `hooks/TabState.hook.ts` | Unified Kitty tab-state hook (PreToolUse + PostToolUse + PermissionRequest + Stop + StopFailure) | advises | settings.json |
+| Stop | `hooks/VoiceCompletion.hook.ts` | speak a finished turn's line, when it matters | advises (async) | settings.json · Codex bridge |
+| Stop | `hooks/PromptProcessing.hook.ts` | Tab Title + Session Naming | advises (async) | settings.json · Codex bridge |
+| Stop | `hooks/ISARenderOnStop.hook.ts` | Re-render edited ISAs at end-of-turn. | advises | settings.json · Codex bridge |
+| Stop | `hooks/StopGates.hook.ts` | the ONE Stop-event gate hook: runs every per-turn gate in one process and returns one decision. | blocks | settings.json · Codex bridge |
+| Stop | `hooks/FormatGate.hook.ts` | deterministic Stop-hook teeth for the LifeOS output format (constitution § Output Format). | advises | via StopGates · Codex bridge |
+| Stop | `hooks/VerificationGate.hook.ts` | task-aware verification gate (Stop). | blocks | via StopGates · Codex bridge |
+| Stop | `hooks/ISAFoldGate.hook.ts` | the D-50 gate: prod mutated, ISA untouched → fold before closing. | advises | via StopGates · Codex bridge |
+| Stop | `hooks/ISAGate.hook.ts` | deterministic ISA structural gate at the close transition (Stop). | advises | via StopGates · Codex bridge |
+| Stop | `hooks/DeployRegistrationGate.hook.ts` | no job line in the header comment | advises | via StopGates · Codex bridge |
+| Stop | `hooks/IsaDeployMarkerGate.hook.ts` | ISA deploy-freshness teeth (two checks). | advises | via StopGates · Codex bridge |
+| Stop | `hooks/IsaCodeSyncGate.hook.ts` | the finish half of code sync (ISASystem.md § Code sync). | blocks | via StopGates · Codex bridge |
+| Stop | `hooks/DocSyncGate.hook.ts` | a system doc change reaches every surface that restates it, in the same turn. | blocks | via StopGates · Codex bridge |
+| Stop | `hooks/VoiceDraftGate.hook.ts` | prose written as the principal (or as me) is never handed over without the Writing voice check (Stop). | blocks | via StopGates · Codex bridge |
+| Stop | `hooks/MemoryReviewFire.hook.ts` | Stop hook that owns the in-session memory-review cadence; the hourly `memory-review-sweep` Workflow reads ended conversations. | advises | settings.json · Codex bridge |
+| Stop | `hooks/TurnOutcome.hook.ts` | appends the turn's K1 record and resolves the previous turn's outcome. | advises | settings.json · Codex bridge |
+| Stop | `hooks/MemoryHealthGate.hook.ts` | Stop-chain hook that runs the autonomic-memory health check on every turn end. | advises (async) | settings.json · Codex bridge |
+| Stop | `hooks/VigilTaskSummary.hook.ts` | logs one Vigil event per finished task that changed something. | advises (async) | settings.json · Codex bridge |
+| Stop | `hooks/MemoryIndexRefresh.hook.ts` | async Stop hook that keeps the memory retriever's index fresh off the prompt path. | advises (async) | settings.json · Codex bridge |
+| Stop | `hooks/MicroIntegrity.hook.ts` | per-turn doc sync (Stop, async) | advises (async) | settings.json · Codex bridge |
+| Stop | `hooks/BlockerText.hook.ts` | texts {{PRINCIPAL_NAME}} when a session is held on a critical blocker while he is away (Vigil ISA F19). | advises (async) | settings.json · Codex bridge |
+| Stop | `hooks/PlainLead.hook.ts` | Stop (async), shadow only. Reads the lead of each final work answer. | advises (async) | settings.json · Codex bridge |
+| StopFailure | `hooks/EventLogger.hook.ts` | Unified observability event logger | advises | settings.json |
+| StopFailure | `hooks/TabState.hook.ts` | Unified Kitty tab-state hook (PreToolUse + PostToolUse + PermissionRequest + Stop + StopFailure) | advises | settings.json |
+| ConfigChange | `hooks/EventLogger.hook.ts` | Unified observability event logger | advises | settings.json |
+| SessionEnd | `hooks/SessionEndMaintenance.hook.ts` | the one SessionEnd maintenance hook | advises | settings.json · Codex bridge |
+| SessionEnd | `hooks/WorkCompletionLearning.hook.ts` | Extract Learnings from Completed Work (SessionEnd step) | advises | via SessionEndMaintenance · Codex bridge |
+| SessionEnd | `hooks/SessionCleanup.hook.ts` | Mark Work Complete and Clear State (SessionEnd step) | advises | via SessionEndMaintenance · Codex bridge |
+| `tool.call`, `classic.PreToolUse`, `classic.Stop`, `tool.check`, `agent.spawn`, `agent.offer`, `prompt.submit`, `command.run`, `session.start`, `turn.start`, `turn.step`, `turn.complete`, `ui.render`, `prompt.edit`, `session.measure`, `!ui.*` | `skills/LifeOSHooks/hooks/LifeOSHooks.ts` | the in-process half of the LifeOS hook system. | blocks | LifeOSHooks plugin |
+| `prompt.submit` | `hooks/MemoryTurnStart.hook.ts` | the ONE UserPromptSubmit memory hook. | advises | LifeOSHooks plugin (HookBridge prompt-context, memory-ack) |
+| `prompt.submit` | `hooks/LoadMemory.hook.ts` | UserPromptSubmit hook that injects the two hot-layer memory files (PRINCIPAL_MEMORY.md, DA_MEMORY.md) as additionalContext on every prompt, so the Claude Code CLI session sees the … | advises | via MemoryTurnStart |
+| `prompt.submit` | `hooks/MemoryDeltaSurface.hook.ts` | UserPromptSubmit hook that makes the autonomic memory loop VISIBLE in every response. | advises | via MemoryTurnStart |
+| `prompt.submit` | `hooks/AlgorithmNudge.hook.ts` | the Algorithm live nudge layer ("Events ask the rest"). | advises | LifeOSHooks plugin (HookBridge prompt-context) |
+| `prompt.submit` | `hooks/VersionDrift.hook.ts` | deterministic version-drift tooth (UserPromptSubmit). | advises | LifeOSHooks plugin (HookBridge prompt-context) |
+| `prompt.submit` | `hooks/DriftReminder.hook.ts` | pre-write format contract for the LifeOS output format. | advises | LifeOSHooks plugin (HookBridge prompt-context) |
+| `prompt.submit` | `hooks/ModelDriftGuard.hook.ts` | warn when the model serving this session is not the configured one. | advises | LifeOSHooks plugin (HookBridge prompt-context) |
+| `prompt.submit` | `hooks/SatisfactionCapture.hook.ts` | Implicit & Explicit Satisfaction Rating | advises | LifeOSHooks plugin (HookBridge prompt-context, prompt-after) |
+| `prompt.submit` | `hooks/PromptProcessing.hook.ts` | Tab Title + Session Naming | advises | LifeOSHooks plugin (HookBridge prompt-context, prompt-after, model-result) |
+| `turn.complete` | `hooks/PromptProcessing.hook.ts` | Tab Title + Session Naming | advises | LifeOSHooks plugin (HookBridge model-result) |
+| `turn.complete` | `hooks/VoiceCompletion.hook.ts` | speak a finished turn's line, when it matters | advises | LifeOSHooks plugin (HookBridge turn-complete) |
+| `tool.call` | `hooks/SubagentGitSandbox.hook.ts` | the shell-free guarantee for the private trees' git internals (HookSystem.md § Native enforcement). | advises | LifeOSHooks plugin (HookBridge subagent-sandbox) |
+| PreToolUse | `hooks/TextingGuard.hook.ts` | PreToolUse security boundary for Relay (the LifeOS text interface). | blocks | Relay bridge (--settings) |
+| text turn (Relay) | `hooks/LoadMemory.hook.ts` | UserPromptSubmit hook that injects the two hot-layer memory files (PRINCIPAL_MEMORY.md, DA_MEMORY.md) as additionalContext on every prompt, so the Claude Code CLI session sees the … | advises | Relay bridge (import) |
+
+105 rows, 69 distinct files. Every `hooks/*.hook.ts` on disk is run by a door.
+<!-- hook-registry:end -->
 
 ---
 
@@ -54,54 +148,54 @@ The LifeOS hook system is an event-driven automation infrastructure built on the
 - **Tab Titles** - Dynamic terminal tab updates with task context
 - **Unified Event Stream** - The advisory checkers emit structured events to `events.jsonl`, read back at SessionStart (see § Unified Event System for the emitters that participate)
 
-**Key Principle:** Most hooks run asynchronously and fail gracefully. Hooks that must finish before the call proceeds (e.g. the SessionStart `hooks/LoadContext.hook.ts`) are synchronous; permission prompts come from the native engine. All `.ts` hooks have `#!/usr/bin/env bun` shebangs and `+x` permissions — settings.json references them directly (e.g., `$HOME/.claude/hooks/LoadContext.hook.ts`) without a `bun` prefix. HTTP hooks (SkillGuard, AgentGuard) run via Pulse routes on `localhost:31337`.
+**Key Principle:** Most hooks fail gracefully, and an `async` registration never holds the turn. Hooks that must finish before the call proceeds (e.g. the SessionStart `hooks/LoadContext.hook.ts`) are synchronous; permission prompts come from the native engine. All `.ts` hooks have `#!/usr/bin/env bun` shebangs. settings.json registers a hook in one of two forms: the direct path (`$HOME/.claude/hooks/LoadContext.hook.ts`), which needs the shebang and the execute bit, or `bun $HOME/.claude/hooks/<Name>.hook.ts`, which needs neither; § Hook registry reads both. No HTTP hook is registered (the Pulse `skill-guard` and `agent-guard` routes exist but are not wired).
 
 **Freshness Authority:** When adding or modifying hooks, consult the `claude-code-guide` agent to verify current hook event types, return value schemas, and available fields.
 
-**Two halves since 2026-09-05.** The hooks above are the out-of-process half: scripts the harness spawns per event. The in-process half is one Claude Code function-hook plugin, `skills/LifeOSHooks` (state of record `LIFEOS/FUNCTIONHOOKS/ISA.md` (maintainer-side; the ISA does not ship); operator notes `hooks/README.md` § Function hooks), loaded once per interactive session and enabled by `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1` in the settings `env` block. It draws nothing in the answer block (since 2026-09-16 the banner is the model's own first line — the repaint that used to insert it smeared answers; since 2026-09-06 the 🗣️ closer is the last line; 🧠/🩺 are statusline chips and the ⚙️ ledger is a logged `system-ledger` event), draws only the ISA chip in the band above the prompt (agents, workflows and running shells are Claude Code's own /tasks, /workflows, agent panel and Bash pill since 2026-10-11), adds the ascent state to the session-mode list beside the prompt and toasts each transition (it stopped pinning the strip on 2026-09-18; `LIFEOS/LIFEOS_StatusLine.sh` draws the run strip on row one and the session name on row two), injects the Security Protocol and a data-class ceiling into every subagent brief, and runs each subagent's Bash under the SubagentGitSandbox profile (§ Native enforcement). Command hooks that it supersedes check a per-session stamp (`hooks/lib/function-hooks.ts#hookDrawn`) and stay the fallback path; the ratified fail-closed boundaries (TextingGuard, the git `pre-push` and `pre-commit` hooks, and maintainer-side gates that are not shipped) never move.
+**Two halves since 2026-09-05.** The hooks above are the out-of-process half: scripts the harness spawns per event. The in-process half is one Claude Code function-hook plugin, `skills/LifeOSHooks`, loaded once per interactive session and enabled by `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1` in the settings `env` block. It draws nothing in the answer block (since 2026-09-16 the banner is the model's own first line — the repaint that used to insert it smeared answers; since 2026-09-06 the 🗣️ closer is the last line; 🧠/🩺 are statusline chips and the ⚙️ ledger is a logged `system-ledger` event), draws the ISA chip and the last stop's hook-notice cards in the band above the prompt (agents, workflows and running shells are Claude Code's own /tasks, /workflows, agent panel and Bash pill since 2026-10-11), adds the ascent state to the session-mode list beside the prompt and toasts each transition (it stopped pinning the strip on 2026-09-18; `LIFEOS/LIFEOS_StatusLine.sh` draws the run strip on row one and the session name on row two), injects the Security Protocol and a data-class ceiling into every subagent brief, and runs each subagent's Bash under the SubagentGitSandbox profile (§ Native enforcement). Command hooks that it supersedes check a per-session stamp (`hooks/lib/function-hooks.ts#hookDrawn`) and stay the fallback path; the ratified fail-closed boundaries never move.
 
-**Routing evidence (FUNCTIONHOOKS F8, 2026-09-09/10).** The plugin never chooses a model: the agent is the DA's call and its lane is configuration (`CROSS_VENDOR` in `LIFEOS/TOOLS/models.ts`, or the agent file). What the plugin does is name the route in one vocabulary (`hooks/lib/route-label.ts`: `oai:astra`, `ant:sonnet`, `goog:…`, `xai:…`). At `agent.spawn` it logs `🤖 DISPATCH: <agent> → <Provider> <model> · <effort> reasoning · via codex (wrapper <Provider> <model>)` (a Claude dispatch: `→ Anthropic <model>`). The statusline keeps the model ladder (each lane dim / used / live), which together with the LifeOS/ALGO/DEFAULT MODEL version row draws only when `LIFEOS_STATUSLINE_FULL` is set. `LIFEOS/TOOLS/RouteTrail.ts` verifies each route afterwards — `Astra→oai:astra ✓` — and its mark comes from codex's own session log (`CodexProgress.ts` → `MEMORY/OBSERVABILITY/codex-runs.jsonl`, ISC-53) or the engine-resolved Claude model, never from configuration: ✓ observed the lane, ⚡ running, ✗ observed another model, ∅ a wrapper that never ran the helper, · unverified. Nothing in LifeOS draws live agents or a ROUTED line any more (2026-10-11); Claude Code's /tasks and agent panel show what is running. A helper run inside a wrapper carries `LIFEOS_DISPATCH_ID` (the plugin prefixes the command), so a run record binds to its own dispatch and two dispatches of one agent can never borrow each other's ✓.
+**Routing evidence (FUNCTIONHOOKS F8, 2026-09-09/10).** The plugin never chooses a model: the agent is the DA's call and its lane is configuration (`CROSS_VENDOR` in `LIFEOS/TOOLS/models.ts`, or the agent file). What the plugin does is name the route in one vocabulary (`hooks/lib/route-label.ts`: `oai:astra`, `ant:sonnet`, `google:…`, `xai:…`). At `agent.spawn` it logs `⑂ ROUTER ▸ Switching to <model> for <reason>` for a Fable think leg, or `Delegating to <model> for <reason>` for any other lane, then the resolved level and background state. The statusline keeps the model ladder (each lane dim / used / live), which together with the LifeOS/ALGO/DEFAULT MODEL version row draws only when `LIFEOS_STATUSLINE_FULL` is set. What a codex run actually served is recorded from codex's own session log (`CodexProgress.ts` → `MEMORY/OBSERVABILITY/codex-runs.jsonl`, ISC-53), never from configuration; the route trail that drew it (RouteTrail.ts) was retired with the routing machinery on 2026-11-10. Nothing in LifeOS draws live agents or a ROUTED line any more (2026-10-11); Claude Code's /tasks and agent panel show what is running. A helper run inside a wrapper carries `LIFEOS_DISPATCH_ID` (the plugin prefixes the command), so a run record binds to its own dispatch and two dispatches of one agent can never borrow each other's ✓.
 
 ---
 
 ## Native enforcement
 
-> **Since 2026-10-24.** State of record: the native-security ISA (maintainer-side). The removed hooks are unregistered, and their files, tests and the `hooks/lib/` modules only they used were deleted on 2026-10-24 (ISA ISC-7). Any section below that still describes one of them as running is history: this section is the current state.
+> **Since 2026-10-24.** The removed hooks are unregistered, and their files, tests and the `hooks/lib/` modules only they used were deleted on 2026-10-24 (ISA ISC-7). Any section below that still describes one of them as running is history: this section is the current state.
 
 No LifeOS hook reads a tool call to decide whether it may run. Security comes from native Claude Code settings and git's own hooks:
 
 - **Permission rules** (`permissions.deny` / `ask`) hold the actions that are about intent: raw deploys, purchases, inline legacy scripting, MCP sends, and writes into git hooks, git config and gate state. Claude Code evaluates them for the main session and subagents alike, including inside `$(…)`, past env-var prefixes, and on the targets of shell redirects.
-- **Git hooks** in each private tree judge what actually lands, from any tool: `pre-commit` refuses plaintext `.env`, secret-shaped values and (in the SYSTEM tree) user-identifying content; `pre-push` refuses any remote GitHub does not confirm private.
-- **One OS boundary for subagents.** A subagent's Bash runs under a fixed macOS Seatbelt profile that refuses writes to the private trees' git internals (`hooks/SubagentGitSandbox.hook.ts`, applied by the LifeOSHooks plugin). The kernel judges the write; nothing parses the command first. It is on in every install through `LIFEOS_SUBAGENT_SANDBOX=on` in the system settings layer; where `sandbox-exec` does not exist (Linux, Windows) the native deny rules are the only floor.
+- **Git hooks** in each private tree judge what actually lands, from any tool: `pre-commit` refuses plaintext `.env`, secret-shaped values and (in the SYSTEM tree) user-identifying content, and, in a tree that carries the release tooling, a release finding the commit itself adds (a shipped file whose new import loads a file the release does not ship); `pre-push` refuses any remote GitHub does not confirm private.
+- **One OS boundary for subagents.** With `LIFEOS_SUBAGENT_SANDBOX=on` set, a subagent's Bash runs under a fixed macOS Seatbelt profile that refuses writes to the private trees' git internals (`hooks/SubagentGitSandbox.hook.ts`, applied by the LifeOSHooks plugin); the kernel judges the write and nothing parses the command first. The system settings no longer set it, so by default a subagent's Bash runs unwrapped, the native deny rules judge it as written, and the plugin's before-and-after check of the private trees' `.git` raises an alert if it changed; where `sandbox-exec` does not exist (Linux, Windows) the native deny rules are the only floor.
 - **Managed settings** lock the core deny rules and disable bypass mode, so no project or user file can loosen them.
 
-Claude Code's own Bash sandbox is not used: it write-denies most of the Claude config directory, which is where this install lives (sandboxing docs § Protected paths), and in auto mode it refuses any host a command did not name.
+Claude Code's own Bash sandbox is not used: it write-denies most of the Claude config directory, which is where this install lives (sandboxing docs, Protected paths), and in auto mode it refuses any host a command did not name.
 
-Hooks remain for LifeOS function: context loading, skill routing, statusline, voice, memory, ISA rendering, Vigil.
+Hooks remain for LifeOS function: context loading, statusline, voice, memory, ISA rendering, Vigil (skill routing left the hooks 2026-10-25: the skill listing carries USE WHEN).
 
 ### Retired per-call guards (removed 2026-10-24)
 
-A public install enforces through the permission rules and git hooks above, plus the hooks listed in `hooks/README.md`. Several guards below were maintainer-only and never shipped. The table records where each retired behavior went (each was a member of the `PreToolGuard` dispatcher or registered beside it):
+A public install enforces through the permission rules and git hooks above, plus the hooks listed in `hooks/README.md`. The table records where each retired behavior went (each was a member of the `PreToolGuard` dispatcher or registered beside it):
 
 | Former guard | Now enforced by |
 |---|---|
-| SubagentShipGuard | The subagent Seatbelt profile (git internals) and the shared deny rules (deploys, purchases). Subagents may push to private remotes only as far as `pre-push` allows |
+| SubagentShipGuard | The shared deny rules (deploys, purchases), the opt-in subagent Seatbelt profile (git internals) and the plugin's before-and-after `.git` check. Subagents may push to private remotes only as far as `pre-push` allows |
 | SystemFileGuard, BashSystemWriteGuard | The `pre-commit` leak scan (`LIFEOS/TOOLS/githooks/StagedLeakScan.ts`), same deny-list core, run on staged bytes |
-| PublicPushGate, PublishPreflightGuard | `pre-push` (`LIFEOS/TOOLS/githooks/PrePush.ts`); the public checkout publishes only through the release path |
+| PublicPushGate, the publish preflight guard | `pre-push` (`LIFEOS/TOOLS/githooks/PrePush.ts`); the public checkout publishes only through the release path |
 | HookStateGuard, SendGateStateGuard | `Edit` deny rules on the hook-state and SendGate state directories (they also cover shell redirects) |
 | EnvReadGuard | The `.env` deny and ask rules |
-| EgressClassGuard | The `.env` read rules keep secret values out of reach; every model vendor is trusted for data (OPERATIONAL_PREFERENCES § Model selection) |
+| EgressClassGuard | The `.env` read rules keep secret values out of reach; every model vendor is trusted for data (PREFERENCES § Model selection) |
 | TaintGuard | Dropped: Claude Code has no native taint tracking. The Security Protocol governs outside content |
-| ProviderDeployGuard | Deny rules on raw `cf` / `wrangler` ship, secret and delete verbs. CfEnv.ts is the path |
+| ProviderDeployGuard | Deny rules on raw `cf` / `wrangler` ship, secret and delete verbs. Airlock.ts is the path |
 | OrderSubmitGuard | Deny rule on raw `dd-cli … order submit`. The submit wrapper is the path |
 | CommunicationSkillGuard, McpSendGateWrapper | `ask` rules on MCP send tools; the send tools carry their own SendGate check inside |
 | NoInlinePython, NoInlineLegacyScripting, NoPythonInLifeOS | Deny rules on `python -c`, `python3 -`, `perl -e`, `ruby -e`, `php -r`; an `ask` rule on `.py` edits in the tree; `/ic` `no-python` |
 | ISAStaleWriteGuard | Native: Claude Code refuses a Write or Edit to a file changed since it was read |
-| WorkerWrapperGuard, WorkerRanGuard, SubagentFallbackGuard | Worker agents' `tools:` frontmatter; RouteTrail verifies the route afterwards |
-| InterceptorContextGuard | To fix in the tool: the interceptor CLI defaults to the pinned test context (ISA cleanup step) |
+| WorkerWrapperGuard, WorkerRanGuard, SubagentFallbackGuard | Worker agents' `tools:` frontmatter; the codex run record names the model that served |
+| InterceptorContextGuard | Interceptor browser commands must explicitly select the install's configured test context. See the Interceptor skill's isolation rules. |
 | GateRemovalGuard, SkillCreationGuard, DevelopmentEditGate, DevelopmentBuildGuard | Dropped: the gates GateRemovalGuard protected are gone; `/ic` catches hand-rolled skills; the Development gates were advisory |
 | PlutilExtractGuard, SeatGuard, VoiceEgressGuard, WorkflowSerialGuard | Dropped: preferences and gotchas, each kept as a fact in the doc that owns it |
-| ProofGate, FleetFreezeGuard, AgentBudget, ContextReduction | Dropped from the tool path. Output records run after the call; Workflows own agent deadlines; the plugin does the rtk rewrite |
+| ProofGate, FleetFreezeGuard, AgentBudget, ContextReduction | Dropped from the tool path. Output records run after the call; Workflows own agent deadlines |
 | Safety (PostToolUse) | Dropped: the Security Protocol already governs outside content |
 
 ---
@@ -113,32 +207,15 @@ Claude Code supports the following hook events:
 ### 1. **SessionStart**
 **When:** Claude Code session begins (new conversation)
 **Use Cases:**
-- Load LifeOS context (CLAUDE.md auto-loads routing + identity + PRINCIPAL_TELOS via @-imports)
+- Load LifeOS context (the launcher's startup prompt carries the Constitution, the identity files and the Preferences; `LIFEOS/TOOLS/StartupContext.ts`)
 - Initialize session state
 - Capture session metadata
 
-**Current Hooks (fire order per settings.json):**
-```json
-{
-  "SessionStart": [
-    {
-      "hooks": [
-        { "type": "command", "command": "bun $HOME/.claude/hooks/HookHealer.hook.ts", "timeout": 10 },
-        { "type": "command", "command": "$HOME/.claude/hooks/KittyEnvPersist.hook.ts" },
-        { "type": "command", "command": "$HOME/.claude/hooks/LoadContext.hook.ts" },
-        { "type": "command", "command": "bun $HOME/.claude/LIFEOS/TOOLS/FreshnessCache.ts --quiet", "timeout": 5, "async": true },
-        { "type": "command", "command": "bun $HOME/.claude/LIFEOS/TOOLS/SettingsBackport.ts; bun $HOME/.claude/LIFEOS/TOOLS/MergeSettings.ts --system $HOME/.claude/settings.system.json --user $HOME/.claude/LIFEOS/USER/CONFIG/settings.user.json --output $HOME/.claude/settings.json", "timeout": 15, "async": true }
-      ]
-    }
-  ]
-}
-```
-<!-- regenerated from settings.json 2026-08-10; public issues #1811 #1812, @tzioup -->
+**Registered hooks:** the SessionStart rows of § Hook registry (generated from settings.json).
 
 **What They Do:**
-- `HookHealer.hook.ts` - Self-heals the registered-script exec-bit class: sweeps every script a settings hook execs directly, `chmod +x` on a missing exec bit, warns on a missing file/shebang. Registered via `bun <path>` so it is immune to losing its own exec bit. On win32 the sweep skips chmod entirely (NTFS has no exec bit; the harness runs hooks through Git Bash) and logs `skipped-win32`. Writes `MEMORY/OBSERVABILITY/hook-healer.jsonl`.
 - `KittyEnvPersist.hook.ts` - Persists Kitty terminal env vars both to the shared `MEMORY/STATE/kitty-env.json` and to a per-session `MEMORY/STATE/kitty-sessions/{sessionId}.json` (required by out-of-process consumers like Pulse voice daemon), then resets tab title to clean state
-- `LoadContext.hook.ts` - Injects dynamic context (learning readback, advisory readback, work digest, active work summary) as `<system-reminder>` at session start. On an Agent SDK host (`CLAUDE_CODE_ENTRYPOINT` `sdk-ts`/`sdk-py`, not a resume), whose own `systemPrompt.append` replaces `--append-system-prompt-file`, it also tells the model to Read `LIFEOS_SYSTEM_PROMPT.md` in full before anything else (public PR #2240)
+- `LoadContext.hook.ts` - Injects dynamic context (learning readback, advisory readback, work digest, active work summary) as plain-text SessionStart context. On an Agent SDK host (`CLAUDE_CODE_ENTRYPOINT` `sdk-ts`/`sdk-py`, not a resume), whose own `systemPrompt.append` replaces `--append-system-prompt-file`, it also tells the model to Read `CONSTITUTION.md` in full before anything else (public PR #2240)
 - `FreshnessCache.ts` *(a `LIFEOS/TOOLS/` script, not a `hooks/` file)* - Warms the `lifeos-freshness-v1` staleness cache (async)
 - `SettingsBackport.ts` + `MergeSettings.ts` *(TOOLS, not hooks)* - Backport source-vs-generated drift, then regenerate `settings.json` from `settings.system.json` + `settings.user.json` (async). This is why `settings.json` is a generated artifact.
 
@@ -150,41 +227,15 @@ Claude Code supports the following hook events:
 - Capture work completions and learning moments
 - Generate session summaries
 - Record relationship context
-- Update system counts (skills, hooks, signals)
+- Refresh the Anthropic usage cache (`MEMORY/STATE/usage-cache.json`; counts are read live by `GetCounts.ts`)
 - Run integrity checks
 
-**Current Hooks (fire order per settings.json):**
-```json
-{
-  "SessionEnd": [
-    {
-      "hooks": [
-        { "type": "command", "command": "$HOME/.claude/hooks/WorkCompletionLearning.hook.ts" },
-        { "type": "command", "command": "$HOME/.claude/hooks/SessionCleanup.hook.ts" },
-        { "type": "command", "command": "$HOME/.claude/hooks/UpdateCounts.hook.ts" },
-        { "type": "command", "command": "$HOME/.claude/hooks/MemoryHealthGate.hook.ts" },
-        { "type": "command", "command": "$HOME/.claude/hooks/DocIntegrity.hook.ts" },
-        { "type": "command", "command": "$HOME/.claude/hooks/IntegrityCheck.hook.ts" }
-      ]
-    },
-    {
-      "hooks": [
-        { "type": "command", "command": "$HOME/.claude/hooks/ULWorkSync.hook.ts", "timeout": 60 }  // private maintainer hook — NOT shipped in the public release; a fresh install has no such block
-      ]
-    }
-  ]
-}
-```
-<!-- regenerated from settings.json 2026-08-10; public issues #1811 #1812, @tzioup -->
+**Registered hooks:** the SessionEnd rows of § Hook registry (generated from settings.json).
 
 **What They Do:**
-- `WorkCompletionLearning.hook.ts` - Reads ISA.md frontmatter for work metadata and ISC section for criteria status, captures learning to `MEMORY/LEARNING/` for significant work sessions
-- `SessionCleanup.hook.ts` - Marks ISA.md frontmatter status→COMPLETED and sets completed_at timestamp, clears session state, resets tab, cleans session names
-- `UpdateCounts.hook.ts` - Updates system counts (skills, hooks, signals, workflows, files) displayed in the startup banner
-- `MemoryHealthGate.hook.ts` - Runs `MemoryHealthCheck.ts`: asserts all autonomic-memory hooks registered in BOTH settings files, code files present on disk, last reviewer fire within 7d, state file readable. Writes `memory-health.jsonl`; WARN/CRITICAL to stderr. Non-blocking. *(Moved from Stop to SessionEnd in the 2026-07-11 consolidation, then also re-registered at Stop as an async second block — it runs on both events today; see Section 4.)*
-- `DocIntegrity.hook.ts` - Session-end doc housekeeping: rebuilds `ARCHITECTURE_SUMMARY.md` and the knowledge schema, and reports memory-dir and knowledge-note drift (`handlers/RebuildArchSummary.ts`, `handlers/MemoryDirIntegrity.ts`, `handlers/RebuildKnowledgeSchema.ts`, `handlers/KnowledgeConformance.ts`). The per-file cross-reference check moved to `MicroIntegrity.hook.ts` at Stop on 2026-10-24.
-- `IntegrityCheck.hook.ts` - Runs `handlers/SystemIntegrity.ts`, which hands the session's system-file changes to `LIFEOS/TOOLS/IntegrityMaintenance.ts` to write the Ledger's SYSTEMUPDATES entry
-- `ULWorkSync.hook.ts` *(separate block, 60s timeout)* - Syncs the principal's GitHub-Issues work state at session end. Principal-specific (hardcodes a private repo) — NOT in the public release payload; a fresh install has no such block.
+- `SessionEndMaintenance.hook.ts` *(timeout 45 s)* - The one SessionEnd maintenance hook (2026-11-09, Hooks ISA ISC-240). It runs, in order and in process, each step isolated with its own budget so one failure never stops the next: `work-completion-learning` (WorkCompletionLearning: captures learning to `MEMORY/LEARNING/` from the ISA's frontmatter and criteria), `session-cleanup` (SessionCleanup: marks the ISA complete, clears session state, resets the tab; always after learning), `usage-cache` (`handlers/UpdateCounts.ts`: refreshes usage-cache.json), then, when the payload carries a transcript, `arch-summary`, `memory-dir`, `knowledge-schema`, `knowledge-conformance` and `system-integrity` (`handlers/SystemIntegrity.ts`, handing system-file changes to `LIFEOS/TOOLS/IntegrityMaintenance.ts` for the Ledger's SYSTEMUPDATES entry; not `/ic`). Per-step timing goes to `MEMORY/OBSERVABILITY/session-end-timing.jsonl`. It replaced WorkCompletionLearning, SessionCleanup, UpdateCounts, DocIntegrity and IntegrityCheck as separate hooks; the per-file cross-reference check moved to `MicroIntegrity.hook.ts` at Stop on 2026-10-24.
+- `MemoryHealthGate.hook.ts` - no longer registered at SessionEnd; it runs at Stop only (async, see Section 4). *(Moved from Stop to SessionEnd in the 2026-07-11 consolidation, re-registered at Stop later, and since dropped from SessionEnd.)*
+- A fresh install has no such block.
 
 > **Historical (retired 2026-07-11):** `RelationshipMemory.hook.ts` (captured relationship context to `MEMORY/RELATIONSHIP/`) is no longer registered and no longer on disk; relationship signal is carried by the autonomic memory reviewer instead.
 
@@ -198,35 +249,9 @@ Claude Code supports the following hook events:
 - Capture prompts for analysis
 - Detect ratings and sentiment
 
-**Current Hooks (per settings.json — 14 `.hook.ts` files here; `SendOverride`, `ReplyRecord` and `AskPin` are maintainer-side, so a fresh install that never ran the overlay has 11, the public set in `settings.system.json`; the harness runs matching hooks in parallel, so the listed order is registration order, not a sequence. `DispatchAdvisor` was unregistered 2026-10-17 (native-unblock ISC-14) and the Codex ModelRouter hook was removed 2026-10-16: neither Codex nor Pi runs a model router):**
-```json
-{
-  "UserPromptSubmit": [
-    { "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/SendOverride.hook.ts", "timeout": 5 } ] },  // private maintainer hook — not shipped in the public release
-    { "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/ReplyRecord.hook.ts", "timeout": 5 } ] },  // private maintainer hook — not shipped in the public release
-    { "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/AskPin.hook.ts", "timeout": 5 } ] },  // private maintainer hook — not shipped in the public release
-    { "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/SessionTitle.hook.ts", "timeout": 5 } ] },
-    { "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/PromptProcessing.hook.ts", "timeout": 30, "async": true } ] },
-    { "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/SatisfactionCapture.hook.ts", "timeout": 20, "async": true } ] },
-    { "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/VersionDrift.hook.ts", "timeout": 10 } ] },
-    { "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/DriftReminder.hook.ts", "timeout": 10 } ] },
-    { "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/MemoryTurnStart.hook.ts", "timeout": 20 } ] },
-    { "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/AlgorithmNudge.hook.ts", "timeout": 10 } ] },
-    { "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/TimeContext.hook.ts", "timeout": 10 } ] },
-    { "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/VoiceMode.hook.ts", "timeout": 5 } ] },
-    { "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/ModelDriftGuard.hook.ts", "timeout": 10 } ] },
-    { "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/TurnRecord.hook.ts", "timeout": 15, "async": true } ] }
-  ]
-}
-```
-<!-- regenerated from settings.json 2026-10-20 -->
+**Registered hooks:** the UserPromptSubmit rows of § Hook registry. The harness runs matching hooks in parallel, so registration order is not a sequence. `DispatchAdvisor` was unregistered 2026-10-17 (native-unblock ISC-14) and the Codex ModelRouter hook was removed 2026-10-16: neither Codex nor Pi runs a model router.
 
-> **2026-09-03 — same-turn context, native registrations kept.** The five context emitters (VersionDrift, DriftReminder, AlgorithmNudge, TimeContext, ModelDriftGuard) were registered `async`, and the harness delivers async hook output on the NEXT turn — the time line was a turn stale and the FORMAT CONTRACT arrived glued to a later tool result. They are sync now (each still its own native registration; the harness runs them in parallel). Safety stays sync. PromptProcessing and SatisfactionCapture stay async. A one-evening experiment that folded these into a single dispatcher (`TurnStart`) was reverted the same night on the principal's call to stay close to how the harness registers hooks; what it taught is kept inside MemoryTurnStart (below).
-
-**What They Do:**
-
-**SendOverride.hook.ts**, **ReplyRecord.hook.ts**, **AskPin.hook.ts** *(maintainer-side; not in the public release; timeout 5 each)*
-- (maintainer-side; not in the public release) `SendOverride` lets only the principal's own explicit prompt mint the one-use token that releases a blocked send; `ReplyRecord` proofs the previous substantial reply at the next prompt and never blocks; `AskPin` pins the explicit asks and constraints in the prompt for the done-check at Stop and fails open (see the output gates paragraph at the top)
+> **2026-09-03 — same-turn context, native registrations kept.** The five context emitters (VersionDrift, DriftReminder, AlgorithmNudge, TimeContext, ModelDriftGuard) were registered `async`, and the harness delivers async hook output on the NEXT turn — the time line was a turn stale and the FORMAT CONTRACT arrived glued to a later tool result. They are sync now (each still its own native registration; the harness runs them in parallel). Safety stays sync. PromptProcessing and SatisfactionCapture stay async. Separate registrations follow the harness's native hook model.
 
 **SessionTitle.hook.ts** — Claude Code's own session title follows the LifeOS name (timeout 5, synchronous)
 - The harness keeps its title in memory and re-appends it every turn, and an async hook's output is ignored, so the title can only change from `hookSpecificOutput.sessionTitle` returned by a hook the harness waits on. It adopts a genuine `/rename` on a native session and otherwise projects the work.json row (ISA name) into the stores. Fails open
@@ -234,37 +259,42 @@ Claude Code supports the following hook events:
 **PromptProcessing.hook.ts** — Tab Title + Session Naming via Medium Inference
 - Single responsibility: terminal tab title updates and session auto-naming
 - Fast paths: deterministic tab title on first prompt, deterministic session name fallback
-- Inference: one medium-lane call on the first prompt returning `{ tab_title, session_name }`, plus eligible bounded correction checks on follow-ups
+- Inference: one medium-lane call on the first prompt returning `{ tab_title, session_name }`, plus eligible bounded correction checks on follow-ups; a session still unnamed when a turn ends gets a medium-lane naming call at each turn end until a name sticks
 - Writes to: `session-names.json`, `work.json`, tab state, voice server
-- **Naming-context isolation (2026-04-19):** `getRecentContext()` strips Assistant turns when `isFirstPrompt` is true. Session names are permanent, so scaffolding in assistant output — phase headers, agent names, SUMMARY lines — must never reach the naming prompt.
-- **Misheard-term correction (2026-09-10, v1.7.0):** the name is set once from the first prompt, and dictation puts misheard terms in it ("update the ISIS system" named a session ISIS when the work was the ISA; the DA corrected the term in the reply and the title never followed). The first three follow-up prompts that reach the model gates make one bounded model call: given the stored name and the recent conversation (assistant turns included, since the correction usually lives in the DA's reply), is any word a misheard or misspelled term? A YES must keep the word count and change at most two words (`isTermSubstitution`) — a topic pivot is never a correction, the name stays permanent for that. An accepted fix lands on every surface the name lives on (`session-names.json`, `work.json`, the JSONL custom-title, the tab label, the tab) and the pass switches off for that session. Window state: `MEMORY/STATE/session-name-checks.json`. Telemetry sources: `name-correction`, `name-correction-kept`, `name-correction-failed`. Manual path for older sessions: `bun LIFEOS/TOOLS/SessionRename.ts --uuid <id> "<name>"`.
+- **Naming-context isolation (2026-04-19):** `getRecentContext()` strips Assistant turns when `isFirstPrompt` is true, so scaffolding in assistant output — phase headers, agent names, SUMMARY lines — never reaches the first-prompt naming request.
+- **Name recheck (2026-10-10, widened 2026-11-21 and 2026-12-04):** a native session's name is not permanent. At most every four minutes (`RECALIBRATION_INTERVAL_MS` in `hooks/lib/session-identity.ts`), on a follow-up prompt or when a turn ends (the hook's Stop registration), one low-level model request judges the name against the session's first message, its earlier names and the recent conversation, and answers keep, moved (the session left that work) or better (same work, but the name has the wrong verb, a misheard term, a cut-off phrase, or is too vague). Both triggers share one slot per interval, so an idle session costs nothing. A rewording is allowed once per piece of work, a rename settles the session for three intervals, and a name that is a sentence, cut off, or longer than one Rex sidebar row (35 characters, `NAME_MAX_CHARS`) (`nameDefect`) is never kept. The request reads back up to 32 MB of transcript to find the conversation, since a long agentic turn puts megabytes of tool output after the last words anyone said. Pinned names (a `/rename` or `SessionRename.ts`) are never rechecked. A session named by its WORK ISA's own `name:` is rechecked like any other (2026-12-04): for that name the model may only keep it or say the session moved, and a move takes the ISA's name off the session. The ISA's row keeps its own name and records the one it released (`nameReleased`), so nothing copies it back until the ISA is given a new `name:`. The row releases before the name is written and only for the name the check judged. When an ISA names a session, the name it replaced joins the session's earlier names and the session is left alone for the rename quiet time. A reply that says the work moved may return to a name the session left by a move, as often as the work returns; a name the model replaced as the wrong wording is retired (`retired` in the state file) and never returns. A session that takes its ISA's name again is named by the ISA again, in the ISA's own spelling. An ISA with no `name:`, or one a session only reopened, does not name the session. Schedule, pins, polish mark, earlier names and retired names: `MEMORY/STATE/session-name-recalibration.json`. Telemetry sources: `name-recalibration`, `name-recalibration-kept`, `name-recalibration-failed`, each with `trigger` (prompt or turn-end) and, on a rename, `kind`; a kept row carries the model's `kind` and `refused`, the rule that held the name (`keep`, `invalid`, `same`, `defect`, `history`, `authored`, `polish`, `stale`, `locked`, `release`). Criteria: ISA `20260911-session-identity-unify` F7, F9, F12 and F16.
+- **Misheard-term correction (v1.7.0):** the name is set once from the first prompt, and dictation puts misheard terms in it. The first three follow-up prompts that reach the model gates make one bounded model call: given the stored name and the recent conversation (assistant turns included, since the correction usually lives in the DA's reply), is any word a misheard or misspelled term? A YES must keep the word count and change at most two words (`isTermSubstitution`) — a topic pivot is never a correction, the name stays permanent for that. An accepted fix lands on every surface the name lives on (`session-names.json`, `work.json`, the JSONL custom-title, the tab label, the tab) and the pass switches off for that session. Window state: `MEMORY/STATE/session-name-checks.json`. Telemetry sources: `name-correction`, `name-correction-kept`, `name-correction-failed`. Manual path for older sessions: `bun LIFEOS/TOOLS/SessionRename.ts --uuid <id> "<name>"`.
 
 **SatisfactionCapture.hook.ts** — User satisfaction signal capture
 - Reads `MEMORY/STATE/last-response.txt` (written by `LastResponseCache.hook.ts` at Stop) to access the previous response
 - Detects explicit ratings, positive praise, explicit corrections, and standing directives; implicit sentiment inference remains removed
-- Writes every captured signal to the Errata ledger; ratings ≤3 and explicit corrections may add a linked `FAILURES/` deep-context attachment, and standing directives may link a downstream Upgrades record
+- Writes every captured signal to the Errata ledger; ratings ≤3 and explicit corrections may add a linked `FAILURES/` deep-context attachment, and standing directives are tagged `directive` (Review's daily run files an Upgrades record for one still unanswered after 48 hours)
 - Async (timeout 20s)
 
 **VersionDrift.hook.ts** — Deterministic version-drift tooth (timeout 10s, synchronous)
-- Diffs the core surface (`hooks/`, `skills/`, `LIFEOS/ALGORITHM/`, `LIFEOS/TOOLS/`, `agents/`, `commands/`, `LIFEOS/PULSE/`, `LIFEOS/ATLAS/`, `test/`, `LIFEOS/DOCUMENTATION/`, `settings.json`, `CLAUDE.md`, the system prompt) against the last `vX.Y.Z` tag; injects a version-bump nag line when drift passes threshold (it names `/rc` only where that private command is installed)
+- Diffs the core surface (`hooks/`, `skills/`, `LIFEOS/ALGORITHM/`, `LIFEOS/TOOLS/`, `agents/`, `commands/`, `LIFEOS/PULSE/`, `LIFEOS/CENSUS/estate/`, `test/`, `LIFEOS/DOCUMENTATION/`, `settings.json`, `CLAUDE.md`, the system prompt) against the last `vX.Y.Z` tag; injects a version-bump nag line when drift passes threshold
 - Quiet by design: silent when `LIFEOS/VERSION` already moved past the tag (bump in flight), silent below thresholds (10 changed core files, or any drift once the tag is >48h old), and at most one nag per 60 min. Zero inference; state at `MEMORY/STATE/version-drift-nag.json`
 
-**Safety.hook.ts** *(UserPromptSubmit branch, added 2026-08-30; timeout 5; retired 2026-10-24, history)*
-- The principal's own prompt clears the session's taint mark, which is how a `TaintGuard` hold ends. Once a session has recorded a principal prompt (it is armed), a prompt counts as the principal's only with a fresh matching origin record (60 s, `lib/prompt-origin.ts` 2.0.0); a missing, expired or unreadable record reads as unknown origin and clears nothing. Zero stdout on this path; the same file serves PostToolUse and PermissionRequest and dispatches by `hook_event_name`
+**Prompt origin and send release**
+
+The send-release hook uses the prompt origin record to mint a send token only for the principal's own prompt. Once a session has recorded a principal prompt, it is armed. Subsequent prompts count as the principal's only with a fresh matching origin record (60 seconds, `lib/prompt-origin.ts` 2.0.0). A missing, expired or unreadable record means unknown origin and yields no token.
+
+The retired `Safety.hook.ts` cleared a taint mark that has since been retired. Its UserPromptSubmit branch had a five-second timeout and emitted no stdout. The file also dispatched PostToolUse and PermissionRequest by `hook_event_name`.
 
 **DriftReminder.hook.ts** — Deterministic voice/format drift nudges (added 2026-06-10)
-- Scans the Stop-hook last-response cache (`MEMORY/STATE/last-response.txt`) with the banned-vocab regex (`hooks/lib/banned-vocab.ts`), banner-presence check, em-dash count, and packed-bullet count (bullets with no blank line between them)
-- Fires at most one `DRIFT-REMINDER:` context line; budget 1-per-5-turns (`MEMORY/STATE/drift-reminder.json`); consecutive identical findings dedupe, a clean response re-arms; 30-min staleness guard. No LLM calls.
+- Scans this session's cached last response (`MEMORY/STATE/response-<hash>.json`, `hooks/lib/response-cache.ts`) with the banned-vocab regex (`hooks/lib/banned-vocab.ts`), banner-presence check, em-dash count, and packed-bullet count (bullets with no blank line between them)
+- Emits one `FORMAT CONTRACT` context line every turn, with no rate limit and no dedupe: this turn's word budget (words above ❓ OPEN), the structural rules, and what the previous response broke. Turn count in `MEMORY/STATE/drift-reminder.json`; a cached response older than 30 min is ignored. No LLM calls.
 
 **DelegationOverride.hook.ts** — RETIRED 2026-09-24 (Router ISA R41) with the DelegationGuard block it lifted; nothing is left to override
 - Nothing the model runs can set it: the hook fires only on the principal's own prompt and ignores any prompt carrying an `agent_id`/`agent_type`
 
 **MemoryTurnStart.hook.ts** — the ONE UserPromptSubmit memory hook (consolidated 2026-07-11; delivery rebuilt 2026-09-03)
 - Dispatcher merging two per-prompt memory modules, each still runnable standalone: `LoadMemory.run()` (`<lifeos-memory>` hot-layer injection) then `MemoryDeltaSurface.run()` (`<lifeos-memory-health>?` + `<lifeos-memory-delta>`)
-- **Inline ceiling (2026-09-03):** the harness persists hook stdout above ~10 KB to a file and injects a 2 KB preview; the ~18 KB hot layer had reached the model that way on every injection since 2026-07-03 (1,898 persisted outputs). `lib/memory-delivery.ts` now queues the hot layer + standing blocks per session (`MEMORY/STATE/memory-inject/<session>.queue.json`) and emits `<lifeos-memory part="k/N">` chunks over consecutive turns, ground block first, every emission ≤ 8 KB
-- **Budget (native-unblock ISC-18, 2026-10-16):** the prompt waits at most 300 ms on memory (`SOFT_BUDGET_MS`; it was 4 s). When the steps before retrieval have already used the budget, the retriever is skipped and a one-line notice replaces `<lifeos-ground>`. Otherwise retrieval runs in a worker (`hooks/lib/retrieval-worker.ts`) and the hook waits out the rest of the budget (never less than 100 ms), terminates the worker, and injects what is ready; a late retrieval gets the same notice. Registered timeout 20 s. The retriever reads a persisted index instead of re-reading ~10,000 notes per prompt. It is split in two: a meta file (`MEMORY/STATE/retriever-index.json`, the scoring fields per note) and a postings file of term frequencies read by byte range for the prompt's terms only; note bodies are read only for the injected hits. This hook passes `allowStaleIndex`, so the prompt does no freshness walk and never rebuilds: it serves the last good index. The async Stop hook `MemoryIndexRefresh.hook.ts` (`refreshIndex()`) walks the covered folders after each turn and rebuilds when a writer's generation bump or an edit has moved past the index. Every other index caller (Pulse, MemorySystem, `indexedNotes()`) rebuilds a stale index itself before scoring. Measured 2026-10-09 over 20 real prompts in fresh processes: p95 2,547 ms → ~135 ms, injected entries identical
+- **Inline ceiling (2026-09-03):** the harness persists hook stdout above ~10 KB to a file and injects a 2 KB preview, which can omit important parts of a long hot layer. `lib/memory-delivery.ts` now queues the hot layer + standing blocks per session (`MEMORY/STATE/memory-inject/<session>.queue.json`) and emits `<lifeos-memory part="k/N">` chunks over consecutive turns, ground block first, every emission ≤ 8 KB
+- **No per-prompt retrieval in the terminal (FunctionHooks ISA ISC-244):** the 300 ms retrieval budget, its skip notice and the retrieval worker are gone, to avoid injecting low-relevance notes. Text sessions still retrieve inline (Tex ISA F17). Registered timeout 20 s. The retriever reads a persisted index to avoid re-reading every note per prompt. It is split in two: a meta file (`MEMORY/STATE/retriever-index.json`, the scoring fields per note) and a postings file of term frequencies read by byte range for the prompt's terms only; note bodies are read only for the injected hits. This hook passes `allowStaleIndex`, so the prompt does no freshness walk and never rebuilds: it serves the last good index. The async Stop hook `MemoryIndexRefresh.hook.ts` (`refreshIndex()`) walks the covered folders after each turn and rebuilds when a writer's generation bump or an edit has moved past the index. Every other index caller (Pulse, MemorySystem, `indexedNotes()`) rebuilds a stale index itself before scoring.
 - **Timing:** `lib/hook-timing.ts` writes per-module wall time to `MEMORY/OBSERVABILITY/hook-timing.jsonl`; `/ic hook-latency` grades p95 against the registered timeout (PostToolObserver logs the same way)
 - Hot-layer injection is gated: injects `<lifeos-memory>` on a session's FIRST prompt, and whenever a rendered block changes; SessionStart (including compact) resets the receipts, so a compacted session gets the blocks again on its next prompt; the 🧠 delta line stays every-turn
+- **People named in the prompt (2026-11-16, People ISA ISC-66, ISC-76):** `NamedIndex.peopleBlockFast()` adds a `<lifeos-people>` block with the card of each person the prompt names, terminal and principal texts alike. A prompt naming no one is answered from a small name index without loading the People store (measured 0.05 s for the whole hook, as before the block existed); a named prompt loads the card code, about 0.05 s more. The block rides with the every-turn lines, so the emission ceiling never drops it
 - Subagent skip checked once here. Failure caught per-module; never blocks the prompt
 - The former cadence tick (`MemoryReviewTrigger.run()`) was removed from this path 2026-07-11 — `MemoryReviewFire` (Stop) now owns the whole memory-review cadence
 
@@ -273,35 +303,37 @@ Claude Code supports the following hook events:
 - Run-scoped (live Algorithm run only): principal-message (UserPromptSubmit), probe-fail (PostToolUseFailure, execute/verify phases), agent-return / claim-close / stale-ISA / spend (~75 in-run tool calls with criteria open, 30-min cooldown; tier-free replacement for the retired budget-half nudge) on PostToolUse
 - Always-on **capability row** (2026-07-12, #1461): on `PostToolUseFailure` for a Bash command that exercises a Doctor-tracked capability (codex / wrangler / notify-curl / interceptor) while `MEMORY/STATE/capabilities.json` has that capability `broken`, fires ONE line with a static fix command (per-capability 60-min cooldown). Reads only `state` from the manifest — the fix string is a compile-time `CAP_FIX` constant, never sourced from the on-disk manifest (Forge audit: keeps a poisoned manifest from injecting runnable prose into model context). `declined`/`live`/absent-manifest all stay silent.
 - Deterministic, zero inference, <20ms hot path; subagent tool events silenced via primary-transcript gate
-- Registered on UserPromptSubmit (timeout 10, synchronous) + PostToolUseFailure (timeout 5); PostToolUse reaches it via `PostToolObserver`'s import. The skill-routing, depth-directive and doctrine-class rows were cut 2026-10-25 (ISA 20261025-hook-minimization): the skill listing carries USE WHEN, depth is native, and the Algorithm carries doctrine-class scrutiny
+- Registered on UserPromptSubmit (timeout 10, synchronous) and PostToolUseFailure (timeout 5). PostToolUse reaches it through `PostToolObserver`. The skill listing exposes `USE WHEN` triggers, the harness handles depth natively, and the Algorithm checks doctrine class. These roles replace the skill-routing, depth-directive and doctrine-class rows (removed 2026-10-25 in ISA 20261025-hook-minimization).
 
 **TimeContext.hook.ts** — Live per-turn wall clock (timeout 10s, synchronous; ported from public PR #1511, credit @anikinsasha)
 - Emits a `<time-now>` line with weekday, date, time, zone, and a coarse part-of-day label. The harness `currentDate` context is date-only and anchored at session start, so a long session drifts; this recomputes every turn
 - Timezone from `settings.json` `principal.timezone`, falling back to UTC. Fails open — any error is swallowed and the turn proceeds without the line
-- Also draws the prompt's shape (2026-10-17): the `⏱️ SHAPE` line for `dw`, a trailing time, `uc` and the `p` levels, the deadline row, and the session-shape file the statusline chips read. That code lives in `hooks/lib/prompt-shape.ts` with no router and no model call; it left the maintainer-side `DispatchAdvisor` hook (not in the public release) when that hook was unregistered, and that hook imports the same copy
+- Also draws the prompt's shape (2026-10-17): the `⏱️ SHAPE` line for `dw`, a trailing time, `uc` and the `p` levels, the deadline row, and the session-shape file the statusline chips read. That code lives in `hooks/lib/prompt-shape.ts` with no router and no model call
+- Also draws one Fable line (`🟠 Fable: this reads as top-intelligence work (score)`, Router ISA F25, superseding F24's every-prompt room line) when one fast Assay judgment in `LIFEOS/ROUTER/FableRoute.ts` says the prompt earns Fable and the Fable budget is open; at or above the swap cut (0.75, Router ISA F28) the line reads `🟠 Fable takes this turn` and the plugin's `turn.step` runs that turn on Fable. Skipped in a Tex session, which keeps its turn block cache-stable; bounded at 1.5 s, and any error or timeout draws nothing
+- Also prints the router mode's card (2026-12-01, Router ISA F40) as one `<router-mode>` block on every prompt while a mode is on (`LIFEOS/ROUTER/Mode.ts`): one small file read, the same text each prompt, nothing when no mode is on, and any error prints nothing. While that mode holds Fable, the Fable line above is never drawn
 
 **VoiceMode.hook.ts** — Voice mode's per-prompt half (timeout 5)
 - When voice mode is on for the session it stops the DA's speech, since a submitted prompt means the principal has the floor, and injects the voice-mode instruction (the `🎙️ SPOKEN:` field, plus the spoken-interview rules when the session has an ISA). Silent when voice mode is off. Doc: `LIFEOS/DOCUMENTATION/VoiceMode/VoiceMode.md`
 
 **ModelDriftGuard.hook.ts** — Model drift detection (timeout 10s, synchronous)
 - Compares the `model` configured in `settings.json` against the model on the last assistant message in the transcript, and warns when they differ. `fallbackModel` keeps that path live, and the serving model is the one thing the loop cannot observe about itself
-- Reports only, and judges nothing about the work. A hook cannot set the main loop's carrier, and classifying a prompt as needing more intelligence is not deterministically detectable — the apparatus that tried was deleted 2026-08-19. Reads a tail of the transcript; no LLM calls; any error exits 0
+- Reports only, and judges nothing about the work. Only the plugin's `turn.step` can set a turn's main-loop model (F28, Fable turns); this hook cannot, and classifying a prompt as needing more intelligence is not deterministically detectable — the apparatus that tried was deleted 2026-08-19. Reads a tail of the transcript; no LLM calls; any error exits 0
 
-**SystemDocRoute.hook.ts** — retired 2026-10-25 (ISA 20261025-hook-minimization): the prompt that named a system was already in context, and CLAUDE.md routes each system to its doc.
+**SystemDocRoute.hook.ts** — retired 2026-10-25 (ISA 20261025-hook-minimization): the prompt that named a system was already in context, and the Constitution's Context map routes each system to its doc.
 
-**TurnRecord.hook.ts** — one STATVS `turn` row per human prompt (STATVS ISC-85; async, never blocks)
-- Ties the prompt to both repos' full commits and uncommitted changes, the model and effort it ran on, the notification channel, this Mac's keyboard idle time and the record's size, so Rewind and Replay can put the turn back together. The config repo's uncommitted changes and untracked files under `hooks/`, `LIFEOS/` and `skills/` are stored once by hash (CENSVS ISC-55). Only a prompt whose transcript is the session's own Claude Code transcript is recorded; anything else is skipped
+**TurnRecord.hook.ts** — one Replay `turn` row per human prompt (Replay ISC-85; async, never blocks)
+- Ties the prompt to both repos' full commits and uncommitted changes, the model and effort it ran on, the notification channel, this Mac's keyboard idle time and the record's size, so Rewind and Replay can put the turn back together. The config repo's uncommitted changes and untracked files under `hooks/`, `LIFEOS/` and `skills/` are stored once by hash (Census ISC-55). Only a prompt whose transcript is the session's own Claude Code transcript is recorded; anything else is skipped
 
-**DispatchAdvisor.hook.ts** (maintainer-side; not in the public release; UNREGISTERED 2026-10-17, native-unblock ISC-14, so no model call runs before a prompt; DELETED 2026-10-25 with the per-prompt front door, Router ISA F13; history below) — judgment caller `dispatch-advisor` (added 2026-09-17; timeout 15)
+**DispatchAdvisor.hook.ts**  — judgment caller `dispatch-advisor` (added 2026-09-17; timeout 15)
 - Asks Assay's judgment layer (engine: Clef-omni) for a lane while the Astra classifier runs concurrently, then emits one `🧭 ROUTER:` line naming the selected lane, decision source, the engine's observation, and binding status
 - Every classifier pick is advisory, a MAX pick included. Depth words make the turn a run that native thinking and effort carry; no hook prescribes its skills, agents or an `🔀 INLINE:` line (Algorithm § Route, 2026-10-16).
 
 **Codex ModelRouter hook:** removed 2026-10-16: neither Codex nor Pi runs a model router.
 
-> **Historical — retired 2026-07-11 (hooks-BLE pass):**
-> - **`TheRouter.hook.ts` retired entirely** (commit `4dd0fbe19`). It owned per-prompt Mode + Tier classification (emitting `MODE: MINIMAL|NATIVE|ALGORITHM | TIER: E1-E5`); that whole scheme was abolished. There is no successor classifier — the model discovers difficulty from the work, and model rungs now live in `LIFEOS/TOOLS/models.ts` + `AgentInvocation.hook.ts`. Its deterministic router libs (`router-deterministic`, `router-classifier`, `RouterShadow`, `ai-speak-patterns`) were deleted with it.
-> - **`MemoryReviewTrigger.hook.ts` retired** (commit `4dd0fbe19`) — its per-prompt cadence tick was absorbed by `MemoryReviewFire` v2 at Stop.
-> - **`SkillSurface.hook.ts` deleted** (commit `ac4f703ab`) — the deterministic top-3 skill-surfacing line is no longer emitted.
+> **Retired hooks**
+> - **`TheRouter.hook.ts`** (removed 2026-07-11) classified each prompt by Mode and Tier (emitting `MODE: MINIMAL|NATIVE|ALGORITHM | TIER: E1-E5`). The model now determines difficulty from the work, and `LIFEOS/TOOLS/models.ts` and `AgentInvocation.hook.ts` handle model rungs. The deterministic router libraries (`router-deterministic`, `router-classifier`, `RouterShadow`, `ai-speak-patterns`) retired with the hook.
+> - **`MemoryReviewTrigger.hook.ts`** ticked the cadence on each prompt. `MemoryReviewFire` v2 handles that cadence at Stop.
+> - **`SkillSurface.hook.ts` deleted** — the deterministic top-3 skill-surfacing line is no longer emitted.
 > - Earlier retirements still true: the v4.0 Inspector Pipeline (PromptGuard, ContentScanner, SmartApprover, SecurityPipeline, ContainmentGuard) and `RepeatDetection.hook.ts` were removed in the 2026-05-06 security simplification (tag `pre-bpe-cuts-2026-05-06`).
 
 ---
@@ -313,40 +345,7 @@ Claude Code supports the following hook events:
 - Capture work summaries and learnings
 - **Update terminal tab with final state** (color + suffix based on outcome)
 
-**Current Hooks (fire order per settings.json — 14 hooks; the Quick Reference card below describes the later ones):**
-```json
-{
-  "Stop": [
-    {
-      "hooks": [
-        { "type": "command", "command": "$HOME/.claude/hooks/LastResponseCache.hook.ts" },
-        { "type": "command", "command": "$HOME/.claude/hooks/TabState.hook.ts" },
-        { "type": "command", "command": "$HOME/.claude/hooks/VoiceCompletion.hook.ts" },
-        { "type": "command", "command": "$HOME/.claude/hooks/ISARenderOnStop.hook.ts" },
-        { "type": "command", "command": "$HOME/.claude/hooks/StopGates.hook.ts" },
-        { "type": "command", "command": "$HOME/.claude/hooks/ReplyRecord.hook.ts" },  // private maintainer hook — not shipped in the public release
-        { "type": "command", "command": "$HOME/.claude/hooks/SkillRunProof.hook.ts" },  // private maintainer hook — not shipped in the public release
-        { "type": "command", "command": "$HOME/.claude/hooks/MemoryReviewFire.hook.ts" },
-        { "type": "command", "command": "$HOME/.claude/hooks/TurnOutcome.hook.ts" }
-      ]
-    },
-    {
-      "hooks": [
-        { "type": "command", "command": "$HOME/.claude/hooks/MemoryHealthGate.hook.ts", "timeout": 15, "async": true },
-        { "type": "command", "command": "$HOME/.claude/hooks/VigilTaskSummary.hook.ts", "timeout": 15, "async": true },
-        { "type": "command", "command": "$HOME/.claude/hooks/OutputRecord.hook.ts", "timeout": 10 },  // private maintainer hook — not shipped in the public release
-        { "type": "command", "command": "$HOME/.claude/hooks/MemoryIndexRefresh.hook.ts", "timeout": 60, "async": true }
-      ]
-    },
-    {
-      "hooks": [
-        { "type": "command", "command": "$HOME/.claude/hooks/MicroIntegrity.hook.ts", "timeout": 180, "async": true }
-      ]
-    }
-  ]
-}
-```
-<!-- regenerated from settings.json 2026-08-10; public issues #1811 #1812, @tzioup -->
+**Registered hooks:** the Stop rows of § Hook registry (generated from settings.json), with each `StopGates` member on its own row. The harness runs the matching Stop hooks in parallel; only the gates inside `StopGates` run in a fixed order.
 
 **What They Do:**
 
@@ -360,9 +359,9 @@ Each Stop hook is a self-contained `.hook.ts` file that reads stdin via shared `
 - Calls `handlers/TabState.ts` to set the completed/past-tense state
 - Same file also handles the PreToolUse and PostToolUse `AskUserQuestion` tab branches (see those events)
 
-**`VoiceCompletion.hook.ts`** — Send 🗣️ voice line to TTS server
+**`VoiceCompletion.hook.ts`** — Speak a finished turn's 🗣️ line, when it matters (`hooks/lib/voice-policy.ts`)
 - Calls `handlers/VoiceNotification.ts` for voice delivery
-- Voice gate: only main sessions (checks `kitty-sessions/{sessionId}.json`); subagents have no kitty-sessions file → voice blocked
+- Voice gate: only main sessions (`CLAUDE_CODE_AGENT_TASK_ID` unset) on the desktop channel; then the voice policy decides (`../Notifications/NotificationSystem.md` § When the Voice Speaks)
 
 **`ISARenderOnStop.hook.ts`** — Re-render edited ISAs at end-of-turn
 - Reads the per-session state file written by `ISASync.hook.ts` on every ISA Edit/Write; for each ISA edited this turn spawns `ISARender.ts` ONLY IF the sibling `ISA.html` already exists (the ISA reached `phase: complete` at least once) — the doctrinal gate against constant remaking during authoring
@@ -370,34 +369,37 @@ Each Stop hook is a self-contained `.hook.ts` file that reads stdin via shared `
 
 **`StopGates.hook.ts`** — the ONE Stop-event gate hook (consolidated 2026-07-11)
 - Reads stdin ONCE and evaluates the per-turn gates in order; each gate file still owns its logic and stays runnable standalone:
-  0. `IsaCodeSyncGate.run()` — code sync, finish (2026-10-24, ISASystem.md § Code sync): code governed by an ISA (`LIFEOS/TOOLS/IsaGoverning.ts`) changed this turn and that ISA got no successful Edit or Write in the same turn → block. Keyed to files, not to a run; no reply wording clears it; not in `ADVISORY_GATES`.
+  0. `IsaCodeSyncGate.run()` — code sync, finish (2026-10-24, ISASystem.md § Code sync): code governed by an ISA (`LIFEOS/TOOLS/IsaGoverning.ts`) changed this turn and that ISA got no successful Edit or Write in the same turn → block. A git-ignored file never counts as changed code (2026-11-22, `notIgnored()`; when git cannot answer, every file counts). A file the turn only named is a peer's, not this turn's, when it is clean (a peer committed it, 2026-11-29) or when it is dirty but changed outside every naming call's run and none of its added lines appears in this turn's calls (2026-11-30, `peerMade()`). Since 2026-12-04 a turn whose code and ISA both changed is also blocked when the ISA's edit does not carry the change record (ISASystem.md § The change record, read by `LIFEOS/TOOLS/lib/IsaChangeRecord.ts`): no criterion changed and no Decisions row added, a criterion added, reopened or dropped with no Decisions row, a row naming neither an Errata id nor `self-initiated` (an id this machine's ledger lacks is a notice), or a new or reopened criterion with no Test Strategy row; and a complaint or ask Errata recorded in the session since the turn's prompt must be cited by an ISA whose code changed. Keyed to files, not to a registered run: both the governed code and the ISA write that answers it are read from the run being stopped (a task notification opens a new run that owes its own ISA write); the Errata window is the prompt's, and a complaint an ISA already cited earlier in the prompt is not owed again. No reply wording clears it; not in `ADVISORY_GATES`.
+  0b. `DocSyncGate.run()` — doc sync (an ISA or doc change must carry the documents and references that restate it): a doc under `LIFEOS/DOCUMENTATION/` is this turn's work (IsaCodeSyncGate's attribution, so a peer's edit is never charged) and a surface restating a section it changed was neither changed nor looked at this turn → block, listing each surface and section. `LIFEOS/TOOLS/DocSync.ts` finds those surfaces with no hand-kept list: the H2/H3 sections the diff touched (headings in code fences are examples and never count), each section's backticked terms found in 2–25 corpus files, and every skill, command, system doc, rule or Constitution file that names the changed doc and either cites the section by title or carries two of its terms. Looking at a surface clears it, because whether it still holds is a judgment the gate does not make. `bun LIFEOS/TOOLS/DocSync.ts consumers <doc> [--base <rev>] [--head <rev>]` lists them by hand; `--head` replays a past change against the corpus as it stood then.
   1. `VerificationGate.run()` — blocks done-claims lacking transcript evidence (T1 web-deploy / T2 flow / T3 appearance)
+  1b. `VoiceDraftGate.run()` — voice drafts (so a draft written in the principal's voice never goes out with AI tells unchecked): this turn's text (every text block since the principal's last prompt, not only the final message) shows a draft (a blockquote run, a prose fence, or the paragraphs under a lead-in like "Here's the blurb:") that reads as first-person prose, and the Writing voice check has no passing record for exactly that text (SendGate `voiceAuditFor`; a recorded fail always holds) → block. Exempt only when the whole text came into the session from outside (a prompt, a tool result, or the output of a tool call a script made) and its opening is in nothing I wrote before it arrived, my tool inputs included. So a model's own answer shown as the model wrote it is never held, and one changed word holds it again (Agents ISA ISC-131). Stop fires after the reply is shown, so the recovery turn opens by withdrawing the draft. Fails open when the voice record's Keychain key is unreadable. `VOICEDRAFT_GATE=0` silences it.
   2. `FormatGate.run()` — flags structural drift in the one LifeOS format. It never blocks, and it keeps no streak store.
   3. `ISAFoldGate.run()` — D-50 enforcement: prod mutated this turn + active run + ISA untouched + the reply silent on ISA state → block. It uses `hooks/lib/isa-turn.ts` for the shared ISA-addressed regex and same-turn edit check.
   4. `ISAGate.run()` — blocks a close (`phase: complete` written this turn) on structural ISA violations (non-M/N progress, fog-at-complete, missing anchors_to); scoped to ISAs touched this turn
-  5. `DeployRegistrationGate.run()` — blocks end-of-turn after a custom-domain wrangler deploy until the domain is registered in PROJECTS.md, the Workflows curated infra inventory, and, when `USER/CONFIG/deploy-registration-gate.json` configures one, the analytics registry, with a live probe confirming a correctly-sourced analytics tracker (OPERATIONAL_PREFERENCES § Bunker registration)
+  5. `DeployRegistrationGate.run()` — advisory (in `ADVISORY_GATES`: its finding is a display note, never a block): after a custom-domain wrangler deploy it flags the turn until the domain is registered in PROJECTS.md, the Workflows curated infra inventory, and, when `USER/CONFIG/deploy-registration-gate.json` configures one, the analytics registry, with a live probe confirming a correctly-sourced analytics tracker (PREFERENCES § Bunker registration)
   6. `IsaDeployMarkerGate.run()` — checks ISA deploy freshness and uses `hooks/lib/isa-turn.ts` for the same-turn ISA edit check
-- Any private gates from the optional private gate extension (absent from public installs) run after the six public gates.
-- The FIRST gate returning `decision:"block"` wins; the recovery turn re-runs all gates. Fails open per-gate so one gate's crash never silences the others
+- The nine gates above are the whole chain; the empty private-gate loader was removed (Hooks ISA ISC-235).
+- **Turn boundary.** Every gate reads "this turn" through one owner, `hooks/lib/transcript-evidence.ts`: `currentRun()` is the model run this Stop ends and `currentPrompt()` is the principal's prompt that run answers. Both read the harness's own `turnPosition {promptIndex, turnIndex}`, which Claude Code writes only on a row that opens a run: a typed, queued or headless prompt moves the run (and a typed or queued one the prompt index); a task notification, a peer's message or a system wake opens a new run inside the same prompt; Stop hook feedback, reminders, `api-request-blob` rows and compaction summaries (which repeat an old mark and are skipped) move neither. The rule for every gate, written beside each call: what a Stop is judged on, its exemptions (an Agent call excusing the run) and its dedupe come from the run. Credit comes from the run too wherever the gate does not check order (ISAFoldGate's ISA write, IsaCodeSyncGate's ISA write, DocSyncGate's consumer read), because unordered credit from an earlier run would excuse a change made after it; it comes from everything since the prompt only where order is enforced (VerificationGate counts evidence only after the last edit or deploy) and for readers that report rather than judge (the done-claim judge, PlainLead, the agents line, the send override's prompt time). `parseTurnEvents`, `turnStartMs` and `transcriptToolCalls` (moved here from ISAFoldGate) take the scope, read past the 8 MiB tail whenever the opener is earlier, and give null rather than a guess when nothing opens a run. A row-shape rule survives only for a transcript in which no row carries `turnPosition`; the Codex bridge writes the mark on its shadow prompt rows, so that case is old builds and fixtures. The earlier heuristic could mistake a harness row for the start of a turn. TabState, TranscriptParser, FormatGate, VoiceDraftGate, the send override and DeployRegistrationGate read the same owner; the effort gate still carries its own reader.
+- Every gate runs on every Stop. The blocks of the gates outside `ADVISORY_GATES` (`IsaCodeSyncGate`, `DocSyncGate`, `VerificationGate` and `VoiceDraftGate`; `FormatGate` only flags) are combined into one block reason; a block from an advisory gate (`ISAFoldGate`, `ISAGate`, `DeployRegistrationGate`, `IsaDeployMarkerGate`) becomes a display note instead. The recovery turn re-runs all gates. Fails open per gate, so one gate's crash never silences the others
 - `OutputFormatGate.run()` was dropped from the chain 2026-07-11 (it was telemetry-only and policed the retired mode-banner system; voice/format drift is now `DriftReminder`'s job)
 
-**`MemoryReviewFire.hook.ts`** (v2) — owns the WHOLE memory-review cadence (consolidated 2026-07-11)
+**`MemoryReviewFire.hook.ts`** (v2) — owns the in-session memory-review cadence (consolidated 2026-07-11); since 2026-12-02 the hourly `memory-review-sweep` Workflow (`LIFEOS/TOOLS/MemoryReviewSweep.ts`) reads every ended conversation once (where that Workflow is installed the hook's stranded pick stands down), and the hook starts no review where `LIFEOS_INFERENCE_DISABLED` is set
 - On every primary-session Stop: **this session's** `turn_count += 1`, `last_message_at = now`; if that per-session `turn_count >= turn_threshold` AND minutes since the **global** last review `>= min_minutes_between`, spawn `MemoryReviewer.ts` detached and reset this session's counter
 - Cadence state is keyed per `session_id` (public issue #1711, @jacobo-ortiz) — a shared global counter let concurrent sessions reset and starve each other. The turn threshold is per-session; the minute floor stays global because it is the inference-volume guard
 - Absorbed the former `MemoryReviewTrigger` per-prompt tick — firing at Stop already IS the quiet moment the idle/debounce machinery approximated, so `pending_review` stays false forever (kept for statusline schema compat)
-- Subprocess is env-scrubbed (delete `ANTHROPIC_API_KEY` + `ANTHROPIC_AUTH_TOKEN`) to preserve subscription billing. State: `MEMORY/STATE/memory-review/<session_id>.json` (cadence, pruned after 7 days), mirrored to `MEMORY/OBSERVABILITY/review-state.json` for the statusline and health readers; params: `LIFEOS/USER/CONFIG/memory-review.json`
+- Subprocess is env-scrubbed (delete `ANTHROPIC_API_KEY` + `ANTHROPIC_AUTH_TOKEN`) to preserve subscription billing. State: `MEMORY/STATE/memory-review/<session_id>.json` (cadence, pruned after 7 days), mirrored to `MEMORY/OBSERVABILITY/review-state.json` for `MemoryStatus.ts`, `MemoryHealthCheck.ts` and the Pulse memory module (its `last_review_at` is the global rate cap); params: `LIFEOS/USER/CONFIG/memory-review.json`
 
 **`MemoryHealthGate.hook.ts`** *(second Stop block; timeout 15, async)* — Autonomic-memory health check
-- Runs `MemoryHealthCheck.ts`: asserts every autonomic-memory hook is registered in BOTH settings files, the code files are on disk, the last reviewer fire was within 7 days, and the state file is readable
-- Writes `MEMORY/OBSERVABILITY/memory-health.jsonl`; WARN/CRITICAL to stderr. Non-blocking. Registered at **both** Stop (here) and SessionEnd (Section 2) — the Stop registration gives per-turn health, the SessionEnd one covers a session that ends without a further Stop
+- Runs `MemoryHealthCheck.ts`: asserts every declared autonomic-memory hook (by `settings.system.json`, the installer's hook manifest or a setup receipt that chose hooks; none if the receipt declined them) is registered in the effective `settings.json`, the code files behind registered or declared hooks are on disk, the last reviewer fire was within 7 days, and the state file is readable
+- Writes `MEMORY/OBSERVABILITY/memory-health.jsonl`; WARN/CRITICAL to stderr. Non-blocking. Registered at Stop only (async); the SessionEnd registration is gone (Section 2)
 
 **`MicroIntegrity.hook.ts`** *(own Stop block; timeout 180, async)* — per-turn doc sync (core `hooks/lib/micro-integrity.ts`)
 - Reads the successful Edit/Write/MultiEdit/NotebookEdit paths and the files in commits the session's results show it making since its previous run (a `<session>.cursor` file beside the state; a session's first run reads the turn), limited to `~/.claude` and the USER tree minus MEMORY, logs and caches. A turn with nothing in scope ends in milliseconds and clears the chip.
 - Finds the Markdown docs that name those files with one `rg` pass per tree. A renamed file is repointed by whole-path replacement; the docs that name changed, added or deleted files (at most 8, excerpts capped at 120 lines) go to one medium-level `Inference.ts` call with the turn's diffs, all through `redact()`, which proposes small exact edits.
-- Writes only clean, unprotected Markdown whose bytes have not changed since read; an edit to the system prompt, CLAUDE.md, OPERATIONAL_PREFERENCES, identity, TELOS, Algorithm, PROJECTS or `agents/` agent-definition files becomes a flag, and ISAs and CHANGELOGs are never considered. Commits what it wrote per tree with `commitOwn`.
+- Writes only clean, unprotected Markdown whose bytes have not changed since read; an edit to the system prompt, CLAUDE.md, PREFERENCES, identity, TELOS, Algorithm, PROJECTS or `agents/` agent-definition files becomes a flag, and ISAs and CHANGELOGs are never considered. Commits what it wrote per tree with `commitOwn`.
 - Writes `MEMORY/STATE/micro-integrity/<session>.json` (`running`, then `synced`, `clean`, `flag` or `error`) plus a `runs.jsonl` row; the statusline draws it as a Nerd Font document page in its state's colour: orange with a pen while docs are being written, green with a check when they are in line, red with a cross when a mismatch is left unaddressed. A newer result re-renders the line at once, in `Admission.enter()` and the Rust `statusline-fast` alike. Headless sessions skip. Prints nothing.
 
-> **Historical (moved off Stop 2026-07-11):** `DocIntegrity.hook.ts` now runs at SessionEnd (see Section 2). `MemoryHealthGate.hook.ts` also moved to SessionEnd in that pass and was later re-added at Stop as the async second block above, so it is registered on both events today. `OutputFormatGate.hook.ts` was deleted (commit `4dd0fbe19`).
+> Doc housekeeping runs at SessionEnd inside `SessionEndMaintenance.hook.ts` (see Section 2). `MemoryHealthGate.hook.ts` has an async registration at Stop only. `OutputFormatGate.hook.ts` is retired.
 
 **Tab State System:** See `TerminalTabs.md` for complete documentation
 
@@ -411,38 +413,23 @@ Each Stop hook is a self-contained `.hook.ts` file that reads stdin via shared `
 - Tab state updates on questions
 - Skill invocation validation: the Pulse `skill-guard` HTTP route is no longer registered (removed under native-unblock; the route and its code are not registered in settings.system.json)
 
-**Current Hooks (per settings.json):**
-```json
-{
-  "PreToolUse": [
-    { "matcher": "Agent", "hooks": [
-        { "type": "command", "command": "$HOME/.claude/hooks/AgentInvocation.hook.ts" }
-    ] },
-    { "matcher": "AskUserQuestion", "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/TabState.hook.ts" } ] },
-    { "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit", "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/FleetFreezeGuard.hook.ts" } ] },  // private maintainer hook — not shipped in the public release
-    { "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit|Artifact.*", "hooks": [ { "type": "command", "command": "bun \"$HOME/.claude/hooks/ProofGate.hook.ts\"", "timeout": 15 } ] },  // private maintainer hook — not shipped in the public release
-    { "matcher": "mcp__.*", "hooks": [ { "type": "command", "command": "bun \"$HOME/.claude/hooks/McpSendGateWrapper.hook.ts\"", "timeout": 30 } ] }  // private maintainer hook — not shipped in the public release
-  ]
-}
-```
-<!-- regenerated from settings.json 2026-09-18; public issues #1811 #1812, @tzioup -->
+**Registered hooks:** the PreToolUse rows of § Hook registry (generated from settings.json; `ProofGate` and `McpSendGateWrapper` are no longer registered).
 
 **Per-call security guards (retired 2026-10-24; two boundaries still run beside the tool path):** `PreToolGuard.hook.ts`, the ONE PreToolUse blocking dispatcher consolidated 2026-07-11, was deleted with every member it ran, and `AgentBudget.hook.ts` and `McpSendGate` went the same day. Native permission rules replaced them (the table under § Native enforcement maps each former guard to what enforces it now). What remains on the tool path:
-- every tool in a text session → `TextingGuard.hook.ts` (2026-09-03; v3 model 2026-09-04. Since 2026-10-18 the Relay bridge registers it itself on every text session through `--settings` (`GUARD_SETTINGS` in `LIFEOS/RELAY/bridge/session.ts`, marked `--relay`), and settings.json no longer carries it; a leftover harness copy stands down in an owned text session (`LIFEOS_TEXTING_GUARD_OWNED`) so one call never runs the guard twice. Separate process: Relay's security boundary, the text interface into LifeOS. Inert unless `LIFEOS_TEXTING_SESSION` + `LIFEOS_TEXTING_STATE` are set by the bridge (exactly one of the two set is a half-armed environment and denies, v2.4.0); inside a texting session it is fail-CLOSED. Three states: UNLOCKED (bridge-side covert countersign, hash-only in the 0600 bridge config, idle re-lock) is the terminal — every tool runs; LOCKED (new session or idle) runs only native reads (Read/Grep/Glob/WebSearch, WebFetch to owned hosts) and HOLDS everything else — the deny is an instruction to end on one natural check-in, never a "can't", and it records a pending challenge; Bash is never parsed for read-ness while locked. Two constraints on every tier: SENSITIVE (secrets, credentials, guard state, hooks/, settings, launchd, ssh, Keychain; doctrine files write-refused and Bash-refused, native-read-open) and EGRESS (foreign recipients in sends; shell reach to any non-owned host). Unlocked destructive shapes (deploy/delete/send (except a Relay text to Ring 1 or a group, which goes unasked; send.ts checks the group's members live)/spend/publish/service/secrets/interpreter-escape/DNS) → CONFIRM: the exact call's fingerprint is held, the model asks a plain question in-thread, the principal's short yes becomes a one-shot approval of that fingerprint; with ntfy configured and the bridge's `LIFEOS_TEXTING_NTFY_TOKEN` set (v2.5.0, 2026-10-14), CONFIRM_TAP instead: the push and the phone's Approve carry that token, and the approval body is a fresh nonce bound to the pending action's fingerprint. Without the token the in-thread confirm applies. Decisions logged to the bridge state dir (0600). Pure logic + tests: `hooks/lib/texting-guard-core.ts`. Doctrine: `LIFEOS/USER/RELAY/ISA.md` § Articulation.)
+- every tool in a text session → `TextingGuard.hook.ts` (2026-09-03; v3 model 2026-09-04. Since 2026-10-18 the Relay bridge registers it itself on every text session through `--settings` (`GUARD_SETTINGS` in `LIFEOS/RELAY/bridge/session.ts`, marked `--relay`), and settings.json no longer carries it; a leftover harness copy stands down in an owned text session (`LIFEOS_TEXTING_GUARD_OWNED`) so one call never runs the guard twice. Separate process: Relay's security boundary, the text interface into LifeOS. Inert unless `LIFEOS_TEXTING_SESSION` + `LIFEOS_TEXTING_STATE` are set by the bridge (exactly one of the two set is a half-armed environment and denies, v2.4.0); inside a texting session it is fail-CLOSED. The bridge admits the principal only from an allowlisted sender on verified iMessage or a call authenticated by the bridge. Contacts use a tool-free chat path and groups never share the principal’s session. Admission opens the UNLOCKED tier, subject to the sensitive and confirmation checks below. If the guard sees a LOCKED state, it permits Read, Grep, Glob, WebSearch, WebFetch to owned domains (excluding loopback and IP literals), and the in-thread reply tool when configured. It holds other calls, including Bash, and records a pending challenge. The deny instructs the agent to end with one natural check-in. One constraint on every tier: SENSITIVE (secrets, credentials, guard state, hooks/, settings, launchd, ssh, Keychain; doctrine files write-refused and Bash-refused, native-read-open). Unlocked destructive shapes (deploy/delete/send (except a Relay text to Ring 1 or a group, which goes unasked; send.ts checks the group's members live)/spend/publish/service/secrets/interpreter-escape/DNS) → CONFIRM: the exact call's fingerprint is held, the model asks a plain question in-thread, the principal's short yes in answer to that question (a text sent after the reply that asked it, while that reply is still the newest thing sent, not counting its own voice note) becomes a one-shot approval of that fingerprint; with ntfy configured and the bridge's `LIFEOS_TEXTING_NTFY_TOKEN` set (v2.5.0, 2026-10-14), CONFIRM_TAP instead: the push and the phone's Approve carry that token, and the approval body is a fresh nonce bound to the pending action's fingerprint. Without the token the in-thread confirm applies. Decisions logged to the bridge state dir (0600). Pure logic + tests: `hooks/lib/texting-guard-core.ts`. Doctrine: `LIFEOS/USER/RELAY/ISA.md` § Articulation.)
 - `AgentBudget.hook.ts` (retired 2026-10-24, history): enforced a 30-minute agent clock with a 5-minute wind-down, refused detaching Bash, and required background Bash to run under `LIFEOS/TOOLS/Deadline.ts`. Workflows own agent deadlines now. `LIFEOS/TOOLS/AgentBudget.ts` survives as a status and extend CLI plus the clock arithmetic, and `Deadline.ts` as an optional wrapper; no hook requires either.
 - `SystemFileGuard` and its Write, Edit and MultiEdit companions (retired 2026-10-24, history): `SendGateStateGuard`, `HookStateGuard`, `SubagentShipGuard`, `ISAStaleWriteGuard`, `NoPythonInLifeOS`, `SkillCreationGuard`, `GateRemovalGuard`, `DevelopmentEditGate`, `DevelopmentBuildGuard` and `WorkflowSerialGuard`. The deny-list core now runs on staged bytes in the `pre-commit` leak scan (`LIFEOS/TOOLS/githooks/StagedLeakScan.ts`), `Edit` deny rules cover the hook-state and SendGate state directories, Claude Code itself refuses a write to a file changed since it was read, and the rest were dropped as the table under § Native enforcement records.
-- `SubagentShipGuard.check` (retired 2026-10-24, history): refused subagent callers `git push`, deploy commands, `git stash`, `bunker attest|label|miss`, `IsaFold.ts apply`, `AgentBudget.ts extend`, nested `claude` or `codex` sessions, broad `git checkout|restore|reset|clean`, release ship actions, and writes to ISAs, attestation seeds and the agent-budget ledger. Subagent git and release actions are bounded now by the `SubagentGitSandbox` wrap below and the shared deny rules (deploys, purchases); a subagent may push to a private remote only as far as `pre-push` allows.
-- `Bash` in a subagent → `SubagentGitSandbox` (2026-10-12; its classic-hook entry point stays unregistered): the LifeOSHooks plugin's `tool.call` hook asks HookBridge `subagent-sandbox` for each subagent Bash call, which re-runs the command (`SubagentShipGuard` was deleted 2026-10-24, so the wrap is the only boundary) under a macOS `sandbox-exec` deny-write profile that refuses every write under each private tree's `.git` (a worktree's shared common git dir included) except `objects` and the index, however the command is spelled. A lane whose contract runs codex (Astra, Sol, CodexResearcher) is not wrapped, since macOS refuses a sandbox inside Codex's own Seatbelt; those calls get a before-and-after snapshot of the `.git` integrity surface instead. The plugin hands the classic hooks the unwrapped command, so no guard or permission rule reads the wrapper
-- The delegation meter (retired 2026-10-24, history): `observeHookInput` in `hooks/lib/delegation.ts` counted mechanical calls since the last worker dispatch (Router ISA R12/R41) and ran on every call inside `PreToolGuard`. Nothing calls it since `PreToolGuard` was deleted (checked by grep 2026-10-26). The 2026-09-16 DelegationGuard block (R10) was retired 2026-09-24.
+- `SubagentShipGuard.check` (retired 2026-10-24, history): refused subagent callers `git push`, deploy commands, `git stash`, `IsaFold.ts apply`, `AgentBudget.ts extend`, nested `claude` or `codex` sessions, broad `git checkout|restore|reset|clean`, release ship actions, and writes to ISAs, attestation seeds and the agent-budget ledger. Subagent git and release actions are bounded now by the `SubagentGitSandbox` wrap below and the shared deny rules (deploys, purchases); a subagent may push to a private remote only as far as `pre-push` allows.
+- `Bash` in a subagent → `SubagentGitSandbox` (2026-10-12; its classic-hook entry point stays unregistered): the LifeOSHooks plugin's `tool.call` hook asks HookBridge `subagent-sandbox` for each subagent Bash call, which, only with `LIFEOS_SUBAGENT_SANDBOX=on` (the system settings no longer set it, so by default the command runs unwrapped with the before-and-after snapshot described below), re-runs the command (`SubagentShipGuard` was deleted 2026-10-24, so the wrap is the only boundary) under a macOS `sandbox-exec` deny-write profile that refuses every write under each private tree's `.git` (a worktree's shared common git dir included) except `objects` and the index, however the command is spelled. A lane whose contract runs codex (Astra, Sol, CodexResearcher) or a `Worker.ts` lane (codex for sol and astra, the Gemini CLI under its own Seatbelt for neon, carbon and argon) is not wrapped, since macOS refuses a sandbox inside a self-sandboxing worker's own Seatbelt; those calls get a before-and-after snapshot of the `.git` integrity surface instead. The plugin hands the classic hooks the unwrapped command, so no guard or permission rule reads the wrapper
+- The delegation meter (retired 2026-10-24, history): `observeHookInput` in the delegation lib (retired; file deleted 2026-11-10) counted mechanical calls since the last worker dispatch (Router ISA R12/R41) and ran on every call inside `PreToolGuard`. Nothing calls it since `PreToolGuard` was deleted (checked by grep 2026-10-26). The 2026-09-16 DelegationGuard block (R10) was retired 2026-09-24.
 - `TaintGuard.check` (retired 2026-10-24, history): after a framed read from a taint source (feed, social, mail, calendar, community, transcript, a page on a host we do not own, any MCP result) it refused outbound Bash until the principal's next prompt cleared the mark. Dropped: Claude Code has no native taint tracking, and the Security Protocol governs outside content.
-> The Bunker CLI is maintainer-private and not in the public release; run code rows with `bun test ./<path>` and suite rows with `bun skills/Assay/Tools/EvalRunner.ts`.
 
-`AgentInvocation.hook.ts` captures subagent-start at the `Agent` boundary. `ContextReduction.hook.sh` (the rtk rewrite) is gone from the tool path; the LifeOSHooks plugin does the rewrite. `SkillGuard` and `AgentGuard` exist as Pulse HTTP routes (`localhost:31337`) but neither is registered in settings.json; `LIFEOS/TOOLS/AgentWatchdog.ts` still watches `tool-activity.jsonl` for silence on background agents. See `DOCUMENTATION/Security/README.md` for the security architecture.
+`AgentInvocation.hook.ts` captures subagent-start at the `Agent` boundary. `ContextReduction.hook.sh` (the rtk rewrite) is gone from the tool path. `SkillGuard` and `AgentGuard` exist as Pulse HTTP routes (`localhost:31337`) but neither is registered in settings.json; `LIFEOS/TOOLS/AgentWatchdog.ts` still watches `tool-activity.jsonl` for silence on background agents. See `DOCUMENTATION/Security/README.md` for the security architecture.
 
 **What They Do:**
-- `ContextReduction.hook.sh` (retired 2026-10-24, history): rewrote status-path Bash commands to `rtk` equivalents (`git status/add/commit/push/pull/branch/fetch/stash`, `gh pr/issue/run/api/release` metadata) and never rewrote the read paths the model reasons over (`git diff/show/log`, search, file reads, listings, HTTP; public issue #2209). The LifeOSHooks plugin now does the rewrite. Meta commands for `rtk` itself: `rtk gain` (savings analytics), `rtk gain --history`, `rtk discover`, `rtk proxy <cmd>` (bypass filtering). If `rtk gain` fails, check for a name collision with reachingforthejack/rtk (Rust Type Kit).
+- `ContextReduction.hook.sh` (retired 2026-10-24, history): rewrote status-path Bash commands to `rtk` equivalents (`git status/add/commit/push/pull/branch/fetch/stash`, `gh pr/issue/run/api/release` metadata) and never rewrote the read paths the model reasons over (`git diff/show/log`, search, file reads, listings, HTTP; public issue #2209). Meta commands for `rtk` itself: `rtk gain` (savings analytics), `rtk gain --history`, `rtk discover`, `rtk proxy <cmd>` (bypass filtering). If `rtk gain` fails, check for a name collision with reachingforthejack/rtk (Rust Type Kit).
 - `TabState.hook.ts` *(PreToolUse:AskUserQuestion branch; formerly `SetQuestionTab.hook.ts`)* - Stamps the ⏳ glyph on the run's ascent-state tab (the teal question colour is retired, 2026-08-12) and saves the previous title so the PostToolUse branch can restore it when the question is answered.
-- `WorkerRanGuard.hook.ts` (retired, history; no longer on disk): refused a `SubagentHandback` from a codex worker wrapper that never ran its codex child. Worker agents carry their contract in their `tools:` frontmatter now, and RouteTrail verifies the route afterwards.
+- `WorkerRanGuard.hook.ts` (retired, history; no longer on disk): refused a `SubagentHandback` from a codex worker wrapper that never ran its codex child. Worker agents carry their contract in their `tools:` frontmatter now, and the codex run record names the model that served.
 
 > **Historical (retired 2026-07-11):** `SecurityPipeline.hook.ts` (the v4.0 Inspector Pipeline: PatternInspector → EgressInspector) is no longer registered — its blocking role was absorbed by `PreToolGuard` (itself deleted 2026-10-24) and the native permission denylist, which carries all of it now. `SetQuestionTab.hook.ts` was merged into the unified `TabState.hook.ts`. The `Read` matcher was dropped (no PreToolUse security hook fires on Read anymore).
 
@@ -452,20 +439,7 @@ Each Stop hook is a self-contained `.hook.ts` file that reads stdin via shared `
 **When:** After Claude executes any tool
 **Status:** Active - Algorithm state tracking
 
-**Current Hooks (per settings.json):**
-```json
-{
-  "PostToolUse": [
-    { "matcher": "Agent", "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/AgentInvocation.hook.ts" } ] },
-    { "hooks": [
-        { "type": "command", "command": "$HOME/.claude/hooks/TabState.hook.ts", "timeout": 5 },
-        { "type": "command", "command": "$HOME/.claude/hooks/PostToolObserver.hook.ts", "timeout": 35 },
-        { "type": "command", "command": "$HOME/.claude/hooks/EventLogger.hook.ts", "timeout": 5, "async": true }
-    ] }
-  ]
-}
-```
-<!-- regenerated from settings.json 2026-08-10; public issues #1811 #1812, @tzioup -->
+**Registered hooks:** the PostToolUse rows of § Hook registry (generated from settings.json), with each `PostToolObserver` member on its own row under the tools it handles.
 
 **What They Do:**
 
@@ -473,24 +447,24 @@ Each Stop hook is a self-contained `.hook.ts` file that reads stdin via shared `
 
 **Safety.hook.ts** *(retired 2026-10-24, history; matchers `WebFetch`, `WebSearch`, `mcp__.*`, `ToolSearch`, `Bash`, `Read`, `Agent`)* - PostToolUse branch of the consolidated `Safety.hook.ts`: tags external content with the "treat as data" warning + injection marker. Bash qualifies when `lib/untrusted-bash-sources` classifies the command as an ingestion read, a Read qualifies for a downloaded or attached file or a file in a clone with a foreign origin, and an Agent hand-back is framed as subagent-return data and never marks the session. A response too large for the hook's stdin cap is replaced by a placeholder that echoes nothing from it, but is first scanned in overlapping 256 KiB windows (up to 64 MiB) and is always marked injection-risk, never inspected-clean, so an ordinary mark's self-attestation release cannot apply to it. Same file dispatches the PermissionRequest branch (see Section: PermissionRequest).
 
-**TabState.hook.ts** *(every tool; formerly `QuestionAnswered.hook.ts` on `AskUserQuestion`)* - After an `AskUserQuestion` answer it restores the run's prior ascent-state tab; after any other tool it only clears a blocked-on-approval stamp. Same unified file handles the PreToolUse question branch, the PermissionRequest stamp and the Stop reset.
+**TabState.hook.ts** *(matcher `AskUserQuestion`; formerly `QuestionAnswered.hook.ts`)* - After an `AskUserQuestion` answer it restores the run's prior ascent-state tab. It is registered on PostToolUse for `AskUserQuestion` only (§ Hook registry); the file's branch that clears a blocked-on-approval stamp after other tools is not reached through this registration. Same unified file handles the PreToolUse question branch, the PermissionRequest stamp and the Stop reset.
 
 **ISASync.hook.ts** *(PostToolObserver member on `Read`, `Write`, `Edit`, `MultiEdit`; not registered directly)* - ISA Frontmatter → work.json Sync
 - Fires after Write/Edit/MultiEdit to ISA files in `LIFEOS/MEMORY/WORK/`; syncs ISA frontmatter (status, title, effort) to `MEMORY/STATE/work.json`; non-blocking, fire-and-forget
-- Uses `hooks/lib/isa-utils.ts::appendPhase()` for phaseHistory with `source: "prd"` (the other source being voice notifications), dedup via upgrade to `source: "merged"`. (The dual-source pattern: two writers append the same logical event from different vantage points, each stamped with its `source:`, and a dedup pass upgrades matched pairs to `merged` instead of dropping either — a maintainer KNOWLEDGE note covers the full rationale; it is private and not in the public release payload.)
+- Uses `hooks/lib/isa-utils.ts::appendPhase()` for phaseHistory with `source: "prd"` (the other source being voice notifications), dedup via upgrade to `source: "merged"`.
 
-**CheckpointPerISC.hook.ts** *(PostToolObserver member on `Write`, `Edit`, `MultiEdit`; not registered directly)* - Per-ISC auto-commit checkpoint of work-tree state.
+**CheckpointPerISC.hook.ts** *(PostToolObserver member on `Write`, `Edit`, `MultiEdit`; not registered directly)* - Per-ISC auto-commit checkpoint of work-tree state. In the system repo each snapshot first passes the pre-commit leak scan (`StagedLeakScan.judgeStaged`); a path the scan refuses, or cannot judge, is left uncommitted for its author's own commit.
 
 **KnowledgeWriteGuard.hook.ts** *(PostToolObserver member on `Write`, `Edit`, `MultiEdit`; added 2026-07-29, ported from public PR #1687, @elhoim)* - Schema feedback at the moment a Knowledge note is written. Advisory only: for writes under `MEMORY/KNOWLEDGE/<Type>/<slug>.md`, validates the note against the canonical schema and emits `additionalContext` naming violations and the sanctioned writer (`MemorySystem.renderInitialNote`) while the author is still in the loop — one edit now instead of a migration later (the SessionEnd `KnowledgeConformance` pass reports the same drift after the fact). NEVER blocks (the note is already on disk at PostToolUse); fail-silent on every path outside KNOWLEDGE.
 
-**PostToolObserver.hook.ts** *(catch-all; the ONE sync catch-all hook, consolidated 2026-07-11)* - Dispatcher merging the sync catch-all modules that emit `additionalContext`, joined into one `hookSpecificOutput` (registered timeout 35). After the two catch-all modules it runs the per-tool members listed in `MEMBERS_BY_TOOL`: `ISAStaleWriteGuard` and `ISASync` (Read, Write, Edit, MultiEdit), `CheckpointPerISC` and `KnowledgeWriteGuard` (Write, Edit, MultiEdit), `AtlasEventCapture` (Write, Edit, MultiEdit, Bash), `OutputRecord` (maintainer-side; Write, Edit, MultiEdit, Bash, Artifact, ArtifactData, ArtifactComments, NotebookEdit) and `WorkflowPulseNudge` (Workflow, 2026-10-11: after a launch it hands the DA the Monitor call for the one-line-a-minute pulse). A member file absent from an install is skipped.
+**PostToolObserver.hook.ts** *(catch-all; the ONE sync catch-all hook, consolidated 2026-07-11)* - Dispatcher merging the sync catch-all modules that emit `additionalContext`, joined into one `hookSpecificOutput` (registered timeout 35). After the two catch-all modules it runs the per-tool members listed in `MEMBERS_BY_TOOL`: `ISASync` (Read, Write, Edit, MultiEdit; `ISAStaleWriteGuard` was retired 2026-10-24), `CheckpointPerISC` and `KnowledgeWriteGuard` (Write, Edit, MultiEdit), `AtlasEventCapture` (Write, Edit, MultiEdit, Bash). A member file absent from an install is skipped.
 - `AlgorithmNudge.run()` — the Algorithm live nudge layer (run-scoped: agent-return / claim-close / stale-ISA / spend; always-on: late-ISA when no run is registered)
-- `SystemChangeSurface.run()` — the **⚙️ SYSTEM line** (added 2026-07-27, principal directive: "any time that we modify the system, I want the response format to include a cool, maintenance-looking system message"). Emits a `<lifeos-system-delta>` block naming this turn's writes to the four self-surfaces — ISA (anywhere on disk, with its criteria delta), doctrine (CLAUDE.md, the system prompt, the Algorithm), identity (PRINCIPAL/DA identity, TELOS, OPERATIONAL_PREFERENCES, PROJECTS), machinery (hooks, skills, settings, TOOLS). Silent on ordinary work, and silent on `LIFEOS/MEMORY/` by design — that belongs to 🧠. **Why PostToolUse:** the line must describe THIS turn's writes and be in context before the model composes, so UserPromptSubmit (where the 🧠 surface lives) is structurally one turn too late, and Stop is worse — it fires after the message is on screen and can only enforce by forcing a doubled response. **Turn boundary:** `clearLedger(sessionId)` from `MemoryTurnStart`, per-session. A first cut keyed the boundary to the memory system's GLOBAL heartbeat mtime; a concurrent session's prompt then wiped a live session's ledger mid-turn, which is why the boundary is per-session and owned here. Rendering compliance is flagged (never blocked) by `FormatGate`'s `missing-system-line`.
-- `SystemChangeSurface.recordDoctrine()` — the statusline's **doctrine mark**. Doctrine is the system prompt, the Algorithm and the operational preferences (`OPERATIONAL_PREFERENCES.md`); core `LIFEOS/TOOLS/DoctrineMark.ts`. Three hooks that already run each set one field of `MEMORY/STATE/doctrine-mark/<session>.json`: `MemoryTurnStart` sets `asked` when the prompt says "from now on" (or "from here on", "going forward"), PostToolObserver calls `recordDoctrine()` on each doctrine write, ahead of the plugin-drawn skip that bypasses `run()`, and the TabState Stop branch (`closeTurn`) first records doctrine writes the turn made from any tool, a shell rewrite included, by matching doctrine file modified times against the turn's tool calls, then sets `ended`, but only on a turn that asked. The statusline draws a balance scale (U+F24E) after the docs mark: an orange pen while the asking turn has not touched doctrine, a green check once a doctrine file was written, a red cross when the asking turn ended without one. It is a `wake:` input, so a new result redraws the line at once. No model call, no new registration.
+- `SystemChangeSurface.run()` — the **⚙️ SYSTEM line**. Emits a `<lifeos-system-delta>` block naming this turn's writes to the four self-surfaces — ISA (anywhere on disk, with its criteria delta), doctrine (CLAUDE.md, the system prompt, the Algorithm), identity (PRINCIPAL/DA identity, TELOS, PREFERENCES, PROJECTS), machinery (hooks, skills, settings, TOOLS). Silent on ordinary work, and silent on `LIFEOS/MEMORY/` by design — that belongs to 🧠. **Why PostToolUse:** the line must describe THIS turn's writes and be in context before the model composes, so UserPromptSubmit (where the 🧠 surface lives) is structurally one turn too late, and Stop is worse — it fires after the message is on screen and can only enforce by forcing a doubled response. **Turn boundary:** `clearLedger(sessionId)` from `MemoryTurnStart`, per-session. A first cut keyed the boundary to the memory system's GLOBAL heartbeat mtime; a concurrent session's prompt then wiped a live session's ledger mid-turn, which is why the boundary is per-session and owned here. Rendering compliance is flagged (never blocked) by `FormatGate`'s `missing-system-line`.
+- `SystemChangeSurface.recordDoctrine()` — the statusline's **doctrine mark**. Doctrine is exactly two documents, the Constitution (which now holds the Algorithm) and the Preferences (`PREFERENCES.md`); core `LIFEOS/TOOLS/DoctrineMark.ts`. Three hooks that already run write `MEMORY/STATE/doctrine-mark/<session>.json`: `MemoryTurnStart` sets `asked` when the prompt says "from now on" (or "from here on", "going forward"), PostToolObserver calls `recordDoctrine()` on each doctrine write, ahead of the plugin-drawn skip that bypasses `run()`, and the TabState Stop branch (`closeTurn`) first records doctrine writes the turn made from any tool, a shell rewrite included, by matching doctrine file modified times against the turn's tool calls, then sets `ended`, but only on a turn that asked. On a turn that asked, or when a doctrine file changed in the last six hours, `closeTurn` also measures the turn-one startup size, sets `startup` (before and after) if this session wrote doctrine since the last measurement, and refreshes the shared `startup-size.json` beside the session files. The statusline draws a balance scale (U+F24E) after the docs mark: an orange pen while the asking turn has not touched doctrine, a green check once a doctrine file was written (followed by the startup characters the change added or cut, when known and not zero), a red cross when the asking turn ended without one. It is a `wake:` input, so a new result redraws the line at once. No model call, no new registration.
 
 **EventLogger.hook.ts** *(catch-all; async; the unified observability writer, consolidated 2026-07-10)* - Every string it writes is redacted before truncation and every file it appends is 0600; the ConfigChange settings snapshot keeps env values only as sha256 hashes (`lib/event-capture.ts`, GHSA-8qfr-7fpx-68x9). On PostToolUse writes the ground-truth audit to `MEMORY/OBSERVABILITY/tool-activity.jsonl` and bumps the ISA heartbeat; when `tool == Skill` also appends to `MEMORY/SKILLS/execution.jsonl`. Also spawns `LIFEOS/TOOLS/WorkReconcile.ts` detached at most once a minute (2026-07-20): the reconciler heals work.json rows whose ISA frontmatter changed outside ISASync's Write/Edit trigger (Bash edits, git ops) — phase/progress/criteria/title re-synced from the ISA, mtime-cached so unchanged files cost one stat. The same file dispatches PostToolUseFailure, StopFailure, and ConfigChange (see those events). Merged five former loggers: `ToolActivityTracker`, `SkillExecutionLog`, `ToolFailureTracker`, `StopFailureHandler`, `ConfigAudit`. Fail-open; never blocks a turn.
 
-> **Historical (retired 2026-07-11):** `ContentScanner.hook.ts` (v4.0 InjectionInspector on the global matcher) is gone — external-content tagging is the `Safety.hook.ts` PostToolUse branch, now scoped to the named egress/read matchers above (`WebFetch`, `WebSearch`, `ToolSearch`, and every MCP tool via `mcp__.*` — the matcher was widened from the mail/drive/calendar subset to all MCP servers). `TelosSummarySync.hook.ts` retired (commit `4dd0fbe19`) — PRINCIPAL_TELOS regeneration is handled by `DerivedSync` / `GenerateTelosSummary.ts` outside the hook layer. `ToolActivityTracker.hook.ts` and `QuestionAnswered.hook.ts` were folded into `EventLogger` and `TabState` respectively.
+> **Historical (retired 2026-07-11):** `ContentScanner.hook.ts` (v4.0 InjectionInspector on the global matcher) is gone — external-content tagging is the `Safety.hook.ts` PostToolUse branch, now scoped to the named egress/read matchers above (`WebFetch`, `WebSearch`, `ToolSearch`, and every MCP tool via `mcp__.*` — the matcher was widened from the mail/drive/calendar subset to all MCP servers). `DerivedSync` and `GenerateTelosSummary.ts` regenerate PRINCIPAL_TELOS outside the hook layer after the retirement of `TelosSummarySync.hook.ts`. `ToolActivityTracker.hook.ts` and `QuestionAnswered.hook.ts` were folded into `EventLogger` and `TabState` respectively.
 
 ---
 
@@ -501,17 +475,7 @@ Each Stop hook is a self-contained `.hook.ts` file that reads stdin via shared `
 - Identify flaky tools or recurring errors
 - Observability data for system health
 
-**Current Hooks (per settings.json — 4 hooks, the last maintainer-side):**
-```json
-{
-  "PostToolUseFailure": [
-    { "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/EventLogger.hook.ts" } ] },
-    { "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/AlgorithmNudge.hook.ts", "timeout": 5 } ] },
-    { "matcher": "Bash", "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/OutputRecord.hook.ts", "timeout": 10 } ] }  // private maintainer hook — not shipped in the public release
-  ]
-}
-```
-<!-- regenerated from settings.json 2026-08-10; public issues #1811 #1812, @tzioup -->
+**Registered hooks:** the PostToolUseFailure rows of § Hook registry.
 
 **What They Do:**
 - `EventLogger.hook.ts` *(PostToolUseFailure branch; formerly `ToolFailureTracker.hook.ts`)* - Appends structured failure events (tool name, error message, truncated tool input, session ID, timestamp) to `MEMORY/OBSERVABILITY/tool-failures.jsonl`. Lightweight, file append only, no inference calls.
@@ -519,9 +483,9 @@ Each Stop hook is a self-contained `.hook.ts` file that reads stdin via shared `
 
 ---
 
-### 8. **SubagentStart** *(not registered)*
+### 8. **SubagentStart**
 **When:** A subagent is spawned (command-only event)
-**Status:** Not present in `settings.json`. Claude Code's built-in `SubagentStart` payload omits `subagent_type` / `description` / `prompt`, so LifeOS tracks subagent lifecycle at the `PreToolUse:Agent` boundary via `AgentInvocation.hook.ts` (see Sections 5–6) where that data is reliably present.
+**Status:** Active — one hook, `SubagentRules.hook.ts` (registered as `bun $HOME/.claude/hooks/SubagentRules.hook.ts`, timeout 10; its row is in § Hook registry). It hands every subagent the Preferences' repo, environment and code rules as start context (`StartupContext.subagentDigest()`), and never blocks the start. Subagent lifecycle telemetry stays at the `PreToolUse:Agent` and `PostToolUse:Agent` boundary via `AgentInvocation.hook.ts` (see Sections 5–6). The Codex bridge also runs this registration on Codex's own SubagentStart event.
 
 ---
 
@@ -532,22 +496,7 @@ Each Stop hook is a self-contained `.hook.ts` file that reads stdin via shared `
 - Track hook modifications
 - Detect unauthorized config changes
 
-**Current Hooks:**
-```json
-{
-  "ConfigChange": [
-    {
-      "hooks": [
-        {
-          "type": "command",
-          "command": "$HOME/.claude/hooks/EventLogger.hook.ts"
-        }
-      ]
-    }
-  ]
-}
-```
-<!-- regenerated from settings.json 2026-08-10; public issues #1811 #1812, @tzioup -->
+**Registered hooks:** the ConfigChange rows of § Hook registry (generated from settings.json).
 
 **What It Does:**
 - `EventLogger.hook.ts` *(ConfigChange branch; formerly `ConfigAudit.hook.ts`, merged 2026-07-10)* - Appends config change events (config key, old → new summary, session ID, timestamp) to `MEMORY/OBSERVABILITY/config-changes.jsonl`; flags sensitive keys (permissions, hooks, env, mcpServers). Lightweight, file append only, no inference calls.
@@ -569,7 +518,7 @@ Each Stop hook is a self-contained `.hook.ts` file that reads stdin via shared `
 
 ### 12. **SubagentStop**
 **When:** A subagent completes (command-only event). Exit 2 refuses the stop and feeds stderr back to the subagent; the next stop carries `stop_hook_active: true`.
-**Registered:** none. `WorkerRanGuard.hook.ts` and `SubagentFallbackGuard.hook.ts`, the two hooks that used to run here, were retired on 2026-10-24 and are no longer on disk (worker agents carry their contract in `tools:` frontmatter, and RouteTrail verifies the route afterwards).
+**Registered:** none. `WorkerRanGuard.hook.ts` and `SubagentFallbackGuard.hook.ts`, the two hooks that used to run here, were retired on 2026-10-24 and are no longer on disk (worker agents carry their contract in `tools:` frontmatter, and the codex run record names the model that served).
 
 Subagent stop and duration telemetry still come from `PostToolUse:Agent` via `AgentInvocation.hook.ts` (see Sections 5–6), where `subagent_type`/`description`/duration are reliably present.
 
@@ -593,41 +542,19 @@ To restore: revert the retirement commit (recover the retired TeammateIdle hook 
 **When:** The main agent fails to complete a response
 **Status:** Active — `EventLogger.hook.ts` (StopFailure branch)
 
-**Current Hooks:**
-```json
-{
-  "StopFailure": [
-    {
-      "hooks": [
-        {
-          "type": "command",
-          "command": "$HOME/.claude/hooks/EventLogger.hook.ts"
-        }
-      ]
-    }
-  ]
-}
-```
-<!-- regenerated from settings.json 2026-08-10; public issues #1811 #1812, @tzioup -->
+**Registered hooks:** the StopFailure rows of § Hook registry (generated from settings.json).
 
 **What It Does:**
 - `EventLogger.hook.ts` *(StopFailure branch; formerly `StopFailureHandler.hook.ts`, merged 2026-07-10)* - Captures abnormal-stop diagnostics (log-only) to `MEMORY/SECURITY/<YYYY>/<MM>/stop-failures-<YYYY-MM-DD>.jsonl`.
+- Fails open and never blocks.
 
 ---
 
 ### 14a. **PermissionRequest**
 **When:** The native permission engine is about to prompt for a tool call
-**Status:** Active — `TabState.hook.ts` (approval stamp), 1 matcher block. The `Safety.hook.ts` PermissionRequest branch (shape-classifier auto-approve) is no longer registered (settings: public hooks live in settings.system.json, commit c4f7edc112); the code stays in the file and the native engine prompts as normal
+**Status:** Active — `TabState.hook.ts` (approval stamp). The `Safety.hook.ts` PermissionRequest branch (shape-classifier auto-approve) was unregistered and removed. The native engine prompts as normal
 
-**Current Hooks (per settings.json — 1 hook, 1 matcher):**
-```json
-{
-  "PermissionRequest": [
-    { "matcher": ".*", "hooks": [ { "type": "command", "command": "$HOME/.claude/hooks/TabState.hook.ts", "timeout": 5 } ] }
-  ]
-}
-```
-<!-- regenerated from settings.json 2026-08-10; public issues #1811 #1812, @tzioup -->
+**Registered hooks:** the PermissionRequest rows of § Hook registry (generated from settings.json).
 
 **What It Does:**
 - `TabState.hook.ts` *(PermissionRequest branch, matcher `.*`, timeout 5)* - Stamps ⏳ on the run's ascent-state tab while a tool waits on approval; the next tool call of any kind clears it.
@@ -637,7 +564,7 @@ To restore: revert the retirement commit (recover the retired TeammateIdle hook 
 
 ### 15. **Elicitation** *(handler removed 2026-05-06)*
 **When:** An MCP server requests structured input (e.g. Stripe, Bright Data mid-task prompt)
-**Status:** Handler removed in BLE Phase A.2 (commit `1de31b0a7`). The single elicitation log file across the entire history contained one event (125 bytes from 2026-04-04). MCP elicitation already shows the dialog natively when the schema is unknown. Hook claimed it could auto-respond; never did.
+**Status:** Handler removed in BLE Phase A.2. MCP elicitation already shows the dialog natively when the schema is unknown. Hook claimed it could auto-respond; never did.
 
 To restore: revert the retirement commit.
 
@@ -721,7 +648,7 @@ const VOICE_ID = getVoiceId();        // from settings.json daidentity.voices.ma
 - Central to the LifeOS install wizard
 - Tool-friendly: easy to read/write from any language
 
-> **Note:** `settings.json` is a **generated file** -- `MergeSettings.ts` writes it (async at SessionStart) by merging `settings.system.json` (SYSTEM) with `LIFEOS/USER/CONFIG/settings.user.json` (USER). For events the user file defines as a plain array (UserPromptSubmit, PostToolUse, PreToolUse, Stop, SessionEnd), the **user array REPLACES the system array** — so a system-side edit to those events silently no-ops unless the user file also carries it. Hooks read `settings.json` freely for runtime config. A manual edit is not lost: before every regeneration `SettingsBackport.ts` copies it into `settings.user.json`, which wins the merge. The source files are still where permanent changes belong; after editing one, re-run `MergeSettings.ts`.
+> **Note:** `settings.json` is a **generated file** -- `MergeSettings.ts` writes it (async at SessionStart) by merging `settings.system.json` (SYSTEM) with `LIFEOS/USER/CONFIG/settings.user.json` (USER). A plain array in the user file **replaces** the system array for that event, so the overlay holds each hook event as an append annotation (`{"__merge":"append"}`) carrying only its private extras, and a system-side edit to any event reaches `settings.json`. Hooks read `settings.json` freely for runtime config. A manual edit is not lost: before every regeneration `SettingsBackport.ts` copies it into `settings.user.json`, which wins the merge. The source files are still where permanent changes belong; after editing one, re-run `MergeSettings.ts`.
 
 ### Hook Configuration Structure
 
@@ -911,22 +838,7 @@ Since 2026-08-12 every stamp routes through `setAscentTab`: the tab color is the
 
 ### 5. Async Non-Blocking Execution
 
-**Pattern:** Hook executes quickly → Launch background processes for slow operations
-
-```typescript
-// PromptProcessing.hook.ts pattern
-// Set immediate tab title (fast)
-execSync(`printf '\\033]0;${titleWithEmoji}\\007' >&2`);
-
-// Launch background naming inference (slow)
-Bun.spawn(['bun', `${paiDir}/hooks/PromptProcessing.hook.ts`, prompt], {
-  stdout: 'ignore',
-  stderr: 'ignore',
-  stdin: 'ignore'
-});
-
-process.exit(0);  // Exit immediately
-```
+**Pattern:** `PromptProcessing.hook.ts` sets the immediate tab title through `setAscentTab` and returns a model request for the caller to run. For Kitty, `tab-setter.ts` passes the title as an argument to `execFileSync`. In the LifeOSHooks plugin, `prompt-after` runs after the prompt is handed on and schedules inferred naming separately.
 
 **Key Principle:** Hooks must never block Claude Code. Always exit quickly, use background processes for slow work.
 
@@ -997,11 +909,8 @@ async function main() {
 main();
 ```
 
-### Step 3: Make Executable
-```bash
-chmod +x ~/.claude/hooks/my-custom-hook.ts
-```
-> **Note:** LifeOS hooks are registered BARE (`$HOME/.claude/hooks/<Name>.hook.ts`, no `bun` prefix — 33 of the 34 hook files in `settings.system.json`; `HookHealer` is the one exception, and the maintainer overlay adds a second `bun`-prefixed registration), so the shebang + execute bit ARE required. A `bun` prefix would make them optional, but that is not how settings.json is wired (contradiction flagged in public issue #1600, @cristbc).
+### Step 3: Register it in bun form
+Every hook is registered as `bun $HOME/.claude/hooks/<Name>.hook.ts` (2026-11-09, Hooks ISA ISC-241), so it runs without a shebang or the execute bit. `/ic` `hook_registration` blocks a registration that execs a `.hook.ts` path directly, and the installer's upgrade turns any direct-path entry into the bun form (contradiction first flagged in public issue #1600, @cristbc).
 
 ### Step 4: Register it in the USER overlay
 `settings.json` is generated (see the note under the settings.json section), so register the hook in `LIFEOS/USER/CONFIG/settings.user.json` (create the file if it does not exist) as an **append annotation**. It merges as the system `Stop` hooks plus yours. A plain `"Stop": [...]` array in the overlay REPLACES the whole system array and silently drops every system Stop gate, so never register a hook that way.
@@ -1091,8 +1000,8 @@ await Promise.race([readPromise, timeoutPromise]);
 ### Hook Not Running
 
 **Check:**
-1. Is hook script executable? `chmod +x ~/.claude/hooks/my-hook.ts` (required: LifeOS registers hooks bare, without a `bun` prefix)
-2. Is path correct in settings.json? Use `$HOME/.claude/hooks/...` (bare, matching every existing registration except `HookHealer`)
+1. Is it registered in bun form? `bun $HOME/.claude/hooks/my-hook.ts`, like every other registration (`/ic --section hook_registration` names any that are not)
+2. Is the path correct? It must exist under `$HOME/.claude/hooks/`
 3. Is settings.json valid JSON? `jq . ~/.claude/settings.json`
 4. Can the hook process find `bun`? Bare registration + `#!/usr/bin/env bun` means the harness's PATH must reach bun; a stripped environment fails every `.ts` hook with `env: bun: No such file or directory` (public issues #1368/#1600, @cristbc)
 4. Did you restart Claude Code after editing settings.json?
@@ -1135,7 +1044,7 @@ setTimeout(() => {
 1. Is voice server running? `curl http://localhost:31337/health`
 2. Is voice_id correct? See `settings.json` `daidentity.voices` for mappings
 3. Is message format correct? `{"message":"...", "voice_id":"...", "title":"..."}`
-4. Is `FISH_API_KEY` set? `bun LIFEOS/TOOLS/Secrets.ts has FISH_API_KEY`
+4. Is `ELEVENLABS_API_KEY` set? `bun LIFEOS/TOOLS/Secrets.ts has ELEVENLABS_API_KEY`
 
 **Debug:**
 ```bash
@@ -1148,7 +1057,7 @@ curl -X POST http://localhost:31337/notify \
 **Common Issues:**
 - Wrong voice_id → Silent failure (invalid ID)
 - Voice server offline → Hook continues (graceful failure)
-- No `🗣️` line → VoiceCompletion falls back to a summary extracted from the response text
+- No `🗣️` line → nothing is spoken; a closer the voice policy keeps quiet is logged `skipped` with its reason (`policy:quiet`, `policy:background`, or on a run a peer opened `policy:peer-turn` and `policy:repeat`)
 
 ---
 
@@ -1245,7 +1154,7 @@ grep '"type":"user"' "$(ls -d ~/.claude/projects/*/ | head -1)"*.jsonl | head -1
 ### Context Loading Issues (SessionStart)
 
 **Check:**
-1. Does `~/.claude/CLAUDE.md` exist?
+1. Does the launcher's `LIFEOS/MEMORY/STATE/startup-prompt.md` exist, and does `bun LIFEOS/TOOLS/StartupContext.ts sizes` run? (There is no CLAUDE.md since 2026-11-06.)
 2. Is `LoadContext.hook.ts` executable?
 3. Is `LIFEOS_DIR` env variable set correctly?
 
@@ -1260,7 +1169,7 @@ bun ~/.claude/hooks/LoadContext.hook.ts
 **Common Issues:**
 - Subagent sessions loading main context → Fixed (subagent detection in hook)
 - File not found → Check `LIFEOS_DIR` environment variable
-- Permission denied → `chmod +x ~/.claude/hooks/LoadContext.hook.ts` (required — LifeOS hooks are registered bare, without a `bun` prefix)
+- Permission denied → the registration execs the file directly; register it as `bun $HOME/.claude/hooks/LoadContext.hook.ts`
 
 ---
 
@@ -1268,21 +1177,9 @@ bun ~/.claude/hooks/LoadContext.hook.ts
 
 ### Multi-Hook Execution Order
 
-Hooks in same event execute **sequentially** in order defined in settings.json:
+All hooks that match one event run **in parallel**, not in the order settings.json lists them. Claude Code starts every matching command at once and waits for the synchronous ones; the Codex bridge does the same (`Promise.allSettled` over the selected registrations, with `async` ones and every SessionEnd registration spawned detached). Registration order is therefore not a sequence, and no hook can count on another having finished first: a hook that needs another's result reads it on a later event (`LastResponseCache` at Stop feeds `SatisfactionCapture` at the next prompt), or both run inside one dispatcher, which is the only place a fixed order exists (`StopGates` runs its gates in its `GATES` order; `PostToolObserver` runs its members in `MEMBERS_BY_TOOL` order).
 
-```json
-{
-  "Stop": [
-    {
-      "hooks": [
-        { "command": "$HOME/.claude/hooks/VoiceCompletion.hook.ts" }  // Example: one of several Stop hooks
-      ]
-    }
-  ]
-}
-```
-
-**Note:** If first hook hangs, second won't run. Keep hooks fast!
+**Note:** A hung synchronous hook delays the event until its `timeout` ends; it does not stop the other hooks on that event from running. Keep hooks fast!
 
 ---
 
@@ -1442,100 +1339,8 @@ HOOK LIFECYCLE:
 6. Hook exits 0 (always succeeds)
 7. Claude Code continues
 
-HOOKS BY EVENT (11 LifeOS events wired in settings.json; counts re-verified
-2026-10-20 against the generated settings.json. 41 distinct .hook.ts registered
-no registered Pulse HTTP route (the skill-guard and agent-guard routes exist in Pulse but are not registered); 59 .hook.ts on
-disk since 2026-10-26 (78 before the per-call guards were deleted on 2026-10-24; IsaCodeSyncGate added that day [via StopGates]; four hooks retired 2026-10-25, MicroIntegrity and BlockerText added) — the unregistered are imported as run()/check() modules by dispatchers,
-noted [via X] below; new this week: WorkflowPulseNudge [via PostToolObserver], OutputRecord [via PostToolObserver], ReplyRecord, (maintainer-side; not in the public release)
-SendOverride, McpSendGate [via McpSendGateWrapper], McpSendGateWrapper; the send hooks are maintainer-side, not shipped): (maintainer-side; not in the public release)
-
-SESSION START (4 hooks + 2 TOOLS):
-  bun HookHealer.hook.ts         Self-heal registered-script exec bits [timeout 10]
-  KittyEnvPersist.hook.ts        Persist Kitty env vars + tab reset
-  LoadContext.hook.ts            Dynamic context injection (learning, advisory, work)
-  bun FreshnessCache.ts          (TOOL) warm lifeos-freshness cache [async]
-  bun SettingsBackport.ts; MergeSettings.ts  (TOOLS) regenerate settings.json [async]
-
-USER PROMPT SUBMIT (14 hooks, as registered in settings.json; matching hooks run in parallel):
-  SendOverride.hook.ts           (maintainer-side; not in the public release) Only the principal's own explicit prompt releases a blocked send
-  ReplyRecord.hook.ts            (maintainer-side; not in the public release) Proofs the previous substantial reply at the next prompt; never blocks
-  AskPin.hook.ts                 (maintainer-side; not in the public release) Pins the explicit asks and constraints in the prompt for the done-check at Stop; fails open
-  SessionTitle.hook.ts           Sets Claude Code's own session title to the canonical LifeOS name; synchronous so the harness honours it
-  PromptProcessing.hook.ts       Tab title + session naming via medium inference [timeout 30, async]
-  SatisfactionCapture.hook.ts    User satisfaction signal capture (reads last-response.txt) [timeout 20, async]
-  VersionDrift.hook.ts           Core surface drifted past last tag → nag to bump (names /rc only where installed; not shipped), no LLM [timeout 10]
-  DriftReminder.hook.ts          Deterministic voice/format drift nudge, no LLM [timeout 10]
-  MemoryTurnStart.hook.ts        ONE memory hook: LoadMemory [via X] + MemoryDeltaSurface [via X] [timeout 20]
-  AlgorithmNudge.hook.ts         Algorithm live nudge (skill-routing + depth on UserPromptSubmit; stale-ISA, late-ISA, skill-gap, destructive-infra on PostToolUse) [timeout 10]
-  TimeContext.hook.ts            Live per-turn wall-clock line, tz from settings.json, plus the SHAPE line and deadline row (hooks/lib/prompt-shape.ts) [timeout 10]
-  VoiceMode.hook.ts              Voice mode's per-prompt half: stops the DA's speech and injects the voice-mode instruction when voice mode is on; silent otherwise
-  ModelDriftGuard.hook.ts        Warns when the serving model is not the configured one [timeout 10]
-  TurnRecord.hook.ts             One STATVS turn row per human prompt (commits, model, effort, channel, idle) so Rewind and Replay can rebuild the turn [async]
-
-PRE TOOL USE (2 distinct hooks; no blocking hook since the 2026-10-24 per-call guard deletions, no registered Pulse HTTP route, and TextingGuard is registered by the Relay bridge per text session, not here):
-  AgentInvocation.hook.ts        subagent_start capture [Agent]
-  TabState.hook.ts               ⏳ on the run's ascent-state tab [AskUserQuestion]
-
-POST TOOL USE (4 distinct hooks):
-  AgentInvocation.hook.ts        subagent_stop with duration [Agent]
-  TabState.hook.ts               Post-question tab restore [AskUserQuestion]
-  PostToolObserver.hook.ts       ONE sync catch-all dispatcher: AlgorithmNudge [via X] + SystemChangeSurface [via X], plus the write-path modules ISASync [via X] (Read, Write, Edit, MultiEdit), CheckpointPerISC [via X] (Write, Edit, MultiEdit; timeout 30), AtlasEventCapture [via X] (Write, Edit, MultiEdit, Bash; timeout 5), KnowledgeWriteGuard [via X] (Write, Edit, MultiEdit; timeout 5) and OutputRecord [via X] (maintainer-side; not in the public release) [timeout 5]
-  EventLogger.hook.ts            Unified observability writer: tool-activity + skill-execution (catch-all) [async]
-
-POST TOOL USE FAILURE (4 hooks, in fire order):
-  OutputRecord.hook.ts           (maintainer-side; not in the public release) Records the output line for a failed Bash call [Bash]
-  EventLogger.hook.ts            tool-failures.jsonl (formerly ToolFailureTracker)
-  AlgorithmNudge.hook.ts         probe-failed + broken-capability nudge [timeout 5]
-
-STOP (15 hooks as registered in settings.json; the card groups the later ones below):
-  LastResponseCache.hook.ts      Cache response for SatisfactionCapture + DriftReminder bridge
-  TabState.hook.ts               Tab title/color reset after response (formerly ResponseTabReset)
-  VoiceCompletion.hook.ts        Voice TTS (main sessions only)
-  ISARenderOnStop.hook.ts        Re-render completed ISAs (only if ISA.html already exists)
-  StopGates.hook.ts              ONE gate hook: IsaCodeSyncGate, VerificationGate, FormatGate, ISAFoldGate, ISAGate, DeployRegistrationGate, IsaDeployMarkerGate .run [via X] in order, then private gates; FIRST block wins; FormatGate is flag-only
-  ReplyRecord.hook.ts            (maintainer-side; not in the public release) Logs a substantial reply as an output and proofs it at the next prompt; never blocks
-  SkillRunProof.hook.ts          (maintainer-side; not in the public release) Proofs every file a Skill run produced this turn against that skill's intent, in a detached worker; never blocks; skipped when LIFEOS_INFERENCE_DISABLED is set or the channel is headless
-  MemoryReviewFire.hook.ts       Owns the WHOLE memory-review cadence: tick at Stop, fire MemoryReviewer.ts
-                                 detached (env-scrubbed) at turn_threshold ∧ min_minutes_between. pending_review always false now.
-  TurnOutcome.hook.ts            Appends the turn's outcome record and resolves the previous turn's outcome; last gate-aware step, fail-soft, never blocks
-  MemoryHealthGate.hook.ts       Autonomic-memory health assertions → memory-health.jsonl
-                                 [separate block; timeout 15, async] — also registered at SessionEnd
-  VigilTaskSummary.hook.ts       Logs one info-level Vigil event per finished task whose answer carries a CHANGE section; async, fail-soft, dashboard only (never a text)
-  OutputRecord.hook.ts           (maintainer-side; not in the public release) Writes the output line for each file handed to the principal
-  MemoryIndexRefresh.hook.ts     refreshIndex(): walk the memory retriever's covered folders, rebuild a stale
-                                 index off the prompt path [separate block; timeout 60, async] (2026-10-09)
-  MicroIntegrity.hook.ts         Per-turn doc sync: repoint renames, one model pass over docs naming the turn's
-                                 files, commit, document-and-mark statusline chip [separate block; timeout 180, async] (2026-10-24)
-  BlockerText.hook.ts            Async: texts the principal when the session is held on a 🚨 ❓ OPEN item while the principal is away; also registered on Notification for permission prompts
-
-STOP FAILURE (2 hooks):
-  EventLogger.hook.ts            Capture abnormal-stop diagnostics (formerly StopFailureHandler)
-  TabState.hook.ts               Tab reset after a turn that ended on an API error
-
-SUBAGENT STOP (no hook; WorkerRanGuard and SubagentFallbackGuard were retired on 2026-10-24 and are no longer on disk, worker agents carry their contract in their `tools:` frontmatter and RouteTrail verifies the route afterwards):
-
-SUBAGENT START (not registered):
-  (key absent — dispatch is tracked at PreToolUse:Agent / PostToolUse:Agent → AgentInvocation.hook.ts)
-
-PERMISSION REQUEST (1 hook, 1 matcher; TabState.hook.ts on `.*` stamps the tab while a tool waits on approval):
-  Safety.hook.ts's PermissionRequest branch (shape-classifier auto-approve via lib/safety-classifier.ts)
-                                 is no longer registered (2026-10-17); the native engine prompts as normal.
-
-TASK CREATED (no hook):
-
-CONFIG CHANGE (1 hook):
-  EventLogger.hook.ts            Security audit trail to OBSERVABILITY/ (formerly ConfigAudit)
-
-SESSION END (6 hooks, 5 in the public set):
-  WorkCompletionLearning.hook.ts Work/learning capture to MEMORY/
-  SessionCleanup.hook.ts         Mark WORK dir complete, clear state, reset tab
-  UpdateCounts.hook.ts           Refresh system counts (skills, hooks, signals)
-  DocIntegrity.hook.ts           Arch-summary + knowledge-schema regen, memory-dir and note drift (cross-refs moved to MicroIntegrity at Stop)
-  IntegrityCheck.hook.ts         Hands session system changes to IntegrityMaintenance → Ledger SYSTEMUPDATES entry
-  ULWorkSync.hook.ts             Principal work-repo task sync [separate block; timeout 60] (private — NOT in the public release payload)
-
-NOT REGISTERED (event keys absent from settings.json; hook files also gone):
-  PreCompact / PostCompact / InstructionsLoaded — see Sections 10, 11, 17.
+HOOKS BY EVENT: see § Hook registry, the generated table of every hook that runs
+(bun LIFEOS/TOOLS/HookRegistry.ts prints it; --check fails when the doc copy is stale).
 
 RETIRED IN THE 2026-07-11 HOOKS-BLE PASS (deleted or folded):
   TheRouter (removed 2026-07-11), MemoryReviewTrigger, OutputFormatGate, SecurityPipeline,
@@ -1543,20 +1348,21 @@ RETIRED IN THE 2026-07-11 HOOKS-BLE PASS (deleted or folded):
   IdentityToSettingsSync, SettingsBackport.hook — folded loggers/gates/painters:
   ToolActivityTracker+ToolFailureTracker+SkillExecutionLog+ConfigAudit+
   StopFailureHandler → EventLogger; SetQuestionTab+QuestionAnswered+
-  ResponseTabReset → TabState; IsaCodeSyncGate+FormatGate+VerificationGate+ISAFoldGate+ISAGate+DeployRegistrationGate+IsaDeployMarkerGate → StopGates;
+  ResponseTabReset → TabState; IsaCodeSyncGate+DocSyncGate+FormatGate+VerificationGate+VoiceDraftGate+ISAFoldGate+ISAGate+DeployRegistrationGate+IsaDeployMarkerGate → StopGates;
   LoadMemory+MemoryDeltaSurface → MemoryTurnStart; SystemChangeSurface → PostToolObserver (LoopDetector, composed there until its 2026-10-25 retirement);
   SystemFileGuard+BashSystemWriteGuard+ISAStaleWriteGuard+CommunicationSkillGuard+EgressClassGuard+PublicPushGate+VoiceEgressGuard+TaintGuard+WorkerWrapperGuard+SubagentShipGuard → PreToolGuard (DelegationGuard retired 2026-09-24, R41; PreToolGuard and these members were then deleted 2026-10-24).
 
 KEY FILES:
 ~/.claude/settings.json              Hook configuration (GENERATED by MergeSettings.ts — read, don't hand-edit)
 ~/.claude/settings.system.json       System-side hook/permission source (SYSTEM)
-~/.claude/LIFEOS/USER/CONFIG/settings.user.json  User-side source (USER); its plain-array events REPLACE the system array
+~/.claude/LIFEOS/USER/CONFIG/settings.user.json  User-side source (USER); each hook event is an append annotation of private extras
 ~/.claude/LIFEOS/TOOLS/MergeSettings.ts  Merges system + user → settings.json (runs async at SessionStart)
-~/.claude/hooks/                     Hook scripts (59 .hook.ts, re-counted 2026-10-26 after four hooks retired on 2026-10-25 and MicroIntegrity and BlockerText were added; 41 .hook.ts registered; Public releases ship 49 .hook.ts — the other 10 are private or not yet named in private-maintenance-tooling-not-included/Release/classification.txt, the release allowlist)
+~/.claude/LIFEOS/TOOLS/HookRegistry.ts   Generates § Hook registry (--write updates it, --check fails on drift)
+~/.claude/hooks/                     Hook scripts (what is registered and what runs: § Hook registry; the public release ships those named in private-maintenance-tooling-not-included/Release/classification.txt)
 ~/.claude/hooks/handlers/            Handler modules (10 files)
 ~/.claude/hooks/lib/                 Shared libraries (145 files, 86 excluding tests)
 ~/.claude/hooks/lib/learning-utils.ts Learning categorization
-~/.claude/hooks/lib/time.ts          PST timestamp utilities
+~/.claude/hooks/lib/time.ts          Timestamp utilities for the configured time zone
 ~/.claude/LIFEOS/MEMORY/WORK/               Work tracking
 ~/.claude/LIFEOS/MEMORY/LEARNING/           Learning captures
 ~/.claude/LIFEOS/MEMORY/STATE/              Runtime state
@@ -1581,7 +1387,6 @@ Payload: {"message":"...", "voice_id":"...", "title":"..."}
 Voice IDs are configured canonically in `LIFEOS_CONFIG.toml`; hooks read the `settings.json` runtime mirror — there is no per-agent voice routing
 
 ```
-<!-- regenerated from settings.json 2026-08-10; public issues #1811 #1812, @tzioup -->
 
 ---
 
@@ -1607,7 +1412,7 @@ const isLearning = isLearningCapture(text, summary, analysis);
 **Used by:** SatisfactionCapture, WorkCompletionLearning
 
 ### `hooks/lib/time.ts`
-Shared PST timestamp utilities.
+Shared timestamp utilities use the configured time zone, then fall back to the machine's time zone or UTC.
 
 ```typescript
 import {
@@ -1704,7 +1509,7 @@ appendEvent({ type: 'work.created', source: 'ISASync', slug: 'my-task' });
 
 Every event has a common base shape plus type-specific fields:
 - `timestamp` (ISO 8601) -- auto-injected by `appendEvent()`
-- `session_id` -- auto-injected from `CLAUDE_SESSION_ID` env
+- `session_id` -- auto-injected from the `CLAUDE_CODE_SESSION_ID` env Claude Code sets for every hook (falls back to `CLAUDE_SESSION_ID`, then `unknown`; an event's own `session_id` wins)
 - `source` -- the hook or handler name that emitted the event
 - `type` -- dot-separated topic (e.g., `algorithm.phase`, `work.created`, `voice.sent`, `rating.captured`)
 
@@ -1720,6 +1525,7 @@ table lists emitters, not intentions: if a type is not here, nothing writes it.
 |------|---------|-------|
 | `doc.integrity.memory_dir` | `handlers/MemoryDirIntegrity.ts` | finding set (see below) |
 | `doc.integrity.knowledge_conformance` | `handlers/KnowledgeConformance.ts` | finding set (see below) |
+| `doc.integrity.arch_summary` | `handlers/RebuildArchSummary.ts` | finding set (see below) |
 | `custom.*` | — | escape hatch for local emitters |
 
 Other observability streams write their own files and are NOT part of this log:
@@ -1766,11 +1572,11 @@ watch(eventsPath, (eventType) => { /* read new lines */ });
 ---
 
 **Last Updated:** 2026-09-23
-**Status:** Production — unified `STATE/events.jsonl` log written through `hooks/lib/events.ts`, read at SessionStart by `hooks/lib/advisory-readback.ts` (gated on `dynamicContext.advisoryReadback`). Separately, `EventLogger.hook.ts` is the single writer of the `MEMORY/OBSERVABILITY/*.jsonl` streams across PostToolUse/PostToolUseFailure/StopFailure/ConfigChange (count auto-computed by UpdateCounts.ts) — a different store, not this log.
+**Status:** Production — unified `STATE/events.jsonl` log written through `hooks/lib/events.ts`, read at SessionStart by `hooks/lib/advisory-readback.ts` (gated on `dynamicContext.advisoryReadback`). Separately, `EventLogger.hook.ts` is the single writer of the `MEMORY/OBSERVABILITY/*.jsonl` streams across PostToolUse/PostToolUseFailure/StopFailure/ConfigChange — a different store, not this log.
 **Maintainer:** LifeOS System
 
 ### Drift & Routing hooks (added 2026-06-10, Fable-prompt upgrades R1/R4)
 
-- **`DriftReminder.hook.ts`** (UserPromptSubmit) — deterministic voice/format drift nudges. Scans the Stop-hook last-response cache (`MEMORY/STATE/last-response.txt`) with the banned-vocab regex (`hooks/lib/banned-vocab.ts`, derived from DA_IDENTITY's ban list — regenerate when that list changes), banner-presence check, em-dash count, and packed-bullet count (bullets with no blank line between them). Fires at most one `DRIFT-REMINDER:` context line; budget 1-per-5-turns (`MEMORY/STATE/drift-reminder.json`); consecutive identical findings dedupe, a clean response re-arms; 30-min staleness guard prevents firing on a previous session's cached response. No LLM calls.
-- **`SkillSurface.hook.ts`** *(retired 2026-07-11, commit `ac4f703ab`)* — historically a deterministic top-3 skill surfacer on UserPromptSubmit (`LIKELY SKILLS (may not apply): …`). Deleted in the hooks-BLE pass; no longer registered or on disk.
-- **Chain note (updated 2026-10-25):** the UserPromptSubmit chain is 14 hooks (`SessionTitle`, `PromptProcessing`, `SatisfactionCapture`, `VersionDrift`, `DriftReminder`, `MemoryTurnStart`, `AlgorithmNudge`, `TimeContext`, `VoiceMode`, `ModelDriftGuard`, `TurnRecord`, then `SendOverride`, `ReplyRecord`, `AskPin`; those last three are maintainer-side, not in the public release, so the public chain is 11; `Safety` (taint-mark clearing) left it with the 2026-10-24 deletions; `SystemDocRoute` left it 2026-10-25). `DispatchAdvisor` left the chain 2026-10-17; the earlier per-prompt memory trio was already collapsed into `MemoryTurnStart`. The single-dispatcher-process consolidation the old note anticipated has partly landed via the per-event dispatchers (`MemoryTurnStart`, `PostToolObserver`, `StopGates`, `EventLogger`, `TabState`; `PreToolGuard` was deleted 2026-10-24).
+- **`DriftReminder.hook.ts`** (UserPromptSubmit) — deterministic voice/format drift nudges. Scans this session's cached last response (`MEMORY/STATE/response-<hash>.json`) with the banned-vocab regex (`hooks/lib/banned-vocab.ts`, derived from DA_IDENTITY's ban list — regenerate when that list changes), banner-presence check, em-dash count, and packed-bullet count (bullets with no blank line between them). Emits one `FORMAT CONTRACT` context line every turn, with no rate limit and no dedupe (turn count in `MEMORY/STATE/drift-reminder.json`); a cached response older than 30 min is ignored. No LLM calls.
+- **`SkillSurface.hook.ts`** *(retired)* — historically a deterministic top-3 skill surfacer on UserPromptSubmit (`LIKELY SKILLS (may not apply): …`). Deleted in the hooks-BLE pass; no longer registered or on disk.
+- **Chain note (updated 2026-10-25):** the UserPromptSubmit chain is 14 hooks. `DispatchAdvisor` left the chain 2026-10-17; the earlier per-prompt memory trio was already collapsed into `MemoryTurnStart`. The single-dispatcher-process consolidation the old note anticipated has partly landed via the per-event dispatchers (`MemoryTurnStart`, `PostToolObserver`, `StopGates`, `EventLogger`, `TabState`; `PreToolGuard` was deleted 2026-10-24).

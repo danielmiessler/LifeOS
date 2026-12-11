@@ -581,9 +581,7 @@ RULE EXAMPLES
 ISSUE:
 
 langchain arbitrary code execution vulnerability
-Critical severity GitHub Reviewed Published on Jul 3 to the GitHub Advisory Database • Updated 5 days ago
-Vulnerability details
-Dependabot alerts2
+Critical severity. GitHub Reviewed.
 Package
 langchain (pip)
 Affected versions
@@ -665,9 +663,7 @@ languages:
 ISSUE:
 
 langchain vulnerable to arbitrary code execution
-Critical severity GitHub Reviewed Published on Aug 22 to the GitHub Advisory Database • Updated 2 weeks ago
-Vulnerability details
-Dependabot alerts2
+Critical severity. GitHub Reviewed.
 Package
 langchain (pip)
 Affected versions

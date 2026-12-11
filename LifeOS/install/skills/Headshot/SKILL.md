@@ -6,7 +6,7 @@ evals:
   manual:
     reason: "Headshots are identity-bearing visual outputs; face fidelity and professional suitability require review against the supplied reference images."
     falsifier: "The staged image does not preserve the supplied subject's identity, has visible generation defects, or fails the requested professional framing."
-version: 1.2.3
+version: 1.0.2.8
 description: Generates professional AI headshots of the principal via Nano Banana Pro from 1-3 reference images, staged to Downloads for review. USE WHEN headshot, profile picture, avatar, photo of me, LinkedIn photo, profile image, new headshot, portrait, generate my photo, professional photo, casual headshot, update profile pic. NOT FOR general art or diagrams (Art), non-headshot images of the principal (Art with reference images), video avatars (HyperFrames), headshots of anyone else.
 ---
 
@@ -46,7 +46,7 @@ Nothing this skill produces reaches the owner as a first draft. The artifact goe
 ## Gotchas
 
 - **Consent.** Use only photos of yourself or of people who agreed to have their likeness used. Never generate a headshot of anyone else from their photo without their consent.
-- **Generation never writes to ~/Downloads/ (ArtDirection, 2026-09-17).** Output goes to `generated-headshots/`; a copy reaches ~/Downloads/ only through `Deliver.ts` after a passing critique. This replaces the 2026-03-22 rule to output there first, as all Art outputs once did.
+- **Generation writes to `generated-headshots/`.** A copy reaches `~/Downloads/` only through `Deliver.ts` after a passing critique.
 - **Edits inherit the base image's energy.** An expression-only edit keeps the mood of the image it starts from, so a tired-looking base (a paused video frame, say) stays tired through any number of expression prompts. If the base's energy is wrong, no prompt fixes it: add a reference photo that already has the energy you want (for example one tagged with an upbeat sentiment in your config) and let it own the face.
 - **Edit vs regenerate tradeoff.** Full regeneration invents the scene and tends to look generated; strict single-image edits inherit the base's flaws. What usually works is a composite: an approved reference for the face, a real background plate, and an instruction to place the subject in that scene.
 - **Likeness for video thumbnails or posters must match the footage.** Details visible in the video (clothing, accessories, grooming) and a background taken from the video itself should be checked against real frames, not approved by eye alone. If your install has a thumbnail or video workflow that checks likeness against the footage, use it for this case.

@@ -6,7 +6,8 @@
  * refs:
  *   overdue-review  — open rows whose review_by is missing or ≤ today (value = count)
  *   unowned-high    — open High/Critical rows with no owner or no mitigation (value = count)
- *   new-stores      — d1/r2/kv/vectorize assets first observed in Atlas ON OR AFTER the day the estate data
+ *   new-stores      — d1/r2/kv/vectorize assets the estate data map does not name by canonical key and that Atlas first
+ *                     observed ON OR AFTER the day the estate data
  *                     map was generated, i.e. stores nobody has classified (value = count). This is the
  *                     Atlas-delta trigger for re-modeling: a new store fails the question, the
  *                     router turns a persisting fail into an Achilles ticket.
@@ -14,6 +15,7 @@
  * Overrides (tests): THREATMODEL_DATA_DIR (register dir), SOCRATES_ATLAS_SNAPSHOT (snapshot path).
  */
 
+import { estatePath, readEstate } from "../../CASSANDRA/Estate";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -35,7 +37,7 @@ const STORE_KINDS = new Set(["d1_database", "r2_bucket", "kv_namespace", "vector
 const today = () => new Date().toISOString().slice(0, 10);
 
 /**
- * The estate data map's own generated stamp, from its header line: a date, or a UTC timestamp (2026-10-12T20:45Z)
+ * The estate data map's own generated stamp, from its header line: a date, or a UTC timestamp (2031-01-01T12:00Z)
  * when the map gives one. Null when the map is absent.
  */
 export function dataMapDate(dir: string): string | null {
@@ -48,8 +50,13 @@ export function dataMapDate(dir: string): string | null {
 export function overdueReview(risks: Risk[]): Risk[] {
   return risks.filter((r) => r.status !== "closed" && (!r.review_by || r.review_by <= today()));
 }
+/**
+ * An accepted risk with an owner is a decision someone made: acceptance is its response, so it needs no mitigation.
+ * An accepted risk without an owner still fails because acceptance requires an owner.
+ */
 export function unownedHigh(risks: Risk[]): Risk[] {
-  return risks.filter((r) => r.status !== "closed" && (r.level === "High" || r.level === "Critical") && (!r.owner || r.mitigations.length === 0));
+  return risks.filter((r) => r.status !== "closed" && (r.level === "High" || r.level === "Critical")
+    && (!r.owner || (r.mitigations.length === 0 && r.status !== "accepted")));
 }
 /**
  * The map carries a date, not a time, so a store first observed ON the map's day cannot be
@@ -61,10 +68,12 @@ export function unownedHigh(risks: Risk[]): Risk[] {
  * Stores first observed at or after the map. A date-only stamp counts the whole day as unreviewed, so a store first seen
  * on the map's own date stays flagged; a timestamp stamp lets a map written later that day cover what it classified.
  */
-export function newStores(snap: Snapshot, since: string): string[] {
+export function newStores(snap: Snapshot, since: string, mapText = ""): string[] {
   const after = since.length > 10 ? (t: string) => Date.parse(t) >= Date.parse(since) : (t: string) => t.slice(0, 10) >= since;
+  // A store the map names by its canonical key is classified, whatever the header stamp says: addenda add rows
+  // without rewriting the stamp.
   return (snap.assets ?? [])
-    .filter((a) => STORE_KINDS.has(a.kind) && a.status === "active" && after(a.first_observed_at))
+    .filter((a) => STORE_KINDS.has(a.kind) && a.status === "active" && after(a.first_observed_at) && !mapText.includes(a.canonical_key))
     .map((a) => a.canonical_key);
 }
 
@@ -74,12 +83,15 @@ export const threatmodel: Adapter = {
 
   async answers(questions: Question[]): Promise<AnswerInput[]> {
     const dir = dataDir();
-    const registerPath = join(dir, "risk-register.json");
+    const registerPath = estatePath(dir);
     const unknown = (q: Question, evidence: string, untouched: string[]): AnswerInput => ({
       question_id: q.id, verdict: "unknown", evidence, computed_from: { touched: [], untouched }, closer_version: VERSION,
     });
-    if (!existsSync(registerPath)) return questions.map((q) => unknown(q, `risk register missing at ${registerPath}`, ["threatmodel:risk-register.json"]));
-    const store = JSON.parse(readFileSync(registerPath, "utf8")) as { updated?: string; risks: Risk[] };
+    // The estate file is read only through Cassandra's Estate.ts (Socrates ISA ISC-32).
+    const read = readEstate<Risk>(registerPath);
+    if (read.state === "absent") return questions.map((q) => unknown(q, `risk register missing at ${registerPath}`, ["threatmodel:risk-register.json"]));
+    if (read.state === "error") return questions.map((q) => unknown(q, `risk register unreadable: ${read.error}`, ["threatmodel:risk-register.json"]));
+    const store = { updated: read.updated ?? undefined, risks: read.risks };
     const registerTouched = `threatmodel:risk-register.json (${store.updated ?? "?"})`;
 
     return questions.map((q) => {
@@ -106,11 +118,11 @@ export const threatmodel: Adapter = {
         const since = dataMapDate(dir);
         if (!since) return unknown(q, "EstateDataMap.md missing or carries no generated date — run ThreatModel/SensitiveDataMap", ["threatmodel:EstateDataMap.md"]);
         const sp = snapshotPath();
-        if (!existsSync(sp)) return unknown(q, "atlas snapshot missing — run `bun LIFEOS/ATLAS/Atlas.ts export`", ["atlas:snapshot"]);
+        if (!existsSync(sp)) return unknown(q, "atlas snapshot missing — run `bun LIFEOS/CENSUS/estate/Estate.ts export`", ["atlas:snapshot"]);
         const snap = JSON.parse(readFileSync(sp, "utf8")) as Snapshot;
         const age = snap.generated_at ? Date.now() - Date.parse(snap.generated_at) : Number.POSITIVE_INFINITY;
         if (age > 6 * 3600_000) return unknown(q, `atlas snapshot is ${Math.round(age / 3600_000)}h old — treating as unobservable`, ["atlas:snapshot"]);
-        const fresh = newStores(snap, since).sort();
+        const fresh = newStores(snap, since, readFileSync(join(dir, "EstateDataMap.md"), "utf8")).sort();
         return {
           question_id: q.id, verdict: fresh.length === 0 ? "pass" : "fail", value: fresh.length,
           evidence: fresh.length ? `${fresh.length} store(s) first observed on or after the ${since} data map: ${fresh.slice(0, 8).join(", ")}${fresh.length > 8 ? ", …" : ""}` : `no data store newer than the ${since} data map`,

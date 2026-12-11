@@ -1,7 +1,7 @@
 import { mkdirSync, readdirSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { invariant, InvariantViolation } from "../../TOOLS/Invariant";
-import { mtime, readText, type Cache } from "../Cache";
+import { directlyIn, mtime, readJson, readText, type Cache } from "../Cache";
 
 /** Live subagent transcripts, shared by every session through a 10-second cache and a stale-after-60-second mkdir lock. */
 const memo = new WeakMap<Cache, string[]>();
@@ -34,12 +34,46 @@ function findLiveTranscripts(projects: string, now: number): string[] | null {
   return found;
 }
 
+/** A session Claude Code lists as live: its process, whether it is mid-turn, and when its entry last changed (epoch seconds). */
+interface LiveSession { pid: number; busy: boolean; at: number }
+
 /**
- * Whether any Claude Code session on this machine wrote to its transcript within `window` seconds: a main transcript
- * (projects/<project>/<session>.jsonl) or a live subagent. Drives the shared usage TTL, which no longer depends on whichever
- * session happened to render.
+ * Claude Code's own table of live sessions (`sessions/<pid>.json`: pid, status, updatedAt and statusUpdatedAt in
+ * milliseconds). Null when this harness keeps no table, or keeps entries of which none reads, so the caller falls back to
+ * the transcript scan instead of trusting a table it cannot parse.
+ */
+function liveSessions(claude: string): LiveSession[] | null {
+  const dir = join(claude, "sessions");
+  let names;
+  try { names = readdirSync(dir).filter((name) => name.endsWith(".json")); } catch { return null; }
+  const sessions: LiveSession[] = [];
+  for (const name of names) {
+    const entry = readJson(join(dir, name));
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const { pid, status, updatedAt, statusUpdatedAt } = entry as Record<string, unknown>;
+    if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 || typeof status !== "string") continue;
+    const ms = Math.max(typeof updatedAt === "number" ? updatedAt : 0, typeof statusUpdatedAt === "number" ? statusUpdatedAt : 0);
+    sessions.push({ pid, busy: status === "busy", at: Math.floor(ms / 1000) });
+  }
+  return names.length > 0 && sessions.length === 0 ? null : sessions;
+}
+
+/** The transcript scan below stops here and answers "active": its cost grows with the archive, and a planner may not block. */
+const SCAN_BUDGET_MS = 500;
+
+/**
+ * Whether any Claude Code session on this machine is working: mid-turn now, or changed state within `window` seconds.
+ * Drives the shared usage TTL, which no longer depends on whichever session happened to render.
+ *
+ * The answer comes from Claude Code's table of live sessions, a handful of small files however large the transcript
+ * archive grows. A synchronous archive walk can exceed the planner's step timeout and leave all shared readings stale.
+ * A harness with no table still gets the transcript scan (a main transcript or a live subagent written in the window),
+ * now under a time budget: an unfinished scan reads as active, the shorter TTL, which the endpoint's backoff bounds.
  */
 export function anySessionActive(state: { cache: Cache; now: number; claude: string }, window: number): boolean {
+  const live = liveSessions(state.claude);
+  if (live !== null) return live.some((session) => alive(session.pid) && (session.busy || state.now - session.at <= window));
+  const stopAt = performance.now() + SCAN_BUDGET_MS;
   if (backgroundTranscripts(state).length > 0) return true;
   const projects = join(state.claude, "projects");
   let top;
@@ -50,6 +84,7 @@ export function anySessionActive(state: { cache: Cache; now: number; claude: str
     try { files = readdirSync(join(projects, project.name), { withFileTypes: true }); } catch { continue; }
     for (const file of files) {
       if (!file.isFile() || !file.name.endsWith(".jsonl")) continue;
+      if (performance.now() > stopAt) return true;
       const at = mtime(join(projects, project.name, file.name));
       if (at > 0 && state.now - at <= window) return true;
     }
@@ -96,7 +131,7 @@ function tryMkdir(path: string): boolean {
  */
 export function acquireLock(cache: Cache, name: string, staleAfter: number): Lock | null {
   const path = cache.path(name);
-  invariant(path.startsWith(cache.root + "/") && staleAfter > 0, "refresh locks live directly in the cache root");
+  invariant(directlyIn(cache.root, path) && staleAfter > 0, "refresh locks live directly in the cache root");
   const ownerFile = join(path, "owner");
   if (!tryMkdir(path)) {
     if (cache.now - mtime(path) < staleAfter) return null;
@@ -111,7 +146,7 @@ export function acquireLock(cache: Cache, name: string, staleAfter: number): Loc
     path,
     release() {
       if (!held.delete(lock)) return;
-      invariant(path.startsWith(cache.root + "/"), "a lock release stays in the cache root");
+      invariant(directlyIn(cache.root, path), "a lock release stays in the cache root");
       if (readText(ownerFile)?.trim() !== token) return;
       rmSync(ownerFile, { force: true });
       try { rmdirSync(path); } catch { /* already gone */ }
@@ -166,13 +201,13 @@ export async function runRefreshes(jobs: readonly RefreshJob[], deadlineMs: numb
 /** A mutex whose holder writes its pid. `reapable` decides, from the recorded owner and the lock's age, whether an existing holder is dead. */
 export function acquireOwnedLock(cache: Cache, name: string, reapable: (owner: number | null, age: number) => boolean): Lock | null {
   const path = cache.path(name);
-  invariant(path.startsWith(cache.root + "/"), "refresh locks live directly in the cache root");
+  invariant(directlyIn(cache.root, path), "refresh locks live directly in the cache root");
   return acquireOwnedLockAt(path, cache.now, reapable);
 }
 
 /** The same mutex at an absolute path, for caches an environment variable moves out of the cache root. */
 export function acquireOwnedLockAt(path: string, now: number, reapable: (owner: number | null, age: number) => boolean): Lock | null {
-  invariant(path.startsWith("/") && path.endsWith(".lock"), "an owned lock is an absolute .lock directory");
+  invariant(isAbsolute(path) && path.endsWith(".lock"), "an owned lock is an absolute .lock directory");
   const pidFile = join(path, "pid");
   if (!tryMkdir(path)) {
     const text = readText(pidFile)?.trim() ?? "";

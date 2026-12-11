@@ -9,6 +9,7 @@
  *   - on-disk dir not listed in inventory (unknown subsystem)
  *   - inventory row whose Status says it must exist, with no on-disk dir
  *   - inventory row carrying a Status this checker does not recognise
+ * and also reports any on-disk entry statSync cannot read (public issue #2704).
  *
  * The Status column decides whether absence is drift, and only a recognised
  * value grants silence. `active` rows must exist; `on-demand`, `reserved` and
@@ -16,7 +17,7 @@
  * — previously every value other than `active` bought silence, so a typo and a
  * deliberate exemption were indistinguishable.
  *
- * TRIGGER: SessionEnd hook (called from DocIntegrity.hook.ts)
+ * TRIGGER: SessionEnd hook (step memory-dir of SessionEndMaintenance.hook.ts)
  *
  * READS:
  *   LIFEOS/DOCUMENTATION/Memory/MemorySystem.md (Directory Inventory table)
@@ -77,7 +78,7 @@ const KNOWN_STATUS = new Set([...MUST_EXIST, ...MAY_BE_ABSENT]);
  * the subsystem name and nothing that churns (no counts, no timestamps).
  */
 interface DriftItem {
-  kind: 'unknown_on_disk' | 'missing_active' | 'unclassified_status' | 'inventory_unparseable';
+  kind: 'unknown_on_disk' | 'missing_active' | 'unclassified_status' | 'inventory_unparseable' | 'unreadable';
   key: string;
   detail: string;
 }
@@ -156,25 +157,34 @@ function parseInventory(): InventoryRow[] | null {
   return rows;
 }
 
-function listMemoryDirsOnDisk(): string[] {
+/** An entry statSync could not read, with its errno code (ENOENT for a broken symlink, EACCES, ...). */
+interface UnreadableEntry {
+  entry: string;
+  code: string;
+}
+
+function listMemoryDirsOnDisk(): { dirs: string[]; unreadable: UnreadableEntry[] } {
   if (!existsSync(MEMORY_DIR)) {
     console.error(`${TAG} MEMORY dir does not exist: ${MEMORY_DIR}`);
-    return [];
+    return { dirs: [], unreadable: [] };
   }
 
   const entries = readdirSync(MEMORY_DIR);
   const dirs: string[] = [];
+  const unreadable: UnreadableEntry[] = [];
   for (const entry of entries) {
     if (IGNORED_NAMES.has(entry)) continue;
     if (IGNORED_FILES.has(entry)) continue;
     const fullPath = join(MEMORY_DIR, entry);
     try {
       if (statSync(fullPath).isDirectory()) dirs.push(entry);
-    } catch {
-      // skip unreadable entries
+    } catch (err) {
+      // An unreadable entry is reported, not skipped: skipping it made the drift
+      // check read clean for it (public issue #2704, @drpaulobernardy).
+      unreadable.push({ entry, code: (err as NodeJS.ErrnoException)?.code ?? 'UNKNOWN' });
     }
   }
-  return dirs.sort();
+  return { dirs: dirs.sort(), unreadable };
 }
 
 /**
@@ -185,12 +195,24 @@ function listMemoryDirsOnDisk(): string[] {
  * unclassified rather than ALSO as missing, because the remedy is the same
  * sentence either way and two lines for one row trains people to skim.
  */
-export function computeDrift(inventory: InventoryRow[], onDisk: string[]): DriftItem[] {
+export function computeDrift(inventory: InventoryRow[], onDisk: string[], unreadable: UnreadableEntry[] = []): DriftItem[] {
   const inventoryByName = new Map<string, InventoryRow>();
   for (const row of inventory) inventoryByName.set(row.name, row);
   const onDiskSet = new Set(onDisk);
+  const unreadableSet = new Set(unreadable.map((u) => u.entry));
 
   const drift: DriftItem[] = [];
+
+  // Direction 0: entries statSync could not read, whatever their inventory row
+  // says — a broken symlink or a permission error is drift whether or not the
+  // name is listed (public issue #2704, @drpaulobernardy).
+  for (const u of unreadable) {
+    drift.push({
+      kind: 'unreadable',
+      key: `unreadable:${u.entry}`,
+      detail: `MEMORY/${u.entry} exists but cannot be read (${u.code}${u.code === 'ENOENT' ? ', likely a broken symlink' : ''}). Repair or remove it.`,
+    });
+  }
 
   // Direction 1: dirs on disk not in inventory.
   for (const dir of onDisk) {
@@ -227,7 +249,8 @@ export function computeDrift(inventory: InventoryRow[], onDisk: string[]): Drift
       });
       continue;
     }
-    if (MUST_EXIST.has(row.status) && !onDiskSet.has(row.name)) {
+    // An unreadable entry already has its own finding; one row, one finding.
+    if (MUST_EXIST.has(row.status) && !onDiskSet.has(row.name) && !unreadableSet.has(row.name)) {
       drift.push({
         kind: 'missing_active',
         key: `missing_active:${row.name}`,
@@ -273,8 +296,8 @@ export async function handleMemoryDirIntegrity(): Promise<void> {
     return;
   }
 
-  const onDisk = listMemoryDirsOnDisk();
-  const drift = computeDrift(inventory, onDisk);
+  const { dirs: onDisk, unreadable } = listMemoryDirsOnDisk();
+  const drift = computeDrift(inventory, onDisk, unreadable);
 
   // Report.
   if (drift.length === 0) {

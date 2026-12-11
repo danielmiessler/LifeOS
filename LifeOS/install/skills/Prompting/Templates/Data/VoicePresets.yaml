@@ -5,9 +5,9 @@
 version: 1.0.0
 last_updated: 2025-12-09
 
-# Default voice settings (Fish Audio)
+# Default voice settings (ElevenLabs)
 defaults:
-  model: drama-3
+  model: eleven_v4
   default_rate_wpm: 175
   volume: 0.80
   output_format: mp3

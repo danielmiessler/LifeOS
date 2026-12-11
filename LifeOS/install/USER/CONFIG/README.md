@@ -22,7 +22,7 @@ single source of truth for "where does my stuff live and how do I authenticate."
 `LIFEOS_CONFIG.toml` itself does **not** store credentials. Secrets live in
 two places:
 
-- **`~/.claude/.env`** — environment variables (`FISH_API_KEY`,
+- **`~/.claude/.env`** — environment variables (`ELEVENLABS_API_KEY`,
   etc.). Pulse loads this on boot. The installer writes here when you
   complete the voice setup steps.
 - **`~/.claude/LIFEOS/USER/CONFIG/CREDENTIALS/`** — credential JSON files (Google

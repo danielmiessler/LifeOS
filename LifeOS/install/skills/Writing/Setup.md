@@ -10,7 +10,7 @@ This skill writes and repairs long-form prose in your own voice, turns dictated 
 
 The pattern audit and the transcript assembly work with no set-up at all. Writing in your voice needs a voice model: a small set of files describing prose you actually wrote, measured into target bands. The skill holds the tools (`VoiceMetrics.ts`, `BuildVoiceProfile.ts`, `VoiceGate.ts`, `VoiceJudge.ts`); the model is your data and lives under `LIFEOS/USER/`. A config file tells the tools where it is. Until it exists, the voice gate and judge stop with exit 2 and point back here.
 
-Optional extras: a published-content index you can query for your past positions (any CLI that answers `status`, `opinion "<topic>"` and `post "<topic>" <n>`), a Pangram account for detector scores, and the Interceptor skill, which the Preview intent uses to look at a rendered draft before opening it for you. Without Interceptor, Preview still renders and opens the page and says it was not checked visually.
+Optional extras: a published-content index you can query for your past positions (any CLI that answers `status`, `opinion "<topic>"` and `post "<topic>" <n>`), a Pangram account for detector scores, and the Interceptor skill, which the Preview intent uses to look at a rendered draft before handing it to you. Without Interceptor, Preview still renders the page and hands it over as a link, and says it was not checked visually.
 
 The voice gate's construction checks are defaults, not rules about your voice. It counts eleven machine-prose constructions, blocks eight of them outright (`hard_zero`), and treats a spaced em dash as a retired habit (`house_style_only`, so the default style is a closed `word—word` dash). The long-form judge's register rubric holds no taste of its own: it grades whether a draft's emotional register matches your exemplars. Each construction check is a config key below, and your preferred register goes in `PREFERENCES.md`; leave a key or section out to keep the default.
 
@@ -68,7 +68,7 @@ Alex Example opens every short post in the Field Notes series with "Field notes:
 |---|---|---|
 | `voice_dir` | yes | Directory holding your voice model files (next table). Absolute, or relative to the install root (the folder that holds `LIFEOS/`). |
 | `corpus_cli` | no | A CLI that searches your published writing. When set, the voice intents check your published position on a topic before drafting; when unset they skip that check and say so. |
-| `preview_browser` | for previews | The browser app a rendered draft opens in (macOS `open -a "<app>"`). |
+| `preview_browser` | no | Not used by Preview now: it hands over a share link and opens a browser only when the principal asks (`LIFEOS/TOOLS/ShowPrincipal.ts`). |
 | `judge_hedge_examples`, `judge_plain_word_examples`, `judge_excitement_examples`, `judge_worry_examples` | no | Example phrases from your own writing that the voice judge quotes in its rubrics. Unset, the rubrics tell the judge to read them off your exemplars. Keep any quotes you want shown. |
 | `remedy_hedges`, `remedy_intensifiers` | no | Words the voice gate suggests when a draft has no hedging or no visible enthusiasm. Unset, it suggests a short neutral list. |
 | `sentence_reach_words` | no | The word range your explanatory sentences reach (read it off `VoiceProfile.md`), e.g. `25-40`. The voice judge and gate name it; unset, they ask for long sentences with no range. |
@@ -98,14 +98,6 @@ version: 1.0.0
 
 - `flywheel` — Alex Example's own strategy vocabulary.
 
-## Short register rubric
-
-Does the post sound level and specific?
-
-5 — The reaction is stated plainly and tied to one concrete detail.
-3 — Level, but vague.
-1 — Breathless or portentous. Ends on an abstraction.
-
 ## Register rubric
 
 Is the register calm and exact rather than breathless?
@@ -119,7 +111,6 @@ Is the register calm and exact rather than breathless?
 |---|---|---|
 | `## Severity overrides` | the AI-pattern audit (`LIFEOS/DOCUMENTATION/Writing/AIWritingPatterns.md`) | Patterns whose severity you raise or lower for your voice, one bullet each, for example making negations a hard ban. |
 | `## House vocabulary (never flagged)` | the AI-pattern audit | Words you use on purpose, one bullet each, that the audit must not flag even where the generic pattern list would. |
-| `## Short register rubric` | `Tools/WritingConfig.ts`, graded by `VoiceJudge.ts --short` | Your preferred register for short posts as a 5/3/1 rubric. It replaces the neutral default, which grades whether the post's register matches your reference posts (`PostExemplars.md`). The whole section body is the rubric. A body of exactly `none` drops the dimension from the short-form judge. Read from this file only. |
 | `## Register rubric` | `Tools/WritingConfig.ts`, graded by `VoiceJudge.ts` | Your preferred long-form register as a 5/3/1 rubric. It replaces the neutral default, which grades whether the register matches your exemplars. The whole section body is the rubric, so keep commentary out of it. A body of exactly `none` drops the register dimension. An older install's `## Register rubric` in `Config.md` still works; this file wins when both are set. |
 
 ### The voice model, in `voice_dir`

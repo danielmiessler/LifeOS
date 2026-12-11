@@ -18,15 +18,18 @@ import { join } from "path";
 import { existsSync, readFileSync, readdirSync } from "fs";
 import { homedir } from "node:os";
 import { workflowsConfigPath } from "../../TOOLS/WorkflowsConfig"
+import { lifeosPath } from "../../TOOLS/Paths"
+import { loadLifeosConfig } from "../../TOOLS/LifeosConfig"
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
 const MODULE = "bunker";
 // Bunker CODE folded under Pulse (data/code separation); DATA (shots) lives in
 // the USER config tree, so shot images are read from there, never from BUNKER_DIR.
-const BUNKER_DIR = process.env.BUNKER_DIR || join(HOME, ".claude", "LIFEOS", "PULSE", "Bunker");
+const BUNKER_DIR = process.env.BUNKER_DIR || lifeosPath("PULSE", "Bunker");
 const BUNKER_BIN = join(BUNKER_DIR, "bin", "bunker.ts");
-const BUNKER_SHOTS_DIR = join(HOME, ".config", "LIFEOS", "USER", "PULSE", "Bunker", "shots");
-const CODESWEEP_DIR = join(HOME, ".config", "LIFEOS", "USER", "PULSE", "Bunker", "codesweep");
+const USER_BUNKER_DIR = lifeosPath("USER", "PULSE", "Bunker");
+const BUNKER_SHOTS_DIR = join(USER_BUNKER_DIR, "shots");
+const CODESWEEP_DIR = join(USER_BUNKER_DIR, "codesweep");
 
 interface State {
   running: boolean;
@@ -42,17 +45,35 @@ const state: State = { running: false, startedAt: null, cache: null, lastFetch: 
 // clock and writes the full snapshot to SNAPSHOT_PATH; this module only reads
 // the file. An in-process scan cannot outlive a request timeout, cannot
 // self-probe Pulse, and never overlaps the monitor's own cycle.
-const BUNKER_SNAPSHOT = join(HOME, ".config", "LIFEOS", "USER", "PULSE", "Bunker", "snapshot.json");
-// launchd cadence is 900s; two missed cycles means the monitor is not running.
-const STALE_AFTER_MS = 2 * 15 * 60_000;
-// A sweep can outlast a cycle (34 min on 2026-10-08), so age runs from when the
+const BUNKER_SNAPSHOT = join(USER_BUNKER_DIR, "snapshot.json");
+// Two missed monitor cycles make a snapshot stale (Bunker ISA ISC-252). Installations can set
+// integrations.bunker.monitor_interval_minutes in LIFEOS_CONFIG.toml to match their monitor.
+function monitorCadenceMs(): number {
+  const fallback = 60 * 60_000;
+  try {
+    const bunker = loadLifeosConfig().integrations.bunker as { monitor_interval_minutes?: unknown } | undefined;
+    const minutes = bunker?.monitor_interval_minutes;
+    return typeof minutes === "number" && Number.isFinite(minutes * 120_000) && minutes > 0
+      ? minutes * 60_000
+      : fallback;
+  } catch {
+    return fallback;
+  }
+}
+export const MONITOR_CADENCE_MS = monitorCadenceMs();
+export const STALE_AFTER_MS = 2 * MONITOR_CADENCE_MS;
+// A sweep can outlast a cycle, so age runs from when the
 // last sweep finished, and the allowance grows by that sweep's own duration.
 let lastCompleted: Date | null = null;
 let lastSweepMs = 0;
 
+/** What the page says when the Bunker harness is not on this machine. */
+const BUNKER_UNSET = "Bunker is not set up on this machine. Once it is, each app you register shows its health, probes and security here.";
+
 async function refresh(): Promise<{ ok: boolean; reason?: string }> {
+  if (!bunkerAvailable()) return { ok: false, reason: BUNKER_UNSET };
   if (!existsSync(BUNKER_SNAPSHOT)) {
-    return { ok: false, reason: `no snapshot at ${BUNKER_SNAPSHOT} — the launchd monitor (com.lifeos.bunkermonitor) has not completed a sweep yet` };
+    return { ok: false, reason: "no snapshot yet — the Bunker monitor has not completed a sweep" };
   }
   try {
     const snap = JSON.parse(readFileSync(BUNKER_SNAPSHOT, "utf8"));
@@ -67,20 +88,22 @@ async function refresh(): Promise<{ ok: boolean; reason?: string }> {
   }
 }
 
+/** A snapshot is stale after two monitor cycles plus the duration of the last sweep. */
+export function snapshotIsStale(ageMs: number, sweepMs: number): boolean {
+  return ageMs > STALE_AFTER_MS + sweepMs;
+}
+
 function snapshotAge(): { stale: boolean; reason?: string } {
   if (!state.lastFetch) return { stale: true, reason: "no snapshot yet — first scan pending" };
   const age = Date.now() - (lastCompleted ?? state.lastFetch).getTime();
-  if (age > STALE_AFTER_MS + lastSweepMs) return { stale: true, reason: `snapshot is ${Math.round(age / 60_000)} min old — monitor missed ≥2 cycles` };
+  if (snapshotIsStale(age, lastSweepMs)) return { stale: true, reason: `snapshot is ${Math.round(age / 60_000)} min old — monitor missed ≥2 cycles` };
   return { stale: false };
 }
 
 export async function start(): Promise<void> {
   console.log(`[${MODULE}] Starting...`);
-  // health() has consulted bunkerAvailable() since 2026-07-31 (report absence
-  // honestly rather than a status); start() never did. So a public install —
-  // where the CLI is a containment zone and genuinely absent — still spawned a
-  // 300s timer against a path that cannot exist, for the life of the daemon,
-  // with nothing reporting it. Same check, one layer earlier.
+  // Use the same availability check as health() so an install without the CLI does not
+  // start a background snapshot poll.
   // public issue #1898, @bnkath2o — same class as #1750.
   if (!bunkerAvailable()) {
     console.log(
@@ -94,7 +117,7 @@ export async function start(): Promise<void> {
   state.startedAt = new Date();
   const first = await refresh();
   if (!first.ok) console.warn(`[${MODULE}] initial snapshot read failed: ${first.reason}`);
-  // A file read, so a 60s re-read costs nothing; the monitor writes every 900s.
+  // Poll the cached snapshot file independently of the monitor's sweep schedule.
   state.pollHandle = setInterval(() => {
     refresh().then((r) => { if (!r.ok) console.warn(`[${MODULE}] snapshot read failed: ${r.reason}`); });
   }, 60_000);
@@ -113,11 +136,8 @@ export async function stop(): Promise<void> {
 /** Is the Bunker implementation actually present on this install?
  *
  * `LIFEOS/PULSE/Bunker/**` is a containment zone: the concept ships via
- * DOCUMENTATION, the implementation stays private. This module ships. Before
- * 2026-07-31 it reported `healthy`/`stopped` regardless, so a public install
- * rendered a Bunker tab fronting a binary that cannot exist — the same
- * boundary-crossing defect as the Hermes manifest importing into the zone,
- * one layer up. Report absence honestly instead of a status. */
+ * DOCUMENTATION, and the implementation stays private. Pulse uses this check
+ * to report an unconfigured integration when the CLI is absent. */
 export function bunkerAvailable(): boolean {
   return existsSync(BUNKER_BIN);
 }
@@ -157,11 +177,8 @@ let pentestCache: { at: number; online: boolean } | null = null;
 
 // Every deployed worker NAME is an install-private fact and lives in the
 // private config file — never in this source — so shipped code carries no
-// private-infrastructure identifiers (G18). `pentest_worker` was already
-// config-sourced; `security_worker` and `site_health_worker` joined it after
-// Max's 7.31.5 audit found their kebab-case names hardcoded two lines below a
-// comment claiming exactly this property. Defaults are generic shapes, not
-// this install's names: an install with different names sets the keys.
+// private-infrastructure identifiers (G18). Every worker name comes from the
+// config file; none has a default shape, so an install sets the keys it uses.
 // public PR #2112, @pai-scaffolde: A worker exists only when its key is set.
 // ~/.config/workflows/config.yaml is Workflows' general config, so its presence says
 // nothing about these two scanners. Defaulting their names turned a missing
@@ -184,7 +201,7 @@ function cloudConfig(): { subdomain: string; token: string; pentestWorker?: stri
 // (the old return type) made "no security system installed" and "scanner is
 // down" render identically as a BLANK panel — and a blank security panel reads
 // as "no findings / all clear", the most dangerous possible misread (a blank
-// card is broken, not acceptable — OPERATIONAL_PREFERENCES § Deploy & verify). The
+// card is broken, not acceptable — PREFERENCES § Deploy & verify). The
 // caller now renders `unreachable` as a red/degraded card face, never empty.
 type ScanFetch =
   | { state: "ok"; report: ScanReport }
@@ -257,18 +274,20 @@ function securityForApp(appName: string, report: ScanReport): AppSecurity | null
 }
 
 // ── Cloud site-health (site-health worker) ──
-// The hourly-cron cloud uptime checker over every deployed site. Its data used
-// to be a public no-auth dashboard; it's now authenticated and read here
-// server-side so the roster and uptime history stay private and live in Pulse.
+// Pulse reads the authenticated cloud uptime checker server-side to keep the roster and uptime history private.
 
-interface SiteHealthApp { name: string; type: string; url: string; state: string; pass: number; fail: number; updated_at: string; since: string; history?: { state: string }[] }
+interface SiteHealthApp { name: string; type: string; url: string; state: string; pass: number; fail: number; updated_at: string | null; since: string | null; history?: { state: string }[] }
 
 let siteHealthCache: { at: number; body: unknown } | null = null;
+
+/** True when the install has a site-health worker to read. */
+export function siteHealthConfigured<T extends { siteHealthWorker?: string }>(cfg: T | null): cfg is T & { siteHealthWorker: string } { return Boolean(cfg?.siteHealthWorker); }
 
 async function siteHealthReport(): Promise<Response> {
   if (siteHealthCache && Date.now() - siteHealthCache.at < 60_000) return Response.json(siteHealthCache.body);
   const cfg = cloudConfig();
-  if (!cfg || !cfg.siteHealthWorker) return Response.json({ error: "site-health worker not configured" }, { status: 503 });
+  // An install without the worker is not faulted: 200 { configured: false } lets the page draw a neutral NOT INSTALLED (public issue #2552, @hjbrandt).
+  if (!siteHealthConfigured(cfg)) return Response.json({ configured: false, reason: "No site-health monitor is set up, so there is no uptime history to show." });
   try {
     const r = await fetch(`https://${cfg.siteHealthWorker}.${cfg.subdomain}.workers.dev/status`, {
       headers: { Authorization: `Bearer ${cfg.token}` },
@@ -295,7 +314,7 @@ async function siteHealthReport(): Promise<Response> {
 // ── Monitoring cost (Cloudflare Workers) ──
 // Real request counts from the Cloudflare GraphQL Analytics API for the workers
 // that run the uptime + security monitoring, projected to a monthly figure and
-// priced against the Workers Paid plan. Token/account read server-side from the
+// priced against the plan constants below. Token/account read server-side from the
 // canonical env; nothing sensitive reaches the browser.
 
 // The optional pentest and alert-email workers (private names, from config)
@@ -303,18 +322,15 @@ async function siteHealthReport(): Promise<Response> {
 // interpolation into the regex is safe.
 export function monitorWorkersRe(): RegExp {
   // Built from the SAME config-sourced names the report fetchers use, so an
-  // install whose workers are named differently still gets them costed. The
-  // hardcoded pair here survived the 7.31.5 config refactor two functions
-  // above and would have silently omitted both workers from the cost card on
-  // every non-default install (Max audit, 7.31.6). The email worker's name was
-  // still a literal here until the 8.621.0 audit; it is `email_worker` now.
+  // install whose workers are named differently still gets them costed.
   const cfg = cloudConfig();
   const names = [cfg?.securityWorker, cfg?.siteHealthWorker, cfg?.emailWorker, cfg?.pentestWorker]
     .filter((n): n is string => Boolean(n));
   // An empty alternation would match every worker on the account; none configured costs none.
   return names.length ? new RegExp(names.join("|")) : /(?!)/;
 }
-// Workers Paid: $5/mo flat includes 10M requests; $0.30 per additional million.
+// Cloudflare's published Workers Paid list pricing: a flat monthly fee that includes a request quota, then a per-million rate.
+const CF_PLAN_FLAT_USD = 5;
 const CF_INCLUDED_REQUESTS = 10_000_000;
 const CF_OVERAGE_PER_MILLION = 0.30;
 
@@ -336,7 +352,7 @@ function cfCreds(): { acct: string; token: string } | null {
 async function costReport(): Promise<Response> {
   if (costCache && Date.now() - costCache.at < 60 * 60_000) return Response.json(costCache.body);
   const creds = cfCreds();
-  if (!creds) return Response.json({ error: "cloudflare credentials not found in env" }, { status: 503 });
+  if (!creds) return Response.json({ configured: false, reason: "No Cloudflare account is connected, so there are no monitoring costs to show." });
   const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
   const query = `query($acct:String!,$since:Time!){viewer{accounts(filter:{accountTag:$acct}){workersInvocationsAdaptive(limit:200,filter:{datetime_geq:$since}){sum{requests} dimensions{scriptName}}}}}`;
   try {
@@ -353,18 +369,18 @@ async function costReport(): Promise<Response> {
       .sort((a: any, b: any) => b.reqPerMonth - a.reqPerMonth);
     const totalMonth = workers.reduce((n: number, w: any) => n + w.reqPerMonth, 0);
     const pctOfIncluded = (totalMonth / CF_INCLUDED_REQUESTS) * 100;
-    // Marginal cost: these workers sit inside the flat plan's included quota, so
-    // the true marginal cost is $0; the standalone figure shows what they'd cost
-    // if billed purely per-request.
+    // Marginal cost: only requests past the flat plan's included quota cost anything; the
+    // standalone figure shows what they'd cost if billed purely per-request.
     const standaloneMonthly = (totalMonth / 1_000_000) * CF_OVERAGE_PER_MILLION;
+    const marginalMonthly = (Math.max(0, totalMonth - CF_INCLUDED_REQUESTS) / 1_000_000) * CF_OVERAGE_PER_MILLION;
     const body = {
       updatedAt: new Date().toISOString(),
       totalReqPerMonth: totalMonth,
       includedRequests: CF_INCLUDED_REQUESTS,
       pctOfIncluded,
-      marginalMonthly: 0,
+      marginalMonthly,
       standaloneMonthly,
-      plan: "Workers Paid ($5/mo flat, 10M requests included)",
+      plan: `Workers Paid ($${CF_PLAN_FLAT_USD}/mo flat, ${CF_INCLUDED_REQUESTS / 1_000_000}M requests included)`,
       workers,
     };
     costCache = { at: Date.now(), body };
@@ -376,12 +392,10 @@ async function costReport(): Promise<Response> {
 
 async function securityScanReport(): Promise<Response> {
   const res = await fetchScan();
-  if (res.state !== "ok") {
-    return Response.json(
-      { error: res.state === "unreachable" ? `security scanner unreachable: ${res.reason}` : "security scanner not configured (~/.config/workflows/config.yaml)" },
-      { status: res.state === "unreachable" ? 502 : 503 },
-    );
+  if (res.state === "not-configured") {
+    return Response.json({ configured: false, reason: "No cloud security scanner is set up, so there are no cloud findings to show." });
   }
+  if (res.state !== "ok") return Response.json({ error: `security scanner unreachable: ${res.reason}` }, { status: 502 });
   const report = res.report;
   const failing = report.checks.filter((c) => c.status === "fail");
   const bySeverity: Record<string, number> = {};
@@ -414,9 +428,16 @@ interface CodeSweepState {
   error_at?: string;
 }
 
-/** Read-only presentation data. Bunker owns these files and Pulse never invokes a sweep. */
-export function codeSweepReport(codesweepDir = CODESWEEP_DIR): { apps: { app: string; state: CodeSweepState | null }[] } {
-  if (!existsSync(codesweepDir)) return { apps: [] };
+/** What the code-sweep panel says when no sweep has ever written its state folder (Pulse ISA F67). */
+export const CODESWEEP_UNSET = "No code sweep has run on this machine, so there is no white-box security state to show.";
+
+/**
+ * Read-only presentation data. Bunker owns these files and Pulse never invokes a sweep. A missing sweep folder means no
+ * sweep ever ran: the answer adds `configured: false` and why beside its empty list. A folder that exists with no app in it
+ * is set up and empty, and says nothing more.
+ */
+export function codeSweepReport(codesweepDir = CODESWEEP_DIR): { apps: { app: string; state: CodeSweepState | null }[]; configured?: false; reason?: string } {
+  if (!existsSync(codesweepDir)) return { apps: [], configured: false, reason: CODESWEEP_UNSET };
   let apps: string[];
   try { apps = readdirSync(codesweepDir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort(); } catch { return { apps: [] }; }
   return { apps: apps.map((app) => {
@@ -429,6 +450,12 @@ export function codeSweepReport(codesweepDir = CODESWEEP_DIR): { apps: { app: st
   }) };
 }
 
+/**
+ * The Bunker data API: the principal's own app monitor (scan grades, code-sweep state, site uptime, worker cost). Who may
+ * call it is decided before dispatch for every Pulse route by the caller gate in lib/host-guard.ts.
+ * It admits local processes and the principal on configured tailnet devices using an accepted hostname.
+ * POST /refresh also passes the cross-site write guard. Pinned by bunker.caller-gate.test.ts.
+ */
 export async function handleRequest(req: Request, pathname: string): Promise<Response | null> {
   if (!pathname.startsWith("/api/bunker")) return null;
   const sub = pathname.replace(/^\/api\/bunker/, "") || "/";
@@ -473,16 +500,10 @@ export async function handleRequest(req: Request, pathname: string): Promise<Res
       // snapshot; only the former never resolves, so name it on the wire.
       // (public issue #2018, @0bsolescence)
       const available = bunkerAvailable();
-      return Response.json({
-        apps: [],
-        summary: { apps: 0, green: 0, probesPass: 0, probesTotal: 0, manual: 0 },
-        lastFetch: null,
-        stale: true,
-        available,
-        stale_reason: available
-          ? "no snapshot yet — the monitor (com.lifeos.bunkermonitor) has not completed a sweep"
-          : "Bunker harness not deployed on this install",
-      });
+      const empty = { apps: [], summary: { apps: 0, green: 0, probesPass: 0, probesTotal: 0, manual: 0 }, lastFetch: null };
+      // Never set up is a state to invite, not a stale snapshot to alarm on.
+      if (!available) return Response.json({ ...empty, stale: false, available, configured: false, reason: BUNKER_UNSET });
+      return Response.json({ ...empty, stale: true, available, stale_reason: "no snapshot yet — the Bunker monitor has not completed a sweep" });
     }
     // Fold the cloud security grade into each app so every bay carries
     // "when was the last security check, and is it green/orange/red".

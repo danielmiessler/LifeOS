@@ -2,7 +2,7 @@
 name: Broadcast
 metadata:
   short-description: "Publish to X, LinkedIn, Bluesky, Instagram, X Articles, and Omny podcasts from one CLI; copy is written elsewhere first."
-version: 1.7.3
+version: 1.0.7.12
 evals:
   deterministic:
     - command: 'bun "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/Broadcast/src/index.ts" post --content "**Testing** my Broadcast setup" --platforms twitter --dry-run'
@@ -77,6 +77,7 @@ live in `~/.claude/.env`; LinkedIn, Bluesky and Instagram sessions live in `~/.b
 
 ## Gotchas
 
+- **Anything this skill writes in the principal's voice passes the Writing skill's voice check before the principal sees it or it goes out:** `bun skills/Writing/Tools/VoiceJudge.ts <file with the exact text> --blind` (`--short` for a social post, `--short --linkedin` for a LinkedIn post, which must also read as the principal talking casually) must exit 0. The send and publish tools refuse text with no passing check; a draft handed over to paste has only this rule, so the check runs every time. A flagged line is cut or plainly restated, never dressed up with feeling.
 - **"All channels" includes Instagram, which needs media.** A post with no media still goes to the three text platforms and reports Instagram as skipped, so ship an image whenever one exists.
 - **LinkedIn styling is converted from markdown, and required only under the house style.** `**bold**`, `# Header` and the rest become LinkedIn's styled text (the table in `Intents/LinkedIn.md`). With `house_style = true` in Config.md, every LinkedIn post (cross-posts, newsletter shares, edits) carries a `**bold**` hook line or `# Header` lines, the author's words stay verbatim with only the markup added, and `post` and `edit` refuse LinkedIn content with no bold span or header line (exit 1, dry-run included); `--linkedin-plain` is the named exception. With the key absent or `false` (the default), plain text posts as written. Either way, because `**` would show raw on X and Bluesky, LinkedIn gets its own run with its own styled file whenever styled text is shared with another platform.
 - **X text is weighted, never raw-truncated.** Every HTTP(S) URL counts as 23 characters, while Unicode uses X's code-point/emoji weighting. `X/Tools/TwitterText.ts` is the shared validator used by Broadcast and `X/Tools/post.ts`. Preserve the caller's exact text and full canonical URLs; if weighted length exceeds 280, fail closed instead of slicing or adding an ellipsis. After publishing, read the returned tweet with `X/Tools/read.ts` and confirm each `expanded_url` equals the intended canonical URL before reporting success.

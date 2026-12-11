@@ -5,7 +5,7 @@
  * cloud queued and the Mac's fallback clock also fired. A `timezone: principal` trigger is resolved by the caller
  * and passed in as `zone`.
  */
-import { nextScheduledAt } from "./v1.ts";
+import { nextScheduledAt, scheduledAfter } from "./v1.ts";
 import type { TriggerV2 } from "./format.ts";
 
 export type TimeTrigger = Extract<TriggerV2, { type: "schedule" | "interval" | "once" }>;
@@ -27,11 +27,8 @@ export function graceMinutes(trigger: TimeTrigger): number | undefined {
 /** Scheduled instants in (from, to], oldest first, at most `cap` (the newest are kept when the cap is hit). */
 export function occurrencesIn(trigger: TimeTrigger, from: Date, to: Date, zone: string, cap: number = OCCURRENCE_CAP): Occurrence[] {
   const out: Occurrence[] = [];
-  const push = (at: Date, kind: string) => {
-    out.push({ at, key: `${kind}:${at.toISOString()}` });
-    if (out.length > cap) out.shift();
-  };
-  if (to.getTime() <= from.getTime()) return out;
+  const limit = Math.floor(cap);
+  if (to.getTime() <= from.getTime() || !(limit > 0)) return out;
   switch (trigger.type) {
     case "once": {
       const at = new Date(trigger.at);
@@ -39,8 +36,13 @@ export function occurrencesIn(trigger: TimeTrigger, from: Date, to: Date, zone: 
       return out;
     }
     case "interval": {
-      const period = trigger.minutes * 60_000;
-      for (let k = Math.floor(from.getTime() / period) + 1; k * period <= to.getTime(); k++) push(new Date(k * period), "interval");
+      const period = trigger.minutes * MINUTE_MS;
+      const last = Math.floor(to.getTime() / period);
+      const first = Math.max(Math.floor(from.getTime() / period) + 1, last - limit + 1);
+      for (let k = first; k <= last; k++) {
+        const at = new Date(k * period);
+        out.push({ at, key: `interval:${at.toISOString()}` });
+      }
       return out;
     }
     case "schedule": {
@@ -49,19 +51,38 @@ export function occurrencesIn(trigger: TimeTrigger, from: Date, to: Date, zone: 
       // gap (spring forward, 02:30 fires at 03:00). The tz-aware parse only validates the expression and the zone.
       nextScheduledAt(cronProbe(trigger.cron, zone), from);
       const wallProbe = cronProbe(trigger.cron, "UTC");
-      const wallEnd = wallOf(to.getTime(), zone) + WALL_MARGIN_MS;
-      let cursor = new Date(wallOf(from.getTime(), zone) - WALL_MARGIN_MS);
-      const seen = new Set<number>();
-      for (let i = 0; i < cap * 4 + WALL_MARGIN_STEPS; i++) {
-        const wall = nextScheduledAt(wallProbe, cursor);
-        cursor = wall;
-        if (wall.getTime() > wallEnd) break;
-        const at = instantForWall(wall.getTime(), zone);
-        if (at <= from.getTime() || at > to.getTime() || seen.has(at)) continue;
-        seen.add(at);
-        push(new Date(at), "schedule");
+      // The v1 iterator walks forward. Start with the newest possible cap minutes, expanding into older
+      // windows for sparse schedules. A probe stops at the first excess occurrence and retries a shorter slice.
+      const oldest = from.getTime();
+      let end = to.getTime();
+      let span = limit * MINUTE_MS;
+      while (end > oldest && out.length < limit) {
+        const start = Math.max(oldest, end - span);
+        const wallStart = wallOf(start, zone) - WALL_MARGIN_MS;
+        const wallEnd = wallOf(end, zone) + WALL_MARGIN_MS;
+        const nextWall = scheduledAfter(wallProbe, new Date(wallStart));
+        const seen = new Set<number>();
+        let previous = wallStart;
+        while (seen.size <= limit - out.length) {
+          const wall = nextWall().getTime();
+          if (wall <= previous) throw new Error(`schedule scan did not advance past ${new Date(previous).toISOString()} for "${trigger.cron}"`);
+          if (wall > wallEnd) break;
+          previous = wall;
+          const at = instantForWall(wall, zone);
+          if (at > start && at <= end) seen.add(at);
+        }
+        if (seen.size > limit - out.length) {
+          span = Math.floor((end - start) / 2);
+          continue;
+        }
+        for (const instant of [...seen].reverse()) {
+          const at = new Date(instant);
+          out.push({ at, key: `schedule:${at.toISOString()}` });
+        }
+        end = start;
+        span = Math.min(span * 2, end - oldest);
       }
-      return out;
+      return out.reverse();
     }
   }
 }
@@ -71,12 +92,23 @@ const cronProbe = (cron: string, timezone: string) => ({ version: 1 as const, na
 
 /** Wall-clock scan margin: a DST shift moves an instant's wall clock by at most this much (ISC-120). */
 const WALL_MARGIN_MS = 3 * 3_600_000;
-const WALL_MARGIN_STEPS = 400;
 const MINUTE_MS = 60_000;
 const wallFormatters = new Map<string, Intl.DateTimeFormat>();
 
 /** The instant's local wall clock, read as if it were UTC (minute precision). */
+const wallMemo = new Map<string, number>();
 export function wallOf(instant: number, timeZone: string): number {
+  // Pure in (zone, minute); a schedule sweep asks for the same minutes many times (v1 ISA ISC-41). Bounded so a long-lived process stays small.
+  const memoKey = timeZone + "|" + Math.floor(instant / MINUTE_MS);
+  const hit = wallMemo.get(memoKey);
+  if (hit !== undefined) return hit;
+  if (wallMemo.size > 200_000) wallMemo.clear();
+  const wall = wallOfUncached(instant, timeZone);
+  wallMemo.set(memoKey, wall);
+  return wall;
+}
+
+function wallOfUncached(instant: number, timeZone: string): number {
   let fmt = wallFormatters.get(timeZone);
   if (!fmt) {
     fmt = new Intl.DateTimeFormat("en-US", { timeZone, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric" });

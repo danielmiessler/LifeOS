@@ -10,10 +10,27 @@ import { Refusal, type Mutator } from "./definitions.ts";
 import { definitionResolver } from "./runner.ts";
 import { STEP_KINDS, type DefinitionV2 } from "./format.ts";
 
-/** pause / resume: flips the workflow-level `enabled` (ISC-69). */
-export const setEnabled = (enabled: boolean): Mutator => doc => {
-  doc.set("enabled", enabled);
-  return { enabled };
+/**
+ * pause / resume: flips the workflow-level `enabled` (ISC-69). A pause given `until` writes the note that
+ * says what ends it, keeping the first `since` when it was already paused; resume removes the note (ISC-1391).
+ */
+export const setEnabled = (enabled: boolean, until?: string, now: Date = new Date(), fallback?: string): Mutator => (doc, def) => {
+  // Only a real change touches the node, so a comment on `enabled:` survives a no-op pause or resume.
+  if ((def.enabled !== false) !== enabled) doc.set("enabled", enabled);
+  if (enabled) {
+    doc.delete("paused");
+    return { enabled };
+  }
+  // A fallback (the Pulse page's default) fills an empty note only; it never replaces a reason already written.
+  const reason = until?.trim() || (def.enabled === false && def.paused ? undefined : fallback?.trim());
+  if (!reason) return { enabled };
+  const since = def.enabled === false && def.paused ? def.paused.since : now.toISOString();
+  // Edit the fields in place, so a re-pause with the same reason changes nothing and comments inside the note stay.
+  if (doc.has("paused") && def.paused) {
+    if (def.paused.since !== since) doc.setIn(["paused", "since"], since);
+    if (def.paused.until !== reason) doc.setIn(["paused", "until"], reason);
+  } else doc.set("paused", doc.createNode({ since, until: reason }));
+  return { enabled, paused: { since, until: reason } };
 };
 
 /** set runs_on (ISC-70). The validator's cross-checks decide whether the target is allowed. */
@@ -78,8 +95,10 @@ export const changeSchedule = (change: ScheduleChange): Mutator => (doc, def) =>
   const trigger = scheduleTrigger(change);
   const existing = def.triggers.findIndex(t => t.type === trigger.type);
   if (existing >= 0) {
-    doc.setIn(["triggers", existing], doc.createNode(trigger));
-    return { trigger, replaced: def.triggers[existing] };
+    // Only the keys the change names: replacing the node dropped missed_run, grace_minutes, enabled and the trigger's
+    // comments while reporting ok, and a no-op reschedule now leaves the file byte-identical (public issue #2854, @jeroensangers).
+    for (const [key, value] of Object.entries(trigger)) doc.setIn(["triggers", existing, key], value);
+    return { trigger: { ...def.triggers[existing], ...trigger }, replaced: def.triggers[existing] };
   }
   if (doc.has("triggers")) doc.addIn(["triggers"], doc.createNode(trigger));
   else doc.set("triggers", doc.createNode([trigger]));

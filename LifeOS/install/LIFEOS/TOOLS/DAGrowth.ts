@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.7
+ * @version 1.0.3.7
  * DA Growth Viewer — CLI tool
  *
  * View diary entries, opinions, growth events, and summary for the primary DA.

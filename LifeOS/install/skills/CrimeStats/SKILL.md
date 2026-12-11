@@ -2,12 +2,12 @@
 name: CrimeStats
 metadata:
   short-description: "Pull and compare US city crime rates, incidents, and trends from public sources. Use OSINT for people investigations."
-version: 1.1.2
+version: 1.0.1.3
 evals:
   manual:
     reason: "Crime statistics are source- and period-dependent public data; a static fixture cannot establish current source selection or geographic normalization."
     falsifier: "A result uses the wrong jurisdiction or period, miscalculates the stated rate, or cannot link each reported figure to its source."
-description: "Pulls US city crime statistics from public sources (FBI crime data, city police data portals, state open-data portals, rate aggregators): rates per 100K, year-over-year trends, recent incidents and city comparisons, defaulting to a configured home city. USE WHEN crime stats, crime rate, crime trends, violent crime, property crime, recent incidents, neighborhood safety, compare cities, is my city safe. NOT FOR people investigations."
+description: "Pulls US city crime statistics from public sources (FBI crime data, city police data portals, state open-data portals, rate aggregators): rates per 100K, year-over-year trends, recent incidents and city comparisons, defaulting to a configured home city. USE WHEN crime stats, crime rate, crime trends, violent crime, property crime, recent incidents, neighborhood safety, compare cities, is my city safe. NOT FOR people investigations (an OSINT skill, if installed)."
 ---
 
 # CrimeStats

@@ -23,18 +23,18 @@ The opening state reads `<file> — <bytes>` plus per-section byte counts; an au
 Each ranked candidate is one of three moves, in decreasing safety:
 
 - **RELOCATE** (safest): rarely-referenced detail (long mechanism explanations, enumerations, examples) → an on-demand reference doc, leaving a one-line stub + pointer. Nothing is lost; it just stops loading every turn. The destination follows the system/user boundary:
-  - USER files (`LIFEOS/USER/**`) relocate to the USER side: OPERATIONAL_PREFERENCES to the same-named section of `LIFEOS/USER/CONFIG/OPERATIONAL_PREFERENCES.md`, other USER files to their existing reference file (for example DA_IDENTITY's `REFERENCE/`) or `LIFEOS/USER/DOCUMENTATION/`.
-  - System files (system prompt, CLAUDE.md) relocate to `LIFEOS/DOCUMENTATION/…`, concept only, as the ISA hierarchy did → `LIFEOS/DOCUMENTATION/ISA/ISAHierarchy.md`.
+  - USER files (`LIFEOS/USER/**`) relocate to the USER side, never into an always-on file: PREFERENCES detail about one skill to that skill's `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/<Skill>/PREFERENCES.md` and the rest to `LIFEOS/USER/DOCUMENTATION/`, other USER files to their existing reference file (for example DA_IDENTITY's `REFERENCE/`) or `LIFEOS/USER/DOCUMENTATION/` (public issue #2694, @hjbrandt: PREFERENCES used to relocate into itself).
+  - System files (system prompt) relocate to `LIFEOS/DOCUMENTATION/…`, concept only, as the ISA hierarchy did → `LIFEOS/DOCUMENTATION/ISA/ISAHierarchy.md`.
 - **TIGHTEN**: a verbose multi-sentence rule → one plain-language sentence carrying the same directive. Cut throat-clearing, dated war-story prose, and intensifier-only restatements, never the instruction itself.
 - **MERGE**: two or more rules that say overlapping things in different words → one rule that carries every distinct directive from all of them.
 
-The report's lead line has the shape `OPERATIONAL_PREFERENCES 40,456 → 28,043 B (−31%)`.
+The lead line shows the change in size. For an invented example, use `PREFERENCES 40,000 → 30,000 B (−25%)`.
 
 ## Inputs
 
 The always-on set is defined in SKILL.md § Data & Config.
 
-- Arg given (`/trim OPERATIONAL_PREFERENCES`): match it against that set by basename.
+- Arg given (`/trim PREFERENCES`): match it against that set by basename.
 - No arg: `wc -c` the whole set and take the largest.
 
 ## Safety gates
@@ -80,13 +80,13 @@ bun skills/Trim/Tools/Coverage.ts --verbatim <excerpt> <reference> # relocate
 
 Output is one JSON line; flags and exit codes are in `Tools/Coverage.help.md`.
 
-Commit (OPERATIONAL_PREFERENCES § Repo conventions: the private trees take only `CommitOwn.ts`, and a plain `git commit` there is refused). Name the trimmed file and any reference a relocate wrote, by their `~/.claude` paths:
+Commit (PREFERENCES § Repo conventions: the private trees take only `CommitOwn.ts`, and a plain `git commit` there is refused). Name the trimmed file and any reference a relocate wrote, by their `~/.claude` paths:
 
 ```bash
 git -C "$(dirname <path>)" diff -- <path>   # must show only this run's edits
 bun LIFEOS/TOOLS/CommitOwn.ts -m "trim: <file> <oldpct>%→<newpct>% (<what>)" -- <path> [<reference-path>]
 ```
 
-- `CommitOwn.ts` follows the `LIFEOS/USER` symlink, so USER files (`LIFEOS/USER/**`: OPERATIONAL_PREFERENCES, PROJECTS, PRINCIPAL_IDENTITY, DA_IDENTITY) land in the USER_DATA repo at `~/.config/LIFEOS/USER`, and system files (system prompt, CLAUDE.md, ALGORITHM, skills) land on `~/.claude` `main`. It commits only the named paths and leaves a peer's staged entries in place. Paths in two repos take one call each.
+- `CommitOwn.ts` follows the `LIFEOS/USER` symlink, so USER files (`LIFEOS/USER/**`: PREFERENCES, PROJECTS, PRINCIPAL_IDENTITY, DA_IDENTITY) land in the USER_DATA repo at `~/.config/LIFEOS/USER`, and system files (system prompt, ALGORITHM, skills) land on `~/.claude` `main`. It commits only the named paths and leaves a peer's staged entries in place. Paths in two repos take one call each.
 - It commits each named file as it is on disk. When the diff shows lines this run did not write (a memory-loop append that landed after the last read), stop and report rather than commit them.
 - Report the `commit` SHA from its JSON line.

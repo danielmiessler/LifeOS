@@ -1,0 +1,14 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "rich-format",
+  "version": "0.2.18",
+  "description": "Draws flow chains as boxed diagrams, bar, spark, tree and timeline fences as charts, diff fences as coloured diffs, VERIFY marks as green and red chips, answer labels and callouts in colour, and the LifeOS rule with the session ISA progress over each final answer in the terminal, leaving the stored text untouched.",
+  "userConfig": {
+    "enabled": {
+      "type": "boolean",
+      "title": "Rich answer drawing",
+      "description": "Draw flow diagrams, charts, coloured labels and callout bars in assistant replies. Off draws every reply exactly as the engine does.",
+      "default": true
+    }
+  }
+}

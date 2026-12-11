@@ -1,5 +1,5 @@
 ---
-version: 1.0.4
+version: 1.0.0.5
 ---
 
 # Errata intake — the contract an app implements
@@ -17,8 +17,8 @@ One row per signal in its own database (D1 table `errata`), a strict subset of
 
 ```json
 {
-  "id": "ERR-20260917-181415-f927",
-  "ts": "2026-09-17T18:14:15.000Z",
+  "id": "ERR-20310410-120000-a001",
+  "ts": "2031-04-10T12:00:00.000Z",
   "system": "your-app",
   "instance": "<tenant id>",
   "source": "customer",

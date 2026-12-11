@@ -1,5 +1,5 @@
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Queries.ts — read-only questions over the evidence index.
  *
  *   by-model    human-origin turns per model beside Errata complaints whose judged turn ran on it

@@ -41,7 +41,7 @@ The Superior pass for the task in front of us, delivered in the Output format be
 
 ### Full-mode brief (tool-contract)
 
-Dispatch one fresh-context agent on the top Anthropic lane (`Agent`, subagent_type `Opus`, AUDIT mode, read-only). The brief carries:
+Dispatch one fresh-context agent on the top Anthropic lane (`Agent`, `subagent_type: "general-purpose"`, `model: "opus"`, AUDIT mode, read-only). The brief carries:
 
 - the task and the real goal behind it,
 - the scope map and the sources behind it (paths, docs, figures with where they came from), with the instruction to survey that scope itself before proposing anything,
@@ -51,7 +51,7 @@ Dispatch one fresh-context agent on the top Anthropic lane (`Agent`, subagent_ty
 
 The brief never carries our current plan, draft, or preferred option. That omission is the reason full mode exists.
 
-For a cross-vendor read on max-level work, a second blind brief goes to `Astra` in AUDIT mode; differences between the two superior approaches are themselves gaps worth tabling.
+For a cross-vendor read on max-level work, a second blind brief goes to Sol, read-only, through `bun LIFEOS/TOOLS/Worker.ts sol --mode audit --slug <slug> --cwd <dir>` (Astra runs only when the principal names it); differences between the two superior approaches are themselves gaps worth tabling.
 
 ## Output format
 

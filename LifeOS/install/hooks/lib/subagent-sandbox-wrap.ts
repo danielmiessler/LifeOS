@@ -1,5 +1,5 @@
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * subagent-sandbox-wrap.ts — the pure string half of SubagentGitSandbox: how a subagent's Bash
  * command is wrapped so it runs under a macOS `sandbox-exec` profile.
  *

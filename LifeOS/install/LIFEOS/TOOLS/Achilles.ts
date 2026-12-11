@@ -16,6 +16,7 @@
  *                                                 # --unattended (the loop) also refuses project repos, gate paths, and any patch Review.ts did not pass
  *   bun Achilles.ts classify [--all] [--apply]   # stamp fix_class (auto|agent|human) via classifyFix + USER overrides
  *   bun Achilles.ts update <id> [--fix-class C] [--status S] [--severity S] [--issue N | --work-issue N] [--evidence E] [--risk-ref R]
+ *                                                 # an `Ask:` evidence line is refused unless it names ships, reaches, tested, undo, and my pick, and never a reply phrase (ISC-124)
  *   bun Achilles.ts add ... [--dedupe-key K]        # every finder files here: dedupe across finders, reappearance, KEV floor, risk map
  *   bun Achilles.ts close <id> --evidence E [--resolution remediated|accepted|false_positive] [--owner O --until D] [--tune RULE] [--ref R]
  *   bun Achilles.ts backfill-risk [--apply]      # stamp mapped risk_refs from the ratified risk map (dry run by default)
@@ -31,47 +32,54 @@
  * Registry: LIFEOS/USER/SECURITY/ACHILLES/registry.json (private USER tree;
  * git history is the audit trail). Doctrine: LIFEOS/ACHILLES/ISA.md (maintainer-side state of record, not in the release).
  *
- * @version 1.2.5
+ * @version 1.0.3.3
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { attribute } from "./AgentComment";
+import { redactWorkContent } from "./lib/WorkRedact";
+import { assertSafeDestination, writeFileNoFollow } from "./lib/NoFollowWrite";
 import { invariant } from "./Invariant";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { readEstate } from "../CASSANDRA/Estate"; // the one estate-register reader (Achilles ISA ISC-110)
 
 const CLAUDE = getClaudeDir();
 // ACHILLES_REGISTRY_PATH points a test or replay at a scratch registry; unset means the live one.
 /** The registry path. Readers outside this file call loadRegistry() and never name the path (ISA ISC-1). */
 export const registryPath = (): string => process.env.ACHILLES_REGISTRY_PATH || join(CLAUDE, "LIFEOS/USER/SECURITY/ACHILLES/registry.json");
-const REGISTRY = registryPath();
+// ISC-117: never freeze the path at import; `registryPath` is shadowed by a parameter in runRemediate, hence the alias.
+const registryPathNow = registryPath;
 const RISK_MAP = process.env.ACHILLES_RISK_MAP_PATH || join(CLAUDE, "LIFEOS/USER/SECURITY/ACHILLES/risk-map.json");
 const KEV = join(CLAUDE, "LIFEOS/USER/SECURITY/ACHILLES/kev.json");
 const STACK = join(CLAUDE, "LIFEOS/USER/SECURITY/ACHILLES/stack.json");
 const ATLAS_SNAPSHOT = join(homedir(), ".local/state/lifeos/atlas/snapshot.json");
 const GEAR = join(CLAUDE, "LIFEOS/USER/GEAR.md");
-const RISK_REGISTER = join(CLAUDE, "LIFEOS/USER/SECURITY/THREATMODEL/risk-register.json");
+/** A GEAR line marking gear as owned but not in service; gen-stack leaves its names out of the stack manifest. */
+export const NOT_IN_USE = /\bnot (?:yet )?(?:set up|installed|deployed|in (?:use|service))\b/i;
 
 export const CATEGORIES = ["technical", "financial", "reputational", "legal", "physical", "operational"] as const;
 export const SEVERITIES = ["critical", "high", "medium", "low"] as const;
-export const SOURCES = ["synapse", "pentest", "atlas", "workflows-scanner", "threatmodel", "vulnmanagement", "socrates", "codesweep", "supplychain", "manual"] as const;
+export const SOURCES = ["synapse", "pentest", "atlas", "workflows-scanner", "threatmodel", "vulnmanagement", "socrates", "codesweep", "supplychain", "argus", "manual"] as const;
 /**
- * Per-install config (USER zone): legacy source aliases and the curated stack terms.
+ * Per-install config for legacy source aliases, curated stack terms and the acceptance-rule cutoff.
  * ACHILLES_CONFIG_PATH points a test at a scratch file; unset means the install's own.
- * Shape: { source_aliases?: {legacy: current}, source_ref_prefix_aliases?: [[legacy, current]], stack_terms?: string[] }.
+ * Optional keys: source_aliases, source_ref_prefix_aliases, stack_terms and acceptance_rule_from (ISO timestamp).
  */
 export const achillesConfigPath = (): string => process.env.ACHILLES_CONFIG_PATH || join(CLAUDE, "LIFEOS/USER/CONFIG/achilles.json");
 interface AchillesConfig {
   sourceAliases: Readonly<Record<string, (typeof SOURCES)[number]>>;
   refPrefixAliases: ReadonlyArray<readonly [legacy: string, current: string]>;
   stackTerms: readonly string[] | null;
+  acceptanceRuleFrom: number | null;
 }
 let configCache: { path: string; mtime: number; cfg: AchillesConfig } | null = null;
 /** Reads the per-install config at call time; a missing file is an empty config, a malformed one fails loud. */
 export function achillesConfig(): AchillesConfig {
   const path = achillesConfigPath();
-  if (!existsSync(path)) return { sourceAliases: {}, refPrefixAliases: [], stackTerms: null };
+  if (!existsSync(path)) return { sourceAliases: {}, refPrefixAliases: [], stackTerms: null, acceptanceRuleFrom: null };
   const mtime = statSync(path).mtimeMs;
   if (configCache && configCache.path === path && configCache.mtime === mtime) return configCache.cfg;
   let parsed: unknown;
@@ -80,7 +88,7 @@ export function achillesConfig(): AchillesConfig {
   } catch (e) {
     invariant(false, `${path}: not valid JSON (${(e as Error).message})`);
   }
-  invariant(parsed !== null && typeof parsed === "object" && !Array.isArray(parsed), `${path}: must be a JSON object with source_aliases, source_ref_prefix_aliases and stack_terms keys`);
+  invariant(parsed !== null && typeof parsed === "object" && !Array.isArray(parsed), `${path}: must be a JSON object`);
   const raw = parsed as Record<string, unknown>;
   const aliasesRaw = raw.source_aliases ?? {};
   invariant(aliasesRaw !== null && typeof aliasesRaw === "object" && !Array.isArray(aliasesRaw), `${path}: source_aliases must be an object of {legacy: current}`);
@@ -90,10 +98,14 @@ export function achillesConfig(): AchillesConfig {
   invariant(Array.isArray(prefixes) && prefixes.every((p) => Array.isArray(p) && p.length === 2 && p.every((s) => typeof s === "string" && s.length > 0)), `${path}: source_ref_prefix_aliases must be [[legacy, current], ...]`);
   const terms = raw.stack_terms;
   invariant(terms === undefined || (Array.isArray(terms) && terms.every((t) => typeof t === "string")), `${path}: stack_terms must be a string array`);
+  const cutoff = raw.acceptance_rule_from;
+  const acceptanceRuleFrom = typeof cutoff === "string" ? Date.parse(cutoff) : NaN;
+  invariant(cutoff === undefined || Number.isFinite(acceptanceRuleFrom), `${path}: acceptance_rule_from must be a valid timestamp`);
   const cfg: AchillesConfig = {
     sourceAliases: aliases as AchillesConfig["sourceAliases"],
     refPrefixAliases: prefixes as AchillesConfig["refPrefixAliases"],
     stackTerms: (terms as string[] | undefined) ?? null,
+    acceptanceRuleFrom: cutoff === undefined ? null : acceptanceRuleFrom,
   };
   configCache = { path, mtime, cfg };
   return cfg;
@@ -147,7 +159,7 @@ export interface AchillesEntry {
   affected: string[];
   first_seen: string;
   closed_at?: string;
-  work_issue?: number; // linked work-repo issue number (stored as ul_issue before 2026-10-13; loadRegistry migrates it)
+  work_issue?: number; // linked work-repo issue number. loadRegistry normalizes older entries.
   risk_ref?: string; // ThreatModel register id (R-xxx)
   risk_basis?: "finder" | "map"; // who linked the risk: the finder that filed it, or the ratified risk map
   dedupe_key?: string; // one weakness on one target, across finders: "<check>@<target>"
@@ -176,7 +188,16 @@ export function loadFixClassOverrides(path = FIX_CLASS_OVERRIDES): Record<string
   return out;
 }
 
-const SELF_UPDATING = /\b(google chrome|chrome|chromium|safari|firefox|microsoft edge|macos|ios|ipados|watchos|tvos)\b/i;
+/**
+ * Products an hourly sync leg can measure on this machine and close on evidence (AchillesSync.ts): Chrome
+ * (installed build vs the fixed build a story names) and macOS (sw_vers vs the Apple security release that
+ * names the entry's CVEs). Auto means a closer exists for EVERY affected product, so an entry that also names
+ * iOS, Safari or anything else no leg can measure is human: "self-updating" alone would label such an entry
+ * auto with nothing able to close it.
+ */
+export const CHROME_PRODUCT = /\b(google chrome|chrome)\b/i;
+export const MACOS_PRODUCT = /\bmacos\b/i;
+const onlyAffects = (affected: string[], re: RegExp) => affected.length > 0 && affected.every((a) => re.test(a));
 const SCANNER_HUMAN_CATEGORIES = new Set(["dns", "mail", "tls", "certificate", "registration", "availability"]);
 
 /**
@@ -184,12 +205,14 @@ const SCANNER_HUMAN_CATEGORIES = new Set(["dns", "mail", "tls", "certificate", "
  * are by source and shape, never by a specific question or target id — those
  * belong in the overrides file (USER data), not in public code.
  */
-export function classifyFix(e: Pick<AchillesEntry, "source" | "source_ref" | "affected" | "category">, overrides: Record<string, FixClass> = loadFixClassOverrides()): FixClass {
+export function classifyFix(e: Pick<AchillesEntry, "source" | "source_ref" | "affected" | "category"> & { cves?: string[] }, overrides: Record<string, FixClass> = loadFixClassOverrides()): FixClass {
   const ref = e.source_ref ?? "";
   const keys = Object.keys(overrides).filter((k) => ref.startsWith(k) || ref.includes(`|${k}`)).sort((a, b) => b.length - a.length);
   if (keys.length) return overrides[keys[0]!]!;
   switch (canonicalSource(e.source)) {
-    case "synapse": return e.affected.some((a) => SELF_UPDATING.test(a)) ? "auto" : "human";
+    case "synapse":
+      // The macOS leg closes only by matching CVEs on Apple's release pages, so a macOS entry without one stays human.
+      return onlyAffects(e.affected, CHROME_PRODUCT) || (onlyAffects(e.affected, MACOS_PRODUCT) && (e.cves ?? []).length > 0) ? "auto" : "human";
     case "workflows-scanner": {
       const cat = ref.split("|")[1] ?? "";
       return SCANNER_HUMAN_CATEGORIES.has(cat) ? "human" : "agent";
@@ -200,6 +223,7 @@ export function classifyFix(e: Pick<AchillesEntry, "source" | "source_ref" | "af
     case "codesweep": return "agent";
     case "vulnmanagement": return "agent";
     case "supplychain": return "agent";
+    case "argus": return "agent";
     case "threatmodel": return "human";
     default: return e.category === "technical" ? "agent" : "human";
   }
@@ -212,8 +236,9 @@ export function classifyFix(e: Pick<AchillesEntry, "source" | "source_ref" | "af
  * existed). saveRegistry compares it with the file under its lock, so a writer holding a stale copy (the scanner,
  * the CLI, the remediation loop, codesweep) fails loud instead of erasing another writer's entries.
  */
-const loadedFrom = new WeakMap<Registry, { path: string; digest: string | null }>();
+const loadedFrom = new WeakMap<Registry, { path: string; digest: string | null; ids: ReadonlySet<string> }>();
 const sha = (text: string): string => createHash("sha256").update(text).digest("hex");
+const idsOf = (r: Registry): ReadonlySet<string> => new Set(Array.isArray(r.entries) ? r.entries.map((e) => e.id) : []);
 
 /** A save refused because the registry on disk changed after this copy was loaded. Reload, reapply, save again. */
 export class RegistryConflict extends Error {
@@ -223,12 +248,12 @@ export class RegistryConflict extends Error {
 export function loadRegistry(path = registryPath()): Registry {
   if (!existsSync(path)) {
     const empty: Registry = { version: 1, updated: new Date().toISOString(), entries: [] };
-    loadedFrom.set(empty, { path: resolve(path), digest: null });
+    loadedFrom.set(empty, { path: resolve(path), digest: null, ids: new Set() });
     return empty;
   }
   const text = readFileSync(path, "utf8");
   const r = JSON.parse(text) as Registry;
-  loadedFrom.set(r, { path: resolve(path), digest: sha(text) });
+  loadedFrom.set(r, { path: resolve(path), digest: sha(text), ids: idsOf(r) });
   invariant(r.version === 1 && Array.isArray(r.entries), `registry at ${path} is not a v1 registry`);
   // Entries written before risk_basis existed got their risk_ref from the finder that filed them (ThreatModel, manual).
   for (const e of r.entries) if (e.risk_ref !== undefined && e.risk_basis === undefined) e.risk_basis = "finder";
@@ -236,7 +261,7 @@ export function loadRegistry(path = registryPath()): Registry {
   return r;
 }
 
-/** The linked work-issue field was `ul_issue` before 2026-10-13. Readers accept both keys; every write carries only `work_issue`. */
+/** Accept the legacy issue field on read and write the issue number under `work_issue`. */
 export function migrateIssueKey(e: AchillesEntry): AchillesEntry {
   const legacy = e as AchillesEntry & { ul_issue?: number };
   if (legacy.ul_issue !== undefined) {
@@ -265,9 +290,6 @@ export function openByRisk(entries: AchillesEntry[], estate: Array<{ id: string;
   }
   return out;
 }
-
-/** Acceptances closed from this date on must name an owner and an expiry; older ones predate the rule. */
-export const ACCEPTANCE_RULE_FROM = "2026-10-09T00:00:00.000Z";
 
 /**
  * Credential shapes a registry field must never carry (ISC-4). Each string field is scanned raw, so a quoted
@@ -308,19 +330,22 @@ export function assertEntry(e: AchillesEntry, riskIds?: Set<string>): void {
   if (e.risk_ref !== undefined && riskIds) invariant(riskIds.has(e.risk_ref), `risk_ref ${e.risk_ref} not in ThreatModel register`);
   if (e.risk_ref !== undefined) invariant(e.risk_basis === "finder" || e.risk_basis === "map", `${e.id}: risk_ref needs a risk_basis of finder or map`);
   invariant([e.linked_refs, e.cleared_refs, e.held_refs].every((a) => a === undefined || Array.isArray(a)), `${e.id}: linked_refs, cleared_refs and held_refs must be arrays`);
-  if (e.status === "accepted" && e.closed_at && e.closed_at >= ACCEPTANCE_RULE_FROM) {
-    invariant(!!e.accepted_owner?.trim(), `${e.id}: an accepted entry names its owner`);
-    invariant(!!e.accepted_until && !Number.isNaN(Date.parse(e.accepted_until)), `${e.id}: an accepted entry carries an expiry date`);
+  if (e.status === "accepted" && e.closed_at) {
+    // A configured cutoff preserves acceptances closed before this installation adopted the rule.
+    const cutoff = achillesConfig().acceptanceRuleFrom;
+    if (cutoff === null || Date.parse(e.closed_at) >= cutoff) {
+      invariant(!!e.accepted_owner?.trim(), `${e.id}: an accepted entry names its owner`);
+      invariant(!!e.accepted_until && !Number.isNaN(Date.parse(e.accepted_until)), `${e.id}: an accepted entry carries an expiry date`);
+    }
   }
   const hit = stringsOf(e).some((s) => SECRET_SHAPES.some((re) => re.test(s)));
   invariant(!hit, `entry ${e.id} contains a credential-shaped string — never store secrets in the registry`);
 }
 
+/** Estate register ids, read through Cassandra's Estate.ts (Achilles ISA ISC-110); an unreadable register yields none. */
 function riskIds(): Set<string> {
-  try {
-    const r = JSON.parse(readFileSync(RISK_REGISTER, "utf8"));
-    return new Set((r.risks ?? []).map((x: { id: string }) => x.id));
-  } catch { return new Set(); }
+  const r = readEstate<{ id: string }>();
+  return r.state === "ok" ? new Set(r.risks.map((x) => x.id)) : new Set();
 }
 
 /** A copy of r with new entries that keeps r's load provenance, so saving the copy still gets the stale-write check. */
@@ -331,7 +356,9 @@ export function withEntries(r: Registry, entries: AchillesEntry[]): Registry {
   return out;
 }
 
-export function saveRegistry(r: Registry, path = REGISTRY): void {
+// ISC-117: the default path is read on each call, so a test that sets ACHILLES_REGISTRY_PATH after importing this module
+// saves to its scratch file; a path frozen at import sent such saves to the live registry.
+export function saveRegistry(r: Registry, path = registryPath()): void {
   const ids = riskIds();
   const seen = new Set<string>();
   for (const e of r.entries) {
@@ -346,17 +373,24 @@ export function saveRegistry(r: Registry, path = REGISTRY): void {
   const release = takeRegistryLock(path + ".lock");
   try {
     // Compare-and-swap under the lock: a copy loaded from this path saves only over the bytes it was loaded from.
+    const destination = assertSafeDestination(path);
     const base = loadedFrom.get(r);
+    const onDisk = existsSync(destination) ? readFileSync(destination, "utf8") : null;
     if (base && base.path === resolve(path)) {
-      const now = existsSync(path) ? sha(readFileSync(path, "utf8")) : null;
-      if (now !== base.digest) throw new RegistryConflict(path);
+      if ((onDisk === null ? null : sha(onDisk)) !== base.digest) throw new RegistryConflict(path);
+      // ISC-116: entries close, they are never deleted, so a save keeps every id its copy was loaded with.
+      const dropped = [...base.ids].filter((id) => !seen.has(id));
+      invariant(dropped.length === 0, `refusing to save ${path}: it would drop ${dropped.length} entr${dropped.length === 1 ? "y" : "ies"} (${dropped.slice(0, 5).join(", ")}${dropped.length > 5 ? ", …" : ""}); entries close, they are never removed`);
+    } else if (onDisk !== null) {
+      // ISC-114: a registry that did not come from this file may create it, never replace it. A freshly built registry has no loaded baseline for a safe replacement.
+      // ISC-117: a file whose entries are not a list is not a registry this code may judge empty, so it is never replaced.
+      const held = (JSON.parse(onDisk) as { entries?: unknown }).entries;
+      invariant(held === undefined || (Array.isArray(held) && held.length === 0), `refusing to replace ${Array.isArray(held) ? `the ${held.length} entries` : "a registry whose entries are not a list"} at ${path} with a registry that was not loaded from it; load it, change it, then save`);
     }
     r.updated = new Date().toISOString();
     const text = JSON.stringify(r, null, 2) + "\n";
-    const tmp = path + ".tmp";
-    writeFileSync(tmp, text);
-    renameSync(tmp, path);
-    loadedFrom.set(r, { path: resolve(path), digest: sha(text) });
+    writeFileNoFollow(destination, text, { mode: 0o600 });
+    loadedFrom.set(r, { path: resolve(path), digest: sha(text), ids: seen });
   } finally {
     release();
   }
@@ -507,6 +541,8 @@ export interface NewEntryInput {
   links?: string[];
   accepted_owner?: string;
   accepted_until?: string;
+  /** The report restates a known weakness (a news story) rather than detecting it: it never reopens a closed entry (ISC-106). */
+  corroboration?: boolean;
 }
 export interface AddContext { now?: string; riskMap?: RiskMap | null; kev?: Set<string>; overrides?: Record<string, FixClass>; actor?: string }
 export type AddResult = { status: "added" | "exists" | "linked" | "reopened" | "suppressed"; id: string };
@@ -524,6 +560,21 @@ function reopenInPlace(e: AchillesEntry, evidence: string[]): void {
   e.evidence.push(...evidence);
 }
 
+/**
+ * One weakness is a CVE on a target (ISC-106): a new report that names a CVE an entry already carries, on an affected
+ * target the entry already names, is that entry, whichever finder or story filed it. Informational entries (judged not
+ * to touch the estate) never absorb a report, and a report filed as informational never joins a real one. The oldest
+ * matching entry wins, so repeated stories converge on one record.
+ */
+export function sameCveSameTarget(r: Registry, input: NewEntryInput): AchillesEntry | undefined {
+  if (!input.cves?.length || !input.affected?.length || input.status === "informational") return undefined;
+  const cves = new Set(input.cves.map((c) => c.toUpperCase()));
+  const targets = new Set(input.affected.map((a) => a.toLowerCase()));
+  return r.entries.find((e) => e.status !== "informational"
+    && e.cves.some((c) => cves.has(c.toUpperCase()))
+    && e.affected.some((a) => targets.has(a.toLowerCase())));
+}
+
 export function addEntry(r: Registry, input: NewEntryInput, ctx: AddContext = {}): AddResult {
   const now = ctx.now ?? new Date().toISOString();
   const ref = input.source_ref ? canonicalSourceRef(input.source_ref) : undefined;
@@ -531,17 +582,25 @@ export function addEntry(r: Registry, input: NewEntryInput, ctx: AddContext = {}
   const key = input.dedupe_key ?? (input.source_ref ? defaultDedupeKey({ source: input.source, source_ref: input.source_ref, id: "" }) : undefined);
   const reported = input.evidence?.length ? input.evidence : [`${canonicalSource(input.source)} reported it again at ${now}`];
 
-  const existing = (ref ? findBySourceRef(r, ref) : undefined) ?? (key === undefined ? undefined : r.entries.find((e) => (e.dedupe_key ?? defaultDedupeKey(e)) === key && e.status !== "informational"));
+  const existing = (ref ? findBySourceRef(r, ref) : undefined)
+    ?? (key === undefined ? undefined : r.entries.find((e) => (e.dedupe_key ?? defaultDedupeKey(e)) === key && e.status !== "informational"))
+    ?? sameCveSameTarget(r, input);
   if (existing) {
     if (isTuned(existing)) return { status: "suppressed", id: existing.id };
     const linkNew = !!ref && !refsOf(existing).includes(ref);
     if (linkNew) {
       existing.linked_refs = [...(existing.linked_refs ?? []), input.source_ref!];
       existing.evidence.push(`also reported by ${canonicalSource(input.source)}: ${input.source_ref}`);
+      // The same weakness seen on more of the estate: the entry names every affected target and CVE reported for it.
+      const lower = new Set(existing.affected.map((a) => a.toLowerCase()));
+      existing.affected.push(...(input.affected ?? []).filter((a) => !lower.has(a.toLowerCase()) && lower.add(a.toLowerCase())));
+      const cves = new Set(existing.cves.map((c) => c.toUpperCase()));
+      existing.cves.push(...(input.cves ?? []).filter((c) => !cves.has(c.toUpperCase()) && cves.add(c.toUpperCase())));
     }
     if (ref && existing.cleared_refs?.length) existing.cleared_refs = existing.cleared_refs.filter((x) => canonicalSourceRef(x) !== ref);
     // A fixed weakness, or a false positive nobody tuned the finder for, that a finder reports again is open again (ISC-81).
-    if (existing.status === "remediated" || existing.status === "false_positive") { reopenInPlace(existing, reported); return { status: "reopened", id: existing.id }; }
+    // A corroborating report (a story restating the CVE) is not a re-detection, so it leaves a closed entry closed (ISC-106).
+    if ((existing.status === "remediated" || existing.status === "false_positive") && !input.corroboration) { reopenInPlace(existing, reported); return { status: "reopened", id: existing.id }; }
     return { status: linkNew ? "linked" : "exists", id: existing.id };
   }
 
@@ -640,6 +699,20 @@ export function closeEntry(e: AchillesEntry, o: CloseOptions): AchillesEntry {
   return out;
 }
 
+/**
+ * Closed entries whose linked work ticket is still open. `close` closes the ticket in the same
+ * motion. If that call fails, the registry entry remains eligible for reconciliation.
+ * The hourly sync closes these from one open-issue listing.
+ */
+export function ticketsToClose(entries: AchillesEntry[], openIssues: Set<number>): Array<{ id: string; work_issue: number; status: string }> {
+  const out: Array<{ id: string; work_issue: number; status: string }> = [];
+  for (const e of entries) {
+    const n = workIssueOf(e);
+    if (n && CLOSED_STATUSES.has(e.status) && openIssues.has(n)) out.push({ id: e.id, work_issue: n, status: e.status });
+  }
+  return out;
+}
+
 /** The moment an acceptance lapses: the end of its until day when it names a date only. */
 export const acceptanceEnd = (until: string): number => Date.parse(until) + (/^\d{4}-\d{2}-\d{2}$/.test(until) ? DAY : 0);
 
@@ -678,10 +751,15 @@ export function backfillRiskRefs(r: Registry, m: RiskMap | null): { registry: Re
 
 const PRIORITY_BY_SEVERITY: Record<AchillesEntry["severity"], string> = { critical: "Priority:P0", high: "Priority:P1", medium: "Priority:P2", low: "Priority:P3" };
 
-export const ticketMarker = (e: AchillesEntry): string => `<!-- achilles:${e.source_ref ?? e.id} -->`;
+export const ticketMarker = (e: AchillesEntry): string => `<!-- achilles:${e.id} -->`;
 
+/**
+ * Ticket title and text go through the Work System's issue-boundary redactor (WorkRedact) like every issue writer, so
+ * a secret, email, phone number or home path in a finding never lands in the issue verbatim. The marker is appended
+ * contains only the stable registry ID used for ticket lookup (ISC-111, public issue #2529).
+ */
 export function ticketTitle(e: AchillesEntry): string {
-  return `[Achilles] ${e.severity.toUpperCase()}: ${e.title}`.replace(/"/g, "'").slice(0, 100);
+  return redactWorkContent(`[Achilles] ${e.severity.toUpperCase()}: ${e.title}`.replace(/"/g, "'")).text.slice(0, 100);
 }
 
 export function ticketLabels(e: AchillesEntry, agentLabel: string): string[] {
@@ -689,7 +767,7 @@ export function ticketLabels(e: AchillesEntry, agentLabel: string): string[] {
 }
 
 export function ticketBody(e: AchillesEntry): string {
-  return [
+  const text = [
     `## Achilles ${e.id} — ${e.severity}/${e.category} (${e.source})`,
     e.description ?? "",
     "",
@@ -702,8 +780,8 @@ export function ticketBody(e: AchillesEntry): string {
     `- Registry: \`bun LIFEOS/TOOLS/Achilles.ts show ${e.id}\` · closing the entry with evidence closes this issue`,
     "",
     "_Opened by Achilles (the vulnerability registry). A LifeOS-install patch may land on main unattended once its scoped tests and an independent review pass; a project patch waits for the principal's y. Achilles never deploys or pushes._",
-    ticketMarker(e),
   ].filter((l) => l !== "").join("\n");
+  return `${redactWorkContent(text).text}\n${ticketMarker(e)}`;
 }
 
 // ---------- time to close ----------
@@ -741,6 +819,51 @@ function issueFlag(args: string[]): number | undefined {
   return v ? Number(v) : undefined;
 }
 
+// ---------- asks put to the principal (ISC-124) ----------
+/** The parts every ask states after its decision, so a yes is never given blind. */
+export const ASK_PARTS = ["ships", "reaches", "tested", "undo", "my pick"] as const;
+export const ASK_FORMAT = "Ask: <the decision in one sentence>; ships: <everything a yes ships, or nothing>; reaches: <the running jobs, routes, users or tenants it touches, or nothing>; tested: <the test that ran, with the commit id | not built | nothing to test>; undo: <how a yes is undone>; my pick: <pick>";
+/**
+ * True for an evidence line that is an ask: one that opens with the label in any case, or one that buries an ask after
+ * a status note (the label followed later by a pick or a reply). A note that only mentions an earlier ask is not one.
+ */
+export function carriesAsk(line: string): boolean {
+  if (/^\s*ask\s*:/i.test(line)) return true;
+  const m = line.match(/\bask\s*:/i);
+  return !!m && /\b(my\s+pick|reply)\s*:/i.test(line.slice(m.index! + m[0].length));
+}
+/**
+ * What an ask is missing before it may be written (ISC-124); empty means it may. An ask is its own line and names each
+ * part in ASK_PARTS exactly once, so a label quoted inside another part cannot stand in for the real one. A claim that
+ * the change was tested points at something built: a patch on the entry's record or a commit id in the ask. A change
+ * with nothing built says `tested: not built`, so the principal can see that a yes starts a build and does not turn
+ * on something proven.
+ */
+export function askProblems(line: string, entry: Pick<AchillesEntry, "evidence">): string[] {
+  if (!/^Ask: /.test(line)) return ["an ask is its own evidence line starting with `Ask: `; put the status note in a separate --evidence before it"];
+  const marks = [...line.matchAll(new RegExp(`;\\s*(${ASK_PARTS.map((p) => p.replace(" ", "\\s+")).join("|")})\\s*:`, "gi"))];
+  const keyOf = (m: RegExpMatchArray) => m[1].toLowerCase().replace(/\s+/g, " ");
+  const valueOf = (i: number) => line.slice(marks[i].index! + marks[i][0].length, marks[i + 1]?.index ?? line.length).trim();
+  const problems: string[] = [];
+  if (!line.slice("Ask:".length, marks[0]?.index ?? line.length).trim()) problems.push("the decision is missing after `Ask:`");
+  const value = new Map<string, string>();
+  for (const part of ASK_PARTS) {
+    const at = marks.map((m, i) => (keyOf(m) === part ? i : -1)).filter((i) => i >= 0);
+    if (at.length > 1) problems.push(`\`${part}:\` appears more than once; each part is named once, and a part label is never quoted inside another part`);
+    else if (at.length === 0 || !valueOf(at[0])) problems.push(`\`${part}:\` is missing or empty`);
+    else value.set(part, valueOf(at[0]));
+  }
+  // No reply phrase: the approval flow accepts the short replies `y` and `d`.
+  if (/;\s*reply\s*:/i.test(line)) problems.push("an ask names no `reply:` phrase; the principal answers with y or d");
+  const tested = value.get("tested") ?? "";
+  if (tested && !/^(not built|nothing to test)(?![\w-])/i.test(tested)) {
+    const commit = /(?<![0-9a-z])(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![0-9a-z])/i;
+    const built = entry.evidence.some((l) => /^patch (ready|applied)\b/i.test(l)) || commit.test(`${value.get("ships") ?? ""} ${tested}`);
+    if (!built) problems.push("`tested:` claims a test but nothing built is on record: name the commit id in `ships:` or `tested:`, or write `tested: not built`");
+  }
+  return problems;
+}
+
 function flag(args: string[], name: string): string | undefined {
   const i = args.indexOf(`--${name}`);
   return i >= 0 && args[i + 1] !== undefined ? args[i + 1] : undefined;
@@ -761,6 +884,9 @@ function genStack(): { generated_at: string; sources: string[]; terms: string[] 
     const snap = JSON.parse(readFileSync(ATLAS_SNAPSHOT, "utf8"));
     for (const a of snap.assets ?? []) {
       if (a.status && a.status !== "active") continue;
+      // Owned, not set up yet: no risk to the estate (ACH-1075). The snapshot stores attrs as a JSON string.
+      const attrs = typeof a.attrs === "string" ? (() => { try { return JSON.parse(a.attrs); } catch { return {}; } })() : (a.attrs ?? {});
+      if (attrs.in_service === false) continue;
       if (["device", "machine", "service", "system"].includes(a.kind)) terms.add(String(a.display_name));
       if (a.kind === "domain") terms.add(String(a.display_name));
     }
@@ -768,8 +894,11 @@ function genStack(): { generated_at: string; sources: string[]; terms: string[] 
   if (existsSync(GEAR)) {
     sources.push("gear");
     const gear = readFileSync(GEAR, "utf8");
-    // Vendor/product names: bolded terms and table first-columns are the curated names.
-    for (const m of gear.matchAll(/\*\*([A-Z][A-Za-z0-9 .\-+/]{2,40})\*\*/g)) terms.add(m[1].trim());
+    // Vendor/product names: bolded terms and table first-columns are the curated names. A line for gear owned but not
+    // yet in service (still boxed, off the network) is skipped: a story about it is no risk to the estate yet
+    //.
+    for (const line of gear.split("\n").filter((l) => !NOT_IN_USE.test(l)))
+      for (const m of line.matchAll(/\*\*([A-Z][A-Za-z0-9 .\-+/]{2,40})\*\*/g)) terms.add(m[1].trim());
   }
   // The platform LifeOS itself runs on, then the install's own curated platform terms (USER config `stack_terms`).
   for (const t of ["macOS", "Chrome", "bun", "TypeScript", "GitHub", "Cloudflare", "Cloudflare Workers"]) terms.add(t);
@@ -812,7 +941,7 @@ export const LAND_REVIEW_TIMEOUT_MS = 20 * 60_000;
  */
 const GATE_DIRS = new Set(["hooks", "agents", ".githooks"]);
 const GATE_ENV = /^\.env/i;
-const GATE_FILE = /^(settings[^/]*\.json|claude\.md|lifeos_system_prompt\.md|review\.ts|achilles[^/]*\.ts|invariant\.ts|sendgate\.ts|\.gitattributes|\.gitignore)$/i;
+const GATE_FILE = /^(settings[^/]*\.json|claude\.md|(?:constitution|lifeos_system_prompt)\.md|review\.ts|achilles[^/]*\.ts|invariant\.ts|sendgate\.ts|\.gitattributes|\.gitignore)$/i;
 
 /**
  * The enforcement tools that live beside the ordinary ones in LIFEOS/TOOLS: the purchase-confirmation challenge,
@@ -825,7 +954,7 @@ const GATE_FILE = /^(settings[^/]*\.json|claude\.md|lifeos_system_prompt\.md|rev
  * path when any dot- or dash-separated part of its name is one of these stems (`p1-sandbox.test.ts`,
  * `IscTier.sandbox.losi-p1.test.ts`), because a sandbox test may live beside the tool that uses it.
  */
-const GATE_TOOL_STEMS = ["codedataboundary", "confirm", "apilane", "overage", "secrets", "secretscan", "checkfileboundary", "gateratify", "gatereach", "blockmessagegate", "briefgate", "devgate", "isagate", "jobgate", "skillhygienegate", "videopiigate", "sandbox", "boundary", "safefetch"];
+const GATE_TOOL_STEMS = ["codedataboundary", "confirm", "apilane", "overage", "secrets", "secretscan", "checkfileboundary", "gateratify", "gatereach", "blockmessagegate", "devgate", "isagate", "jobgate", "skillhygienegate", "videopiigate", "sandbox", "boundary", "safefetch"];
 const GATE_TOOLS = new RegExp(`^(${GATE_TOOL_STEMS.join("|")})(\\.coverage)?(\\.test)?\\.ts$`, "i");
 const gateToolTest = (name: string): boolean => /\.test\.ts$/i.test(name) && name.toLowerCase().split(/[.\-_]/).some((part) => GATE_TOOL_STEMS.includes(part));
 
@@ -930,6 +1059,8 @@ export interface ApplyOptions {
   installDir?: string;
   /** The loop's mode: adds the install-only, gate-path and independent-review refusals. */
   unattended?: boolean;
+  /** The active state lock when the remediation pass itself calls the lander. */
+  stateLock?: () => void;
   /**
    * Test seam for the independent review; returns Review.ts's exit code. Defaults to reviewInClone,
    * which is handed the lander's in-memory bytes. The seam gets a private snapshot of those bytes,
@@ -937,7 +1068,7 @@ export interface ApplyOptions {
    */
   review?: (repo: string, patch: string) => number | null;
 }
-export type RefusalReason = "no_entry" | "no_patch" | "not_install" | "git_failed" | "foreign_index" | "unreadable_patch" | "gate_path" | "patch_changed" | "no_longer_applies" | "dirty_files" | "review_blocked" | "review_unavailable" | "apply_failed" | "tests_failed" | "commit_failed" | "wrong_branch";
+export type RefusalReason = "no_entry" | "no_patch" | "state_locked" | "not_install" | "git_failed" | "foreign_index" | "unreadable_patch" | "gate_path" | "patch_changed" | "no_longer_applies" | "dirty_files" | "review_blocked" | "review_unavailable" | "apply_failed" | "tests_failed" | "commit_failed" | "wrong_branch";
 export type ApplyResult =
   | { code: 0; status: "applied"; id: string; repo: string; commit: string; files: string[]; testArgv: string[] }
   | { code: 1; status: "refused"; id: string; reason: RefusalReason; detail: string };
@@ -945,8 +1076,7 @@ export type ApplyResult =
 /**
  * The worker's co-author as `Name <email>`, or "" when the report names none. The worker report
  * line is JSON, so the structured `co_authored_by` field wins; a bare `CO-AUTHOR:` line is read
- * only up to the closing `>`, never to the end of the line (2026-10-24: every lander commit since
- * the JSON report carried `","model":...` after the email).
+ * up to the closing `>` so trailing report fields cannot become part of the attribution.
  */
 export function coAuthorOf(report: string): string {
   const field = report.match(/"co_authored_by"\s*:\s*"(?:Co-Authored-By:\s*)?([^"<\n]+<[^>"\n]+>)"/)?.[1];
@@ -957,18 +1087,28 @@ export function coAuthorOf(report: string): string {
 const realDir = (p: string): string => (existsSync(p) ? realpathSync(p) : resolve(p));
 
 export async function applyPatch(o: ApplyOptions): Promise<ApplyResult> {
-  const registryPath = o.registryPath ?? REGISTRY;
+  const remediate = await import("./AchillesRemediate");
+  const statePath = o.statePath ?? remediate.REMEDIATION_STATE_PATH;
+  const inherited = remediate.holdsStateLock(statePath, o.stateLock) ? o.stateLock : undefined;
+  const release = inherited ? null : remediate.takeLock(`${statePath}.lock`);
+  const lock = inherited ?? release;
+  if (!lock) return { code: 1, status: "refused", id: o.id, reason: "state_locked", detail: "another remediation run holds the state lock" };
+  try { return applyLocked(o, statePath, lock, remediate); }
+  finally { release?.(); }
+}
+
+function applyLocked(o: ApplyOptions, statePath: string, lock: () => void, remediate: typeof import("./AchillesRemediate")): ApplyResult {
+  const registryPath = o.registryPath ?? registryPathNow();
   const installDir = o.installDir ?? CLAUDE;
   const refuse = (reason: RefusalReason, detail: string): ApplyResult => ({ code: 1, status: "refused", id: o.id, reason, detail });
   const r = loadRegistry(registryPath);
   const e = r.entries.find((x) => x.id === o.id);
   if (!e) return refuse("no_entry", `no entry ${o.id}`);
-  const { judgeTests, loadState, makeSandboxedSpawn, saveState, testCommand } = await import("./AchillesRemediate");
-  const st = loadState(o.statePath);
-  const ready = (st.attempts[e.id] ?? []).filter((a) => a.outcome === "patch" && a.patch && a.repo).slice(-1)[0];
-  if (!ready) return refuse("no_patch", `${e.id} has no ready patch (run AchillesRemediate first)`);
-  const repo = ready.repo!;
-  const patch = ready.patch!;
+  if (!isOpenEntry(e)) return refuse("no_patch", `${e.id} is ${e.status}; only open entries can apply a patch`);
+  const { judgeTests, isReadyAttempt, loadState, makeSandboxedSpawn, recordAppliedAttempt, testCommand } = remediate;
+  const ready = loadState(statePath).attempts[e.id]?.at(-1);
+  if (!isReadyAttempt(ready)) return refuse("no_patch", `${e.id} has no ready patch (run AchillesRemediate first)`);
+  const { repo, patch } = ready;
   const isInstall = realDir(repo) === realDir(installDir);
   if (o.unattended && !isInstall) return refuse("not_install", `the loop lands LifeOS-install patches only; ${repo} is a project repo and waits for a "y"`);
 
@@ -1018,7 +1158,9 @@ export async function applyPatch(o: ApplyOptions): Promise<ApplyResult> {
   if (dirtyBefore) return dirtyBefore;
 
   const report = ready.report && existsSync(ready.report) ? readFileSync(ready.report, "utf8") : "";
-  const trailer = coAuthorOf(report);
+  const trailer = ready.coAuthor
+    ? coAuthorOf(JSON.stringify({ co_authored_by: ready.coAuthor }))
+    : coAuthorOf(report);
   if (o.unattended) {
     // Starts at "could not run": any path below that fails before a reviewer answers stays unreviewed.
     let code: 0 | 1 | 2 = 2;
@@ -1110,8 +1252,7 @@ export async function applyPatch(o: ApplyOptions): Promise<ApplyResult> {
   if (c.code !== 0) return refuse("commit_failed", `${c.err.slice(0, 300)}; patch withdrawn.${withdraw(true)}`);
   const sha = run(["git", "rev-parse", "--short", "HEAD"]).out.trim();
   invariant(/^[0-9a-f]{7,}$/.test(sha), `${e.id}: commit landed but HEAD is unreadable`);
-  ready.note = `applied ${sha}`;
-  saveState(st, o.statePath);
+  recordAppliedAttempt(statePath, lock, e.id, ready, sha);
   // The review and tests above take minutes, so the copy loaded at the top is stale by now: the evidence line goes
   // onto a fresh load, and a writer that lands between that load and the save makes it retry, never vanish.
   const line = `patch applied on ${branch === "main" ? "main" : branch ? `branch ${branch}` : "a detached HEAD"}: ${sha} (${paths.length} files; ${testArgv.join(" ")} judged against HEAD: ${t.note}${o.unattended ? "; Review.ts pass" : ""})`;
@@ -1195,6 +1336,16 @@ if (import.meta.main) {
     case "update": {
       const e = r.entries.find((x) => x.id === args[0]);
       if (!e) { console.error(`no entry ${args[0]}`); process.exit(1); }
+      // ISC-124: an ask reaches the principal's morning email as written, so one that leaves out what a yes ships,
+      // reaches, was tested against or is undone by is refused here, before anything is saved.
+      // Evidence that closes an entry may quote the ask it answers, so a close is never read as an ask.
+      const closing = CLOSED_STATUSES.has(flag(args, "status") ?? "");
+      const given = multi(args, "evidence");
+      for (const [i, line] of closing ? [] : given.entries()) {
+        if (!carriesAsk(line)) continue;
+        const problems = askProblems(line, { evidence: [...e.evidence, ...given.slice(0, i)] });
+        if (problems.length) { console.error(`ask refused: ${problems.join("; ")}.\nAn ask reads: ${ASK_FORMAT}`); process.exit(1); }
+      }
       if (flag(args, "fix-class")) e.fix_class = flag(args, "fix-class") as FixClass;
       const status = flag(args, "status");
       if (status && CLOSED_STATUSES.has(status)) {
@@ -1253,7 +1404,8 @@ if (import.meta.main) {
           closeRefused = `work repo not verified private — ${wc.reason ?? "work config disabled"}`;
           console.error(`work-repo issue close refused: ${closeRefused}`);
         } else {
-          const p = Bun.spawnSync(["gh", "issue", "close", String(e.work_issue), "--repo", wc.repo, "--comment", `Closed by Achilles ${e.id} (${e.status}). Evidence: ${evidence.join(" · ")}`], { stdout: "pipe", stderr: "pipe" });
+          const comment = redactWorkContent(`Closed by Achilles ${e.id} (${e.status}). Evidence: ${evidence.join(" · ")}`).text;
+          const p = Bun.spawnSync(["gh", "issue", "close", String(e.work_issue), "--repo", wc.repo, "--comment", attribute(comment)], { stdout: "pipe", stderr: "pipe" });
           issueClosed = p.exitCode === 0;
           if (!issueClosed) console.error(`work-repo issue close failed: ${p.stderr.toString().slice(0, 160)}`);
         }
@@ -1335,7 +1487,7 @@ if (import.meta.main) {
       if (!isRatified(m)) { console.error("backfill-risk: the risk map is missing or not ratified (ratified_by, ratified_at) — nothing stamped"); process.exit(1); }
       const { registry, changes } = backfillRiskRefs(r, m);
       if (args.includes("--apply") && changes.length) {
-        const dirty = spawnSync("git", ["status", "--porcelain", "--", basename(REGISTRY)], { cwd: dirname(realpathSync(REGISTRY)), encoding: "utf8" });
+        const dirty = spawnSync("git", ["status", "--porcelain", "--", basename(registryPathNow())], { cwd: dirname(realpathSync(registryPathNow())), encoding: "utf8" });
         if (dirty.status !== 0 || dirty.stdout.trim()) { console.error("backfill-risk --apply: commit a pre-backfill snapshot of the registry first (its git status is not clean)"); process.exit(1); }
         saveRegistry(registry);
       }
@@ -1346,6 +1498,33 @@ if (import.meta.main) {
       const { registry, changes } = relabelSources(r);
       if (args.includes("--apply") && changes.length) saveRegistry(registry);
       console.log(JSON.stringify({ status: args.includes("--apply") ? "applied" : "dry_run", changes: changes.length, detail: json ? changes : undefined }, null, json ? 2 : 0));
+      break;
+    }
+    case "close-tickets": {
+      // Retry leg for the same-motion ticket close: one open-issue listing, then close each ticket
+      // whose entry is already closed. A failed listing closes nothing (fail closed).
+      const dry = args.includes("--dry-run");
+      const { loadWorkConfig } = await import(join(CLAUDE, "hooks/lib/work-config.ts"));
+      const wc = loadWorkConfig() as { repo: string | null; reason?: string };
+      if (!wc.repo) { console.error(`close-tickets: no work repo bound — ${wc.reason ?? "work config disabled"}`); process.exit(1); }
+      const list = Bun.spawnSync(["gh", "issue", "list", "--repo", wc.repo, "--state", "open", "--limit", "2000", "--json", "number"], { stdout: "pipe", stderr: "pipe" });
+      if (list.exitCode !== 0) { console.error(`close-tickets: gh issue list exited ${list.exitCode}: ${list.stderr.toString().slice(0, 160)}`); process.exit(1); }
+      let rows: unknown;
+      try { rows = JSON.parse(list.stdout.toString()); } catch { rows = null; }
+      if (!Array.isArray(rows) || !rows.every((x) => typeof (x as { number?: unknown })?.number === "number")) {
+        console.error("close-tickets: gh issue list did not return a list of issues"); process.exit(1);
+      }
+      const open = new Set((rows as Array<{ number: number }>).map((x) => x.number));
+      const todo = ticketsToClose(r.entries, open);
+      const closed: number[] = [];
+      const failed: string[] = [];
+      for (const t of todo) {
+        if (dry) continue;
+        const p = Bun.spawnSync(["gh", "issue", "close", String(t.work_issue), "--repo", wc.repo, "--comment", attribute(`Closed by Achilles ${t.id} (${t.status}); the entry closed earlier and this ticket's close had not landed.`)], { stdout: "pipe", stderr: "pipe" });
+        if (p.exitCode === 0) closed.push(t.work_issue); else failed.push(`#${t.work_issue}: ${p.stderr.toString().slice(0, 120)}`);
+      }
+      console.log(JSON.stringify({ status: dry ? "dry_run" : "done", pending: todo.map((t) => `${t.id}→#${t.work_issue}`), closed, failed }));
+      if (failed.length) process.exit(1);
       break;
     }
     case "expire-acceptances": {

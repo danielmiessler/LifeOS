@@ -1,24 +1,24 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.1
+ * @version 1.0.2.4
  * UsageAggregator.ts — roll Claude Code usage into a DURABLE per-day store.
  *
  *   bun ~/.claude/LIFEOS/TOOLS/UsageAggregator.ts            # aggregate → usage-daily.jsonl
  *   bun ~/.claude/LIFEOS/TOOLS/UsageAggregator.ts --dry-run  # print totals, write nothing
  *
- * WHY THIS EXISTS: raw session transcripts under ~/.claude/projects/ (per-session
- * .jsonl files) are pruned after ~5 days, so per-model token/cost history evaporates.
+ * Session transcripts can expire under the harness retention policy. The rollup preserves per-model usage.
  * This tool reads
  * every source of truth and folds it into a permanent per-day rollup that the Pulse
- * Usage tab reads. Run nightly by launchd (com.lifeos.usage-aggregator).
+ * Usage tab reads. Run nightly by launchd (com.lifeos.usage-aggregator) on macOS, or by the systemd --user timer
+ * InstallUsageAggregator.ts writes on Linux (public issue #2725, @drpaulobernardy).
  *
  * Idempotent BY RECOMPUTATION: it rebuilds the whole store from source each run, so
  * re-running never double-counts. Cross-source de-dup: any sessionId already counted
  * from session-costs.jsonl is skipped when scanning raw transcripts.
  *
  * SOURCES:
- *   1. MEMORY/OBSERVABILITY/session-costs.jsonl  — historical per-session rollup (has real cost); froze ~2026-04-16
- *   2. ~/.claude/projects/<proj>/*.jsonl (+ subagents/) — live raw transcripts (~5-day window); cost via price table
+ *   1. MEMORY/OBSERVABILITY/session-costs.jsonl  — historical per-session rollup with recorded costs
+ *   2. ~/.claude/projects/<proj>/*.jsonl (+ subagents/) — raw transcripts still retained by the harness, priced via the rate table
  *
  * OUTPUT: MEMORY/OBSERVABILITY/usage-daily.jsonl — one line per day, sorted:
  *   { date, messages, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens,
@@ -31,11 +31,19 @@
  * and each day carries an `automatic` sub-rollup: sessions whose id appears in
  * MEMORY/OBSERVABILITY/session-channels.jsonl with a non-desktop channel (written by
  * LoadContext.hook.ts at every headless/remote session start). Socrates SOC-0054 reads it.
+ *
+ * 1.2.1 (public PR #2294, @jacobo-ortiz): the day is cut in the principal's timezone (lib/Timezone dayKey), not UTC.
+ *
+ * 1.2.0 (public issue #2284, @jacobo-ortiz): a request written as several transcript lines is
+ * counted once at the line with the largest output_tokens (subagent lines grow between blocks),
+ * and agent transcripts are found at any depth under <session>/subagents/, so
+ * subagents/workflows/<wf>/agent-*.jsonl is counted and journal.jsonl is not.
  */
 import { existsSync, readFileSync, readdirSync, writeFileSync, statSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { CURRENT, pricingFor } from "./models";
+import { dayKey, principalTimezone } from "./lib/Timezone"; // public PR #2294, @jacobo-ortiz
 
 const CLAUDE_DIR = getClaudeDir();
 const OBS_DIR = join(CLAUDE_DIR, "LIFEOS", "MEMORY", "OBSERVABILITY");
@@ -43,6 +51,8 @@ const SESSION_COSTS = join(OBS_DIR, "session-costs.jsonl");
 const PROJECTS_DIR = join(CLAUDE_DIR, "projects");
 const OUT_PATH = join(OBS_DIR, "usage-daily.jsonl");
 const CHANNELS_PATH = join(OBS_DIR, "session-channels.jsonl");
+// Days are cut in the principal's zone (Timezone.ts: LIFEOS_TIMEZONE, location fix, config, machine), resolved once per run.
+const TZ = principalTimezone();
 
 /** $/MTok from the synced pricing table; an unknown id prices at the current Opus row (conservative). */
 export function priceFor(model: string) {
@@ -93,8 +103,7 @@ const AUTO = automaticSessions();
 const autoSeenByDay = new Map<string, Set<string>>(); // date → automatic session ids already counted
 
 function dayOf(ts: string): string | null {
-  const m = /^(\d{4}-\d{2}-\d{2})/.exec(ts || "");
-  return m ? m[1] : null;
+  return dayKey(ts, TZ);
 }
 function ensureDay(date: string): DayAgg {
   let d = byDay.get(date);
@@ -169,17 +178,25 @@ function transcriptFiles(): string[] {
     for (const e of entries) {
       if (e.endsWith(".jsonl")) files.push(join(base, e));
     }
-    // subagent transcripts one level down: <session>/subagents/agent-*.jsonl
-    for (const e of entries) {
-      const sub = join(base, e, "subagents");
-      try {
-        if (statSync(sub).isDirectory()) {
-          for (const a of readdirSync(sub)) if (a.endsWith(".jsonl")) files.push(join(sub, a));
-        }
-      } catch { /* not a dir */ }
-    }
+    // agent transcripts at any depth: <session>/subagents/agent-*.jsonl and <session>/subagents/workflows/<wf>/agent-*.jsonl
+    for (const e of entries) files.push(...agentFiles(join(base, e, "subagents")));
   }
   return files;
+}
+
+/** Every agent-*.jsonl below dir, recursively; journal.jsonl and other non-agent files are not transcripts. */
+function agentFiles(dir: string): string[] {
+  const out: string[] = [];
+  let names: string[];
+  try { names = readdirSync(dir); } catch { return out; }
+  for (const name of names) {
+    const full = join(dir, name);
+    let st: ReturnType<typeof statSync>;
+    try { st = statSync(full); } catch { continue; }
+    if (st.isDirectory()) out.push(...agentFiles(full));
+    else if (/^agent-.*\.jsonl$/.test(name)) out.push(full);
+  }
+  return out;
 }
 
 /** Fold live raw transcripts into byDay (skipping sessions already counted). */
@@ -188,51 +205,60 @@ function ingestTranscripts(): { files: number; messages: number; automaticSessio
   const files = transcriptFiles();
   const auto = AUTO;
   const autoSeen = autoSeenByDay;
+  // Streamed chunks repeat the usage block: keep one line per request, the one with the largest output_tokens.
+  // The map spans every file, so a reply copied into a resumed session's transcript counts once (public issue #2594, @xmasyx).
+  const byRequest = new Map<string, any>();
+  const unkeyed: any[] = [];
   for (const f of files) {
     let content: string;
     try { content = readFileSync(f, "utf8"); } catch { continue; }
     // A subagent transcript belongs to its parent session: <project>/<session>/subagents/agent-*.jsonl
     const parentSession = /\/([0-9a-f-]{36})\/subagents\//.exec(f)?.[1];
-    const seenRequests = new Set<string>();
     for (const line of content.split("\n")) {
       if (!line.includes('"usage"')) continue;
       let r: any;
       try { r = JSON.parse(line); } catch { continue; }
       if (r.type !== "assistant" || !r.message?.usage) continue;
       if (r.message.model === "<synthetic>") continue;
+      r.__parentSession = parentSession;
       const rid: string | undefined = r.requestId ?? r.message.id;
-      if (rid) { if (seenRequests.has(rid)) continue; seenRequests.add(rid); } // streamed chunks repeat the usage block
-      if (r.sessionId && countedSessions.has(r.sessionId)) continue; // de-dup vs session-costs
-      const date = dayOf(r.timestamp);
-      if (!date) continue;
-      const model: string = r.message.model || "unknown";
-      const u = r.message.usage;
-      const inp = u.input_tokens || 0;
-      const out = u.output_tokens || 0;
-      const cr = u.cache_read_input_tokens || 0;
-      const cw = u.cache_creation_input_tokens || 0;
-      const total = inp + out + cr + cw;
-      const cost = messageCost(model, u);
-      const d = ensureDay(date);
-      const sid: string | undefined = parentSession ?? r.sessionId;
-      if (sid && auto.has(sid)) {
-        const s = autoSeen.get(date) ?? new Set<string>();
-        if (!s.has(sid)) { s.add(sid); autoSeen.set(date, s); d.automatic.sessions++; }
-        d.automatic.messages++; d.automatic.totalTokens += total; d.automatic.costUsd += cost;
-      }
-      d.messages += 1;
-      d.inputTokens += inp;
-      d.outputTokens += out;
-      d.cacheReadTokens += cr;
-      d.cacheCreationTokens += cw;
-      d.totalTokens += total;
-      d.costUsd += cost;
-      const m = ensureModel(d, model);
-      m.messages += 1;
-      m.totalTokens += total;
-      m.costUsd += cost;
-      msgs++;
+      if (!rid) { unkeyed.push(r); continue; }
+      const prev = byRequest.get(rid);
+      if (!prev || (r.message.usage.output_tokens || 0) >= (prev.message.usage.output_tokens || 0)) byRequest.set(rid, r);
     }
+  }
+  for (const r of [...byRequest.values(), ...unkeyed]) {
+    const parentSession: string | undefined = r.__parentSession;
+    if (r.sessionId && countedSessions.has(r.sessionId)) continue; // de-dup vs session-costs
+    const date = dayOf(r.timestamp);
+    if (!date) continue;
+    const model: string = r.message.model || "unknown";
+    const u = r.message.usage;
+    const inp = u.input_tokens || 0;
+    const out = u.output_tokens || 0;
+    const cr = u.cache_read_input_tokens || 0;
+    const cw = u.cache_creation_input_tokens || 0;
+    const total = inp + out + cr + cw;
+    const cost = messageCost(model, u);
+    const d = ensureDay(date);
+    const sid: string | undefined = parentSession ?? r.sessionId;
+    if (sid && auto.has(sid)) {
+      const s = autoSeen.get(date) ?? new Set<string>();
+      if (!s.has(sid)) { s.add(sid); autoSeen.set(date, s); d.automatic.sessions++; }
+      d.automatic.messages++; d.automatic.totalTokens += total; d.automatic.costUsd += cost;
+    }
+    d.messages += 1;
+    d.inputTokens += inp;
+    d.outputTokens += out;
+    d.cacheReadTokens += cr;
+    d.cacheCreationTokens += cw;
+    d.totalTokens += total;
+    d.costUsd += cost;
+    const m = ensureModel(d, model);
+    m.messages += 1;
+    m.totalTokens += total;
+    m.costUsd += cost;
+    msgs++;
   }
   return { files: files.length, messages: msgs, automaticSessions: auto.size };
 }

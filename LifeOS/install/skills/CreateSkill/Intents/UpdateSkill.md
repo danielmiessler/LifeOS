@@ -12,9 +12,8 @@ An existing skill changed as asked (a new intent or tool, new triggers, edited d
 - When the edit removed text from any `.md` in the skill, `bun LIFEOS/TOOLS/IntentPreserve.ts --base HEAD skills/<Skill>` exits 0; each deliberate removal is listed in an allow file with its reason.
 - Frontmatter still holds a `metadata.short-description` of one plain line within 170 code points (IntentLint `summary-*`), a single-line `description` with `USE WHEN` of at most 1024 characters, no `triggers:`, `workflows:` or `intents:` arrays, no key off the permitted list (a harness key such as `context: fork` or `allowed-tools` found on a touched skill is removed in the same edit and its fork wording rewritten as plain skill behavior, with every quality bar kept; `disallowed-tools` holding a skill read-only stays), and an `evals:` disposition that names real verification under the contract in `References/Conventions.md` § Verification. A skill with no `evals:` key or a legacy `declined:` record leaves with an explicit form.
 - A promotion (a private `_ALLCAPS` skill renamed public) meets every bullet in `~/.claude/LIFEOS/DOCUMENTATION/Skills/SkillSystem.md` § Promoting a private skill, Setup.md included, and ships no deployable backend: the service is described in Setup.md and its package stays in USER.
-- Evidence affected by the edit was rerun (`bunker test --skill <Name>` for the fast contract; suites on explicit `--deep` after prerequisites), and only that evidence.
+- Evidence affected by the edit was rerun, and only that evidence.
 - `SkillHygieneGate.ts --skill <SkillName>` exits 0 (add `--no-deny-list` on an install with no deny-list, where it otherwise exits 2), and the verdict is in the same response as the change.
-> The Bunker CLI is maintainer-private and not in the public release; run code rows with `bun test ./<path>` and suite rows with `bun skills/Assay/Tools/EvalRunner.ts`.
 
 ## Anti-criteria
 
@@ -43,7 +42,6 @@ bun skills/CreateSkill/Tools/Scaffold.ts intent <Skill> <IntentName> --trigger "
 bun LIFEOS/TOOLS/IntentLint.ts skills/<Skill>/Intents/<IntentName>.md
 bun LIFEOS/TOOLS/IntentPreserve.ts --base HEAD [--allow <reasons.tsv>] skills/<Skill>
 #   allow file: one line per deliberate removal, <repo-relative path>\t<token>\t<reason of 8+ chars>
-bunker test --skill <Name>
 bun ~/.claude/LIFEOS/TOOLS/SkillHygieneGate.ts --skill <SkillName>
 ```
 

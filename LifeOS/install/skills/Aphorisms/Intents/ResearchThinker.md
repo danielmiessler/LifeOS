@@ -117,7 +117,7 @@ A context entry: "What can be asserted without evidence can be dismissed without
 
 **User:** "Research Richard Feynman quotes about curiosity and scientific thinking"
 
-From 45 candidates, 28 verified, 22 TELOS-aligned, 15 selected: Curiosity & Intelligence 5, Learning & Education 4, Wisdom & Truth-Seeking 3 (a new category, used only after the user approved it and it was added to PREFERENCES.md § Approved categories), Risk & Action (experimenting) 3. A quote without a primary source keeps its Disputed mark:
+From 45 candidates, 28 verified, 22 TELOS-aligned, 15 selected: Curiosity & Intelligence 5, Learning & Education 4, Wisdom & Truth-Seeking 3 (a new category, used only after the user approved it and it was added to the `## Approved categories` section of PREFERENCES.md), Risk & Action (experimenting) 3. A quote without a primary source keeps its Disputed mark:
 
 ```markdown
 ### Richard Feynman

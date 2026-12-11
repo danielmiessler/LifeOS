@@ -2,7 +2,9 @@
 
 import { useRef, useState, type ReactNode } from "react";
 import { ApiError, useApi } from "@/lib/api";
-import { PageShell, PageHeader, Panel, PanelHeader, Pill, StatTile, EmptyState, type Dim } from "@/components/ui/chrome";
+import SampleMark from "@/components/SampleMark";
+import { notSetUp, own, sampleOf, type SampleTag } from "@/lib/samples";
+import { PageShell, PageHeader, Panel, PanelHeader, Pill, StatTile, EmptyState, Gauge, dimColor, type Dim } from "@/components/ui/chrome";
 import type { LucideIcon } from "lucide-react";
 import {
   Container, Globe, Server, Building2, Cog, Workflow, Terminal, Smartphone, Box,
@@ -13,6 +15,16 @@ import {
 } from "lucide-react";
 import { fmtClock, fmtDate, fmtDateTime } from "@/lib/time";
 import { provisionalDim, provisionalSummary, provisionalPill, type ProvisionalMark } from "@/lib/bunker-provisional";
+import { Legend, QuietState, Region, Ring, SegmentBar, BAD, GOOD, QUIET, WARN, tint, type Part } from "@/app/atlas/atlasMarks";
+import { SERIES } from "@/lib/halo-series";
+import { ToneTiles, type Tile } from "@/app/achilles/AchillesViews";
+import { CheckResults, SEV_COLOR, SEVERITIES } from "@/app/security/SecurityViews";
+import { FeedFailed, plainError } from "@/app/today/sections";
+import { plainRegistryText } from "@/lib/plain-text";
+import {
+  FailBars, FeedFreshness, LaneMatrix, PartsBar, SiteGrid, TierStrip, WorkerBars, agoWords,
+  bayKindParts, commitAgeParts, criticalParts, failRows, guardParts, kindParts, probeStatusParts, tierParts, type Feed,
+} from "./BunkerViews";
 
 // ── Bunker: the application-harness readout. Each app is a bay with ISA probes. ──
 
@@ -44,11 +56,19 @@ interface Snapshot {
   apps: App[];
   summary: { apps: number; green: number; probesPass: number; probesTotal: number; manual: number };
   lastFetch: string | null;
+  generatedAt?: string;
+  completedAt?: string;
   // Served by modules/bunker.ts since 2026-09-02: true when the monitor's
   // snapshot is missing or older than two cycles. Rendered as a red fault,
   // never as a quiet "pending" — that quiet state hid 0 bays for days.
   stale?: boolean;
   stale_reason?: string;
+  // Served with configured false when Bunker was never set up here: a plain reason, no fault.
+  configured?: boolean;
+  reason?: string;
+  // false when the Bunker harness was never deployed on this install: a neutral
+  // NOT INSTALLED, not a fault (public issue #2552, @hjbrandt).
+  available?: boolean;
 }
 
 function st(a: App): "ok" | "down" | "idle" {
@@ -58,7 +78,25 @@ function st(a: App): "ok" | "down" | "idle" {
 }
 // app/probe status → design-token dimension. ok=ok, down=err, idle=warn.
 const stDim = (s: string): Dim => (s === "ok" ? "ok" : s === "down" ? "err" : "warn");
-const dimVar = (d: Dim): string => `var(--${d === "blue" ? "accent-blue" : d === "neutral" ? "ink-3" : d})`;
+// Halo: the shared table (ok = jade, warn = amber, err = flare, blue/neutral = the instrument's quiet ash).
+const dimVar = (d: Dim): string => (d === "neutral" ? "var(--pewter)" : dimColor(d));
+// Quiet text links and text buttons: ash, lit halo on hover. Never the old accent blue.
+const LINK = "text-ash hover:text-halo transition-colors";
+// A section footnote: Jura pewter words, with its numbers in mono (through Mixed).
+const FOOT = "text-[12.5px] font-semibold text-pewter pt-2";
+/** Words beside mono numbers: Jura 600. Colour comes from the parent. */
+const W = ({ children }: { children: ReactNode }) => <span className="font-sans font-semibold text-[12.5px]">{children}</span>;
+/** A line that mixes words and numbers: number runs ("10m", "20/30", "5%") in mono, words in Jura. */
+function Mixed({ text }: { text: string }) {
+  return (
+    <>
+      {text.split(/(\$?\d[\w.,:/%]*)/).map((part, i) =>
+        i % 2 ? <span key={i} className="font-mono font-normal">{part}</span> : part ? <span key={i} className="font-sans font-semibold">{part}</span> : null
+      )}
+    </>
+  );
+}
+const cap = (t: string): string => (t ? t[0].toUpperCase() + t.slice(1) : t);
 
 // ── Icon vocabulary: every kind of thing in Bunker has one, so the page reads
 // at a glance instead of by parsing labels. ──
@@ -97,7 +135,8 @@ const PLANE_ICON: Record<string, LucideIcon> = {
 
 // ── Time helpers ──
 
-const ago = (iso: string): string => {
+const ago = (iso: string | null | undefined): string => {
+  if (!iso) return "never"; // null reaches new Date() as epoch 0, "56y ago" (public PR #2570, @hjbrandt)
   const ms = Date.now() - new Date(iso).getTime();
   if (!Number.isFinite(ms)) return "?";
   const m = Math.round(ms / 60_000);
@@ -110,7 +149,7 @@ const ago = (iso: string): string => {
   const mo = Math.round(d / 30);
   return mo < 12 ? `${mo}mo ago` : `${Math.round(mo / 12)}y ago`;
 };
-const clock = (iso: string): string => fmtClock(iso);
+const clock = (iso: string | null): string => fmtClock(iso);
 const host = (u?: string): string => {
   if (!u) return "";
   try { return new URL(u).host.replace(/^www\./, ""); } catch { return u; }
@@ -119,8 +158,8 @@ const host = (u?: string): string => {
 // ── Site health (cloud uptime) — fetched ONCE at page level so a bay card can
 // show its own uptime without a click, and the roster panel reuses the same data. ──
 
-interface SiteRow { name: string; url: string; state: string; lastCheck: string; since: string; spark: number[] }
-interface SiteHealthData { total: number; red: number; degraded: number; updatedAt: string; apps: SiteRow[]; error?: string }
+interface SiteRow { name: string; url: string; state: string; lastCheck: string | null; since: string | null; spark: number[] }
+interface SiteHealthData { total: number; red: number; degraded: number; updatedAt: string | null; apps: SiteRow[]; error?: string; configured?: boolean; reason?: string }
 
 const siteDim = (s: string): Dim => (s === "green" ? "ok" : s === "degraded" ? "warn" : "err");
 
@@ -136,19 +175,20 @@ function errText(e: unknown, bodyError = false): string {
 
 /**
  * A polled read whose body may carry an `error` field. Keeps the last good payload while a later
- * read fails or reports an error, and returns the error text beside it.
+ * read fails or reports an error, and returns the error text beside it. A source never set up draws
+ * the shipped sample when one stands in for it (Pulse ISA F67): `d` is then the sample and `sample`
+ * its tag, so the panel marks it; with no sample it reads as not configured.
  */
-function useCheckedApi<T>(path: string, interval: number): { d: T | null; err: string | null } {
+function useCheckedApi<T>(path: string, interval: number): { d: T | null; err: string | null; notConfigured: boolean; reason: string | null; sample: SampleTag | null } {
   const q = useApi<T>(path, { refetchInterval: interval });
   const good = useRef<T | null>(null);
-  const bodyErr = (q.data as { error?: string } | undefined)?.error;
-  if (q.data && !bodyErr) good.current = q.data;
+  const body = q.data as { error?: string; configured?: boolean; reason?: string } | undefined;
+  const bodyErr = body?.error;
+  // A source that was never set up answers { configured: false, reason }: that is a state, not a failure.
+  const notConfigured = notSetUp(body);
+  if (q.data && !bodyErr && !notConfigured) good.current = q.data;
   const err = q.isError ? errText(q.error, true) : bodyErr ? String(new Error(bodyErr)) : null;
-  return { d: good.current, err };
-}
-
-function useSiteHealth() {
-  return useCheckedApi<SiteHealthData>("/api/bunker/sitehealth", 60_000);
+  return { d: notConfigured ? null : good.current, err, notConfigured, reason: notConfigured ? body?.reason ?? null : null, sample: sampleOf(good.current) };
 }
 
 /** The uptime row for an app — matched on hostname, falling back to name. */
@@ -165,28 +205,29 @@ function uptimeOf(app: App, sites: SiteRow[] | undefined): SiteRow | null {
 // ── Small readouts ──
 
 /** One labelled fact with an icon — the card's scannable unit. */
-function Fact({ icon: Icon, children, dim = "neutral", title }: { icon: LucideIcon; children: ReactNode; dim?: Dim; title?: string }) {
-  const c = dim === "neutral" ? "var(--ink-3)" : dimVar(dim);
+function Fact({ icon: Icon, children, dim = "neutral", title, wrap = false }: { icon: LucideIcon; children: ReactNode; dim?: Dim; title?: string; wrap?: boolean }) {
+  const c = dim === "neutral" ? "var(--pewter)" : dimVar(dim);
   return (
-    <span className="flex items-center gap-1.5 whitespace-nowrap" style={{ fontSize: 12, color: c }} title={title}>
+    <span className={"flex items-center gap-1.5 font-sans text-[12.5px] font-semibold " + (wrap ? "min-w-0" : "whitespace-nowrap")} style={{ color: c }} title={title}>
       <Icon style={{ width: 13, height: 13, flex: "none" }} />
-      {children}
+      {typeof children === "string" ? <Mixed text={children} /> : children}
     </span>
   );
 }
 
-function Spark({ spark, height = 18 }: { spark: number[]; height?: number }) {
+function Spark({ spark, height = 18, className = "" }: { spark: number[]; height?: number; className?: string }) {
   const pts = spark.slice(-96);
   if (pts.length === 0) return null;
   return (
-    <span className="flex items-end gap-[1px]" style={{ height }} title={`${pts.length} checks`}>
+    <span className={`flex items-end gap-[1px] ${className}`} style={{ height }} title={`${pts.length} checks`}>
       {pts.map((v, i) => (
         <span
           key={i}
           style={{
             width: 3,
             height: v === 2 ? height : v === 1 ? height * 0.55 : height * 0.3,
-            background: v === 2 ? "var(--ok)" : v === 1 ? "var(--warn)" : "var(--err)",
+            // a passing check is quiet light on the instrument; amber and flare carry the misses
+            background: v === 2 ? "color-mix(in srgb, var(--halo) 42%, transparent)" : v === 1 ? "var(--warn)" : "var(--flare)",
             borderRadius: 1,
             flex: "none",
           }}
@@ -196,6 +237,9 @@ function Spark({ spark, height = 18 }: { spark: number[]; height?: number }) {
   );
 }
 
+/** One calm accent for the fleet, the probe bands and the bays, so they read as one page (F44 ISC-1004: a colour per panel read as clutter). */
+const CALM = "var(--halo)";
+
 export default function BunkerPage() {
   const snapQ = useApi<Snapshot>("/api/bunker", { refetchInterval: 60_000 });
   const data = snapQ.data ?? null; // a failed refetch keeps the last good snapshot
@@ -204,15 +248,24 @@ export default function BunkerPage() {
   // The four fleet tiles are filters over the bay list: click one to keep only
   // the bays it counts, click it again (or the Bays tile) to clear.
   const [filter, setFilter] = useState<BayFilter>("all");
-  const site = useSiteHealth();
-
+  // Uptime is read once here so a bay card shows its own uptime and the roster panel reuses the same answer. The route
+  // answers { configured: false } on an install without the site-health worker.
+  const site = useCheckedApi<SiteHealthData>("/api/bunker/sitehealth", 60_000);
 
   const app = data?.apps.find((a) => a.name === selected) ?? null;
+  // A Bunker never set up draws the shipped sample fleet under its mark (Pulse ISA F67). Bays and uptime rows are paired
+  // only when both are samples or both are the reader's own, so a sample site never counts against a real bay and a real
+  // site never fills a sample fleet; an unpaired roster reads as not installed on the fleet and still draws in its own panel.
+  const sample = sampleOf(data);
+  const paired = !!site.sample === !!sample;
+  const sites = paired ? site.d : null;
+  const siteOff = site.notConfigured || (!!site.d && !paired);
   // public issue #1843, @jacobo-ortiz — the status pill must reflect the fleet, not the page rendering
   // A stale or empty snapshot is a FAULT in the display plane, shown as one.
-  const fleetStatus = !data ? "NO DATA" : data.stale ? "DISPLAY STALE" : data.apps.length === 0 ? "NO APPS" : "SYSTEMS ONLINE";
-  const fleetOnline = fleetStatus === "SYSTEMS ONLINE";
-  const fleetFault = fleetStatus === "DISPLAY STALE" || fleetStatus === "NO APPS";
+  const notInstalled = !sample && (data?.available === false || notSetUp(data));
+  const fleetStatus = !data ? "No data" : notInstalled ? "Not installed" : data.stale ? "Display stale" : data.apps.length === 0 ? "No apps" : "Systems online";
+  const fleetOnline = fleetStatus === "Systems online";
+  const fleetFault = fleetStatus === "Display stale" || fleetStatus === "No apps";
 
   return (
     <PageShell>
@@ -222,51 +275,64 @@ export default function BunkerPage() {
         subtitle="Universal application harness · discovery-based registry · the harness speaks ISA"
         actions={
           <>
-            <Pill dim={fleetOnline ? "ok" : fleetFault ? "err" : "neutral"}>
-              <span style={{ width: 8, height: 8, borderRadius: "50%", background: fleetOnline ? "var(--ok)" : fleetFault ? "var(--err)" : "var(--ink-3)", animation: fleetOnline ? "pulse 2s ease-in-out infinite" : undefined }} />
-              {fleetStatus}
-            </Pill>
-            {data && (
-              <Pill dim={data.summary.probesPass === data.summary.probesTotal ? "ok" : "warn"}>
-                {data.summary.apps} APPS · {data.summary.probesPass}/{data.summary.probesTotal} ✓
-              </Pill>
+            {sample && <SampleMark sample={sample} />}
+            {fleetFault ? (
+              <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold whitespace-nowrap leading-tight" style={{ color: "var(--flare)" }}>
+                <span aria-hidden className="w-[5px] h-[5px] rounded-full shrink-0 halo-alarm" style={{ background: "var(--flare)" }} />
+                {fleetStatus}
+              </span>
+            ) : (
+              <Pill dim={fleetOnline ? "ok" : "neutral"}>{fleetStatus}</Pill>
+            )}
+            {data && !notInstalled && (
+              <span className="font-mono text-[12.5px] text-ash whitespace-nowrap">
+                {data.summary.apps} <W>apps</W> · {data.summary.probesPass}/{data.summary.probesTotal} <W>probes pass</W>
+              </span>
             )}
           </>
         }
       />
 
+      {data && notInstalled && (
+        <EmptyState icon={Container} title="Bunker is not set up here" hint={data.reason ?? data.stale_reason ?? "The Bunker harness is not deployed on this install. Nothing is broken."} />
+      )}
       {data && fleetFault && (
-        <Panel style={{ borderLeftWidth: 2, borderLeftColor: "var(--err)" }}>
-          <span style={{ color: "var(--err)" }}>
-            DISPLAY FAULT · {data.stale_reason ?? "snapshot has no apps"} — the numbers below are not current. Check com.lifeos.bunkermonitor.
-          </span>
-        </Panel>
+        <div data-display-fault>
+          <QuietState tone="warn" icon={<AlertTriangle size={16} />}
+            title={data.stale ? "Display fault · the Bunker monitor's last snapshot is from " + agoWords(data.generatedAt ?? data.lastFetch ?? null, Date.now()) : "Display fault · the last snapshot has no apps"}
+            body={<>{data.stale_reason ? <>{cap(data.stale_reason)}. </> : null}The bays and probe counts below are from that run and are not current; uptime, the cloud scan, the code sweep and the monitoring cost read live. Check that the Bunker monitor is running.</>} />
+        </div>
       )}
       {error && (
-        <Panel style={{ borderLeftWidth: 2, borderLeftColor: "var(--err)" }}>
-          <span style={{ color: "var(--err)" }}>SIGNAL LOST · /api/bunker — {error}</span>
-        </Panel>
+        <FeedFailed feed="The Bunker snapshot" still="The page draws again from the last good snapshot as soon as the feed answers." detail={plainError(error) || undefined} />
       )}
       {!data && !error && <EmptyState icon={Container} title="Establishing link…" />}
 
-      {data && !app && (
-        <>
-          <FleetStats data={data} site={site.d} filter={filter} onFilter={setFilter} />
-          <Bays data={data} sites={site.d?.apps} onOpen={setSelected} filter={filter} onFilter={setFilter} />
-          <SiteHealthPanel d={site.d} err={site.err} />
-          <CloudScanPanel />
-          <CodeSweepPanel />
-          <CostPanel />
-        </>
-      )}
-      {data && app && <Readout app={app} uptime={uptimeOf(app, site.d?.apps)} onBack={() => setSelected(null)} />}
-
-      {data && (
-        <div className="text-[11px] tracking-[0.12em] text-ink-3">
-          {data.lastFetch ? `LAST SCAN ${fmtClock(data.lastFetch)} · ` : ""}discovery-based registry
+      {data && !app && !notInstalled && (
+        <div className="flex flex-col gap-y-10 min-w-0">
+          {sample && <div className="flex min-w-0"><SampleMark sample={sample} /></div>}
+          <FleetStats data={data} site={sites} siteOff={siteOff} filter={filter} onFilter={setFilter} />
+          <ProbeBand data={data} site={sites} sampled={!!sample} onOpen={setSelected} />
+          <Region name="bays" accent={CALM}>
+            <Bays data={data} sites={sites?.apps} onOpen={setSelected} filter={filter} onFilter={setFilter} />
+          </Region>
+          <SiteHealthPanel d={site.d} err={site.err} notConfigured={site.notConfigured} sample={site.sample} />
+          <div data-band="watch" className="grid gap-6 grid-cols-1 lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)] items-stretch min-w-0">
+            <CloudScanPanel />
+            <div className="flex flex-col gap-6 min-w-0">
+              <CodeSweepPanel />
+              <CostPanel />
+            </div>
+          </div>
         </div>
       )}
-      <style>{`@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}`}</style>
+      {data && app && <Readout app={app} uptime={uptimeOf(app, sites?.apps)} sample={sample} onBack={() => setSelected(null)} />}
+
+      {data && (
+        <div className="text-[12.5px] font-semibold text-pewter">
+          <Mixed text={`${data.lastFetch ? `Last scan ${fmtClock(data.lastFetch)} · ` : ""}discovery-based registry`} />
+        </div>
+      )}
     </PageShell>
   );
 }
@@ -274,7 +340,7 @@ export default function BunkerPage() {
 // ── Fleet stats: the four numbers that describe the whole harness. Each tile is a filter. ──
 
 type BayFilter = "all" | "failing" | "security" | "down";
-const FILTER_LABEL: Record<BayFilter, string> = { all: "", failing: "FAILING PROBES", security: "SECURITY FLAGGED OR UNSCANNED", down: "UPTIME NOT GREEN" };
+const FILTER_LABEL: Record<BayFilter, string> = { all: "", failing: "failing probes", security: "security flagged or unscanned", down: "uptime not green" };
 
 function bayMatches(app: App, filter: BayFilter, sites: SiteRow[] | undefined): boolean {
   switch (filter) {
@@ -285,56 +351,176 @@ function bayMatches(app: App, filter: BayFilter, sites: SiteRow[] | undefined): 
   }
 }
 
-function FleetStats({ data, site, filter, onFilter }: { data: Snapshot; site: SiteHealthData | null; filter: BayFilter; onFilter: (f: BayFilter) => void }) {
-  const toggle = (f: BayFilter) => onFilter(filter === f ? "all" : f);
+function FleetStats({ data, site, siteOff = false, filter, onFilter }: { data: Snapshot; site: SiteHealthData | null; siteOff?: boolean; filter: BayFilter; onFilter: (f: BayFilter) => void }) {
   const red = data.apps.filter((a) => a.fail > 0).length;
   const noProbes = data.apps.filter((a) => a.pass + a.fail === 0).length;
   const secRed = data.apps.filter((a) => a.security && a.security.status !== "green").length;
   const secNone = data.apps.filter((a) => !a.security).length;
   const up = site ? site.total - site.red - site.degraded : null;
+  const apps = Math.max(1, data.summary.apps);
+  const TILES: Tile[] = [
+    { key: "all", label: "Bays", value: data.summary.apps, color: "var(--halo)", share: data.summary.green / apps, note: data.summary.green + " green · " + red + " failing · " + noProbes + " unprobed" },
+    { key: "failing", label: "ISA probes passing", value: data.summary.probesPass, color: data.summary.probesPass === data.summary.probesTotal ? GOOD : WARN, share: data.summary.probesPass / Math.max(1, data.summary.probesTotal), note: "of " + data.summary.probesTotal.toLocaleString() + " · " + data.summary.manual.toLocaleString() + " manual criteria not machine-checkable" },
+    { key: "security", label: "Security flagged", value: secRed, color: secRed === 0 ? GOOD : WARN, share: secRed / apps, note: "hourly cloud scan · " + secNone + " bays with no scan target" },
+    { key: "down", label: "Sites up", value: up, color: site ? (site.red > 0 ? BAD : site.degraded > 0 ? WARN : GOOD) : QUIET, share: site && site.total ? (up ?? 0) / site.total : undefined,
+      note: site ? "of " + site.total + " · 5-min cloud monitor · " + (site.updatedAt ? "checked " + ago(site.updatedAt) : "no recent check") : siteOff ? "cloud monitor not installed" : "cloud monitor loading" },
+  ];
+  const probes = data.apps.flatMap((a) => a.probes);
   return (
-    <div className="grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))" }}>
-      <StatTile
-        icon={LayoutGrid}
-        label="Bays"
-        value={data.summary.apps}
-        dim="blue"
-        sub={`${data.summary.green} green · ${red} failing · ${noProbes} unprobed`}
-        onClick={() => onFilter("all")}
-        active={filter === "all"}
-      />
-      <StatTile
-        icon={FlaskConical}
-        label="ISA Probes"
-        value={`${data.summary.probesPass}/${data.summary.probesTotal}`}
-        dim={data.summary.probesPass === data.summary.probesTotal ? "ok" : "err"}
-        sub={`${data.summary.manual} manual criteria not machine-checkable`}
-        onClick={() => toggle("failing")}
-        active={filter === "failing"}
-      />
-      <StatTile
-        icon={Shield}
-        label="Security"
-        value={secRed === 0 ? "CLEAN" : `${secRed} FLAGGED`}
-        dim={secRed === 0 ? "ok" : "warn"}
-        sub={`hourly cloud scan · ${secNone} bays with no scan target`}
-        onClick={() => toggle("security")}
-        active={filter === "security"}
-      />
-      <StatTile
-        icon={Activity}
-        label="Uptime"
-        value={site ? `${up}/${site.total}` : "…"}
-        dim={site ? (site.red > 0 ? "err" : site.degraded > 0 ? "warn" : "ok") : "neutral"}
-        sub={site ? `5-min cloud monitor · checked ${ago(site.updatedAt)}` : "cloud monitor loading"}
-        onClick={() => toggle("down")}
-        active={filter === "down"}
-      />
+    <Region name="fleet" accent={CALM} icon={<Container size={15} />} title="The fleet" meta={data.summary.green + " of " + data.summary.apps + " bays green · the tiles filter the bays below"}>
+      <section className="grid gap-x-12 gap-y-8 lg:grid-cols-[minmax(0,380px)_minmax(0,1fr)] items-center min-w-0" aria-label="Fleet">
+        <FleetRing data={data} sites={site?.apps} red={red} noProbes={noProbes} />
+        <div className="flex flex-col gap-7 min-w-0">
+          <ToneTiles name="fleet" tiles={TILES} cols="grid-cols-1 sm:grid-cols-2" active={filter === "all" ? null : filter} onPick={(k) => onFilter(((k ?? "all") === filter ? "all" : (k ?? "all")) as BayFilter)} />
+          <PartsBar name="probe-results" heading={"Every probe by result · " + probes.length.toLocaleString()} parts={probeStatusParts(data.apps)} height={12} />
+          <PartsBar name="probe-tiers" heading="Who checks them" parts={tierParts(probes)} />
+        </div>
+      </section>
+    </Region>
+  );
+}
+
+/** The probes read across the fleet: where they fail, by lane and kind, and how fresh each feed behind the page is. */
+function ProbeBand({ data, site, sampled, onOpen }: { data: Snapshot; site: SiteHealthData | null; sampled: boolean; onOpen: (n: string) => void }) {
+  const scan = useCheckedApi<CloudScanData>("/api/bunker/security-scan", 5 * 60_000);
+  const sweeps = useCheckedApi<CodeSweepData>("/api/bunker/codesweep", 60_000);
+  const cost = useCheckedApi<CostData>("/api/bunker/cost", 60 * 60_000);
+  const now = Date.now();
+  // The reader's own fleet reads each feed's freshness from the reader's own answers only: a sampled feed reads "never".
+  const mine = <T,>(x: T | null): T | null => (sampled ? x : own(x));
+  const lastSweep = (mine(sweeps.d)?.apps ?? []).map((r) => r.state?.completed_at).filter((x): x is string => !!x).sort().pop() ?? null;
+  const feeds: Feed[] = [
+    { key: "probes", label: "Probe run", at: data.completedAt ?? data.generatedAt ?? data.lastFetch, every: "each monitor cycle", staleAfterMin: data.stale ? 0 : 24 * 60, note: data.stale ? "the monitor missed its cycles" : undefined },
+    { key: "uptime", label: "Uptime check", at: site?.updatedAt ?? null, every: "every 5 min", staleAfterMin: 15 },
+    { key: "scan", label: "Cloud scan", at: mine(scan.d)?.timestamp ?? null, every: "hourly", staleAfterMin: 90 },
+    { key: "sweep", label: "Code sweep", at: lastSweep, every: "on each change", staleAfterMin: 24 * 60 },
+    { key: "cost", label: "Monitoring cost", at: mine(cost.d)?.updatedAt ?? null, every: "hourly", staleAfterMin: 180 },
+  ];
+  return (
+    <div data-band="probes" className="flex flex-col gap-6 min-w-0">
+      <div className="grid gap-6 grid-cols-1 lg:grid-cols-3 items-stretch min-w-0">
+        <Region name="failing" accent={CALM} icon={<AlertTriangle size={15} />} title="Where probes fail" meta={failRows(data.apps).length + " bays"}>
+          <FailBars rows={failRows(data.apps)} onOpen={onOpen} limit={11} />
+        </Region>
+        <Region name="lanes" accent={CALM} icon={<FlaskConical size={15} />} title="Probes by lane">
+          <LaneMatrix apps={data.apps} />
+          <PartsBar name="probe-critical" heading="Probes on critical criteria" parts={criticalParts(data.apps)} />
+        </Region>
+        <Region name="freshness" accent={CALM} icon={<Clock size={15} />} title="When each last ran" actions={data.stale ? <Pill dim="warn">snapshot stale</Pill> : undefined}>
+          <FeedFreshness feeds={feeds} now={now} />
+          <PartsBar name="commit-age" heading="Bays by when their code last moved" parts={commitAgeParts(data.apps, now)} />
+        </Region>
+      </div>
+      <Region name="probe-kinds" accent={CALM} icon={<Layers size={15} />} title="What the probes check, and the bays they run on">
+        <div className="grid gap-x-12 gap-y-8 grid-cols-1 lg:grid-cols-3 min-w-0">
+          <PartsBar name="probe-kinds" heading="Every probe by the kind of check" parts={kindParts(data.apps)} />
+          <PartsBar name="probe-guards" heading="What the probes guard" parts={guardParts(data.apps)} />
+          <PartsBar name="bay-kinds" heading="Bays by kind" parts={bayKindParts(data.apps)} />
+        </div>
+      </Region>
     </div>
   );
 }
 
-function Thumb({ app, w, h }: { app: App; w: number | string; h: number }) {
+// ── The fleet ring: the page's one answer, how many bays are green. Every bay
+// is one segment of the halo, worst first from twelve o'clock where the hand
+// stands: failing bays burn flare, unprobed bays are halo at 34%, green bays
+// close the circle in halo. Outside the ring, a flare notch marks a bay whose
+// cloud scan is red (halo for orange), and a pulsing flare mark one whose site
+// the uptime monitor calls down (amber when degraded). Drawn from /api/bunker
+// and /api/bunker/sitehealth only. ──
+
+const RP = (r: number, phi: number): [number, number] => [200 + r * Math.sin((phi * Math.PI) / 180), 200 - r * Math.cos((phi * Math.PI) / 180)];
+const rarc = (r: number, a0: number, a1: number): string => {
+  const [x0, y0] = RP(r, a0);
+  const [x1, y1] = RP(r, a1);
+  return `M${x0.toFixed(2)} ${y0.toFixed(2)}A${r} ${r} 0 ${a1 - a0 > 180 ? 1 : 0} 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
+};
+
+function FleetRing({ data, sites, red, noProbes }: { data: Snapshot; sites: SiteRow[] | undefined; red: number; noProbes: number }) {
+  const rank = (a: App) => (a.fail > 0 ? 0 : a.pass + a.fail === 0 ? 1 : 2);
+  const downRank = (a: App) => { const u = uptimeOf(a, sites); return u && u.state !== "green" ? 0 : 1; };
+  const bays = [...data.apps].sort((a, b) => rank(a) - rank(b) || downRank(a) - downRank(b) || b.fail - a.fail || a.name.localeCompare(b.name));
+  const n = bays.length;
+  const span = n > 0 ? 360 / n : 360;
+  const gap = Math.min(1.4, span * 0.22);
+  const green = data.summary.green;
+  const worst = bays[0];
+  return (
+    <figure className="m-0 w-full max-w-[400px] mx-auto lg:mx-0 min-w-0">
+      <svg viewBox="0 0 400 400" className="block w-full h-auto overflow-visible" role="img"
+        aria-label={`${green} of ${data.summary.apps} bays green · ${red} failing · ${noProbes} unprobed`}>
+        <circle cx={200} cy={200} r={186} fill="none" stroke="var(--halo)" strokeOpacity={0.05} strokeWidth={26} />
+        <circle cx={200} cy={200} r={150} fill="none" stroke="var(--halo)" strokeOpacity={n > 0 ? 0.28 : 1} strokeWidth={2} />
+        {bays.map((a, i) => {
+          const a0 = i * span;
+          const [t0x, t0y] = RP(130, a0);
+          const groupEdge = i === 0 || rank(bays[i - 1]) !== rank(a);
+          const [t1x, t1y] = RP(groupEdge ? 142 : 136, a0);
+          return (
+            <line key={`t-${a.name}`} x1={t0x} y1={t0y} x2={t1x} y2={t1y}
+              stroke={groupEdge ? "var(--halo)" : "var(--ash)"} strokeOpacity={groupEdge ? 1 : 0.4} strokeWidth={groupEdge ? 2 : 1} />
+          );
+        })}
+        {bays.map((a, i) => {
+          const s = st(a);
+          const a0 = i * span + gap / 2;
+          const a1 = (i + 1) * span - gap / 2;
+          const u = uptimeOf(a, sites);
+          const secBad = a.security && a.security.status !== "green";
+          const [m0, m1] = [i * span + span * 0.2, (i + 1) * span - span * 0.2];
+          return (
+            <g key={a.name}>
+              <title>{`${a.name} · ${s === "idle" ? "no probes" : `${a.pass}/${a.pass + a.fail} probes`}${a.fail ? ` · ${a.fail} failing` : ""}${a.security ? ` · security ${a.security.status}` : ""}${u ? ` · uptime ${u.state}` : ""}`}</title>
+              <path d={rarc(150, a0, a1)} fill="none" strokeWidth={10}
+                stroke={s === "down" ? "var(--flare)" : s === "idle" ? "var(--ash)" : "var(--halo)"}
+                strokeOpacity={s === "idle" ? 0.34 : 1}
+                style={s === "ok" ? { filter: "drop-shadow(0 0 4px color-mix(in srgb, var(--halo) 50%, transparent))" } : undefined} />
+              {secBad && (
+                <path d={rarc(163, m0, m1)} fill="none" strokeWidth={3.4}
+                  stroke={a.security!.status === "red" ? "var(--flare)" : "var(--halo)"} />
+              )}
+              {u && u.state !== "green" && (
+                <path d={rarc(171, m0, m1)} fill="none" strokeWidth={3.4}
+                  stroke={u.state === "degraded" ? "var(--warn)" : "var(--flare)"}
+                  className={u.state === "degraded" ? undefined : "halo-alarm"} />
+              )}
+            </g>
+          );
+        })}
+        {/* the hand: twelve o'clock, standing on the bay that needs a look first */}
+        {worst && st(worst) !== "ok" && (
+          <>
+            <line x1={200} y1={36} x2={200} y2={128} stroke="var(--hand)" strokeOpacity={0.16} strokeWidth={10} />
+            <line x1={200} y1={36} x2={200} y2={128} stroke="var(--hand)" strokeWidth={2.6} />
+            <circle cx={200} cy={36} r={3.4} fill="var(--hand)" />
+          </>
+        )}
+        <text x={200} y={200} textAnchor="middle" className="font-sans" fontWeight={300} fontSize={64} fill="var(--halo)">{green}</text>
+        <text x={200} y={232} textAnchor="middle" className="font-sans" fontWeight={600} fontSize={16} fill="var(--bone)">
+          of <tspan className="font-mono" fontWeight={400}>{data.summary.apps}</tspan> bays green
+        </text>
+        <text x={200} y={258} textAnchor="middle" className="font-mono" fontSize={13.5} fill="var(--ash)">
+          <tspan fill={red > 0 ? "var(--flare)" : "var(--ash)"}>{red} failing</tspan> · {noProbes} unprobed
+        </text>
+        <text x={200} y={280} textAnchor="middle" className="font-mono" fontSize={13} fill="var(--pewter)">
+          {data.summary.probesPass}/{data.summary.probesTotal} probes
+        </text>
+      </svg>
+      {worst && st(worst) !== "ok" && (
+        <figcaption className="mt-2 text-center text-[13px] font-semibold text-ash min-w-0 truncate">
+          <span className="text-ash font-mono font-normal">▲</span> {worst.name}
+          <span className="text-pewter"> · </span>
+          {st(worst) === "down"
+            ? <span className="text-flare"><span className="font-mono font-normal">{worst.fail}</span> failing</span>
+            : <span className="text-pewter">no probes</span>}
+        </figcaption>
+      )}
+    </figure>
+  );
+}
+
+function Thumb({ app, w, h }: { app: App; w: number | string; h: number | string }) {
   const [broken, setBroken] = useState<Record<string, boolean>>({});
   // Prefer the real live-page screenshot (bunker shots), then the OG image, then the tile.
   const kind = app.shot && !broken.shot ? "shot" : app.og && !broken.og ? "og" : null;
@@ -349,23 +535,15 @@ function Thumb({ app, w, h }: { app: App; w: number | string; h: number }) {
       />
     );
   }
-  // No screenshot and no social image: draw a real tile rather than a small
-  // outline adrift in a black rectangle. The type mark fills the tile, tinted
-  // by the bay's own status, over a tinted ground — a designed placeholder,
-  // not a broken-image slot.
+  // No screenshot and no social image: the type mark in pewter inside a hairline frame.
+  // No fill and no status tint: the status is said by the bay's probe ring, not a tile.
   const Icon = typeIcon(app.type);
-  const c = dimVar(stDim(st(app)));
-  const mark = Math.round(h * 0.52);
   return (
     <div
-      className="border border-line-2"
-      style={{
-        width: w, height: h, borderRadius: 3, flex: "none",
-        background: `radial-gradient(120% 120% at 50% 20%, color-mix(in srgb, ${c} 12%, var(--surface-1)) 0%, var(--ground) 78%)`,
-        display: "flex", alignItems: "center", justifyContent: "center",
-      }}
+      className="border border-line-1"
+      style={{ width: w, height: h, borderRadius: 2, flex: "none", display: "flex", alignItems: "center", justifyContent: "center" }}
     >
-      <Icon style={{ width: mark, height: mark, color: c, opacity: 0.72, strokeWidth: 1.4 }} />
+      <Icon style={{ height: "40%", width: "auto", aspectRatio: "1 / 1", color: "var(--pewter)", opacity: 0.7, strokeWidth: 1.4 }} />
     </div>
   );
 }
@@ -379,44 +557,70 @@ function Bays({ data, sites, onOpen, filter, onFilter }: { data: Snapshot; sites
   const cur = Math.min(page, pages - 1);
   const shown = apps.slice(cur * PAGE_SIZE, (cur + 1) * PAGE_SIZE);
   const pager = pages > 1 && (
-    <div className="flex items-center gap-4 text-[12px] tracking-[0.14em]">
+    <div className="flex items-center gap-4 text-[13px] font-semibold">
       <button
         onClick={() => setPage((p) => Math.max(0, p - 1))}
         disabled={cur === 0}
-        className="cursor-pointer disabled:cursor-default"
-        style={{ background: "none", border: "none", padding: 0, color: cur === 0 ? "var(--ink-3)" : "var(--accent-blue)" }}
-      >◂ PREV</button>
-      <span className="text-ink-3">PAGE {cur + 1}/{pages} · {apps.length} APPS</span>
+        className={`cursor-pointer bg-transparent border-0 p-0 disabled:cursor-default disabled:text-pewter ${LINK}`}
+      >◂ Prev</button>
+      <span className="font-mono font-normal text-[12.5px] text-pewter"><W>Page</W> {cur + 1}/{pages} · {apps.length} <W>apps</W></span>
       <button
         onClick={() => setPage((p) => Math.min(pages - 1, p + 1))}
         disabled={cur >= pages - 1}
-        className="cursor-pointer disabled:cursor-default"
-        style={{ background: "none", border: "none", padding: 0, color: cur >= pages - 1 ? "var(--ink-3)" : "var(--accent-blue)" }}
-      >NEXT ▸</button>
+        className={`cursor-pointer bg-transparent border-0 p-0 disabled:cursor-default disabled:text-pewter ${LINK}`}
+      >Next ▸</button>
     </div>
   );
   return (
-    <div className="flex flex-col gap-3">
-      <div className="flex items-center justify-between flex-wrap gap-2">
-        <PanelHeader icon={LayoutGrid} title={filter === "all" ? `Application Bays (${data.apps.length})` : `Application Bays · ${FILTER_LABEL[filter]} (${apps.length} of ${data.apps.length})`} className="mb-0" />
-        <div className="flex items-center gap-4">
+    <section className="flex flex-col min-w-0" aria-label="Application bays">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between sm:flex-wrap gap-x-4 gap-y-2 pb-3 mb-1 border-b border-line-1">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <span className="inline-flex items-center justify-center w-7 h-7 rounded-md shrink-0" style={{ background: tint(CALM, 18), color: CALM }}><LayoutGrid size={15} /></span>
+          <h2 className="text-[17px] leading-[22px] font-bold text-halo min-w-0">{filter === "all" ? `Application Bays (${data.apps.length})` : `Application Bays · ${FILTER_LABEL[filter]} (${apps.length} of ${data.apps.length})`}</h2>
+        </div>
+        <div className="flex items-center gap-4 flex-wrap">
           {filter !== "all" && (
-            <button onClick={() => onFilter("all")} className="cursor-pointer text-[12px] tracking-[0.14em]" style={{ background: "none", border: "none", padding: 0, color: "var(--accent-blue)" }}>✕ CLEAR FILTER</button>
+            <button onClick={() => onFilter("all")} className={`cursor-pointer bg-transparent border-0 p-0 text-[13px] font-semibold ${LINK}`}>✕ Clear filter</button>
           )}
           {pager}
         </div>
       </div>
       {apps.length === 0 && (
-        <Panel className="text-ink-3 text-[12px] tracking-[0.1em]">No bays match this filter.</Panel>
+        <p className="py-4 text-[13px] font-semibold text-pewter">No bays match this filter.</p>
       )}
       {shown.map((a) => (
         <BayCard key={a.name} app={a} uptime={uptimeOf(a, sites)} onOpen={() => onOpen(a.name)} />
       ))}
-      {pager}
-      <Panel className="border-dashed text-ink-3 text-[12px] tracking-[0.1em] flex flex-row items-center gap-2">
-        <Plus style={{ width: 14, height: 14 }} /> ADOPT AN APP · bunker adopt &lt;dir&gt;
-      </Panel>
-    </div>
+      <div className="pt-3">{pager}</div>
+      <div className="mt-3 pt-3 border-t border-dashed border-line-2 text-[13px] font-semibold text-pewter flex flex-row flex-wrap items-center gap-2">
+        <Plus style={{ width: 14, height: 14 }} /> Adopt an app · <span className="font-mono font-normal text-ash">bunker adopt &lt;dir&gt;</span>
+      </div>
+    </section>
+  );
+}
+
+/** A glyph ring that states a bay's probe count: halo arc for passing, flare for failing,
+ *  a dashed slate ring when the ISA has no runnable probes. It replaces the old thumbnail tile. */
+function ProbeRing({ pass, fail, alarm }: { pass: number; fail: number; alarm: boolean }) {
+  const total = pass + fail;
+  const r = 12;
+  const C = 2 * Math.PI * r;
+  const passLen = total === 0 ? 0 : (C * pass) / total;
+  return (
+    <svg viewBox="0 0 30 30" width={30} height={30} className="flex-none self-start sm:self-center mt-0.5 sm:mt-0" aria-label={total === 0 ? "no probes" : `${pass} of ${total} probes pass`} role="img">
+      {total === 0 ? (
+        <circle cx={15} cy={15} r={r} fill="none" stroke="var(--slate)" strokeWidth={1.4} strokeDasharray="1.5 3" />
+      ) : (
+        <g transform="rotate(-90 15 15)">
+          <circle cx={15} cy={15} r={r} fill="none" stroke="var(--lead)" strokeWidth={2.4} />
+          {pass > 0 && <circle cx={15} cy={15} r={r} fill="none" stroke="var(--halo)" strokeWidth={2.4} strokeDasharray={`${passLen} ${C}`} />}
+          {fail > 0 && (
+            <circle cx={15} cy={15} r={r} fill="none" stroke="var(--flare)" strokeWidth={2.4}
+              strokeDasharray={`${C - passLen} ${C}`} strokeDashoffset={-passLen} className={alarm ? "halo-alarm" : undefined} />
+          )}
+        </g>
+      )}
+    </svg>
   );
 }
 
@@ -425,9 +629,7 @@ function Bays({ data, sites, onOpen, filter, onFilter }: { data: Snapshot; sites
  *  cloud monitors are green, and when the code last moved. */
 function BayCard({ app, uptime, onOpen }: { app: App; uptime: SiteRow | null; onOpen: () => void }) {
   const dim = stDim(st(app));
-  const c = dimVar(dim);
   const total = app.pass + app.fail;
-  const pct = total === 0 ? 0 : Math.round((app.pass / total) * 100);
   const TypeIcon = typeIcon(app.type);
   const failing = app.probes.filter((p) => p.status === "fail");
   const provisional = app.probes.map((p) => p.provisional);
@@ -439,44 +641,50 @@ function BayCard({ app, uptime, onOpen }: { app: App; uptime: SiteRow | null; on
   ].filter(Boolean) as { icon: LucideIcon; label: string }[];
 
   return (
-    <Panel
-      hover
+    // A plain hairline row (not a Panel per bay): ten repeated lit ticks read as ten
+    // sections. Same click and Enter/Space behaviour the Panel gave it.
+    <div
+      role="button"
+      tabIndex={0}
       onClick={onOpen}
-      className="flex flex-row items-center gap-4 cursor-pointer"
-      style={{ borderLeftWidth: 2, borderLeftColor: c }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onOpen();
+        }
+      }}
+      className="transition-colors hover:bg-surface-1 flex flex-row flex-nowrap items-start sm:items-center gap-x-4 sm:gap-x-5 cursor-pointer py-4 border-b border-line-1 min-w-0 outline-none focus-visible:shadow-[inset_2px_0_0_var(--hand)]"
     >
-      <Thumb app={app} w={132} h={78} />
+      <ProbeRing pass={app.pass} fail={app.fail} alarm={dim === "err"} />
       <div className="flex flex-col gap-2 min-w-0 flex-1">
-        <div className="flex items-center gap-2.5 flex-wrap">
-          <span style={{ width: 8, height: 8, borderRadius: "50%", background: c, flex: "none" }} />
-          <TypeIcon style={{ width: 15, height: 15, color: c, flex: "none" }} />
-          <span className="text-ink-1" style={{ fontSize: 16, fontWeight: 700, letterSpacing: "0.02em" }}>{app.name}</span>
-          <Pill dim="neutral">{app.type.toUpperCase()}</Pill>
-          {app.platform && <Pill dim="neutral">{app.platform.replace("cloudflare-", "CF ").toUpperCase()}</Pill>}
+        <div className="flex items-center gap-x-2.5 gap-y-1 flex-wrap min-w-0">
+          <TypeIcon style={{ width: 15, height: 15, color: "var(--pewter)", flex: "none" }} strokeWidth={1.6} />
+          <span className="text-halo text-[15.5px] font-bold min-w-0 truncate" title={app.name}>{app.name}</span>
+          <Pill dim="neutral">{app.type}</Pill>
+          {app.platform && <Pill dim="neutral">{app.platform.replace("cloudflare-", "CF ")}</Pill>}
           {app.url && (
             <a
               href={app.url}
               target="_blank"
               rel="noreferrer"
               onClick={(e) => e.stopPropagation()}
-              className="flex items-center gap-1"
-              style={{ fontSize: 12, color: "var(--accent-blue)" }}
+              className={`flex items-center gap-1 font-mono text-[12.5px] min-w-0 ${LINK}`}
             >
-              {host(app.url)} <ExternalLink style={{ width: 11, height: 11 }} />
+              <span className="truncate" title={host(app.url)}>{host(app.url)}</span> <ExternalLink style={{ width: 12, height: 12, flex: "none" }} />
             </a>
           )}
+          {/* the whole row opens the bay; the label sits with the name at every width, so a phone sees it too */}
+          <span aria-hidden className="text-[13px] font-semibold text-ash whitespace-nowrap">Open ▸</span>
         </div>
 
         <div className="flex items-center gap-2.5 flex-wrap">
-          <div className="bg-surface-1 rounded-[3px] overflow-hidden" style={{ height: 5, width: 180, maxWidth: "40vw", flex: "none" }}>
-            <div style={{ width: `${pct}%`, height: "100%", background: c }} />
-          </div>
-          <span style={{ fontSize: 12, color: c, letterSpacing: "0.06em" }}>
-            {total === 0 ? "NO PROBES" : `${app.pass}/${total} PROBES`}
+          {/* the probe count; the glyph ring at the row's start draws the same split */}
+          <span className="font-mono text-[12.5px]" style={{ color: total === 0 ? "var(--pewter)" : app.fail > 0 ? "var(--flare)" : "var(--halo)" }}>
+            {total === 0 ? <W>no probes</W> : <>{app.pass}/{total} <W>probes</W></>}
           </span>
           {app.skip > 0 && <Fact icon={Hand} title="manual criteria — not machine-checkable">{app.skip} manual</Fact>}
           {failing.length > 0 && (
-            <Fact icon={AlertTriangle} dim="err" title={failing.map((f) => `${f.isc} ${f.check}`).join(" · ")}>
+            <Fact icon={AlertTriangle} dim="err" wrap title={failing.map((f) => `${f.isc} ${f.check}`).join(" · ")}>
               {failing.slice(0, 3).map((f) => f.isc).join(", ")}{failing.length > 3 ? ` +${failing.length - 3}` : ""} failing
             </Fact>
           )}
@@ -489,17 +697,18 @@ function BayCard({ app, uptime, onOpen }: { app: App; uptime: SiteRow | null; on
 
         {app.tiers && (
           <div className="flex items-center gap-2 flex-wrap" aria-label={`${app.name} evaluation tier split`}>
-            <span className="flex items-center overflow-hidden rounded-[3px] border border-line-2" style={{ fontSize: 10, letterSpacing: "0.08em" }}>
+            <span className="flex items-center flex-wrap gap-x-3 gap-y-1 text-[12.5px]">
               {(["code", "glance", "judge", "human"] as const).map((tier) => (
-                <span key={tier} className="px-2 py-1 border-r border-line-2 last:border-r-0" title={`${app.tiers![tier]} ${tier}-tier probes`}>
-                  <span className="text-ink-3">{tier.toUpperCase()}</span> <span className="text-ink-1">{app.tiers![tier]}</span>
+                <span key={tier} title={`${app.tiers![tier]} ${tier}-tier probes`}>
+                  <span className="font-semibold text-pewter">{tier}</span> <span className="font-mono text-halo">{app.tiers![tier]}</span>
                 </span>
               ))}
             </span>
-            <span className="text-ink-3" style={{ fontSize: 11 }} title={`Period started ${fmtDateTime(app.tierMovement?.periodStart ?? "")}`}>
-              ↓ {app.tierMovement?.movedDown ?? 0} moved down
+            <TierStrip tiers={app.tiers} name={app.name} />
+            <span className="font-mono text-[12px] text-pewter" title={`Period started ${fmtDateTime(app.tierMovement?.periodStart ?? "")}`}>
+              ↓ {app.tierMovement?.movedDown ?? 0} <W>moved down</W>
             </span>
-            {(app.unspannedFeatures ?? []).map((feature) => <Pill key={feature} dim="warn">{feature} · UNSPANNED</Pill>)}
+            {(app.unspannedFeatures ?? []).map((feature) => <Pill key={feature} dim="warn">{feature} · unspanned</Pill>)}
           </div>
         )}
 
@@ -518,7 +727,7 @@ function BayCard({ app, uptime, onOpen }: { app: App; uptime: SiteRow | null; on
             dim={uptime ? siteDim(uptime.state) : "neutral"}
             title={uptime ? `${uptime.state} since ${fmtDateTime(uptime.since)} · last check ${fmtDateTime(uptime.lastCheck)}` : "not in the cloud uptime roster"}
           >
-            {uptime ? `${uptime.state === "green" ? "up" : uptime.state} ${ago(uptime.since).replace(" ago", "")}` : "no uptime monitor"}
+            {uptime ? (uptime.since ? `${uptime.state === "green" ? "up" : uptime.state} ${ago(uptime.since).replace(" ago", "")}` : `${uptime.state} · no recent check`) : "no uptime monitor"}
           </Fact>
           {app.lastCommit && (
             <Fact icon={GitCommitHorizontal} title={`${app.lastCommit.subject} — ${fmtDateTime(app.lastCommit.at)}`}>
@@ -526,14 +735,13 @@ function BayCard({ app, uptime, onOpen }: { app: App; uptime: SiteRow | null; on
             </Fact>
           )}
           {assets.length > 0 && (
-            <span className="flex items-center gap-1.5" style={{ color: "var(--ink-3)" }} title={assets.map((a) => a.label).join(" · ")}>
+            <span className="flex items-center gap-1.5 text-pewter" title={assets.map((a) => a.label).join(" · ")}>
               {assets.map(({ icon: I, label }) => <I key={label} style={{ width: 13, height: 13 }} />)}
             </span>
           )}
         </div>
       </div>
-      <span className="text-ink-3" style={{ fontSize: 12, letterSpacing: "0.14em", flex: "none" }}>OPEN ▸</span>
-    </Panel>
+    </div>
   );
 }
 
@@ -630,7 +838,7 @@ function planesFor(app: App, uptime: SiteRow | null): PlaneRow[] {
   return rows;
 }
 
-function Readout({ app, uptime, onBack }: { app: App; uptime: SiteRow | null; onBack: () => void }) {
+function Readout({ app, uptime, sample = null, onBack }: { app: App; uptime: SiteRow | null; sample?: SampleTag | null; onBack: () => void }) {
   const dim = stDim(st(app));
   const c = dimVar(dim);
   const total = app.pass + app.fail;
@@ -639,61 +847,83 @@ function Readout({ app, uptime, onBack }: { app: App; uptime: SiteRow | null; on
   const sec = app.security;
 
   return (
-    <div className="flex flex-col gap-3.5">
-      <button onClick={onBack} className="self-start flex items-center gap-1.5 text-[12px] tracking-[0.14em] cursor-pointer" style={{ background: "none", border: "none", color: "var(--accent-blue)", padding: 0 }}>
-        <ArrowLeft style={{ width: 13, height: 13 }} /> ALL BAYS
-      </button>
-
-      <Thumb app={app} w="100%" h={app.shot || app.og ? 280 : 150} />
-
-      <div className="flex items-center gap-3 flex-wrap">
-        <span style={{ width: 10, height: 10, borderRadius: "50%", background: c, flex: "none" }} />
-        <TypeIcon style={{ width: 20, height: 20, color: c, flex: "none" }} />
-        <span className="text-ink-1" style={{ fontSize: 22, fontWeight: 700, letterSpacing: "0.04em" }}>{app.name}</span>
-        <Pill dim="neutral">{app.type.toUpperCase()}</Pill>
-        {app.platform && <Pill dim="neutral">{app.platform.replace("cloudflare-", "CF ").toUpperCase()}</Pill>}
-        {app.url && (
-          <a href={app.url} target="_blank" rel="noreferrer" className="flex items-center gap-1" style={{ fontSize: 13, color: "var(--accent-blue)" }}>
-            {host(app.url)} <ExternalLink style={{ width: 12, height: 12 }} />
-          </a>
-        )}
+    <div className="flex flex-col gap-y-8 min-w-0">
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-2 min-w-0">
+        <button onClick={onBack} className={`flex items-center gap-1.5 text-[13px] font-semibold cursor-pointer bg-transparent border-0 p-0 ${LINK}`}>
+          <ArrowLeft style={{ width: 14, height: 14 }} /> All bays
+        </button>
+        {sample && <SampleMark sample={sample} />}
       </div>
 
-      <div className="grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))" }}>
+      <div className="grid gap-x-10 gap-y-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)] items-center min-w-0">
+        <Thumb app={app} w="100%" h={app.shot || app.og ? 280 : 150} />
+
+        <div className="flex flex-col gap-5 min-w-0">
+          <div className="flex items-center gap-x-3 gap-y-2 flex-wrap min-w-0">
+            <span aria-hidden className={dim === "err" ? "halo-alarm" : undefined} style={{ width: 9, height: 9, borderRadius: "50%", background: c, flex: "none" }} />
+            <TypeIcon style={{ width: 20, height: 20, color: "var(--pewter)", flex: "none" }} strokeWidth={1.5} />
+            <span className="text-halo font-light text-[30px] leading-tight min-w-0 break-words">{app.name}</span>
+          </div>
+          <div className="flex items-center gap-x-4 gap-y-2 flex-wrap min-w-0">
+            <Pill dim="neutral">{app.type}</Pill>
+            {app.platform && <Pill dim="neutral">{app.platform.replace("cloudflare-", "CF ")}</Pill>}
+            {app.url && (
+              <a href={app.url} target="_blank" rel="noreferrer" className={`flex items-center gap-1 font-mono text-[13px] min-w-0 ${LINK}`}>
+                <span className="truncate">{host(app.url)}</span> <ExternalLink style={{ width: 12, height: 12, flex: "none" }} />
+              </a>
+            )}
+          </div>
+          {/* the bay's one measure: its probes green, as a ring */}
+          <div className="flex items-end gap-6 flex-wrap">
+            <Gauge
+              value={total === 0 ? null : app.pass}
+              max={total || 1}
+              display={pct}
+              unit="%"
+              size={112}
+              label="ISA probes green"
+              delta={total === 0 ? "no probes" : `${app.pass}/${total}`}
+            />
+            {app.fail > 0 && <div className="font-mono text-[13px] text-flare pb-1">{app.fail} failing</div>}
+          </div>
+        </div>
+      </div>
+
+      <div className="grid gap-x-10 gap-y-6 min-w-0" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))" }}>
         <StatTile
           icon={FlaskConical}
           label="ISA Probes"
           value={total === 0 ? "—" : `${app.pass}/${total}`}
           dim={total === 0 ? "warn" : dim}
-          sub={total === 0 ? "no runnable probe rows in this ISA" : `${pct}% green${app.skip ? ` · ${app.skip} manual` : ""}`}
+          sub={<Mixed text={total === 0 ? "no runnable probe rows in this ISA" : `${pct}% green${app.skip ? ` · ${app.skip} manual` : ""}`} />}
         />
         <StatTile
           icon={Shield}
           label="Security"
-          value={sec ? sec.status.toUpperCase() : "NO SCAN"}
+          value={sec ? cap(sec.status) : "No scan"}
           dim={sec ? (sec.status === "green" ? "ok" : sec.status === "orange" ? "warn" : "err") : "neutral"}
-          sub={sec ? `${sec.fails} failing · scanned ${ago(sec.lastScan)}` : "no curated scan target"}
+          sub={<Mixed text={sec ? `${sec.fails} failing · scanned ${ago(sec.lastScan)}` : "no curated scan target"} />}
         />
         <StatTile
           icon={Activity}
           label="Uptime"
-          value={uptime ? uptime.state.toUpperCase() : "UNMONITORED"}
+          value={uptime ? cap(uptime.state) : "Unmonitored"}
           dim={uptime ? siteDim(uptime.state) : "neutral"}
-          sub={uptime ? `since ${fmtDate(uptime.since)} · checked ${ago(uptime.lastCheck)}` : "not in the site-health roster"}
+          sub={<Mixed text={uptime ? `since ${fmtDate(uptime.since)} · checked ${ago(uptime.lastCheck)}` : "not in the site-health roster"} />}
         />
         <StatTile
           icon={GitCommitHorizontal}
           label="Last Commit"
           value={app.lastCommit ? ago(app.lastCommit.at).replace(" ago", "") : "—"}
           dim="neutral"
-          sub={app.lastCommit ? app.lastCommit.subject : "not a git repository"}
+          sub={<W>{app.lastCommit ? app.lastCommit.subject : "not a git repository"}</W>}
         />
       </div>
 
-      <RPanel icon={FlaskConical} title="ISA Criteria & Probes" pill={total === 0 ? "NO PROBES" : `${app.pass}/${total} PASS`} dim={total === 0 ? "warn" : dim}>
+      <RPanel icon={FlaskConical} title="ISA Criteria & Probes" pill={total === 0 ? "no probes" : `${app.pass}/${total} pass`} dim={total === 0 ? "warn" : dim}>
         {app.probes.length === 0 ? (
-          <p className="text-ink-3" style={{ fontSize: 13, margin: 0 }}>
-            This ISA has no <span className="mono">## Test Strategy</span> rows. Nothing about this bay is machine-verified.
+          <p className="text-pewter font-semibold" style={{ fontSize: 13.5, margin: 0 }}>
+            This ISA has no test strategy rows, so nothing about this bay is machine-verified.
           </p>
         ) : (
           app.probes.map((p) => {
@@ -703,21 +933,21 @@ function Readout({ app, uptime, onBack }: { app: App; uptime: SiteRow | null; on
             const KindIcon = PROBE_KIND_ICON[p.type ?? ""] ?? Terminal;
             return (
               <div key={p.isc} className="flex flex-col gap-0.5 border-b border-line-1" style={{ padding: "7px 0" }}>
-                <div className="flex items-center gap-2.5" style={{ fontSize: 13 }}>
+                <div className="flex items-center gap-x-2.5 gap-y-1 flex-wrap sm:flex-nowrap" style={{ fontSize: 14 }}>
                   <StatusIcon style={{ width: 15, height: 15, color: pc, flex: "none" }} />
-                  <span className="text-ink-3 mono" style={{ flex: "none", width: 56 }}>{p.isc}</span>
-                  <span className="text-ink-1 flex-1 min-w-0">{p.check}</span>
-                  {p.status === "gated" && <Pill dim="err">GATED</Pill>}
+                  <span className="font-mono text-[12.5px] text-pewter" style={{ flex: "none", width: 56 }}>{p.isc}</span>
+                  <span className="text-bone font-semibold flex-1 min-w-0">{p.check}</span>
+                  {p.status === "gated" && <Pill dim="err">gated</Pill>}
                   {p.provisional && <Pill dim={p.provisional.red ? "err" : "warn"}>{provisionalPill(p.provisional)}</Pill>}
-                  {p.lane === "build" ? <Pill dim="neutral">BUILD</Pill> : p.lane === "integrity" && <Pill dim="neutral">INTEGRITY</Pill>}
-                  {p.severity && p.severity !== "normal" && <Pill dim="warn">{p.severity.toUpperCase()}</Pill>}
-                  <span className="flex items-center gap-1.5 text-ink-3" style={{ flex: "none", fontSize: 12 }} title={`probe type: ${p.type ?? "?"}`}>
+                  {p.lane === "build" ? <Pill dim="neutral">build</Pill> : p.lane === "integrity" && <Pill dim="neutral">integrity</Pill>}
+                  {p.severity && p.severity !== "normal" && <Pill dim="warn">{p.severity}</Pill>}
+                  <span className="flex items-center gap-1.5 font-mono text-pewter" style={{ flex: "none", fontSize: 12 }} title={`probe type: ${p.type ?? "?"}`}>
                     <KindIcon style={{ width: 13, height: 13 }} />{p.type}
                   </span>
-                  <span style={{ color: pc, flex: "none", fontSize: 12 }}>{p.detail}</span>
+                  <span className="font-mono" style={{ color: pc, flex: "none", fontSize: 12.5 }}>{p.detail}</span>
                 </div>
                 {p.tool && (
-                  <div className="text-ink-3 mono" style={{ fontSize: 11, paddingLeft: 73, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={p.tool}>
+                  <div data-literal className="text-pewter mono" style={{ fontSize: 12, paddingLeft: 73, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={p.tool}>
                     {p.tool}
                   </div>
                 )}
@@ -730,26 +960,26 @@ function Readout({ app, uptime, onBack }: { app: App; uptime: SiteRow | null; on
       <RPanel
         icon={Shield}
         title="Security · Hourly Cloud Scan"
-        pill={sec ? `${sec.status.toUpperCase()}${sec.fails ? ` · ${sec.fails} FAILING` : ""}` : "NO TARGET"}
+        pill={sec ? `${sec.status}${sec.fails ? ` · ${sec.fails} failing` : ""}` : "no target"}
         dim={sec ? (sec.status === "green" ? "ok" : sec.status === "orange" ? "warn" : "err") : "neutral"}
       >
         {!sec ? (
-          <p className="text-ink-3" style={{ fontSize: 13, margin: 0 }}>
+          <p className="text-pewter font-semibold" style={{ fontSize: 13.5, margin: 0 }}>
             No curated target in the infra-security scanner matches this bay, so it gets no auth-boundary checks. Add it to the scanner&apos;s inventory to cover it.
           </p>
         ) : (
           <>
-            <div className="text-ink-2" style={{ fontSize: 13, marginBottom: sec.failing.length ? 8 : 0 }}>
+            <div className="text-ash font-semibold" style={{ fontSize: 13.5, marginBottom: sec.failing.length ? 8 : 0 }}>
               {sec.targets.join(", ")} · scanned {fmtDateTime(sec.lastScan)}
               {sec.errors > 0 ? ` · ${sec.errors} checks errored` : ""}
               {sec.fails === 0 ? " · no failing checks" : ""}
             </div>
             {sec.failing.map((f, i) => (
-              <div key={f.check + i} className="flex items-center gap-3 border-b border-line-1" style={{ padding: "6px 0", fontSize: 13 }}>
-                <AlertTriangle style={{ width: 14, height: 14, color: dimVar(sevDim(f.severity)), flex: "none" }} />
-                <span className="mono text-ink-3" style={{ flex: "none", width: 70 }}>{f.severity.toUpperCase()}</span>
-                <span className="text-ink-1 flex-1 min-w-0">{f.check}</span>
-                <span className="text-ink-3" style={{ flex: "none" }}>{f.category}</span>
+              <div key={f.check + i} className="flex items-center gap-3 border-b border-line-1" style={{ padding: "6px 0", fontSize: 14 }}>
+                <SevMark severity={f.severity} />
+                <span className="text-[12.5px] font-semibold" style={{ flex: "none", width: 70, color: dimVar(sevDim(f.severity)) }}>{f.severity}</span>
+                <span className="text-bone font-semibold flex-1 min-w-0">{f.check}</span>
+                <span className="text-pewter text-[12.5px] font-semibold" style={{ flex: "none" }}>{f.category}</span>
               </div>
             ))}
           </>
@@ -759,11 +989,11 @@ function Readout({ app, uptime, onBack }: { app: App; uptime: SiteRow | null; on
       <RPanel
         icon={Activity}
         title="Uptime · 5-Min Cloud Monitor"
-        pill={uptime ? uptime.state.toUpperCase() : "UNMONITORED"}
+        pill={uptime ? uptime.state : "unmonitored"}
         dim={uptime ? siteDim(uptime.state) : "neutral"}
       >
         {!uptime ? (
-          <p className="text-ink-3" style={{ fontSize: 13, margin: 0 }}>
+          <p className="text-pewter font-semibold" style={{ fontSize: 13.5, margin: 0 }}>
             {app.url
               ? "This bay has a public URL but no row in the site-health roster — the cloud monitor is not watching it."
               : "No public URL, so there is nothing for the uptime monitor to watch."}
@@ -771,28 +1001,28 @@ function Readout({ app, uptime, onBack }: { app: App; uptime: SiteRow | null; on
         ) : (
           <div className="flex flex-col gap-2">
             <Spark spark={uptime.spark} height={26} />
-            <div className="text-ink-3" style={{ fontSize: 12 }}>
+            <div className="font-mono text-pewter" style={{ fontSize: 12 }}>
               {uptime.spark.length} checks shown · {uptime.state} since {fmtDateTime(uptime.since)} · last check {fmtDateTime(uptime.lastCheck)}
             </div>
           </div>
         )}
       </RPanel>
 
-      <RPanel icon={Layers} title="Harness Planes · Evidence" pill="DERIVED" dim="blue">
+      <RPanel icon={Layers} title="Harness Planes · Evidence" pill="derived" dim="neutral">
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", columnGap: 34, rowGap: 16 }}>
           {planesFor(app, uptime).map((pl) => {
             const PIcon = PLANE_ICON[pl.plane] ?? Box;
             return (
               <div key={pl.plane}>
-                <div className="flex items-center gap-1.5 mb-1.5" style={{ color: "var(--accent-blue)" }}>
-                  <PIcon style={{ width: 13, height: 13 }} />
-                  <span className="text-[10px] tracking-[0.2em]">{pl.plane}</span>
+                <div className="flex items-center gap-1.5 mb-1.5 text-ash">
+                  <PIcon style={{ width: 14, height: 14 }} strokeWidth={1.6} className="text-pewter" />
+                  <span className="text-[12.5px] font-bold">{cap(pl.plane.toLowerCase())}</span>
                 </div>
                 {pl.items.map((it) => (
-                  <div key={it.name} className="flex items-baseline gap-2" style={{ padding: "2px 0", fontSize: 13 }}>
-                    <span style={{ width: 5, height: 5, borderRadius: "50%", background: it.on ? "var(--ok)" : "var(--ink-3)", flex: "none", transform: "translateY(-2px)" }} />
-                    <span className="text-ink-2" style={{ flex: "none" }}>{it.name}</span>
-                    <span className="text-ink-3 flex-1 min-w-0" style={{ fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={it.note}>
+                  <div key={it.name} className="flex items-baseline gap-2" style={{ padding: "2px 0", fontSize: 14 }}>
+                    <span style={{ width: 5, height: 5, borderRadius: "50%", background: it.on ? "var(--halo)" : "var(--slate)", flex: "none", transform: "translateY(-2px)" }} />
+                    <span className={it.on ? "text-bone font-semibold" : "text-ash font-medium"} style={{ flex: "none" }}>{it.name}</span>
+                    <span className="text-pewter font-mono flex-1 min-w-0" style={{ fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={it.note}>
                       {it.note}
                     </span>
                   </div>
@@ -803,11 +1033,11 @@ function Readout({ app, uptime, onBack }: { app: App; uptime: SiteRow | null; on
         </div>
       </RPanel>
 
-      <RPanel icon={FolderGit2} title="Source" pill="LOCAL" dim="neutral">
-        <div className="flex flex-col gap-1" style={{ fontSize: 12 }} data-sensitive>
+      <RPanel icon={FolderGit2} title="Source" pill="local" dim="neutral">
+        <div className="flex flex-col gap-1.5" style={{ fontSize: 12.5 }} data-sensitive>
           <SourceRow icon={Box} label="type">{app.type}{app.platform ? ` · ${app.platform}` : ""}</SourceRow>
-          <SourceRow icon={FolderGit2} label="dir">{app.dir}</SourceRow>
-          <SourceRow icon={FileCode2} label="isa">{app.isaPath}</SourceRow>
+          <SourceRow icon={FolderGit2} label="dir">{plainRegistryText(app.dir)}</SourceRow>
+          <SourceRow icon={FileCode2} label="isa">{plainRegistryText(app.isaPath)}</SourceRow>
           {app.url && <SourceRow icon={Globe} label="url">{app.url}</SourceRow>}
           {app.lastCommit && (
             <SourceRow icon={GitCommitHorizontal} label="commit">
@@ -822,21 +1052,20 @@ function Readout({ app, uptime, onBack }: { app: App; uptime: SiteRow | null; on
 
 function SourceRow({ icon: Icon, label, children }: { icon: LucideIcon; label: string; children: ReactNode }) {
   return (
-    <div className="flex items-center gap-2 text-ink-3">
+    <div className="flex items-center gap-2 text-pewter">
       <Icon style={{ width: 13, height: 13, flex: "none" }} />
-      <span className="mono" style={{ flex: "none", width: 58 }}>{label}</span>
-      <span className="mono text-ink-2 min-w-0" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{children}</span>
+      <span className="font-semibold text-[12.5px]" style={{ flex: "none", width: 58 }}>{label}</span>
+      <span className="mono text-ash min-w-0" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{children}</span>
     </div>
   );
 }
 
 /** A detail-view panel: icon + title + a status pill, tinted by what it reports. */
-function RPanel({ icon, title, pill, dim, children }: { icon: LucideIcon; title: string; pill: string; dim: Dim; children: ReactNode }) {
+function RPanel({ icon: Icon, title, pill, dim, children }: { icon: LucideIcon; title: string; pill: string; dim: Dim; children: ReactNode }) {
   return (
-    <Panel style={{ borderLeftWidth: 2, borderLeftColor: dim === "neutral" ? "var(--line-2)" : dimVar(dim) }}>
-      <PanelHeader icon={icon} title={title} actions={<Pill dim={dim}>{pill}</Pill>} />
-      {children}
-    </Panel>
+    <Region name={"readout-" + title.toLowerCase().replace(/[^a-z]+/g, "-")} accent={dim === "neutral" ? SERIES[0] : dimVar(dim)} icon={<Icon size={15} />} title={title} actions={<Pill dim={dim}>{pill}</Pill>}>
+      <div className="min-w-0">{children}</div>
+    </Region>
   );
 }
 
@@ -859,102 +1088,95 @@ interface CostData {
 const fmtN = (n: number): string => n.toLocaleString();
 
 function CostPanel() {
-  const { d: c, err } = useCheckedApi<CostData>("/api/bunker/cost", 60 * 60_000);
+  const cost = useCheckedApi<CostData>("/api/bunker/cost", 60 * 60_000);
+  const { d: c, err, notConfigured, reason } = cost;
+  const sample = cost.sample;
+
+  if (notConfigured) {
+    return (
+      <Region name="cost" accent={QUIET} icon={<DollarSign size={15} />} title="Monitoring Cost · Cloudflare" actions={<Pill dim="neutral">not set up</Pill>}>
+        <QuietState title={reason ?? "No Cloudflare account is connected."} />
+      </Region>
+    );
+  }
 
   return (
-    <Panel style={{ borderLeftWidth: 2, borderLeftColor: err ? "var(--err)" : "var(--ok)" }}>
-      <PanelHeader
-        icon={DollarSign}
+    <Region name="cost" accent={SERIES[5]} icon={<DollarSign size={15} />}
         title="Monitoring Cost · Cloudflare"
         actions={
           c ? (
             <>
-              <Pill dim="ok">${c.marginalMonthly.toFixed(2)}/mo MARGINAL</Pill>
-              <Pill dim="neutral">{c.pctOfIncluded < 0.1 ? "<0.1" : c.pctOfIncluded.toFixed(1)}% OF INCLUDED</Pill>
+              {sample && <SampleMark sample={sample} />}
+              <span className="font-mono text-[12.5px] text-halo whitespace-nowrap">${c.marginalMonthly.toFixed(2)}/mo <span className="text-pewter"><W>marginal</W></span></span>
+              <span className="font-mono text-[12.5px] text-ash whitespace-nowrap">{c.pctOfIncluded < 0.1 ? "<0.1" : c.pctOfIncluded.toFixed(1)}% <span className="text-pewter"><W>of included</W></span></span>
             </>
           ) : (
-            <Pill dim={err ? "err" : "neutral"}>{err ? "OFFLINE" : "…"}</Pill>
+            <Pill dim={err ? "err" : "neutral"}>{err ? "offline" : "…"}</Pill>
           )
-        }
-      />
-      {err && <span style={{ color: "var(--err)", fontSize: 13 }}>SIGNAL LOST · /api/bunker/cost — {err}</span>}
+        }>
+      {err && <QuietState tone="warn" title="Signal lost · the cost feed" body={plainError(err) || "It did not answer."} />}
       {c && (
         <>
-          <p className="text-ink-2" style={{ fontSize: 13, lineHeight: 1.6, margin: "0 0 10px" }}>
+          <div className="flex items-start gap-4 min-w-0">
+          <Ring pct={c.pctOfIncluded} color={SERIES[5]} size={72} label={"Monitoring uses " + c.pctOfIncluded.toFixed(1) + "% of the requests the plan includes"} display={(c.pctOfIncluded < 0.1 ? "<0.1" : c.pctOfIncluded.toFixed(1)) + "%"} />
+          <p className="text-bone font-medium min-w-0" style={{ fontSize: 14, lineHeight: 1.6, margin: 0 }}>
             The uptime and security monitors run {fmtN(c.totalReqPerMonth)} worker requests/month, about{" "}
             {c.pctOfIncluded < 0.1 ? "under 0.1" : c.pctOfIncluded.toFixed(1)}% of the {fmtN(c.includedRequests / 1_000_000)}M included in the
-            plan. Marginal cost is <strong style={{ color: "var(--ok)" }}>$0</strong> — it all sits inside the flat {c.plan}.
+            plan. Marginal cost is <strong className="font-mono font-normal text-halo">${c.marginalMonthly.toFixed(2)}</strong>{c.marginalMonthly === 0 ? <> — it all sits inside the flat {c.plan}.</> : <> — part of it runs past what the flat {c.plan} includes.</>}
             Billed purely per-request it would be about ${c.standaloneMonthly.toFixed(2)}/month.
           </p>
-          {c.workers.map((w) => (
-            <div key={w.name} className="flex items-center gap-3 border-b border-line-1" style={{ padding: "5px 0", fontSize: 13 }}>
-              <Cog style={{ width: 13, height: 13, color: "var(--ink-3)", flex: "none" }} />
-              <span className="text-ink-1 flex-1 min-w-0">{w.name}</span>
-              <span className="text-ink-3 mono whitespace-nowrap" style={{ flex: "none" }}>{fmtN(w.reqPerDay)}/day</span>
-              <span className="text-ink-2 mono whitespace-nowrap" style={{ flex: "none", width: 120, textAlign: "right" }}>{fmtN(w.reqPerMonth)}/mo</span>
-            </div>
-          ))}
-          <div className="text-[11px] tracking-[0.12em] text-ink-3" style={{ paddingTop: 6 }}>
-            LIVE FROM CLOUDFLARE ANALYTICS · updated {clock(c.updatedAt)} · 24h window projected to 30.4 days
+          </div>
+          <WorkerBars workers={c.workers} />
+          <div className={FOOT}>
+            <Mixed text={`Live from Cloudflare analytics · updated ${clock(c.updatedAt)} · 24h window projected to 30.4 days`} />
           </div>
         </>
       )}
-    </Panel>
+    </Region>
   );
 }
 
-// ── Site Health: the cloud uptime leg. Every deployed site checked every 5 min
-// by the site-health worker (was a public dashboard, now authenticated and
-// read into Pulse server-side). Data comes from the page-level hook so the bay
-// cards and this roster can never disagree. ──
+// Pulse reads the authenticated cloud uptime checker server-side. The page-level hook supplies the same data
+// to the site roster and the bay cards.
 
-function SiteHealthPanel({ d, err }: { d: SiteHealthData | null; err: string | null }) {
-  const allGreen = d ? d.red === 0 && d.degraded === 0 : false;
-
+function SiteHealthPanel({ d, err, notConfigured = false, sample = null }: { d: SiteHealthData | null; err: string | null; notConfigured?: boolean; sample?: SampleTag | null }) {
+  if (notConfigured && !d) {
+    return (
+      <Region name="uptime" accent={QUIET} icon={<Radio size={15} />} title="Cloud Uptime · Every Deployed Site" actions={<Pill dim="neutral">not installed</Pill>}>
+        <QuietState title="The site-health worker is not set up on this install" body="Bays still show their probes and cloud scan; uptime appears here once the worker runs." />
+      </Region>
+    );
+  }
+  const up = d ? d.total - d.red - d.degraded : 0;
+  const parts: Part[] = d ? [
+    { key: "up", label: "up", value: up, color: GOOD },
+    { key: "degraded", label: "degraded", value: d.degraded, color: WARN },
+    { key: "down", label: "down", value: d.red, color: BAD },
+  ].filter((p) => p.value > 0) : [];
+  const checks = d ? d.apps.reduce((n, s) => n + s.spark.length, 0) : 0;
+  const missed = d ? d.apps.reduce((n, s) => n + s.spark.filter((v) => v !== 2).length, 0) : 0;
   return (
-    <Panel style={{ borderLeftWidth: 2, borderLeftColor: err ? "var(--err)" : "var(--accent-blue)" }}>
-      <PanelHeader
-        icon={Radio}
-        title="Cloud Uptime · Every Deployed Site"
-        actions={
-          d ? (
-            <>
-              <Pill dim="neutral">{d.total} SITES · 5-MIN</Pill>
-              <Pill dim={allGreen ? "ok" : d.red > 0 ? "err" : "warn"}>
-                {d.total - d.red - d.degraded} UP{d.degraded ? ` · ${d.degraded} DEGRADED` : ""}{d.red ? ` · ${d.red} DOWN` : ""}
-              </Pill>
-            </>
-          ) : (
-            <Pill dim={err ? "err" : "neutral"}>{err ? "OFFLINE" : "…"}</Pill>
-          )
-        }
-      />
-      {err && <span style={{ color: "var(--err)", fontSize: 13 }}>SIGNAL LOST · /api/bunker/sitehealth — {err}</span>}
+    <Region name="uptime" accent={d ? (d.red ? BAD : d.degraded ? WARN : GOOD) : QUIET} icon={<Radio size={15} />} title="Cloud Uptime · Every Deployed Site"
+      meta={d ? d.total + " sites · every 5 min" : undefined}
+      actions={d ? (sample ? <SampleMark sample={sample} /> : undefined) : <Pill dim={err ? "err" : "neutral"}>{err ? "offline" : "…"}</Pill>}>
+      {err && <QuietState tone="warn" title="Signal lost · the uptime feed" body={(plainError(err) || "It did not answer") + ". The roster below is from its last good answer."} />}
       {d && (
         <>
-          {[...d.apps].sort((a, b) => (siteDim(a.state) === "err" ? -1 : siteDim(b.state) === "err" ? 1 : 0)).map((s) => {
-            const sd = siteDim(s.state);
-            const col = dimVar(sd);
-            const Icon = s.state === "green" ? CheckCircle2 : s.state === "degraded" ? AlertTriangle : XCircle;
-            return (
-              <div key={s.name} className="flex items-center gap-3 border-b border-line-1" style={{ padding: "6px 0", fontSize: 13 }}>
-                <Icon style={{ width: 14, height: 14, color: col, flex: "none" }} />
-                <span className="text-ink-1" style={{ flex: "none", minWidth: 200 }}>{s.name}</span>
-                <span style={{ color: col, flex: "none", width: 84, fontSize: 12, letterSpacing: "0.06em" }}>{s.state.toUpperCase()}</span>
-                <Spark spark={s.spark} height={14} />
-                <span className="flex-1" />
-                <span className="text-ink-3 whitespace-nowrap flex items-center gap-1.5" style={{ flex: "none", fontSize: 12 }} title={`${s.state} since ${fmtDateTime(s.since)}`}>
-                  <Clock style={{ width: 12, height: 12 }} />{clock(s.lastCheck)}
-                </span>
-              </div>
-            );
-          })}
-          <div className="text-[11px] tracking-[0.12em] text-ink-3" style={{ paddingTop: 6 }}>
-            LAST CLOUD CHECK {fmtDateTime(d.updatedAt)} · the site-health worker · 5-min cron · authenticated
+          <div className="grid gap-x-8 gap-y-3 grid-cols-1 md:grid-cols-[minmax(0,1fr)_auto] items-end min-w-0">
+            <div className="flex flex-col gap-2 min-w-0">
+              <span className="text-[12.5px] font-semibold text-pewter">Every site by state now</span>
+              <SegmentBar name="uptime-state" parts={parts} height={12} label={"Sites by state: " + parts.map((p) => p.value + " " + p.label).join(", ")} />
+              <Legend parts={parts} />
+            </div>
+            <span className="font-mono text-[12.5px] text-ash whitespace-nowrap">{checks.toLocaleString()} <W>recent checks</W> · <span className={missed ? "text-warn" : "text-ok"}>{missed.toLocaleString()} <W>missed</W></span></span>
+          </div>
+          <SiteGrid sites={d.apps} clock={clock} />
+          <div className={FOOT}>
+            <Mixed text={`${d.updatedAt ? `Last cloud check ${fmtDateTime(d.updatedAt)}` : "No recent cloud check"} · the site-health worker · 5-min cron · authenticated`} />
           </div>
         </>
       )}
-    </Panel>
+    </Region>
   );
 }
 
@@ -974,41 +1196,57 @@ interface CodeSweepState {
   error?: string;
   error_at?: string;
 }
-interface CodeSweepData { apps: { app: string; state: CodeSweepState | null }[] }
+interface CodeSweepRow { app: string; state: CodeSweepState | null }
+interface CodeSweepData { apps: CodeSweepRow[] }
 
 function CodeSweepPanel() {
-  const { d: sweeps, err } = useCheckedApi<CodeSweepData>("/api/bunker/codesweep", 60_000);
+  const sweep = useCheckedApi<CodeSweepData>("/api/bunker/codesweep", 60_000);
+  const { d: sweeps, err, notConfigured, reason } = sweep;
+  const sample = sweep.sample;
+  // One warning source per line, so each source stands or goes on its own.
+  const warn = (row: CodeSweepRow): boolean => [
+    Boolean(row.state?.error),
+  ].some(Boolean);
+  if (notConfigured) {
+    return (
+      <Region name="code-sweep" accent={QUIET} icon={<FileCode2 size={15} />} title="Code Sweep · White-Box Security" actions={<Pill dim="neutral">not set up</Pill>}>
+        <QuietState title={reason ?? "No code sweep has run on this machine."} />
+      </Region>
+    );
+  }
+  // A sampled sweep sits in the calm-sample scope (Pulse ISA F67): its findings count is drawn as a plain count, not a warning.
   return (
-    <Panel style={{ borderLeftWidth: 2, borderLeftColor: err ? "var(--err)" : "var(--accent-blue)" }}>
-      <PanelHeader
-        icon={FileCode2}
-        title="Code Sweep · White-Box Security"
-        actions={<Pill dim={err ? "err" : sweeps?.apps.some((row) => Boolean(row.state?.error)) ? "warn" : "ok"}>{err ? "OFFLINE" : `${sweeps?.apps.length ?? "…"} APPS`}</Pill>}
-      />
-      {err && <span style={{ color: "var(--err)", fontSize: 13 }}>SIGNAL LOST · /api/bunker/codesweep — {err}</span>}
-      {sweeps?.apps.length === 0 && <span className="text-ink-3" style={{ fontSize: 13 }}>NEVER SWEPT · no code-sweep state has been recorded.</span>}
-      {sweeps?.apps.map(({ app, state }) => {
-        const scanFault = Boolean(state?.error) || !state;
+    <div data-sampled={sample ? "" : undefined} className="contents">
+    <Region name="code-sweep" accent={err || sweeps?.apps.some(warn) ? WARN : GOOD} icon={<FileCode2 size={15} />} title="Code Sweep · White-Box Security"
+      actions={<>{sample && <SampleMark sample={sample} />}<Pill dim={err ? "err" : sweeps?.apps.some(warn) ? "warn" : "ok"}>{err ? "offline" : `${sweeps?.apps.length ?? "…"} apps`}</Pill></>}>
+      {err && <QuietState tone="warn" title="Signal lost · the code sweep feed" body={plainError(err) || "It did not answer."} />}
+      {sweeps?.apps.length === 0 && <span className="text-pewter font-semibold" style={{ fontSize: 13.5 }}>Never swept · no code-sweep state has been recorded.</span>}
+      {sweeps?.apps.map((row) => {
+        const { app, state } = row;
+        const scanFault = [
+          Boolean(state?.error) || !state,
+        ].some(Boolean);
         const findings = state?.findings;
         return (
           <div key={app} className="border-b border-line-1" style={{ padding: "9px 0" }}>
             <div className="flex items-center gap-2 flex-wrap">
               <FileCode2 style={{ width: 14, height: 14, color: dimVar(scanFault ? "err" : "ok") }} />
-              <span className="text-ink-1 mono" style={{ fontSize: 13, fontWeight: 700 }}>{app}</span>
-              <Pill dim={scanFault ? "err" : "ok"}>{scanFault ? "FAULT" : "SWEPT"}</Pill>
-              {state?.mode && <Pill dim="neutral">{state.mode.toUpperCase()}</Pill>}
-              {state?.head && <span className="mono text-ink-3" style={{ fontSize: 12 }}>HEAD {state.head.slice(0, 8)}</span>}
+              <span className="text-halo" style={{ fontSize: 15, fontWeight: 700 }}>{app}</span>
+              <Pill dim={scanFault ? "err" : "ok"}>{scanFault ? "fault" : "swept"}</Pill>
+              {state?.mode && <Pill dim="neutral">{state.mode}</Pill>}
+              {state?.head && <span className="font-mono text-pewter" style={{ fontSize: 12.5 }}><W>head</W> {state.head.slice(0, 8)}</span>}
             </div>
             {state ? <div className="flex items-center gap-3 flex-wrap" style={{ marginTop: 6 }}>
-              <Fact icon={Clock} title={state.completed_at ? fmtDateTime(state.completed_at) : "no completed sweep"}>{state.completed_at ? `LAST SWEEP ${ago(state.completed_at)}` : "NO COMPLETED SWEEP"}</Fact>
-              <Fact icon={Activity}>{state.wall_ms === undefined ? "WALL —" : `WALL ${(state.wall_ms / 1000).toFixed(1)}s`}</Fact>
-              <Fact icon={AlertTriangle} dim={(findings?.raw ?? 0) > 0 ? "warn" : "ok"}>{`FINDINGS ${findings?.raw ?? 0} RAW / ${findings?.corroborated ?? 0} CORROBORATED / ${findings?.registered.length ?? 0} REGISTERED`}</Fact>
-            </div> : <span style={{ color: "var(--err)", fontSize: 13 }}>STATE FAULT · sweep directory has no readable state.</span>}
-            {state?.error && <div style={{ color: "var(--err)", fontSize: 13, marginTop: 6 }}>SWEEP ERROR {state.error_at ? `· ${fmtDateTime(state.error_at)} · ` : "· "}{state.error}</div>}
+              <Fact icon={Clock} title={state.completed_at ? fmtDateTime(state.completed_at) : "no completed sweep"}>{state.completed_at ? `Last sweep ${ago(state.completed_at)}` : "No completed sweep"}</Fact>
+              <Fact icon={Activity}>{state.wall_ms === undefined ? "Wall —" : `Wall ${(state.wall_ms / 1000).toFixed(1)}s`}</Fact>
+              <Fact icon={sample ? Layers : AlertTriangle} dim={sample ? "neutral" : (findings?.raw ?? 0) > 0 ? "warn" : "ok"}>{`Findings ${findings?.raw ?? 0} raw / ${findings?.corroborated ?? 0} corroborated / ${findings?.registered.length ?? 0} registered`}</Fact>
+            </div> : <span className="text-flare font-semibold" style={{ fontSize: 13.5 }}>State fault · sweep directory has no readable state.</span>}
+            {state?.error && <div className="text-flare font-semibold" style={{ fontSize: 13.5, marginTop: 6 }}>Sweep error {state.error_at ? `· ${fmtDateTime(state.error_at)} · ` : "· "}{state.error}</div>}
           </div>
         );
       })}
-    </Panel>
+    </Region>
+    </div>
   );
 }
 
@@ -1021,63 +1259,97 @@ interface CloudScanData {
   error?: string;
 }
 
-const sevDim = (s: string): Dim => (s === "critical" || s === "high" ? "err" : s === "medium" ? "warn" : "neutral");
+// Halo alarms: critical and high are flare, medium is halo, low is pewter.
+const sevDim = (s: string): Dim => (s === "critical" || s === "high" ? "err" : s === "medium" ? "blue" : "neutral");
+/** The row mark for a security finding: a warning glyph only for an alarm, a quiet bead otherwise. */
+function SevMark({ severity }: { severity: string }) {
+  const d = sevDim(severity);
+  if (d === "err") return <AlertTriangle style={{ width: 14, height: 14, color: dimVar(d), flex: "none" }} />;
+  return <span aria-hidden style={{ width: 14, display: "inline-flex", justifyContent: "center", flex: "none" }}><span style={{ width: 5, height: 5, borderRadius: "50%", background: dimVar(d) }} /></span>;
+}
 
 function CloudScanPanel() {
-  const { d: scan, err } = useCheckedApi<CloudScanData>("/api/bunker/security-scan", 5 * 60_000);
+  const cloud = useCheckedApi<CloudScanData>("/api/bunker/security-scan", 5 * 60_000);
+  const { d: scan, err, notConfigured, reason } = cloud;
+  const sample = cloud.sample;
   const [showAll, setShowAll] = useState(false);
 
   const shown = scan ? (showAll ? scan.failing : scan.failing.slice(0, 10)) : [];
 
+  if (notConfigured) {
+    return (
+      <Region name="cloud-scan" accent={QUIET} icon={<ShieldCheck size={15} />} title="Cloud Watch · Workflows Infra-Security" actions={<Pill dim="neutral">not set up</Pill>}>
+        <QuietState title={reason ?? "No cloud security scanner is set up."} />
+      </Region>
+    );
+  }
+
   return (
-    <Panel style={{ borderLeftWidth: 2, borderLeftColor: err ? "var(--err)" : "var(--accent-blue)" }}>
-      <PanelHeader
-        icon={ShieldCheck}
+    <Region name="cloud-scan" accent={scan && scan.summary.fail > 0 ? WARN : GOOD} icon={<ShieldCheck size={15} />}
         title="Cloud Watch · Workflows Infra-Security"
         actions={
           scan ? (
             <>
-              <Pill dim="neutral">{scan.targets} TARGETS · HOURLY</Pill>
-              <Pill dim={scan.summary.fail > 0 ? "warn" : "ok"}>
-                {scan.summary.pass} PASS · {scan.summary.fail} FAIL · {scan.summary.error} ERR
-              </Pill>
+              {sample && <SampleMark sample={sample} />}
+              <span className="font-mono text-[12.5px] text-pewter whitespace-nowrap">{scan.targets} <W>targets · hourly</W></span>
+              <span className="font-mono text-[12.5px] text-ash whitespace-nowrap">
+                {scan.summary.pass} <W>pass</W>
+                <span className={scan.summary.fail > 0 ? "text-flare" : undefined}> · {scan.summary.fail} <W>fail</W></span>
+                {" · "}{scan.summary.error} <W>errored</W>
+              </span>
               {Object.entries(scan.bySeverity).map(([sev, n]) => (
-                <Pill key={sev} dim={sevDim(sev)}>{n} {sev.toUpperCase()}</Pill>
+                <span key={sev} className="font-mono text-[12.5px] whitespace-nowrap" style={{ color: dimVar(sevDim(sev)) }}>{n} <W>{sev}</W></span>
               ))}
             </>
           ) : (
-            <Pill dim={err ? "err" : "neutral"}>{err ? "OFFLINE" : "…"}</Pill>
+            <Pill dim={err ? "err" : "neutral"}>{err ? "offline" : "…"}</Pill>
           )
-        }
-      />
-      {err && <span style={{ color: "var(--err)", fontSize: 13 }}>SIGNAL LOST · /api/bunker/security-scan — {err}</span>}
+        }>
+      {err && <QuietState tone="warn" title="Signal lost · the cloud scan feed" body={plainError(err) || "It did not answer."} />}
       {scan && (
         <>
+          <div className="grid gap-x-8 gap-y-4 grid-cols-1 md:grid-cols-2 min-w-0">
+            <CheckResults summary={scan.summary} />
+            <div className="flex flex-col gap-2 min-w-0">
+              <span className="text-[12.5px] font-semibold text-pewter">Failing checks by severity</span>
+              <SegmentBar name="scan-severity" parts={SEVERITIES.map((s) => ({ key: s, label: s, value: scan.bySeverity[s] ?? 0, color: SEV_COLOR[s] }))} height={12}
+                label={"Failing checks by severity: " + SEVERITIES.map((s) => (scan.bySeverity[s] ?? 0) + " " + s).join(", ")} />
+              <Legend parts={SEVERITIES.map((s) => ({ key: s, label: s, value: scan.bySeverity[s] ?? 0, color: SEV_COLOR[s] }))} />
+            </div>
+          </div>
+          {scan.failing.length > 10 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+              <span className="text-[12.5px] font-semibold text-pewter">{showAll ? "Every failing check" : "The first 10 of " + scan.failing.length + " failing checks"}</span>
+              <button onClick={() => setShowAll((v) => !v)} aria-expanded={showAll} className={`text-[13px] font-semibold cursor-pointer bg-transparent border-0 min-h-11 ${LINK}`}>
+                {showAll ? "◂ Show fewer" : <>Show all <span className="font-mono font-normal text-[12.5px]">{scan.failing.length}</span> failing ▸</>}
+              </button>
+            </div>
+          )}
           {shown.map((f, i) => (
-            <div key={f.target + f.check + i} className="flex items-center gap-3 border-b border-line-1" style={{ padding: "6px 0", fontSize: 13 }}>
-              <AlertTriangle style={{ width: 14, height: 14, color: dimVar(sevDim(f.severity)), flex: "none" }} />
-              <span className="mono" style={{ color: dimVar(sevDim(f.severity)), flex: "none", width: 62 }}>
-                {({ critical: "CRIT", high: "HIGH", medium: "MED", low: "LOW" } as Record<string, string>)[f.severity] ?? f.severity.toUpperCase().slice(0, 4)}
+            <div key={f.target + f.check + i} className="flex flex-wrap sm:flex-nowrap items-center gap-x-3 gap-y-1 border-b border-line-1 min-w-0" style={{ padding: "6px 0", fontSize: 14 }}>
+              <SevMark severity={f.severity} />
+              <span className="text-[12.5px] font-semibold" style={{ color: dimVar(sevDim(f.severity)), flex: "none", width: 62 }}>
+                {f.severity}
               </span>
-              <span className="text-ink-1" style={{ flex: "none", minWidth: 200 }}>{f.target}</span>
-              <span className="text-ink-2 flex-1 min-w-0">{f.check}</span>
-              <span className="text-ink-3" style={{ flex: "none" }}>{f.category}</span>
+              <span className="text-bone font-semibold truncate" style={{ flex: "0 1 200px", minWidth: 0 }} title={f.target}>{f.target}</span>
+              <span className="text-ash font-medium basis-full sm:basis-auto sm:flex-1 min-w-0 break-words pl-[26px] sm:pl-0" style={{ overflowWrap: "anywhere" }}>{f.check}</span>
+              <span className="text-pewter text-[12.5px] font-semibold pl-[26px] sm:pl-0" style={{ flex: "none" }}>{f.category}</span>
             </div>
           ))}
           {scan.failing.length > 10 && (
             <button
               onClick={() => setShowAll((v) => !v)}
-              className="self-start text-[12px] tracking-[0.12em] cursor-pointer"
-              style={{ background: "none", border: "none", color: "var(--accent-blue)", padding: "6px 0 0" }}
+              className={`self-start text-[13px] font-semibold cursor-pointer bg-transparent border-0 ${LINK}`}
+              style={{ padding: "8px 0 0" }}
             >
-              {showAll ? "◂ SHOW FEWER" : `SHOW ALL ${scan.failing.length} FAILING ▸`}
+              {showAll ? "◂ Show fewer" : <>Show all <span className="font-mono font-normal text-[12.5px]">{scan.failing.length}</span> failing ▸</>}
             </button>
           )}
-          <div className="text-[11px] tracking-[0.12em] text-ink-3" style={{ paddingTop: 6 }}>
-            LAST CLOUD SCAN {fmtDateTime(scan.timestamp)} · the infra-security worker · hourly cron
+          <div className={FOOT}>
+            <Mixed text={`Last cloud scan ${fmtDateTime(scan.timestamp)} · the infra-security worker · hourly cron`} />
           </div>
         </>
       )}
-    </Panel>
+    </Region>
   );
 }

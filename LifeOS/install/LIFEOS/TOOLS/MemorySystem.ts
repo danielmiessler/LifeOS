@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.26
+ * @version 1.0.3.32
  * MemorySystem — single public API for the LifeOS memory subsystem.
  *
  * LifeOS autonomic memory subsystem, F12.
@@ -43,21 +43,24 @@ import {
   closeSync,
   existsSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
   statSync,
   symlinkSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { getClaudeDir } from "./Paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat — aliased resolve sites missed by the 09-03 sweep
 import { basename, dirname, resolve as pathResolve, join as pathJoin, sep as pathSep } from "node:path";
-import { homedir, hostname, tmpdir } from "node:os";
+import { rootRelativeKey } from "../../hooks/lib/portable-path"; // public PR #2572, @JuckZ: "/"-keyed rows on Windows too
+import { homedir, tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 
 import { invariant, InvariantViolation } from "./Invariant";
@@ -69,6 +72,7 @@ import {
   resolveStoragePath,
   inferProposalKind,
   pinProposalTargetFile,
+  normalizeProposalTargetFile,
   ALWAYS_LOADED_KINDS,
   ALL_TYPES,
   ALL_RELATED_TYPES,
@@ -81,15 +85,18 @@ import {
   type RelatedLink,
 } from "./MemoryTypes";
 
-import { setEntries as memoryWriterSetEntries, read as memoryWriterRead } from "./MemoryWriter";
+import { setEntries as memoryWriterSetEntries, read as memoryWriterRead, singleAddRefusal, withinEntryCap } from "./MemoryWriter";
 import { classifyScope } from "./ProposalScope";
+import { normalizeProposalText, proposalTextAbsorbed } from "./ProposalGC";
+import { markProposal, pendingProposals } from "../PULSE/lib/memory-proposals";
 import { addUpgrade } from "./Upgrades";
 import { getTier } from "./MutationTier";
 import { getRelevantContext, type RelevantResultItem, bumpMemoryGeneration } from "./MemoryRetriever";
-import { mintId, slugFromPath, SCHEMA_VERSION } from "./KnowledgeSchema";
+import { mintId, slugFromPath, SCHEMA_VERSION, ALL_DIRS, isTie, parseNote, relatedEntries, withRelatedEntries, VALIDITY_FIELDS, isIsoValidityDate, withNoteValidity, type NoteValidity, type RelatedEntry } from "./KnowledgeSchema";
 import { stripPrivateContent } from "./CaptureEnvelope";
 import { assertInsideUserData, userDataRoot } from "./lib/ForeignDataCheck";
-import { atomicWrite, LockBusyError, withLock } from "./lib/Boundary";
+import { atomicWrite, LockBusyError, observeLock, withLock, type LockObservation } from "./lib/Boundary";
+import { withProposalQueueLock } from "./lib/ProposalLock";
 
 // ── Constants ──
 
@@ -128,16 +135,17 @@ export interface FindOptions {
 
 // ── Tier audit / observability ──
 
-function logTierBWrite(filePath: string, bytes: number, type: MemoryTypeName): void {
+function logTierBWrite(filePath: string, bytes: number, type: MemoryTypeName, redirectedFrom?: string): void {
   try {
     mkdirSync(dirname(TIER_B_AUDIT_PATH), { recursive: true });
     appendFileSync(
       TIER_B_AUDIT_PATH,
       JSON.stringify({
         ts: new Date().toISOString(),
-        file: filePath.replace(CLAUDE_ROOT + "/", ""),
+        file: rootRelativeKey(CLAUDE_ROOT, filePath) ?? filePath,
         bytes_written: bytes,
         type,
+        ...(redirectedFrom ? { redirected_from: redirectedFrom } : {}),
       }) + "\n",
       "utf8",
     );
@@ -154,25 +162,14 @@ function logTierBWrite(filePath: string, bytes: number, type: MemoryTypeName): v
 // loss nobody is told about. (public PR #1646, @elhoim — ported slim: recovery
 // lives here rather than in a separate lock module.)
 //
-// Recovery is decided on EVIDENCE first, age second:
-//   1. The holder stamps pid + host + ts into the lockfile at acquire time.
-//   2. A contender reads that stamp. Holder on this host and `kill(pid, 0)`
-//      says gone → the holder died; break immediately, no waiting out a TTL.
-//   3. Liveness unverifiable (empty/corrupt stamp, older build, other host) →
-//      fall back to age; stale only past LOCK_STALE_MS.
-//   4. A provably-live holder is respected.
-// Every unknown resolves toward "assume alive", so the failure mode is a
-// refused write rather than two writers corrupting one note.
+// Boundary checks for an exited holder or a changed process identity first.
+// An unverifiable lock expires after LOCK_STALE_MS.
 //
 // LOCK_STALE_MS matches DerivedSync.ts's constant rather than inventing a third.
 const LOCK_STALE_MS = 5 * 60 * 1000;
 const LOCK_LOG_PATH = pathJoin(CLAUDE_ROOT, "LIFEOS/MEMORY/OBSERVABILITY/memory-locks.jsonl");
 
-type LockReason =
-  | "holder-process-gone"
-  | "holder-alive"
-  | "unverifiable-holder-within-ttl"
-  | "expired-unverifiable-holder";
+type LockReason = LockObservation["reason"];
 
 /**
  * Every event here is abnormal — a recovered crash or a refused write — so it
@@ -189,7 +186,7 @@ function logLockEvent(event: "stale_lock_recovered" | "lock_contended", lockPath
         pid: process.pid,
         event,
         reason,
-        lock: lockPath.replace(CLAUDE_ROOT + "/", ""),
+        lock: rootRelativeKey(CLAUDE_ROOT, lockPath) ?? lockPath,
         detail,
       }) + "\n",
       "utf8",
@@ -201,56 +198,25 @@ function logLockEvent(event: "stale_lock_recovered" | "lock_contended", lockPath
 }
 
 /**
- * Signal 0 does no work — it runs only the kernel's existence + permission
- * checks. ESRCH is the ONLY answer that proves absence: EPERM means the process
- * exists under another uid, and any other error means we don't know. Both
- * resolve to "alive", so an ambiguous probe can never break a live lock.
- */
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 1) return true;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e: any) {
-    return e?.code !== "ESRCH";
-  }
-}
-
-/**
- * Decide whether a held lock may be broken. Returns null when it must be respected.
+ * Report recovery or contention evidence. Returns null for a live same-host holder.
  * Exported for `test/tools/MemorySystem.lock.test.ts` — the dangerous direction is
  * breaking a LIVE lock, so the decision matrix is probed directly.
  */
 export function staleLockReason(lockPath: string): LockReason | null {
-  let stamp: { pid?: number; host?: string } = {};
-  let ageMs = 0;
   try {
-    ageMs = Date.now() - statSync(lockPath).mtimeMs;
-    stamp = JSON.parse(readFileSync(lockPath, "utf8"));
+    const seen = observeLock(lockPath, LOCK_STALE_MS);
+    return seen?.reason === "holder-alive" ? null : seen?.reason ?? "unverifiable-holder-within-ttl";
   } catch {
-    /* unreadable or pre-stamp lockfile — falls through to the age rule */
+    return "unverifiable-holder-within-ttl";
   }
-
-  const sameHost = typeof stamp.host === "string" && stamp.host === hostname();
-  if (sameHost && typeof stamp.pid === "number") {
-    if (!isProcessAlive(stamp.pid)) return "holder-process-gone";
-    return null; // provably alive — respect it
-  }
-  return ageMs > LOCK_STALE_MS ? "expired-unverifiable-holder" : "unverifiable-holder-within-ttl";
 }
 
-/**
- * What sat at the lock path before this attempt, read without any liveness probe, so a successful
- * call can report that it recovered a stale lock. Null when there was no lock.
- */
+/** Recovery evidence from before the attempt. */
 function priorLockReason(lockPath: string): LockReason | null {
-  let raw: string;
-  try { raw = readFileSync(lockPath, "utf8"); } catch { return null; }
   try {
-    const stamp = JSON.parse(raw) as { pid?: unknown; host?: unknown };
-    if (stamp.host === hostname() && typeof stamp.pid === "number") return "holder-process-gone";
-  } catch { /* unreadable or pre-stamp lockfile */ }
-  return "expired-unverifiable-holder";
+    const seen = observeLock(lockPath, LOCK_STALE_MS);
+    return seen?.stale ? seen.reason : null;
+  } catch { return null; }
 }
 
 // ── Append-write primitive for Tier B types ──
@@ -262,11 +228,11 @@ function priorLockReason(lockPath: string): LockReason | null {
  * `timeoutMs: 0` keeps the old contract: a live holder refuses the write rather than queueing it.
  * Exported for `test/tools/MemorySystem.lock.test.ts` (acquire / recover / release).
  */
-export function appendToTierBFile(filePath: string, content: string): { ok: true; bytes: number } | AddError {
+export function appendToTierBFile(filePath: string, content: string, related: RelatedLink[] = [], validity?: NoteValidity): { ok: true; bytes: number } | AddError {
   const lockPath = `${filePath}.lock`;
   const prior = priorLockReason(lockPath);
   try {
-    const bytes = withLock(lockPath, () => appendUnderLock(filePath, content), { timeoutMs: 0, staleMs: LOCK_STALE_MS });
+    const bytes = withLock(lockPath, () => appendUnderLock(filePath, content, related, validity), { timeoutMs: 0, staleMs: LOCK_STALE_MS });
     if (prior !== null) logLockEvent("stale_lock_recovered", lockPath, prior, `Recovered stale lock at ${lockPath}`);
     return { ok: true, bytes };
   } catch (e: any) {
@@ -282,17 +248,27 @@ export function appendToTierBFile(filePath: string, content: string): { ok: true
   }
 }
 
-/** The append itself; runs only while the note's lock is held. Returns the bytes appended. */
-function appendUnderLock(filePath: string, content: string): number {
+/**
+ * The append itself; runs only while the note's lock is held. Returns the bytes appended.
+ * `related` links are merged into the note's frontmatter in this same locked, atomic write, so a
+ * concurrent append can never be overwritten by the merge and a merge failure fails the add
+ * (public issue #2712, @drpaulobernardy).
+ */
+function appendUnderLock(filePath: string, content: string, related: RelatedLink[], validity?: NoteValidity): number {
   const existing = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
-  const newContent = existing.length > 0 && !existing.endsWith("\n")
+  const appended = existing.length > 0 && !existing.endsWith("\n")
     ? existing + "\n" + content
     : existing + content;
 
   // A tier-B append may add content but never lose or reorder what was
   // already on disk — this rewrite-then-rename path would corrupt silently.
-  invariant(newContent.startsWith(existing), "tier-B append must preserve existing content as a prefix");
-  invariant(newContent.endsWith(content), "tier-B append must end with the appended content");
+  invariant(appended.startsWith(existing), "tier-B append must preserve existing content as a prefix");
+  invariant(appended.endsWith(content), "tier-B append must end with the appended content");
+  const merged = mergeRelatedIntoExisting(appended, related);
+  const newContent = validity ? withNoteValidity(merged, validity) : merged;
+  // The merge rewrites frontmatter only: everything after it must come through unchanged.
+  const fmLen = appended.match(/^---\n(?:[\s\S]*?\n)?---\n/)?.[0].length ?? 0;
+  invariant(newContent.endsWith(appended.slice(fmLen)), "tier-B frontmatter merge must leave the note body unchanged");
   assertAnswerArtifact(newContent);
 
   // Keep an existing note's mode; a new note is owner-only. Boundary.atomicWrite writes a fresh,
@@ -307,7 +283,7 @@ function appendUnderLock(filePath: string, content: string): number {
 
 // ── Proposal queue ──
 
-function enqueueProposal(item: TypedItem & { type: "proposal" }): { ok: true; id: string; status: "queued" | "rerouted-to-upgrades" } | AddError {
+function enqueueProposal(item: TypedItem & { type: "proposal" }): { ok: true; id: string | null; status: "queued" | "rerouted-to-upgrades" | "already-present" | "already-queued" } | AddError {
   const id = generateProposalId();
   const path = resolveStoragePath(item);
   // P1 2026-05-25: persist the subtype discriminator onto the queue row so
@@ -323,58 +299,77 @@ function enqueueProposal(item: TypedItem & { type: "proposal" }): { ok: true; id
     return { ok: false, code: "EINVAL_ITEM", message: `target_file '${item.target_file}' is not an allowed '${targetKind}' target` };
   }
 
-  // ── Scope gate (2026-07-31) ────────────────────────────────────────────────
-  // `target_kind` decides WHICH curated file a proposal belongs to; it says
-  // nothing about WHO needs the rule loaded. Without a scope axis every
-  // rule-shaped signal landed in an @-imported file. An audit of OPERATIONAL_PREFERENCES'
-  // tail found most entries were skill- or project-scoped, carried into every turn
-  // for the benefit of one skill.
-  //
-  // Only the kinds whose target is @-imported are gated. `projects` is exempt by
-  // construction — a PROJECTS.md row NAMES a project, so scoping it away from
-  // PROJECTS.md would divert exactly the proposals that belong there.
-  if (ALWAYS_LOADED_KINDS.has(targetKind)) {
-    const verdict = classifyScope(item.edit);
-    if (verdict.scope !== "global") {
-      const r = addUpgrade({
-        claim: item.edit.slice(0, 1000),
-        source: "correction",
-        current_state: `Proposed as a '${targetKind}' edit to ${targetFile}, which is loaded on every turn.`,
-        recommendation: `Encode in ${verdict.dest} instead — ${verdict.reason}.`,
-        target_surface: verdict.scope,
-        confidence: item.confidence,
-        session_id: item.source_session ?? undefined,
-        evidence: [`memory-proposal:${id}`],
-      });
-      // GHSA-hm8c-cj5x-pw2q, @elhoim: no upgrade ID means nothing was recorded.
-      if (!r.id) {
-        return { ok: false, code: "EINVAL_ITEM", message: `Scope-gated proposal was not recorded as an upgrade: ${r.reason ?? "unknown"}` };
-      }
-      // GHSA-hm8c-cj5x-pw2q, @elhoim: no queue row exists for this ID.
-      return { ok: true, id: r.id, status: "rerouted-to-upgrades" };
-    }
-  }
-
   try {
     mkdirSync(dirname(path), { recursive: true });
-    appendFileSync(
-      path,
-      JSON.stringify({
-        id,
-        ts: new Date().toISOString(),
-        status: "pending",
-        target_file: targetFile,
-        target_kind: targetKind,
-        edit: item.edit,
-        confidence: item.confidence,
-        rationale: item.rationale,
-        observed_across_sessions: item.observed_across_sessions ?? 1,
-        source_session: item.source_session ?? null,
-      }) + "\n",
-      "utf8",
-    );
-    bumpMemoryGeneration();
-    return { ok: true, id, status: "queued" };
+    return withProposalQueueLock(path, () => {
+      const boundary = assertInsideUserData(targetFile);
+      if (!boundary.ok) {
+        return { ok: false, code: "EWRITE_FAILED", message: `proposal target refused at the system/user boundary: ${boundary.reason}` };
+      }
+      if (existsSync(targetFile) && proposalTextAbsorbed(item.edit, normalizeProposalText(readFileSync(targetFile, "utf8")))) {
+        return { ok: true, id: null, status: "already-present" };
+      }
+
+      // Only @-imported kinds need the scope gate. Projects belongs in PROJECTS.md even when it names a project.
+      if (ALWAYS_LOADED_KINDS.has(targetKind)) {
+        const verdict = classifyScope(item.edit);
+        if (verdict.scope !== "global") {
+          const r = addUpgrade({
+            claim: item.edit.slice(0, 1000),
+            source: "correction",
+            current_state: `Proposed as a '${targetKind}' edit to ${targetFile}, which is loaded on every turn.`,
+            recommendation: `Encode in ${verdict.dest} instead — ${verdict.reason}.`,
+            target_surface: verdict.scope,
+            confidence: item.confidence,
+            session_id: item.source_session ?? undefined,
+            evidence: [`memory-proposal:${id}`],
+          });
+          // GHSA-hm8c-cj5x-pw2q, @elhoim: no upgrade ID means nothing was recorded.
+          if (!r.id) {
+            return { ok: false, code: "EINVAL_ITEM", message: `Scope-gated proposal was not recorded as an upgrade: ${r.reason ?? "unknown"}` };
+          }
+          return { ok: true, id: r.id, status: "rerouted-to-upgrades" };
+        }
+      }
+
+      const edit = normalizeProposalText(item.edit);
+      const duplicate = pendingProposals(path).find(row =>
+        typeof row.target_file === "string" && normalizeProposalTargetFile(row.target_file) === targetFile &&
+        typeof row.edit === "string" && normalizeProposalText(row.edit) === edit,
+      );
+      if (duplicate) {
+        markProposal(duplicate.id, {
+          confidence: Number.isFinite(duplicate.confidence) ? Math.max(duplicate.confidence, item.confidence) : item.confidence,
+          observed_across_sessions: Math.min(Number.MAX_SAFE_INTEGER, (duplicate.observed_across_sessions ?? 1) + 1),
+        }, path);
+        bumpMemoryGeneration();
+        return { ok: true, id: duplicate.id, status: "already-queued" };
+      }
+
+      appendFileSync(
+        path,
+        JSON.stringify({
+          id,
+          ts: new Date().toISOString(),
+          status: "pending",
+          target_file: targetFile,
+          // The path the reviewer named, kept when the kind pinned a different file, so a review can see
+          // the mismatch (public issue #2720, @drpaulobernardy).
+          ...(typeof item.target_file === "string" && normalizeProposalTargetFile(item.target_file) !== targetFile
+            ? { supplied_target_file: item.target_file }
+            : {}),
+          target_kind: targetKind,
+          edit: item.edit,
+          confidence: item.confidence,
+          rationale: item.rationale,
+          observed_across_sessions: item.observed_across_sessions ?? 1,
+          source_session: item.source_session ?? null,
+        }) + "\n",
+        "utf8",
+      );
+      bumpMemoryGeneration();
+      return { ok: true, id, status: "queued" };
+    });
   } catch (e: any) {
     return { ok: false, code: "EWRITE_FAILED", message: `Proposal enqueue failed: ${e?.message}` };
   }
@@ -401,7 +396,7 @@ function generateProposalId(): string {
  * subprocess) is responsible for trimming. add() surfaces the at-cap error
  * verbatim so the caller can re-submit with explicit eviction choices.
  */
-function addMemoryItem(item: TypedItem & { type: "memory" }, path: string, expectedFingerprint?: string): AddResult {
+function addMemoryItem(item: TypedItem & { type: "memory" }, path: string, expectedFingerprint?: string, source: { sessionId?: string; runId?: string } = {}): AddResult {
   const current = memoryWriterRead(path);
   if ("code" in current) {
     return { ok: false, code: "EINVAL_ITEM", message: `Memory file unreadable: ${current.message}` };
@@ -426,6 +421,10 @@ function addMemoryItem(item: TypedItem & { type: "memory" }, path: string, expec
     if (typeof item.content !== "string" || item.content.trim().length === 0) {
       return { ok: false, code: "EINVAL_ITEM", message: `op:"add" requires non-empty 'content'` };
     }
+    // A single add the writer would drop is refused, never reported ok:true
+    // (public issue #2641, @pareidox; public PR #2643, @pareidox).
+    const refusal = singleAddRefusal(item.content.trim(), current.entries);
+    if (refusal !== null) return { ok: false, code: "EINVAL_ITEM", message: refusal };
     newEntries = [...current.entries, item.content.trim()];
   }
 
@@ -438,7 +437,10 @@ function addMemoryItem(item: TypedItem & { type: "memory" }, path: string, expec
   // so it can never become a general erosion bypass.
   const writeResult = memoryWriterSetEntries(path, newEntries, {
     updatedBy: "MemorySystem.add",
-    sessionId: item.source_session ?? undefined,
+    // The session this write was learned from, so a later check can read the entry against its source words
+    // (ISA 20261106-agent-memory-learnings ISC-1/22). Memory items carry no source_session field of their own.
+    sessionId: source.sessionId,
+    runId: source.runId,
     // Pass the INTENT only. MemoryWriter decides whether it earns anything,
     // in-lock against the just-read prior state — an occupancy check made here
     // could go stale against a concurrent write, and reusing allowDrastic would
@@ -544,6 +546,12 @@ export function renderInitialNote(item: TypedItem, slug: string): string {
   if (confidence != null) lines.push(`confidence: ${confidence}`);
   lines.push(`source_kind: internal`);
   if (item.source_session && item.source_session !== "none") lines.push(`source_session: ${item.source_session}`);
+  for (const key of VALIDITY_FIELDS) {
+    const value = item[key];
+    if (value === undefined) continue;
+    if (!isIsoValidityDate(value)) throw new Error(`${key} must be an ISO date or timestamp`);
+    lines.push(`${key}: ${value}`);
+  }
   lines.push(
     `created: ${ts}`,
     `updated: ${ts}`,
@@ -576,93 +584,136 @@ function renderAppendedSection(item: TypedItem & { type: "idea" | "knowledge" })
 }
 
 /**
- * Parse the `related:` block out of YAML frontmatter. Tolerant — the existing
- * KNOWLEDGE corpus has slight schema variance (inline vs block forms). Returns
- * what it can recognize; ignores malformed entries silently.
+ * Merge incoming `related:` links into a note's existing field, through KnowledgeSchema's one parser
+ * and writer, so every entry keeps all its keys: a tie's date and source survive a merge (2026-11-25).
+ * A knowledge link replaces the knowledge link to the same slug (last write wins on its type); ties
+ * are never touched, since the reviewer cannot write one. Returns the content unchanged when nothing
+ * changes or the note's frontmatter is not well formed.
  */
-function parseRelatedFromFrontmatter(content: string): RelatedLink[] {
-  const fmMatch = content.match(/^---\n([\s\S]*?)\n---\n/);
-  if (!fmMatch) return [];
-  const fm = fmMatch[1];
-  // Match the block form: `related:\n  - slug: X\n    type: Y\n  - slug: A\n    type: B`
-  const relMatch = fm.match(/^related:\s*\n((?:\s+-\s+slug:[^\n]+\n\s+type:[^\n]+\n?)+)/m);
-  if (!relMatch) {
-    // Try inline empty: `related: []`
-    if (/^related:\s*\[\s*\]/m.test(fm)) return [];
-    return [];
+export function mergeRelatedIntoExisting(content: string, incoming: RelatedLink[]): string {
+  if (incoming.length === 0) return content;
+  const parsed = parseNote(content);
+  if (!parsed.hadFrontmatter || parsed.malformed) return content;
+  const entries: RelatedEntry[] = relatedEntries(parsed);
+  let changed = false;
+  for (const link of incoming) {
+    const prev = entries.find((e) => e.slug === link.slug && !isTie(e.type));
+    if (!prev) { entries.push({ slug: link.slug, type: link.type }); changed = true; }
+    else if (prev.type !== link.type) { prev.type = link.type; changed = true; }
   }
-  const block = relMatch[1];
-  const links: RelatedLink[] = [];
-  const itemRe = /-\s+slug:\s*([^\n]+)\n\s+type:\s*([^\n]+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = itemRe.exec(block)) !== null) {
-    const slug = m[1].trim().replace(/^["']|["']$/g, "");
-    const type = m[2].trim();
-    links.push({ slug, type: type as RelatedLink["type"] });
-  }
-  return links;
+  return changed ? withRelatedEntries(content, entries) : content;
 }
 
 /**
- * Merge incoming `related:` links into the existing frontmatter of a note,
- * deduplicating by slug (last-write-wins on the type field for that slug).
- * Returns the modified content. If there are no incoming links OR the file
- * already has all of them, returns the content unchanged.
+ * Keep only the `related` links whose slug is a note that exists under KNOWLEDGE (<dir>/<slug>.md in any
+ * archive subdir), so a link the reviewer writes always points at a note that is there. The slug shape is already restricted to `[a-z0-9._-]` by the sanitizer, so the
+ * existence check cannot reach outside the archive. (public issue #2388, @IvanLeontev-stack)
  */
-function mergeRelatedIntoExisting(content: string, incoming: RelatedLink[]): string {
-  if (incoming.length === 0) return content;
-  const existing = parseRelatedFromFrontmatter(content);
-  const bySlug = new Map<string, RelatedLink>();
-  for (const link of existing) bySlug.set(link.slug, link);
-  let changed = false;
-  for (const link of incoming) {
-    const prev = bySlug.get(link.slug);
-    if (!prev || prev.type !== link.type) {
-      bySlug.set(link.slug, link);
-      changed = true;
-    }
+export function filterResolvableRelated(links: RelatedLink[] | undefined, knowledgeDir: string): { kept: RelatedLink[]; dropped: RelatedLink[] } {
+  const kept: RelatedLink[] = [];
+  const dropped: RelatedLink[] = [];
+  for (const link of links ?? []) {
+    const live = /^[a-z0-9][a-z0-9._-]*$/i.test(link.slug) && ALL_DIRS.some((dir) => existsSync(pathJoin(knowledgeDir, dir, `${link.slug}.md`)));
+    (live ? kept : dropped).push(link);
   }
-  if (!changed) return content;
-
-  const mergedBlock = renderRelatedBlock([...bySlug.values()]);
-  // Replace existing related: block or insert one before the closing ---
-  const fmMatch = content.match(/^(---\n)([\s\S]*?)(\n---\n)/);
-  if (!fmMatch) return content;
-  let fm = fmMatch[2];
-  if (/^related:/m.test(fm)) {
-    // Replace whole related block (handles both inline and multi-line forms)
-    fm = fm.replace(/^related:.*(?:\n\s+-\s+slug:[^\n]+\n\s+type:[^\n]+)*/m, mergedBlock);
-  } else {
-    fm = fm + "\n" + mergedBlock;
-  }
-  return fmMatch[1] + fm + fmMatch[3] + content.slice(fmMatch[0].length);
+  return { kept, dropped };
 }
 
-function addNoteTypeItem(item: TypedItem & { type: "idea" | "knowledge" }, path: string): AddResult {
+// ── Note home: one note per topic (public issue #2826, @gjaworski86) ──
+// The reviewer names an idea/knowledge item in free text and the registry slugs it, so one topic
+// spelled two ways ("Gotchas: Mac mini", "Mac mini gotchas") used to mint two notes. Before add()
+// creates a NEW note, findNoteHome looks in the same folder for a note whose slug or frontmatter
+// title carries the same SET of topic words (case, word order, punctuation, diacritics, stroke
+// letters and the kind word "gotchas" folded), or whose title equals the name verbatim, and the
+// item appends there. A shorter or longer name is a different topic as far as words can tell, so it
+// keeps its own note. Several homes: the oldest frontmatter `created` wins, then the slug.
+
+const NOTE_HOME_GENERIC = new Set(["gotchas", "gotcha"]);
+const STROKE_LETTERS: Readonly<Record<string, string>> = { "ł": "l", "đ": "d", "ø": "o", "ħ": "h" };
+
+function noteWords(text: string, keepGeneric = false): Set<string> {
+  return new Set(text.toLowerCase().replace(/[łđøħ]/g, (c) => STROKE_LETTERS[c] ?? c).normalize("NFKD").replace(/\p{M}/gu, "")
+    .split(/[^a-z0-9]+/).filter((w) => w.length > 0 && (keepGeneric || !NOTE_HOME_GENERIC.has(w))));
+}
+
+function sameNoteWords(a: Set<string>, b: Set<string>): boolean {
+  return a.size > 0 && a.size === b.size && [...a].every((w) => b.has(w));
+}
+
+/** One unquoted scalar from a note's frontmatter (read from its first 4 KB); null when absent. */
+function noteHeadField(path: string, field: string): string | null {
+  const fd = openSync(path, "r");
+  let head: string;
+  try {
+    const buf = new Uint8Array(4096);
+    head = new TextDecoder().decode(buf.subarray(0, readSync(fd, buf, 0, 4096, 0)));
+  } finally {
+    closeSync(fd);
+  }
+  if (!head.startsWith("---\n")) return null;
+  const end = head.indexOf("\n---", 4);
+  const m = (end === -1 ? head.slice(4) : head.slice(4, end)).match(new RegExp(`^${field}:[ \\t]*(.*)$`, "m"));
+  const raw = m?.[1]?.trim() ?? "";
+  const value = /^".*"$/.test(raw) ? raw.slice(1, -1).replace(/\\(["\\])/g, "$1") : /^'.*'$/.test(raw) ? raw.slice(1, -1).replace(/''/g, "'") : raw;
+  return value.length > 0 ? value : null;
+}
+
+/** A note that would refuse the append (assertAnswerArtifact) is never another name's home. */
+function acceptsAppend(path: string): boolean {
+  try {
+    assertAnswerArtifact(readFileSync(path, "utf8"));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The existing note in `dir` that is the home of topic `name`, or null. Only notes whose slug words
+ * contain the name's words, or are contained in them, are opened, so a folder of thousands stays cheap.
+ * Exported for MemorySystem.note-home.test.ts.
+ */
+export function findNoteHome(dir: string, name: string): string | null {
+  const verbatim = name.replace(/[\r\n]+/g, " ").trim();
+  if (verbatim.length === 0 || !existsSync(dir)) return null;
+  const want = noteWords(verbatim);
+  const wantRaw = noteWords(verbatim, true);
+  let best: { path: string; slug: string; born: number } | null = null;
+  for (const file of readdirSync(dir)) {
+    if (!file.endsWith(".md") || file.startsWith(".")) continue;
+    const slug = file.slice(0, -3);
+    const slugRaw = noteWords(slug, true);
+    const subset = (a: Set<string>, b: Set<string>) => a.size > 0 && [...a].every((w) => b.has(w));
+    if (!subset(wantRaw, slugRaw) && !subset(slugRaw, wantRaw)) continue;
+    const path = pathJoin(dir, file);
+    try {
+      if (!lstatSync(path).isFile()) continue;
+      const title = noteHeadField(path, "title");
+      const isHome = title?.trim() === verbatim || sameNoteWords(want, noteWords(slug)) || (title !== null && sameNoteWords(want, noteWords(title)));
+      if (!isHome || !acceptsAppend(path)) continue;
+      const created = Date.parse(noteHeadField(path, "created") ?? "");
+      const born = Number.isFinite(created) ? created : lstatSync(path).mtimeMs;
+      if (!best || born < best.born || (born === best.born && slug < best.slug)) best = { path, slug, born };
+    } catch {
+      /* an unreadable note is never a note home */
+    }
+  }
+  return best?.path ?? null;
+}
+
+function addNoteTypeItem(rawItem: TypedItem & { type: "idea" | "knowledge" }, path: string, redirectedFrom?: string): AddResult {
+  const { kept: resolvableRelated, dropped: droppedRelated } = filterResolvableRelated(rawItem.related, pathJoin(CLAUDE_ROOT, "LIFEOS/MEMORY/KNOWLEDGE"));
+  const item = { ...rawItem, related: resolvableRelated } as TypedItem & { type: "idea" | "knowledge" };
   const alreadyExists = existsSync(path);
   let totalBytes = 0;
 
   if (alreadyExists) {
-    // Append the new content section
+    // Append the new content section and merge incoming related: links into the
+    // frontmatter under the same lock, in one atomic write (public issue #2712, @drpaulobernardy).
     const appendContent = renderAppendedSection(item);
-    const appendResult = appendToTierBFile(path, appendContent);
+    const appendResult = appendToTierBFile(path, appendContent, item.related ?? [], item);
     if (!appendResult.ok) return appendResult;
     totalBytes += appendResult.bytes;
-
-    // Merge incoming related: links into the existing frontmatter
-    if (item.related && item.related.length > 0) {
-      try {
-        const cur = readFileSync(path, "utf8");
-        const merged = mergeRelatedIntoExisting(cur, item.related);
-        if (merged !== cur) {
-          writeFileSync(path, merged, "utf8");
-        }
-      } catch (e: any) {
-        // Don't fail the whole add if the merge fails — the content already
-        // landed. Log via observability instead.
-        logTierBWrite(path, 0, item.type);
-      }
-    }
   } else {
     const content = renderInitialNote(item, slugFromPath(path));
     const writeResult = appendToTierBFile(path, content);
@@ -670,7 +721,7 @@ function addNoteTypeItem(item: TypedItem & { type: "idea" | "knowledge" }, path:
     totalBytes += writeResult.bytes;
   }
 
-  logTierBWrite(path, totalBytes, item.type);
+  logTierBWrite(path, totalBytes, item.type, redirectedFrom);
   bumpMemoryGeneration();
   return {
     ok: true,
@@ -680,6 +731,8 @@ function addNoteTypeItem(item: TypedItem & { type: "idea" | "knowledge" }, path:
       bytes_written: totalBytes,
       created_or_appended: alreadyExists ? "appended" : "created",
       related_links: item.related?.length ?? 0,
+      related_dropped: droppedRelated.length,
+      ...(redirectedFrom ? { redirected_from: redirectedFrom } : {}),
     },
   };
 }
@@ -700,8 +753,8 @@ export function sanitizeTypedItemForPersistence(item: TypedItem): SanitizedItemR
   const raw = item as any;
   const schemas: Record<string, readonly string[]> = {
     memory: ["type", "actor", "op", "content", "entries", "provenance", "confidence", "consolidate"],
-    idea: ["type", "title", "content", "source_session", "confidence", "related"],
-    knowledge: ["type", "entity_type", "name", "content", "source_session", "confidence", "related"],
+    idea: ["type", "title", "content", "source_session", "confidence", "related", ...VALIDITY_FIELDS],
+    knowledge: ["type", "entity_type", "name", "content", "source_session", "confidence", "related", ...VALIDITY_FIELDS],
     proposal: ["type", "target_file", "target_kind", "edit", "confidence", "rationale", "observed_across_sessions", "source_session"],
   };
   if (typeof raw.type !== "string" || !isKnownType(raw.type)) return invalid("invalid item type");
@@ -754,8 +807,10 @@ export function sanitizeTypedItemForPersistence(item: TypedItem): SanitizedItemR
     if (raw.entries.length > 48) return invalid("memory entries exceed the 48-entry cap — trim before re-submitting");
     const entries: string[] = [];
     for (const [index, entry] of raw.entries.entries()) {
-      const value = cleanText(entry, `entries[${index}]`, { required: true, singleLine: true, max: 256 });
+      // The writer's own cap (text after the prefix), not the whole line at 256 (public issue #2756, @rain77-work).
+      const value = cleanText(entry, `entries[${index}]`, { required: true, singleLine: true });
       if (isError(value)) return value;
+      if (!withinEntryCap(value)) return invalid(`entries[${index}] exceeds size limit`);
       entries.push(value);
     }
     cleaned.entries = entries;
@@ -763,6 +818,13 @@ export function sanitizeTypedItemForPersistence(item: TypedItem): SanitizedItemR
 
   if (raw.confidence !== undefined && (typeof raw.confidence !== "number" || !Number.isFinite(raw.confidence) || raw.confidence < 0 || raw.confidence > 1)) {
     return invalid("confidence must be a finite number between 0 and 1");
+  }
+
+  for (const key of VALIDITY_FIELDS) {
+    if (raw[key] !== undefined && !isIsoValidityDate(raw[key])) return invalid(`${key} must be an ISO date or timestamp`);
+  }
+  if (raw.valid_from !== undefined && raw.valid_until !== undefined && Date.parse(raw.valid_from) >= Date.parse(raw.valid_until)) {
+    return invalid("valid_from must be earlier than valid_until");
   }
 
   if (raw.related !== undefined) {
@@ -830,7 +892,7 @@ export function sanitizeTypedItemForPersistence(item: TypedItem): SanitizedItemR
  * item's resolved storage path's mutation tier matches the type's declared
  * tier — a defense-in-depth check against registry/classifier drift.
  */
-export function add(item: TypedItem, opts: { expectedFingerprint?: string } = {}): AddResult {
+export function add(item: TypedItem, opts: { expectedFingerprint?: string; sessionId?: string; runId?: string } = {}): AddResult {
   if (!item || typeof item !== "object" || !("type" in item)) {
     return { ok: false, code: "EINVAL_ITEM", message: "Item missing 'type' field" };
   }
@@ -855,8 +917,22 @@ export function add(item: TypedItem, opts: { expectedFingerprint?: string } = {}
     return { ok: false, code: "EINVAL_ITEM", message: `Storage path resolution failed: ${e?.message}` };
   }
 
-  // Boundary (2026-08-11 lifelog incident class): every Cortex write target
-  // must physically resolve into the private USER_DATA repo. The resolvers all
+  // Note home (public issue #2826, @gjaworski86): a NEW idea/knowledge note whose topic already has a
+  // note in the same folder under another spelling appends to that note instead. Runs before the
+  // boundary and tier checks below, so they judge the home path.
+  let redirectedFrom: string | undefined;
+  // People and Companies are excluded: their names are identities, and "Lee Kim" and "Kim Lee" can be two people.
+  if (entry.write_mode === "append" && !existsSync(path) && !["People", "Companies"].includes(basename(dirname(path)))) {
+    const topic = item.type === "idea" ? item.title : item.type === "knowledge" ? item.name : undefined;
+    const home = typeof topic === "string" ? findNoteHome(dirname(path), topic) : null;
+    if (home) {
+      invariant(dirname(home) === dirname(path), `note home ${home} is outside the item's folder ${dirname(path)}`);
+      redirectedFrom = slugFromPath(path);
+      path = home;
+    }
+  }
+
+  // Every Cortex write target must physically resolve into the private USER_DATA repo.
   // point through the LIFEOS/USER and LIFEOS/MEMORY symlinks; if a symlink is
   // broken or replaced by a real directory, the same lexical path would land
   // personal data inside the system tree — refuse instead. Realpath-based, so
@@ -886,9 +962,9 @@ export function add(item: TypedItem, opts: { expectedFingerprint?: string } = {}
 
   switch (entry.write_mode) {
     case "set-overwrite":
-      return addMemoryItem(item as TypedItem & { type: "memory" }, path, opts.expectedFingerprint);
+      return addMemoryItem(item as TypedItem & { type: "memory" }, path, opts.expectedFingerprint, { sessionId: opts.sessionId, runId: opts.runId });
     case "append":
-      return addNoteTypeItem(item as TypedItem & { type: "idea" | "knowledge" }, path);
+      return addNoteTypeItem(item as TypedItem & { type: "idea" | "knowledge" }, path, redirectedFrom);
     case "queue": {
       const r = enqueueProposal(item as TypedItem & { type: "proposal" });
       if (!r.ok) return r;
@@ -1086,12 +1162,17 @@ async function smokeTest(): Promise<number> {
 
   // 4. ISC-155 — knowledge append creates file under correct subdir
   const kName = `Smoke Person ${Date.now()}`;
+  // Links must point at notes that exist (public issue #2388): the smoke creates its own two targets.
+  const tA = add({ type: "knowledge", entity_type: "company", name: `Smoke Link A ${Date.now()}`, content: "Link target A." });
+  const tB = add({ type: "knowledge", entity_type: "company", name: `Smoke Link B ${Date.now()}`, content: "Link target B." });
+  const slugA = tA.ok ? slugFromPath(tA.path) : "missing-a";
+  const slugB = tB.ok ? slugFromPath(tB.path) : "missing-b";
   const r4 = add({
     type: "knowledge",
     entity_type: "person",
     name: kName,
     content: "Smoke test person record.",
-    related: [{ slug: "anthropic", type: "related" }],
+    related: [{ slug: slugA, type: "related" }, { slug: "smoke-no-such-note-xyz", type: "related" }],
   });
   check("ISC-155: knowledge(person) write succeeded", r4.ok, r4.ok ? `path=${r4.path.replace(homedir(), "~")}` : (r4 as any).message);
   if (r4.ok) {
@@ -1100,7 +1181,8 @@ async function smokeTest(): Promise<number> {
     // ISC-162 — relational integrity: related: block landed in frontmatter
     const body = readFileSync(r4.path, "utf8");
     check("ISC-162: related: field present in new knowledge note", body.includes("related:"));
-    check("ISC-162: typed link entry rendered", body.includes("- slug: anthropic") && body.includes("type: related"));
+    check("ISC-162: typed link entry rendered", body.includes(`- slug: ${slugA}`) && body.includes("type: related"));
+    check("#2388: a link to a note that does not exist is dropped", !body.includes("smoke-no-such-note-xyz") && r4.detail.related_dropped === 1);
 
     // ISC-162 (merge) — second write with additional links should merge into existing frontmatter
     const r4b = add({
@@ -1109,22 +1191,24 @@ async function smokeTest(): Promise<number> {
       name: kName,
       content: "Additional smoke note.",
       related: [
-        { slug: "anthropic", type: "part-of" },        // override existing slug's type
-        { slug: "openai", type: "contradicts" },        // new slug
+        { slug: slugA, type: "part-of" },        // override existing slug's type
+        { slug: slugB, type: "contradicts" },    // new slug
       ],
     });
     check("ISC-162: knowledge merge append succeeded", r4b.ok);
     if (r4b.ok) {
       const body2 = readFileSync(r4.path, "utf8");
-      check("ISC-162: merged frontmatter has openai (new slug)", body2.includes("- slug: openai") && body2.includes("type: contradicts"));
-      check("ISC-162: merged frontmatter updated anthropic type (part-of, not related)",
-        /- slug: anthropic\s*\n\s*type: part-of/.test(body2));
-      check("ISC-162: only one anthropic entry (dedup by slug)",
-        (body2.match(/- slug: anthropic/g) || []).length === 1);
+      check("ISC-162: merged frontmatter has the new slug", body2.includes(`- slug: ${slugB}`) && body2.includes("type: contradicts"));
+      check("ISC-162: merged frontmatter updated the first slug's type (part-of, not related)",
+        new RegExp(`- slug: ${slugA}\\s*\\n\\s*type: part-of`).test(body2));
+      check("ISC-162: only one entry for the first slug (dedup by slug)",
+        (body2.split(`- slug: ${slugA}`).length - 1) === 1);
     }
 
     try { unlinkSync(r4.path); } catch { /* ignore */ }
   }
+  if (tA.ok) try { unlinkSync(tA.path); } catch { /* ignore */ }
+  if (tB.ok) try { unlinkSync(tB.path); } catch { /* ignore */ }
 
   // 4b. ISC-162 — knowledge note with empty related: still emits `related: []`
   const kNameBare = `Smoke Bare ${Date.now()}`;

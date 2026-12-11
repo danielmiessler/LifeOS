@@ -9,7 +9,7 @@ The register feeds the standing-question engine (Socrates, if the install has it
 | Ref | Question | Fails when |
 |---|---|---|
 | `overdue-review` | Is any open risk past its review date, or missing one? | any open row has `review_by` empty or ≤ today |
-| `unowned-high` | Is any open High/Critical without an owner or a mitigation? | any such row has no owner or an empty mitigations list |
+| `unowned-high` | Is any open High/Critical without an owner or a mitigation? | any such row has no owner, or an empty mitigations list unless its status is accepted (an owned accepted risk is answered by its acceptance) |
 | `new-stores` | Has a data store appeared since the sensitive data map was generated? | a d1/r2/kv asset in the Atlas snapshot was first observed after the `EstateDataMap.md` generated date — the Atlas-delta trigger for re-running SensitiveDataMap and scoring the new store |
 
 The `atlas` adapter's `injection-ungoverned` ref watches the InjectionSurfaceMap the same way (untrusted ingest surfaces with no active control). The questions only make sure a human reviews, rescores, and classifies. Per-risk falsifiers that need a ledger which does not exist yet stay `unanswerable` rows, never fake probes.

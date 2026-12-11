@@ -4,13 +4,9 @@ Ground truth for the three SystemFileGuard questions, authored rather than harve
 
 ## Why it exists
 
-The live cohort labels every question with the same scalar: one deterministic block becomes a
-positive for identity, secret_in_prose AND user_data at once, and one pass becomes a negative for
-all three. So tuning against it optimises agreement with the guard we already have, blind spots
-included. It also carries three positives per question, which calibrates nothing.
-
-This corpus labels each question independently, at authoring time, and reaches the 30-positive
-floor on purpose instead of waiting ~33,000 production calls for it.
+A shared block or pass verdict supplies no independent evidence for identity, secret_in_prose, and user_data.
+This synthetic corpus labels each question independently and deliberately includes enough positive cases
+for each check to be evaluated on its own.
 
 ## Safety
 
@@ -36,6 +32,6 @@ The three are independent. A file can be true for all three, none, or any mix.
 
 One JSON object per line:
 
-    {"id":"GC-001","rel_path":"LIFEOS/TOOLS/IscTier.ts","content":"...","labels":{"identity":false,"secret_in_prose":true,"user_data":false},"note":"why this case exists"}
+    {"id":"GC-001","rel_path":"LIFEOS/TOOLS/Invariant.ts","content":"...","labels":{"identity":false,"secret_in_prose":true,"user_data":false},"note":"why this case exists"}
 
 `note` is for the human reading a disagreement later. It never reaches the engine.

@@ -1,7 +1,7 @@
 /**
  * session-identity.ts — the ONE writer for a session's name and tab label.
  *
- * @version 1.2.2
+ * @version 1.0.4.1
  *
  * A session's identity lives in three places that every surface reads:
  *   - work.json row `sessionName`      — Pulse board, tab color
@@ -17,12 +17,14 @@
  * projections in one motion and repaint the tab. Readers never compute a
  * label the writer did not store.
  *
- * A native session's name is not permanent (2026-10-10): PromptProcessing
- * re-checks it against the whole session at most every RECALIBRATION_INTERVAL_MS
- * and renames it through `setSessionName` when the main subject moved. The
- * schedule and the pins live here, in MEMORY/STATE/session-name-recalibration.json:
- * a principal rename (`/rename` adopted by `reconcileHarnessTitle`, or
- * SessionRename.ts) pins the name, and an ISA-bound session is never due.
+ * PromptProcessing rechecks a native session's name on prompts and at turn
+ * end, at most once per RECALIBRATION_INTERVAL_MS, and renames it through
+ * `setSessionName` when the work moved or the name was wrong for it. The
+ * schedule, the pins and the polish mark live here, in
+ * MEMORY/STATE/session-name-recalibration.json: a principal rename (`/rename`
+ * adopted by `reconcileHarnessTitle`, or SessionRename.ts) pins the name. A
+ * session named by its WORK ISA is checked too (2026-12-04, ISA F16): the ISA's
+ * name stays while the session is on that work, and a move takes it off.
  *
  * CLI (diagnostics):
  *   bun hooks/lib/session-identity.ts audit     — cross-table of live kitty tabs vs stores; exit 1 on drift
@@ -37,8 +39,9 @@ import {
   shortenNameToLabel, readSessionLabel,
 } from './tab-setter';
 import { updateSessionNameInWorkJson, clampSessionName } from './isa-utils';
-import { ASCENT_STATES, type AscentState } from '../../LIFEOS/TOOLS/ascent';
+import { ASCENT, ASCENT_STATES, type AscentState } from '../../LIFEOS/TOOLS/ascent';
 import { invariant } from '../../LIFEOS/TOOLS/Invariant';
+import { readMark, rexBlockId } from './rex-core';
 
 export type SessionNames = Record<string, string>;
 export type SessionLabels = Record<string, string>;
@@ -73,11 +76,9 @@ function releaseLock(): void { try { rmdirSync(NAMES_PATH() + '.lock'); } catch 
 
 export function readSessionNames(): SessionNames {
   const p = NAMES_PATH();
-  try {
-    if (existsSync(p)) return JSON.parse(readFileSync(p, 'utf-8'));
-  } catch {
-    try { if (existsSync(p + '.bak')) return JSON.parse(readFileSync(p + '.bak', 'utf-8')); } catch {}
-  }
+  // The .bak answers for the main file whether it is corrupt OR gone (public issue #2515, @drpaulobernardy).
+  if (existsSync(p)) { try { return JSON.parse(readFileSync(p, 'utf-8')); } catch { /* fall through to .bak */ } }
+  if (existsSync(p + '.bak')) { try { return JSON.parse(readFileSync(p + '.bak', 'utf-8')); } catch {} }
   return {};
 }
 
@@ -85,7 +86,10 @@ export function writeSessionNames(names: SessionNames): void {
   const p = NAMES_PATH();
   const dir = dirname(p);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-  try { if (existsSync(p)) writeFileSync(p + '.bak', readFileSync(p), 'utf-8'); } catch {}
+  // Back up only a file that parses: a corrupt main file must not overwrite the good .bak.
+  try {
+    if (existsSync(p)) { const raw = readFileSync(p); JSON.parse(raw.toString('utf-8')); writeFileSync(p + '.bak', raw); }
+  } catch {}
   const tmp = p + '.tmp.' + process.pid;
   writeFileSync(tmp, JSON.stringify(names, null, 2), 'utf-8');
   renameSync(tmp, p);
@@ -118,9 +122,8 @@ function pruneOrphanLabels(labels: SessionLabels, names: SessionNames): SessionL
 
 // ── Label derivation (the one place it happens at write time) ────────────────
 
-/** The label every surface will show for `name`: the name fitted to the label
- *  width, a whole-word prefix so it reads as the name (2026-09-16; width,
- *  not three words, since 2026-10-09). The `authored` argument is accepted for caller
+/** All surfaces show the same label for `name`, a whole-word prefix fitted to
+ *  the available columns. The `authored` argument is accepted for caller
  *  compatibility and ignored — a model-picked subject cannot be guaranteed to
  *  match the name Pulse shows. */
 export function resolveLabel(name: string, _authored?: string | null): string | null {
@@ -129,16 +132,33 @@ export function resolveLabel(name: string, _authored?: string | null): string | 
 
 // ── JSONL custom-title (keeps `claude --resume` / /sessions in step) ─────────
 
+/** Direct path probes avoid a full traversal of an active transcript archive. The hook's cwd names the
+ *  project directory, so the first probe almost always hits; otherwise one stat per
+ *  project directory. */
+const jsonlCache = new Map<string, string | null>();
 function findSessionJsonl(sessionId: string): string | null {
+  if (jsonlCache.has(sessionId)) return jsonlCache.get(sessionId)!;
+  let found: string | null = null;
   try {
-    for (const dir of [join(getClaudeDir(), 'projects'), join(getClaudeDir(), 'Projects')]) {
-      if (!existsSync(dir)) continue;
-      const r = Bun.spawnSync(['find', dir, '-maxdepth', '2', '-name', `${sessionId}.jsonl`], { stdout: 'pipe', stderr: 'pipe', timeout: 2000 });
-      const p = r.stdout.toString().trim().split('\n')[0];
-      if (p && existsSync(p)) return p;
+    const { readdirSync, realpathSync } = require('fs') as typeof import('fs');
+    const name = `${sessionId}.jsonl`;
+    const seen = new Set<string>();
+    for (const base of [join(getClaudeDir(), 'projects'), join(getClaudeDir(), 'Projects')]) {
+      if (!existsSync(base)) continue;
+      const real = realpathSync(base);
+      if (seen.has(real)) continue;
+      seen.add(real);
+      const guess = join(base, process.cwd().replace(/[^A-Za-z0-9]/g, '-'), name);
+      if (existsSync(guess)) { found = guess; break; }
+      for (const sub of readdirSync(base)) {
+        const p = join(base, sub, name);
+        if (existsSync(p)) { found = p; break; }
+      }
+      if (found) break;
     }
   } catch {}
-  return null;
+  if (found) jsonlCache.set(sessionId, found); // a transcript not written yet may appear later
+  return found;
 }
 
 /** The last custom-title the harness recorded for this session (`/rename`). */
@@ -186,12 +206,18 @@ export interface SetSessionNameOptions {
   repaint?: boolean;
   /** Also append a custom-title to the harness JSONL. Default true. */
   syncJsonl?: boolean;
+  /** Write only if the stored name is still this one, checked under the lock: a rename
+   *  decided on an older name never overwrites one that landed meanwhile (ISA F12, ISC-90). */
+  ifCurrent?: string;
 }
 
 export interface SetSessionNameResult {
   name: string;
   label: string | null;
   changed: boolean;
+  /** Set when nothing was written: the projection lock was not acquired, or the stored
+   *  name was no longer `ifCurrent`. */
+  skipped?: 'lock-timeout' | 'changed';
 }
 
 /**
@@ -204,13 +230,19 @@ export function setSessionName(sessionId: string, rawName: string, opts: SetSess
   const name0 = clampSessionName(rawName);
   if (!sessionId || !name0) return { name: name0, label: null, changed: false };
   const locked = acquireLock();
-  if (!locked) console.error('[SessionIdentity] Lock timeout — writing anyway');
+  if (!locked) {
+    // Never write unlocked: a read-modify-write on a stale read drops another session's name (public issue #2515, @drpaulobernardy).
+    console.error('[SessionIdentity] Lock timeout — name not written');
+    const cur = readSessionNames()[sessionId] ?? name0;
+    return { name: cur, label: readSessionLabels()[sessionId] ?? null, changed: false, skipped: 'lock-timeout' };
+  }
   let name = name0;
   let label: string | null = null;
   let changed = false;
   let prevLabel: string | null = null;
   try {
     const names = readSessionNames();
+    if (opts.ifCurrent !== undefined && names[sessionId] !== opts.ifCurrent) { name = names[sessionId] ?? name0; return { name, label: readSessionLabels()[sessionId] ?? null, changed: false, skipped: 'changed' }; }
     if (opts.disambiguate !== false) name = disambiguateName(sessionId, name, names);
     label = resolveLabel(name, opts.label ?? readSessionLabel(sessionId));
     const labels = pruneOrphanLabels(readSessionLabels(), { ...names, [sessionId]: name });
@@ -236,15 +268,29 @@ export function setSessionName(sessionId: string, rawName: string, opts: SetSess
  * names.json equals work.json byte for byte. Repaints only when something moved.
  */
 export function projectSessionIdentity(sessionId: string, opts: { source: string; repaint?: boolean } = { source: 'work.json' }): SetSessionNameResult | null {
-  const row = resolveSessionRow(sessionId);
-  if (!row?.sessionName) return null;
+  // The name is read before the row. A recheck releases the row and then writes the name, so a
+  // row read here from before a release can only pair with a name from before that rename, and
+  // the conditional write below then skips.
   const names = readSessionNames();
   const labels = readSessionLabels();
+  const row = resolveSessionRow(sessionId);
+  if (!row?.sessionName) return null;
   const wantLabel = resolveLabel(row.sessionName, labels[sessionId]);
   if (names[sessionId] === row.sessionName && labels[sessionId] === (wantLabel ?? undefined)) {
     return { name: row.sessionName, label: wantLabel, changed: false };
   }
-  return setSessionName(sessionId, row.sessionName, { source: opts.source, disambiguate: false, repaint: opts.repaint, syncJsonl: false });
+  const before = names[sessionId];
+  // Written only if the name is still the one read above: a recheck that moved the session off
+  // this row's name in between has already released the row, and its name stands.
+  const written = setSessionName(sessionId, row.sessionName, { source: opts.source, disambiguate: false, repaint: opts.repaint, syncJsonl: false, ...(before !== undefined ? { ifCurrent: before } : {}) });
+  // An ISA just named this session. The name it replaced is a phase the session may come back
+  // to, and a fresh name is left alone long enough to be read: without the quiet time the next
+  // check judged the ISA's name against a conversation still full of the earlier work (ISA F16).
+  if (row.namedByIsa && written.changed && written.name !== before) {
+    if (before) recordReplacedName(sessionId, before, { taking: written.name });
+    markRenamed(sessionId, Date.now(), 'moved');
+  }
+  return written;
 }
 
 // ── Claude Code's own title ──────────────────────────────────────────────────
@@ -305,12 +351,27 @@ export function reconcileHarnessTitle(sessionId: string, harnessTitle: string | 
 // took each new sub-step for a new subject and the name chased the latest
 // thread. The earlier names are the session's plot in a few words each.
 
-/** Ten minutes: the two-minute check renamed a session twice in two minutes (2026-10-11). */
-export const RECALIBRATION_INTERVAL_MS = 600_000;
+/** Check at most every four minutes (ISA F12). The settling period below
+ *  gives each new name time to be read before it can change again. */
+export const RECALIBRATION_INTERVAL_MS = 240_000;
+/** Intervals a session waits for its next check after a rename (12 minutes): a name that
+ *  just changed is left alone long enough to be read, so two renames never land back to back. */
+export const RENAME_SETTLE_INTERVALS = 3;
 /** Earlier names kept per session, oldest dropped first. */
 export const NAME_HISTORY_MAX = 8;
 
-interface RecalibrationRow { lastAt?: number; pinned?: boolean; history?: string[] }
+interface RecalibrationRow {
+  lastAt?: number;
+  pinned?: boolean;
+  history?: string[];
+  /** The current piece of work already had its name reworded once (ISA F12). */
+  polished?: boolean;
+  /** Names replaced because they were the wrong wording for their work. They never come back,
+   *  and they are no phase of the session, so they are kept out of `history` (ISA F16). */
+  retired?: string[];
+}
+/** Why a recheck renamed: the work `moved`, or the same work got a `better` name. */
+export type RenameKind = 'moved' | 'better';
 type RecalibrationState = Record<string, RecalibrationRow>;
 
 const RECALIBRATION_PATH = () => lifeosPath('MEMORY', 'STATE', 'session-name-recalibration.json');
@@ -329,7 +390,7 @@ function readRecalibrationState(): RecalibrationState {
 function updateRecalibrationRow(sessionId: string, patchOrFn: RecalibrationRow | ((row: RecalibrationRow) => RecalibrationRow)): void {
   invariant(typeof sessionId === 'string' && sessionId.length > 0, 'recalibration state needs a session id');
   const locked = acquireLock();
-  if (!locked) console.error('[SessionIdentity] Lock timeout — writing recalibration state anyway');
+  if (!locked) { console.error('[SessionIdentity] Lock timeout — recalibration state not written'); return; }
   try {
     const names = readSessionNames();
     const state = readRecalibrationState();
@@ -339,6 +400,7 @@ function updateRecalibrationRow(sessionId: string, patchOrFn: RecalibrationRow |
     const patch = typeof patchOrFn === 'function' ? patchOrFn(current) : patchOrFn;
     invariant(patch.lastAt === undefined || (Number.isFinite(patch.lastAt) && patch.lastAt >= 0), `recalibration time must be a finite epoch ms, got ${patch.lastAt}`);
     invariant(patch.history === undefined || (Array.isArray(patch.history) && patch.history.length <= NAME_HISTORY_MAX), `name history must be an array of at most ${NAME_HISTORY_MAX}`);
+    invariant(patch.retired === undefined || (Array.isArray(patch.retired) && patch.retired.length <= NAME_HISTORY_MAX), `retired names must be an array of at most ${NAME_HISTORY_MAX}`);
     if (sessionId in names) out[sessionId] = { ...current, ...patch };
     const p = RECALIBRATION_PATH();
     const dir = dirname(p);
@@ -352,17 +414,31 @@ function updateRecalibrationRow(sessionId: string, patchOrFn: RecalibrationRow |
 }
 
 /** True when the follow-up namer should re-check this session's name now:
- *  not pinned by a person, not named by an ISA, and the interval has passed
- *  since the last check (a session never checked is due). */
+ *  not pinned by a person, and the interval has passed since the last check
+ *  (a session never checked is due). A session named by its ISA is due too
+ *  (ISA F16): it was never checked until 2026-12-04, so the ISA's name stayed
+ *  on a session that had gone back to other work. */
 export function recalibrationDue(sessionId: string, now: number): boolean {
   if (!sessionId) return false;
   const row = readRecalibrationState()[sessionId];
   if (row?.pinned) return false;
-  // projectSessionIdentity copies a WORK ISA row's name in on every prompt and
-  // would undo any recalibration; that ISA names this session. A project ISA does not.
-  if (resolveSessionRow(sessionId)?.namedByIsa) return false;
   if (typeof row?.lastAt === 'number' && now - row.lastAt < RECALIBRATION_INTERVAL_MS) return false;
   return true;
+}
+
+/** Take this interval's slot if it is free, as one locked step: two triggers that both found the
+ *  session due cannot both claim it, and a claim never shortens a rename's settle time
+ *  (ISA F12, ISC-89). True when this caller took the slot. */
+export function claimRecalibration(sessionId: string, now: number): boolean {
+  invariant(Number.isFinite(now), `recalibration time must be finite, got ${now}`);
+  if (!recalibrationDue(sessionId, now)) return false;
+  let claimed = false;
+  updateRecalibrationRow(sessionId, (row) => {
+    if (row.pinned || (typeof row.lastAt === 'number' && now - row.lastAt < RECALIBRATION_INTERVAL_MS)) return {};
+    claimed = true;
+    return { lastAt: now };
+  });
+  return claimed;
 }
 
 /** Take this interval's slot. Called before the model request goes out, so a
@@ -370,6 +446,20 @@ export function recalibrationDue(sessionId: string, now: number): boolean {
 export function markRecalibrated(sessionId: string, now: number): void {
   invariant(Number.isFinite(now), `recalibration time must be finite, got ${now}`);
   updateRecalibrationRow(sessionId, { lastAt: now });
+}
+
+/** Record an accepted recheck rename: the session settles for RENAME_SETTLE_INTERVALS, and a
+ *  `better` rename spends the polish while a `moved` one hands it back, so each piece of work
+ *  gets its name reworded at most once. */
+export function markRenamed(sessionId: string, now: number, kind: RenameKind): void {
+  invariant(Number.isFinite(now), `rename time must be finite, got ${now}`);
+  invariant(kind === 'moved' || kind === 'better', `rename kind must be moved or better, got ${kind}`);
+  updateRecalibrationRow(sessionId, { lastAt: now + (RENAME_SETTLE_INTERVALS - 1) * RECALIBRATION_INTERVAL_MS, polished: kind === 'better' });
+}
+
+/** True once this piece of work has had its one rewording. */
+export function polishSpent(sessionId: string): boolean {
+  return readRecalibrationState()[sessionId]?.polished === true;
 }
 
 /** A person named this session; recalibration leaves it alone from now on. */
@@ -383,13 +473,32 @@ export function readNameHistory(sessionId: string): string[] {
   return Array.isArray(history) ? history.filter((n): n is string => typeof n === 'string' && !!n.trim()) : [];
 }
 
-/** Remember a name the session is leaving, so the next check sees the whole arc. */
-export function recordReplacedName(sessionId: string, name: string): void {
+/** Names this session will never take again: each was replaced as the wrong wording for its work. */
+export function readRetiredNames(sessionId: string): string[] {
+  const retired = readRecalibrationState()[sessionId]?.retired;
+  return Array.isArray(retired) ? retired.filter((n): n is string => typeof n === 'string' && !!n.trim()) : [];
+}
+
+/**
+ * Remember a name the session is leaving. A name left because the work moved is a phase of the
+ * session: it joins the earlier names, and the session may take it again when it is back on that
+ * work. A name left because it was `reworded` was wrong for its work: it is retired instead and
+ * never returns. `taking` is the name the session carries now, dropped from the earlier names so
+ * a name taken back is never listed as one the session left (ISA F16).
+ */
+export function recordReplacedName(sessionId: string, name: string, opts: { reworded?: boolean; taking?: string } = {}): void {
   const clean = (name || '').trim();
   if (!clean) return;
+  const same = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+  const taking = (opts.taking || '').trim();
   updateRecalibrationRow(sessionId, (row) => {
-    const prior = (row.history ?? []).filter((n) => n !== clean);
-    return { history: [...prior, clean].slice(-NAME_HISTORY_MAX) };
+    const prior = (row.history ?? []).filter((n) => !same(n, clean) && !(taking && same(n, taking)));
+    // A name the session carries again is no longer retired (an ISA may author a name once reworded away).
+    const retired = (row.retired ?? []).filter((n) => !same(n, clean) && !(taking && same(n, taking)));
+    // The same name in another casing is neither a phase nor a wrong wording.
+    if (taking && same(clean, taking)) return { history: prior.slice(-NAME_HISTORY_MAX), retired };
+    if (opts.reworded) return { history: prior.slice(-NAME_HISTORY_MAX), retired: [...retired, clean].slice(-NAME_HISTORY_MAX) };
+    return { history: [...prior, clean].slice(-NAME_HISTORY_MAX), retired };
   });
 }
 
@@ -397,17 +506,40 @@ export function recordReplacedName(sessionId: string, name: string): void {
  *  The description is carried over, with the PREVIOUS label stripped off it:
  *  composeAscentTitle only knows the new label, so without this a label change
  *  nested the old one into the activity (`NEW | OLD | Fixing…`, live 2026-09-11). */
-export function repaintTab(sessionId: string, prevLabel: string | null = null, activity?: string): void {
+/** How a rename made after a turn ended repaints the tab: as finished (`cairn`) when the turn
+ *  left it finished or left no tab state (Rex keeps its own state, which a `cairn` stamp does not
+ *  change), and not at all when it is waiting on the principal, blocked or working, so the next
+ *  paint carries the new label (ISA F12, ISC-83). Pure. */
+export function turnOverPaint(tab: { state?: string; blocked?: boolean } | null): 'cairn' | 'skip' {
+  if (!tab) return 'cairn';
+  return tab.state === 'completed' && !tab.blocked ? 'cairn' : 'skip';
+}
+
+export function repaintTab(sessionId: string, prevLabel: string | null = null, activity?: string, opts: { turnOver?: boolean } = {}): void {
   try {
     const row = resolveSessionRow(sessionId);
     const tab = readTabState(sessionId);
+    if (opts.turnOver && turnOverPaint(tab) === 'skip') return;
     const prior = tab?.ascent && (ASCENT_STATES as readonly string[]).includes(tab.ascent) ? (tab.ascent as AscentState) : null;
     const state: AscentState = row?.hasIsa && row.ascent ? row.ascent : (prior ?? 'traverse');
-    const carried = activity ?? (tab?.title && prevLabel ? tabTitleActivity(tab.title, prevLabel) : undefined);
-    setAscentTab(state, sessionId, carried || undefined);
+    // Rex keeps no tab-state file, so there the task comes off its own status mark; without it a
+    // rename repainted the row with the run-state word ("Traversing") where the task had been.
+    const carried = activity ?? (tab?.title && prevLabel ? tabTitleActivity(tab.title, prevLabel) : undefined) ?? rexTaskInFlight();
+    setAscentTab(opts.turnOver ? 'cairn' : state, sessionId, carried || undefined);
   } catch (err) {
     console.error(`[SessionIdentity] repaint failed: ${err}`);
   }
+}
+
+/** The task Rex's status mark holds for this pane, or undefined outside Rex and when it holds only a run-state word. */
+function rexTaskInFlight(): string | undefined {
+  try {
+    const block = rexBlockId();
+    const task = block ? (readMark(block).task ?? '').trim() : '';
+    if (!task) return undefined;
+    const stateWords = Object.values(ASCENT).flatMap((a) => [a.label, a.gerund]).map((w) => String(w ?? '').toLowerCase().replace(/[.\s]+$/, '')).filter(Boolean);
+    return stateWords.includes(task.toLowerCase().replace(/[.\s]+$/, '')) ? undefined : task;
+  } catch { return undefined; }
 }
 
 /** The identity every reader should agree on. */
@@ -483,10 +615,8 @@ export function nestedStaleLabel(activity: string, name: string): string | null 
 if (import.meta.main) {
   const cmd = process.argv[2] ?? 'audit';
   if (cmd === 'audit' || cmd === 'sync-all') {
-    // This process runs in SOME terminal; tab-setter prefers the process env
-    // window over the per-session file, so a repaint from here would land on
-    // this window (2026-09-11: every live label stacked onto one tab). Drop
-    // the env so each session resolves its own window through kitty-sessions/.
+    // Clear the inherited window ID because tab-setter prefers it over the
+    // per-session file. Each repaint then targets the session's own window.
     delete process.env.KITTY_WINDOW_ID;
     delete process.env.KITTY_LISTEN_ON;
     let drift = 0;

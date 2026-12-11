@@ -1,34 +1,34 @@
 ---
 metadata:
-  short-description: "Mine content for LifeOS improvements and/or save it to Cortex. Use Cortex for existing notes."
+  short-description: "Mine content for what it means for you and LifeOS, and/or save it to Cortex. Use Cortex for existing notes."
 name: Harvest
-version: 1.3.3
+version: 1.0.3.12
 evals:
   manual:
     reason: "Harvest quality depends on the supplied source and its correct routing into Cortex; a generic fixture cannot establish relevance."
     falsifier: "The saved record lacks source provenance, lands outside the requested route, omits a material insight from the supplied content, or duplicates an existing record without disclosure."
-description: Mines one piece of content for LifeOS and/or ingests it into Cortex. USE WHEN harvest, harvest this, /harvest, /ha, mine this for the system, anything useful in this for us, what can LifeOS take from this, should we adopt anything from this, ingest to knowledge, save to knowledge, drop into knowledge, route to knowledge, add to the knowledge archive, archive this signal, capture this to knowledge, classify and route to knowledge. NOT FOR Cortex note ops, Upgrade / lu scans, Cortex recall, X PullBookmarks sweeps.
+description: Mines one piece of content for how it benefits the principal and LifeOS, and/or ingests it into Cortex. USE WHEN harvest, harvest this, /harvest, /ha, mine this for the system, anything useful in this for us, how is this useful to us, does this benefit us, what should we do about this, what can LifeOS take from this, should we adopt anything from this, ingest to knowledge, save to knowledge, drop into knowledge, route to knowledge, add to the knowledge archive, archive this signal, capture this to knowledge, classify and route to knowledge. NOT FOR Cortex note ops, Upgrade / lu scans, Cortex recall, X PullBookmarks sweeps.
 ---
 
 # Harvest
 
 **Contents:** Ideal State · Intent Routing · Tool contract · Data & Config · Gotchas · Examples
 
-Two halves of one motion. **Mine:** read one piece of content and analyze it properly — what it is, where it is strong and weak — and, as one section of that report, what LifeOS should adopt from it (adoption report-only), with any further sections (such as the DA's own commentary) set by the install's preferences. **Ingest:** land the source in Cortex as a proper note — one CLI detects the source type, fetches the body or transcript, sends it through the Workflows classifier for TELOS-graded routing, then writes a schema-correct note with typed cross-links and a sidecar audit trail.
+Two halves of one motion. **Mine:** read one piece of content and analyze it properly — what it is, where it is strong and weak — and say how, if at all, it benefits the principal and their system and what to do about it (report-only): system content read against LifeOS, health content against the principal's health records, money against their finances, with two independent deep reads from different labs behind the report and any further sections (such as the DA's own commentary) set by the install's preferences. **Ingest:** land the source in Cortex as a proper note — one CLI detects the source type, fetches the body or transcript, sends it through the Workflows classifier for TELOS-graded routing, then writes a schema-correct note with typed cross-links and a sidecar audit trail.
 
 Saving signal by hand skips the cross-links, guesses the wrong folder and forgets the source URL, so capture is one command that routes through the same classifier and writer every time.
 
 ## Ideal State
 
 - Every harvested source lands in Cortex as one schema-correct note with its source URL, typed cross-links and an audit trail, written only by the canonical pipeline.
-- A mined source's output carries analysis of the source ahead of its LifeOS adoption candidates, plus the sections the install's `PREFERENCES.md` asks for, and those candidates are recommended, never applied.
+- A mined source's output carries analysis of the source ahead of what it means for us (the principal's whole life and the system, each area read against its own live records), plus the sections the install's `PREFERENCES.md` asks for; its candidates are recommended, never applied, and "nothing for us" is a valid result.
 - Failures, duplicates and thin fetches are reported as what they are; nothing is filed as a stub or garbage body that only looks like a capture.
 
 ## Intent Routing
 
 | Intent | Trigger | File |
 |----------|---------|------|
-| **Mine** (general analysis + LifeOS-upgrade pass, then ingest) | `harvest <input>`, `/ha`, "mine this for the system", "anything useful in this for us" | `Intents/Mine.md` |
+| **Mine** (general analysis + what it means for us, life and system, then ingest) | `harvest <input>`, `/ha`, "mine this for the system", "anything useful in this for us", "how is this useful to us" | `Intents/Mine.md` |
 | **HarvestUrl** (ingest an article, blog, LessWrong, Substack, news) | "ingest <URL>", "save this <URL> to knowledge" | `Intents/HarvestUrl.md` |
 | **HarvestYoutube** (ingest any youtu.be / youtube.com link) | "ingest <youtube URL>", "save this video to knowledge" | `Intents/HarvestYoutube.md` |
 | **HarvestText** (ingest raw paste, no URL) | "ingest the following:", "save this text to knowledge" | `Intents/HarvestText.md` |
@@ -47,8 +47,8 @@ The bare word "harvest" routes to **Mine** (mine → then ingest). "Ingest"/"sav
 - **The harvest classifier worker** (cloud; built per `Setup.md` § 3. Build the service; URL in `Config.md` / `HARVEST_API_BASE` env) — accepts a normalized signal at `/ingest-and-classify`, persists it idempotently in its D1 database, and returns `{id, classification, confidence, reasoning, routed_actions}`.
 - **`LIFEOS/TOOLS/HarvestExecutor.ts`** (local) — polls Workflows' `/items`, dispatches `routed_actions` through typed handlers (`create_knowledge_idea_entry`, `create_knowledge_source_entry`, `create_learning_queue_entry`), and writes the actual KNOWLEDGE note with `harvest_item_id` linkage.
 - The skill never writes to `MEMORY/KNOWLEDGE/` directly. It always routes through Workflows then the executor.
-- **Idempotency:** Workflows enforces `UNIQUE(source, external_id)` — re-harvesting the same URL returns `output.status: "duplicate"`. The executor sidecar at `MEMORY/STATE/harvest-executor-state.json` makes the local write idempotent too. On a `duplicate`, look up the existing item with the `source` and `external_id` the summary block printed: `curl -H "Authorization: Bearer $TOKEN" "$HARVEST_API/items?source=<source>&external_id=<id>"`. YouTube captures use `source=web` (the video id is the external id); articles, X posts, files and pasted text use `source=manual`.
-- **Output:** `MEMORY/KNOWLEDGE/{Ideas,People,Companies,Research}/<slug>.md` with `source_url:`, `source_harvest_id:`, ≥2 typed `related:` entries, and 1-3 body `[[wikilinks]]`.
+- **Idempotency:** Workflows enforces `UNIQUE(source, external_id)` — re-harvesting the same URL returns `output.status: "duplicate"`. The executor sidecar at `MEMORY/STATE/harvest-executor-state.json` makes the local write idempotent too. On a `duplicate`, look up the existing item with the `source` and `external_id` the summary block printed: `curl -H "Authorization: Bearer $TOKEN" "<harvest_api_base>/items?source=<source>&external_id=<id>"`. YouTube captures use `source=web` (the video id is the external id); articles, X posts, files and pasted text use `source=manual`.
+- **Output:** `MEMORY/KNOWLEDGE/{Ideas,People,Companies,Research}/<slug>.md` with `source_url:`, `source_harvest_id:`, typed `related:` entries chosen by retrieval over the title and captured content (at least 2, or none when fewer than 2 existing notes are relevant), and 1-3 body `[[wikilinks]]`.
 
 The summary block `harvest.ts` prints to stdout contains:
 
@@ -82,7 +82,7 @@ First-time setup (the harvest service, its address and token, and the format too
 - **Content-type beats the URL path — `arxiv.org/pdf/<id>` has no `.pdf` on it.** Routed by path alone, that link goes to the article path, which fetches the PDF bytes, HTML-strips them, and produces mojibake that passes the length check and would be filed as a real capture. The fetch now sniffs `Content-Type` and the `%PDF-` magic bytes and re-routes, with `assertReadableText()` as the backstop that fails any body over 2% control/replacement characters. Never loosen that guard to make a stubborn source "work" — a capture that stores garbage is worse than one that fails.
 - **A real file with no handler must fail loudly, never fall through to `text`.** Falling through files the path string itself as the note body — a stub wearing the shape of a successful capture. `detectType` throws on an unrecognized extension for exactly this reason (Synapse ISC-22). A relative path resolves against the working directory; before 2026-10-13 only absolute paths counted as files, so `harvest.ts notes.md` filed the string "notes.md" as raw text.
 - **Type floors differ on purpose.** An article needs 200 bytes, a YouTube transcript 500, a voice memo 80, an image 40. A one-sentence voice memo is a legitimate capture; applying the video threshold to it silently rejects real captures.
-- **Vision description is skipped inside a nested Claude Code session.** `CLAUDECODE` blocks the subprocess (OPERATIONAL_PREFERENCES), so `describeImage` returns null and OCR alone carries the capture rather than the whole harvest failing. Run image harvests from a plain shell when the description matters.
+- **Vision description is skipped inside a nested Claude Code session.** `CLAUDECODE` blocks the subprocess (PREFERENCES), so `describeImage` returns null and OCR alone carries the capture rather than the whole harvest failing. Run image harvests from a plain shell when the description matters.
 - **Source detection is host-based.** `youtu.be` and `youtube.com` → YouTube; everything else with `http(s)://` → article. Raw text (no scheme) → text. An X/Twitter status URL → `x`: read through `skills/X/Tools/read.ts`, and a post carrying a video has the video downloaded and watched (`GeminiWatch.ts watchFile`); a failed watch fails the capture (Synapse ISC-32). Bluesky still goes as an article.
 - **The note is written from the captured body.** `/items` does not return the body, so `harvest.ts` hands it to the executor with `--body-file`. Before 2026-10-08 every note was written from the title and the classifier's one-line reasoning alone (Synapse ISC-33). Running `HarvestExecutor.ts --item` by hand without `--body-file` still gets the thin metadata-only note.
 - **A JavaScript app shell fails the body floor; it is never filed as its loading text.** A page that strips to under 200 bytes ends in "Body too short". When the page is one you can open, read it in a real browser through the Interceptor skill and harvest the text with `--type text --url <page>`. `harvest.ts` fetches only the page it was given and never calls endpoints the page did not ask for.
@@ -93,7 +93,7 @@ First-time setup (the harvest service, its address and token, and the format too
 ```
 User: "harvest https://youtu.be/<video-id>"
 → Mine intent
-→ A harvest report (analysis, any preference-added sections, LifeOS upgrades table, verdict) ending in a **Cortex:** line with the note path
+→ A harvest report (analysis, any preference-added sections, what it means for us with its candidates table, the readers line, verdict) ending in a **Cortex:** line with the note path
 
 User: "save this https://example.com/some-article to knowledge"
 → HarvestUrl intent

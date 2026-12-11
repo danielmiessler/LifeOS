@@ -22,6 +22,7 @@ import type { Ctx, SourceResult } from "./types";
 import {
   authCooldownUntil,
   dayKeyLA,
+  invalidateEightSleepToken,
   isoNowLA,
   loadState,
   loadTokens,
@@ -29,24 +30,28 @@ import {
   saveState,
   saveTokens,
   timedFetch,
+  timedReadRetry,
   writeDayFile,
 } from "./store";
 
 const AUTH_URL = "https://auth-api.8slp.net/v1/tokens";
 const CLIENT_API = "https://client-api.8slp.net/v1";
 const APP_API = "https://app-api.8slp.net/v1";
+const API_ORIGINS = new Set([new URL(CLIENT_API).origin, new URL(APP_API).origin]);
 // The mobile app OAuth client pair lives in the env (EIGHTSLEEP_CLIENT_ID /
 // EIGHTSLEEP_CLIENT_SECRET), never in source: a vendor rotation is a config edit,
 // and no client credential is committed to a repo that ships publicly.
 // The client names itself honestly: "LifeOS/<version>" from LIFEOS/VERSION, never the vendor app's HTTP-library
-// agent (principal decision P2-eightsleep, 2026-10-21). An unreadable VERSION falls back to plain "LifeOS".
+// agent. An unreadable VERSION falls back to plain "LifeOS".
 function lifeosUserAgent(): string {
   let version = "";
   try { version = readFileSync(lifeosPath("VERSION"), "utf8").trim(); } catch { /* fallback below */ }
-  return /^\d+\.\d+\.\d+$/.test(version) ? `LifeOS/${version}` : "LifeOS";
+  return /^\d+\.\d+\.\d+(?:\.\d+)?$/.test(version) ? `LifeOS/${version}` : "LifeOS";
 }
 export const USER_AGENT = lifeosUserAgent();
 const FETCH_TIMEOUT_MS = 15_000;
+/** Each of the trends read's two tries; two of them still fit the 25 s each source gets. A seam for tests. */
+export const trendsTiming = { attemptMs: 10_000 };
 const WINDOW_DAYS = 7;
 const REFRESH_SKEW_S = 120;
 
@@ -200,12 +205,12 @@ export async function authenticate(ctx: Ctx, opts: { force?: boolean } = {}): Pr
     return { ok: false, error: "Eight Sleep auth response missing access_token/userId (API may have changed shape)", attempted: true };
   }
 
-  tokens.eightsleep = {
+  const eightsleep = {
     access_token: accessToken,
     userId,
     expires_at: Math.floor(Date.now() / 1000) + expiresIn,
   };
-  await saveTokens(ctx, tokens);
+  await saveTokens(ctx, { eightsleep });
   return { ok: true, token: accessToken, userId, attempted: true };
 }
 
@@ -232,21 +237,20 @@ export type EightSleepSides = {
   device: Json;
 };
 
-async function rawRequest(token: string, method: string, url: string, body?: unknown): Promise<Response> {
-  return timedFetch(
-    url,
-    {
-      method,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "User-Agent": USER_AGENT,
-        Accept: "application/json",
-        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
+async function rawRequest(token: string, method: string, url: string, body?: unknown, readAttemptMs?: number): Promise<Response> {
+  const init = {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "User-Agent": USER_AGENT,
+      Accept: "application/json",
+      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
     },
-    FETCH_TIMEOUT_MS,
-  );
+    body: body === undefined ? undefined : JSON.stringify(body),
+  };
+  return readAttemptMs === undefined
+    ? timedFetch(url, init, FETCH_TIMEOUT_MS)
+    : timedReadRetry(url, init, readAttemptMs);
 }
 
 /**
@@ -265,25 +269,60 @@ async function recordAuthOutcome(ctx: Ctx, failed: boolean): Promise<void> {
   await saveState(ctx, state);
 }
 
+type AuthenticatedResponse =
+  | { kind: "response"; response: Response; authAttempted: boolean }
+  | { kind: "auth"; error: string; status: 401 | null; authAttempted: boolean; authFailed: boolean }
+  | { kind: "request"; error: unknown; authAttempted: boolean };
+
+async function authenticatedResponse(
+  ctx: Ctx,
+  send: (auth: Extract<AuthOutcome, { ok: true }>) => Promise<Response>,
+  onAuth?: (failed: boolean) => Promise<void>,
+): Promise<AuthenticatedResponse> {
+  let authAttempted = false;
+  const login = async () => {
+    const auth = await authenticate(ctx);
+    authAttempted ||= auth.attempted;
+    if (auth.attempted) await onAuth?.(!auth.ok);
+    return auth;
+  };
+  const rejected = (auth: Extract<AuthOutcome, { ok: false }>, status: 401 | null): AuthenticatedResponse => ({
+    kind: "auth", error: auth.error, status, authAttempted, authFailed: auth.attempted,
+  });
+
+  let auth = await login();
+  if (!auth.ok) return rejected(auth, null);
+  try {
+    let response = await send(auth);
+    if (response.status === 401) {
+      await response.body?.cancel().catch(() => {});
+      invalidateEightSleepToken(ctx, auth.token);
+      auth = await login();
+      if (!auth.ok) return rejected(auth, 401);
+      response = await send(auth);
+      if (response.status === 401) invalidateEightSleepToken(ctx, auth.token);
+    }
+    return { kind: "response", response, authAttempted };
+  } catch (error) {
+    return { kind: "request", error, authAttempted };
+  }
+}
+
 export async function apiRequest(
   ctx: Ctx,
   method: "GET" | "PUT" | "POST",
   url: string,
   body?: unknown,
 ): Promise<{ json: Json | null; authAttempted: boolean }> {
-  let auth = await authenticate(ctx);
-  if (auth.attempted) await recordAuthOutcome(ctx, !auth.ok);
-  if (!auth.ok) throw new EightSleepRequestError(auth.error, null, auth.attempted);
-  let attempted = auth.attempted;
-
-  let response = await rawRequest(auth.token, method, url, body);
-  if (response.status === 401) {
-    auth = await authenticate(ctx, { force: true });
-    if (auth.attempted) await recordAuthOutcome(ctx, !auth.ok);
-    if (!auth.ok) throw new EightSleepRequestError(auth.error, 401, true);
-    attempted = true;
-    response = await rawRequest(auth.token, method, url, body);
+  const target = new URL(url);
+  if (!API_ORIGINS.has(target.origin) || target.username || target.password) {
+    throw new Error("Eight Sleep API origin is not allowed");
   }
+  const result = await authenticatedResponse(ctx, (auth) => rawRequest(auth.token, method, target.href, body),
+    (failed) => recordAuthOutcome(ctx, failed));
+  if (result.kind === "request") throw result.error;
+  if (result.kind === "auth") throw new EightSleepRequestError(result.error, result.status, result.authAttempted);
+  const { response, authAttempted } = result;
 
   if (!response.ok) {
     let detail = "";
@@ -291,14 +330,14 @@ export async function apiRequest(
     throw new EightSleepRequestError(
       `Eight Sleep ${method} ${url} \u2192 HTTP ${response.status}${detail ? ` ${detail}` : ""}`,
       response.status,
-      attempted,
+      authAttempted,
     );
   }
-  if (response.status === 204) return { json: null, authAttempted: attempted };
+  if (response.status === 204) return { json: null, authAttempted };
   try {
-    return { json: (await response.json()) as Json, authAttempted: attempted };
+    return { json: (await response.json()) as Json, authAttempted };
   } catch {
-    return { json: null, authAttempted: attempted };
+    return { json: null, authAttempted };
   }
 }
 
@@ -351,13 +390,6 @@ export async function primePod(ctx: Ctx, deviceId: string, userId: string): Prom
 
 export async function pull(ctx: Ctx): Promise<SourceResult> {
   const startedAt = Date.now();
-  const auth = await authenticate(ctx);
-  if (!auth.ok) {
-    const base = auth.error.includes("not set")
-      ? unconfigured(auth.error, startedAt)
-      : failed(auth.error, startedAt);
-    return { ...base, authAttempted: auth.attempted, authFailed: auth.attempted };
-  }
 
   // The tz the API buckets sessions by must match the one the day keys are built
   // from, or the from/to window straddles a different boundary than the response.
@@ -365,40 +397,31 @@ export async function pull(ctx: Ctx): Promise<SourceResult> {
   const tz = resolveTimeZone();
   const to = dayKeyLA(ctx.now.getTime());
   const from = dayKeyLA(ctx.now.getTime() - WINDOW_DAYS * 24 * 60 * 60 * 1000);
-  const url =
-    `${CLIENT_API}/users/${auth.userId}/trends` +
-    `?tz=${encodeURIComponent(tz)}&from=${from}&to=${to}` +
-    `&include-main=false&include-all-sessions=true&model-version=v2`;
-
-  let response: Response;
-  try {
-    response = await timedFetch(
-      url,
-      {
-        headers: {
-          Authorization: `Bearer ${auth.token}`,
-          "User-Agent": USER_AGENT,
-          Accept: "application/json",
-        },
-      },
-      FETCH_TIMEOUT_MS,
-    );
-  } catch (error) {
-    return failed(
-      `Eight Sleep trends request failed: ${error instanceof Error ? error.message : String(error)}`,
-      startedAt,
-    );
+  const result = await authenticatedResponse(ctx, (auth) => {
+    const url = `${CLIENT_API}/users/${auth.userId}/trends` +
+      `?tz=${encodeURIComponent(tz)}&from=${from}&to=${to}` +
+      `&include-main=false&include-all-sessions=true&model-version=v2`;
+    return rawRequest(auth.token, "GET", url, undefined, trendsTiming.attemptMs);
+  });
+  if (result.kind === "auth") {
+    const base = result.error.includes("not set") ? unconfigured(result.error, startedAt) : failed(result.error, startedAt);
+    return { ...base, authAttempted: result.authAttempted, authFailed: result.authFailed };
   }
+  if (result.kind === "request") {
+    const error = result.error instanceof Error ? result.error.message : String(result.error);
+    return { ...failed(`Eight Sleep trends request failed twice: ${error}`, startedAt), authAttempted: result.authAttempted, authFailed: false };
+  }
+  const { response, authAttempted } = result;
 
   if (!response.ok) {
-    return failed(`Eight Sleep trends HTTP ${response.status}`, startedAt);
+    return { ...failed(`Eight Sleep trends HTTP ${response.status}`, startedAt), authAttempted, authFailed: false };
   }
 
   let json: Json;
   try {
     json = (await response.json()) as Json;
   } catch {
-    return failed("Eight Sleep trends returned non-JSON", startedAt);
+    return { ...failed("Eight Sleep trends returned non-JSON", startedAt), authAttempted, authFailed: false };
   }
 
   const days = Array.isArray(json.days)
@@ -424,7 +447,7 @@ export async function pull(ctx: Ctx): Promise<SourceResult> {
     lastError: null,
     lastSuccess: isoNowLA(ctx.now),
     ms: Date.now() - startedAt,
-    authAttempted: auth.attempted,
+    authAttempted,
     authFailed: false,
   };
 }

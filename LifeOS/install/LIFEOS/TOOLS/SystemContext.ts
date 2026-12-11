@@ -5,10 +5,8 @@ import { createHash } from 'node:crypto';
 import { extractSection, markdownHeadings, searchSections } from './ContextLoad';
 
 export const CORE_SOURCES: Record<string,string> = {
-  router:'CLAUDE.md', constitution:'LIFEOS/LIFEOS_SYSTEM_PROMPT.md',
-  operations:'LIFEOS/USER/CONFIG/OPERATIONAL_PREFERENCES.md',
-  algorithm:'LIFEOS/ALGORITHM/LATEST',
-  'algorithm-reference':'LIFEOS/ALGORITHM/AlgorithmReference.md',
+  constitution:'LIFEOS/CONSTITUTION.md',
+  preferences:'LIFEOS/USER/CONFIG/PREFERENCES.md',
   projects:'LIFEOS/USER/PROJECTS.md', telos:'LIFEOS/USER/TELOS/PRINCIPAL_TELOS.md',
   principal:'LIFEOS/USER/PRINCIPAL/PRINCIPAL_IDENTITY.md',
   assistant:'LIFEOS/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md',
@@ -85,13 +83,7 @@ export function sourcePath(id:string,root=ROOT):string {
     let file=realpathSync(join(root,CORE_SOURCES[id]));
     const roots=[realpathSync(root)];
     for(const part of ['LIFEOS/USER','LIFEOS/MEMORY']){try{roots.push(realpathSync(join(root,part)))}catch{}}
-    if(id==='algorithm') {
-      if(!within(file,roots[0])||!statSync(file).isFile())throw Error('Algorithm pointer escapes install root');
-      const version=readFileSync(file,'utf8').trim();
-      if(!/^\d+\.\d+\.\d+$/.test(version))throw Error('Invalid Algorithm version pointer');
-      file=realpathSync(join(root,'LIFEOS/ALGORITHM',`v${version}.md`));
-    }
-    const allowedRoots=id==='algorithm'?[roots[0]]:roots;
+    const allowedRoots=roots;
     if(!file.endsWith('.md')||!allowedRoots.some(base=>within(file,base))||!statSync(file).isFile())throw Error('Core source escapes registered roots');
     return file;
   }
@@ -113,7 +105,7 @@ export function sourceList(root=ROOT) {
   const skills=readdirSync(join(root,'skills'),{withFileTypes:true}).filter(d=>!d.name.startsWith('.')&&(d.isDirectory()||d.isSymbolicLink())).flatMap(d=>{
     const id='skill:'+d.name;try{return [{id,path:sourcePath(id,root)}]}catch{return []}
   });
-  return [...Object.entries(CORE_SOURCES).map(([id,path])=>({id,path:id==='algorithm'?sourcePath(id,root):join(root,path)})),...skills];
+  return [...Object.entries(CORE_SOURCES).map(([id,path])=>({id,path:join(root,path)})),...skills];
 }
 export function systemContext(args:string[],root=ROOT):string {
   const [cmd,id,...rest]=args;

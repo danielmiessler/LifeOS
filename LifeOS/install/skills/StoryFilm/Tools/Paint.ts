@@ -1,7 +1,7 @@
 /**
  * Paint.ts — one image call, shared by Characters.ts and Shots.ts.
  *
- * Talks to the configured image lane (models.ts CROSS_VENDOR.geminiImage) with reference images
+ * Talks to the configured image lane (models.ts CROSS_VENDOR.geminiImagePro) with reference images
  * attached for character and style consistency. Every output is keyed by a content hash of the
  * prompt, the reference image bytes, the aspect and the model, so a repaint happens only when one
  * of those changed. `checkImage` is the non-degenerate gate: right aspect, real pixel variance.
@@ -29,7 +29,7 @@ export function envValue(key: string): string {
   return v;
 }
 
-export function paintHash(prompt: string, refs: string[], model = CROSS_VENDOR.geminiImage): string {
+export function paintHash(prompt: string, refs: string[], model = CROSS_VENDOR.geminiImagePro): string {
   const refHashes = refs.map((r) => sha256(readFileSync(r)).slice(0, 16));
   return sha256(JSON.stringify({ prompt, refHashes, aspect: IMAGE_ASPECT, size: IMAGE_SIZE, model })).slice(0, 12);
 }
@@ -58,7 +58,7 @@ export const geminiPainter: Painter = async ({ prompt, refs }) => {
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       const res = await ai.models.generateContent({
-        model: CROSS_VENDOR.geminiImage,
+        model: CROSS_VENDOR.geminiImagePro,
         contents: [{ parts }],
         config: { responseModalities: ["TEXT", "IMAGE"], imageConfig: { aspectRatio: IMAGE_ASPECT, imageSize: IMAGE_SIZE } },
       });

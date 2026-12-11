@@ -118,7 +118,7 @@ Walk every criterion in `## Criteria` or `## Features` (or legacy `## Claims`; s
 - **Assert coverage (hard at every substance on assert-era ISAs, started ≥ 2026-08-31; substantial+ before that)** — every leaf criterion has at least one `## Test Strategy` row: a runnable probe, an `eval` row, or a `manual` row naming the falsifier. A criterion with zero rows fails. Criteria whose only rows are `manual` pass the hard check and are listed by id as the exception ledger (advisory). This mirrors `ISAGate` H8 exactly; it runs earlier.
 - **Antecedent** — when the goal is experiential, at least one ISC has the `Antecedent:` prefix.
 - **ID stability** — every ISC has a unique sequential ID. No collisions, no gaps from renumbering. Tombstones (e.g., `ISC-7: [DROPPED — see Decisions 2026-04-15]`) are valid.
-- **No changelog section (Algorithm v8.7.1 criterion 12)** — the ISA contains no iter-by-iter narrative changelog; `git log -- <isa-path>` is the change record and the C/R/L trail lives in `## Learning`. A section literally named `## Changelog` that holds the C/R/L trail is accepted as an alias for `## Learning`, a soft warn only ("rename `## Changelog` → `## Learning` on next touch"); it is a hard fail only if it holds iter-by-iter narrative entries rather than the C/R/L trail.
+- **No changelog section (Algorithm v8.7.1 criterion 12)** — the ISA contains no iter-by-iter narrative changelog; `git log -- <isa-path>` is the change history and the C/R/L trail lives in `## Learning`. A section literally named `## Changelog` that holds the C/R/L trail is accepted as an alias for `## Learning`, a soft warn only ("rename `## Changelog` → `## Learning` on next touch"); it is a hard fail only if it holds iter-by-iter narrative entries rather than the C/R/L trail.
 - **Evidence collapsed on close** — every `## Verification` entry for a closed (`[x]`) ISC is a one-line provenance stub (commit hash, test name, or probe ref). An entry that carries a quoted paragraph instead is a soft fail (collapse it).
 - **Anchoring** — when frontmatter `principal_stated_goal:` is set, every ISC has an `anchors_to` value in Test Strategy (either `literal` or `derived: <sub-criterion>`). Orphan ISCs (no traceable anchor) are a hard failure.
 
@@ -130,7 +130,7 @@ Of the ambiguity-check keys, only `context_sufficient` and `interview_invoked` a
 
 ### Severity table
 
-**Who checks each row.** `LIFEOS/TOOLS/ISAGate.ts` mechanically blocks the `phase: complete` write only for: ladder shape (via `IsaLadder`), zero criteria, duplicate criterion IDs, non-`M/N` progress, fog at complete, missing `anchors_to` when a goal is stated, exemplar/extraction manifest and tally, close-state recording, leaf criteria with no Test Strategy row (assert-era ISAs), and checked-without-row. Rows marked **(model-run)** below have no ISAGate code: this intent judges them, `hard` there means the report fails, and nothing blocks the close if the check is not run. Anti-criteria, granularity and runnable-probe coverage are advisory in ISAGate and model-run here.
+**Who checks each row.** `LIFEOS/TOOLS/ISAGate.ts` mechanically blocks the `phase: complete` write only for: ladder shape (via `IsaLadder`), zero criteria, duplicate criterion IDs, non-`M/N` progress, fog at complete, missing `anchors_to` when a goal is stated, exemplar/extraction manifest and tally, close-state recording, leaf criteria with no Test Strategy row (assert-era ISAs), checked-without-row, and restate-owed (H12: a new project or system ISA past marking with no confirmed direction, blocked at every phase). Rows marked **(model-run)** below have no ISAGate code: this intent judges them, `hard` there means the report fails, and nothing blocks the close if the check is not run. Anti-criteria, granularity and runnable-probe coverage are advisory in ISAGate and model-run here.
 
 | Gap | Trivial | Substantial | Deepest |
 |-----|---------|-------------|---------|
@@ -149,7 +149,7 @@ Of the ambiguity-check keys, only `context_sufficient` and `interview_invoked` a
 | Narrative `## Changelog` present: iter-by-iter entries rather than the C/R/L trail (git is the changelog; convert to `## Learning`) (model-run) | hard | hard | hard |
 | `## Changelog` holding the C/R/L trail, an alias for `## Learning` (rename on next touch) (model-run) | soft | soft | soft |
 | Verification entry retains an evidence paragraph instead of a one-line stub | soft | soft | soft |
-| `IsaAlign.ts status` says DISCUSS (a corrected restate never re-aligned, asks clustering, thick fog) and no Discuss block or `proceed` row followed | advisory | advisory | advisory |
+| `IsaAlign.ts status` says DISCUSS (a corrected restate never re-aligned, asks clustering, thick fog, thoroughness below its bar) and no Discuss block or `proceed` row followed | advisory | advisory | advisory |
 | Discussion not run before building on a head-resident ideal state (provenance test; owed by criterion 6, and a logged principal `proceed` Decisions row satisfies) | advisory | advisory | advisory |
 | Anti-criterion count = 0 (≥1 required) (model-run) | soft | hard | hard |
 | Leaf criterion with zero Test Strategy rows (any type; `manual` satisfies) | hard (assert-era) | hard | hard |

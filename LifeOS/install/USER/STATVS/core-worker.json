@@ -4,13 +4,13 @@
   },
   "control": {
     "name": "statvs-core-control",
-    "id": "<the database id that `cf d1 create statvs-core-control` printed>"
+    "id": "<the database id that `cf d1 create replay-core-control` printed>"
   },
   "index": [
     {
-      "month": "2026-10",
-      "name": "statvs-idx-2026-10",
-      "id": "<the database id that `cf d1 create statvs-idx-2026-10` printed>"
+      "month": "2031-01",
+      "name": "replay-idx-2031-01",
+      "id": "<the database id that `cf d1 create replay-idx-2031-01` printed>"
     }
   ]
 }

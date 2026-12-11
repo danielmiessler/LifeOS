@@ -12,7 +12,7 @@
  * Runs whose isolated home passed `--ephemeral` wrote no rollout; ISC-53 dropped that flag
  * so the scratch home keeps the log until the next run of the same agent wipes the dir.
  *
- * One row per run is appended to `MEMORY/OBSERVABILITY/codex-runs.jsonl` for RouteTrail.ts.
+ * One row per run is appended to `MEMORY/OBSERVABILITY/codex-runs.jsonl`.
  */
 
 import { existsSync, readdirSync, readFileSync, openSync, readSync, closeSync, statSync, appendFileSync, mkdirSync } from "node:fs";
@@ -66,10 +66,15 @@ export function summarize(finalMessage: string, max = 160): string | undefined {
  * every run's stream appended, and the newest row is the run that just finished. The helper
  * passes its own run's id when it saw the event live; this is the fallback.
  */
-export function threadIdFromEvents(eventsFile: string): string | null {
+export function threadIdFromEvents(eventsFile: string, fromByte = 0): string | null {
   if (!existsSync(eventsFile)) return null;
+  return threadIdFromText(readFileSync(eventsFile).subarray(Math.max(0, fromByte)).toString("utf8"));
+}
+
+/** The thread id from the last `thread.started` row of an event stream held in memory (null when absent). Pure. */
+export function threadIdFromText(text: string): string | null {
   let last: string | null = null;
-  for (const line of readFileSync(eventsFile, "utf8").split("\n")) {
+  for (const line of text.split("\n")) {
     if (!line.includes("thread.started")) continue;
     try {
       const r = JSON.parse(line) as Record<string, unknown>;
@@ -124,8 +129,8 @@ export function observedModelOf(rolloutPath: string): string | null {
 }
 
 /** Observe one run: thread id from its events, rollout in its home, model from the rollout. */
-export function observeRun(eventsFile: string, codexHome: string | null): { threadId: string | null; observed: string | null; rollout: string | null } {
-  const threadId = threadIdFromEvents(eventsFile);
+export function observeRun(eventsFile: string, codexHome: string | null, fromByte = 0): { threadId: string | null; observed: string | null; rollout: string | null } {
+  const threadId = threadIdFromEvents(eventsFile, fromByte);
   if (!threadId || !codexHome) return { threadId, observed: null, rollout: null };
   const rollout = findRollout(codexHome, threadId);
   return { threadId, observed: rollout ? observedModelOf(rollout) : null, rollout };

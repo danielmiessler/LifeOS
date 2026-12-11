@@ -5,7 +5,7 @@
  * log-spaced frequency bands, each band normalised 0–1 over the file), plus a `spectrum` lane
  * that reproduces Remotion's `visualizeAudio({ numberOfSamples, smoothing: true })` as used with
  * `useWindowedAudioData({ windowInSeconds: 10 })`. The spectrum lane is what lets the
- * Optional VideoEssay presence badges (NOT in the public release payload) keep their current look: same bins, same smoothing, same
+ * The VideoEssay presence badges keep their current look: same bins, same smoothing, same
  * normalisation, so `spectrum[frame][bin] * gain` means what it meant under Remotion.
  *
  * Frame i covers audio time [i/fps, (i+1)/fps). The consumer adds any composition offset.
@@ -180,7 +180,7 @@ export function bandEdges(count: number, minHz: number, maxHz: number): number[]
 /** Compute every lane from decoded samples. Separated from decoding so tests can feed synthetic PCM. */
 export function computeAudioBands(x: Float32Array, sampleRate: number, opts: Omit<AudioBandsOptions, "wav" | "out">): AudioBands {
   const { fps } = opts;
-  if (!(fps > 0)) throw new Error(`audioBands: fps must be > 0, got ${fps}`);
+  if (!Number.isFinite(fps) || fps < 1 || fps > 240) throw new Error(`audioBands: fps must be in 1..240, got ${fps}`);
   const count = opts.bands ?? 8;
   const minHz = opts.minHz ?? 40;
   const maxHz = Math.min(opts.maxHz ?? 16_000, sampleRate / 2);
@@ -190,8 +190,9 @@ export function computeAudioBands(x: Float32Array, sampleRate: number, opts: Omi
   const durationSec = x.length / sampleRate;
   const frameCount = Math.ceil(durationSec * fps);
   const hop = sampleRate / fps;
+  if (!Number.isFinite(hop) || hop <= 0 || hop * 2 > 2 ** 20) throw new Error("audioBands: sample rate requires an unsupported FFT size");
   let fftSize = 256;
-  while (fftSize < hop * 2) fftSize <<= 1;
+  while (fftSize < hop * 2) fftSize *= 2;
   const hann = Float64Array.from({ length: fftSize }, (_, i) => 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (fftSize - 1)));
   const edges = bandEdges(count, minHz, maxHz);
   const binHz = sampleRate / fftSize;

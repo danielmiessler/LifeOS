@@ -1,9 +1,10 @@
 #!/usr/bin/env bun
+import "./LoadSecrets.ts"; // keys from .env, not the shell (injection-defense ISC-7)
 // WorkerCrashes — hourly crash counts for every Cloudflare Worker on the account, from Cloudflare's
 // invocation analytics (GraphQL `workersInvocationsAdaptive`). One fixed, read-only query; the caller
-// picks only how many hours back. Run it through CfEnv, which hands it the token and account id:
+// picks only how many hours back. Run it through Airlock, which hands it the token and account id:
 //
-//   bun ~/.claude/LIFEOS/TOOLS/CfEnv.ts workers-crashes [--hours 6]
+//   bun ~/.claude/LIFEOS/TOOLS/Airlock.ts workers-crashes [--hours 6]
 //
 // Prints one JSON object: { from, to, rows: [{ worker, hour, crashes }] }, one row per Worker per hour
 // that had a crash. Exit 0 on a good read, 1 when Cloudflare refuses or answers in an unexpected shape.
@@ -42,7 +43,7 @@ async function main(): Promise<void> {
   const hours = i === -1 ? 6 : Number(process.argv[i + 1]);
   if (!Number.isInteger(hours) || hours < 1 || hours > 24 * 30) { console.error("WorkerCrashes: --hours takes a whole number from 1 to 720."); process.exit(2); }
   const account = process.env.CLOUDFLARE_ACCOUNT_ID, token = process.env.CLOUDFLARE_API_TOKEN;
-  if (!account || !token) { console.error("WorkerCrashes: run me through CfEnv.ts workers-crashes, which supplies the Cloudflare credentials."); process.exit(2); }
+  if (!account || !token) { console.error("WorkerCrashes: run me through Airlock.ts workers-crashes, which supplies the Cloudflare credentials."); process.exit(2); }
   const to = new Date(), from = new Date(to.getTime() - hours * 3_600_000);
   const res = await fetch("https://api.cloudflare.com/client/v4/graphql", {
     method: "POST",

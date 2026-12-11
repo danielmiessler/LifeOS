@@ -6,7 +6,7 @@ A timestamped local backup of the current dotfiles, created without pushing to G
 
 ## Ideal State
 
-- A new timestamped directory `$DOTFILES_BACKUPS/<YYYYMMDD_HHMMSS>` exists, holding `~/.zshrc` (when present) and each directory named in `DOTFILES_CONFIG_DIRS` that exists under `~/.config`, not the entire `.config`.
+- A new timestamped directory `$DOTFILES_BACKUPS/<YYYYMMDD_HHMMSS.xxxxxx>` exists that no earlier backup used, holding `~/.zshrc` (when present) and each directory named in `DOTFILES_CONFIG_DIRS` that exists under `~/.config`, not the entire `.config`.
 - No secret file is in the backup: every `.config` copy excludes `.env`, `.env.*`, `*.oauth`, `*oauth*.json`, `*token*.json`, `client_secret*.json`, `credentials*` and `auth.json`.
 - The backup holds a `BACKUP_INFO.txt` with its creation date, timestamp, hostname, the files included, and how to restore it: the rollback recipe in SKILL.md § Tool contract, which backs up the current files and asks before overwriting.
 - The backup location, its contents, its total size and how to restore it are reported, and all available backups in `$DOTFILES_BACKUPS` are listed.
@@ -105,9 +105,9 @@ Restoring a backup follows Restore from a backup in SKILL.md § Tool contract.
 ✅ Backed up .config/editor
 ✅ Backed up .config/terminal
 ✅ Backed up .config/shell-tool
-Backup complete at: $DOTFILES_BACKUPS/<YYYYMMDD_HHMMSS>
+Backup complete at: $DOTFILES_BACKUPS/<YYYYMMDD_HHMMSS.xxxxxx>
 
-Location: $DOTFILES_BACKUPS/<YYYYMMDD_HHMMSS>
+Location: $DOTFILES_BACKUPS/<YYYYMMDD_HHMMSS.xxxxxx>
 -rw-r--r--  1 user    staff   <size> <date-time> .zshrc
 drwxr-xr-x  6 user    staff   <size> <date-time> .config
 -rw-r--r--  1 user    staff   <size> <date-time> BACKUP_INFO.txt
@@ -115,6 +115,6 @@ Total size: <size>
 
 <BACKUP_INFO.txt, restore instructions included>
 
-drwxr-xr-x  5 user    staff   <size> <date-time> <YYYYMMDD_HHMMSS>/
-drwxr-xr-x  5 user    staff   <size> <date-time> <YYYYMMDD_HHMMSS>/
+drwxr-xr-x  5 user    staff   <size> <date-time> <YYYYMMDD_HHMMSS.xxxxxx>/
+drwxr-xr-x  5 user    staff   <size> <date-time> <YYYYMMDD_HHMMSS.xxxxxx>/
 ```

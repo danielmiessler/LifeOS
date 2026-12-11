@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // ported from public PR #1794, @xmasyx
 /**
- * @version 1.0.2
+ * @version 1.0.0.3
  * PurgeArchives.ts — delete expired archived versions inside an archive directory.
  *
  * POLICY. A manual archive is a grace window, not forever. A file older than N days
@@ -58,11 +58,8 @@ if (!dirName) {
   process.exit(1);
 }
 
-// Dereference symlinks BEFORE the basename check. resolve() is lexical, but
-// readdir/stat/unlink all follow links — so `ln -s live_dir _archive` passed a
-// `basename(resolve(...))` guard while the purge ran against the live target
-// (cross-vendor audit 2026-08-10). realpathSync canonicalizes the whole
-// path, so the check sees the real final component's name.
+// Resolve symlinks before checking the sentinel basename. A lexical name can appear
+// to designate an archive while directory operations follow it to a different target.
 let abs: string;
 try {
   abs = realpathSync(resolve(dir));

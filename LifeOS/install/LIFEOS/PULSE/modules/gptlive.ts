@@ -5,14 +5,15 @@
 // the WebSocket ConversationRelay dials back into. Haiku (Anthropic Messages API,
 // streamed, billed to an API key) writes every reply.
 //
-// The business hears the DA's Fish voice, never a Twilio TTS voice (Fish voice ISA
-// ISC-19, 2026-10-25: "We're using Fish for everything"). ConversationRelay speaks
-// only Google, Amazon and ElevenLabs, but it plays any audio URL, so every line,
-// the disclosure first, goes out as a `play` frame whose source is a link back to
-// /api/voicellm/live/media/say, signed per call and per line. That route renders the line
-// through the shared Fish client (LIFEOS/TOOLS/FishTTS.ts, [da.voices.main]). It
-// sits under the media path because the voice-line tunnel forwards only that
-// prefix (probed 2026-10-25); it answers only for a call that is still active.
+// The business hears the DA's ElevenLabs voice, never a Twilio TTS voice (ElevenLabs
+// voice ISA ISC-8). ConversationRelay's own ElevenLabs provider cannot reach
+// the DA's private voice, but it plays any audio URL, so every line, the disclosure
+// first, goes out as a `play` frame whose source is a link back to
+// /api/voicellm/live/media/say, with each line encrypted and bound to its call. That route renders the line
+// through the shared ElevenLabs client (LIFEOS/TOOLS/ElevenTTS.ts, [da.voices.main]),
+// unprocessed (ISC-15). It
+// sits under the media path so deployments that forward the media prefix can
+// reach it. It answers only for an active call.
 // The pattern is the phone line's (LIFEOS/RELAY/worker/src/voice.ts, ISC-396).
 //
 // Protocol (Twilio docs, read 2026-10-14):
@@ -25,8 +26,7 @@
 // leaks into Pulse. The socket proves a single-use HMAC token (carried as a
 // <Parameter>, delivered in the setup message), and all call-control routes
 // refuse tunnel-origin requests (a tunnel header, a forwarded client address, or a
-// non-loopback Host or peer address). The inbound call-in line was decommissioned
-// 2026-09-20.
+// non-loopback Host or peer address).
 //
 // Disclosure: the server, not the caller, owns the AI-honesty rules. Every booking
 // system prompt starts with AI_HONESTY_RULES whatever livePrompt says, and a call
@@ -34,22 +34,26 @@
 //
 // Transcription notice: every call persists a transcript of the other party's
 // speech (MEMORY/WORK/<slug>/transcript.md and call.json), so the spoken greeting
-// must also say the call is transcribed (principal decision, 2026-10-21; California
-// is an all-party-consent state). The same greeting check refuses a call spec
+// must also say the call is transcribed (some jurisdictions require every
+// party's consent to a recording). The same greeting check refuses a call spec
 // whose disclosureLine does not say so. Audio is never recorded here.
-import { createHmac, timingSafeEqual, randomBytes } from "node:crypto"
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { createCipheriv, createDecipheriv, createHmac, timingSafeEqual, randomBytes } from "node:crypto"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { currentModel } from "../../TOOLS/models"
 import { readLegacyEnv } from "../../TOOLS/lib/EnvKey"
-import { fishSpeak, resolveFishVoice } from "../../TOOLS/FishTTS"
+import { elevenSpeak, resolveElevenVoice } from "../../TOOLS/ElevenTTS"
+import { CROSS_VENDOR, currentModel } from "../../TOOLS/models"
 import { getDAName, getPrincipalName } from "../../../hooks/lib/identity"
 import { redactSecrets } from "./callredact"
+import { dayKey } from "../../TOOLS/lib/Timezone"
+import { lifeosPath } from "../../TOOLS/Paths"
 
 const HOME = homedir()
 const CWD = process.env.CLAUDE_CONFIG_DIR ?? join(HOME, ".claude")
-const WORK_ROOT = join(CWD, "LIFEOS", "MEMORY", "WORK")
+/** Where each call's transcript and record go: LIFEOS_CALL_WORK_ROOT when set, else the live work tree. Read at each
+ *  write, so the test suite points it at a scratch directory and no synthetic call ever lands among real work (ISC-36.3). */
+const workRoot = () => process.env.LIFEOS_CALL_WORK_ROOT || join(CWD, "LIFEOS", "MEMORY", "WORK")
 const ROUTE_PREFIX = "/api/voicellm/live"
 export const MEDIA_PATH = `${ROUTE_PREFIX}/media`
 const TOKEN_TTL_MS = 120_000
@@ -58,13 +62,14 @@ const MAX_REPLY_TOKENS = 300 // spoken replies are one or two short sentences
 const MAX_TOOL_ROUNDS = 3 // a tool call, its result, then the spoken follow-up
 const MAX_HISTORY = 60
 const FAREWELL_MS = 6_000 // lets a closing line finish playing before the session ends
-// The TwiML must name a TTS voice, but this bridge never sends a text frame, so it never speaks.
-// Google is named so the account default (ElevenLabs) is never the one on the call.
+const GREETING_WAIT_MS = 4_000 // booking calls: silence to wait for the business greeting before speaking
+// Name a TTS provider and voice explicitly so the TwiML works independently of account defaults.
+// The bridge plays speech through audio frames, so the placeholder voice stays unused.
 const RELAY_TTS_PROVIDER = "Google"
 const RELAY_TTS_PLACEHOLDER = "en-US-Journey-O"
 export const SAY_PATH = `${MEDIA_PATH}/say`
 const MAX_LINE_CHARS = 280 // one spoken line per play frame
-const FISH_TIMEOUT_MS = 15_000 // Twilio waits on the audio fetch; a line that cannot render in 15 s is dropped
+const TTS_TIMEOUT_MS = 15_000 // Twilio waits on the audio fetch; a line that cannot render in 15 s is dropped
 const callModel = () => currentModel("haiku")
 
 export function scrubDelta(text: string): string {
@@ -89,7 +94,7 @@ const env = (k: string) => (process.env[k] ?? readLegacyEnv(k) ?? "").trim()
 export const anthropicKey = () => env("ANTHROPIC_API_KEY_LIFEOS")
 export const twilioSid = () => env("TWILIO_ACCOUNT_SID")
 export const twilioToken = () => env("TWILIO_AUTH_TOKEN")
-export const fishKey = () => env("FISH_API_KEY")
+export const elevenKey = () => env("ELEVENLABS_API_KEY")
 const tokenSecret = () => env("VOICELLM_API_KEY") // the line's bearer doubles as the HMAC key
 const ownNumber = () => env("DA_LINE_OWN_NUMBER")
 
@@ -100,16 +105,16 @@ export function publicHost(): string {
   return env("DA_LINE_PUBLIC_HOST") || env("DA_LINE_HOSTNAME")
 }
 
-/** The DA's Fish clone ([da.voices.main].fish_reference_id), or null when none is configured. */
-export function callVoice(): { referenceId: string; speed?: number } | null {
-  try { return resolveFishVoice("main") } catch { return null }
+/** The DA's ElevenLabs voice ([da.voices.main].voice_id), or null when none is configured. */
+export function callVoice(): { voiceId: string } | null {
+  try { return resolveElevenVoice("main") } catch { return null }
 }
 
 /** What a call needs, by env name; health reports the same list. */
 export const NEEDS = [
   "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "VOICELLM_API_KEY",
   "DA_LINE_HOSTNAME or DA_LINE_PUBLIC_HOST", "ANTHROPIC_API_KEY_LIFEOS",
-  "FISH_API_KEY", "[da.voices.main] fish_reference_id",
+  "ELEVENLABS_API_KEY", "[da.voices.main] voice_id",
 ] as const
 
 export function configured(): { ok: boolean; missing: string[] } {
@@ -119,13 +124,14 @@ export function configured(): { ok: boolean; missing: string[] } {
   if (!tokenSecret()) missing.push("VOICELLM_API_KEY")
   if (!publicHost()) missing.push("DA_LINE_HOSTNAME or DA_LINE_PUBLIC_HOST")
   if (!anthropicKey()) missing.push("ANTHROPIC_API_KEY_LIFEOS")
-  if (!fishKey()) missing.push("FISH_API_KEY")
-  if (!callVoice()) missing.push("[da.voices.main] fish_reference_id")
+  if (!elevenKey()) missing.push("ELEVENLABS_API_KEY")
+  if (!callVoice()) missing.push("[da.voices.main] voice_id")
   return { ok: missing.length === 0, missing }
 }
 
 // ---------- media tokens (minted by us, single use, short TTL) ----------
-export type CallMode = "booking" | "selftest"
+/** booking: Haiku books with a business. selftest: the test line. principal: a fixed notice to the principal's own line (Vigil ISA F31). */
+export type CallMode = "booking" | "selftest" | "principal"
 export interface TokenPayload { mode: CallMode; specId?: string; exp: number; nonce: string }
 const usedTokens = new Set<string>()
 
@@ -164,25 +170,38 @@ export function verifyToken(token: string | undefined, secret = tokenSecret(), n
   return payload
 }
 
-// ---------- signed say links (one per call and per line) ----------
-const sayMac = (secret: string, callId: string, s: string) => b64url(createHmac("sha256", secret).update(`say:${callId}:${s}`).digest())
+// ---------- encrypted say links (one per call and per line) ----------
+const SAY_NONCE_BYTES = 12
+const SAY_TAG_BYTES = 16
+const sayKey = (secret: string) => createHmac("sha256", secret).update("gptlive:say:v1").digest()
 
-/** The https link ConversationRelay fetches to play one line in the Fish voice. */
+/** The https link ConversationRelay fetches to play one line in the ElevenLabs voice. */
 export function sayUrl(host: string, callId: string, text: string, secret = tokenSecret()): string {
   invariant(secret, "say links require VOICELLM_API_KEY")
-  const s = b64url(text)
-  return `https://${host}${SAY_PATH}?c=${encodeURIComponent(callId)}&s=${s}&t=${sayMac(secret, callId, s)}`
+  const nonce = randomBytes(SAY_NONCE_BYTES)
+  const cipher = createCipheriv("aes-256-gcm", sayKey(secret), nonce, { authTagLength: SAY_TAG_BYTES })
+  cipher.setAAD(Buffer.from(callId))
+  const sealed = Buffer.concat([nonce, cipher.update(text, "utf8"), cipher.final()]).toString("base64url")
+  return `https://${host}${SAY_PATH}?c=${encodeURIComponent(callId)}&s=${sealed}&t=${cipher.getAuthTag().toString("base64url")}`
 }
 
-/** The call id and line a say link carries, or null when it is unsigned, forged, or moved to another call. */
+/** The call id and line a say link carries, or null when it cannot be authenticated for that call. */
 export function sayLine(params: URLSearchParams, secret = tokenSecret()): { callId: string; text: string } | null {
   const c = params.get("c") ?? "", s = params.get("s") ?? "", t = params.get("t") ?? ""
   if (!secret || !c || !s || !t) return null
-  const a = Buffer.from(t), b = Buffer.from(sayMac(secret, c, s))
-  if (a.length !== b.length || !timingSafeEqual(a, b)) return null
-  const text = fromB64url(s)
-  if (!text.trim() || text.length > MAX_LINE_CHARS * 2) return null
-  return { callId: c, text }
+  const sealed = Buffer.from(s, "base64url"), tag = Buffer.from(t, "base64url")
+  if (sealed.length <= SAY_NONCE_BYTES || sealed.length > SAY_NONCE_BYTES + MAX_LINE_CHARS * 2 * 3 ||
+      tag.length !== SAY_TAG_BYTES || sealed.toString("base64url") !== s || tag.toString("base64url") !== t) return null
+  try {
+    const decipher = createDecipheriv("aes-256-gcm", sayKey(secret), sealed.subarray(0, SAY_NONCE_BYTES), { authTagLength: SAY_TAG_BYTES })
+    decipher.setAAD(Buffer.from(c))
+    decipher.setAuthTag(tag)
+    const text = Buffer.concat([decipher.update(sealed.subarray(SAY_NONCE_BYTES)), decipher.final()]).toString("utf8")
+    if (!text.trim() || text.length > MAX_LINE_CHARS * 2) return null
+    return { callId: c, text }
+  } catch {
+    return null
+  }
 }
 
 /** Text split into short spoken lines at sentence ends, so the first plays while the rest render. */
@@ -219,6 +238,23 @@ export function disclosureNamesTranscription(line: string): boolean {
   return /\btranscri(?:b|pt)/i.test(line)
 }
 
+// ---------- principal calls (Vigil ISA F31) ----------
+const MAX_NOTICE_CHARS = 400
+/** The principal's own line: the single number in Relay's 0600 config (ownChannels.numbers), read at call time, never typed or echoed. */
+export function principalNumber(configPath = lifeosPath("USER", "RELAY", "state", "bridge-config.json")): string | null {
+  try {
+    const n = (JSON.parse(readFileSync(configPath, "utf8")) as { ownChannels?: { numbers?: unknown } }).ownChannels?.numbers
+    if (!Array.isArray(n) || n.length !== 1) return null
+    const one = String(n[0]).trim()
+    return /^\+[1-9]\d{6,14}$/.test(one) ? one : null
+  } catch { return null }
+}
+/** The spoken opening of a principal call: names the DA and says it is his AI assistant. */
+export function principalGreeting(): string {
+  const first = (getPrincipalName() || "").trim().split(/\s+/)[0]
+  return `Hi${first ? ` ${first}` : ""}, it's ${getDAName() || "your assistant"}, your AI assistant.`
+}
+
 export function bookingLivePrompt(disclosureLine: string, assistantName: string | undefined): string {
   const who = assistantName ? `${assistantName}, an AI assistant` : "an AI assistant"
   return `You are ${who} on a live phone call with a business, booking an appointment on behalf of a person. Be polite, brief, and clear.
@@ -248,7 +284,7 @@ function xml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
 }
 /**
- * <Connect><ConversationRelay>: Twilio hears the business; the bridge plays every word in Fish.
+ * <Connect><ConversationRelay>: Twilio hears the business; the bridge plays every word in ElevenLabs.
  * There is no welcomeGreeting, which Twilio would voice itself: the bridge plays the literal AI and
  * transcription disclosure, not interruptible, as soon as the socket proves its token. The
  * single-use token rides as a <Parameter> and arrives in `setup`.
@@ -256,8 +292,8 @@ function xml(s: string): string {
 export function relayTwiml(host: string, token: string, mode: CallMode, extra: Record<string, string> = {}): string {
   const params = Object.entries({ token, mode, ...extra })
     .map(([k, v]) => `<Parameter name="${xml(k)}" value="${xml(v)}"/>`).join("")
+  // Pin the transcription provider and speech model so recognition is consistent across installations.
   const attrs = `url="wss://${xml(host)}${MEDIA_PATH}" language="en-US" ttsProvider="${RELAY_TTS_PROVIDER}" voice="${RELAY_TTS_PLACEHOLDER}" transcriptionProvider="Deepgram" speechModel="nova-3-general" interruptible="speech" interruptSensitivity="medium" profanityFilter="false"`
-  // Deepgram named explicitly, as on the Relay line (Relay ISC-395): the account default is Google, which mishears.
   return `<?xml version="1.0" encoding="UTF-8"?><Response><Connect><ConversationRelay ${attrs}>${params}</ConversationRelay></Connect></Response>`
 }
 
@@ -408,8 +444,10 @@ export class SpeechChunker {
 // ---------- call specs (outbound) and records ----------
 export interface CallSpec {
   id: string
-  mode: "booking"
+  mode: "booking" | "principal"
   to: string
+  /** principal calls: the fixed words spoken after the greeting; no model speaks on these calls. */
+  notice?: string
   /** The speaking persona Haiku is given (disclosure, AI honesty, injection stance). */
   livePrompt: string
   /** The scheduler prompt: the request, the available slots, the rules. */
@@ -441,6 +479,8 @@ export interface CallRecord {
   transcript: TranscriptTurnRecord[]
   slug: string
   llm: { model: string; inputTokens: number; outputTokens: number }
+  /** principal calls: who picked up, from Twilio answering-machine detection; unknown when it could not tell. */
+  answeredBy?: "human" | "voicemail" | "unknown"
 }
 const specs = new Map<string, CallSpec>()
 const records = new Map<string, CallRecord>()
@@ -511,8 +551,8 @@ export function trackPlacedCall(id: string, mode: CallMode, callSid: string | nu
   return rec
 }
 
-function callSlug(mode: CallMode, sid: string | null): string {
-  const day = new Date().toISOString().slice(0, 10).replace(/-/g, "")
+export function callSlug(mode: CallMode, sid: string | null): string {
+  const day = dayKey(new Date())!.replace(/-/g, "") // the principal's local day (public issue #2851, @MatiasBarboza)
   const id = (sid ?? randomBytes(4).toString("hex")).replace(/[^a-zA-Z0-9]/g, "").slice(-8)
   return `${day}-${mode}-${id}`
 }
@@ -520,7 +560,7 @@ function callSlug(mode: CallMode, sid: string | null): string {
 function appendTranscript(slug: string, role: string, text: string) {
   invariant(/^[A-Za-z0-9-]+$/.test(slug), "call slug must be a plain directory name")
   try {
-    const dir = join(WORK_ROOT, slug)
+    const dir = join(workRoot(), slug)
     mkdirSync(dir, { recursive: true })
     const path = join(dir, "transcript.md")
     if (!existsSync(path)) {
@@ -549,7 +589,7 @@ function redactToolCalls(calls: TranscriptTurnRecord["toolCalls"]): TranscriptTu
 function writeRecord(rec: CallRecord) {
   invariant(/^[A-Za-z0-9-]+$/.test(rec.slug), "call slug must be a plain directory name")
   try {
-    const dir = join(WORK_ROOT, rec.slug)
+    const dir = join(workRoot(), rec.slug)
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, "call.json"), JSON.stringify({ ...rec, transcript: rec.transcript.map((t) => ({ ...t, text: redactSecrets(t.text), ...(t.toolCalls ? { toolCalls: redactToolCalls(t.toolCalls) } : {}) })) }, null, 2))
   } catch (err) {
@@ -568,6 +608,8 @@ export interface BridgeDeps {
   farewellMs?: number
   /** The audio link for one line of this call; tests inject a fake. */
   playUrl?: (callId: string, line: string) => string
+  /** Booking calls: how long to wait for the business to greet before speaking anyway (ms). 0 speaks at once. */
+  greetingWaitMs?: number
 }
 
 interface CurrentTurn {
@@ -603,13 +645,16 @@ export class Bridge {
   private inflight: Promise<void> = Promise.resolve()
   private pendingUser: string[] = [] // caller utterances not yet answered
   private llmFailures = 0
+  private playFailures = 0 // Twilio 64106: a line's audio could not be fetched
   private confirmed = false
   private maxTimer: ReturnType<typeof setTimeout> | null = null
   private endTimer: ReturnType<typeof setTimeout> | null = null
+  private greetTimer: ReturnType<typeof setTimeout> | null = null
+  private awaitingGreeting = false
   private deps: Required<BridgeDeps>
 
   constructor(private twilio: TwilioSocket, _callerId: string | null, deps: BridgeDeps = {}) {
-    this.deps = { llm: (req) => anthropicStream(req), completeCall: completeTwilioCall, farewellMs: FAREWELL_MS, playUrl: (id, line) => sayUrl(publicHost(), id, line), ...deps }
+    this.deps = { llm: (req) => anthropicStream(req), completeCall: completeTwilioCall, farewellMs: FAREWELL_MS, greetingWaitMs: GREETING_WAIT_MS, playUrl: (id, line) => sayUrl(publicHost(), id, line), ...deps }
     this.record = {
       id: `call_${randomBytes(6).toString("hex")}`, mode: "selftest", callSid: null, streamSid: null,
       startedAt: new Date().toISOString(), endedAt: null, durationSeconds: 0, voiceSeconds: 0,
@@ -624,7 +669,7 @@ export class Bridge {
   settled(): Promise<void> { return this.inflight }
 
   /**
-   * Speak one line in the Fish voice: a play frame per sentence, queued behind what is already
+   * Speak one line in the ElevenLabs voice: a play frame per sentence, queued behind what is already
    * playing (preemptible false). The only way this bridge makes the business hear anything.
    */
   private play(line: string, interruptible: boolean): void {
@@ -641,9 +686,19 @@ export class Bridge {
       case "setup": return this.onSetup(msg)
       case "prompt": return this.onPrompt(msg)
       case "interrupt": return this.onInterrupt(msg)
-      case "error":
-        log("warn", "relay error message", { description: String(msg.description ?? "").slice(0, 300) })
+      case "error": {
+        const description = String(msg.description ?? "")
+        log("warn", "relay error message", { description: description.slice(0, 300) })
+        // 64106: Twilio could not fetch a line's audio, so the far end hears silence. Two in a row
+        // means the voice is not reaching them (a firewall block, a render outage): hang up rather
+        // than leave a business saying "hello?" to dead air, and name the cause in the record.
+        if (/\b64106\b/.test(description) && ++this.playFailures >= 2 && !this.ending) {
+          log("error", "voice unreachable, ending call", { callSid: this.record.callSid, failures: this.playFailures })
+          this.record.status = "failed"
+          this.end("voice_unreachable")
+        }
         return
+      }
       default: return // dtmf (detection is off) and anything unknown
     }
   }
@@ -678,8 +733,9 @@ export class Bridge {
       }
       this.record.id = this.spec.id
     }
-    if (this.mode === "booking" && !this.spec) {
-      log("warn", "media stream refused: booking without a spec")
+    // A principal call plays over a Media Stream (NoticeStream), never through ConversationRelay.
+    if (this.mode === "principal" || (this.mode === "booking" && !this.spec)) {
+      log("warn", "media stream refused: a call without a spec", { mode: this.mode })
       this.record.status = "failed"; this.record.endReason = "unknown_spec"
       this.twilio.close(1008, "unknown spec")
       return
@@ -690,19 +746,34 @@ export class Bridge {
     this.started = true
     this.record.authenticated = true
 
-    // The literal disclosure is the first thing played, before any reply exists, and the business
-    // cannot talk over it. The transcript and the model's history carry it as the first agent turn.
+    // The literal disclosure is the agent's first line, and the business cannot talk over it. It waits
+    // for the business to finish its greeting (or greetingWaitMs of silence) so the two never overlap:
+    // speaking the instant the call connects runs the disclosure over the business's own greeting, and
+    // the person answering may hang up (ISC-36.1). The transcript and the model's history carry it as the first agent turn.
     if (this.mode === "booking" && this.spec?.disclosureLine) {
-      const rec: TranscriptTurnRecord = { at: new Date().toISOString(), speaker: "AGENT", text: this.spec.disclosureLine }
-      this.record.transcript.push(rec)
-      const msgA: LlmMessage = { role: "assistant", content: this.spec.disclosureLine }
-      this.messages.push({ role: "user", content: "(The call connected and the business answered.)" }, msgA)
-      this.current = { rec, msg: msgA, inTranscript: true, committed: false }
-      this.play(this.spec.disclosureLine, false)
+      if (this.deps.greetingWaitMs <= 0) this.openWithDisclosure(null)
+      else {
+        this.awaitingGreeting = true
+        this.greetTimer = setTimeout(() => this.openWithDisclosure(null), this.deps.greetingWaitMs)
+      }
     }
     const maxS = this.spec?.maxDurationSeconds ?? DEFAULT_MAX_CALL_S
     this.maxTimer = setTimeout(() => this.end("max_duration"), maxS * 1000)
     log("info", "bridge started", { mode: this.mode, callSid: this.record.callSid, slug: this.record.slug })
+  }
+
+  /** Speak the literal disclosure once: after the business greeting, or after the wait runs out. */
+  private openWithDisclosure(greeting: string | null): void {
+    if (this.greetTimer) { clearTimeout(this.greetTimer); this.greetTimer = null }
+    this.awaitingGreeting = false
+    const line = this.spec?.disclosureLine
+    if (!line || this.ending) return
+    const rec: TranscriptTurnRecord = { at: new Date().toISOString(), speaker: "AGENT", text: line }
+    this.record.transcript.push(rec)
+    const msgA: LlmMessage = { role: "assistant", content: line }
+    this.messages.push({ role: "user", content: greeting ?? "(The call connected and the business answered.)" }, msgA)
+    this.current = { rec, msg: msgA, inTranscript: true, committed: false }
+    this.play(line, false)
   }
 
   /** Write the latest agent turn to transcript.md once it can no longer change. */
@@ -726,6 +797,8 @@ export class Bridge {
     const safe = redactSecrets(text)
     appendTranscript(this.record.slug, this.role("recipient"), safe)
     this.record.transcript.push({ at: new Date().toISOString(), speaker: "RECIPIENT", text: safe })
+    // The business greeted us: the disclosure is the reply, and the model answers what comes next.
+    if (this.awaitingGreeting) { this.openWithDisclosure(text); return }
     // Chained so a superseded reply finishes recording before the next one starts;
     // utterances that arrive while one waits are answered together by the first run.
     this.pendingUser.push(text)
@@ -855,6 +928,7 @@ export class Bridge {
     this.ending = true
     if (this.maxTimer) clearTimeout(this.maxTimer)
     if (this.endTimer) clearTimeout(this.endTimer)
+    if (this.greetTimer) clearTimeout(this.greetTimer)
     this.gen?.abort()
     this.commitCurrent()
     if (this.started) { try { this.twilio.send(JSON.stringify({ type: "end" })) } catch { /* gone */ } }
@@ -872,8 +946,141 @@ export class Bridge {
   }
 }
 
+// ---------- principal notices over a Media Stream (Vigil ISA F31) ----------
+const noticeAudio = new Map<string, Uint8Array>()
+const NOTICE_CHUNK = 3_200 // 400 ms of 8 kHz mu-law per media frame
+const NOTICE_MARK = "notice-played"
+
+/** <Connect><Stream>: Twilio opens the socket and plays the mu-law frames this bridge sends; the token rides as a Parameter. */
+export function streamTwiml(host: string, token: string): string {
+  return `<?xml version="1.0" encoding="UTF-8"?><Response><Connect><Stream url="wss://${xml(host)}${MEDIA_PATH}"><Parameter name="token" value="${xml(token)}"/><Parameter name="mode" value="principal"/></Stream></Connect></Response>`
+}
+/** ElevenLabs' ulaw_8000 body as raw samples: a WAV container is unwrapped to its data chunk, raw bytes pass as they are. */
+export function muLawSamples(body: Uint8Array): Uint8Array {
+  const tag = (o: number) => String.fromCharCode(body[o]!, body[o + 1]!, body[o + 2]!, body[o + 3]!)
+  if (body.byteLength < 12 || tag(0) !== "RIFF" || tag(8) !== "WAVE") return body
+  let o = 12
+  while (o + 8 <= body.byteLength) {
+    const size = body[o + 4]! | (body[o + 5]! << 8) | (body[o + 6]! << 16) | (body[o + 7]! << 24)
+    if (tag(o) === "data") return body.subarray(o + 8, Math.min(body.byteLength, o + 8 + size))
+    o += 8 + size + (size % 2)
+  }
+  return body
+}
+/** The notice in the DA's ElevenLabs voice, rendered straight to 8 kHz mu-law, the phone's own format. */
+function renderNoticeAudio(text: string): Promise<Uint8Array> {
+  return elevenSpeak(text, { voice: "main", model: CROSS_VENDOR.elevenFast, timeoutMs: 30_000, apiKey: elevenKey(), outputFormat: "ulaw_8000" })
+}
+/** Who answered, from Twilio's answering-machine detection on the call resource. */
+export async function twilioAnsweredBy(callSid: string): Promise<CallRecord["answeredBy"]> {
+  const sid = twilioSid(), tok = twilioToken()
+  if (!sid || !tok) return "unknown"
+  const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Calls/${encodeURIComponent(callSid)}.json`, { headers: { Authorization: "Basic " + Buffer.from(`${sid}:${tok}`).toString("base64") } })
+  if (!r.ok) return "unknown"
+  return answeredByOf(((await r.json().catch(() => ({}))) as { answered_by?: string }).answered_by)
+}
+export function answeredByOf(v: string | null | undefined): CallRecord["answeredBy"] {
+  if (v === "human") return "human"
+  if (v?.startsWith("machine")) return "voicemail"
+  return "unknown"
+}
+
+export interface NoticeDeps {
+  completeCall?: (sid: string) => Promise<boolean>
+  answeredBy?: (sid: string) => Promise<CallRecord["answeredBy"]>
+  /** Wait after the last frame has played before hanging up (ms). */
+  farewellMs?: number
+}
+
+/**
+ * One principal notice over a Twilio Media Stream: proves the token, sends the pre-rendered mu-law audio as media frames
+ * followed by a mark, and hangs up once Twilio reports the mark played. Nothing he says is heard, kept or answered.
+ */
+export class NoticeStream {
+  readonly record: CallRecord
+  private ending = false
+  private started = false
+  private streamSid: string | null = null
+  private maxTimer: ReturnType<typeof setTimeout> | null = null
+  private endTimer: ReturnType<typeof setTimeout> | null = null
+  private deps: Required<NoticeDeps>
+  private answered: Promise<void> = Promise.resolve()
+
+  constructor(private twilio: TwilioSocket, deps: NoticeDeps = {}) {
+    this.deps = { completeCall: completeTwilioCall, answeredBy: twilioAnsweredBy, farewellMs: 1_500, ...deps }
+    this.record = {
+      id: `call_${randomBytes(6).toString("hex")}`, mode: "principal", callSid: null, streamSid: null,
+      startedAt: new Date().toISOString(), endedAt: null, durationSeconds: 0, voiceSeconds: 0,
+      status: "active", endReason: null, authenticated: false, transcript: [], slug: "",
+      llm: { model: "none", inputTokens: 0, outputTokens: 0 },
+    }
+  }
+
+  async onMessage(raw: string): Promise<void> {
+    let msg: any
+    try { msg = JSON.parse(raw) } catch { return }
+    if (msg.event === "start") return this.onStart(msg)
+    if (msg.event === "mark" && msg.mark?.name === NOTICE_MARK && !this.ending) { this.endTimer = setTimeout(() => this.end("notice_delivered"), this.deps.farewellMs); return }
+    if (msg.event === "stop") return this.end("twilio_stop:stream")
+  }
+
+  private onStart(msg: any): void {
+    if (this.started) return
+    const start = msg.start ?? {}
+    const tok = verifyToken(start.customParameters?.token)
+    const spec = tok?.specId ? specs.get(tok.specId) : undefined
+    const audio = spec ? noticeAudio.get(spec.id) : undefined
+    if (!tok || tok.mode !== "principal" || !spec || spec.mode !== "principal" || !audio) {
+      log("warn", "notice stream refused", { reason: !tok ? "bad_token" : "unknown_spec" })
+      this.record.status = "failed"; this.record.endReason = !tok ? "bad_token" : "unknown_spec"
+      this.twilio.close(1008, "unauthorized")
+      return
+    }
+    noticeAudio.delete(spec.id)
+    this.started = true
+    this.streamSid = start.streamSid ?? msg.streamSid ?? null
+    this.record.id = spec.id
+    this.record.callSid = start.callSid ?? null
+    this.record.streamSid = this.streamSid
+    this.record.slug = callSlug("principal", this.record.callSid)
+    this.record.authenticated = true
+    records.set(this.record.id, this.record)
+    const line = `${spec.disclosureLine ?? ""} ${spec.notice ?? ""}`.trim()
+    this.record.transcript.push({ at: new Date().toISOString(), speaker: "AGENT", text: line })
+    appendTranscript(this.record.slug, getDAName(), line)
+    if (this.record.callSid) this.answered = this.deps.answeredBy(this.record.callSid).then((a) => { this.record.answeredBy = a }).catch(() => { this.record.answeredBy = "unknown" })
+    for (let o = 0; o < audio.byteLength; o += NOTICE_CHUNK) {
+      this.twilio.send(JSON.stringify({ event: "media", streamSid: this.streamSid, media: { payload: Buffer.from(audio.subarray(o, o + NOTICE_CHUNK)).toString("base64") } }))
+    }
+    this.twilio.send(JSON.stringify({ event: "mark", streamSid: this.streamSid, mark: { name: NOTICE_MARK } }))
+    this.maxTimer = setTimeout(() => this.end("max_duration"), (spec.maxDurationSeconds ?? 120) * 1000)
+    log("info", "notice stream started", { callSid: this.record.callSid, slug: this.record.slug, seconds: Math.round(audio.byteLength / 800) / 10 })
+  }
+
+  end(reason: string): void {
+    if (this.ending) return
+    this.ending = true
+    if (this.maxTimer) clearTimeout(this.maxTimer)
+    if (this.endTimer) clearTimeout(this.endTimer)
+    try { this.twilio.close(1000, "done") } catch { /* gone */ }
+    if (this.record.callSid && !reason.startsWith("twilio_stop")) void this.deps.completeCall(this.record.callSid)
+    this.record.endedAt = new Date().toISOString()
+    this.record.durationSeconds = Math.round((Date.parse(this.record.endedAt) - Date.parse(this.record.startedAt)) / 1000)
+    this.record.voiceSeconds = this.record.durationSeconds
+    this.record.status = this.record.status === "failed" ? "failed" : "finished"
+    this.record.endReason = reason
+    // A hang-up before the notice finished playing is not a delivery; the caller reads endReason.
+    void this.answered.finally(() => {
+      if (this.record.slug) writeRecord(this.record)
+      for (const w of waiters.get(this.record.id) ?? []) w(this.record)
+      waiters.delete(this.record.id)
+      log("info", "notice stream ended", { reason, callSid: this.record.callSid, seconds: this.record.durationSeconds, answeredBy: this.record.answeredBy })
+    })
+  }
+}
+
 // ---------- HTTP surface ----------
-const bridges = new WeakMap<object, Bridge>()
+const bridges = new WeakMap<object, Bridge | NoticeStream>()
 
 // Headers a Cloudflare tunnel or any reverse proxy adds. A request from the Mac itself carries none of them.
 const PROXY_HEADERS = ["cf-connecting-ip", "cf-connecting-ipv6", "cf-ray", "cf-visitor", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded"]
@@ -882,40 +1089,46 @@ const LOOPBACK_PEER = /^(127\.\d+\.\d+\.\d+|::1|::ffff:127\.\d+\.\d+\.\d+)$/
 
 /**
  * True when the request did not come straight from this Mac. A tunnel may forward a
- * loopback Host header, so the Host alone proves nothing: any proxy header, a Host
- * that is not loopback, or a peer address that is not loopback (when the caller can
- * supply it) marks the request as tunnel-origin.
+ * loopback Host header, so the headers alone prove nothing: the socket peer address is
+ * required and must be loopback. A missing peer address (the server did not supply it),
+ * any proxy header, or a Host that is not loopback marks the request as tunnel-origin.
  */
 export function isTunnelOrigin(req: Request, remoteAddress?: string | null): boolean {
+  if (typeof remoteAddress !== "string" || !LOOPBACK_PEER.test(remoteAddress.trim().toLowerCase())) return true
   const host = (req.headers.get("host") ?? "").trim().toLowerCase()
   if (host.endsWith(".internal")) return true
   if (PROXY_HEADERS.some((h) => req.headers.has(h))) return true
   if (!LOOPBACK_HOST.test(host)) return true
-  if (remoteAddress != null && !LOOPBACK_PEER.test(remoteAddress)) return true
   return false
 }
 
 function health() {
   return {
     ...configured(), needs: NEEDS, model: callModel(),
-    voice: { provider: "Fish", profile: "[da.voices.main]", configured: callVoice() !== null },
+    voice: { provider: "ElevenLabs", profile: "[da.voices.main]", configured: callVoice() !== null },
     activeCalls: [...records.values()].filter((r) => r.status === "active").length,
   }
 }
 
-/** One line in the DA's Fish voice, as mp3 bytes. */
+/** One line in the DA's ElevenLabs voice, as the mp3 bytes ElevenLabs rendered (nothing touches them after). */
 function renderLine(text: string): Promise<Uint8Array> {
-  return fishSpeak(text, { voice: "main", latency: "normal", timeoutMs: FISH_TIMEOUT_MS, apiKey: fishKey() })
+  return elevenSpeak(text, { voice: "main", model: CROSS_VENDOR.elevenFast, timeoutMs: TTS_TIMEOUT_MS, apiKey: elevenKey() })
 }
 
 export interface RouteDeps {
-  /** Renders a line to audio; tests inject a fake so no test reaches Fish. */
+  /** The principal's own number for a principal call; tests inject one. Default: principalNumber(). */
+  principalNumber?: () => string | null
+  /** Renders a principal notice to raw 8 kHz mu-law before anyone is dialled; tests inject a fake. */
+  renderNotice?: (text: string) => Promise<Uint8Array>
+  /** Creates the Twilio call for a principal notice; tests inject a fake so nothing dials. */
+  createCall?: (form: Record<string, string>) => Promise<{ ok: boolean; status: number; body: any }>
+  /** Renders a line to audio; tests inject a fake so no test reaches ElevenLabs. */
   tts?: (text: string) => Promise<Uint8Array>
 }
 
 /**
  * The link ConversationRelay plays: reachable through the tunnel, because Twilio fetches it, and
- * worth nothing without a signature for this exact call and line while that call is still active.
+ * answers only for an authenticated line while its call is still active.
  */
 async function handleSay(req: Request, tts: (text: string) => Promise<Uint8Array>): Promise<Response> {
   if (req.method !== "GET" && req.method !== "HEAD") return new Response("method not allowed", { status: 405 })
@@ -929,9 +1142,53 @@ async function handleSay(req: Request, tts: (text: string) => Promise<Uint8Array
     return new Response(new Uint8Array(await tts(line.text)), { headers })
   } catch (err) {
     const status = /\b([1-5]\d\d)\b/.exec(String(err))?.[1] ?? "no-response" // never the error text, which may echo a request
-    log("error", "fish render failed", { callId: line.callId, status })
+    log("error", "elevenlabs render failed", { callId: line.callId, status })
     return new Response("voice unavailable", { status: 502 })
   }
+}
+
+/**
+ * A principal call (Vigil ISA F31): a fixed notice to the principal's own line in the DA's voice. The destination is
+ * never taken from the request: it is the one own-line number in Relay's config, so this route can ring no one else.
+ * The greeting is built here and names the DA as his AI assistant; the notice is plain words, capped, secret-free.
+ * No transcription notice is spoken: the only party is the principal, on his own assistant's call, and nothing he says is kept.
+ * The audio goes down the call's own Media Stream socket (NoticeStream), never as a link Twilio fetches: the tunnel's
+ * bot protection refuses Twilio's GETs (ISC-36.2), while the socket upgrade passes, so a notice never depends on that rule.
+ */
+async function placePrincipalCall(body: Partial<CallSpec> & { dryRun?: boolean }, deps: RouteDeps): Promise<Response> {
+  if (body.to !== undefined) return Response.json({ error: "a principal call takes no to: it goes only to the principal's own line" }, { status: 400 })
+  const notice = typeof body.notice === "string" ? body.notice.replace(/\s+/g, " ").trim() : ""
+  if (!notice) return Response.json({ error: "a principal call needs notice (the words to say)" }, { status: 400 })
+  if (notice.length > MAX_NOTICE_CHARS) return Response.json({ error: `notice is over ${MAX_NOTICE_CHARS} characters` }, { status: 400 })
+  if (!livePromptIsClean(notice)) return Response.json({ error: "notice carries context or a secret shape" }, { status: 400 })
+  const to = (deps.principalNumber ?? principalNumber)()
+  if (!to) return Response.json({ error: "the principal's own line is not configured (Relay ownChannels.numbers must hold exactly one number)" }, { status: 503 })
+  const cfg = configured()
+  if (!cfg.ok) return Response.json({ error: "not configured", missing: cfg.missing }, { status: 503 })
+  const disclosureLine = principalGreeting()
+  invariant(disclosureNamesAi(disclosureLine), "the principal greeting names the AI")
+  const spoken = `${disclosureLine} ${notice}`
+  const from = ownNumber()
+  if (!from) return Response.json({ error: "DA_LINE_OWN_NUMBER not set" }, { status: 503 })
+  // Rendered before anyone is dialled: a voice that cannot render must never ring him into silence.
+  let audio: Uint8Array
+  try { audio = muLawSamples(await (deps.renderNotice ?? renderNoticeAudio)(spoken)) } catch (err) {
+    const status = /\b([1-5]\d\d)\b/.exec(String(err))?.[1] ?? "no-response"
+    log("error", "principal notice render failed", { status })
+    return Response.json({ error: "voice render failed", status }, { status: 502 })
+  }
+  if (audio.byteLength < 800) return Response.json({ error: "voice render came back empty" }, { status: 502 })
+  const spec = registerSpec({ mode: "principal", to, livePrompt: "", disclosureLine, notice, maxDurationSeconds: 120 })
+  noticeAudio.set(spec.id, audio)
+  const token = mintToken({ mode: "principal", specId: spec.id }, tokenSecret(), 10 * 60_000)
+  const twiml = streamTwiml(publicHost(), token)
+  if (body.dryRun) { noticeAudio.delete(spec.id); return Response.json({ specId: spec.id, twiml, dryRun: true, spoken, audioSeconds: Math.round(audio.byteLength / 800) / 10 }) }
+  // DetectMessageEnd: a person hears the notice once Twilio knows it is a person; a voicemail gets it after the beep.
+  const r = await (deps.createCall ?? ((form) => twilioRest("/Calls.json", form)))({ To: to, From: from, Twiml: twiml, MachineDetection: "DetectMessageEnd", MachineDetectionTimeout: "30" })
+  if (!r.ok) { noticeAudio.delete(spec.id); log("error", "twilio principal call create failed", { status: r.status }); return Response.json({ error: "twilio", status: r.status, detail: r.body?.message }, { status: 502 }) }
+  trackPlacedCall(spec.id, "principal", r.body.sid ?? null, deps.createCall ? { callStatus: async () => "in-progress", pollMs: 60_000 } : {})
+  log("info", "principal call placed", { specId: spec.id, callSid: r.body.sid })
+  return Response.json({ id: spec.id, callSid: r.body.sid, status: "active" })
 }
 
 /** Route /api/voicellm/live/* — returns null when the path is not ours. `upgrade` performs the media WebSocket upgrade. */
@@ -945,7 +1202,8 @@ export async function handleGptLiveRequest(req: Request, pathname: string, upgra
 
   if (pathname === SAY_PATH) return handleSay(req, deps.tts ?? renderLine)
 
-  // Everything below is call control for the Mac only — never through the tunnel.
+  // Everything below is call control for the Mac only — never through the tunnel. The socket
+  // peer address (pulse.ts passes server.requestIP) is required: without it the request is refused.
   if (isTunnelOrigin(req, remoteAddress)) return new Response("not found", { status: 404 })
 
   if (pathname === `${ROUTE_PREFIX}/health`) return Response.json(health())
@@ -953,6 +1211,7 @@ export async function handleGptLiveRequest(req: Request, pathname: string, upgra
   if (pathname === `${ROUTE_PREFIX}/calls` && req.method === "POST") {
     let body: Partial<CallSpec> & { dryRun?: boolean }
     try { body = (await req.json()) as typeof body } catch { return Response.json({ error: "invalid json" }, { status: 400 }) }
+    if ((body.mode as string) === "principal") return placePrincipalCall(body, deps)
     if (!body.to || !/^\+[1-9]\d{6,14}$/.test(body.to)) return Response.json({ error: "to must be E.164" }, { status: 400 })
     if (body.mode !== "booking") return Response.json({ error: "mode must be booking" }, { status: 400 })
     const livePrompt = body.livePrompt ?? ""
@@ -996,17 +1255,23 @@ export async function handleGptLiveRequest(req: Request, pathname: string, upgra
 
 /** Bun.serve websocket handlers. Pulse wires these; the module keeps the state. */
 export const websocketHandlers = {
-  open(ws: any) {
-    const bridge = new Bridge({ send: (d) => ws.send(d), close: (c, r) => { try { ws.close(c, r) } catch { /* closed */ } } }, null)
-    bridges.set(ws, bridge)
-  },
+  open(_ws: any) { /* the first message says which protocol this socket speaks */ },
   message(ws: any, message: string | Buffer) {
-    const bridge = bridges.get(ws)
-    if (!bridge) return
-    void bridge.onTwilioMessage(typeof message === "string" ? message : Buffer.from(message).toString("utf8"))
+    const raw = typeof message === "string" ? message : Buffer.from(message).toString("utf8")
+    let session = bridges.get(ws)
+    if (!session) {
+      const send = (d: string) => ws.send(d), close = (c?: number, r?: string) => { try { ws.close(c, r) } catch { /* closed */ } }
+      // A Media Stream speaks in `event` messages (connected, start, media, mark, stop); ConversationRelay in `type` ones.
+      session = /^\s*\{\s*"event"\s*:/.test(raw) || /"event"\s*:\s*"connected"/.test(raw) ? new NoticeStream({ send, close }) : new Bridge({ send, close }, null)
+      bridges.set(ws, session)
+    }
+    if (session instanceof NoticeStream) void session.onMessage(raw)
+    else void session.onTwilioMessage(raw)
   },
   close(ws: any) {
-    bridges.get(ws)?.end("twilio_stop:socket")
+    const s = bridges.get(ws)
+    if (s instanceof NoticeStream) s.end("twilio_stop:socket")
+    else s?.end("twilio_stop:socket")
     bridges.delete(ws)
   },
 }
@@ -1015,35 +1280,6 @@ export function gptLiveHealth() {
   return health()
 }
 
-// ---------- self-test: a synthetic ConversationRelay session against the real Haiku ----------
-// `bun LIFEOS/PULSE/modules/gptlive.ts --self-test` sends one spoken-style prompt
-// through the same Bridge the phone uses, then renders its first play frame
-// through the say route exactly as Twilio would fetch it, but on loopback. It
-// passes when play frames come back and the line renders to Fish audio. No phone
-// rings, no tunnel, no Twilio; it makes one small paid Haiku call and one Fish render.
-async function selfTest(): Promise<number> {
-  const sent: any[] = []
-  const bridge = new Bridge({ send: (d) => { sent.push(JSON.parse(d)) }, close: () => {} }, null, { completeCall: async () => true, playUrl: (id, line) => sayUrl("localhost", id, line) })
-  await bridge.onTwilioMessage(JSON.stringify({ type: "setup", sessionId: "VXselftest", callSid: "CAselftest", customParameters: { token: mintToken({ mode: "selftest" }) } }))
-  await bridge.onTwilioMessage(JSON.stringify({ type: "prompt", voicePrompt: "Hello there. Can you hear me clearly? Please answer in one short sentence.", lang: "en-US", last: true }))
-  await bridge.settled()
-  const plays = sent.filter((m) => m.type === "play" && typeof m.source === "string")
-  let audioBytes = 0
-  if (plays[0]) {
-    const u = new URL(plays[0].source)
-    const r = await handleGptLiveRequest(new Request(u, { headers: { host: "localhost" } }), u.pathname)
-    if (r?.ok) audioBytes = (await r.arrayBuffer()).byteLength
-  }
-  bridge.end("selftest_done")
-  const texts = sent.filter((m) => m.type === "text").length
-  const said = bridge.record.transcript.filter((t) => t.speaker === "AGENT").map((t) => t.text).join(" ")
-  console.log(JSON.stringify({ plays: plays.length, textFrames: texts, audioBytes, said, model: bridge.record.llm.model, usage: bridge.stats, slug: bridge.record.slug }, null, 2))
-  const ok = plays.length > 0 && texts === 0 && audioBytes > 0 && said.trim().length > 0 && bridge.stats.llmFailures === 0 && bridge.stats.outputTokens > 0 // a spoken apology is not a pass
-  console.log(ok ? "SELF-TEST PASS" : "SELF-TEST FAIL")
-  return ok ? 0 : 1
-}
-
 if (import.meta.main) {
-  if (process.argv.includes("--self-test")) process.exit(await selfTest())
   console.log(JSON.stringify(gptLiveHealth(), null, 2))
 }

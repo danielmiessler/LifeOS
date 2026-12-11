@@ -12,7 +12,7 @@
  * imports `callExtractor`, and Extract.test.ts holds that allowlist. Other code may import the types and the pure
  * helpers (`fieldSpecProblems`, `verifySpans`, `extractModel`) and nothing that reaches the network.
  *
- * DATA CLASS: Workers AI on our own account is a trusted vendor (OPERATIONAL_PREFERENCES § Model selection). A secret VALUE
+ * DATA CLASS: Workers AI on our own account is a trusted vendor (PREFERENCES § Model selection). A secret VALUE
  * never leaves: state, field text and image metadata carrying a credential shape are refused before any fetch. The
  * state is NOT redacted here, because a copied value's span must index the exact text sent; a caller that must not
  * send emails or phone numbers redacts before it calls. Image bytes are not scanned.
@@ -30,13 +30,13 @@
  *
  * Environment: the same CLOUDFLARE_ACCOUNT_ID and master CLOUDFLARE_API_TOKEN as Engine.ts (resolveCredentials()).
  *
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 
 import { CROSS_VENDOR } from "../TOOLS/models";
 import { carriesSecretOutsidePayload, carriesSecretValue, decodedBytes, resolveCredentials, WORKERS_AI_ACCOUNTS, type MediaAttachment } from "./Engine";
 
-/** Measured live 2026-10-19 on synthetic text: 536 ms and 766 ms (2 to 3 parallel passes). Bounded generously; callers may tighten. */
+/** Bound the entire extraction call, including parallel passes. Callers may tighten the timeout. */
 export const DEFAULT_EXTRACT_TIMEOUT_MS = 10_000;
 /** Image calls upload and decode megabytes; not yet measured. */
 export const DEFAULT_EXTRACT_IMAGE_TIMEOUT_MS = 30_000;

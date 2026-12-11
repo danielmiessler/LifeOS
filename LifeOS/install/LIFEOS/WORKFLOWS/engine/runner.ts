@@ -55,9 +55,11 @@ import {
 import { invariant } from "../../TOOLS/Invariant.ts";
 import { appendRecord, claimOccurrence, digest, hasOccurrence, readLedger, stopMarkerPath, type LedgerRecord, type LedgerStep } from "./ledger.ts";
 import { artifactsRoot, definitionsDir, ledgerPath, pathForName, personalActionsDir, snapshotsRoot, systemActionsDir } from "./paths.ts";
-import { isStorable, pruneStore, readDefinitionSnapshot, saveDefinitionSnapshot, storeStepValues } from "./store.ts";
+import { isStorable, pruneStoreIfDue, readDefinitionSnapshot, saveDefinitionSnapshot, storeStepValues } from "./store.ts";
 import { artifactRefFields, isTriggerRef, readPromptFile, refsUnder, TRIGGER_INPUT_KEY } from "./format-rules.ts";
 import { checkBudget, recordRefusal } from "./budget.ts";
+import { failureReason } from "./failure-reason.ts";
+import { isStanding, standingFor, standingGap, standingNote } from "./standing.ts";
 import { evaluateRun, sampled, type EvalLine } from "./evaluate.ts";
 import { AwaitingHuman, claimResume, clearWaiting, listWaiting, parkRun, readAnswer, readWaiting, type CompletedStep } from "./human.ts";
 import { executeAgentStep, liveAgentClient } from "./steps/agent.ts";
@@ -68,10 +70,8 @@ import type { StepClients, StepCost } from "./steps/types.ts";
 
 /** Step kinds the local runner executes in M1. */
 export const RUNNABLE_KINDS: readonly StepKind[] = ["action", "command", "model", "agent", "judgment", "human", "workflow"];
-/** How long a human step may wait before its run counts as abandoned, when the step declares no timeout: seven days. */
-export const DEFAULT_HUMAN_WAIT_MS = 7 * 86_400_000;
-/** A command step with no timeout of its own (or in `defaults`) gets this one: ten minutes. */
-export const DEFAULT_COMMAND_TIMEOUT_MS = 600_000;
+export { DEADLINE_SLACK_MS, DEFAULT_COMMAND_TIMEOUT_MS, DEFAULT_HUMAN_WAIT_MS, runDeadlineMs } from "./deadline.ts";
+import { DEADLINE_SLACK_MS, DEFAULT_COMMAND_TIMEOUT_MS, DEFAULT_HUMAN_WAIT_MS, runDeadlineMs } from "./deadline.ts";
 /** Larger outputs belong in a file the step names, not on stdout. */
 export const MAX_STDOUT_BYTES = 16 * 1024 * 1024;
 const STDERR_TAIL_BYTES = 4096;
@@ -256,9 +256,7 @@ export class CommandError extends Error {
 
 /**
  * The keys every command gets without declaring them: where to find programs, the home directory, and who the user
- * is. None is a credential. USER and LOGNAME are here because the claude CLI finds its subscription login in the macOS
- * Keychain by user name; without them every claude-CLI job answered "Not logged in" from the 2026-10-22 cutover until
- * 2026-10-25 (mail-monitor, morning-brief, work-closeout), the class Inference.ts had patched for itself on 10-19.
+ * is. USER and LOGNAME allow the Claude CLI to look up the account's subscription login in the macOS Keychain.
  */
 export const ALWAYS_ENV: readonly string[] = ["PATH", "HOME", "USER", "LOGNAME"];
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -329,7 +327,8 @@ function trackGroup(pgid: number): void {
 /**
  * Runs one argv array. The array goes to the OS exactly as written: no shell,
  * no interpolation, no word splitting. The step's input is JSON on stdin; the
- * step's output is the one JSON value it prints on stdout. Errors carry the
+ * step's output is the one JSON value it prints on stdout (or null when it prints
+ * nothing and `emptyIsNull` is set, for a step that declares no output). Errors carry the
  * exit code only; stderr travels separately so it never lands in the ledger.
  *
  * The child leads its own process group. A timeout, a cancel or an output
@@ -340,7 +339,7 @@ function trackGroup(pgid: number): void {
 export async function runCommand(
   argv: readonly string[],
   input: unknown,
-  opts: { cwd: string; signal?: AbortSignal; env?: Record<string, string> },
+  opts: { cwd: string; signal?: AbortSignal; env?: Record<string, string>; emptyIsNull?: boolean },
 ): Promise<CommandOutcome> {
   if (!Array.isArray(argv) || argv.length === 0 || argv.some(part => typeof part !== "string")) {
     throw new CommandError("A command step needs an argv array of strings.", "");
@@ -380,7 +379,11 @@ export async function runCommand(
     }
     if (code !== 0) throw new CommandError(`Exited with code ${code}.`, stderr);
     const raw = new TextDecoder().decode(out.bytes).trim();
-    if (!raw) throw new CommandError("Printed no JSON on stdout.", stderr);
+    // ISC-616: a step that declares no output may print nothing; its output is null. A declared output still needs JSON.
+    if (!raw) {
+      if (opts.emptyIsNull) return { value: null, stderr };
+      throw new CommandError("Printed no JSON on stdout.", stderr);
+    }
     try {
       return { value: JSON.parse(raw), stderr };
     } catch {
@@ -524,27 +527,6 @@ export interface RunReport {
 const refuse = (base: Pick<RunReport, "workflow" | "path" | "dry_run">, refused: Refusal, error: string, extra: Partial<RunReport> = {}): RunReport =>
   ({ ...base, success: false, refused, error, steps: {}, ...extra });
 
-/** Slack added to the summed step budgets before a claim's run counts as dead (ISC-80). */
-export const DEADLINE_SLACK_MS = 60_000;
-
-/**
- * When a run that has not written its ledger line is presumed dead: the
- * workflow's own `deadline_ms` when it has one, otherwise the most every step
- * could take one after another (each timeout times its attempts, plus retry
- * delays), plus a minute of slack.
- */
-export function runDeadlineMs(def: DefinitionV2): number {
-  if (def.deadline_ms !== undefined) return def.deadline_ms + DEADLINE_SLACK_MS;
-  let total = 0;
-  for (const step of Object.values(def.steps)) {
-    const timeout = step.timeout_ms ?? (step.kind === "human" ? DEFAULT_HUMAN_WAIT_MS : def.defaults?.timeout_ms ?? DEFAULT_COMMAND_TIMEOUT_MS);
-    const retries = step.retries ?? def.defaults?.retries ?? 0;
-    const delay = step.retry_delay_ms ?? def.defaults?.retry_delay_ms ?? 0;
-    total += timeout * (retries + 1);
-    for (let attempt = 2; attempt <= retries + 1; attempt++) total += retryDelayMs(attempt, delay, step.retry_backoff, step.retry_delay_max_ms);
-  }
-  return total + DEADLINE_SLACK_MS;
-}
 
 /** The env: a command step declares (list of names or map of values), read off the parsed step. */
 export const declaredEnv = (step: StepV2): unknown => (step as StepV2 & { env?: unknown }).env;
@@ -665,7 +647,7 @@ async function resumeHeld(runId: string, ledger: string, opts: RunOptions): Prom
   if (waiting.waiting_on.some(step => readAnswer(ledger, runId, step) === null)) return null;
   const text = readDefinitionSnapshot(snapshotsRoot(ledger), waiting.definition_hash);
   invariant(text !== null, `Run ${runId} is parked but its definition snapshot ${waiting.definition_hash} is missing`);
-  const def = parseDefinitionText(text, waiting.definition_path);
+  const def = parseDefinitionText(text, waiting.definition_path, { standing: standingFor(waiting.definition_path) });
   const actions = await resolveActions(def, opts.actionDirs);
   if (actions.missing.size) throw new Error([...actions.missing].map(([name, why]) => `Action ${name} cannot run locally: ${why}`).join("; "));
   return executeRun({
@@ -777,9 +759,23 @@ async function executeRun(ctx: RunContext): Promise<RunReport> {
         throw deadline.signal.reason;
       }
       const approvals = gates.get(step.id);
+      // Set when this step runs on a standing approval; then every attempt re-reads the grant before it starts.
+      let standingCheck: (() => void) | null = null;
       if (approvals) {
-        const refusal = approvalRefusal(step.id, approvals, id => answers.get(id));
-        if (refusal) throw new Error(refusal);
+        // A standing approval (standing.ts) stands in for the human only when the step has no human approval upstream,
+        // and is checked again here against the grants as they are now, so an expired or withdrawn grant stops it.
+        const names = step.authority ?? [];
+        if (approvals.length === 0 && names.length > 0 && names.every(isStanding)) {
+          standingCheck = () => {
+            const gap = standingGap(def, step, standingFor(ctx.path));
+            if (gap) throw new Error(`Step "${step.id}" was not run: ${gap}`);
+          };
+          standingCheck();
+          ctx.warnings.push(standingNote(step.id, names, standingFor(ctx.path)));
+        } else {
+          const refusal = approvalRefusal(step.id, approvals, id => answers.get(id));
+          if (refusal) throw new Error(refusal);
+        }
       }
       const t0 = Date.now();
       const record = timing.get(step.id) ?? { startedAt: new Date(t0).toISOString(), startMs: t0, endMs: t0 };
@@ -787,7 +783,7 @@ async function executeRun(ctx: RunContext): Promise<RunReport> {
       inputs.set(step.id, stepInput);
       const signal = AbortSignal.any([context.signal, deadline.signal, stop.signal]);
       try {
-        const once = (s: AbortSignal) => raceAbort(execute(stepInput, s), s);
+        const once = (s: AbortSignal) => { standingCheck?.(); return raceAbort(execute(stepInput, s), s); };
         const value = step.retry_backoff === "exponential"
           ? await runWithBackoff(step, def.defaults, s => once(s), { signal, sleep: opts.sleep, trace: backoffTrace.get(step.id) ?? setTrace(backoffTrace, step.id) })
           : await once(signal);
@@ -818,7 +814,7 @@ async function executeRun(ctx: RunContext): Promise<RunReport> {
         const env = commandEnv(declaredEnv(step));
         registry[uses] = wrap(step, { input: step.input, output: step.output }, async (i, signal) => {
           try {
-            return (await runCommand(argv, i, { cwd, signal, env })).value;
+            return (await runCommand(argv, i, { cwd, signal, env, emptyIsNull: step.output === undefined })).value;
           } catch (error) {
             if (error instanceof CommandError && error.stderr) stderrOf.set(step.id, error.stderr);
             throw error;
@@ -899,7 +895,9 @@ async function executeRun(ctx: RunContext): Promise<RunReport> {
       compiled.retries = 0;
       delete compiled.retry_delay_ms;
       compiled.timeout_ms = MAX_DEADLINE_MS;
-    } else if (step.kind === "command" && step.timeout_ms === undefined && def.defaults?.timeout_ms === undefined) {
+    } else if ((step.kind === "command" || step.kind === "agent") && step.timeout_ms === undefined && def.defaults?.timeout_ms === undefined) {
+      // An agent session has no timeout of its own, and runDeadlineMs already budgets it at this default: past it the
+      // claim is presumed dead while the codex child would still be running.
       compiled.timeout_ms = DEFAULT_COMMAND_TIMEOUT_MS;
     }
   }
@@ -967,6 +965,21 @@ async function executeRun(ctx: RunContext): Promise<RunReport> {
     if (childRuns.has(id)) steps[id].child_run_id = childRuns.get(id);
   }
 
+  // ISC-350: a failed row says why, beyond its exit code: the failed step's last stderr line, redacted, or a named class.
+  // A class that may not be stored (confidential, restricted) gets the class alone: its stderr stays out of the ledger (ISC-282).
+  const runStatus: LedgerRecord["status"] = stopped ? "stopped" : result.success ? "succeeded" : timedOut ? "timed_out" : "failed";
+  let reason: string | undefined;
+  if (runStatus === "failed" || runStatus === "timed_out") {
+    const failedIds = Object.keys(def.steps).filter(id => result.steps[id]?.status === "failed");
+    const cause = failedIds.find(id => stderrOf.has(id)) ?? failedIds[0];
+    const quotable = isStorable(def.data_class);
+    reason = failureReason({
+      error: (cause ? result.steps[cause]?.error : undefined) ?? result.error,
+      stderr: cause && quotable ? stderrOf.get(cause) : undefined,
+      timedOut: runStatus === "timed_out" || (cause !== undefined && ledgerSteps[cause]?.timed_out === true),
+      classOnly: !quotable ? (cause ? stderrOf.get(cause) ?? "" : "") : undefined,
+    });
+  }
   const record: LedgerRecord & { parent_run_id?: string; run_status?: RunOutcome } = {
     schema: 1,
     run_id: runId,
@@ -979,10 +992,11 @@ async function executeRun(ctx: RunContext): Promise<RunReport> {
     runs_on: "local",
     started_at: ctx.startedAt,
     finished_at: clock().toISOString(),
-    status: (stopped ? "stopped" : result.success ? "succeeded" : timedOut ? "timed_out" : "failed") as LedgerRecord["status"],
+    status: runStatus,
     steps: ledgerSteps,
     output_digest: result.success && !stopped && result.output !== undefined ? digest(result.output) : null,
     ...(stopped ? { error: STOPPED_MESSAGE } : result.error ? { error: oneLine(result.error) } : {}),
+    ...(reason !== undefined ? { failure_reason: reason } : {}),
     ...(ctx.parentRunId ? { parent_run_id: ctx.parentRunId } : {}),
     ...(timedOut ? { run_status: "timed_out" as const } : {}),
   };
@@ -999,7 +1013,7 @@ async function executeRun(ctx: RunContext): Promise<RunReport> {
     storeStepValues(store, runId, id, def.data_class, { input: inputs.get(id), output: s.output, ...(unattendedStderr ? { stderr: unattendedStderr } : {}) });
   }
   try {
-    pruneStore(store, clock().getTime());
+    pruneStoreIfDue(store, clock().getTime());
   } catch (error) {
     warnings.push(`Could not prune the payload store: ${message(error)}`);
   }
@@ -1021,8 +1035,9 @@ async function executeRun(ctx: RunContext): Promise<RunReport> {
     ...(warnings.length ? { warnings } : {}),
   };
 
-  // ISC-147: a sampled run is scored after its line is written; an evaluator failure is a warning, never a run failure.
-  if (def.evaluate && sampled(def.evaluate.sample_rate, opts.random ?? Math.random)) {
+  // ISC-147: score sampled public and internal runs after writing the ledger line.
+  // Confidential and restricted payloads stay out of the evaluator. An evaluator failure only adds a warning.
+  if (def.evaluate && isStorable(def.data_class) && sampled(def.evaluate.sample_rate, opts.random ?? Math.random)) {
     try {
       report.evaluation = await evaluateRun(def.evaluate, { run_id: runId, workflow: def.name, status: report.status as string, ...(result.success ? { output: result.output } : { error: result.error }) }, { home, ledger, client: clients.model ?? liveModelClient, now: clock });
     } catch (error) {

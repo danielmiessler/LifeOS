@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.10
+ * @version 1.0.0.16
  * Doctor — LifeOS capability prober and manifest writer.
  *
  * Probes the external tools that LifeOS doctrine depends on (cross-vendor
@@ -38,11 +38,15 @@
  */
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, readdirSync, statSync, lstatSync, readlinkSync, realpathSync } from 'fs';
-import { join, basename, delimiter } from 'path';
+import { join, basename, dirname, delimiter, isAbsolute, resolve, sep } from 'path';
 import { createHash, randomBytes } from 'crypto';
 import { homedir } from "node:os";
 import { userDataRoot } from './lib/ForeignDataCheck';
+import { installHint, liveProbeTimeoutDetail, liveProbeTimeoutMs } from './lib/DoctorPlatform';
+import { PAGER_OFF_DETAIL, pagerChannel, pagerDoctor, readPagerFailure } from './SchedulerWatch'; // public issue #2780, @jeroensangers
 import { getClaudeDir, getLifeosDir } from './Paths'; // public issue #1968 @bytebyrobert, #1974 @sabo961
+import { membersOf, scriptsOf, stripComments } from './HookRegistry';
+import { hookCommandScript } from './LifeosUpgrade';
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
 // Both roots come from the ONE resolver (Paths.ts), so Doctor probes exactly the
@@ -110,9 +114,18 @@ interface CapSpec {
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
-async function run(cmd: string[], timeoutMs = PROBE_TIMEOUT_MS): Promise<{ code: number; out: string }> {
+// `input` feeds the child's stdin (the tracked-set probe pipes NUL-separated paths to
+// `git check-ignore --stdin`); absent, stdin stays closed as before.
+// `env` is merged over Doctor's own environment for this one child; absent, the child
+// inherits Doctor's environment unchanged. Only a probe that has to hand a secret to a
+// specific, already-installed binary passes it (the cloudflare network probe).
+// public issue #2422, @jacobo-ortiz
+async function run(cmd: string[], timeoutMs = PROBE_TIMEOUT_MS, input?: string, env?: Record<string, string>): Promise<{ code: number; out: string }> {
   try {
-    const proc = Bun.spawn(cmd, { stdout: 'pipe', stderr: 'ignore', stdin: 'ignore' });
+    const proc = Bun.spawn(cmd, {
+      stdout: 'pipe', stderr: 'ignore', stdin: input === undefined ? 'ignore' : new Blob([input]),
+      ...(env ? { env: { ...process.env, ...env } } : {}),
+    });
     // Race the read: a killed child's grandchildren can inherit the stdout pipe
     // and hold it open past the kill, so awaiting stream EOF alone can hang.
     return await Promise.race([
@@ -166,7 +179,7 @@ function whichPath(bin: string): string | null {
 
 /**
  * Probe whether a binary on PATH actually works — runs `bin --version` (or a
- * custom versionArgs) with a 3s timeout. Returns { ok, detail } where ok is
+ * custom versionArgs) with a 3s timeout (10s on Windows). Returns { ok, detail } where ok is
  * true only if the binary runs and exits 0. Also detects timeout (wedged
  * binary) and date-versioned rotting (yt-dlp against YouTube). Keeps the fast
  * absence path: if which() fails, returns immediately without spawning.
@@ -182,9 +195,12 @@ async function probeLive(opts: {
     return { ok: false, detail: `${bin} not on PATH` };
   }
 
-  const { code, out } = await run([bin, ...versionArgs], 3000);
+  // 3 s, or 10 s on Windows, where a onefile exe (the winget yt-dlp) unpacks itself on every
+  // launch and takes ~4 s to answer (public issue #2531, @flashrollin).
+  const timeoutMs = liveProbeTimeoutMs();
+  const { code, out } = await run([bin, ...versionArgs], timeoutMs);
   if (code === 124) {
-    return { ok: false, detail: `${bin} on PATH but \`${bin} ${versionArgs.join(' ')}\` timed out — the binary is wedged` };
+    return { ok: false, detail: liveProbeTimeoutDetail(bin, versionArgs, timeoutMs) };
   }
   if (code !== 0) {
     return { ok: false, detail: `${bin} on PATH but \`${bin} ${versionArgs.join(' ')}\` exited ${code} — installed and not runnable` };
@@ -285,6 +301,21 @@ function shadowSearchRoots(): { roots: string[]; skipped: string[] } {
 
 let reportedSkippedRoots = false;
 
+/** Only the legacy generated directory shape can be moved as a unit. */
+function shadowMemoryDir(shadow: string): string | null {
+  if (basename(shadow) !== '$HOME') return null;
+  let dir = shadow;
+  for (const child of ['.claude', 'LIFEOS', 'MEMORY']) {
+    if (!lstatSync(dir).isDirectory()) return null;
+    const entries = readdirSync(dir);
+    if (entries.length !== 1 || entries[0] !== child) return null;
+    dir = join(dir, child);
+  }
+  if (!lstatSync(dir).isDirectory()) return null;
+  const known = new Set(['CAPTURE', 'HISTORY', 'KNOWLEDGE', 'LEARNING', 'LEDGER', 'OBSERVABILITY', 'STATE', 'SYSTEMUPDATES', 'WORK']);
+  return readdirSync(dir, { withFileTypes: true }).some((entry) => entry.isDirectory() && known.has(entry.name)) ? dir : null;
+}
+
 async function findShadowHomeDirs(): Promise<string[]> {
   return (await searchShadowHomeDirs()).found;
 }
@@ -318,7 +349,11 @@ async function searchShadowHomeDirs(): Promise<{ found: string[]; incomplete: st
     // subtree, 2 bad invocation, a signal) means the root was not fully searched,
     // so it is unknown, never "none found".
     if (r.code !== 0) incomplete.push(root);
-    for (const line of r.out.split('\n')) if (line) found.add(line);
+    for (const line of r.out.split('\n')) {
+      if (!line) continue;
+      try { if (shadowMemoryDir(line)) found.add(line); }
+      catch { if (!incomplete.includes(root)) incomplete.push(root); }
+    }
   }
   return { found: [...found], incomplete };
 }
@@ -340,8 +375,8 @@ function* walkFiles(dir: string, prefix = ''): Generator<string> {
 function countShadowMemoryFiles(shadows: string[]): number {
   let n = 0;
   for (const s of shadows) {
-    const mem = join(s, '.claude', 'LIFEOS', 'MEMORY');
-    if (!existsSync(mem)) continue;
+    const mem = shadowMemoryDir(s);
+    if (!mem) continue;
     for (const rel of walkFiles(mem)) if (!isDisposable(rel)) n++;
   }
   return n;
@@ -371,16 +406,24 @@ function mergeJsonl(destPath: string, shadowPath: string): { added: number } {
 }
 
 async function reclaimShadows(): Promise<void> {
-  const shadows = await findShadowHomeDirs();
+  // public issue #2716, @drpaulobernardy: an unfinished scan is unknown, never "none found".
+  const { found: shadows, incomplete } = await searchShadowHomeDirs();
+  if (!shadows.length && incomplete.length) {
+    console.log(`scan did not finish: ${incomplete.length} root(s) could not be fully searched (${incomplete.join(', ')}), so shadow-$HOME trees may exist. Nothing was reclaimed; fix access to those roots and re-run.`);
+    return;
+  }
   if (!shadows.length) { console.log('no shadow-$HOME trees found — nothing to reclaim.'); return; }
+  if (incomplete.length) console.error(`doctor: scan did not finish for ${incomplete.join(', ')}; reclaiming only the trees found elsewhere.`);
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  let mergedLines = 0, copiedFiles = 0, skippedDisposable = 0;
+  let mergedLines = 0, copiedFiles = 0, skippedDisposable = 0, backedUpLedger = 0, reclaimed = 0;
   const { renameSync, cpSync } = await import('fs');
   for (let i = 0; i < shadows.length; i++) {
     const shadow = shadows[i];
-    const mem = join(shadow, '.claude', 'LIFEOS', 'MEMORY');
-    if (existsSync(mem)) {
+    const mem = shadowMemoryDir(shadow);
+    if (!mem) continue;
+    {
       for (const rel of walkFiles(mem)) {
+        if (rel.startsWith('LEDGER/')) { backedUpLedger++; continue; }
         if (isDisposable(rel)) { skippedDisposable++; continue; }
         const src = join(mem, rel);
         const dest = join(LIFEOS_DIR, 'MEMORY', rel);
@@ -407,12 +450,41 @@ async function reclaimShadows(): Promise<void> {
       const { rmSync } = await import('fs');
       rmSync(shadow, { recursive: true, force: true });
     }
+    reclaimed++;
     console.log(`reclaimed: ${shadow} → ${backupTarget}`);
   }
-  console.log(`done: ${shadows.length} shadow tree(s) retired · ${mergedLines} jsonl line(s) merged · ${copiedFiles} artefact(s) copied · ${skippedDisposable} disposable file(s) dropped. Backup: ${join(RECLAIM_BACKUP_DIR, stamp)}`);
+  console.log(`done: ${reclaimed} shadow tree(s) retired · ${mergedLines} jsonl line(s) merged · ${copiedFiles} artefact(s) copied · ${skippedDisposable} disposable file(s) dropped · ${backedUpLedger} ledger file(s) preserved only in backup. Backup: ${join(RECLAIM_BACKUP_DIR, stamp)}`);
+}
+
+/** One value from the Interceptor skill's preferences.env (the LIFEOS/USER seam copy first, then the skill-dir copy); the process environment wins. */
+function interceptorPref(name: string): string {
+  const fromEnv = process.env[name]?.trim();
+  if (fromEnv) return fromEnv;
+  for (const p of [
+    join(CONFIG_ROOT, 'LIFEOS', 'USER', 'CUSTOMIZATIONS', 'SKILLS', 'Interceptor', 'preferences.env'),
+    join(CONFIG_ROOT, 'skills', 'Interceptor', 'preferences.env'),
+  ]) {
+    if (!existsSync(p)) continue;
+    try {
+      const m = readFileSync(p, 'utf8').match(new RegExp(`^\\s*(?:export\\s+)?${name}=(?:"([^"\\n]*)"|'([^'\\n]*)'|([^\\s#]*))`, 'm'));
+      const v = (m?.[1] ?? m?.[2] ?? m?.[3] ?? '').trim();
+      if (v) return v;
+    } catch { /* unreadable prefs: fall through to the fixed list */ }
+  }
+  return '';
 }
 
 function chromeBinary(): string | null {
+  // The test profile's own browser choice comes first: INTERCEPTOR_TEST_BROWSER_BIN (a direct path), then the
+  // /Applications/<name>.app binary for INTERCEPTOR_TEST_BROWSER; the fixed list below only when neither is set.
+  // public issue #2729, @hjbrandt
+  const pinnedBin = interceptorPref('INTERCEPTOR_TEST_BROWSER_BIN');
+  if (pinnedBin && existsSync(pinnedBin)) return pinnedBin;
+  const pinnedName = interceptorPref('INTERCEPTOR_TEST_BROWSER');
+  if (pinnedName && !IS_WIN) {
+    const app = `/Applications/${pinnedName}.app/Contents/MacOS/${pinnedName}`;
+    if (existsSync(app)) return app;
+  }
   // Windows gets its own candidate list (public issue #1810, @umair-a11y): none
   // of the macOS/Linux paths can exist there, and Chrome/Brave install under
   // Program Files or LOCALAPPDATA rather than /Applications or /usr/bin.
@@ -447,7 +519,7 @@ function chromeBinary(): string | null {
         '/Applications/Nix Apps/Brave Browser.app/Contents/MacOS/Brave Browser',
         // macOS Chromium (public issue #1970, @bytebyrobert): the failure line
         // promised "Chrome/Brave/Chromium" while the list never had Chromium.app;
-        // VerifyViewport.ts already probes this path.
+        // Interceptor's Viewport.ts already probes this path.
         '/Applications/Chromium.app/Contents/MacOS/Chromium',
       ];
   const found = candidates.find(existsSync);
@@ -481,7 +553,10 @@ async function activeScaffoldIdentity(): Promise<string[]> {
   try {
     const idPath = join(CONFIG_ROOT, 'hooks', 'lib', 'identity.ts');
     if (!existsSync(idPath)) return [];
-    const { getDAName, getPrincipal, isScaffoldSentinel } = await import(idPath);
+    const { getDAName, getPrincipal, isScaffoldSentinel, unansweredIdentityNames } = await import(idPath);
+    // Honours `confirmed = true` (a real name that equals a scaffold default); an older identity.ts lacks it.
+    // public PR #2577, @JuckZ
+    if (typeof unansweredIdentityNames === 'function') return unansweredIdentityNames();
     if (typeof isScaffoldSentinel !== 'function') return [];
     const hits: string[] = [];
     const da = getDAName();
@@ -492,6 +567,71 @@ async function activeScaffoldIdentity(): Promise<string[]> {
   } catch {
     return [];
   }
+}
+
+// ── tracked-set scan ─────────────────────────────────────────────────────────
+
+// Extensions that mean "a person or the installer authored this" — the files a
+// stray ignore rule must never hide. Folded directories are always kept.
+const AUTHORED_EXT = /\.(md|ts|sh|ya?ml|toml|json)$/i;
+
+/**
+ * Authored-looking paths that this repo's own ignore rules exclude, grouped by
+ * the rule that excluded them. Read-only: `git ls-files --others --ignored`
+ * lists what the rules hide (`--directory` folds a wholly-ignored tree such as
+ * projects/ into one entry, so the walk stays bounded), `git check-ignore -v`
+ * names the rule, and anything matched by one of the installer's own rules
+ * (`shipped`) is expected and dropped. Rules from outside the repo (a global
+ * excludesFile) are the machine's, not the repo's, and are skipped.
+ * Never throws: a git failure comes back as `error`, which the caller reports
+ * as broken rather than as a pass.
+ *
+ * public issue #2318, @abseg
+ */
+async function scanIgnoredAuthored(root: string, shipped: Set<string>): Promise<
+  { error: string } | { hits: Array<{ rule: string; count: number; samples: string[] }> }
+> {
+  const listed = await run(['git', '-C', root, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory']);
+  if (listed.code !== 0) {
+    return { error: listed.code === 124 ? `git ls-files timed out after ${PROBE_TIMEOUT_MS / 1000}s in ${root}` : `git ls-files failed (exit ${listed.code}) in ${root}` };
+  }
+  const candidates = listed.out.split('\0').filter(p => p && (p.endsWith('/') || AUTHORED_EXT.test(p)));
+  if (!candidates.length) return { hits: [] };
+  const checked = await run(['git', '-C', root, 'check-ignore', '-v', '-z', '--stdin'], PROBE_TIMEOUT_MS, candidates.join('\0') + '\0');
+  // check-ignore exits 1 when nothing matched; anything above that is a real failure.
+  if (checked.code > 1) {
+    return { error: checked.code === 124 ? `git check-ignore timed out after ${PROBE_TIMEOUT_MS / 1000}s in ${root}` : `git check-ignore failed (exit ${checked.code}) in ${root}` };
+  }
+  const f = checked.out.split('\0');
+  const byRule = new Map<string, { count: number; samples: string[] }>();
+  for (let i = 0; i + 3 < f.length; i += 4) {
+    const [source, line, pattern, path] = [f[i], f[i + 1], f[i + 2], f[i + 3]];
+    if (!source || isAbsolute(source) || pattern.startsWith('!') || shipped.has(pattern)) continue;
+    const key = `${source}:${line}:${pattern}`;
+    const e = byRule.get(key) ?? { count: 0, samples: [] };
+    e.count++;
+    if (e.samples.length < 3) e.samples.push(path);
+    byRule.set(key, e);
+  }
+  return { hits: [...byRule.entries()].map(([rule, v]) => ({ rule, ...v })).sort((a, b) => b.count - a.count) };
+}
+
+/**
+ * Git repos Doctor can check: the config root and the USER_DATA root this install
+ * links to (LIFEOS/USER resolved), when each is a git top level. Following the link,
+ * not the conventional data path, keeps a probe of one install from scanning another.
+ */
+function trackedSetRoots(): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const r of [CONFIG_ROOT, join(CONFIG_ROOT, 'LIFEOS', 'USER')]) {
+    let real = r;
+    try { real = realpathSync(r); } catch { continue; }
+    if (seen.has(real) || !existsSync(join(real, '.git'))) continue;
+    seen.add(real);
+    out.push(real);
+  }
+  return out;
 }
 
 // ── capability registry ──────────────────────────────────────────────────────
@@ -524,7 +664,7 @@ const CAPS: CapSpec[] = [
         const { checkSurvivingPlaceholders } = await import(enginePath);
         const roots = [
           join(CONFIG_ROOT, 'hooks'), join(CONFIG_ROOT, 'commands'), join(CONFIG_ROOT, 'agents'),
-          join(LIFEOS_DIR, 'ALGORITHM'), join(LIFEOS_DIR, 'LIFEOS_SYSTEM_PROMPT.md'),
+          join(LIFEOS_DIR, 'ALGORITHM'), join(LIFEOS_DIR, 'CONSTITUTION.md'),
           join(CONFIG_ROOT, 'CLAUDE.md'), join(CONFIG_ROOT, 'settings.json'),
         ];
         let total = 0;
@@ -585,6 +725,99 @@ const CAPS: CapSpec[] = [
       };
     },
     fixCmd: 'bun <configRoot>/LIFEOS/TOOLS/Doctor.ts --reclaim',
+  },
+  {
+    // A backup can report OK while a stray ignore rule (a bare `lib/`, `*secret*`)
+    // keeps authored files out of every commit. The installer's own rules are narrow,
+    // so this catches the ones a user adds later. Detect-and-warn only: Doctor never
+    // exits non-zero, and ack/decline silence a deliberate exclusion.
+    // public issue #2318, @abseg
+    id: 'tracked-set',
+    title: 'Authored files hidden from git by ignore rules',
+    powers: 'the config-root and USER-data backups actually holding your hooks, skills, and notes',
+    ttlHours: 24 * 7,
+    configured: () => which('git') && trackedSetRoots().length > 0,
+    offWhenUnconfigured: 'no git repo at the config root or the USER-data root (or git is not on PATH) — nothing to check',
+    probeOffline: async () => {
+      const enginePath = join(CONFIG_ROOT, 'skills', 'LifeOS', 'Tools', 'InstallEngine.ts');
+      const shipped = new Set<string>();
+      try {
+        const eng = await import(enginePath);
+        const lines: string[] = [...eng.CONFIG_ROOT_GITIGNORE_RULES, ...String(eng.USER_DATA_GITIGNORE).split('\n')];
+        for (const l of lines) { const t = l.trim(); if (t && !t.startsWith('#')) shipped.add(t); }
+      } catch (e) {
+        // Without the installer's rule list every shipped rule would read as a stray one.
+        return { ok: false, detail: `cannot tell the installer's own ignore rules from added ones — InstallEngine ${existsSync(enginePath) ? 'failed to load: ' + String(e).split('\n')[0] : 'not found'} at ${enginePath}` };
+      }
+      const problems: string[] = [];
+      for (const root of trackedSetRoots()) {
+        const r = await scanIgnoredAuthored(root, shipped);
+        if ('error' in r) { problems.push(`${r.error}; status unknown`); continue; }
+        if (!r.hits.length) continue;
+        const total = r.hits.reduce((n, h) => n + h.count, 0);
+        const rules = r.hits.slice(0, 5).map(h => `${h.rule} (${h.count}: ${h.samples.join(', ')})`).join('; ');
+        problems.push(`${root}: ${total} path(s) hidden by ${r.hits.length} rule(s) — ${rules}${r.hits.length > 5 ? `; and ${r.hits.length - 5} more rule(s)` : ''}`);
+      }
+      return problems.length
+        ? { ok: false, detail: problems.join(' | ') }
+        : { ok: true, detail: 'no authored files hidden by ignore rules beyond the installer\'s own' };
+    },
+    fixCmd: 'check the rule with: git -C <root> check-ignore -v <path>; then add a "!" re-include or narrow the rule in that .gitignore. If the exclusion is deliberate: bun <configRoot>/LIFEOS/TOOLS/Doctor.ts ack',
+  },
+  {
+    // 8.x guards commits and pushes in git itself: the pre-commit hook refuses a plaintext env
+    // file and scans for leaked secrets, the pre-push hook refuses a push to a public repo. They
+    // only exist where `Secrets.ts install-hook` put them, and git ignores them if core.hooksPath
+    // points at another directory, so an upgraded install can have no guard at all with nothing
+    // failing. Report-only: Doctor never installs a hook, and the fix is the one command below.
+    // public issue #2425, @udeepji
+    id: 'git-hooks',
+    title: 'Git commit/push guards installed',
+    powers: 'refusing a commit that carries secrets and a push to a public repo from the config root',
+    ttlHours: 24 * 7,
+    configured: () => which('git') && existsSync(join(CONFIG_ROOT, '.git')),
+    offWhenUnconfigured: 'no git repo at the config root (or git is not on PATH) — no commit or push hooks to check',
+    probeOffline: async () => {
+      const git = (...a: string[]) => run(['git', '-C', CONFIG_ROOT, ...a]);
+      const [effective, common, configured] = await Promise.all([git('rev-parse', '--git-path', 'hooks'), git('rev-parse', '--git-common-dir'), git('config', '--get', 'core.hooksPath')]);
+      // Fail closed: if git cannot say where hooks live, no hook can be proven installed.
+      if (effective.code !== 0 || !effective.out || common.code !== 0 || !common.out) {
+        return { ok: false, detail: `git could not report the hooks directory of ${CONFIG_ROOT} (exit ${effective.code === 0 ? common.code : effective.code}); hook installation unknown` };
+      }
+      const hooksDir = resolve(CONFIG_ROOT, effective.out);
+      const defaultDir = resolve(CONFIG_ROOT, common.out, 'hooks');
+      const redirected = configured.code === 0 && !!configured.out && hooksDir !== defaultDir;
+      const problems: string[] = [];
+      for (const [name, marker] of [['pre-commit', 'lifeos-secrets-guard'], ['pre-push', 'lifeos-pre-push']] as const) {
+        const file = join(hooksDir, name);
+        if (!existsSync(file)) { problems.push(`no ${name} hook in ${hooksDir}`); continue; }
+        let body = '';
+        try { body = readFileSync(file, 'utf8'); } catch { problems.push(`${name} hook in ${hooksDir} is unreadable`); continue; }
+        if (!body.includes(marker)) { problems.push(`${name} hook in ${hooksDir} is not the LifeOS guard (no ${marker} marker)`); continue; }
+        // git skips a hook that is not executable; the Unix exec bit has no meaning on NTFS.
+        if (!IS_WIN) {
+          let mode = 0;
+          try { mode = statSync(file).mode; } catch {}
+          if (!(mode & 0o111)) problems.push(`${name} hook in ${hooksDir} is not executable, so git skips it`);
+        }
+      }
+      if (!problems.length) {
+        return { ok: true, detail: `pre-commit and pre-push guards installed in ${hooksDir}${redirected ? ` (core.hooksPath = ${configured.out})` : ''}` };
+      }
+      const where = redirected
+        ? `core.hooksPath is set to ${configured.out}, so git runs hooks from ${hooksDir} and ignores ${defaultDir}; `
+        : '';
+      const install = `bun ${join(CONFIG_ROOT, 'LIFEOS', 'TOOLS', 'Secrets.ts')} install-hook`;
+      // fixCmd matches what install-hook itself prints when it refuses a redirect: public issue #2650, PR #2651, @pareidox
+      return {
+        ok: false,
+        detail: `${where}${problems.join('; ')}`,
+        fixCmd: redirected
+          ? `install-hook refuses (exit 2) while core.hooksPath sends git away from ${defaultDir}: run git -C "${CONFIG_ROOT}" config --local core.hooksPath .git/hooks (a local value overrides a global one), then ${install}; or copy the pre-commit and pre-push hooks from ${join(CONFIG_ROOT, 'LIFEOS', 'TOOLS', 'githooks')} into ${hooksDir} and chmod +x them`
+          : install,
+      };
+    },
+    fixCmd: 'bun <configRoot>/LIFEOS/TOOLS/Secrets.ts install-hook',
   },
   {
     // The installer once created the USER link and never MEMORY, so the first
@@ -724,7 +957,18 @@ const CAPS: CapSpec[] = [
         : { ok: false, detail: 'no CLOUDFLARE_API_TOKEN in env or .env' };
     },
     probeNetwork: async () => {
-      const r = which('cf') ? await run(['cf', 'auth', 'whoami']) : await run(['bunx', 'wrangler', 'whoami']);
+      // The token lives in <configRoot>/.env, which a child process does not read
+      // (Bun loads .env from the working directory only), so run() hands it over
+      // explicitly. Only an already-installed cf or wrangler gets it: `bunx wrangler`
+      // may download a package first, and a downloaded package never receives a secret.
+      // public issue #2422, @jacobo-ortiz
+      const token = envKey('CLOUDFLARE_API_TOKEN');
+      const cmd = which('cf') ? ['cf', 'auth', 'whoami'] : which('wrangler') ? ['wrangler', 'whoami'] : null;
+      if (!cmd) {
+        // Untested is never a pass (Verification rule 9): a dead token must not read green here.
+        return { ok: false, detail: 'token not tested — neither cf nor wrangler is on PATH, and the token is never handed to a bunx download (install the cf CLI to test it)' };
+      }
+      const r = await run(cmd, PROBE_TIMEOUT_MS, undefined, token ? { CLOUDFLARE_API_TOKEN: token } : undefined);
       return r.code === 0
         ? { ok: true, detail: 'cf auth OK' }
         : { ok: false, detail: 'cf auth check failed (token invalid or expired)' };
@@ -732,40 +976,86 @@ const CAPS: CapSpec[] = [
     fixCmd: 'add CLOUDFLARE_API_TOKEN to <configRoot>/.env, then: bun LIFEOS/TOOLS/Doctor.ts --network',
   },
   {
-    id: 'voice',
-    title: 'Voice notifications (Fish Audio)',
-    powers: 'spoken notifications via the Pulse voice server',
+    // A token that deploys Workers but lacks Workers AI fails every judgment-layer call open with HTTP 401, silently.
+    // public issue #2446, @IvanLeontev-stack; public PR #2563, @hjbrandt
+    id: 'assay-engine',
+    title: "Assay's judgment layer (Workers AI engine)",
+    powers: 'typed judgment questions: eval judges, recall ranking, Errata triage',
     ttlHours: 24,
-    configured: () => !!envKey('FISH_API_KEY'),
-    // No voice key is a supported install: notifications stay silent and nothing errors (ISA 20261014-lifeos-installer ISC-21).
-    offWhenUnconfigured: 'off — no FISH_API_KEY, so notifications are silent. To turn voice on: bun LIFEOS/TOOLS/Secrets.ts set FISH_API_KEY, and set fish_reference_id under [da.voices.main] in LIFEOS_CONFIG.toml',
+    configured: () => !!envKey('CLOUDFLARE_ACCOUNT_ID') && !!envKey('CLOUDFLARE_API_TOKEN'),
+    // The judgment layer is optional (Setup/Glance.md): without its keys every caller fails open, which is a supported install.
+    offWhenUnconfigured: 'off — CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN is not set, so judgment-layer calls fail open. To turn it on: see LIFEOS/DOCUMENTATION/Setup/Glance.md',
     probeOffline: async () => {
-      if (!envKey('FISH_API_KEY')) return { ok: false, detail: 'FISH_API_KEY is not set (env or .env)' };
-      return { ok: true, detail: 'FISH_API_KEY configured' };
+      const missing = ['CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN'].filter((k) => !envKey(k));
+      return missing.length
+        ? { ok: false, detail: `${missing.join(' and ')} not set (env or .env)` }
+        : { ok: true, detail: 'CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set' };
     },
     probeNetwork: async () => {
-      const key = envKey('FISH_API_KEY');
-      if (!key) return { ok: false, detail: 'FISH_API_KEY is not set (env or .env)' };
+      // One fixed public sentence through ask() with the registered "probe" caller, the path of
+      // `bun LIFEOS/ASSAY/Engine.ts probe`; only Assay itself may call the raw engine.
+      const { engineProbeFailed, engineProbePassed } = await import('./lib/EngineProbe');
+      try {
+        const { ask } = await import('../ASSAY/Assay');
+        const r = await ask('The deploy finished and every test passed.', { urgent: { type: 'noul', instructions: 'Does this message express urgency?' } }, { caller: 'probe', timeoutMs: PROBE_TIMEOUT_MS });
+        return engineProbePassed(r);
+      } catch (e) {
+        return engineProbeFailed(e);
+      }
+    },
+    fixCmd: 'set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in <configRoot>/.env (LIFEOS/DOCUMENTATION/Setup/Glance.md), then: bun LIFEOS/TOOLS/Doctor.ts --network',
+  },
+  {
+    // public issue #2780, @jeroensangers: every pager text (SchedulerWatch freeze alarms, CloudPager site pages) goes through
+    // Relay's own-number channel; without it each alarm failed into a stderr line while Doctor reported the install healthy.
+    id: 'pager',
+    title: 'Pager texts (own-line alarms)',
+    powers: 'scheduler-freeze alarms and cloud site-health pages texted to your own number',
+    ttlHours: 24,
+    configured: () => pagerDoctor(pagerChannel(), null).configured,
+    offWhenUnconfigured: PAGER_OFF_DETAIL,
+    probeOffline: async () => {
+      const r = pagerDoctor(pagerChannel(), readPagerFailure());
+      return { ok: r.ok, detail: r.detail };
+    },
+    fixCmd: 'check Relay (its bridge config and send path), then: bun LIFEOS/TOOLS/Doctor.ts',
+  },
+  {
+    id: 'voice',
+    title: 'Voice notifications (ElevenLabs)',
+    powers: 'spoken notifications via the Pulse voice server',
+    ttlHours: 24,
+    configured: () => !!envKey('ELEVENLABS_API_KEY'),
+    // No voice key is a supported install: notifications stay silent and nothing errors (ISA 20261014-lifeos-installer ISC-21).
+    offWhenUnconfigured: 'off — no ELEVENLABS_API_KEY, so notifications are silent. To turn voice on: bun LIFEOS/TOOLS/Secrets.ts set ELEVENLABS_API_KEY, and set voice_id under [da.voices.main] in LIFEOS_CONFIG.toml',
+    probeOffline: async () => {
+      if (!envKey('ELEVENLABS_API_KEY')) return { ok: false, detail: 'ELEVENLABS_API_KEY is not set (env or .env)' };
+      return { ok: true, detail: 'ELEVENLABS_API_KEY configured' };
+    },
+    probeNetwork: async () => {
+      const key = envKey('ELEVENLABS_API_KEY');
+      if (!key) return { ok: false, detail: 'ELEVENLABS_API_KEY is not set (env or .env)' };
       // Probe the TTS endpoint itself, the exact path notifications use: a
       // one-word synthesis in the DA's main voice. Cost is negligible, and only
       // opted-in configured installs run it.
       try {
-        const { fishSpeak } = await import('./FishTTS');
-        const audio = await fishSpeak('ok', { voice: 'main', apiKey: key, timeoutMs: PROBE_TIMEOUT_MS });
+        const { elevenSpeak } = await import('./ElevenTTS');
+        const { CROSS_VENDOR } = await import('./models');
+        const audio = await elevenSpeak('ok', { voice: 'main', model: CROSS_VENDOR.elevenFast, apiKey: key, timeoutMs: PROBE_TIMEOUT_MS });
         return { ok: true, detail: `TTS round-trip OK (${audio.byteLength} bytes of audio on the notification path)` };
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        if (msg.includes('fish_reference_id')) {
-          return { ok: false, detail: `key set but no Fish voice configured — ${msg}`, fixCmd: 'set fish_reference_id under [da.voices.main] in LIFEOS_CONFIG.toml, then: bun LIFEOS/TOOLS/Doctor.ts --network' };
+        if (msg.includes('voice_id')) {
+          return { ok: false, detail: `key set but no ElevenLabs voice configured — ${msg}`, fixCmd: 'set voice_id under [da.voices.main] in LIFEOS_CONFIG.toml, then: bun LIFEOS/TOOLS/Doctor.ts --network' };
         }
-        const status = msg.match(/Fish API error: (\d{3})/)?.[1];
-        if (status === '401' || status === '403') return { ok: false, detail: `Fish rejected the key (${status}) — FISH_API_KEY is invalid or revoked` };
-        if (status === '402') return { ok: false, detail: 'Fish credit exhausted (402) — top up at fish.audio, key and voice are fine' };
+        const status = msg.match(/ElevenLabs API error: (\d{3})/)?.[1];
+        if (status === '401' || status === '403') return { ok: false, detail: `ElevenLabs rejected the request (${status}) — ELEVENLABS_API_KEY is invalid, revoked, out of quota or missing the text-to-speech permission` };
+        if (status === '402') return { ok: false, detail: 'ElevenLabs credit exhausted (402) — top up at elevenlabs.io, key and voice are fine' };
         if (status) return { ok: false, detail: `TTS failed (${status}): ${msg.slice(0, 120)}` };
-        return { ok: false, detail: `Fish unreachable (offline or timeout): ${msg.slice(0, 120)}` };
+        return { ok: false, detail: `ElevenLabs unreachable (offline or timeout): ${msg.slice(0, 120)}` };
       }
     },
-    fixCmd: 'set FISH_API_KEY in <configRoot>/.env',
+    fixCmd: 'set ELEVENLABS_API_KEY in <configRoot>/.env',
   },
 
   // ── external binaries shipped code shells out to ───────────────────────────
@@ -780,7 +1070,7 @@ const CAPS: CapSpec[] = [
     ttlHours: 24 * 7,
     configured: () => true, // shipped code shells out to `rg`; absence is broken, not unconfigured
     probeOffline: async () => probeLive({ bin: 'rg' }),
-    fixCmd: 'brew install ripgrep  (Linux: sudo apt-get install ripgrep)',
+    fixCmd: installHint('rg', 'brew install ripgrep  (Linux: sudo apt-get install ripgrep)'),
   },
   {
     id: 'imagemagick',
@@ -789,7 +1079,7 @@ const CAPS: CapSpec[] = [
     ttlHours: 24 * 7,
     configured: () => true, // the capture guard and Art both shell out to `magick`
     probeOffline: async () => probeLive({ bin: 'magick' }),
-    fixCmd: 'brew install imagemagick  (Linux: sudo apt-get install imagemagick)',
+    fixCmd: installHint('magick', 'brew install imagemagick  (Linux: sudo apt-get install imagemagick)'),
   },
   {
     id: 'gh',
@@ -798,7 +1088,7 @@ const CAPS: CapSpec[] = [
     ttlHours: 24 * 7,
     configured: () => true, // WorkSweep/CommitmentSweep/Pulse spawn `gh` with no fallback
     probeOffline: async () => probeLive({ bin: 'gh' }),
-    fixCmd: 'brew install gh && gh auth login  (Linux: see cli.github.com)',
+    fixCmd: installHint('gh', 'brew install gh && gh auth login  (Linux: see cli.github.com)', process.platform, 'gh auth login'),
   },
   {
     id: 'ffmpeg',
@@ -807,7 +1097,7 @@ const CAPS: CapSpec[] = [
     ttlHours: 24 * 7,
     configured: () => true, // SplitAndTranscribe and AudioEditor spawn `ffmpeg` directly; ffmpeg needs single-dash -version
     probeOffline: async () => probeLive({ bin: 'ffmpeg', versionArgs: ['-version'] }),
-    fixCmd: 'brew install ffmpeg  (Linux: sudo apt-get install ffmpeg)',
+    fixCmd: installHint('ffmpeg', 'brew install ffmpeg  (Linux: sudo apt-get install ffmpeg)'),
   },
   {
     id: 'ytdlp',
@@ -817,7 +1107,7 @@ const CAPS: CapSpec[] = [
     configured: () => true,
     // public issue #2066, @BS-WS04: yt-dlp is date-versioned and rots against YouTube; detect staleness > 180 days
     probeOffline: async () => probeLive({ bin: 'yt-dlp', staleAfterDays: 180 }),
-    fixCmd: 'brew install yt-dlp  (Linux: sudo apt-get install yt-dlp)',
+    fixCmd: installHint('yt-dlp', 'brew install yt-dlp  (Linux: sudo apt-get install yt-dlp)'), // public issue #2531, @flashrollin
   },
   {
     id: 'fabric',
@@ -842,7 +1132,7 @@ const CAPS: CapSpec[] = [
     ttlHours: 24 * 7,
     configured: () => true,
     probeOffline: async () => probeLive({ bin: 'jq' }),
-    fixCmd: 'brew install jq  (Linux: sudo apt-get install jq)',
+    fixCmd: installHint('jq', 'brew install jq  (Linux: sudo apt-get install jq)'),
   },
   {
     id: 'hook-interpreters',
@@ -874,18 +1164,125 @@ const CAPS: CapSpec[] = [
  *                                         interpreter must resolve
  * Returns one short string per broken hook; empty array means all resolve.
  */
-/** Expand `~`, `$VAR` and `${VAR}` the way the shell running a hook would. */
+/** Expand hook paths with `~`, `$VAR`, `${VAR}` or a `${VAR:-default}` path. */
 function expandPath(p: string): string {
   return p
     .replace(/^~(?=\/|$)/, HOME)
-    .replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g, (m, name: string) => {
+    .replace(/\$\{([A-Za-z_]\w*)(?::-((?:\$\{[A-Za-z_]\w*\}|[^{}])*))?\}|\$([A-Za-z_]\w*)/g, (match, braced: string | undefined, fallback: string | undefined, bare: string) => {
+      const name = braced ?? bare;
+      const value = process.env[name];
+      if (fallback !== undefined) return value || expandPath(fallback);
       // Claude Code supplies these at hook time; Doctor's own env may not have
       // them, and both point at the install root here.
       if (name === 'CLAUDE_PROJECT_DIR' || name === 'CLAUDE_CONFIG_DIR') {
-        return process.env[name] || CONFIG_ROOT;
+        return value || CONFIG_ROOT;
       }
-      return process.env[name] ?? m;
+      return value ?? match;
     });
+}
+
+// ── inline-shell hook commands (public issue #2427, @udeepji) ────────────────
+// A hook's `command` is run by a shell, so it may be a snippet (`if [ -f x ]; then bun y.ts; fi`,
+// `FOO=1 bun x.ts`, `(cd d && bun y.ts)`), not just `<interpreter> <script>`. Splitting such a
+// snippet on whitespace and looking its first word up on PATH reports `if: not on PATH`.
+// Shell syntax is checked by PARSING it with `sh -n` (reads the command, never runs it).
+
+/** Leading `VAR=value` assignments (value bare, "double" or 'single' quoted), each followed by space or end. */
+const ASSIGNMENT_PREFIX = /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)(?:\s+|$))+/;
+/** First words that start a shell compound command rather than name a program. */
+const SHELL_COMPOUND_START = new Set(['if', 'case', 'for', 'while', 'until', '{', '!', '[[']);
+/** Shell builtins with no binary on PATH on every platform; a snippet may legitimately start with one. */
+const SHELL_BUILTINS = new Set([
+  'cd', 'export', 'source', '.', ':', 'exit', 'set', 'unset', 'eval', 'exec', 'read', 'trap', 'type', 'command',
+  'alias', 'wait', 'umask', 'shift', 'return', 'break', 'continue', 'local', 'true', 'false', 'test', '[', 'echo', 'printf', 'pwd', 'kill',
+]);
+
+/** True when `cmd` has shell control syntax outside quotes: ; & | < > ( ) newline, `$(` or a backtick. */
+function hasShellControlSyntax(cmd: string): boolean {
+  let q: '' | "'" | '"' = '';
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    if (q === "'") { if (c === "'") q = ''; continue; }
+    if (c === '\\') { i++; continue; }
+    if (c === '`' || (c === '$' && cmd[i + 1] === '(')) return true;
+    if (q === '"') { if (c === '"') q = ''; continue; }
+    if (c === "'" || c === '"') { q = c; continue; }
+    if (';&|<>()\n'.includes(c)) return true;
+  }
+  return false;
+}
+
+/**
+ * Parse-only syntax check of a shell snippet. null = parses; a string = why not (or why it cannot be
+ * judged). `sh -n -c` never executes the command, and the snippet travels as one argv element, so
+ * nothing in it is interpreted by Doctor. No `sh` is an unknown, never a pass.
+ */
+function shellSyntaxProblem(cmd: string): string | null {
+  const label = cmd.length > 60 ? cmd.slice(0, 57) + '...' : cmd;
+  const sh = whichPath('sh');
+  if (!sh) return `${label}: shell snippet, and sh is not on PATH to parse-check it (unknown)`;
+  let r;
+  try { r = Bun.spawnSync([sh, '-n', '-c', cmd], { stdout: 'ignore', stderr: 'pipe', stdin: 'ignore', timeout: 5000 }); }
+  catch (e) { return `${label}: shell snippet could not be parse-checked (${(e as Error).message}) (unknown)`; }
+  if (r.exitCode === 0) return null;
+  const why = new TextDecoder().decode(r.stderr).trim().split('\n')[0]?.replace(/^.*?: /, '') || `sh -n exited ${r.exitCode}`;
+  return `${label}: shell syntax problem (${why})`;
+}
+
+/** Words of the first simple command, without evaluating expansions or shell syntax. */
+function hookWords(command: string): string[] | null {
+  const words: string[] = [];
+  let quote = '';
+  let word = '';
+  let started = false;
+  const flush = () => {
+    if (started) words.push(word);
+    word = '';
+    started = false;
+  };
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    const next = command[i + 1];
+    if (!quote) {
+      if (';&|<>()\n'.includes(c) || (c === '#' && !started)) break;
+      if (/\s/.test(c)) { flush(); continue; }
+    }
+    started = true;
+    if (c === quote) { quote = ''; continue; }
+    if (!quote && (c === '"' || c === "'")) { quote = c; continue; }
+    if (c === '\\' && quote !== "'") {
+      if (IS_WIN && (/^[A-Za-z]:/.test(word) || (!word && next === '\\') || word.startsWith('\\'))) {
+        if (next === quote) { word += next; i++; }
+        else word += c;
+        continue;
+      }
+      if (next === undefined) return null;
+      if (!quote || /[\\"$`\n]/.test(next)) {
+        if (next !== '\n') word += next;
+        i++;
+        continue;
+      }
+    }
+    word += c;
+  }
+  if (quote) return null;
+  flush();
+  return words;
+}
+
+const SCRIPT_INTERPRETER = /^(?:bun|node|deno|bash|sh|zsh|python(?:[23](?:\.\d+)?)?|ruby|perl)(?:\.exe)?$/i;
+const hookFilename = (path: string) => path.split(/[/\\]/).pop() ?? path;
+
+function interpreterScript(raw: string, tokens: string[]): string | undefined {
+  const interpreter = hookFilename(tokens[0] ?? '');
+  if (!SCRIPT_INTERPRETER.test(interpreter)) return undefined;
+  if (/^bun(?:\.exe)?$/i.test(interpreter)) {
+    const parsed = hookCommandScript(raw);
+    if (parsed && parsed !== tokens[0] && !/^bun(?:\.exe)?$/i.test(hookFilename(parsed))) return parsed;
+  }
+  const start = (/^(?:bun|deno)(?:\.exe)?$/i.test(interpreter) && tokens[1] === 'run') ? 2 : 1;
+  const script = tokens[tokens[start] === '--' ? start + 1 : start];
+  return script?.startsWith('-') ? undefined : script;
 }
 
 function hookInterpreterProblems(): string[] {
@@ -914,11 +1311,58 @@ function hookInterpreterProblems(): string[] {
 
   const problems: string[] = [];
   const seen = new Set<string>();
-  for (const raw of commands) {
+  for (const rawCommand of commands) {
+    // Leading `VAR=value` assignments are environment for the command, not the command:
+    // strip them and judge the real command that follows.
+    const whole = rawCommand.trim();
+    const assigned = whole.match(ASSIGNMENT_PREFIX);
+    // An assignment whose value is itself shell syntax (`FOO=$(date) bun x.ts`) cannot be split by
+    // whitespace; parse the whole line instead of guessing where the command starts.
+    if (assigned && hasShellControlSyntax(assigned[0])) {
+      const key = `sh:${whole}`;
+      if (!seen.has(key)) { seen.add(key); const bad = shellSyntaxProblem(whole); if (bad) problems.push(bad); }
+      continue;
+    }
+    const raw = assigned ? whole.slice(assigned[0].length).trim() : whole;
+    if (!raw) {
+      const key = `assign:${rawCommand.trim()}`;
+      if (!seen.has(key)) { seen.add(key); problems.push(`${rawCommand.trim().slice(0, 60)}: only variable assignments, no command to run`); }
+      continue;
+    }
     // First token wins: `bun x.ts` → bun; `/path/x.hook.ts` → the script itself.
-    const tokens = raw.trim().split(/\s+/);
-    const first = tokens[0]?.replace(/^["']|["']$/g, '') ?? '';
-    if (!first || seen.has(first)) continue;
+    const tokens = hookWords(raw);
+    if (!tokens) {
+      const key = `syntax:${raw}`;
+      if (!seen.has(key)) problems.push(`${raw.slice(0, 60)}: shell syntax problem (unclosed quote or escape)`);
+      seen.add(key);
+      continue;
+    }
+    const first = tokens[0] ?? '';
+    // Shell syntax (compound command, group, or control operators) is parse-checked, never skipped.
+    // A snippet that begins with a compound command or group has no single interpreter to resolve.
+    // One that merely chains commands (`bun x.ts && echo done`) still has its first program checked,
+    // so a missing interpreter is not hidden behind an operator.
+    const compound = SHELL_COMPOUND_START.has(first) || raw.startsWith('(');
+    if (compound || hasShellControlSyntax(raw)) {
+      const key = `sh:${raw}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const bad = shellSyntaxProblem(raw);
+      if (bad) { problems.push(bad); continue; }
+      if (compound || SHELL_BUILTINS.has(first)) continue;
+    }
+    if (!first) continue;
+    const script = interpreterScript(raw, tokens);
+    if (script && /[/\\]/.test(script) && !/[*?]/.test(script)) {
+      const file = expandPath(script);
+      const key = `script:${file}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        if (file.includes('$') && !existsSync(file)) problems.push(`${hookFilename(script)}: script path has an unresolved variable (unknown)`);
+        else if (!existsSync(resolve(CONFIG_ROOT, file))) problems.push(`${hookFilename(file)}: file not found`);
+      }
+    }
+    if (seen.has(first)) continue;
     seen.add(first);
     const resolved = expandPath(first);
     // An unexpandable $VAR means Doctor's env differs from the hook's, so it
@@ -1059,6 +1503,11 @@ function isStale(r: CapResult): boolean {
 
 async function probeAll(network: boolean): Promise<Manifest> {
   const m = loadManifest();
+  const currentIds = new Set(CAPS.map((cap) => cap.id));
+  for (const id of Object.keys(m.capabilities)) {
+    if (!currentIds.has(id)) delete m.capabilities[id];
+  }
+  m.ackedBroken = (m.ackedBroken || []).filter((id) => currentIds.has(id));
   for (const cap of CAPS) {
     const prev = m.capabilities[cap.id];
     if (prev?.state === 'declined') continue; // declined is silent and sticky
@@ -1081,7 +1530,9 @@ async function probeAll(network: boolean): Promise<Manifest> {
       probeClass === 'offline' && res.ok &&
       prev?.state === 'broken' && prev.probeClass === 'network' && !isStale(prev)
     ) {
-      m.capabilities[cap.id] = { ...prev, detail: `${prev.detail} [network verdict kept]` };
+      // Add the note once, never stacked run after run (public PR #2564, @hjbrandt).
+      const KEPT = ' [network verdict kept]';
+      m.capabilities[cap.id] = { ...prev, detail: prev.detail.endsWith(KEPT) ? prev.detail : `${prev.detail}${KEPT}` };
       continue;
     }
     m.capabilities[cap.id] = {
@@ -1138,43 +1589,80 @@ function statuslineGlyph(): string {
 // v1 scope: hooks only, two inventories. "Observed" (fire evidence from
 // observability logs) is deferred — noted in the output so absence is loud.
 function reconcileHooks(): { unwired: string[]; missing: string[]; note: string } {
-  const hooksDir = join(CONFIG_ROOT, 'hooks');
-  const settingsPath = join(CONFIG_ROOT, 'settings.json');
-  const declared = existsSync(hooksDir)
-    ? readdirSync(hooksDir).filter(f => f.endsWith('.hook.ts') || f.endsWith('.hook.sh'))
-    : [];
-  let registeredBlob = '';
+  const hookFile = /\.hook\.(?:ts|js|sh)$/;
+  const systemHooks = join(CONFIG_ROOT, 'hooks');
+  const hookDirs = [systemHooks, join(LIFEOS_DIR, 'USER', 'HOOKS')];
+  const declared = new Set<string>();
+  const discover = (dir: string): void => {
+    try {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) discover(path);
+        else if (hookFile.test(entry.name) && existsSync(path)) declared.add(path);
+      }
+    } catch {}
+  };
+  hookDirs.forEach(discover);
+  const onDisk = new Set([...declared].filter(path => dirname(path) === systemHooks).map(path => basename(path).replace(hookFile, '')));
+  const wired = new Set<string>();
+  const missing = new Set<string>();
+  const sourceQueue = new Set<string>([join(LIFEOS_DIR, 'TOOLS', 'HookBridge.ts')]);
+  const wire = (path: string): void => {
+    if (!existsSync(path)) { missing.add(basename(path)); return; }
+    if (!declared.has(path)) {
+      try {
+        const actual = realpathSync(path);
+        path = [...declared].find(candidate => realpathSync(candidate) === actual) ?? path;
+      } catch {}
+    }
+    if (declared.has(path)) {
+      wired.add(path);
+      sourceQueue.add(path);
+    }
+  };
   try {
-    const s = JSON.parse(readFileSync(settingsPath, 'utf8'));
-    registeredBlob = JSON.stringify(s.hooks || {});
-  } catch {}
-  // Direct registration by filename, then expand through dispatcher imports:
-  // registered hooks that import sibling hook files wire them indirectly
-  // (e.g. a PreToolUse dispatcher invoking per-domain guards). Without this
-  // expansion the reconciler cries wolf on every dispatched hook.
-  const registered = new Set(declared.filter(f => registeredBlob.includes(f)));
-  let grew = true;
-  while (grew) {
-    grew = false;
-    for (const f of [...registered]) {
-      let src = '';
-      try { src = readFileSync(join(hooksDir, f), 'utf8'); } catch { continue; }
-      for (const g of declared) {
-        if (registered.has(g)) continue;
-        const base = g.replace(/\.hook\.(ts|sh)$/, '');
-        // Real import/require statements only — a comment mention is not wiring.
-        if (new RegExp(`(?:from\\s+['"]\\./${base}\\.hook['"]|require\\(['"]\\./${base}\\.hook['"]\\)|import\\(['"]\\./${base}\\.hook['"]\\))`).test(src)) {
-          registered.add(g); grew = true;
+    const s = JSON.parse(readFileSync(join(CONFIG_ROOT, 'settings.json'), 'utf8'));
+    for (const groups of Object.values(s.hooks ?? {})) {
+      if (!Array.isArray(groups)) continue;
+      for (const group of groups) {
+        if (!Array.isArray(group?.hooks)) continue;
+        for (const entry of group.hooks) {
+          if (typeof entry?.command !== 'string') continue;
+          const raw = entry.command.trim().replace(ASSIGNMENT_PREFIX, '');
+          const tokens = hookWords(raw);
+          const script = tokens?.length ? interpreterScript(raw, tokens) ?? tokens[0] : undefined;
+          if (script && hookFile.test(script) && /[/\\]/.test(script)) {
+            wire(resolve(CONFIG_ROOT, expandPath(script)));
+          } else {
+            for (const candidate of scriptsOf(entry.command, CONFIG_ROOT, HOME)) {
+              const path = candidate.kind === 'install' ? candidate.rel : expandPath(candidate.label);
+              if (hookFile.test(path) && /[/\\]/.test(path)) wire(resolve(CONFIG_ROOT, path));
+            }
+          }
         }
       }
     }
+  } catch {}
+  for (const source of sourceQueue) {
+    let src: string;
+    try { src = readFileSync(source, 'utf8'); } catch { continue; }
+    if (dirname(source) === systemHooks) {
+      for (const member of membersOf(src, basename(source).replace(hookFile, ''), onDisk)) {
+        const base = join(CONFIG_ROOT, member.file).replace(hookFile, '');
+        for (const ext of ['.hook.ts', '.hook.js', '.hook.sh']) if (declared.has(base + ext)) wire(base + ext);
+      }
+    }
+    for (const [, specifier] of stripComments(src).matchAll(/(?:\bfrom\s+|\bimport\s*(?:\(\s*)?|\brequire\(\s*)['"](\.{1,2}\/[^'"]+)['"]/g)) {
+      const base = resolve(dirname(source), specifier);
+      if (!hookDirs.some(dir => base.startsWith(dir + sep))) continue;
+      const imported = ['', '.ts', '.js', '.sh'].map(ext => base + ext).find(path => declared.has(path) || /\.[jt]s$/.test(path) && existsSync(path));
+      if (!imported) continue;
+      if (declared.has(imported)) wire(imported);
+      else sourceQueue.add(imported);
+    }
   }
-  const unwired = declared.filter(f => !registered.has(f));
-  // wired-but-missing: registered commands referencing hook files not on disk
-  const missing = [...registeredBlob.matchAll(/([A-Za-z0-9_-]+\.hook\.(?:ts|sh))/g)]
-    .map(m => m[1]).filter((f, i, a) => a.indexOf(f) === i)
-    .filter(f => !declared.includes(f));
-  return { unwired, missing, note: 'v1 reconciles declared (hooks/ dir) vs registered (settings.json); observed-fire evidence deferred' };
+  const unwired = [...declared].filter(path => !wired.has(path)).map(path => basename(path)).sort();
+  return { unwired, missing: [...missing].sort(), note: 'Reconciles installed hooks with settings registrations, dispatcher members and HookBridge imports. Observed-fire evidence is deferred.' };
 }
 
 const args = process.argv.slice(2);

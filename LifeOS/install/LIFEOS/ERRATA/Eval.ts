@@ -15,7 +15,8 @@
  * with a 2-of-3 majority as gold, and sessions as the unit of uncertainty.
  *
  * `sample` draws from exchanges that detect has answered: `--failures` the v4 composer calls
- * failures and the rest non-failures, so recall is measurable, with at most `--per-session` rows
+ * failures (the model file's detect head while every registry cut is still provisional, since
+ * those cuts call almost nothing a failure) and the rest non-failures, so recall is measurable, with at most `--per-session` rows
  * from any one session. Because the draw is stratified on v4's own call, `score` reweights each
  * stratum to its share of the corpus; the weighted numbers are population estimates and the
  * `--check` decision uses them. Labelers see only gold-input.jsonl: the same scrubbed fields Glance
@@ -29,8 +30,7 @@
  * Two sets. `gold` (gold-input.jsonl, labels-gold/) is where the combiner and the cuts are fitted
  * (Train.ts), so its v4 numbers are session-grouped 5-fold, out of fold. `holdout`
  * (holdout-input.jsonl, labels-holdout/, eval/holdout-meta.json) shares no session with gold and is
- * never fitted on: there the shipped model file and registry cuts are scored as they stand, with
- * the holdout's own corpus reweighting. The shipped picker is the combiner when triage-model.json
+ * never fitted on. The holdout scores the configured model and registry cuts with its own corpus weights. The picker uses the combiner when a trained USER model
  * is present and valid, else the composer; when the model file carries an active class tier
  * (ClassTier.ts), the shipped picker is that combiner with the model naming each detected failure's
  * class and, with the second look on, flagging what the detect head passed. The tier's answers for
@@ -47,12 +47,12 @@ import { join } from "node:path";
 import { judgeMany, loadCallers, thresholdRows, type CallerConfig, type ManyResult } from "../ASSAY/Assay";
 import type { Questions } from "../ASSAY/Engine";
 import { invariant } from "../TOOLS/Invariant";
-import { kappa, majority as majorityVote } from "../ROUTER/LaneConsensus";
+import { kappa, majority as majorityVote } from "./Agreement";
 import { mulberry32, seededShuffle, questions as V3_QUESTIONS } from "./Audit";
 import { loadExchanges, v4Dir, type Exchange } from "./Exchanges";
-import { ASKED_FOR, BOUNDARY_RULES, CLASS_CHOICE_NOTE, DISCRIMINATOR_IDS, FAILURE_DEFINITION, READING_RULE, GROUPS, KEPT_DISCRIMINATORS, KNOWN_IDS, QUESTION_IDS, SLOT_IDS, V3_CLASSES, composeDetect, composeDiagnosis, pairTruth, prob, questionsFor, toSlots, DISCRIMINATORS, type Cuts } from "./Questions";
+import { ASKED_FOR, BOUNDARY_RULES, CLASS_CHOICE_NOTE, DISCRIMINATOR_IDS, FAILURE_DEFINITION, READING_RULE, GROUPS, KEPT_DISCRIMINATORS, KNOWN_IDS, QUESTION_IDS, SLOT_IDS, V3_CLASSES, composeDiagnosis, pairTruth, prob, questionsFor, toSlots, DISCRIMINATORS, type Cuts } from "./Questions";
 import { frustrationRead } from "./Signals";
-import { CALLER, buildExchangeState, callerCuts, loadAnswers } from "./Triage4";
+import { CALLER, buildExchangeState, callerCuts, isFailure, loadAnswers } from "./Triage4";
 import { contextOf, loadTriageModel, predictTriage, type TriageModel } from "./Combiner";
 import { PROMPT_VERSION, activeTier, answerFor, classify, loadTier, secondLookFlags, type ClassifyOptions, type TierAnswer } from "./ClassTier";
 import { bestCut, crossValidate, discriminatorScores, goldSlot, heldOutBalanced, isMajorityFailure, scoreCut, type Sample } from "./Train";
@@ -92,8 +92,13 @@ function writeAtomic(path: string, body: string): void {
 // ── sample ──────────────────────────────────────────────────────────────────
 
 export type GoldInput = { id: string; user_previous_request?: string; assistant_recent_tool_calls?: string; assistant_previous_reply_end?: string; user_message: string };
-export type SampleOptions = { n?: number; failures?: number; perSession?: number; seed?: number; force?: boolean; dir?: string; cuts?: Cuts };
-export type GoldMeta = { seed: number; n: number; failures: number; per_session: number; population: { failures: number; non_failures: number }; strata: Record<string, boolean>; created: string };
+export type SampleOptions = { n?: number; failures?: number; perSession?: number; seed?: number; force?: boolean; dir?: string; cuts?: Cuts; model?: TriageModel | null };
+export type GoldMeta = { seed: number; n: number; failures: number; per_session: number; population: { failures: number; non_failures: number }; strata: Record<string, boolean>; created: string; stratified_on?: string };
+
+/** Whether any errata-triage threshold has been calibrated; until one has, every cut is the provisional registry value. */
+function registryCalibrated(cfg: CallerConfig | undefined = loadCallers()[CALLER]): boolean {
+  return Object.values(thresholdRows(cfg) as Record<string, { calibrated?: unknown }>).some((t) => !!t.calibrated);
+}
 
 /** Take up to `need` items in shuffled order, at most `cap` per session across `counts`. Pure over its inputs. */
 export function stratifiedTake(pool: Exchange[], need: number, cap: number, counts: Map<string, number>, seed: number): Exchange[] {
@@ -114,22 +119,30 @@ export function sample(opts: SampleOptions = {}): { path: string; meta: GoldMeta
   invariant(want <= n && want >= 0 && cap >= 1, "sample: failures must be within n, per-session at least 1");
   if (existsSync(goldInputPath(dir)) && !opts.force) throw new Error(`${goldInputPath(dir)} exists; labelers may have started. Pass --force to redraw.`);
   const cuts = opts.cuts ?? callerCuts();
+  const provisional = !opts.cuts && !registryCalibrated();
+  const model = opts.model !== undefined ? opts.model : provisional ? loadTriageModel() : null;
+  // A fresh installation must be able to draw the labels it needs before training or calibration.
+  const bootstrap = provisional && !model;
+  const drawCuts = bootstrap ? Object.fromEntries(Object.keys(cuts).map((key) => [key, 0.5])) : cuts;
+  const stratifiedOn = model ? "the model file's detect head (registry cuts provisional)"
+    : bootstrap ? "the v4 composer at midpoint cuts (before training and calibration)"
+    : "the v4 composer at the registry cuts";
   const { detect } = loadAnswers(dir);
   const failures: Exchange[] = [], rest: Exchange[] = [];
   for (const e of loadExchanges(dir)) {
     const a = detect.get(e.id);
-    const d = a ? composeDetect(toSlots(a), toSlots(cuts)) : null;
-    if (d) (d.is_failure ? failures : rest).push(e);
+    const fails = a ? isFailure(e, a, drawCuts, model) : null;
+    if (fails !== null) (fails ? failures : rest).push(e);
   }
   const counts = new Map<string, number>();
   const f = stratifiedTake(failures, want, cap, counts, seed);
   const r = stratifiedTake(rest, n - want, cap, counts, seed + 1);
-  if (f.length < want || r.length < n - want) throw new Error(`sample: only ${f.length}/${want} failures and ${r.length}/${n - want} non-failures under a per-session cap of ${cap}`);
+  if (f.length < want || r.length < n - want) throw new Error(`sample: only ${f.length}/${want} failures and ${r.length}/${n - want} non-failures under a per-session cap of ${cap}, stratified on ${stratifiedOn}`);
   const rows: GoldInput[] = seededShuffle([...f, ...r], seed + 2).map((e) => ({ id: e.id, ...JSON.parse(buildExchangeState(e)) }));
   invariant(rows.length === n && new Set(rows.map((x) => x.id)).size === n, "sample: gold ids must be unique and exactly n");
   invariant(rows.every((x) => Object.keys(x).every((k) => ["id", "user_previous_request", "assistant_recent_tool_calls", "assistant_previous_reply_end", "user_message"].includes(k))), "sample: a gold row carries a field a labeler must not see");
   const strata = Object.fromEntries([...f.map((e) => [e.id, true]), ...r.map((e) => [e.id, false])]);
-  const meta: GoldMeta = { seed, n, failures: want, per_session: cap, population: { failures: failures.length, non_failures: rest.length }, strata, created: new Date().toISOString() };
+  const meta: GoldMeta = { seed, n, failures: want, per_session: cap, population: { failures: failures.length, non_failures: rest.length }, strata, created: new Date().toISOString(), stratified_on: stratifiedOn };
   writeAtomic(goldInputPath(dir), rows.map((x) => JSON.stringify(x)).join("\n") + "\n");
   writeAtomic(goldMetaPath(dir), JSON.stringify(meta, null, 2) + "\n");
   return { path: goldInputPath(dir), meta };
@@ -411,6 +424,12 @@ export const ISC53_BAR = 0.8;
  * reads class given detection: among the failures the shipped detector flags, the shipped class.
  */
 export const ISC56_BAR = 0.8;
+/**
+ * Fewer majority failures than this and a check reads as an anecdote: at 15 the 95% interval on an 80% recall
+ * is about ±20 points, so a PASS says little. The check line prints the count beside the verdict and flags a set
+ * under this size; the verdict itself is unchanged. public issue #2752, @gjaworski86
+ */
+export const MIN_MAJORITY_FAILURES = 30;
 
 /** A picker's class accuracy among majority failures, weighted and sample, with session-resampled 95% intervals. Pure. */
 export function amongFailuresScore<T extends Row & { gold: { failure: boolean; class: string | null } }>(items: T[], pick: (i: T) => string | boolean | null): AmongFailures {
@@ -641,7 +660,9 @@ export async function score(opts: ScoreOptions = {}): Promise<ScoreResult> {
   const barsMet = !!given && given.weighted >= ISC53_BAR && !!recall && recall.weighted >= ISC56_BAR;
   const ok = beats && (set !== "holdout" || barsMet);
   const bars = `class given detection ${fmt(given?.weighted ?? NaN)} (ISC-53, bar ${fmt(ISC53_BAR)}), recall among majority failures ${fmt(recall?.weighted ?? NaN)} (ISC-56, bar ${fmt(ISC56_BAR)}), end to end ${fmt(among?.weighted ?? NaN)}`;
-  lines.push("", `check (${set}): ${ok ? "PASS" : "FAIL"} (${shipped.name} must beat v3 on class, and v3 and the regex on detection, weighted${set === "holdout" ? `; and clear both bars, weighted: ${bars}` : `; the bars gate the holdout, gold reads ${bars}`})`);
+  const majorityFailures = items.filter(isMajorityFailure).length;
+  const thin = majorityFailures < MIN_MAJORITY_FAILURES ? `, under the ${MIN_MAJORITY_FAILURES} a check needs before it reads as proof` : "";
+  lines.push("", `check (${set}): ${ok ? "PASS" : "FAIL"} on ${majorityFailures} majority failures${thin} (${shipped.name} must beat v3 on class, and v3 and the regex on detection, weighted${set === "holdout" ? `; and clear both bars, weighted: ${bars}` : `; the bars gate the holdout, gold reads ${bars}`})`);
   return { ok, lines, missing: 0, shipped: shipped.name, ...result, among, given, recall };
 }
 

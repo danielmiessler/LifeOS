@@ -6,7 +6,7 @@ evals:
     falsifier: "the reviewer finds the prompt omits a material requirement or its output contract cannot guide the intended downstream task"
 metadata:
   short-description: "Generate, compose, or optimize reusable prompts and templates, including system prompts. Produces prompts, not final domain content."
-version: 1.1.40
+version: 1.0.1.48
 description: "Meta-prompting standard library for generating, optimizing, and composing prompts programmatically via Standards, Handlebars Templates, and Tools; output is always a prompt to use elsewhere, not final content. USE WHEN meta-prompting, template generation, prompt optimization, prompt engineering, write a prompt, create system prompt, Handlebars template. NOT FOR generating final content (use the appropriate domain skill), or any eval: judge prompts, rubrics, scoring, grading or comparing outputs all run through Assay, the one eval system."
 ---
 
@@ -63,7 +63,7 @@ First-time setup for the template tools is in [Setup.md](Setup.md).
 
 ## Gotchas
 
-- **`Tools/` is the only tool directory.** A byte-identical stale copy under `Templates/Tools/` was removed on 2026-10-14 (LOSIntegrity cruft sweep); edit and import `Tools/`, which `Tools/RenderTemplate.test.ts` covers.
+- **`Tools/` is the only tool directory.** Edit and import `Tools/`; never recreate a copy under `Templates/Tools/`, which a stale byte-identical duplicate once shadowed.
 
 ## Examples
 

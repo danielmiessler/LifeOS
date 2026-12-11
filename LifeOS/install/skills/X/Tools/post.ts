@@ -28,11 +28,12 @@ import { isVideoFile, videoPiiGate } from "../../../LIFEOS/TOOLS/VideoPiiGate";
 import { existsSync, statSync, readFileSync } from "fs";
 import { createHash } from "node:crypto";
 import { resolve } from "path";
-import { formatBlocked, gatedTransmit, type GateDeps } from "../../../LIFEOS/TOOLS/lib/SendGate.ts";
+import { formatBlocked, gatedTransmit, voiceHold, type GateDeps } from "../../../LIFEOS/TOOLS/lib/SendGate.ts";
 import { homedir } from "node:os";
 
 const HOME_DIR = process.env.HOME ?? process.env.USERPROFILE ?? homedir();  // USERPROFILE covers Windows, where HOME is unset
 import { assertValidTweetText, getTweetWeightedLength, MAX_LONG_POST_LENGTH } from "./TwitterText";
+import { fileSha256 } from "../../../LIFEOS/TOOLS/lib/FileSha.ts";
 
 interface TweetSpec {
   text: string;
@@ -78,7 +79,7 @@ export async function postTweet(
       // not what reaches X. Each copy is re-hashed against the gate's sha as the last check before the upload.
       const proofed = g.items.filter((i) => i.role === "attachment");
       if (proofed.length !== mediaFiles.length) throw new Error("gate returned a different media set than was asked; nothing sent");
-      for (const p of proofed) if (createHash("sha256").update(readFileSync(p.file)).digest("hex") !== p.sha256) throw new Error("proofed media copy changed; nothing sent");
+      for (const p of proofed) if (fileSha256(p.file) !== p.sha256) throw new Error("proofed media copy changed; nothing sent");
       return transmitTweet(spec, proofed.map((p) => p.file), opts);
     },
     opts.gate,
@@ -268,6 +269,11 @@ ${text}${mediaNote}`);
   }
 
   if (dryRun) {
+    // The voice check the live post will face, for each tweet's exact text (post-voice-check ISC-4).
+    for (const [i, sp] of specs.entries()) {
+      const why = voiceHold({ channel: "x", destination: "publish", body: sp.text });
+      console.log(`Voice check, tweet ${i + 1}: ${why ? `HELD — ${why}` : "passed by the writing system"}`);
+    }
     console.log("\nDry run — all tweets valid. No posts sent.");
     return;
   }

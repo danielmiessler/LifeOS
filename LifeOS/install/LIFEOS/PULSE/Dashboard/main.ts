@@ -1,7 +1,7 @@
 import {app,BrowserWindow,WebContentsView,ipcMain,Menu,shell,screen} from 'electron';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {readFeed} from './backend';
+import {readFeed,readModules,readUserPanes} from './backend';
 import {safeLink,boardBounds,validView,embeds,isFeed,type ViewRequest} from './model';
 import {isPageHref} from './tabs';
 import {parseState,restoreWindowBounds} from '../Desktop/policy';
@@ -26,7 +26,7 @@ app.whenReady().then(()=>{
  const page=join(app.getAppPath(),'dist/index.html');
  const trusted=pathToFileURL(page).href;
  const bounds=restoreWindowBounds(readState(),screen.getAllDisplays().map(d=>d.workArea),screen.getPrimaryDisplay().workArea);
- win=new BrowserWindow({...bounds,minWidth:900,minHeight:650,title:'Pulse Dashboard',backgroundColor:'#050b17',webPreferences:{preload:join(app.getAppPath(),'dist/preload.cjs'),nodeIntegration:false,contextIsolation:true,sandbox:true}});
+ win=new BrowserWindow({...bounds,minWidth:900,minHeight:650,title:'Pulse Dashboard',backgroundColor:'#020511',webPreferences:{preload:join(app.getAppPath(),'dist/preload.cjs'),nodeIntegration:false,contextIsolation:true,sandbox:true}});
  win.webContents.session.setPermissionRequestHandler((_wc,_permission,callback)=>callback(false));
  win.webContents.on('will-navigate',(event,url)=>{if(url!==trusted)event.preventDefault()});
  win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
@@ -38,7 +38,7 @@ app.whenReady().then(()=>{
   let entry=views.get(id);
   if(!entry){
    const view=new WebContentsView({webPreferences:{...viewPreferences,partition:'persist:pulse-dashboard-'+id}});
-   view.setBackgroundColor('#050b17');
+   view.setBackgroundColor('#020511');
    win!.contentView.addChildView(view);view.setVisible(false);
    entry={view,url:'',ready:false,request:null};views.set(id,entry);
    const wc=view.webContents;
@@ -67,6 +67,8 @@ app.whenReady().then(()=>{
  win.on('resize',()=>{placeAll();writeState()});win.on('move',writeState);
  win.on('closed',()=>{for(const entry of views.values()){entry.recovery?.dispose();if(!entry.view.webContents.isDestroyed())entry.view.webContents.close()}views.clear()});
  ipcMain.handle('dashboard:read',async(event,id)=>{if(!fromShell(event))throw new Error('Untrusted caller');return readFeed(id)});
+ ipcMain.handle('dashboard:panes',async(event)=>{if(!fromShell(event))throw new Error('Untrusted caller');return readUserPanes()});
+ ipcMain.handle('dashboard:modules',async(event)=>{if(!fromShell(event))throw new Error('Untrusted caller');return readModules()});
  ipcMain.handle('dashboard:link',async(event,url)=>{if(!fromShell(event))throw new Error('Untrusted caller');const safe=safeLink(url);if(!safe)throw new Error('Unsafe link');await shell.openExternal(safe)});
  const command=(name:string)=>()=>send('dashboard:command',name);
  Menu.setApplicationMenu(Menu.buildFromTemplate([

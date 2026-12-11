@@ -1,9 +1,15 @@
 import { NextResponse } from "next/server"
 import { getTelosContext } from "@/lib/telos-data"
-import { spawn } from "child_process"
+import { crossOriginRefusal } from "@/lib/write-guard"
+import { inferenceCommand, configRoot, runChild } from "@/lib/inference"
 
 export async function POST(request: Request) {
   try {
+    // Personal TELOS reaches the caller here, so the same loopback and same-origin rule as the file routes applies.
+    const refusal = crossOriginRefusal(request.headers)
+    if (refusal) {
+      return NextResponse.json({ error: `Chat refused: ${refusal}` }, { status: 403 })
+    }
     const { message } = await request.json()
 
     if (!message) {
@@ -28,31 +34,8 @@ When answering questions:
 - Keep responses concise but informative`
 
     // Use Inference tool instead of direct API
-    const inferenceResult = await new Promise<{ success: boolean; output?: string; error?: string }>((resolve) => {
-      const homeDir = process.env.HOME || ''
-      // medium (Sonnet): cross-section synthesis over the user's full TELOS; low/haiku goes shallow (task-intelligence review P3)
-      const proc = spawn('bun', ['run', `${homeDir}/.claude/LIFEOS/TOOLS/Inference.ts`, '--level', 'medium', systemPrompt, message], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-      })
-
-      let stdout = ''
-      let stderr = ''
-
-      proc.stdout.on('data', (data) => { stdout += data.toString() })
-      proc.stderr.on('data', (data) => { stderr += data.toString() })
-
-      proc.on('close', (code) => {
-        if (code !== 0) {
-          resolve({ success: false, error: stderr || `Process exited with code ${code}` })
-        } else {
-          resolve({ success: true, output: stdout.trim() })
-        }
-      })
-
-      proc.on('error', (err) => {
-        resolve({ success: false, error: err.message })
-      })
-    })
+    const { cmd, args } = inferenceCommand(configRoot(), systemPrompt, message)
+    const inferenceResult = await runChild(cmd, args)
 
     if (!inferenceResult.success) {
       console.error("Inference Error:", inferenceResult.error)

@@ -1,19 +1,20 @@
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Render.ts — compose `$CODEX_HOME/AGENTS.md` from the live install.
  *
  * Claude Code gets the constitution through `--append-system-prompt-file` and
- * the routing table through CLAUDE.md with its `@`-imports. Codex's
+ * the identity files and the Preferences through `StartupContext.ts` (CLAUDE.md
+ * `@`-imports). Codex's
  * append-shaped surface is the global AGENTS.md, and it has no import syntax,
  * so this renders two layers into one file:
  *
  *   1. the system prompt, frontmatter stripped;
- *   2. the LifeOS context router (`contextRouter`): CLAUDE.md, USER data,
+ *   2. the LifeOS context router (`contextRouter`): USER data,
  *      projects and skills are not preloaded; the session loads each live
  *      source through `SystemContext.ts` when the task needs it.
  *
- * `inlineImports` and `routedImport` remain for callers that want CLAUDE.md
- * with its `@`-imports expanded; the AGENTS.md render does not use them.
+ * `inlineImports` and `routedImport` remain for callers that want a CLAUDE.md
+ * (a public install's) with its `@`-imports expanded; the AGENTS.md render does not use them.
  *
  * `model_instructions_file` is NOT the right key for this: it replaces Codex's
  * built-in instructions (config reference: "Replacement for built-in
@@ -53,8 +54,10 @@ export function inlineImports(claudeMd: string, installRoot: string, selective =
   return { text, imported, missing };
 }
 
-// Only contextual inventories are deferred. Identity and operating rules are
-// deliberately not eligible: new imports retain the full-text default.
+// Read only by `inlineImports`, for callers expanding a CLAUDE.md's `@`-imports; the AGENTS.md render never calls it.
+// The Codex door is router-only by design (CODEX/ISA.md, 2026-09-09): identity, the Preferences and skills load
+// on demand through the router. Within `inlineImports`, only contextual inventories are deferred; new imports
+// retain the full-text default. // public issue #2934, @IvanLeontev-stack
 export const DEFERRED_IMPORTS = new Set([
   "LIFEOS/DOCUMENTATION/ARCHITECTURE_SUMMARY.md",
   "LIFEOS/USER/TELOS/PRINCIPAL_TELOS.md",
@@ -65,9 +68,9 @@ export const DEFERRED_IMPORTS = new Set([
 export function contextRouter(o: RenderOpts): string {
   return `# LifeOS Context Router
 
-LifeOS lives at \`${o.installRoot}\`; this session starts with the shared system prompt and this router only. Nothing in \`CLAUDE.md\`, \`USER/\`, memory, projects, or skill bodies is preloaded.
+LifeOS lives at \`${o.installRoot}\`; this session starts with the shared system prompt and this router only. Nothing in \`USER/\` (the Preferences included), memory, projects, or skill bodies is preloaded.
 
-Before work, use \`bun LIFEOS/TOOLS/SystemContext.ts\` to load the live source that applies: \`constitution\` and \`operations\` for consequential work; \`projects\` for a named project; \`telos\` for priorities or personal advice; \`architecture\` for LifeOS changes; and \`skill:<Name>\` before using a skill. When the skill is unknown, run \`SystemContext.ts search "<terms>" skills\`, then read that one full SKILL.md and its required dependencies. A source is not loaded until this command returns it.
+Before work, use \`bun LIFEOS/TOOLS/SystemContext.ts\` to load the live source that applies: \`constitution\` and \`preferences\` for consequential work (where everything lives is \`preferences\` § Context map); \`projects\` for a named project; \`telos\` for priorities or personal advice; \`architecture\` for LifeOS changes; and \`skill:<Name>\` before using a skill. When the skill is unknown, run \`SystemContext.ts search "<terms>" skills\`, then read that one full SKILL.md and its required dependencies. A source is not loaded until this command returns it.
 
 Codex hooks call the live LifeOS bridge through \`${o.codexHome}/hooks.json\`; a deny or block is authoritative. Use shell reads for Read/Grep/Glob and \`apply_patch\` for edits. The system prompt supplies the response format; echo only hook-fed memory or system lines.
 `;
@@ -89,7 +92,7 @@ export function routedImport(rel: string, abs: string, body: string): string {
 }
 
 export function renderAgentsMd(o: RenderOpts): { text: string; imported: string[]; missing: string[] } {
-  const sysPrompt = stripFrontmatter(readFileSync(join(o.installRoot, "LIFEOS", "LIFEOS_SYSTEM_PROMPT.md"), "utf8")).trimEnd();
+  const sysPrompt = stripFrontmatter(readFileSync(join(o.installRoot, "LIFEOS", "CONSTITUTION.md"), "utf8")).trimEnd();
   const text = [
     sysPrompt,
     "",

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.4.5
+ * @version 1.0.4.6
  * ============================================================================
  * LifeOS Pipeline Orchestrator - Run Pipelines with Monitoring
  * ============================================================================
@@ -78,7 +78,7 @@ async function reportStart(agent: string, pipeline: string, steps: Step[]): Prom
     const res = await fetch(`${MONITOR_URL}/api/start`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ agent, pipeline, steps }),
+      body: JSON.stringify({ agent, pipeline, steps: steps.map(({ id, action }) => ({ id, action })) }),
       signal: AbortSignal.timeout(5000),
     });
     const data = await res.json() as { id: string };
@@ -88,12 +88,12 @@ async function reportStart(agent: string, pipeline: string, steps: Step[]): Prom
   }
 }
 
-async function reportUpdate(id: string, status: string, result?: unknown, error?: string) {
+export async function reportUpdate(id: string, status: string) {
   try {
     await fetch(`${MONITOR_URL}/api/update`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id, status, result, error }),
+      body: JSON.stringify({ id, status }),
       signal: AbortSignal.timeout(5000),
     });
   } catch {
@@ -101,12 +101,12 @@ async function reportUpdate(id: string, status: string, result?: unknown, error?
   }
 }
 
-async function reportStep(executionId: string, stepId: string, status: string, output?: unknown, error?: string) {
+export async function reportStep(executionId: string, stepId: string, status: string) {
   try {
     await fetch(`${MONITOR_URL}/api/step`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ executionId, stepId, status, output, error }),
+      body: JSON.stringify({ executionId, stepId, status }),
       signal: AbortSignal.timeout(5000),
     });
   } catch {
@@ -207,14 +207,14 @@ async function runPipeline(pipelineName: string, input: Record<string, unknown>,
       (context.steps as Record<string, unknown>)[step.id] = { output: result.output };
 
       if (executionId) {
-        await reportStep(executionId, step.id, "completed", result.output);
+        await reportStep(executionId, step.id, "completed");
       }
 
       console.log(`[${agent}] ✓ ${step.id} completed`);
     } else {
       if (executionId) {
-        await reportStep(executionId, step.id, "failed", undefined, result.error);
-        await reportUpdate(executionId, "failed", undefined, result.error);
+        await reportStep(executionId, step.id, "failed");
+        await reportUpdate(executionId, "failed");
       }
 
       console.log(`[${agent}] ✗ ${step.id} failed: ${result.error}`);
@@ -228,7 +228,7 @@ async function runPipeline(pipelineName: string, input: Record<string, unknown>,
   const finalResult = { steps: context.steps };
 
   if (executionId) {
-    await reportUpdate(executionId, "completed", finalResult);
+    await reportUpdate(executionId, "completed");
   }
 
   console.log(`[${agent}] ✓ Pipeline completed`);

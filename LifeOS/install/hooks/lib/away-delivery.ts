@@ -1,12 +1,9 @@
 /**
- * away-delivery.ts — a file handed to the principal in Downloads or Desktop reaches him when he is not at this Mac.
+ * away-delivery.ts — hand off a deliverable created in a delivery root when the principal is remote.
  *
- * Why: a deliverable written to ~/Downloads on the home machine never reached the principal while they were away.
- * The <principal-reach> prompt block that should have said so never reached the model's context, and the location
- * service was not checked. A notice the model must read fails whenever the notice goes missing, so the
- * delivery itself now acts: the output-record hook (maintainer-side; not in the public release) passes every file that landed in a delivery root here, and when Location
- * says he is on another device, each one is uploaded through the share service and its link handed back as context.
- * Silent at this Mac. Fails open: any error is a note naming what did not upload, never a blocked turn.
+ * Query Location during delivery so the decision uses current presence. The output-record hook supplies
+ * the deliverable paths. Use the share service for remote delivery and return its links as context.
+ * At the Mac, leave the files in place. If an upload fails, return a note so the caller can offer another route.
  */
 import { closeSync, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename } from "node:path";
@@ -45,8 +42,7 @@ function isKeynoteArchive(path: string): boolean {
 
 /**
  * A credential-looking name stays held. The one exemption is a Keynote deck: it is also `.key`, but it is a zip
- * archive with Keynote's own parts inside, and the rest of its name carries no credential word
- * (2026-10-20: a delivered deck was held as a credential).
+ * archive with Keynote's own parts inside, and the rest of its name carries no credential word.
  */
 function looksLikeCredential(path: string, name: string): boolean {
   if (!SECRETISH.test(name)) return false;
@@ -65,9 +61,7 @@ export type AwayDeps = {
 };
 
 /**
- * All uploads of one call run at once and share this budget. Serial uploads held the tool call for each file in turn
- * (2026-10-23: 7–21 s per Bash call while screenshots landed in Downloads, the hook's whole p99). One share upload
- * takes ~6 s however small the file (it runs wrangler), and three at once ~8 s (measured 2026-10-24), so the budget
+ * Uploads run concurrently within a shared budget. Fixed upload overhead can dominate even for small files, so this
  * leaves room for a handful. A file still uploading at the deadline is named in the note for the DA to upload itself,
  * the same way a too-big file is.
  */

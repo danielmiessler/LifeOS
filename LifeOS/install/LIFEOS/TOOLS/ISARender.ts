@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.4.2
+ * @version 1.0.4.7
  * ISARender.ts — Render an ISA.md to a branded sibling ISA.html.
  *
  * Usage:
@@ -14,14 +14,17 @@
  * Interceptor tabs without opening new ones; refresh failure is non-fatal.
  */
 
-import { readFileSync, writeFileSync, existsSync, statSync, renameSync, readdirSync, mkdtempSync, rmSync, realpathSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, statSync, readdirSync, mkdtempSync, rmSync, realpathSync, appendFileSync, mkdirSync } from "node:fs";
 import { resolve, dirname, basename, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
-import { parseIsaClaimsText, isaBody, claimText, stripBulletPrefix } from "./lib/IsaClaims";
+import { parseIsaClaimsText, claimsProgress, isaBody, claimText, stripBulletPrefix } from "./lib/IsaClaims";
 import { ASCENT, ASCENT_BRACKETS, PHASE_TO_ASCENT, type AscentState } from "./ascent";
-import { parseLadder } from "./IsaLadder";
+import { isaH2Sections, parseLadder } from "./IsaLadder";
 import { lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { atomicWriteText } from "../PULSE/lib/atomic-write";
+import { invariant } from "./Invariant";
+import { readLiveRegistry } from "../../hooks/lib/work-events";
 
 const HOME = process.env.HOME || homedir();
 const TOOLS_DIR = lifeosPath("TOOLS");
@@ -33,7 +36,6 @@ const BRAND_LOGO_PATH_OVERRIDE = process.env.LIFEOS_BRAND_LOGO_PATH ?? "";
 
 const BRAND_LOGO_PATH_DEFAULT = lifeosPath("ASSETS", "lifeos-logo.png");
 const WORK_DIR = lifeosPath("MEMORY", "WORK");
-const WORK_JSON = lifeosPath("MEMORY", "STATE", "work.json");
 
 // Lifecycle stages come from the one ascent table (LIFEOS/TOOLS/ascent.ts) — the same
 // four brackets an ISA can declare, in the same order, under the same names the Kitty tab
@@ -103,13 +105,12 @@ function parseArgs(argv: string[]): Args {
 function resolveISAPath(input: string): string {
   if (input.endsWith(".md") && existsSync(input)) return resolve(input);
   // Slug → look up in work.json or scan WORK_DIR
-  if (existsSync(WORK_JSON)) {
-    try {
-      const reg = JSON.parse(readFileSync(WORK_JSON, "utf-8"));
-      const session = reg.sessions?.[input];
-      if (session?.isaPath && existsSync(session.isaPath)) return resolve(session.isaPath);
-    } catch {}
+  const session = readLiveRegistry().sessions[input];
+  if (typeof session?.isa === "string" && session.isa) {
+    const path = resolve(lifeosPath(), session.isa);
+    if (existsSync(path) && statSync(path).isFile()) return path;
   }
+  if (typeof session?.isaPath === "string" && existsSync(session.isaPath)) return resolve(session.isaPath);
   const direct = join(WORK_DIR, input, "ISA.md");
   if (existsSync(direct)) return direct;
   // Fuzzy: directory name contains slug
@@ -170,21 +171,11 @@ function parseFrontmatter(src: string): { fm: Frontmatter; body: string; warning
 interface Section { name: string; slug: string; lines: string[]; }
 
 function splitSections(body: string): Section[] {
-  const lines = body.split("\n");
-  const sections: Section[] = [];
-  let current: Section | null = null;
-  for (const line of lines) {
-    const h = line.match(/^##\s+(.+?)\s*$/);
-    if (h) {
-      if (current) sections.push(current);
-      const name = h[1].trim();
-      current = { name, slug: name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""), lines: [] };
-    } else if (current) {
-      current.lines.push(line);
-    }
-  }
-  if (current) sections.push(current);
-  return sections;
+  return isaH2Sections(body).map(({ title, contentStart, end }) => ({
+    name: title,
+    slug: title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""),
+    lines: body.slice(contentStart, end).split("\n"),
+  }));
 }
 
 // ─────────── INLINE MARKDOWN ───────────
@@ -320,7 +311,7 @@ function renderSectionBody(section: Section): string {
   let inUl = false;
   let inIscList = false;
   let inOl = false;
-  let inCodeBlock = false;
+  let fence = "";
   let codeBuf: string[] = [];
   let fenceInfo = "";
   let paragraphBuf: string[] = [];
@@ -345,16 +336,22 @@ function renderSectionBody(section: Section): string {
     const line = lines[i];
 
     // Code fence. An exhibit fence (```calls, ```ask, …) becomes a runtime element.
-    if (line.trim().startsWith("```")) {
-      flushPara(); closeLists();
-      if (!inCodeBlock) { inCodeBlock = true; codeBuf = []; fenceInfo = line.trim().slice(3).trim(); }
-      else {
-        inCodeBlock = false;
+    const trimmed = line.trim();
+    if (fence) {
+      if (/^(?:`{3,}|~{3,})$/.test(trimmed) && trimmed[0] === fence[0] && trimmed.length >= fence.length) {
         out.push(renderExhibit(fenceInfo, codeBuf) ?? `<pre><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`);
-      }
+        fence = "";
+      } else codeBuf.push(line);
       i++; continue;
     }
-    if (inCodeBlock) { codeBuf.push(line); i++; continue; }
+    const open = /^(?:(`{3,})([^`]*)|(~{3,})(.*))$/.exec(trimmed);
+    if (open) {
+      flushPara(); closeLists();
+      fence = (open[1] ?? open[3])!;
+      fenceInfo = (open[2] ?? open[4] ?? "").trim();
+      codeBuf = [];
+      i++; continue;
+    }
 
     // Blank line: paragraph break
     if (!line.trim()) { flushPara(); closeLists(); i++; continue; }
@@ -456,6 +453,7 @@ function renderSectionBody(section: Section): string {
     paragraphBuf.push(line.trim());
     i++;
   }
+  if (fence) out.push(`<pre><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`);
   flushPara(); closeLists();
   return out.join("\n");
 }
@@ -497,10 +495,11 @@ const SECRET_LINE = /^\s*(export\s+)?[A-Z0-9_]*(KEY|TOKEN|SECRET|PASSWORD|PASSWD
 function parseFenceAttrs(s: string, kind: string): Array<[string, string | null]> {
   const out: Array<[string, string | null]> = [];
   for (const m of s.matchAll(/([\w:.-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"']+)))?/g)) {
-    if (!EXHIBIT_ATTRS.has(m[1].toLowerCase())) { exhibitWarnings.push(`exhibit: dropped attribute ${m[1]} on a ${kind} fence`); continue; }
+    const name = m[1].toLowerCase();
+    if (!EXHIBIT_ATTRS.has(name)) { exhibitWarnings.push(`exhibit: dropped attribute ${m[1]} on a ${kind} fence`); continue; }
     // A repeated attribute is invalid HTML and the first value is the one the renderer reads.
-    if (out.some(([k]) => k.toLowerCase() === m[1].toLowerCase())) { exhibitWarnings.push(`exhibit: repeated attribute ${m[1]} on a ${kind} fence, first value kept`); continue; }
-    out.push([m[1], m[2] ?? m[3] ?? m[4] ?? null]);
+    if (out.some(([k]) => k === name)) { exhibitWarnings.push(`exhibit: repeated attribute ${m[1]} on a ${kind} fence, first value kept`); continue; }
+    out.push([name, m[2] ?? m[3] ?? m[4] ?? null]);
   }
   return out;
 }
@@ -688,16 +687,79 @@ function sanitizeMock(html: string): string {
   return out;
 }
 
-/** Refuses a `src=` that names a secrets file, escapes the roots, or holds a secret line. */
-function srcRefusal(src: string): string | null {
+/** `a` is `b` or an ancestor of it (both real paths). */
+function containsPath(a: string, b: string): boolean {
+  return b === a || b.startsWith(a.endsWith("/") ? a : a + "/");
+}
+
+/**
+ * The nearest ancestor of `realDir` (itself included) holding a `.git` entry, found by walking the
+ * real path upward, never by asking git: repository config (core.worktree, a .git file's gitdir)
+ * travels with untrusted content and could name any directory. Null when there is none.
+ */
+function enclosingRepoTop(realDir: string): string | null {
+  for (let dir = realDir; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, ".git"))) return dir;
+    if (dirname(dir) === dir) return null;
+  }
+}
+
+/**
+ * The real directory a frontmatter `exhibit_root:` names, when it is allowed, else null with a
+ * render warning. The ISA's own text cannot widen what the renderer reads: realpathSync runs
+ * before the boundary check, and the root must sit inside the repository that holds the ISA, its
+ * nearest ancestor with a `.git`. An ISA in private USER or MEMORY data, outside a repository, or
+ * in a work tree that contains the home directory is bounded by its own folder. Home and its
+ * ancestors are never a root.
+ */
+export function boundedExhibitRoot(isaDir: string, raw: string): string | null {
+  const lexical = resolve(isaDir, raw.replace(/^~(?=\/|$)/, HOME));
+  let real: string;
+  try { real = realpathSync(lexical); } catch { return null; } // absent: pack reports unresolved src= as lint
+  let realIsaDir: string, realHome: string;
+  try { realIsaDir = realpathSync(isaDir); realHome = realpathSync(HOME); } catch { return null; }
+  try { if (!statSync(real).isDirectory()) { exhibitWarnings.push("exhibit: exhibit_root ignored, not a directory"); return null; } }
+  catch { return null; }
+  const privateIsa = ["USER", "MEMORY"].some((name) => {
+    try { return containsPath(realpathSync(lifeosPath(name)), realIsaDir); } catch { return false; }
+  });
+  const top = enclosingRepoTop(realIsaDir);
+  const bound = !privateIsa && top && !containsPath(top, realHome) ? top : realIsaDir;
+  if (containsPath(real, realHome) || !containsPath(bound, real)) {
+    exhibitWarnings.push(`exhibit: exhibit_root ignored, it reaches outside the ISA's own ${bound === realIsaDir ? "folder" : "repository"}`);
+    return null;
+  }
+  return real;
+}
+
+/** The largest file a `src=` may put on the page. */
+export const EXHIBIT_MAX_BYTES = 512 * 1024;
+const hiddenPart = (path: string): boolean => path.split(/[\\/]/).some((part) => part.startsWith(".") && part !== "." && part !== "..");
+
+/**
+ * Why a `src=` may not be embedded, or null when it may. An ISA is text someone else may have written, and a `src=`
+ * makes the page carry a file's contents wherever the page is shared. So it may name only a regular file of at most
+ * EXHIBIT_MAX_BYTES whose real path is inside the ISA's own folder or its bounded exhibit root (boundedExhibitRoot):
+ * never through a hidden file or folder (`.git`, `.ssh`, `.config`), never a secrets-named file, and never a file
+ * holding a secret-shaped line. The name it is cited by and the file it resolves to are both checked.
+ */
+export function srcRefusal(src: string, roots: readonly string[] = exhibitRoots): string | null {
   if (SECRET_FILE.test(src)) return "names a secrets file";
-  for (const root of exhibitRoots) {
+  if (hiddenPart(src)) return "goes through a hidden file or folder";
+  for (const root of roots) {
     const full = resolve(root, src);
     if (!full.startsWith(root + "/")) return "points outside the ISA's folders";
     if (!existsSync(full)) continue;
     try {
       const real = realpathSync(full);
-      if (!exhibitRoots.some((r) => real.startsWith(realpathSync(r) + "/"))) return "resolves outside the ISA's folders";
+      const home = roots.map((r) => realpathSync(r)).find((r) => real.startsWith(r + "/"));
+      if (home === undefined) return "resolves outside the ISA's folders";
+      const inside = real.slice(home.length + 1);
+      if (SECRET_FILE.test(inside)) return "resolves to a secrets file";
+      if (hiddenPart(inside)) return "resolves into a hidden file or folder";
+      const st = statSync(real);
+      if (!st.isFile()) return "is not a regular file";
+      if (st.size > EXHIBIT_MAX_BYTES) return "is larger than an exhibit may be";
       if (SECRET_LINE.test(readFileSync(real, "utf-8"))) return "holds a line that looks like a secret";
     } catch { return "could not be read"; }
     return null;
@@ -737,7 +799,7 @@ function renderAsk(attrs: Array<[string, string | null]>, lines: string[]): stri
     }
   }
   // Lifecycle markers sit after the question paragraph (the first <p> stays the question).
-  const attr = (n: string) => attrs.find(([k]) => k.toLowerCase() === n)?.[1]?.trim() ?? "";
+  const attr = (n: string) => attrs.find(([k]) => k === n)?.[1]?.trim() ?? "";
   const status = attr("status").toLowerCase();
   const markers: string[] = [];
   if (status === "answered") {
@@ -782,6 +844,9 @@ function renderExhibit(info: string, lines: string[]): string | null {
   // closing tag no longer closes. Either way the fence renders as plain code.
   if (/<\/script|<!--/i.test(text)) return null;
   const cited = attrs.find(([k]) => k === "src")?.[1];
+  // A `src=` puts a file's text on the page, so the ISA's text never gets to pick freely: srcRefusal admits only a
+  // regular, size-capped file inside the ISA's own folders, never a hidden path, a secrets file or a file holding a
+  // secret-shaped line. Anything else is dropped here with a render warning, before pack reads a byte of it.
   if (cited) {
     const why = srcRefusal(cited);
     if (why) { exhibitWarnings.push(`exhibit: refused src="${cited}": it ${why}`); return null; }
@@ -874,7 +939,7 @@ function renderHeroBadges(fm: Frontmatter): string {
   if (fm.phase) {
     const state = PHASE_TO_ASCENT[fm.phase.toLowerCase()] ?? "marking";
     const stageClass = state === "cairn" ? "complete" : state;
-    badges.push(`<span class="badge phase ${stageClass}"><span class="label">Phase</span> ${ASCENT[state].icon} ${ASCENT[state].label.toUpperCase()}</span>`);
+    badges.push(`<span class="badge phase ${stageClass}"><span class="label">Phase</span> <span class="badge-icon">${ASCENT[state].icon}</span> ${ASCENT[state].label.toUpperCase()}</span>`);
   }
   if (fm.iteration && parseInt(fm.iteration, 10) > 1) {
     badges.push(`<span class="badge phase"><span class="label">Iteration</span> ×${escapeHtml(fm.iteration)}</span>`);
@@ -885,32 +950,20 @@ function renderHeroBadges(fm: Frontmatter): string {
 // ─────────── BRAND TAG (top-right of the brand bar) ───────────
 // Formerly the effort-tier display; now a criteria summary.
 
-function renderBrandTag(fm: Frontmatter, body: string): string {
-  const m = (fm.progress || "").match(/^(\d+)\s*\/\s*(\d+)$/);
-  if (m) return `${m[1]}/${m[2]} criteria closed`;
-  const total = countISCs(body);
-  if (total > 0) {
-    let closed = 0;
-    for (const line of body.split("\n")) {
-      const row = parseISCLine(line);
-      if (row?.status === "passed") closed++;
-    }
-    return `${closed}/${total} criteria closed`;
-  }
-  return "Ideal State Artifact";
+type ClaimProgress = ReturnType<typeof claimsProgress>;
+
+function renderBrandTag(regular: ClaimProgress, anti: ClaimProgress): string {
+  const counts = [];
+  if (regular.total) counts.push(`${regular.done}/${regular.total} criteria closed`);
+  if (anti.total) counts.push(`${anti.done}/${anti.total} anti-criteria closed`);
+  return counts.length ? counts.join(" · ") : "Ideal State Artifact";
 }
 
 // ─────────── PROGRESS RAIL ───────────
-function renderProgressRail(fm: Frontmatter): string {
-  if (!fm.progress) return "";
-  const m = fm.progress.match(/^(\d+)\s*\/\s*(\d+)$/);
-  if (!m) return "";
-  const done = parseInt(m[1], 10);
-  const total = parseInt(m[2], 10);
+function renderProgressRail({ done, total }: ClaimProgress): string {
   if (!total) return "";
   const pct = Math.round((done / total) * 100);
   return `<div class="progress-rail">
-    <span class="text">PROGRESS</span>
     <div class="rail"><div class="fill" style="width:${pct}%"></div></div>
     <span class="text"><span class="num">${done}</span> / ${total} <span style="opacity:.6">·</span> ${pct}%</span>
   </div>`;
@@ -933,7 +986,8 @@ function renderISCCounts(body: string): string {
     const line = lines[claim.line - 1]!;
     const row = parseISCLine(line);
     if (!row) continue;
-    if (row.kind === "anti") counts.anti++;
+    // A criterion under an Anti-criteria heading is anti by its section, which parseISCLine cannot see on one line.
+    if (row.kind === "anti" || claim.anti) counts.anti++;
     else if (row.kind === "antecedent") counts.antecedent++;
     else if (row.status === "passed") counts.passed++;
     else if (row.status === "deferred") counts.deferred++;
@@ -956,11 +1010,11 @@ function renderISCCounts(body: string): string {
 function renderHeroCallout(fm: Frontmatter, raw: string): string {
   const l3 = parseLadder(raw).l3;
   const parts: string[] = [];
-  if (l3) parts.push(`<aside class="hero-callout">
+  if (l3) parts.push(`<aside class="hero-callout l3">
     <div class="hero-callout-label">Ideal state · L3</div>
     <div class="hero-callout-text">${renderInline(l3)}</div>
   </aside>`);
-  if (fm.principal_stated_goal) parts.push(`<aside class="hero-callout">
+  if (fm.principal_stated_goal) parts.push(`<aside class="hero-callout goal">
     <div class="hero-callout-label">Principal-stated goal</div>
     <div class="hero-callout-text">${escapeHtml(fm.principal_stated_goal)}</div>
   </aside>`);
@@ -1036,6 +1090,23 @@ function runCmd(cmd: string, args: string[], timeoutMs: number): Promise<{ ok: b
   });
 }
 
+// ─────────── OUTCOME LOG ───────────
+// ISARender writes its own outcome row, success and failure, so isa-render.jsonl says what the
+// render did, not only that a hook queued it (public issue #2865, @drpaulobernardy).
+// A --stdout run writes no file and logs nothing.
+let outcomeIsa: string | null = null;
+
+function recordOutcome(ok: boolean, detail: string): void {
+  if (outcomeIsa === null) return;
+  invariant(outcomeIsa.length > 0 && detail.length > 0, "an isa-render outcome row names its ISA and its status or error");
+  const row = { ts: new Date().toISOString(), source: "ISARender", isa: outcomeIsa, ok, ...(ok ? { status: detail } : { error: detail.slice(0, 500) }) };
+  try {
+    const dir = lifeosPath("MEMORY", "OBSERVABILITY");
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, "isa-render.jsonl"), JSON.stringify(row) + "\n");
+  } catch { /* the log is best-effort; the render's own exit code stands */ }
+}
+
 // ─────────── MAIN ───────────
 
 async function main() {
@@ -1044,7 +1115,9 @@ async function main() {
     console.error("Usage: bun ISARender.ts <slug-or-path> [--no-refresh] [--output <path>] [--stdout]");
     process.exit(1);
   }
+  if (!args.stdout) outcomeIsa = args.input;
   const isaPath = resolveISAPath(args.input);
+  if (outcomeIsa !== null) outcomeIsa = isaPath;
   const isaDir = dirname(isaPath);
   const outPath = args.output ? resolve(args.output) : join(isaDir, "ISA.html");
 
@@ -1061,16 +1134,21 @@ async function main() {
       } else {
         console.log(JSON.stringify({ status: "fresh", path: outPath }));
       }
+      recordOutcome(true, "fresh");
       return;
     }
   }
 
   const src = readFileSync(isaPath, "utf-8");
   const { fm, body, warnings } = parseFrontmatter(src);
+  const { claims } = parseIsaClaimsText(body);
+  const regular = claimsProgress(claims.filter(claim => !claim.anti));
+  const anti = claimsProgress(claims.filter(claim => claim.anti));
   const sections = splitSections(body);
-  // `exhibit_root:` (absolute, ~/, or relative to the ISA) lets src= fences cite code elsewhere.
-  const extraRoot = fm.exhibit_root ? resolve(isaDir, fm.exhibit_root.replace(/^~(?=\/)/, HOME)) : null;
-  exhibitRoots = [isaDir, ...(extraRoot && existsSync(extraRoot) ? [extraRoot] : [])];
+  // `exhibit_root:` (absolute, ~/, or relative to the ISA) lets src= fences cite code elsewhere in
+  // the ISA's own repository. A private ISA can only cite files in its own folder.
+  const extraRoot = fm.exhibit_root ? boundedExhibitRoot(isaDir, fm.exhibit_root) : null;
+  exhibitRoots = [isaDir, ...(extraRoot ? [extraRoot] : [])];
 
   // Render sections — section eyebrow + h2 with anchor-link + body. Criteria
   // gets a counts strip injected at the top.
@@ -1101,24 +1179,25 @@ ${inner}
   // Minimal-frontmatter fallbacks: title from `task:`, `title:`, or the H1.
   const h1 = body.match(/^#\s+(?:ISA\s*[—–:-]\s*)?(.+?)\s*$/m)?.[1];
   const taskDisplay = fm.task || fm.title || h1 || "(untitled ISA)";
+  // public issue #2743, @Luo0oo: function replacers, so $&, $', $` and $$ in ISA text are never expanded as replacement patterns.
   let html = tplHtml
     .replaceAll("{{RUNTIME_HEAD}}", () => (exhibitsUsed ? runtimeHead() : ""))
     .replaceAll("{{RUNTIME_SCRIPT}}", () => (exhibitsUsed ? runtimeScript() : ""))
-    .replaceAll("{{TITLE}}", escapeHtml(taskDisplay))
-    .replaceAll("{{CSS}}", css)
-    .replaceAll("{{BRAND_LOGO_B64}}", loadBrandLogoB64())
-    .replaceAll("{{TASK}}", renderInline(taskDisplay))
-    .replaceAll("{{SLUG}}", escapeHtml(fm.slug || basename(isaDir)))
-    .replaceAll("{{UPDATED}}", escapeHtml(fm.updated || "—"))
-    .replaceAll("{{BRAND_TAG}}", escapeHtml(renderBrandTag(fm, body)))
-    .replaceAll("{{HERO_BADGES}}", renderHeroBadges(fm))
-    .replaceAll("{{HERO_CALLOUT}}", renderHeroCallout(fm, src))
-    .replaceAll("{{PROGRESS_RAIL}}", renderProgressRail(fm))
-    .replaceAll("{{PHASE_BAR}}", renderPhaseBar(fm.phase || "observe"))
-    .replaceAll("{{TOC}}", renderTOC(sections))
+    .replaceAll("{{TITLE}}", () => escapeHtml(taskDisplay))
+    .replaceAll("{{CSS}}", () => css)
+    .replaceAll("{{BRAND_LOGO_B64}}", () => loadBrandLogoB64())
+    .replaceAll("{{TASK}}", () => renderInline(taskDisplay))
+    .replaceAll("{{SLUG}}", () => escapeHtml(fm.slug || basename(isaDir)))
+    .replaceAll("{{UPDATED}}", () => escapeHtml(fm.updated || "—"))
+    .replaceAll("{{BRAND_TAG}}", () => escapeHtml(renderBrandTag(regular, anti)))
+    .replaceAll("{{HERO_BADGES}}", () => renderHeroBadges(fm))
+    .replaceAll("{{HERO_CALLOUT}}", () => renderHeroCallout(fm, src))
+    .replaceAll("{{PROGRESS_RAIL}}", () => renderProgressRail(regular))
+    .replaceAll("{{PHASE_BAR}}", () => renderPhaseBar(fm.phase || "observe"))
+    .replaceAll("{{TOC}}", () => renderTOC(sections))
     .replaceAll("{{SECTIONS}}", () => sectionsOut)
-    .replaceAll("{{FOOTER_LEFT}}", escapeHtml(footerPath))
-    .replaceAll("{{RENDERED_AT}}", escapeHtml(renderedAt));
+    .replaceAll("{{FOOTER_LEFT}}", () => escapeHtml(footerPath))
+    .replaceAll("{{RENDERED_AT}}", () => escapeHtml(renderedAt));
   // Lint and pack before the warnings land, so lint findings show in the warnings callout.
   if (exhibitsUsed) {
     const packed = packPage(html);
@@ -1130,10 +1209,10 @@ ${inner}
 
   if (args.stdout) { process.stdout.write(html); return; }
 
-  // Atomic write
-  const tmpPath = outPath + ".tmp";
-  writeFileSync(tmpPath, html, "utf-8");
-  renameSync(tmpPath, outPath);
+  // Atomic write through a unique temp file per process, so two renders of one ISA never
+  // rename each other's temp file (ENOENT). public PR #2373, @0ut5ider
+  atomicWriteText(outPath, html);
+  recordOutcome(true, "rendered");
 
   let refreshInfo: { refreshed: number; warning?: string } = { refreshed: 0 };
   if (!args.noRefresh) refreshInfo = await refreshInterceptorTabs(outPath);
@@ -1142,15 +1221,11 @@ ${inner}
     status: "rendered",
     path: outPath,
     bytes: html.length,
-    isc_count: countISCs(body),
+    isc_count: claims.length,
     warnings,
     refreshed: refreshInfo.refreshed,
     ...(refreshInfo.warning ? { refresh_warning: refreshInfo.warning } : {}),
   }, null, 2));
 }
 
-function countISCs(body: string): number {
-  return parseIsaClaimsText(body).claims.length;
-}
-
-main().catch(e => { console.error("ISARender error:", e?.stack ?? e?.message ?? e); process.exit(1); });
+main().catch(e => { console.error("ISARender error:", e?.stack ?? e?.message ?? e); recordOutcome(false, String(e?.message || e)); process.exit(1); });

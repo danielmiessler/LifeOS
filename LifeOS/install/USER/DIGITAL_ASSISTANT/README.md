@@ -31,8 +31,8 @@ bun ~/.claude/LIFEOS/TOOLS/DAInterview.ts --depth deep     # Every phase
 The interview asks for:
 
 - **Name** — what you call your DA (and what they call themselves).
-- **Voice** — the Fish Audio voice model id (`fish_reference_id`). Use a
-  voice from the Fish library or a clone you trained there.
+- **Voice** — the ElevenLabs voice id (`voice_id`). Pick from the public
+  library or use a custom voice if you have one trained.
 - **Personality traits** — twelve sliders (enthusiasm, warmth, precision,
   etc.) that shape how the DA writes and speaks.
 - **Catchphrase** — the phrase the DA says at session start.
@@ -40,7 +40,7 @@ The interview asks for:
 Output lands in `<your-da-name>/`:
 
 ```
-DA_IDENTITY.md     # Single identity file: YAML frontmatter (structured schema, read by hooks via lib/identity.ts) + markdown body (loaded by CLAUDE.md @-import)
+DA_IDENTITY.md     # Single identity file: YAML frontmatter (structured schema, read by hooks via lib/identity.ts) + markdown body (loaded at startup by the `lifeos` launcher)
 growth.jsonl       # Append-only log of how the DA's understanding evolves
 opinions.yaml      # The DA's opinions about you and your work
 diary.jsonl        # The DA's session-by-session reflections

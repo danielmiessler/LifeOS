@@ -3,7 +3,7 @@ title: Favorite Books
 classification: public
 review_cadence: 180d
 last_updated: 1970-01-01
-version: 1.0.0
+version: 1.0.0.0
 provenance: template
 ---
 

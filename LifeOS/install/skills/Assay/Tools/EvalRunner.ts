@@ -21,10 +21,10 @@
  * via `not-*` and negative cases. Read transcripts — every run persists them.
  */
 
-import { readFileSync, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
-import { isAbsolute, join, resolve } from 'node:path';
-import { assayUserDir } from '../../../LIFEOS/TOOLS/Paths.ts';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { assayUserDir, defaultClaudeDir, getClaudeDir } from '../../../LIFEOS/TOOLS/Paths.ts';
 import { homedir } from 'node:os';
 import { parse as parseYaml } from 'yaml';
 import { parseArgs } from 'node:util';
@@ -45,7 +45,7 @@ import { ASSAY_RECEIPT_SCHEMA, deriveVerdict, sha256File, writeReceipt, type Ass
 import { assertEvaluatorVendor } from '../../../LIFEOS/TOOLS/lib/EvaluatorEgress.ts';
 import { intentIdealState, intentNames, loadIntent } from './IntentRubric.ts';
 
-const CLAUDE_ROOT = join(homedir(), '.claude');
+const CLAUDE_ROOT = getClaudeDir();
 const RESULTS_DIR = join(CLAUDE_ROOT, 'LIFEOS', 'MEMORY', 'STATE', 'Evals-Results');
 export const USER_SUITES = join(assayUserDir(join(CLAUDE_ROOT, 'LIFEOS')), 'Suites');
 export const SKILL_SUITES = join(import.meta.dir, '..', 'Suites');
@@ -72,7 +72,7 @@ export interface EvalSuiteV2 {
   trials?: number;
   subject_timeout_ms?: number; // per-answer timeout for the model under test (default 90000); a large system prompt (a long intent) needs more
   system_prompt?: string; // override; default = live system prompt + DA identity
-  system_prompt_file?: string; // REPLACES the system prompt with this file's content (~ ok; relative to the suite file). For skill suites: point at the SKILL.md.
+  system_prompt_file?: string; // Replaces the system prompt with Markdown (~ ok; relative to the suite). External suites need operator permission to use adjacent files.
   append_to_base?: boolean; // with system_prompt_file: append to the live base prompt instead of replacing — for suites judging identity-bound properties (voice) where the skill alone would fail for the wrong reason.
   /** Calibrate target whose Taste.json the judged asserts read. Defaults to the suite name; `none` opts out. */
   calibration?: string;
@@ -100,6 +100,13 @@ export function defaultJudgeLevel(suiteName: string, dir?: string, suiteDirs?: s
   return { level: s.level, calibrated: s.calibrated, reason: s.reason };
 }
 
+/** Resolve the suite's model pin, level pin, then calibrated default in that order. */
+export function resolveSuiteJudgeLevel(name: string, suite: Pick<EvalSuiteV2, 'judge_model' | 'judge_level'>) {
+  const calibDefault = defaultJudgeLevel(name);
+  const level = suite.judge_model ? judgeLevelForModel(suite.judge_model) : suite.judge_level ?? calibDefault.level;
+  return { level, calibDefault };
+}
+
 /**
  * The provisional marker (ISC-19.1/44.1): a suite with judged asserts whose
  * judge has no earned calibration is provisional, and says so with the age in
@@ -117,6 +124,78 @@ export function calibrationProvenance(suiteName: string, eligible: boolean, suit
   return { label_basis: status.record?.label_basis ?? 'unspecified', human_validated: eligible && status.calibrated && status.record?.human_validated === true };
 }
 
+/** The skill intent a suite's system_prompt_file names, resolved as the runner resolves it (~, absolute, or beside the suite), or null. */
+function promptIntent(file: string | undefined, suitePath?: string | null): string | null {
+  if (!file) return null;
+  const raw = file.replace(/^~\//, `${homedir()}/`);
+  const abs = isAbsolute(raw) ? raw : suitePath ? resolve(suitePath, '..', raw) : null;
+  return abs && existsSync(abs) && intentNames(abs) ? abs : null;
+}
+
+/** Where a suite's system_prompt_file may live: the install roots whose skills/ folder holds the shared prompts, and the runner's own suite roots. */
+export interface PromptRoots { claudeDirs: string[]; suiteRoots: string[] }
+
+const promptRoots = (): PromptRoots => ({ claudeDirs: [defaultClaudeDir(homedir()), CLAUDE_ROOT], suiteRoots: [SKILL_SUITES, USER_SUITES] });
+const realDirs = (dirs: string[]): string[] => [...new Set(dirs.filter((d) => existsSync(d)).map((d) => realpathSync(d)))];
+const within = (path: string, dir: string): boolean => path === dir || path.startsWith(dir + sep);
+/** The path below `dir`, by segment. */
+const segmentsBelow = (path: string, dir: string): string[] => path.slice(dir.length + 1).split(sep);
+
+/**
+ * The file a suite's system_prompt_file names, resolved as the runner resolves it (~, absolute, or beside the suite),
+ * then realpath'd and held to the places suites actually use, because its whole text goes to the inference provider:
+ *   - a skill's own prompt under an install's skills/ folder: skills/<Skill>/<name>.md or skills/<Skill>/Intents/<name>.md
+ *     (SKILL.md, an intent, a format file such as Workflows/Format.md);
+ *   - the suite's own folder and below it when it is in a configured suite root or the operator
+ *     opts in (never when that folder is the home directory or above it);
+ *   - for a suite that itself lives in one of the runner's suite roots (the skill's Suites/, the USER customization
+ *     Suites/), that root, which holds the fixtures its Capability/ and Regression/ suites share (../Fixtures/...).
+ * Refused whatever grant matched: anything inside the principal's USER tree or MEMORY (a suite in the USER suite root
+ * may name only files in that root), any dot-named segment below the matched place, and anything that is not a
+ * markdown file. Throws with the reason; reads nothing.
+ */
+export function promptFilePath(
+  file: string,
+  suitePath: string | null | undefined,
+  suiteName: string,
+  roots: PromptRoots = promptRoots(),
+  allowAdjacentPrompts = process.env.ASSAY_ALLOW_ADJACENT_PROMPTS === '1',
+): string {
+  const raw = file.replace(/^~\//, `${homedir()}/`);
+  const resolved = isAbsolute(raw) ? raw : suitePath ? join(suitePath, '..', raw) : raw;
+  const where = `suite ${suiteName}${suitePath ? ` (${suitePath})` : ''}: system_prompt_file ${file}`;
+  if (!existsSync(resolved)) throw new Error(`${where} resolves to ${resolved}, which does not exist`);
+  const real = realpathSync(resolved);
+  const refuse = (why: string): never => { throw new Error(`${where} resolves to ${real}, ${why}`); };
+  const realSuite = suitePath && existsSync(suitePath) ? realpathSync(suitePath) : null;
+  const suiteDir = realSuite ? dirname(realSuite) : null;
+  const home = existsSync(homedir()) ? realpathSync(homedir()) : homedir();
+  const ownRoot = realSuite ? realDirs(roots.suiteRoots).find((r) => within(realSuite, r)) ?? null : null;
+
+  const skillDirs = realDirs(roots.claudeDirs.map((d) => join(d, 'skills')));
+  const skillRoot = skillDirs.find((d) => within(real, d));
+  const skillPrompt = skillRoot !== undefined && /^[^.][^/]*\/(Intents\/)?[^./][^/]*$/.test(segmentsBelow(real, skillRoot).join('/'));
+  const besideSuite = suiteDir && !within(home, suiteDir) && within(real, suiteDir) ? suiteDir : null;
+  if (besideSuite && !ownRoot && !allowAdjacentPrompts) {
+    refuse('beside a suite outside the configured suite roots. Use --allow-adjacent-prompts or ASSAY_ALLOW_ADJACENT_PROMPTS=1 to allow this');
+  }
+  const grants = [
+    ...(skillPrompt && skillRoot ? [skillRoot] : []),
+    ...(besideSuite ? [besideSuite] : []),
+    ...(ownRoot && within(real, ownRoot) ? [ownRoot] : []),
+  ];
+  if (!grants.length) refuse("outside the suite's own folder, its suite root and the skills' own prompt files");
+
+  const privateDirs = realDirs(roots.claudeDirs.flatMap((d) => [join(d, 'LIFEOS', 'USER'), join(d, 'LIFEOS', 'MEMORY')]));
+  const userSuiteRoot = ownRoot && privateDirs.some((p) => within(ownRoot, p)) ? ownRoot : null;
+  if (privateDirs.some((p) => within(real, p)) && !(userSuiteRoot && within(real, userSuiteRoot))) refuse('inside the USER tree or MEMORY');
+  // The narrowest grant that holds it decides: every segment below it must be an ordinary (non-dot) name.
+  const place = grants.sort((a, b) => b.length - a.length)[0]!;
+  if (segmentsBelow(real, place).some((s) => s.startsWith('.'))) refuse('a dot-named path');
+  if (!/\.md$/i.test(real) || !statSync(real).isFile()) refuse('which is not a markdown file');
+  return real;
+}
+
 /** Recorded in every EvalRunner receipt's evaluators. */
 export const EVAL_RUNNER_VERSION = '2.0.0';
 
@@ -124,9 +203,11 @@ const HEX64_RE = /^[0-9a-f]{64}$/;
 
 /**
  * What the suite was measured against: the ISA its judged asserts derive from (`derived_from: <isa-path>#<criterion>`),
- * with the criterion ids it ran. No derivation to an existing ISA reads as { kind: "none" }, with the reason.
+ * with the criterion ids it ran. With no derivation, the skill intent the suite runs as its system prompt is what it is
+ * measured against (assay-everywhere ISC-56: a suite that runs one intent otherwise names nothing).
+ * Neither reads as { kind: "none" }, with the reason.
  */
-export function suiteIdealState(suite: Pick<EvalSuiteV2, 'cases'>): IdealStateRef {
+export function suiteIdealState(suite: Pick<EvalSuiteV2, 'cases'> & Partial<Pick<EvalSuiteV2, 'system_prompt_file'>>, suitePath?: string | null): IdealStateRef {
   const byPath = new Map<string, Set<string>>();
   const byIntent = new Map<string, Set<string>>();
   for (const c of suite.cases ?? []) {
@@ -152,7 +233,11 @@ export function suiteIdealState(suite: Pick<EvalSuiteV2, 'cases'>): IdealStateRe
     return { kind: 'isa', path, revision: createHash('sha256').update(readFileSync(path)).digest('hex'), ...(ids.size ? { criteria: [...ids].sort() } : {}) };
   }
   const intent = most(byIntent);
-  if (!intent) return { kind: 'none', reason: 'the suite declares no derived_from to an existing ISA or skill intent' };
+  if (!intent) {
+    const ran = promptIntent(suite.system_prompt_file, suitePath);
+    if (ran) return intentIdealState(loadIntent(ran));
+    return { kind: 'none', reason: 'the suite declares no derived_from to an existing ISA or skill intent, and runs no intent as its prompt' };
+  }
   const ref = intentIdealState(loadIntent(intent[0]));
   return { ...ref, ...(intent[1].size ? { criteria: [...intent[1]].sort() } : {}) };
 }
@@ -211,10 +296,18 @@ export function buildEvalReceipt(result: SuiteResult, detail: CaseResult[], runF
 }
 
 /** Write the run's receipt. Under `bun test` the default store is never touched unless a store is named (LIFEOS_PROOF_RECEIPTS). Never throws: a receipt is a record, not the verdict. */
-export async function writeEvalReceipt(result: SuiteResult, detail: CaseResult[], runFile: string, suite: Pick<EvalSuiteV2, 'cases'> | undefined): Promise<{ receipt?: string; receiptError?: string }> {
+export async function writeEvalReceipt(result: SuiteResult, detail: CaseResult[], runFile: string, suite: (Pick<EvalSuiteV2, 'cases'> & Partial<Pick<EvalSuiteV2, 'system_prompt_file'>>) | undefined, suitePath?: string | null, allowAdjacentPrompts?: boolean): Promise<{ receipt?: string; receiptError?: string }> {
   if (process.env.NODE_ENV === 'test' && !process.env.LIFEOS_PROOF_RECEIPTS) return {};
   try {
-    const r = buildEvalReceipt(result, detail, runFile, suite ? suiteIdealState(suite) : { kind: 'none', reason: 'no suite definition available' });
+    let authorizedPrompt: string | undefined;
+    if (suite?.system_prompt_file) {
+      try { authorizedPrompt = promptFilePath(suite.system_prompt_file, suitePath, result.suite, undefined, allowAdjacentPrompts); }
+      catch { /* An unavailable run can write a receipt before its prompt has been authorized. */ }
+    }
+    const ideal = suite
+      ? suiteIdealState({ ...suite, system_prompt_file: authorizedPrompt }, suitePath)
+      : { kind: 'none', reason: 'no suite definition available' } as const;
+    const r = buildEvalReceipt(result, detail, runFile, ideal);
     r.sha256 = await sha256File(runFile);
     invariant(HEX64_RE.test(r.sha256), 'eval receipt sha256 must be a hex digest');
     return { receipt: writeReceipt(r) };
@@ -311,6 +404,8 @@ export interface EvalRunDeps {
   resultsDir?: string;
   judgeMany?: typeof judgeMany;
   judgeOptions?: JudgeOptions;
+  /** Operator opt-in to prompts beside a suite outside the configured suite roots. */
+  allowAdjacentPrompts?: boolean;
 }
 
 /** Run work in input order without allowing a suite to fan out unbounded inference calls. */
@@ -329,7 +424,7 @@ export async function boundedPool<T, R>(items: T[], concurrency: number, work: (
 
 export function buildLiveSystemPrompt(): string {
   const sources = [
-    join(CLAUDE_ROOT, 'LIFEOS', 'LIFEOS_SYSTEM_PROMPT.md'),
+    join(CLAUDE_ROOT, 'LIFEOS', 'CONSTITUTION.md'),
     join(CLAUDE_ROOT, 'LIFEOS', 'USER', 'DIGITAL_ASSISTANT', 'DA_IDENTITY.md'),
   ];
   const parts = sources.filter(existsSync).map((f) => readFileSync(f, 'utf-8'));
@@ -449,7 +544,7 @@ export async function runSuite(name: string, override: Partial<EvalSuiteV2> = {}
     mkdirSync(join(dir, result.run_id), { recursive: true });
     const runFile = join(dir, result.run_id, 'run.json');
     writeFileSync(runFile, JSON.stringify({ ...result, detail }, null, 2));
-    const rcpt = await writeEvalReceipt(result, detail, runFile, suite);
+    const rcpt = await writeEvalReceipt(result, detail, runFile, suite, path, deps.allowAdjacentPrompts);
     if (rcpt.receipt) result.receipt = rcpt.receipt;
     if (!result.verifier_unavailable) writeFileSync(join(dir, 'latest.json'), JSON.stringify(result, null, 2));
     if (!deps.resultsDir && !experiment) {
@@ -497,21 +592,14 @@ export async function runSuite(name: string, override: Partial<EvalSuiteV2> = {}
   if (suite.requires_context?.length && !deps.invoke) return persist({ ...EMPTY_GLANCE_STATS, suite: name, type: suite.type ?? 'unknown', passed: false, score: 0, pass_to_k: 0, pass_at_k: 0, summary: 'verifier unavailable — requires an actual harness adapter with context receipts', run_id: `run_${Date.now()}_preflight`, ts: new Date().toISOString(), infra_errors: 1, verifier_unavailable: true, cases: [] });
   const threshold = suite.pass_threshold ?? 0.75;
   const trials = suite.trials ?? 3;
-  // The model under test comes from the router (LIFEOS/ROUTER/EvalRoute.ts): the carrier, the
-  // model the DA runs on, on the anthropic vendor with no fallback (from 2026-09-15 the helper
-  // default put every DA-dispositions trial on an OpenAI lane). A suite or Compare arm that
-  // pins agent_level is testing a helper-lane job, so it rides the router's helper vendor.
+  // Evaluate the DA on its carrier with no vendor fallback. A suite that pins agent_level
+  // exercises a helper job, so it uses the router's helper vendor.
   const carrier = suite.agent_level ? null : evalSubject();
   const agentLevel: InferenceLevel = suite.agent_level ?? 'high';
   const subjectRoute = carrier
     ? { vendor: carrier.vendor, allowVendorFallback: false, model: carrier.model }
     : { vendor: evalJudgeVendor() };
-  // Judge resolution order: explicit judge_model (alias/id → level, capped at
-  // 'high') > explicit judge_level > calibrated-cheap default.
-  const calibDefault = defaultJudgeLevel(name);
-  const judgeLevel: InferenceLevel = suite.judge_model
-    ? judgeLevelForModel(suite.judge_model)
-    : suite.judge_level ?? calibDefault.level;
+  const { level: judgeLevel, calibDefault } = resolveSuiteJudgeLevel(name, suite);
   assertEvaluatorVendor(subjectRoute.vendor, 'eval-subject');
   assertEvaluatorVendor(evalJudgeVendor(), 'eval-judge');
   const judgeCalibrated = Object.keys(override).length === 0 && !suite.judge_model && calibDefault.calibrated && judgeLevel === calibDefault.level;
@@ -530,9 +618,7 @@ export async function runSuite(name: string, override: Partial<EvalSuiteV2> = {}
     'voice, and verification discipline within the answer itself (e.g. state plainly when something would need checking).';
   let basePrompt = suite.system_prompt ?? buildLiveSystemPrompt();
   if (suite.system_prompt_file) {
-    const raw = suite.system_prompt_file.replace(/^~\//, `${homedir()}/`);
-    const resolved = raw.startsWith('/') ? raw : path ? join(path, '..', raw) : raw;
-    if (!existsSync(resolved)) throw new Error(`suite ${suite.name}${path ? ` (${path})` : ''}: system_prompt_file ${suite.system_prompt_file} resolves to ${resolved}, which does not exist`);
+    const resolved = promptFilePath(suite.system_prompt_file, path, suite.name, undefined, deps.allowAdjacentPrompts);
     const fileContent = readFileSync(resolved, 'utf-8');
     // Replace by default (parallel to system_prompt); append_to_base opts into
     // base+file for suites judging identity-bound properties like voice.
@@ -723,18 +809,19 @@ if (import.meta.main) {
       trials: { type: 'string', short: 't' },
       json: { type: 'boolean' },
       report: { type: 'boolean' },
+      'allow-adjacent-prompts': { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
     allowPositionals: true,
   });
   if (values.help || !values.suite) {
-    console.log(`EvalRunner — assertion-first suite runner\n\n  bun run EvalRunner.ts -s <suite> [-t trials] [--json]\n\nExit 0 = passed, 1 = regressed, 2 = evaluator unavailable (no verdict).`);
+    console.log(`EvalRunner — assertion-first suite runner\n\n  bun run EvalRunner.ts -s <suite> [-t trials] [--json] [--allow-adjacent-prompts]\n\nFor a trusted suite outside the configured suite roots, use --allow-adjacent-prompts or set ASSAY_ALLOW_ADJACENT_PROMPTS=1 to allow Markdown prompts beside it.\n\nExit 0 = passed, 1 = regressed, 2 = evaluator unavailable (no verdict).`);
     process.exit(values.help ? 0 : 1);
   }
   const override: Partial<EvalSuiteV2> = {};
   if (values.trials) override.trials = parseInt(values.trials);
   console.log(`\nRunning suite: ${values.suite}\n`);
-  const result = await runSuite(values.suite, override);
+  const result = await runSuite(values.suite, override, { allowAdjacentPrompts: values['allow-adjacent-prompts'] });
   if (values.json && !values.report) {
     console.log(JSON.stringify(result, null, 2));
   } else {

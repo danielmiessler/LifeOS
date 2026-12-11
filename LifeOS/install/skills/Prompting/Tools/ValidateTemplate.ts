@@ -196,9 +196,9 @@ export function validateTemplate(options: ValidateOptions): ValidationResult {
   result.helpers = extractHelpers(source);
   result.partials = extractPartials(source);
 
-  // Check for syntax errors by attempting to compile
+  // Parse eagerly so validation works without rendering the template.
   try {
-    Handlebars.compile(source);
+    Handlebars.parse(source);
   } catch (error) {
     result.valid = false;
     result.errors.push(`Syntax error: ${(error as Error).message}`);

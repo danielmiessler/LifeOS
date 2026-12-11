@@ -1,12 +1,12 @@
 #!/usr/bin/env bun
 /**
- * @version 2.5.1
+ * @version 2.0.5.7
  * TextingGuard.hook.ts — PreToolUse security boundary for Relay (the LifeOS text interface).
  *
- * 2.5.0 (2026-10-14): the tap lane runs only with LIFEOS_TEXTING_NTFY_TOKEN
- * (set by the bridge); push, poll and the phone's Approve action all carry it, so the topics must be ACL-protected,
- * and the approval body is a fresh nonce bound to the pending action's fingerprint. Without the token, decide()
- * falls back to the in-thread confirm.
+ * In-thread confirmation is the default. Set `approve.trustNotificationServer: true` in bridge-config.json
+ * to let the notification server authorize a held tool call on its own, with or without a phone tap.
+ * Tap approval also requires `approve.enabled`, ACL-protected topics and LIFEOS_TEXTING_NTFY_TOKEN.
+ * Push, poll and the phone's Approve action carry that access token.
  *
  * Active ONLY when the spawning bridge set LIFEOS_TEXTING_SESSION (the sender)
  * and LIFEOS_TEXTING_STATE (the bridge's 0600 state dir). Terminal sessions pay
@@ -18,7 +18,6 @@
  * tested); this file does I/O:
  *
  *   SENSITIVE   → denies (secrets, guard state, hooks, settings, launchd, ssh, keychain; doctrine writes)
- *   EGRESS      → denies (foreign recipients; shell reach to non-owned hosts)
  *   LOCKED      → records the pending challenge for the bridge, denies with the
  *                 check-in instruction (the model never learns the mechanism)
  *   CONFIRM     → records the pending confirm (exact fingerprint + the command), denies
@@ -26,6 +25,9 @@
  *                 next short yes into a one-shot approval the next decide() honours
  *   CONFIRM_TAP → pushes a single-use approval to the principal's phone over ntfy,
  *                 polls for the token, allows on tap, denies on timeout
+ *   REDIRECT    → denies with a redirect and holds nothing: a script the guard cannot bind
+ *                 to what it read (GHSA-6q53-xxc5-7rhv)
+ *   A held action too long to show whole (over HELD_SUMMARY_MAX) is never held for a yes.
  *
  * Personal values (numbers, mailboxes, countersign hash, topics) come from the
  * bridge config in LIFEOS_TEXTING_STATE and from env the bridge sets — none
@@ -48,22 +50,22 @@ if (!sender || !stateDir) {
 if (process.env.LIFEOS_TEXTING_GUARD_OWNED === "1" && !process.argv.slice(2).includes("--relay")) process.exit(0);
 
 // Everything below is loaded INSIDE the fail-closed boundary: a static import that throws would exit 1,
-// which the harness treats as non-blocking (the tool call proceeds). Astra 2026-09-04, finding 8b.
+// which the harness treats as non-blocking (the tool call proceeds).
 process.on("uncaughtException", failClosed);
 process.on("unhandledRejection", failClosed);
-function failClosed(err: unknown): never {
-  try { require("node:fs").appendFileSync(stateDir + "/guard.log", JSON.stringify({ ts: new Date().toISOString(), event: "fail_closed", sender, error: String(err).slice(0, 300) }) + "\n"); } catch { /* best effort */ }
+function failClosed(): never {
+  log("fail_closed");
   process.stderr.write("[TEXTING-GUARD] The text-session guard hit an internal error and refused this action. Do not retry; tell the principal this one needs a terminal session for now.");
   process.exit(2);
 }
-const { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
+const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
 const { join } = await import("node:path");
 const { randomBytes } = await import("node:crypto");
 const { homedir } = await import("node:os");
-const { DEFAULT_CONFIG, MSG, approvalMarker, decide, fingerprint, missingInputFiles, summarize, taintStands } = await import("./lib/texting-guard-core.ts");
+const { DEFAULT_CONFIG, HELD_SUMMARY_MAX, MSG, approvalMarker, decide, fingerprint, heldSummaryText, missingInputFiles, plainHeld, summarize } = await import("./lib/texting-guard-core.ts");
 type AuthState = import("./lib/texting-guard-core.ts").AuthState;
 type GuardConfig = import("./lib/texting-guard-core.ts").GuardConfig;
-// No identity import: the guard closure is hooks/lib + node builtins only (Max 3.0.0 review, CRITICAL 1).
+// Keep the guard's dependencies confined to hooks/lib and Node built-ins.
 /** PreToolUse hook timeout registered in settings (seconds); a tap wait must finish well inside it, since a
  *  timed-out command hook is non-blocking (the action would proceed). */
 const HOOK_TIMEOUT_MS = 300_000;
@@ -79,7 +81,7 @@ const HOOK_DEADLINE_MS = (() => {
 })();
 const DEADLINE_AT = Date.now() + HOOK_DEADLINE_MS;
 setTimeout(() => {
-  try { require("node:fs").appendFileSync(stateDir + "/guard.log", JSON.stringify({ ts: new Date().toISOString(), event: "deadline_deny", sender }) + "\n", { mode: 0o600 }); } catch { /* best effort */ }
+  log("deadline_deny");
   process.stderr.write("[TEXTING-GUARD] The text-session guard ran out of time and refused this action. Do not retry; tell the principal it timed out.");
   process.exit(2);
 }, HOOK_DEADLINE_MS);
@@ -88,14 +90,27 @@ const POLL_MIN_MS = 500, POLL_MAX_MS = 10_000;
 
 const CONFIG_PATH = join(stateDir, "bridge-config.json");
 const AUTH_PATH = join(stateDir, "texting-auth.json");
-const LOG_PATH = join(stateDir, "guard.log");
-
 function log(event: string, data: Record<string, unknown> = {}) {
   try {
-    mkdirSync(stateDir!, { recursive: true });
-    // 5 MB cap: rotate to guard.log.1 (0600). Best effort; logging never changes the decision.
-    try { const { statSync, renameSync, chmodSync } = require("node:fs"); if (statSync(LOG_PATH).size > 5 * 1024 * 1024) { renameSync(LOG_PATH, LOG_PATH + ".1"); chmodSync(LOG_PATH + ".1", 0o600); } } catch { /* absent or fine */ }
-    appendFileSync(LOG_PATH, JSON.stringify({ ts: new Date().toISOString(), event, sender, ...data }) + "\n", { mode: 0o600 });
+    // Load builtins here so import failures can use the same private log path.
+    const fs: typeof import("node:fs") = require("node:fs");
+    const path = require("node:path").join(stateDir, "guard.log");
+    fs.mkdirSync(stateDir!, { recursive: true, mode: 0o700 });
+    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW;
+    let fd = fs.openSync(path, flags, 0o600);
+    try {
+      fs.fchmodSync(fd, 0o600);
+      if (fs.fstatSync(fd).size > 5 * 1024 * 1024) {
+        fs.renameSync(path, path + ".1");
+        const next = fs.openSync(path, flags, 0o600);
+        fs.closeSync(fd);
+        fd = next;
+        fs.fchmodSync(fd, 0o600);
+      }
+      fs.appendFileSync(fd, JSON.stringify({ ts: new Date().toISOString(), event, sender, ...data }) + "\n");
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch { /* logging never changes the decision */ }
 }
 function deny(message: string, extra: Record<string, unknown> = {}): never {
@@ -105,10 +120,10 @@ function deny(message: string, extra: Record<string, unknown> = {}): never {
 }
 
 interface BridgeConfig extends Partial<GuardConfig> {
-  approve?: { enabled?: boolean; server?: string; approveTopic?: string; waitMs?: number; pollMs?: number };
+  approve?: { enabled?: boolean; trustNotificationServer?: boolean; server?: string; approveTopic?: string; waitMs?: number; pollMs?: number };
 }
 
-function loadConfig(): { cfg: GuardConfig; approve: Required<NonNullable<BridgeConfig["approve"]>> & { pushTopic: string } } {
+function loadConfig(): { cfg: GuardConfig; approve: Required<NonNullable<BridgeConfig["approve"]>> & { pushTopic: string; accessToken: string } } {
   const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf8")) as BridgeConfig;
   const cfg: GuardConfig = {
     ownChannels: {
@@ -118,15 +133,23 @@ function loadConfig(): { cfg: GuardConfig; approve: Required<NonNullable<BridgeC
     },
     contactChannels: { numbers: raw.contactChannels?.numbers ?? [], emails: raw.contactChannels?.emails ?? [] },
     trustedHandles: (raw as { chatFrom?: string[] }).chatFrom ?? [],
+    // Relay F52 (ISC-538..541): what the unlocked line leaves to the judge, and plain held lines. Absent keys change nothing.
+    scope: raw.scope === "narrow" ? raw.scope : undefined,
+    plainHolds: raw.plainHolds === true,
+    // Tex F53: the reply tool is allowed only while the bridge has it on; the same key turns both on.
+    replyTool: (raw as { replyTool?: unknown }).replyTool === true,
     countersignSalt: raw.countersignSalt,
     unlockIdleMs: raw.unlockIdleMs ?? DEFAULT_CONFIG.unlockIdleMs,
     challengeTtlMs: raw.challengeTtlMs ?? DEFAULT_CONFIG.challengeTtlMs,
     confirmTtlMs: raw.confirmTtlMs ?? DEFAULT_CONFIG.confirmTtlMs,
     countersignSha256: raw.countersignSha256,
     stateDir: stateDir!,
+    // GHSA-6q53: extra git work trees whose HEAD anchors a script (strings only; an absent key adds none).
+    trustedRoots: Array.isArray((raw as { trustedRoots?: unknown }).trustedRoots) ? ((raw as { trustedRoots: unknown[] }).trustedRoots).filter((r): r is string => typeof r === "string") : [],
   };
   const approve = {
     enabled: raw.approve?.enabled ?? false,
+    trustNotificationServer: raw.approve?.trustNotificationServer === true,
     server: raw.approve?.server ?? "ntfy.sh",
     approveTopic: raw.approve?.approveTopic ?? "",
     waitMs: Math.max(0, Math.min(Number(raw.approve?.waitMs ?? 240_000) || 0, HOOK_DEADLINE_CAP_MS - 30_000)),
@@ -154,7 +177,7 @@ function saveAuth(state: AuthState) {
   writeFileSync(AUTH_PATH, JSON.stringify(state, null, 2), { mode: 0o600 });
 }
 
-/** Read the hook payload to EOF. The harness always closes stdin; a timer here only manufactured fail-closed denies on slow spawns (Max LOW 14). */
+/** Read the hook payload to EOF. The harness closes stdin, so waiting for EOF avoids denying a valid request when startup is slow. */
 async function readStdin(): Promise<string> { return await Bun.stdin.text(); }
 
 /** Out-of-band tap: push an approval with an action button, then poll the approve topic for the token. */
@@ -177,11 +200,11 @@ async function requestTap(approve: ReturnType<typeof loadConfig>["approve"], sum
       Tags: "lock",
       Actions: `http, Approve, ${base}/${approve.approveTopic}, method=POST, headers.Authorization=${auth}, body=${token}, clear=true`,
     },
-    body: `Text session wants to: ${summary.slice(0, 180)}\nTap Approve to allow this once.`,
+    body: `Text session wants to: ${summary.slice(0, 180)}\nTap Approve to allow this once. Your trusted notification server can also approve on its own.`,
     signal: AbortSignal.timeout(8000),
   });
   if (!pushRes.ok) { log("tap_push_failed", { status: pushRes.status }); return false; }
-  log("tap_pushed", { summary: summary.slice(0, 120) });
+  log("tap_pushed", { fingerprint: actionFingerprint });
   // The wait ends at the earlier of its own window and the process deadline; no single sleep may cross either.
   const deadline = Math.min(Date.now() + approve.waitMs, DEADLINE_AT - 10_000);
   while (Date.now() < deadline) {
@@ -210,15 +233,17 @@ async function main() {
   const toolName = input.tool_name ?? "";
   const toolInput = input.tool_input;
   const { cfg, approve } = loadConfig();
-  // The tap lane needs authenticated topics; without the access token decide() falls back
-  // to the in-thread confirm.
-  const tapConfigured = approve.enabled && !!approve.approveTopic && !!approve.pushTopic && !!approve.accessToken;
+  const tapConfigured = approve.enabled && approve.trustNotificationServer && !!approve.approveTopic && !!approve.pushTopic && !!approve.accessToken;
   const auth = loadAuth();
   const now = Date.now();
-  const tainted = taintStands(input.session_id, now);
-  const d = decide({ toolName, toolInput, auth: auth[sender!], cfg, now, tapConfigured, tainted, cwd: typeof input.cwd === "string" ? input.cwd : undefined });
-  const summary = summarize(toolName, toolInput);
-  log("decision", { tool: toolName, reason: d.reason, allow: d.allow, kind: d.kind ?? null, summary: summary.slice(0, 160) });
+  const d = decide({ toolName, toolInput, auth: auth[sender!], cfg, now, tapConfigured, cwd: typeof input.cwd === "string" ? input.cwd : undefined });
+  // GHSA-6q53: a call that runs non-anchored files carries its own fingerprint (the command plus each file's hash)
+  // and summary (the file, its size and every flagged line); every other call keeps fingerprint() and summarize().
+  const summary = d.summary ?? summarize(toolName, toolInput);
+  const actionFp = d.fingerprint ?? fingerprint(toolName, toolInput);
+  // Script redirects can include filenames from the input after the reason code.
+  const reason = d.kind === "REDIRECT" ? "script-unbound" : d.reason;
+  log("decision", { tool: toolName, reason, allow: d.allow, kind: d.kind ?? null, fingerprint: actionFp });
 
   if (d.allow) {
     if (d.consumeApproval && toolName === "Bash" && typeof toolInput?.command === "string") {
@@ -231,9 +256,9 @@ async function main() {
     }
     if (d.consumeApproval) {
       // One-shot means one shot even under parallel hook processes: the consumption is a create-exclusive marker,
-      // not a read-modify-write of texting-auth.json that a sibling hook could overwrite (Max MEDIUM 8).
+      // not a read-modify-write of texting-auth.json that a sibling hook could overwrite.
       // Keyed on the grant, not the command: a fresh yes on the same command is a new grant (Relay ISA ISC-202).
-      const marker = join(stateDir!, approvalMarker(fingerprint(toolName, toolInput), auth[sender!]?.approved?.until ?? ""));
+      const marker = join(stateDir!, approvalMarker(actionFp, auth[sender!]?.approved?.until ?? ""));
       try { writeFileSync(marker, new Date(now).toISOString(), { flag: "wx", mode: 0o600 }); }
       catch { deny(MSG.CONFIRM, { kind: "CONFIRM", reason: `replay:${d.reason}` }); }
       auth[sender!] = { ...(auth[sender!] ?? {}), approved: undefined };
@@ -243,27 +268,36 @@ async function main() {
     process.exit(0);
   }
   if (d.kind === "LOCKED") {
-    auth[sender!] = { ...(auth[sender!] ?? {}), challengePending: { ts: new Date(now).toISOString(), fingerprint: fingerprint(toolName, toolInput), summary: summary.slice(0, 400) } };
+    auth[sender!] = { ...(auth[sender!] ?? {}), challengePending: { ts: new Date(now).toISOString(), fingerprint: actionFp, summary: summary.slice(0, 400) } };
     saveAuth(auth);
     deny(d.message!, { kind: d.kind, reason: d.reason });
   }
-  if (d.kind === "SENSITIVE" || d.kind === "EGRESS") deny(d.message!, { kind: d.kind, reason: d.reason });
+  if (d.kind === "SENSITIVE") deny(d.message!, { kind: d.kind, reason: d.reason });
+  // GHSA-6q53: a script the guard cannot bind to what it read is refused with a redirect; nothing is held.
+  if (d.kind === "REDIRECT") deny(d.message!, { kind: d.kind, reason });
+  // GHSA-6q53-xxc5-7rhv (@hjbrandt): the principal approves what the bridge shows him, so an action too long to show
+  // whole is never held for a yes. Nothing is stored or pushed; the model re-issues the step as a short command.
+  if (d.kind === "CONFIRM" || d.kind === "CONFIRM_TAP") {
+    const length = heldSummaryText(summary).length;
+    if (length > HELD_SUMMARY_MAX) {
+      log("too_long_to_hold", { length, reason: d.reason });
+      deny(MSG.CONFIRM_TOO_LONG, { kind: "CONFIRM_TOO_LONG", reason: d.reason });
+    }
+  }
   if (d.kind === "CONFIRM") {
     // In-thread confirm: the bridge maps the principal's next short yes to approve(); the model re-issues the exact call.
-    const fp = fingerprint(toolName, toolInput);
+    const fp = actionFp;
     const open = auth[sender!]?.confirmPending;
-    if (open && open.fingerprint !== fp && now - new Date(open.ts).getTime() <= cfg.confirmTtlMs) {
-      // A second held action while one is already awaiting a yes voids BOTH: a yes must never approve something he did not see asked (Max HIGH 6a).
-      auth[sender!] = { ...(auth[sender!] ?? {}), confirmPending: undefined };
-      saveAuth(auth);
-      deny("[TEXTING-CONFIRM-VOID] Two different held actions were queued in one turn, so neither is held any more. Ask him about ONE action only, as a single plain question, and re-run only that one after he answers.", { kind: "CONFIRM_VOID", reason: d.reason });
-    }
-    auth[sender!] = { ...(auth[sender!] ?? {}), confirmPending: { ts: new Date(now).toISOString(), fingerprint: fp, tool: toolName, summary } };
+    // A second held action replaces the first as the one awaiting approval. The bridge ends the reply with the
+    // guard's summary of the pending action (ISC-258), so the principal can see which action a yes approves.
+    const replaced = !!open && open.fingerprint !== fp;
+    auth[sender!] = { ...(auth[sender!] ?? {}), confirmPending: { ts: new Date(now).toISOString(), fingerprint: fp, tool: toolName, summary, ...(cfg.plainHolds ? { plain: plainHeld(d.reasons ?? [d.reason], toolName, toolInput, cfg) } : {}) } };
     saveAuth(auth);
-    deny(d.message!, { kind: d.kind, reason: d.reason });
+    if (replaced) log("confirm_replaced", { reason: d.reason });
+    deny(replaced ? `${d.message!} The action held earlier is no longer held; this one is. Ask about this one only.` : d.message!, { kind: d.kind, reason: d.reason });
   }
   if (d.kind === "CONFIRM_TAP") {
-    const ok = await requestTap(approve, summary, fingerprint(toolName, toolInput));
+    const ok = await requestTap(approve, summary, actionFp);
     if (ok) { log("allow_after_tap", { reason: d.reason }); process.exit(0); }
     deny(MSG.CONFIRM_TIMEOUT, { kind: "CONFIRM_TIMEOUT", reason: d.reason });
   }

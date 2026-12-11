@@ -263,7 +263,7 @@ export interface SyncReport {
 /**
  * Expands `$HOME`, `~/` and variables the command assigns itself (`A=$HOME/x; rg … $A/y.ts`), and
  * drops a path that starts with a variable it cannot resolve, so `$A/Workers/x.ts` is never read
- * as a missing `A/Workers/x.ts` (29 false reports on one app's ISA, 2026-10-10).
+ * as a missing literal path.
  */
 export function expandVars(cmd: string, home = homedir()): string {
   const vars: Record<string, string> = { HOME: home };

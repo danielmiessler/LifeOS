@@ -10,15 +10,28 @@
  * `$HOME/` directory on disk that silently captures runtime state. Command
  * strings (hooks, statusLine) are shell-evaluated and ship untouched.
  *
- * It also places `install/CLAUDE.template.md` → `CLAUDE.md` when no CLAUDE.md
- * exists (an existing one is never touched; its merge stays a Setup decision).
- * This was a hand copy in Setup step 4, and ActivateImports exits 1 when it is
- * skipped (fresh-VM install of RC 8.5.0, 2026-10-09).
+ * It places no CLAUDE.md (retired 2026-11-08, Release ISA ISC-48): the `lifeos` launcher
+ * loads the startup files through LIFEOS/TOOLS/StartupContext.ts, so a fresh install has the
+ * same startup structure as the private one. A CLAUDE.md the user already has is never touched.
  *
  * Semantics match the sibling installers (DeployCore/InstallHooks):
  *   - settings.json absent → write the expanded template whole.
  *   - settings.json present → additive merge: only ABSENT top-level keys and
- *     ABSENT env keys are added (expanded); existing values are never touched.
+ *     ABSENT env keys are added (expanded). The public permission policy also revokes retired pre-approvals.
+ *     `permissions.deny` and `permissions.ask` are merged rule by rule, add-only:
+ *     a shipped rule the file lacks is appended, a user rule is never removed
+ *     (public issue #2516, @drpaulobernardy). Without this, any install that had
+ *     ever approved a command kept none of the shipped deny rules, the .env
+ *     fence included, and the report said nothing.
+ *   - A config root other than ~/.claude gets the shipped permission rules and
+ *     autoMode prose rebased onto it, so the .env and root guards name the real
+ *     root (GHSA-9mrq-6fc8-fmc7, @jdrolls). The default root is unchanged. An
+ *     existing autoMode is healed add-only (env-expand healAutoModeRoot): each
+ *     line naming ~/.claude that is owed one gets its real-root twin appended,
+ *     and nothing the file holds is removed or edited.
+ *   - The root is resolved to an absolute path first (a relative `alt` would
+ *     otherwise become `Read(/alt/.env)`), and a root that is home, above home or
+ *     `/` is refused: it would widen `Edit(~/.claude/**)` to `Edit(~/**)`.
  *   - Dry-run by default; `--apply` mutates; backup before every write.
  *   - REFUSES the author's live source tree (`--allow-dev` to override).
  *
@@ -26,15 +39,32 @@
  *   bun InstallSettings.ts [--config-root <dir>] [--skill-root <dir>] [--apply] [--allow-dev]
  */
 
-import { copyFileSync, existsSync, readFileSync } from "node:fs";
-import { atomicWriteText } from "./lib/atomic-write";
-import { join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { homedir } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import { refuseDevInstallWrites } from "./InstallEngine";
-import { expandEnvValue, expandLeadingHome } from "./lib/env-expand";
-import { EXEC_ALLOW_ENTRY } from "./lib/exec-allow";
+import {
+  assertInstallerPath, autoModeRootGaps, copyInstallerFile, defaultRootRefs, expandSettingsEnv, expandLeadingHome,
+  healAutoModeRoot, isDefaultConfigRoot, permissionRootMapper, rebaseSettingsRoot, unsafeConfigRootReason, writeInstallerFile, type AutoModeHeal,
+} from "./lib/env-expand";
+import { hardenSettingsPermissions, permissionChanges } from "./lib/public-permissions";
 
 export { expandLeadingHome };
+
+class InvariantViolation extends Error { constructor(m: string) { super(`invariant violated: ${m}`); this.name = "InvariantViolation"; } }
+function invariant(cond: unknown, msg: string): asserts cond { if (!cond) throw new InvariantViolation(msg); }
+
+/** Append each template rule the current list lacks; never remove or reorder a current rule. */
+function mergeRulesAddOnly(current: Record<string, unknown>, template: Record<string, unknown>, key: "deny" | "ask"): void {
+  const tpl = (template.permissions as Record<string, unknown> | undefined)?.[key];
+  if (!Array.isArray(tpl) || tpl.length === 0) return;
+  const perms = (current.permissions && typeof current.permissions === "object" ? current.permissions : (current.permissions = {})) as Record<string, unknown>;
+  const have = Array.isArray(perms[key]) ? (perms[key] as unknown[]) : [];
+  const seen = new Set(have);
+  const added = tpl.filter((r): r is string => typeof r === "string" && !seen.has(r));
+  if (added.length) perms[key] = [...have, ...added];
+}
 
 interface Args { configRoot: string; skillRoot: string; apply: boolean; allowDev: boolean; }
 
@@ -45,25 +75,14 @@ function parseArgs(): Args {
     return i >= 0 && a[i + 1] && !a[i + 1].startsWith("--") ? a[i + 1] : undefined;
   };
   const home = process.env.HOME || homedir(); // public issue #1729, @umair-a11y
+  // Absolute before anything is rebased onto it: a relative root has no fixed meaning in a permission rule.
+  const rawRoot = get("--config-root") || process.env.CLAUDE_CONFIG_DIR || join(home, ".claude");
   return {
-    configRoot: get("--config-root") || process.env.CLAUDE_CONFIG_DIR || join(home, ".claude"),
+    configRoot: resolve(expandLeadingHome(rawRoot, home)),
     skillRoot: get("--skill-root") || join(import.meta.dir, ".."),
     apply: a.includes("--apply"),
     allowDev: a.includes("--allow-dev"),
   };
-}
-
-function expandEnvBlock(settings: Record<string, unknown>, home: string, configRoot: string): number {
-  const env = settings.env;
-  if (!env || typeof env !== "object") return 0;
-  let n = 0;
-  for (const [k, v] of Object.entries(env as Record<string, unknown>)) {
-    if (typeof v === "string") {
-      const expanded = expandEnvValue(v, home, configRoot);
-      if (expanded !== v) { (env as Record<string, unknown>)[k] = expanded; n++; }
-    }
-  }
-  return n;
 }
 
 const args = parseArgs();
@@ -71,62 +90,91 @@ const home = process.env.HOME || homedir(); // public issue #1729, @umair-a11y
 const templatePath = join(args.skillRoot, "install", "settings.system.json");
 const targetPath = join(args.configRoot, "settings.json");
 
-refuseDevInstallWrites(args.configRoot, [targetPath, join(args.configRoot, "CLAUDE.md")], args.allowDev);
+const unsafeRoot = unsafeConfigRootReason(home, args.configRoot);
+if (unsafeRoot) {
+  console.log(JSON.stringify({ ok: false, error: unsafeRoot }, null, 2));
+  process.exit(1);
+}
+refuseDevInstallWrites(args.configRoot, [targetPath], args.allowDev);
+assertInstallerPath(targetPath, args.configRoot);
 if (!existsSync(templatePath)) {
   console.log(JSON.stringify({ ok: false, error: `payload settings.system.json not found at ${templatePath}` }, null, 2));
   process.exit(1);
 }
 
 const template = JSON.parse(readFileSync(templatePath, "utf8")) as Record<string, unknown>;
-const expandedCount = expandEnvBlock(template, home, args.configRoot);
+// The autoMode lines LifeOS ships, before rebasing: the heal tells them apart from lines the user wrote.
+const shippedAutoMode: unknown = structuredClone(template.autoMode);
+const mapRule = permissionRootMapper(home, args.configRoot);
+const dataRoot = process.env.LIFEOS_CONFIG_DIR ? resolve(expandLeadingHome(process.env.LIFEOS_CONFIG_DIR, home)) : undefined;
+const homePrefix = resolve(home) + "/";
+const sandboxDataHome = dataRoot?.startsWith(homePrefix) ? `~/${dataRoot.slice(homePrefix.length)}` : dataRoot;
+const policy = { mapRule, sandboxDataHome };
+const templateChanges = hardenSettingsPermissions(template);
+const expandedCount = expandSettingsEnv(template, home, args.configRoot);
+const rebasedCount = rebaseSettingsRoot(template, home, args.configRoot);
+// A relocated install must not be written with a guard that still names ~/.claude: that rule matches nothing.
+const staleRootRefs = defaultRootRefs(template, home, args.configRoot);
+invariant(isDefaultConfigRoot(home, args.configRoot) || staleRootRefs.length === 0,
+  `template rules still name ~/.claude after rebasing onto ${args.configRoot}: ${staleRootRefs.slice(0, 3).join(", ")}`);
+if (sandboxDataHome) hardenSettingsPermissions(template, policy);
 
-const report: Record<string, unknown> = { ok: true, apply: args.apply, target: targetPath, envValuesExpanded: expandedCount };
+const report: Record<string, unknown> = { ok: true, apply: args.apply, target: targetPath, envValuesExpanded: expandedCount, permissionRulesRebased: rebasedCount };
 
 if (!existsSync(targetPath)) {
   report.mode = "create";
   report.topLevelKeys = Object.keys(template).length;
+  report.permissionChanges = [
+    ...templateChanges.filter(({ action }) => action === "removed"),
+    ...permissionChanges({}, template.permissions as Record<string, unknown>),
+  ];
   // Atomic — never leave a half-written settings.json (public PR #1643, @elhoim)
-  if (args.apply) atomicWriteText(targetPath, JSON.stringify(template, null, 2) + "\n");
+  if (args.apply) writeInstallerFile(targetPath, JSON.stringify(template, null, 2) + "\n", args.configRoot);
 } else {
   const current = JSON.parse(readFileSync(targetPath, "utf8")) as Record<string, unknown>;
+  const originalPermissions = structuredClone(current.permissions ?? {}) as Record<string, unknown>;
+  const originalSandbox = structuredClone(current.sandbox);
   const addedKeys: string[] = [];
   for (const [k, v] of Object.entries(template)) {
     if (k === "env") continue;               // handled per-key below
     if (!(k in current)) { current[k] = v; addedKeys.push(k); }
   }
+  hardenSettingsPermissions(current, { ...policy, preserveAllow: true });
   const curEnv = (current.env && typeof current.env === "object" ? current.env : (current.env = {})) as Record<string, unknown>;
   const tplEnv = (template.env || {}) as Record<string, unknown>;
   const addedEnv: string[] = [];
   for (const [k, v] of Object.entries(tplEnv)) {
     if (!(k in curEnv)) { curEnv[k] = v; addedEnv.push(k); }
   }
+  mergeRulesAddOnly(current, template, "deny");
+  mergeRulesAddOnly(current, template, "ask");
+  // An autoMode the file already had kept naming only ~/.claude on a relocated root (GHSA-9mrq).
+  // One this merge just added is the rebased template, already whole.
+  const healed: AutoModeHeal = addedKeys.includes("autoMode")
+    ? { added: [], staleTrust: [] }
+    : healAutoModeRoot(current, shippedAutoMode, home, args.configRoot);
+  const gaps = autoModeRootGaps(current, shippedAutoMode, home, args.configRoot);
+  invariant(gaps.length === 0, `autoMode still names only ~/.claude after healing onto ${args.configRoot}: ${gaps.slice(0, 3).join(", ")}`);
   report.mode = "merge";
-  const allow = (current.permissions as { allow?: unknown } | undefined)?.allow;
-  const preApproved = Array.isArray(allow) ? allow.filter((e): e is string => typeof e === "string" && EXEC_ALLOW_ENTRY.test(e)) : [];
-  if (preApproved.length) {
-    report.preApprovedExecEntries = preApproved;
-    report.execEntriesNote = "settings.json already pre-approves commands that run arbitrary code; this release does not ship them. Left unchanged: ask the user whether to remove them.";
-  }
+  const changes = permissionChanges(originalPermissions, current.permissions as Record<string, unknown>);
+  report.permissionChanges = changes;
+  const removed = changes.filter(({ action }) => action === "removed").map(({ rule }) => rule);
+  if (removed.length) report.revokedAllowEntries = removed;
   report.addedKeys = addedKeys;
   report.addedEnv = addedEnv;
-  if (args.apply && (addedKeys.length || addedEnv.length)) {
-    copyFileSync(targetPath, targetPath + ".backup-" + new Date().toISOString().replace(/[:.]/g, "-"));
-    atomicWriteText(targetPath, JSON.stringify(current, null, 2) + "\n");
+  report.addedDeny = changes.filter(({ action, bucket }) => action === "added" && bucket === "deny").length;
+  report.addedAsk = changes.filter(({ action, bucket }) => action === "added" && bucket === "ask").length;
+  if (healed.added.length) report.autoModeRootLinesAdded = healed.added;
+  if (healed.staleTrust.length) {
+    report.autoModeStaleTrust = healed.staleTrust;
+    report.autoModeStaleTrustNote = `autoMode still grants trust to ~/.claude, which is not this install's root (${args.configRoot}). Left unchanged: ask the user whether to remove these lines.`;
+  }
+  if (args.apply && (addedKeys.length || addedEnv.length || changes.length || healed.added.length || !isDeepStrictEqual(originalSandbox, current.sandbox))) {
+    copyInstallerFile(targetPath, targetPath + ".backup-" + new Date().toISOString().replace(/[:.]/g, "-"), args.configRoot);
+    writeInstallerFile(targetPath, JSON.stringify(current, null, 2) + "\n", args.configRoot);
   } else if (args.apply) {
     report.note = "nothing to add — no write, no backup";
   }
-}
-
-const claudeTemplate = join(args.skillRoot, "install", "CLAUDE.template.md");
-const claudeTarget = join(args.configRoot, "CLAUDE.md");
-if (existsSync(claudeTarget)) {
-  report.claudeMd = "kept-existing";
-} else if (!existsSync(claudeTemplate)) {
-  report.ok = false;
-  report.claudeMd = `payload CLAUDE.template.md not found at ${claudeTemplate}`;
-} else {
-  report.claudeMd = args.apply ? "created" : "would-create";
-  if (args.apply) atomicWriteText(claudeTarget, readFileSync(claudeTemplate, "utf8"));
 }
 
 console.log(JSON.stringify(report, null, 2));

@@ -10,8 +10,9 @@
  * writes, deploys, or calls Cloudflare. Everything a card says that the author
  * did not declare in an `action.json` or `workflow.yaml` is marked inferred.
  */
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
+import { confinedPath } from "../../TOOLS/lib/Boundary.ts";
 import { parseJsonc, describeCron, cronTrigger, record, card, step } from "./shared.ts";
 import type { Card, Executor, Step, Trigger, WorkflowRecord } from "../types.ts";
 
@@ -134,9 +135,9 @@ function sourceFiles(dir: string, depth = 0): string[] {
   for (const entry of readdirSync(dir).sort()) {
     if (entry === "node_modules" || entry.startsWith(".")) continue;
     const path = join(dir, entry);
-    const stats = statSync(path);
+    const stats = lstatSync(path);
     if (stats.isDirectory()) out.push(...sourceFiles(path, depth + 1));
-    else if (SOURCE_FILE.test(entry) && !TEST_FILE.test(entry) && !entry.endsWith(".generated.ts")) out.push(path);
+    else if (stats.isFile() && SOURCE_FILE.test(entry) && !TEST_FILE.test(entry) && !entry.endsWith(".generated.ts")) out.push(path);
   }
   return out;
 }
@@ -145,7 +146,8 @@ interface Source { own: string; withShared: string; header: string | null }
 
 /** A Worker's own source, and the same text plus the fleet `Shared/` modules it imports directly (one level). */
 function readSource(w: Worker, fleetRoot: string, sharedCache: Map<string, string>): Source {
-  const files = sourceFiles(join(w.path, "src"));
+  const src = confinedPath(w.path, "src");
+  const files = src ? sourceFiles(src) : [];
   const own = files.map(f => readFileSync(f, "utf8"));
   const sharedRoot = resolve(fleetRoot, "Shared") + sep;
   const shared: string[] = [];
@@ -153,13 +155,15 @@ function readSource(w: Worker, fleetRoot: string, sharedCache: Map<string, strin
     for (const m of own[i].matchAll(SHARED_IMPORT)) {
       const base = resolve(dirname(file), m[1]);
       const target = SOURCE_FILE.test(base) ? base : `${base}.ts`;
-      if (!target.startsWith(sharedRoot) || !existsSync(target)) continue;
-      if (!sharedCache.has(target)) sharedCache.set(target, readFileSync(target, "utf8"));
-      shared.push(sharedCache.get(target)!);
+      if (!target.startsWith(sharedRoot)) continue;
+      const sharedFile = confinedPath(sharedRoot, target);
+      if (!sharedFile || !existsSync(sharedFile) || !statSync(sharedFile).isFile()) continue;
+      if (!sharedCache.has(sharedFile)) sharedCache.set(sharedFile, readFileSync(sharedFile, "utf8"));
+      shared.push(sharedCache.get(sharedFile)!);
     }
   });
-  const mainFile = join(w.path, w.main);
-  const main = existsSync(mainFile) ? readFileSync(mainFile, "utf8") : "";
+  const mainFile = confinedPath(w.path, w.main);
+  const main = mainFile && existsSync(mainFile) && statSync(mainFile).isFile() ? readFileSync(mainFile, "utf8") : "";
   return { own: own.join("\n"), withShared: [...own, ...new Set(shared)].join("\n"), header: headerOf(main) };
 }
 
@@ -333,7 +337,7 @@ export function collectCloud(fleetRoot: string, shown: (path: string) => string,
     if (workers.some(x => x.name === w.name)) { error(file.cfg, `two wrangler configs declare Worker "${w.name}"; the first is listed`); continue; }
     workers.push(w);
   }
-  // Two Workers can share a title across kinds (the label-and-rate action and pipeline); each then names its kind.
+  // Disambiguate duplicate Worker titles by adding the Worker kind.
   const titleCount = new Map<string, number>();
   for (const w of workers) titleCount.set(w.title, (titleCount.get(w.title) ?? 0) + 1);
   for (const w of workers) if ((titleCount.get(w.title) ?? 0) > 1) w.title = `${w.title} (${groupOf(w)})`;

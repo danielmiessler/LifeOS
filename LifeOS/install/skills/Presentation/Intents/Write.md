@@ -45,7 +45,7 @@ The first build copies `deck.html`, `theme.css`, `fonts/`, `vendor/`, and `image
 ## Gotchas
 
 - **"Short" means short to say aloud, not short to read.** A 19-word sentence with two commas passes the hard limit but is hard to deliver. Treat the 15-word warnings as places to split, not as noise.
-- **In lecture mode, glance cues are the wrong model.** A deck whose notes were ≤15-word cue cards was rejected because the speaker reads every word. The old CUE/FULL split, with a short cue and a long reference paragraph, doesn't fit a lecture. READ is the only spoken field. (Reference talk, 2026-09-30.) Deck mode's glance notes are a different deliverable.
+- **Use READ for the complete spoken text in lecture mode.** Deck mode uses brief cues instead.
 
 ## Examples
 

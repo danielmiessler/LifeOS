@@ -1,8 +1,6 @@
 ---
-last_updated: 2026-10-05T07:30:00.000Z
-last_updated_by: da
 convention: lifeos-freshness-v1
-version: 2.3.5
+version: 2.0.3.12
 ---
 
 # The Algorithm — the LifeOS Thinking System
@@ -16,7 +14,7 @@ version: 2.3.5
 - **Reads:** TELOS, the ISA, and Assay receipts for the exact bytes about to be delivered.
 - **Writes:** the ISA (criteria, Decisions, Verification) and the work itself.
 
-**The Algorithm names two things: the system and the file.** The system is the whole thinking apparatus — the system prompt, the dynamic context loaded through CLAUDE.md, the Algorithm doctrine file, the ISA, the enforcement hooks, and the Pulse instruments working as one. The file is the completion-criteria doctrine at `LIFEOS/ALGORITHM/LATEST` → `v{LATEST}.md`. When context makes it ambiguous, say "the Algorithm system" vs "the Algorithm file"; unqualified, "the Algorithm" means the whole.
+**The Algorithm names two things: the system and the file.** The system is the whole thinking apparatus — the system prompt, the dynamic context routed by the Constitution's Context map, the Algorithm sections of the Constitution, the ISA, the enforcement hooks, and the Pulse instruments working as one. The file is the completion-criteria doctrine, now the Algorithm sections of `LIFEOS/CONSTITUTION.md` (§ The Algorithm, § A run is complete when, § Run contracts); `LIFEOS/ALGORITHM/` keeps version history only. When context makes it ambiguous, say "the Algorithm system" vs "the Algorithm sections"; unqualified, "the Algorithm" means the whole.
 
 ---
 
@@ -40,7 +38,7 @@ Altitude only counts on the right hill. Nothing in an ISA matters more than maki
 
 The loop is fractal. A one-line answer and a week-long build are the same loop at different depths; TELOS is the same loop at life scale. There are no modes, no tiers, no separate "simple path" — depth is a property of the work, not a switch on the system.
 
-Enhancement never stops. Every capability in the system — context gathering, thinking skills, research, agents, audits, the nudge layer, the principal's corrections — exists to enhance the ISA: sharpen its criteria, surface its unknowns, fold in what the work teaches, until it is the hard-to-vary shape of what done actually means. During the build (nudges), at the close (gates), and after completion — a reopened ISA continues the same climb in a later run; roughly a quarter of real runs iterate.
+Enhancement never stops. Every capability in the system — context gathering, thinking skills, research, agents, audits, the nudge layer, the principal's corrections — exists to enhance the ISA: sharpen its criteria, surface its unknowns, fold in what the work teaches, until it is the hard-to-vary shape of what done actually means. During the build (nudges), at the close (gates), and after completion — a reopened ISA continues the same climb in a later run.
 
 ## The target: euphoric surprise
 
@@ -52,7 +50,7 @@ Euphoric surprise is also the **meta-ideal-state of every ISA**. Each ISA articu
 
 ## Dynamic range: spend is discovered, never predicted
 
-The Algorithm classifies each prompt into a Route lane at entry. Every verdict is advisory, and the principal's depth words make the turn a run that native thinking and effort carry; spend remains discretionary and difficulty is *discovered* from the criteria and their evidence gates as the climb proceeds. Trivial work finishes in seconds on almost nothing; frontier work pulls in parallel agents, cross-vendor audits, stronger models, hours or days.
+Nothing classifies a prompt into a lane at entry: the per-prompt Route step and its learned heads were deleted on 2026-11-10 (`Router/RouterSystem.md`), and the session model applies `LIFEOS/USER/CONFIG/PREFERENCES.md` § Routing itself. The principal's depth words make the turn a run that native thinking and effort carry; spend remains discretionary and difficulty is *discovered* from the criteria and their evidence gates as the climb proceeds. Trivial work finishes in seconds on almost nothing; frontier work pulls in parallel agents, cross-vendor audits, stronger models, hours or days.
 
 The mechanism is elegant: **the criteria keep spend honest on their own.** You cannot close what you did not verify, so hard work — work with many criteria, deep verification modalities, wide blast radius — pulls the right resources in automatically. Easy work, with two criteria and an instant probe, cannot justify ceremony and gets none.
 
@@ -66,33 +64,33 @@ The Algorithm adds four kinds of thing to native model execution. It never scrip
 
 | Layer | What it adds | Components |
 |---|---|---|
-| **Context** | What the model can't know | Identity/TELOS/projects @-imports, learning injection, memory hot-layer, event nudges |
+| **Context** | What the model can't know | The startup files StartupContext.ts loads (Constitution, identity files, Preferences), learning injection, memory hot-layer, event nudges |
 | **Artifacts** | What the model won't externalize | The ISA (`ISA/ISASystem.md` + `ISA/ISAFormat.md`), Decisions/Learning trails, KNOWLEDGE, reflection records |
-| **Teeth** | What the model won't hold itself to | The completion criteria (`ALGORITHM/LATEST`), the verification/ISA-fold/ISA-structure/deploy/art-quality gates (`hooks/StopGates.hook.ts`), cross-vendor audit, keep-class doctrine (`RULES/Philosophy.md` § Ideal-State Prompting) |
+| **Teeth** | What the model won't hold itself to | The completion criteria (Constitution § A run is complete when), the IsaCodeSync/doc-sync/verification/format/ISA-fold/ISA-structure/deploy-registration/deploy-marker gates (`hooks/StopGates.hook.ts`; the art-quality gate was retired 2026-10-16), cross-vendor audit, keep-class doctrine (`RULES/Philosophy.md` § Ideal-State Prompting) |
 | **Instruments** | What makes the work observable | Pulse (phase telemetry, work registry, live events), voice announcements, observability JSONL streams |
 
-The reasoning behind the ban on scripted cognition is the same Bitter Lesson logic that governs all LifeOS prompting: **procedure encoded for a capable model caps it below its ability and rots as models improve.** State WHAT done looks like as testable outcomes, name the constraints, hand over good tools — then trust the model to find HOW. The Algorithm file is therefore an *outcome contract*, not a procedure: it states what must be true when a run is complete, and explicitly leaves how to get there, and how much to spend getting there, to the model's judgment. Four keep-classes of procedural content survive this test and are never cut: safety gates, verified gotchas, exact tool contracts, and output-format contracts.
+The reasoning behind the ban on scripted cognition is the same Bitter Lesson logic that governs all LifeOS prompting: **procedure encoded for a capable model caps it below its ability and rots as models improve.** State WHAT done looks like as testable outcomes, name the constraints, hand over good tools — then trust the model to find HOW. The Algorithm sections of the Constitution are therefore an *outcome contract*, not a procedure: they state what must be true when a run is complete, and explicitly leaves how to get there, and how much to spend getting there, to the model's judgment. Four keep-classes of procedural content survive this test and are never cut: safety gates, verified gotchas, exact tool contracts, and output-format contracts.
 
 ## Teeth: declarative rules decay, enforcement doesn't
 
-The Algorithm's empirical law, learned from auditing its own history: **declarative rules without mechanical enforcement decay.** Rules that lived only as prose were measured at 11–22% real compliance while self-scored audits reported near-perfect constants — the system was grading its own homework and lying to itself politely.
+Declarative rules without mechanical enforcement can decay. Verify compliance through observed outcomes because a self-scored audit can miss violations.
 
-The response is structural, and every criterion in the Algorithm file is annotated with its enforcement class:
+The response is structural, and every criterion in the Constitution's Algorithm sections is annotated with its enforcement class:
 
 - **HOOK** — a deterministic gate blocks mechanically. A done-claim without tool evidence in the transcript is refused at the Stop boundary, not frowned at.
 - **CHECK** — a gate the run itself executes and records (completeness scoring, class-sweep enumeration, ask-fidelity logging).
 - **SELF** — honest self-attestation, explicitly labeled as such and watched for decay by the recurring audit.
 
-Corollaries: a gate that never fires — or always passes — is presumed theater until data says otherwise. Duplicated inventories are forbidden, because a second copy of any list provably rots. And the system is **audited, not trusted**: a recurring AlgorithmAudit measures token cost of always-loaded surfaces, gate fire/catch rates, dead-letter detection, and doctrine↔implementation drift against a corpus of over a thousand recorded runs.
+Corollaries: a gate that never fires — or always passes — is presumed theater until data says otherwise. Duplicated inventories are forbidden, because a second copy of any list provably rots. And the system is **audited, not trusted**: a recurring EvaluateEfficacy run measures token cost of always-loaded surfaces, gate fire/catch rates, dead-letter detection, and doctrine↔implementation drift against the recorded runs available to the installation.
 
 ## Verification doctrine: the modality must match the criterion
 
 The deepest single idea in the Algorithm's verification stance: **evidence has a modality, and the probe must exercise the same path the user does.** A file criterion closes on a read; a deploy criterion on a live probe; a web/UI criterion only on a real browser hitting the actual URL; an appearance criterion only on viewed, non-degenerate pixels; a motion criterion on a frame scrub. "curl returned 200" does not verify a page a human loads in a browser — it can literally fetch a different page.
 
-Two hard-won extensions, each carrying an incident scar:
+Verification covers both the scope of the criterion and the time at which it can fail.
 
-- **Evidence must cover what the criterion spans.** When a criterion quantifies over a container — a site, a corpus, a fleet — the container passing is not evidence for its members. The probe set touches every member *type* the user actually consumes, and a deterministic gate sweeps the rest. (The incident: "site is live" closed on a verified homepage while all 21 content pages shipped broken.)
-- **Evidence must arrive when the failure can exist.** For cache-mediated surfaces — DNS, certs, CDNs — a probe at T+0 rides warm caches and proves nothing about steady state. Such criteria close only on authoritative-source evidence plus a delayed re-probe, or hold an explicit deferred-verify state with a named watcher. (The incident: every post-deletion DNS probe passed on a warm resolver; the domain went dark for the world within the hour.)
+- **Evidence must cover what the criterion spans.** When a criterion quantifies over a container — a site, a corpus, a fleet — the container passing is not evidence for its members. The probe set touches every member *type* the user actually consumes, and a deterministic gate sweeps the rest.
+- **Evidence must arrive when the failure can exist.** For cache-mediated surfaces — DNS, certs, CDNs — a probe at T+0 rides warm caches and proves nothing about steady state. Such criteria close only on authoritative-source evidence plus a delayed re-probe, or hold an explicit deferred-verify state with a named watcher.
 
 And the summary prohibition that carries the whole stance: **"should work" is forbidden vocabulary.** A criterion is closed on evidence or it is open.
 
@@ -112,9 +110,9 @@ A run that only produced its output wasted half of what it generated. The Algori
 
 | Component | Role in the Algorithm system | Canonical doc |
 |---|---|---|
-| System prompt | Constitution: output contract, security, verification doctrine | `LIFEOS/LIFEOS_SYSTEM_PROMPT.md` |
-| Dynamic context | CLAUDE.md routing table, @-imports, hook-injected session context | `DOCUMENTATION/Config/ConfigSystem.md` |
-| The Algorithm file | The completion criteria and everyday execution contracts; conditional background and nudge details are explicitly routed | `ALGORITHM/LATEST` → `v{LATEST}.md`; `ALGORITHM/AlgorithmReference.md` |
+| System prompt | Constitution: output contract, security, verification doctrine | `LIFEOS/CONSTITUTION.md` |
+| Dynamic context | Constitution § Context map, startup files, hook-injected session context | `DOCUMENTATION/Config/ConfigSystem.md` |
+| The Algorithm sections | The completion criteria and everyday execution contracts; conditional background and nudge details are explicitly routed | `LIFEOS/CONSTITUTION.md` |
 | ISA | The artifact: done as falsifiable criteria | `DOCUMENTATION/ISA/ISASystem.md` + `ISAFormat.md` |
 | Hooks | Mechanical enforcement — the teeth that don't decay | `DOCUMENTATION/Hooks/HookSystem.md` |
 | Pulse | The instruments | `DOCUMENTATION/Pulse/PulseSystem.md` |
@@ -122,45 +120,48 @@ A run that only produced its output wasted half of what it generated. The Algori
 
 ## What a completed run must satisfy
 
-The Algorithm file states the full contract — sixteen criteria, each annotated with its enforcement tooth. In compressed form, a run is complete when:
+The Constitution's Algorithm sections state the full contract — eleven criteria (stable ids 2, 3, 6, 7, 9, 10, 11, 14, 17, 18 and 19; cut numbers are never reused), each annotated with its enforcement tooth. In compressed form, a run is complete when:
 
-1. **Intent survived.** The principal's stated goal is verbatim in the ISA and every criterion traces to it or a named derivation; the literal's *intent*, never its surface form, was the optimization target.
-2. **Done existed in writing before building** — for non-trivial work, an ISA at the correct home (a trivial change needs none, and triviality is the model's call), criteria each naming their falsifier, at least one anti-criterion, antecedents when the goal is experiential.
-3. **Reality was checked first.** External prerequisites probed before execution; material ambiguity resolved with targeted questions or a flagged default; reported bugs reproduced before their suspect code was read.
-4. **Nothing closed without evidence** of the right modality, covering what the criterion spans, arriving when the failure can exist. Class defects swept across every sibling. Deferred verification is an explicit tracked state, never a silent pass.
-5. **Fidelity to the ask held.** Every explicit ask met, skipped with a stated reason, or surfaced; no criterion passed by softening its wording mid-run.
-6. **Validation was intrinsic** — the builder never rubber-stamped its own build; independent second looks (cross-vendor audit, fresh-context skeptic, a second-look eval suite — distinct from the per-ISC `eval` assert rows, which are coverage and are required for judged criteria) are elected by judgment scaled to blast radius, and electing zero on high-stakes work is a logged choice, never a silent one.
-7. **The run left its trail** — decisions including dead ends, learnings routed as diffs, evidence collapsed to provenance stubs; the changelog is git.
-8. **The state was observable throughout** — ISA frontmatter current, mirrored live to the dashboard without ceremony.
-9. **The ISA evolved** — the close-state artifact reflects everything the run discovered.
-10. **The spend matched the task** — and when the run replaced or deleted anything serving live traffic, previous functionality was proven restored against a baseline captured *before* the change, with the provider's authority API — not a warm cache — as the source of truth.
+1. **Done was extracted, never transcribed (2).** On new-product work the ISA articulates the ideal state from everything knowable, every candidate is dispositioned in the extraction manifest, and `phase: complete` means the ideal state itself, never the milestone.
+2. **What must not happen is written down (3).** At least one anti-criterion, and on a new project or an ISA with several Features a fresh-mind absence review whose findings become `absence` rows.
+3. **A Discuss round came before the uncertain part was built (6)** whenever `IsaAlign.ts status` says DISCUSS, a restate answer was more than a clean yes, or a correction changed the destination.
+4. **The same failure surviving two fixes got a fresh diagnosis, not a third patch (7).**
+5. **A class defect closed only after one search enumerated every sibling (9)** across both trees, and a changed file other things read had its consumers found and tested.
+6. **Every explicit ask was met, skipped with a stated reason, or surfaced (10)**, checked by AskFidelity as the last gate before close; no criterion passed because its wording softened.
+7. **The builder never graded its own build (11).** An independent, non-forked look was elected by blast radius, and every finding was adopted, rebutted or deferred in the Log.
+8. **The ISA at close is not the ISA at open (14).** Corrections, failed probes and discovered constraints were folded in as they arrived.
+9. **Reach priced the spend (17).** An answer that would change doctrine, a standing rule, a persistent ISA or future runs earned the scrutiny that change deserves, however short.
+10. **The main session was the ISA's only writer (18).** Delegates handed results back, and no criterion closed on a report that never arrived.
+11. **The run stopped only when every open criterion was closed or blocked on something only the principal can give (19)**, each blocker named.
 
-That compression is for orientation; the doctrine file is the contract. Read it: `LIFEOS/ALGORITHM/LATEST` → `v{LATEST}.md`.
+The evidence rules these criteria lean on (modality, coverage of what a criterion spans, arrival when the failure can exist, restore parity) are stated under Verification doctrine above and in `LIFEOS/RULES/Verification.md`.
+
+That compression is for orientation; the Constitution is the contract. Read it: `LIFEOS/CONSTITUTION.md` § A run is complete when.
 
 ## The event layer: nudges, not procedure
 
 Standing prose about what to do "whenever X" decays like all declarative rules, so the live layer asks its questions **at the moment they're answerable** instead. One deterministic runner (`hooks/AlgorithmNudge.hook.ts`) fires bounded nudges on events — zero inference, matched against prebuilt indexes:
 
-The current rows live in one place, `LIFEOS/ALGORITHM/AlgorithmReference.md` § Events ask the rest; this file keeps no copy.
+The current rows and their bound live in one place, the header of `hooks/AlgorithmNudge.hook.ts`, and the hook prints each ask when it fires; no doctrine file keeps a copy (since Algorithm 10.1.0.0).
 
-Rows are bounded by construction: a nudge may only ask a question about an outcome already stated in the Algorithm file. A row that maps phrases to mandated procedure, or whose pass condition is "a tool was invoked," is banned — that would be scripting cognition through the back door.
+Rows are bounded by construction: a nudge may only ask a question about an outcome already stated in the Constitution's Algorithm sections. A row that maps phrases to mandated procedure, or whose pass condition is "a tool was invoked," is banned — that would be scripting cognition through the back door.
 
 ## Spend
 
-Spend scales to the task — intelligence, verification depth, parallelism, time, and money follow the difficulty and blast radius the work reveals. Every capability is on one menu, elected by judgment against the task: skills, agents, thinking tools, stronger models, native harness features, second-look eval suites. A depth directive or MAX Route is reported, never prescribed: it names thinking skills and a max-rung agent that may fit, and the model decides (since 2026-10-16). One thing is not on that menu: the per-ISC assert. Every criterion carries at least one Test Strategy row (an `eval` row for the multi-sample class, a direct-probe row for everything else), and the default that closes almost every criterion is the instant direct probe; only an eval row's depth (tier, k) is a spend call.
+Spend scales to the task — intelligence, verification depth, parallelism, time, and money follow the difficulty and blast radius the work reveals. Every capability is on one menu, elected by judgment against the task: skills, agents, thinking tools, stronger models, native harness features, second-look eval suites. A depth directive is reported, never prescribed: the model decides what fits (since 2026-10-16; the Route step itself was deleted 2026-11-10). One thing is not on that menu: the per-ISC assert. Every criterion carries at least one Test Strategy row (an `eval` row for the multi-sample class, a direct-probe row for everything else), and the default that closes almost every criterion is the instant direct probe; only an eval row's depth (tier, k) is a spend call.
 
-A small set of spend facts are tool-contracts rather than judgment calls: inline-reachable answers spend zero agents; mechanical execution classes dispatch to delegate models while the frontier model keeps judgment work; work units are sized to the model's smart zone (~100k tokens), with the ISA as the durable state that lets execution slices each earn a clean context, and non-trivial building, testing and modifying go through the Development skill against the ISA, while the execution shape (inline, agents, skills, a Workflow written for the task, ultracode) is the model's call (Algorithm criterion 2; `DevelopmentBuildGuard` flags a builder aimed at a project tree with no ISA); and model-carrier facts live in exactly one probed registry (`LIFEOS/TOOLS/models.ts`), never restated as prose that can rot. Current details: the Algorithm file § Spend.
+A small set of spend facts are tool-contracts rather than judgment calls: inline-reachable answers spend zero agents; mechanical execution classes dispatch to delegate models while the frontier model keeps judgment work; work units are sized to the model's smart zone (~100k tokens), with the ISA as the durable state that lets execution slices each earn a clean context, and non-trivial building, testing and modifying go through the Development skill against the ISA, while the execution shape (inline, agents, skills, a Workflow written for the task, ultracode) is the model's call (Constitution § The Algorithm; the `IsaCodeSyncGate` Stop hook blocks a turn that changed ISA-governed code without writing that ISA, and the LifeOSHooks start check refuses an edit before its governing ISA is read); and model-carrier facts live in exactly one probed registry (`LIFEOS/TOOLS/models.ts`), never restated as prose that can rot. Current details: `LIFEOS/CONSTITUTION.md` § The One Loop (dynamic range), § Run contracts (work units); routing doctrine is in `LIFEOS/USER/CONFIG/PREFERENCES.md` § Routing.
 
 ## Telemetry, records, resume
 
 - **Observability is the ISA itself.** `phase:` is a minimal lifecycle value — set at start, at complete, and in between only when it genuinely changes; the ISASync hook mirrors every ISA write to the work registry that feeds Pulse. That write IS the telemetry; there is no separate ceremony.
 - **Reflection** — any run that did real work appends a structured record (operational fields only, no self-scores) to the reflections corpus, joinable against the principal's ratings.
-- **Resume** — an ISA body edit on a completed task rewinds it to learning and increments the iteration. After context compaction: read the ISA, continue, never redo passed gates. Registry: `MEMORY/STATE/work.json`.
-- **Close** — a run ends in the single LifeOS output format (system prompt § Output Format): the answer leads, carries which criteria closed on what evidence and what's open.
+- **Resume** — an ISA body edit on a completed task rewinds it to learning and increments the iteration; appending to `## Verification` / `## Log` does not count as a body edit. After context compaction: read the ISA, continue, never redo passed gates. Registry: `MEMORY/STATE/work.json`.
+- **Close** — a run ends in the single LifeOS output format (constitution § Output Format): the answer leads, carries which criteria closed on what evidence and what's open.
 
 ## Health doctrine
 
-The Algorithm system is audited, not trusted. The recurring **AlgorithmAudit** (in the release/management skill) measures: token cost of always-loaded surfaces, gate fire/catch rates, dead-letter detection, capability reach, budget adherence, and doctrine↔implementation drift. Its baselines are the reflection corpus (1,100+ runs), the execution log, and the observability streams. Run it when efficiency is in question and after any core-surface change.
+The Algorithm system is audited, not trusted. The recurring **EvaluateEfficacy** run measures: token cost of always-loaded surfaces, gate fire/catch rates, dead-letter detection, capability reach, budget adherence, and doctrine↔implementation drift. Its baselines are the reflection corpus, the execution log, and the observability streams. Run it when efficiency is in question and after any core-surface change.
 
 ## Lineage
 
@@ -170,8 +171,13 @@ The Algorithm earned its current shape by repeatedly cutting its own scaffolding
 - **The 2026-07-10 audit** split kernel from shell with usage data: the verification spine and format contracts earned their place; choreography and self-scores did not (measured compliance for prose-only rules ran 11–22%; self-scores ran near-constant).
 - **v7.0.0** restructured the file as an outcome contract. **v8.0.0** (2026-07-11) completed the move: a one-page criteria set plus the live event layer. The same day, the modes (MINIMAL/NATIVE/ALGORITHM), the effort tiers (E1–E5), and the model-routing rubric were all retired — spend became discovered, not predicted.
 - **v8.x** has since hardened the evidence doctrine with incident-derived criteria (container coverage, temporal fidelity, restore-parity baselines) — each new tooth traceable to a real failure, each stated as an outcome, never as procedure.
+- **v8.1.0.0** (2026-11-06) cut the file to the eleven completion rules no other document states, and the same day those rules moved into the Constitution.
+- **v9.0** (landed 2026-11-06) is the Algorithm inside the Constitution: its contract is six sections there, and a version file under `LIFEOS/ALGORITHM/` is a snapshot of the completion criteria, never the live text.
+- **v9.1** (landed 2026-11-10) made routing the principal's preference. § Routing left for PREFERENCES, the per-prompt route and its judge are gone, and the Algorithm is what done means and how a run records it.
+- **v9.1.5.0** closed the 9.x line. The 9.x numbers were assigned on 2026-11-13, one per set of changes since 8.1.0.0: a major, a minor, three features (Fable think legs, the model-switch line, criterion 9 reaching the docs) and three patches. 9.1.4.0 (2026-11-19) is a fourth feature: criterion 11 ties an adopted class finding to its CLASS-SWEEP line and makes a review verdict cover only the commit it read. 9.1.5.0 (2026-12-04) is a fifth: every change to a project with an ISA leaves its change record there (ISASystem.md § The change record), and `IsaCodeSyncGate` blocks a turn whose ISA edit lacks the parts code can read.
+- **v10.0.0.0** (2026-12-05) is the live version. The principal set the major to match LifeOS 10, so the system and its Algorithm share one. The six sections and the eleven completion criteria are the text 9.1.5.0 named: the number moved and no rule did.
 
-The system was briefly named **Ascent** (2026-07-10) and renamed **the Algorithm** on 2026-07-11 — one name for the whole thinking apparatus and its doctrine file. Version-by-version history: `LIFEOS/ALGORITHM/changelog.md` (not in the public release).
+The system was briefly named **Ascent** (2026-07-10) and renamed **the Algorithm** on 2026-07-11 — one name for the whole thinking apparatus and its doctrine file.
 
 ## Deferred Refactors
 
@@ -240,7 +246,7 @@ Difficulty is read off the criteria and their evidence gates, not guessed from a
 
 ## Cross-References
 
-- **The Algorithm file (the contract):** `LIFEOS/ALGORITHM/LATEST` → `v{LATEST}.md` · changelog: `LIFEOS/ALGORITHM/changelog.md` (not in the public release)
+- **The Algorithm (the contract):** `LIFEOS/CONSTITUTION.md` § A run is complete when and § Run contracts
 - **The ISA (the artifact):** `LIFEOS/DOCUMENTATION/ISA/ISASystem.md` · format: `ISA/ISAFormat.md` · hierarchy: `ISA/ISAHierarchy.md`
 - **ISA skill:** `~/.claude/skills/ISA/SKILL.md`
 - **LifeOS thesis (the loop at OS scale):** `LIFEOS/DOCUMENTATION/LifeOs/LifeOsThesis.md`
@@ -248,7 +254,7 @@ Difficulty is read off the criteria and their evidence gates, not guessed from a
 - **Hooks (the teeth):** `LIFEOS/DOCUMENTATION/Hooks/HookSystem.md`
 - **Pulse (the instruments):** `LIFEOS/DOCUMENTATION/Pulse/PulseSystem.md`
 - **Master architecture:** `LIFEOS/DOCUMENTATION/LifeosSystemArchitecture.md`
-- **The Route step's engine:** `LIFEOS/DOCUMENTATION/Router/RouterSystem.md` (the Router is part of the Algorithm, not a system beside it)
+- **Dispatch resolution:** `LIFEOS/DOCUMENTATION/Router/RouterSystem.md` (since 2026-11-10 a registry and status check only; routing policy is `LIFEOS/USER/CONFIG/PREFERENCES.md` § Routing)
 - **Historical:** modes (`LIFEOS/ALGORITHM/archive/modes/README.md`, retired)
 
 ## Related
@@ -256,4 +262,3 @@ Difficulty is read off the criteria and their evidence gates, not guessed from a
 - **Concept:** `../LifeOs/HillClimbing.md` (the whole-system loop; this doc is the loop at the scale of one run).
 - **Feeds me:** `../ISA/ISASystem.md` (the hill); `../Assay/AssaySystem.md` (the receipt for the exact bytes about to be delivered).
 - **I feed:** `../ISA/ISASystem.md` and `../ISA/ISAFormat.md` (criteria and Decisions); `../Assay/AssaySystem.md` (the ask and the ISA a check compiles from).
-- **ISA:** the criteria for the loop are in the Assay-everywhere ISA (maintainer-side; does not ship).

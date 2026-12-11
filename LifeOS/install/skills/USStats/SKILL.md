@@ -6,7 +6,7 @@ evals:
     falsifier: "the reviewer finds the response uses the wrong series, misstates a cited value, or overclaims beyond the available data, or a supervised refresh produces a provider or persistence failure"
 metadata:
   short-description: "Query a long-run US indicators almanac, and pull current FRED/EIA/Treasury metrics into a 10y/5y/2y/1y read of the economy. Excludes publishing the almanac site."
-version: 1.2.2
+version: 1.0.2.4
 description: "Query the configured long-run US almanac (90+ annual series on economy, debt, cost of living, health, crime, family, trust, energy, many back to the 1940s: trends, verdicts, movers, correlations, freshness vs source datasets), and pull 66 current indicators from FRED, EIA and Treasury into the local US-Common-Metrics dataset for a 10y/5y/2y/1y read of the economy now. USE WHEN usstats, US stats, US indicators, long-run US trends, is X getting better or worse in America, US crime trend, wage trend, inflation history, correlate US indicators, compare decades, is the usstats data fresh, how is the economy, economic overview, economic metrics, economic trends, GDP, inflation, unemployment, gas prices, mortgage rates, FRED, US metrics, refresh data, refresh the economic data, refresh US-Common-Metrics. NOT FOR pathogen surveillance, personal finances or investments, rebuilding or publishing the almanac site itself, refreshing our data sites (DataRefresh)."
 ---
 

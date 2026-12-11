@@ -22,15 +22,13 @@ The accompanying **`system.md`** file instructs Fabric to:
 1. Echo the supplied words back in **bold**, separated by commas.
 2. Generate **five** distinct, short sentences that include the words **in the same order and spelling**, enabling rapid rote learning or spaced‑repetition drills.
 
-The output is deliberately minimalist—no extra commentary—so you can pipe it straight into other scripts.
+The pattern echoes its input. Use practice words with Fabric. A passphrase or pending passphrase belongs in a local password manager, outside model prompts, outputs and logs.
 
 ## Quick start
 
 ```bash
-# 1  Pick five random words from any Diceware‑compatible list
-shuf -n 5 diceware_wordlist.txt | \
-  # 2  Feed them to Fabric with this pattern
-  fabric --pattern create_mnemonic_phrases -s
+# Use practice words that you will never use as credentials.
+printf '%s\n' 'giraffe lantern pebble compass tulip' | fabric --pattern create_mnemonic_phrases -s
 ```
 
 You’ll see the words echoed in bold, followed by five candidate mnemonic sentences ready for memorisation.

@@ -18,16 +18,17 @@ export function modelBarColor(modelName: string): string {
 
 /**
  * Session-mix context bar. The filled region is partitioned by each rung's share of output
- * tokens, low → max, via cumulative floor division; the two ⛁ markers keep the compaction thresholds visible.
+ * tokens, low → max, via cumulative floor division. Two ⛁ markers stay visible: orange where the danger zone starts
+ * (a third of the window) and red at `compactPct`, the share of the window where auto-compaction starts.
  * `cells` is a CELL budget: a spaced bar (cells <= 20) halves it. Integer math truncates like bash.
  */
-export function renderContextBar(cells: number, pct: number, mix: BarMix, fallbackColor: string): string {
+export function renderContextBar(cells: number, pct: number, mix: BarMix, fallbackColor: string, compactPct = 200 / 3): string {
   let width = cells;
   const filled = Math.max(0, Math.trunc((pct * width) / 100));
   const spaced = width <= 20;
   if (spaced) width = Math.max(4, Math.trunc(width / 2));
   const pos20 = Math.trunc(width / 3);
-  const pos60 = Math.trunc((2 * width) / 3);
+  const pos60 = Math.max(pos20 + 1, Math.trunc((compactPct * width) / 100));
   const mtot = mix.low + mix.medium + mix.high + mix.max;
   let seg1 = 0, seg2 = 0, seg3 = 0;
   if (mtot > 0) {

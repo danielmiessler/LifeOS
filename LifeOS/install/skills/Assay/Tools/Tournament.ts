@@ -20,7 +20,7 @@
  */
 import { parseArgs } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { parseClaudeId } from '../../../LIFEOS/TOOLS/models.ts';
 import { invariant } from '../../../LIFEOS/TOOLS/Invariant.ts';
 import type { PairwiseCalibrationStatus } from './PairwiseCalibrate.ts';
@@ -217,6 +217,8 @@ export interface FirstTierOptions {
   unavailable?: string;
   /** --allow-identity: image pairs pass the same identity guard every pixel egress path uses (OpenAIVision.ts). */
   allowIdentity?: boolean;
+  /** Explicit permission to attach public images to the first-tier remote request. */
+  publicMaterial?: boolean;
 }
 
 export interface FirstTierOrdering {
@@ -278,8 +280,7 @@ export function pairQuestion(question: string): PairChoiceQuestion {
 
 /**
  * The state and attached images for one ordering. Image candidates travel as media in the order shown and the state
- * names them only by position, so no file path ever reaches the engine (ISC-53). Text candidates are read from disk
- * when they are files, else taken as literal text, the same rule as the text pairwise judge.
+ * names them only by position (ISC-53). Text candidates go through as literal text.
  */
 export function pairStateOf(champion: string, candidate: string, question: string, first: 'champion' | 'candidate'): { state: string; media: PairMedia[] } {
   const order = first === 'champion' ? [['CHAMPION', champion], ['CANDIDATE', candidate]] as const : [['CANDIDATE', candidate], ['CHAMPION', champion]] as const;
@@ -289,7 +290,7 @@ export function pairStateOf(champion: string, candidate: string, question: strin
   const images = isImageCandidate(champion);
   const media: PairMedia[] = images ? order.map(([, c]) => ({ data: readFileSync(c).toString('base64'), contentType: CONTENT_TYPES[c.slice(c.lastIndexOf('.') + 1).toLowerCase()]! })) : [];
   if (media.length > MAX_PAIR_MEDIA) throw new Error(`a pairwise question carries at most ${MAX_PAIR_MEDIA} images`);
-  const body = order.map(([label, c], i) => `## ${label}\n${images ? `Attached image ${i + 1}.` : existsSync(c) ? readFileSync(c, 'utf-8') : c}`).join('\n\n');
+  const body = order.map(([label, c], i) => `## ${label}\n${images ? `Attached image ${i + 1}.` : c}`).join('\n\n');
   const state = `## QUESTION\n${question}\n\nCompare the CANDIDATE (the new version) with the CHAMPION (the last accepted version). Answer candidate, champion, or same.\n\n${body}`;
   return { state, media };
 }
@@ -327,6 +328,7 @@ export async function askFirstTier(champion: string, candidate: string, question
   if (problem) return record('unavailable', null, [], `${problem}: the bracket decides`);
   // Image bytes leave the machine here, so the vision identity guard runs before any read, exactly as VisionJudge does.
   if (isImageCandidate(champion)) {
+    if (!tier.publicMaterial) return record('unavailable', null, [], 'public material approval is required for image attachments');
     try {
       for (const c of [champion, candidate]) guardVisionRequest(c, tier.allowIdentity ?? false);
     } catch (e) {
@@ -608,7 +610,7 @@ if (import.meta.main) {
     try {
       const assay = await import('../../../LIFEOS/ASSAY/Assay.ts');
       firstTier = assay.safeCallerConfig(PAIRWISE_CALLER)
-        ? { ask: judgmentLayerAsk(assay.judge as unknown as AssayJudge), allowIdentity: values['allow-identity'] }
+        ? { ask: judgmentLayerAsk(assay.judge as unknown as AssayJudge), allowIdentity: values['allow-identity'], publicMaterial: values.public }
         : { unavailable: `caller ${PAIRWISE_CALLER} is not registered (bun Tournament.ts --register-caller), so the bracket decides` };
     } catch (e) {
       firstTier = { unavailable: `judgment layer did not load: ${(e as Error).message}` };

@@ -1,6 +1,6 @@
 /**
  * Pronounce.ts — the principal's pronunciation rules, read from the one file, plus the pure passes re-exported, so a
- * caller needs a single import (Fish voice ISA F7). The rules live only in USER/PRINCIPAL/PRONUNCIATIONS.json; a run
+ * caller needs a single import (voice ISA F7). The rules live only in USER/PRINCIPAL/PRONUNCIATIONS.json; a run
  * may layer its own file on top (StoryFilm, VideoEssay). The file is re-read when it changes, so an edit is spoken on
  * the next line even inside a long-running process like Pulse.
  *

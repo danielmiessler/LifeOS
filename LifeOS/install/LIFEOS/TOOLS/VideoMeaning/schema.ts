@@ -297,7 +297,7 @@ export interface FaceRegion extends Rect { start?: number; end?: number; speaker
 
 /**
  * An overlay placement. Content insets sit centered at 66% and cover the face by
- * design (the principal, 2026-08-23), so the face refusal is opt-in per placement:
+ * design, so the face refusal is opt-in per placement:
  * `keepClear: true` guards every face region, a list guards those speakers' faces
  * (a 2-up pane replacement keeps the talking guest clear). Absent = no face rule.
  */

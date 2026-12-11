@@ -23,8 +23,9 @@ import { isTriggerRef, refsUnder, TRIGGER_INPUT_KEY } from "../engine/format-rul
 import { assertRecord, digest, type LedgerRecord, type LedgerStep } from "../engine/ledger.ts";
 import { bearerAuthorized } from "./auth.ts";
 import { dueOccurrences } from "./match.ts";
-import { claimOccurrence, pruneClaims, type D1Like } from "./claims.ts";
-import { ackOutbox, clearInflight, markInflight, pauseEngaged, readInflight, readOutbox, writeOutbox, type CloudLedgerRecord, type InflightMarker, type KvLike } from "./outbox.ts";
+import { claimOccurrence, decideOutcome, pruneClaims, pruneOutcomes, type D1Like, type RunOutcome } from "./claims.ts";
+import { invariant } from "../../TOOLS/Invariant.ts";
+import { ackOutbox, clearInflight, markInflight, OUTBOX_PREFIX, pauseEngaged, readInflight, readOutbox, writeOutbox, type CloudLedgerRecord, type InflightMarker, type KvLike } from "./outbox.ts";
 
 export interface ServiceBinding {
   fetch(request: Request): Promise<Response>;
@@ -47,12 +48,21 @@ export interface RunnerManifest {
   actions: Record<string, CloudActionManifest>;
 }
 
+interface RunnerClaims extends D1Like {
+  prepare(sql: string): {
+    bind(...values: unknown[]): {
+      run(): Promise<{ meta?: { changes?: number } }>;
+      first(): Promise<unknown>;
+    };
+  };
+}
+
 export interface RunnerEnv {
   RUNNER_TOKEN?: string;
   /** Pause flag, in-flight markers and the ledger outbox. */
   STATE: KvLike;
   /** The shared `wf-claims` D1 database: occurrence claims (ISC-276). */
-  CLAIMS: D1Like;
+  CLAIMS: RunnerClaims;
   /** Bearer the action Workers expect, when they check one. */
   ACTION_TOKEN?: string;
   [binding: string]: unknown;
@@ -200,6 +210,37 @@ export function abandonedCloudRecord(marker: InflightMarker, now: Date): CloudLe
   return record;
 }
 
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/** A marker can outlive a claim attempt that lost or never reached D1. */
+async function ownsClaim(db: RunnerClaims, marker: InflightMarker): Promise<boolean> {
+  try {
+    return (await db.prepare("SELECT 1 FROM workflow_claims WHERE workflow = ? AND occurrence_key = ? AND run_id = ?")
+      .bind(marker.workflow, marker.occurrence_key, marker.run_id).first()) !== null;
+  } catch (error) {
+    if (/no such table/i.test(errorText(error))) return false;
+    throw error;
+  }
+}
+
+/** The outcome already decided for a run, or null when neither the run nor the sweep has decided one. */
+async function decidedOutcome(db: RunnerClaims, runId: string): Promise<RunOutcome | null> {
+  const row = await db.prepare("SELECT outcome FROM workflow_outcomes WHERE run_id = ?").bind(runId).first() as { outcome?: string } | null;
+  return row?.outcome === "finished" || row?.outcome === "abandoned" ? row.outcome : null;
+}
+
+async function pendingRunIds(kv: KvLike): Promise<Set<string>> {
+  const runs = new Set<string>();
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await kv.list({ prefix: OUTBOX_PREFIX, cursor });
+    for (const { name } of page.keys) runs.add(name.slice(name.lastIndexOf("/") + 1));
+    if (page.list_complete) return runs;
+    invariant(page.cursor && page.cursor !== cursor, "the outbox listing must provide a new cursor");
+    cursor = page.cursor;
+  }
+}
+
 export function createRunner(manifest: RunnerManifest, clock: () => Date = () => new Date()) {
   const def = cloudDefinition(manifest);
 
@@ -207,7 +248,7 @@ export function createRunner(manifest: RunnerManifest, clock: () => Date = () =>
     if (def.enabled === false) return { status: "disabled" }; // a disabled workflow starts nothing, as in the embedded runtime
     if (await pauseEngaged(env.STATE)) return { status: "paused" };
     const runId = crypto.randomUUID();
-    if (!(await claimOccurrence(env.CLAIMS, def.name, occurrenceKey, runId, clock()))) return { status: "duplicate", occurrence_key: occurrenceKey };
+    // Publish the recovery marker before D1 can commit the claim.
     const hash = await sha256Hex(manifest.definition);
     if (hash !== manifest.definitionHash) throw new Error("The baked definition does not match its build-time hash");
     const started = clock();
@@ -216,6 +257,11 @@ export function createRunner(manifest: RunnerManifest, clock: () => Date = () =>
       run_id: runId, workflow: def.name, occurrence_key: occurrenceKey, trigger, definition_hash: hash, data_class: def.data_class,
       steps: Object.keys(def.steps), started_at: startedAt, deadline_at: new Date(started.getTime() + RUN_DEADLINE_MS).toISOString(),
     });
+    // A D1 error can follow a committed claim. Leave its marker for the sweep to verify ownership.
+    if (!(await claimOccurrence(env.CLAIMS, def.name, occurrenceKey, runId, started))) {
+      await clearInflight(env.STATE, runId).catch(error => console.error(`duplicate marker for ${runId} not cleared:`, errorText(error)));
+      return { status: "duplicate", occurrence_key: occurrenceKey };
+    }
     let result: V1Result;
     try {
       const registry = registryFor(def, manifest, env);
@@ -225,21 +271,51 @@ export function createRunner(manifest: RunnerManifest, clock: () => Date = () =>
       result = { success: false, error: error instanceof Error ? error.message : String(error), steps: {} };
     }
     const record = cloudRecord({ def, hash, runId, trigger, occurrenceKey, startedAt, finishedAt: clock().toISOString(), result });
+    invariant(record.run_id === runId && record.occurrence_key === occurrenceKey, "the outbox record must be this run's");
+    // One terminal record per run: a run that outlived its deadline may find the sweep already closed it as abandoned.
+    // A database error here must not lose a finished run's record, so the run writes it as it did before the outcome row.
+    let mine = true;
+    try {
+      mine = await decideOutcome(env.CLAIMS, def.name, runId, "finished", clock());
+    } catch (error) {
+      console.error(`outcome for ${runId} not decided, recording the run anyway:`, errorText(error));
+    }
+    if (!mine) {
+      console.error(`run ${runId} finished after the sweep closed it as abandoned; its ledger record stays abandoned`);
+      return { status: "ran", record };
+    }
     await writeOutbox(env.STATE, record);
-    await clearInflight(env.STATE, runId);
+    // If this delete fails, the sweep checks for the recorded run before writing an abandoned record.
+    try {
+      await clearInflight(env.STATE, runId);
+    } catch (error) {
+      console.error(`in-flight marker for ${runId} not cleared after its record was written:`, errorText(error));
+    }
     return { status: "ran", record };
   }
 
-  /** Closes every in-flight run past its deadline with an `abandoned` outbox record; returns their run ids. */
+  /** Closes expired claims with no pending record; returns the run ids recorded as abandoned. */
   async function sweepInflight(env: RunnerEnv): Promise<string[]> {
     const now = clock();
     const swept: string[] = [];
+    let pending: Set<string> | undefined;
     for (const { key, marker } of await readInflight(env.STATE)) {
       if (marker === null) { await env.STATE.delete(key); continue; }
       if (!(Date.parse(marker.deadline_at) <= now.getTime())) continue;
-      await writeOutbox(env.STATE, abandonedCloudRecord(marker, now));
+      if (await ownsClaim(env.CLAIMS, marker)) {
+        pending ??= await pendingRunIds(env.STATE);
+        // Re-read the marker: a puller that acked this run's record since the listing cleared the marker first.
+        if (!pending.has(marker.run_id) && (await env.STATE.get(key)) !== null) {
+          // The run and the sweep race for the one terminal record; only the winner writes. A run that won and whose
+          // record is not listed yet keeps its marker for one more deadline, in case it died before the record landed.
+          const won = await decideOutcome(env.CLAIMS, marker.workflow, marker.run_id, "abandoned", now);
+          const recordLanding = !won && (await decidedOutcome(env.CLAIMS, marker.run_id)) === "finished" && now.getTime() < Date.parse(marker.deadline_at) + RUN_DEADLINE_MS;
+          if (recordLanding) continue;
+          await writeOutbox(env.STATE, abandonedCloudRecord(marker, now));
+          swept.push(marker.run_id);
+        }
+      }
       await clearInflight(env.STATE, marker.run_id);
-      swept.push(marker.run_id);
     }
     return swept;
   }
@@ -306,6 +382,7 @@ export function createRunner(manifest: RunnerManifest, clock: () => Date = () =>
         // A sweep failure never stops this minute's runs; it retries in 15 minutes and shows in Workers logs.
         try { await sweepInflight(env); } catch (error) { console.error("in-flight sweep failed:", error instanceof Error ? error.message : String(error)); }
         try { await pruneClaims(env.CLAIMS, def.name, clock()); } catch (error) { console.error("claim prune failed:", error instanceof Error ? error.message : String(error)); }
+        try { await pruneOutcomes(env.CLAIMS, def.name, clock()); } catch (error) { console.error("outcome prune failed:", error instanceof Error ? error.message : String(error)); }
       }
       for (const occurrence of dueOccurrences(def.triggers, controller.scheduledTime)) {
         verdicts.push(await runOnce(env, "schedule", occurrence.key, { scheduled_at: occurrence.at.toISOString() }, occurrence.at.toISOString()));

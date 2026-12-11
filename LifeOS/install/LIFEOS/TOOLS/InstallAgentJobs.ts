@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.4
+ * @version 1.0.0.7
  * LEGACY (2026-10-22): nothing runs outside Workflows. This installer only refreshes jobs that are already
  * installed and refuses new ones; each job here is migration debt that `/ic outside-workflows` blocks on.
  *
@@ -97,12 +97,12 @@ export function registryCommands(jobId: string, tools: string): { install: strin
   };
 }
 
-function syncRegistry(jobs: Job[], remove = false) {
+function syncRegistry(selected: Job[], installed: Job[] = []) {
   const list: any[] = existsSync(USER_SERVICES) ? JSON.parse(readFileSync(USER_SERVICES, "utf8")) : [];
   invariant(Array.isArray(list), "services.json must be an array");
-  const ids = new Set(jobs.map((j) => label(j.id)));
+  const ids = new Set(selected.map((j) => label(j.id)));
   const kept = list.filter((s) => !ids.has(s.label));
-  const added = remove ? [] : jobs.map((j) => ({
+  const added = installed.map((j) => ({
     label: label(j.id), title: j.title, category: "jobs", optIn: true,
     purpose: `${j.schedule} · ${j.purpose}`,
     ...registryCommands(j.id, TOOLS),
@@ -135,13 +135,14 @@ if (import.meta.main) {
       if (existsSync(target)) unlinkSync(target);
       console.log(`Uninstalled ${label(j.id)}`);
     }
-    syncRegistry(jobs, true);
+    syncRegistry(jobs);
     process.exit(0);
   }
 
   mkdirSync(LAUNCH_AGENTS, { recursive: true });
   mkdirSync(STATE_DIR, { recursive: true });
   let failed = 0;
+  const installed: Job[] = [];
   for (const j of jobs) {
     const target = join(LAUNCH_AGENTS, `${label(j.id)}.plist`);
     if (j.enabled === false) {
@@ -150,17 +151,17 @@ if (import.meta.main) {
       console.log(`skipped (disabled) ${label(j.id)}`);
       continue;
     }
-    // Nothing runs outside Workflows (OPERATIONAL_PREFERENCES § Workflows, 2026-10-22): this runner is migration debt, so it
-    // only refreshes jobs it already runs and never installs a new one. New scheduled work is a Workflow definition.
+    // This migration runner only refreshes existing jobs. New scheduled work uses Workflow definitions.
     if (!existsSync(target)) { failed++; console.error(`refused ${label(j.id)}: agent jobs are retired for new work; write a Workflow definition (workflow new <name> --template scheduled) instead`); continue; }
     writeFileSync(target, render(j));
     const lint = await sh(["plutil", "-lint", target]);
-    invariant(lint.exit === 0, `plist lint failed for ${target}: ${lint.out}`);
+    if (lint.exit !== 0) { failed++; console.error(`plist lint failed for ${target}: ${lint.out}`); continue; }
     await sh(["launchctl", "bootout", domain, target]); // idempotent reinstall
     const boot = await sh(["launchctl", "bootstrap", domain, target]);
     if (boot.exit !== 0) { failed++; console.error(`bootstrap failed ${label(j.id)}: ${boot.out}`); continue; }
+    installed.push(j);
     console.log(`Installed ${label(j.id)} (${j.schedule}) → ${target}`);
   }
-  syncRegistry(jobs.filter((j) => j.enabled !== false));
+  syncRegistry(jobs, installed);
   process.exit(failed ? 1 : 0);
 } // end import.meta.main

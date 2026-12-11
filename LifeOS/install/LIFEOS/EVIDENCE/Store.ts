@@ -1,5 +1,5 @@
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Store.ts — the evidence index: schema, and the streaming, incremental build from transcripts.
  *
  * The index is derived. Delete evidence.sqlite and `build` recreates it from the harness transcripts

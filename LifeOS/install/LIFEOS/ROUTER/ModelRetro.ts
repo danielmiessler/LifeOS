@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * ModelRetro.ts — which models did we like, looking back over real work.
  *
  * Every typed prompt opens a turn; the principal's NEXT typed prompt is the reaction to it. Each turn
@@ -10,9 +10,8 @@
  * praised, or neutral. The last turn of a session has no reaction and is not judged. A turn-ledger
  * `corrected` outcome (TurnOutcomes) also counts as corrected.
  *
- * Why the detector and not the ledgers: the turn ledger starts 2026-09-20 and the Jev exchange labels (retired 2026-10-10)
- * 2026-09-22, while the transcripts reach back much further. Rates carry a Wilson 95% interval and are
- * withheld below --min judged turns, because a model with nine turns has no rate worth reading.
+ * Read transcripts because their coverage can extend beyond the routing ledgers. Report a Wilson 95% interval
+ * and withhold rates below the configured minimum sample size.
  *
  * Usage:
  *   bun LIFEOS/ROUTER/ModelRetro.ts [--days 30] [--min 20] [--json]
@@ -22,15 +21,15 @@
  * Local only: reads transcripts and rollout logs on this machine, calls no model and no network.
  */
 
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { isDirectDispatch } from "../../hooks/lib/delegation";
 import { detectExplicitCorrection, frustrationRead, normalize, NEGATIVE_SIGNAL, POSITIVE_PHRASES, POSITIVE_PRAISE_WORDS } from "../ERRATA/Signals";
 import { readAll } from "../TOOLS/TurnOutcomes";
+import { rolloutRoots as codexRolloutRoots } from "../TOOLS/CodexUsage";
+import { CROSS_VENDOR, WORK_LADDER } from "../TOOLS/models";
 import { getClaudeDir } from "../TOOLS/Paths";
-import { typedPrompt } from "./RealPrompts";
-import { agentsForModel, listSessions, readRollouts, rolloutRoots, type Rollout } from "./RouteAudit";
+import { typedPrompt } from "../ERRATA/Exchanges";
 
 export type Role = "main" | "subagent" | "codex";
 export type Reaction = "corrected" | "frustrated" | "praised" | "neutral" | "none";
@@ -47,6 +46,8 @@ export interface Turn {
   /** "role:model" → output tokens (codex: total tokens). */
   models: Record<string, number>;
   dispatches: Set<string>;
+  /** File changes the main model made itself in the turn, scratch and temp paths left out (Router R406). */
+  edits: number;
 }
 
 export interface ModelRow {
@@ -68,6 +69,87 @@ export interface ModelRow {
 const SLOP_MS = 5 * 60_000;
 const add = (o: Record<string, number>, k: string, v: number): void => { o[k] = (o[k] ?? 0) + v; };
 const day = (ms: number): string => (Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 10) : "?");
+
+// ── Transcript and rollout readers (moved from the retired RouteAudit.ts, 2026-11-10) ─────────────
+
+const MIN_TRANSCRIPT_BYTES = 2000;
+/** A Bash hand-off to a codex worker lane; Terra and Luna stay so transcripts from before 2026-10-07 still count. */
+const WORKER_DISPATCH = /\bWorker\.ts\s+(luna|terra|sol|astra|neon|carbon|argon)\b/i;
+/** Agent types that ran their work in a codex child; Terra and Luna stay for the same reason. */
+const CODEX_TYPES = new Set(["Astra", "Sol", "Terra", "Luna", "Pentest", "CodexResearcher", "Gemini", "Grok", "GeminiResearcher"]);
+
+export interface Rollout { start: number; model: string; tokens: number }
+
+/** Every session transcript under a projects dir, newest first; sidechain projects and stub files are skipped. */
+export function listSessions(projectsDir: string): Array<{ id: string; file: string; dir: string; project: string; mtime: number }> {
+  const out: Array<{ id: string; file: string; dir: string; project: string; mtime: number }> = [];
+  if (!existsSync(projectsDir)) return out;
+  for (const p of readdirSync(projectsDir)) {
+    if (p.includes("-subagents-")) continue; // workflow/subagent sidechains are not sessions
+    const pd = join(projectsDir, p);
+    let st; try { st = statSync(pd); } catch { continue; }
+    if (!st.isDirectory()) continue;
+    for (const f of readdirSync(pd)) {
+      if (!f.endsWith(".jsonl")) continue;
+      const fp = join(pd, f);
+      let fs; try { fs = statSync(fp); } catch { continue; }
+      if (fs.size < MIN_TRANSCRIPT_BYTES) continue;
+      out.push({ id: f.slice(0, -6), file: fp, dir: pd, project: p, mtime: fs.mtimeMs });
+    }
+  }
+  return out.sort((a, b) => b.mtime - a.mtime);
+}
+
+/** Where codex rollout logs live: the given dir, else every codex home CodexUsage knows, plus ROUTE_AUDIT_CODEX_HOMES/<home>/sessions (tests). */
+export function rolloutRoots(codexDir: string | undefined): string[] {
+  const roots = codexDir ? [codexDir] : codexRolloutRoots();
+  const homes = process.env.ROUTE_AUDIT_CODEX_HOMES;
+  if (homes && existsSync(homes)) {
+    try { for (const d of readdirSync(homes)) roots.push(join(homes, d, "sessions")); }
+    catch { /* no homes dir */ }
+  }
+  return [...new Set(roots)].filter((r) => existsSync(r));
+}
+
+/** One row per codex rollout file: its start, the model it ran and its total tokens. */
+export function readRollouts(roots: string[]): Rollout[] {
+  const rolls: Rollout[] = [];
+  const walk = (d: string): void => {
+    for (const e of readdirSync(d)) {
+      const p = join(d, e);
+      let st; try { st = statSync(p); } catch { continue; }
+      if (st.isDirectory()) { walk(p); continue; }
+      if (!e.startsWith("rollout-") || !e.endsWith(".jsonl")) continue;
+      const txt = readFileSync(p, "utf8");
+      const ts = txt.slice(0, 2000).match(/"timestamp":"([^"]+)"/)?.[1];
+      const model = txt.match(/"model":"([^"]+)"/)?.[1] ?? "?";
+      const idx = txt.lastIndexOf('"total_token_usage"');
+      const tokens = idx >= 0 ? Number(txt.slice(idx).match(/"total_tokens":(\d+)/)?.[1] ?? 0) : 0;
+      rolls.push({ start: ts ? Date.parse(ts) : st.mtimeMs, model, tokens });
+    }
+  };
+  for (const root of roots) walk(root);
+  return rolls;
+}
+
+const modelAgents = new Map<string, Set<string>>();
+for (const agent of new Set([...Object.values(WORK_LADDER).flat(), ...CODEX_TYPES])) {
+  const model = CROSS_VENDOR[agent[0].toLowerCase() + agent.slice(1)];
+  if (model) modelAgents.set(model, (modelAgents.get(model) ?? new Set<string>()).add(agent));
+}
+/**
+ * Lane words a model id carries, so a rollout from before a registry bump (an older `-sol` id after the sol lane moved on) still finds its lane.
+ * Derived from the registry: a lane has a word when its own CROSS_VENDOR id ends in `-<lane>`.
+ */
+const LANE_WORDS: ReadonlyArray<[RegExp, string]> = Object.entries(CROSS_VENDOR)
+  .filter(([lane, id]) => /^[a-z]+$/.test(lane) && id.endsWith(`-${lane}`))
+  .map(([lane]) => [new RegExp(`-${lane}\\b`), lane]);
+/** The agent types that could have produced a rollout of `model`: exact registry matches, plus every agent of the lane its id names. */
+export function agentsForModel(model: string): Set<string> {
+  const out = new Set(modelAgents.get(model) ?? []);
+  for (const [re, lane] of LANE_WORDS) if (re.test(model)) for (const [m, agents] of modelAgents) if (m === CROSS_VENDOR[lane]) agents.forEach((a) => out.add(a));
+  return out;
+}
 
 /** Label the principal's reaction to a turn from the prompt that followed it. Priority: corrected > frustrated > praised > neutral. */
 export function labelReaction(next: string | null): Reaction {
@@ -114,7 +196,7 @@ export function parseSession(text: string, session: string, project: string): Tu
     const typed = typedPrompt(r);
     if (typed) {
       close(typed.text, t);
-      cur = { session, project, startMs: t, endMs: NaN, prompt: typed.text, reaction: "none", reactionText: "", models: {}, dispatches: new Set() };
+      cur = { session, project, startMs: t, endMs: NaN, prompt: typed.text, reaction: "none", reactionText: "", models: {}, dispatches: new Set(), edits: 0 };
       continue;
     }
     if (!cur || r.type !== "assistant" || r.isSidechain || !r.message) continue;
@@ -122,15 +204,42 @@ export function parseSession(text: string, session: string, project: string): Tu
     if (model !== "<synthetic>") add(cur.models, `main:${model}`, r.message.usage?.output_tokens ?? 0);
     for (const c of r.message.content ?? []) {
       if (c?.type !== "tool_use") continue;
-      if (c.name === "Agent" || c.name === "Task") cur.dispatches.add(String(c.input?.subagent_type ?? "general-purpose"));
-      else if (c.name === "Bash" && isDirectDispatch(String(c.input?.command ?? ""))) {
-        const m = /\bWorker\.ts\s+(luna|terra|sol|astra)\b/i.exec(String(c.input?.command ?? ""));
+      cur.edits += fileEdits(c);
+      if (c.name === "Agent" || c.name === "Task") {
+        // A native Anthropic dispatch (Router R319) counts under its model's name, as the retired agent files did.
+        const t = String(c.input?.subagent_type ?? "general-purpose");
+        const m = typeof c.input?.model === "string" ? c.input.model : "";
+        cur.dispatches.add(t === "general-purpose" && /^(opus|sonnet|haiku)$/.test(m) ? m[0]!.toUpperCase() + m.slice(1) : t);
+      }
+      else if (c.name === "Bash") {
+        const m = WORKER_DISPATCH.exec(String(c.input?.command ?? ""));
         if (m) cur.dispatches.add(m[1][0].toUpperCase() + m[1].slice(1).toLowerCase());
       }
     }
   }
   close(null, lastMs);
   return turns;
+}
+
+/** A path that holds throwaway work, whose changes are no build: the session scratchpad and the temp dirs. */
+const SCRATCH = /\/scratchpad\/|^\/(private\/)?tmp\/|^\/var\/folders\//;
+const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+/** edit(...) or write(...) in a REPL script, as a bare call (never a method like fs.write), with its first argument when it is a literal. */
+const REPL_EDIT = /(?<![.\w])(?:edit|write)\(\s*(?:(['"`])([^'"`\n]*)\1)?/g;
+const REPL_TOOL_EDIT = /\btools\.(?:Edit|Write|MultiEdit|NotebookEdit)\(/g;
+
+/** How many file changes one tool call makes: an edit tool's call is one, a REPL script counts its edit and write calls; scratch paths count none (Router R406). */
+export function fileEdits(c: { name?: unknown; input?: any }): number {
+  const name = String(c.name ?? "");
+  if (EDIT_TOOLS.has(name)) {
+    const path = String(c.input?.file_path ?? c.input?.notebook_path ?? "");
+    return SCRATCH.test(path) ? 0 : 1;
+  }
+  if (name !== "REPL") return 0;
+  const code = String(c.input?.code ?? "");
+  let n = 0;
+  for (const m of code.matchAll(REPL_EDIT)) if (!(m[2] && SCRATCH.test(m[2]))) n++;
+  return n + (code.match(REPL_TOOL_EDIT)?.length ?? 0);
 }
 
 /** The turn whose window holds `ms`, or null. Windows are [start, end) with the last turn closed at its end. */

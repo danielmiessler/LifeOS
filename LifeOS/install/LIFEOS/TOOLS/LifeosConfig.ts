@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.18
+ * @version 1.0.3.22
  * LifeosConfig.ts — typed user-config loader.
  *
  * The INTERFACE between SYSTEM code (this file ships in every LifeOS release) and
@@ -48,6 +48,8 @@ export interface LifeosPrincipal {
   currency?: string;
   /** [principal.voice]: the one synthesis profile for the principal's voice clone. The voice id lives in env, never here. */
   voice?: LifeosPrincipalVoice;
+  /** `confirmed = true`: `name` is the principal's real answer even though it equals the scaffold default. Public PR #2577, @JuckZ. */
+  confirmed?: boolean;
 }
 
 /** Every field is required once the table exists: a partial profile is exactly the per-tool drift it replaces. */
@@ -61,17 +63,25 @@ export interface LifeosPrincipalVoice {
   seed: number;
   /** Candidate takes per clone read (`takes`, default 3): each on its own seed, the steadiest kept. An integer in [1, 10]. */
   takes: number;
+  /** A pace direction ElevenTTS performs on every paragraph in this voice (`pace`), e.g. "speaking a little faster". Optional: v4 ignores speed, so pace is performed, never stretched. */
+  pace?: string;
+  /** The line a long read in this cloned voice opens with (`disclosure`): the words are the principal's, the voice is an AI version of theirs. Optional. */
+  disclosure?: string;
 }
 
 export interface LifeosVoiceSettings {
-  /** The profile's key (`voice_id`): callers pass it to pick this voice, and Fish resolvers match on it. It is never sent to a vendor. Optional: a profile may carry only `fish_reference_id`. */
-  voiceId?: string;
+  /** The ElevenLabs voice id (`voice_id`) this profile speaks in, or "" when the profile names none (that voice is off). Callers also pass it to pick the profile. */
+  voiceId: string;
   voiceName?: string;
+  /** Playback gain, 0–1. ElevenLabs audio already peaks near full scale, so anything above 1.0 clips (2026-10-29). */
   volume?: number;
-  /** Fish Audio voice model id (`fish_reference_id`). The voice server speaks this profile on Fish Drama 3; a profile without one is silent. */
-  fishReferenceId?: string;
-  /** Fish prosody speed multiplier (`fish_speed`, 0.5–2.0); unset means 1.0. */
-  fishSpeed?: number;
+  /** ElevenLabs voice_settings; unset fields take the API defaults. */
+  stability?: number;
+  similarityBoost?: number;
+  style?: number;
+  useSpeakerBoost?: boolean;
+  /** How this voice is delivered (`pace`): `<register> | untagged: <manner>`. The register rides on every line's opening direction, the manner only on lines with no direction of its own (ElevenPace.parsePace). v4 ignores speed, so pace is performed, never stretched (2026-10-29). */
+  pace?: string;
 }
 
 export interface LifeosDa {
@@ -79,8 +89,16 @@ export interface LifeosDa {
   fullName?: string;
   displayName?: string;
   color?: string;
-  /** Every [da.voices.*] section, normalized. `main` is required; other profiles (presenter, …) are optional. */
+  /** Every [da.voices.*] section, normalized. `main` is always present (its voiceId is "" when no voice is set); other profiles (presenter, …) are optional. */
   voices: { main: LifeosVoiceSettings } & Record<string, LifeosVoiceSettings | undefined>;
+  /**
+   * Set when [da.voices.main] names no voice_id: voice is off, and this says how to turn it on. Absent when the main voice
+   * is configured. An install upgraded from 8.761.0 carries a Fish-era (retired 2026-10-29) [da.voices.main] (fish_reference_id, no voice_id);
+   * it loads with voice off rather than failing the whole config (Release losi-67c32ea, defect A).
+   */
+  voiceUnconfigured?: string;
+  /** `confirmed = true`: `name` is the DA's real name even though it equals the scaffold default ("Aria"). Public PR #2577, @JuckZ. */
+  confirmed?: boolean;
 }
 
 export interface LifeosIntegrations {
@@ -98,22 +116,36 @@ export interface LifeosPaths {
   projectsDir: string;
 }
 
+export interface LifeosLauncher {
+  startInConfigRoot: boolean;
+  subscriptionOnly: boolean;
+  /** This config root is a LifeOS source checkout updated with git, so `lifeos update` refuses to overlay it. */
+  updateWithGit: boolean;
+}
+
 export interface LifeosConfig {
   principal: LifeosPrincipal;
   da: LifeosDa;
   integrations: LifeosIntegrations;
   paths: LifeosPaths;
+  launcher: LifeosLauncher;
 }
 
 // ─────────── Resolution ───────────
 
 const DEFAULT_HOME = process.env.HOME || homedir();
-const DEFAULT_CONFIG_PATH = resolve(DEFAULT_HOME, ".claude/LIFEOS/USER/CONFIG/LIFEOS_CONFIG.toml");
+// The config root is resolved per call by Paths.ts getLifeosDir(), so CLAUDE_CONFIG_DIR and the other
+// isolation overrides apply to the TOML location too (public issue #2457, @jdrolls).
+const defaultUserDir = (): string => join(getLifeosDir(), "USER");
+const defaultConfigPath = (): string => join(defaultUserDir(), "CONFIG", "LIFEOS_CONFIG.toml");
 
 let cache: { config: LifeosConfig; mtime: number; path: string } | null = null;
 
 export function loadLifeosConfig(opts: { path?: string; force?: boolean } = {}): LifeosConfig {
-  const path = opts.path ?? process.env.LIFEOS_CONFIG_PATH ?? DEFAULT_CONFIG_PATH;
+  const path = opts.path ?? process.env.LIFEOS_CONFIG_PATH ?? defaultConfigPath();
+  // require() below parses a .toml path as data and runs any other path as code. The path can come from the
+  // environment, which a .env in a hostile working directory sets, so only a .toml path is ever loaded.
+  if (!path.endsWith(".toml")) throw new Error(`LifeosConfig: the config path must end in .toml, got ${path}`);
 
   if (!existsSync(path)) {
     throw new Error(
@@ -156,7 +188,7 @@ export function lifeosUserDir(): string {
   try {
     return loadLifeosConfig().paths.userDir;
   } catch {
-    return resolve(DEFAULT_HOME, ".claude/LIFEOS/USER");
+    return defaultUserDir();
   }
 }
 
@@ -167,6 +199,16 @@ function validateAndNormalize(raw: unknown, path: string): LifeosConfig {
     throw new Error(`LifeosConfig: ${path} did not parse to an object`);
   }
   const root = raw as Record<string, any>;
+
+  const launcher: unknown = root.launcher ?? {};
+  if (!isTable(launcher)) {
+    throw new Error(`LifeosConfig: [launcher] must be a table — see ${path}`);
+  }
+  for (const key of ["start_in_config_root", "subscription_only", "update_with_git"]) {
+    if (launcher[key] !== undefined && typeof launcher[key] !== "boolean") {
+      throw new Error(`LifeosConfig: [launcher] ${key} must be true or false — see ${path}`);
+    }
+  }
 
   const principal = root.principal ?? {};
   if (typeof principal.name !== "string" || !principal.name) {
@@ -180,14 +222,28 @@ function validateAndNormalize(raw: unknown, path: string): LifeosConfig {
   if (typeof da.name !== "string" || !da.name) {
     throw new Error(`LifeosConfig: [da] requires a non-empty name — see ${path}`);
   }
-  const daVoices = da.voices ?? {};
-  // Fish is the only voice engine. The main voice needs its profile key (voice_id) or its Fish clone (fish_reference_id).
-  const mainVoice = daVoices.main;
-  const hasId = (v: unknown) => typeof v === "string" && v.length > 0;
-  if (!mainVoice || typeof mainVoice !== "object" ||
-      !(typeof (mainVoice.voice_id ?? mainVoice.voiceId) === "string" || hasId(mainVoice.fish_reference_id ?? mainVoice.fishReferenceId))) {
-    throw new Error(`LifeosConfig: [da.voices.main] requires a fish_reference_id (Fish Audio) or a voice_id (the profile key) — see ${path}`);
+  for (const [section, table] of [["principal", principal], ["da", da]] as const) {
+    if (table.confirmed !== undefined && typeof table.confirmed !== "boolean") {
+      throw new Error(`LifeosConfig: [${section}] confirmed must be true or false — see ${path}`);
+    }
   }
+  const daVoices = da.voices ?? {};
+  if (!isTable(daVoices)) {
+    throw new Error(`LifeosConfig: [da.voices] must be a table of voice profiles — see ${path}`);
+  }
+  // ElevenLabs is the voice engine, and voice is optional: a main voice with no voice_id (absent, or the Fish-era
+  // fish_reference_id an 8.761.0 install carries; Fish retired 2026-10-29) loads with voice off and says how to turn it on. Identity, paths and
+  // integrations never fail because of voice. A voice_id of the wrong type is a value the principal wrote, so it fails loud.
+  const rawMain: unknown = daVoices.main;
+  if (rawMain !== undefined && !isTable(rawMain)) {
+    throw new Error(`LifeosConfig: [da.voices.main] must be a table — see ${path}`);
+  }
+  const mainVoice = rawMain as Record<string, any> | undefined; // narrowed by the check above
+  const mainId: unknown = mainVoice?.voice_id ?? mainVoice?.voiceId;
+  if (mainId !== undefined && typeof mainId !== "string") {
+    throw new Error(`LifeosConfig: [da.voices.main] voice_id must be a string (the ElevenLabs voice id) — see ${path}`);
+  }
+  const voiceUnconfigured = typeof mainId === "string" && mainId.trim().length > 0 ? undefined : mainVoiceUnconfigured(path, mainVoice);
 
   return {
     principal: {
@@ -198,20 +254,23 @@ function validateAndNormalize(raw: unknown, path: string): LifeosConfig {
       voiceCloneId: principal.voice_clone_id ?? principal.voiceCloneId,
       currency: principal.currency,
       voice: principal.voice === undefined ? undefined : normalizePrincipalVoice(principal.voice, path),
+      confirmed: principal.confirmed === true ? true : undefined,
     },
     da: {
       name: da.name,
       fullName: da.full_name ?? da.fullName,
       displayName: da.display_name ?? da.displayName,
       color: da.color,
+      confirmed: da.confirmed === true ? true : undefined,
       voices: {
         ...Object.fromEntries(
           Object.entries(daVoices)
-            .filter(([, v]) => v && typeof v === "object")
+            .filter(([, v]) => isTable(v))
             .map(([k, v]) => [k, normalizeVoice(v)]),
         ),
-        main: normalizeVoice(daVoices.main),
+        main: normalizeVoice(mainVoice ?? {}),
       },
+      ...(voiceUnconfigured === undefined ? {} : { voiceUnconfigured }),
     },
     integrations: {
       ...root.integrations,
@@ -226,6 +285,11 @@ function validateAndNormalize(raw: unknown, path: string): LifeosConfig {
           }
         : undefined,
       cloudflare: root.integrations?.cloudflare,
+    },
+    launcher: {
+      startInConfigRoot: launcher.start_in_config_root ?? false,
+      subscriptionOnly: launcher.subscription_only ?? false,
+      updateWithGit: launcher.update_with_git ?? false,
     },
     paths: {
       // public issue #1665, @rogdex24: respect CLAUDE_CONFIG_DIR and LIFEOS_SKILLS_DIR overrides
@@ -242,7 +306,7 @@ function validateAndNormalize(raw: unknown, path: string): LifeosConfig {
       userDir: expandHome(
         process.env.CLAUDE_CONFIG_DIR || process.env.LIFEOS_SKILLS_DIR
           ? join(getLifeosDir(), "USER")
-          : root.paths?.userDir ?? root.paths?.user_dir ?? resolve(DEFAULT_HOME, ".claude/LIFEOS/USER"),
+          : root.paths?.userDir ?? root.paths?.user_dir ?? defaultUserDir(),
       ),
       projectsDir: expandHome(
         root.paths?.projectsDir ?? root.paths?.projects_dir ?? resolve(DEFAULT_HOME, "Projects"),
@@ -274,16 +338,37 @@ export function normalizePrincipalVoice(v: unknown, path: string): LifeosPrincip
   // The one optional field: how many candidate takes to buy is a cost dial, not part of the voice, so absent means the default.
   const takes = t.takes ?? PRINCIPAL_VOICE_DEFAULT_TAKES;
   invariant(typeof takes === "number" && Number.isInteger(takes) && takes >= 1 && takes <= PRINCIPAL_VOICE_MAX_TAKES, `[principal.voice] takes must be an integer in [1, ${PRINCIPAL_VOICE_MAX_TAKES}] — see ${path}`);
-  return { modelId, stability: unit("stability", "stability"), similarityBoost: unit("similarity_boost", "similarityBoost"), style: unit("style", "style"), useSpeakerBoost, seed, takes };
+  const pace = t.pace;
+  const disclosure = t.disclosure;
+  invariant(disclosure === undefined || (typeof disclosure === "string" && disclosure.trim().length > 0), `[principal.voice] disclosure must be a non-empty string when set — see ${path}`);
+  invariant(pace === undefined || (typeof pace === "string" && pace.trim().length > 0), `[principal.voice] pace must be a non-empty string when set — see ${path}`);
+  return { modelId, stability: unit("stability", "stability"), similarityBoost: unit("similarity_boost", "similarityBoost"), style: unit("style", "style"), useSpeakerBoost, seed, takes, ...(typeof pace === "string" ? { pace: pace.trim() } : {}), ...(typeof disclosure === "string" ? { disclosure: disclosure.trim() } : {}) };
 }
 
-function normalizeVoice(v: any): LifeosVoiceSettings {
+function isTable(v: unknown): v is Record<string, any> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+/** Why voice is off when [da.voices.main] names no voice_id, and the step that turns it on. */
+export function mainVoiceUnconfigured(path: string, mainVoice: Record<string, unknown> | undefined): string {
+  const fish = mainVoice !== undefined && (mainVoice.fish_reference_id !== undefined || mainVoice.fishReferenceId !== undefined); // Fish retired 2026-10-29: detects an old config only
+  const why = fish
+    ? "[da.voices.main] still names a Fish Audio voice (fish_reference_id); Fish was retired 2026-10-29 and ElevenLabs needs a voice_id, so voice is off"
+    : "[da.voices.main] names no ElevenLabs voice_id, so voice is off";
+  return `LifeosConfig: ${why}. To turn voice on: set voice_id under [da.voices.main] in ${path} to an ElevenLabs voice id (the LifeOS Interview sets it), then: bun LIFEOS/TOOLS/Secrets.ts set ELEVENLABS_API_KEY`;
+}
+
+function normalizeVoice(v: Record<string, any>): LifeosVoiceSettings {
+  const id: unknown = v.voice_id ?? v.voiceId;
   return {
-    voiceId: v.voice_id ?? v.voiceId,
+    voiceId: typeof id === "string" ? id.trim() : "",
     voiceName: v.voice_name ?? v.voiceName,
     volume: v.volume,
-    fishReferenceId: v.fish_reference_id ?? v.fishReferenceId,
-    fishSpeed: v.fish_speed ?? v.fishSpeed,
+    stability: v.stability,
+    similarityBoost: v.similarity_boost ?? v.similarityBoost,
+    style: v.style,
+    useSpeakerBoost: v.use_speaker_boost ?? v.useSpeakerBoost,
+    pace: v.pace,
   };
 }
 
@@ -292,6 +377,7 @@ function normalizeVoice(v: any): LifeosVoiceSettings {
 if (import.meta.main) {
   try {
     const cfg = loadLifeosConfig();
+    if (cfg.da.voiceUnconfigured) console.error(cfg.da.voiceUnconfigured);
     console.log(JSON.stringify(cfg, null, 2));
   } catch (e) {
     console.error((e as Error).message);

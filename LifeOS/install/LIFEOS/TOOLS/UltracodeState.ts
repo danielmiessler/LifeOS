@@ -107,7 +107,7 @@ export function transcriptForSession(sid: string): string | null {
 /**
  * On when the principal's `uc`/`u` shortcut set it in the session-shape file (Router F7) or the engine's own rows say
  * so. `/uc` cannot run `/effort ultracode`, so a transcript-only read missed every `uc` session in the prompt footer
- * while the statusline, which reads both, showed it (principal directive, 2026-10-15).
+ * while the statusline, which reads both, showed it.
  */
 export function ultracodeForSession(sid: string): boolean {
   if (readSessionShape(sid).ultracode) return true;

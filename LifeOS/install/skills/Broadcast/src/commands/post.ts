@@ -17,7 +17,7 @@ import { loadMediaFiles, validateMediaArrayForPlatform, formatMediaInfo } from '
 import { videoPiiGate } from '../../../../LIFEOS/TOOLS/VideoPiiGate';
 import type { Platform, PostResult, BroadcastResult, PostOptions, MediaAttachment, Credentials } from '../types';
 import type { BaseAdapter } from '../adapters/base';
-import { formatBlocked, gatedTransmit, type GateDeps } from '../../../../LIFEOS/TOOLS/lib/SendGate.ts';
+import { formatBlocked, gatedTransmit, voiceHold, type GateDeps } from '../../../../LIFEOS/TOOLS/lib/SendGate.ts';
 import { PLATFORM_LIMITS } from '../types';
 import { assertValidTweetText, getTweetWeightedLength } from '../../../X/Tools/TwitterText';
 
@@ -243,6 +243,10 @@ export async function executePost(options: PostOptions, deps: PostDeps = {}): Pr
       }
 
       console.log(formatPreview(platform, content, media));
+      try {
+        const why = voiceHold({ channel: platform, destination: "publish", body: platformText(platform, content, !!media?.length) });
+        console.log(`Voice check (${platform}): ${why ? `HELD — ${why}` : "passed by the writing system"}`);
+      } catch { /* invalid text is reported by the live path */ }
     }
 
     console.log('\n✅ Dry run complete. Use without --dry-run to post.\n');

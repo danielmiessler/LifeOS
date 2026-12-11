@@ -33,10 +33,3 @@ Output: `{"ok":bool,"missing":["Caveats", ...]}`. It checks structure only; whet
 | 0 | Check passed |
 | 1 | Check failed (`ready` false, or parts missing) |
 | 2 | Usage error |
-
-## Tests
-
-```bash
-# Fixture tests live in the maintainer source tree and are not in the public release.
-bun test ./skills/SecurityMarketData/Tools
-```

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.2.0
+ * @version 1.0.2.1
  * ISARenderOnStop.hook.ts — Re-render edited ISAs at end-of-turn.
  *
  * TRIGGER: Stop event (assistant's turn ends).
@@ -137,7 +137,8 @@ function main(): void {
   if (!queue) return;
 
   const { targets, rejected } = renderableEntries(queue);
-  const rendered: string[] = [];
+  // Spawned, not finished: ISARender writes its own ok/failed row (public issue #2865, @drpaulobernardy).
+  const queued: string[] = [];
   const skipped: string[] = [...rejected];
 
   for (const isaPath of targets) {
@@ -156,14 +157,14 @@ function main(): void {
         stdio: 'ignore',
       });
       proc.unref();
-      rendered.push(isaPath);
+      queued.push(isaPath);
     } catch {
       skipped.push(`${isaPath}:spawn-failed`);
     }
   }
 
   // Log to observability (best-effort, non-blocking).
-  if (rendered.length || skipped.length) {
+  if (queued.length || skipped.length) {
     try {
       const logDir = lifeosPath('MEMORY', 'OBSERVABILITY');
       mkdirSync(logDir, { recursive: true });
@@ -171,7 +172,7 @@ function main(): void {
         JSON.stringify({
           ts: new Date().toISOString(),
           session_id: sessionId,
-          rendered,
+          queued,
           skipped,
         }) + '\n');
     } catch {}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1
+ * @version 1.0.0.2
  * BlockMessageGate — every red box tells you how to get out of it.
  *
  * When a hook returns `decision: "block"` (or a deny permission decision), Claude

@@ -16,7 +16,7 @@
  *   PUT /api/wiki/skills/:name
  *   GET /api/wiki/hooks
  *   GET /api/wiki/hooks/:name
- *   GET /api/wiki/workers
+ *   GET /api/wiki/workers         (configured:false with a reason when the Workers folder was never set up)
  *   GET /api/wiki/workers/:name
  */
 
@@ -35,6 +35,10 @@ import {
 import MiniSearch from "minisearch"
 import { homedir } from "node:os";
 import { invariant } from "../../TOOLS/Invariant.ts"
+import { isLoopbackPeer } from "../lib/host-guard.ts"
+import { callerRefusedResponse, moduleCallerRefusal } from "../lib/module-caller.ts"
+import { isObservedRequest } from "../lib/observer-project.ts"
+import { isPublicDoc, isPublicHookCommand, isPublicHookFile, isPublicSkillDir, publicSkillDescription, rowsEntry, withRowsWithheld } from "../lib/observer-public.ts"
 
 // Path Construction
 
@@ -48,13 +52,12 @@ const HOOKS_DIR = join(HOME, ".claude", "hooks")
 const SETTINGS_PATH = join(HOME, ".claude", "settings.json")
 const WORKERS_DIR = join(LIFEOS_DIR, "USER", "CUSTOMIZATIONS", "WORKFLOWS", "Workers")
 
-const SYSTEM_PROMPT_PATH = join(LIFEOS_DIR, "LIFEOS_SYSTEM_PROMPT.md")
+const SYSTEM_PROMPT_PATH = join(LIFEOS_DIR, "CONSTITUTION.md")
 const KNOWLEDGE_DOMAINS = ["People", "Companies", "Ideas", "Blogs", "Books", "Research"] as const
 type KnowledgeDomain = (typeof KNOWLEDGE_DOMAINS)[number]
 
 // Memory silos beyond KNOWLEDGE/ — indexed as first-class, searchable object
-// types (2026-07-19 directive: the wiki is the whole memory system, not just
-// the knowledge archive). FAILURES/ raw context dumps and REFLECTIONS jsonl
+// types (the wiki is the whole memory system, not just the knowledge archive). FAILURES/ raw context dumps and REFLECTIONS jsonl
 // stay out — their distilled essence already lands in the learning files.
 const WORK_DIR = join(LIFEOS_DIR, "MEMORY", "WORK")
 const LEARNING_DIR = join(LIFEOS_DIR, "MEMORY", "LEARNING")
@@ -132,7 +135,7 @@ function pathParts(pathValue: string): string[] {
   return pathValue.split(/[\\/]+/).filter(Boolean)
 }
 
-// GHSA-5f2j-98hm-rrcg, @elhoim: resolve URL segments and symlinks before serving files.
+// GHSA-5f2j-98hm-rrcg: resolve URL segments and symlinks before serving files.
 function containedPath(baseDir: string, ...segments: string[]): string | null {
   function realPathWithMissingTail(path: string): string {
     let current = path
@@ -206,7 +209,7 @@ function walkMarkdown(dir: string): string[] {
 
 function systemDocMetadata(filePath: string): { slug: string; group: string } | null {
   if (filePath === SYSTEM_PROMPT_PATH) {
-    return { slug: "LIFEOS_SYSTEM_PROMPT", group: "Overview" }
+    return { slug: "CONSTITUTION", group: "Overview" }
   }
 
   if (filePath.startsWith(DOCUMENTATION_DIR)) {
@@ -305,9 +308,11 @@ function stripFrontmatter(content: string): string {
 function extractTitle(
   content: string,
   fm: Record<string, unknown>,
-  filename: string
+  filename: string,
+  category: string
 ): string {
   if (fm.title) return String(fm.title)
+  if (category === "isa" && typeof fm.task === "string" && fm.task.trim()) return fm.task.trim()
   const headingMatch = content.match(/^#\s+(.+)$/m)
   if (headingMatch) return headingMatch[1].trim()
   return stripMarkdownExtension(filename)
@@ -334,6 +339,15 @@ function extractWikilinks(content: string): string[] {
 function countWords(content: string): number {
   const body = stripFrontmatter(content)
   return body.split(/\s+/).filter(Boolean).length
+}
+
+/** The reader's own stated rating: a `rating` key, else the first `<word>_rating` key. Whole numbers only; undefined when none. */
+export function ratingFromFrontmatter(fm: Record<string, unknown>): number | undefined {
+  for (const key of ["rating", ...Object.keys(fm).filter((k) => /^[a-z]+_rating$/.test(k))]) {
+    const n = parseInt(String(fm[key] ?? ""), 10)
+    if (Number.isFinite(n)) return n
+  }
+  return undefined
 }
 
 function stringArrayFromFrontmatter(value: unknown): string[] {
@@ -370,12 +384,12 @@ function indexFile(filePath: string, options: IndexOptions, mtime: Date): Indexe
 
     const page: WikiPage = {
       slug,
-      title: extractTitle(raw, fm, filename),
+      title: extractTitle(raw, fm, filename, options.category),
       category: options.category,
       tags: stringArrayFromFrontmatter(fm.tags),
       quality: typeof fm.quality === "number" ? fm.quality : null,
       qualityInferred: fm.quality_inferred === true || fm.quality_inferred === "true",
-      rating: Number.isFinite(parseInt(String(fm.principal_rating ?? ""), 10)) ? parseInt(String(fm.principal_rating), 10) : undefined,
+      rating: ratingFromFrontmatter(fm),
       lastModified: mtime.toISOString(),
       wordCount: countWords(raw),
       wikilinks: extractWikilinks(raw),
@@ -547,7 +561,7 @@ interface CachedFile {
 // Keyed by file path. A path's index options are derived from the path alone,
 // so a matching stat means the cached page is still the page. mtime and size
 // alone are not enough: cp -p, rsync -t, touch -r and restores keep the mtime,
-// and a same-length rewrite keeps the size (Astra review, 2026-10-09). ctime
+// and a same-length rewrite keeps the size. ctime
 // cannot be set from user space and a replaced file gets a new inode.
 let fileCache: Map<string, CachedFile> = new Map()
 let lastScanStartedAtMs = 0
@@ -560,40 +574,45 @@ interface IndexScan {
   filesRead: number
 }
 
-function scanIndex(reuseCache: boolean): IndexScan {
-  const pages: Map<string, WikiPage> = new Map()
-  const freshContent: Map<string, string> = new Map()
-  const cache: Map<string, CachedFile> = new Map()
-  const entries = listIndexEntries()
-  let filesRead = 0
+type ScanAcc = { pages: Map<string, WikiPage>; freshContent: Map<string, string>; cache: Map<string, CachedFile>; filesRead: number }
+const newScanAcc = (): ScanAcc => ({ pages: new Map(), freshContent: new Map(), cache: new Map(), filesRead: 0 })
 
-  for (const { filePath, options } of entries) {
-    let stat: Stats | undefined
-    try {
-      stat = statSync(filePath, { throwIfNoEntry: false })
-    } catch {
-      continue // Unreadable path (permissions): absent, as in a full build.
-    }
-    if (!stat) continue
+/** One manifest entry into the scan: the step both the blocking and the yielding passes share. */
+function scanEntry({ filePath, options }: IndexEntry, reuseCache: boolean, acc: ScanAcc): void {
+  let stat: Stats | undefined
+  try {
+    stat = statSync(filePath, { throwIfNoEntry: false })
+  } catch {
+    return // Unreadable path (permissions): absent, as in a full build.
+  }
+  if (!stat) return
 
-    const cached = reuseCache ? fileCache.get(filePath) : undefined
-    let page: WikiPage
-    if (cached && cached.mtimeMs === stat.mtimeMs && cached.ctimeMs === stat.ctimeMs && cached.ino === stat.ino && cached.size === stat.size) {
-      page = cached.page
-    } else {
-      const indexed = indexFile(filePath, options, stat.mtime)
-      filesRead++
-      if (!indexed) continue
-      page = indexed.page
-      freshContent.set(filePath, indexed.searchContent)
-    }
-
-    cache.set(filePath, { page, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino, size: stat.size })
-    pages.set(page.slug, page)
+  const cached = reuseCache ? fileCache.get(filePath) : undefined
+  let page: WikiPage
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.ctimeMs === stat.ctimeMs && cached.ino === stat.ino && cached.size === stat.size) {
+    page = cached.page
+  } else {
+    const indexed = indexFile(filePath, options, stat.mtime)
+    acc.filesRead++
+    if (!indexed) return
+    page = indexed.page
+    acc.freshContent.set(filePath, indexed.searchContent)
   }
 
-  return { pages, freshContent, cache, filesListed: entries.length, filesRead }
+  acc.cache.set(filePath, { page, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino, size: stat.size })
+  acc.pages.set(page.slug, page)
 }
+
+function scanIndex(reuseCache: boolean): IndexScan {
+  const entries = listIndexEntries()
+  const acc = newScanAcc()
+  for (const entry of entries) scanEntry(entry, reuseCache, acc)
+  return { pages: acc.pages, freshContent: acc.freshContent, cache: acc.cache, filesListed: entries.length, filesRead: acc.filesRead }
+}
+
+/** Gives the event loop a turn, so requests are served between batches of a long build (Pulse ISA ISC-716). */
+const yieldTurn = () => new Promise<void>((r) => setTimeout(r, 0))
+const BUILD_BATCH = 200
 
 // Same slugs, same order, same page objects.
 function samePages(a: Map<string, WikiPage>, b: Map<string, WikiPage>): boolean {
@@ -624,6 +643,36 @@ function commitScan(scan: IndexScan, startedAtMs: number, pagesChanged: boolean)
 
 // Full Index Build (boot and /api/wiki/reindex)
 
+/**
+ * The full build at boot, in batches that yield to the event loop: a large archive takes many seconds alone and over a minute
+ * on a loaded machine, and run synchronously that kept Pulse's port closed the whole time (ISC-716). Same result as
+ * buildFullIndex: the scan step is shared, and the search index is the same MiniSearch built by addAllAsync.
+ */
+async function buildFullIndexAsync(): Promise<IndexScan> {
+  const startedAtMs = Date.now()
+  const entries = listIndexEntries()
+  await yieldTurn()
+  const acc = newScanAcc()
+  for (let i = 0; i < entries.length; i++) {
+    scanEntry(entries[i]!, false, acc)
+    if (i % BUILD_BATCH === BUILD_BATCH - 1) await yieldTurn()
+  }
+  const scan: IndexScan = { pages: acc.pages, freshContent: acc.freshContent, cache: acc.cache, filesListed: entries.length, filesRead: acc.filesRead }
+  const docs: SearchDocument[] = []
+  for (const page of scan.pages.values()) {
+    const content = scan.freshContent.get(page.filePath)
+    invariant(content !== undefined, `full wiki build has no search text for ${page.filePath}`)
+    docs.push(searchDocument(page, content))
+  }
+  const index = createSearchIndex()
+  await index.addAllAsync(docs, { chunkSize: BUILD_BATCH })
+  searchIndex = index
+  commitScan(scan, startedAtMs, true)
+  return scan
+}
+
+let building: Promise<void> | null = null
+
 function buildFullIndex(): IndexScan {
   const startedAtMs = Date.now()
   const scan = scanIndex(false)
@@ -642,11 +691,10 @@ function buildFullIndex(): IndexScan {
 
 // Incremental Reconcile (file watcher and safety tick)
 //
-// A full build re-reads all ~20K pages and builds a second MiniSearch index
-// beside the live one: ~1 GB of heap per run, which the allocator keeps mapped,
-// so every markdown write ratcheted Pulse's RSS. Reconcile stats every file and
-// reads only the ones that changed, then patches the live search index in
-// place. The result matches a full build page for page.
+// A full build rereads every page and holds a second MiniSearch index alongside the live one.
+// Rebuilding after each write increases peak memory, and the allocator can keep that memory mapped.
+// Reconcile checks every file's metadata, reads only changed files, and patches the live index
+// in place. The result matches a full build page for page.
 
 export interface ReconcileResult {
   filesListed: number
@@ -802,7 +850,7 @@ function startWatchers(): void {
   // sockets and FIFOs a recursive walk cannot open — while skills/ and hooks/
   // live outside LIFEOS/ and were never covered anyway. The system prompt is a
   // direct child of LIFEOS_DIR, so it gets a NON-recursive watch: it stays live
-  // without the walk descending into MEMORY/. public PR #1683, @lmbagley
+  // without the walk descending into MEMORY/. public PR #1683
   const watchPaths: Array<{ path: string; recursive: boolean }> = [
     { path: DOCUMENTATION_DIR, recursive: true },
     { path: KNOWLEDGE_DIR, recursive: true },
@@ -823,7 +871,7 @@ function startWatchers(): void {
       // A recursive watch that meets a broken symlink or ELOOP under the tree
       // emits an ASYNC 'error' event the surrounding try/catch cannot reach —
       // unhandled, it crashes all of Pulse at boot (public issues #1186 and
-      // #1568, @christauff).
+      // #1568).
       watcher.on("error", (err) => {
         console.warn(`[wiki] watch error on ${watchPath} (continuing, best-effort): ${String(err)}`)
       })
@@ -879,7 +927,7 @@ function knowledgeMaxMtimeMs(): number {
 // Timer entry point. A throw from a timer callback would end the Pulse process, and a
 // patch that failed halfway leaves the search index ahead of pageIndex, so every later
 // pass would throw too. On any failure, log it loudly and rebuild both indexes from
-// scratch, which restores a consistent state (Astra review, 2026-10-09).
+// scratch, which restores a consistent state.
 function reconcileFromTimer(): void {
   try {
     reconcileIndex()
@@ -955,11 +1003,20 @@ function sortedGroupNames(groups: Record<string, WikiPage[]>): string[] {
   })
 }
 
-function buildTree(): TreeNode[] {
+/**
+ * The pages a request may see: every page, or under observer mode only the documentation that ships (ISC-1466), so no
+ * knowledge or memory note reaches a projected answer through the tree, recent changes, stats, graph, search or a doc.
+ */
+function visiblePages(observed: boolean): WikiPage[] {
+  const pages = [...pageIndex.values()]
+  return observed ? pages.filter(isPublicDoc) : pages
+}
+
+function buildTree(observed = false): TreeNode[] {
   const tree: TreeNode[] = []
 
   const systemDocs = [...pageIndex.values()].filter(
-    (page) => page.category === "system-doc"
+    (page) => page.category === "system-doc" && (!observed || isPublicDoc(page))
   )
 
   const systemNode: TreeNode = {
@@ -985,6 +1042,7 @@ function buildTree(): TreeNode[] {
   }
 
   tree.push(systemNode)
+  if (observed) return tree
 
   // recency: true sections (work + learning) sort newest-first — recency is
   // the natural browse order for time-stamped memory, not the alphabet.
@@ -1019,8 +1077,20 @@ function buildTree(): TreeNode[] {
 
 // Recent Changes
 
-function getRecentChanges(limit = 20): WikiPage[] {
-  return [...pageIndex.values()]
+/** True when the page a slug names is one an observed request may see. */
+function publicSlug(slug: string): boolean {
+  const page = pageIndex.get(slug)
+  return page !== undefined && isPublicDoc(page)
+}
+
+/** A page as an observed request sees it: its links narrowed to pages it may see, so no note is named by a link. */
+function observedPage(page: WikiPage): WikiPage {
+  return { ...page, wikilinks: page.wikilinks.filter(publicSlug), related: (page.related ?? []).filter(publicSlug) }
+}
+
+function getRecentChanges(limit = 20, observed = false): WikiPage[] {
+  return visiblePages(observed)
+    .map((page) => (observed ? observedPage(page) : page))
     .sort(
       (a, b) =>
         new Date(b.lastModified).getTime() - new Date(a.lastModified).getTime()
@@ -1030,8 +1100,8 @@ function getRecentChanges(limit = 20): WikiPage[] {
 
 // Stats
 
-function getStats(): Record<string, number> {
-  const pages = [...pageIndex.values()]
+function getStats(observed = false): Record<string, number> {
+  const pages = visiblePages(observed)
   return {
     totalPages: pages.length,
     totalSystem: pages.filter((page) => page.category === "system-doc").length,
@@ -1070,19 +1140,41 @@ function readPageContent(page: WikiPage): string {
 
 // Wiki Routes
 
-function handleIndex(): Response {
-  return jsonResponse({
-    tree: buildTree(),
-    recentChanges: getRecentChanges(),
-    stats: getStats(),
-    lastIndexedAt,
-  })
+/** The categories the reader's own memory writes; everything else in the index is documentation that ships. */
+export const MEMORY_CATEGORIES: ReadonlySet<string> = new Set(["person", "company", "idea", "blog", "book", "research", "isa", "lesson", "wisdom"])
+
+export const MEMORY_UNSET = "Nothing is in memory yet. Notes about people, companies, ideas, research and lessons appear here as they are written."
+
+/**
+ * True when an index pass has finished and holds no note of the reader's own (Pulse ISA F67): memory was never set up.
+ * Before the first pass ends nothing is known, so a booting Pulse never reads as never set up. Notes only accumulate,
+ * so a quiet day never reads this way either. Pure over its arguments.
+ */
+export function memoryNeverSetUp(pages: Iterable<{ category: string }>, indexedAt: string | null): boolean {
+  if (indexedAt === null) return false
+  for (const p of pages) if (MEMORY_CATEGORIES.has(p.category)) return false
+  return true
 }
 
-function handleDoc(slug: string): Response {
+function handleIndex(observed = false): Response {
+  // The index also carries the documentation that ships, which /docs and /system read, so a memory never set up is
+  // filed as one part under `unavailable`, and only that part is drawn from the shipped sample.
+  const unset = !observed && memoryNeverSetUp(pageIndex.values(), lastIndexedAt)
+  const answer = {
+    tree: buildTree(observed),
+    recentChanges: getRecentChanges(20, observed),
+    stats: getStats(observed),
+    lastIndexedAt,
+    ...(unset ? { unavailable: { memory: { reason: MEMORY_UNSET } } } : {}),
+  }
+  // Under observer mode the answer names that the public-release filter took pages out (ISC-1466), never which or how many.
+  return jsonResponse(observed ? withRowsWithheld(answer, [rowsEntry("pages", pageIndex.size - visiblePages(true).length)]) : answer)
+}
+
+function handleDoc(slug: string, observed = false): Response {
   if (!containedPath(LIFEOS_DIR, slug)) return notFound(`Wiki page "${slug}" not found`)
   const page = pageIndex.get(slug)
-  if (!page) {
+  if (!page || (observed && !isPublicDoc(page))) {
     return notFound(`Wiki page "${slug}" not found`)
   }
 
@@ -1131,13 +1223,24 @@ function handleDoc(slug: string): Response {
     wordCount: page.wordCount,
     lastModified: page.lastModified,
     group: page.group,
-    backlinks: backlinkIndex.get(slug) ?? [],
-    wikilinks: page.wikilinks,
+    ...docLinks(slug, page, observed),
   })
 }
 
-function handleKnowledgeNote(domain: string, slug: string): Response {
-  if (!containedPath(KNOWLEDGE_DIR, domain, slug)) {
+/** A doc's backlinks and wikilinks; under observer mode only public pages, and the collections that lost one are named. */
+function docLinks(slug: string, page: WikiPage, observed: boolean): { backlinks: Array<{ slug: string }>; wikilinks: string[] } {
+  const backlinks = backlinkIndex.get(slug) ?? []
+  if (!observed) return { backlinks, wikilinks: page.wikilinks }
+  const shownBack = backlinks.filter((b) => publicSlug(b.slug))
+  const shownLinks = observedPage(page).wikilinks
+  return withRowsWithheld({ backlinks: shownBack, wikilinks: shownLinks }, [
+    rowsEntry("backlinks", backlinks.length - shownBack.length),
+    rowsEntry("wikilinks", page.wikilinks.length - shownLinks.length),
+  ])
+}
+
+function handleKnowledgeNote(domain: string, slug: string, observed = false): Response {
+  if (observed || !containedPath(KNOWLEDGE_DIR, domain, slug)) {
     return notFound(`Knowledge note "${domain}/${slug}" not found`)
   }
   const validDomains: Record<string, string> = {
@@ -1227,7 +1330,7 @@ function buildExcerpt(page: WikiPage, query: string): string {
   return body.length > 200 ? `${excerpt}...` : excerpt
 }
 
-function handleSearch(query: string, limit = 20): Response {
+function handleSearch(query: string, limit = 20, observed = false): Response {
   if (!searchIndex || !query.trim()) {
     return jsonResponse({ results: [] })
   }
@@ -1238,12 +1341,18 @@ function handleSearch(query: string, limit = 20): Response {
   // compare at 9 significant digits: an incrementally maintained index can
   // differ from a full build in the last float bits of a field-length average.
   const rankScore = (score: number): number => Number(score.toPrecision(9))
-  const results = searchIndex
+  const ranked = searchIndex
     .search(query)
     .sort((a, b) => rankScore(b.score) - rankScore(a.score) || naturalCollator.compare(String(a.id), String(b.id)))
-    .slice(0, Math.max(1, Math.min(200, limit)))
+  const shown = ranked.filter((result) => {
+    if (!observed) return true
+    const page = pageIndex.get(String(result.id))
+    return page !== undefined && isPublicDoc(page)
+  })
+  const results = shown.slice(0, Math.max(1, Math.min(200, limit)))
+  const note = observed ? [rowsEntry("results", ranked.length - shown.length)] : []
 
-  return jsonResponse({
+  return jsonResponse(withRowsWithheld({
     results: results.map((result) => {
       const page = pageIndex.get(String(result.id))
       return {
@@ -1258,15 +1367,17 @@ function handleSearch(query: string, limit = 20): Response {
         postDate: page?.postDate,
       }
     }),
-  })
+  }, note))
 }
 
-function handleBacklinks(slug: string): Response {
+function handleBacklinks(slug: string, observed = false): Response {
   if (!containedPath(LIFEOS_DIR, slug)) return notFound(`Wiki page "${slug}" not found`)
-  return jsonResponse({ backlinks: backlinkIndex.get(slug) ?? [] })
+  const all = backlinkIndex.get(slug) ?? []
+  const backlinks = all.filter((b) => !observed || publicSlug(b.slug))
+  return jsonResponse(withRowsWithheld({ backlinks }, [rowsEntry("backlinks", all.length - backlinks.length)]))
 }
 
-function handleGraph(): Response {
+function handleGraph(observed = false): Response {
   const nodes: Array<{
     id: string
     title: string
@@ -1278,17 +1389,23 @@ function handleGraph(): Response {
   const edgeSet: Set<string> = new Set()
   const edges: Array<{ source: string; target: string }> = []
 
+  const shown = (slug: string): boolean => {
+    const page = pageIndex.get(slug)
+    return page !== undefined && (!observed || isPublicDoc(page))
+  }
   for (const [slug, page] of pageIndex) {
+    if (!shown(slug)) continue
+    const backlinks = backlinkIndex.get(slug) ?? []
     nodes.push({
       id: slug,
       title: page.title,
       category: page.category,
       quality: page.quality,
-      backlinkCount: backlinkIndex.get(slug)?.length ?? 0,
+      backlinkCount: observed ? backlinks.filter((link) => shown(link.slug)).length : backlinks.length,
     })
 
     for (const target of page.wikilinks) {
-      if (!pageIndex.has(target)) continue
+      if (!shown(target)) continue
       const key = `${slug}->${target}`
       if (edgeSet.has(key)) continue
       edgeSet.add(key)
@@ -1296,7 +1413,7 @@ function handleGraph(): Response {
     }
 
     for (const target of page.related ?? []) {
-      if (!pageIndex.has(target)) continue
+      if (!shown(target)) continue
       const key = `${slug}->${target}`
       if (edgeSet.has(key)) continue
       edgeSet.add(key)
@@ -1304,17 +1421,29 @@ function handleGraph(): Response {
     }
   }
 
-  return jsonResponse({ nodes, edges })
+  // The graph also carries the documentation that ships, so a memory never set up is filed as one part under
+  // `unavailable` (Pulse ISA F67) and the real documentation nodes stay as they are.
+  const unset = !observed && memoryNeverSetUp(pageIndex.values(), lastIndexedAt)
+  const answer = { nodes, edges, ...(unset ? { unavailable: { memory: { reason: MEMORY_UNSET } } } : {}) }
+  const removedNodes = pageIndex.size - nodes.length
+  return jsonResponse(observed ? withRowsWithheld(answer, [rowsEntry("nodes", removedNodes), rowsEntry("edges", removedNodes)]) : answer)
 }
 
 // Lifecycle
 
-export function startWiki(): void {
+export function startWiki(): Promise<void> {
   moduleStartedAt = new Date().toISOString()
-  buildFullIndex()
-  startWatchers()
-  startSafetyRebuild()
+  // The port is already open when this runs; pages and search fill in as the build finishes. The watchers start after
+  // it, so a file change during the build never triggers a second, blocking full build through reconcileIndex.
+  building = buildFullIndexAsync()
+    .then(() => { startWatchers(); startSafetyRebuild() })
+    .catch((err: unknown) => { console.error(`[wiki] index build failed: ${String(err)}`) })
+    .finally(() => { building = null })
+  return building
 }
+
+/** True while the boot build runs: routes answer from what is indexed so far. */
+export const wikiBuilding = () => building !== null
 
 export function stopWiki(): void {
   stopWatchers()
@@ -1331,6 +1460,7 @@ export function wikiHealth(): Record<string, unknown> {
     startedAt: moduleStartedAt,
     lastIndexedAt,
     totalPages: pageIndex.size,
+    building: building !== null,
     watchersActive: watchers.length,
   }
 }
@@ -1346,9 +1476,39 @@ interface SkillMeta {
   lastModified: string
 }
 
-function handleSkillsList(): Response {
-  const skills: SkillMeta[] = []
+// The skills list is rebuilt only when the skills directory or one of its SKILL.md files changed
+// (Pulse ISA ISC-58). The signature is stat-only: the directory mtime catches an added or removed skill,
+// each SKILL.md mtime catches an edit (the directory mtime does not move for those). No file is read on a hit.
+let skillsListCache: { sig: string; skills: SkillMeta[] } | null = null
+
+export function skillsListSignature(dir = SKILLS_DIR): string {
+  const parts: string[] = [String(statSync(dir).mtimeMs)]
+  for (const name of readdirSync(dir).sort(naturalCollator.compare)) {
+    try {
+      parts.push(name + ":" + statSync(join(dir, name, "SKILL.md")).mtimeMs)
+    } catch {
+      continue
+    }
+  }
+  return parts.join("|")
+}
+
+function handleSkillsList(observed = false): Response {
   if (!existsSync(SKILLS_DIR)) return Response.json({ skills: [], total: 0 })
+  const sig = skillsListSignature()
+  if (skillsListCache?.sig !== sig) skillsListCache = { sig, skills: readSkillsList() }
+  const skills = observed ? publicSkills(skillsListCache.skills) : skillsListCache.skills
+  const answer = { skills, total: skills.length }
+  return Response.json(observed ? withRowsWithheld(answer, [rowsEntry("skills", skillsListCache.skills.length - skills.length)]) : answer)
+}
+
+/** Under observer mode (ISC-1466): the skills that ship, each description cut before its NOT FOR clause. Pure. */
+export function publicSkills(skills: readonly SkillMeta[]): SkillMeta[] {
+  return skills.filter((s) => isPublicSkillDir(s.dir)).map((s) => ({ ...s, description: publicSkillDescription(s.description) }))
+}
+
+function readSkillsList(): SkillMeta[] {
+  const skills: SkillMeta[] = []
 
   for (const name of readdirSync(SKILLS_DIR).sort(naturalCollator.compare)) {
     const skillDir = join(SKILLS_DIR, name)
@@ -1375,12 +1535,12 @@ function handleSkillsList(): Response {
   }
 
   skills.sort((a, b) => naturalCollator.compare(a.name, b.name))
-  return Response.json({ skills, total: skills.length })
+  return skills
 }
 
-function handleSkillDetail(name: string): Response {
+function handleSkillDetail(name: string, observed = false): Response {
   const skillMd = containedPath(SKILLS_DIR, name, "SKILL.md")
-  if (!skillMd || !existsSync(skillMd)) {
+  if (!skillMd || !existsSync(skillMd) || (observed && !isPublicSkillDir(basename(dirname(skillMd))))) {
     return Response.json({ error: "Skill not found" }, { status: 404 })
   }
 
@@ -1390,7 +1550,7 @@ function handleSkillDetail(name: string): Response {
 
   return Response.json({
     name: String(fm.title || fm.name || name),
-    description: String(fm.description || ""),
+    description: observed ? publicSkillDescription(String(fm.description || "")) : String(fm.description || ""),
     effort: String(fm.effort || "standard"),
     content,
     filePath: skillMd,
@@ -1405,8 +1565,9 @@ async function handleSkillUpdate(name: string, req: Request): Promise<Response> 
     return Response.json({ error: "Skill not found" }, { status: 404 })
   }
 
-  const body = (await req.json()) as { content?: unknown }
-  if (typeof body.content !== "string" || !body.content) {
+  let body: { content?: unknown }
+  try { body = (await req.json()) as { content?: unknown } } catch { return Response.json({ error: "Invalid JSON" }, { status: 400 }) }
+  if (!body || typeof body.content !== "string" || !body.content) {
     return Response.json({ error: "Missing content field" }, { status: 400 })
   }
 
@@ -1424,8 +1585,53 @@ interface HookEntry {
   fileName: string
 }
 
-function handleHooksList(): Response {
+/**
+ * A hook's command or URL as the page may show it: a URL loses its credentials and query string, and a command loses the
+ * value of any environment assignment or flag whose name says it is a secret. The name the list draws comes from what is
+ * left, through hookFileName. Pure.
+ */
+export function redactHookTarget(target: string): string {
+  const secretName = "[A-Za-z0-9_-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL)[A-Za-z0-9_-]*"
+  let t = target.replace(/\b(https?:\/\/)([^\s/?#@]*@)?([^\s?#]*)(?:[?#]\S*)?/gi, (_m, scheme: string, _user: string | undefined, rest: string) => scheme + rest)
+  t = t.replace(new RegExp("\\b(" + secretName + ")=(\"[^\"]*\"|'[^']*'|\\S+)", "gi"), "$1=…")
+  t = t.replace(new RegExp("(--" + secretName + ")(?:=|\\s+)(\"[^\"]*\"|'[^']*'|\\S+)", "gi"), "$1 …")
+  return t
+}
+
+/**
+ * The name a hook is listed and opened by: the first script path in its command (a .hook.ts, .ts or .sh file, by its file
+ * name, so the detail route finds it under hooks/), a URL's last path segment (or its host), or else a readable command
+ * label: the program and its first plain words, with a sh -c wrapper unwrapped and interpreters, env settings, flags,
+ * redirects and shell operators left out. The last slash can belong to a redirection target,
+ * so splitting the command on slashes can label the hook with shell syntax. This function is pure.
+ */
+export function hookFileName(command: string): string {
+  const c = command.trim()
+  const url = /^https?:\/\/([^\s/]+)(\/[^\s]*)?/i.exec(c)
+  if (url) return (url[2] ?? "").split("/").filter(Boolean).pop() || url[1]!
+  const script = /[^\s'"`=]*?([^\s'"`=\/]+\.(?:hook\.ts|ts|sh))(?=[\s'"`;|&)]|$)/.exec(c)
+  if (script) return script[1]!
+  let body = c
+  const wrapped = /^(?:\S*\/)?(?:sh|bash|zsh)\s+-l?c\s+(['"])([\s\S]*)\1\s*$/.exec(body)
+  if (wrapped) body = wrapped[2]!
+  const skip = new Set(["sh", "bash", "zsh", "bun", "bunx", "node", "npx", "deno", "python", "python3", "env", "exec"])
+  const out: string[] = []
+  for (const w of body.split(/\s+/).filter(Boolean)) {
+    if (/^(\|\||&&|[|;&])$/.test(w) || /[<>|;]/.test(w)) break
+    if (out.length === 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) continue
+    const bare = w.replace(/['"`]/g, "")
+    const base = bare.split("/").pop() ?? ""
+    if (out.length === 0 && skip.has(base)) continue
+    if (bare.startsWith("-")) break
+    if (bare) out.push(out.length === 0 ? base : bare)
+    if (out.length === 3) break
+  }
+  return out.join(" ") || c
+}
+
+function handleHooksList(observed = false): Response {
   const hooks: HookEntry[] = []
+  let hiddenHooks = 0
   if (!existsSync(SETTINGS_PATH)) {
     return Response.json({ hooks: [], total: 0, events: [] })
   }
@@ -1445,8 +1651,10 @@ function handleHooksList(): Response {
         if (!handler.hooks) continue
 
         for (const hook of handler.hooks) {
-          const command = hook.command || hook.url || ""
-          const fileName = command.split("/").pop() || command
+          const command = redactHookTarget(hook.command || hook.url || "")
+          const fileName = hookFileName(command)
+          // Under observer mode only hooks outside the reader's own tree are listed (ISC-1466), and the drop is counted.
+          if (observed && !isPublicHookCommand(hook.command || hook.url || "")) { hiddenHooks++; continue }
           hooks.push({ event, matcher, type: hook.type, command, fileName })
         }
       }
@@ -1458,14 +1666,15 @@ function handleHooksList(): Response {
   const events = [...new Set(hooks.map((hook) => hook.event))].sort(
     naturalCollator.compare
   )
-  return Response.json({ hooks, total: hooks.length, events })
+  const answer = { hooks, total: hooks.length, events }
+  return Response.json(observed ? withRowsWithheld(answer, [rowsEntry("hooks", hiddenHooks)]) : answer)
 }
 
-function handleHookDetail(name: string): Response {
+function handleHookDetail(name: string, observed = false): Response {
   let hookPath = containedPath(HOOKS_DIR, name)
   if (!hookPath || !existsSync(hookPath)) hookPath = containedPath(HOOKS_DIR, `${name}.hook.ts`)
 
-  if (!hookPath || !existsSync(hookPath)) {
+  if (!hookPath || !existsSync(hookPath) || (observed && !isPublicHookFile(relative(HOOKS_DIR, hookPath).split(sep).join("/")))) {
     return Response.json({ error: "Hook not found" }, { status: 404 })
   }
 
@@ -1496,10 +1705,29 @@ function getWorkerType(name: string): "action" | "pipeline" | "flow" {
   return "flow"
 }
 
+export const WORKERS_UNSET = "No Cloudflare Worker is set up yet. Each worker you deploy from your Workflows folder appears here with its kind and when it last changed."
+
+/** The files the release ships in the Workers folder; a folder holding only these (or nothing at all) was never set up. */
+const SHIPPED_WORKER_FILES: ReadonlySet<string> = new Set(["README.md"])
+
+/**
+ * True when the Workers folder was never set up (Pulse ISA F67): it is absent, or it holds only what the release ships.
+ * A folder the reader emptied is set up and empty. Dot files (Finder's own) are not entries. Pure over its argument.
+ */
+export function workersNeverSetUp(entries: readonly string[] | null): boolean {
+  if (entries === null) return true
+  const own = entries.filter((name) => !name.startsWith("."))
+  return own.length > 0 && own.every((name) => SHIPPED_WORKER_FILES.has(name))
+}
+
 function handleWorkerList(): Response {
   const workers: CloudWorker[] = []
-  if (!existsSync(WORKERS_DIR)) {
+  const entries = existsSync(WORKERS_DIR) ? readdirSync(WORKERS_DIR) : null
+  const unset = workersNeverSetUp(entries)
+  if (entries === null || unset) {
     return Response.json({
+      configured: false,
+      reason: WORKERS_UNSET,
       workers: [],
       total: 0,
       actions: 0,
@@ -1508,7 +1736,7 @@ function handleWorkerList(): Response {
     })
   }
 
-  for (const name of readdirSync(WORKERS_DIR).sort(naturalCollator.compare)) {
+  for (const name of [...entries].sort(naturalCollator.compare)) {
     const workerDir = join(WORKERS_DIR, name)
 
     try {
@@ -1582,63 +1810,76 @@ function handleWorkerDetail(name: string): Response {
 
 // Request Router
 
+/**
+ * `peerAddress` is the socket's remote address (Bun's server.requestIP). Every wiki route serves the reader's own
+ * memory, skills and hook settings, and the skill PUT writes a SKILL.md, so the handler runs the caller check at its
+ * own door (lib/module-caller.ts) and the write answers a loopback peer only.
+ */
 export async function handleWikiRequest(
   req: Request,
-  pathname: string
+  pathname: string,
+  peerAddress?: string | null
 ): Promise<Response | null> {
+  if (!pathname.startsWith("/api/wiki")) return null
+  const refusal = moduleCallerRefusal(req, peerAddress)
+  if (refusal) return callerRefusedResponse(refusal)
+
   if (pathname === "/api/wiki/reindex") {
-    buildFullIndex()
+    if (!building) await buildFullIndexAsync()
     return jsonResponse({ ok: true, pages: pageIndex.size, indexedAt: lastIndexedAt })
   }
 
   if (req.method !== "GET" && req.method !== "PUT") return null
+  // Set by the daemon while it projects this request for observer mode (lib/observer-project.ts, ISC-1466).
+  const observed = isObservedRequest(req)
 
   if (pathname === "/api/wiki") {
-    return handleIndex()
+    return handleIndex(observed)
   }
 
   if (pathname === "/api/wiki/skills") {
-    return handleSkillsList()
+    return handleSkillsList(observed)
   }
 
   const skillMatch = pathname.match(/^\/api\/wiki\/skills\/(.+)$/)
   if (skillMatch) {
     const skillName = decodeURIComponent(skillMatch[1])
-    if (req.method === "PUT") return handleSkillUpdate(skillName, req)
-    return handleSkillDetail(skillName)
+    if (req.method === "PUT") {
+      if (!isLoopbackPeer(peerAddress)) return Response.json({ error: "skill edits answer loopback peers only" }, { status: 403 })
+      return handleSkillUpdate(skillName, req)
+    }
+    return handleSkillDetail(skillName, observed)
   }
 
   if (pathname === "/api/wiki/hooks") {
-    return handleHooksList()
+    return handleHooksList(observed)
   }
 
   const hookMatch = pathname.match(/^\/api\/wiki\/hooks\/(.+)$/)
   if (hookMatch) {
-    return handleHookDetail(decodeURIComponent(hookMatch[1]))
+    return handleHookDetail(decodeURIComponent(hookMatch[1]), observed)
   }
 
-  if (pathname === "/api/wiki/workers") {
-    return handleWorkerList()
-  }
-
-  const workerMatch = pathname.match(/^\/api\/wiki\/workers\/(.+)$/)
+  const workerMatch = pathname.match(/^\/api\/wiki\/workers(?:\/(.+))?$/)
   if (workerMatch) {
-    return handleWorkerDetail(decodeURIComponent(workerMatch[1]))
+    // Observer projection applies to reads. A worker read must never run under a write method.
+    if (req.method !== "GET") return new Response("method not allowed", { status: 405, headers: { Allow: "GET" } })
+    return workerMatch[1] ? handleWorkerDetail(decodeURIComponent(workerMatch[1])) : handleWorkerList()
   }
 
   if (pathname === "/api/wiki/search") {
     const url = new URL(req.url)
     const limit = parseInt(url.searchParams.get("limit") ?? "20", 10) || 20
-    return handleSearch(url.searchParams.get("q") ?? "", limit)
+    return handleSearch(url.searchParams.get("q") ?? "", limit, observed)
   }
 
   if (pathname === "/api/wiki/graph") {
-    return handleGraph()
+    return handleGraph(observed)
   }
 
   const backlinksMatch = pathname.match(/^\/api\/wiki\/backlinks\/(.+)$/)
   if (backlinksMatch) {
-    return handleBacklinks(decodeURIComponent(backlinksMatch[1]))
+    return handleBacklinks(decodeURIComponent(backlinksMatch[1]), observed)
   }
 
   const knowledgeMatch = pathname.match(
@@ -1647,13 +1888,14 @@ export async function handleWikiRequest(
   if (knowledgeMatch) {
     return handleKnowledgeNote(
       decodeURIComponent(knowledgeMatch[1]),
-      decodeURIComponent(knowledgeMatch[2])
+      decodeURIComponent(knowledgeMatch[2]),
+      observed
     )
   }
 
   const docMatch = pathname.match(/^\/api\/wiki\/doc\/(.+)$/)
   if (docMatch) {
-    return handleDoc(decodeURIComponent(docMatch[1]))
+    return handleDoc(decodeURIComponent(docMatch[1]), observed)
   }
 
   return null

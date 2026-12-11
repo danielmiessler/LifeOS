@@ -1,8 +1,8 @@
-/** Vigil routing policy loader. @version 0.9.0
+/** Vigil routing policy loader. @version 0.0.9.0
  * Instance policy may omit new keys; DEFAULT_POLICY supplies safe defaults without mutating USER policy.
  * 0.8.0: the policy file resolves through LIFEOS/TOOLS/Paths (honours CLAUDE_CONFIG_DIR); the issue-filing and DM-mirror keys
  * have generic names; adapter-only tuning is read with instanceSetting(); a malformed file warns once on stderr.
- * 0.9.0 (STATVS split, Lane D p1): `let_be` is a route value; `read_classes` names the record classes the tick reads; `advocate_mode`
+ * 0.9.0 (Replay split, Lane D p1): `let_be` is a route value; `read_classes` names the record classes the tick reads; `advocate_mode`
  * (shadow by default) gates the advocate. No `advocate-*` source is ever text-trusted (load strips one and warns), and every
  * `advocate-*` source has a severity ceiling of medium unless the instance policy sets its own (Q-7, P1, Vigil ISC-447).
  */
@@ -35,7 +35,13 @@ export type VigilPolicy = {
   news_job_ids: string[];
   editor_enabled: boolean; editor_text_ceiling_per_24h: number; editor_max_age_minutes: number; editor_exclude_sources: string[];
   decider_mode: DeciderMode; watch_text_cap_per_24h: number; source_text_cap_per_24h: Record<string, number>;
-  /** Record classes the tick reads from STATVS (Reader.ts); values outside DEFAULT_READ_CLASSES are ignored. */
+  /** Sources whose texts sit outside the daily budget: they neither count toward it nor wait on it, held only by their own `source_text_cap_per_24h` entry. A listed source without one counts as normal (Route.ts separateLane). */
+  text_budget_separate: string[];
+  /** Budget slots kept for the kinds that matter (Route.ts KIND_PRIORITY): machinery, news and unclassified texts never take the last this many (Vigil F30). 0 keeps none. */
+  text_budget_reserve: number;
+  /** Per-source overrides of `source_events_per_hour`, the admission cap per source per tick (Vigil ISC-1393). */
+  source_events_per_hour_by_source: Record<string, number>;
+  /** Record classes the tick reads from Replay (Reader.ts); values outside DEFAULT_READ_CLASSES are ignored. */
   read_classes: string[];
   advocate_mode: AdvocateMode;
 };
@@ -60,6 +66,12 @@ export const DEFAULT_POLICY: VigilPolicy = {
   // Per-source daily text caps: a source named here may text at most this many times in any 24 hours.
   // Critical events are exempt, as from every other cap. Empty by default: the instance policy names the sources it limits.
   source_text_cap_per_24h: {},
+  // Sources on their own text lane, outside the daily budget (Vigil ISC-592). Empty by default; a source here needs its own cap above, or it counts as normal.
+  text_budget_separate: [],
+  // Sources whose quiet-held texts go out when quiet hours end rather than to the digest (ISC-1393). Empty by default.
+  text_budget_reserve: 0,
+  // Per-source admission caps, overriding source_events_per_hour for the sources named (ISC-1393). Empty by default.
+  source_events_per_hour_by_source: {},
   // Expected emitter intervals power source-quiet detection for the engine's own sources; the instance policy adds its own sources and may override these.
   source_cadence_minutes: { socrates: 60, services: 5, achilles: 60, errata: 1440, vigil: 5 },
   read_classes: [...DEFAULT_READ_CLASSES],

@@ -1,15 +1,15 @@
 /**
  * EvaluatorEgress — the one assertion behind ISC-35 (ISA 20260930-assay-everywhere): an evaluator call that carries
- * private material goes only to an approved vendor. Approved: Anthropic, OpenAI, Google (principal, 2026-10-10), and
- * Cloudflare (Workers AI on our own account, Assay's Clef-omni engine; principal, 2026-10-10). The set matches
- * RESTRICTED_CAPABLE_VENDORS in hooks/lib/data-classification.ts. Everything else is refused for private material,
+ * private material goes only to an approved vendor. Approved: Anthropic, OpenAI, Google, and
+ * Cloudflare (Workers AI on our own account, Assay's Clef-omni engine). The set matches
+ * the RESTRICTED-capable vendors in the data-class ceiling, spelled once below. Everything else is refused for private material,
  * by name or by omission.
  *
  * Callers (Proof's compile, Review's reviewer dispatch, EvalRunner's subject and judge lanes) call
  * assertEvaluatorVendor(vendor) with the vendor they are about to send to, before dispatch. Assay's engine is fixed to
  * Cloudflare in Engine.ts, so its calls need no choice made here; the helper exists so a vendor picked from
  * config or env can never widen the egress set silently. Never add a vendor to APPROVED_EVALUATOR_VENDORS without
- * the principal's word (OPERATIONAL_PREFERENCES § Model selection: trusted vendors for reasoning and audit).
+ * the principal's word (PREFERENCES § Model selection: trusted vendors for reasoning and audit).
  */
 
 /** Spelled once. */

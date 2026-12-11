@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1
+ * @version 1.0.0.2
  */
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
@@ -165,7 +165,10 @@ export function runRetrievalBenchmark(records: CortexRecord[], labels: Benchmark
   const diskAfter = options.measureDiskBytes?.() ?? options.diskBytes ?? Buffer.byteLength(JSON.stringify(records));
   const diskGrowth = diskAfter - diskBefore;
   const processes = processCount();
-  const peakRss = process.resourceUsage().maxRSS;
+  // maxRSS is bytes on Bun 1.3 and kilobytes on 1.4: a value far below the current RSS can only be kilobytes
+  // (public issue #2665, @jacobo-ortiz).
+  const rawRss = process.resourceUsage().maxRSS;
+  const peakRss = rawRss < process.memoryUsage().rss / 512 ? rawRss * 1024 : rawRss;
   const generatedAt = options.generatedAt ?? new Date().toISOString();
   const rankingRuns = labels.length * LATENCY_SAMPLES;
   return {

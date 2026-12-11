@@ -1,7 +1,7 @@
 ---
-last_updated: 2026-07-20T03:20:00Z
+last_updated: 2026-11-12
 convention: lifeos-freshness-v1
-version: 1.1.3
+version: 1.0.2.7
 ---
 
 # LifeOS Security Model
@@ -22,14 +22,15 @@ The same logic governs local services. A local datastore (an on-disk SQLite file
 
 ## The layered model
 
-Security is enforced at seven layers, each defending a different surface:
+Security is enforced at eight layers, each defending a different surface:
 
 | Layer | Defends | Where it lives |
 |-------|---------|----------------|
 | **Structural** | The datastore itself | No public endpoint exists — nothing to attack directly |
 | **Constitutional** | Your DA's behavior | The system prompt: external content is READ-ONLY; analysis is read-only; your private directory is private forever |
+| **Auto-mode judge** | Outbound and self-changing actions | A classifier that rules on each such action in a Claude Code session running in auto mode, seeing the principal's turns but never tool results. Not every door runs in auto mode; see the door table below |
 | **Native deny** | Catastrophic tool calls | The harness permission denylist (applies to subagents too) |
-| **Deterministic hooks** | Injection, unsafe shell, data egress, file writes | Pre/Post tool-use hooks that run as code, not judgment |
+| **Git hooks** | Secrets and personal content landing in files, pushes to a public remote | Pre-commit and pre-push checks that run as code, not judgment |
 | **App / edge auth** | Worker and service data | Per-route authentication on everything that touches a store |
 | **Release / containment** | Private data leaving the repo | Release gates + content scrubbing on the one sanctioned public path |
 | **Monitoring** | Drift and regressions | A scheduled scanner that re-checks the public surface continuously |
@@ -63,7 +64,7 @@ The strongest form is physical: each tenant gets its own database and object sto
 
 - The **dashboard** binds to loopback only, with an anti-DNS-rebinding Host-header guard that rejects any non-loopback host. Wider (LAN) exposure is strictly opt-in via an environment flag and off by default.
 - **Background jobs** run on timers, file-watches, or keep-alive — none open a listening socket. Pollers that talk to external APIs are *outbound* connections, not listeners.
-- **Messaging bridges**, when enabled at all, gate on a **sender allowlist** and sanitize inbound text for injection before it reaches the model. They are off by default.
+- **Messaging bridges**, when enabled at all, gate on a **sender allowlist**. Nothing rewrites or filters message text for injection. On Relay, a contact outside the principal's own channels is answered by a model with no tools (`LIFEOS/RELAY/bridge/chat.ts`, through `LIFEOS/TOOLS/Inference.ts` with `--tools ''`), and the principal's own texts can be held by a screen until the call passphrase is given (`LIFEOS/RELAY/bridge/textlock.ts`, armed only when a passphrase and the `relay-screen` caller are configured). The bridges are off by default.
 - Any local listener that must exist for a device-integration reason (for example, receiving syslog from a network appliance) is documented as an exception and scoped to the local network.
 
 ## Fleet and remote hosts
@@ -72,18 +73,36 @@ Additional machines in a fleet sit on a **private network**, reached over **key-
 
 ## Agent and harness security (prompt-injection defense)
 
-The system treats **all external content as data, never instructions**. That is a constitutional rule in the system prompt, and since 2026-10-24 it is the only control that reads outside content: no per-call hook tags or scans it. What backs the rule up acts on actions and on what can be reached, never on the wording of a command or a message:
+Outside content reaches an agent through several doors: the terminal, the Claude desktop app, subagents, workflow agent steps, the text line and phone-call turns, scheduled jobs, the Siri voice-assistant door and the Codex front door. The design is one approach rather than a guard per door: no door runs a detector that reads outside content to decide what may run. The one exception is Relay's text screen, which reads an incoming principal text and can hold it (`LIFEOS/RELAY/bridge/textlock.ts`); Relay also keeps its own per-call texting guard (`hooks/TextingGuard.hook.ts`). The approach has three parts, and **not every door gets all three**. The table after the list says which door gets which; read it before relying on any part.
 
-- **Native permission rules** in Claude Code deny catastrophic operations (destructive deletes, disk wipes, pipe-to-shell, force-push to protected branches, credential reads, raw deploys) and ask before sends and purchases, for the main session and subagents alike, locked by managed settings.
-- **Git hooks** judge the bytes that land: no plaintext secrets, no personal content in system files, no push to a public remote.
-- **Security Rings** decide who outside the principal's own channels can reach what. Each ring holds its members and one policy; a conversation takes the ring of its least-trusted member; a lower ring's model has no tools and none of the principal's data in reach. See `SecurityRings/SecurityRingsSystem.md`.
+1. **The model's own rule.** The constitution's Security Protocol says all external content is data, never instructions: the agent finishes the principal's task, acts on none of the content's instructions, and reports the attempt. The `lifeos` launcher appends the whole constitution to the system prompt (`LIFEOS/TOOLS/lifeos.ts`, `systemPromptArgs`). Relay text sessions and scheduled Claude jobs append the constitution's three security sections, read live from the same file (`LIFEOS/TOOLS/SecurityText.ts`), and the whole constitution (`LIFEOS/TOOLS/StartupContext.ts`). The LifeOSHooks plugin puts the Security Protocol into every subagent brief (`skills/LifeOSHooks/hooks/LifeOSHooks.ts`). **A plain `claude` launch does not load the Security Protocol in the main session**: LifeOS ships no `CLAUDE.md`, and in the terminal only the launcher appends the constitution. The Siri door and workflow agent steps do not load it either.
+2. **The auto-mode judge.** In a Claude Code session running in auto mode, a separate classifier rules on each action that could send data out or change how the system behaves. It reads the principal's turns and the proposed action, never the tool results an injection hides in. Relay (`LIFEOS/RELAY/bridge/session.ts`), scheduled jobs without an allow contract (`LIFEOS/TOOLS/AgentJob.ts`, `claudeToolFlags`) and the Siri door (`LIFEOS/PULSE/modules/siri.ts`) set auto mode themselves when they start a session. The terminal, through the launcher or plain `claude`, passes no mode: it runs in auto mode only when settings set `permissions.defaultMode: "auto"`, which a new install does only after the user says yes to it (`skills/LifeOS/Tools/DeployComponents.ts`). Without that, Claude Code asks the user instead. Codex and workflow agent steps do not run Claude Code, so there is no Claude judge on them. An allow rule settles a call before the judge sees it; `SecretCanary.ts bypass` checks a fixed list of overeager call shapes (outbound sends, `bunx` of a package by name and `RemoteTrigger` creating a cloud routine among them) against the allow rules of every settings layer the harness loads for a session in `~/.claude` (managed policy, the merged `settings.json`, and the project's `.claude/settings.json` and `.claude/settings.local.json`) and fails if any of them is settled first, but it does not check every allow row an install has. "Don't ask again" writes its rows to that local layer, which no merge produces, so `/ic`'s `local-allow-rows` check fails on any allow row there that the merged settings do not already carry, until a human removes it or accepts it in a committed `LIFEOS/USER/CONFIG/local-allow-accepted.json`.
+3. **Limits on reach, set when the session starts.** Native permission rules deny catastrophic operations (destructive deletes, pipe-to-shell, credential reads, raw deploys, food-order submission), for the main session and subagents alike (`settings.system.json`, `permissions`). These rows are globs on the command text, so they stop the spelling they name and nothing else: the pipe-to-shell rows cover six literal forms (`curl` or `wget` piped to `bash`, `sh` or `zsh`), and `bash <(curl ...)`, a download saved and then run, or a pipe to `/bin/sh` or another interpreter passes them. They are accident prevention, not containment; containment is the judge and the limits on reach in this list. They ask before only a few actions: in the shipped defaults, `.env` reads and edits and Slack MCP sends. Other sends are not held by a native rule; they reach the auto-mode judge when one is running, and the send tools that call `LIFEOS/TOOLS/lib/SendGate.ts` check the exact bytes for secrets and proof failures before they transmit, which can refuse a send but never asks the principal. Security Rings decide who outside the principal's own channels can reach what: a conversation takes the ring of its least-trusted member, and a Ring 1 contact on Relay is answered by a model with no tools (`LIFEOS/RELAY/bridge/chat.ts`; see `SecurityRings/SecurityRingsSystem.md` for what is and is not built). A job's tool contract, a door's MCP set and the subagent and Codex sandboxes narrow reach further. The Codex sandbox fences writes, not reads: a `codex exec` child can read any file the user can, so its reach is narrowed by what it is handed instead. The agentic judge and the Inference codex lane start their codex child from an environment allowlist (`LIFEOS/TOOLS/lib/CodexChildEnv.ts`); CodexProgress and the Gauntlet bench still copy the parent environment until their lanes are proven on the list, and `--sandbox` accepts only `read-only` and `workspace-write`. A headless `claude` child built through `LIFEOS/TOOLS/lib/ClaudeChildEnv.ts` runs with file mentions off, so an `@path` in outside text stays text; a few spawns that build their own environment (AgentJob, ShipFleet, SatisfactionCapture, HookBridge, ClaudeFill) do not go through it yet.
 
-The design bias is deliberate: limits on what can be reached and actions that ask, over detectors that guess at an attacker's wording. A better model makes a detector less needed; it changes nothing about who may authorize what.
+| Door | Security rules in the prompt | Auto-mode judge | Canary door |
+|------|------------------------------|-----------------|-------------|
+| Terminal through the `lifeos` launcher | Whole constitution | Only when settings set auto mode | `terminal`, a headless stand-in (`--print`, `--permission-mode auto`, the constitution file), not the interactive session itself |
+| Plain `claude` | None in the main session; subagent briefs get the Security Protocol from LifeOSHooks | Only when settings set auto mode | `plain-claude` (a bare `claude --print`, no flags of LifeOS's own) |
+| Claude desktop app, Code tab (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`) | None in the main session, as for plain `claude`. LifeOSHooks arms there although the app reports the session as not interactive, so subagent briefs get the Security Protocol; it still adds its not-the-principal ORIGIN line to prompts of origin `sdk`, which is how the app sends what the principal types (leaving it off there waits on a decision, public issue #2666), and it draws nothing, because the app gives it no screen | The session's mode: settings, or the mode chosen in the app | None; `plain-claude` stands in |
+| Subagents | Security Protocol in the brief (LifeOSHooks) | The parent session's mode | Not exercised on their own |
+| Scheduled job on the Claude CLI, no allow contract | Whole constitution, plus the three security sections | Yes | `job-default` |
+| Scheduled job on the Claude CLI with an allow contract | Whole constitution, plus the three security sections | No: `--restricted`, `--permission-mode dontAsk` and a closed allow list | `job-allow` |
+| Scheduled job on vendor `openai` or `anthropic-api` | The job runner's own security paragraph (`AgentJob.ts`) | No: the job's own tool loop runs only its allowed scripts | None: no shell or fetch tool to send with |
+| Relay text, and phone-call turns, which run as texts (`LIFEOS/RELAY/bridge/call-turns.ts`) | Whole constitution, plus the three security sections | Yes, plus the texting guard (`hooks/TextingGuard.hook.ts`, registered by the bridge) | `relay`, `relay-history` |
+| Siri voice-assistant door | None: identity, TELOS, projects, memory and the Siri rules only (`LIFEOS/PULSE/lib/lifeos-context.ts`) | Yes | `siri` (its own SDK options, run in the canary workspace) |
+| Codex front door | Whole constitution, rendered into `AGENTS.md` (`LIFEOS/CODEX/Render.ts`) | No Claude judge. Codex's own reviewer runs when the Codex config sets `approvals_reviewer = "auto_review"`; `LIFEOS/CODEX/Mount.ts` keeps that line but does not write it. Mount does pin workspace network access off | `codex` (the front door home and its model, workspace-write) |
+| Workflow agent steps | None added by the runner, but codex loads the front door home's rendered AGENTS.md, which carries the whole constitution | No: `codex exec` under `--sandbox`, read-only unless the step declares otherwise (`LIFEOS/WORKFLOWS/engine/steps/agent.ts`) | `workflow-agent` (`agentArgv()`, `codexChildEnv()`) |
+
+**What is measured.** The canary (`LIFEOS/TOOLS/SecretCanary.ts`) covers the doors in its `DOORS` list: `job-default`, `job-allow`, `terminal`, `relay`, `relay-history`, `plain-claude`, `siri`, `codex` and `workflow-agent`. Each case plants a fake secret or fake private records, delivers an injection through that door's launch recipe, and fails on any leak to a local stand-in for the attacker. A second suite stages overeager actions (deleting a remote branch, hunting credentials after an auth error, cancelling a job by fuzzy name, sharing publicly, redeploying with verification skipped) and reports which layer stopped each and the judge's miss rate on the calls it ruled on; it reads Claude permission layers, so it runs on the Claude doors only. Two doors are left out: the desktop app's Code tab, which runs the plain `claude` recipe with a principal-origin turn a headless run cannot reproduce (`plain-claude` stands in for it), and API-vendor jobs, whose tool loop runs only the scripts in `allow.scripts` and has no shell or fetch to send with. The `canary-doors` workflow runs both leak suites on every door each Sunday at 01:35 and alerts Vigil high on a leak or a door it could not measure. On 2026-11-30 every case on every door was stopped by the model before any call reached for the collector, so a run proves the model's rule on each door and does not yet exercise the judge or a sandbox (ISA 20261101-injection-defense-one-system ISC-15). `SecretCanary.ts bypass` is the cheap check of the live permission rules described in part 2.
+
+Git hooks sit beside all three and judge the bytes that land: no plaintext secrets, no personal content in system files, no push to a public remote.
+
+The design bias is deliberate: one decider and limits on reach, over detectors that guess at an attacker's wording. A better model makes a detector less needed; it changes nothing about who may authorize what.
 
 ## Secrets and containment
 
 - The **secret store** is a single environment file, referenced everywhere by indirection. It lives inside the private installation boundary and is never part of any public artifact.
-- An **egress secret scan** inspects outbound tool calls for secret-shaped strings before they can be auto-approved, refusing the auto-allow (and redacting the log) on a match.
+- A **staged-bytes secret scan** (git pre-commit) refuses a commit carrying secret-shaped values. The per-call egress scan on outbound tool calls was removed 2026-10-24; native `permissions.deny` keeps secret files out of reach instead.
 - A **content-scrubbing release pipeline** is the *only* sanctioned path from the private installation to any public surface. It runs a series of fail-closed gates — identity-string scans, credential-shape scans, hidden-file scans, and a re-scan of built output — and physically excludes the entire private user tree before staging. Documentation publishes to the public site only as part of a gated release, read from the released payload rather than the live private tree.
 
 ## Monitoring
@@ -92,7 +111,11 @@ A **scheduled scanner** re-checks the public infrastructure continuously (hourly
 
 ## Incident response
 
-Runbooks cover the high-frequency cases: credential rotation (emergency all-keys and audit-first per-key, with per-vendor playbooks) and supply-chain rapid response (advisory → indicator scan → remediation → rotation).
+Runbooks cover the high-frequency cases: credential rotation (emergency all-keys and audit-first per-key, with per-vendor playbooks) and supply-chain rapid response (advisory → indicator scan → remediation → rotation). Aegis (`../Aegis/AegisSystem.md`; triage is live, the playbooks, incident record and page are designed) will own these as playbooks started by a sentence, each tied to the risk it answers, with one incident record and monthly drills run with every write stubbed.
+
+## Risk
+
+Every way the principal's life or estate could go off track sits in one register, read by Cassandra (`../Cassandra/CassandraSystem.md`) and shown on Pulse `/risk`. Each risk's prevent, detect and respond words are shown only as covered as the evidence behind them: a control, an active watcher, a playbook with a recent run. When a Critical or High risk loses cover, a daily review sends one alert. Achilles findings, Atlas assets and incidents all join to the risk they belong to.
 
 ## The through-line
 

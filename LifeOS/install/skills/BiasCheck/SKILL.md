@@ -3,8 +3,8 @@ name: BiasCheck
 metadata:
   short-description: "Audit study methods, source conflicts, and editorial distortions in URLs, files, or text. Excludes psychological author analysis and entity due diligence."
 evals: [biascheck-layers]
-version: 1.0.10
-description: Three-layer bias analysis of any URL, file, or text: fetches the content and cited studies, then audits data bias, source conflicts, and journalism distortions. USE WHEN bias analysis, analyze bias, bias check, check this study, who funded this, is this source biased, fact-check article, methodological flaws, source credibility, what's wrong with this claim. NOT FOR psychological author analysis, research synthesis (Research), entity due diligence.
+version: 1.0.0.11
+description: "Three-layer bias analysis of any URL, file, or text: fetches the content and cited studies, then audits data bias, source conflicts, and journalism distortions. USE WHEN bias analysis, analyze bias, bias check, check this study, who funded this, is this source biased, fact-check article, methodological flaws, source credibility, what's wrong with this claim. NOT FOR psychological author analysis, research synthesis (Research), entity due diligence."
 disallowed-tools: Edit, Write, NotebookEdit
 ---
 

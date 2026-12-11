@@ -14,7 +14,6 @@ import { join } from "node:path";
 import { existsSync } from "node:fs";
 import { readJson, runPaths, type RunMeta, type Post } from "./Lib.ts";
 import { directedVisualProblems, meaningPaths, type DirectedVisuals } from "./Meaning.ts";
-import { daVoice } from "./Narrate.ts";
 import { BEAT_GAP_SECONDS, MOTION_TYPES, VISUAL_TYPES, argValue, estimateSeconds, hasFlag, loadScript, resolveRunDir, visualClass, type Script, type VisualClass } from "./Lib.ts";
 
 export interface LintResult { ok: boolean; problems: string[]; estimatedSeconds: number; classes: VisualClass[] }
@@ -51,7 +50,7 @@ export function raceProblems(at: string, v: { from?: unknown; to?: unknown; lane
   return out;
 }
 
-/** `pace` is the narrating voice's speed multiplier (Narrate.ts daVoice: main's fish_speed), so the runtime estimate matches the voice that will read it. */
+/** `pace` is a speed multiplier on the runtime estimate. The narrating voice reads at the model's own pace (eleven_v4 ignores speed), so callers leave it at 1. */
 export function lintScript(script: Script, requireClasses: VisualClass[] = [], mode: "essay" | "voice" = "essay", post?: Post, directed?: DirectedVisuals, pace = 1): LintResult {
   const problems: string[] = [];
   if (!script.title?.trim()) problems.push("script.title missing");
@@ -106,6 +105,13 @@ export function lintScript(script: Script, requireClasses: VisualClass[] = [], m
       case "screenshot": case "scroll": if (!/^https?:\/\//.test(v.url ?? "")) problems.push(`${at}: ${v.type} needs an http(s) url`); break;
       case "zoom": if (!/^https?:\/\//.test(v.url ?? "")) problems.push(`${at}: zoom needs an http(s) url`); if (!v.selector) problems.push(`${at}: zoom needs a selector`); break;
       case "code": if (!v.code?.trim() || !v.lang) problems.push(`${at}: code needs code and lang`); break;
+      case "tree": if (!Array.isArray(v.items) || v.items.length < 2 || v.items.length > 8 || v.items.some((it: any) => !it?.name || typeof it.depth !== "number")) problems.push(`${at}: tree needs 2–8 items, each with a name and a depth`); break;
+      case "editor": if (!v.file || !Array.isArray(v.lines) || v.lines.length < 1) problems.push(`${at}: editor needs a file and lines`); else if (v.lines.some((l: string) => l.length > 54)) problems.push(`${at}: editor lines stay within 54 columns (the panel never shrinks its type)`); break;
+      case "terminal": if (!v.title || !Array.isArray(v.turns) || !v.turns.length || v.turns.some((tu: any) => !Array.isArray(tu?.lines) || !tu.lines.length)) problems.push(`${at}: terminal needs a title and turns with lines`); else if (v.skills && !(v.skills.lit >= 0 && v.skills.lit < v.skills.names?.length)) problems.push(`${at}: terminal skills.lit must index skills.names`); break;
+      case "stack": if (!Array.isArray(v.skills) || v.skills.length < 3 || v.skills.length > 9 || !(v.lit >= 0 && v.lit < v.skills.length) || !Array.isArray(v.stages) || v.stages.length < 2 || v.stages.length > 3 || !v.tag) problems.push(`${at}: stack needs 3–9 skills, lit indexing one, a tag and 2–3 stages`); break;
+      case "sort": { const n = v.note?.items?.length ?? 0; if (!n || !v.summary?.sections?.length || v.summary.sections.some((sec: any) => !sec.items?.length || sec.items.some((it: any) => !(it.from >= 0 && it.from < n) || !it.text))) problems.push(`${at}: sort needs note items and summary sections whose items name a note item (from) and a text`); break; }
+      case "fanout": if (!v.banner || !v.center || !Array.isArray(v.targets) || v.targets.length < 2 || v.targets.length > 4) problems.push(`${at}: fanout needs a banner, a center and 2–4 targets`); break;
+      case "grow": if (!v.file || !v.lines?.length || !v.adds?.length || !v.models?.length) problems.push(`${at}: grow needs a file, lines, adds and models`); break;
     }
     if ("url" in (v as object) && /^https?:\/\/([a-z0-9-]+\.)*(x\.com|twitter\.com)\//.test(v.url ?? "")) problems.push(`${at}: X/Twitter URLs are never captured`);
   });
@@ -129,7 +135,7 @@ if (import.meta.main) {
   const post = mode === "voice" ? readJson<Post>(join(runPaths(dir).source, "post.json")) : undefined;
   const visualsPath = meaningPaths(dir).visuals;
   const directed = mode === "essay" && existsSync(visualsPath) ? readJson<DirectedVisuals>(visualsPath) : undefined;
-  const result = lintScript(loadScript(dir), req, mode, post, directed, daVoice().speed ?? 1);
+  const result = lintScript(loadScript(dir), req, mode, post, directed);
   if (hasFlag(argv, "--json")) console.log(JSON.stringify(result, null, 2));
   else {
     console.log(`estimated ${Math.round(result.estimatedSeconds)}s · classes: ${result.classes.join(", ")}`);

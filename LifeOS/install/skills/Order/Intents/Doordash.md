@@ -7,7 +7,8 @@ A real DoorDash order (or a free search, menu or status answer) placed through t
 ## Ideal State
 
 - A submitted order at or under the ceiling, delivered to the intended address, with a terminal `order status` surfaced.
-- Before submit, the principal saw `order preview --beautify` verbatim (items, fees, tax, credits, total) plus the tip, the named card (brand + last4) and the delivery address in one message, and gave an explicit yes on that total.
+- An asked-for order that fits the standing approval (home address, default card, total with tip at or under Config.md's "Standing approval ceiling") is placed by one `Tools/QuickOrder.ts` call from any trusted channel, text line included, and reported after in plain words: items (the closest match named beside the principal's words), store street and km, total with tip, card, and arrival.
+- Outside the standing approval, before submit, the principal saw `order preview --beautify` verbatim (items, fees, tax, credits, total) plus the tip, the named card (brand + last4) and the delivery address in one message, and gave an explicit yes on that total.
 - The submit ran once per cart, only through `Tools/SubmitOrder.ts`, with the confirmation token echoed back by the principal in their own message.
 - Every submit reply hands the principal the `Tools/WatchOrder.ts` command for that order, to run in a second terminal, so they are texted at `dasher_nearby`, `completed` and any problem state.
 - A reorder's gate message names every item from the original order's `items[]` that is missing from the new cart, from a diff made before the gate.
@@ -19,7 +20,9 @@ A real DoorDash order (or a free search, menu or status answer) placed through t
 - No submit on silence, no bare `dd-cli order submit`, and no confirmation token typed for the principal: the yes on the shown total and the echoed token are theirs.
 - No second `order submit` on a cart that already returned: the cart is spent and a re-run places a duplicate order.
 - No `address set` without the principal's explicit ok, since it changes the app too.
-- Never pick the store or dish for the principal; a food order is a charge.
+- No dish or store the principal did not name: a bare "get me food" gets picks to choose from. When they named both, the nearest location delivering now and the closest menu item are taken without a question, and named in the report.
+- No second approval ask under the standing approval: not after a refused or held try, not to read order status or track the order. A refusal is reported with its rule in plain words, and the next try is one corrected QuickOrder call.
+- No ad-hoc scripts in a temp directory, long inline commands or raw `dd-cli` lines to place or track an order: the text line runs the anchored tools (`QuickOrder.ts`, `WatchOrder.ts --once`) without a hold, and its guard holds any raw `dd-cli` line that can charge (submit, reorder, checkout-url) as spend; raw reads run, but the anchored tools are still the path.
 - No ids hardcoded in this file, and `order checkout-url` is never handed over by default or opened in Interceptor's profile.
 
 ## Inputs
@@ -37,7 +40,25 @@ A real DoorDash order (or a free search, menu or status answer) placed through t
 
 ## Tool contract
 
-Wraps `dd-cli` (`github.com/doordash-oss/doordash-cli`, v0.2.4 verified). Every command below was read from the installed binary's `--help`, not the README. Search, menus, carts, preview, submit, status, and reorder are all live.
+Wraps `dd-cli` (`github.com/doordash-oss/doordash-cli`, written against v0.2.6). Every command below was read from the installed binary's `--help`, not the README. Search, menus, carts, preview, submit, status, and reorder are all live.
+
+### One-call order (standing approval)
+
+```bash
+bun ~/.claude/skills/Order/Tools/QuickOrder.ts --store "Taco Bell" --item "quesadilla burrito" --qty 2 --ask "<verbatim ask>"
+```
+
+It runs store search, menu, item match, required options, cart, preview and the `--standing` submit in one process and prints one report line, then `Order <uuid>`. Exit 2 is a gate refusal (say which), 3 a repeat of an order placed in the last 20 minutes or a run already in flight, 1 after the submit started means read order history before anything else, 7 no store, closed, or no item match (the message carries the closest names; rerun once with the words corrected). Flags and exit codes: `../Tools/QuickOrder.help.md`.
+
+### Intent-to-Flag Mapping
+
+| The principal says | Flags |
+|---|---|
+| "A veggie wrap from Example Café" | `--store "Example Café" --item "veggie wrap" --qty 1` |
+| "a bean burrito and 3 crunchy tacos from Taco Bell" | `--store "Taco Bell" --item "bean burrito" --item "crunchy taco" --qty 3` |
+| "tip $5" | `--tip-cents 500` (default: the provider's suggested tip) |
+| "order it again" right after an order | `--again` |
+| "check it would work" / a replay | `--dry-run` |
 
 ### Flags and behaviour (verified from `--help`)
 
@@ -48,6 +69,9 @@ Wraps `dd-cli` (`github.com/doordash-oss/doordash-cli`, v0.2.4 verified). Every 
 - **Location:** pass `--address-id <home id from Config.md>` to `search` / `find-nearby-stores` / `menu`. Omitting it falls back to `DD_LAT`/`DD_LNG` or a Cupertino default.
 - **Delivery goes to the account-wide default address**, not the search address. `order submit` has no address flag, and the default is not always the home address (an old or travel address can still be the default). Check `address list` for `is_default` before the gate; if the home address is not default, `address set --address-id <id> --yes` after the principal's explicit ok (it changes the app too).
 - **Money flags are cents.** `--tip-cents 500` is $5.00. `--tip-cents 0` only on an explicit decline.
+- **Find the nearest location before picking a store.** `find-nearby-stores` returns 10 stores by default and each `--vertical` shows a different slice, so one call can miss the closest branch of a chain. Search with `--vertical nv --max 40`, list every location of the named chain with its distance and whether it delivers now (`delivery_time` reads "Scheduled" when it only takes scheduled orders), and order from the nearest one that delivers now. Every order report names the store's street and distance in km. Never say a location is not on DoorDash from one search. One vertical can list only a far branch of a chain while a nearer one sits under `nv`, so a single-vertical search can send the order to the far store.
+- **Use the provider's website for a missing delivery claim.** Sign in with the account email and its emailed code, then use the missing delivery option under the order's Help menu. Verify the delivery address and report the offered resolution.
+- **Standing approval:** an asked-for order to the home address on the default card, at or under Config.md's "Standing approval ceiling" with tip, is submitted with `bun ~/.claude/skills/Order/Tools/SubmitOrder.ts <request.json> --standing`. It runs every check below, needs no token, and passes `--yes` to dd-cli. Never hand the principal a sign-in, a token or a command for such an order.
 - **Submit only through `Tools/SubmitOrder.ts`.** The wrapper holds the configured ceiling (Config.md, default $75) and a confirmation token bound to the re-read preview, addresses and payment methods. It refuses when the request's total is not the preview total, or its address and card are not the account's defaults.
 - **`order submit` and `address set` prompt `Proceed? [y/N]` and abort on a non-TTY.** `address set` takes `--yes` once the principal has said yes. SubmitOrder.ts deliberately does not pass `--yes` to `order submit`, so dd-cli's own prompt still applies. An `Aborted!` result means nothing was charged.
 - **`order submit` is not idempotent and charges the default card immediately.** Re-running with the same `cart_uuid` places a duplicate order. Treat the cart as spent the moment it returns.
@@ -121,6 +145,7 @@ Reorder drops out-of-stock items silently, which is why the `items[]` diff runs 
 | "what can I get delivered" / "search for X" | `search --address-id <home>`; show results, no gate |
 | "get me groceries / cat food / batteries" | `find-nearby-stores --vertical <grocery\|retail\|...>` → `find-items` / `build-grocery-list` → cart → gate |
 | "reorder my usual" | `order history` → `order reorder` → `order preview --beautify` → gate |
-| "order me X" | search → menu → cart → preview → **GATE** → submit |
-| "how far away is my food" | `order status --order-uuid <id> --beautify`; the watcher, if running, is already texting at nearby/delivered |
+| "order me X from Y", inside the standing approval | `Tools/QuickOrder.ts --store Y --item X`, one call, report after |
+| "order me X", outside it | search → menu → cart → preview → **GATE** → submit |
+| "how far away is my food" | `bun ~/.claude/skills/Order/Tools/WatchOrder.ts --once` (newest order) or `--once --order-uuid <id>`, one plain line, no approval on any channel; the watcher, if running, is already texting at nearby/delivered |
 | "what's in my cart" | `cart list --beautify` |

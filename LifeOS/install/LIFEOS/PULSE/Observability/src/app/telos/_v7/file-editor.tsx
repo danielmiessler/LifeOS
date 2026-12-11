@@ -132,7 +132,7 @@ export async function saveTelosFile(
   return { kind: "error", message: "invalid save response" };
 }
 
-const monoFont = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+const monoFont = "var(--mono)";
 
 export interface EditorBodyProps {
   segments: readonly TelosFileSegment[];
@@ -150,8 +150,9 @@ export function EditorBody({ segments, disabled, onTextChange }: EditorBodyProps
     fontSize: 14,
     lineHeight: 1.5,
     background: "var(--surface-1)",
-    color: "var(--ink-1)",
-    border: "1px solid var(--line-1)",
+    color: "var(--halo)",
+    border: "1px solid var(--line-2)",
+    borderRadius: 6,
     padding: 20,
     outline: "none",
     display: "block",
@@ -311,27 +312,27 @@ export function FileEditor({ open, filename, onClose, onSaved }: FileEditorProps
   return (
     <div
       onClick={closeWithConfirm}
-      style={{ position: "fixed", inset: 0, zIndex: 9999, background: "var(--sheet-bg)", display: "grid", placeItems: "center" }}
+      className="tv7-scrim"
     >
       <div
-        className="telos-card"
+        className="glass-raised"
         onClick={(event) => event.stopPropagation()}
-        style={{ width: 900, maxWidth: "90vw", maxHeight: "80vh", padding: 20, background: "var(--surface-1)", color: "var(--ink-1)", border: "1px solid var(--line-1)" }}
+        style={{ width: 900, maxWidth: "92vw", maxHeight: "84vh", overflow: "auto", padding: 20, borderRadius: 10, color: "var(--bone)", display: "flex", flexDirection: "column" }}
       >
         <header style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 14 }}>
-          <div style={{ fontFamily: "monospace", fontSize: 14 }}>{filename}</div>
-          <button type="button" onClick={closeWithConfirm} aria-label="Close editor" style={{ marginLeft: "auto" }}>x</button>
+          <div style={{ fontFamily: "var(--mono)", fontSize: 14, color: "var(--halo)" }}>{filename}</div>
+          <button type="button" onClick={closeWithConfirm} aria-label="Close editor" className="tv7-btn" style={{ marginLeft: "auto", padding: "2px 10px" }}>x</button>
         </header>
         <EditorBody segments={segments} disabled={loading || saving} onTextChange={onTextChange} />
         <footer style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 14 }}>
-          <div role={error ? "alert" : undefined} style={{ color: error ? "var(--err)" : "var(--ink-2)", fontSize: 13 }}>
+          <div role={error ? "alert" : undefined} style={{ color: error ? "var(--flare)" : "var(--ash)", fontSize: 13 }}>
             {error ?? status ?? (loading ? "Loading..." : dirty ? "Unsaved changes" : "Ready")}
           </div>
           {conflict && (
-            <button type="button" onClick={reload} disabled={saving} style={{ marginLeft: "auto" }}>Reload</button>
+            <button type="button" onClick={reload} disabled={saving} className="tv7-btn" style={{ marginLeft: "auto" }}>Reload</button>
           )}
-          <button type="button" onClick={closeWithConfirm} disabled={saving} style={conflict ? undefined : { marginLeft: "auto" }}>Cancel</button>
-          <button type="button" onClick={() => void save()} disabled={loading || saving || !dirty || conflict}>
+          <button type="button" onClick={closeWithConfirm} disabled={saving} className="tv7-btn" style={conflict ? undefined : { marginLeft: "auto" }}>Cancel</button>
+          <button type="button" onClick={() => void save()} disabled={loading || saving || !dirty || conflict} className="tv7-btn primary">
             {saving ? "Saving..." : "Save"}
           </button>
         </footer>

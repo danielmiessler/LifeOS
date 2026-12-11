@@ -1,117 +1,67 @@
 /**
- * Observer-mode route classification — the ONE map deciding what observer mode
- * does on each page.
+ * Observer mode's shared names, and the retired-page map, read by both the Pulse server and the browser.
  *
- *   full — the page is personal data throughout: blur the entire main content.
- *   fine — mixed page: structure stays visible, elements marked [data-sensitive]
- *          blur individually.
- *   open — system/infra page safe to show: no blur at all.
+ * Observer mode works on the data (Pulse ISA F73): while it is on, the daemon projects every `/api` answer through its
+ * policy table (`LIFEOS/PULSE/lib/observer-policy.ts`) before it leaves, and the dashboard's `apiFetch` fills whatever was
+ * withheld from the route's shipped sample. No page is classified here and nothing is blurred: a page draws its real
+ * layout with the data the daemon let through. What the browser decides is only when the main pane must stay covered:
  *
- * Unlisted routes FAIL CLOSED to "full": a new page someone forgets to classify
- * errs private, never public. Matching is by longest route prefix on path
- * segments, so /memory/graph can differ from /memory.
+ *   observer-active     the switch is on (the `pulse-obf` cookie, or the always-projected observer address)
+ *   observer-confirmed  the daemon's answers carry `X-Pulse-Observer: projected`, so what paints is projected
+ *   observer-cover      the main pane is covered opaque: the switch is on and projection is not yet confirmed (ISC-1452),
+ *                       or a flip is reloading the page with an empty cache (ISC-1442, ISC-1443)
  */
 
-export type ObserverScope = "full" | "fine" | "open";
-
-const SCOPES: Record<string, ObserverScope> = {
-  // ── Mixed pages with [data-sensitive] markers — structure visible ──────────
-  "/": "full", // Today — calendar, health, mood, blockers: personal throughout
-  "/telos": "fine",
-  "/finances": "fine", // deliberately instrumented (22 markers)
-  "/health": "fine",
-  "/work": "fine", // titles/paths marked in page + ProjectsBoard + WorkBoard
-  "/agents": "fine", // run titles, prompts, event payloads marked
-  "/skills": "fine", // private-skill list + detail marked
-  "/system": "fine", // system wiki open; bookmark viewer marked
-
-  // ── Wholly or heavily personal — full-page blur ────────────────────────────
-  "/telos/item": "full", // raw TELOS item bodies
-  "/life": "full", // mood, sleep, meals, location
-  "/today": "full", // agenda, blockers, health, mood
-  "/business": "full", // revenue, deals
-  "/growth": "full", // audience/business numbers
-  "/gear": "full", // possessions + home network IPs
-  "/books": "full",
-  "/local": "full", // home city/zip
-  "/air": "full", // home rooms/occupancy
-  "/conduit": "full", // minute-level personal activity
-  "/memory": "full",
-  "/memory/graph": "full", // named people/companies, private notes
-  "/memory/knowledge": "full",
-  "/knowledge": "full",
-  "/knowledge/graph": "full",
-  "/assistant": "full", // DA diary, opinions, cron commands
-  "/content": "full", // unpublished draft titles
-  "/security": "full", // attack surface, findings, risk register
-  "/atlas": "full", // estate inventory, DNS
-  "/velocity": "full", // commit counts by repo category
-  "/assets": "full", // redirect → /gear
-  "/bunker": "full", // per-app paths + failing security checks
-  "/usage": "full", // spend
-  "/performance": "full", // spend, session ids, paths
-  "/synapse": "full", // private reading/bookmark titles
-  "/system/graph": "full", // named entities from knowledge archive
-  "/projects": "full", // redirect → /work
-  "/hypotheses": "full", // redirect → /upgrades → /review
-
-  // ── System surface — stays readable, that's the demo ───────────────────────
-  "/algorithm": "open",
-  "/hooks": "open",
-  "/ledger": "open",
-  "/prioritize": "full", // work prioritization recommendations
-  "/review": "full", // self-review decisions
-  "/docs": "open",
-};
+/** The header every `/api` answer carries while the daemon projects it. */
+export const OBSERVER_HEADER = "X-Pulse-Observer";
+/** The header's one value. */
+export const OBSERVER_PROJECTED = "projected";
+/** The address the daemon always projects, whatever the switch says (ISC-1438). */
+export const OBSERVER_HOST = "observer.localhost";
+/** The classes the pre-paint script and ObserverModeContext put on <html>. */
+export const OBSERVER_CLASS = { active: "observer-active", confirmed: "observer-confirmed", cover: "observer-cover" } as const;
+/** The tab's last known switch, the fallback when no `pulse-obf` cookie came with the page. */
+export const OBSERVER_STORAGE_KEY = "pulse-observer-mode";
 
 /**
  * Retired page paths and where they live now. The Pulse server answers each with
  * a permanent redirect before any page is served (observability.ts), so observer
- * mode never classifies them. It sits beside SCOPES because this file is the one
- * route map both the server and the browser read. `/arbol` (Cloud Workflows) folded
- * into /workflows on 2026-09-29; its ?name=<worker> opens that worker's source.
+ * mode never classifies them. It lives here because this file is read by both the
+ * server and the browser.
  */
-const RETIRED_PAGES: Record<string, { to: string; carry?: { param: string; tab: string } }> = {
-  "/arbol": { to: "/workflows", carry: { param: "name", tab: "workers" } },
+const RETIRED_PAGES: Record<string, { to: string }> = {
   "/upgrades": { to: "/review" }, // folded into Review, 2026-10-10; /api/upgrades keeps serving Review's queue
+  "/hypotheses": { to: "/review" }, // one hop, not via /upgrades (Pulse ISA ISC-59)
+  "/assistant": { to: "/" }, // every producer it read was disabled; removed 2026-10-29 (Pulse ISA ISC-58)
+  // Earlier homes and names of live views. Each was a stub page that forwarded in the browser; the server forwards now.
+  "/projects": { to: "/work?tab=live" },
+  "/running": { to: "/watcher#running" },
+  "/assets": { to: "/gear" },
+  "/knowledge": { to: "/memory/knowledge" },
+  "/knowledge/graph": { to: "/memory/graph" },
+  "/workflows/v2": { to: "/workflows" },
+  "/velocity/agents": { to: "/velocity/workshop" },
+  "/velocity/leverage": { to: "/velocity/workshop" },
 };
 
 /** The redirect target for a retired page path, or null when the path is live. */
-export function retiredPageRedirect(pathname: string, search: URLSearchParams): string | null {
-  const page = RETIRED_PAGES[pathname.replace(/\/+$/, "") || "/"];
-  if (!page) return null;
-  const carried = page.carry ? search.get(page.carry.param) : null;
-  if (!page.carry || !carried) return page.to;
-  return `${page.to}?tab=${page.carry.tab}&${page.carry.param}=${encodeURIComponent(carried)}`;
-}
-
-export function observerScopeFor(pathname: string): ObserverScope {
-  const clean = pathname.replace(/\/+$/, "") || "/";
-  if (SCOPES[clean]) return SCOPES[clean];
-  // longest matching prefix on segment boundaries
-  const segments = clean.split("/").filter(Boolean);
-  for (let i = segments.length - 1; i > 0; i--) {
-    const prefix = "/" + segments.slice(0, i).join("/");
-    if (SCOPES[prefix]) return SCOPES[prefix];
-  }
-  return "full"; // fail closed
+export function retiredPageRedirect(pathname: string): string | null {
+  return RETIRED_PAGES[pathname.replace(/\/+$/, "") || "/"]?.to ?? null;
 }
 
 /**
- * Serialized for the pre-paint inline script in layout.tsx. It reads the shared obfuscation switch synchronously
- * (one local request) so the first frame is already blurred while OBS runs, even with empty localStorage.
+ * The pre-paint inline script in layout.tsx. It reads the shared obfuscation switch from the `pulse-obf` cookie Pulse sets
+ * on every page it serves (1 or 0, observability.ts), falling back to the tab's stored value, and treats the observer
+ * address as always on. With observer on, the first frame already has the main pane covered opaque; ObserverModeContext
+ * lifts the cover once an answer confirms projection. It makes no request, so no page waits on one before first paint.
  */
-export function observerScopeScript(): string {
+export function observerPrePaintScript(): string {
   return `(function(){try{
-var on=localStorage.getItem("pulse-observer-mode")==="1";
-try{var x=new XMLHttpRequest();x.open("GET","/api/obfuscate",false);x.send();if(x.status===200){var r=JSON.parse(x.responseText);if(typeof r.on==="boolean"){on=r.on;localStorage.setItem("pulse-observer-mode",on?"1":"0");}}}catch(e){}
-var m=${JSON.stringify(SCOPES)};
-var p=location.pathname.replace(/\\/+$/,"")||"/";
-var s=m[p];
-if(!s){var seg=p.split("/").filter(Boolean);for(var i=seg.length-1;i>0;i--){var pre="/"+seg.slice(0,i).join("/");if(m[pre]){s=m[pre];break;}}}
-if(!s)s="full";
-var d=document.documentElement;
-if(on)d.classList.add("observer-active");
-d.setAttribute("data-observer-scope",s);
+var on=false,c=null;
+try{c=document.cookie.match(/(?:^|;\\s*)pulse-obf=([01])(?:;|$)/);}catch(e){}
+if(c){on=c[1]==="1";try{localStorage.setItem(${JSON.stringify(OBSERVER_STORAGE_KEY)},on?"1":"0");}catch(e){}}
+else{try{on=localStorage.getItem(${JSON.stringify(OBSERVER_STORAGE_KEY)})==="1";}catch(e){}}
+try{if(location.hostname===${JSON.stringify(OBSERVER_HOST)})on=true;}catch(e){}
+if(on){var d=document.documentElement;d.classList.add(${JSON.stringify(OBSERVER_CLASS.active)});d.classList.add(${JSON.stringify(OBSERVER_CLASS.cover)});}
 }catch(e){}})()`;
 }

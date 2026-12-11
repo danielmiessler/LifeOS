@@ -10,7 +10,7 @@
  * has fewer than two links; or every frontier link is a top-reach item (a popularity summary).
  *
  * @author LifeOS System
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 
 import type { RankResult } from "./Rank.ts";

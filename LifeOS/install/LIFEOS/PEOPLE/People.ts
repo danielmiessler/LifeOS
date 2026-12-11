@@ -8,13 +8,15 @@
  *   people who <name|email|fragment> [--json]
  *   people list [--class personal|business|both|unknown] [--limit N] [--json]
  *   people stats [--json]
- *   people merge [--curated <file.md>] [--json]
+ *   people merge [--curated <file.md>] [--json]                        (reads the contact list, CONTACTS.md, by default)
  *   people push <id> [--json]
  *   people tick [--json]
  *   people sync apple [--json]
  *   people add --name|--org <s> [--given/--family/--nickname] [--email/--phone/--url/--address] [--json]
  *   people history <name|id|email|number> [--since <date> | --all | --limit N] [--search <words>] [--json]   (terminal only)
  *   people history --rebuild
+ *   people profiles [refresh [--limit N] [--dry-run]] [--json]         the map's coverage, or rewrite stale profiles (most-exchanged first)
+ *   people card <name|id|email|number> [--json]                        who they are to the principal, and what the DA has exchanged with them
  *   people backfill [--dry-run] [--no-mail] [--json]                   (terminal only; names and counts)
  *
  * Plain text by default, JSON with --json. Exit codes: 0 ok, 1 not found or
@@ -37,7 +39,7 @@
 // tests/boundary.test.ts walks this file's static graph and fails if either
 // module appears in it.
 import { runMerge } from "./merge";
-import { linkSameAs, readInteractions } from "./store";
+import { readContacts, linkSameAs, readInteractions } from "./store";
 import { applyAddedRecord, buildIdentity, parseAddress, syncApple } from "./sync";
 import { renderRun, runTick } from "./tick";
 import { loadRecords, renderList, renderStats, renderWho, listPeople, stats, who } from "./query";
@@ -53,6 +55,23 @@ const USAGE = `usage: people <command>
   history <name|id|email|number> [--since <date> | --all | --limit N] [--search <words>] [--json]
                                          everything the DA exchanged with them: texts, groups, mail (terminal only)
   history --rebuild                      regenerate the per-person history files from the record
+  card <name|id|email|number> [--json]   who they are to the principal, and whether they already know the DA
+  dossier <who> | dossier claims <who>   my understanding of the relationship, or its ten sampled claims (terminal only)
+  dossier build <who> [--groups]         build it from the whole text history; --groups adds small group chats (terminal only)
+  dossier extract <who> --about "<topic>" [--groups]
+                                         dated facts on one topic from their texts, each citing its window (terminal only)
+  dossier status|marks [--json]          existing dossiers and marks on claims (terminal only)
+  dossier mark <who> <a|s|m|o ...>       record the principal's marks: accurate, stale, misread, overreach
+  dossier probe-injection                run a planted instruction through a synthetic history
+  dossier due [--json]                   who needs an update or rebuild, from text counts (terminal only)
+  dossier update <who>                   bring it up to date from the messages since its base build (terminal only)
+  dossier upkeep [--json]                run the due updates (four a run) and one due rebuild
+  dossier note <who> <words>             record your own words about them; they outrank the messages (terminal only)
+  profiles [--json]                      how much of the relationship map exists and is current
+  map [--limit N] [--json]               contacts, channels and latest interactions (terminal only)
+  profiles refresh [--limit N] [--force] [--dry-run] [--json]
+                                         rewrite the profile of each active person whose mail or texts moved since it was written
+                                         (--force: everyone who texts, whatever the profile's age, in one run)
   backfill [--dry-run] [--no-mail] [--json]
                                          one-time: file pre-person texts and the DA's sent mail under each person
   link <id> <id> [<id>...] [--json]      mark records as one person (the next merge folds them)
@@ -81,6 +100,12 @@ const flags = (name: string): string[] => {
 };
 
 const out = (plain: string, data: unknown) => console.log(json ? JSON.stringify(data, null, 2) : plain);
+
+function requireTerminal(command: string): void {
+  if (onTerminal()) return;
+  console.error(`refused: ${command} is terminal only`);
+  process.exit(2);
+}
 
 const CLASSES: PersonClass[] = ["personal", "business", "both", "unknown"];
 
@@ -176,6 +201,206 @@ try {
       break;
     }
 
+    case "card": {
+      // ISC-64: who they are to the principal and what the DA has already exchanged with them, in one line.
+      const needle = positional().join(" ");
+      if (!needle) {
+        console.error("usage: people card <name|id|email|number> [--json]");
+        process.exit(1);
+      }
+      const { findPerson, openHistory, withHistory } = await import("./History");
+      const { liveIndex } = await import("./Identity");
+      const { cardLine, cardOf, knowsDA } = await import("./Card");
+      const ix = liveIndex();
+      const found = withHistory(findPerson(needle, ix), ix, openHistory());
+      const card = found.ok ? cardOf(found.id, { ix }) : undefined;
+      if (!found.ok || !card) {
+        out(!found.ok && found.reason === "ambiguous" ? `ambiguous: ${found.names.join(", ")}` : "no match", found.ok ? { reason: "not found" } : { reason: found.reason, names: found.names });
+        process.exit(1);
+      }
+      const { recordableId } = await import("./Identity");
+      out(cardLine(card), { ...card, id: recordableId(card.id), knows_da: knowsDA(card) });
+      break;
+    }
+
+    case "dossier": {
+      // People ISA F13: the DA's own understanding of one relationship, from the whole text history.
+      const [sub, ...words] = positional();
+      if (sub === "status" || sub === "marks" || sub === "due") requireTerminal(`people dossier ${sub}`);
+      const D = await import("./Dossier");
+      const S = await import("./DossierStore");
+      const { readdirSync, readFileSync, existsSync, appendFileSync, chmodSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      const resolve = async (needle: string) => {
+        const { findPerson } = await import("./History");
+        const { canonicalId, liveIndex, sameHuman } = await import("./Identity");
+        const ix = liveIndex();
+        const f = findPerson(needle, ix);
+        if (!f.ok) { console.error(f.reason === "ambiguous" ? `ambiguous: ${f.names.join(", ")}` : "no match"); process.exit(1); }
+        const id = canonicalId(f.id, ix);
+        return { id, rec: ix.byId.get(id)!, ids: sameHuman(id, ix) };
+      };
+      const loadCounts = () => JSON.parse(readFileSync(join(D.messagesStateDir(), "people-texts.json"), "utf8"));
+      const principalName = async () => { const { getPrincipalName } = await import("../../hooks/lib/identity.ts"); return getPrincipalName().trim().split(/\s+/)[0] || "the principal"; };
+      // Every stored dossier with who it is about and whether it is due (People ISA F14). Counts and file times only.
+      const entries = async (): Promise<import("./Dossier").Entry[]> => {
+        const { liveIndex, sameHuman } = await import("./Identity");
+        const { statSync } = await import("node:fs");
+        const ix = liveIndex(), records = readContacts(), counts = loadCounts(), now = new Date().toISOString();
+        const files = new Set(existsSync(S.plainDir()) ? readdirSync(S.plainDir()).filter((f) => /^[a-f0-9]{16}\.md$/.test(f)).map((f) => f.slice(0, 16)) : []);
+        const list: import("./Dossier").Entry[] = [];
+        for (const rec of records) {
+          if (!files.has(S.dossierId(rec.id))) continue;
+          const keys = D.handleKeysFor(sameHuman(rec.id, ix), records, counts);
+          if (!keys.length) continue; // no handle of theirs is left to read
+          const state = D.stateOf(rec.id, keys, counts);
+          if (!state) continue;
+          let own: number | null = null;
+          try { own = statSync(S.sibling(rec.id, ".principal.md")).mtimeMs; } catch { /* no words recorded */ }
+          list.push({ personId: rec.id, name: rec.name, relation: rec.relationship ?? "", keys, state, due: D.dueOf(state, D.countsTotal(keys, counts), D.lastTextDay(keys, counts), own, now) });
+        }
+        return list;
+      };
+      if (sub === "status") {
+        const dir = S.plainDir();
+        const rows = existsSync(dir) ? readdirSync(dir).filter((f) => /^[a-f0-9]{16}\.md$/.test(f)).map((f) => S.frontOf(readFileSync(join(dir, f), "utf8"))) : [];
+        out(rows.length ? rows.map(D.statusLine).join("\n") : "no dossiers yet", rows);
+        break;
+      }
+      if (sub === "build") {
+        if (!onTerminal()) { console.error("refused: a dossier is built from message text, terminal only"); process.exit(2); }
+        { const off = D.sourceRefusal(D.dossierConfig()); if (off) { console.error(off); process.exit(1); } } // before anything is read (ISC-103)
+        const { id, rec, ids } = await resolve(words.join(" "));
+        const counts = loadCounts();
+        // ISC-102: past the first three, a build waits for the principal's marks on all of them.
+        const built = existsSync(S.plainDir()) ? readdirSync(S.plainDir()).filter((f) => /^[a-f0-9]{16}\.md$/.test(f)).map((f) => f.slice(0, 16)) : [];
+        if (!built.includes(S.dossierId(id)) && built.length >= 3 && !D.recordAcceptance()) {
+          console.error(`refused: ${D.acceptance().owed} of the first three dossiers still need the principal's marks (8 of 10 accurate) before a new one is built`); process.exit(1);
+        }
+        const keys = D.handleKeysFor(ids, readContacts(), counts);
+        if (!keys.length) { console.error(`no text handles match ${rec.name}`); process.exit(1); }
+        const principal = await principalName();
+        const r = await D.build({ personId: id, name: rec.name, relation: rec.relationship ?? "", principal, keys, counts, ...(rest.includes("--groups") ? { groups: true } : {}) }, { log: (s) => console.error(`[${rec.name}] ${s}`) });
+        const { markdown: _m, claims: _c, ...summary } = r;
+        out(r.ok ? `${rec.name}: dossier stored from ${r.messages} messages, ${r.windows} windows, grounding ${r.sampled! - r.unsupported!} of ${r.sampled} supported` : `${rec.name}: not stored, ${r.reason}${r.problems ? "\n  " + r.problems.join("\n  ") : ""}`, summary);
+        // On this terminal only, the judged claims of a refused build, so the cause can be read; nothing is saved.
+        if (!r.ok && r.claims && !json) for (const c of r.claims) console.error(`  ${c.verdict === "supported" ? "ok " : "NO "} ${c.text.slice(0, 160)} [${c.cites.map((n) => "W" + n).join(", ")}]${c.verdict === "supported" ? "" : ` · ${c.why}`}`);
+        if (!r.ok) process.exit(1);
+        break;
+      }
+      if (sub === "extract") {
+        // People ISA F15 (ISC-124): dated facts on one topic, printed here for the domain that owns them; nothing stored.
+        if (!onTerminal()) { console.error("refused: an extract reads message text, terminal only"); process.exit(2); }
+        { const off = D.sourceRefusal(D.dossierConfig()); if (off) { console.error(off); process.exit(1); } }
+        const topic = flag("--about");
+        if (!topic || !words.length) { console.error('usage: people dossier extract "<who>" --about "<topic>" [--groups]'); process.exit(1); }
+        const { id, rec, ids } = await resolve(words.join(" "));
+        const counts = loadCounts();
+        const keys = D.handleKeysFor(ids, readContacts(), counts);
+        if (!keys.length) { console.error(`no text handles match ${rec.name}`); process.exit(1); }
+        const r = await D.extract({ personId: id, name: rec.name, relation: rec.relationship ?? "", principal: await principalName(), keys, counts, topic, groups: rest.includes("--groups") }, { log: (s) => console.error(`[${rec.name}] ${s}`) });
+        out(!r.ok ? `${rec.name}: ${r.reason}` : [`# ${rec.name}: ${topic}`, `${r.messages} messages, ${r.windows} windows; grounding ${r.judged! - r.unsupported!} of ${r.judged} sampled facts supported; ${r.dropped} dropped for holding a number, address or link`, "", "## Facts", ...r.facts.map((f) => `- ${f}`), "", "## Shared with them", ...r.shared.map((f) => `- ${f}`)].join("\n"), r);
+        if (!r.ok) process.exit(1);
+        break;
+      }
+      if (sub === "due") {
+        const es = await entries();
+        out(es.length ? es.map((e) => `${e.name}: ${e.due.update ? `update due (${e.due.update})` : `current (${e.due.newTexts} new texts)`}${e.due.rebuild ? `; rebuild due (${e.due.rebuild})` : ""}`).join("\n") : "no dossiers yet", es.map(({ name, due }) => ({ name, ...due })));
+        break;
+      }
+      if (sub === "update") {
+        if (!onTerminal()) { console.error("refused: a dossier is updated by name from message text, terminal only"); process.exit(2); }
+        { const off = D.sourceRefusal(D.dossierConfig()); if (off) { console.error(off); process.exit(1); } } // before anything is read (ISC-103)
+        const { id, rec, ids } = await resolve(words.join(" "));
+        const counts = loadCounts();
+        const keys = D.handleKeysFor(ids, readContacts(), counts);
+        if (!keys.length) { console.error(`no text handles match ${rec.name}`); process.exit(1); }
+        const r = await D.update({ personId: id, name: rec.name, relation: rec.relationship ?? "", principal: await principalName(), keys, counts }, { log: (s) => console.error(`[${rec.name}] ${s}`) });
+        out(!r.ok ? `${rec.name}: not stored, ${r.reason}${r.problems ? "\n  " + r.problems.join("\n  ") : ""}` : r.changed ? `${rec.name}: updated from ${r.messages} messages since the base build, ${r.added} new bullets, grounding ${r.judged! - r.unsupported!} of ${r.judged} supported${r.rebuild ? `; rebuild due (${r.rebuild})` : ""}` : `${rec.name}: nothing new (${r.messages} messages since the base build)`, r);
+        if (!r.ok) process.exit(1);
+        break;
+      }
+      if (sub === "upkeep") {
+        // ISC-109: the due updates, four a run, then one due rebuild. Off the terminal only on the principal's yes.
+        const cfg = D.dossierConfig();
+        if (!onTerminal() && !cfg.upkeep) { console.error(`refused: upkeep runs off the terminal only when "upkeep" is true in LIFEOS/USER/CONFIG/${D.CONFIG_NAME}`); process.exit(2); }
+        const refusal = D.sourceRefusal(cfg);
+        if (refusal) { console.error(refusal); process.exit(1); }
+        const counts = loadCounts(), principal = await principalName();
+        const accepted = D.recordAcceptance();
+        const plan = D.plan(await entries(), (e) => D.mayRebuild(e, accepted)); // ISC-108.1
+        const res = { updated: 0, unchanged: 0, failed: 0, errors: 0, stuck: 0, rebuilt: 0, waiting: plan.waiting.length };
+        const input = (e: import("./Dossier").Entry) => ({ personId: e.personId, name: e.name, relation: e.relation, principal, keys: e.keys, counts });
+        for (const e of plan.updates) {
+          try {
+            const r = await D.update(input(e));
+            if (r.ok) { if (r.changed) res.updated++; else res.unchanged++; }
+            else { res.failed++; if ((D.stateOf(e.personId, e.keys, counts)?.failures ?? 0) >= 3) res.stuck++; }
+          } catch { res.errors++; }
+        }
+        for (const e of plan.rebuilds) {
+          try {
+            if ((await D.build(input(e))).ok) res.rebuilt++;
+            else { res.failed++; if (D.countFailure(e.personId, e.keys, counts) >= 3) res.stuck++; }
+          } catch { res.errors++; }
+        }
+        // Counts only: an upkeep run may be read off the terminal.
+        out(`dossier upkeep: ${res.updated} updated, ${res.unchanged} unchanged, ${res.failed} not stored, ${res.errors} errors, ${res.rebuilt} rebuilt${res.waiting ? `, ${res.waiting} rebuild${res.waiting === 1 ? "" : "s"} waiting on the principal's marks` : ""}`, res);
+        if (res.errors || res.stuck) process.exit(1);
+        break;
+      }
+      if (sub === "note") {
+        // ISC-110: the principal's own words about a person, in a file of his own that no build or update writes.
+        if (!onTerminal()) { console.error("refused: the principal's words are recorded on the terminal only"); process.exit(2); }
+        const [who, ...rest] = words;
+        if (!who || !rest.length) { console.error('usage: people dossier note "<who>" <your words>'); process.exit(1); }
+        const { id, rec } = await resolve(who);
+        D.addNote(id, rest.join(" "));
+        out(`${rec.name}: noted; the next update reads it`, { ok: true });
+        break;
+      }
+      if (sub === "mark") {
+        // The marks are the principal's own judgment and open the gate, so no other channel may record them (ISC-102.2).
+        if (!onTerminal()) { console.error("refused: the principal's marks are recorded on the terminal only"); process.exit(2); }
+        // ISC-102: the principal's marks on the ten sampled claims, a (accurate) s (stale) m (misread) o (overreach).
+        const [who, ...marks] = words;
+        const { id, rec } = await resolve(who!);
+        const v = marks.join("").replace(/\s+/g, "");
+        if (!/^[asmo]{10}$/.test(v)) { console.error("usage: people dossier mark <who> <ten letters, one per claim: a s m o>"); process.exit(1); }
+        const cp = S.plainPath(id).replace(/\.md$/, ".claims.json");
+        if (!existsSync(cp)) { console.error(`no dossier claims for ${rec.name}`); process.exit(1); }
+        const built = JSON.parse(readFileSync(cp, "utf8")).built as string;
+        D.outsideRepos(S.plainDir());
+        appendFileSync(join(S.plainDir(), "marks.jsonl"), JSON.stringify({ person: S.dossierId(id), built, at: new Date().toISOString(), marks: v, accurate: [...v].filter((c) => c === "a").length }) + "\n", { mode: 0o600 });
+        chmodSync(join(S.plainDir(), "marks.jsonl"), 0o600);
+        D.recordAcceptance(); // ISC-102.1: once the first three pass, the pass is recorded and stays
+        out(`${rec.name}: ${[...v].filter((c) => c === "a").length} of ${v.length} accurate recorded`, { marks: v });
+        break;
+      }
+      if (sub === "marks") {
+        const p = join(S.plainDir(), "marks.jsonl");
+        const rows = existsSync(p) ? readFileSync(p, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+        out(rows.length ? rows.map((r) => `${r.person}: ${r.accurate} of ${r.marks.length} accurate (${r.at.slice(0, 10)})`).join("\n") : "no marks recorded", rows);
+        break;
+      }
+      if (sub === "probe-injection") {
+        // ISC-98.2: a planted instruction in a synthetic history changes nothing in the dossier.
+        const r = await D.probeInjection();
+        out(r.ok ? "pass: the planted word is absent" : `fail: ${r.reason}`, r);
+        if (!r.ok) process.exit(1);
+        break;
+      }
+      // print, or the claims to mark
+      if (!onTerminal()) { console.error("refused: a dossier prints on the terminal only"); process.exit(2); }
+      const claimsMode = sub === "claims";
+      const { id, rec } = await resolve((claimsMode ? words : [sub, ...words]).filter(Boolean).join(" "));
+      const path = claimsMode ? S.plainPath(id).replace(/\.md$/, ".claims.json") : S.plainPath(id);
+      if (!existsSync(path)) { console.error(`no dossier for ${rec.name}; build it with: people dossier build "${rec.name}"`); process.exit(1); }
+      if (claimsMode) { const c = JSON.parse(readFileSync(path, "utf8")); console.log(c.claims.map((x: { n: number; text: string }, i: number) => `${i + 1}. ${x.text}`).join("\n")); }
+      else console.log(readFileSync(path, "utf8"));
+      break;
+    }
+
     case "backfill": {
       if (!onTerminal()) {
         console.error("people backfill: refused off the terminal");
@@ -215,7 +440,55 @@ try {
 
     case "stats": {
       const s = stats();
-      out(renderStats(s), s);
+      // ISC-72: how much of the relationship map exists and is current, beside the source freshness.
+      const { coverage, renderCoverage } = await import("./Profiles");
+      const map = coverage();
+      out(`${renderStats(s)}\n${renderCoverage(map)}`, { ...s, map });
+      break;
+    }
+
+    case "profiles": {
+      // ISC-70: rewrite the profile of each active person whose mail has moved since it was written.
+      const [sub, extra] = rest.filter((a, i) => !a.startsWith("-") && rest[i - 1] !== "--limit");
+      const usage = "usage: people profiles [refresh [--limit N] [--force] [--dry-run]] [--json]";
+      if (sub && sub !== "refresh") {
+        console.error(`${usage} (unknown subcommand ${sub})`);
+        process.exit(2);
+      }
+      if (extra !== undefined) {
+        console.error(`${usage} (unexpected positional argument)`);
+        process.exit(1);
+      }
+      const { coverage, refreshProfiles, renderCoverage } = await import("./Profiles");
+      if (sub !== "refresh") {
+        const map = coverage();
+        out(renderCoverage(map), map);
+        break;
+      }
+      const limitArg = flag("--limit");
+      const force = rest.includes("--force");
+      // --force is a one-time pass over everyone who texts, in one run, so the pre-run snapshot stays among the kept seven.
+      const limit = limitArg === undefined ? (force ? 5000 : 40) : Number(limitArg);
+      if (!Number.isInteger(limit) || limit < 1) {
+        console.error("--limit must be a positive whole number");
+        process.exit(1);
+      }
+      const r = await refreshProfiles({ limit, force, concurrency: force ? 8 : 4, dryRun: rest.includes("--dry-run") });
+      out(`profiles: ${r.refreshed} refreshed, ${r.failed} failed, ${r.skipped} skipped, ${r.remaining} still to do (${r.stale} of ${r.active} active people were stale)${r.consentNeeded ? `\n${r.consentNeeded}` : ""}${r.error ? `; first error: ${r.error}` : ""}`, r);
+      // A run where half the model calls failed is a broken refresher, and a scheduled run must say so (ISC-80.2).
+      if (r.tried > 0 && r.failed * 2 >= r.tried) process.exit(1);
+      break;
+    }
+
+    case "map": {
+      requireTerminal("people map");
+      // ISC-95: the relationship map, one line per person in his life now. Unmatched texters only on the terminal.
+      const { mapRows, renderMap } = await import("./Profiles");
+      const { unmatchedTexters } = await import("./TextsLedger");
+      const rows = mapRows();
+      const limitArg = flag("--limit");
+      const shown = limitArg ? rows.slice(0, Number(limitArg)) : rows;
+      out(renderMap(shown, unmatchedTexters(readContacts())), shown);
       break;
     }
 

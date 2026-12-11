@@ -23,7 +23,7 @@
  *   - last run's sent pick is skipped unless its state got worse (ISC-447);
  *   - the model's text is checked in code and refused when a part is missing (ISC-448); a refused text sends nothing
  *     and writes one info event saying why;
- *   - the text leaves only as a STATVS writeEvent() from source `ideal-state` at severity high, so Vigil's own cap of
+ *   - the text leaves only as a Replay writeEvent() from source `ideal-state` at severity high, so Vigil's own cap of
  *     one ideal-state text a day decides whether and when it reaches {{PRINCIPAL_NAME}}'s phone (ISC-449);
  *   - it never edits TELOS, ideal-state files, workflows or issues; the one model call goes through Inference.ts on the
  *     Claude subscription with no tools (ISC-450).
@@ -33,7 +33,7 @@
  *
  * Overrides (tests, other installs): IDEALSTATE_STATE_DIR, IDEALSTATE_USER_DIR (Store.ts).
  *
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -44,9 +44,10 @@ import { getDAName, getPrincipalName } from "../../hooks/lib/identity";
 const firstName = (): string => getPrincipalName().trim().split(/\s+/)[0] || "the principal";
 import { textCard } from "../TOOLS/TextFormat";
 import { parseActiveGoalsFrom } from "../TOOLS/WorkSweep";
-import { writeEvent, type EventInput, type WriteEventResult } from "../STATVS/lib/event";
+import { writeEvent, type EventInput, type WriteEventResult } from "../REPLAY/lib/event";
 import { allRows } from "../IDEALSTATE/Rows";
 import { readJson, stateDir, statePath, updateState, userDir } from "../IDEALSTATE/Store";
+import { statePath as vigilStatePath } from "./State";
 import type { ReconcileReport, RowReport } from "../IDEALSTATE/Reconcile";
 import type { PursuitRow } from "../IDEALSTATE/Pursuit";
 
@@ -98,7 +99,8 @@ export type Candidate = {
 };
 export type PaceRun = {
   at: string;
-  outcome: "quiet" | "sent" | "drafted" | "refused" | "model-failed" | "emit-failed" | "no-input" | "repeat-only";
+  /** `emitted`: the event went to Vigil, which decides later whether it reaches the phone. `sent` is only on runs recorded before 2026-11-15, when an emit was wrongly recorded as a delivery. */
+  outcome: "quiet" | "emitted" | "sent" | "drafted" | "refused" | "model-failed" | "emit-failed" | "no-input" | "repeat-only";
   item?: string; kind?: Candidate["kind"]; state?: string; badness?: number;
   event_id?: string; reason?: string; chars?: number;
   /** Goal id to the pursuit state the reconcile showed for every active goal in this run (not on no-input runs). */
@@ -119,6 +121,8 @@ export type PaceDeps = {
   record: (run: PaceRun) => void;
   infer: (opts: InferenceOptions) => Promise<InferenceResult>;
   emit: (event: EventInput) => WriteEventResult;
+  /** Whether Vigil actually delivered the text for this event. Absent, an emitted run is trusted as delivered (tests). */
+  delivered?: (eventId: string) => boolean;
 };
 export type PaceResult = {
   ok: boolean;
@@ -287,9 +291,10 @@ export function candidates(inp: PaceInputs, now: Date, history: PaceHistory = { 
 /**
  * Pure (ISC-446, ISC-447): at most one candidate. The previous run's sent pick is passed over unless it got worse.
  */
-export function pick(cands: Candidate[], history: PaceHistory, now: Date): { pick: Candidate | null; skipped: string[] } {
-  // The last run that actually sent, however many repeat-only or quiet runs came after it.
-  const lastSent = [...history.runs].reverse().find((r) => r.outcome === "sent" && r.item);
+export function pick(cands: Candidate[], history: PaceHistory, now: Date, delivered?: (eventId: string) => boolean): { pick: Candidate | null; skipped: string[] } {
+  // Compare against the last text that reached the operator. Held or failed deliveries do not suppress new texts.
+  const reached = (r: PaceRun) => (r.outcome === "emitted" || r.outcome === "sent") && !!r.item && (!delivered || (!!r.event_id && delivered(r.event_id)));
+  const lastSent = [...history.runs].reverse().find(reached);
   const block = lastSent && now.getTime() - Date.parse(lastSent.at) <= REPEAT_WINDOW_DAYS * DAY ? lastSent : null;
   const skipped: string[] = [];
   for (const c of cands) {
@@ -389,7 +394,7 @@ export async function runPaceCheck(deps: PaceDeps, opts: { dryRun?: boolean } = 
     record({ at: now.toISOString(), outcome: "quiet", observed });
     return { ok: true, outcome: "quiet", candidates: 0, picked: null, sent: false, model_calls: 0 };
   }
-  const { pick: c, skipped } = pick(cands, history, now);
+  const { pick: c, skipped } = pick(cands, history, now, deps.delivered);
   if (!c) {
     record({ at: now.toISOString(), outcome: "repeat-only", reason: `only last week's pick is slipping, and it got no worse (${skipped.join(", ")})`, observed });
     return { ok: true, outcome: "repeat-only", candidates: cands.length, picked: null, sent: false, model_calls: 0 };
@@ -424,8 +429,9 @@ export async function runPaceCheck(deps: PaceDeps, opts: { dryRun?: boolean } = 
     record({ ...base, outcome: "emit-failed", reason: w.refused, event_id: w.event_id });
     return { ok: false, outcome: "emit-failed", candidates: cands.length, picked: c.item, kind: c.kind, sent: false, model_calls: 1, reason: w.refused };
   }
-  record({ ...base, outcome: "sent", event_id: w.event_id, chars: v.text.length });
-  return { ok: true, outcome: "sent", candidates: cands.length, picked: c.item, kind: c.kind, sent: true, model_calls: 1 };
+  // Emitted, not sent: Vigil's tick decides delivery afterwards, and `delivered` reads its verdict on the next run.
+  record({ ...base, outcome: "emitted", event_id: w.event_id, chars: v.text.length });
+  return { ok: true, outcome: "emitted", candidates: cands.length, picked: c.item, kind: c.kind, sent: false, model_calls: 1 };
 }
 
 // ── live wiring ────────────────────────────────────────────────────────────
@@ -455,7 +461,8 @@ export function readHistory(): PaceHistory {
 export function recordRun(run: PaceRun): void {
   invariant(typeof run.at === "string" && !Number.isNaN(Date.parse(run.at)), "a pace run has a timestamp");
   invariant(statePath(HISTORY_FILE).startsWith(stateDir()), "the pace record stays in the ideal-state state dir");
-  invariant(run.outcome !== "sent" || (!!run.item && !!run.event_id && typeof run.badness === "number"), "a sent pace run names its item, event and badness");
+  invariant(run.outcome !== "sent", "a pace run records an emit, never a send: delivery is Vigil's to record");
+  invariant(run.outcome !== "emitted" || (!!run.item && !!run.event_id && typeof run.badness === "number"), "an emitted pace run names its item, event and badness");
   updateState<PaceHistory>(HISTORY_FILE, { runs: [] }, (h) => ({ runs: [...(Array.isArray(h.runs) ? h.runs : []), run].slice(-HISTORY_KEEP) }));
 }
 
@@ -464,7 +471,17 @@ export function subscriptionInference(opts: InferenceOptions): Promise<Inference
   return inference({ systemPrompt: opts.systemPrompt, userPrompt: opts.userPrompt, timeout: opts.timeout, ...MODEL_LANE });
 }
 
-export const liveDeps = (now = new Date()): PaceDeps => ({ now, read: liveInputs, readHistory, record: recordRun, infer: subscriptionInference, emit: writeEvent });
+/** Delivered means Vigil wrote its `Vigil notification sent` row for this event (Tick.ts), the row it writes only after Relay accepted the text. */
+export function vigilDelivered(eventId: string, outboxText: string | null = readText(vigilStatePath("outbox.jsonl"))): boolean {
+  if (!outboxText) return false;
+  const ref = `"ref":${JSON.stringify(eventId)}`;
+  return outboxText.split("\n").some((line) => {
+    if (!line.includes(ref) || !line.includes('"decision":"sent"')) return false;
+    try { const e = JSON.parse(line) as { source?: string; ref?: string; meta?: { decision?: string } }; return e.source === "vigil" && e.ref === eventId && e.meta?.decision === "sent"; } catch { return false; }
+  });
+}
+
+export const liveDeps = (now = new Date()): PaceDeps => ({ now, read: liveInputs, readHistory, record: recordRun, infer: subscriptionInference, emit: writeEvent, delivered: (id) => vigilDelivered(id) });
 
 if (import.meta.main) {
   const [cmd, ...rest] = process.argv.slice(2);

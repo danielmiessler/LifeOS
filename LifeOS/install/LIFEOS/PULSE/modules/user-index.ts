@@ -1,5 +1,5 @@
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
-// in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
+// in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451).
 for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
   const __v = process.env[__k];
   if (__v && /^\$\{?HOME\}?(\/|$)/.test(__v)) process.env[__k] = __v.replace(/^\$\{?HOME\}?/, process.env.HOME ?? "~");
@@ -10,7 +10,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *
  * Walks ~/.claude/LIFEOS/USER/, parses frontmatter + body of every .md file,
  * computes derived fields (staleness, completeness, item_count, preview),
- * and writes a typed JSON index at Pulse/state/user-index.json.
+ * and writes a typed JSON index at LIFEOS/PULSE/state/user-index.json.
  *
  * Consumed by Pulse dashboard (/life, /health, /finances, ...), Daemon
  * aggregator (via publish_feed), and Interview skill (via interview_gaps).
@@ -18,7 +18,8 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  * Spec: LIFEOS/DOCUMENTATION/LifeOs/LifeOsSchema.md
  *
  * Usage:
- *   # As a Pulse module: registered in PULSE.toml, start()/stop() lifecycle
+ *   # As a Pulse module: loaded by pulse.ts behind the `user-index` key of [modules] (on by default),
+ *   # start()/stop() lifecycle, subroutes served at /api/user-index/<path> (public issue #2154)
  *   # Standalone CLI:
  *   bun run Pulse/modules/user-index.ts              # full scan + write
  *   bun run Pulse/modules/user-index.ts --stats      # summary only
@@ -29,6 +30,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 import { readFileSync, writeFileSync, statSync, readdirSync, mkdirSync, existsSync, watch } from "fs"
 import { join, relative, basename, dirname } from "path"
 import { homedir } from "node:os";
+import { dayKey } from "../../TOOLS/lib/Timezone"
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -344,7 +346,7 @@ function parseFile(absolutePath: string): UserIndexEntry {
   const fmUpdated = meta.last_updated
   const last_updated = fmUpdated && fmUpdated !== "TBD"
     ? fmUpdated
-    : stat.mtime.toISOString().slice(0, 10)
+    : dayKey(stat.mtime)! // the principal's local day of the mtime, not the UTC one (public issue #2851)
   const last_updated_source: "frontmatter" | "mtime" = fmUpdated && fmUpdated !== "TBD" ? "frontmatter" : "mtime"
 
   const review_cadence_days = parseCadence(meta.review_cadence)
@@ -405,6 +407,18 @@ const SKIP_DIRS = new Set([
   "Daemon",  // handled by its own skill directly
   "node_modules", ".git", "Backups",
 ])
+
+/**
+ * Whether a change at `rel` (a path under USER/, as fs.watch reports it) is one the walker would index: a .md
+ * file inside at most two directory levels, none of them a skipped directory. Everything else (MEMORY churn,
+ * deep trees, skipped infrastructure dirs) must not trigger a rebuild. (public issue #2154)
+ */
+export function isIndexedPath(rel: string): boolean {
+  if (!rel.endsWith(".md")) return false
+  const parts = rel.split(/[\\/]+/).filter(Boolean)
+  const dirs = parts.slice(0, -1)
+  return dirs.length <= 2 && !dirs.some((d) => SKIP_DIRS.has(d))
+}
 
 function walkUserDir(): string[] {
   const files: string[] = []
@@ -569,14 +583,14 @@ export async function start(): Promise<void> {
   // Watch for changes
   try {
     state.watcher = watch(USER_DIR, { recursive: true }, (event, filename) => {
-      if (!filename || !filename.endsWith(".md")) return
+      if (!filename || !isIndexedPath(String(filename))) return
       reindexDebounced(`${event}:${filename}`)
     })
     // A recursive watch that meets an unopenable node (socket, FIFO, dead
     // symlink) emits an ASYNC 'error' event the try/catch cannot reach —
     // unhandled, it takes all of Pulse down at boot. The initial scan above
     // already built the index, so losing live updates is a soft degrade.
-    // Same fix as wiki.ts. public PR #1683, @lmbagley
+    // Same fix as wiki.ts. public PR #1683
     state.watcher.on("error", (err) => {
       console.warn(`[${MODULE_NAME}] watch error on ${USER_DIR} (continuing, best-effort): ${String(err)}`)
     })
@@ -675,9 +689,11 @@ async function cli(): Promise<void> {
     return
   }
 
-  // Default: scan + write + stats
+  // Default: scan + write + stats. --stats is summary only and writes nothing
+  // (public issue #2805).
+  const statsOnly = args.includes("--stats")
   const index = buildIndex()
-  writeIndex(index)
+  if (!statsOnly) writeIndex(index)
 
   if (args.includes("--json")) {
     console.log(JSON.stringify(index, null, 2))
@@ -686,7 +702,7 @@ async function cli(): Promise<void> {
 
   console.log(`\n═══ Life OS Index ═══`)
   console.log(`Generated: ${index.generated_at}`)
-  console.log(`Index written to: ${INDEX_PATH}`)
+  if (!statsOnly) console.log(`Index written to: ${INDEX_PATH}`)
   console.log(`\nTotal files: ${index.stats.total_files}`)
   console.log(`Avg completeness: ${index.stats.avg_completeness}%`)
   console.log(`Frontmatter coverage: ${index.stats.frontmatter_coverage}%`)

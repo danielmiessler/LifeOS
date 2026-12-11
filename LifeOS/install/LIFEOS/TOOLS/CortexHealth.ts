@@ -1,5 +1,5 @@
 /**
- * @version 1.1.1
+ * @version 1.0.1.4
  */
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
@@ -34,10 +34,9 @@ export interface CortexEvidence {
   reviewer?: ReviewerEvidence;
   retrieval?: RetrievalEvidence;
   proposals?: { pending: number; evidence: string; available?: boolean; malformedLines?: number[] };
-  /** newestMs = most recent write under OBSERVABILITY/. Was oldestMs: the oldest
-   *  file's age is retention, not health, and five tiny dispatch.log files tripped
-   *  a permanent warn. Newest-write age is the "telemetry pipeline dead" signal.
-   *  public PR #1920, @mcardinali-data (issue #1915, @jacobo-ortiz; @pybe) */
+  /** newestMs is the most recent write under OBSERVABILITY/. Use it to detect a
+   *  stalled telemetry pipeline. Old retained files do not indicate a stall.
+   *  See public PR #1920 and issue #1915. */
   observability?: { bytes: number; newestMs: number | null; evidence: string; files?: number; available?: boolean; overBudget?: OverBudget[] };
   index?: { status: "absent" | "no-index-v1" | "ok" | "mismatch" | "invalid"; manifest?: string; policy?: string; measuredAt?: number; canonicalHash?: string; manifestCanonicalHash?: string; indexHash?: string; manifestIndexHash?: string; indexPath?: string; indexedAt?: string; ageMs?: number };
   thresholds?: CortexThresholds;
@@ -78,7 +77,11 @@ function fmtPair(a: number, b: number, fmt: (n: number, d: number) => string): [
 }
 
 const DISPATCH_REQUIRED = ["total", "by_type", "succeeded", "failed", "failures", "proposals_auto_applied", "proposals_auto_apply_failed"] as const;
-const DISPATCH_OPTIONAL = ["skipped_guard", "skips"] as const;
+// Every field the reviewer's DispatchSummary (MemoryReviewer.ts) can write must be listed here, or a healthy run
+// reads as invalid and the memory self-check goes critical (2026-12-04: withheld_untrusted did exactly that).
+// CortexHealth.release-defects.test.ts compares this list against the writer's interface.
+const DISPATCH_OPTIONAL = ["skipped_guard", "skips", "proposals_held_untrusted", "withheld_untrusted", "failed_items_path"] as const;
+export const DISPATCH_ALLOWED_KEYS: readonly string[] = [...DISPATCH_REQUIRED, ...DISPATCH_OPTIONAL];
 const DISPATCH_ALLOWED = [...DISPATCH_REQUIRED, ...DISPATCH_OPTIONAL] as const;
 
 export function validDispatchSummary(value: unknown): boolean {
@@ -99,8 +102,12 @@ export function validDispatchSummary(value: unknown): boolean {
   // zero hard failures. Fail-closed strictness (failed=0, failures empty) is unchanged.
   if (value.failed !== 0 || value.proposals_auto_apply_failed !== 0 || value.total !== (value.succeeded as number) + (skippedGuard as number) || !Array.isArray(value.failures) || value.failures.length !== 0 || !Array.isArray(skips)) return false;
   if (!isPlainObject(value.by_type) || !Object.keys(value.by_type).every((key) => ["memory", "idea", "knowledge", "proposal"].includes(key)) || !Object.values(value.by_type).every(nonNegativeInteger)) return false;
+  const held = value.proposals_held_untrusted ?? 0;
+  if (!nonNegativeInteger(held)) return false;
+  if (!nonNegativeInteger(value.withheld_untrusted ?? 0)) return false;
+  if (value.failed_items_path !== undefined && typeof value.failed_items_path !== "string") return false;
   const byTypeTotal = Object.values(value.by_type).reduce<number>((sum, count) => sum + (count as number), 0);
-  return byTypeTotal === value.total && (value.proposals_auto_applied as number) <= ((value.by_type.proposal as number | undefined) ?? 0);
+  return byTypeTotal === value.total && (value.proposals_auto_applied as number) + (held as number) <= ((value.by_type.proposal as number | undefined) ?? 0);
 }
 
 // `attempts` (primary inference calls; 2 after a timeout retry) is optional so rows
@@ -108,10 +115,11 @@ export function validDispatchSummary(value: unknown): boolean {
 const validAttempts = (row: Record<string, unknown>) => row.attempts === undefined || nonNegativeInteger(row.attempts);
 
 function validReviewerSuccess(row: unknown): row is Record<string, unknown> {
-  if (!isPlainObject(row) || !hasExactKeys(row, ["ts", "ok", "runId", "transcript", "exchanges", "inference_duration_ms", "parse_ok", "attempts", "dispatch_summary"], ["ts", "ok", "runId", "transcript", "exchanges", "inference_duration_ms", "parse_ok", "dispatch_summary"])) return false;
+  if (!isPlainObject(row) || !hasExactKeys(row, ["ts", "ok", "runId", "transcript", "exchanges", "inference_duration_ms", "parse_ok", "attempts", "dispatch_summary", "consolidation_miss"], ["ts", "ok", "runId", "transcript", "exchanges", "inference_duration_ms", "parse_ok", "dispatch_summary"])) return false;
   return row.ok === true && row.parse_ok === true && validAttempts(row) && typeof row.runId === "string" && row.runId.length > 0 &&
     typeof row.ts === "string" && Number.isFinite(Date.parse(row.ts)) && typeof row.transcript === "string" && row.transcript.length > 0 &&
-    nonNegativeInteger(row.exchanges) && nonNegativeFinite(row.inference_duration_ms) && validDispatchSummary(row.dispatch_summary);
+    nonNegativeInteger(row.exchanges) && nonNegativeFinite(row.inference_duration_ms) && validDispatchSummary(row.dispatch_summary) &&
+    (row.consolidation_miss === undefined || (typeof row.consolidation_miss === "string" && row.consolidation_miss.length > 0));
 }
 
 // A skip row is a healthy no-op run (empty/just-cleared transcript — nothing to

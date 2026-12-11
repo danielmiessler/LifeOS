@@ -1,6 +1,6 @@
 ---
 provenance: template
-version: 1.0.0
+version: 1.0.0.0
 ---
 
 # PRINCIPAL — who you are, for your DA
@@ -9,7 +9,7 @@ Everything in this directory describes you. Your DA loads the concise file at ev
 
 | File | What it holds | Who reads it |
 |---|---|---|
-| `PRINCIPAL_IDENTITY.md` | The short identity reference: name, location, timezone, role, worldview, preferences, working style. Keep it concise; detail goes in the files below. | Loaded at every session start through `CLAUDE.md` |
+| `PRINCIPAL_IDENTITY.md` | The short identity reference: name, location, timezone, role, worldview, preferences, working style. Keep it concise; detail goes in the files below. | Loaded at every session start by the `lifeos` launcher |
 | `PRINCIPAL_MEMORY.md` | The hot memory layer: standing rules and facts about you that must survive between sessions, one line each. | Every session; the memory system curates it |
 | `RESUME.md` | Career history and credentials. | Research and writing skills, when installed, for your background |
 | `WRITINGSTYLE.md` | How you write: sentence habits, words you use and avoid, rhythm. | Anything that drafts as you, once a writing skill is installed |

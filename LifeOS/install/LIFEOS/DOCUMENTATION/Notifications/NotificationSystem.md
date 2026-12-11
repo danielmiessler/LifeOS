@@ -1,73 +1,49 @@
 ---
-version: 1.5.4
+version: 1.0.7.5
 ---
 
 # The Notification System
 
 > Voice is the Life OS speaking. Notifications close the loop's feedback edge: when the system advances the hill-climb (`LIFEOS/DOCUMENTATION/LifeOs/LifeOsThesis.md`), the principal hears it without having to look.
 
-**Voice notifications for LifeOS intents and task execution.**
+**Voice for a finished turn, only when it matters, and the map of every other channel.**
 
 > **Infrastructure:** The voice notification endpoint (`http://localhost:31337/notify`) is served by the unified Pulse daemon (`~/.claude/LIFEOS/PULSE/`). Voice is implemented at `~/.claude/LIFEOS/PULSE/VoiceServer/voice.ts` and routed through Pulse -- there is no separate VoiceServer process. One daemon, one port, one launchd plist (`com.lifeos.pulse`).
 
-> **Pronunciation normalization:** Every LifeOS voice (this voice server, ReadIt, blog and podcast audio, the narrators, Relay voice notes, live talk and the phone line) says text through one pass, `pronounce()` in `LIFEOS/TOOLS/PronounceCore.ts`, loaded with the rules by `LIFEOS/TOOLS/Pronounce.ts`: first `disambiguateHomographs()`, then the term map from `LIFEOS/USER/PRINCIPAL/PRONUNCIATIONS.json`, re-read when the file changes. `FishTTS.fishRequestBody` runs it on every Fish request; the phone Worker runs it on each call line with the rules `deploy.ts` pushes as its `PRONUNCIATIONS` secret; the narrators run it themselves before hashing and tell FishTTS not to repeat it. `Pronounce.guard.test.ts` fails on a second copy (Fish voice ISA F7). The homograph stage exists because the voice engine guesses a reading from context and gets some words wrong; the worst offender is "live": every `live` reads /laɪv/ (on air) unless a verb signal sits next to it ("I live", "to live", "where … live", "live a good life"), since the on-air sense is the common one in the DA's speech (principal directive, 2026-10-25).
+> **Pronunciation normalization:** Every LifeOS voice (this voice server, ReadIt, blog and podcast audio, the narrators, Relay voice notes, live talk and the phone line) says text through one pass, `pronounce()` in `LIFEOS/TOOLS/PronounceCore.ts`, loaded with the rules by `LIFEOS/TOOLS/Pronounce.ts`: first `disambiguateHomographs()`, then the term map from `LIFEOS/USER/PRINCIPAL/PRONUNCIATIONS.json`, re-read when the file changes. `ElevenTTS.elevenRequestBody` runs it on every ElevenLabs request; the phone Worker runs it on each call line with the rules `deploy.ts` pushes as its `PRONUNCIATIONS` secret; the narrators run it themselves before hashing and tell ElevenTTS not to repeat it. The homograph stage exists because the voice engine guesses a reading from context and gets some words wrong; the worst offender is "live": every `live` reads /laɪv/ (on air) unless a verb signal sits next to it ("I live", "to live", "where … live", "live a good life"), since the on-air sense is the common one in the DA's speech.
 
 This system provides:
-- Voice feedback when intents start (live sessions only)
-- Consistent user experience across all skills
+- Voice for a finished turn, only when it changes what the principal does next (live sessions only)
+- One voice across every session, with the tab named when it is not the one in front
 - A map of the other channels and of Vigil, the one decider of what interrupts the principal when no session is open
 
 ---
 
-## Task Start Announcements
+## When the Voice Speaks
 
-**When STARTING a task, do BOTH:**
+A finished turn is spoken only when it changes what the principal does next. `hooks/lib/voice-policy.ts` decides from the final answer and three facts `hooks/VoiceCompletion.hook.ts` reads:
 
-1. **Send voice notification**:
-   ```bash
-   curl -s -m 5 -X POST http://localhost:31337/notify \
-     -H "Content-Type: application/json" \
-     -d '{"message": "[Doing what {PRINCIPAL.NAME} asked]"}' \
-     > /dev/null 2>&1 &
-   ```
+| The turn | Spoken? |
+|---|---|
+| Is blocked on the principal: a ⛔ or 🚨 open item, or a closer that says the work waits on them | Yes |
+| Reports a failure: a bullet under ✅ VERIFY marked ✗ (a check that failed or did not run, so the claim is unproven), or a lead that opens on ❌ | Yes |
+| Ended with its work still running in the background | No: it is not a finished turn |
+| Was opened by a peer's message (a teammate, another agent, another session) and does not report the work done | No: it is the lead's housekeeping, not an answer to the principal |
+| Ran longer than a minute | Yes |
+| Finished in a tab the principal is not looking at | Yes, with the tab's name first |
+| Finished quickly in the tab in front | No: it is read on screen |
 
-2. **Output text notification**:
-   ```
-   [Doing what {PRINCIPAL.NAME} asked]...
-   ```
+The rows are read top to bottom and the first that fits decides. On a run a peer's message opened, a blocker or failure is spoken once: the same open items or failed checks stay silent until the principal writes again (ISC-11, 2026-12-05; `wokenByPeer` in `hooks/lib/transcript-evidence.ts` reads who opened the run, and the last spoken items are kept in `MEMORY/STATE/voice-attention/`). The finish of a task the principal started is not a peer, and an opener that cannot be read keeps the ordinary rows. A closer that only asks or offers ("Want me to rename the backup too?") is not a blocker: the tab's light shows it, and it is spoken only by the other rows.
 
-**Skip curl for conversational responses** (greetings, acknowledgments, simple Q&A). The 🗣️ closer already drives voice output; adding a curl creates a redundant voice message.
+A line from a tab that is not in front names the tab first, conversationally and in one or two words ("On the login redirect, okay, that's done."): `spokenHandle` drops the session name's opening verb, reads its object up to the first preposition, and keeps two words. The desktop banner's title carries the full name, because every session shares one voice and one playback queue. Whether a tab is in front comes from Rex (`rexTabWatched` in `hooks/lib/rex-status.ts`: this pane's tab is the session's active one, and Rex is the app in front). Outside Rex, on a host that cannot say which app is in front (a locked Mac, another OS), or when Rex does not answer, it cannot be told, and then nothing is read as "not watching": quick turns stay silent and no tab is named. It answers for the tab, not a pane inside it, and for the one Rex session that holds every Claude tab on a machine. A session with no name yet is spoken without one, and a voice tag that opens the closer stays ahead of the name so the voice still reads it. Turn length is the plugin's own clock in an armed session, and otherwise the time since the turn's opening prompt in the transcript.
 
----
+Nothing else is announced. The spoken working title at the start of a task and the "Running the X intent in the Y skill" line are gone, and no skill or intent announces itself (`../Skills/SkillSystem.md` § Intent anatomy). What the principal asks to hear is still spoken: voice mode (`../VoiceMode/VoiceMode.md`) speaks every reply's 🎙️ SPOKEN field, and a spoken lesson or a read-aloud is the thing the principal asked for.
 
-## Context-Aware Announcements
-
-**Match your announcement to what {PRINCIPAL.NAME} asked.** Start with the appropriate gerund:
-
-| {PRINCIPAL.NAME}'s Request | Announcement Style |
-|------------------|-------------------|
-| Question ("Where is...", "What does...") | "Checking...", "Looking up...", "Finding..." |
-| Command ("Fix this", "Create that") | "Fixing...", "Creating...", "Updating..." |
-| Investigation ("Why isn't...", "Debug this") | "Investigating...", "Debugging...", "Analyzing..." |
-| Research ("Find out about...", "Look into...") | "Researching...", "Exploring...", "Looking into..." |
-
-**Examples:**
-- "Where's the config file?" → "Checking the project for config files..."
-- "Fix this bug" → "Fixing the null pointer in auth handler..."
-- "Why isn't the API responding?" → "Investigating the API connection..."
-- "Create a new component" → "Creating the new component..."
-
----
-
-## Intent Invocation Notifications
-
-Intent announcements come from one place, the intent voice (`hooks/lib/intent-voice.ts`, run from `hooks/EventLogger.hook.ts`). When an intent file is read during a skill's execution, it announces "Running the X intent in the Y skill". Skills and intents carry no curl and print no "Running the..." line; `../Skills/SkillSystem.md` § Intent anatomy is the standard. Because the announcement keys off an intent file actually being read, it never names an intent that does not exist. Work that is not an intent is announced with a context-appropriate gerund (above), never in the intent format.
-
-Like all voice, it stays silent in subagents and on headless channels (§ Voice IDs, § Who Decides What Reaches the Principal).
+A closer that was written and not said always leaves a `skipped` row in `MEMORY/VOICE/voice-events.jsonl`: `reason: policy:quiet` or `policy:background` when the policy kept it silent, `invalid-closer` when the handler refused a stock-phrase line. A spoken one records its reason (`blocker`, `failure`, `long-run`, `unwatched`, `voice-mode`) and the tab it named. Like all voice, it stays silent in subagents and on headless channels (§ Voice IDs, § Who Decides What Reaches the Principal).
 
 ### The /notify API
 
-Callers that do speak (hooks, tools, the task-start line above) POST to the endpoint. The trailing `&` and the redirect keep the call from blocking the work:
+Callers that do speak (the completion hook, a tool the principal asked to speak) POST to the endpoint. The trailing `&` and the redirect keep the call from blocking the work:
 
 ```bash
 curl -s -m 5 -X POST http://localhost:31337/notify \
@@ -78,10 +54,10 @@ curl -s -m 5 -X POST http://localhost:31337/notify \
 
 **Parameters:**
 - `message` - The spoken text
-- `voice_id` - the id of a configured voice with a Fish model (default: {DA_IDENTITY.NAME}'s voice)
+- `voice_id` - the id of a configured voice (default: {DA_IDENTITY.NAME}'s voice)
 - `title` - Display name for the notification
 - `voice_enabled` (optional, default true) - `false` shows the desktop notification and skips the speech. Every cadence caller passes `false`.
-- `voice_settings`, `volume` (optional) - per-call settings and playback volume.
+- `volume` (optional) - per-call playback volume; the server caps it at 1.0 so playback never clips. ElevenLabs voice settings are not a request field: they come from the voice's entry in the `[da.voices.*]` config.
 - `interruptible` (optional) - `true` lets a talk microphone opening cut this clip off (voice mode's barge-in).
 
 **Phase tracking:** `/notify` is audio and desktop only. It ignores `phase` and `slug`: the phase-capture path in `VoiceServer/voice.ts` was removed 2026-04-27. Session phase reaches `work.json` only through the ISASync hook (ISA frontmatter edits), and the ascent table in `LIFEOS/TOOLS/ascent.ts` (`LIFEOS/DOCUMENTATION/Algorithm/AscentStates.md`) derives every icon, color, and label from the phase key.
@@ -90,13 +66,13 @@ curl -s -m 5 -X POST http://localhost:31337/notify \
 
 ## Voice Notifications During Work
 
-**Intent voice announcements come from the intent voice in `hooks/EventLogger.hook.ts`** (§ Intent Invocation Notifications), not from curls written into skills. The per-phase announcement table keyed to effort tiers was retired with the modes/tiers system on 2026-07-11; how much a run narrates is discovered from the work, not read off a tier.
+**Nothing is spoken while a turn runs.** The intent voice and the spoken working title were retired on 2026-12-01 (§ When the Voice Speaks), and the per-phase announcement table keyed to effort tiers went with the modes/tiers system on 2026-07-11.
 
-**Task completion voice** is handled by `VoiceCompletion.hook.ts` → `handlers/VoiceNotification.ts`, which extracts the `🗣️` line from the response and POSTs to the Pulse `/notify` endpoint at `http://localhost:31337`.
+**Task completion voice** is handled by `VoiceCompletion.hook.ts` → `handlers/VoiceNotification.ts`: when the policy says the turn is spoken, it takes the `🗣️` line from the final answer the harness hands over and POSTs it to the Pulse `/notify` endpoint at `http://localhost:31337`.
 
-**Scheduled/cadence jobs never voice-notify** (principal directive, 2026-08-14). `/notify` defaults voice ON, so every cadence caller (launchd, cron, Hermes jobs, recurring tools) passes `voice_enabled: false` explicitly. A PULSE cron job with `output = "voice"` is suppressed by `dispatchSingle` in `LIFEOS/PULSE/lib.ts` unless `PULSE_CRON_VOICE=1` is set. Cadence channels are the silent banner, logs, or NotifyPrincipal SMS; interactive-session voice (intent announcements, completion 🗣️) is unaffected.
+**Scheduled/cadence jobs never voice-notify**. `/notify` defaults voice ON, so every cadence caller (launchd, cron, Workflows, recurring tools) passes `voice_enabled: false` explicitly. A PULSE cron job with `output = "voice"` is suppressed by `dispatchSingle` in `LIFEOS/PULSE/lib.ts` unless `PULSE_CRON_VOICE=1` is set. Cadence channels are the silent banner, logs, or NotifyPrincipal SMS; interactive-session voice (the completion 🗣️) is unaffected.
 
-**Global voice mute — the recording/call kill switch** (2026-08-18). `GET /voice/mute` returns `{muted}`; `POST /voice/mute` with `{}` toggles or `{"muted": bool}` sets. State is file-backed at `LIFEOS/MEMORY/STATE/voice-mute.json` (survives Pulse restarts, live-read per call) and gates TTS only — desktop notifications still show, and `/notify` still returns success while muted. The route sits ABOVE the shared rate limiter so a notification burst can never 429 the mute switch. Two front-ends: the Pulse menu bar app's "Voice: On/Muted" row (`LIFEOS/PULSE/MenuBar/PulseMenuBar.swift`, hidden when the voice server is unreachable) and the Hammerspoon `Shift+Cmd+M` hotkey (`~/.hammerspoon/init.lua`; the shift matters — bare `Cmd+M` is system minimize, and the menu row's `keyEquivalent` shows the same ⇧⌘M). `/voice/health` reports `muted`. Every state CHANGE speaks its own confirmation — "Voice muted." / "Voice back on." — via an internal mute-bypass in `sendNotification` that HTTP callers cannot reach; a POST that doesn't change state stays silent.
+**Global voice mute — the recording/call kill switch** (2026-08-18). `GET /voice/mute` returns `{muted}`; `POST /voice/mute` with `{}` toggles or `{"muted": bool}` sets. State is file-backed at `LIFEOS/MEMORY/STATE/voice-mute.json` (survives Pulse restarts, live-read per call) and gates TTS and the desktop banner: while muted, `sendNotification` in `LIFEOS/PULSE/VoiceServer/voice.ts` skips the banner too (Pulse ISA ISC-6.2), except while a remote voice sink is attached, when the machine counts as unmuted, yet `/notify` still returns success. A cadence caller whose channel is the silent banner (`voice_enabled: false`) shows nothing while the mute is on, so a banner the principal must not miss goes by another channel (public issue #2784, @drpaulobernardy). The route sits ABOVE the shared rate limiter so a notification burst can never 429 the mute switch. Two front-ends: the Pulse menu bar app's "Voice: On/Muted" row (`LIFEOS/PULSE/MenuBar/PulseMenuBar.swift`, hidden when the voice server is unreachable) and a keyboard-layer `Shift+Cmd+M` hotkey (Hammerspoon's `~/.hammerspoon/init.lua` in the reference setup, or the principal's own layer; the shift matters — bare `Cmd+M` is system minimize, and the menu row's `keyEquivalent` shows the same ⇧⌘M). `/voice/health` reports `muted`. Every state CHANGE speaks its own confirmation — "Voice muted." / "Voice back on." — via an internal mute-bypass in `sendNotification` that HTTP callers cannot reach; a POST that doesn't change state stays silent. While a live phone call holds the voice (Relay F44), even the confirmation is not spoken.
 
 ---
 
@@ -112,23 +88,15 @@ curl -s -m 5 -X POST http://localhost:31337/notify \
 
 ---
 
-## When to Skip Notifications
-
-Skip the task-start curl for conversational responses (greetings, acknowledgments, simple Q&A) and for quick utility operations such as a file read or a status check. The 🗣️ closer already speaks once for those.
-
-Intent announcements need no decision from the DA or the skill author. The hook fires only when an intent file is read during a skill’s execution, so a skill without intents, or a request a skill handles in its SKILL.md alone, is never announced as an intent.
-
----
-
 ## Who Decides What Reaches the Principal
 
-**Vigil is the one decider of what interrupts the principal away from the terminal** (`../Vigil/VigilSystem.md`, ISA `LIFEOS/VIGIL/ISA.md` (not in the public release) F12). Subsystems and scheduled jobs log events to Vigil in one format; Vigil's five-minute tick routes them by severity floor, a daily budget (`interruptions_per_day` in `LIFEOS/USER/CONFIG/notifications.json`) and the shared quiet-hours window (`LIFEOS/TOOLS/QuietHours.ts`). Security criticals and meeting prep go out at once; everything held or deferred lands in one queue that the morning brief reads (`Vigil.ts queue`, three items at most).
+**Vigil is the one decider of what interrupts the principal away from the terminal** . Subsystems and scheduled jobs log events to Vigil in one format; Vigil's five-minute tick routes them by severity floor, a daily budget (`interruptions_per_day` in `LIFEOS/USER/CONFIG/notifications.json`) and the shared quiet-hours window (`LIFEOS/TOOLS/QuietHours.ts`). Security criticals and meeting prep go out at once; everything held or deferred lands in one queue that the morning brief reads (`Vigil.ts queue`, three items at most). A non-critical text that matters (life, money, customer, security, health or ai) held by quiet hours or the budget skips the digest: it waits in Vigil's release queue and is routed again on every tick outside quiet hours, for up to a day (Vigil ISA F30).
 
-**On the principal's install this runs in enforce mode** (`decider_mode` in `LIFEOS/USER/VIGIL/policy.json`, set 2026-10-08; the code default in `LIFEOS/VIGIL/Policy.ts` is `shadow`). Vigil's own texts follow the daily budget and quiet hours. AgentJob, CloudPager, SchedulerWatch and the Workflows engine still text through `send.ts` on their own. Until Vigil ISA ISC-144 (those senders stop calling `send.ts`) and ISC-146 (an `/ic` check that only Vigil, the Relay skill's Send and Relay `session.ts` spawn `send.ts`) land, those senders still text on their own. Docs and new code describe that as the legacy path being migrated, never as a place to add new senders.
+Set `decider_mode` in `LIFEOS/USER/VIGIL/policy.json` to choose the mode. `LIFEOS/VIGIL/Policy.ts` defaults to `shadow`. Vigil's own texts follow the daily budget and quiet hours. AgentJob, CloudPager, SchedulerWatch and the Workflows engine still text through `send.ts` on their own. Until Vigil ISA ISC-144 (those senders stop calling `send.ts`) and ISC-146 (an `/ic` check that only Vigil, the Relay skill's Send and Relay `session.ts` spawn `send.ts`) land, those senders still text on their own. Docs and new code describe that as the legacy path being migrated, never as a place to add new senders.
 
-**Relay is the texting bridge.** The text itself goes out through Relay (`bun LIFEOS/RELAY/bridge/send.ts`, operated through the `Relay` skill, which ships in the public release), the iMessage bridge behind Tex (`../Tex/TexSystem.md`). Tex is the other direction: the principal texting the DA. A caller never composes its own channel logic; it emits a Vigil event and Vigil decides whether a text is warranted.
+**Relay is the texting bridge.** The text itself goes out through Relay, the iMessage bridge behind Tex (`../Tex/TexSystem.md`). Tex is the other direction: the principal texting the DA. A caller never composes its own channel logic; it emits a Vigil event and Vigil decides whether a text is warranted.
 
-**Voice is for live sessions only.** The 🗣️ closer, the intent announcements, and the `/notify` calls above speak because a terminal session is open. Scheduled and headless work never voices: a session with no terminal identity resolves to channel `headless` and every voice-firing hook goes silent. New headless spawners set `LIFEOS_NOTIFICATION_CHANNEL=headless`.
+**Voice is for live sessions only.** The 🗣️ closer speaks, when the policy above says so, because a terminal session is open. Scheduled and headless work never voices in a session (a Vigil phone call to the principal is a separate channel): a session with no terminal identity resolves to channel `headless` and every voice-firing hook goes silent. New headless spawners set `LIFEOS_NOTIFICATION_CHANNEL=headless`.
 
 Terminal output and Pulse cards are not interruptions; they have no cap.
 
@@ -147,7 +115,7 @@ These channels, except Discord (configuration only, no sender), are implemented,
 
 **Every email LifeOS sends renders through `LIFEOS/TOOLS/EmailTemplate.ts`** — the one branded shell (brand banner + logo, severity band in red/amber/green for alert systems, white content card, brand footer). Enforced deterministically by the `email-branding` /ic check: a tracked `.ts` file that sends via the Gmail CLI without importing the template is a blocking finding. Brand identity (name, logo URL, company lines) lives in the USER-zone config, never in the public template file.
 
-**Not built: event-type routing.** An earlier version of this doc described a `taskComplete / longTask / backgroundAgent / error / security` routing table read from `settings.json → notifications`. `settings.json` has no `notifications` key, and nothing reads the `[notifications.routing]` block in `PULSE.toml`. Do not rely on it; interruption decisions belong to Vigil.
+**Not built: event-type routing.** An earlier version of this doc described a `taskComplete / longTask / backgroundAgent / error / security` routing table read from `settings.json → notifications`. `settings.json` has no `notifications` key, and nothing read the routing block in `PULSE.toml`, so the template no longer ships the `[notifications.routing]`, `[notifications.thresholds]` or `[notifications.twilio]` tables (public issue #2386). `NotifyPrincipal` reads `TWILIO_TO_NUMBER` from the environment. Interruption decisions belong to Vigil.
 
 ### ntfy.sh Setup
 
@@ -197,7 +165,7 @@ There is no `notifyTaskComplete`, `notifyError` or `sendDiscord` helper. New cod
 
 ---
 
-## Event Log Channel (events.jsonl)
+## Event Log Channel (OBSERVABILITY/*.jsonl)
 
 
 Events are emitted directly from each hook via `fs.appendFileSync` to `~/.claude/LIFEOS/MEMORY/OBSERVABILITY/*.jsonl` — synchronous, fire-and-forget, no shared transport library. This channel is additive — it does not replace any of the notification channels above, and hooks emit events alongside their existing state writes and notifications.
@@ -219,22 +187,22 @@ Events are emitted directly from each hook via `fs.appendFileSync` to `~/.claude
 
 A run wraps up. What the principal experiences depends on whether a session is open:
 
-- **A quick question** — "what's this env var for?" The assistant answers in a sentence. No `curl` fires; the `🗣️` line in the response is the only voice, spoken once. The phone stays quiet. Adding a start-of-task `curl` here would just double the voice for a two-second answer.
+- **A quick question** — "what's this env var for?" The assistant answers in a sentence in the tab the principal is looking at. Nothing is spoken: the answer is on screen, and its `🗣️` line is logged as kept quiet. The phone stays quiet. The same answer landing in a tab that is not in front is spoken, with the tab's name first.
 - **A scheduled job that finds a security problem while the principal is away** — nothing speaks, because no terminal is open. The job emits a typed event to Vigil. A high-severity security event is routed at once and texted through Relay; a routine one waits in the held queue and shows up in the morning brief.
 
 ### When to speak, when to stay silent
 
 The system is tuned against notification fatigue, so most events resolve to nothing:
 
-- **Speak (live session only):** an intent starts significant work, a long task finishes, an error surfaces.
-- **Stay silent:** greetings, acknowledgments, simple Q&A, and every headless job.
+- **Speak (live session only):** a turn blocked on the principal, a failure, a run over a minute, a turn that finished in a tab that is not in front.
+- **Stay silent:** a quick turn in the tab in front, the start of a task, a skill or intent starting, and every headless job.
 
 ### How an event reaches the principal
 
 ```mermaid
 flowchart TD
     A[Event] --> B{Is a terminal session live?}
-    B -->|yes| C[Voice: 🗣️ closer or /notify curl]
+    B -->|yes| C[Voice, when the turn matters: the 🗣️ closer]
     B -->|no: scheduled or headless job| D[Emit a Vigil event]
     D --> E{Vigil tick: severity, daily budget, quiet hours}
     E -->|critical, prep, decision, high security| F[Text via Relay at once]

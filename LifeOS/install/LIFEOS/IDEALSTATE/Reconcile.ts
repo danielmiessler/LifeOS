@@ -24,7 +24,7 @@
  * Writes: measurements.jsonl, reconcile.json, seen.json, verifications.jsonl and
  * ids.json (goal ids) in the state dir, plus Vigil outbox lines. Nothing else.
  *
- * @version 1.3.0
+ * @version 1.0.3.0
  *
  * 1.3.0: gap tiers and next moves per bound row; pace flips go to Pulse at low; one high
  * close-now event per run; the 14-day measured check of applied moves.
@@ -35,14 +35,15 @@ import { existsSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { invariant } from "../TOOLS/Invariant";
-import { allRows, goalRows, isNumericMeasure, rowRef, type Row, type SocratesMeasure } from "./Rows";
+import { allRows, goalRows, isNumericMeasure, isRateMeasure, rowRef, type Row, type SocratesMeasure } from "./Rows";
+import { closeNowText, measureRate, readTimes, rowLabel, type RateReport } from "./Rate";
 import { liveGoals } from "./Ids";
 import { evaluate, liveSources, summarize, type PursuitRow, type PursuitSources, type PursuitSummary } from "./Pursuit";
 import { appendState, readJson, readLines, statePath, updateState, userDir, writeState } from "./Store";
 import { emitVigilEvent, vigilEvent } from "../TOOLS/lib/VigilOptional";
 import { SOCRATES_DIR, Store as SocratesStore } from "../SOCRATES/Store";
 import { assignTier, CLOSE_NOW_WINDOW_DAYS, measurementReason, tally, type NextMove, type Tier, type TierTally } from "./Tiers";
-import { liveUpgrades, verifyApplied, type UpgradeLike, type Verification } from "./Verify";
+import { liveMoves, liveUpgrades, recheckEvent, recheckMoves, verifyApplied, type Move, type RateSource, type Recheck, type UpgradeLike, type Verification } from "./Verify";
 import type { Rec } from "./Recommend";
 
 export type PaceState = "on-track" | "off-track" | "unreadable";
@@ -54,6 +55,10 @@ export type RowReport = {
   question?: string; answer?: SocratesAnswer;
   /** The gap tier (Tiers.ts), why, and the move in hand; set on every bound row. */
   tier?: Tier; tier_why?: string; next_move?: NextMove | null;
+  /** Rate rows (Rate.ts): the period count, pace line and every horizon; value is this period's count. */
+  rate?: RateReport;
+  /** Rate rows: the row's own words and its first move, for the plain-words text. */
+  text?: string; move?: string;
 };
 export type ReconcileReport = {
   generated_at: string;
@@ -70,9 +75,12 @@ export type ReconcileReport = {
   tiers?: TierTally;
   /** 14-day checks of applied moves recorded this run, or why the check could not run. */
   verified?: number; verify_error?: string;
+  /** Moves re-measured this run once their window ended (Loop ISA ISC-27), or why the recheck could not run. */
+  rechecked?: number; recheck_error?: string;
 };
 /** kind "socrates" marks a 1/0 answer reading; numeric baselines never read those. */
-type Measurement = { ts: string; key: string; value: number; kind?: "socrates" };
+/** kind "rate" marks a period count; numeric baselines never read those either. */
+type Measurement = { ts: string; key: string; value: number; kind?: "socrates" | "rate" };
 
 export type SocratesAnswer = "yes" | "no" | "unknown";
 /** The latest answer per instance of one standing question (the ledger says pass/fail/unknown). */
@@ -148,7 +156,7 @@ function socratesReport(row: Row, m: SocratesMeasure, socrates: SocratesReader |
 
 export const MAX_FLIP_EVENTS = 3;
 
-export function reconcile(opts: { now?: Date; rows?: Row[]; goals?: Row[]; pursuit?: PursuitSources; socrates?: SocratesReader; upgrades?: () => UpgradeLike[] } = {}): { report: ReconcileReport; events: number } {
+export function reconcile(opts: { now?: Date; rows?: Row[]; goals?: Row[]; pursuit?: PursuitSources; socrates?: SocratesReader; upgrades?: () => UpgradeLike[]; moves?: (now: Date) => Move[] } = {}): { report: ReconcileReport; events: number } {
   const now = opts.now ?? new Date();
   const rows = opts.rows ?? allRows();
   const bound = rows.filter((r) => r.type === "target" && r.measure);
@@ -158,11 +166,29 @@ export function reconcile(opts: { now?: Date; rows?: Row[]; goals?: Row[]; pursu
   const prevState = new Map((prev?.rows ?? []).map((r) => [r.key, r.state]));
   const reports: RowReport[] = [];
   const fresh: Measurement[] = [];
+  // Each rate row's item times this run, so a recheck counts its own period exactly (Loop ISA ISC-27.2); null when unreadable.
+  const rates = new Map<string, RateSource>();
 
   // The Socrates fold is read once, and only when some row is bound to a question.
   let socrates: SocratesReader | Error | undefined = opts.socrates;
   for (const row of bound) {
     const m = row.measure!;
+    if (isRateMeasure(m)) {
+      const ref = rowRef(row);
+      let times: number[];
+      try { times = readTimes(m, userDir(), now); rates.set(ref, { per: m.per, target: m.target, times }); }
+      catch (e) {
+        rates.set(ref, { per: m.per, target: m.target, times: null });
+        reports.push({ key: ref, file: row.file, section: row.section, state: "unreadable", value: null, target: m.target, by: "", baseline: null, baseline_ts: null, progress: null, error: e instanceof Error ? e.message : String(e), text: row.text, ...(row.move ? { move: row.move } : {}) });
+        continue;
+      }
+      const p = measureRate(m, times, now);
+      const target = p.rate.horizons[m.per].target;
+      fresh.push({ ts: now.toISOString(), key: ref, value: p.rate.count, kind: "rate" });
+      reports.push({ key: ref, file: row.file, section: row.section, state: p.state, value: p.rate.count, target, by: p.rate.period_end.slice(0, 10), baseline: null, baseline_ts: null,
+        progress: Math.min(1, p.rate.count / target), rate: p.rate, text: row.text, ...(row.move ? { move: row.move } : {}) });
+      continue;
+    }
     if (!isNumericMeasure(m)) {
       if (!socrates) { try { socrates = liveSocratesReader(); } catch (e) { socrates = e instanceof Error ? e : new Error(String(e)); } }
       reports.push(socratesReport(row, m, socrates, now, fresh));
@@ -176,7 +202,7 @@ export function reconcile(opts: { now?: Date; rows?: Row[]; goals?: Row[]; pursu
       continue;
     }
     const ref = rowRef(row);
-    const first = history.find((h) => (h.key === ref || h.key === row.key) && h.kind !== "socrates") ?? { ts: now.toISOString(), key: ref, value };
+    const first = history.find((h) => (h.key === ref || h.key === row.key) && h.kind !== "socrates" && h.kind !== "rate") ?? { ts: now.toISOString(), key: ref, value };
     const { state, progress } = pace(value, first.value, Date.parse(first.ts), m.target, byTs, now.getTime());
     fresh.push({ ts: now.toISOString(), key: ref, value });
     reports.push({ key: ref, file: row.file, section: row.section, state, value, target: m.target, by: m.by, baseline: first.value, baseline_ts: first.ts, progress });
@@ -210,7 +236,8 @@ export function reconcile(opts: { now?: Date; rows?: Row[]; goals?: Row[]; pursu
     r.tier = t.tier; r.tier_why = t.why; r.next_move = t.next_move;
   }
   report.tiers = tally(reports);
-  for (const r of reports) invariant(r.tier !== undefined && (r.state !== "off-track" || r.next_move), `${r.key} has one tier, and a next move when off pace`);
+  // The tier is the verdict: a row behind its line but inside the tolerance is on-track in effect and owes no move (ISC-91).
+  for (const r of reports) invariant(r.tier !== undefined && (r.tier === "on-track" || r.next_move), `${r.key} has one tier, and a next move unless that tier is on-track`);
 
   // The 14-day measured check of applied moves. It never blocks the measurement pass.
   let checks: Verification[] = [];
@@ -218,10 +245,24 @@ export function reconcile(opts: { now?: Date; rows?: Row[]; goals?: Row[]; pursu
     checks = verifyApplied({ now, upgrades: (opts.upgrades ?? liveUpgrades)(), report, history: [...history, ...fresh], done: readLines<Verification>("verifications.jsonl") });
     report.verified = checks.length;
   } catch (e) { report.verify_error = e instanceof Error ? e.message : String(e); }
+  // Every move re-measured once its window ends, in the same store (Loop ISA ISC-27). It never blocks the measurement pass.
+  let rechecks: Recheck[] = [];
+  try {
+    rechecks = recheckMoves({ now, moves: (opts.moves ?? liveMoves)(now), report, history: [...history, ...fresh], done: readLines<{ move_id?: string; method?: number }>("verifications.jsonl"), rates });
+    report.rechecked = rechecks.length;
+  } catch (e) { report.recheck_error = e instanceof Error ? e.message : String(e); }
   for (const r of reports) invariant(r.progress === null || (r.progress >= 0 && r.progress <= 1), `progress in 0..1 for ${r.key}`);
   for (const f of fresh) invariant(f.kind !== "socrates" || f.value === 0 || f.value === 1, `a Socrates reading is 0 or 1 for ${f.key}`);
   for (const f of fresh) appendState("measurements.jsonl", f);
   for (const c of checks) { invariant(c.upgrade_id.length > 0 && /^IS-\d{4,}$/.test(c.row) && ["closer", "not-closer", "unreadable"].includes(c.verdict), "a verification names its record, its row and a known verdict"); appendState("verifications.jsonl", c); }
+  // Each recheck lands in Replay too (ISC-27.1): info, so it is a record and never a text.
+  // A refused or failed row is counted on the report, never allowed to stop the reconcile.
+  let recheckFailed = 0;
+  for (const r of rechecks) {
+    appendState("verifications.jsonl", r);
+    try { emitVigilEvent(recheckEvent(r)); } catch { recheckFailed++; }
+  }
+  if (recheckFailed) report.recheck_error = `${recheckFailed} recheck row(s) refused by the record`;
   writeState("reconcile.json", report);
   if (report.pursuit) {
     const pursuit = report.pursuit;
@@ -247,7 +288,17 @@ export function reconcile(opts: { now?: Date; rows?: Row[]; goals?: Row[]; pursu
 
   // Rows newly in close-now, after a baseline run: one high event per run, ids and counts only (Vigil policy texts it, at most once a day).
   const prevTier = new Map((prev?.rows ?? []).map((r) => [r.key, r.tier]));
-  const closing = prev ? reports.filter((r) => r.tier === "close-now" && prevTier.get(r.key) !== "close-now").map((r) => r.key).sort() : [];
+  const prevRate = new Map((prev?.rows ?? []).filter((r) => r.rate).map((r) => [r.key, r.rate!.period_start]));
+  const entering = prev ? reports.filter((r) => r.tier === "close-now" && (prevTier.get(r.key) !== "close-now" || (r.rate && prevRate.has(r.key) && prevRate.get(r.key) !== r.rate.period_start))) : [];
+  // A rate row says where it stands in plain words, once per period: its count, N, the days left and its first move (Loop ISA ISC-90.9).
+  // A rate row's first real reading is a baseline, like every other first sighting: it never texts (ISC-90.10).
+  // "Real" means the previous report measured it; a row that was unreadable last run is still a first sighting.
+  for (const r of entering.filter((x) => x.rate && prevRate.has(x.key))) {
+    emitVigilEvent(vigilEvent("ideal-state", r.key, `close-now-${r.rate!.period_start.slice(0, 10)}`, "high", `Behind this ${r.rate!.per}: ${rowLabel(r.text ?? r.key)}`.slice(0, 140),
+      closeNowText(r.text ?? r.key, r.rate!, r.move), "life", null, r.rate!.period_start.slice(0, 10)));
+    events++;
+  }
+  const closing = entering.filter((r) => !r.rate).map((r) => r.key).sort();
   if (closing.length) {
     const tag = createHash("sha256").update(closing.join(",")).digest("hex").slice(0, 8);
     emitVigilEvent(vigilEvent("ideal-state", "close-now", `close-now-${tag}`, "high", `${closing.length} ideal-state target${closing.length === 1 ? "" : "s"} need closing now`,

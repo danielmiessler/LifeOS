@@ -35,7 +35,7 @@ const INSTALLED_DIM: Record<WorkflowRecord["installed"], Dim> = {
 };
 
 const INSTALLED_TEXT: Record<WorkflowRecord["installed"], string> = {
-  loaded: "loaded in launchd",
+  loaded: "loaded in the scheduler",
   deployed: "deployed as configured",
   "on-disk": "on disk, not loaded",
   absent: "not installed",

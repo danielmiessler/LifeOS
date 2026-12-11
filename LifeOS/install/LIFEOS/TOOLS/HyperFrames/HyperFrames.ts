@@ -7,7 +7,7 @@
  *                               [--eval <intent.md> | --no-eval "<reason>"]
  *                               (a final encode, an mp4 at any quality but draft, runs the Assay video eval set as its intent's
  *                                `## Evals` declares it; the intent comes from --eval or the project's intent.json. Without the
- *                                eval runner (VideoEssay, not in the public release) a final encode skips the set as "not-installed"
+ *                                eval runner (VideoEssay's Run.ts not installed) a final encode skips the set as "not-installed"
  *                                and still renders. With it, a final encode with neither, and no --no-eval reason, exits 2 before
  *                                rendering. A blocking eval result
  *                                exits 1. The eval, or the skip and its reason, rides in the JSON as "eval". README § Eval.)
@@ -17,9 +17,10 @@
  *   bun HyperFrames.ts check    --project <dir> [--no-contrast] [--gpu auto|hardware|software]
  *   bun HyperFrames.ts bands    --wav narration.wav --fps 30 --out bands.json [--bands 8] [--spectrum 32]
  *   bun HyperFrames.ts stage-gsap --project <dir>
+ *   bun HyperFrames.ts versions list|diff|save|restore --project <dir> [...]   (ISA.md F2; README § Versions)
  *   bun HyperFrames.ts install
  *
- * Every render that passes validation writes its STATVS render row (recordSeamRender: pipeline HyperFrames, the intent
+ * Every render that passes validation writes its Replay render row (recordSeamRender: pipeline HyperFrames, the intent
  * from --eval or the project's intent.json, the project dir and a digest of its files), the provenance VideoEval and the
  * release gates read before they admit the film under a HyperFrames intent or accept --composition for it.
  *
@@ -39,6 +40,7 @@ import { blankOf, CODEC_FOR, ffprobe, FLAT_MAX_VARIED, meanLevel, motionOf, samp
 import { preflight, type Finding } from "./preflight";
 import { probeTimelines, type ProbeResult } from "./probe";
 import { ensureInstalled, runHyperFrames, stageGsap } from "./run";
+import { canonical, diffManifests, isText, keepComposition, listVersions, needManifest, piecePath, resolveSpec, restore, save, storeRoot, VersionError, type Version } from "./versions";
 
 export { audioBands, audioBandsScript, computeAudioBands } from "./audio";
 
@@ -75,7 +77,7 @@ export async function proofStills(projectDir: string, times: number[], firstStil
  * the one JSON line. The report lands at `<out>.eval/video-eval.json`. The project dir rides along as `--composition`,
  * so type-rendered reads the built composition the encode came from instead of being switched off.
  */
-/** The runner behind the eval set. VideoEssay is not in the public release, so a public install has no runner. */
+/** The runner behind the eval set. VideoEssay ships in the public release; an install that removed it has no runner. */
 export const EVAL_RUNNER = resolve(import.meta.dir, "../../../skills/VideoEssay/Tools/Run.ts");
 
 /** True when this install has the eval runner. A missing runner skips the eval set on default renders (decideEval). */
@@ -154,7 +156,7 @@ export type EvalDecision =
  * Whether `render` runs the eval set, decided before any frame renders. Order: both flags is a usage error; a
  * `--no-eval` reason skips any render (an empty reason, or one that is another flag, is refused); `--eval` evaluates any
  * render; a non-final render skips; a final encode on an install without the eval runner (`runnerInstalled: false`, a
- * public install, where VideoEssay does not ship) skips with source "not-installed" and still renders; otherwise a final
+ * trimmed install, one that lacks VideoEssay) skips with source "not-installed" and still renders; otherwise a final
  * encode uses the project's recorded intent; with none, it is refused, naming both ways out. An explicit `--eval` is
  * never skipped: evalIntentProblem() refuses it when the runner is missing. Pure: the caller passes whether the runner exists.
  */
@@ -302,8 +304,7 @@ export interface RenderOptions {
   crf?: number;
   /**
    * Output pixels per composition pixel: 2 renders a 1920x1080 (or 1080x1920) root at 4K through the CLI's --resolution
-   * preset, so text and images keep full detail and YouTube serves its high-bitrate 4K encodes (principal directive, 2026-10-24: a
-   * 1080p upload came out "massively blurry"). Default 1.
+   * preset. This preserves fine detail and enables 4K encodes when the destination supports them. Default 1.
    */
   scale?: 1 | 2;
   format?: OutputFormat;
@@ -338,10 +339,49 @@ export interface RenderOptions {
  * post-processes the file (VideoEssay's audio re-mux) or owns the film (StoryFilm) writes its own row for its final bytes.
  * Never throws: a row that cannot be written is logged, and the render still succeeds.
  */
-export function recordSeamRender(out: string, projectDir: string, intent?: string): RecordRenderResult {
+export function recordSeamRender(out: string, projectDir: string, intent?: string, compositionDigest?: string): RecordRenderResult {
   let use = intent;
   if (!use) { const rec = recordedIntent(projectDir); if (rec && "intent" in rec) use = rec.intent; }
-  return recordRenderOf(out, { pipeline: "HyperFrames", intent: use ?? null, composition: projectDir });
+  return recordRenderOf(out, { pipeline: "HyperFrames", intent: use ?? null, composition: projectDir, ...(compositionDigest ? { compositionDigest } : {}) });
+}
+
+/** What keeping this render's version did: the version kept, or why it could not be (ISA F1). */
+export type VersionKept = { n: number | null; digest: string; files: number; added: number; addedBytes: number } | { error: string };
+
+/**
+ * Keep the composition this render came from as a version (ISA F1). Never throws: a store that cannot be written logs
+ * one stderr line and the render goes on, its row then digesting the composition itself (ISC-5).
+ */
+export function keepRenderVersion(projectDir: string): VersionKept {
+  try {
+    const k = keepComposition(projectDir);
+    return { n: null, digest: k.digest, files: k.files, added: k.added, addedBytes: k.addedBytes };
+  } catch (e) {
+    const error = e instanceof Error ? e.message : String(e);
+    try { process.stderr.write(`[hyperframes:versions] this render's version was not kept: ${error}\n`); } catch { /* stderr closed */ }
+    return { error };
+  }
+}
+
+/** The project's ISA.md (a file, or a symlink to its governing ISA), or null. */
+export function projectIsa(projectDir: string): string | null {
+  const p = join(resolve(projectDir), "ISA.md");
+  return existsSync(p) ? p : null;
+}
+
+/**
+ * After the render row is written: this version's number, and one [hyperframes:isa] line when a project cut more than
+ * once has no ISA.md (ISA F3). Never throws and never changes the render's outcome (ISC-14).
+ */
+export async function versionNote(projectDir: string, kept: VersionKept): Promise<{ versions: number | null; isa: string | null }> {
+  const isa = projectIsa(projectDir);
+  let versions: Version[] | null = null;
+  try { versions = await listVersions(projectDir); } catch { /* the note is advisory */ }
+  if ("digest" in kept && versions) kept.n = versions.find((v) => v.digest === kept.digest)?.n ?? null;
+  if (!isa && versions && versions.length > 1) {
+    try { process.stderr.write(`[hyperframes:isa] ${canonical(projectDir)} has ${versions.length} versions and no ISA.md: write one (or symlink its governing ISA there) so the next version climbs toward a written ideal state\n`); } catch { /* stderr closed */ }
+  }
+  return { versions: versions?.length ?? null, isa };
 }
 
 /** The CLI's 4K --resolution preset for a root of these dimensions; any other root cannot be rendered at scale 2. */
@@ -351,7 +391,7 @@ export function resolutionPreset(width: number, height: number): "landscape-4k" 
   throw new HyperFramesError("input", `scale 2 needs a 1920x1080 or 1080x1920 root, got ${width}x${height}`);
 }
 
-export interface RenderResult { out: string; ms: number; check: CheckResult | null; probe: ProbeResult; gpu: GpuDecision; validation: Validation; motion: MotionResult | null; log: string }
+export interface RenderResult { out: string; ms: number; check: CheckResult | null; probe: ProbeResult; gpu: GpuDecision; validation: Validation; motion: MotionResult | null; log: string; version: VersionKept; versions: number | null; isa: string | null }
 
 function gpuLabel(gpu: GpuDecision): string {
   return `${gpu.mode} (requested ${gpu.requested}${gpu.canary ? `; canary ${gpu.canary.ok ? "passed" : "failed"}: ${gpu.canary.detail}` : ""})`;
@@ -385,8 +425,8 @@ async function decideGpu(browserPath: string, want: GpuRequest): Promise<GpuDeci
 const QUALITIES: readonly Quality[] = ["draft", "standard", "looks", "high", "delivery"];
 
 /**
- * Default worker count from the composition's length. Under 20 s one worker wins (2026-09-24 bench: two were slower,
- * four only ~15% faster on 10 s); longer renders split across a third of the cores, capped at 8, and stream captures
+ * Default worker count from the composition's length. Short renders favor one worker because of startup overhead.
+ * Longer renders split across a third of the cores, capped at 8, and stream captures
  * (HF_CAPTURE_PARALLEL_STREAM, the fastest multi-worker row in the README table).
  */
 export function autoWorkers(durationSec: number, cores = availableParallelism()): number {
@@ -410,7 +450,7 @@ export async function render(opts: RenderOptions): Promise<RenderResult> {
   if (!Number.isInteger(fps) || fps < 1 || fps > 240) throw new HyperFramesError("input", `fps must be an integer 1..240, got ${fps}`);
   const durationHint = readRoot(projectDir).durationSec ?? opts.durationSec ?? 0;
   // Every video system renders through here, so long renders run in parallel by default: frame ranges are captured
-  // across workers and stitched into one encode (principal directive, 2026-10-16).
+  // across workers and stitched into one encode.
   const workers = opts.workers ?? autoWorkers(durationHint);
   if (!Number.isInteger(workers) || workers < 1 || workers > 24) throw new HyperFramesError("input", `workers must be 1..24, got ${workers}`);
   const quality = opts.quality ?? "standard";
@@ -430,6 +470,8 @@ export async function render(opts: RenderOptions): Promise<RenderResult> {
   if (!probe.ok) throw new HyperFramesError("probe", "timeline probe failed", probe.findings);
   const gpu = await decideGpu(inst.browserPath, gpuWant);
 
+  // The version is the composition as the encode is about to load it: kept now, named by the row once the output validates.
+  const version = keepRenderVersion(projectDir);
   mkdirSync(dirname(out), { recursive: true });
   const raw = join(dirname(out), `.${basename(out, extname(out))}.hf-raw.${format}`);
   const work = mkdtempSync(join(tmpdir(), "lifeos-hf-render-"));
@@ -444,8 +486,8 @@ export async function render(opts: RenderOptions): Promise<RenderResult> {
   const timeoutMs = opts.timeoutMs ?? 120_000 + durationSec * 3_000;
   let log = "";
   try {
-    // Screenshot capture is the default: draw-element capture shipped stale frames under load with exit 0
-    // (2026-09-24: most of a batch of simultaneous renders on a loaded machine). A caller may opt back in with PRODUCER_FORCE_SCREENSHOT=false.
+    // Default to screenshot capture because draw-element capture can return stale frames
+    // under load despite a successful exit. Set PRODUCER_FORCE_SCREENSHOT=false to opt in to it.
     const res = await runHyperFrames(args, { timeoutMs, extraEnv: { PRODUCER_FORCE_SCREENSHOT: "true", PRODUCER_BROWSER_GPU_MODE: gpu.mode, ...(workers > 1 ? { HF_CAPTURE_PARALLEL_STREAM: "true" } : {}), ...opts.extraEnv } });
     log = `# gpu: ${gpuLabel(gpu)}\n$ hyperframes ${args.join(" ")}\n${res.stdout}\n${res.stderr}`;
     if (opts.logPath) writeFileSync(opts.logPath, log);
@@ -477,8 +519,9 @@ export async function render(opts: RenderOptions): Promise<RenderResult> {
       reject("validate", "motion was expected but the rendered frames do not change", [{ source: "validate", severity: "error", code: "no-motion", message: `max changed-pixel fraction ${motion.maxChanged} across ${motion.times.length} frames at ${motion.times.join(", ")} s (needs ≥ 0.001)` }]);
     }
   }
-  recordSeamRender(out, projectDir, opts.intent);
-  return { out, ms: Math.round(performance.now() - started), check: checked, probe, gpu, validation, motion, log };
+  recordSeamRender(out, projectDir, opts.intent, "digest" in version ? version.digest : undefined);
+  const note = await versionNote(projectDir, version);
+  return { out, ms: Math.round(performance.now() - started), check: checked, probe, gpu, validation, motion, log, version, ...note };
 }
 
 function tailOf(log: string, lines = 25): string {
@@ -607,7 +650,7 @@ async function main(argv: string[]): Promise<number> {
       const ev = decision.action === "eval" ? { ...(await evalRender(res.out, decision.intent, project)), intent: decision.intent, source: decision.source } : undefined;
       if (logPath) appendFileSync(logPath, `\n${evalLine}\n${ev ? `[hyperframes:eval] exit ${ev.exit} in ${ev.ms} ms; report ${ev.report}\n` : ""}`);
       const evalOut = ev ?? (decision.action === "skip" ? { skipped: decision.reason, source: decision.source } : undefined);
-      console.log(JSON.stringify({ ok: !ev || ev.exit === 0, out: res.out, ms: res.ms, gpu: res.gpu.mode, video: res.validation.info, motion: res.motion && { maxChanged: res.motion.maxChanged }, eval: evalOut }));
+      console.log(JSON.stringify({ ok: !ev || ev.exit === 0, out: res.out, ms: res.ms, gpu: res.gpu.mode, video: res.validation.info, motion: res.motion && { maxChanged: res.motion.maxChanged }, eval: evalOut, version: res.version, versions: res.versions, isa: res.isa }));
       return !ev || ev.exit === 0 ? 0 : 1;
     }
     case "snapshot": {
@@ -633,13 +676,113 @@ async function main(argv: string[]): Promise<number> {
     case "stage-gsap":
       console.log(await stageGsap(resolve(need("project"))));
       return 0;
+    case "versions":
+      return versionsCli(rest);
     case "install": {
       const inst = await ensureInstalled();
       console.log(JSON.stringify({ ok: true, version: inst.version, browser: inst.browserPath, pinned: HYPERFRAMES_VERSION }));
       return 0;
     }
     default:
-      throw new UsageError(`unknown command "${cmd ?? ""}" (render, snapshot, check, bands, stage-gsap, install)`);
+      throw new UsageError(`unknown command "${cmd ?? ""}" (render, snapshot, check, bands, stage-gsap, versions, install)`);
+  }
+}
+
+/** Flags of `versions` that take a value; every other `--x` is a switch, and the rest are positionals. */
+const VERSION_VALUE_FLAGS = new Set(["project", "from", "note", "patch", "path"]);
+
+function parseVersionArgs(argv: string[]): { flags: Map<string, string[]>; switches: Set<string>; positionals: string[] } {
+  const flags = new Map<string, string[]>(), switches = new Set<string>(), positionals: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (!a.startsWith("--")) { positionals.push(a); continue; }
+    const name = a.slice(2);
+    if (!VERSION_VALUE_FLAGS.has(name)) { switches.add(name); continue; }
+    const v = argv[++i];
+    if (v === undefined || v.startsWith("--")) throw new UsageError(`--${name} needs a value`);
+    flags.set(name, [...(flags.get(name) ?? []), v]);
+  }
+  return { flags, switches, positionals };
+}
+
+const kb = (n: number) => n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : `${Math.ceil(n / 1024)} KB`;
+
+/**
+ * `versions list|diff|save|restore` (ISA F2). Exit 0 done, 1 the work failed (a version not kept, a missing piece),
+ * 2 usage. `--json` prints one JSON line; otherwise a short human listing.
+ */
+async function versionsCli(argv: string[]): Promise<number> {
+  const [sub, ...rest] = argv;
+  const { flags, switches, positionals } = parseVersionArgs(rest);
+  const project = flags.get("project")?.[0];
+  if (!project) throw new UsageError("versions needs --project <dir>");
+  if (!existsSync(join(resolve(project), "index.html"))) throw new UsageError(`${resolve(project)} is not a composition (no index.html)`);
+  const json = switches.has("json");
+  const say = (human: string, data: unknown) => console.log(json ? JSON.stringify(data) : human);
+  try {
+    const root = storeRoot();
+    switch (sub) {
+      case "list": {
+        const list = await listVersions(project, root);
+        const lines = list.map((v) => {
+          const count = (k: "render" | "save") => v.events.filter((e) => e.kind === k).length;
+          const kinds = (["render", "save"] as const).filter((k) => count(k)).map((k) => count(k) > 1 ? `${count(k)} ${k}s` : k).join(" + ");
+          const output = v.events.map((e) => e.output).filter(Boolean).pop();
+          const note = v.events.map((e) => e.note).filter(Boolean).pop();
+          return `v${v.n}  ${v.ts.slice(0, 16).replace("T", " ")}  ${v.digest.slice(0, 12)}  ${v.kept ? "kept    " : "not kept"}  ${kinds}${output ? `  ${output}` : ""}${note ? `  "${note}"` : ""}`;
+        });
+        say(list.length ? lines.join("\n") : `${canonical(project)} has no versions yet (render it, or: versions save --project ${project})`, { ok: true, project: canonical(project), versions: list });
+        return 0;
+      }
+      case "diff": {
+        const [a, b] = positionals;
+        if (!a || !b) throw new UsageError("versions diff --project <dir> <a> <b> [--patch <path>]   (a version is vN, now, or a digest prefix)");
+        const list = await listVersions(project, root);
+        const [da, db] = [await resolveSpec(project, a, root, list), await resolveSpec(project, b, root, list)];
+        const [ma, mb] = [needManifest(root, da), needManifest(root, db)];
+        const d = diffManifests(ma, mb);
+        const patch = flags.get("patch")?.[0];
+        let patchText: string | undefined;
+        if (patch) {
+          const rel = relative(resolve(project), resolve(project, patch));
+          const pa = ma.files.find((e) => e[0] === rel), pb = mb.files.find((e) => e[0] === rel);
+          if (!pa && !pb) throw new UsageError(`${rel} is in neither version`);
+          const fa = pa ? piecePath(root, pa[1]) : "/dev/null", fb = pb ? piecePath(root, pb[1]) : "/dev/null";
+          if ((pa && !isText(fa)) || (pb && !isText(fb))) patchText = `${rel} is binary; it ${pa && pb ? "changed" : pa ? "was removed" : "was added"}`;
+          else {
+            const p = Bun.spawnSync(["diff", "-u", "--label", `${a}/${rel}`, "--label", `${b}/${rel}`, fa, fb], { stdout: "pipe", stderr: "pipe" });
+            patchText = p.stdout.toString() || "(no difference)";
+          }
+        }
+        const human = [`${a} (${da.slice(0, 12)}) → ${b} (${db.slice(0, 12)}): ${d.changed.length} changed, ${d.added.length} added, ${d.removed.length} removed, ${d.same} same`,
+          ...d.changed.map((p) => `  ~ ${p}`), ...d.added.map((p) => `  + ${p}`), ...d.removed.map((p) => `  - ${p}`), ...(patchText ? ["", patchText] : [])].join("\n");
+        say(human, { ok: true, a: da, b: db, ...d, ...(patchText !== undefined ? { patch: patchText } : {}) });
+        return 0;
+      }
+      case "save": {
+        const k = save(project, flags.get("note")?.[0], root);
+        const n = (await listVersions(project, root)).find((v) => v.digest === k.digest)?.n ?? null;
+        say(`saved ${canonical(project)} as v${n} (${k.digest.slice(0, 12)}): ${k.files} files, ${k.added} new piece(s), ${kb(k.addedBytes)}`, { ok: true, n, ...k });
+        return 0;
+      }
+      case "restore": {
+        const [spec] = positionals;
+        if (!spec) throw new UsageError("versions restore --project <dir> <version> [--from <other project>] [--path <rel> ...] [--exact]");
+        const from = flags.get("from")?.[0] ?? project;
+        const digest = await resolveSpec(from, spec, root);
+        const r = restore(project, digest, { paths: flags.get("path"), exact: switches.has("exact"), label: `${spec}${from !== project ? ` of ${canonical(from)}` : ""}`, root });
+        const human = [`restored ${r.restored.length} file(s) of ${spec} (${digest.slice(0, 12)}) into ${r.from}; the state before is kept as ${r.savedAs.slice(0, 12)} (versions list shows it)`,
+          ...(r.leftInPlace.length ? [`left in place, not in ${spec}: ${r.leftInPlace.join(", ")} (--exact removes them)`] : []),
+          ...(r.removed.length ? [`removed: ${r.removed.join(", ")}`] : [])].join("\n");
+        say(human, { ok: true, ...r });
+        return 0;
+      }
+      default:
+        throw new UsageError(`versions ${sub ?? ""}: use list, diff, save or restore`);
+    }
+  } catch (e) {
+    if (e instanceof VersionError) { console.error(`[hyperframes:versions] ${e.message}`); if (json) console.log(JSON.stringify({ ok: false, error: e.message })); return 1; }
+    throw e;
   }
 }
 

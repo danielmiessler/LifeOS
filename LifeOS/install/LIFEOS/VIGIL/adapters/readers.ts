@@ -1,7 +1,7 @@
-/** Vigil's own readers: an adapter that has failed every read for 30 minutes is blind, and says so. Reads the tick's ping record (ticks.jsonl), never an adapter's source, so an adapter that is not installed (its ping is not ok and carries not_installed, see common.ts withCursor) is never reported. @version 0.2.0 — a tick with no ping for a reader is unknown, never a break; a streak needs 4 failed reads as well as 30 minutes, so two reads either side of a sleep never report; 3 or more readers going blind together are one outage event. 0.1.0 — first version: a reader that failed for a day was visible only on the dashboard's ping panel. */
+/** Vigil's own readers: an adapter that has failed every read for 30 minutes is blind, and says so. Reads the tick's ping record (ticks.jsonl), never an adapter's source, so an adapter that is not installed (its ping is not ok and carries not_installed, see common.ts withCursor) is never reported. @version 0.0.2.0 — a tick with no ping for a reader is unknown, never a break; a streak needs 4 failed reads as well as 30 minutes, so two reads either side of a sleep never report; 3 or more readers going blind together are one outage event. 0.1.0 — first version: a reader that failed for a day was visible only on the dashboard's ping panel. */
 import { existsSync, readFileSync } from "node:fs";
-import type { VigilEvent } from "../../STATVS/lib/refuse";
-import { readJson, statePath } from "../../STATVS/lib/collectState";
+import type { VigilEvent } from "../../REPLAY/lib/refuse";
+import { readJson, statePath } from "../../REPLAY/lib/collectState";
 import { clip, clock, event, need, withCursor } from "./common";
 
 type Ping = { name: string; ok: boolean; error?: string; not_installed?: true };

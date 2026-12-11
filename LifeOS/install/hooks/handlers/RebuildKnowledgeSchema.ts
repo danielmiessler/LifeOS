@@ -12,7 +12,7 @@
  * Renders in-process and writes ONLY when the render differs from what is on
  * disk, so an unchanged schema costs one string compare and no write.
  *
- * TRIGGER: SessionEnd (called from DocIntegrity.hook.ts)
+ * TRIGGER: SessionEnd (step knowledge-schema of SessionEndMaintenance.hook.ts)
  *
  * READS:
  *   LIFEOS/TOOLS/KnowledgeSchema.ts (via the generator's render())

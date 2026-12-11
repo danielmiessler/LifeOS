@@ -1,5 +1,5 @@
 ---
-version: 1.0.2
+version: 1.0.0.5
 ---
 
 # Location (where you are, from your phone)
@@ -22,13 +22,14 @@ Edit `LIFEOS/USER/LOCATION/config.json`. The template ships with a placeholder h
 | `url` | Your Worker's address, such as `https://your-worker.example.workers.dev`. Add it once the Worker is deployed; sync and health refuse to run without it. |
 | `stale_hours` | How old a position may be before readers fall back to home. Default 6. |
 | `home_radius_m` | How close counts as at home. Default 500. |
+| `precise_calendar_geocoding_consent` | Allows calendar plans to send precise addresses to the public geocoder. Default `false`, which uses cached results and city-level lookups for recognizable U.S. addresses. |
 
 ## Accounts and secrets
 
 Location depends on pieces that live outside the LifeOS tree:
 
 - Overland, an open-source iOS tracking app from the App Store. It is not part of LifeOS and has its own settings.
-- A Cloudflare account and a Worker with its own D1 database, which you build and deploy in your own account. This release does not ship the Worker's code, so build it to the contract below with your own Cloudflare tooling. The `pair` and `rotate` commands in `Location.ts` call a Cloudflare skill that is not in this release, so those two do not work here.
+- A Cloudflare account and a Worker with its own D1 database, which you build and deploy in your own account. This release does not ship the Worker's code, so build it to the contract below with your own Cloudflare tooling. The `pair`, `pair-device` and `rotate` commands in `Location.ts` need two things this release does not carry: the Worker's `cloudflare.config.ts` (they read the D1 database id from it) and a `d1_tool` key in `config.json` naming a CLI that runs as `<tool> d1 query <database-id> --sql <sql>`. Without both they stop with an error, so use the manual steps below.
 
   | Route | Key | What it does |
   |---|---|---|
@@ -58,6 +59,8 @@ Setup, in order:
 
 4. In Overland on the iPhone, set the receiver URL to `<your url>/overland`, the token to the write key, and the device id to `iphone`. Allow location **Always**. Set continuous tracking to **Both**, desired accuracy to 100 m and send interval to 5 minutes, then turn tracking on.
 5. Add `url` to `config.json`, then schedule the sync. Scheduled work in LifeOS is a workflow (`LIFEOS/DOCUMENTATION/Workflows/WorkflowsSystem.md`; start with `bun LIFEOS/WORKFLOWS/workflow.ts help --json`). Make one that runs `bun LIFEOS/LOCATION/Location.ts sync` every five minutes. No ready-made definition ships.
+
+A new, replaced or restored iPhone reports nothing until it is set up again. With Overland, repeat step 4 on the new phone (make a new write key and replace the `phone` row if the old phone is out of your hands). The alert for a quiet phone names this fix.
 
 Geocoding uses two public services without keys, Nominatim for the city and Open-Meteo for the timezone, and only at two decimal places and only when you have moved more than 5 km. No key goes in any file in this folder.
 

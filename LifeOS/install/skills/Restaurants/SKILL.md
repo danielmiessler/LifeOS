@@ -6,7 +6,7 @@ evals:
   manual:
     reason: "restaurant recommendations depend on current constraints and the household's evolving preferences"
     falsifier: "the reviewer finds the recommendation conflicts with the requested location, meal context, or recorded dietary and taste preferences"
-version: 1.1.3
+version: 1.0.1.3
 description: The household's food and restaurant preferences, used to recommend where and what to eat. USE WHEN where should we eat, restaurant recommendation, what do we like to eat, our favorite restaurants, pick a place for dinner, date night dinner, find a spot for a cuisine, what beer do we like, food preferences, suggest a restaurant near X, best restaurants in <city>, where to eat on our trip, add a favorite restaurant, remember this place. NOT FOR phoning to book a table, ordering delivery, business search or reviews (a scraping skill or Google Maps), groceries or recipes, business research (an OSINT skill, if installed).
 ---
 

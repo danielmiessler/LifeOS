@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.3
+ * @version 1.0.0.5
  * KnowledgeLint — validates the Knowledge Archive against the kb-v3 contract
  * (KnowledgeSchema.ts). This is Karpathy's "Lint" step, made real: it reports
  * non-conformant notes (missing required fields, un-migrated dialects,
@@ -19,7 +19,7 @@
 
 import { readdirSync, readFileSync, existsSync } from "node:fs";
 import { resolve as pathResolve, join as pathJoin } from "node:path";
-import { parseNote, validate, DIR_TO_TYPE, ALL_DIRS, slugFromPath, SCHEMA_VERSION, type CanonicalType } from "./KnowledgeSchema";
+import { parseNote, validate, DIR_TO_TYPE, ALL_DIRS, slugFromPath, SCHEMA_VERSION, buildSlugIndex, resolveRelatedTargets, DEAD_RELATED_LINK, AMBIGUOUS_RELATED_LINK, type CanonicalType } from "./KnowledgeSchema";
 import { getClaudeDir } from "./Paths"; // public issue #1665 @rogdex24 — aliased resolve sites missed by the 09-03 sweep
 
 const KNOWLEDGE_DIR = pathResolve(getClaudeDir(), "LIFEOS/MEMORY/KNOWLEDGE");
@@ -47,7 +47,19 @@ function main() {
   // note genuinely lacks (e.g. a research note with no source_url) — an honest
   // enrichment gap, not a schema failure. A permanently-red single number would
   // read as noise; splitting keeps the envelope signal clean.
-  const isCompleteness = (problem: string) => problem.startsWith("required for type");
+  // A note with no live `related:` link, or one that links a slug no note has, is a completeness gap too
+  // (public issue #2388, @IvanLeontev-stack): the typed-edge graph is only as good as its edges.
+  // A link to a slug two dirs both hold (People/ and Companies/) has no single target: an ambiguous link is a
+  // completeness gap too (public issue #2828, @Luo0oo).
+  const isCompleteness = (problem: string) =>
+    problem.startsWith("required for type") || problem.startsWith("no live related link") ||
+    problem.startsWith(DEAD_RELATED_LINK) || problem.startsWith(AMBIGUOUS_RELATED_LINK);
+
+  // slug -> dirs over EVERY dir (even under --dir), so a cross-dir link resolves and a slug two dirs share shows
+  // as two entries instead of just "exists" (#2828).
+  const slugIndex = buildSlugIndex(DIRS.flatMap((dir) => listNotes(dir)));
+  const slugCollisions = [...slugIndex.values()].filter((d) => d.length >= 2).length;
+  let danglingEdges = 0, ambiguousEdges = 0;
 
   let total = 0, fullyConformant = 0, envelopeConformant = 0, completenessGaps = 0;
   const problemHistogram = new Map<string, number>();
@@ -61,6 +73,11 @@ function main() {
       const parsed = parseNote(readFileSync(path, "utf8"));
       const dirType = DIR_TO_TYPE[dir] as CanonicalType;
       const viols = validate(parsed, slugFromPath(path), dirType);
+      const { links, live, dead, ambiguous } = resolveRelatedTargets(parsed, slugIndex);
+      danglingEdges += dead.length; ambiguousEdges += ambiguous.length;
+      if (live.length === 0) viols.push({ key: "related", problem: links.length === 0 ? "no live related link (related is empty)" : "no live related link (every slug is dead)" });
+      if (dead.length > 0 && live.length > 0) viols.push({ key: "related", problem: `${DEAD_RELATED_LINK}: ${dead.length} slug(s) with no note` });
+      if (ambiguous.length > 0) viols.push({ key: "related", problem: `${AMBIGUOUS_RELATED_LINK}: ${ambiguous.length} slug(s) held by 2+ dirs` });
       const envelopeViols = viols.filter((v) => !isCompleteness(v.problem));
       if (viols.length === 0) { fullyConformant++; dd.ok++; }
       if (envelopeViols.length === 0) envelopeConformant++;
@@ -86,6 +103,7 @@ function main() {
       fully_conformant: fullyConformant, conformance_pct: Number(pct),
       envelope_conformant: envelopeConformant, envelope_pct: Number(envPct),
       completeness_gaps: completenessGaps,
+      dangling_edges: danglingEdges, ambiguous_edges: ambiguousEdges, slug_collisions: slugCollisions,
       per_dir: Object.fromEntries([...perDir.entries()].map(([d, v]) => [d, v])),
       top_problems: [...problemHistogram.entries()].sort((a, b) => b[1] - a[1]).slice(0, 20),
     }, null, 2));
@@ -98,7 +116,8 @@ function main() {
   console.log(`  Notes:              ${total}`);
   console.log(`  Envelope-conformant: ${envelopeConformant}  (${envPct}%)   ← schema applied correctly`);
   console.log(`  Fully conformant:    ${conformant}  (${pct}%)   ← incl. per-type source fields`);
-  console.log(`  Completeness gaps:   ${completenessGaps} notes miss an optional per-type source field (enrichment, not a schema failure)`);
+  console.log(`  Completeness gaps:   ${completenessGaps} notes miss an optional per-type source field or a live related link (enrichment, not a schema failure)`);
+  console.log(`  Related links:       ${danglingEdges} dead, ${ambiguousEdges} ambiguous; ${slugCollisions} slug(s) held by 2+ dirs`);
   console.log(`\n  Per-dir conformance:`);
   for (const [d, v] of perDir) {
     const p = v.total ? ((v.ok / v.total) * 100).toFixed(0) : "0";

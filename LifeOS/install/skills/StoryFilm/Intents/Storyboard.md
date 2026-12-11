@@ -30,8 +30,8 @@ The one creative stage: `Storyboard.json` for a run whose `Beats.json` exists, i
 ## Gotchas
 
 - The fresh-context review catches the things the writer cannot see: a reused metaphor, a flashback painted at the wrong age, a person with no reference sheet, a shot that lingers where the prose looks away.
-- **"Tired" ages a face by fifteen years (2026-09-17).** A twenty-four-year-old described as "a small tired kind face" came back in her forties; "smooth, soft, no lines, must read as early twenties" fixed it. Give ages as instructions about the face, not adjectives about mood.
-- **The lint's name check keys on one word per character.** Names like "the boss" or "Ana's mother" need an explicit `key` in the bible entry, otherwise the derived key is wrong ("Ana" for the mother) and every shot naming the daughter flags the mother.
+- Describe the character's apparent age directly. An expression or mood should be a separate instruction so it cannot stand in for age.
+- Give a multiword character name its own lint key. For an invented example, use `archivist` for “Iris's archivist” so a shot that names Iris alone does not match both characters.
 
 ## Data & Config
 

@@ -1,8 +1,8 @@
 /**
  * History.ts — one person's whole history with the DA, merged across channels, from a maintained per-person
- * projection of STATVS kept as plain text (conversation-memory ISA ISC-2, ISC-4, ISC-10; read by `people history`).
+ * projection of Replay kept as plain text (conversation-memory ISA ISC-2, ISC-4, ISC-10; read by `people history`).
  *
- * The projection is a rebuildable view of the record, private under the USER tree beside the other STATVS views:
+ * The projection is a rebuildable view of the record, private under the USER tree beside the other Replay views:
  *
  *   <views dir>/people/history/
  *     cursor.json                          {"v":1,"segments":{"personal/<day>/<writer>.jsonl":{"offset":…,"row":…}}}
@@ -16,21 +16,22 @@
  * applies only rows after the cursor (it stats the recent segments of the three writers the history reads) and runs
  * before each history call. A year file is appended to while events arrive in time order; an earlier-dated event (a
  * backfill) or a replaced one rewrites that one file atomically, so every file stays sorted. `rebuild` regenerates the
- * whole tree from STATVS alone into a side tree, resumable through its own cursor, and swaps it in.
+ * whole tree from Replay alone into a side tree, resumable through its own cursor, and swaps it in.
  *
- * What a row means and how facts combine is HistoryFacts.ts, shared with the STATVS view `people-history`, whose
- * `compare` proves these files hold what the record says. Erasure through the STATVS route is not followed yet: after
+ * What a row means and how facts combine is HistoryFacts.ts, shared with the Replay view `people-history`, whose
+ * `compare` proves these files hold what the record says. Erasure through the Replay route is not followed yet: after
  * one, run `people history --rebuild`.
  */
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { statvsDir, viewsDir, type StatvsRow } from "../STATVS/index.ts";
+import { replayDir, viewsDir, type ReplayRow } from "../REPLAY/index.ts";
 import { invariant } from "../TOOLS/Invariant.ts";
 import { withKernelLock } from "../TOOLS/lib/LedgerCore.ts";
 import { getDAName, getPrincipalName } from "../../hooks/lib/identity.ts";
 import { applyFact, digestOf, directEvents, factOf, HISTORY_FILES, lineEvent, type DirectFact, type EventRow, type HistoryStore, type LineFact } from "./HistoryFacts.ts";
 import { canonicalId, recordableId, recordableIdsOf, resolveIn, scrubContact, UNKNOWN_ID, type Index } from "./Identity.ts";
 import { stamp } from "./texts.ts";
+import { fold } from "./NamedIndex.ts";
 
 export const FORMAT = 1;
 /** Read at most this much of a segment per pass, so a long catch-up saves its place as it goes and can resume. */
@@ -254,7 +255,7 @@ export class HistoryShards {
   }
 
   /** Apply rows and write the result. For tests and the backfill's dry run. */
-  applyRows(rows: Iterable<StatvsRow>): number {
+  applyRows(rows: Iterable<ReplayRow>): number {
     const store = this.store();
     let n = 0;
     for (const r of rows) { const f = factOf(r); if (f) { applyFact(store, f); n++; } }
@@ -287,7 +288,7 @@ export class HistoryShards {
    * segment of the day it was written), so the cost follows what is new, never the size of the record. `all` walks
    * every day: a rebuild.
    */
-  follow(recordDir: string = statvsDir(), opts: { all?: boolean } = {}): { rows: number; segments: number } {
+  follow(recordDir: string = replayDir(), opts: { all?: boolean } = {}): { rows: number; segments: number } {
     mkdirSync(this.root, { recursive: true, mode: 0o700 });
     const r = withKernelLock(join(this.root, ".lock"), () => this.followLocked(recordDir, opts), { deadlineMs: 15_000, retryMs: 10 });
     if (!r.ok) throw new Error(`history projection is busy: ${r.message}`);
@@ -322,8 +323,8 @@ export class HistoryShards {
           let lastRow: string | null = cursor[rel]?.row ?? null;
           for (const line of buf.subarray(0, end).toString("utf8").split("\n")) {
             if (!line) continue;
-            let row: StatvsRow;
-            try { row = JSON.parse(line) as StatvsRow; } catch { continue; } // a torn line is the record's to report
+            let row: ReplayRow;
+            try { row = JSON.parse(line) as ReplayRow; } catch { continue; } // a torn line is the record's to report
             if (typeof row?.id === "string") lastRow = row.id;
             const f = factOf(row);
             if (f) { applyFact(store, f); rows++; }
@@ -365,7 +366,7 @@ export class HistoryShards {
     try { return readdirSync(join(this.root, "people")).map(idOfDir).sort(); } catch { return []; }
   }
 
-  /** The same per-person digest the STATVS view renders, over every shard. */
+  /** The same per-person digest the Replay view renders, over every shard. */
   digest(): ReturnType<typeof digestOf> {
     const events: EventRow[] = [];
     for (const id of this.people()) for (const y of this.years(id)) events.push(...this.read(id, y));
@@ -374,17 +375,17 @@ export class HistoryShards {
 }
 
 /** Open the projection and bring it up to the record. */
-export function openHistory(root = historyRoot(), recordDir = statvsDir()): HistoryShards {
+export function openHistory(root = historyRoot(), recordDir = replayDir()): HistoryShards {
   const p = new HistoryShards(root);
   p.follow(recordDir);
   return p;
 }
 
 /**
- * Regenerate the projection from STATVS alone. It builds into `<root>.rebuild`, which an interrupted rebuild resumes
+ * Regenerate the projection from Replay alone. It builds into `<root>.rebuild`, which an interrupted rebuild resumes
  * from its own cursor, and only a finished one replaces the live tree.
  */
-export function rebuildHistory(root = historyRoot(), recordDir = statvsDir()): { rows: number; segments: number } {
+export function rebuildHistory(root = historyRoot(), recordDir = replayDir()): { rows: number; segments: number } {
   const side = `${root}.rebuild`;
   const r = new HistoryShards(side).follow(recordDir, { all: true });
   const old = `${root}.old`;
@@ -475,10 +476,10 @@ function itemOf(e: EventRow, mine: Set<string>, personName: string, nameOf: (id:
 
 // ── search ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
-/** Lowercase, accents folded: "Zoë" and "zoe" match. */
-export const fold = (s: string): string => s.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
+// One definition, in the module the prompt hook can load without the rest of People.
+export { fold };
 
-/** Each query word, with the other names of anyone People knows by it: "sasa" also finds the full name and nickname. */
+/** Expand each query word with the matching contact's other names so aliases and full names are searchable. */
 export function aliasTerms(query: string, ix: Index): string[][] {
   const words = fold(query).split(/\s+/).filter(Boolean);
   const names = new Map<string, Set<string>>();

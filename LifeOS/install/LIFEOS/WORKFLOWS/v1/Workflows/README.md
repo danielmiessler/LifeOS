@@ -104,7 +104,6 @@ This is an in-process runner. It does not promise durable queues, interrupted-ru
 Legacy `{name, description, actions: [...]}` pipelines still run, preserving full-output piping and final-step output. `P_EXAMPLE_SUMMARIZE_AND_FORMAT.yaml` demonstrates the new form; `P_EXAMPLE_FORMAT.yaml` exercises the legacy form. User pipeline overrides remain first, with fallback only when a file is absent; a broken override is never silently replaced by a framework file.
 
 ```bash
-bun test Workflows   # source tree only; tests are not in the public release
 bun run typecheck
 bun Workflows/verify-cloud.ts /path/to/workerd
 ```

@@ -1,5 +1,5 @@
 /**
- * @version 1.0.1
+ * @version 1.0.0.3
  * advisory-readback.ts — deliver advisory findings at SessionStart.
  *
  * The SessionEnd advisory checkers (MemoryDirIntegrity, KnowledgeConformance)
@@ -29,6 +29,7 @@
 
 import { readFileSync, writeFileSync, mkdirSync } from 'fs';
 import { dirname } from 'path';
+import { createHash } from 'node:crypto';
 import { lifeosPath } from './paths';
 import { readLatestByType, findingsOf, type EventRecord, type Finding } from './events';
 
@@ -51,23 +52,25 @@ function nowIso(): string {
 export const ADVISORY_EVENT_TYPES = [
   'doc.integrity.memory_dir',
   'doc.integrity.knowledge_conformance',
+  'doc.integrity.arch_summary',
 ] as const;
 
 /** Sessions a nonempty, unchanged finding set stays quiet before re-announcing. */
 export const RE_EMIT_AFTER_SESSIONS = 20;
 
-/** Findings shown in full before the digest collapses to a count. */
+/** Number of category counts shown. */
 export const MAX_DIGEST_LINES = 3;
 
 /** Short label per event type, so a digest line says where it came from. */
 const TYPE_LABELS: Record<string, string> = {
   'doc.integrity.memory_dir': 'memory-dirs',
   'doc.integrity.knowledge_conformance': 'knowledge',
+  'doc.integrity.arch_summary': 'arch-summary',
 };
 
 export interface AdvisoryMarker {
   v: 1;
-  /** Sorted finding identities as of the last digest impression. */
+  /** Sorted digests of finding identities as of the last impression. */
   keys: string[];
   /** SessionStarts since the last impression, for the slow re-emission. */
   sessions_since_emit: number;
@@ -89,9 +92,9 @@ export function markerPath(): string {
   return lifeosPath('MEMORY', 'STATE', 'advisory-readback.json');
 }
 
-/** Identity of a finding across the whole digest: type + the emitter's key. */
+/** The marker needs stable identities only. An emitter's key can contain file-derived text. */
 export function findingId(f: TypedFinding): string {
-  return `${f.type} ${f.key}`;
+  return createHash('sha256').update(JSON.stringify([f.type, f.key])).digest('hex');
 }
 
 /** Flatten the per-type latest events into one finding list, order stable. */
@@ -151,16 +154,13 @@ export function decideDigest(
 
 /** Render the digest. Pure; caller decides whether it is shown. */
 export function renderDigest(findings: TypedFinding[], maxLines: number = MAX_DIGEST_LINES): string {
-  const lines = findings
-    .slice(0, maxLines)
-    // One finding is one line. `detail` carries on-disk directory names, so a
-    // newline in one would let a directory shape the surrounding SessionStart
-    // text rather than appear inside it.
-    .map((f) => `  [${TYPE_LABELS[f.type] ?? f.type}] ${String(f.detail).replace(/\s+/g, ' ').trim()}`);
-  const remainder = findings.length - lines.length;
-  if (remainder > 0) {
-    lines.push(`  …and ${remainder} more — see MEMORY/STATE/events.jsonl`);
+  const counts = new Map<string, number>();
+  for (const finding of findings) {
+    const label = Object.hasOwn(TYPE_LABELS, finding.type) ? TYPE_LABELS[finding.type]! : 'other';
+    counts.set(label, (counts.get(label) ?? 0) + 1);
   }
+  const lines = [...counts].slice(0, maxLines).map(([label, count]) => `  [${label}] ${count}`);
+  lines.push('  See MEMORY/STATE/events.jsonl for the local diagnostic report.');
   return `**Advisory findings from the last session (${findings.length}):**\n${lines.join('\n')}`;
 }
 

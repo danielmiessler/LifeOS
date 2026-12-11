@@ -11,11 +11,15 @@
  * Voice runs (run.json mode "voice") also stage the post page for `read` beats: Assets/post.png with its
  * meta and the validated sentence map (post.sentences.json, scaled to image pixels), and the corner shows
  * the presenter from Config.json (the author's portrait and label) instead of the DA. A clone-narrated voice
- * run (run.json narrator "clone") carries the vendor-neutral "AI VOICE CLONE" credit on the badge
- * (Theme VOICE_CREDIT); it names no vendor and needs no logo files. A DA-read voice run
+ * run (run.json narrator "clone") carries the "AI CLONE · ELEVENLABS" credit on the badge
+ * (Theme VOICE_CREDIT); it is plain text that names the voice vendor and needs no logo files. A DA-read voice run
  * (narrator "da") wears Config.json narrators.da instead: the DA's portrait, the author's label (the words are
  * the author's), and a read-by line naming the DA; it never carries the clone credit. A run.json `label` replaces the author
  * label for that run alone; when it names the DA itself (the DA reads a post it wrote), the badge says so.
+ *
+ * A voice run whose narrator has Config.json `disclaimer.<narrator>` text opens on the disclaimer card (Page.ts
+ * disclaimerCard, Theme DISCLAIMER): props.disclaimer carries the text with {LABEL} filled in. A clone run must have one
+ * (Setup runDisclaimer refuses it before anything is staged); recorded and DA runs carry a card only when configured.
  */
 import { copyFileSync, existsSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -26,7 +30,7 @@ import { FPS, HEIGHT, NARRATORS, TARGET_LUFS, VOICE_TARGET_LUFS, VOICE_TRUE_PEAK
 import type { Region } from "./Capture.ts";
 import type { CaptureMeta, ReadPost } from "./CompositionTypes.ts";
 import { parsePostSentences, scaleRect, scaleSentences } from "./ReadSync.ts";
-import { avatarPath, cornerLogoPath, daNarratorConfig, presenterConfig, type DaNarrator, type Presenter } from "./Setup.ts";
+import { avatarPath, cornerLogoPath, daNarratorConfig, loadDisclaimers, presenterConfig, runDisclaimer, type DaNarrator, type Disclaimers, type Presenter } from "./Setup.ts";
 import type { BadgeCopy, BadgeVariant, Palette, StagedFace } from "./Theme.ts";
 
 export type RunMode = "essay" | "voice";
@@ -61,6 +65,8 @@ export interface EssayProps {
   possessive?: string;
   /** Voice mode: the words the badge prints (Config.json badge over Theme DEFAULT_BADGE_COPY). */
   badgeCopy?: BadgeCopy;
+  /** Voice mode: the disclaimer card's text (Config.json disclaimer.<narrator>, {LABEL} filled in); absent means no card. */
+  disclaimer?: string;
 }
 
 /** The capture id Capture.ts writes the post page under (Assets/post.png, post.meta.json, post.sentences.json). */
@@ -181,17 +187,12 @@ export function fontProps(): StagedFace[] {
   return configuredFaces().map(({ id, family, weight, style }) => ({ id, family, weight, style }));
 }
 
-export function stageRun(runDir: string, opts: { captions?: boolean } = {}): { props: EssayProps; propsPath: string } {
+/** `disclaimers` replaces Config.json `disclaimer` (tests); unset reads the config. */
+export function stageRun(runDir: string, opts: { captions?: boolean; disclaimers?: Disclaimers } = {}): { props: EssayProps; propsPath: string } {
   const paths = runPaths(runDir);
   const script = loadScript(runDir);
   const timeline = loadTimeline(runDir);
   invariant(existsSync(paths.narrationWav), "narration.wav missing — run narrate first");
-  const stage = join(publicDir(), "runs", script.slug);
-  rmSync(stage, { recursive: true, force: true });
-  ensureDir(stage);
-  copyFileSync(paths.narrationWav, join(stage, "narration.wav"));
-  const bed = existsSync(paths.bedWav);
-  if (bed) copyFileSync(paths.bedWav, join(stage, "bed.wav"));
   const mode = runMode(runDir);
   const narrator = mode === "voice" ? runNarrator(runDir) : undefined;
   invariant(mode !== "voice" || narrator, "voice run needs a run.json narrator (recorded, clone or da): a run with no narrator would render with no voice credit");
@@ -199,6 +200,13 @@ export function stageRun(runDir: string, opts: { captions?: boolean } = {}): { p
   const label = mode === "voice" ? runLabel(runDir) : undefined;
   const presenter = corner && label ? { ...corner, label } : corner;
   invariant(mode === "essay" || presenter, "voice run needs Config.json presenter.avatar (the author's portrait)");
+  const disclaimer = mode === "voice" && presenter ? runDisclaimer(narrator, presenter.label, opts.disclaimers ?? loadDisclaimers()) : undefined;
+  const stage = join(publicDir(), "runs", script.slug);
+  rmSync(stage, { recursive: true, force: true });
+  ensureDir(stage);
+  copyFileSync(paths.narrationWav, join(stage, "narration.wav"));
+  const bed = existsSync(paths.bedWav);
+  if (bed) copyFileSync(paths.bedWav, join(stage, "bed.wav"));
   const avatar = presenter?.avatar ?? avatarPath();
   invariant(existsSync(avatar), `avatar missing at ${avatar}`);
   copyFileSync(avatar, join(stage, "avatar.png"));
@@ -260,6 +268,7 @@ export function stageRun(runDir: string, opts: { captions?: boolean } = {}): { p
     ...(presenter ? { badge: presenter.badge, badgeCopy: loadBadgeCopy() } : {}),
     ...(narrator ? { narrator } : {}),
     ...(presenter && isDaNarrator(presenter) ? { reader: presenter.reader, possessive: presenter.possessive } : {}),
+    ...(disclaimer ? { disclaimer } : {}),
   };
   const propsPath = join(stage, "props.json");
   writeJson(propsPath, props);

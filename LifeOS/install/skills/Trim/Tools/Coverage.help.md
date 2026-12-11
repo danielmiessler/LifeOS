@@ -39,10 +39,3 @@ One JSON line on stdout:
 ```
 
 Exit codes: 0 every token survives (or the excerpt is verbatim), 1 something is missing, 2 usage error or unreadable file.
-
-## Tests
-
-```bash
-# Fixture tests live in the maintainer source tree and are not in the public release.
-bun test ./skills/Trim
-```

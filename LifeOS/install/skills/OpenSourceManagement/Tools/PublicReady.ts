@@ -2,8 +2,8 @@
 /**
  * PublicReady.ts — is a private repo safe to make public, and the clean export that makes it so.
  *
- *   audit  <repo> [--json] [--no-build] [--build "<cmd>"] [--history-ok] [--reviewed <sha>]
- *   export <repo> --out <dir> [--json] [--no-build] [--build "<cmd>"] [--reviewed <sha>]
+ *   audit  <repo> [--json] [--no-build] [--build "<cmd>"] [--history-ok] [--reviewed <sha>] [--licenses-reviewed <tree>]
+ *   export <repo> --out <dir> [--json] [--no-build] [--build "<cmd>"] [--reviewed <sha>] [--licenses-reviewed <tree>]
  *   live   <owner/repo> [--json]          after publishing: public, social preview, vuln reporting, CI
  *   live   --all <owner> [--json]         the same for every public, non-fork, non-archived repo
  *
@@ -11,6 +11,9 @@
  * repo's .publicignore into a NEW repo with one UTC-dated commit, then audits that export,
  * so private history never travels. Neither command pushes, creates a remote, or changes
  * visibility: publishing is the principal's call (Permission Boundaries P7).
+ * For package.json, review direct and transitive dependency licenses for the tree being audited.
+ * Record that review with --licenses-reviewed and the full output of git rev-parse 'HEAD^{tree}'.
+ * For export, use the export tree hash the first run reports; a repeat export of the same tree uses the same hash.
  *
  * Exit: 0 READY · 1 NOT READY · 2 usage or the repo is unreadable.
  */
@@ -105,8 +108,7 @@ export function checkSecrets(repo: string, run: Runner): Check[] {
   }
   if (!has("gitleaks")) out.push({ id: "gitleaks", status: "unavailable", summary: "gitleaks not installed (brew install gitleaks)" });
   else {
-    // gitleaks exits 1 both for "leaks found" and for a fatal error (an unwritable report path
-    // did this on 2026-10-12), so the verdict comes from the report file, never the exit code.
+    // gitleaks uses exit 1 for both leaks and fatal errors. Read the report to determine which occurred.
     const report = join(process.env.TMPDIR ?? "/tmp", `publicready-gitleaks-${process.pid}-${Date.now()}.json`);
     const r = run(["gitleaks", "detect", "--source", repo, "--no-banner", "--redact", "--report-format", "json", "--report-path", report], repo);
     let finds: any[] | null = null;
@@ -147,7 +149,7 @@ export function cargoDrift(repo: string, run: Runner): string[] {
  * Dependency licenses as committed at HEAD. cargo metadata reads the working tree, so an uncommitted manifest or
  * lockfile edit could hide a dependency that HEAD still publishes; that case is unavailable until the tree matches HEAD.
  */
-export function checkDependencyLicenses(repo: string, run: Runner, files: string[] = tracked(repo, run)): Check {
+export function checkDependencyLicenses(repo: string, run: Runner, files: string[] = tracked(repo, run), licensesReviewed?: string): Check {
   if (files.includes("Cargo.toml")) {
     if (!has("cargo")) return { id: "dep-licenses", status: "unavailable", summary: "Cargo.toml present but cargo is not installed" };
     const drift = cargoDrift(repo, run);
@@ -170,7 +172,16 @@ export function checkDependencyLicenses(repo: string, run: Runner, files: string
     return { id: "dep-licenses", status: "pass", summary: `${n} Cargo dependencies, all permissive or with a permissive arm` };
   }
   if (files.includes("package.json")) {
-    return { id: "dep-licenses", status: "unavailable", summary: "package.json present: npm dependency licenses are not checked by this tool yet; review them by hand" };
+    const result = run(["git", "rev-parse", "HEAD^{tree}"], repo);
+    const tree = result.out.trim();
+    if (result.code !== 0 || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)) {
+      return { id: "dep-licenses", status: "unavailable", summary: "cannot determine the exact tree for JavaScript dependency license review" };
+    }
+    if (licensesReviewed === tree) {
+      return { id: "dep-licenses", status: "pass", summary: `manual JavaScript dependency license review recorded for tree ${tree}` };
+    }
+    if (licensesReviewed) return { id: "dep-licenses", status: "fail", summary: `--licenses-reviewed must match the audited tree ${tree}` };
+    return { id: "dep-licenses", status: "unavailable", summary: `review direct and transitive JavaScript dependency licenses for this tree, then pass --licenses-reviewed ${tree}` };
   }
   return { id: "dep-licenses", status: "pass", summary: "no dependency manifest found" };
 }
@@ -249,7 +260,7 @@ export function checkCleanBuild(repo: string, cmd: string | null, run: Runner): 
   }
 }
 
-export interface Opts { build?: string | null; noBuild?: boolean; historyOk?: boolean; reviewed?: string; reviewRepo?: string; run?: Runner }
+export interface Opts { build?: string | null; noBuild?: boolean; historyOk?: boolean; reviewed?: string; reviewRepo?: string; licensesReviewed?: string; run?: Runner }
 
 /**
  * The independent review must cover the exact commit that goes public. A fix made after the
@@ -283,12 +294,17 @@ export function audit(repoIn: string, opts: Opts = {}): Report {
     ...checkHead(repo, files, run),
     checkLicense(files),
     checkReadme(repo, files, run),
-    checkDependencyLicenses(repo, run, files),
+    checkDependencyLicenses(repo, run, files, opts.licensesReviewed),
     checkHistory(repo, run),
     checkReview(opts.reviewRepo ?? repo, opts.reviewed, run),
   ];
-  if (!opts.noBuild) checks.push(checkCleanBuild(repo, opts.build ?? detectBuild(repo, files), run));
-  else checks.push({ id: "clean-build", status: "unavailable", summary: "skipped (--no-build)" });
+  if (!opts.noBuild && opts.build) checks.push(checkCleanBuild(repo, opts.build, run));
+  else {
+    const detected = opts.noBuild ? null : detectBuild(repo, files);
+    const summary = opts.noBuild ? "skipped (--no-build)" :
+      `use --build with a reviewed command and repository${detected ? ` (detected ${detected})` : ""}`;
+    checks.push({ id: "clean-build", status: "unavailable", summary });
+  }
   if (opts.historyOk) for (const c of checks) if (c.id === "history" && c.status === "warn") c.status = "pass";
   const blocked = checks.some((c) => c.status === "fail" || c.status === "unavailable");
   return { repo, mode: "audit", verdict: blocked ? "NOT READY" : "READY", checks };
@@ -426,11 +442,11 @@ if (import.meta.main) {
     process.exit(rows.every((r) => r.ok) ? 0 : 1);
   }
   if (!cmd || !repo || !["audit", "export"].includes(cmd) || (cmd === "export" && !val("--out"))) {
-    console.error("usage: PublicReady.ts audit <repo> [--json] [--no-build] [--build \"<cmd>\"] [--history-ok] [--reviewed <sha>]\n       PublicReady.ts export <repo> --out <dir> [--json] [--no-build] [--build \"<cmd>\"] [--reviewed <sha>]\n       PublicReady.ts live <owner/repo> | --all <owner> [--json]");
+    console.error("usage: PublicReady.ts audit <repo> [--json] [--no-build] [--build \"<cmd>\"] [--history-ok] [--reviewed <sha>] [--licenses-reviewed <tree>]\n       PublicReady.ts export <repo> --out <dir> [--json] [--no-build] [--build \"<cmd>\"] [--reviewed <sha>] [--licenses-reviewed <tree>]\n       PublicReady.ts live <owner/repo> | --all <owner> [--json]");
     process.exit(2);
   }
   try {
-    const opts: Opts = { build: val("--build") ?? undefined, noBuild: flag("--no-build"), historyOk: flag("--history-ok"), reviewed: val("--reviewed") };
+    const opts: Opts = { build: val("--build") ?? undefined, noBuild: flag("--no-build"), historyOk: flag("--history-ok"), reviewed: val("--reviewed"), licensesReviewed: val("--licenses-reviewed") };
     const r = cmd === "audit" ? audit(repo, opts) : exportRepo(repo, val("--out")!, opts);
     console.log(flag("--json") ? JSON.stringify(r, null, 2) : render(r));
     process.exit(r.verdict === "READY" ? 0 : 1);

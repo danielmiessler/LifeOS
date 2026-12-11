@@ -4,7 +4,7 @@
  *
  * STATUS: off. Every command but `progress` exits with TALK_OFF_MESSAGE unless
  * USER/CUSTOMIZATIONS/TALK/config.json sets `"enabled": true`. The voice side that used to sit on top
- * (a third-party conversational agent) is gone; Talk stays off until it is rebuilt on Fish.
+ * (a third-party conversational agent) is gone; Talk stays off until it is rebuilt on ElevenLabs.
  *
  * What remains is the session side: Pulse (`LIFEOS/PULSE/modules/talk.ts`) carries what the principal
  * settles out loud to the session as a message, and the session's progress back to the voice side.
@@ -39,8 +39,8 @@ export function readConfig(): { enabled?: boolean } {
   return parsed as { enabled?: boolean };
 }
 
-/** Talk's voice side is gone and it is off until it is rebuilt on the Fish voice stack. */
-export const TALK_OFF_MESSAGE = "Talk is off for now: its voice side is being rebuilt on Fish.";
+/** Talk's voice side is gone and it is off until it is rebuilt on the ElevenLabs voice stack. */
+export const TALK_OFF_MESSAGE = "Talk is off for now: its voice side is being rebuilt on ElevenLabs.";
 /** Fails closed: Talk runs only when the config says `"enabled": true`; missing, unreadable or malformed config is off. */
 export function talkEnabled(): boolean {
   try { return readConfig().enabled === true; } catch { return false; }

@@ -1,5 +1,5 @@
 /**
- * Vigil's writes to STATVS (migration design §2.4, §3 Lane D; Vigil ISC-439, ISC-448, ISC-449; STATVS ISC-94).
+ * Vigil's writes to Replay (migration design §2.4, §3 Lane D; Vigil ISC-439, ISC-448, ISC-449; Replay ISC-94).
  *
  * Stream `vigil`, writer `wf:vigil-tick`: one `decision` row per answered row. `ref` is the answered
  * row id; the row never copies its title or summary and carries no severity, so nothing re-reads or
@@ -23,12 +23,12 @@
  *
  * Stage p1: the live tick writes only the tick row and the shadow comparison here, and only under
  * dual-write. The legacy mirrors (appendNotification, appendDigest) are p2.
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { sep } from "node:path";
-import { append, credentialRefusal, personalRefusal, type AppendResult, type StatvsInput, type StatvsRow } from "../STATVS/index";
+import { append, credentialRefusal, personalRefusal, type AppendResult, type ReplayInput, type ReplayRow } from "../REPLAY/index";
 import { invariant, InvariantViolation } from "../TOOLS/Invariant";
 import { OUTCOMES, outcomeOf, outcomesFor, type Delivery, type Outcome, type RowOutcome } from "./Outcome";
 import type { VigilPolicy } from "./Policy";
@@ -70,7 +70,7 @@ export type DecisionInput = RowOutcome & {
 };
 
 export type WriteDecisionResult =
-  | { ok: true; row: StatvsRow; minimal?: true }
+  | { ok: true; row: ReplayRow; minimal?: true }
   | { ok: true; spooled: true; claimed: true }
   | { ok: false; claimed: true }
   | { ok: false; refused: string };
@@ -151,12 +151,12 @@ function minimalData(d: DecisionInput, refusal: string): Record<string, unknown>
   };
 }
 
-function decisionRow(d: DecisionInput, data: Record<string, unknown>): StatvsInput {
+function decisionRow(d: DecisionInput, data: Record<string, unknown>): ReplayInput {
   return { writer: DECISION_WRITER, stream: DECISION_STREAM, class: "personal", kind: "decision", ref: d.answers, data };
 }
 
 /** Write one decision row (see the module header). Never throws except an InvariantViolation. */
-export function writeDecision(d: DecisionInput, opts: { appendImpl?: (input: StatvsInput) => AppendResult } = {}): WriteDecisionResult {
+export function writeDecision(d: DecisionInput, opts: { appendImpl?: (input: ReplayInput) => AppendResult } = {}): WriteDecisionResult {
   invariant(okId(d.answers), "a decision answers a real row id");
   invariant((OUTCOMES as readonly string[]).includes(d.outcome), `a decision has one of the six outcomes: ${d.outcome}`);
   invariant(d.delivery === undefined || d.outcome === "tell_now", "only a tell-now decision carries a delivery");
@@ -174,13 +174,13 @@ export function writeDecision(d: DecisionInput, opts: { appendImpl?: (input: Sta
 }
 
 /** One decision per answered row, in order. Two decisions for one row in a batch is an impossible state. */
-export function writeDecisions(list: DecisionInput[], opts: { appendImpl?: (input: StatvsInput) => AppendResult } = {}): WriteDecisionResult[] {
+export function writeDecisions(list: DecisionInput[], opts: { appendImpl?: (input: ReplayInput) => AppendResult } = {}): WriteDecisionResult[] {
   invariant(new Set(list.map((d) => d.answers)).size === list.length, "one decision row per answered row");
   return list.map((d) => writeDecision(d, opts));
 }
 
 /** Append one vigil-log row. Best-effort: the result says what happened, nothing is thrown but an InvariantViolation. */
-function logRow(kind: string, title: string, data: Record<string, unknown>, ref?: string, appendImpl: (input: StatvsInput) => AppendResult = append): AppendResult {
+function logRow(kind: string, title: string, data: Record<string, unknown>, ref?: string, appendImpl: (input: ReplayInput) => AppendResult = append): AppendResult {
   invariant(VERDICT.test(kind), "a vigil-log row names its kind");
   return appendImpl({ writer: LOG_WRITER, stream: LOG_STREAM, class: "personal", kind, title, data, ...(ref ? { ref } : {}) });
 }
@@ -229,7 +229,7 @@ const wordsOf = (w: { title?: string; why?: string; reworded?: string; note?: st
 };
 
 /** An editor verdict on an event (ref = its decision row): ids, the verdict and a hash; the words go to editor-words.jsonl. */
-export function writeEditorRow(e: { event_id: string; verdict: string; ref?: string; title?: string; why?: string; reworded?: string }, opts: { appendImpl?: (input: StatvsInput) => AppendResult } = {}): AppendResult {
+export function writeEditorRow(e: { event_id: string; verdict: string; ref?: string; title?: string; why?: string; reworded?: string }, opts: { appendImpl?: (input: ReplayInput) => AppendResult } = {}): AppendResult {
   invariant(okId(e.event_id) && VERDICT.test(e.verdict) && (e.ref === undefined || okId(e.ref)), "an editor row carries an event id, a short verdict and a row ref");
   const words = wordsOf(e), data: Record<string, unknown> = { event_id: e.event_id, verdict: e.verdict };
   if (words) { data.words_sha256 = sha256(words); saveWords({ event_id: e.event_id, words_sha256: data.words_sha256 as string, ...(e.title ? { title: e.title } : {}), ...(e.why ? { why: e.why } : {}), ...(e.reworded ? { reworded: e.reworded } : {}) }); }
@@ -237,7 +237,7 @@ export function writeEditorRow(e: { event_id: string; verdict: string; ref?: str
 }
 
 /** A feedback label (good, noise, missed) on a decision: ids, the label and a hash of any note; the note stays local. */
-export function writeLabel(l: { event_id: string; verdict: string; ref?: string; note?: string }, opts: { appendImpl?: (input: StatvsInput) => AppendResult } = {}): AppendResult {
+export function writeLabel(l: { event_id: string; verdict: string; ref?: string; note?: string }, opts: { appendImpl?: (input: ReplayInput) => AppendResult } = {}): AppendResult {
   invariant(okId(l.event_id) && VERDICT.test(l.verdict) && (l.ref === undefined || okId(l.ref)), "a label carries an event id, a short verdict and a row ref");
   const words = wordsOf({ note: l.note }), data: Record<string, unknown> = { event_id: l.event_id, verdict: l.verdict };
   if (words) { data.words_sha256 = sha256(words); saveWords({ event_id: l.event_id, words_sha256: data.words_sha256 as string, note: l.note! }); }
@@ -246,7 +246,7 @@ export function writeLabel(l: { event_id: string; verdict: string; ref?: string;
 
 /** The tick's own run, as the vigil-log `tick` row: counts and pings, every error string filtered first. */
 export type TickRowInput = { ts: string; duration_ms: number; collected: number; routed: number; pings: Array<{ name: string; ok: boolean; error?: string; not_installed?: true; events: number; ms: number }>; baseline?: true; dry_run?: true; error?: string; brief_sent?: true };
-export function writeTickRow(t: TickRowInput, opts: { appendImpl?: (input: StatvsInput) => AppendResult } = {}): AppendResult {
+export function writeTickRow(t: TickRowInput, opts: { appendImpl?: (input: ReplayInput) => AppendResult } = {}): AppendResult {
   invariant(Number.isFinite(Date.parse(t.ts)) && t.duration_ms >= 0 && t.collected >= 0 && t.routed >= 0, "a tick row carries a real ts and non-negative counts");
   const pings = t.pings.map((p) => ({ name: safeText(p.name, 64), ok: p.ok, events: p.events, ms: p.ms, ...(p.not_installed ? { not_installed: true } : {}), ...(p.error !== undefined ? { error: safeText(p.error) } : {}) }));
   const data: Record<string, unknown> = { tick_ts: t.ts, duration_ms: t.duration_ms, collected: t.collected, routed: t.routed, pings };
@@ -274,7 +274,7 @@ export type ShadowCompare = {
   batch_capped?: true;
 };
 export const storyHash = (key: string): string => sha256(key).slice(0, 16);
-export function writeShadowCompare(c: ShadowCompare, opts: { appendImpl?: (input: StatvsInput) => AppendResult } = {}): AppendResult {
+export function writeShadowCompare(c: ShadowCompare, opts: { appendImpl?: (input: ReplayInput) => AppendResult } = {}): AppendResult {
   invariant([c.read, c.compared, c.agreed, c.only_shadow, c.only_legacy, c.skipped, c.ms].every((n) => Number.isInteger(n) && n >= 0) && c.agreed <= c.compared, "a shadow comparison carries non-negative counts");
   invariant([...c.shadow_told_hash, ...c.legacy_told_hash].every((h) => /^[0-9a-f]{16}$/.test(h)), "told stories are hashed, never named");
   const reasons = Object.fromEntries(Object.entries(c.disagreement_reasons).map(([r, n]) => [safeText(r, 120), n] as const));
@@ -303,7 +303,7 @@ type Routed = Pick<Decision, "action" | "reason" | "event">;
 export async function shadowPass(opts: {
   policy: Pick<VigilPolicy, "read_classes">; legacy: Routed[]; decide: (events: VigilEvent[]) => Routed[];
   skip?: (event: VigilEvent) => boolean; storyKey: (event: VigilEvent) => string;
-  deadlineMs?: number; batchMax?: number; consumer?: string; now?: number; appendImpl?: (input: StatvsInput) => AppendResult;
+  deadlineMs?: number; batchMax?: number; consumer?: string; now?: number; appendImpl?: (input: ReplayInput) => AppendResult;
 }): Promise<{ compare?: ShadowCompare; row?: AppendResult; error?: string; timed_out?: true }> {
   const deadline = opts.deadlineMs ?? SHADOW_DEADLINE_MS, started = performance.now();
   let timer: ReturnType<typeof setTimeout> | undefined;

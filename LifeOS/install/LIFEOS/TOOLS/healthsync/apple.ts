@@ -3,18 +3,20 @@
  * Shortcut "LifeOS Health Export" into iCloud Drive (Shortcuts/LifeOS/).
  * Path contract is duplicated in LIFEOS/USER/HEALTH/SHORTCUT_SETUP.md — keep in sync.
  */
+import { lstatSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Ctx, DayFile, SourceResult } from "./types";
 import { normalizeHae } from "./hae";
 import { homedir } from "node:os";
 import {
-  dayKeyLA,
+  dayKey,
   isoNowLA,
   loadState,
   readJsonSafe,
   sha256,
   timedFetch,
   writeDayFile,
+  writeJson,
 } from "./store";
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
@@ -49,7 +51,7 @@ export function parseAppleExport(text: string): AppleParse {
 
 /** Decimal separator decided by position: with both `.` and `,`, the last one is
  *  decimal; a lone `,` is thousands only when grouped in threes (`1,234,567`),
- *  otherwise a decimal comma (`62,45`) (public issue #2182, @jacobo-ortiz). */
+ *  otherwise a decimal comma (`12,50`). See public issue #2182. */
 function toNum(value: unknown): number | null {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value !== "string" || value.trim() === "") return null;
@@ -82,7 +84,7 @@ export function normalizeApple(
 ): { day: string; metrics: Record<string, unknown> } {
   const exportedAt = typeof data.exported_at === "string" ? data.exported_at : null;
   const parsedTs = exportedAt === null ? Number.NaN : Date.parse(exportedAt);
-  const day = dayKeyLA(Number.isFinite(parsedTs) ? parsedTs : nowMs);
+  const day = dayKey(Number.isFinite(parsedTs) ? parsedTs : nowMs);
 
   const metrics: Record<string, unknown> = {
     exported_at: exportedAt,
@@ -97,14 +99,18 @@ export function normalizeApple(
  * Pure: same-day re-exports can carry a SMALLER sleep window — the Shortcut's
  * lookback is anchored to export time, so evening exports may miss the start
  * of last night. A finished night only grows, never shrinks, so the day's
- * sleep_hours is monotone: keep the larger of prior vs next. Every other key
- * takes the fresh value.
+ * sleep_hours is monotone: keep the larger of prior vs next. Valid incoming
+ * values update the rest of the day and omitted measurements are retained.
  */
 export function mergeDayMetrics(
   prior: Record<string, unknown> | null,
   next: Record<string, unknown>,
 ): Record<string, unknown> {
-  const merged = { ...next };
+  const merged = { ...prior };
+  for (const [key, value] of Object.entries(next)) {
+    if (typeof value === "number" && !Number.isFinite(value)) continue;
+    if (value != null || !Object.hasOwn(merged, key)) merged[key] = value;
+  }
   const prev = prior?.sleep_hours;
   const cur = next.sleep_hours;
   const prevN = typeof prev === "number" && Number.isFinite(prev) ? prev : null;
@@ -130,17 +136,16 @@ async function tryDownloadEvicted(path: string): Promise<void> {
 
 const SPOOL_KEEP = 30;
 
-/** Persist a drained payload to the local spool BEFORE normalizing, so a
- * normalizer bug can never destroy the only copy. Prunes to the newest N. */
-async function spoolPayload(ctx: Ctx, key: string, body: unknown): Promise<void> {
-  const spoolDir = join(ctx.dataDir, "apple", "_spool");
-  const safeName = key.replace(/[^A-Za-z0-9._-]/g, "_");
-  await Bun.write(join(spoolDir, `${safeName}.json`), JSON.stringify(body));
-
-  const { readdirSync, rmSync } = await import("node:fs");
-  const entries = readdirSync(spoolDir).sort();
+function pruneSpool(spoolDir: string): void {
+  const entries = readdirSync(spoolDir).flatMap((name) => {
+    if (!name.endsWith(".json")) return [];
+    const path = join(spoolDir, name);
+    const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    return stat?.isFile() ? [{ path, mtime: stat.mtimeNs }] : [];
+  });
+  entries.sort((a, b) => a.mtime < b.mtime ? -1 : a.mtime > b.mtime ? 1 : a.path.localeCompare(b.path));
   for (const stale of entries.slice(0, Math.max(0, entries.length - SPOOL_KEEP))) {
-    rmSync(join(spoolDir, stale), { force: true });
+    rmSync(stale.path, { force: true });
   }
 }
 
@@ -156,62 +161,71 @@ async function pullRest(ctx: Ctx, baseUrl: string, token: string): Promise<Sourc
   const startedAt = Date.now();
   const state = await loadState(ctx);
   const prior = state.apple ?? { lastSuccess: null, lastError: null, lastHash: null };
-  const base = baseUrl.replace(/\/$/, "");
+  const failure = (lastError: string): SourceResult => ({
+    source: "apple", status: "failed", records: 0, lastError,
+    lastSuccess: prior.lastSuccess, ms: Date.now() - startedAt,
+  });
+  const url = URL.parse(baseUrl.trim());
+  if (url === null || url.protocol !== "https:" || url.username || url.password || url.href !== `${url.origin}/`) {
+    return failure("HEALTH_INGEST_URL must be an HTTPS Worker origin");
+  }
+  const base = url.origin;
   const auth = { Authorization: `Bearer ${token}` };
 
-  let drained: { payloads?: Array<{ key: string; body: unknown }> };
+  let payloads: Array<{ key: string; body: unknown }>;
   try {
     const res = await timedFetch(`${base}/drain`, { method: "POST", headers: auth }, 15_000);
     if (!res.ok) {
-      return {
-        source: "apple",
-        status: "failed",
-        records: 0,
-        lastError: `ingest worker /drain returned HTTP ${res.status}`,
-        lastSuccess: prior.lastSuccess,
-        ms: Date.now() - startedAt,
-      };
+      return failure(`ingest worker /drain returned HTTP ${res.status}`);
     }
-    drained = (await res.json()) as typeof drained;
+    const drained = await res.json();
+    if (!Array.isArray(drained?.payloads) || drained.payloads.some((payload) => typeof payload?.key !== "string" || payload.key === "")) {
+      return failure("ingest worker /drain returned an invalid payload list");
+    }
+    payloads = drained.payloads;
   } catch (error) {
-    return {
-      source: "apple",
-      status: "failed",
-      records: 0,
-      lastError: `drain failed: ${error instanceof Error ? error.message : String(error)}`,
-      lastSuccess: prior.lastSuccess,
-      ms: Date.now() - startedAt,
-    };
+    return failure(`drain failed: ${error instanceof Error ? error.message : String(error)}`);
   }
 
-  const payloads = Array.isArray(drained.payloads) ? drained.payloads : [];
   // Keys embed ISO timestamps; oldest-first so fresh-wins merging ends correct.
-  payloads.sort((a, b) => (a.key < b.key ? -1 : 1));
+  payloads.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
 
+  const spoolDir = join(ctx.dataDir, "apple", "_spool");
+  const quarantineDir = join(ctx.dataDir, "apple", "_quarantine");
   let dayWrites = 0;
   const ackKeys: string[] = [];
+  const failedKeys = new Set<string>();
   for (const payload of payloads) {
-    await spoolPayload(ctx, payload.key, payload.body);
-    for (const { day, metrics } of normalizeHae(payload.body)) {
-      const priorDay = await readJsonSafe<DayFile | null>(
-        join(ctx.dataDir, "apple", `${day}.json`),
-        null,
-      );
-      await writeDayFile(ctx, "apple", day, mergeDayMetrics(priorDay?.metrics ?? null, metrics));
-      dayWrites += 1;
+    const name = `${sha256(payload.key)}.json`;
+    const spooled = join(spoolDir, name);
+    await writeJson(spooled, payload.body ?? null);
+    try {
+      const usable = normalizeHae(payload.body).filter(({ metrics }) => Object.values(metrics).some(Number.isFinite));
+      if (usable.length === 0) throw new Error("no usable metrics");
+      for (const { day, metrics } of usable) {
+        const priorDay = await readJsonSafe<DayFile | null>(join(ctx.dataDir, "apple", `${day}.json`), null);
+        await writeDayFile(ctx, "apple", day, mergeDayMetrics(priorDay?.metrics ?? null, metrics));
+        dayWrites += 1;
+      }
+      ackKeys.push(payload.key);
+    } catch {
+      await writeJson(join(quarantineDir, name), payload);
+      rmSync(spooled, { force: true });
+      failedKeys.add(payload.key);
     }
-    ackKeys.push(payload.key);
   }
+  if (payloads.length > 0) pruneSpool(spoolDir);
 
   let ackNote: string | undefined;
-  if (ackKeys.length > 0) {
+  const importedKeys = ackKeys.filter((key) => !failedKeys.has(key));
+  if (importedKeys.length > 0) {
     try {
       const ackRes = await timedFetch(
         `${base}/ack`,
         {
           method: "POST",
           headers: { ...auth, "Content-Type": "application/json" },
-          body: JSON.stringify({ keys: ackKeys }),
+          body: JSON.stringify({ keys: importedKeys }),
         },
         15_000,
       );
@@ -221,6 +235,11 @@ async function pullRest(ctx: Ctx, baseUrl: string, token: string): Promise<Sourc
     } catch (error) {
       ackNote = `ack failed (${error instanceof Error ? error.message : "error"}) — payloads re-drain next run (idempotent)`;
     }
+  }
+
+  if (failedKeys.size > 0) {
+    const result = failure(`${failedKeys.size} Apple Health export(s) could not be imported and were quarantined`);
+    return { ...result, status: dayWrites > 0 ? "stale" : "failed", records: dayWrites, note: ackNote };
   }
 
   if (dayWrites === 0) {
@@ -249,11 +268,26 @@ async function pullRest(ctx: Ctx, baseUrl: string, token: string): Promise<Sourc
   };
 }
 
-export async function pull(ctx: Ctx): Promise<SourceResult> {
+/**
+ * Off macOS the iCloud Drive file route cannot exist (it lives under ~/Library/Mobile Documents and needs brctl),
+ * so REST is the only transport. Returns what is missing, or null when nothing is (public issue #2539, @jdrolls).
+ * On darwin it always returns null: the file route stays the fallback there.
+ */
+export function appleSetupHint(env: Record<string, string | undefined>, platform: NodeJS.Platform = process.platform): string | null {
+  if (platform === "darwin") return null;
+  const missing = [(env.HEALTH_INGEST_URL ?? "") === "" ? "HEALTH_INGEST_URL" : "", (env.HEALTH_DRAIN_TOKEN ?? "") === "" ? "HEALTH_DRAIN_TOKEN" : ""].filter(Boolean);
+  return missing.length === 0 ? null : `needs ${missing.join(" and ")}`;
+}
+
+export async function pull(ctx: Ctx, platform: NodeJS.Platform = process.platform): Promise<SourceResult> {
   const ingestUrl = ctx.env.HEALTH_INGEST_URL ?? "";
   const drainToken = ctx.env.HEALTH_DRAIN_TOKEN ?? "";
   if (ingestUrl !== "" && drainToken !== "") {
     return pullRest(ctx, ingestUrl, drainToken);
+  }
+  const hint = appleSetupHint(ctx.env, platform);
+  if (hint !== null) {
+    return { source: "apple", status: "unconfigured", records: 0, lastError: null, lastSuccess: null, ms: 0, note: hint };
   }
   return pullFile(ctx);
 }

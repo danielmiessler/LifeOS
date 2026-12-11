@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.8 — the proposals section ends at the next H1/H2 heading, not at EOF.
+ * @version 1.0.0.8 — the proposals section ends at the next H1/H2 heading, not at EOF.
  * ProposalGC — self-healing garbage collection for auto-appended memory proposals.
  *
  * The memory reviewer appends proposals to always-loaded files under a
@@ -29,9 +29,7 @@
  *
  * This leg is a BACKSTOP, not the primary defense. Global-scope proposals still
  * reach the queue, so `--route` flags the entries that belong in a hook, a skill
- * or a project ISA instead. Nothing auto-applies since 2026-10-08 (every proposal
- * kind maps to null in memory-review.json), so queued entries wait for the
- * principal's yes before they land in these files.
+ * or a project ISA instead. When no automatic apply target is configured, queued entries require approval before they are written.
  *
  * UNATTENDED (`--auto`): the scheduled entry point. Applied proposals otherwise
  * accreted in always-on context files until someone remembered to run `/trim`
@@ -53,6 +51,8 @@
 import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { invariant } from "./Invariant.ts";
+import { withProposalQueueLock } from "./lib/ProposalLock";
+import { PENDING_PROPOSALS_PATH } from "./MemoryTypes";
 import { classifyScope, loadScopeTables, type ProposalScope, type ScopeTables } from "./ProposalScope";
 
 const CLAUDE_DIR = join(dirname(new URL(import.meta.url).pathname), "..", "..");
@@ -61,7 +61,7 @@ const SECTION = "## Memory-System Proposals";
 
 // Always-loaded files that carry an auto-appended proposals section.
 const TARGETS = [
-  "LIFEOS/USER/CONFIG/OPERATIONAL_PREFERENCES.md",
+  "LIFEOS/USER/CONFIG/PREFERENCES.md",
   "LIFEOS/USER/PROJECTS.md",
   "LIFEOS/USER/PRINCIPAL/PRINCIPAL_IDENTITY.md",
   "LIFEOS/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md",
@@ -74,7 +74,7 @@ const MAX_AUTO_REMOVALS = 20;
 type Removal = { file: string; reason: "superseded" | "exact-dup" | "absorbed"; text: string };
 
 /** Normalize an entry for equality: drop the applied-comment, bullet, ws, case. */
-function normalize(entry: string): string {
+export function normalizeProposalText(entry: string): string {
   return entry
     .replace(/<!--\s*applied:[^>]*-->/gi, "")
     .replace(/^[-*]\s*/, "")
@@ -97,8 +97,8 @@ function appliedTs(entry: string): string {
  * it. The 30-char floor keeps a one-word fragment from matching anything.
  * public PR #2197 (issue #2185), @Bowlerjim
  */
-function absorbed(entry: string, bodyNorm: string): boolean {
-  const norm = normalize(entry);
+export function proposalTextAbsorbed(entry: string, bodyNorm: string): boolean {
+  const norm = normalizeProposalText(entry);
   return norm.length >= 30 && bodyNorm.includes(norm);
 }
 
@@ -140,7 +140,7 @@ export function gcContent(relPath: string, content: string): { removals: Removal
   const tail = content.slice(end); // later sections: never inspected, never altered
   const sectionBlock = content.slice(idx, end);
   const lines = sectionBlock.split("\n");
-  const bodyNorm = normalize(head);
+  const bodyNorm = normalizeProposalText(head);
 
   const entryLines: { i: number; text: string }[] = [];
   for (let i = 0; i < lines.length; i++) {
@@ -155,7 +155,7 @@ export function gcContent(relPath: string, content: string): { removals: Removal
     if (/\[SUPERSEDED/i.test(e.text)) {
       removals.push({ file: relPath, reason: "superseded", text: e.text.trim() });
       removeIdx.add(e.i);
-    } else if (absorbed(e.text, bodyNorm)) {
+    } else if (proposalTextAbsorbed(e.text, bodyNorm)) {
       removals.push({ file: relPath, reason: "absorbed", text: e.text.trim() });
       removeIdx.add(e.i);
     }
@@ -165,7 +165,7 @@ export function gcContent(relPath: string, content: string): { removals: Removal
   const groups = new Map<string, { i: number; ts: string }[]>();
   for (const e of entryLines) {
     if (removeIdx.has(e.i)) continue;
-    const key = normalize(e.text);
+    const key = normalizeProposalText(e.text);
     if (!key) continue;
     (groups.get(key) ?? groups.set(key, []).get(key)!).push({ i: e.i, ts: appliedTs(e.text) });
   }
@@ -235,6 +235,13 @@ function runRoute(json: boolean) {
 function main() {
   const args = new Set(process.argv.slice(2));
   if (args.has("--route")) return runRoute(args.has("--json"));
+  // An applying pass holds the proposal lock from its first read to its last rename, so a decision or an
+  // auto-apply landing in between is not overwritten (public issue #2501, @drpaulobernardy).
+  if (args.has("--apply") || args.has("--auto")) return withProposalQueueLock(PENDING_PROPOSALS_PATH, () => mainBody(args));
+  return mainBody(args);
+}
+
+function mainBody(args: Set<string>) {
   const auto = args.has("--auto");
   const apply = args.has("--apply") || auto;
   const all: Removal[] = [];
@@ -304,9 +311,11 @@ function main() {
 function stampTarget(absPath: string): void {
   try {
     const mod = require("./TelosFreshness") as typeof import("./TelosFreshness");
-    mod.stampContextWrite(absPath, "proposal-gc");
-  } catch {
-    // best-effort — see doc above
+    const r = mod.stampContextWrite(absPath, "proposal-gc");
+    // Best-effort, but never invisible (public issue #2501, @drpaulobernardy).
+    if (r.error) console.error(`ProposalGC: header stamp skipped for ${absPath}: ${r.error}`);
+  } catch (e) {
+    console.error(`ProposalGC: header stamp failed for ${absPath}: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
 

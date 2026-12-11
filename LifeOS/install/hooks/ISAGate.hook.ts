@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 /**
- * @version 1.6.3
- * 1.6.2 (2026-10-16, STATVS migration Lane E2): the deferred-close event is written through STATVS writeEvent
- * (hooks/lib/handoff-state writeStatvsEvent) instead of Vigil Emit.ts; VIGIL_DIR no longer applies here.
+ * @version 1.0.6.7
+ * 1.6.2 (2026-10-16, Replay migration Lane E2): the deferred-close event is written through Replay writeEvent
+ * (hooks/lib/handoff-state writeReplayEvent) instead of Vigil Emit.ts; VIGIL_DIR no longer applies here.
  * 1.6.1 (2026-10-15, security P1 batch 2 final round 2, S040): when the strict read fails (a malformed
  * line in the current turn), the gate looks once more over the readable lines, as the live hook read
  * them, and returns a block it finds; anything short of a block is still `deferred`. A malformed line
@@ -19,16 +19,16 @@
  *
  * Thesis: the ISA doctrine's STRUCTURAL promises (mechanical progress count,
  * fog empty at close, every criterion anchored to the stated goal) were enforced by
- * a markdown checklist the model may or may not run — so they leaked into closed
- * ISAs at scale (92 no-anchors, 60 no-anti, 14 fog-at-complete; 2026-07-23 audit).
+ * a markdown checklist the model may skip.
  * This gate makes the un-gameable subset mechanical.
  *
  * Firing rule — BLOCK iff ALL hold; any failure ⇒ PASS (default pass):
  *   1. not a stop-hook recovery pass (loop guard)
  *   2. an ISA.md was Edit/MultiEdit/Written THIS TURN (so legacy files are never gated
  *      retroactively — ISC-20 of the upgrade: the gate applies to new closes only)
- *   3. that ISA is at `phase: complete` on disk — except H8b (checked-without-row,
- *      2026-09-30), which blocks at every phase: a box checked on an assert-era
+ *   3. that ISA is at `phase: complete` on disk — except H12 (restate-owed, 2026-11-03: a new
+ *      project or system ISA past marking with no confirmed direction) and H8b (checked-without-row,
+ *      2026-09-30), which block at every phase; H8b is a box checked on an assert-era
  *      ISA whose criterion has no Test Strategy row at all
  *   4. ISAGate.gateReport finds ≥1 HARD violation (progress-format / fog-at-complete
  *      / anchors-missing / H8 assert-coverage: an assert-era ISA (started ≥ 2026-08-31)
@@ -50,7 +50,7 @@
  * Retry bound: each block counts against the session's ISAGate obligation (three
  * retries, hooks/lib/obligation-state.ts). Once exhausted the gate stops blocking and
  * returns `deferred`; a close that still has hard violations (or still errors) is
- * written to MEMORY/STATE/isa-gate-deferred.jsonl and to STATVS as one event, so it is
+ * written to MEMORY/STATE/isa-gate-deferred.jsonl and to Replay as one event, so it is
  * recorded, never silently passed. StopGates surfaces `deferred`; it does not block.
  * The Goodhart-killed prose-quality Stop-block is NOT revived here: only binary
  * structural facts a throwaway entry cannot satisfy are hard. Env kill: ISAGATE_OFF=1.
@@ -74,12 +74,12 @@ import {
 } from "./lib/obligation-state";
 import { recordGateRun, registeredGates } from "../LIFEOS/TOOLS/GateReach";
 import { runGate } from "./lib/gate-run";
-import { writeStatvsEvent } from "./lib/handoff-state";
-import { transcriptToolCalls, type ToolCall } from "./ISAFoldGate.hook";
+import { writeReplayEvent } from "./lib/handoff-state";
+import { transcriptToolCalls, type ToolCall } from "./lib/transcript-evidence";
 
-/** One event through STATVS writeEvent (STATVS migration Lane E2). Written after the gate decided, so it never changes a decision (STATVS ISC-58). */
+/** One event through Replay writeEvent (Replay migration Lane E2). Written after the gate decided, so it never changes a decision (Replay ISC-58). */
 function emitEvent(event: Record<string, unknown>): void {
-  try { writeStatvsEvent(event); } catch { /* STATVS is optional in public installs; a monitoring failure never changes the gate's answer. */ }
+  try { writeReplayEvent(event); } catch { /* Replay is optional in public installs; a monitoring failure never changes the gate's answer. */ }
 }
 
 // A Bash command counts as this session writing an ISA only when it is shaped
@@ -245,12 +245,13 @@ async function evaluate(input: any, lenient: boolean): Promise<object | null> {
   const transcriptPath = input?.transcript_path;
   const sessionId = input?.session_id;
   if (!transcriptPath || !sessionId) return null;
-  const events = lenient ? parseTurnEvents(transcriptPath) : parseTurnEvents(transcriptPath, { strict: true });
-  const turn = transcriptToolCalls(transcriptPath, "turn", { lenient });
+  // Scope (Upgrades c62f69): the run. The ISAs this run wrote are the ones judged; no credit is read here.
+  const events = lenient ? parseTurnEvents(transcriptPath, { scope: "run" }) : parseTurnEvents(transcriptPath, { strict: true, scope: "run" });
+  const turn = transcriptToolCalls(transcriptPath, "run", { lenient });
   if (!turn.ok) throw new Error(turn.reason);
 
   // ISA files Edit/MultiEdit/Written this turn using the shared path recognizer
-  const startMs = turnStartMs(transcriptPath);
+  const startMs = turnStartMs(transcriptPath, "run");
   const isaPaths = [
     ...new Set(
       [...events
@@ -317,8 +318,9 @@ async function evaluate(input: any, lenient: boolean): Promise<object | null> {
 
     // Gate logic: only gate genuine closes
     if (!atClose) {
-      // Before close, only H8b blocks: a checked criterion with no Test Strategy row.
-      const open = gateReport(p).hard.filter((h) => h.code === "checked-without-row");
+      // Before close, H8b (a checked criterion with no Test Strategy row) and H12 (a new project or
+      // system ISA climbing without a confirmed direction) block.
+      const open = gateReport(p).hard.filter((h) => h.code === "checked-without-row" || h.code === "restate-owed");
       if (open.length) {
         offenders.push({ path: p, hard: open.map((h) => `[${h.code}] ${h.message}`) });
         recordEvaluation(sessionId, "ISAGate", p, rev, false);
@@ -361,12 +363,32 @@ async function evaluate(input: any, lenient: boolean): Promise<object | null> {
       `  ${o.path.replace(homedir(), "~")}`,
       ...o.hard.map((h) => `    ❌ ${h}`),
     ]);
+    // F13 (FUNCTIONHOOKS): the same findings as one HookNotice per ISA, for the band card; the reason stays for the fallback.
+    const notices = offenders.map((o) => {
+      const parts = o.hard.map((h) => {
+        const body = h.replace(/^\[[\w-]+\]\s*/, "");
+        const cut = body.indexOf(" — ");
+        return { finding: cut > 0 ? body.slice(0, cut) : body, fix: cut > 0 ? body.slice(cut + 3) : "" };
+      });
+      const only = parts.length === 1 ? parts[0]! : null;
+      const rel = o.path.replace(homedir(), "~");
+      return {
+        source: "ISAGate",
+        level: "advisory",
+        subject: rel,
+        title: only ? only.finding.split(": ")[0]! : `${parts.length} structural violations`,
+        items: only ? [only.finding.includes(": ") ? only.finding.slice(only.finding.indexOf(": ") + 2) : ""].filter(Boolean) : parts.map((p) => p.finding),
+        fix: parts.find((p) => p.fix)?.fix,
+        command: `bun LIFEOS/TOOLS/ISAGate.ts ${rel.replace(/^~\/\.claude\//, "")}`,
+      };
+    });
     return {
       decision: "block",
+      notices,
       reason:
-        `ISA structural gate — an ISA written this turn has hard violations (at a close: phase complete or a milestone close; at any phase: a checked criterion with no Test Strategy row):\n` +
+        `ISA structural gate — an ISA written this turn has hard violations (at a close: phase complete or a milestone close; at any phase: a checked criterion with no Test Strategy row, or a new project or system ISA started without the principal confirming its direction):\n` +
         lines.join("\n") +
-        `\n\nThese are structural facts, not judgment calls. Fix the ISA (graduate/kill fog, add anchors_to, write progress as M/N), or set phase back to climbing if it isn't actually done. Advisories (bundled/event/uncovered criteria) are surfaced by \`bun LIFEOS/TOOLS/ISAGate.ts <isa>\` and do NOT block.`,
+        `\n\nThese are structural facts, not judgment calls. Fix the ISA (graduate/kill fog, add anchors_to, write progress as M/N), or set phase back to climbing if it isn't actually done. For restate-owed, run the ISA restate or log a dated \"restate skipped\" row in Decisions. Advisories (bundled/event/uncovered criteria) are surfaced by \`bun LIFEOS/TOOLS/ISAGate.ts <isa>\` and do NOT block.`,
     };
   }
 

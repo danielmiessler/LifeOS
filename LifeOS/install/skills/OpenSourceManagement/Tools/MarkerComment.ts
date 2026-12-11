@@ -117,7 +117,7 @@ export function buildBody(rawBody: string, markerId: string): string {
   const hasMarker = startsWithLine(migrated, marker);
   const hasFooter = migrated.includes(FOOTER);
   const trimmed = migrated.replace(/\s+$/, "");
-  // The agent attribution sits right after the marker, which must stay the first line (2026-10-26).
+  // Keep the marker first and put the agent attribution directly after it.
   const rest = hasMarker ? trimmed.slice(marker.length).replace(/^\s+/, "") : trimmed;
   const withMarker = `${marker}\n\n${attribute(rest)}`;
   const withFooter = hasFooter ? withMarker : `${withMarker}\n\n---\n${FOOTER}`;
@@ -152,6 +152,10 @@ export function firstId(stdout: string): string | null {
 }
 
 function findExistingId(repo: string, issueNumber: string, markerId: string): string | null {
+  if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo) || repo.split("/").some((p) => p === "." || p === "..") || !/^\d+$/.test(issueNumber)) {
+    logLine(`marker-comment | bad-target | ${repo} | #${issueNumber} | repo must be owner/name and the number digits`);
+    process.exit(2);
+  }
   const me = authoredBy();
   if (!me) {
     logLine(`marker-comment | auth-failed | gh api user returned no login — check 'gh auth status'`);

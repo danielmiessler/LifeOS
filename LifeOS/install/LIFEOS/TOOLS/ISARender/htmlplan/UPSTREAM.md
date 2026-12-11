@@ -8,7 +8,7 @@ This folder is a port of **html-plan** by **Thariq Shihipar** (Anthropic), the r
 | Commit | `f60f0454df3045f724c43c6346ec80bdcc3472b2` (`f60f045`, 2026-10-05) |
 | Author | Thariq Shihipar |
 | License | the repository's `LICENSE` is Apache-2.0 (the plugin's `plugin.json` declares MIT). We follow the stricter one: the Apache-2.0 text ships here as `LICENSE`, upstream has no `NOTICE` file, and each modified file (`htmlplan.js`, `pack.mjs`, `blocks.md`) opens with a notice that it was changed. `htmlplan.css` is unmodified. |
-| Ported | 2026-10-06, as a port and not an install (OPERATIONAL_PREFERENCES § Skills) |
+| Ported | 2026-10-06, as a port and not an install (PREFERENCES § Skills) |
 
 ## Files
 

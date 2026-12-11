@@ -1,12 +1,12 @@
 #!/usr/bin/env bun
 /**
- * @version 1.2.5
+ * @version 1.0.2.7
  * CommitmentLog.ts — Manual capture CLI. Creates a GitHub Issue tagged Type:commitment.
  *
  *   bun ~/.claude/LIFEOS/TOOLS/CommitmentLog.ts \
- *     --beneficiary "Alex" \
- *     --subject "send reader app threat-model brief" \
- *     --due 2026-05-30 \
+ *     --beneficiary "sample-recipient@example.com" \
+ *     --subject "send the workshop agenda" \
+ *     --due 2031-06-30 \
  *     [--channel imessage|email|inperson|other] \
  *     [--source-link <url-or-quote>] \
  *     [--priority P0|P1|P2|P3]
@@ -19,6 +19,7 @@
 
 import { spawnSync } from "child_process";
 import { loadWorkConfig } from "../../hooks/lib/work-config";
+import { redactIssuePayload } from "./lib/WorkRedact";
 
 interface Args {
   beneficiary: string;
@@ -78,24 +79,7 @@ function main() {
 
   ensureLabel(repo);
 
-  const title = `[Commitment] ${args.beneficiary}: ${args.subject}`.slice(0, 240);
-  const body = [
-    "## Commitment",
-    "",
-    `**To:** ${args.beneficiary}`,
-    `**Promise:** ${args.subject}`,
-    `**Due:** ${args.due}`,
-    `**Channel:** ${args.channel}`,
-    ...(args.sourceLink ? [`**Source:** ${args.sourceLink}`] : []),
-    "",
-    "## Metadata",
-    "",
-    `<!-- commitment-due: ${args.due} -->`,
-    `<!-- commitment-beneficiary: ${args.beneficiary} -->`,
-    `<!-- commitment-channel: ${args.channel} -->`,
-    "",
-    "*Logged by CommitmentLog.ts*",
-  ].join("\n");
+  const { title, body } = buildCommitmentIssue(args);
 
   const labels = [
     "Type:commitment",
@@ -119,6 +103,36 @@ function main() {
   }
   const url = r.stdout.trim();
   console.log(JSON.stringify({ ok: true, url, due: args.due, beneficiary: args.beneficiary }));
+}
+
+/**
+ * The issue's title and body, through the Work System's issue-boundary redactor (WorkRedact, public issue #1825) like
+ * every other issue writer: credentials, emails, phone numbers, ID and card numbers and home paths in the subject or
+ * source link leave as marks (public issue #2529, @drpaulobernardy). The beneficiary is a name by design and stays.
+ * The title is redacted whole and cut to 240 afterwards: a cut made first could split a secret below the redactor's
+ * length floors and leave its head in the title.
+ */
+export function buildCommitmentIssue(args: Pick<Args, "beneficiary" | "subject" | "due" | "channel" | "sourceLink">): { title: string; body: string } {
+  const title = `[Commitment] ${args.beneficiary}: ${args.subject}`;
+  const body = [
+    "## Commitment",
+    "",
+    `**To:** ${args.beneficiary}`,
+    `**Promise:** ${args.subject}`,
+    `**Due:** ${args.due}`,
+    `**Channel:** ${args.channel}`,
+    ...(args.sourceLink ? [`**Source:** ${args.sourceLink}`] : []),
+    "",
+    "## Metadata",
+    "",
+    `<!-- commitment-due: ${args.due} -->`,
+    `<!-- commitment-beneficiary: ${args.beneficiary} -->`,
+    `<!-- commitment-channel: ${args.channel} -->`,
+    "",
+    "*Logged by CommitmentLog.ts*",
+  ].join("\n");
+  const red = redactIssuePayload(title, body);
+  return { title: red.title.slice(0, 240), body: red.body };
 }
 
 if (import.meta.main) {

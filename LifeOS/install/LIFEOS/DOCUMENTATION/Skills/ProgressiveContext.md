@@ -1,11 +1,11 @@
 ---
-version: 1.0.4
+version: 1.0.0.5
 ---
 
 # Progressive system context
 
-Shared CLAUDE.md routes project, TELOS and architecture context on demand in
-Claude and Codex. Identity, constitution and global controls remain resident.
+The Context map (Constitution § Context map, Preferences § Context map) routes
+project, TELOS and architecture context on demand in Claude and Codex. Identity, constitution and global controls remain resident.
 Domain instructions retain their exact text in the USER configuration reference
 with mandatory lookup triggers at their former headings. Uncertain relevance
 requires a source read.
@@ -14,12 +14,12 @@ requires a source read.
 skills. `list <source>` shows headings; `search <query> [source]` searches full
 live text; `load <source> [heading]` reads a section or whole file with a hash.
 Loading a relocated operations heading includes its domain source in one call.
-`algorithm` resolves the current doctrine through `ALGORITHM/LATEST` on every
-read; `algorithm-reference` exposes its conditional reference. Both participate
-in core discovery and search. Invalid version pointers and escaping paths fail.
+`constitution` carries the Algorithm sections (the `algorithm` and
+`algorithm-reference` sources are retired). It participates in core discovery
+and search. Escaping paths fail.
 The Algorithm keeps its completion clauses and daily execution contracts resident;
 background and nudge details use section-specific mandatory triggers. The integrity
-rule-duplication scan includes the Algorithm reference and domain operations file.
+rule-duplication scan includes the Constitution and the domain operations file.
 `doc:<relative.md>` resolves system docs; `skill:<Name>` resolves skill entries.
 There is no cached index. Unconverted skills still require their complete entry.
 

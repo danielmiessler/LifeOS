@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.4.0
+ * @version 1.0.4.1
  * 1.4.0 (2026-10-15): every fetch is https to the archive host, through SafeFetch, each redirect re-checked.
  * TlpArchive — scrape The Last Psychiatrist blog (thelastpsychiatrist.com)
  * and save each post as a Knowledge entry under MEMORY/KNOWLEDGE/Ideas/.

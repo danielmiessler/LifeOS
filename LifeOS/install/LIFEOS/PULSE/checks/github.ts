@@ -3,7 +3,7 @@
  * GitHub PR Check — Script-type job
  *
  * Zero AI cost: GitHub API → filter new PRs/reviews → notification.
- * Monitors fabric, LifeOS, substrate, telos, SecLists.
+ * Monitors the repos named in LIFEOS_PULSE_REPOS (none by default).
  *
  * Output: summary of new activity or NO_ACTION
  */

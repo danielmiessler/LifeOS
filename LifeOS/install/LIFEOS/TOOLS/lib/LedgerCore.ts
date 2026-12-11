@@ -1,12 +1,12 @@
 /**
- * LedgerCore — generic append-only ledger primitives shared by STATVS and Cortex.
+ * LedgerCore — generic append-only ledger primitives shared by Replay and Cortex.
  *
- * Nothing here knows about STATVS rows or Cortex events. It carries the pieces
+ * Nothing here knows about Replay rows or Cortex events. It carries the pieces
  * every hash-chained JSONL ledger needs: content hashing, canonical JSON, the
  * chain step, an O_EXCL lockfile with stale takeover, a tail reader that never
  * reads the whole file, and torn-final-line quarantine.
  *
- * Lifted from CortexLedgerCore.ts (2026-10-15, STATVS ISA ISC-26) so both
+ * Lifted from CortexLedgerCore.ts (2026-10-15, Replay ISA ISC-26) so both
  * ledgers share one implementation.
  *
  * withFileLock contract: returns `{ ok: true, value }` when the action ran and
@@ -15,7 +15,7 @@
  * propagates after the lock is released, so an InvariantViolation is never
  * turned into a typed error here.
  *
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 
 import {
@@ -187,6 +187,11 @@ function flock(): FlockFn | null {
 export function withKernelLock<T>(lockPath: string, action: () => T, opts: LockOptions = {}): LockResult<T> {
   const deadlineMs = opts.deadlineMs ?? 5000;
   const retryMs = opts.retryMs ?? 25;
+  if (process.platform === "win32") {
+    const open = win32LockOpener();
+    if (!open) return { ok: false, message: "lock acquisition failed: kernel32 CreateFileW unavailable" };
+    return withOpenerLock(lockPath, action, deadlineMs, retryMs, open);
+  }
   const fl = flock();
   if (!fl) return { ok: false, message: "lock acquisition failed: flock(2) unavailable" };
   let fd: number;
@@ -211,6 +216,84 @@ export function withKernelLock<T>(lockPath: string, action: () => T, opts: LockO
     return { ok: true, value: action() };
   } finally {
     try { closeSync(fd); } catch { /* closing releases the flock */ }
+  }
+}
+
+// Windows has no flock(2). Its kernel lock with the same contract is a handle opened with share
+// mode 0: no other process can open the file until the handle closes, and Windows closes it when
+// the holder exits or dies. No staleness, no takeover, and the lockfile is never removed.
+// public PR #2576, @JuckZ
+
+/** One attempt at the Windows lock: the handle, the file held by someone else, or a real failure. */
+export type KernelLockAttempt = { handle: { close(): void } } | { busy: true } | { error: string };
+export type KernelLockOpener = (lockPath: string) => KernelLockAttempt;
+
+/**
+ * Why an exclusive open failed. A failed CreateFileW says only "invalid handle", and only a sharing
+ * violation means another holder: access denied, a read-only file or a bad path must fail at once,
+ * never wait out the deadline and then report "held past deadline". A second open with every share
+ * flag set, through Node, names the cause: EBUSY is a sharing violation (held). If that open
+ * succeeds, the holder let go in between, so the caller just tries again.
+ */
+export function classifyLockOpenFailure(
+  lockPath: string,
+  probe: (p: string) => void = (p) => closeSync(openSync(p, "r+")),
+): KernelLockAttempt {
+  try {
+    probe(lockPath);
+    return { busy: true };
+  } catch (e: unknown) {
+    const code = (e as { code?: string })?.code;
+    if (code === "EBUSY") return { busy: true };
+    return { error: `${lockPath}: ${code ?? (e as Error)?.message ?? String(e)}` };
+  }
+}
+
+let win32Opener: KernelLockOpener | null | undefined;
+
+function win32LockOpener(): KernelLockOpener | null {
+  if (win32Opener !== undefined) return win32Opener;
+  try {
+    const { dlopen, FFIType, ptr } = require("bun:ffi") as typeof import("bun:ffi");
+    const k32 = dlopen("kernel32.dll", {
+      CreateFileW: { args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.i64 },
+      CloseHandle: { args: [FFIType.i64], returns: FFIType.i32 },
+    });
+    const GENERIC_READ_WRITE = 0xc0000000, NO_SHARING = 0, OPEN_ALWAYS = 4, FILE_ATTRIBUTE_NORMAL = 0x80;
+    win32Opener = (lockPath) => {
+      const wide = Buffer.from(`${lockPath}\0`, "utf16le");
+      const h = BigInt(k32.symbols.CreateFileW(ptr(wide), GENERIC_READ_WRITE, NO_SHARING, null, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, null) as number | bigint);
+      if (h !== -1n && h !== 0n) return { handle: { close: () => { k32.symbols.CloseHandle(h); } } };
+      return classifyLockOpenFailure(lockPath); // INVALID_HANDLE_VALUE
+    };
+  } catch {
+    win32Opener = null;
+  }
+  return win32Opener;
+}
+
+/**
+ * The lock loop over an exclusive-open primitive (the Windows path of withKernelLock; the opener is
+ * a parameter so the loop is tested on every OS). Retries only while the file is held, with the
+ * same jitter and deadline as the flock path; any other open failure returns at once with its cause.
+ */
+export function withOpenerLock<T>(lockPath: string, action: () => T, deadlineMs: number, retryMs: number, open: KernelLockOpener): LockResult<T> {
+  try { mkdirSync(dirname(lockPath), { recursive: true }); } catch (e: unknown) {
+    return { ok: false, message: `lock directory create failed: ${(e as Error)?.message ?? String(e)}` };
+  }
+  const deadline = Date.now() + deadlineMs;
+  let got = open(lockPath);
+  while (!("handle" in got)) {
+    if ("error" in got) return { ok: false, message: `lock acquisition failed: ${got.error}` };
+    if (Date.now() >= deadline) return { ok: false, message: `lock held past deadline: ${lockPath}` };
+    Bun.sleepSync(retryMs <= 1 ? retryMs : retryMs / 2 + Math.random() * (retryMs / 2));
+    got = open(lockPath);
+  }
+  const { handle } = got;
+  try {
+    return { ok: true, value: action() };
+  } finally {
+    try { handle.close(); } catch { /* closing releases the lock */ }
   }
 }
 

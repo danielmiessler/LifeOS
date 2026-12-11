@@ -15,11 +15,67 @@ HELM_DIR="$(cd "$(dirname "$_self")/.." && pwd)"
 case "${1:-help}" in
   update)
     echo "Helm ships with LifeOS — update LifeOS and Helm comes with it."
-    echo "Your kitty config is symlinked into the LifeOS tree, so an update applies immediately."
+    echo "Your terminal config (Rex with --rex, Ghostty, or kitty with --kitty) is symlinked into the LifeOS tree, so an update applies immediately."
     echo "Reload a running window with shift+cmd+r.";;
   doctor)
-    command -v kitty >/dev/null && echo "✓ kitty installed" || echo "✗ kitty missing"
-    command -v bun >/dev/null && echo "✓ bun installed (tab-bar hide/show)" || echo "  note: bun absent — the tab bar cannot hide while herdr runs"
+    # Rex (install.sh --rex): the config link, the app, and Rex's own config check.
+    if [[ "$(readlink "$HOME/.config/rex" 2>/dev/null)" == "$HELM_DIR/rex" ]]; then
+      echo "✓ Rex config linked → $HELM_DIR/rex"
+      [[ -d /Applications/Rex.app || -d "$HOME/Applications/Rex.app" ]] && echo "✓ Rex installed" || echo "✗ Rex config linked but Rex missing (https://www.superlogical.com/rex)"
+      if command -v rex >/dev/null; then
+        rex config check >/dev/null 2>&1 && echo "✓ rex config check passes" || echo "✗ rex config check fails (run: rex config check)"
+      fi
+      [[ -f "$HOME/.config/LIFEOS/USER/CUSTOMIZATIONS/HELM/rex.local.lua" ]] && echo "  note: personal chords load from rex.local.lua"
+    elif [[ -d /Applications/Rex.app || -d "$HOME/Applications/Rex.app" ]]; then
+      echo "  note: Rex is installed but not set up as Helm (optional: install.sh --rex)"
+    fi
+    # Ghostty is the default Helm terminal; kitty is the alternative (install.sh --kitty), so a
+    # machine without kitty gets a note, never a red line.
+    GBIN=/Applications/Ghostty.app/Contents/MacOS/ghostty
+    [[ -x "$GBIN" ]] || GBIN="$HOME/Applications/Ghostty.app/Contents/MacOS/ghostty"
+    [[ -x "$GBIN" ]] || GBIN="$(command -v ghostty || true)"
+    GLINK="$HOME/.config/ghostty/config.ghostty"
+    GHOSTTY_HELM=0
+    KITTY_HELM=0
+    [[ "$(readlink "$HOME/.config/kitty" 2>/dev/null)" == "$HELM_DIR/kitty" ]] && KITTY_HELM=1
+    if [[ -n "$GBIN" ]]; then
+      GVER="$("$GBIN" +version 2>/dev/null | sed -n 's/^Ghostty \([0-9][0-9.]*\).*/\1/p' | head -1)"
+      case "$GVER" in
+        0.*|1.[0-3]|1.[0-3].*|"") (( KITTY_HELM )) && echo "  note: Ghostty ${GVER:-unknown} is too old for Helm (1.4+); your Helm runs on kitty" || echo "✗ Ghostty ${GVER:-unknown} — Helm needs 1.4+" ;;
+        *) echo "✓ Ghostty $GVER installed" ;;
+      esac
+      if [[ "$(readlink "$GLINK" 2>/dev/null)" == "$HELM_DIR/ghostty/config.ghostty" ]]; then
+        GHOSTTY_HELM=1
+        echo "✓ Ghostty config linked → $HELM_DIR/ghostty/config.ghostty"
+        for later in "$HOME/.config/ghostty/config" "$HOME/Library/Application Support/com.mitchellh.ghostty/config.ghostty" "$HOME/Library/Application Support/com.mitchellh.ghostty/config"; do
+          [[ -e "$later" ]] && echo "✗ $later loads after the Helm config and overrides it (run install.sh)"
+        done
+        if [[ "$(uname)" == "Darwin" ]]; then
+          defaults read com.mitchellh.ghostty NSUserKeyEquivalents 2>/dev/null | grep -q '"Hide Ghostty"' \
+            && echo "✓ Ghostty Hide menu moved off cmd+h (cmd+h reaches herdr)" \
+            || echo "✗ Ghostty Hide menu still on cmd+h (run install.sh)"
+        fi
+      fi
+    fi
+    # Hardcoded, matching install.sh: the kitty layer's helper scripts reference
+    # ~/.config/kitty by absolute path, so that is the only location that works.
+    # Verify the link TARGET, not just that a link exists: a dotfiles manager's own
+    # link, or a dangling one after the LifeOS tree moved, would otherwise report green.
+    if (( KITTY_HELM )); then
+      command -v kitty >/dev/null || [[ -d /Applications/kitty.app ]] && echo "✓ kitty installed" || echo "✗ kitty config linked but kitty missing (run install.sh --kitty)"
+      echo "✓ kitty config linked → $HELM_DIR/kitty"
+      command -v bun >/dev/null && echo "✓ bun installed (kitty tab-bar hide/show)" || echo "  note: bun absent — the kitty tab bar cannot hide while herdr runs"
+      if [[ -n "${XDG_CONFIG_HOME:-}" && "${XDG_CONFIG_HOME}" != "$HOME/.config" ]]; then
+        echo "  note: XDG_CONFIG_HOME is set to $XDG_CONFIG_HOME, but Helm installs kitty at ~/.config/kitty by design"
+      fi
+    elif [[ -L "$HOME/.config/kitty" ]] && command -v kitty >/dev/null; then
+      echo "  note: ~/.config/kitty points at $(readlink "$HOME/.config/kitty"), not Helm (optional: install.sh --kitty)"
+    else
+      echo "  note: kitty layer not installed (optional: install.sh --kitty)"
+    fi
+    if (( ! GHOSTTY_HELM && ! KITTY_HELM )); then
+      [[ -z "$GBIN" ]] && echo "✗ Ghostty missing — the Helm terminal (run install.sh)" || echo "✗ Ghostty is not set up as Helm (run install.sh)"
+    fi
     if command -v herdr >/dev/null; then
       echo "✓ herdr installed"
       herdr plugin list --plugin lifeos.select-above --json 2>/dev/null | grep -q '"enabled":true' \
@@ -27,20 +83,6 @@ case "${1:-help}" in
         || echo "✗ herdr select-above plugin not linked (run install.sh)"
     else
       echo "  note: herdr absent — it is the workspace layer (https://herdr.dev)"
-    fi
-    # Hardcoded, matching install.sh: the config's helper scripts reference
-    # ~/.config/kitty by absolute path, so that is the only location that works.
-    # Verify the link TARGET, not just that a link exists: a dotfiles manager's own
-    # link, or a dangling one after the LifeOS tree moved, would otherwise report green.
-    if [[ "$(readlink "$HOME/.config/kitty" 2>/dev/null)" == "$HELM_DIR/kitty" ]]; then
-      echo "✓ config linked → $HELM_DIR/kitty"
-    elif [[ -L "$HOME/.config/kitty" ]]; then
-      echo "✗ ~/.config/kitty points at $(readlink "$HOME/.config/kitty"), not Helm (run install.sh)"
-    else
-      echo "✗ config not linked (run install.sh)"
-    fi
-    if [[ -n "${XDG_CONFIG_HOME:-}" && "${XDG_CONFIG_HOME}" != "$HOME/.config" ]]; then
-      echo "  note: XDG_CONFIG_HOME is set to $XDG_CONFIG_HOME, but Helm installs at ~/.config/kitty by design"
     fi
     HERDR_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/herdr/config.toml"
     if [[ ! -f "$HERDR_CONF" ]]; then

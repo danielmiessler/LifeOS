@@ -13,7 +13,7 @@ import {IMAGE_EXTENSIONS,BACKGROUND_IMAGE_URL,type BackgroundImageSettings,type 
 import {BUNDLE_ID,DEFAULTS_BIN,pressAndHoldArgs} from './key-repeat';
 import {Terminals} from './terminals';
 import {endWithConfirmation} from './session-end';
-import {nativeCommandAllowed,pages} from './commands';
+import {nativeCommandAllowed,pages,parseModules} from './commands';
 import {invariant} from '../../TOOLS/Invariant';
 const exec=promisify(execFile);
 const resourceDir=join(app.getAppPath(),'dist');
@@ -55,7 +55,7 @@ function serveAsset(request:Request){
 function trusted(e:IpcMainInvokeEvent|IpcMainEvent){return trustedWorkspace(e.sender.id,win?.webContents.id,e.senderFrame?.url||'',workspaceURL,e.senderFrame===e.sender.mainFrame);}
 async function external(url:unknown){
   if(!win||!isExternalURL(url))return;
-  await exec('/usr/bin/open',['-a','Google Chrome',url]);
+  await shell.openExternal(url);
 }
 async function ready(){try{const r=await fetch(ORIGIN+'/healthz',{signal:AbortSignal.timeout(2500),redirect:'error'});return r.ok&&dashboardReady(await r.json());}catch{return false;}}
 async function connect(){
@@ -213,6 +213,8 @@ function setupIPC(){
       case 'page':if(typeof args.path!=='string'||!isPulseURL(ORIGIN+args.path))throw new Error('Invalid page');showPage(args.path);return true;
       case 'terminal':pageVisible=false;layout();win?.webContents.focus();return true;
       case 'reconnect':await connect();return true;
+      // Which PULSE.toml modules are on, so the workspace hides switched-off tabs; null on any failure (fail-open).
+      case 'modules':try{const r=await fetch(ORIGIN+'/api/config/modules',{signal:AbortSignal.timeout(2500),redirect:'error'});return r.ok?parseModules(await r.json()):null;}catch{return null;}
       default:throw new Error('Unknown workspace action');
     }
   });

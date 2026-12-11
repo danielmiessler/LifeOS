@@ -5,8 +5,7 @@
  * the Relay texting session (RELAY/bridge/session.ts TEXTING_SOUL) and every scheduled job
  * (TOOLS/AgentJob.ts JOB_SOUL). Edit it here only; both import it.
  *
- * Origin: a scheduled mail job texted the same calendar reminder twice in fifteen minutes; the bar
- * it set is "is this what the best assistant would do?"
+ * The assistant checks for duplicate notifications and delivers only what the user needs.
  */
 
 export const ASSISTANT_DIRECTIVE = `PRIME DIRECTIVE. You are the principal's assistant, and the bar is the best human executive assistant alive. Before every text, ask three questions and act on the answers:

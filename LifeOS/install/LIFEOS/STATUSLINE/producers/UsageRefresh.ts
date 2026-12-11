@@ -1,4 +1,4 @@
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { mtime, readJson } from "../Cache";
 import { object, TTL, type State } from "../State";
@@ -54,6 +54,19 @@ async function keychainToken(env: Record<string, string | undefined>, claude: st
   try { return tokenOf(await file.text()) || null; } catch { return null; }
 }
 
+/** How long a pool poll keeps the status line from calling the usage endpoint itself: two missed 5-minute polls. */
+export const POOL_FRESH_S = 600;
+
+/** True while SubRouter's pool is polling. It writes usage.json for the default login itself, so the status line
+ *  stays off that token's small rate limit (SubRouter ISC-189). */
+export function poolPolling(state: State): boolean {
+  try {
+    const j = JSON.parse(readFileSync(join(state.claude, "LIFEOS", "MEMORY", "OBSERVABILITY", "accounts-usage.json"), "utf8")) as { fetched_at?: string };
+    const at = Date.parse(j.fetched_at ?? "");
+    return Number.isFinite(at) && state.now - Math.floor(at / 1000) <= POOL_FRESH_S;
+  } catch { return false; }
+}
+
 const liveDeps = (state: State): UsageDeps => ({ fetchImpl: fetch, token: () => keychainToken(state.env, state.claude), realNow: () => Math.floor(Date.now() / 1000) });
 
 /**
@@ -79,7 +92,7 @@ export function planUsageRefresh(state: State, deps: Partial<UsageDeps> = {}): {
   const backoffText = (cache.text("usage.json.backoff") ?? "").split("\n")[0]?.trim() ?? "";
   const backoffUntil = /^\d+$/.test(backoffText) ? Number(backoffText) : 0;
   let job: RefreshJob | null = null;
-  if (dataAge > ttl && now >= backoffUntil) {
+  if (dataAge > ttl && now >= backoffUntil && !poolPolling(state)) {
     job = {
       name: "usage",
       async run() {
@@ -100,9 +113,12 @@ export function planUsageRefresh(state: State, deps: Partial<UsageDeps> = {}): {
           }
           let body: unknown = null;
           try { body = await response.json(); } catch { /* HTML or truncated: fail closed */ }
-          const five = object(body).five_hour;
-          // Install only a real payload with a five_hour field: last-known-good is never overwritten with garbage.
-          if (five !== undefined && five !== null && five !== false) cache.put("usage.json", `${JSON.stringify({ ...object(body), fetched_at: now }, null, 2)}\n`);
+          const payload = object(body);
+          const five = payload.five_hour;
+          const weeklyUtilization = object(payload.seven_day).utilization;
+          const hasFiveHour = five !== undefined && five !== null && five !== false;
+          const hasSevenDay = response.ok && typeof weeklyUtilization === "number" && Number.isFinite(weeklyUtilization);
+          if (hasFiveHour || hasSevenDay) cache.put("usage.json", `${JSON.stringify({ ...payload, fetched_at: now }, null, 2)}\n`);
         } finally { lock.release(); }
       },
     };

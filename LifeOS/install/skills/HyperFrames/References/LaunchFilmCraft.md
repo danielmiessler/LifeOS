@@ -1,6 +1,6 @@
 # Launch Film Craft
 
-What the code-built launch films people are praising have in common, measured and watched shot by shot (September 2026, five films, 15–157 s, all built by a frontier model writing HTML/JS/Canvas animation that a browser captured and ffmpeg encoded). No video-generation model is involved in any of them. The principal's own reference pack, with links and per-film numbers, is in the customization directory (`LaunchFilmReferences.md`).
+These patterns apply to launch films built with HTML, JavaScript and Canvas animation, captured in a browser and encoded with ffmpeg. A local reference pack can supply links and per-film measurements.
 
 ## The shape
 
@@ -14,7 +14,7 @@ What the code-built launch films people are praising have in common, measured an
 - **Type is the hero.** Headline words fill 50–80% of the frame width, often bleeding off the edge, in a heavy or condensed sans. Next to them sits 10–12 px monospace micro-copy: scene numbers, timecode, frame counters, coordinates in the frame corners. The size contrast between the two is what reads as designed.
 - **Two or three colours plus one saturated accent.** Cream, black and red-orange; black, white and yellow; white, navy and one electric blue. Flat backgrounds. The accent marks the one thing to look at.
 - **Contrast is high and the world changes.** Backgrounds flip light to dark between scenes, and the brightest frame is near white. A whole film in one dim colour at one depth reads as a single long shot, however well each frame is made.
-- **In the kinetic-type films the product is rebuilt, not screen-recorded.** They rebuild the UI as separate components (a chat bubble, a card, a slider, a chart) on an empty field, so each one animates on its own, and show one component at a time, large. Never a full page, and never a scrolling screen. Our films do not rebuild the product: four rebuilt-UI films were rejected on 2026-09-29, so every product shot is a real capture used as a plate, with only a control that has to move rebuilt (§ "When the product is the point" below, and `Intents/LaunchVideo.md` Ideal State).
+- **Animate individual components in kinetic-type references.** Isolate a bubble, card, slider or chart and show it large. Use a real screen capture as the plate for product shots, rebuilding only controls that must move. See `Intents/LaunchVideo.md`.
 - **The core idea becomes a picture.** The best films draw the product's claim as a visual system and then flip it. For example, a grid of mostly empty squares at 31% fills to 94%, a giant word gets struck through, or a scattered word snaps together. That flip is the reveal.
 
 ## Motion techniques that read as expensive
@@ -47,4 +47,4 @@ HeyGen's own `product-launch-video` skill (`github.com/heygen-com/hyperframes`, 
 
 - **The real brief is long.** "One prompt" is the marketing line. The strong films came from a brief that named the product, its assets, a style the author already liked (reference frames, a named film), the music, and an order to keep iterating until it stops looking cheap.
 - **One author holds the whole film.** A single agent built each film as one composition. Its authors describe the process as the agent gathering references, then iterating on its own renders. None of them split the film into parallel segments.
-- **Style is pointed at, not described.** The author who got the best result the second time did it by pointing at a specific style they liked.
+- **Use a specific reference for style.** Show which reference and which visual traits to carry through the film.

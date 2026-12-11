@@ -2,16 +2,14 @@
 /**
  * SchedulerWatch.ts — notice when launchd stops running scheduled jobs, and keep them alive.
  *
- * The failure (2026-09-06): macOS began a scheduled software-update restart overnight,
- * an app cancelled it, and launchd left the login session in "on-demand-only mode".
- * Every StartInterval agent in the session was pended from then on — every LifeOS job
- * went silent for hours while every local alarm rode the same scheduler. Only a full
+ * A cancelled restart can leave launchd in on-demand-only mode, pending every StartInterval
+ * agent in the login session. A full
  * logout or restart clears the mode, but a demand spawn (`launchctl kickstart`)
  * still works inside it. So this tool, run from the always-on Pulse process,
  * detects the frozen state from launchd's own log line and kickstarts each pended
  * job at most once per its own interval until the human restarts.
  *
- *   bun LIFEOS/TOOLS/SchedulerWatch.ts check              # JSON; exit 0 healthy, 2 frozen, 3 a probe failed (state unknown)
+ *   bun LIFEOS/TOOLS/SchedulerWatch.ts check              # JSON; exit 0 healthy or advisory, 2 frozen, 3 a probe failed
  *   bun LIFEOS/TOOLS/SchedulerWatch.ts heal [--no-text]   # kick pended jobs (once per interval), text once per episode; same exits
  *
  * State: MEMORY/STATE/scheduler-watch.json — last kick per label + the open episode.
@@ -21,7 +19,8 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { lifeosPath } from "./Paths.ts";
-import { invariant } from "./Invariant.ts";
+import { invariant, InvariantViolation } from "./Invariant.ts";
+import { emitVigilEvent, vigilEvent } from "./lib/VigilOptional.ts";
 import { textCard } from "./TextFormat.ts";
 
 const HOME = homedir();
@@ -35,9 +34,20 @@ const FROZEN_MARK = "domain in on-demand-only mode";
 export interface IntervalJob { label: string; intervalS: number }
 export interface JobState { label: string; intervalS: number; pended: boolean; runs: number | null }
 export interface WatchState { lastKick: Record<string, string>; episode: { startedAt: string; texted: boolean } | null }
-/** unknown: a probe failed, so "not frozen" cannot be claimed. probeErrors names each failed probe (command and exit only). */
-export interface CheckReport { frozen: boolean; unknown: boolean; probeErrors: string[]; logHits: number; pended: string[]; jobs: JobState[]; checkedAt: string }
-export interface ProbeResult { ok: boolean; stdout: string; detail: string }
+/** An unreadable probe leaves the freeze state unknown. Expected log access denial is advisory. */
+export interface CheckReport { frozen: boolean; unknown: boolean; probeErrors: string[]; logHits: number; pended: string[]; jobs: JobState[]; checkedAt: string; skipped?: string; advisory?: string }
+
+/** SchedulerWatch watches launchd, so only macOS has anything to watch (public issue #2541, @jdrolls). */
+export function watchesThisHost(platform: string = process.platform): boolean {
+  return platform === "darwin";
+}
+export const SKIPPED_OFF_MACOS = "launchd-only: not macOS, nothing to watch";
+
+/** The healthy, probe-free report for a host with no launchd. */
+export function skippedReport(): CheckReport {
+  return { frozen: false, unknown: false, probeErrors: [], logHits: 0, pended: [], jobs: [], checkedAt: new Date().toISOString(), skipped: SKIPPED_OFF_MACOS };
+}
+export interface ProbeResult { ok: boolean; stdout: string; detail: string; stderr?: string }
 export type Probe = (cmd: string[]) => ProbeResult;
 export const EXIT_FROZEN = 2;
 export const EXIT_PROBE_FAILED = 3;
@@ -83,7 +93,7 @@ export function composeText(kicked: string[], pendedCount: number, startedAt: st
     body: [
       "launchd stopped starting scheduled jobs, usually after a cancelled update restart.",
       `${pendedCount} LifeOS jobs are stuck. Pulse kicks them every 5 minutes (${kicked.length} just now).`,
-      "Quit Stream Deck first, then restart your Mac, or the restart cancels again.",
+      "Restart your Mac. If an app blocks the restart, quit it and try again.",
       `Frozen since ${since}.`,
     ],
     cap: 400,
@@ -101,9 +111,10 @@ function run(cmd: string[]): string {
 export const probe: Probe = (cmd) => {
   try {
     const r = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe", timeout: 60_000 });
-    const stdout = new TextDecoder().decode(r.stdout);
-    if (r.exitCode === 0) return { ok: true, stdout, detail: "" };
-    return { ok: false, stdout, detail: `${cmd[0]} exited ${r.exitCode ?? "by signal"}` };
+    const stdout = r.stdout.toString();
+    const stderr = r.stderr.toString();
+    if (r.exitCode === 0) return { ok: true, stdout, stderr, detail: "" };
+    return { ok: false, stdout, stderr, detail: `${cmd[0]} exited ${r.exitCode ?? "by signal"}` };
   } catch (e) {
     return { ok: false, stdout: "", detail: `${cmd[0]} could not run: ${e instanceof Error ? e.message.slice(0, 120) : "error"}` };
   }
@@ -131,10 +142,10 @@ function uid(): string {
   return String(process.getuid?.() ?? run(["id", "-u"]).trim());
 }
 
-export function check(runProbe: Probe = probe, listJobs: () => IntervalJob[] = intervalJobs): CheckReport {
+export function check(runProbe: Probe = probe, listJobs: () => IntervalJob[] = intervalJobs, platform: string = process.platform): CheckReport {
+  if (!watchesThisHost(platform)) return skippedReport();
   const probeErrors: string[] = [];
   const logProbe = runProbe(["log", "show", "--last", LOG_WINDOW, "--style", "compact", "--predicate", `process == "launchd" AND eventMessage CONTAINS "${FROZEN_MARK}"`]);
-  if (!logProbe.ok) probeErrors.push(`log probe failed: ${logProbe.detail}`);
   const logHits = logProbe.ok ? frozenFromLog(logProbe.stdout) : 0;
   const u = uid();
   const jobs: JobState[] = listJobs().map((j) => {
@@ -145,9 +156,15 @@ export function check(runProbe: Probe = probe, listJobs: () => IntervalJob[] = i
     }
     return { ...j, ...parseLaunchctlPrint(p.stdout) };
   });
+  const needsAdmin = !logProbe.ok && /\b(?:must be (?:root|(?:an? )?admin(?:istrator)?(?: user)?)|(?:requires?|must have) (?:admin(?:istrator)?|root) (?:rights|privileges|access))\b/i.test(logProbe.stderr ?? "");
+  const advisory = needsAdmin && probeErrors.length === 0 ? "log show requires admin privileges; freeze status unknown" : undefined;
+  if (!logProbe.ok && !advisory) probeErrors.unshift(`log probe failed: ${logProbe.detail}`);
   const pended = jobs.filter((j) => j.pended).map((j) => j.label);
-  // Frozen needs the log line; with a probe failed and no hit, the state is unknown, not healthy.
-  return { frozen: logHits > 0, unknown: probeErrors.length > 0 && logHits === 0, probeErrors, logHits, pended, jobs, checkedAt: new Date().toISOString() };
+  // Frozen needs the log line AND a pended LifeOS job: launchd logs a burst of "on-demand-only mode" lines for
+  // Apple's own agents while the gui domain starts after a normal login, with nothing of ours stuck (public issue #2537,
+  // @IvanLeontev-stack). With a probe failed and no confirmed freeze, the state is unknown, not healthy.
+  const frozen = logHits > 0 && pended.length > 0;
+  return { frozen, unknown: (probeErrors.length > 0 || !!advisory) && !frozen, probeErrors, logHits, pended, jobs, checkedAt: new Date().toISOString(), ...(advisory && { advisory }) };
 }
 
 export function readState(): WatchState {
@@ -170,18 +187,77 @@ export function ownNumber(): string | null {
   } catch { return null; }
 }
 
-/** Text the principal's own line. Never throws; returns what happened. */
-export function sendOwnText(msg: string, origin = "scheduler-watch"): { ok: boolean; reason: string } {
-  const to = ownNumber();
-  if (!to) return { ok: false, reason: "no own number in bridge config" };
-  const r = Bun.spawnSync(["bun", SEND_TS, to, msg, "--origin", origin], { stdout: "pipe", stderr: "pipe", cwd: join(SEND_TS, "..") });
-  const out = new TextDecoder().decode(r.stdout).trim();
-  return r.exitCode === 0 ? { ok: true, reason: out } : { ok: false, reason: new TextDecoder().decode(r.stderr).slice(0, 200) };
+/**
+ * The pager's delivery channel: "relay" when Relay's bridge config names the principal's own number, else "none"
+ * (every alarm text fails). Public issue #2780, @jeroensangers: on an install without Relay the pager failed
+ * silently, so the channel is now readable and every failed send leaves a record.
+ */
+export function pagerChannel(): "relay" | "none" {
+  return ownNumber() ? "relay" : "none";
 }
 
-export function heal(opts: { text: boolean }, report: CheckReport = check()): { frozen: boolean; unknown: boolean; probeErrors: string[]; kicked: string[]; pended: string[]; texted: boolean; textResult?: string } {
+/** The last failed own-line send, for a health surface to show (public issue #2780, @jeroensangers). */
+export interface PagerFailure { at: string; origin: string; reason: string; channel: "relay" | "none" }
+export const PAGER_STATE_PATH = lifeosPath("MEMORY", "STATE", "pager-delivery.json");
+
+/** Write the last failed send to PAGER_STATE_PATH and hand Vigil a digest-level event where Vigil exists. */
+export function recordPagerFailure(f: PagerFailure, statePath = PAGER_STATE_PATH): void {
+  invariant(!Number.isNaN(Date.parse(f.at)) && f.origin.length > 0, "pager failure needs an ISO time and an origin");
+  try {
+    mkdirSync(join(statePath, ".."), { recursive: true });
+    writeFileSync(statePath, JSON.stringify({ lastFailure: f }, null, 2) + "\n");
+  } catch { /* a read-only state dir must not turn a failed text into a crash */ }
+  try {
+    emitVigilEvent(vigilEvent("pager", f.origin, "send-failed", "medium", `Pager text failed (${f.origin})`,
+      `channel ${f.channel}: ${f.reason}`, "infra", null, f.at.slice(0, 10)));
+  } catch (e) { if (e instanceof InvariantViolation) throw e; /* a refused event leaves the state file as the record */ }
+}
+
+/** The last recorded failed send, or null when none is on record or the file is unreadable. */
+export function readPagerFailure(statePath = PAGER_STATE_PATH): PagerFailure | null {
+  try {
+    const f = (JSON.parse(readFileSync(statePath, "utf8")) as { lastFailure?: PagerFailure }).lastFailure;
+    return f && typeof f.at === "string" && !Number.isNaN(Date.parse(f.at)) && typeof f.origin === "string" && typeof f.reason === "string" ? f : null;
+  } catch { return null; }
+}
+
+/** A failed send older than this no longer marks a configured pager broken in Doctor. */
+export const PAGER_FAILURE_WINDOW_MS = 24 * 3_600_000;
+export const PAGER_OFF_DETAIL = "off — the pager has no delivery channel: Relay's bridge config (USER/RELAY/state/bridge-config.json) names no own number under ownChannels.numbers, so scheduler-freeze alarms (SchedulerWatch) and cloud site pages (CloudPager) are never texted; each failed send is recorded in MEMORY/STATE/pager-delivery.json. To turn it on: set up Relay with your own number.";
+
+/**
+ * What Doctor reports for the pager (public issue #2780, @jeroensangers: Doctor called an install healthy while every
+ * alarm text failed). No channel is a supported install, so it reads "off" with PAGER_OFF_DETAIL, never green. A channel
+ * whose last send failed within PAGER_FAILURE_WINDOW_MS is broken, naming that failure.
+ */
+export function pagerDoctor(channel: "relay" | "none", last: PagerFailure | null, now: number = Date.now()): { configured: boolean; ok: boolean; detail: string } {
+  if (channel === "none") return { configured: false, ok: false, detail: PAGER_OFF_DETAIL };
+  if (last && now - Date.parse(last.at) <= PAGER_FAILURE_WINDOW_MS) return { configured: true, ok: false, detail: `the last pager text failed at ${last.at} (${last.origin}): ${last.reason.split("\n")[0].slice(0, 160)}` };
+  return { configured: true, ok: true, detail: "pager texts through Relay's own-number channel; no failed send in the last 24h" };
+}
+
+/** Text the principal's own line. Never throws for a delivery failure; returns what happened and records a failure. */
+/** send.ts's exit code for an own-line text it held as not plain words (RELAY bridge send.ts NOT_PLAIN). */
+export const SEND_NOT_PLAIN_EXIT = 4;
+export function sendOwnText(msg: string, origin = "scheduler-watch"): { ok: boolean; reason: string; held?: true } {
+  const to = ownNumber();
+  const fail = (reason: string): { ok: false; reason: string } => {
+    recordPagerFailure({ at: new Date().toISOString(), origin, reason, channel: to ? "relay" : "none" });
+    return { ok: false, reason };
+  };
+  if (!to) return fail("no own number in bridge config");
+  const r = Bun.spawnSync(["bun", SEND_TS, to, msg, "--origin", origin], { stdout: "pipe", stderr: "pipe", cwd: join(SEND_TS, "..") });
+  const out = new TextDecoder().decode(r.stdout).trim();
+  if (r.exitCode === 0) return { ok: true, reason: out };
+  // send.ts exit 4: held for showing code or machinery, and recorded for the owner. Final, so a caller must not retry it every poll.
+  return r.exitCode === SEND_NOT_PLAIN_EXIT ? { ...fail(new TextDecoder().decode(r.stderr).slice(0, 200)), held: true } : fail(new TextDecoder().decode(r.stderr).slice(0, 200));
+}
+
+export function heal(opts: { text: boolean }, report: CheckReport = check()): { frozen: boolean; unknown: boolean; probeErrors: string[]; kicked: string[]; pended: string[]; texted: boolean; textResult?: string; skipped?: string; advisory?: string } {
+  // Off macOS: no probe ran, no state is read or written, nothing is kicked or texted.
+  if (report.skipped) return { frozen: false, unknown: false, probeErrors: [], kicked: [], pended: [], texted: false, skipped: report.skipped };
   // A failed probe leaves the episode as it was: closing it on "not frozen" would re-text the next freeze as new, and kicking needs a known state.
-  if (report.unknown) return { frozen: false, unknown: true, probeErrors: report.probeErrors, kicked: [], pended: report.pended, texted: false, textResult: "probe failed, state unknown" };
+  if (report.unknown) return { frozen: false, unknown: true, probeErrors: report.probeErrors, kicked: [], pended: report.pended, texted: false, textResult: report.advisory ?? "probe failed, state unknown", ...(report.advisory && { advisory: report.advisory }) };
   const state = readState();
   const nowIso = report.checkedAt;
   const kicked = report.frozen ? dueForKick(report.jobs, state.lastKick, Date.parse(nowIso)) : [];

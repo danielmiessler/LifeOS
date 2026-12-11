@@ -6,8 +6,10 @@ import { isIP } from "node:net";
 import { touchesSecret, normalizeCommand } from "../../../hooks/lib/texting-guard-core.ts";
 import { redactForEngine } from "../../ASSAY/Engine.ts";
 import { validateProducer, readOnlyRefusal, destinationRefusal, pinProducerArgv } from "./GlanceQuestion.ts";
+import { loadLifeosConfig } from "../LifeosConfig";
 
 export type SourceKind = "d1" | "http-json" | "test-json" | "log-tail" | "kv";
+
 export type StateSource =
   | { kind: "d1"; binding: string; sql: string; database: string; id: string; config: string }
   | { kind: "http-json"; url: string }
@@ -227,13 +229,31 @@ function pinnedHttpJsonArgv(url: string, resolveHost?: (host: string) => string[
   return [...pinned.slice(0, -1), "--globoff", "--silent", "--show-error", "--max-time", "5", "--max-filesize", "1048576", "--proto", "=http,https", url];
 }
 
-/** Revalidate at execution; callers cannot construct a privileged argv by hand. `resolveHost` is the DNS seam for http-json (default: one system lookup). */
+/** A project may read only the Cloudflare resource IDs approved for its canonical root. */
+function cloudflareReadApproved(root: string, id: string, env: NodeJS.ProcessEnv): boolean {
+  try {
+    const config = loadLifeosConfig({ path: env.LIFEOS_CONFIG_PATH }).integrations.stateSources;
+    if (!config || typeof config !== "object" || !("cloudflare" in config)) return false;
+    const grants = config.cloudflare;
+    if (!grants || typeof grants !== "object") return false;
+    const ids = (grants as Record<string, unknown>)[realpathSync(root)];
+    return Array.isArray(ids) && ids.includes(id);
+  } catch {
+    return false;
+  }
+}
+
+/** Revalidate at execution, including installation grants for Cloudflare reads. */
 export function executeStateSource(command: string, root: string, env: NodeJS.ProcessEnv = process.env, spawn: typeof spawnSync = spawnSync, resolveHost?: (host: string) => string[]): string {
   const refusal = readOnlyRefusal(command, root);
   if (refusal) fail(refusal);
   const parsed = validateProducer(command, join(root, "ISA.md"));
   if (!("source" in parsed)) fail("expected a structured producer");
   const s = parsed.source;
+  if (s.kind === "d1" || s.kind === "kv") {
+    const id = s.kind === "d1" ? s.id : s.namespaceId;
+    if (!cloudflareReadApproved(root, id, env)) fail("Cloudflare resource is not approved for this project in USER config");
+  }
   let argv: string[];
   if (s.kind === "d1") argv = ["cf", "d1", "query", s.id, "--sql", s.sql];
   else if (s.kind === "kv") argv = ["cf", "kv", "keys", "get", s.key, "--namespace-id", s.namespaceId, "--text"];

@@ -28,13 +28,14 @@
  * Config: ~/.config/workflows/config.yaml (subdomain, auth_token, security_worker),
  * the same file the Pulse bunker module reads. Doctrine: LIFEOS/ACHILLES/ISA.md (maintainer-side state of record, not in the release).
  *
- * @version 1.1.7
+ * @version 1.0.1.12
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { acceptanceEnd, canonicalSourceRef, classifyFix, findBySourceRef, isTuned, loadFixClassOverrides, loadRegistry, SEVERITIES, type AchillesEntry, type FixClass } from "./Achilles";
+import { acceptanceEnd, canonicalSourceRef, CHROME_PRODUCT, classifyFix, findBySourceRef, MACOS_PRODUCT, isTuned, loadFixClassOverrides, loadRegistry, SEVERITIES, type AchillesEntry, type FixClass } from "./Achilles";
 import { invariant } from "./Invariant";
+import { lifeosPath } from "./Paths";
 import { workflowsConfigPath } from "./WorkflowsConfig";
 
 export interface ScannerFinding {
@@ -120,6 +121,12 @@ export function planScannerSync(findings: ScannerFinding[], registry: { entries:
     // scanner says the check is failing
     if (isTuned(existing)) { skipped.push({ key: f.key, why: `${existing.id}: false positive with a tuned finder — never reopened by the scanner` }); continue; }
     if (existing.status === "remediated" || existing.status === "false_positive") {
+      // A reopen needs a failure the scanner saw after the close. A finding the scanner stopped probing keeps its old
+      // last_seen forever, which could reopen a finding on stale evidence.
+      if (!existing.closed_at || !(Date.parse(f.last_seen) > Date.parse(existing.closed_at))) {
+        skipped.push({ key: f.key, why: `${existing.id}: no failure since the close (last seen ${f.last_seen}, closed ${existing.closed_at ?? "unknown"})` });
+        continue;
+      }
       actions.push({
         kind: "reopen", id: existing.id, ref,
         evidence: `scanner reopened: ${f.check} on ${f.target} failing again, ${f.seen_count} consecutive runs (last ${f.last_seen})`,
@@ -212,12 +219,19 @@ export interface SyncReport { classed: string[]; added: string[]; closed: string
 export async function runSync(opts: { dryRun?: boolean; json?: boolean } = {}): Promise<number> {
   const log = (l: string) => console.error(`[achilles-sync] ${l}`);
   const report: SyncReport = { classed: [], added: [], closed: [], reopened: [], reseverity: [], ticketed: [], skipped: 0, errors: [], dry_run: !!opts.dryRun };
-  await runBrowserPatchLeg(report, !!opts.dryRun, log);
+  let sources: AdvisorySources;
+  try { sources = loadAdvisorySources(); }
+  catch (e) { report.errors.push(`advisory sources: ${e instanceof Error ? e.message : String(e)}`); sources = { hosts: ADVISORY_HOSTS, macosSecurityIndex: null }; }
+  await runBrowserPatchLeg(report, !!opts.dryRun, log, sources);
+  await runMacosPatchLeg(report, !!opts.dryRun, log, sources);
   runFixClassLeg(report, !!opts.dryRun, log);
   // Acceptances past their expiry read open again (ISA ISC-108), every hour, before the scanner plan reads the registry.
   const exp = achilles(["expire-acceptances", ...(opts.dryRun ? ["--dry-run"] : [])]);
   if (exp.code !== 0) report.errors.push(`expire-acceptances: ${(exp.err || exp.out).slice(0, 160)}`);
   else for (const id of (JSON.parse(exp.out || "{}").reopened ?? []) as string[]) report.reopened.push(id);
+  // A closed entry whose ticket close never landed keeps showing as open work on Pulse; retry every hour.
+  const tc = achilles(["close-tickets", ...(opts.dryRun ? ["--dry-run"] : [])]);
+  if (tc.code !== 0) report.errors.push(`close-tickets: ${(tc.err || tc.out).slice(0, 160)}`);
   const cfg = scannerConfig();
   if (!cfg) { log("no scanner configured (~/.config/workflows/config.yaml) — nothing to sync"); console.log(JSON.stringify(report)); return report.errors.length ? 1 : 0; }
   const findings = await fetchFindings(cfg);
@@ -292,9 +306,7 @@ export function runFixClassLeg(report: SyncReport, dryRun: boolean, log: (l: str
 }
 
 // ── Browser-patch leg ────────────────────────────────────────────────────
-// A Synapse story entry for a browser we run ("Google Chrome") stays open long
-// after the browser auto-updated, because nothing compared the installed build
-// with the fixed one (an entry once sat eleven days on a browser that had patched itself).
+// Compare the installed browser build with the fixed build so findings close after automatic updates.
 // This leg reads the story links the entry already carries, takes the highest
 // dotted build number as the fixed build, and closes the entry as remediated
 // when the installed build is at or above it. Only the version regex is taken
@@ -324,8 +336,7 @@ export function isChromeBuild(v: string): boolean {
  * a stray IP, or an extension version never closes an entry (audit 2026-09-15).
  * The bare word "version" is not a fix word: it labels affected builds as often
  * as fixed ones ("update to version X" still qualifies through "update").
- * A build followed closely by a mobile or ChromeOS platform name ("152.0.7977.89 for
- * Android") is not the desktop build this Mac runs, so it never qualifies.
+ * A build followed closely by a mobile or ChromeOS platform name applies to a different platform and never qualifies.
  * When several qualify the highest wins.
  */
 export function fixedBuildIn(text: string): string | null {
@@ -344,7 +355,9 @@ export function fixedBuildIn(text: string): string | null {
 }
 
 export function installedChromeVersion(): string | null {
-  const p = Bun.spawnSync(["plutil", "-extract", "CFBundleShortVersionString", "raw", "-o", "-", "/Applications/Google Chrome.app/Contents/Info.plist"], { stdout: "pipe", stderr: "pipe" });
+  // plutil is macOS-only; off macOS there is no Chrome bundle to read (public issue #2592, @selinium).
+  if (process.platform !== "darwin") return null;
+  const p =Bun.spawnSync(["plutil", "-extract", "CFBundleShortVersionString", "raw", "-o", "-", "/Applications/Google Chrome.app/Contents/Info.plist"], { stdout: "pipe", stderr: "pipe" });
   const v = p.stdout.toString().trim();
   return p.exitCode === 0 && /^\d+(\.\d+){3}$/.test(v) ? v : null;
 }
@@ -360,7 +373,9 @@ export async function planBrowserPatchCloses(
   const out: BrowserPatchClose[] = [];
   for (const e of registry.entries) {
     if (e.status !== "open" || e.source !== "synapse") continue;
-    if (!(e.affected ?? []).some((a) => /google chrome/i.test(a))) continue;
+    // Chrome must be the only affected product: a patched Chrome says nothing about an iOS or macOS half of the same entry.
+    const affected = e.affected ?? [];
+    if (!affected.length || !affected.every((a) => CHROME_PRODUCT.test(a))) continue;
     for (const link of e.links ?? []) {
       let page: string;
       try { page = await fetchText(link); } catch { continue; }
@@ -377,26 +392,54 @@ export async function planBrowserPatchCloses(
 /**
  * Advisory hosts the browser-patch leg may fetch (exact host match, https only). Registry links come from externally
  * ingested stories, and a fetched page can auto-close a vulnerability entry, so the destination is an allowlist, not
- * whatever the story linked. Redirects are followed by hand and every hop must stay on the list.
+ * whatever the story linked. Redirects are followed by hand and every hop must stay on the list. An install adds
+ * its own hosts in the USER-zone advisory sources file (loadAdvisorySources).
  */
 export const ADVISORY_HOSTS: ReadonlySet<string> = new Set([
   "chromereleases.googleblog.com", "developer.chrome.com", "www.chromium.org", "issues.chromium.org", "chromium.googlesource.com",
-  "nvd.nist.gov", "www.cve.org", "www.cisa.gov", "msrc.microsoft.com", "support.apple.com",
+  "nvd.nist.gov", "www.cve.org", "www.cisa.gov", "msrc.microsoft.com",
   "www.bleepingcomputer.com", "thehackernews.com", "www.securityweek.com", "www.theregister.com", "arstechnica.com", "therecord.media", "krebsonsecurity.com",
 ]);
 
-export function isApprovedAdvisoryUrl(url: string): boolean {
+/**
+ * Per-install advisory sources, read at runtime from the USER zone (`LIFEOS/USER/SECURITY/ACHILLES/advisory-sources.json`):
+ * `hosts` the patch legs may fetch beyond ADVISORY_HOSTS, and `macosSecurityIndex`, the https vendor security-releases
+ * index the macOS-patch leg reads (it runs only when one is set). Shape:
+ *   { "hosts": ["advisories.example.com"], "macosSecurityIndex": "https://advisories.example.com/en-us/123" }
+ */
+export interface AdvisorySources { hosts: ReadonlySet<string>; macosSecurityIndex: string | null }
+export const ADVISORY_SOURCES_PATH = lifeosPath("USER", "SECURITY", "ACHILLES", "advisory-sources.json");
+const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+
+/** The base hosts plus the configured ones; no file means the base hosts and no macOS index. A malformed file throws. */
+export function loadAdvisorySources(path: string = ADVISORY_SOURCES_PATH): AdvisorySources {
+  if (!existsSync(path)) return { hosts: ADVISORY_HOSTS, macosSecurityIndex: null };
+  let raw: unknown;
+  try { raw = JSON.parse(readFileSync(path, "utf8")); } catch (e) { throw new Error(`${path}: not readable JSON (${e instanceof Error ? e.message : String(e)})`); }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error(`${path}: expected a JSON object`);
+  const r = raw as Record<string, unknown>;
+  const extra = r.hosts ?? [];
+  if (!Array.isArray(extra) || !extra.every((h): h is string => typeof h === "string" && HOSTNAME_RE.test(h))) throw new Error(`${path}: hosts must be an array of lowercase host names`);
+  const hosts: ReadonlySet<string> = new Set([...ADVISORY_HOSTS, ...extra]);
+  const index = r.macosSecurityIndex ?? null;
+  if (index !== null && (typeof index !== "string" || !isApprovedAdvisoryUrl(index, hosts) || new URL(index).pathname.split("/")[1] === "")) {
+    throw new Error(`${path}: macosSecurityIndex must be an https URL with a path, on an approved host`);
+  }
+  return { hosts, macosSecurityIndex: index };
+}
+
+export function isApprovedAdvisoryUrl(url: string, hosts: ReadonlySet<string> = ADVISORY_HOSTS): boolean {
   try {
     const u = new URL(url);
-    return u.protocol === "https:" && !u.username && !u.password && (u.port === "" || u.port === "443") && ADVISORY_HOSTS.has(u.hostname.toLowerCase());
+    return u.protocol === "https:" && !u.username && !u.password && (u.port === "" || u.port === "443") && hosts.has(u.hostname.toLowerCase());
   } catch { return false; }
 }
 
 /** Fetch an approved advisory page; each redirect hop is re-checked against the allowlist (max 3 hops). */
-export async function fetchAdvisory(url: string, fetchImpl: typeof fetch = fetch): Promise<string> {
+export async function fetchAdvisory(url: string, fetchImpl: typeof fetch = fetch, hosts: ReadonlySet<string> = ADVISORY_HOSTS): Promise<string> {
   let cur = url;
   for (let hop = 0; hop <= 3; hop++) {
-    if (!isApprovedAdvisoryUrl(cur)) throw new Error(`advisory URL not on the approved list: ${cur}`);
+    if (!isApprovedAdvisoryUrl(cur, hosts)) throw new Error(`advisory URL not on the approved list: ${cur}`);
     const r = await fetchImpl(cur, { redirect: "manual", signal: AbortSignal.timeout(20_000) });
     if (r.status >= 300 && r.status < 400) {
       const loc = r.headers.get("location");
@@ -410,11 +453,89 @@ export async function fetchAdvisory(url: string, fetchImpl: typeof fetch = fetch
   throw new Error(`${url} redirected too many times`);
 }
 
-export async function runBrowserPatchLeg(report: SyncReport, dryRun: boolean, log: (l: string) => void): Promise<void> {
-  const closes = await planBrowserPatchCloses(loadRegistry(), installedChromeVersion(), (u) => fetchAdvisory(u));
+export async function runBrowserPatchLeg(report: SyncReport, dryRun: boolean, log: (l: string) => void, sources: AdvisorySources): Promise<void> {
+  const closes = await planBrowserPatchCloses(loadRegistry(), installedChromeVersion(), (u) => fetchAdvisory(u, fetch, sources.hosts));
   for (const c of closes) {
     if (dryRun) { log(`would close ${c.id} (installed Chrome ${c.installed} ≥ fixed ${c.fixed})`); continue; }
     const r = achilles(["close", c.id, "--evidence", `installed Google Chrome ${c.installed} ≥ fixed build ${c.fixed} named by ${c.link} (auto-updated; checked ${new Date().toISOString()})`, "--resolution", "remediated"]);
+    if (r.code !== 0) { report.errors.push(`close ${c.id}: ${(r.err || r.out).slice(0, 160)}`); continue; }
+    report.closed.push(c.id);
+  }
+}
+
+// ── macOS-patch leg ──────────────────────────────────────────────────────
+// Match macOS findings against the vendor's security-releases index, which links one page per release. Each
+// page lists the CVEs that release fixes. An entry closes when every CVE it names
+// appears on a page for a release in the installed major line at or below the
+// installed version. Only CVE ids and version numbers are read from those pages.
+// The index URL is per-install configuration (AdvisorySources.macosSecurityIndex); with none set the leg is off.
+
+export function installedMacosVersion(): string | null {
+  const p = Bun.spawnSync(["sw_vers", "-productVersion"], { stdout: "pipe", stderr: "pipe" });
+  const v = p.stdout.toString().trim();
+  return p.exitCode === 0 && /^\d+(\.\d+){0,2}$/.test(v) ? v : null;
+}
+
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * macOS releases linked from the security index: { version, url }. A release page counts only when it sits under the
+ * index's own origin and first path segment (its locale), so a link elsewhere on the page is never fetched.
+ */
+export function macosReleasesIn(indexHtml: string, indexUrl: string): Array<{ version: string; url: string }> {
+  const u = new URL(indexUrl);
+  const locale = u.pathname.split("/")[1] ?? "";
+  invariant(locale.length > 0, `security index ${indexUrl} has no path segment to anchor release pages under`);
+  const re = new RegExp(`<a href="(${escapeRe(`${u.origin}/${locale}/`)}\\d+)"[^>]*>\\s*macOS [A-Za-z ]*?(\\d+(?:\\.\\d+){0,2})\\s*<\\/a>`, "g");
+  const seen = new Map<string, string>();
+  for (const m of indexHtml.matchAll(re)) if (!seen.has(m[1]!)) seen.set(m[1]!, m[2]!);
+  return [...seen].map(([url, version]) => ({ version, url }));
+}
+
+const namesCve = (page: string, cve: string) => new RegExp(`\\b${cve.replace(/[^A-Za-z0-9-]/g, "")}\\b`, "i").test(page);
+
+export interface MacosPatchClose { id: string; installed: string; fixedIn: Record<string, string> }
+
+export async function planMacosPatchCloses(
+  registry: { entries: AchillesEntry[] },
+  installed: string | null,
+  fetchText: (url: string) => Promise<string>,
+  indexUrl: string | null,
+): Promise<MacosPatchClose[]> {
+  if (!installed || !indexUrl) return [];
+  const candidates = registry.entries.filter((e) => e.status === "open" && e.source === "synapse"
+    && (e.affected ?? []).length > 0 && e.affected.every((a) => MACOS_PRODUCT.test(a)) && (e.cves ?? []).length > 0);
+  if (!candidates.length) return [];
+  let index: string;
+  try { index = await fetchText(indexUrl); } catch { return []; }
+  const major = installed.split(".")[0];
+  // Only releases this Mac has: same major line, at or below the installed version. A fix in another line
+  // (Tahoe 26.7.2 beside Golden Gate 27.2) says nothing about the line installed here.
+  const releases = macosReleasesIn(index, indexUrl).filter((r) => r.version.split(".")[0] === major && compareBuilds(installed, r.version) >= 0);
+  const pages: Array<{ version: string; text: string }> = [];
+  for (const r of releases) {
+    try { pages.push({ version: r.version, text: await fetchText(r.url) }); } catch { /* an unreadable page proves nothing; its CVEs stay unmatched */ }
+  }
+  const out: MacosPatchClose[] = [];
+  for (const e of candidates) {
+    const fixedIn: Record<string, string> = {};
+    for (const cve of e.cves) {
+      const hit = pages.find((p) => namesCve(p.text, cve));
+      if (hit) fixedIn[cve] = hit.version;
+    }
+    if (Object.keys(fixedIn).length === e.cves.length) out.push({ id: e.id, installed, fixedIn });
+  }
+  return out;
+}
+
+export async function runMacosPatchLeg(report: SyncReport, dryRun: boolean, log: (l: string) => void, sources: AdvisorySources): Promise<void> {
+  const indexUrl = sources.macosSecurityIndex;
+  if (!indexUrl) { log(`macOS-patch leg off: no macosSecurityIndex in ${ADVISORY_SOURCES_PATH}`); return; }
+  const closes = await planMacosPatchCloses(loadRegistry(), installedMacosVersion(), (u) => fetchAdvisory(u, fetch, sources.hosts), indexUrl);
+  for (const c of closes) {
+    const fixes = Object.entries(c.fixedIn).map(([cve, v]) => `${cve} fixed in macOS ${v}`).join(", ");
+    if (dryRun) { log(`would close ${c.id} (installed macOS ${c.installed}; ${fixes})`); continue; }
+    const r = achilles(["close", c.id, "--evidence", `installed macOS ${c.installed}; ${fixes} per ${indexUrl} (checked ${new Date().toISOString()})`, "--resolution", "remediated"]);
     if (r.code !== 0) { report.errors.push(`close ${c.id}: ${(r.err || r.out).slice(0, 160)}`); continue; }
     report.closed.push(c.id);
   }

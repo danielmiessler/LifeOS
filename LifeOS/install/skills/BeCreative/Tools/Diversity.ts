@@ -21,7 +21,7 @@
  *            diversityIndex = 1 - mean pairwise similarity (0 = all identical, 1 = no shared terms).
  *
  * @author LifeOS System
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 
 export const DEFAULT_THRESHOLD = 0.85;

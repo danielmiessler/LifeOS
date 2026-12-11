@@ -39,6 +39,7 @@ interface Target {
   verifyUrl?: string; // live JSON endpoint
   verifyField?: string; // dot-path to freshness field in verify JSON
   dataset?: { update: string[]; cwd?: string; summary?: string }; // source-of-record dataset (e.g. a dataset repo's update script)
+  partners?: string[]; // sites that read this one's data: each refreshes (same --deploy) after this one succeeds, once per run
   notes?: string;
 }
 
@@ -63,6 +64,7 @@ function loadRegistry(): Target[] {
     invariant(typeof t.cadenceDays === "number" && t.cadenceDays > 0, `${ctx}: cadenceDays > 0`);
     if (t.deploy) invariant(Array.isArray(t.deploy) && t.deploy.length > 0, `${ctx}: deploy is an argv array`);
     if (t.dataset) invariant(Array.isArray(t.dataset.update) && t.dataset.update.length > 0, `${ctx}: dataset.update is an argv array`);
+    if (t.partners) invariant(Array.isArray(t.partners) && t.partners.every((p) => typeof p === "string" && p !== t.name && targets.some((x) => x.name === p)), `${ctx}: partners must name other registry targets`);
   }
   return targets;
 }
@@ -197,9 +199,16 @@ async function cmdRefresh(name: string, deploy: boolean) {
   const all = loadRegistry();
   const targets = name === "--all" ? all : all.filter((t) => t.name === name);
   if (targets.length === 0) fail(`no registry target named "${name}"`);
+  if (deploy && name !== "--all" && !targets[0]?.deploy) fail(`target "${name}" has no sanctioned deploy command`);
   let failures = 0;
   let unverified = 0;
-  for (const t of targets) {
+  let stagedOnly = 0;
+  // Partners ride along: a site that reads another's data refreshes after it, so updating one updates the other.
+  // Each target runs at most once per run, so two sites that partner each other never bounce back and forth.
+  const queue = [...targets];
+  const queued = new Set(queue.map((t) => t.name));
+  for (let qi = 0; qi < queue.length; qi++) {
+    const t = queue[qi]!;
     const repo = expand(t.repo);
     const before = lastPulled(t).iso ?? "none";
     console.log(`\n═══ ${t.name} ═══`);
@@ -218,10 +227,9 @@ async function cmdRefresh(name: string, deploy: boolean) {
     }
     let live = "";
     let liveVerified = false;
-    if (deploy && ok) {
-      invariant(!!t.deploy, `target ${t.name} has a sanctioned deploy command before --deploy runs`);
+    if (deploy && ok && t.deploy) {
       const preDeploy = await probeLive(t);
-      ok = run(t.deploy!, repo, `deploy: ${t.deploy!.join(" ")}`).ok;
+      ok = run(t.deploy, repo, `deploy: ${t.deploy.join(" ")}`).ok;
       if (ok) {
         // Edge propagation is not instant; a warm T+0 probe is not the authority.
         let probe = preDeploy;
@@ -246,19 +254,33 @@ async function cmdRefresh(name: string, deploy: boolean) {
           console.log(`  live freshness: ${live}`);
         }
       }
-    } else if (deploy && !ok) {
+    } else if (deploy && ok) {
+      stagedOnly++;
+      console.log(`  staged only (no deploy configured)`);
+    } else if (deploy) {
       console.log(`  ✗ skipping deploy — earlier step failed`);
     } else {
       console.log(`  (no deploy — data staged only; pass --deploy to ship)`);
     }
     if (!ok) failures++;
-    log({ cmd: "refresh", target: t.name, before, after, deployed: deploy && ok, live, liveVerified, ok });
-    if (deploy && ok && !liveVerified) unverified++;
+    const deployed = deploy && !!t.deploy && ok;
+    log({ cmd: "refresh", target: t.name, before, after, deployed, live, liveVerified, ok });
+    if (ok) for (const p of t.partners ?? []) {
+      if (queued.has(p)) continue;
+      queued.add(p);
+      queue.push(all.find((x) => x.name === p)!);
+      console.log(`  → partner ${p} reads ${t.name}'s data, so it refreshes next`);
+    }
+    if (deployed && !liveVerified) unverified++;
   }
   if (failures > 0) fail(`${failures} target(s) failed`);
-  console.log(
-    `\n✓ refresh complete${deploy ? (unverified === 0 ? " (deployed + live-verified)" : ` (deployed; ${unverified} target(s) NOT live-verified)`) : " (staged, not deployed)"}`,
-  );
+  const summary = [];
+  if (!deploy) summary.push("staged, not deployed");
+  else {
+    if (stagedOnly < queue.length) summary.push(unverified === 0 ? "deployed + live-verified" : `deployed; ${unverified} target(s) NOT live-verified`);
+    if (stagedOnly) summary.push(`${stagedOnly} target(s) staged only`);
+  }
+  console.log(`\n✓ refresh complete (${summary.join("; ")})`);
 }
 
 // ---------------------------------------------------------------- entry

@@ -1,5 +1,5 @@
 # {DA_IDENTITY.NAME} Agent Definitions
-# Canonical source for templating - derived from individual agents/*.md files
+# Sample agent definitions for templating. The full shipped roster is in agents/*.md.
 # Used by: ROSTER template, BRIEFING template, VOICE template
 #
 # Only functional agents live here. Task-specific specialists are written
@@ -19,8 +19,8 @@ agents:
   # === PRIMARY ASSISTANT ===
   da:
     id: da
-    name: {DA_IDENTITY.NAME}
-    display_name: {DA_IDENTITY.NAME}
+    name: "{DA_IDENTITY.NAME}"
+    display_name: "{DA_IDENTITY.NAME}"
     archetype: enthusiast
     role: Primary AI Assistant
     emoji: "🤖"

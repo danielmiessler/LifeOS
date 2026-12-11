@@ -6,7 +6,7 @@ evals:
     falsifier: "the reviewer finds a recommendation duplicates an existing capability, lacks supporting signals, or has no bounded user need"
 metadata:
   short-description: "Propose new skills from work history and recurring frustration; identify unmet needs without editing skills. Use CreateSkill to build or improve them."
-version: 1.2.2
+version: 1.0.2.2
 description: Proposes which new skills to build from work history and frustration signals; read-only, it hands a ranked shortlist to CreateSkill. USE WHEN should I create a skill, what skills do I need, suggest skills, skill gap, based on my recent work, am I missing a skill, what should I build. NOT FOR creating, validating, or optimizing an individual skill (CreateSkill).
 ---
 

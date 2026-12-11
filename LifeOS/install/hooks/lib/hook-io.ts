@@ -1,5 +1,5 @@
 /**
- * @version 1.8.0
+ * @version 1.0.8.3
  * hook-io.ts — Shared stdin reader for Stop hooks
  *
  * Eliminates duplicated stdin-reading boilerplate across individual hooks.
@@ -40,6 +40,10 @@ export interface HookInput {
    * VerificationGate.hook.ts for canonical usage.
    */
   stop_hook_active?: boolean;
+  /** Stop input: background work (shells, subagents, monitors, workflows) still in flight in this session; empty when none. */
+  background_tasks?: unknown[];
+  /** Stop input: scheduled wakeups (CronCreate, ScheduleWakeup, /loop) that will wake this session; empty when none. */
+  session_crons?: unknown[];
   /** Present only on subagent hook input — the delegate's id. (public PR #1958, @theNetworkChuck) */
   agent_id?: string;
   /** Present only on subagent hook input; a forked subagent carries "fork". */
@@ -179,7 +183,13 @@ const parsedByInput = new WeakMap<HookInput, Promise<ParsedTranscript>>();
 export function parseTranscriptFromInput(input: HookInput): Promise<ParsedTranscript> {
   let p = parsedByInput.get(input);
   if (!p) {
-    p = new Promise<void>(resolve => setTimeout(resolve, 150)).then(() => parseTranscript(input.transcript_path));
+    // The final message comes from the harness when it sends one (Stop: last_assistant_message). The transcript file can
+    // still lack the last text block 150ms after Stop, so a gate reading it judged an older interim note: FormatGate logged
+    // "no closer" on answers that ended on one (interaction-upgrade ISA ISC-1, 2026-11-30).
+    const final = typeof input.last_assistant_message === "string" ? input.last_assistant_message.trim() : "";
+    p = new Promise<void>(resolve => setTimeout(resolve, 150))
+      .then(() => parseTranscript(input.transcript_path))
+      .then((parsed) => (final ? { ...parsed, lastMessage: final } : parsed));
     parsedByInput.set(input, p);
   }
   return p;

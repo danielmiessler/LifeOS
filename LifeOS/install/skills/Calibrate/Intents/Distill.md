@@ -7,6 +7,7 @@ Turns the principal's labels and notes into the `Taste.json` the target's judge 
 - `Taste.json` states what the principal likes and dislikes in the target's artifacts, in their register, specific enough that a judge looking at one image could apply it.
 - Every principle cites the label ids it comes from, so any line can be traced to what the principal actually said.
 - The new profile revises the existing one rather than starting over, and a principle is dropped only when newer labels contradict it.
+- The profile was distilled on the thinking lane (`bun LIFEOS/TOOLS/models.ts thinking` names it), because every later judge prompt for the target carries it: distilling a taste is building an eval, and evals are built on the smartest model (`LIFEOS/DOCUMENTATION/Assay/AssaySystem.md` § Built slow, run fast).
 - The written `Taste.json` is the draft as stamped by `taste --write`, and the answer reports what was added, changed or dropped since the last profile.
 
 ## Anti-criteria

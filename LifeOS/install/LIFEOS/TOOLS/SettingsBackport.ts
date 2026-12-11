@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 /**
- * @version 1.2.10
+ * @version 1.0.2.14
  * SettingsBackport.ts — propagate direct edits on the GENERATED settings.json
  * back into the SOURCE overlay so SessionStart regeneration never steps on them.
  *
@@ -13,24 +13,27 @@
  * value into settings.user.json (the overlay always wins conflicts, so a
  * backported value survives every future merge).
  *
- * Three-way base, not two-way: drift is computed against the last-merge
- * snapshot, NEVER against a freshly computed merge of the current sources.
- * Diffing against a fresh merge made un-merged SOURCE edits look like
- * settings.json drift and clobbered them back into the overlay (2026-07-11
- * hooks-BLE incident). With the snapshot base, source edits are invisible
- * here and flow through the MergeSettings run that follows. No snapshot on
- * disk → skip cleanly (never guess).
+ * Compute drift against the last merge snapshot. A fresh merge would mistake pending source edits for overlay
+ * changes. The next MergeSettings run applies those source edits. No snapshot on
+ * disk → skip cleanly (never guess), except on an upgrade from before the layer:
+ * an empty settings.user.json is seeded from the live file first (see
+ * planPreLayerSeed, public issue #2439, @hjbrandt).
  *
- * Key DELETIONS backport too, by removing the key from the overlay. This is the
- * only representation the merge format has for "absent" — there is no delete
- * annotation — so it works exactly when the overlay is what supplied the key.
- * A key still supplied by settings.system.json survives the merge regardless;
- * that case is un-backportable, the overlay entry is restored untouched, and
- * the tool warns per key (fix it by hand in settings.system.json). Deleting the
- * key is how the harness records "use the default" — /model picking the default
- * model deletes $.model rather than pinning it, and before deletions were
- * backported that choice silently reverted at every SessionStart (2026-07-27:
- * a stale $.model overlay pin resurrected itself for weeks).
+ * The new overlay is built and verified in memory and written only once every
+ * backported change survives the merge; a failed run leaves settings.user.json
+ * as it was (public issue #2820, @Luo0oo).
+ *
+ * Key DELETIONS backport too, by removing the key from the overlay. That works
+ * exactly when the overlay is what supplied the key. A key still supplied by
+ * settings.system.json comes back on the merge: the overlay entry is restored
+ * untouched and the tool warns per key, but the run succeeds, so the merge goes
+ * ahead and restores the value. Failing there made MergeSettings refuse at every
+ * SessionStart and left settings.json without the key, deny rules included
+ * (public issue #2736, @MosheSeldin). To drop a system key on purpose, set it to
+ * { "__merge": "remove" } in settings.user.json. A deleted key no layer supplies
+ * is already gone from the merge and is not a failure (public issue #2820,
+ * @Luo0oo). The harness deletes $.model when /model selects the default. Backport that deletion so a saved
+ * overlay pin cannot restore the previous model at SessionStart.
  *
  * Arrays classify element-wise. A PURE ADDITION backports as an append
  * annotation ({ "__merge": "append", values: [...] }), leaving the system half
@@ -44,14 +47,16 @@
  * Usage:
  *   bun SettingsBackport.ts            # default ~/.claude paths
  *   bun SettingsBackport.ts --dry-run  # report drift, write nothing
+ * Any other argument is refused (exit 2), so a mistyped --dry-run never writes.
  */
 
-import { existsSync } from "node:fs";
+import { constants, copyFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { mergeSettings, deepEqual, parseJsonFileOrThrow, MERGE_SNAPSHOT_PATH } from "./MergeSettings";
+import { carriedFromExisting, mergeSettings, mergeSettingsPreserving, deepEqual, expandEnvHomeReferences, parseJsonFileOrThrow, MERGE_SNAPSHOT_PATH } from "./MergeSettings";
 import { atomicWriteText } from "../PULSE/lib/atomic-write";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { invariant } from "./Invariant";
 
 const CLAUDE_DIR = getClaudeDir();
 const SYSTEM_PATH = path.join(CLAUDE_DIR, "settings.system.json");
@@ -126,6 +131,20 @@ export function isPrefix(prefix: any[], arr: any[]): boolean {
 const ORDER_FREE_ROOTS = new Set(["permissions"]);
 
 /**
+ * True when a backported value survived the merge. Under an order-free root two arrays match when
+ * they hold the same elements in any order: a reorder-only permission drift backports as an append
+ * annotation that merges in system order, and an in-order compare failed it (public issue #2820,
+ * @Luo0oo). A missing or extra element still fails.
+ */
+export function survives(segments: string[], merged: any, expected: any): boolean {
+  if (ORDER_FREE_ROOTS.has(segments[0]) && Array.isArray(merged) && Array.isArray(expected)) {
+    const has = (arr: any[], v: any) => arr.some((x) => deepEqual(x, v));
+    return merged.every((v) => has(expected, v)) && expected.every((v) => has(merged, v));
+  }
+  return deepEqual(merged, expected);
+}
+
+/**
  * Decide how one drifted array backports. An append annotation merges as
  * system ++ values, so for an ordered array it reproduces `after` only when
  * nothing was dropped AND the system half is still `after`'s head. For an
@@ -146,6 +165,20 @@ export function planArrayBackport<D extends { segments: string[]; before: any[];
       ? d.after.filter((a) => !systemArr.some((v) => deepEqual(v, a)))
       : d.after.slice(systemArr.length),
   };
+}
+
+/**
+ * Splits off drift under an installer-owned key the next merge takes from the live settings.json
+ * (carriedFromExisting: hooks whenever settings.system.json lacks them, the other installer-owned
+ * keys when neither layer defines them). That drift already survives the merge, so it stays in
+ * settings.json. Backporting it planted the key in the overlay, and one pinned hooks array then
+ * replaced every other installed hook event; a hook the old snapshot still listed failed as an
+ * un-backportable deletion and stopped regeneration (public issues #2445 @IvanLeontev-stack,
+ * #2488 @m8ryx).
+ */
+export function splitCarriedDrift<D extends { segments: string[] }>(drift: D[], system: any, user: any): { backport: D[]; kept: D[] } {
+  const carried = (d: D) => carriedFromExisting(d.segments[0], system, user);
+  return { backport: drift.filter((d) => !carried(d)), kept: drift.filter(carried) };
 }
 
 /** Deep-set a value into an object, creating intermediate objects as needed. */
@@ -231,6 +264,69 @@ function getAtPath(target: any, segments: string[]): any {
   return cursor;
 }
 
+/**
+ * Upgrade with no merge snapshot (public issue #2439, @hjbrandt). On an install that predates the
+ * system+user layer, settings.user.json is empty and settings.json is the principal's own file, so
+ * the first merge replaced it with settings.system.json and dropped their values (cleanupPeriodDays,
+ * model, their own deny rules). This plans the overlay that keeps them: every leaf of the live file
+ * that differs from the system layer. Arrays seed add-only, as an append annotation of the elements
+ * the system half lacks, so no settings.system.json element is dropped and new deny rules still
+ * arrive. Keys only the system layer has are left to it, and installer-owned keys stay in
+ * settings.json, where the merge carries them. Returns null when the overlay is not empty or the live
+ * file adds nothing. Only the no-snapshot branch calls it, so an install with a snapshot never seeds.
+ */
+export function planPreLayerSeed(system: any, user: any, actual: any, home = os.homedir()): { seed: Record<string, any>; entries: { segments: string[]; value: any; append: boolean }[] } | null {
+  if (!isObjectRecord(user) || Object.keys(user).length > 0 || !isObjectRecord(actual)) return null;
+  const base = mergeSettings(system, {});
+  expandEnvHomeReferences(base, home);
+  const seed: Record<string, any> = {};
+  const entries: { segments: string[]; value: any; append: boolean }[] = [];
+  for (const d of splitCarriedDrift(collectDrift(base, actual), system, user).backport) {
+    if (d.kind === "changed") {
+      deepSet(seed, d.segments, d.value);
+      entries.push({ segments: d.segments, value: d.value, append: false });
+    } else if (d.kind === "array") {
+      const values = classifyArrayDrift(d.before, d.after).added;
+      if (values.length === 0) continue;
+      deepSet(seed, d.segments, { __merge: "append", values });
+      entries.push({ segments: d.segments, value: values, append: true });
+    }
+  }
+  return entries.length > 0 ? { seed, entries } : null;
+}
+
+/** Seeds an empty settings.user.json from a pre-layer settings.json, after a backup. public issue #2439, @hjbrandt */
+function seedPreLayerOverlay(system: any, plan: NonNullable<ReturnType<typeof planPreLayerSeed>>, actual: any, dryRun: boolean): number {
+  console.log(`no merge snapshot and an empty ${USER_PATH}: settings.json predates the settings layer, so its own values seed the overlay before the first merge`);
+  for (const e of plan.entries) {
+    console.log(`seed ${formatPath(e.segments)} ${e.append ? `+= ${e.value.length} value(s) (append annotation)` : `= ${displayValue(e.segments, e.value)}`}`);
+  }
+  if (dryRun) {
+    console.log(`dry run: ${plan.entries.length} seed(s) NOT written`);
+    return 0;
+  }
+  const merged = mergeSettingsPreserving(system, plan.seed, actual);
+  const lost = plan.entries.filter((e) => {
+    const got = getAtPath(merged, e.segments);
+    return e.append ? !(Array.isArray(got) && e.value.every((v: any) => got.some((g: any) => deepEqual(g, v)))) : !deepEqual(got, e.value);
+  });
+  if (lost.length > 0) {
+    console.error(`❌ seed verification failed, nothing written: ${lost.map((e) => formatPath(e.segments)).join(", ")}`);
+    return 1;
+  }
+  for (const name of ["allow", "ask", "deny"]) {
+    const rules = system?.permissions?.[name];
+    if (!Array.isArray(rules)) continue;
+    const kept = merged?.permissions?.[name];
+    invariant(Array.isArray(kept) && rules.every((r: any) => kept.some((k: any) => deepEqual(k, r))), `seeding settings.user.json would drop a settings.system.json permissions.${name} rule`);
+  }
+  const backup = path.join(path.dirname(USER_PATH), `settings.json.pre-layer-${new Date().toISOString().replace(/[:.]/g, "-")}.bak`);
+  copyFileSync(GENERATED_PATH, backup, constants.COPYFILE_EXCL);
+  atomicWriteText(USER_PATH, `${JSON.stringify(plan.seed, null, 2)}\n`);
+  console.log(`backed up settings.json to ${backup}; wrote ${plan.entries.length} seed(s) to ${USER_PATH}`);
+  return 0;
+}
+
 async function run(dryRun: boolean): Promise<number> {
   const system = await parseJsonFileOrThrow(SYSTEM_PATH);
   const user = await parseJsonFileOrThrow(USER_PATH);
@@ -238,8 +334,11 @@ async function run(dryRun: boolean): Promise<number> {
 
   // Three-way base: the last merge output. Without it we cannot distinguish
   // "user edited settings.json" from "sources changed since the last merge",
-  // so we skip rather than risk backporting stale generated values.
+  // so we skip rather than risk backporting stale generated values. The one
+  // exception is a pre-layer settings.json with an empty overlay (#2439).
   if (!existsSync(MERGE_SNAPSHOT_PATH)) {
+    const plan = planPreLayerSeed(system, user, actual);
+    if (plan) return seedPreLayerOverlay(system, plan, actual, dryRun);
     console.log(
       `no merge snapshot at ${MERGE_SNAPSHOT_PATH} — skipping backport (next MergeSettings run writes it)`,
     );
@@ -247,10 +346,20 @@ async function run(dryRun: boolean): Promise<number> {
   }
   const snapshot = await parseJsonFileOrThrow(MERGE_SNAPSHOT_PATH);
 
-  const drift = collectDrift(snapshot, actual);
+  const { backport: drift, kept } = splitCarriedDrift(collectDrift(snapshot, actual), system, user);
+  for (const d of kept) {
+    console.log(`keep ${formatPath(d.segments)} in settings.json (installer-owned; the merge carries it forward)`);
+  }
+  if (kept.some((d) => d.segments[0] === "hooks") && isObjectRecord(user) && isObjectRecord(user.hooks)) {
+    console.log("note: a hook that settings.user.json itself supplies comes back on the next merge; remove it there too");
+  }
 
   if (drift.length === 0) {
-    console.log("settings.json matches the last merge snapshot — nothing to backport");
+    console.log(
+      kept.length > 0
+        ? "only installer-owned drift, which settings.json keeps — nothing to backport"
+        : "settings.json matches the last merge snapshot — nothing to backport",
+    );
     return 0;
   }
 
@@ -285,25 +394,22 @@ async function run(dryRun: boolean): Promise<number> {
     return 0;
   }
 
+  // Built on an in-memory copy; settings.user.json is written only after verification passes, so a
+  // failed run leaves the overlay as it was (public issue #2820, @Luo0oo).
+  const next = structuredClone(user);
   for (const d of changes) {
-    deepSet(user, d.segments, d.value);
+    deepSet(next, d.segments, d.value);
   }
   for (const p of arrayPlans) {
-    deepSet(user, p.segments, p.appendable ? { __merge: "append", values: p.appended } : p.after);
+    deepSet(next, p.segments, p.appendable ? { __merge: "append", values: p.appended } : p.after);
   }
 
-  // A deletion is expressed by removing the overlay entry — the merge format has
-  // no delete annotation. Remember what was removed so an un-backportable
-  // deletion (settings.system.json still supplies the key) can be put back
-  // rather than silently dropping a distinct overlay value.
+  // A deletion is expressed by removing the overlay entry. Remember what was
+  // removed so an un-backportable deletion (settings.system.json still supplies
+  // the key) can be put back rather than silently dropping a distinct overlay value.
   const removed = deletions
-    .map((d) => ({ segments: d.segments, previous: getAtPath(user, d.segments) }))
-    .filter((r) => deepDelete(user, r.segments));
-
-  // Atomic: settings.user.json is a merge SOURCE — truncating it takes out the
-  // next MergeSettings run too, not just this one. public PR #1643, @elhoim
-  atomicWriteText(USER_PATH, `${JSON.stringify(user, null, 2)}\n`);
-  console.log(`wrote ${changes.length + arrayPlans.length + removed.length} change(s) to ${USER_PATH}`);
+    .map((d) => ({ segments: d.segments, previous: getAtPath(next, d.segments) }))
+    .filter((r) => deepDelete(next, r.segments));
 
   // Verify per backported path: each value must survive the merge (overlay
   // wins conflicts), and each deleted path must stay absent. A global
@@ -312,51 +418,63 @@ async function run(dryRun: boolean): Promise<number> {
   // MergeSettings run that follows.
   // An array backported as an append annotation is verified against its EFFECTIVE
   // merged array, never against the annotation object it was written as.
-  let verified = mergeSettings(system, user);
+  // Verified with the merge MergeSettings --output runs (installer-owned keys carried from the live
+  // file), so a hook array is never compared against a merge that lacks the installed base.
+  // public issue #2561, @bvdnu
+  let verified = mergeSettingsPreserving(system, next, actual);
+
+  // Deletions the system half still supplies: restore any overlay entry and warn. Not a failure:
+  // the merge that follows restores the system value (public issue #2736, @MosheSeldin).
+  const systemSupplied = deletions.filter(
+    (d) => getAtPath(verified, d.segments) !== undefined && getAtPath(system, d.segments) !== undefined,
+  );
+  const restored = removed.filter((r) => systemSupplied.some((d) => deepEqual(d.segments, r.segments)));
+  for (const r of restored) {
+    if (r.previous !== undefined) deepSet(next, r.segments, r.previous);
+  }
+  if (restored.length > 0) verified = mergeSettingsPreserving(system, next, actual);
+  for (const d of systemSupplied) {
+    console.error(
+      `⚠️  ${formatPath(d.segments)} was DELETED in settings.json but settings.system.json still supplies it, ` +
+        `so the merge restores it. To drop it on purpose, set it to { "__merge": "remove" } in settings.user.json.`,
+    );
+  }
+
   const expectations = [
     ...changes.map((d) => ({ segments: d.segments, value: d.value })),
     ...arrayPlans.map((p) => ({ segments: p.segments, value: p.after })),
   ];
-  const remaining = expectations.filter((e) => !deepEqual(getAtPath(verified, e.segments), e.value));
+  const remaining = expectations.filter((e) => !survives(e.segments, getAtPath(verified, e.segments), e.value));
+  // A deletion fails only while the merge still has the key and no system value explains it (#2820).
+  const stuck = deletions.filter(
+    (d) => getAtPath(verified, d.segments) !== undefined && getAtPath(system, d.segments) === undefined,
+  );
 
-  // Deletions the system half resurrects: restore the overlay entry and warn.
-  const resurrected = removed.filter((r) => getAtPath(verified, r.segments) !== undefined);
-  if (resurrected.length > 0) {
-    for (const r of resurrected) {
-      if (r.previous !== undefined) deepSet(user, r.segments, r.previous);
-      console.error(
-        `⚠️  ${formatPath(r.segments)} was DELETED in settings.json but settings.system.json still ` +
-          `supplies it — the overlay entry was restored; remove it from settings.system.json by hand.`,
-      );
-    }
-    atomicWriteText(USER_PATH, `${JSON.stringify(user, null, 2)}\n`);
-    verified = mergeSettings(system, user);
-  }
-
-  // Deletions of a key no overlay entry ever supplied: nothing to remove.
-  for (const d of deletions) {
-    if (!removed.some((r) => deepEqual(r.segments, d.segments))) {
-      console.error(
-        `⚠️  ${formatPath(d.segments)} was DELETED in settings.json but is not an overlay key — ` +
-          `remove it from settings.system.json by hand.`,
-      );
-    }
-  }
-
-  if (remaining.length > 0) {
-    console.error(`❌ verification failed — ${remaining.length} backported value(s) did not survive the merge:`);
-    for (const d of remaining) {
+  if (remaining.length + stuck.length > 0) {
+    console.error(
+      `❌ verification failed — ${remaining.length + stuck.length} backported change(s) did not survive the merge; ${USER_PATH} left unchanged:`,
+    );
+    for (const d of [...remaining, ...stuck]) {
       console.error(`   ${formatPath(d.segments)}`);
     }
+    return 1;
   }
 
-  const failed = remaining.length + resurrected.length + (deletions.length - removed.length);
-  if (failed > 0) return 1;
+  // Atomic: settings.user.json is a merge SOURCE — truncating it takes out the
+  // next MergeSettings run too, not just this one. public PR #1643, @elhoim
+  atomicWriteText(USER_PATH, `${JSON.stringify(next, null, 2)}\n`);
+  console.log(`wrote ${changes.length + arrayPlans.length + removed.length - restored.length} change(s) to ${USER_PATH}`);
   console.log("verified: every backported change survives merge(system, user)");
   return 0;
 }
 
 if (import.meta.main) {
+  // Only --dry-run is known; anything else (a typo of it included) is refused before any write (#2820).
+  const unknown = Bun.argv.slice(2).filter((a) => a !== "--dry-run");
+  if (unknown.length > 0) {
+    console.error(`SettingsBackport: unknown argument(s) ${unknown.join(" ")}\nUsage: bun SettingsBackport.ts [--dry-run]`);
+    process.exit(2);
+  }
   const dryRun = Bun.argv.includes("--dry-run");
   // Fresh-install guard (audit 20260702 F-001): the system+user settings layer only
   // exists once established. A fresh skill-only install has no root settings.system.json

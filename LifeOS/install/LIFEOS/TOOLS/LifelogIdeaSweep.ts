@@ -1,15 +1,12 @@
 #!/usr/bin/env bun
 /**
- * @version 1.2.4
+ * @version 1.0.2.9
  * ============================================================================
  * LifelogIdeaSweep — pull blog-worthy ideas out of the life log, email them over
  * ============================================================================
  *
- * Closes the one manual step in Synapse input #5 (voice markers): the wearable
- * catches "begin idea … end idea" all day, and until now somebody had to sit
- * down and ask for them. This runs nightly instead and mails the result.
- *
- * Two passes over a Pacific day of Bee recordings and recorded meetings:
+ * Collects spoken idea markers (Synapse input #5) and sends a daily digest by email.
+ * Two passes cover a day of Bee recordings and recorded meetings in the configured timezone:
  *   1. MARKED — content between the spoken markers, extracted verbatim. These
  *      are the principal's own words and are never rewritten; guaranteed blog
  *      material, and always presented first.
@@ -54,16 +51,20 @@ import { PRIVATE_SKILL_NAMES } from "./CodeDataBoundary.ts";
 import { themesParagraph } from "./lib/ContentThemes";
 import { spawnSync } from "child_process";
 import { createHash } from "crypto";
-import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync, unlinkSync } from "fs";
+import { chmodSync, closeSync, constants as FS, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync, unlinkSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { join } from "path";
-import { appendJsonl, readJson, readJsonl, writeJsonAtomic } from "./TextStore";
+import { appendJsonl, readJson, readJsonl } from "./TextStore";
+import { assertSafeDestination, openPrivateAppend, writeFileNoFollow } from "./lib/NoFollowWrite";
+import { windowsOwnerOnly } from "./lib/WindowsAcl";
 import { renderEmail as renderBranded, cardBlock, T } from "./EmailTemplate.ts";
 import { lifeosPath } from "./Paths";
+import { invariant } from "./Invariant";
 
 const HOME = homedir();
-const IDEAS_PATH = lifeosPath("MEMORY", "STATE", "lifelog-ideas.json");
-const RUNS_PATH = lifeosPath("MEMORY", "STATE", "lifelog-ideas-runs.jsonl");
+const STATE_DIR = lifeosPath("MEMORY", "STATE");
+const IDEAS_PATH = join(STATE_DIR, "lifelog-ideas.json");
+const RUNS_PATH = join(STATE_DIR, "lifelog-ideas-runs.jsonl");
 const INFERENCE = lifeosPath("TOOLS", "Inference.ts");
 const GMAIL = lifeosPath("TOOLS", "gmail.ts");
 const SWEEP_CONFIG = lifeosPath("USER", "CONFIG", "lifelog.json");
@@ -104,17 +105,65 @@ interface Idea {
   confidence: number; reason: string;
   found_at: string; emailed_at: string | null; message_id: string | null;
 }
-interface Run {
+export interface Run {
   id: number; day: string; ran_at: string;
   conversations: number; marked: number; unmarked: number;
   sent: number; message_id: string | null; note: string | null;
+  /** True when the unmarked model pass ran for this day and answered (a list, possibly empty). Absent on rows written before it existed. */
+  model_swept?: boolean;
+}
+
+/**
+ * Whether one run settled its day's unmarked pass. A row that records the answer says so itself; an older row is read by the old
+ * rule: an email that went out with the model pass on. A pass that answered with no ideas sends nothing, so only the flag can say it ran.
+ */
+export function runSettledDay(r: Pick<Run, "sent" | "message_id" | "note" | "model_swept">): boolean {
+  if (r.model_swept !== undefined) return r.model_swept;
+  return r.sent > 0 && !!r.message_id && !r.note?.includes(MODEL_PASS_OFF);
 }
 const nowStamp = () => new Date().toISOString();
 
+function privateStatePath(path: string): string {
+  const target = assertSafeDestination(path, lifeosPath("MEMORY"));
+  const st = lstatSync(target, { throwIfNoEntry: false });
+  const uid = process.getuid?.();
+  if (st && (st.nlink !== 1 || (uid !== undefined && st.uid !== uid))) throw new Error("lifelog state file must be owned and unlinked");
+  return target;
+}
+
+function preparePrivateState(): void {
+  mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+  if (!lstatSync(STATE_DIR).isDirectory()) throw new Error("lifelog state directory must be a real directory");
+  if (process.platform === "win32") {
+    const acl = windowsOwnerOnly(STATE_DIR);
+    if (!acl.ok) throw new Error(`lifelog state directory is not owner-only: ${acl.reason}`);
+    for (const path of [IDEAS_PATH, RUNS_PATH]) {
+      const target = privateStatePath(path);
+      if (existsSync(target) && !windowsOwnerOnly(target).ok) throw new Error("lifelog state file is not owner-only");
+    }
+    return;
+  }
+  const dir = openSync(STATE_DIR, FS.O_RDONLY | FS.O_DIRECTORY | FS.O_NOFOLLOW);
+  try {
+    if (fstatSync(dir).uid !== process.getuid?.()) throw new Error("lifelog state directory must be owned by the current user");
+    fchmodSync(dir, 0o700);
+  } finally {
+    closeSync(dir);
+  }
+  for (const path of [IDEAS_PATH, RUNS_PATH]) {
+    const target = privateStatePath(path);
+    if (existsSync(target)) closeSync(openPrivateAppend(target, { root: STATE_DIR }));
+  }
+}
+
 /** ideas: one JSON map keyed by hash, rewritten atomically. runs: append-only JSONL. */
 class Ledger {
-  ideas: Record<string, Idea> = readJson<Record<string, Idea>>(IDEAS_PATH, {});
-  runs(): Run[] { return readJsonl<Run>(RUNS_PATH); }
+  ideas: Record<string, Idea>;
+  constructor(persist = false) {
+    if (persist) preparePrivateState();
+    this.ideas = readJson<Record<string, Idea>>(existsSync(STATE_DIR) ? privateStatePath(IDEAS_PATH) : IDEAS_PATH, {});
+  }
+  runs(): Run[] { return existsSync(STATE_DIR) ? readJsonl<Run>(privateStatePath(RUNS_PATH)) : []; }
   /** True only for ideas that were actually EMAILED (see the note in cmdRun). */
   emailed(hash: string): boolean { return !!this.ideas[hash]?.emailed_at; }
   /** INSERT OR IGNORE semantics: an existing row (even unsent) is left untouched. */
@@ -126,14 +175,17 @@ class Ledger {
     const i = this.ideas[hash]; if (!i) return;
     i.emailed_at = nowStamp(); i.message_id = messageId;
   }
-  /** Days whose unmarked pass has already been emailed — the pass-level dedup key. A marked-only email
+  /** Days whose unmarked pass already ran and answered — the pass-level dedup key (see runSettledDay). A marked-only email
    *  sent while the model pass was off (note MODEL_PASS_OFF) did not run that pass, so it does not count. */
-  swept(day: string): boolean { return this.runs().some((r) => r.day === day && r.sent > 0 && !!r.message_id && !r.note?.includes(MODEL_PASS_OFF)); }
-  addRun(day: string, conversations: number, marked: number, unmarked: number, sent: number, message_id: string | null, note: string | null): void {
+  swept(day: string): boolean { return this.runs().some((r) => r.day === day && runSettledDay(r)); }
+  addRun(day: string, conversations: number, marked: number, unmarked: number, sent: number, message_id: string | null, note: string | null, modelSwept?: boolean): void {
+    invariant(sent === 0 || (typeof message_id === "string" && message_id.length > 0), "a run that sent ideas names the message it sent");
     const id = this.runs().reduce((m, r) => Math.max(m, r.id), 0) + 1;
-    appendJsonl(RUNS_PATH, [{ id, day, ran_at: nowStamp(), conversations, marked, unmarked, sent, message_id, note } satisfies Run]);
+    const path = privateStatePath(RUNS_PATH);
+    closeSync(openPrivateAppend(path, { root: STATE_DIR }));
+    appendJsonl(path, [{ id, day, ran_at: nowStamp(), conversations, marked, unmarked, sent, message_id, note, ...(modelSwept === undefined ? {} : { model_swept: modelSwept }) } satisfies Run]);
   }
-  save(): void { writeJsonAtomic(IDEAS_PATH, this.ideas); }
+  save(): void { writeFileNoFollow(privateStatePath(IDEAS_PATH), JSON.stringify(this.ideas, null, 1), { root: STATE_DIR, mode: 0o600 }); }
 }
 const ideaHash = (kind: string, convId: string, body: string) =>
   createHash("sha256")
@@ -148,8 +200,7 @@ const ideaHash = (kind: string, convId: string, body: string) =>
  * Resolve the `bee` binary explicitly. A launchd job runs with a minimal PATH
  * that has no ~/.bun/bin, where a `bun install -g` CLI lands — so a PATH-only
  * lookup makes the scheduled sweep skip itself every morning while the same
- * command works by hand. Same trap Inference.ts documents for the claude
- * binary; caught here by the install's own RunAtLoad firing.
+ * command works by hand. Inference.ts uses the same fallback for the Claude executable.
  */
 let BEE: string | null | undefined;
 function beePath(): string | null {
@@ -157,12 +208,17 @@ function beePath(): string | null {
   for (const c of [join(HOME, ".bun/bin/bee"), join(HOME, ".local/bin/bee"), "/opt/homebrew/bin/bee", "/usr/local/bin/bee"]) {
     if (existsSync(c)) return (BEE = c);
   }
-  const which = spawnSync("which", ["bee"], { encoding: "utf8" }).stdout?.trim();
+  const which = Bun.which("bee");
   return (BEE = which || null);
 }
-function beeAvailable(): boolean {
-  const p = beePath();
-  return !!p && spawnSync(p, ["--version"], { encoding: "utf8" }).status === 0;
+const BEE_PROBE_TIMEOUT_MS = 10_000;
+const BEE_READ_TIMEOUT_MS = 60_000;
+
+export function runBeeCommand(path: string, args: string[], timeout: number): string {
+  const r = spawnSync(path, args, { encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 128 * 1024 * 1024 });
+  if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") throw new Error("timed out");
+  if (r.status !== 0) throw new Error(r.status === null ? "could not complete" : `exit ${r.status}`);
+  return r.stdout;
 }
 
 /**
@@ -173,23 +229,18 @@ function beeAvailable(): boolean {
  * is a podcast, a video, or another person in the room — telling them apart is
  * what keeps someone else's argument from being mailed as the principal's.
  */
-let WEARER: string | null | undefined;
-function wearerLabel(): string | null {
-  if (WEARER !== undefined) return WEARER;
-  const p = beePath();
-  if (!p) return (WEARER = null);
-  const out = spawnSync(p, ["status"], { encoding: "utf8" }).stdout || "";
-  return (WEARER = out.match(/Verified as\s+([^\s(]+)/)?.[1] ?? null);
+function wearerLabel(path: string): string | null {
+  const out = runBeeCommand(path, ["status"], BEE_PROBE_TIMEOUT_MS);
+  return out.match(/Verified as\s+([^\s(]+)/)?.[1] ?? null;
 }
 function bee(args: string[]): any {
   const p = beePath();
   if (!p) throw new Error("bee CLI not found");
-  const r = spawnSync(p, [...args, "--json"], { encoding: "utf8", maxBuffer: 128 * 1024 * 1024 });
-  if (r.status !== 0) throw new Error(`bee ${args.join(" ")} failed: ${(r.stderr || "").slice(-300)}`);
-  const out = (r.stdout || "").trim();
+  const out = runBeeCommand(p, [...args, "--json"], BEE_READ_TIMEOUT_MS).trim();
   const idx = [out.indexOf("{"), out.indexOf("[")].filter((i) => i >= 0);
   if (!idx.length) throw new Error(`bee ${args[0]}: no JSON in output`);
-  return JSON.parse(out.slice(Math.min(...idx)));
+  try { return JSON.parse(out.slice(Math.min(...idx))); }
+  catch { throw new Error("invalid JSON response"); }
 }
 
 /**
@@ -197,12 +248,18 @@ function bee(args: string[]): any {
  * --limit 100, so page on next_cursor and stop as soon as a page runs older
  * than the window. PAGE_CAP bounds a runaway (a cursor that never advances).
  */
-function conversationsSince(since: number): any[] {
+function conversationsSince(since: number, reportFailure: (message: string) => void): any[] {
   const PAGE_CAP = 25;
   const out: any[] = [];
   let cursor: string | null = null;
   for (let page = 0; page < PAGE_CAP; page++) {
-    const res: any = bee(["conversations", "list", "--limit", "100", ...(cursor ? ["--cursor", cursor] : [])]);
+    let res: any;
+    try {
+      res = bee(["conversations", "list", "--limit", "100", ...(cursor ? ["--cursor", cursor] : [])]);
+    } catch (error) {
+      reportFailure(`bee conversation list: ${(error as Error).message}`);
+      break;
+    }
     const batch: any[] = res.conversations ?? [];
     if (!batch.length) break;
     out.push(...batch);
@@ -250,7 +307,7 @@ export function zonedOffsetDay(days: number, tz: string, now = Date.now()): stri
   return new Date(Date.UTC(p.Y, p.m - 1, p.d + days)).toISOString().slice(0, 10);
 }
 
-/** Pacific-day epoch-ms bounds. */
+/** Epoch-millisecond bounds for a day in the configured timezone. */
 function dayBounds(day: string): { since: number; until: number } {
   if (!BSD_DATE) return { since: zonedEpoch(day, "00:00:00", TZ), until: zonedEpoch(day, "23:59:59", TZ) + 999 };
   const q = (t: string) =>
@@ -260,7 +317,7 @@ function dayBounds(day: string): { since: number; until: number } {
     }).stdout.trim();
   return { since: parseInt(q("00:00:00"), 10) * 1000, until: parseInt(q("23:59:59"), 10) * 1000 + 999 };
 }
-function pacific(ms: number, fmt = "%Y-%m-%d %H:%M"): string {
+function formatLocalTime(ms: number, fmt = "%Y-%m-%d %H:%M"): string {
   if (!BSD_DATE) return zonedFormat(ms, TZ, fmt);
   return spawnSync("date", ["-r", String(Math.floor(ms / 1000)), `+${fmt}`], {
     encoding: "utf8",
@@ -278,8 +335,14 @@ function offsetDay(days: number): string {
 // ---------------------------------------------------------------------------
 // marker extraction — verbatim, never rewritten
 // ---------------------------------------------------------------------------
-const START_RE = /\b(?:begin|start)\s+idea\b/i;
+const START_RE = /\b(?:(?:begin|start)\s+idea|new\s+idea)\b/i;
 const END_RE = /\b(?:end\s+of\s+idea|end\s+idea)\b/i;
+/** "new idea" is spoken with no end phrase, so the wearer's first pause closes it. */
+const OPEN_START_RE = /^new\s+idea$/i;
+const PAUSE_MS = 20_000;
+/** An utterance that is only a marker phrase. The pendant sometimes labels its speaker "Unknown". */
+const BARE_MARKER_RE = /^\W*(?:new|begin|start)\s+idea\W*$/i;
+const MARKER_HANDOFF_MS = 3_000;
 
 interface Utt {
   text: string;
@@ -303,7 +366,14 @@ interface Marked {
  * resolved wearer label nothing can be attributed, so nothing is kept (fail safe, and loud at the caller).
  */
 export function wearerUtts(utts: Utt[], wearer: string | null): Utt[] {
-  return wearer ? utts.filter((u) => u.speaker === wearer) : [];
+  if (!wearer) return [];
+  // A bare marker phrase the pendant mislabeled still counts when the wearer speaks within seconds of it:
+  // the content after it must be the wearer's own, so a podcast saying "new idea" opens nothing.
+  return utts.filter((u, i) => {
+    if (u.speaker === wearer) return true;
+    const next = utts[i + 1];
+    return BARE_MARKER_RE.test((u.text || "").trim()) && !!next && next.speaker === wearer && next.spoken_at - u.spoken_at <= MARKER_HANDOFF_MS;
+  });
 }
 
 export function extractMarked(utts: Utt[]): Marked[] {
@@ -324,22 +394,41 @@ export function extractMarked(utts: Utt[]): Marked[] {
     return best;
   };
 
+  const pauses = parts.filter((p, i) => i > 0 && p.at - parts[i - 1].at >= PAUSE_MS).map((p) => p.off);
+
   const out: Marked[] = [];
   let cursor = 0;
   while (cursor < joined.length) {
     const s = joined.slice(cursor).match(START_RE);
     if (!s || s.index === undefined) break;
     const bodyStart = cursor + s.index + s[0].length;
-    const e = joined.slice(bodyStart).match(END_RE);
-    const bodyEnd = e && e.index !== undefined ? bodyStart + e.index : joined.length;
+    const rest = joined.slice(bodyStart);
+    let e: RegExpMatchArray | null = rest.match(END_RE);
+    let bodyEnd = e && e.index !== undefined ? bodyStart + e.index : joined.length;
+    let closed = !!e;
+    // The next marker closes this idea, so two ideas never run together.
+    const n = rest.match(START_RE);
+    if (n && n.index !== undefined && bodyStart + n.index < bodyEnd) {
+      bodyEnd = bodyStart + n.index;
+      e = null;
+      closed = false;
+    }
+    if (OPEN_START_RE.test(s[0].replace(/\s+/g, " "))) {
+      const pause = pauses.find((o) => o > bodyStart);
+      if (pause !== undefined && pause < bodyEnd) {
+        bodyEnd = pause;
+        e = null;
+      }
+      closed = true; // a pause or the recording's end is how "new idea" ends
+    }
     const body = joined
       .slice(bodyStart, bodyEnd)
       .replace(/^[\s,.:;-]+/, "")
       .replace(/\b(?:um|uh|erm)\b[,\s]*/gi, "")
       .replace(/\s+/g, " ")
       .trim();
-    if (body.length > 40) out.push({ body, spoken_at: atOffset(bodyStart), ended_at: atOffset(bodyEnd), unpaired: !e });
-    cursor = e && e.index !== undefined ? bodyEnd + e[0].length : joined.length;
+    if (body.length > 40) out.push({ body, spoken_at: atOffset(bodyStart), ended_at: atOffset(bodyEnd), unpaired: !closed });
+    cursor = e && e.index !== undefined ? bodyEnd + e[0].length : bodyEnd;
   }
   return out;
 }
@@ -606,7 +695,7 @@ async function cmdRun() {
     days = Array.from({ length: n }, (_, i) => offsetDay(-(i + 1))).reverse(); // default: yesterday
   }
 
-  const ledger = new Ledger();
+  const ledger = new Ledger(!dryRun);
   /**
    * Suppress only ideas that were actually EMAILED. Testing row existence
    * instead would let a read-only peek bury an idea: `--no-email` inserts the
@@ -618,29 +707,45 @@ async function cmdRun() {
   // Without the wearer's label every utterance reads as someone else's, so the
   // unmarked pass finds nothing. That fails safe — silence beats mailing a
   // podcast host's argument back as his own — but it must be loud, not silent.
-  const wearer = wearerLabel();
+  const wearable = beePath();
+  let wearer: string | null = null;
+  let haveBee = false;
+  const probeGaps: string[] = [];
+  if (wearable) {
+    try {
+      runBeeCommand(wearable, ["--version"], BEE_PROBE_TIMEOUT_MS);
+      haveBee = true;
+    } catch (error) { probeGaps.push(`bee version: ${(error as Error).message}`); }
+    if (haveBee) {
+      try { wearer = wearerLabel(wearable); }
+      catch (error) { probeGaps.push(`bee status: ${(error as Error).message}`); }
+    }
+  }
   if (!wearer) console.error("  ! could not resolve the wearer's speaker label — unmarked pass and pendant marked ideas will find nothing (meeting-recorder marked ideas unaffected)");
 
   // Opt-in, off by default: the unmarked pass sends transcript, bystanders included, to a model provider.
   const modelPass = modelPassEnabled();
   if (!modelPass) console.log(`  unmarked pass off — marked ideas only, no model call (opt in with "ideaSweepModelPass": true in ${SWEEP_CONFIG})`);
 
-  const haveBee = beeAvailable();
   for (const day of days) {
     const { since, until } = dayBounds(day);
-    const convs = haveBee ? conversationsSince(since).filter((c: any) => c.start_time >= since && c.start_time <= until) : [];
+    const sourceGaps: string[] = [];
+    const reportGap = (message: string) => {
+      sourceGaps.push(message);
+      console.error(`  ! ${message}`);
+      process.exitCode = 1;
+    };
+    probeGaps.forEach(reportGap);
+    const convs = haveBee ? conversationsSince(since, reportGap).filter((c: any) => c.start_time >= since && c.start_time <= until) : [];
     // A recorder failing (revoked login, network) must not cost the pendant's ideas: say so and go
     // on. The run is still incomplete, so it exits non-zero and says so in its run row. Two
     // recorders that caught the same meeting are read once.
-    let meetingGap: string | null = null;
     const extra: { rec: UserRecorder; m: RecMeeting }[] = [];
     let recorders: UserRecorder[] = [];
     try {
       recorders = await userRecorders();
     } catch (e) {
-      meetingGap = `meeting recorders unavailable: ${(e as Error).message}`;
-      console.error(`  ! ${meetingGap}`);
-      process.exitCode = 1;
+      reportGap(`meeting recorders unavailable: ${(e as Error).message}`);
     }
     const seen: RecMeeting[] = [];
     for (const rec of recorders) {
@@ -651,14 +756,12 @@ async function cmdRun() {
           extra.push({ rec, m });
         }
       } catch (e) {
-        meetingGap = `${rec.name} unavailable: ${(e as Error).message}`;
-        console.error(`  ! ${meetingGap}`);
-        process.exitCode = 1;
+        reportGap(`${rec.name} unavailable: ${(e as Error).message}`);
       }
     }
     if (!convs.length && !extra.length) {
-      console.log(`[${day}] no recordings${meetingGap ? " (a meeting recorder could not be read)" : ""}.`);
-      if (!dryRun) ledger.addRun(day, 0, 0, 0, 0, null, meetingGap ?? "no recordings");
+      console.log(`[${day}] no recordings${sourceGaps.length ? " (source read failed)" : ""}.`);
+      if (!dryRun) ledger.addRun(day, 0, 0, 0, 0, null, sourceGaps.join("; ") || "no recordings");
       continue;
     }
 
@@ -668,9 +771,13 @@ async function cmdRun() {
 
     for (const c of convs) {
       const title = String(c.short_summary || "Conversation").slice(0, 90);
-      const utts: Utt[] = (bee(["conversations", "transcript", String(c.id)]).transcript ?? []).sort(
-        (a: Utt, b: Utt) => a.spoken_at - b.spoken_at,
-      );
+      let utts: Utt[];
+      try {
+        utts = (bee(["conversations", "transcript", String(c.id)]).transcript ?? []).sort((a: Utt, b: Utt) => a.spoken_at - b.spoken_at);
+      } catch (error) {
+        reportGap(`bee transcript ${c.id}: ${(error as Error).message}`);
+        continue;
+      }
       utterances += utts.length;
 
       for (const m of extractMarked(wearerUtts(utts, wearer))) {
@@ -681,7 +788,7 @@ async function cmdRun() {
           body: m.body,
           conversation_id: String(c.id),
           conv_title: title,
-          spoken_at: pacific(m.spoken_at),
+          spoken_at: formatLocalTime(m.spoken_at),
           confidence: 5,
           reason: m.unpaired ? "Start marker with no matching end — check the tail." : "",
         });
@@ -697,9 +804,7 @@ async function cmdRun() {
       try {
         t = await rec.transcript!(m);
       } catch (e) {
-        meetingGap = `${rec.name} transcript ${m.id}: ${(e as Error).message}`;
-        console.error(`  ! ${meetingGap}`);
-        process.exitCode = 1;
+        reportGap(`${rec.name} transcript ${m.id}: ${(e as Error).message}`);
         continue;
       }
       const title = String(m.title || "Meeting").slice(0, 90);
@@ -712,7 +817,7 @@ async function cmdRun() {
           body: x.body,
           conversation_id: `${m.source}:${m.id}`,
           conv_title: `Meeting: ${title}`,
-          spoken_at: pacific(x.spoken_at),
+          spoken_at: formatLocalTime(x.spoken_at),
           confidence: 5,
           reason: x.unpaired ? "Start marker with no matching end — check the tail." : "",
         });
@@ -729,18 +834,18 @@ async function cmdRun() {
     if (payload.length > 90_000) {
       payload = [own.join("\n"), lines.filter((l) => !l.startsWith("[principal]")).join("\n")].join("\n").slice(0, 90_000);
     }
-    // Unmarked ideas CANNOT be content-hash deduped: the model rewords the same
-    // underlying idea every pass (one idea came back under two different titles
-    // on two runs), so hashing its
-    // output re-sends the day forever. Dedup the PASS instead — a day whose
-    // unmarked pass already went out is done. Marked ideas are verbatim and
+    // Model wording can change between runs, so deduplicate the unmarked pass by day. Marked ideas are verbatim and
     // stable, so those keep per-idea hashing and can still arrive late.
     // (Caught live: a second run mailed near-duplicates.)
     const alreadySwept = !force && ledger.swept(day);
     if (alreadySwept) console.log(`  unmarked pass skipped — ${day} already emailed (use --force to redo)`);
-    const inferred = alreadySwept || !modelPass ? [] : own.length >= 5 ? inferUnmarked(`Day: ${day}\n\n${payload}`, level) : [];
+    const passRan = !alreadySwept && modelPass && own.length >= 5;
+    const inferred = passRan ? inferUnmarked(`Day: ${day}\n\n${payload}`, level) : [];
     const unmarkedFailed = inferred === null;
     const unmarked = inferred ?? [];
+    // Settled for the day: the pass answered just now (a quiet day's empty list included) or an earlier run's answer stands.
+    const modelSwept = alreadySwept || (passRan && !unmarkedFailed && !sourceGaps.length);
+    const gapNote = sourceGaps.join("; ") || null;
 
     for (const u of unmarked) {
       if (u.confidence < minConf) continue;
@@ -768,7 +873,7 @@ async function cmdRun() {
     if (!fresh.length) {
       // A failed unmarked pass is NOT a quiet day. Record it as a failure and
       // exit non-zero so the launchd log and any watcher can tell them apart.
-      if (!dryRun) ledger.addRun(day, convs.length + nMeetings, 0, 0, 0, null, unmarkedFailed ? "unmarked pass FAILED" : meetingGap ?? "nothing new");
+      if (!dryRun) ledger.addRun(day, convs.length + nMeetings, 0, 0, 0, null, [unmarkedFailed && "unmarked pass FAILED", gapNote].filter(Boolean).join("; ") || "nothing new", modelSwept);
       if (unmarkedFailed) {
         console.error(`[${day}] unmarked pass failed — reporting no ideas would be wrong. Not emailing.`);
         process.exitCode = 1;
@@ -786,7 +891,7 @@ async function cmdRun() {
       ledger.insertIgnore({ hash: r.hash, day, kind: r.kind, title: r.title, body: r.body, conversation_id: r.conversation_id, conv_title: r.conv_title, spoken_at: r.spoken_at, confidence: r.confidence, reason: r.reason });
     ledger.save();
     if (noEmail) {
-      ledger.addRun(day, convs.length + nMeetings, nMarked, nUnmarked, 0, null, meetingGap ? `--no-email; ${meetingGap}` : "--no-email");
+      ledger.addRun(day, convs.length + nMeetings, nMarked, nUnmarked, 0, null, ["--no-email", gapNote].filter(Boolean).join("; "));
       console.log("  (--no-email: recorded, not sent)");
       continue;
     }
@@ -794,7 +899,7 @@ async function cmdRun() {
     const id = sendEmail(mailbox(), day, html, fresh.length);
     for (const r of fresh) ledger.markSent(id, r.hash);
     ledger.save();
-    ledger.addRun(day, convs.length + nMeetings, nMarked, nUnmarked, fresh.length, id, modelPass ? meetingGap : [MODEL_PASS_OFF, meetingGap].filter(Boolean).join("; "));
+    ledger.addRun(day, convs.length + nMeetings, nMarked, nUnmarked, fresh.length, id, modelPass ? gapNote : [MODEL_PASS_OFF, gapNote].filter(Boolean).join("; "), modelSwept);
     console.log(`  emailed ${fresh.length} idea(s) → message id ${id}`);
   }
 }
@@ -839,7 +944,7 @@ if (import.meta.main) {
   // Partial-install guard: no `bee` CLI and no registered recorder means no life log to sweep. Exit clean
   // rather than throwing nightly — the same shape as the maintainer-side blog-discovery tool's guard.
   const cmd = process.argv[2];
-  if (cmd === "run" && !beeAvailable() && !existsSync(userSourcesPath())) {
+  if (cmd === "run" && !beePath() && !existsSync(userSourcesPath())) {
     console.log("[LifelogIdeaSweep] no `bee` CLI and no meeting recorder registered — skipping (no lifelog source on this install).");
     process.exit(0);
   }

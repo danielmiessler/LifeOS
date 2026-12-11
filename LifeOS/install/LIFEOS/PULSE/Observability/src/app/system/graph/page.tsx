@@ -1,39 +1,41 @@
 "use client";
 
+import { useMemo } from "react";
 import { useApi } from "@/lib/api";
 import { useRouter } from "next/navigation";
 import { wikiPageUrl } from "@/lib/wiki-links";
 import KnowledgeGraph from "@/components/wiki/KnowledgeGraph";
-import { Network } from "lucide-react";
-import { PageShell, Pill } from "@/components/ui/chrome";
+import { PageShell } from "@/components/ui/chrome";
+import { GRAPH_ROUTE, GraphHeader, graphView, type GraphData } from "./graph-view";
 
-interface GraphData {
-  nodes: Array<{
-    id: string;
-    title: string;
-    category: string;
-    quality?: number;
-    backlinkCount: number;
-  }>;
-  edges: Array<{
-    source: string;
-    target: string;
-  }>;
-}
+// The legend is the canvas's own category list (KnowledgeGraph.tsx KNOWLEDGE_CATEGORIES), shown for the
+// categories this graph holds, largest first, so every cluster on the field has its colour named here.
+// A memory never set up draws the shipped sample's notes beside the documentation, under the Sample mark (graph-view.tsx).
 
 export default function GraphPage() {
   const router = useRouter();
 
-  const { data, isLoading } = useApi<GraphData>("/api/wiki/graph", { staleTime: 60_000 });
+  const { data, isLoading, isError } = useApi<GraphData>(GRAPH_ROUTE, { staleTime: 60_000 });
+  const view = useMemo(() => (data ? graphView(data) : null), [data]);
 
   const handleNodeClick = (slug: string, category: string) => {
+    // A sample note has no page to open.
+    if (view?.sampleIds.has(slug)) return;
     router.push(wikiPageUrl(category, slug));
   };
 
-  if (isLoading || !data) {
+  if (isError) {
     return (
-      <div className="flex items-center justify-center h-full">
-        <div className="text-xs text-ink-3" style={{ fontFamily: "'concourse-t3', sans-serif" }}>
+      <div className="flex items-center justify-center min-h-[320px] px-6 text-center">
+        <div className="text-[14px] font-semibold text-ash">The knowledge graph could not be read right now.</div>
+      </div>
+    );
+  }
+
+  if (isLoading || !view) {
+    return (
+      <div className="flex items-center justify-center min-h-[320px]">
+        <div className="text-[14px] font-semibold text-ash">
           Loading graph...
         </div>
       </div>
@@ -41,41 +43,17 @@ export default function GraphPage() {
   }
 
   return (
-    <PageShell fullBleed className="h-full">
-      {/* Header bar */}
-      <div className="flex items-center gap-3 px-4 py-3 border-b border-line-2 bg-surface-1 shrink-0">
-        <Network className="w-4 h-4 text-dim-relationships" />
-        <h1
-          className="text-[12px] font-semibold uppercase tracking-[0.12em] text-ink-3"
-          style={{ fontFamily: "'concourse-c3', 'concourse-t3', sans-serif" }}
-        >
-          KNOWLEDGE GRAPH
-        </h1>
-        <span className="text-[13px] text-ink-3 ml-2" style={{ fontFamily: "'concourse-t3', sans-serif" }}>
-          {data.nodes.length} nodes · {data.edges.length} edges
-        </span>
-
-        {/* Legend — dot colors are the graph node color scale (intentional) */}
-        <div className="ml-auto flex items-center gap-1.5">
-          {[
-            { label: "System", color: "#22d3ee" },
-            { label: "People", color: "#38bdf8" },
-            { label: "Companies", color: "#fbbf24" },
-            { label: "Ideas", color: "#a78bfa" },
-          ].map((item) => (
-            <Pill key={item.label} dim="neutral">
-              <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: item.color }} />
-              {item.label}
-            </Pill>
-          ))}
-        </div>
-      </div>
+    // Halo: the page is one viewport tall, which is exactly the floor the app's main element sets, so the
+    // graph fills the frame to its foot and leaves no empty band under it; the window scrolls.
+    <PageShell fullBleed className="h-screen min-h-[480px]">
+      {/* Heading: Jura title with the mono census on its baseline, legend on the right */}
+      <GraphHeader view={view} />
 
       {/* Graph */}
       <div className="flex-1 overflow-hidden">
         <KnowledgeGraph
-          nodes={data.nodes}
-          edges={data.edges}
+          nodes={view.nodes}
+          edges={view.edges}
           onNodeClick={handleNodeClick}
         />
       </div>

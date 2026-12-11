@@ -54,7 +54,7 @@ If the story explanation is valuable for future reference and Config.md names a 
 ## Output format
 
 The links after each sentence:
-- Sentence text. [LINK 1](URL) | [LINK 2](URL) | [LINK 3](URL) | [etc.]
+- Sentence text.
 - Keep link titles short (2-6 words): "ANTHROPIC BLOG", "GITHUB DOCS", "ARXIV PAPER"
 - Use pipe `|` to separate multiple links
 - Include every link relevant to that sentence's claims

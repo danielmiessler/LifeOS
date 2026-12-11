@@ -62,13 +62,13 @@ const labels = ['A', 'B', 'tie'] as const;
 
 export function pairwiseRecordPath(setPath: string): string { return `${setPath}${RESULT_SUFFIX}`; }
 
-/** Exact text candidate semantics match judgeTextPairwise: an existing path is read, otherwise it is literal text. */
+/** Match judgeTextPairwise: text candidates are literal; image candidates are files. */
 function candidateBytes(candidate: string, mode: PairwiseMode): Buffer {
   if (mode === 'image') {
     if (!existsSync(candidate)) throw new Error(`image calibration candidate does not exist: ${candidate}`);
     return readFileSync(candidate);
   }
-  return existsSync(candidate) ? readFileSync(candidate) : Buffer.from(candidate, 'utf8');
+  return Buffer.from(candidate, 'utf8');
 }
 
 function implementationHash(mode: PairwiseMode, files?: string[]): string {

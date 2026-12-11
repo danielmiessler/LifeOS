@@ -1,5 +1,5 @@
 /**
- * HaikuSwap — moves a Haiku decision onto Assay's judgment layer the safe way (principal, 2026-10-12).
+ * HaikuSwap — moves a Haiku decision onto Assay's judgment layer the safe way.
  *
  * A call site asks the judgment layer first. When the registry lets that question act (enforce, earned through the
  * principal's labels), the call site uses the judgment and skips Haiku. Until then Haiku answers, and every pair of
@@ -16,12 +16,12 @@ import type { Questions } from "./Engine.ts";
 import { liveEngineId } from "./Registry.ts";
 
 /**
- * The drift event's default writer: STATVS writeEvent (migration design §2.1), by a computed path so an install without
- * LIFEOS/STATVS/ still reverts and simply skips the event. writeEvent never throws on a refusal; this throws it, so
+ * The drift event's default writer: Replay writeEvent (migration design §2.1), by a computed path so an install without
+ * LIFEOS/REPLAY/ still reverts and simply skips the event. writeEvent never throws on a refusal; this throws it, so
  * driftRevert keeps its old answer for an event that could not be written.
  */
-function writeStatvsEvent(e: Record<string, unknown>): unknown {
-  const path = join(import.meta.dir, "../STATVS/index.ts");
+function writeReplayEvent(e: Record<string, unknown>): unknown {
+  const path = join(import.meta.dir, "../REPLAY/index.ts");
   if (!existsSync(path)) return undefined;
   const sent = (require(path) as { writeEvent: (e: Record<string, unknown>) => { ok: boolean; refused?: string } }).writeEvent(e);
   if (!sent.ok) throw new Error(sent.refused);
@@ -125,7 +125,7 @@ export async function driftRevert(caller: string, opts: { pairsPath?: string; ca
     const tmp = `${callersPath}.tmp.${process.pid}`;
     writeFileSync(tmp, JSON.stringify(raw, null, 2) + "\n");
     renameSync(tmp, callersPath);
-    const emit = opts.emit ?? writeStatvsEvent;
+    const emit = opts.emit ?? writeReplayEvent;
     await emit({ id: randomUUID(), source: "assay", ts: date, kind: "ai", severity: "high", title: `${caller} switched back to Haiku`,
       summary: `The judgment layer agreed with Haiku on only ${(rate * 100).toFixed(0)}% of the last ${DRIFT_WINDOW} checks, so ${caller} is back in shadow.`,
       ref: caller, url: null, privacy_class: "public", dedup_key: `assay:haikuswap-drift:${caller}:${date.slice(0, 10)}` });

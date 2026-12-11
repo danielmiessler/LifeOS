@@ -22,7 +22,7 @@
  *
  * Contract: criteria ISC-7..17, 54, 77..81, 86, 87, 96, 97 of the LifeOS Leaderboard ISA.
  *
- * @version 1.2.0
+ * @version 1.0.2.1
  */
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";

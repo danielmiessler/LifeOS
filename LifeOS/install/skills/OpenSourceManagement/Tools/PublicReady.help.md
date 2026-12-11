@@ -27,7 +27,7 @@ Read-only `gh` calls. Checks `visibility` (PUBLIC), `social-preview` (`usesCusto
 
 | id | fail | warn | unavailable |
 |---|---|---|---|
-| `deny-list` | `PublicPushGate`'s `scan()` hits HEAD or history (the gate would refuse the push) | | deny list unreadable or scan errored |
+| `deny-list` | the public deny-list scan (`LIFEOS/TOOLS/lib/DenyHistoryScan.ts`, `hooks/lib/public-deny-list.ts`) hits HEAD or history | | deny list unreadable or scan errored |
 | `trufflehog` | any credential finding in any commit | | not installed, or errored with no output |
 | `gitleaks` | any finding in its report | | not installed, or no report written |
 | `home-paths` | a `/Users/<name>/` or `/home/<name>/` path in a tracked text file at HEAD | | |

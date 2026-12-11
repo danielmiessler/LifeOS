@@ -43,13 +43,17 @@ import { judgeAssertion } from './Judge.ts';
 import { isJudgedAssert, isModelAssert, type Assertion } from './Assertions.ts';
 import { applyImageAsserts, type ImageCase } from './ImageEvalRunner.ts';
 import { judgeImageRubric, judgeMeaningLadder } from './VisionJudge.ts';
+import { applyVideoAsserts, type VideoCase } from '../../../LIFEOS/ASSAY/MotionSuite.ts';
+import type { judgeMotionRubric } from '../../../LIFEOS/ASSAY/MotionJudge.ts';
 import type { InferenceLevel } from '../../../LIFEOS/TOOLS/Inference.ts';
 import { sendOwnText } from '../../../LIFEOS/TOOLS/SchedulerWatch.ts';
 import { assayUserDir, getSkillsDir, lifeosPath } from '../../../LIFEOS/TOOLS/Paths.ts';
 import { invariant } from '../../../LIFEOS/TOOLS/Invariant.ts';
 import { textCard } from '../../../LIFEOS/TOOLS/TextFormat.ts';
+import { OBS_SCHEMA, recordObservations, sha256 as flipSha, type FlipObservation } from '../../../LIFEOS/ASSAY/FlipRate.ts';
 import {
   calibrationDir, readSet, readRecord, recordPathOf, scoreCalibration, judgeChain, imageJudgeChain, chainHashOf, rubricHashOf, stalenessOf, resolveSuiteDefinition, coversSuiteAssertions, validCalibrationEntries, imageEvidenceHashOf, imagePipelineHash,
+  videoEvidenceHashOf, videoPipelineHash, videoJudgeChain,
   renderCalibrationLogBlock, seedSummaries, seedsDir, resolveVendors, calibrationFloors, MIN_PER_RUNG, JUDGE_READY_LABELS,
   calibrationLabelsHash, calibrationState, type CalibrationRecord, type CalibrationState, type Verdict, type Vendor,
 } from '../../../LIFEOS/TOOLS/lib/Calibration.ts';
@@ -67,6 +71,8 @@ export interface CalibrateOptions {
   /** Test-only injections still route through ImageEvalRunner's production assertion dispatcher. */
   imageRubric?: typeof judgeImageRubric;
   imageLadder?: typeof judgeMeaningLadder;
+  /** Test-only: the motion judge a video suite's labels are judged by, still through MotionSuite's production dispatcher. */
+  videoRubric?: typeof judgeMotionRubric;
   vendors?: { default: Vendor; fallback?: Vendor };
   /** Suite roots, in the same USER-first order as EvalRunner. Injectable for tests. */
   suiteDirs?: string[];
@@ -75,6 +81,17 @@ export interface CalibrateOptions {
   appendLog?: boolean;
   quiet?: boolean;
   now?: Date;
+}
+
+/**
+ * F4 (anthropic-adoptions): every calibration verdict is one flip observation. The same labelled example judged again by
+ * the same chain in a later run (a --recheck, a rerun) and answered differently is a measured flip of that judged question.
+ */
+export function calibrationFlipObservations(suite: string, entries: readonly import('../../../LIFEOS/TOOLS/lib/Calibration.ts').CalEntry[], verdicts: readonly Verdict[], chainHash: string, at: string): FlipObservation[] {
+  return entries.map((e, i) => ({
+    schema: OBS_SCHEMA, question: `calibration:${suite}:${flipSha(JSON.stringify(e.assert)).slice(0, 16)}`, judge: `chain:${chainHash}`,
+    input: flipSha(JSON.stringify(e.video ? [e.output ?? null, e.image ?? null, e.assert, e.video] : [e.output ?? null, e.image ?? null, e.assert])), verdict: verdicts[i]!.passed ? 'pass' : 'fail', source: 'calibration' as const, at,
+  }));
 }
 
 export interface CalibrateOutcome { code: number; record?: CalibrationRecord; logPath?: string; appendedTo?: string; error?: string }
@@ -95,6 +112,25 @@ async function judgeImageEntry(entry: import('../../../LIFEOS/TOOLS/lib/Calibrat
   });
   const result = rows.at(-1);
   if (!result) return { passed: false, reason: 'image assertion returned no result', available: false };
+  return { passed: result.passed, reason: result.reason, available: !result.unavailable && !result.skipped };
+}
+
+function videoCase(entry: import('../../../LIFEOS/TOOLS/lib/Calibration.ts').CalEntry, definition: NonNullable<ReturnType<typeof resolveSuiteDefinition>>): VideoCase {
+  if (!entry.video) throw new Error('video calibration entry lacks video evidence');
+  const source = definition.video_cases?.find((c) => c.id === entry.video!.case_id);
+  if (!source) throw new Error('video calibration case is absent from the resolved suite');
+  return { id: entry.video.case_id, video: entry.video.artifact, reference: entry.video.reference,
+    assert: [...source.assert.filter((a) => !isJudgedAssert(a.type)), entry.assert] as VideoCase['assert'] };
+}
+
+/** Execute the same motion dispatcher as MotionSuite (ISC-468): every seat watches the clip; a still or a text never stands in. */
+async function judgeVideoEntry(entry: import('../../../LIFEOS/TOOLS/lib/Calibration.ts').CalEntry, opts: CalibrateOptions, definition: NonNullable<ReturnType<typeof resolveSuiteDefinition>>, suite: string): Promise<Verdict> {
+  if (!entry.video) return { passed: false, reason: 'video calibration entry lacks video evidence', available: false };
+  const rows = await applyVideoAsserts(entry.video.artifact, videoCase(entry, definition), {
+    suite, level: 'high', seats: definition.video_seats, publicMaterial: definition.public_material, allowIdentity: definition.allow_identity, motion: opts.videoRubric,
+  });
+  const result = rows.at(-1);
+  if (!result) return { passed: false, reason: 'video assertion returned no result', available: false };
   return { passed: result.passed, reason: result.reason, available: !result.unavailable && !result.skipped };
 }
 
@@ -123,20 +159,28 @@ export async function calibrate(suiteName: string, level: InferenceLevel, opts: 
     return { code: 1, error };
   }
   const image = suiteDefinition.modality === 'image';
+  const video = suiteDefinition.modality === 'video';
+  if (video && entries.some((entry) => !entry.video || entry.image)) return { code: 1, error: 'Video calibration requires a case id and local clip for every principal label; no record was changed.' };
+  if (!video && entries.some((entry) => entry.video)) return { code: 1, error: 'Text or image calibration cannot certify video evidence; no record was changed.' };
   if (image && entries.some((entry) => !entry.image)) return { code: 1, error: 'Image calibration requires a case id, local image artifact, and effective reference for every principal label; no record was changed.' };
   if (!image && entries.some((entry) => entry.image)) return { code: 1, error: 'Text calibration cannot certify image evidence; no record was changed.' };
-  if (!image && suiteDefinition.judged_assertions.some((a) => !isModelAssert(a.type))) return { code: 1, error: "Calibration requires the actual judge modality; pairwise calibration is not implemented by this runner." };
+  if (!image && !video && suiteDefinition.judged_assertions.some((a) => !isModelAssert(a.type))) return { code: 1, error: "Calibration requires the actual judge modality; pairwise calibration is not implemented by this runner." };
+  if (video && suiteDefinition.judged_assertions.some((a) => a.type.replace(/^not-/, '') !== 'vision-rubric')) return { code: 1, error: 'A video suite is judged only by vision-rubric asserts; no record was changed.' };
   if (suiteDefinition.judge_model != null) return { code: 1, error: "Explicit judge_model calibration is not supported by this level-based runner; no record was changed." };
   if (suiteDefinition.judge_level != null && suiteDefinition.judge_level !== level) return { code: 1, error: "Requested calibration level differs from the suite's executing judge_level; no record was changed." };
   const judge = opts.judge ?? realJudge;
   const initialImageEvidence = image ? imageEvidenceHashOf(entries) : undefined;
   const initialImagePipeline = image ? imagePipelineHash(suiteName) : undefined;
   if (image && (!initialImageEvidence || !initialImagePipeline)) return { code: 1, error: 'Image evidence or pipeline is unavailable before calibration; no record was changed.' };
+  const seats = suiteDefinition.video_seats ?? [];
+  const initialVideoEvidence = video ? videoEvidenceHashOf(entries) : undefined;
+  const initialVideoPipeline = video ? videoPipelineHash(seats) : undefined;
+  if (video && (!initialVideoEvidence || !initialVideoPipeline)) return { code: 1, error: 'Video evidence or pipeline is unavailable before calibration; no record was changed.' };
   const verdicts: Verdict[] = [];
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i]!;
     let v: Verdict;
-    try { v = image ? await judgeImageEntry(e, level, opts, suiteDefinition, suiteName) : await judge(e.output!, e.assert as Assertion, level); }
+    try { v = video ? await judgeVideoEntry(e, opts, suiteDefinition, suiteName) : image ? await judgeImageEntry(e, level, opts, suiteDefinition, suiteName) : await judge(e.output!, e.assert as Assertion, level); }
     catch (error) { return { code: 1, error: `judge unavailable on label #${i}: ${(error as Error).message}` }; }
     if (v.available === false || /^judge (?:error|exception|returned unparseable verdict|returned no assertion verdicts)/i.test(v.reason)) {
       return { code: 1, error: `judge unavailable on label #${i}: ${v.reason}` };
@@ -146,18 +190,24 @@ export async function calibrate(suiteName: string, level: InferenceLevel, opts: 
     log(`  ${judgeSays === e.label ? '✅' : '❌'} #${i}: label=${e.label} judge=${judgeSays}`);
   }
   const vendors = opts.vendors ?? resolveVendors();
-  const chain = image ? imageJudgeChain(level, suiteDefinition.judged_assertions, vendors, undefined, suiteName) : judgeChain(level, vendors);
+  const chain = video ? videoJudgeChain(level, seats) : image ? imageJudgeChain(level, suiteDefinition.judged_assertions, vendors, undefined, suiteName) : judgeChain(level, vendors);
   const evidence = image ? imageEvidenceHashOf(entries) : undefined;
   const pipeline = image ? imagePipelineHash(suiteName) : undefined;
   if (image && (!evidence || !pipeline)) return { code: 1, error: 'Image calibration evidence or pipeline binding is unavailable; no record was changed.' };
   if (image && (evidence !== initialImageEvidence || pipeline !== initialImagePipeline)) return { code: 1, error: 'Image evidence or pipeline changed during calibration; no record was changed.' };
+  const videoEvidence = video ? videoEvidenceHashOf(entries) : undefined;
+  const videoPipeline = video ? videoPipelineHash(seats) : undefined;
+  if (video && (!videoEvidence || !videoPipeline || videoEvidence !== initialVideoEvidence || videoPipeline !== initialVideoPipeline)) return { code: 1, error: 'Video evidence or pipeline changed or became unavailable during calibration; no record was changed.' };
   const currentSet = readSet(suiteName, dir);
   if (!currentSet || calibrationLabelsHash(currentSet.set.entries) !== calibrationLabelsHash(entries)) return { code: 1, error: 'Principal labels changed during calibration; no record was changed.' };
   const record = scoreCalibration({ suite: suiteName, level, entries, verdicts, chain, labels_ts: set.labels_ts, ts: (opts.now ?? new Date()).toISOString(), suite_definition: suiteDefinition,
-    modality: image ? 'image' : 'text', image_evidence_hash: evidence, image_pipeline_hash: pipeline });
+    modality: video ? 'video' : image ? 'image' : 'text', image_evidence_hash: evidence ?? undefined, image_pipeline_hash: pipeline ?? undefined,
+    ...(video ? { video_evidence_hash: videoEvidence!, video_pipeline_hash: videoPipeline! } : {}) });
+  invariant(!video || (record.video_evidence_hash === videoEvidence && record.video_pipeline_hash === videoPipeline), 'a video calibration record binds the clip bytes and motion pipeline it was judged on before persistence');
   invariant(record.suite_rubric_hash === suiteDefinition.suite_rubric_hash, 'calibration record must bind the resolved suite rubric before persistence');
   invariant(record.judge_config_hash === suiteDefinition.judge_config_hash, 'calibration record must bind resolved judge configuration before persistence');
   writeFileSync(recordPathOf(suiteName, dir), JSON.stringify(record, null, 2));
+  recordObservations(calibrationFlipObservations(suiteName, entries, verdicts, chainHashOf(chain), record.ts));
 
   // The Articulation Log block: always written beside the record; appended to the owning ISA only on request.
   const block = renderCalibrationLogBlock(record, entries, { claim: set.set.claim, ts: opts.now });
@@ -222,14 +272,16 @@ export function staleRecords(dir = calibrationDir(), vendors = resolveVendors(),
     const suiteDefinition = resolveSuiteDefinition(suite, suiteDirs);
     if (!suiteDefinition) { out.push({ suite, record, stale: ['suite definition unavailable'] }); continue; }
     const image = suiteDefinition.modality === 'image';
+    const video = suiteDefinition.modality === 'video';
     const stale = stalenessOf(record, {
-      chain_hash: chainHashOf(image ? imageJudgeChain(record.judge_level, suiteDefinition.judged_assertions, vendors, model, suite) : judgeChain(record.judge_level, vendors, model)),
+      chain_hash: chainHashOf(video ? videoJudgeChain(record.judge_level, suiteDefinition.video_seats ?? [], model) : image ? imageJudgeChain(record.judge_level, suiteDefinition.judged_assertions, vendors, model, suite) : judgeChain(record.judge_level, vendors, model)),
       rubric_hash: rubricHashOf(set.set.entries),
       labels_ts: set.labels_ts,
       labels_hash: calibrationLabelsHash(set.set.entries),
       suite_rubric_hash: suiteDefinition.suite_rubric_hash,
       judge_config_hash: suiteDefinition.judge_config_hash,
       ...(image ? { image_evidence_hash: imageEvidenceHashOf(set.set.entries), image_pipeline_hash: imagePipelineHash(suite) } : {}),
+      ...(video ? { video_evidence_hash: videoEvidenceHashOf(set.set.entries), video_pipeline_hash: videoPipelineHash(suiteDefinition.video_seats ?? []) } : {}),
     });
     if (stale.length) out.push({ suite, record, stale });
   }

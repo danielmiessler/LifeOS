@@ -1,0 +1,7 @@
+{
+  "_about": "Your own model hosts (Ollama), the local inference lane. Prompts sent here never leave your network. Ask your DA to fill this in; see LIFEOS/DOCUMENTATION/Setup/SubRouter.md.",
+  "hosts": [],
+  "aliases": {
+    "qwen": "qwen3:32b"
+  }
+}

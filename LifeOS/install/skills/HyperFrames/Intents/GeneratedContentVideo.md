@@ -28,7 +28,7 @@ End-to-end generated video: a topic or a piece of content becomes a narrated sho
 
 Confirm the topic or source, the target platform (vertical 1080x1920 for Shorts/Reels/TikTok, landscape 1920x1080 for YouTube/X), and a length of 30–90 seconds. A DA-narrated explainer of a post, idea or feature for YouTube, at any length, is the video-essay skill's `Explainer` intent where installed; this intent is the generated-imagery short.
 
-- `FISH_API_KEY` (check with `bun ~/.claude/LIFEOS/TOOLS/Secrets.ts has FISH_API_KEY`); the DA's Fish voice resolves from `LIFEOS_CONFIG.toml` `[da.voices.main]`.
+- `ELEVENLABS_API_KEY` (check with `bun ~/.claude/LIFEOS/TOOLS/Secrets.ts has ELEVENLABS_API_KEY`); the DA's ElevenLabs voice resolves from `LIFEOS_CONFIG.toml` `[da.voices.main]`.
 - The Art skill configured for image generation.
 
 ## Tool contract
@@ -44,14 +44,14 @@ bun $VM direct --map MeaningMap.json --mode essay --out Direction.json --revise 
 One image per insert beat, prompted from that beat's `visual` spec and the theme, at the composition's aspect:
 
 ```bash
-bun ~/.claude/skills/Art/Tools/Generate.ts --prompt "<beat visual, in the composition's theme palette>" --model nano-banana-pro --aspect-ratio 9:16 --output <project>/assets/scene-<beat>.png --intent-file ~/.claude/skills/HyperFrames/Intents/GeneratedContentVideo.md
+bun ~/.claude/skills/Art/Tools/Generate.ts --prompt "<beat visual, in the composition's theme palette>" --model nano-banana --aspect-ratio 9:16 --output <project>/assets/scene-<beat>.png --intent-file ~/.claude/skills/HyperFrames/Intents/GeneratedContentVideo.md
 ```
 
-Generate.ts refuses (exit 1) any call that names no intent; `--intent-file` names this one (verified with `--dry-run`, 2026-10-13).
+Generate.ts exits with status 1 if the call names no intent. Pass `--intent-file` to name this one.
 
-Run the generations concurrently when there are more than three. Generate.ts may write `.jpg` for a requested `.png`; reference the file it actually wrote.
+Generate.ts may write `.jpg` for a requested `.png`; reference the file it actually wrote.
 
-Synthesize with `fishSpeakWithTimestamps(text, { voice: "main" })` from `LIFEOS/TOOLS/FishTTS.ts`, the one voice client every LifeOS speaker uses, so word-level timings come back with the audio; those timings time the captions and the beat spans, and no second speech-to-text pass is needed for a known script. Save `narration.wav` (or mp3) and `alignment.json` in the project. Probe the real duration with ffprobe; it becomes the root's `data-duration`.
+Synthesize with `elevenSpeakWithTimestamps(text, { voice: "main" })` from `LIFEOS/TOOLS/ElevenTTS.ts`, the one voice client every LifeOS speaker uses, so word-level timings come back with the audio; those timings time the captions and the beat spans, and no second speech-to-text pass is needed for a known script. Save `narration.wav` (or mp3) and `alignment.json` in the project. Probe the real duration with ffprobe; it becomes the root's `data-duration`.
 
 Start from `bun ~/.claude/skills/HyperFrames/Tools/Scaffold.ts --dir <project> --title "<hook line>" --width 1080 --height 1920 --duration <narration s>`, then author:
 

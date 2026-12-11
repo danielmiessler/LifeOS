@@ -91,13 +91,23 @@ export function roleFaces(role: string, opts: RoleOptions = {}): RoleType {
   return { role, family, textTransform: "none", faces: bundledFaces(pkg, family, [400, 700], opts), source: "bundled" };
 }
 
-/** The pinned HyperFrames CLI bundle on disk (bun's install cache), which carries its fonts as embedded woff2 data. */
+/** One embedded face in the compiler's font table: `["@fontsource/<pkg>:<weight>:normal", "data:font/woff2;base64,…"]`. */
+const EMBEDDED_FACE = /"@fontsource\/[^"]+:\d+:normal",\s*"data:font\/woff2;base64,/;
+
+/**
+ * The file in the pinned HyperFrames package (bun's install cache) that carries the compiler's embedded woff2 font
+ * table. 0.8 kept it in dist/cli.js; 0.9 splits the bundle into dist/chunk-*.js files, so the file is found by its
+ * content, cli.js first, never by a hashed chunk name.
+ */
 export function pinnedCliPath(): string {
   const cache = process.env.BUN_INSTALL_CACHE_DIR ?? join(process.env.BUN_INSTALL ?? join(homedir(), ".bun"), "install", "cache");
   const dir = existsSync(cache) ? readdirSync(cache).find((d) => d.startsWith(`hyperframes@${HYPERFRAMES_VERSION}@@@`)) : undefined;
-  const cli = dir ? join(cache, dir, "dist", "cli.js") : "";
-  if (!cli || !existsSync(cli)) throw new FontEmbedError([`the pinned hyperframes@${HYPERFRAMES_VERSION} package is not in ${cache}; run any seam command once to install it`]);
-  return cli;
+  const dist = dir ? join(cache, dir, "dist") : "";
+  if (!dist || !existsSync(dist)) throw new FontEmbedError([`the pinned hyperframes@${HYPERFRAMES_VERSION} package is not in ${cache}; run any seam command once to install it`]);
+  const files = readdirSync(dist).filter((n) => n.endsWith(".js")).sort((a, b) => Number(b === "cli.js") - Number(a === "cli.js") || a.localeCompare(b));
+  const hit = files.map((n) => join(dist, n)).find((p) => EMBEDDED_FACE.test(readFileSync(p, "utf8")));
+  if (!hit) throw new FontEmbedError([`no file in ${dist} carries the embedded font table`]);
+  return hit;
 }
 
 /** Extract `@fontsource/<pkg>` faces from the pinned CLI's EMBEDDED_FONT_DATA into the seam cache, once per version. */

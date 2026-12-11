@@ -6,10 +6,10 @@ Section-targeted upgrade proposals for the LifeOS Algorithm, drawn from the syst
 
 ## Ideal State
 
-- Every proposal quotes the current spec text exactly, from the version named in `LIFEOS/ALGORITHM/LATEST` (`LIFEOS/ALGORITHM/v{VERSION}.md`), never from memory: the Algorithm changes often.
+- Every proposal quotes the current spec text exactly, from `LIFEOS/CONSTITUTION.md` (§ The Algorithm, § A run is complete when, § Run contracts), never from memory: the Algorithm changes often.
 - An Algorithm digest of that spec, in the shape under Output format, existed before any proposal was drafted, and no proposal contradicts a design decision it lists.
 - The report cites evidence from all four learning sources in § Inputs and names which Algorithm rules should have prevented the recorded failures but didn't.
-- Every signal is assigned to a row of the Algorithm Section Map and weighted by what its era carries, per the signal table in `MineReflections.md` § Inputs: schema 9 entries by `within_budget`, `context_sufficient`, unclosed criteria and a joined Errata complaint; legacy `implied_sentiment` <= 5 and `criteria_failed > 0` only on pre-2026-07-11 entries, since current entries do not carry them.
+- Every signal is assigned to a row of the Algorithm Section Map and weighted by what its era carries, per the signal table in `MineReflections.md` § Inputs: schema 9 entries by `context_sufficient`, unclosed criteria and a joined Errata complaint (and `within_budget` only on entries written before its retirement on 2026-09-21; newer entries always carry `null`); legacy `implied_sentiment` <= 5 and `criteria_failed > 0` only on pre-2026-07-11 entries, since current entries do not carry them.
 - The Claude Code features the spec references (agent types, hook events, slash commands) were verified current through `claude-code-guide` before proposals were final; any stale reference or missing feature is its own proposal, tagged with source `claude-code-guide` and priority based on staleness impact.
 - Every theme with 2+ occurrences across all sources (or 1 if HIGH signal) has a proposal in the proposal format: it locates the section in the current spec, quotes the current text, says whether this is a known design choice being violated or a genuine gap (the rule missing, too weak, ambiguous, or just not enforced), and drafts the specific text change with before/after.
 - The report follows the Output format: Section Heat Map, proposals sorted by priority then frequency, Aspirational Insights, and a recommended version bump set by the Algorithm's versioning rule (§ Output format).
@@ -27,27 +27,27 @@ The four learning sources, labelled as the analysis agent and the report cite th
 - **Step 2a** algorithm reflections: the improvement channel by era, per `MineReflections.md` § Inputs (Data Schema — three corpus eras).
 - **Step 2b** Errata complaints with a non-null rating <= 5 (`bun LIFEOS/ERRATA/Errata.ts list --json --since <date>`); `context.response_preview` and the complaint show what went wrong from the user's side, not just the Algorithm's self-assessment.
 - **Step 2c** `~/.claude/LIFEOS/MEMORY/LEARNING/ALGORITHM/`: the newest dated month directory, then the previous one.
-- **Step 2d** `~/.claude/LIFEOS/MEMORY/LEARNING/FAILURES/`: the latest month plus ROOT_CAUSE_ANALYSIS.md.
+- **Step 2d** `~/.claude/LIFEOS/MEMORY/LEARNING/FAILURES/`: the latest month's capture folders (written by `FailureCapture.ts`), plus `ROOT_CAUSE_ANALYSIS.md` only when the install keeps one; no tool writes it (public issue #2725, @drpaulobernardy).
 
 Step 1 is the Algorithm digest under Output format. MineReflections may suggest this intent when it finds Algorithm-related themes.
 
 ### Algorithm Section Map
 
-The one routing table for where a signal's fix lands. The Algorithm section column names H2s of the current `LIFEOS/ALGORITHM/v<LATEST>.md`; when the spec's H2s change, this table changes with it.
+The one routing table for where a signal's fix lands. The Algorithm section column names sections and completion-criterion ids of the current `LIFEOS/CONSTITUTION.md` (criteria 2, 3, 6, 7, 9, 10, 11, 14, 17, 18, 19 under § A run is complete when); when those change, this table changes with it.
 
-| Theme Pattern | Algorithm Section (current `LIFEOS/ALGORITHM/v<LATEST>.md`) | Where the fix lands |
+| Theme Pattern | Algorithm Section (current `LIFEOS/CONSTITUTION.md`) | Where the fix lands |
 |---------------|-------------------|---------------|
-| Built the wrong thing, direction drift | `## The point`, completion criterion 1 | the ladder rules, `IsaLadder.ts drift` |
-| ISC quality, vague or missing criteria, no anti-criterion | completion criteria 2, 3, 14 | `LIFEOS/DOCUMENTATION/ISA/ISAFormat.md`, the ISA skill |
-| Spend too high or too low, effort mismatch | `## Spend`, criterion 15 | `## Spend` |
-| Wrong thinking skill or tool, depth words ignored | `## Route`, `## Spend` (thinking skills) | `LIFEOS/ROUTER/Depth.ts`, Algorithm § Routing |
-| Agent overhead, wrong parallelization, idle delegates | `## Spend` (four facts), `## Telemetry & records` (fan-out) | Algorithm § Routing |
-| Context recovery, prior work missed, ambiguity | completion criterion 6, `## Telemetry & records` (resume) | the Cortex skill |
-| Verification gaps, claims without proof, sibling bugs missed | completion criteria 8, 9, 11, 16 | `LIFEOS/RULES/Verification.md`, VerificationGate |
-| ISA out of sync, phase or progress wrong | completion criterion 13, `## Telemetry & records` (phase) | `LIFEOS/TOOLS/ascent.ts` |
-| Nudges, mid-run events, notifications | `## Events ask the rest` | `LIFEOS/ALGORITHM/AlgorithmReference.md` § Events ask the rest |
-| Iteration, resuming a complete run | criterion 14, `## Telemetry & records` (resume) | `## Telemetry & records` |
-| Stopping early or stalling silently | `## Telemetry & records` (when a run may stop) | `## Spend` (idle delegate rule) |
+| Built the wrong thing, direction drift | § The One Loop ("Direction comes first"), criterion 6 | the ladder rules, `IsaLadder.ts drift`, the ISA skill Discuss intent |
+| ISC quality, vague or missing criteria, no anti-criterion | criteria 2, 3, 14; § Run contracts (the ISA) | `LIFEOS/DOCUMENTATION/ISA/ISAFormat.md`, the ISA skill |
+| Spend too high or too low, effort mismatch | § The One Loop ("Dynamic range"), criterion 17 | PREFERENCES § Routing (Effort) |
+| Wrong thinking skill or tool, depth words ignored | PREFERENCES § Routing | `hooks/lib/depth.ts`, PREFERENCES § Routing |
+| Agent overhead, wrong parallelization, idle delegates | § Telemetry & records (Fan-out), § Run contracts (idle delegate) | PREFERENCES § Routing |
+| Context recovery, prior work missed, ambiguity | § Context Sufficiency, § Run contracts (work units, compaction) | the Cortex skill |
+| Verification gaps, claims without proof, sibling bugs missed | § The Climb, criteria 7, 9, 11 | `LIFEOS/RULES/Verification.md`, VerificationGate |
+| ISA out of sync, phase or progress wrong | criterion 18, § Run contracts (Frontmatter), § Telemetry & records (Run states) | `LIFEOS/TOOLS/ascent.ts` |
+| Nudges, mid-run events, notifications | the nudge hook | `hooks/AlgorithmNudge.hook.ts` (the rows and their bound, in its header) |
+| Iteration, resuming a complete run | criterion 14, § Run contracts (Frontmatter: rewind to learn) | § Run contracts |
+| Stopping early or stalling silently, asks dropped | criteria 10, 19 | § Run contracts (Asks, idle delegate) |
 
 ## Tool contract
 
@@ -77,7 +77,7 @@ Two agents, spawned once the Algorithm digest (Step 1) exists.
 }
 ```
 
-**Freshness** (`subagent_type=claude-code-guide`) reads the current spec at `~/.claude/LIFEOS/ALGORITHM/v{VERSION}.md` (version from `~/.claude/LIFEOS/ALGORITHM/LATEST`) and checks that every `subagent_type` value is a valid current type, every slash command still exists, every hook event matches the current Claude Code hook API, no referenced feature is deprecated or renamed, and no Claude Code feature the Algorithm should know about is missing. It hands back:
+**Freshness** (`subagent_type=claude-code-guide`) reads the current spec in `~/.claude/LIFEOS/CONSTITUTION.md` (§ The Algorithm and the sections after it through § Loop background) and checks that every `subagent_type` value is a valid current type, every slash command still exists, every hook event matches the current Claude Code hook API, no referenced feature is deprecated or renamed, and no Claude Code feature the Algorithm should know about is missing. It hands back:
 
 ```
 {
@@ -130,7 +130,7 @@ Evidence:
 - [{timestamp}] {task} — "{reflection quote}"
 ```
 
-The recommended bump follows the Algorithm's own versioning rule, never a proposal count. The level comes from what the change does: Patch for a fix or wording with no behavior change, Feature for an additive rule or section, Major for a breaking change, which only the principal approves (OPERATIONAL_PREFERENCES § Versioning). `LIFEOS/ALGORITHM/changelog.md` (not in the public release) labels every past version PATCH or FEATURE under this rule; match its precedent for the same kind of change. No actionable proposals means no bump.
+The recommended bump follows the Algorithm's own versioning rule, never a proposal count. The level comes from what the change does: Patch for a fix or wording with no behavior change, Feature for an additive rule or section, Major for a breaking change, which only the principal approves (PREFERENCES § Versioning). No actionable proposals means no bump.
 
 The report:
 
@@ -171,7 +171,7 @@ Ideas that require fundamental changes, not just spec edits:
 ## Next Steps
 
 - [ ] Review proposals
-- [ ] Apply approved changes to Algorithm spec
+- [ ] Apply approved changes to the Constitution's Algorithm sections
 - [ ] Bump version if warranted
 - [ ] `ARCHITECTURE_SUMMARY.md` auto-regenerates via DocIntegrity on SessionEnd; no manual rebuild
 ```

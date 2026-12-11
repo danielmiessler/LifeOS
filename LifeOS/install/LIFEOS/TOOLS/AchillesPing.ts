@@ -43,7 +43,7 @@ const { loadRegistry, loadRiskMap, isRatified } = (await import(join(CLAUDE, "LI
   loadRiskMap: (path?: string) => { ratified_by?: string; ratified_at?: string; rules: unknown[] } | null;
   isRatified: (m: unknown) => boolean;
 };
-type PingRecord = { id: string; kind: string; reason: string; at: string; delivered: boolean; event?: string; decision?: string; dropped?: string; via?: "ping" };
+type PingRecord = { id: string; kind: string; reason: string; at: string; delivered: boolean; event?: string; decision?: string; dropped?: string; via?: "ping"; deferred?: "ping" };
 type PingAttempt = { outcome: string; patch?: string; note?: string; at: string };
 type PingState = { attempts: Record<string, PingAttempt[]>; escalations?: PingRecord[] };
 const { loadState, saveState, takeLock, openCloseAsk } = (await import(join(CLAUDE, "LIFEOS/TOOLS/AchillesRemediate.ts"))) as {
@@ -150,10 +150,12 @@ const p = Bun.spawnSync(
 );
 try { unlinkSync(tmp); rmSync(tmpDir, { recursive: true, force: true }); } catch { /* best effort */ }
 if (p.exitCode !== 0) { console.error(`[achilles-ping] email failed: ${p.stderr.toString().slice(0, 200)}`); process.exit(1); }
-// ISC-99: the email reached him, so every medium or low ask it listed is delivered. Written under the remediation lock;
+// ISC-99: a successful send marks every medium or low ask in the email as delivered. Written under the remediation lock;
 // when a pass holds it, nothing is marked and the next sent ping lists them again (a repeat, never a loss).
 let marked = 0;
-if (emailOnly.length) {
+// A pass text's overflow ("+N more in tomorrow morning's email") is deferred to this email: listing it here delivers it, so no pass texts it.
+const deferred = undelivered.filter((r) => r.deferred === "ping");
+if (emailOnly.length || deferred.length) {
   const statePath = STATE_PATH ?? join(CLAUDE, "LIFEOS/USER/SECURITY/ACHILLES/remediation.json");
   const release = takeLock(`${statePath}.lock`);
   if (!release) console.error("[achilles-ping] remediation pass holds the lock; the listed asks stay undelivered until the next ping");
@@ -161,11 +163,11 @@ if (emailOnly.length) {
     const st = loadState(STATE_PATH);
     const sentAt = new Date().toISOString();
     for (const r of st.escalations ?? []) {
-      if (r.delivered || !emailOnly.some((x) => x.id === r.id && x.kind === r.kind && x.at === r.at)) continue;
+      if (r.delivered || ![...emailOnly, ...deferred].some((x) => x.id === r.id && x.kind === r.kind && x.at === r.at)) continue;
       r.delivered = true; r.via = "ping"; r.decision = `listed in the morning ping ${sentAt}`; delete r.dropped;
       marked++;
     }
     if (marked) saveState(st, STATE_PATH);
   } finally { release(); }
 }
-console.log(`[achilles-ping] emailed: ${open.length} open critical/high · ${ready.length} ready · ${human.length} need you · ${autoClosed.length} auto-closed · ${marked} email-only asks delivered`);
+console.log(`[achilles-ping] emailed: ${open.length} open critical/high · ${ready.length} ready · ${human.length} need you · ${autoClosed.length} auto-closed · ${marked} email-only or deferred asks delivered`);

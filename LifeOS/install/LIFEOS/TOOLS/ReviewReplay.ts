@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 0.1.1
+ * @version 0.0.1.1
  * ReviewReplay — rebuilds exactly what a past code review read, so a later miss can be replayed against it
  * (review-miss-evals ISA, F3).
  *
@@ -22,7 +22,7 @@ import { invariant } from "./Invariant";
 import { collectDiff, EMPTY_TREE, stateDir } from "./Review";
 import { receiptDir } from "./lib/ProofReceipt";
 
-/** The fields a rebuild needs, from a review record (full ids) or a STATVS `review` row (12-hex ids, 16-hex fingerprint). */
+/** The fields a rebuild needs, from a review record (full ids) or a Replay `review` row (12-hex ids, 16-hex fingerprint). */
 export interface ReviewRef { repoRoot: string; scope: string; base: string; head: string; dirty: boolean; fingerprint: string; status: string; ts?: string; reusedFrom?: string }
 
 export type Rebuilt =
@@ -56,7 +56,7 @@ const openSealedDefault: OpenSealed = (p) => {
 
 /**
  * The stored diff whose name starts with this fingerprint (full or 16-hex prefix) and whose bytes hash to it.
- * A diff that carried a secret is kept as `review-<fingerprint>.diff.age` (STATVS migration ISC-88), so for any
+ * A diff that carried a secret is kept as `review-<fingerprint>.diff.age` (Replay migration ISC-88), so for any
  * fingerprint one of the two names exists; the encrypted one is decrypted and held to the same hash (ISC-35).
  */
 function storedDiff(fingerprint: string, artifactsDir: string, open: OpenSealed): { text: string; fingerprint: string } | { undecryptable: string } | null {
@@ -84,7 +84,7 @@ export function rebuildInput(ref: ReviewRef, opts: { artifactsDir?: string; open
   if (stored && "text" in stored) return { ok: true, source: "artifact", ...stored };
   if (stored && ref.dirty) return { ok: false, reason: `stored diff is encrypted and could not be decrypted (${stored.undecryptable})` };
   if (ref.dirty) return { ok: false, reason: "uncommitted work and no stored diff" };
-  if (ref.repoRoot.startsWith("[withheld") || ref.scope.startsWith("[withheld")) return { ok: false, reason: "repo path or scope was withheld from the STATVS row; rebuild from the review record" };
+  if (ref.repoRoot.startsWith("[withheld") || ref.scope.startsWith("[withheld")) return { ok: false, reason: "repo path or scope was withheld from the Replay row; rebuild from the review record" };
   if (!existsSync(join(ref.repoRoot, ".git")) && !gitRun(ref.repoRoot, ["rev-parse", "--git-dir"]).ok) return { ok: false, reason: "repo not on this machine" };
   const head = resolveId(ref.repoRoot, ref.head);
   const base = resolveId(ref.repoRoot, ref.base);

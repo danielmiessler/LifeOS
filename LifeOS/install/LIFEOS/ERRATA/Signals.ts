@@ -1,6 +1,6 @@
 // release-allow: profanity (detector vocabulary: frustration and praise signals match these words on purpose)
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Signals.ts — the deterministic complaint classifier shared by the
  * SatisfactionCapture hook and the Errata store. ZERO inference.
  *
@@ -45,6 +45,8 @@ export const WORK_PROFANITY = /\b(fucking|wtf|what the fuck)\b/;
 export const POSITIVE_CONTEXT = /\b(great|good|nice|awesome|perfect|excellent|amazing|fantastic|beautiful|incredible|well done|love (it|this)|works|those are (good|fine|right)|that's (good|fine|right))\b/;
 export const NEGATIVE_SIGNAL = /\b(wrong|broken|broke|didn'?t|doesn'?t|isn'?t|aren'?t|wasn'?t|can'?t|won'?t|not|never|nothing|anymore|no idea|fail(ed|ing|ure)?|still|missing|ignor(ed|ing)|horribl\w*|garbage|slop|shitt?y?|ass|crap|useless|stupid|dumb|retard\w*|mess|sucks?|terrible|awful|worse|supposed to)\b/;
 
+export const POLITE_DECLINE = /^(no|nope)[,.!]?\s+thank(s| you)\b/;
+
 const PROFANITY_TOKENS = /\b(fuck\w*|wtf|shit\w*|goddamn|damn(it)?|bullshit|jesus christ|christ)\b/g;
 const REPEAT_MARKERS = /\b(again|how many times|for the last time|i already told you|every (single )?time|keep (doing|breaking|ignoring)|once again|yet again)\b/;
 const EXCLAIM = /!{2,}/;
@@ -53,14 +55,40 @@ export function normalize(prompt: string): string {
   return prompt.trim().toLowerCase().replace(/[‘’ʼ`]/g, "'");
 }
 
+/**
+ * The principal's own words in a prompt: fenced code blocks, inline backtick spans and quoted lines (`> ...`)
+ * removed, then trimmed. Pasted logs, code and quoted reviewer text are not the principal speaking, so a
+ * correction or standing-directive phrase inside them is no signal (public PR #2374, @0ut5ider). Run this BEFORE
+ * normalize(), which turns backticks into apostrophes and would hide the spans. An unclosed fence drops the rest
+ * of the text. An apostrophe typed as a backtick ("don`t") is not a span opener, so it stays.
+ */
+export function ownWords(prompt: string): string {
+  const kept: string[] = [];
+  let fence: string | null = null;
+  for (const line of prompt.split("\n")) {
+    const m = /^[ \t]*(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      if (m && m[1][0] === fence[0] && m[1].length >= fence.length) fence = null;
+      continue;
+    }
+    if (m) { fence = m[1]; continue; }
+    if (/^[ \t]*>/.test(line)) continue;
+    kept.push(line);
+  }
+  return kept.join("\n").replace(/(?<![\p{L}\p{N}])`[^`\n]+`/gu, "").trim();
+}
+
 /** Returns the verbatim complaint on a hit, else null. Same contract the hook has carried since 1.3.16. */
 export function detectExplicitCorrection(prompt: string): string | null {
   const trimmed = prompt.trim();
   if (trimmed.length < 10) return null;
   if (trimmed.startsWith('/')) return null;
-  const norm = normalize(trimmed);
+  const norm = normalize(ownWords(trimmed)); // public PR #2374, @0ut5ider: quoted and code text is not the principal's complaint
   for (const phrase of CORRECTION_PHRASES) if (norm.includes(phrase)) return trimmed;
   if (POSITIVE_CONTEXT.test(norm) && !NEGATIVE_SIGNAL.test(norm)) return null;
+  // A polite decline ("no, thanks, nothing for now") answers an offer; it complains about no work, so it needs a work
+  // reference to count (public issue #2433, @IvanLeontev-stack). Explicit correction phrases above still win.
+  if (POLITE_DECLINE.test(norm) && !WORK_REFERENCE.test(norm)) return null;
   if ((/^no[,.]/.test(norm) || /^nope\b/.test(norm)) && NEGATIVE_SIGNAL.test(norm)) return trimmed;
   if (WORK_PROFANITY.test(norm) && WORK_REFERENCE.test(norm) && NEGATIVE_SIGNAL.test(norm)) return trimmed;
   return null;
@@ -97,7 +125,7 @@ export function compareGlanceSignal(answer: { type: "noul"; noul: number }, verd
  */
 export function frustrationRead(prompt: string): FrustrationRead {
   const trimmed = prompt.trim();
-  const norm = normalize(trimmed);
+  const norm = normalize(ownWords(trimmed)); // public PR #2374, @0ut5ider: same reading as the correction leg
   const profanity = (norm.match(PROFANITY_TOKENS) ?? []).length;
   const letters = trimmed.replace(/[^A-Za-z]/g, "");
   const caps_ratio = letters.length >= 20 ? (trimmed.replace(/[^A-Z]/g, "").length / letters.length) : 0;

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.0
+ * @version 1.0.1.1
  *
  * 1.1.0 (2026-10-13, LOSIntegrity security:2#2): the credential file is never written through a
  * symlink. A leaf symlink (dangling or not) or any non-regular file at <account>.json is refused,
@@ -28,6 +28,7 @@ import { closeSync, constants, fchmodSync, fsyncSync, linkSync, lstatSync, openS
 import { createServer } from "node:http";
 import { dirname, join, sep } from "node:path";
 import { invariant } from "./Invariant";
+import { validAccountName } from "./GoogleCreds";
 
 export const DEFAULT_SCOPES = ["https://www.googleapis.com/auth/gmail.modify"];
 export const DEFAULT_PORT = 7892;
@@ -42,9 +43,7 @@ export type Args = {
   force: boolean;
 };
 
-export function validAccountName(name: string): boolean {
-  return /^[A-Za-z0-9._@-]+$/.test(name) && !name.includes("..") && name !== "." && !name.startsWith("-");
-}
+export { validAccountName };
 
 export function parseArgs(argv: string[]): Args {
   const get = (flag: string): string | undefined => {

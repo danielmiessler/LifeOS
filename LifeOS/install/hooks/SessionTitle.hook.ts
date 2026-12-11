@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0
+ * @version 1.0.0.1
  * SessionTitle.hook.ts — Claude Code's own session title follows ours.
  *
  * UserPromptSubmit, synchronous. The harness keeps its title in memory and

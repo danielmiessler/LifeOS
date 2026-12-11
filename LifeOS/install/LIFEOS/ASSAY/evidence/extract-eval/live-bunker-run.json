@@ -1,0 +1,86 @@
+{
+  "date": "2026-11-28",
+  "command": "bunker test --isa ./ISA.md --deep --json (fixture ISA, synthetic invoice, bunker-extract in shadow on a registry copy)",
+  "fixture_isa": "# Live extract fixture\n\n## Criteria\n\n- [ ] ISC-1: The invoice shows a total of $701.10 and a payment date in December 2026.\n- [ ] ISC-2: The invoice lists two line items that add up to the total.\n\n## Test Strategy\n\n| isc | type | check | threshold | tool | anchors_to | severity | tier |\n|---|---|---|---|---|---|---|---|\n| ISC-1 | eval | staged | pass | eval:#ISC-1 | literal |  | integrity |\n| ISC-2 | eval | staged | pass | eval:#ISC-2 | literal |  | integrity |\n\n## Evals\n\n### ISC-1 · the invoice shows the right total and due date\n\n```yaml\nstages:\n  - code: test -s invoice.txt\n  - extract:\n      id: live-invoice-total\n      producer: cat invoice.txt\n      caller: bunker-extract\n      fields:\n        total: { type: number, instructions: The total amount due on the invoice in US dollars, unit: USD, decimals: 2 }\n        due: { type: date, instructions: The date payment is due }\n        customer: { type: text, instructions: The name of the company the invoice is billed to }\n        po_number: { type: text, instructions: The purchase order number }\n      expect:\n        total: { eq: 701.1, tolerance: 0.01 }\n        due: { min: \"2026-12-01\", max: \"2026-12-31\" }\n        customer: { eq: Northwind Traders }\n        po_number: { present: false }\n```\n\n### ISC-2 · two line items that add up\n\n```yaml\nstages:\n  - extract:\n      id: live-invoice-lines\n      producer: cat invoice.txt\n      caller: bunker-extract\n      fields:\n        line_items: { type: list, items: text, instructions: The name of each line item charged on the invoice }\n        items_sum: { type: number, instructions: The sum of every line item amount on the invoice in US dollars, decimals: 2 }\n      expect:\n        line_items: { count_min: 2, count_max: 2 }\n        items_sum: { eq: 701.1, tolerance: 0.01 }\n```\n",
+  "invoice": "INVOICE 2291\nBilled to: Northwind Traders\n\nPro plan, annual        $649.00\nPriority shipping       $52.10\n\nTotal due: $701.10\nPayment is due on December 15, 2026.\nQuestions: billing@example.com\n",
+  "right_expectation": [
+    {
+      "isc": "ISC-1",
+      "check": "staged · eval:#ISC-1 stage 1/2 code",
+      "status": "pass",
+      "detail": "exit 0"
+    },
+    {
+      "isc": "ISC-1",
+      "check": "staged · eval:#ISC-1 stage 2/2 extract",
+      "status": "skip",
+      "detail": "extract shadow (enforce would pass): total ok: read 701.1 @1.00 · due ok: read \"2026-12-15\" @0.94 · customer ok: read \"Northwind Traders\" @1.00 · po_number ok: absent, as expected @0.97"
+    },
+    {
+      "isc": "ISC-2",
+      "check": "staged · eval:#ISC-2 stage 1/1 extract",
+      "status": "skip",
+      "detail": "extract shadow (enforce would pass): line_items ok: read [\"Pro plan, annual\",\"Priority shipping\"] @1.00 · items_sum ok: read 701.1 @0.99"
+    }
+  ],
+  "wrong_expectation_total_649": [
+    {
+      "isc": "ISC-1",
+      "check": "staged · eval:#ISC-1 stage 1/2 code",
+      "status": "pass",
+      "detail": "exit 0"
+    },
+    {
+      "isc": "ISC-1",
+      "check": "staged · eval:#ISC-1 stage 2/2 extract",
+      "status": "skip",
+      "detail": "extract shadow (enforce would fail): total WRONG: read 701.1: expected 649 ±0.01 @1.00 · due ok: read \"2026-12-15\" @0.94 · customer ok: read \"Northwind Traders\" @1.00 · po_number ok: absent, as expected @0.97"
+    },
+    {
+      "isc": "ISC-2",
+      "check": "staged · eval:#ISC-2 stage 1/1 extract",
+      "status": "skip",
+      "detail": "extract shadow (enforce would pass): line_items ok: read [\"Pro plan, annual\",\"Priority shipping\"] @1.00 · items_sum ok: read 701.1 @0.99"
+    }
+  ],
+  "bunker_ledger": [
+    {
+      "claim": "ISC-1",
+      "type": "bash",
+      "result": "pass"
+    },
+    {
+      "claim": "ISC-1",
+      "type": "glance",
+      "result": "shadow",
+      "would": "pass",
+      "answered_by": "clairic-27b"
+    },
+    {
+      "claim": "ISC-2",
+      "type": "glance",
+      "result": "shadow",
+      "would": "pass",
+      "answered_by": "clairic-27b"
+    },
+    {
+      "claim": "ISC-1",
+      "type": "bash",
+      "result": "pass"
+    },
+    {
+      "claim": "ISC-1",
+      "type": "glance",
+      "result": "shadow",
+      "would": "fail",
+      "answered_by": "clairic-27b"
+    },
+    {
+      "claim": "ISC-2",
+      "type": "glance",
+      "result": "shadow",
+      "would": "pass",
+      "answered_by": "clairic-27b"
+    }
+  ]
+}

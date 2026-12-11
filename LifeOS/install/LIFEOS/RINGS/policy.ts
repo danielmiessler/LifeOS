@@ -134,7 +134,8 @@ export function normalizeHandle(h: string): string {
   const t = h.trim();
   if (t.includes("@")) return t.toLowerCase().replace(/^mailto:/, "");
   let d = t.replace(/\D/g, "");
-  if (d.length === 10) d = "1" + d;
+  // public GHSA-x6rr, @hjbrandt: only a bare 10-digit number is NANP; +47/+45 numbers keep their own country code.
+  if (!t.startsWith("+") && d.length === 10) d = "1" + d;
   return d ? "+" + d : t;
 }
 

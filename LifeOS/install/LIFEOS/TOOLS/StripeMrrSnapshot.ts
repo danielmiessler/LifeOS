@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.4
+ * @version 1.0.0.4
  * StripeMrrSnapshot.ts — pull live MRR from Stripe and write the local snapshot
  * that StateEvidence's money domain reads (StateEvidence itself is local-files-
  * only by design, so the network leg lives here).

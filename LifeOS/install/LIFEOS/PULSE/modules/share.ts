@@ -1,6 +1,6 @@
 /**
- * Share Pulse module — the library view over the principal's self-hosted
- * file-sharing system, driven entirely through that project's own CLI.
+ * Share Pulse module — the library view over a self-hosted file-sharing
+ * system, driven entirely through that project's own CLI.
  *
  * Routes:
  *   GET    /api/share                 → every share (rows + stats), cached ~60s
@@ -21,6 +21,7 @@
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { callerRefusedResponse, moduleCallerRefusal } from "../lib/module-caller.ts";
 
 const MODULE_NAME = "share";
 
@@ -31,7 +32,9 @@ const READ_TIMEOUT_MS = 90_000;
 const UPLOAD_TIMEOUT_MS = 60 * 60_000;
 const SLUG_RE = /^[1-9A-HJ-NP-Za-km-z]{6,16}$/;
 /** The CLI's upload-state file: it is the one writer, Pulse and the menu-bar app read. Fixed identity-free path, env override. */
-const STATUS_FILE = process.env.SHARE_STATUS_FILE ?? join(homedir(), "Library", "Application Support", "Share", "status.json");
+const STATUS_FILE = process.env.SHARE_STATUS_FILE ?? (process.platform === "darwin"
+  ? join(homedir(), "Library", "Application Support", "Share", "status.json")
+  : join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "share", "status.json"));
 
 export type ShareState = "idle" | "uploading" | "failed";
 export interface ShareStatus {
@@ -61,6 +64,9 @@ export interface ShareRow {
 
 interface Payload {
   available: boolean;
+  /** False when no share command is installed here: a state to set up, not a failure. */
+  configured?: boolean;
+  reason?: string;
   error?: string;
   shares: ShareRow[];
   stats: { shares: number; bytes: number } | null;
@@ -112,7 +118,7 @@ function readStatus(): ShareStatus & { elapsed_ms: number | null; file: string }
 
 /** SHARE_CLI env → ~/.bun/bin/share (the installed symlink) → bare `share` on PATH. */
 export function resolveCli(): string | null {
-  const candidates = [process.env.SHARE_CLI, join(homedir(), ".bun", "bin", "share")].filter(
+  const candidates = [process.env.SHARE_CLI, join(process.env.HOME || homedir(), ".bun", "bin", "share")].filter(
     (c): c is string => !!c,
   );
   for (const c of candidates) {
@@ -125,7 +131,7 @@ export function resolveCli(): string | null {
       return c;
     }
   }
-  const which = Bun.which("share");
+  const which = Bun.which("share", { PATH: process.env.PATH ?? "" });
   if (which) {
     try {
       return realpathSync(which);
@@ -139,7 +145,7 @@ export function resolveCli(): string | null {
 export function start() {
   state.running = true;
   state.cli = resolveCli();
-  if (!state.cli) console.log(`[${MODULE_NAME}] share CLI not found (set SHARE_CLI or install the project bin)`);
+  if (!state.cli) console.log(`[${MODULE_NAME}] no share command found; the page shows how to set it up`);
 }
 
 export function stop() {
@@ -198,7 +204,11 @@ function invalidate() {
   state.cachedAt = 0;
 }
 
+export const SHARE_UNSET = "Share is not set up on this machine. It needs the share command from your self-hosted share service; install it, or point SHARE_CLI at it, and your shared files appear here.";
+
 async function load(): Promise<Payload> {
+  if (!state.cli) state.cli = resolveCli();
+  if (!state.cli) return { available: false, configured: false, reason: SHARE_UNSET, shares: [], stats: null, fetched_at: null };
   const [list, stats] = await Promise.all([
     cli(["--list", "--json", "--limit", String(LIST_LIMIT)], READ_TIMEOUT_MS),
     cli(["--stats", "--json"], READ_TIMEOUT_MS),
@@ -305,8 +315,14 @@ async function remove(slug: string): Promise<Response> {
 
 // ── Request handling ──────────────────────────────────────────────────
 
-export async function handleRequest(req: Request, pathname: string): Promise<Response | null> {
+/**
+ * `peerAddress` is the socket's remote address (Bun's server.requestIP). The library lists private files and this module
+ * uploads and deletes them, so every route runs the module caller gate (lib/module-caller.ts) before it reads a body.
+ */
+export async function handleRequest(req: Request, pathname: string, peerAddress?: string | null): Promise<Response | null> {
   if (!pathname.startsWith("/api/share")) return null;
+  const refusal = moduleCallerRefusal(req, peerAddress);
+  if (refusal) return callerRefusedResponse(refusal);
   const method = req.method.toUpperCase();
   const rest = pathname.slice("/api/share".length);
 

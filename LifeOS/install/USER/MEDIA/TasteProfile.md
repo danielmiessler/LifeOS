@@ -1,11 +1,11 @@
 ---
 provenance: template
-version: 1.0.0
+version: 1.0.0.0
 ---
 
 # Taste profile
 
-Read by the MediaTaste skill before any recommendation (`skills/MediaTaste/SKILL.md` (not in the public release) § Data & Config). Hand-edited; replace the made-up examples with your own. The database beside it, `media.jsonl`, is created by `Tools/Media.ts` on your first `add`; `skills/MediaTaste/Setup.md` (not in the public release) § Fill in covers both.
+Hand-edited; replace the made-up examples with your own. The database beside it, `media.jsonl`, starts with the first title you add.
 
 ## Anchors
 

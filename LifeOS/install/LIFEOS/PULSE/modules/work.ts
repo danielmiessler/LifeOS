@@ -27,11 +27,60 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  * Polling cadence is configurable via WORK.POLL_INTERVAL_SECONDS (default 60).
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from "fs";
-import { join } from "path";
-import { loadWorkConfig, type WorkConfig } from "../../../hooks/lib/work-config";
+import { callerRefusedResponse, moduleCallerRefusal } from "../lib/module-caller.ts";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, statSync } from "fs";
+import { join, sep } from "path";
+import { loadWorkConfig, REPO_JSON_PATH, type WorkConfig } from "../../../hooks/lib/work-config";
 import { getDAName } from "../../../hooks/lib/identity";
 import { homedir } from "node:os";
+import type { WorkCtx } from "../../WORK/lib/work";
+import type { BoardRowLite, BoardCacheBox } from "../../WORK/lib/board";
+
+/**
+ * The dispatchable board's engine (the core Work library and the Replay record it reads), loaded on first use and
+ * never at module load. The issue list at GET /api/work needs neither, so a board engine that cannot load (a file
+ * missing from an install, a broken Replay build) fails the board routes loudly with a 503 and leaves /api/work, and
+ * the Today page that reads it, answering. Type-only imports above are erased at build time and load nothing.
+ */
+interface BoardEngine {
+  work: typeof import("../../WORK/lib/work");
+  board: typeof import("../../WORK/lib/board");
+  replay: typeof import("../../REPLAY/index");
+}
+let boardEngineLoad: Promise<BoardEngine> | null = null;
+
+export function loadBoardEngine(): Promise<BoardEngine> {
+  boardEngineLoad ??= Promise.all([import("../../WORK/lib/work"), import("../../WORK/lib/board"), import("../../REPLAY/index")])
+    .then(([work, board, replay]) => ({ work, board, replay }))
+    .catch((err: unknown) => {
+      boardEngineLoad = null; // a later request retries the load instead of caching the failure forever
+      throw err;
+    });
+  return boardEngineLoad;
+}
+
+/** One open-card read reused for 45 s across board requests; a move clears it so the board shows the move at once. */
+const boardCache: BoardCacheBox = {};
+let boardWarmHandle: ReturnType<typeof setInterval> | null = null;
+
+/** Keep the board cache warm so the Work tab never waits on GitHub (ISC-95). Best-effort: no board setup means nothing to warm. */
+async function warmBoard(): Promise<void> {
+  let engine: BoardEngine;
+  try {
+    engine = await loadBoardEngine();
+  } catch (err) {
+    console.error(`[${MODULE}] board engine failed to load; board routes answer 503: ${err}`);
+    return;
+  }
+  await refreshBoardRows();
+  let ctx: WorkCtx;
+  try {
+    ctx = engine.work.openContext();
+  } catch {
+    return; // board not set up on this install: nothing to warm
+  }
+  await engine.board.refreshBoard(ctx, boardCache).catch((err) => console.error(`[${MODULE}] board warm failed: ${err}`));
+}
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -119,11 +168,11 @@ function issueSource(labels: string[]): "lifeos-sync" | "auto-native" | "auto-sw
   if (lc.has("auto-native")) return "auto-native";
   if (lc.has("auto-sweep")) return "auto-sweep";
   if (lc.has("type:reminder") || lc.has("reminder")) return "reminder";
-  if (lc.has("lifeos-sync") || lc.has("pai-sync")) return "lifeos-sync"; // pai-sync: issues labelled before the 2026-10-15 rename
+  if (lc.has("lifeos-sync") || lc.has("pai-sync")) return "lifeos-sync"; // pai-sync: the label's retired name, still read on issues that carry it
   return "manual";
 }
 
-function deriveColumn(issue: { labels: string[]; state: string }, columns: string[]): string {
+export function deriveColumn(issue: { labels: string[]; state: string }, columns: string[]): string {
   if (issue.state === "CLOSED") {
     return columns.includes("Complete")
       ? "Complete"
@@ -131,17 +180,18 @@ function deriveColumn(issue: { labels: string[]; state: string }, columns: strin
         ? "Done"
         : columns[columns.length - 1];
   }
-  // Content ideas get their own lane (2026-08-15 methodology): a Type:content
-  // issue is a candidate post/video competing for attention, not a status stage.
+  // Give Type:content issues a lane for ideas competing for attention, independent of their status.
   if (columns.includes("Content") && issue.labels.some((l) => l.toLowerCase() === "type:content")) {
     return "Content";
   }
   for (const label of issue.labels) {
     if (label.startsWith("Status:")) {
       const raw = label.slice("Status:".length).trim().toLowerCase();
+      // A configured column named exactly after the status wins; the legacy alias applies only when no such
+      // column exists (public issue #2796, @gjaworski86; PR #2801, @isihussain was the reference).
       const aliased = LEGACY_STATUS_ALIASES[raw];
-      const target = aliased ?? raw;
-      const hit = columns.find((c) => c.toLowerCase() === target.toLowerCase());
+      const hit = columns.find((c) => c.toLowerCase() === raw)
+        ?? (aliased ? columns.find((c) => c.toLowerCase() === aliased.toLowerCase()) : undefined);
       if (hit) return hit;
     }
   }
@@ -153,20 +203,60 @@ function deriveColumn(issue: { labels: string[]; state: string }, columns: strin
       : columns[0];
 }
 
-function extractSlug(title: string): string | undefined {
+/**
+ * A work slug names one directory directly under MEMORY/WORK: letters, digits, dot, dash and underscore, starting
+ * with a letter or digit, never "..". The slug comes from an issue title, which anyone who can open an issue writes,
+ * so it is held to this shape before it is used as a path component (no slash, no backslash, no traversal).
+ */
+const SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
+
+export function isSafeSlug(slug: string): boolean {
+  return SLUG_PATTERN.test(slug) && !slug.includes("..");
+}
+
+/** The `[slug:...]` tag in an issue title, or undefined when there is none or it is not a safe slug. */
+export function extractSlug(title: string): string | undefined {
   const m = title.match(/\[slug:([^\]]+)\]/);
-  return m ? m[1] : undefined;
+  return m && isSafeSlug(m[1]) ? m[1] : undefined;
+}
+
+/** Where local work ISAs live: MEMORY/WORK under the LifeOS tree (MEMORY itself may be a symlink into the USER repo). */
+function workMemoryRoot(): string {
+  return join(HOME, ".claude", "LIFEOS", "MEMORY", "WORK");
+}
+
+/**
+ * The real path of `<workRoot>/<slug>/ISA.md`, or undefined unless it is a regular file that resolves inside the
+ * real work root. Both sides go through realpathSync before the boundary check, so neither a traversal in the slug
+ * nor a symlinked slug directory or ISA.md can point the read outside the work root.
+ */
+export function confinedIsaPath(slug: string, workRoot: string = workMemoryRoot()): string | undefined {
+  if (!isSafeSlug(slug)) return undefined;
+  let rootReal: string;
+  let isaReal: string;
+  try {
+    rootReal = realpathSync(workRoot);
+    isaReal = realpathSync(join(workRoot, slug, "ISA.md"));
+  } catch {
+    return undefined; // no work root, or no ISA for this slug
+  }
+  if (!isaReal.startsWith(rootReal + sep)) return undefined;
+  try {
+    return statSync(isaReal).isFile() ? isaReal : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // v6.6.0 — read principal_stated_goal from a local ISA's YAML frontmatter.
-// Returns undefined when slug is undefined, ISA file doesn't exist, or the
+// Returns undefined when slug is undefined or unsafe, the ISA does not resolve inside the work root, or the
 // frontmatter has no principal_stated_goal field. Sync-readFileSync is fine
 // because fetchIssues runs on the polling interval (default 60s) against ≤200
 // issues; the workload is bounded and the files are small.
-function extractPrincipalGoal(slug: string | undefined): string | undefined {
+export function extractPrincipalGoal(slug: string | undefined, workRoot: string = workMemoryRoot()): string | undefined {
   if (!slug) return undefined;
-  const isaPath = join(HOME, ".claude", "LIFEOS", "MEMORY", "WORK", slug, "ISA.md");
-  if (!existsSync(isaPath)) return undefined;
+  const isaPath = confinedIsaPath(slug, workRoot);
+  if (!isaPath) return undefined;
   try {
     const content = readFileSync(isaPath, "utf-8");
     const fmMatch = content.match(/^---\n([\s\S]*?)\n---/);
@@ -198,7 +288,7 @@ async function fetchIssues(repo: string): Promise<IssueRecord[] | null> {
   return toRecords([...open, ...closed]);
 }
 
-async function ghIssueList(repo: string, issueState: "open" | "closed", limit: number, timeout: number): Promise<any[] | null> {
+export async function ghIssueList(repo: string, issueState: "open" | "closed", limit: number, timeout: number): Promise<any[] | null> {
   const proc = Bun.spawn(
     [
       "gh", "issue", "list",
@@ -207,7 +297,10 @@ async function ghIssueList(repo: string, issueState: "open" | "closed", limit: n
       "--limit", String(limit),
       "--json", "number,title,url,state,labels,assignees,updatedAt,createdAt,body",
     ],
-    { stdout: "pipe", stderr: "pipe", timeout },
+    // env is passed explicitly: Bun.spawn without it hands the child the environment Pulse STARTED with, so a GH_TOKEN
+    // pulse.ts loaded from .env never reached gh and the board was empty without a keychain login, and a key the
+    // billing guard deleted still did reach it (public issue #2477, @DolphusCY).
+    { stdout: "pipe", stderr: "pipe", timeout, env: { ...process.env } },
   );
 
   // Drain stdout AND stderr concurrently (issue #1482). stderr was piped but
@@ -235,6 +328,13 @@ async function ghIssueList(repo: string, issueState: "open" | "closed", limit: n
   return raw;
 }
 
+function issueAgeHours(issue: Pick<IssueRecord, "createdAt" | "updatedAt">, now: number): number {
+  const created = Date.parse(issue.createdAt);
+  const updated = Date.parse(issue.updatedAt);
+  const since = Number.isFinite(created) ? created : updated;
+  return Number.isFinite(since) ? Math.max(0, Math.round((now - since) / 3_600_000)) : 0;
+}
+
 function toRecords(raw: any[]): IssueRecord[] {
   const now = Date.now();
   const cfg = state.config!;
@@ -242,7 +342,7 @@ function toRecords(raw: any[]): IssueRecord[] {
     const labels: string[] = (i.labels || []).map((l: any) => (typeof l === "string" ? l : l.name));
     const assignees: string[] = (i.assignees || []).map((a: any) => (typeof a === "string" ? a : a.login));
     const updatedAt = i.updatedAt || i.createdAt || new Date(now).toISOString();
-    const ageHours = Math.max(0, Math.round((now - Date.parse(updatedAt)) / 3_600_000));
+    const ageHours = issueAgeHours(i, now);
     const slug = extractSlug(i.title);
     return {
       number: i.number,
@@ -265,13 +365,24 @@ function toRecords(raw: any[]): IssueRecord[] {
 
 // ── Cache ───────────────────────────────────────────────────────────────────
 
-function loadCache(): CacheShape | null {
-  if (!existsSync(CACHE_PATH)) return null;
+export function loadCache(cachePath = CACHE_PATH, now = Date.now()): CacheShape | null {
+  if (!existsSync(cachePath)) return null;
   try {
-    return JSON.parse(readFileSync(CACHE_PATH, "utf-8")) as CacheShape;
+    const cache = JSON.parse(readFileSync(cachePath, "utf-8")) as CacheShape;
+    if (Array.isArray(cache?.issues)) {
+      for (const issue of cache.issues) {
+        if (issue && typeof issue === "object") issue.ageHours = issueAgeHours(issue, now);
+      }
+    }
+    return cache;
   } catch {
     return null;
   }
+}
+
+/** The last polled issues, read-only, for other modules' joins (Cassandra relations, ISC-545). Empty when no cache. */
+export function cachedIssues(): Array<{ number: number; title: string; url: string; state?: string; body?: string }> {
+  return (loadCache()?.issues ?? []) as Array<{ number: number; title: string; url: string; state?: string; body?: string }>;
 }
 
 function writeCache(cache: CacheShape): void {
@@ -315,19 +426,20 @@ export async function start(): Promise<void> {
     return;
   }
 
-  // Initial fetch — best-effort, don't crash startup if gh is offline.
-  try {
-    const r = await refresh();
-    if (!r.ok) console.warn(`[${MODULE}] initial refresh failed: ${r.reason}`);
-  } catch (err) {
-    console.error(`[${MODULE}] initial refresh threw: ${err}`);
-  }
+  // Initial fetch, best-effort and never awaited: it calls GitHub, and Pulse's port waits for every awaited module
+  // start (Pulse ISA ISC-716; it held the port closed 10 s on 2026-11-26). Routes answer from the cache meanwhile.
+  void refresh()
+    .then((r) => { if (!r.ok) console.warn(`[${MODULE}] initial refresh failed: ${r.reason}`); })
+    .catch((err) => console.error(`[${MODULE}] initial refresh threw: ${err}`));
 
   const intervalMs = (state.config.pollIntervalSeconds || 60) * 1000;
   state.pollHandle = setInterval(() => {
     refresh().catch((err) => console.error(`[${MODULE}] poll error: ${err}`));
   }, intervalMs);
   console.log(`[${MODULE}] Polling ${state.config.repo} every ${intervalMs / 1000}s`);
+
+  void warmBoard();
+  boardWarmHandle = setInterval(() => { void warmBoard(); }, 60_000);
 }
 
 export async function stop(): Promise<void> {
@@ -336,6 +448,10 @@ export async function stop(): Promise<void> {
   if (state.pollHandle) {
     clearInterval(state.pollHandle);
     state.pollHandle = null;
+  }
+  if (boardWarmHandle) {
+    clearInterval(boardWarmHandle);
+    boardWarmHandle = null;
   }
 }
 
@@ -358,17 +474,26 @@ export function health(): { status: string; details?: Record<string, unknown> } 
 
 // ── HTTP surface ────────────────────────────────────────────────────────────
 
+/**
+ * Never set up (Pulse ISA F67, ISC-1327): no work_repo.json was ever written. A repo that is bound but refused (not
+ * private, unverified, malformed) is set up and needs fixing, so it keeps setup_required and never reads as unset.
+ */
+export function workNeverSetUp(subtype: string | undefined, repoFile: string = REPO_JSON_PATH): boolean {
+  return (subtype ?? "missing") === "missing" && !existsSync(repoFile);
+}
+
 function setupTemplate(reason: string): Response {
   const cfg = state.config;
   const subtype = cfg?.reasonCode ?? "missing";
   const body = {
     setup_required: true,
+    ...(workNeverSetUp(subtype) ? { configured: false as const } : {}),
     reason,
     subtype,
     instructions: [
-      "Bind a PRIVATE GitHub repo by writing `LIFEOS/USER/WORK/work_repo.json`:\n`{ \"repo\": \"owner/repo\", \"privacy\": { \"verified_private\": true, \"verified_at\": \"1970-01-01T00:00:00Z\", \"visibility\": \"private\" } }`\nThe loader never trusts a hand-written attestation on its own — it re-runs `gh repo view --json visibility,isPrivate` and only enables the module if the repo is genuinely private, then writes back a fresh `verified_at`. If your install ships a work-tracking skill with a SetWorkRepo tool, use that instead; it writes the same file.",
+      "Bind a PRIVATE GitHub repo by writing `LIFEOS/USER/WORK/work_repo.json`:\n`{ \"repo\": \"owner/repo\" }`\nThe loader checks the repo itself with `gh repo view --json visibility,isPrivate` and only enables the module if it is genuinely private; it records its own attestation, so none is written by hand. If your install ships a work-tracking skill with a SetWorkRepo tool, use that instead; it writes the same file.",
       `Ensure the repo has these labels: Type:feature, Type:research, Type:queue, Status:queued, Status:in-progress, Status:in-review, Status:blocked, Status:done, Priority:P0..P3, Property:internal, Agent:${getDAName()}, lifeos-sync.`,
-      "Restart Pulse so this module re-reads work_repo.json: `bun ~/.claude/LIFEOS/PULSE/manage.sh restart`.",
+      "Restart Pulse so this module re-reads work_repo.json: `bash ~/.claude/LIFEOS/PULSE/manage.sh restart`.",
       "Install the hourly work sweep with `bun ~/.claude/LIFEOS/TOOLS/InstallWorkSweep.ts`, then run an Algorithm session; the next sweep (or `bun ~/.claude/LIFEOS/TOOLS/WorkSweep.ts` now) opens the first issue.",
     ],
     docs: "LIFEOS/DOCUMENTATION/Work/WorkSystem.md (see 'Capture surfaces')",
@@ -423,9 +548,43 @@ function buildResponseFromCache(): Response {
   });
 }
 
-export async function handleRequest(req: Request, pathname: string): Promise<Response | null> {
+// ── Start a session on one item (Work ISA F8) ──────────────────────────────
+
+type StartModule = Pick<typeof import("../../WORK/Start"), "start" | "focus" | "liveLaunches">;
+
+/**
+ * POST /api/work/start {kind, id}, GET /api/work/starts, POST /api/work/starts/focus {launch} (Work ISA ISC-136, ISC-137).
+ * A click here is the principal's ask for that one item (PREFERENCES § Trusted channels). The caller check above has
+ * already run; a write must also come from a Pulse page itself (Sec-Fetch-Site: same-origin) with a JSON body, so a
+ * local script or another app that sends no browser headers cannot start a session through Pulse.
+ */
+export async function handleStart(req: Request, sub: string, peerAddress?: string | null, mod?: StartModule): Promise<Response> {
+  const S: StartModule = mod ?? (await import("../../WORK/Start"));
+  const noStore = { "Cache-Control": "no-store" };
+  if (sub === "/starts" && req.method === "GET") return Response.json({ launches: await S.liveLaunches() }, { headers: noStore });
+  if (req.method !== "POST" || sub === "/starts") return Response.json({ error: "method not allowed" }, { status: 405 });
+  if ((req.headers.get("sec-fetch-site") ?? "").toLowerCase() !== "same-origin") {
+    return Response.json({ error: "forbidden: a session starts only from a Pulse page" }, { status: 403 });
+  }
+  if (!(req.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json")) return Response.json({ error: "the body must be JSON" }, { status: 415 });
+  const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!body || typeof body !== "object") return Response.json({ error: "the body must be a JSON object" }, { status: 400 });
+  if (sub === "/start") {
+    const caller = `pulse:${peerAddress && !/^(127\.|::1$|::ffff:127\.)/.test(peerAddress) ? peerAddress : "this mac"}`;
+    const r = await S.start(body.kind, body.id, { caller });
+    return r.ok ? Response.json(r, { headers: noStore }) : Response.json({ error: r.reason }, { status: r.status });
+  }
+  const r = await S.focus(body.launch);
+  return r.ok ? Response.json(r) : Response.json({ error: r.reason }, { status: r.status });
+}
+
+export async function handleRequest(req: Request, pathname: string, peerAddress?: string | null): Promise<Response | null> {
   if (!pathname.startsWith("/api/work")) return null;
+  const refusal = moduleCallerRefusal(req, peerAddress);
+  if (refusal) return callerRefusedResponse(refusal);
   const sub = pathname.replace(/^\/api\/work/, "") || "/";
+
+  if (sub === "/start" || sub === "/starts" || sub === "/starts/focus") return handleStart(req, sub, peerAddress);
 
   if (sub === "/status") return Response.json(health());
 
@@ -433,6 +592,9 @@ export async function handleRequest(req: Request, pathname: string): Promise<Res
     const r = await refresh();
     return Response.json({ ok: r.ok, reason: r.reason ?? null, lastFetch: state.lastFetch?.toISOString() ?? null });
   }
+
+  // Dispatchable board (Work ISA F5). Reads and writes go through the core Work library only (ISC-43).
+  if (sub === "/board" || sub === "/links" || sub === "/move" || sub === "/create" || sub.startsWith("/card/")) return handleBoard(req, sub);
 
   if (req.method === "GET" && (sub === "/" || sub === "")) {
     return buildResponseFromCache();
@@ -444,552 +606,7 @@ export async function handleRequest(req: Request, pathname: string): Promise<Res
     return Response.json(json.columns ?? {});
   }
 
-  if (req.method === "GET" && (sub === "/ui" || sub === "/view")) {
-    return new Response(renderKanbanHTML(), {
-      headers: { "Content-Type": "text/html; charset=utf-8" },
-    });
-  }
-
   return Response.json({ error: "Not found" }, { status: 404 });
-}
-
-// ── HTML view ───────────────────────────────────────────────────────────────
-
-function renderKanbanHTML(): string {
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Pulse | Work</title>
-<style>
-  :root {
-    --bg: #0b0d12;
-    --panel: #12151c;
-    --panel-2: #181c25;
-    --panel-3: #1f242f;
-    --line: #262b36;
-    --line-2: #323845;
-    --text: #e6e9f0;
-    --text-2: #b4bac6;
-    --muted: #6b7280;
-    --muted-2: #4b5563;
-    --accent: #3b82f6;
-    --accent-2: #60a5fa;
-    --done: #22c55e;
-    --blocked: #ef4444;
-    --inprogress: #f59e0b;
-    --review: #a855f7;
-    --queued: #6b7280;
-    --p0: #ef4444;
-    --p1: #f59e0b;
-    --p2: #eab308;
-    --p3: #6b7280;
-  }
-  * { box-sizing: border-box; }
-  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font: 13px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; }
-  a { color: inherit; text-decoration: none; }
-
-  /* ── Top bar ──────────────────────────────────────────────────────── */
-  header.topbar {
-    position: sticky; top: 0; z-index: 20;
-    background: rgba(11, 13, 18, 0.92);
-    backdrop-filter: saturate(180%) blur(12px);
-    -webkit-backdrop-filter: saturate(180%) blur(12px);
-    border-bottom: 1px solid var(--line);
-  }
-  .topbar-row1 {
-    display: flex; align-items: center; gap: 14px;
-    padding: 12px 20px;
-    border-bottom: 1px solid var(--line);
-  }
-  .brand {
-    display: flex; align-items: baseline; gap: 10px;
-    font-weight: 600; letter-spacing: 0.02em; font-size: 14px;
-  }
-  .brand .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); display: inline-block; }
-  .repo {
-    color: var(--text-2);
-    font-family: "SF Mono", ui-monospace, monospace; font-size: 12px;
-    padding: 3px 8px; border-radius: 4px; background: var(--panel);
-    border: 1px solid var(--line);
-  }
-  .grow { flex: 1; }
-  .meta { color: var(--muted); font-size: 11px; font-family: "SF Mono", ui-monospace, monospace; }
-  .meta .live-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--done); margin-right: 6px; vertical-align: middle; animation: pulse 2s infinite; }
-  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
-  .btn {
-    background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
-    padding: 5px 11px; border-radius: 5px; font: inherit; font-size: 12px;
-    cursor: pointer; transition: all 120ms;
-  }
-  .btn:hover { background: var(--panel-3); border-color: var(--line-2); }
-  .btn:active { transform: translateY(1px); }
-  .btn.primary { background: var(--accent); border-color: var(--accent); color: white; }
-  .btn.primary:hover { background: var(--accent-2); border-color: var(--accent-2); }
-
-  /* ── Filter row ───────────────────────────────────────────────────── */
-  .topbar-row2 {
-    display: flex; align-items: center; gap: 10px;
-    padding: 10px 20px;
-    overflow-x: auto;
-    flex-wrap: wrap;
-  }
-  .filter-group { display: flex; align-items: center; gap: 6px; }
-  .filter-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; font-weight: 600; }
-  select.filter {
-    background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
-    padding: 4px 8px; border-radius: 4px; font: inherit; font-size: 12px;
-    cursor: pointer;
-  }
-  select.filter:hover { border-color: var(--line-2); }
-  .search-input {
-    background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
-    padding: 5px 10px; border-radius: 4px; font: inherit; font-size: 12px;
-    min-width: 180px; flex: 1; max-width: 320px;
-  }
-  .search-input:focus { outline: none; border-color: var(--accent); }
-  .filter-counter { color: var(--muted); font-size: 11px; font-family: "SF Mono", ui-monospace, monospace; }
-
-  /* ── Stale banner ────────────────────────────────────────────────── */
-  .stale-banner {
-    background: linear-gradient(90deg, rgba(245, 158, 11, 0.12), transparent);
-    color: var(--inprogress); padding: 8px 20px; font-size: 12px;
-    border-bottom: 1px solid var(--line);
-  }
-
-  /* ── Main layout ─────────────────────────────────────────────────── */
-  main {
-    max-width: 1400px; margin: 0 auto;
-    padding: 20px;
-  }
-  .section {
-    margin-bottom: 24px;
-    background: var(--panel);
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    overflow: hidden;
-  }
-  .section-head {
-    display: flex; align-items: center; gap: 12px;
-    padding: 12px 16px;
-    border-bottom: 1px solid var(--line);
-    cursor: pointer;
-    user-select: none;
-    background: linear-gradient(180deg, var(--panel-2), var(--panel));
-  }
-  .section-head:hover { background: var(--panel-2); }
-  .section-head .chevron { color: var(--muted); transition: transform 150ms; font-size: 10px; }
-  .section.collapsed .chevron { transform: rotate(-90deg); }
-  .section.collapsed .section-body { display: none; }
-  .section-head .status-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
-  .status-queued .status-dot { background: var(--queued); }
-  .status-blocked .status-dot { background: var(--blocked); }
-  .status-in-progress .status-dot { background: var(--inprogress); }
-  .status-in-review .status-dot { background: var(--review); }
-  .status-complete .status-dot { background: var(--done); }
-  .status-content .status-dot { background: #8b5cf6; }
-
-  /* ── Attention strip (recurring state, never work items) ─────────── */
-  .attention {
-    margin-bottom: 20px; padding: 12px 16px;
-    background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
-    display: flex; flex-wrap: wrap; gap: 8px 18px;
-    font-size: 12px; color: var(--text-2);
-  }
-  .attention .att-label { color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; font-size: 10px; font-weight: 600; margin-right: 4px; }
-  .attention .att-bad { color: var(--inprogress); }
-  .attention .att-overdue { color: var(--blocked); font-weight: 600; }
-  .section-name { font-weight: 600; font-size: 13px; letter-spacing: 0.02em; }
-  .section-count {
-    color: var(--muted); font-size: 12px; font-family: "SF Mono", ui-monospace, monospace;
-    padding: 2px 8px; background: var(--panel-3); border-radius: 10px; border: 1px solid var(--line);
-  }
-  .section-body { padding: 0; }
-  .section-body.empty { padding: 18px 16px; color: var(--muted); font-style: italic; font-size: 12px; }
-
-  /* ── Cards (compact row layout) ──────────────────────────────────── */
-  .card {
-    display: grid;
-    grid-template-columns: minmax(48px, auto) 1fr auto auto auto;
-    align-items: center;
-    gap: 12px;
-    padding: 9px 16px;
-    border-bottom: 1px solid var(--line);
-    transition: background 120ms;
-    cursor: pointer;
-  }
-  .card:last-child { border-bottom: none; }
-  .card:hover { background: var(--panel-2); }
-  .card .num {
-    font-family: "SF Mono", ui-monospace, monospace; font-size: 11px;
-    color: var(--muted); white-space: nowrap;
-  }
-  .card .title {
-    color: var(--text); font-size: 13px; line-height: 1.35;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    min-width: 0;
-  }
-  .card:hover .title { color: var(--accent-2); }
-  .card .pills { display: flex; gap: 4px; flex-shrink: 0; }
-  .pill {
-    font-size: 10px; padding: 2px 7px; border-radius: 10px;
-    font-family: "SF Mono", ui-monospace, monospace;
-    text-transform: lowercase; letter-spacing: 0.02em;
-    border: 1px solid transparent;
-    white-space: nowrap;
-  }
-  .pill-prop { background: rgba(59, 130, 246, 0.12); color: #93c5fd; border-color: rgba(59, 130, 246, 0.25); }
-  .pill-p0 { background: rgba(239, 68, 68, 0.15); color: #fca5a5; border-color: rgba(239, 68, 68, 0.3); }
-  .pill-p1 { background: rgba(245, 158, 11, 0.15); color: #fcd34d; border-color: rgba(245, 158, 11, 0.3); }
-  .pill-p2 { background: rgba(234, 179, 8, 0.10); color: #fde047; border-color: rgba(234, 179, 8, 0.25); }
-  .pill-p3 { background: rgba(107, 114, 128, 0.15); color: #9ca3af; border-color: rgba(107, 114, 128, 0.25); }
-  .source-badge {
-    font-size: 9px; padding: 2px 6px; border-radius: 3px;
-    font-family: "SF Mono", ui-monospace, monospace;
-    text-transform: uppercase; letter-spacing: 0.04em;
-    white-space: nowrap;
-  }
-  .src-lifeos-sync { background: rgba(123, 97, 255, 0.15); color: #b09cff; }
-  .src-auto-native { background: rgba(96, 165, 250, 0.15); color: #93c5fd; }
-  .src-auto-sweep { background: rgba(251, 202, 4, 0.12); color: #fde68a; }
-  .src-reminder { background: rgba(228, 230, 105, 0.15); color: #ffeb84; }
-  .src-bookmark { background: rgba(29, 161, 242, 0.15); color: #7bc8fb; }
-  .src-manual { background: rgba(107, 114, 128, 0.15); color: #9ca3af; }
-  .card .age {
-    color: var(--muted); font-size: 11px;
-    font-family: "SF Mono", ui-monospace, monospace;
-    white-space: nowrap; text-align: right; min-width: 36px;
-  }
-  .card .age.overdue { color: var(--blocked); font-weight: 600; }
-  .card.stale { opacity: 0.55; }
-  .principal-goal {
-    grid-column: 2 / -1;
-    font-size: 11px; color: var(--accent-2); font-style: italic;
-    margin-top: 2px;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .principal-goal::before { content: '🎯 '; font-style: normal; }
-
-  /* ── Setup view ──────────────────────────────────────────────────── */
-  .setup { padding: 32px 24px; max-width: 720px; margin: 0 auto; }
-  .setup h2 { color: var(--accent-2); margin-top: 0; }
-  .setup pre { background: var(--panel); border: 1px solid var(--line); padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 12px; }
-  .setup ol { line-height: 1.7; }
-
-  /* ── Responsive ──────────────────────────────────────────────────── */
-  @media (max-width: 720px) {
-    .card { grid-template-columns: auto 1fr auto; gap: 8px; padding: 8px 12px; }
-    .card .pills { display: none; }
-    .card .source-badge { display: none; }
-    .topbar-row1 { padding: 10px 14px; }
-    .topbar-row2 { padding: 8px 14px; gap: 8px; }
-    main { padding: 12px; }
-  }
-</style>
-</head>
-<body>
-
-<header class="topbar">
-  <div class="topbar-row1">
-    <span class="brand"><span class="dot"></span>LifeOS · Work</span>
-    <span id="repo" class="repo"></span>
-    <span class="grow"></span>
-    <span id="meta" class="meta"></span>
-    <button id="refresh" class="btn primary">Refresh</button>
-  </div>
-  <div class="topbar-row2">
-    <input id="search" type="text" class="search-input" placeholder="Search title or number…" />
-    <div class="filter-group">
-      <span class="filter-label">Property</span>
-      <select id="filter-property" class="filter"><option value="">all</option></select>
-    </div>
-    <div class="filter-group">
-      <span class="filter-label">Priority</span>
-      <select id="filter-priority" class="filter"><option value="">all</option></select>
-    </div>
-    <div class="filter-group">
-      <span class="filter-label">Source</span>
-      <select id="filter-source" class="filter"><option value="">all</option></select>
-    </div>
-    <div class="filter-group">
-      <span class="filter-label">State</span>
-      <select id="filter-state" class="filter">
-        <option value="open">open</option>
-        <option value="all">all</option>
-        <option value="closed">closed</option>
-      </select>
-    </div>
-    <span class="grow"></span>
-    <span id="counter" class="filter-counter"></span>
-  </div>
-</header>
-
-<div id="stale" class="stale-banner" style="display:none"></div>
-<main id="root"></main>
-
-<script>
-const root = document.getElementById('root');
-const repoEl = document.getElementById('repo');
-const metaEl = document.getElementById('meta');
-const staleEl = document.getElementById('stale');
-const refreshBtn = document.getElementById('refresh');
-const searchEl = document.getElementById('search');
-const fProp = document.getElementById('filter-property');
-const fPrio = document.getElementById('filter-priority');
-const fSrc = document.getElementById('filter-source');
-const fState = document.getElementById('filter-state');
-const counterEl = document.getElementById('counter');
-
-// Column order comes from the server config (WORK.KANBAN_COLUMNS); this list is
-// only the fallback before first load.
-let STATUS_ORDER = ['In-Progress', 'Queued', 'Content', 'Blocked', 'In-Review', 'Complete'];
-const STATUS_CLASS = { 'In-Progress':'status-in-progress', 'In-Review':'status-in-review', 'Blocked':'status-blocked', 'Queued':'status-queued', 'Content':'status-content', 'Complete':'status-complete' };
-
-let lastData = null;
-const collapsed = JSON.parse(localStorage.getItem('pai-work-collapsed') || '{}');
-
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
-}
-function ageStr(h) {
-  if (h < 1) return 'now';
-  if (h < 24) return h + 'h';
-  const d = Math.floor(h / 24);
-  if (d < 30) return d + 'd';
-  const mo = Math.floor(d / 30);
-  return mo + 'mo';
-}
-function cleanTitle(t) {
-  return String(t)
-    .replace(/\\s*\\[slug:[^\\]]+\\]\\s*$/,'')
-    .replace(/\\s*\\[goal:[^\\]]+\\]\\s*$/,'')
-    .trim();
-}
-function extractPropValue(labels) {
-  for (const l of labels) {
-    const m = String(l).match(/^Property:(.+)$/i);
-    if (m) return m[1].toLowerCase();
-  }
-  for (const l of labels) {
-    const lc = String(l).toLowerCase();
-    if (['newsletter','website','youtube','podcast','community','consulting','open-source','internal','pai','life'].includes(lc)) return lc;
-  }
-  return null;
-}
-function extractPrioValue(labels) {
-  for (const l of labels) {
-    const m = String(l).match(/^Priority:(P\\d)$/i);
-    if (m) return m[1].toUpperCase();
-  }
-  for (const l of labels) {
-    const m = String(l).match(/^(P\\d)-/i);
-    if (m) return m[1].toUpperCase();
-  }
-  return null;
-}
-function populateFilters(items) {
-  const props = new Set(), prios = new Set(), srcs = new Set();
-  for (const it of items) {
-    const p = extractPropValue(it.labels || []); if (p) props.add(p);
-    const pr = extractPrioValue(it.labels || []); if (pr) prios.add(pr);
-    if (it.source) srcs.add(it.source);
-  }
-  fillSelect(fProp, [...props].sort());
-  fillSelect(fPrio, [...prios].sort());
-  fillSelect(fSrc, [...srcs].sort());
-}
-function fillSelect(sel, values) {
-  const prev = sel.value;
-  sel.innerHTML = '<option value="">all</option>' + values.map(v => '<option value="'+escapeHtml(v)+'">'+escapeHtml(v)+'</option>').join('');
-  if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
-}
-
-function applyFilters(items) {
-  const q = searchEl.value.trim().toLowerCase();
-  const wantProp = fProp.value;
-  const wantPrio = fPrio.value;
-  const wantSrc = fSrc.value;
-  const wantState = fState.value;
-  return items.filter(it => {
-    if (wantState === 'open' && it.state !== 'OPEN') return false;
-    if (wantState === 'closed' && it.state !== 'CLOSED') return false;
-    if (wantProp && extractPropValue(it.labels || []) !== wantProp) return false;
-    if (wantPrio && extractPrioValue(it.labels || []) !== wantPrio) return false;
-    if (wantSrc && it.source !== wantSrc) return false;
-    if (q) {
-      const hay = (String(it.number) + ' ' + cleanTitle(it.title)).toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
-  });
-}
-
-function groupByStatus(items) {
-  const groups = {};
-  for (const it of items) {
-    const col = it.column || 'Queued';
-    if (!groups[col]) groups[col] = [];
-    groups[col].push(it);
-  }
-  return groups;
-}
-
-function renderCard(it) {
-  const labels = it.labels || [];
-  const prop = extractPropValue(labels);
-  const prio = extractPrioValue(labels);
-  const isStale = labels.some(l => String(l).toLowerCase() === 'stale');
-  const ageClass = isStale ? 'overdue' : '';
-  const propPill = prop ? '<span class="pill pill-prop">' + escapeHtml(prop) + '</span>' : '';
-  const prioPill = prio ? '<span class="pill pill-'+prio.toLowerCase()+'">'+escapeHtml(prio)+'</span>' : '';
-  const sourceBadge = '<span class="source-badge src-' + escapeHtml(it.source || 'manual') + '" title="capture source: '+escapeHtml(it.source || 'manual')+'">' + escapeHtml(it.source || 'manual') + '</span>';
-  const goalHtml = it.principal_stated_goal
-    ? '<div class="principal-goal" title="principal_stated_goal">' + escapeHtml(it.principal_stated_goal) + '</div>'
-    : '';
-  return '<div class="card ' + (isStale?'stale':'') + '" onclick="window.open(\\''+escapeHtml(it.url)+'\\',\\'_blank\\')" title="' + escapeHtml(cleanTitle(it.title)) + '">' +
-    '<span class="num">#' + it.number + '</span>' +
-    '<span class="title">' + escapeHtml(cleanTitle(it.title)) + '</span>' +
-    '<span class="pills">' + propPill + prioPill + '</span>' +
-    sourceBadge +
-    '<span class="age ' + ageClass + '">' + ageStr(it.ageHours) + '</span>' +
-    goalHtml +
-  '</div>';
-}
-
-function renderBoard(data) {
-  if (data.setup_required) {
-    root.innerHTML = '<div class="setup">' +
-      '<h2>Setup required</h2>' +
-      '<p>' + escapeHtml(data.reason || 'WORK.REPO is unset.') + '</p>' +
-      '<ol>' + (data.instructions || []).map(s => '<li>' + escapeHtml(s) + '</li>').join('') + '</ol>' +
-      '</div>';
-    repoEl.textContent = '(no repo configured)';
-    metaEl.textContent = '';
-    counterEl.textContent = '';
-    return;
-  }
-
-  lastData = data;
-  if (Array.isArray(data.config?.columns) && data.config.columns.length) {
-    STATUS_ORDER = data.config.columns;
-  }
-  repoEl.textContent = data.config.repo;
-  const total = data.items?.length || 0;
-  metaEl.innerHTML = data.lastFetch
-    ? '<span class="live-dot"></span>last fetch ' + new Date(data.lastFetch).toLocaleTimeString() + '  ·  ' + total + ' issues  ·  poll ' + data.config.poll_interval_seconds + 's'
-    : 'no fetch yet';
-
-  if (data.stale) {
-    staleEl.style.display = 'block';
-    staleEl.textContent = '⚠ Stale data — ' + (data.stale_reason || 'gh fetch failed; showing cached snapshot');
-  } else {
-    staleEl.style.display = 'none';
-  }
-
-  populateFilters(data.items || []);
-  rerender();
-}
-
-function renderAttention(att) {
-  if (!att) return '';
-  const bits = [];
-  if (att.overdue && att.overdue.length) {
-    bits.push('<span><span class="att-label">Overdue</span><span class="att-overdue">' +
-      att.overdue.map(o => '#' + o.number).join(' ') + '</span></span>');
-  }
-  if (att.goals_without_work && att.goals_without_work.length) {
-    bits.push('<span><span class="att-label">Goals w/o open work</span><span class="att-bad">' + escapeHtml(att.goals_without_work.join(', ')) + '</span></span>');
-  }
-  if (att.stale_projects && att.stale_projects.length) {
-    bits.push('<span><span class="att-label">Stale projects</span>' + escapeHtml(att.stale_projects.join(', ')) + '</span>');
-  }
-  if (att.ble) {
-    bits.push('<span><span class="att-label">BLE pass</span>' +
-      (att.ble.overdue ? '<span class="att-overdue">' : '<span>') +
-      escapeHtml(att.ble.reason || (att.ble.days_since === null ? 'never' : att.ble.days_since + 'd ago (cadence ' + att.ble.cadence_days + 'd)')) +
-      '</span></span>');
-  }
-  if (!bits.length) return '';
-  return '<div class="attention">' + bits.join('') + '</div>';
-}
-
-function rerender() {
-  if (!lastData) return;
-  const filtered = applyFilters(lastData.items || []);
-  counterEl.textContent = filtered.length + ' of ' + (lastData.items || []).length + ' shown';
-  const groups = groupByStatus(filtered);
-
-  let html = renderAttention(lastData.attention);
-  for (const col of STATUS_ORDER) {
-    const items = groups[col] || [];
-    const isCollapsed = collapsed[col] === true || (col === 'Complete' && collapsed[col] !== false);
-    const klass = 'section ' + (STATUS_CLASS[col] || '') + (isCollapsed ? ' collapsed' : '');
-    items.sort((a, b) => {
-      // Priority desc (P0 first), then age desc (newest first)
-      const pa = (extractPrioValue(a.labels || []) || 'Z');
-      const pb = (extractPrioValue(b.labels || []) || 'Z');
-      if (pa !== pb) return pa.localeCompare(pb);
-      return (a.ageHours || 0) - (b.ageHours || 0);
-    });
-    html += '<section class="' + klass + '" data-col="' + escapeHtml(col) + '">' +
-      '<div class="section-head" onclick="toggleSection(\\''+escapeHtml(col)+'\\')">' +
-        '<span class="chevron">▼</span>' +
-        '<span class="status-dot"></span>' +
-        '<span class="section-name">' + escapeHtml(col) + '</span>' +
-        '<span class="section-count">' + items.length + '</span>' +
-      '</div>' +
-      (items.length === 0
-        ? '<div class="section-body empty">none</div>'
-        : '<div class="section-body">' + items.map(renderCard).join('') + '</div>') +
-    '</section>';
-  }
-  root.innerHTML = html;
-}
-
-window.toggleSection = function(col) {
-  collapsed[col] = !collapsed[col];
-  localStorage.setItem('pai-work-collapsed', JSON.stringify(collapsed));
-  rerender();
-};
-
-async function load() {
-  try {
-    const r = await fetch('/api/work', { cache: 'no-store' });
-    const d = await r.json();
-    renderBoard(d);
-  } catch (err) {
-    root.innerHTML = '<div class="setup"><h2>Error</h2><pre>' + escapeHtml(String(err)) + '</pre></div>';
-  }
-}
-
-refreshBtn.addEventListener('click', async () => {
-  refreshBtn.disabled = true;
-  refreshBtn.textContent = 'Refreshing…';
-  try {
-    await fetch('/api/work/refresh', { method: 'POST' });
-    await load();
-  } finally {
-    refreshBtn.disabled = false;
-    refreshBtn.textContent = 'Refresh';
-  }
-});
-
-let searchTimer;
-searchEl.addEventListener('input', () => {
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(rerender, 120);
-});
-fProp.addEventListener('change', rerender);
-fPrio.addEventListener('change', rerender);
-fSrc.addEventListener('change', rerender);
-fState.addEventListener('change', rerender);
-
-load();
-setInterval(load, 60_000);
-</script>
-</body>
-</html>`;
 }
 
 // ── CLI smoke ───────────────────────────────────────────────────────────────
@@ -1011,4 +628,107 @@ if (import.meta.main) {
       }
     });
   }
+}
+
+// ── Dispatchable board routes ───────────────────────────────────────────────
+
+/** The work-board rows read so far and where each segment's read stopped: a read after the first scans only bytes appended since (ISC-95). */
+const boardLog: { rows: BoardRowLite[]; offsets: Record<string, number> } = { rows: [], offsets: {} };
+
+/**
+ * Brings boardLog up to date through the scan worker, so Pulse's main thread never runs the read (Pulse ISA ISC-718:
+ * the first read of a large record took 14.7 s synchronously and froze every route). Reads run one after another, so a
+ * caller always gets a read that started after its call, and a board request sees every move written before it.
+ */
+let scanWorker: Worker | null = null;
+let scanSeq = 0;
+const scanWaiters = new Map<number, (m: { rows?: BoardRowLite[]; offsets?: Record<string, number>; error?: string }) => void>();
+let boardRead: Promise<void> = Promise.resolve();
+
+function boardScanWorker(): Worker {
+  if (scanWorker) return scanWorker;
+  const w = new Worker(new URL("./work-board-scan.worker.ts", import.meta.url).href);
+  w.onmessage = (e: MessageEvent) => { const m = e.data as { id: number }; scanWaiters.get(m.id)?.(e.data); scanWaiters.delete(m.id); };
+  w.onerror = (e) => {
+    console.error(`[${MODULE}] work-board scan worker failed: ${(e as ErrorEvent).message ?? e}`);
+    for (const done of scanWaiters.values()) done({ error: "scan worker failed" });
+    scanWaiters.clear();
+    scanWorker = null;
+  };
+  (w as unknown as { unref?: () => void }).unref?.(); // Bun's Worker has unref; the DOM type lacks it
+  return (scanWorker = w);
+}
+
+function refreshBoardRows(): Promise<void> {
+  boardRead = boardRead.then(() => new Promise<void>((resolve) => {
+    const id = ++scanSeq;
+    scanWaiters.set(id, (m) => {
+      if (m.error) console.error(`[${MODULE}] work-board replay read failed: ${m.error}`);
+      else {
+        Object.assign(boardLog.offsets, m.offsets);
+        if (m.rows && m.rows.length > 0) {
+          boardLog.rows.push(...m.rows);
+          boardLog.rows.sort((p, q) => (p.ts < q.ts ? -1 : p.ts > q.ts ? 1 : 0));
+        }
+      }
+      resolve();
+    });
+    boardScanWorker().postMessage({ id, since: { ...boardLog.offsets } });
+  }));
+  return boardRead;
+}
+
+function boardCtx(engine: BoardEngine): WorkCtx | Response {
+  try {
+    return engine.work.openContext();
+  } catch (err) {
+    const reason = err instanceof engine.work.WorkRefusal ? err.message : String(err);
+    // Only a board never set up says so (F67); a bound repo the board refuses keeps setup_required alone.
+    return Response.json({ setup_required: true, ...(workNeverSetUp(state.config?.reasonCode) ? { configured: false as const } : {}), reason }, { status: 200 });
+  }
+}
+
+async function handleBoard(req: Request, sub: string): Promise<Response> {
+  const url = new URL(req.url);
+  let engine: BoardEngine;
+  try {
+    engine = await loadBoardEngine();
+  } catch (err) {
+    console.error(`[${MODULE}] board engine failed to load: ${err}`);
+    return Response.json({ error: `work board engine failed to load: ${err instanceof Error ? err.message : String(err)}` }, { status: 503 });
+  }
+  const { board } = engine;
+  await refreshBoardRows();
+  const rows = () => boardLog.rows;
+  if (req.method === "GET" && sub === "/links") return Response.json(board.sessionLinks(rows()));
+  const ctx = boardCtx(engine);
+  if (ctx instanceof Response) return ctx;
+  try {
+    if (req.method === "GET" && sub === "/board") {
+      return Response.json(await board.boardResponse(ctx, rows, url.searchParams.get("all") === "1", { cache: boardCache }));
+    }
+    if (req.method === "GET" && sub.startsWith("/card/")) {
+      const n = Number(sub.slice("/card/".length));
+      if (!Number.isInteger(n) || n <= 0) return Response.json({ error: "bad card number" }, { status: 400 });
+      return Response.json(await board.cardResponse(ctx, rows, n));
+    }
+    if (req.method === "POST" && sub === "/create") {
+      const body = await req.json().catch(() => null);
+      const r = await board.createResponse(ctx, body);
+      board.invalidateBoard(boardCache);
+      void warmBoard();
+      return Response.json(r.json, { status: r.status });
+    }
+    if (req.method === "POST" && sub === "/move") {
+      const body = await req.json().catch(() => null);
+      const r = await board.moveResponse(ctx, body);
+      board.invalidateBoard(boardCache);
+      void warmBoard();
+      return Response.json(r.json, { status: r.status });
+    }
+  } catch (err) {
+    console.error(`[${MODULE}] board route ${sub} failed: ${err}`);
+    return Response.json({ error: String(err instanceof Error ? err.message : err) }, { status: 502 });
+  }
+  return Response.json({ error: "Not found" }, { status: 404 });
 }

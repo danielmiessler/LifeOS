@@ -4,7 +4,7 @@ metadata:
   short-description: "Extract content-adaptive wisdom or the N highest-alpha ideas from articles, videos, and interviews. Use Fabric for fixed prompt patterns."
 evals:
   suites: [extractwisdom-contract]
-version: 1.3.1
+version: 1.0.3.2
 description: "Content-adaptive wisdom extraction (sections built around what the content holds, five depth levels, mandatory contrarian takes) and extract alpha (the N highest-alpha, net-new ideas as short ranked bullets) from videos, podcasts, articles, files or text, from the full source. USE WHEN extract wisdom, ew, extract alpha, ea, highest-alpha ideas, what is new in this, analyze video, analyze podcast, extract insights, key takeaways, summarize interview, distill content. NOT FOR static Fabric extract_wisdom pattern (use Fabric), or multi-source web investigation (Research)."
 ---
 

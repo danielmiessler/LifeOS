@@ -16,8 +16,9 @@
 // No LLM call, no API change, no hardcoded user content. Same input ⇒
 // same output. Returns null on fixture installs and structurally-empty TELOS.
 
-import type {
-  Telos, Dimension, Goal, Challenge, Problem,
+import {
+  measuredDims,
+  type Telos, type Dimension, type Goal, type Challenge, type Problem,
 } from "./data";
 
 export interface TelosSummary {
@@ -34,11 +35,12 @@ export interface TelosSummary {
 // ── Helpers ────────────────────────────────────────────────────────
 
 function fmtPct(n: number): string { return `${Math.round(n)}%`; }
-function avgCur(dims: readonly Dimension[]): number {
+type MeasuredDim = Dimension & { cur: number };
+function avgCur(dims: readonly MeasuredDim[]): number {
   if (dims.length === 0) return 0;
   return dims.reduce((a, d) => a + d.cur, 0) / dims.length;
 }
-function gap(d: Dimension): number { return d.ideal - d.cur; }
+function gap(d: MeasuredDim): number { return d.ideal - d.cur; }
 function lower(s: string): string { return s.toLowerCase(); }
 function joinList(items: readonly string[], conjunction = "and"): string {
   if (items.length === 0) return "";
@@ -117,17 +119,25 @@ function buildHeadline(telos: Telos, voice: OwnerVoice): string {
       : `${sCap} ${voice.verb("have")} not yet defined the ideal state across life dimensions.`;
   }
 
-  const avg = avgCur(dimensions);
-  const sortedByGap = [...dimensions].sort((a, b) => gap(a) - gap(b));
+  // Only measured dimensions carry a number; an unmeasured one is named as such, never averaged in.
+  const measured = measuredDims(dimensions);
+  if (measured.length === 0) {
+    return `Nothing measures ${voice.possessive} life dimensions yet, so there is no distance to ideal to report.`;
+  }
+  const avg = avgCur(measured);
+  // Use the same average standing and average ideal as the ring so both show the same share (Pulse ISA F67).
+  const idealAvg = measured.reduce((a, d) => a + d.ideal, 0) / measured.length;
+  const share = idealAvg > 0 ? fmtPct((avg / idealAvg) * 100) : fmtPct(avg);
+  const sortedByGap = [...measured].sort((a, b) => gap(a) - gap(b));
   const closest = sortedByGap[0]!;
   const furthest = sortedByGap[sortedByGap.length - 1]!;
   const horizonClause = idealState.horizon ? ` toward the ${idealState.horizon} ideal state` : "";
 
   if (closest.id === furthest.id) {
-    return `${sCap} ${voice.verb("sit")} at ${fmtPct(avg)} of ${voice.possessive} ideal state on average${horizonClause}.`;
+    return `${sCap} ${voice.verb("sit")} at ${share} of ${voice.possessive} ideal state on average${horizonClause}.`;
   }
 
-  return `${sCap} ${voice.verb("sit")} at ${fmtPct(avg)} of ${voice.possessive} ideal state on average${horizonClause}. ${cap(lower(closest.label))} is the closest at ${fmtPct(closest.cur)} of ${fmtPct(closest.ideal)}; ${lower(furthest.label)} is the furthest at ${fmtPct(furthest.cur)} of ${fmtPct(furthest.ideal)}.`;
+  return `${sCap} ${voice.verb("sit")} at ${share} of ${voice.possessive} ideal state on average${horizonClause}. ${cap(lower(closest.label))} is the closest at ${fmtPct(closest.cur)} of ${fmtPct(closest.ideal)}; ${lower(furthest.label)} is the furthest at ${fmtPct(furthest.cur)} of ${fmtPct(furthest.ideal)}.`;
 }
 
 function cap(s: string): string {
@@ -135,7 +145,7 @@ function cap(s: string): string {
 }
 
 function buildPosition(telos: Telos, voice: OwnerVoice): string {
-  const { dimensions } = telos;
+  const dimensions = measuredDims(telos.dimensions);
   if (dimensions.length === 0) return "";
   const sortedByGap = [...dimensions].sort((a, b) => gap(b) - gap(a));
   const widest = sortedByGap.slice(0, Math.min(2, sortedByGap.length)).filter((d) => gap(d) > 5);
@@ -268,7 +278,7 @@ function buildRecommendations(telos: Telos): string {
 
 export function summarizeTelos(telos: Telos, isPersonalized: boolean): TelosSummary | null {
   if (!isPersonalized) return null;
-  const allDimsZero = telos.dimensions.length === 0 || telos.dimensions.every((d) => d.cur === 0);
+  const allDimsZero = telos.dimensions.length === 0 || telos.dimensions.every((d) => d.cur === null || d.cur === 0);
   const noGoals = telos.goals.length === 0;
   const noProjects = telos.projects.length === 0;
   if (allDimsZero && noGoals && noProjects) return null;

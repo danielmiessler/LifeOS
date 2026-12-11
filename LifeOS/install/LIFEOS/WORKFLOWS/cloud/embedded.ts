@@ -31,7 +31,7 @@
  * every `fs` import replaced by a module that throws, and ISC-247 checks the bundle.
  */
 import { createHash } from "node:crypto";
-import { invariant } from "../../TOOLS/Invariant.ts";
+import { invariant, InvariantViolation } from "../../TOOLS/Invariant.ts";
 import { compileSchema, normalizeActionSchema, runWorkflow, type ActionRegistry, type V1Result } from "../engine/v1.ts";
 import { analyzeDefinition, compiledUses, HUMAN_DECISION_SCHEMA, MAX_DEADLINE_MS, message, parseDefinitionText, toV1, type ActionContract, type DefinitionV2, type StepV2, type TriggerV2 } from "../engine/format.ts";
 import { artifactRefFields, isTriggerRef, refsUnder, TRIGGER_INPUT_KEY } from "../engine/format-rules.ts";
@@ -142,6 +142,8 @@ export interface EmbeddedStore {
   claimOccurrence(workflow: string, occurrenceKey: string, runId: string): Promise<boolean>;
   /** Keeps one finished run's record. Called once per finished run, after the Vigil hook (ISC-263). */
   appendRecord(record: EmbeddedLedgerRecord): Promise<void>;
+  /** Sees terminal records as soon as appendRecord commits, including across host restarts. */
+  hasRecord(runId: string): Promise<boolean>;
   /** Writes a parked run at its first park, or at a later human step it reached (a new park point, its version still counting up). */
   parkRun(state: EmbeddedWaitingRun): Promise<void>;
   /**
@@ -258,7 +260,10 @@ export interface EmbeddedRunner {
   definition(name: string): DefinitionV2;
   /** Runs one workflow now through its manual trigger. A fresh occurrence key per call unless one is given. */
   run(name: string, input?: unknown, opts?: { occurrenceKey?: string }): Promise<EmbeddedRunOutcome>;
-  /** Fires a named event: runs every hosted workflow with an enabled `event` trigger of that name, each once per occurrence key (ISC-256). */
+  /**
+   * Fires a named event: runs every hosted workflow with an enabled `event` trigger of that name, each once per occurrence key (ISC-256).
+   * A listener that throws (a store failure) comes back with `error` beside the other listeners' outcomes.
+   */
   emit(event: string, input: unknown, opts: { occurrenceKey: string }): Promise<EmbeddedScheduledResult[]>;
   /** Records the answer for one waiting human step; once every waiting step has one, the run continues. */
   resume(runId: string, stepId: string, answer: HumanAnswer): Promise<EmbeddedRunOutcome>;
@@ -494,7 +499,7 @@ export function createEmbeddedRunner(opts: EmbeddedRunnerOptions): EmbeddedRunne
   if (!opts || !Array.isArray(opts.definitions) || opts.definitions.length === 0) throw new EmbeddedDefinitionError(["definitions must be a non-empty list of YAML texts"]);
   if (!opts.actions || typeof opts.actions !== "object") throw new EmbeddedDefinitionError(["actions must be an object of host functions"]);
   const store = opts.store;
-  for (const method of ["claimOccurrence", "appendRecord", "parkRun", "updateParked", "readParked", "clearParked"] as const) {
+  for (const method of ["claimOccurrence", "appendRecord", "hasRecord", "parkRun", "updateParked", "readParked", "clearParked"] as const) {
     if (!store || typeof store[method] !== "function") throw new EmbeddedDefinitionError([`store.${method} must be a function`]);
   }
   // ISC-261: a runner that could finish a run without telling Vigil is never created.
@@ -565,8 +570,8 @@ export function createEmbeddedRunner(opts: EmbeddedRunnerOptions): EmbeddedRunne
 
   /**
    * Closes a finished run. Vigil hears first (ISC-263), so a crash after it leaves a Vigil line and never a silent
-   * record; then the parked state is cleared, so a dead process can never leave a finished run retakeable; then the
-   * record is kept. A record the ledger check rejects is replaced by a minimal failed one (ISC-262). The hook is
+   * record. It then tries to clear the parked state and keeps the record even if clearing failed. Resume checks
+   * for that record before retaking a continuation. A record the ledger check rejects becomes a minimal failed one (ISC-262). The hook is
    * called exactly once whatever the store does (ISC-248); a store failure is thrown after it.
    */
   async function finishRecord(state: RunState, full: EmbeddedLedgerRecord, clearParked: boolean): Promise<Finished> {
@@ -586,21 +591,23 @@ export function createEmbeddedRunner(opts: EmbeddedRunnerOptions): EmbeddedRunne
     }
     const vigil = await deliverVigil(vigilHook, record);
     let failure: unknown;
-    if (clearParked) {
+    // The terminal record is written before the parked run is cleared: if the write fails, the parked run
+    // survives to be retaken, and if the clear fails, the record makes a retake a duplicate (ISC-258).
+    if (keepable) {
+      try {
+        await store.appendRecord(structuredClone(record));
+      } catch (error) {
+        failure = error;
+      }
+    } else {
+      failure = new Error(`Run ${state.runId}'s record failed the ledger check even reduced to a minimal one (${rejected}); Vigil has it, the store does not.`);
+    }
+    if (clearParked && failure === undefined) {
       try {
         await store.clearParked(state.runId);
       } catch (error) {
         failure = error;
       }
-    }
-    if (keepable) {
-      try {
-        await store.appendRecord(structuredClone(record));
-      } catch (error) {
-        failure ??= error;
-      }
-    } else {
-      failure ??= new Error(`Run ${state.runId}'s record failed the ledger check even reduced to a minimal one (${rejected}); Vigil has it, the store does not.`);
     }
     if (failure !== undefined) throw failure;
     return { record, vigil, ...(rejected !== undefined ? { rejected } : {}) };
@@ -641,9 +648,13 @@ export function createEmbeddedRunner(opts: EmbeddedRunnerOptions): EmbeddedRunne
     // ISC-55 parity: one run-wide deadline; a step that would start after it never runs.
     const deadline = new AbortController();
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-    if (def.deadline_ms !== undefined) {
+    const deadlineMs = def.deadline_ms;
+    if (deadlineMs !== undefined) {
       const elapsed = clock().getTime() - Date.parse(state.startedAt);
-      deadlineTimer = setTimeout(() => deadline.abort(new DeadlineReached(def.deadline_ms as number)), Math.max(0, def.deadline_ms - elapsed));
+      const remaining = deadlineMs - elapsed;
+      const abort = () => deadline.abort(new DeadlineReached(deadlineMs));
+      if (remaining <= 0) abort();
+      else deadlineTimer = setTimeout(abort, remaining);
     }
 
     /** The first refusal; once set, no step that has not started yet starts, whatever its on_error (ISC-264). */
@@ -1052,10 +1063,16 @@ export function createEmbeddedRunner(opts: EmbeddedRunnerOptions): EmbeddedRunne
       const key = emitOpts?.occurrenceKey;
       if (typeof key !== "string" || !key.trim()) throw new Error("An event occurrence key must be a non-empty string");
       const targets = [...byName.values()].filter(p => p.def.enabled !== false && p.def.triggers.some(t => t.type === "event" && t.enabled !== false && t.name === event));
-      return Promise.all(targets.map(async (prepared): Promise<EmbeddedScheduledResult> => ({
-        workflow: prepared.def.name, occurrence_key: `event:${event}:${key}`,
-        outcome: await start(prepared, "event", `event:${event}:${key}`, input),
-      })));
+      const occurrenceKey = `event:${event}:${key}`;
+      return Promise.all(targets.map(async (prepared): Promise<EmbeddedScheduledResult> => {
+        try {
+          return { workflow: prepared.def.name, occurrence_key: occurrenceKey, outcome: await start(prepared, "event", occurrenceKey, input) };
+        } catch (error) {
+          // One listener's failure never hides another's outcome, so an emitter that retries knows which ones ran.
+          if (error instanceof InvariantViolation) throw error;
+          return { workflow: prepared.def.name, occurrence_key: occurrenceKey, error: message(error) };
+        }
+      }));
     },
 
     async resume(runId, stepId, rawAnswer) {
@@ -1097,7 +1114,9 @@ export function createEmbeddedRunner(opts: EmbeddedRunnerOptions): EmbeddedRunne
         if (parked.state === "resuming") {
           // ISC-258: a continuation holds the run until the run deadline has passed since it took it; after that it is presumed dead.
           const leaseMs = prepared.def.deadline_ms ?? MAX_DEADLINE_MS;
-          if (now.getTime() - Date.parse(parked.resuming_since as string) <= leaseMs) return { status: "duplicate", workflow: parked.workflow, occurrence_key: parked.occurrence_key };
+          if (now.getTime() - Date.parse(parked.resuming_since as string) <= leaseMs || await store.hasRecord(runId)) {
+            return { status: "duplicate", workflow: parked.workflow, occurrence_key: parked.occurrence_key };
+          }
         }
         const taken: EmbeddedWaitingRun = { ...parked, version: parked.version + 1, state: "resuming", resuming_since: now.toISOString() };
         assertWaiting(taken);

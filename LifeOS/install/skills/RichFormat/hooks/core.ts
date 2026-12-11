@@ -63,10 +63,9 @@ export const REPLY_BULLET_COLOR = '#FFFFFF'
 
 /**
  * The answers the engine may hand the render hook: at most 16 lines and 1500 characters. Any
- * hook that sees a finished answer makes the engine repaint the live turn as the answer settles,
- * and on the main screen a turn taller than the terminal then prints twice (2026-10-07: 51 of 60
- * rows doubled with this mod alone). Used as the hook's matcher, so a longer answer never reaches
- * the hook and stays the engine's own drawing.
+ * hook that sees a finished answer makes the engine repaint the live turn as the answer settles.
+ * A turn taller than the terminal can then print twice on the main screen. The matcher keeps
+ * those answers in the engine's own drawing path.
  */
 export const SHORT_ANSWER = /^(?=[\s\S]{0,1500}$)(?:[^\n]*\n){0,15}[^\n]*$/
 
@@ -151,6 +150,12 @@ export const FLOW_SECTION_TEXT = [
   'This terminal draws the LifeOS bar over each final answer, so the answer stands apart from the work above it. Open every final answer (the reply that ends with the 🗣️ closer) with a first line holding only `◆`, then a blank line; the terminal draws the bar there, with the session ISA and its progress. Never open an interim note between tool calls with it.',
   '',
   'In the VERIFY section the terminal also draws marks. Begin each bullet with ✓ for a check that passed, or ✗ for a check that failed or did not run (for example `- ✓ Tests pass: 12 of 12.`). Mark every bullet in the section or none, and keep each bullet to one line with no nested bullets; a section with an unmarked or nested bullet is shown as an ordinary list.',
+  '',
+  'This terminal also draws the blank row between list items, only where an item wraps to more than one row, and none between a CHANGE, VERIFY or OPEN label and its first item, so write every list, in every section, with no blank line between its items.',
+  '',
+  'This terminal also draws the state row above the 🗣️ closer, read from the first line\'s mark (✅ done, ❓ needs you, ❌ failed, ⏳ still running) and the ❓ OPEN and ✅ VERIFY sections, so never type a state row or a line of counts.',
+  '',
+  'This terminal also draws the `🤖 AGENTS:` line above the closer from the session\'s own record of the agents the turn ran, so never type a `🤖 AGENTS:` line.',
 ].join('\n')
 
 type Line = { source: string; body: string }
@@ -548,7 +553,7 @@ export function drawSegments(
     children.push(
       Box({
         flexDirection: 'row',
-        // One blank row above and below so the rule stands apart from the answer (principal, 2026-10-04).
+        // One blank row above and below so the rule stands apart from the answer.
         marginTop: 1,
         marginBottom: 1,
         children: banner.map(part =>
@@ -651,8 +656,7 @@ type ComposeLike = { surfaces: readonly string[]; traits: readonly string[] }
  * True only for an interactive terminal session: the terminal first among the surfaces and
  * every trait on the allowlist. Any other trait (print, bare, sdk-preset, teammate, analysis,
  * or one a later engine adds) marks a run whose output this mod never draws, because in a
- * `--print` run the drawn lines become the reply text a text or voice channel sends
- * (2026-10-22: ANSI colour codes and hard wraps reached iMessage).
+ * `--print` run the output can become a text or voice reply, so terminal formatting stays out of that path.
  */
 export function isDrawnSession(e: ComposeLike): boolean {
   return e.surfaces[0] === 'terminal' && !e.traits.some(t => !DRAWN_TRAITS.has(t))

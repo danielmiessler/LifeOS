@@ -20,11 +20,11 @@ Put the base URL of your harvest service in `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/H
 harvest_api_base: https://harvest.example.com
 ```
 
-Your config root is `$CLAUDE_CONFIG_DIR` when set, else `~/.claude`; the tool reads the file there and finds its sibling tools (`HarvestExecutor.ts`, `Inference.ts`, the X read tool) under the same root. It reads the value from the key's own line only and strips trailing slashes, so it must be a single `http(s)://` URL on the same line as the key; a blank or non-URL value counts as unset. With neither the file nor the variable set, the tool stops at start-up with `HARVEST_API_BASE not configured` and names the file and key it looked for, including for `--help`. Importing the module does not need it, so the maintainer-side fixture tests (not in the public release) pass before this step is done.
+Your config root is `$CLAUDE_CONFIG_DIR` when set, else `~/.claude`; the tool reads the file there and finds its sibling tools (`HarvestExecutor.ts`, `Inference.ts`, the X read tool) under the same root. It reads the value from the key's own line only and strips trailing slashes, so it must be a single `http(s)://` URL on the same line as the key; a blank or non-URL value counts as unset. With neither the file nor the variable set, the tool stops at start-up with `HARVEST_API_BASE not configured` and names the file and key it looked for, including for `--help`.
 
 ### 1b. Report preferences (optional)
 
-`LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Harvest/PREFERENCES.md` holds plain-prose bullets the Mine intent applies on top of its default report shape (analysis, then the LifeOS upgrade pass); a preference can add a section, such as the DA's own commentary, or change how much weight each one carries. Leave the file out to keep the default:
+`LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Harvest/PREFERENCES.md` holds plain-prose bullets the Mine intent applies on top of its default report shape (analysis, then what the content means for you and your system); a preference can add a section, such as the DA's own commentary, change how much weight each one carries, or name the two lanes that do the deep reads. Leave the file out to keep the default:
 
 ```markdown
 # Harvest — Preferences

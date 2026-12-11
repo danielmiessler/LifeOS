@@ -16,7 +16,7 @@
  *   bun VoiceMetrics.ts <a> <b> ... --json  # array of vectors
  */
 
-import { loadWritingConfig, WritingConfigMissing } from "./WritingConfig.ts";
+import { loadWritingConfig, WritingConfigInvalid, WritingConfigMissing } from "./WritingConfig.ts";
 
 // ---------------------------------------------------------------- extraction
 
@@ -32,7 +32,7 @@ import { loadWritingConfig, WritingConfigMissing } from "./WritingConfig.ts";
  * Every other tag is stripped generically, so a corpus that uses different
  * components still reduces to prose; only those names get special handling.
  */
-export function extractProse(raw: string): string {
+export function extractProse(raw: string, opts: { keepLists?: boolean } = {}): string {
   let t = raw;
 
   t = t.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, ""); // frontmatter
@@ -61,7 +61,8 @@ export function extractProse(raw: string): string {
   t = t.replace(/^#{1,6}\s+.*$/gm, ""); // headings
   t = t.replace(/!\[[^\]]*\]\([^)]*\)/g, ""); // images
   t = t.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1"); // links → text
-  t = t.replace(/^\s*([-*+]|\d+[.)])\s+.*$/gm, ""); // list items
+  // Omit bullets from sentence statistics and retain them when the judge reads the whole piece.
+  if (!opts.keepLists) t = t.replace(/^\s*([-*+]|\d+[.)])\s+.*$/gm, ""); // list items
   t = t.replace(/^\s*([-*_]\s*){3,}\s*$/gm, ""); // rules
   t = t.replace(/^\s*\|.*\|\s*$/gm, ""); // tables
   t = t.replace(/[*_`]/g, ""); // emphasis marks
@@ -90,7 +91,11 @@ export function splitSentences(paragraph: string): string[] {
     .filter((s) => s.length > 0);
 }
 
-const words = (s: string): string[] => s.match(/[A-Za-z][A-Za-z'’-]*/g) ?? [];
+// Words and word edges are Unicode letters (plus combining marks), so "não" is one word, not "n" and "o", and an
+// English needle never matches inside "superá-lo" or "usá-lo". English counts are unchanged.
+// public issue #2634, @drpaulobernardy
+const words = (s: string): string[] => s.match(/\p{L}[\p{L}\p{M}'’-]*/gu) ?? [];
+const NOT_LETTER_BEFORE = "(?<![\\p{L}\\p{M}])", NOT_LETTER_AFTER = "(?![\\p{L}\\p{M}])";
 
 // ------------------------------------------------------------------ lexicons
 
@@ -132,6 +137,10 @@ const BANNED_PATTERNS: Array<{ name: string; re: RegExp }> = [
   // speak for people in general, then steps back in. Reads as the machine reaching
   // for wisdom in the middle of a scene.
   { name: "narrator-aside", re: /\b(?:the way (?:everyone|everybody|anyone|anybody|people|most people|nobody|no one|you|we) (?:always |never |ever )?(?:do|does|did|would|read|reads|forget|forgets|enter|enters|say|says|talk|talks|think|thinks|treat|treats|handle|handles|remember|remembers|use|uses)\b|as (?:anyone|anybody|everyone|everybody|most people) (?:would|does|did|might|will)\b|(?:everyone|everybody|nobody|no one|no-one|anyone|anybody) (?:ever|always|never)\b|which is what (?:everyone|everybody|people|anyone|we all|you) (?:do|does|did)\b|the (?:ordinary|usual|familiar) \w+ of (?:a|an|any|every) \w+)/gi },
+  // Stock internet reaction: a hedge word glued to a canned reaction word
+  // ("pretty wild", "kinda insane", "wild to see"). Filler that stands in for
+  // saying what the thing means.
+  { name: "stock-reaction", re: /\b(?:pretty|kinda|kind of|sorta|honestly|lowkey|super)\s+(?:wild|insane|crazy|nuts|bonkers|wild to see)\b|\bwild to see\b/gi },
   { name: "in-a-world-where", re: /\bin a world where\b/gi },
   { name: "spaced-em-dash", re: /\s—\s/g },
   { name: "delve-tapestry", re: /\b(delve|tapestry|multifaceted|underscore[sd]?|pivotal|realm|landscape of|navigate the|testament to)\b/gi },
@@ -233,7 +242,7 @@ const countMatches = (text: string, needles: string[]): number => {
   const lower = text.toLowerCase();
   let n = 0;
   for (const needle of needles) {
-    const re = new RegExp(`(?<![a-z])${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z])`, "g");
+    const re = new RegExp(`${NOT_LETTER_BEFORE}${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}${NOT_LETTER_AFTER}`, "gu");
     n += (lower.match(re) ?? []).length;
   }
   return n;
@@ -259,8 +268,9 @@ export function measure(raw: string, source = "inline", patterns: readonly strin
   const per100w = (n: number): number => (wc ? r2((n / wc) * 100) : 0);
   const per100s = (n: number): number => (sentences.length ? r2((n / sentences.length) * 100) : 0);
 
-  const firstPerson = (prose.match(/\b(I|I'm|I've|I'd|I'll|me|my|mine|myself|we|we're|we've|our|us)\b/gi) ?? []).length;
-  const secondPerson = (prose.match(/\b(you|you're|you've|you'd|you'll|your|yours|yourself)\b/gi) ?? []).length;
+  const pronouns = (alts: string) => (prose.match(new RegExp(`${NOT_LETTER_BEFORE}(${alts})${NOT_LETTER_AFTER}`, "giu")) ?? []).length;
+  const firstPerson = pronouns("I|I'm|I've|I'd|I'll|me|my|mine|myself|we|we're|we've|our|us");
+  const secondPerson = pronouns("you|you're|you've|you'd|you'll|your|yours|yourself");
   const contractions = (prose.match(/\b\w+['’](s|t|re|ve|ll|d|m)\b/gi) ?? []).length;
 
   const initialConj = sentences.filter((s) => INITIAL_CONJUNCTIONS.test(s.trim())).length;
@@ -351,6 +361,10 @@ if (import.meta.main) {
   } catch (e) {
     if (e instanceof UnknownPatternError) {
       console.error(`VoiceMetrics: ${e.message}`);
+      process.exit(2);
+    }
+    if (e instanceof WritingConfigInvalid) {
+      console.error(`VoiceMetrics: invalid config — ${e.message}`);
       process.exit(2);
     }
     if (!(e instanceof WritingConfigMissing)) throw e;

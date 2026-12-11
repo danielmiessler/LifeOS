@@ -42,6 +42,7 @@ interface ConflictReport {
   skillCollisions: SkillCollision[];
   /** Provider names with a discoverable key in shell/config (VALUES never emitted). */
   apiKeyProviders: string[];
+  apiKeyLocations: ReturnType<typeof scanApiKeys>;
   /** True if any conflict needs a human decision before setup writes. */
   needsReconciliation: boolean;
 }
@@ -72,8 +73,7 @@ function main(): void {
   const lifeosSkillPresent = existsSync(join(skillsDir, "LifeOS"));
   const skillCollisions = scanSkillCollisions(skillsDir);
 
-  // Names only — scanApiKeys returns values, but we surface ONLY the provider keys.
-  const apiKeyProviders = Object.keys(scanApiKeys(env.homeDir, join(configRoot, "LIFEOS", "USER", "CONFIG")));
+  const apiKeyLocations = scanApiKeys(env.homeDir, join(configRoot, "LIFEOS", "USER", "CONFIG"));
 
   const report: ConflictReport = {
     configRoot,
@@ -81,7 +81,8 @@ function main(): void {
     existingUserContent,
     lifeosSkillPresent,
     skillCollisions,
-    apiKeyProviders,
+    apiKeyProviders: Object.keys(apiKeyLocations),
+    apiKeyLocations,
     needsReconciliation:
       settingsHooks.hookEntryCount > 0 || existingUserContent.populated || lifeosSkillPresent ||
       skillCollisions.length > 0,

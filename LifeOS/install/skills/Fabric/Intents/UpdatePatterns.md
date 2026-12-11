@@ -46,7 +46,7 @@ CURRENT_COUNT=$(ls -1 "$P" | wc -l | tr -d ' ')
 
 git clone --depth 1 https://github.com/danielmiessler/fabric.git "$WORK/fabric"
 [ -d "$WORK/fabric/data/patterns" ] || { echo "Upstream has no data/patterns/: sync NOT done"; exit 1; }
-rsync -a "$WORK/fabric/data/patterns/" "$P/"
+rsync -rt --no-links "$WORK/fabric/data/patterns/" "$P/"
 
 NEW_COUNT=$(ls -1 "$P" | wc -l | tr -d ' ')
 echo "Previous count: $CURRENT_COUNT"

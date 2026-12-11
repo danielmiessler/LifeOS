@@ -6,7 +6,7 @@
  * needs Full Disk Access, which is granted to the compiled `lifeos-messages`
  * binary alone (MessagesSync.ts), never to bun.
  *
- * @version 1.2.0
+ * @version 1.0.2.0
  */
 
 import { Database } from "bun:sqlite";
@@ -68,17 +68,24 @@ export function appleDate(v: number): string {
  * or 0x82 + uint32 LE), then UTF-8 bytes.
  */
 export function decodeAttributedBody(blob: Uint8Array | null | undefined): string | null {
+  return decodeBody(blob) ?? null;
+}
+
+/** Undefined marks a truncated record, distinct from a body with no recognizable string. */
+function decodeBody(blob: Uint8Array | null | undefined): string | null | undefined {
   if (!blob?.length) return null;
   const buf = Buffer.from(blob);
   const at = buf.indexOf("NSString");
   if (at < 0) return null;
   let i = at + "NSString".length + 5;
-  if (i >= buf.length) return null;
+  if (i >= buf.length) return undefined;
   let len = buf[i]!;
-  if (len === 0x81) { len = buf.readUInt16LE(i + 1); i += 3; }
-  else if (len === 0x82) { len = buf.readUInt32LE(i + 1); i += 5; }
-  else i += 1;
-  if (i + len > buf.length) return null;
+  const size = len === 0x81 ? 2 : len === 0x82 ? 4 : 0;
+  if (i + 1 + size > buf.length) return undefined;
+  if (size === 2) len = buf.readUInt16LE(i + 1);
+  if (size === 4) len = buf.readUInt32LE(i + 1);
+  i += 1 + size;
+  if (i + len > buf.length) return undefined;
   return buf.subarray(i, i + len).toString("utf8");
 }
 
@@ -92,30 +99,64 @@ export const isVerificationCode = (text: string): boolean => sharedIsVerificatio
 export const isShortCode = (handle: string): boolean => /^\d{3,6}$/.test(normHandle(handle));
 
 const clip = (t: string) => t.length > TEXT_MAX ? `${t.slice(0, TEXT_MAX)}…` : t;
+const reportedMalformed = new WeakSet<RawRow>();
+
+function rowText(row: RawRow): string | null {
+  const text = row.text?.trim() || decodeBody(row.body);
+  if (text === undefined) {
+    if (!reportedMalformed.has(row)) {
+      reportedMalformed.add(row);
+      console.error("[messages] skipped 1 truncated attributed-body record");
+    }
+    return null;
+  }
+  return (text ?? "").replace(/￼/g, "").trim();
+}
+
 /** Plain text of a row; U+FFFC is the placeholder Messages leaves where an attachment sat. */
-export const messageText = (row: RawRow): string => (row.text?.trim() || decodeAttributedBody(row.body)?.trim() || "").replace(/￼/g, "").trim();
+export const messageText = (row: RawRow): string => rowText(row) ?? "";
+
+const excluded = (handle: string, opts: AdmitOptions): boolean => opts.excludeHandles.some((h) => normHandle(h) === normHandle(handle));
 
 /** Filters every kept row passes, either direction: no tapbacks or system rows, no machines, no excluded handles, no codes. */
 function passes(row: RawRow, text: string, opts: AdmitOptions): boolean {
   if (row.assoc !== 0 || row.item_type !== 0) return false; // tapbacks, edits, group events
   const from = row.handle ?? "";
   if (!row.is_from_me && !from) return false;
-  if (from && (isShortCode(from) || opts.excludeHandles.some((h) => normHandle(h) === normHandle(from)))) return false;
+  if (from && (isShortCode(from) || excluded(from, opts))) return false;
+  if (row.style !== 43 && row.chat && excluded(row.chat, opts)) return false;
   return !(text && isVerificationCode(text));
 }
 
 /** A thread-context line for either direction; null for rows context should never carry. */
 export function threadEntry(row: RawRow, opts: AdmitOptions): ThreadEntry | null {
-  const text = messageText(row);
-  if (!passes(row, text, opts) || (!text && !row.att)) return null;
+  const text = rowText(row);
+  if (text === null || !passes(row, text, opts) || (!text && !row.att)) return null;
   return { rowid: row.rowid, at: appleDate(row.date), fromMe: row.is_from_me === 1, from: row.is_from_me ? "me" : row.handle!, text: clip(text || "[attachment]") };
+}
+
+/** What the `conversations` record needs of one message (Replay ISC-413): never its text. */
+export interface ConversationRef { rowid: number; at: string; direction: "in" | "out"; handle: string | null; chatKey: string }
+
+/**
+ * The conversation a row belongs to, either direction, for the record: the same rows thread context keeps (no
+ * tapbacks, system rows, machines, excluded handles, codes or empties), filed under the key threads.json uses
+ * (`chat ?? handle`), with the counterpart's handle for the People lookup. A chat whose own key is an excluded handle
+ * (the DA's line) is skipped whichever side wrote.
+ */
+export function conversationOf(row: RawRow, opts: AdmitOptions): ConversationRef | null {
+  const text = rowText(row);
+  if (text === null || !passes(row, text, opts) || (!text && !row.att)) return null;
+  const chatKey = row.chat ?? row.handle;
+  if (!chatKey || (row.style === 43 && excluded(chatKey, opts))) return null;
+  return { rowid: row.rowid, at: appleDate(row.date), direction: row.is_from_me ? "out" : "in", handle: row.handle, chatKey };
 }
 
 /** Keeps inbound messages from people; returns null for everything else. */
 export function admit(row: RawRow, opts: AdmitOptions): TextMessage | null {
   if (row.is_from_me) return null;
-  const text = messageText(row);
-  if (!passes(row, text, opts) || (!text && !row.att)) return null;
+  const text = rowText(row);
+  if (text === null || !passes(row, text, opts) || (!text && !row.att)) return null;
   const from = row.handle!;
   const group = row.style === 43;
   return {

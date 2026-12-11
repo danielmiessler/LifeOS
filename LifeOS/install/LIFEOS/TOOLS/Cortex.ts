@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.3
+ * @version 1.0.0.8
  */
 import { existsSync, lstatSync, opendirSync, readFileSync, realpathSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
@@ -12,8 +12,9 @@ export const SCHEMA = "lifeos-cortex/v1" as const;
 export const EXIT = { OK: 0, INTERNAL: 1, NOT_FOUND: 3, INVALID_INPUT: 4, WRITE_REFUSED: 5 } as const;
 export const LIMITS = { QUERY_CHARS: 2048, QUERY_TERMS: 64, PAGE_SIZE: 100, GRAPH_NODES: 100, GRAPH_TOKENS: 50_000, IDS: 100, WRITE_BYTES: 262_144 } as const;
 // Fail-closed limits for the complete canonical corpus, checked before content reads.
-export const CANONICAL_CORPUS_LIMITS = { MAX_FILES: 10_000, MAX_FILE_BYTES: 8 * 1024 * 1024, MAX_TOTAL_BYTES: 128 * 1024 * 1024, MAX_RECORDS: 50_000 } as const;
-const ADAPTERS = new Set(["claude", "hermes", "codex", "subagent"]);
+// MAX_FILES equals MAX_RECORDS because every file yields at least one record; the 128 MiB byte cap stays the memory guard (public PR #2358, @asdf8675309).
+export const CANONICAL_CORPUS_LIMITS = { MAX_FILES: 50_000, MAX_FILE_BYTES: 8 * 1024 * 1024, MAX_TOTAL_BYTES: 128 * 1024 * 1024, MAX_RECORDS: 50_000 } as const;
+const ADAPTERS = new Set(["claude", "codex", "subagent"]);
 const COMMANDS = new Set(["status", "search", "timeline", "get", "export", "remember", "propose", "rebuild"]);
 
 export interface CortexEnvelope { schema: typeof SCHEMA; ok: boolean; command: string; data: unknown; error: null | { code: string; message: string } }
@@ -105,11 +106,22 @@ function validTimestamp(value: string): boolean {
   if (calendar.getUTCFullYear() !== year || calendar.getUTCMonth() !== month - 1 || calendar.getUTCDate() !== day) return false;
   return match[4] === undefined || (Number(match[4]) <= 23 && Number(match[5]) <= 59 && Number(match[6] ?? 0) <= 59);
 }
+/**
+ * A bare date (YYYY-MM-DD) carries no time, and Date.parse reads it as UTC midnight, so a note created at
+ * 10:43Z and developed the same day with `updated: <date>` would look older than it was born. When either side is
+ * date-only, compare whole days with one day of slack for a local date west of UTC (public issue #2496, @rain77-work).
+ */
+export function updatedBeforeCreated(created: string, updated: string): boolean {
+  const bare = (v: string) => /^\d{4}-\d{2}-\d{2}$/.test(v);
+  if (!bare(created) && !bare(updated)) return Date.parse(updated) < Date.parse(created);
+  const day = (v: string) => Date.parse(v.slice(0, 10));
+  return day(updated) < day(created) - 86_400_000;
+}
 function validateRecord(record: CortexRecord): CortexRecord {
   if (!record.id.trim()) integrity(`Canonical record has an empty ID at ${record.provenance.path}`);
   for (const [name, value] of [["created", record.created], ["updated", record.updated]] as const) if (!validTimestamp(value)) integrity(`Invalid ${name} timestamp for ${record.id}: ${value}`);
   for (const [name, value] of [["valid_from", record.valid_from], ["valid_until", record.valid_until]] as const) if (value != null && !validTimestamp(value)) integrity(`Invalid ${name} timestamp for ${record.id}: ${value}`);
-  if (Date.parse(record.updated) < Date.parse(record.created)) integrity(`Canonical record ${record.id} is updated before it was created`);
+  if (updatedBeforeCreated(record.created, record.updated)) integrity(`Canonical record ${record.id} is updated before it was created`);
   if (record.valid_from != null && record.valid_until != null && Date.parse(record.valid_from) >= Date.parse(record.valid_until)) integrity(`Canonical record ${record.id} has an incoherent validity window`);
   return record;
 }
@@ -212,7 +224,8 @@ const ALLOWED: Record<string, Set<string>> = {
   search: new Set(["--memory-root", "--adapter", "--type", "--source", "--session", "--from", "--to", "--page", "--page-size", "--recency", "--expand", "--max-nodes", "--max-tokens"]),
   timeline: new Set(["--memory-root", "--adapter", "--type", "--source", "--session", "--from", "--to", "--page", "--page-size", "--anchor", "--before", "--after"]),
   get: new Set(["--memory-root", "--adapter"]), export: new Set(["--memory-root", "--adapter"]),
-  remember: new Set(["--memory-root", "--adapter", "--allow-write"]), propose: new Set(["--memory-root", "--adapter", "--allow-write"]),
+  // Writes go through MemorySystem.add (fixed paths, no memory root), so --memory-root is refused here, not ignored (public issue #2642, @pareidox; public PR #2644, @pareidox).
+  remember: new Set(["--adapter", "--allow-write"]), propose: new Set(["--adapter", "--allow-write"]),
   rebuild: new Set(["--memory-root", "--adapter", "--from-canonical"]),
 };
 function parseArguments(args: string[]): Parsed | string {
@@ -285,6 +298,8 @@ export async function runCortex(args: string[], runtime: CortexRuntime = {}): Pr
   const parsed = parsedResult;
   if ((command === "remember" || command === "propose")) {
     const adapter = opt(parsed, "--adapter");
+    // The in-process seam too: a runtime memoryRoot cannot redirect a write unless the caller supplies its own memoryAdd (public issue #2642, @pareidox).
+    if (runtime.memoryRoot !== undefined && !runtime.memoryAdd) return fail(command, EXIT.INVALID_INPUT, "invalid_input", `${command} does not support a memory root; writes use the install's fixed memory paths`);
     if (!adapter || !parsed.options.has("--allow-write")) return fail(command, EXIT.WRITE_REFUSED, "write_refused", "Write commands require explicit --adapter and --allow-write");
     if (parsed.positionals.length !== 1) return fail(command, EXIT.INVALID_INPUT, "invalid_input", "Write command requires exactly one JSON payload");
     const raw=parsed.positionals[0]; if(Buffer.byteLength(raw)>LIMITS.WRITE_BYTES)return fail(command,EXIT.INVALID_INPUT,"invalid_input",`Write payload exceeds ${LIMITS.WRITE_BYTES} bytes`);
@@ -314,7 +329,7 @@ export async function runCortex(args: string[], runtime: CortexRuntime = {}): Pr
     const expand=opt(parsed,"--expand");if(expand){const nodes=positiveInt(opt(parsed,"--max-nodes"),10,LIMITS.GRAPH_NODES),tokens=positiveInt(opt(parsed,"--max-tokens"),2000,LIMITS.GRAPH_TOKENS);if(nodes===null||tokens===null)return fail(command,EXIT.INVALID_INPUT,"invalid_input","graph budgets exceed limits");const expansion=expandGraph(validRecords,expand,nodes,tokens);if(!expansion)return fail(command,EXIT.NOT_FOUND,"not_found",`Expansion root not found: ${expand}`);return ok(command,{...page,expansion});}return ok(command,page);
   }
   if(command==="timeline"){
-    const anchorValue=opt(parsed,"--anchor");if(!anchorValue)return fail(command,EXIT.INVALID_INPUT,"invalid_input","timeline requires --anchor ID-or-date");const narrowed=filtered(validRecords,parsed);if(!narrowed)return fail(command,EXIT.INVALID_INPUT,"invalid_input","Invalid date filter");const before=nonNegativeInt(opt(parsed,"--before"),5),after=nonNegativeInt(opt(parsed,"--after"),5);if(before===null||after===null)return fail(command,EXIT.INVALID_INPUT,"invalid_input","before and after must be bounded non-negative integers");const ordered=narrowed.slice().sort((a,b)=>Date.parse(a.created)-Date.parse(b.created)||a.id.localeCompare(b.id));const byId=new Map(validRecords.map(r=>[r.id,r]));const anchorRecord=byId.get(anchorValue);if(!anchorRecord&&!validTimestamp(anchorValue))return fail(command,EXIT.NOT_FOUND,"not_found",`Timeline anchor not found: ${anchorValue}`);const anchorDate=anchorRecord?.created??new Date(Date.parse(anchorValue)).toISOString();const prior=ordered.filter(r=>Date.parse(r.created)<Date.parse(anchorDate)).slice(-before),center=anchorRecord&&ordered.some(r=>r.id===anchorRecord.id)?[anchorRecord]:[],later=ordered.filter(r=>Date.parse(r.created)>Date.parse(anchorDate)).slice(0,after);const page=paged([...prior,...center,...later].map(r=>toCortexCard(r,0)),parsed);if(!page)return fail(command,EXIT.INVALID_INPUT,"invalid_input","invalid page");return ok(command,{...page,anchor:{id:anchorRecord?.id??null,date:anchorDate}});
+    const anchorValue=opt(parsed,"--anchor");if(!anchorValue)return fail(command,EXIT.INVALID_INPUT,"invalid_input","timeline requires --anchor ID-or-date");const narrowed=filtered(validRecords,parsed);if(!narrowed)return fail(command,EXIT.INVALID_INPUT,"invalid_input","Invalid date filter");const before=nonNegativeInt(opt(parsed,"--before"),5),after=nonNegativeInt(opt(parsed,"--after"),5);if(before===null||after===null)return fail(command,EXIT.INVALID_INPUT,"invalid_input","before and after must be bounded non-negative integers");const ordered=narrowed.slice().sort((a,b)=>Date.parse(a.created)-Date.parse(b.created)||a.id.localeCompare(b.id));const byId=new Map(validRecords.map(r=>[r.id,r]));const anchorRecord=byId.get(anchorValue);if(!anchorRecord&&!validTimestamp(anchorValue))return fail(command,EXIT.NOT_FOUND,"not_found",`Timeline anchor not found: ${anchorValue}`);const anchorDate=anchorRecord?.created??new Date(Date.parse(anchorValue)).toISOString();const prior=before===0?[]:ordered.filter(r=>Date.parse(r.created)<Date.parse(anchorDate)).slice(-before),center=anchorRecord&&ordered.some(r=>r.id===anchorRecord.id)?[anchorRecord]:[],later=ordered.filter(r=>Date.parse(r.created)>Date.parse(anchorDate)).slice(0,after);const page=paged([...prior,...center,...later].map(r=>toCortexCard(r,0)),parsed);if(!page)return fail(command,EXIT.INVALID_INPUT,"invalid_input","invalid page");return ok(command,{...page,anchor:{id:anchorRecord?.id??null,date:anchorDate}});
   }
   const byId=new Map(validRecords.map(r=>[r.id,r]));const chosen=parsed.positionals.map(id=>byId.get(id)).filter((r):r is CortexRecord=>Boolean(r));if(chosen.length!==parsed.positionals.length)return fail(command,EXIT.NOT_FOUND,"not_found","One or more records were not found");return ok(command,{format:"lifeos-cortex-export/v1",items:chosen});
 }

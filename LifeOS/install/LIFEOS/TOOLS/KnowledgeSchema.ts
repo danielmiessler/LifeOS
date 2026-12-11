@@ -1,13 +1,12 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.5
+ * @version 1.0.1.11
  * KnowledgeSchema — the single source of truth for the LifeOS Knowledge Archive
  * note schema (the "kb-v3" contract).
  *
  * WHY THIS EXISTS:
- * the archive had THREE competing frontmatter dialects with nothing enforcing any
- * of them (v2.0 28% / pai-memory-v1 2.7% / undocumented blog-import 69%), so it
- * couldn't be queried on the dimensions that matter (source, author, tags, dates,
+ * A shared schema makes notes from different frontmatter dialects queryable on
+ * the same dimensions (source, author, tags, dates,
  * references). This module is the pure-data authority — the Core Envelope, the
  * per-type required fields, the relation vocabulary — PLUS the shared, body-safe
  * frontmatter parse / normalize / validate / serialize logic that both
@@ -17,9 +16,9 @@
  *
  * DELIBERATELY SEPARATE from `MemoryTypes.ts`. That module is the memory-WRITE
  * layer (registry: memory|idea|knowledge|proposal; routes notes to dirs). This is
- * the archive OBJECT-schema layer (types: person|company|idea|blog|research). The
- * cross-vendor audit flagged bolting one onto the other as a coupling trap — so
- * they stay separate and MemoryTypes.ts is a consumer, not the authority.
+ * the archive OBJECT-schema layer (types: person|company|idea|blog|research).
+ * Keep the schema independent of write routing so archive types and note destinations
+ * can evolve separately. MemoryTypes.ts consumes the archive schema.
  *
  * BODY SAFETY: every transform is surgical on the FIRST frontmatter block only.
  * The body (everything after the closing `---`) is sliced out verbatim and
@@ -115,11 +114,53 @@ export const PER_TYPE_REQUIRED: Record<CanonicalType, readonly string[]> = {
   book: [],
 };
 
-/** Relation vocabulary — closed-but-curated. `derived-from` added for source_blog→edge. */
-export const RELATION_VOCAB = [
+/**
+ * Relation vocabulary — closed-but-curated. `derived-from` added for source_blog→edge. `alternative-to` is a rival
+ * offering or another way to the same outcome, so those links stop landing in `contradicts` and showing up as
+ * contradictions (public issue #2831, @Luo0oo).
+ */
+export const KNOWLEDGE_RELATIONS = [
   "supports", "contradicts", "extends", "part-of",
-  "instance-of", "caused-by", "preceded-by", "related", "derived-from",
+  "instance-of", "caused-by", "preceded-by", "related", "derived-from", "alternative-to",
 ] as const;
+
+/**
+ * Ties: real-world connections between people and organizations, read "<this note> <type> <slug>"
+ * (a funder's note says `funded` the group it paid for). A knowledge relation says how two ideas
+ * bear on each other; a tie says something happened in the world, so every tie entry carries when
+ * it held (`date:`, plus `until:` once it ended) and the record it rests on (`source:`), with
+ * optional `confidence:` (high | medium | low) and `amount:`. Written by `KnowledgeGraph.ts tie`
+ * and read by its `ties` and `connect` commands.
+ */
+export const TIE_RELATIONS = [
+  "funded", "paid", "employs", "owns", "board-member-of", "agent-for",
+  "lobbied-for", "advertised-for", "published-for", "founded", "member-of",
+  // These relations describe the target of an act, which can differ from its beneficiary.
+  // "A published-about B" never reads as A publishing on B's behalf, which published-for would.
+  "published-about", "short-position-in", "lobbied-on", "regulates",
+  // A body with authority to elect or remove some of another organisation's directors, which is not a seat on that board.
+  "elects-directors-of",
+] as const;
+export type TieRelation = (typeof TIE_RELATIONS)[number];
+
+/** How a tie reads from the other end: "A funded B" shows on B as "funded by A". */
+export const TIE_INVERSE: Record<TieRelation, string> = {
+  funded: "funded by", paid: "paid by", employs: "employed by", owns: "owned by",
+  "board-member-of": "has board member", "agent-for": "has registered agent",
+  "lobbied-for": "lobbied for by", "advertised-for": "advertised for by",
+  "published-for": "published for by", founded: "founded by", "member-of": "has member",
+  "published-about": "published about by", "short-position-in": "shorted by", "lobbied-on": "lobbied on by", regulates: "regulated by", "elects-directors-of": "has directors elected by",
+};
+export const TIE_CONFIDENCE = ["high", "medium", "low"] as const;
+/** A tie date: a year, a year-month, or a full ISO date. */
+export const TIE_DATE = /^\d{4}(-\d{2}(-\d{2})?)?$/;
+
+export function isTie(type: string): type is TieRelation {
+  return (TIE_RELATIONS as readonly string[]).includes(type);
+}
+
+/** Relation vocabulary — closed-but-curated: the knowledge relations plus the ties. */
+export const RELATION_VOCAB = [...KNOWLEDGE_RELATIONS, ...TIE_RELATIONS] as const;
 export type RelationType = (typeof RELATION_VOCAB)[number];
 
 export const SCHEMA_VERSION = "kb-v3";
@@ -300,9 +341,290 @@ function scalarField(key: string, value: string): FmField {
   return { key, raw: `${key}: ${value}`, scalar: value };
 }
 
+export const VALIDITY_FIELDS = ["valid_from", "valid_until"] as const;
+export type NoteValidity = Partial<Record<(typeof VALIDITY_FIELDS)[number], string>>;
+
+/** Decode legacy frontmatter scalars. Empty bounds are open and non-scalars fail closed. */
+export function normalizeValidityBoundary(value: unknown): string | undefined {
+  if (value == null) return undefined;
+  if (typeof value !== "string") return "invalid validity boundary";
+  const scalar = value.replace(/(?:^|\s+)#.*$/, "").trim();
+  const quoted = scalar.match(/^(["'])(.*)\1$/);
+  return (quoted?.[2] ?? scalar).trim() || undefined;
+}
+
+/** Accept ISO calendar dates and ISO timestamps with an explicit offset for new writes. */
+export function isIsoValidityDate(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const match = /^(\d{4}-\d{2}-\d{2})(?:T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2}))?$/.exec(value);
+  if (!match || match[0] !== value || !Number.isFinite(Date.parse(value))) return false;
+  const day = new Date(match[1] + "T00:00:00Z");
+  return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === match[1];
+}
+
+/** Update only supplied bounds on an append, preserving the note's body and other fields. */
+export function withNoteValidity(content: string, validity: NoteValidity): string {
+  const supplied = VALIDITY_FIELDS.filter((key) => validity[key] !== undefined);
+  if (supplied.length === 0) return content;
+  const parsed = parseNote(content);
+  if (parsed.malformed || (!parsed.hadFrontmatter && /^---\r?\n/.test(content))) {
+    throw new Error("cannot update validity on a note with malformed frontmatter");
+  }
+  const boundary = (key: (typeof VALIDITY_FIELDS)[number]) =>
+    Date.parse(validity[key] ?? normalizeValidityBoundary(scalarValue(parsed.fields, key)) ?? "");
+  if (boundary("valid_from") >= boundary("valid_until")) {
+    throw new Error("valid_from must be earlier than valid_until");
+  }
+  for (const key of supplied) {
+    const value = validity[key];
+    if (!isIsoValidityDate(value)) throw new Error(`${key} must be an ISO date or timestamp`);
+    const matches = parsed.fields.filter((field) => field.key === key);
+    if (matches.length === 0) parsed.fields.push(scalarField(key, value));
+    for (const field of matches) {
+      const [line, ...tail] = field.raw.split("\n");
+      if (tail.some((text) => text.trim() && !text.trimStart().startsWith("#"))) {
+        throw new Error(`cannot replace a non-scalar ${key} validity boundary`);
+      }
+      const comment = line.match(/[ \t]+#.*$/)?.[0] ?? "";
+      field.raw = [`${key}: ${value}${comment}`, ...tail].join("\n");
+      field.scalar = value;
+    }
+  }
+  return serializeNote(parsed.fields, parsed.hadFrontmatter ? parsed.body : `---\n${content}`);
+}
+
+/**
+ * The slugs a parsed note links to through `related:`, in order. Reads both the block form
+ * (`- slug: x`) and an inline `[{slug: x, ...}]` form; `related: []` gives none.
+ * (public issue #2388, @IvanLeontev-stack)
+ */
+export function relatedSlugs(parsed: ParsedNote): string[] {
+  const field = fieldByKey(parsed.fields, "related");
+  if (!field) return [];
+  // Through the one parser, so a tie's source or amount text is never read as a slug.
+  return parseRelatedEntries(field.raw).map((e) => e.slug).filter((s) => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s));
+}
+
+/** One `related:` entry with every key it carries (ties add date, until, source, confidence, amount). */
+export interface RelatedEntry {
+  slug: string;
+  type: string;
+  date?: string;
+  until?: string;
+  source?: string;
+  confidence?: string;
+  amount?: string;
+}
+
+/** A YAML scalar's value: quoted strings decoded up to their closing quote, a trailing `# comment` dropped only outside quotes. */
+const unquote = (s: string): string => {
+  const t = s.trim();
+  if (t.startsWith('"')) {
+    for (let i = 1; i < t.length; i++) {
+      if (t[i] === "\\") { i++; continue; }
+      if (t[i] === '"') { try { return JSON.parse(t.slice(0, i + 1)) as string; } catch { return t.slice(1, i); } }
+    }
+    return t.slice(1);
+  }
+  if (t.startsWith("'")) {
+    for (let i = 1; i < t.length; i++) {
+      if (t[i] === "'" && t[i + 1] === "'") { i++; continue; }
+      if (t[i] === "'") return t.slice(1, i).replace(/''/g, "'");
+    }
+    return t.slice(1);
+  }
+  return t.replace(/\s+#.*$/, "").trim();
+};
+
+/** Split text on a separator at the top level: outside quotes and outside any { } or [ ]. */
+function splitTop(text: string, sep: string): string[] {
+  const out: string[] = [];
+  let depth = 0, q: string | null = null, cur = "";
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (q) {
+      cur += c;
+      if (c === "\\" && q === '"') { cur += text[++i] ?? ""; continue; }
+      if (c === q) q = null;
+      continue;
+    }
+    if (c === '"' || c === "'") { q = c; cur += c; continue; }
+    if (c === "{" || c === "[") depth++;
+    if (c === "}" || c === "]") depth--;
+    if (c === sep && depth === 0) { out.push(cur); cur = ""; continue; }
+    cur += c;
+  }
+  if (cur.trim()) out.push(cur);
+  return out;
+}
+
+/** The key/value pairs of one flow mapping's inner text (`slug: x, type: y`), quote-aware. */
+function flowPairs(inner: string): [string, string][] {
+  return splitTop(inner, ",").map((p) => {
+    const i = p.indexOf(":");
+    return (i > 0 ? [p.slice(0, i).trim(), p.slice(i + 1).trim()] : ["", ""]) as [string, string];
+  }).filter(([k]) => k);
+}
+
+function entryFromPairs(pairs: [string, string][]): RelatedEntry | null {
+  const e: Record<string, string> = {};
+  for (const [k, v] of pairs) e[k] = unquote(v);
+  if (!e.slug) return null;
+  const out: RelatedEntry = { slug: e.slug, type: e.type || "related" };
+  for (const k of ["date", "until", "source", "confidence", "amount"] as const) if (e[k]) out[k] = e[k];
+  return out;
+}
+
+const flowEntry = (text: string): RelatedEntry | null => {
+  const t = text.trim();
+  return t.startsWith("{") && t.endsWith("}") ? entryFromPairs(flowPairs(t.slice(1, -1))) : null;
+};
+
+/**
+ * Every entry in a `related:` field's raw text: block form (`- slug: x` then indented keys, at any
+ * indent), block items written as flow mappings (`- {slug: x, type: y}`), or the inline form
+ * (`[{slug: x, type: y}]`, on one line or several). An entry with no type reads as `related`.
+ */
+export function parseRelatedEntries(raw: string): RelatedEntry[] {
+  const rest = raw.replace(/^related:/, "");
+  const lines = rest.split("\n");
+  if (unquote(lines[0]!).startsWith("[") || lines[0]!.trim().startsWith("[")) {
+    const all = lines.map((l) => (l.trim().startsWith("#") ? "" : l)).join(" ").trim();
+    const close = all.lastIndexOf("]");
+    const body = all.slice(1, close >= 0 ? close : undefined);
+    return splitTop(body, ",").map(flowEntry).filter((e): e is RelatedEntry => e !== null);
+  }
+  const out: RelatedEntry[] = [];
+  let cur: [string, string][] | null = null;
+  const flush = () => { if (cur) { const e = entryFromPairs(cur); if (e) out.push(e); } cur = null; };
+  for (const line of lines.slice(1)) {
+    const t = line.trim();
+    if (!t || t.startsWith("#")) continue;
+    const item = t.match(/^-\s*(.*)$/);
+    if (item) {
+      flush();
+      const fe = flowEntry(item[1]!);
+      if (fe) { out.push(fe); continue; }
+      cur = [];
+    }
+    const body = item ? item[1]! : t;
+    const i = body.indexOf(":");
+    if (i > 0 && cur) cur.push([body.slice(0, i).trim(), body.slice(i + 1).trim()]);
+  }
+  flush();
+  return out;
+}
+
+/** The `related:` entries of a parsed note. */
+export function relatedEntries(parsed: ParsedNote): RelatedEntry[] {
+  const field = fieldByKey(parsed.fields, "related");
+  return field ? parseRelatedEntries(field.raw) : [];
+}
+
+/** What is wrong with one tie entry, as short problem strings ([] when it is complete). */
+export function tieProblems(e: RelatedEntry): string[] {
+  if (!isTie(e.type)) return [];
+  const p: string[] = [];
+  const at = `tie "${e.type}" to ${e.slug}`;
+  if (!e.date) p.push(`${at} needs date:`);
+  else if (!TIE_DATE.test(e.date)) p.push(`${at} has date "${e.date}" (use YYYY, YYYY-MM or YYYY-MM-DD)`);
+  if (e.until && !TIE_DATE.test(e.until)) p.push(`${at} has until "${e.until}" (use YYYY, YYYY-MM or YYYY-MM-DD)`);
+  if (!e.source) p.push(`${at} needs source: (the record it rests on)`);
+  if (e.confidence && !(TIE_CONFIDENCE as readonly string[]).includes(e.confidence))
+    p.push(`${at} has confidence "${e.confidence}" (high | medium | low)`);
+  return p;
+}
+
+const yamlValue = (v: string): string => (/^[A-Za-z0-9][A-Za-z0-9 ._\/-]*$/.test(v) && !/:\s|\s#/.test(v) ? v : JSON.stringify(v));
+const ENTRY_KEYS: (keyof RelatedEntry)[] = ["slug", "type", "date", "until", "source", "confidence", "amount"];
+
+/** A whole `related:` field in block form, every key of every entry kept. */
+export function renderRelatedField(entries: RelatedEntry[]): string {
+  if (entries.length === 0) return "related: []";
+  const lines = entries.flatMap((e) => ENTRY_KEYS.filter((k) => e[k]).map((k, i) => `${i === 0 ? "  - " : "    "}${k}: ${yamlValue(e[k]!)}`));
+  return `related:\n${lines.join("\n")}`;
+}
+
+/**
+ * The note with its `related:` field replaced by these entries (block form) and, when `today` is
+ * given, `updated:` stamped with comments under it kept. Pure. Throws on a note without
+ * well-formed frontmatter. Comment lines inside the old `related:` block are not kept.
+ */
+export function withRelatedEntries(content: string, entries: RelatedEntry[], today?: string): string {
+  const parsed = parseNote(content);
+  if (!parsed.hadFrontmatter || parsed.malformed) throw new Error("note has no well-formed frontmatter");
+  const raw = renderRelatedField(entries);
+  const fields = parsed.fields.slice();
+  const field = fieldByKey(fields, "related");
+  if (field) fields[fields.indexOf(field)] = { ...field, raw, scalar: entries.length ? undefined : "[]" };
+  else {
+    const at = fields.findIndex((f) => f.key === "convention");
+    fields.splice(at >= 0 ? at : fields.length, 0, { key: "related", raw, scalar: entries.length ? undefined : "[]" });
+  }
+  if (today) {
+    const upd = fields.findIndex((f) => f.key === "updated");
+    if (upd >= 0) {
+      const old = fields[upd]!.raw;
+      const nl = old.indexOf("\n");
+      fields[upd] = { ...fields[upd]!, raw: `updated: ${today}${nl >= 0 ? old.slice(nl) : ""}`, scalar: today };
+    }
+  }
+  return serializeNote(fields, parsed.body);
+}
+
+/**
+ * Add one tie to a note's `related:` field and stamp `updated:`, returning the new note text.
+ * Pure. Throws when the entry is incomplete or the same tie (slug, type, date) is already there.
+ * Every existing entry, with all its keys, is kept; the field is rewritten in block form.
+ */
+export function addTie(content: string, entry: RelatedEntry, today: string): string {
+  const parsed = parseNote(content);
+  if (!parsed.hadFrontmatter || parsed.malformed) throw new Error("note has no well-formed frontmatter");
+  if (!isTie(entry.type)) throw new Error(`"${entry.type}" is not a tie (${TIE_RELATIONS.join(" | ")})`);
+  const problems = tieProblems(entry);
+  if (problems.length) throw new Error(problems.join("; "));
+  const existing = relatedEntries(parsed);
+  if (existing.some((e) => e.slug === entry.slug && e.type === entry.type && (e.date ?? "") === (entry.date ?? "")))
+    throw new Error(`already recorded: ${entry.type} ${entry.slug} ${entry.date}`);
+  return withRelatedEntries(content, [...existing, entry], today);
+}
+
 /** Slug from a file path (basename without .md). */
 export function slugFromPath(filePath: string): string {
   return filePath.split("/").pop()!.replace(/\.md$/, "");
+}
+
+// ── Archive-wide related: target check (public issue #2828, @Luo0oo) ──
+// validate() stays per-note and pure; these resolve a note's links against an index of the whole archive.
+// Callers key on these two class strings (KnowledgeLint's completeness split, KnowledgeConformance's finding
+// keys), so keep them stable.
+export const DEAD_RELATED_LINK = "dead related link";
+export const AMBIGUOUS_RELATED_LINK = "ambiguous related link";
+
+/** slug -> every archive dir holding a note with that slug. Build it from the notes of ALL dirs. Pure. */
+export function buildSlugIndex(paths: readonly string[]): Map<string, string[]> {
+  const index = new Map<string, string[]>();
+  for (const p of paths) {
+    const parts = p.split("/");
+    const dir = parts.length >= 2 ? parts[parts.length - 2] : "";
+    const slug = slugFromPath(p);
+    const dirs = index.get(slug) ?? [];
+    if (!dirs.includes(dir)) dirs.push(dir);
+    index.set(slug, dirs);
+  }
+  return index;
+}
+
+/** A note's related: targets against the index: live (some note has it), dead (none does), ambiguous (2+ dirs do; also live). Pure. */
+export function resolveRelatedTargets(
+  parsed: ParsedNote,
+  index: ReadonlyMap<string, readonly string[]>,
+): { links: string[]; live: string[]; dead: string[]; ambiguous: string[] } {
+  const links = relatedSlugs(parsed);
+  const live = links.filter((s) => (index.get(s)?.length ?? 0) > 0);
+  const dead = links.filter((s) => (index.get(s)?.length ?? 0) === 0);
+  const ambiguous = links.filter((s) => (index.get(s)?.length ?? 0) >= 2);
+  return { links, live, dead, ambiguous };
 }
 
 // ── Normalize: any dialect → kb-v3 ──
@@ -414,7 +736,8 @@ export function normalize(parsed: ParsedNote, slug: string, dirType: CanonicalTy
     sourceConsumed = true;
   }
 
-  if (get("source_url")) out.set("source_url", scalarField("source_url", get("source_url")!));
+  const sourceUrl = fieldByKey(src, "source_url");
+  if (sourceUrl) out.set("source_url", sourceUrl);
 
   if (get("source_author")) out.set("source_author", scalarField("source_author", get("source_author")!));
   else if (get("author")) { out.set("source_author", scalarField("source_author", get("author")!)); changes.push(`author → source_author`); }
@@ -438,7 +761,7 @@ export function normalize(parsed: ParsedNote, slug: string, dirType: CanonicalTy
   // source_harvest_id — preserved distinct (different fact).
   if (get("source_harvest_id")) out.set("source_harvest_id", scalarField("source_harvest_id", get("source_harvest_id")!));
 
-  // valid_from / valid_until — preserve valid_from; drop empty valid_until (0 real uses).
+  // Preserve valid_from and drop an empty valid_until.
   if (get("valid_from")) out.set("valid_from", scalarField("valid_from", get("valid_from")!));
   const vu = get("valid_until");
   if (vu && vu.length > 0) out.set("valid_until", scalarField("valid_until", vu));
@@ -578,11 +901,14 @@ export function validate(parsed: ParsedNote, _slug: string, dirType: CanonicalTy
   // inline `[{slug: y, type: X}]` (Forge #6 — block-only regex missed inline).
   const rel = field("related");
   if (rel) {
-    for (const m of rel.raw.matchAll(/\btype:\s*([A-Za-z-]+)/g)) {
-      const rt = m[1].trim();
-      if (!(RELATION_VOCAB as readonly string[]).includes(rt)) {
-        v.push({ key: "related", problem: `off-vocabulary relation type "${rt}"` });
+    // Read the parsed entries, not the raw text, so a source or amount that happens to contain
+    // "type:" is never read as a relation type.
+    for (const e of parseRelatedEntries(rel.raw)) {
+      if (!(RELATION_VOCAB as readonly string[]).includes(e.type)) {
+        v.push({ key: "related", problem: `off-vocabulary relation type "${e.type}"` });
       }
+      // A tie is a dated, sourced fact about the world; one missing either is refused.
+      for (const problem of tieProblems(e)) v.push({ key: "related", problem });
     }
   }
 
@@ -603,9 +929,9 @@ function smokeTest(): number {
 title: 10 Essential Firefox Plugins
 type: blog
 tags: [blogs, exampleblog]
-created: 2026-04-28
-updated: 2026-04-28
-author: "Jane Author"
+created: 2031-01-01
+updated: 2031-01-01
+author: "Tamsin Orrow"
 source: "Example Blog"
 source_url: https://example.com/blog/x
 post_date: 2023-05-26
@@ -630,11 +956,11 @@ Section after a horizontal rule. Should be preserved byte-for-byte.
 
   const norm = normalize(parsed, "example-post", "blog");
   const nf = (k: string) => norm.fields.find((f) => f.key === k)?.scalar;
-  check("normalize: author → source_author", nf("source_author") === '"Jane Author"');
+  check("normalize: author → source_author", nf("source_author") === '"Tamsin Orrow"');
   check("normalize: source → source_name", nf("source_name") === '"Example Blog"');
   check("normalize: post_date → source_date", nf("source_date") === "2023-05-26");
   check("normalize: source_kind blog", nf("source_kind") === "blog");
-  check("normalize: id minted deterministically", nf("id") === mintId("example-post", "2026-04-28"));
+  check("normalize: id minted deterministically", nf("id") === mintId("example-post", "2031-01-01"));
   check("normalize: convention kb-v3", nf("convention") === "kb-v3");
   check("normalize: source_blog==slug dropped (self-index)", !norm.changes.some((c) => c.includes("derived-from")));
   // body must survive normalize+serialize byte-for-byte
@@ -645,39 +971,39 @@ Section after a horizontal rule. Should be preserved byte-for-byte.
   const v1 = `---
 type: knowledge
 entity_type: research
-name: "Shor's Algorithm"
-created: 2026-06-03T23:12:18.348Z
-last_updated: 2026-06-03T23:12:18.348Z
+name: "Example Archive Search"
+created: 2031-01-01T00:00:00.000Z
+last_updated: 2031-01-01T00:00:00.000Z
 source_session: none
-confidence: 0.95
+confidence: 0.90
 related:
-  - slug: grovers-algorithm
+  - slug: example-directory-search
     type: contradicts
 convention: pai-memory-v1
 ---
 
-# Shor's Algorithm
+# Example Archive Search
 
-Body.
+This fictional note compares two ways to locate an archived document.
 `;
   const p2 = parseNote(v1);
-  const n2 = normalize(p2, "shor-s-algorithm", "research");
+  const n2 = normalize(p2, "example-archive-search", "research");
   const g2 = (k: string) => n2.fields.find((f) => f.key === k)?.scalar;
   check("v1: type knowledge+research → research", g2("type") === "research");
-  check("v1: name → title", g2("title") === `"Shor's Algorithm"`);
-  check("v1: last_updated → updated", g2("updated") === "2026-06-03T23:12:18.348Z");
-  check("v1: confidence preserved", g2("confidence") === "0.95");
+  check("v1: name → title", g2("title") === `"Example Archive Search"`);
+  check("v1: last_updated → updated", g2("updated") === "2031-01-01T00:00:00.000Z");
+  check("v1: confidence preserved", g2("confidence") === "0.90");
   check("v1: source_session:none dropped", !n2.fields.some((f) => f.key === "source_session"));
   check("v1: tags backfilled untagged", g2("tags") === "[untagged]");
   check("v1: quality backfilled + inferred", !!g2("quality") && g2("quality_inferred") === "true");
   // validate the migrated result → should be clean except research needs source_url
   const migratedNote = serializeNote(n2.fields, p2.body);
   const reparsed = parseNote(migratedNote);
-  const viols = validate(reparsed, "shor-s-algorithm", "research");
+  const viols = validate(reparsed, "example-archive-search", "research");
   check("v1: migrated validates (only source_url missing for research)", viols.every((x) => x.key === "source_url"), viols.map((x) => `${x.key}:${x.problem}`).join("; "));
 
   // idempotency: normalize a kb-v3 note → no changes
-  const n3 = normalize(reparsed, "shor-s-algorithm", "research");
+  const n3 = normalize(reparsed, "example-archive-search", "research");
   check("idempotent: kb-v3 note normalizes to alreadyCurrent", n3.alreadyCurrent && n3.changes.length === 0);
 
   // ── Forge cross-vendor hardening (2026-07-05) — lock-in regressions ──

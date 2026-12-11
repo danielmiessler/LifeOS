@@ -1,7 +1,12 @@
 #!/usr/bin/env bun
 /**
- * @version 1.2.9
+ * @version 1.0.2.11
  * InstallDerivedSync.ts - Materialize com.lifeos.derivedsync.plist.template and bootstrap it.
+ *
+ * On macOS an install that has the `derivedsync` workflow runs DerivedSync there on a five-minute poll, and this
+ * installer refuses to add the launchd file watch beside it (public issue #2322, @cristbc: the watch on seven whole
+ * USER directories started DerivedSync about a hundred times an hour; Workflows ISA ISC-275 and ISC-320). Two clocks
+ * would also rebuild the derived files twice. Linux keeps its systemd path unit below.
  *
  *   bun ~/.claude/LIFEOS/TOOLS/InstallDerivedSync.ts             # install
  *   bun ~/.claude/LIFEOS/TOOLS/InstallDerivedSync.ts --uninstall # remove
@@ -14,6 +19,8 @@ import * as systemd from "./lib/SystemdUser";
 import { homedir } from "node:os";
 import { getClaudeDir, lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { installVerb } from "./lib/InstallVerb";
+import { withRootEnv } from "./lib/PlistRootEnv";
+import { definitionsDir } from "../WORKFLOWS/engine/paths";
 
 type SpawnProcess = {
   stdout: ReadableStream<Uint8Array> | null;
@@ -44,6 +51,8 @@ const LAUNCH_AGENTS_DIR = join(HOME, "Library", "LaunchAgents");
 const TARGET_PLIST = join(LAUNCH_AGENTS_DIR, "com.lifeos.derivedsync.plist");
 const LABEL = "com.lifeos.derivedsync";
 const COMMAND_TIMEOUT_MS = 30 * 1000;
+/** The workflow that carries DerivedSync on macOS when the install has one (public issue #2322, @cristbc). */
+export const workflowDefinition = (dir = definitionsDir()) => join(dir, "derivedsync.workflow.yaml");
 
 async function exitedWithTimeout(proc: SpawnProcess): Promise<CommandExit> {
   const started = Date.now();
@@ -86,6 +95,10 @@ async function detectBun(): Promise<string> {
 }
 
 async function install(): Promise<void> {
+  if (existsSync(workflowDefinition())) {
+    console.log(`[InstallDerivedSync] DerivedSync runs as the derivedsync workflow (${workflowDefinition()}); not installing ${LABEL} beside it. Schedule: bun LIFEOS/WORKFLOWS/engine/schedule-install.ts install derivedsync`);
+    return;
+  }
   if (!existsSync(TEMPLATE_PATH)) {
     console.error(`[InstallDerivedSync] template missing at ${TEMPLATE_PATH}`);
     process.exit(1);
@@ -96,6 +109,7 @@ async function install(): Promise<void> {
   console.log(`[InstallDerivedSync] detected bun at ${bunPath}`);
   const template = readFileSync(TEMPLATE_PATH, "utf-8");
   const materialized = template
+    .replace(/\{\{HOME\}\}\/\.claude/g, getClaudeDir()) // the resolved install root before bare {{HOME}} (public issue #2812, @ronaldomt)
     .replace(/\{\{HOME\}\}/g, HOME)
     .replace(/\{\{BUN\}\}/g, bunPath)
     .replace(/\{\{BUN_DIR\}\}/g, bunDir)
@@ -107,7 +121,7 @@ async function install(): Promise<void> {
     await launchctl(["bootout", `gui/${u}`, TARGET_PLIST]);
   }
 
-  writeFileSync(TARGET_PLIST, materialized);
+  writeFileSync(TARGET_PLIST, withRootEnv(materialized)); // the install-root variables (public issue #2812, @ronaldomt)
   console.log(`[InstallDerivedSync] wrote ${TARGET_PLIST}`);
 
   const r = await launchctl(["bootstrap", `gui/${u}`, TARGET_PLIST]);

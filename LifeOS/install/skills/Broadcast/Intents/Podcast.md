@@ -26,6 +26,13 @@ bun ~/.claude/skills/Broadcast/Tools/OmnyPublish.ts --audio /path/to/episode.mp3
 # Preview the exact API sequence without creating anything
 bun ~/.claude/skills/Broadcast/Tools/OmnyPublish.ts --dry-run --audio /path/to/episode.mp3 --title "T" --description "D"
 
+# Replace an existing episode with this exact title: publish a fresh clip through the same gate, then delete the old one
+# (swapping audio in place does not work: Omny's CDN caches published.mp3 for a year under the same URL)
+bun ~/.claude/skills/Broadcast/Tools/OmnyPublish.ts --audio /path/to/episode.mp3 --title "T" --description "D" --replace
+
+# Publish this one episode without the program's intro and outro (the Config.md default stays as it is)
+bun ~/.claude/skills/Broadcast/Tools/OmnyPublish.ts --audio /path/to/episode.mp3 --title "T" --description "D" --no-intro-outro
+
 # Land as Draft instead of publishing, for a manual review in Omny first
 bun ~/.claude/skills/Broadcast/Tools/OmnyPublish.ts --audio /path/to/episode.mp3 --title "T" --description "D" --draft
 ```
@@ -42,4 +49,4 @@ Feed check (IDs from `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Broadcast/Config.md`): `
 
 What "published" means (the tool verifies all of these):
 
-PublishState=Published, Visibility=Public, exactly the `omny_playlist_ids` from Config.md (main RSS first), EpisodeType, IncludeIntroOutro and AutoLevelAudio equal to `omny_episode_type`, `omny_include_intro_outro` and `omny_auto_level_audio` (defaults Full, true, false), non-empty description. With intro/outro on, PublishedDurationSeconds runs longer than the raw audio by the program's intro and outro, which confirms the option took.
+PublishState=Published, Visibility=Public, exactly the `omny_playlist_ids` from Config.md (main RSS first), EpisodeType, IncludeIntroOutro and AutoLevelAudio equal to `omny_episode_type`, `omny_include_intro_outro` and `omny_auto_level_audio` (defaults Full, true, false), non-empty description. With intro/outro on, PublishedDurationSeconds runs longer than the raw audio by the program's intro and outro, which confirms the option took. With `--no-intro-outro` the tool verifies IncludeIntroOutro is off instead, and the published length equals the raw audio.

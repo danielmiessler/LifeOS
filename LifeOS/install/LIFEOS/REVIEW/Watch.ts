@@ -6,7 +6,7 @@
  * deviations, or 8 consecutive points on one side of the mean. A failure class alarms when its
  * sessions in the last 48 hours reach 3 and at least 3 times its trailing rate.
  *
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 import type { Exchange } from "../TOOLS/ChangeImpact";
 
@@ -86,9 +86,16 @@ export function newClusters(exchanges: Array<Exchange & { session?: string }>, c
     if (!bucket.has(cls)) bucket.set(cls, new Set());
     bucket.get(cls)!.add(session);
   }
+  // The baseline covers only the part of the window the log actually reaches: dividing a young
+  // log's count by all `baselineDays` understated the usual rate, so normal volume alarmed
+  // (public issue #2835, @gjaworski86). Less than one 48h window of history is no baseline at all.
+  let oldest = Infinity;
+  for (const e of exchanges) { const t = Date.parse(e.ts); if (t < oldest) oldest = t; }
+  const windows = (recentFrom - Math.max(baseFrom, oldest)) / (2 * DAY);
+  if (!(windows >= 1)) return [];
   const alarms: Alarm[] = [];
   for (const [cls, sessions] of recent) {
-    const per48 = (base.get(cls)?.size ?? 0) / (baselineDays / 2);
+    const per48 = (base.get(cls)?.size ?? 0) / windows;
     if (sessions.size >= min && sessions.size >= factor * per48)
       alarms.push({ rule: "new-cluster", date: dayOf(t0), class: cls, value: sessions.size, mean: round(per48), detail: `${cls}: ${sessions.size} sessions in 48h vs ${round(per48)} usual` });
   }

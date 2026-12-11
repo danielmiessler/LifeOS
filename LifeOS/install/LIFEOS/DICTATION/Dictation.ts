@@ -1,16 +1,19 @@
 #!/usr/bin/env bun
 /**
  * Dictation — set up and check push-to-talk dictation: the dictation app driven by a
- * Stream Deck foot pedal and by Right Ctrl+J through Hammerspoon.
+ * Stream Deck foot pedal and by Right Ctrl+J through a keyboard layer (Hammerspoon by
+ * default, or the layer the USER zone names).
  *
  *   bun LIFEOS/DICTATION/Dictation.ts check             one line per piece, exit 1 naming failures
  *   bun LIFEOS/DICTATION/Dictation.ts setup [--dry-run] clone/update, build, link, set the engine; then the by-hand steps
  *
  * Doc: LIFEOS/DOCUMENTATION/Dictation/DictationSystem.md
  * Principal-specific values come from the USER zone at runtime: the repo URL and
- * clone path from LIFEOS/USER/CUSTOMIZATIONS/DICTATION/config.json, and the
+ * clone path from LIFEOS/USER/CUSTOMIZATIONS/DICTATION/config.json, the
  * dictation app itself (name, bundle id, history table, mic probe) from App.ts
- * beside it. This file names no current dictation vendor; the one vendor word left
+ * beside it, and, when the principal's keyboard layer is not Hammerspoon, that layer
+ * (label, bundle id, a status check) from the same App.ts. This file names no current
+ * dictation vendor and no private keyboard layer; the one vendor word left
  * is in the retired mute app's old label and bundle name (RETIRED_MUTE_ID,
  * retiredMuteLeftovers), which must match those leftovers on disk to remove them.
  *
@@ -18,10 +21,9 @@
  * through `DictationEnv`, so tests run against a synthesized fixture tree and
  * never touch the live install.
  *
- * The pedal repo and its identifiers (plugin UUID, Hammerspoon module, support
- * folder, log, preroll helper) are vendor-neutral since 2026-10-04.
+ * Pedal identifiers cover the plugin UUID, Hammerspoon module, support folder, log and preroll helper.
  *
- * @version 2.0.0
+ * @version 2.1.0.0
  */
 
 import {
@@ -54,8 +56,12 @@ export const ACTION_NAME = "Dictate (tap or hold)";
 export const PLUGIN_DIR_NAME = `${PLUGIN_UUID}.sdPlugin`;
 export const MODULE_FILE = "dictation_keys.lua";
 export const DEFAULT_REPO_DIR = "~/Projects/dictation-pedal";
-/** Files a usable clone must contain. */
-export const REPO_FILES = ["install.ts", "src/plugin.ts", "src/dictate.ts", "src/keyboard.ts", `keyboard/${MODULE_FILE}`];
+const MODULE_REPO_PATH = `keyboard/${MODULE_FILE}`;
+/** Files a usable clone must contain when Hammerspoon is the keyboard layer. */
+export const REPO_FILES = ["install.ts", "src/plugin.ts", "src/dictate.ts", "src/keyboard.ts", MODULE_REPO_PATH];
+/** A USER-defined layer starts src/keyboard.ts itself, so the Hammerspoon module is not required. */
+export const repoFiles = (layer: KeyboardLayer | null | undefined): readonly string[] =>
+  layer ? REPO_FILES.filter((f) => f !== MODULE_REPO_PATH) : REPO_FILES;
 /** Label of the retired CoreAudio mute app. Its leftovers make check fail; setup removes them. */
 export const RETIRED_MUTE_ID = "com.lifeos.typelessmute";
 export const PREROLL_ID = "com.lifeos.dictationpreroll";
@@ -77,11 +83,19 @@ export interface DictationApp {
   usesPreroll?: (home: string) => boolean;
 }
 
-/** The two helper apps, found by bundle identifier so an install anywhere under an Applications folder counts. */
-export const HELPER_APPS = [
-  { label: "Hammerspoon", bundleId: "org.hammerspoon.Hammerspoon", cask: "hammerspoon" },
-  { label: "Stream Deck", bundleId: "com.elgato.StreamDeck", cask: "elgato-stream-deck" },
-] as const;
+/** An app the setup depends on, found by bundle identifier so an install anywhere under an Applications folder counts. */
+export interface HelperApp {
+  label: string;
+  bundleId: string;
+  /** Homebrew cask that installs it; absent when it is not distributed that way. */
+  cask?: string;
+}
+
+export const HAMMERSPOON_APP: HelperApp = { label: "Hammerspoon", bundleId: "org.hammerspoon.Hammerspoon", cask: "hammerspoon" };
+export const STREAM_DECK_APP: HelperApp = { label: "Stream Deck", bundleId: "com.elgato.StreamDeck", cask: "elgato-stream-deck" };
+
+/** The keyboard layer's app (Hammerspoon unless the USER zone names another) and Stream Deck. */
+export const helperApps = (layer: KeyboardLayer | null | undefined): HelperApp[] => [layer ?? HAMMERSPOON_APP, STREAM_DECK_APP];
 
 const TIMEOUT = {
   probe: 5_000,
@@ -93,6 +107,31 @@ const TIMEOUT = {
 } as const;
 
 // ─── Types ────────────────────────────────────────────────────────────────────
+
+/** What a keyboard layer's check returns: whether it is running, has Accessibility and is watching Right Ctrl+J. */
+export interface KeyboardLayerStatus {
+  status: "ok" | "warn" | "fail";
+  reason: string;
+}
+
+/** What Dictation.ts hands a keyboard layer's check. */
+export interface KeyboardLayerContext {
+  home: string;
+  /** The configured pedal-repo clone; its src/keyboard.ts is the listener the layer should be running. */
+  repoDir: string;
+  /** The layer's installed app bundle, found by its bundle id. */
+  appPath: string;
+  run: Runner;
+}
+
+/**
+ * The keyboard layer that watches Right Ctrl+J and starts the pedal repo's keyboard listener,
+ * as the USER zone's App.ts exports it as `keyboardLayer`. Absent means Hammerspoon.
+ */
+export interface KeyboardLayer extends HelperApp {
+  /** Reports "the layer is running, has Accessibility, and its dictation watch is active". Must not write. */
+  check: (ctx: KeyboardLayerContext) => KeyboardLayerStatus;
+}
 
 export interface DictationConfig {
   /** Clone URL of the pedal repo; null when neither config nor an existing clone provides one. */
@@ -131,6 +170,8 @@ export interface DictationEnv {
   configPath: string;
   /** Null when the USER zone names no dictation app. */
   app: DictationApp | null;
+  /** The USER zone's keyboard layer; null or absent means Hammerspoon. */
+  keyboardLayer?: KeyboardLayer | null;
   appPath: string;
   run: Runner;
   /** The bun binary used to run the repo's install.ts. */
@@ -185,6 +226,33 @@ export function loadApp(path: string): DictationApp | null {
   if (!ok) throw new Error(`${path} must export app { label, bundleId, cask, engine, history { db, table, columns }, onboarding, micSetting }`);
   return { ...(a as unknown as DictationApp), ...(typeof mod.usesPreroll === "function" ? { usesPreroll: mod.usesPreroll as (home: string) => boolean } : {}) };
 }
+
+/** Loads the keyboard layer App.ts exports. Absent means null (Hammerspoon); present but malformed is an error. */
+export function loadKeyboardLayer(path: string): KeyboardLayer | null {
+  if (!existsSync(path)) return null;
+  const layer = (require(path) as { keyboardLayer?: unknown }).keyboardLayer;
+  if (layer === undefined || layer === null) return null;
+  const k = layer as Record<string, unknown>;
+  const text = (v: unknown) => typeof v === "string" && v.trim() !== "";
+  if (typeof layer !== "object" || !text(k.label) || !text(k.bundleId) || typeof k.check !== "function" || (k.cask !== undefined && !text(k.cask))) {
+    throw new Error(`${path} must export keyboardLayer { label, bundleId, check(ctx), cask? } or nothing`);
+  }
+  return layer as KeyboardLayer;
+}
+
+/** Runs a layer's check, turning a throw or a malformed answer into a failed row. */
+export function runLayerCheck(layer: KeyboardLayer, ctx: KeyboardLayerContext): KeyboardLayerStatus {
+  try {
+    const r = layer.check(ctx) as Partial<KeyboardLayerStatus> | null;
+    if (r && (r.status === "ok" || r.status === "warn" || r.status === "fail") && typeof r.reason === "string") return { status: r.status, reason: r.reason };
+    return { status: "fail", reason: `${layer.label}'s check returned no { status, reason }` };
+  } catch (e) {
+    return { status: "fail", reason: `${layer.label}'s check threw: ${e instanceof Error ? e.message : String(e)}` };
+  }
+}
+
+/** The install hint for an app: the brew command when it has a cask. */
+const installHint = (a: HelperApp): string => (a.cask ? `brew install --cask ${a.cask}` : "install it");
 
 /**
  * Reads the USER-zone config. A missing file means defaults; a present but
@@ -294,6 +362,30 @@ export function hasActiveRequire(initLua: string): boolean {
     .some((line) =>
       /^\s*(?:local\s+[\w\s,]+=\s*)?(?:require\s*\(?\s*["']dictation_keys["']\s*\)?|pcall\s*\(\s*require\s*,\s*["']dictation_keys["']\s*\))/.test(line),
     );
+}
+
+/**
+ * How Hammerspoon's config loads dictation_keys, or null when it does not. Either an active
+ * require line in init.lua, or, for a config whose init.lua loads its modules from a
+ * manifest.json beside it, an entry in that manifest naming dictation_keys. init.lua is
+ * followed through a symlink, since such a config is usually linked in from its own repo.
+ * Read the manifest as well as init.lua so setup recognizes an existing module and avoids loading it twice.
+ */
+export function configLoadsModule(initLuaPath: string): "require" | "manifest" | null {
+  if (!existsSync(initLuaPath)) return null;
+  if (hasActiveRequire(readFileSync(initLuaPath, "utf8"))) return "require";
+  try {
+    const manifest = JSON.parse(readFileSync(join(dirname(realpathSync(initLuaPath)), "manifest.json"), "utf8"));
+    const modules: unknown[] = Array.isArray(manifest?.modules) ? manifest.modules : [];
+    const named = modules.some((m) => {
+      const entry = m as { require?: unknown; name?: unknown } | null;
+      return entry !== null && typeof entry === "object" && (entry.require === "dictation_keys" || entry.name === "dictation_keys");
+    });
+    if (named) return "manifest";
+  } catch {
+    /* no manifest beside init.lua, or it is not JSON */
+  }
+  return null;
 }
 
 /** The engine file's word, or null when it is missing or unreadable. */
@@ -427,14 +519,17 @@ export function runChecks(env: DictationEnv): CheckResult[] {
   const add = (piece: string, status: CheckStatus, detail: string) => out.push({ piece, status, detail });
 
   const app = env.app;
+  const layer = env.keyboardLayer ?? null;
   if (!app) add("dictation app", "fail", `${t(env.appPath)} names no dictation app`);
-  for (const a of [...(app ? [app] : []), ...HELPER_APPS]) {
+  const appPaths = new Map<string, string | null>();
+  for (const a of [...(app ? [app] : []), ...helperApps(layer)]) {
     const found = findApp(paths.appDirs, a.bundleId, env.run);
+    appPaths.set(a.bundleId, found);
     if (found) add(`${a.label.toLowerCase()} app`, "ok", t(found));
-    else add(`${a.label.toLowerCase()} app`, "fail", `not installed (${a.bundleId}); brew install --cask ${a.cask}`);
+    else add(`${a.label.toLowerCase()} app`, "fail", `not installed (${a.bundleId}); ${installHint(a)}`);
   }
 
-  const missing = REPO_FILES.filter((f) => !existsSync(join(paths.repoDir, f)));
+  const missing = repoFiles(layer).filter((f) => !existsSync(join(paths.repoDir, f)));
   const repoOk = missing.length === 0;
   if (repoOk) add("repo clone", "ok", t(paths.repoDir));
   else add("repo clone", "fail", `${t(paths.repoDir)} is missing ${missing.join(", ")}`);
@@ -472,44 +567,54 @@ export function runChecks(env: DictationEnv): CheckResult[] {
     else add("engine", "fail", `${t(paths.engineFile)} says ${engineWord ?? "nothing"}, not ${app.engine}; run setup`);
   }
 
-  const link = join(paths.hammerspoonDir, MODULE_FILE);
-  const expected = join(paths.repoDir, "keyboard", MODULE_FILE);
-  let moduleSource: string | null = null;
-  const linkStat = lstatOrNull(link);
-  if (!linkStat) {
-    add("hammerspoon module", "fail", `${t(link)} does not exist`);
-  } else if (linkStat.isSymbolicLink()) {
-    let real: string | null = null;
-    try {
-      real = realpathSync(link);
-    } catch {
-      real = null;
-    }
-    if (!real) add("hammerspoon module", "fail", `${t(link)} is a dangling link to ${readlinkSync(link)}`);
-    else {
-      moduleSource = readFileSync(real, "utf8");
-      const expectedReal = existsSync(expected) ? realpathSync(expected) : expected;
-      if (real === expectedReal) add("hammerspoon module", "ok", `linked to ${t(expected)}`);
-      else add("hammerspoon module", "warn", `links to ${t(real)}, not the configured clone`);
+  if (layer) {
+    // A layer the USER zone names owns Right Ctrl+J; Hammerspoon is neither required nor read.
+    const layerApp = appPaths.get(layer.bundleId);
+    if (layerApp) {
+      const r = runLayerCheck(layer, { home: paths.home, repoDir: paths.repoDir, appPath: layerApp, run: env.run });
+      add("keyboard layer", r.status, `${layer.label}: ${r.reason}`);
     }
   } else {
-    moduleSource = readFileSync(link, "utf8");
-    add("hammerspoon module", "warn", `${t(link)} is a copy, not a link; repo changes will not reach it`);
-  }
+    const link = join(paths.hammerspoonDir, MODULE_FILE);
+    const expected = join(paths.repoDir, "keyboard", MODULE_FILE);
+    let moduleSource: string | null = null;
+    const linkStat = lstatOrNull(link);
+    if (!linkStat) {
+      add("hammerspoon module", "fail", `${t(link)} does not exist`);
+    } else if (linkStat.isSymbolicLink()) {
+      let real: string | null = null;
+      try {
+        real = realpathSync(link);
+      } catch {
+        real = null;
+      }
+      if (!real) add("hammerspoon module", "fail", `${t(link)} is a dangling link to ${readlinkSync(link)}`);
+      else {
+        moduleSource = readFileSync(real, "utf8");
+        const expectedReal = existsSync(expected) ? realpathSync(expected) : expected;
+        if (real === expectedReal) add("hammerspoon module", "ok", `linked to ${t(expected)}`);
+        else add("hammerspoon module", "warn", `links to ${t(real)}, not the configured clone`);
+      }
+    } else {
+      moduleSource = readFileSync(link, "utf8");
+      add("hammerspoon module", "warn", `${t(link)} is a copy, not a link; repo changes will not reach it`);
+    }
 
-  const initLua = join(paths.hammerspoonDir, "init.lua");
-  if (!existsSync(initLua)) add("hammerspoon require", "fail", `${t(initLua)} does not exist`);
-  else if (hasActiveRequire(readFileSync(initLua, "utf8"))) add("hammerspoon require", "ok", "init.lua requires dictation_keys");
-  else add("hammerspoon require", "fail", `init.lua has no active require("dictation_keys") line`);
+    const initLua = join(paths.hammerspoonDir, "init.lua");
+    if (!existsSync(initLua)) add("hammerspoon require", "fail", `${t(initLua)} does not exist`);
+    else if (configLoadsModule(initLua) === "require") add("hammerspoon require", "ok", "init.lua requires dictation_keys");
+    else if (configLoadsModule(initLua) === "manifest") add("hammerspoon require", "ok", "the manifest beside init.lua loads dictation_keys");
+    else add("hammerspoon require", "fail", `init.lua has no active require("dictation_keys") line`);
 
-  if (moduleSource !== null) {
-    const { bun, script } = adapterPaths(moduleSource, paths.home);
-    if (!bun || !script) add("keyboard adapter", "warn", "could not read BUN and SCRIPT from the module; paths not verified");
-    else if (!existsSync(bun)) add("keyboard adapter", "fail", `module launches ${bun}, which does not exist`);
-    else if (!existsSync(script)) add("keyboard adapter", "fail", `module runs ${t(script)}, which does not exist`);
-    else if (resolve(script) !== join(paths.repoDir, "src", "keyboard.ts")) {
-      add("keyboard adapter", "warn", `module runs ${t(script)}, outside the configured clone`);
-    } else add("keyboard adapter", "ok", `${bun} runs ${t(script)}`);
+    if (moduleSource !== null) {
+      const { bun, script } = adapterPaths(moduleSource, paths.home);
+      if (!bun || !script) add("keyboard adapter", "warn", "could not read BUN and SCRIPT from the module; paths not verified");
+      else if (!existsSync(bun)) add("keyboard adapter", "fail", `module launches ${bun}, which does not exist`);
+      else if (!existsSync(script)) add("keyboard adapter", "fail", `module runs ${t(script)}, which does not exist`);
+      else if (resolve(script) !== join(paths.repoDir, "src", "keyboard.ts")) {
+        add("keyboard adapter", "warn", `module runs ${t(script)}, outside the configured clone`);
+      } else add("keyboard adapter", "ok", `${bun} runs ${t(script)}`);
+    }
   }
 
   const leftovers = retiredMuteLeftovers(paths);
@@ -561,7 +666,7 @@ export function runChecks(env: DictationEnv): CheckResult[] {
     add("log", "info", `${t(paths.log)} last: ${lines.at(-1) || "(empty)"}`);
   } else add("log", "info", `${t(paths.log)} not written yet (no presses so far)`);
 
-  add("accessibility", "info", "not readable by a script: Stream Deck and Hammerspoon need it in Privacy & Security → Accessibility");
+  add("accessibility", "info", `not readable by a script: Stream Deck and ${layer?.label ?? "Hammerspoon"} need it in Privacy & Security → Accessibility`);
   return out;
 }
 
@@ -617,7 +722,7 @@ export function removeRetiredMute(env: DictationEnv): void {
 export function appendRequire(paths: DictationPaths): void {
   const initLua = join(paths.hammerspoonDir, "init.lua");
   const current = existsSync(initLua) ? readFileSync(initLua, "utf8") : "";
-  invariant(!hasActiveRequire(current), "appendRequire: init.lua already requires dictation_keys; a second line would load it twice");
+  invariant(configLoadsModule(initLua) === null, "appendRequire: the config already loads dictation_keys; a second line would load it twice");
   mkdirSync(paths.hammerspoonDir, { recursive: true });
   const sep = current === "" || current.endsWith("\n") ? "" : "\n";
   writeFileSync(initLua, `${current}${sep}require("dictation_keys") -- Dictation: Right Ctrl+J tap-or-hold\n`);
@@ -648,7 +753,8 @@ export function planSetup(env: DictationEnv, opts: { fetch: boolean }): Step[] {
 
   // 1. Apps: setup cannot install them.
   const app = env.app;
-  const allApps = [...(app ? [app] : []), ...HELPER_APPS];
+  const layer = env.keyboardLayer ?? null;
+  const allApps = [...(app ? [app] : []), ...helperApps(layer)];
   const missingApps = allApps.filter((a) => !findApp(paths.appDirs, a.bundleId, env.run));
   steps.push(
     !app
@@ -659,7 +765,7 @@ export function planSetup(env: DictationEnv, opts: { fetch: boolean }): Step[] {
           id: "apps",
           title: "apps",
           state: "blocked",
-          detail: `Install ${missingApps.map((a) => a.label).join(", ")} first: brew install --cask ${missingApps.map((a) => a.cask).join(" ")}`,
+          detail: `Install ${missingApps.map((a) => a.label).join(", ")} first${missingApps.some((a) => a.cask) ? `: brew install --cask ${missingApps.flatMap((a) => (a.cask ? [a.cask] : [])).join(" ")}` : ""}`,
         },
   );
 
@@ -719,43 +825,46 @@ export function planSetup(env: DictationEnv, opts: { fetch: boolean }): Step[] {
     );
   }
 
-  // 4. Hammerspoon module link.
-  const link = join(paths.hammerspoonDir, MODULE_FILE);
-  const target = join(repoDir, "keyboard", MODULE_FILE);
-  const linkStat = lstatOrNull(link);
-  const linkStep = (state: StepState, detail: string): Step =>
-    state === "todo"
-      ? { id: "hammerspoon-link", title: "hammerspoon module", state, detail, apply: () => linkModule(paths) }
-      : { id: "hammerspoon-link", title: "hammerspoon module", state, detail };
-  if (!linkStat) steps.push(linkStep("todo", `link ${t(link)} → ${t(target)}`));
-  else if (!linkStat.isSymbolicLink()) steps.push(linkStep("blocked", `${t(link)} is a regular file; move it aside so setup can link the repo's module`));
-  else {
-    const pointsAt = resolve(dirname(link), readlinkSync(link));
-    let same = pointsAt === target;
-    if (!same && existsSync(target)) {
-      try {
-        same = realpathSync(link) === realpathSync(target);
-      } catch {
-        same = false; // Dangling link: it needs repointing.
+  // 4-5. Hammerspoon module link and require line; a USER-defined keyboard layer replaces both.
+  if (!layer) {
+    // 4. Hammerspoon module link.
+    const link = join(paths.hammerspoonDir, MODULE_FILE);
+    const target = join(repoDir, "keyboard", MODULE_FILE);
+    const linkStat = lstatOrNull(link);
+    const linkStep = (state: StepState, detail: string): Step =>
+      state === "todo"
+        ? { id: "hammerspoon-link", title: "hammerspoon module", state, detail, apply: () => linkModule(paths) }
+        : { id: "hammerspoon-link", title: "hammerspoon module", state, detail };
+    if (!linkStat) steps.push(linkStep("todo", `link ${t(link)} → ${t(target)}`));
+    else if (!linkStat.isSymbolicLink()) steps.push(linkStep("blocked", `${t(link)} is a regular file; move it aside so setup can link the repo's module`));
+    else {
+      const pointsAt = resolve(dirname(link), readlinkSync(link));
+      let same = pointsAt === target;
+      if (!same && existsSync(target)) {
+        try {
+          same = realpathSync(link) === realpathSync(target);
+        } catch {
+          same = false; // Dangling link: it needs repointing.
+        }
       }
+      steps.push(same ? linkStep("ok", `${t(link)} → ${t(target)}`) : linkStep("todo", `repoint ${t(link)} (now → ${t(pointsAt)})`));
     }
-    steps.push(same ? linkStep("ok", `${t(link)} → ${t(target)}`) : linkStep("todo", `repoint ${t(link)} (now → ${t(pointsAt)})`));
-  }
 
-  // 5. init.lua require line.
-  const initLua = join(paths.hammerspoonDir, "init.lua");
-  const initText = existsSync(initLua) ? readFileSync(initLua, "utf8") : "";
-  steps.push(
-    hasActiveRequire(initText)
-      ? { id: "hammerspoon-require", title: "hammerspoon require", state: "ok", detail: "init.lua already requires dictation_keys" }
-      : {
-          id: "hammerspoon-require",
-          title: "hammerspoon require",
-          state: "todo",
-          detail: existsSync(initLua) ? `append require("dictation_keys") to ${t(initLua)}` : `create ${t(initLua)} with require("dictation_keys")`,
-          apply: () => appendRequire(paths),
-        },
-  );
+    // 5. init.lua require line.
+    const initLua = join(paths.hammerspoonDir, "init.lua");
+    const initText = existsSync(initLua) ? readFileSync(initLua, "utf8") : "";
+    steps.push(
+      configLoadsModule(initLua) !== null
+        ? { id: "hammerspoon-require", title: "hammerspoon require", state: "ok", detail: hasActiveRequire(initText) ? "init.lua already requires dictation_keys" : "the manifest beside init.lua already loads dictation_keys" }
+        : {
+            id: "hammerspoon-require",
+            title: "hammerspoon require",
+            state: "todo",
+            detail: existsSync(initLua) ? `append require("dictation_keys") to ${t(initLua)}` : `create ${t(initLua)} with require("dictation_keys")`,
+            apply: () => appendRequire(paths),
+          },
+    );
+  }
 
   // 5b. The retired CoreAudio mute app.
   const leftovers = retiredMuteLeftovers(paths);
@@ -778,11 +887,11 @@ export function planSetup(env: DictationEnv, opts: { fetch: boolean }): Step[] {
   return steps;
 }
 
-export const humanSteps = (app: DictationApp | null): string[] => [
-  "Grant Accessibility to Stream Deck and Hammerspoon: System Settings → Privacy & Security → Accessibility.",
+export const humanSteps = (app: DictationApp | null, layer: KeyboardLayer | null = null): string[] => [
+  `Grant Accessibility to Stream Deck and ${layer?.label ?? "Hammerspoon"}: System Settings → Privacy & Security → Accessibility.`,
   "Restart Stream Deck (quit and reopen) so it loads the plugin.",
   `In Stream Deck, drag "${ACTION_NAME}" from the LifeOS category onto the pedal.`,
-  "Reload Hammerspoon: menu bar icon → Reload Config.",
+  layer ? `Make sure ${layer.label} is running; it watches Right Ctrl+J and starts the keyboard listener.` : "Reload Hammerspoon: menu bar icon → Reload Config.",
   app?.onboarding ?? "Open the dictation app, sign in, and grant it Microphone and Accessibility.",
   "Run: bun LIFEOS/DICTATION/Dictation.ts check",
 ];
@@ -804,13 +913,14 @@ export function runSetup(env: DictationEnv, opts: { dryRun: boolean }): SetupOut
 
 // ─── CLI ──────────────────────────────────────────────────────────────────────
 
-const HELP = `Dictation 2.0.0 — pedal and keyboard push-to-talk for the dictation app
+const HELP = `Dictation 2.1.0 — pedal and keyboard push-to-talk for the dictation app
 
   check              verify each piece; exit 1 naming the failed ones
   setup [--dry-run]  clone or update the repo, build the plugin, link and require
-                     the Hammerspoon module, remove the retired mute
-                     app, point the pedal at the dictation app; then list
-                     the by-hand steps. --dry-run writes nothing.
+                     the Hammerspoon module (unless the USER zone names another
+                     keyboard layer), remove the retired mute app, point the pedal
+                     at the dictation app; then list the by-hand steps.
+                     --dry-run writes nothing.
 
 Doc: LIFEOS/DOCUMENTATION/Dictation/DictationSystem.md`;
 
@@ -828,6 +938,7 @@ export function buildEnv(): DictationEnv {
     config: { repoUrl, repoDir: loaded.repoDir },
     configPath,
     app: loadApp(defaultAppPath()),
+    keyboardLayer: loadKeyboardLayer(defaultAppPath()),
     appPath: defaultAppPath(),
     run: realRunner,
     bunPath: process.execPath,
@@ -847,7 +958,7 @@ function printCheck(results: CheckResult[]): number {
   return 0;
 }
 
-function printSetup(outcome: SetupOutcome, dryRun: boolean, app: DictationApp | null): number {
+function printSetup(outcome: SetupOutcome, dryRun: boolean, app: DictationApp | null, layer: KeyboardLayer | null): number {
   const width = Math.max(...outcome.steps.map((s) => s.title.length));
   const label = (s: StepState) => (s === "todo" ? (dryRun ? "would" : "do") : s === "blocked" ? "BLOCKED" : s);
   console.log(dryRun ? "Dictation setup — dry run, nothing written\n" : "Dictation setup\n");
@@ -859,7 +970,7 @@ function printSetup(outcome: SetupOutcome, dryRun: boolean, app: DictationApp | 
   }
   if (!dryRun) console.log(outcome.applied.length ? `\nApplied: ${outcome.applied.join(", ")}` : "\nNothing to change.");
   console.log("\nThen, by hand:");
-  humanSteps(app).forEach((h, i) => console.log(`  ${outcome.steps.length + i + 1}. ${h}`));
+  humanSteps(app, layer).forEach((h, i) => console.log(`  ${outcome.steps.length + i + 1}. ${h}`));
   return 0;
 }
 
@@ -875,7 +986,7 @@ async function main(): Promise<number> {
     if (unknown.length) throw new Error(`setup: unknown argument ${unknown.join(" ")}`);
     const dryRun = rest.includes("--dry-run");
     const env = buildEnv();
-    return printSetup(runSetup(env, { dryRun }), dryRun, env.app);
+    return printSetup(runSetup(env, { dryRun }), dryRun, env.app, env.keyboardLayer ?? null);
   }
   throw new Error(`unknown command: ${cmd}\n\n${HELP}`);
 }

@@ -2,9 +2,7 @@
 // input running right now? Voice mode uses it to stop the DA's speech the instant
 // the principal starts dictating (barge-in).
 //
-// Ported from the pedal repo's src/audio.ts (the same probe the pedal uses to
-// tell a start press from a stop press). Kept here rather than imported because
-// LifeOS must not depend on a sibling checkout. Nothing here changes audio state.
+// The probe reads the current microphone input state without changing it.
 // macOS only: every other platform answers false.
 //
 // The app is named in LIFEOS/USER/CUSTOMIZATIONS/DICTATION/App.ts; its bundle

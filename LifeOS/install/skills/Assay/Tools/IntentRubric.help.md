@@ -15,7 +15,7 @@ bun skills/Assay/Tools/IntentRubric.ts suite <intent.md | skills/<Skill>> --name
 - `--judge-level` pins the judge level in the suite. Omit it for EvalRunner's calibrated-cheap default ('low' with an earned calibration record, else 'high'); a pinned 'low' on an uncalibrated suite runs provisional, as any explicit level does.
 - The source is one intent file (`skills/<S>/Intents/<I>.md`, or the `SKILL.md` of a skill with no `Intents/`) or a skill directory (every `Intents/*.md`, sorted). An intent with no Ideal State bullets is skipped with a line on stderr, never silently.
 
-- `--compile-fixtures` writes, per case, one output for each bullet that breaks exactly that bullet and meets the rest (`compileFixtures`, level `max`); fixtures a case brings in `fixtures:` win.
+- `--compile-fixtures` writes, per case, one output for each bullet that breaks exactly that bullet and meets the rest (`compileFixtures`, on the author rung: `authorLevel()` in `LIFEOS/ASSAY/Author.ts`); fixtures a case brings in `fixtures:` win.
 
 Exit: 0 ok · 1 no usable Ideal State, no adversarial fixture, or the generated suite does not validate · 64 usage.
 

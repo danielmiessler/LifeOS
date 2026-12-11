@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1
+ * @version 1.0.0.4
  * FalsePassDraft.ts — a false pass or a principal overrule drafts that criterion's eval revision
  * (ISA 20261010-evals-in-the-isa, ISC-40).
  *
@@ -15,7 +15,7 @@
  * otherwise it is a new block. Every draft is round-tripped through parseEvalsText and the result recorded.
  *
  * It files ONE Upgrades item (source "assay-miss") per receipt and check. It is a recommendation: nothing lands in an
- * ISA without the principal's yes (OPERATIONAL_PREFERENCES § Autonomy & approval). This module never writes an ISA.
+ * ISA without the principal's yes (PREFERENCES § Autonomy & approval). This module never writes an ISA.
  *
  * Cost: no model call, ever. The question text is drafted deterministically from the complaint words; a complaint too
  * thin to word a question (fewer than three content words) drafts an `<EDIT: …>` placeholder and is marked
@@ -160,8 +160,7 @@ export function pickCriterion(criteria: string[] | undefined, titles: Map<string
 }
 
 function quoteArg(p: string): string {
-  if (!/[\s'"]/.test(p)) return p;
-  return p.includes("'") ? `"${p}"` : `'${p}'`;
+  return "'" + p.replaceAll("'", "'\\''") + "'";
 }
 
 function kindOfPath(p: string): string {
@@ -176,7 +175,9 @@ function kindOfPath(p: string): string {
 // ── YAML rendering (every scalar JSON-quoted, which YAML reads as a double-quoted string) ──
 
 type QuestionDraft = { id: string; kind: string; claim?: string; instructions: string; criteria?: unknown; options?: unknown; producer: string; caller: string };
-type DraftStage = { kind: EvalCheckKind; checks: Array<string | QuestionDraft> };
+/** An extract check is kept whole: yaml reads the JSON of the object as the same map. */
+type ExtractDraft = { extract: Record<string, unknown> };
+type DraftStage = { kind: EvalCheckKind; checks: Array<string | QuestionDraft | ExtractDraft> };
 
 const q = (s: string) => JSON.stringify(s);
 
@@ -194,7 +195,7 @@ export function renderBlock(isc: string, title: string, stages: DraftStage[]): s
   const body: string[] = ["stages:"];
   for (const s of stages) {
     body.push(`  - ${s.kind}:`);
-    for (const c of s.checks) body.push(...(typeof c === "string" ? [`      - ${q(c)}`] : renderQuestion(c)));
+    for (const c of s.checks) body.push(...(typeof c === "string" ? [`      - ${q(c)}`] : "extract" in c ? [`      - ${JSON.stringify(c.extract)}`] : renderQuestion(c)));
   }
   const heading = title ? `### ${isc} · ${squash(title).slice(0, 120)}` : `### ${isc}`;
   return [heading, "", "```yaml", ...body, "```"].join("\n");
@@ -204,7 +205,8 @@ export function renderBlock(isc: string, title: string, stages: DraftStage[]): s
 export function stagesOf(e: StagedEval): DraftStage[] {
   return e.stages.map((s) => ({
     kind: s.checks[0]!.kind,
-    checks: s.checks.map((c): string | QuestionDraft => {
+    checks: s.checks.map((c): string | QuestionDraft | ExtractDraft => {
+      if (c.kind === "extract" && c.extract) return { extract: { ...c.extract } };
       if (c.kind !== "glance" || !c.question) return c.tool;
       const g = c.question;
       return { id: g.id, kind: g.kind, claim: g.claim, instructions: g.instructions, criteria: g.criteria, options: g.options, producer: g.state.producer, caller: g.caller };
@@ -243,7 +245,7 @@ function draftQuestion(event: MissEvent, checkId: string, artifactPath: string |
     trueCase = "has the quality the principal chose for";
     falseCase = "lacks it, as the overruled winner did";
   }
-  const producer = artifactPath ? `cat ${quoteArg(artifactPath)}` : "cat <EDIT: path to the artifact under check>";
+  const producer = artifactPath ? `cat -- ${quoteArg(artifactPath === "-" ? "./-" : artifactPath)}` : "cat <EDIT: path to the artifact under check>";
   const producer_note = !artifactPath
     ? "No artifact path was recorded; set the producer before compiling."
     : TEXT_KINDS.has(artifactKind) ? undefined

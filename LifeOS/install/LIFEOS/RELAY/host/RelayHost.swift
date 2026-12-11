@@ -3,8 +3,7 @@
 // launchd runs this inside "LifeOS Relay.app"; it runs the bridge (`bun index.ts`) as a child.
 // macOS attributes privacy access to the app a process tree descends from, so the grants this
 // app holds (Contacts, Calendars, Reminders, Photos, control of other apps) cover every tool the
-// text line runs. A bare launchd `bun` has no identity to grant, which is why a texted
-// "add that number to my contact" failed on 2026-10-16.
+// text line runs. A bare launchd `bun` process has no application identity to grant access to.
 //
 //   RelayHost -- <program> [args...]   run the bridge as a child (how launchd starts it)
 //   RelayHost --request <file>         ask for each grant not yet asked, then write the states (run through `open`)

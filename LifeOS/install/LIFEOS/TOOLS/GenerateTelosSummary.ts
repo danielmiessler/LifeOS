@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.6.5
+ * @version 1.0.6.10
  * GenerateTelosSummary.ts — Reads TELOS source files and generates a compressed
  * ~60-line summary for boot context loading.
  *
@@ -9,18 +9,15 @@
  * Reads from: ~/.claude/LIFEOS/USER/TELOS/*.md (source files)
  * Writes to:  ~/.claude/LIFEOS/USER/TELOS/PRINCIPAL_TELOS.md
  *
- * Design decisions (from Council debate 2026-03-26):
- * - Generated, never hand-authored (Reed's precondition)
- * - Structural compression preserving causal links (M→G→P→S chains)
- * - ~60 lines targeting signal density over completeness (Nyx's constraint)
- * - Staleness detection via timestamp (Vex's TTL requirement)
+ * Generate the summary from source, preserve the links between mission, goals, problems, and solutions,
+ * target roughly 60 lines, and include a timestamp so readers can detect stale summaries.
  */
 
 import { readFileSync, writeFileSync, existsSync } from 'fs';
 import { join } from 'path';
-import { lifeosUserDir } from './LifeosConfig';
+import { lifeosUserDir, loadLifeosConfig } from './LifeosConfig';
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
-import { parseRisksMarkdown, summaryLines as riskSummaryLines, SUMMARY_HEADER as RISK_HEADER } from './TelosRisks'; // the `## Risks (RN)` register, 2026-09-10
+import { loadSources, summaryLines as riskSummaryLines, SUMMARY_HEADER as RISK_HEADER } from '../CASSANDRA/Cassandra'; // states from Cassandra, so the summary agrees with /risk (Cassandra ISA ISC-32)
 import { exciseRegions } from './TelosRegions';
 
 const TELOS_DIR = join(lifeosUserDir(), 'TELOS');
@@ -29,15 +26,15 @@ const OUTPUT_PATH = join(TELOS_DIR, 'PRINCIPAL_TELOS.md');
 interface ParsedItem {
   id: string;
   text: string;
-  body?: string; // optional body text for heading-form items
+  bulletText?: string; // first line without the folded continuation
+  body?: string;
 }
 
 /**
  * Truncate text, preferring a sentence boundary over a word boundary.
  *
  * A word-boundary cut mid-clause turns a goal into a fragment that reads as a
- * different claim than the one written ("Ship the course by end of
- * the year (moat lines only:..."). When a sentence ends late enough in the window
+ * different claim than the one written. When a sentence ends late enough in the window
  * to still carry the point, ending there keeps the summary readable and
  * truthful; otherwise the word-boundary cut stands.
  *
@@ -56,7 +53,9 @@ function truncate(text: string, max: number): string {
 // LIFEOS/USER/TELOS/TELOS.md is the single source of truth as of 2026-05-01;
 // the per-file reads here fall back to that section when the legacy file
 // has been archived (Archive/2026-05-01/<filename>).
-const LEGACY_FILE_TO_SECTION: Record<string, string> = {
+// Exported so UpdateTelos routes a split-file write (GOALS.md, WRONG.md ...) to the
+// matching TELOS.md section instead of re-creating the split file (public issue #2291).
+export const LEGACY_FILE_TO_SECTION: Record<string, string> = {
   'MISSION.md':    'mission',
   'GOALS.md':      'goals',
   'PROBLEMS.md':   'problems',
@@ -97,7 +96,12 @@ function loadTelosSections(): Record<string, string> {
     const m = line.match(/^##\s+(.+?)\s*$/);
     if (m) {
       flush();
-      title = m[1].replace(/\s*[—–-].*$/, '').replace(/\s*\(.*\)\s*$/, '').trim();
+      // Strip the trailing parenthetical FIRST, then cut only at a SPACED dash. The old
+      // order ran an unspaced-dash cut first, so a hyphen inside the parenthetical
+      // ("## Wisdom (Hard-Won Lessons)") split the heading and the section key came out
+      // as "wisdom (hard". Same normalization as Pulse's parseTelosUnifiedContent.
+      // public PR #2328, @m8ryx
+      title = m[1].replace(/\s*\(.*\)\s*$/, '').replace(/\s+[—–-]\s+.*$/, '').trim();
       body = [];
     } else if (title !== null) {
       body.push(line);
@@ -124,7 +128,7 @@ export function hasRealContent(text: string): boolean {
   const isSample = (l: string) => /\(sample\b/i.test(l);
   const isStructural = (l: string) =>
     /^-{3,}$/.test(l) ||
-    (/^#{1,6}\s/.test(l) && !/^#{1,6}\s+[A-Z]+\d+\w?:/.test(l)) ||
+    (/^#{1,6}\s/.test(l) && !matchTypedHeading(l)) ||
     /^[*_].*[*_]$/.test(l);
   return text
     .replace(/<!--[\s\S]*?-->/g, '')
@@ -187,6 +191,8 @@ function withSamples<T>(fn: () => T): T {
 // untouched (public issue #1883, @catchingknives).
 const isPlaceholder = (text: string) =>
   !INCLUDE_SAMPLES && (/\(sample\b/i.test(text) || /^\[.*\]$/.test(text.trim()));
+const isTombstone = (text: string) => /^\[DROPPED\b/i.test(text);
+const isHiddenEntry = (text: string) => isPlaceholder(text) || (!INCLUDE_SAMPLES && isTombstone(text));
 
 // Markdown scaffolding no parse path may turn into an item: horizontal rules,
 // headings, blockquote callouts (every shipped template writes its guidance
@@ -206,54 +212,86 @@ const isScaffolding = (line: string): boolean => {
     /^\|.*\|$/.test(l) || /^\|?[\s:|-]+\|?$/.test(l);
 };
 
-/**
- * Parse items in format "- **ID**: text", "- ID: text", or H3 heading "### ID: text".
- * The unified TELOS.md uses H3 headings (### M0:, ### G0:, etc.) for typed-ID
- * sections (Mission, Goals, Problems, Challenges) — bullets in others (Narratives,
- * Models, Wisdom). Accept both shapes so the parser doesn't silently render empty
- * sections when the source format shifts.
- */
-function parseItems(content: string, fallbackPrefix?: string): ParsedItem[] {
+/** Match an entry after its list marker or heading hashes. */
+function matchTypedEntry(source: string): ParsedItem | null {
+  const bold = source.match(/^(\*{1,2})(.*?)\1(.*)$/);
+  const entry = bold ? bold[2] : source;
+  const prefix = entry.match(/^(?:([A-Za-z]+)[ \t]+)?([A-Z]+\d+\w?)(?=$|[ \t]*[:—–]|[ \t]+-[ \t])/);
+  if (!prefix) return null;
+  const [lead, label, id] = prefix;
+  if (label && label[0].toUpperCase() !== id[0]) return null;
+
+  const rest = entry.slice(lead.length).trim();
+  if (!bold) {
+    return rest.startsWith(':') ? { id, text: rest.slice(1).trim() } : null;
+  }
+  const outside = bold[3].trim();
+  if (!rest && !outside.startsWith(':')) return null;
+
+  const title = rest.replace(/^[:—–-]\s*/, '').replace(/:\s*$/, '').trim();
+  const detail = outside.replace(/^[:—–-]\s*/, '').replace(/^\*+\s*/, '');
+  const text = title && detail ? title + ' — ' + detail : title || detail;
+  return text ? { id, text } : null;
+}
+
+function matchTypedHeading(line: string) {
+  const heading = line.trimEnd().match(/^(#{1,6})\s+(.+)$/);
+  if (!heading) return null;
+  const item = matchTypedEntry(heading[2]);
+  return item ? { ...item, level: heading[1].length } : null;
+}
+
+function foldBullet(lines: string[], start: number, firstLine: string): { text: string; body: string } {
+  const parts: string[] = [];
+  for (let i = start + 1; i < lines.length; i++) {
+    const continuation = lines[i].trimEnd().match(/^[ \t]+(\S.*)$/)?.[1];
+    if (!continuation || /^(?:#{1,6}|[-+*]|\d+[.)])(?:\s|$)/.test(continuation)) break;
+    parts.push(continuation.trim());
+  }
+  const body = parts.join(' ');
+  return { text: body ? `${firstLine} ${body}` : firstLine, body };
+}
+
+function headingBody(lines: string[], start: number): string {
+  const body: string[] = [];
+  for (let j = start + 1; j < lines.length && !/^#{2,3}\s/.test(lines[j]); j++) body.push(lines[j]);
+  return body.join(' ').replace(/<!--[\s\S]*?-->/g, '').replace(/\s+/g, ' ').trim();
+}
+
+function parseTypedItems(content: string): ParsedItem[] {
   const items: ParsedItem[] = [];
   const lines = content.split('\n');
 
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    // Bullet form: "- **M0**: text", "- M0: text", or colon-inside-bold "- **M0:** text".
-    // The trailing asterisk strip handles the colon-inside-bold shape, which
-    // otherwise leaks a literal "** " into the rendered summary (issue #1113).
-    const bullet = line.match(/^-\s+\*?\*?([A-Z]+\d+\w?)\*?\*?:\s*(.+)/);
+    const line = lines[i].trimEnd();
+    const bullet = line.match(/^-\s+(.+)$/);
     if (bullet) {
-      items.push({ id: bullet[1], text: bullet[2].replace(/^\*+\s*/, '').trim() });
-      continue;
-    }
-    // H3 heading form: "### M0: text" (the unified TELOS.md style)
-    // public issue #2085, @MatiasBarboza: capture body text for explicit status markers
-    const heading = line.match(/^#{3}\s+([A-Z]+\d+\w?):\s*(.+)/);
-    if (heading) {
-      const body: string[] = [];
-      for (let j = i + 1; j < lines.length && !/^#{2,3}\s/.test(lines[j]); j++) body.push(lines[j]);
-      const bodyText = body.join(' ').replace(/<!--[\s\S]*?-->/g, '').replace(/\s+/g, ' ').trim();
-      items.push({ id: heading[1], text: heading[2].trim(), body: bodyText });
+      const { text, body } = foldBullet(lines, i, bullet[1]);
+      const item = matchTypedEntry(text);
+      if (item?.text) {
+        const firstLine = body ? matchTypedEntry(bullet[1])?.text ?? '' : item.text;
+        items.push({ ...item, text: item.text.replace(/^\*+\s*/, ''), bulletText: firstLine.replace(/^\*+\s*/, ''), body });
+      }
+    } else {
+      const heading = matchTypedHeading(line);
+      if (heading?.level === 3 && heading.text) {
+        items.push({ id: heading.id, text: heading.text, body: headingBody(lines, i) });
+      }
     }
   }
-  // H2 heading form with body: "## M0: title" followed by prose until the next
-  // heading (public issue #1538, @waveman2020-sudo). Line-based matching alone
-  // dropped the ID'd heading and let its multi-paragraph body fall through to
-  // the positional-prose fallback, silently fragmenting one entry into fake
-  // sequential items. Runs only when no bullet/H3 items matched, so existing
-  // formats keep byte-identical output; explicit IDs still win over prose.
+  // Legacy H2 entries include their body and take precedence over ID-less prose.
   if (items.length === 0) {
-    const h2Re = /^#{2}\s+([A-Z]+\d+\w?):\s*(.+)$/;
     for (let i = 0; i < lines.length; i++) {
-      const m = lines[i].match(h2Re);
-      if (!m) continue;
-      const body: string[] = [];
-      for (let j = i + 1; j < lines.length && !/^#{2,3}\s/.test(lines[j]); j++) body.push(lines[j]);
-      const bodyText = body.join(' ').replace(/<!--[\s\S]*?-->/g, '').replace(/\s+/g, ' ').trim();
-      items.push({ id: m[1], text: bodyText ? `${m[2].trim()} — ${bodyText}` : m[2].trim() });
+      const heading = matchTypedHeading(lines[i]);
+      if (heading?.level !== 2 || !heading.text) continue;
+      items.push({ id: heading.id, text: [heading.text, headingBody(lines, i)].filter(Boolean).join(' — ') });
     }
   }
+  return items;
+}
+
+function parseItems(content: string, fallbackPrefix?: string): ParsedItem[] {
+  const items = parseTypedItems(content);
   // Fallback: ID-less prose (2026-06-08 TELOS rewrite). Explicit IDs always win;
   // this path only runs when zero ID-form items matched.
   if (items.length === 0 && fallbackPrefix) {
@@ -263,7 +301,7 @@ function parseItems(content: string, fallbackPrefix?: string): ParsedItem[] {
   // content — PRINCIPAL_TELOS.md is @-imported every session (public issue #1528, @vichong).
   // \b not literal ")": templates also write "(sample — …)" variants, which the
   // literal match let through into fresh installs (public issue #1671, @catchingknives).
-  return items.filter(item => !isPlaceholder(item.text));
+  return items.filter(item => !isHiddenEntry(item.text));
 }
 
 /**
@@ -327,8 +365,7 @@ function parseMissions(): string[] {
  * file/section with no headings at all, like the unified TELOS.md goals
  * section) is active. Bullets without explicit IDs get positional IDs so the
  * template's plain-bullet Deferred/Completed sections render instead of being
- * silently dropped. (Replaces the old num>=9/[0,1] numeric heuristic, which
- * encoded one personal file's history and misclassified everyone else's goals.)
+ * silently dropped. Section and item text determine the goal bucket.
  */
 function parseGoals(): { active: string[]; deferred: string[]; completed: string[] } {
   const content = readTelosFile('GOALS.md');
@@ -372,6 +409,15 @@ function parseGoals(): { active: string[]; deferred: string[]; completed: string
       return false;
     });
   const CHECKBOX_COMPLETED = /(?:^|[\s(—–-])(?:✅|\[[xX]\])/;
+  // public issue #2606, @count23IO: a goal the principal dropped is left out of the
+  // summary like a `[DROPPED` one. Same discipline as the markers above: an
+  // UPPERCASE token (not negated) or an explicit Status value, never lower-case prose.
+  const DROPPED_TOKENS = ['DROPPED', 'RETIRED', 'ABANDONED', 'CANCELLED', 'CANCELED'] as const;
+  const DROPPED_STATUS = new Set(['dropped', 'retired', 'abandoned', 'cancelled', 'canceled']);
+  const statusWord = (text: string): string | null => {
+    const m = text.match(/(?:^|[\s*])status\s*:\s*\**\s*([A-Za-z]+)/i);
+    return m ? m[1].toLowerCase() : null;
+  };
   const bracketTag = (text: string, tokens: readonly string[]): boolean =>
     new RegExp(`\\[(?:${tokens.join('|')}|ON HOLD)\\]`, 'i').test(text);
   const STATUS_FIELD = /(?:^|\n|\s)status\s*:\s*\**\s*([A-Za-z ]+)/i;
@@ -384,10 +430,15 @@ function parseGoals(): { active: string[]; deferred: string[]; completed: string
     // TELOS GOALS block is ID-less prose, so every marker lives in `text`.
     const text = [itemText, body].filter(Boolean).join(' ');
     if (!text) return bucketOf(heading);
+    // Dropped wins over every other marker, and only the item's own title line is
+    // scanned for tokens and checkboxes: a ticked "- [x] step" in a goal's body is
+    // progress, not completion of the goal.
+    const word = statusWord(text);
+    if ((word && DROPPED_STATUS.has(word)) || hasUpperToken(itemText, DROPPED_TOKENS)) return null;
     const status = statusValue(text);
     if (status && COMPLETED_STATUS.has(status)) return 'completed';
     if (status && DEFERRED_STATUS.has(status)) return 'deferred';
-    if (CHECKBOX_COMPLETED.test(text) || hasUpperToken(text, COMPLETED_TOKENS)) return 'completed';
+    if (CHECKBOX_COMPLETED.test(itemText) || hasUpperToken(text, COMPLETED_TOKENS)) return 'completed';
     if (bracketTag(text, DEFERRED_TOKENS) || hasUpperToken(text, DEFERRED_TOKENS)) return 'deferred';
     // No override found; fall back to section heading
     return bucketOf(heading);
@@ -399,11 +450,7 @@ function parseGoals(): { active: string[]; deferred: string[]; completed: string
   let currentHeading = '';
   let currentLines: string[] = [];
 
-  // The INITIAL unnamed section (heading '') is real goal content and must be
-  // kept: the live TELOS `## GOALS` block is prose with no internal H2/H3 at
-  // all, so requiring a heading before pushing dropped every goal in the file
-  // and generate() then exited 1 on zero items. bucketOf('') buckets it active,
-  // exactly as the pre-#2085 parser's `current = 'active'` seed did.
+  // Keep goal prose before the first subheading. An unnamed section defaults to active.
   const pushSection = () => {
     if (currentHeading || currentLines.some(l => l.trim())) {
       sections.push({ heading: currentHeading, lines: currentLines });
@@ -426,26 +473,24 @@ function parseGoals(): { active: string[]; deferred: string[]; completed: string
   // assigned globally below (in document order, across sections).
   const parseSection = (section: SectionLines): Array<ParsedItem & { sectionHeading: string }> => {
     const text = section.lines.join('\n');
-    const withIds = parseItems(text);
-    if (withIds.length > 0) return withIds.map(item => ({ ...item, sectionHeading: section.heading }));
-    // isPlaceholder here, not just in parseItems: when every ID'd goal is a
-    // template sample, parseItems() correctly returns zero and this plain-bullet
-    // path re-collected the very same lines unfiltered, so the shipped samples
-    // landed in the summary wearing fresh positional IDs.
-    //
-    // The prose fallback is keyed on the PRE-filter bullet count, matching the
-    // order parseItems() already uses. Deciding it on the filtered count means a
-    // wholly-sample bullet list falls through to the template's own guidance
-    // prose, which is a worse leak than the samples were.
-    // public issue #1815, @tzioup (adjacent: sample text leaked through the
-    // plain-bullet and wisdom paths)
-    const bullets = section.lines
-      .map(l => l.match(/^-\s+(.+)$/))
-      .filter((m): m is RegExpMatchArray => m !== null);
+    const withIds = parseTypedItems(text).filter(item => isTombstone(item.text) || !isPlaceholder(item.text));
+    const withSection = (item: ParsedItem) => ({ ...item, sectionHeading: section.heading });
+    if (withIds.some(item => !isHiddenEntry(item.text))) return withIds.map(withSection);
+
+    // A retired ID still belongs to its goal. If no typed goal renders, keep
+    // the plain-bullet fallback without assigning a second ID to that entry.
+    const bullets = section.lines.flatMap((line, index) => {
+      const bullet = line.trimEnd().match(/^-\s+(.+)$/);
+      if (!bullet) return [];
+      const bulletText = bullet[1].trim();
+      return [{ id: '', bulletText, ...foldBullet(section.lines, index, bulletText) }];
+    });
     if (bullets.length > 0) {
-      return bullets.filter(m => !isPlaceholder(m[1])).map(m => ({ id: '', text: m[1].trim(), sectionHeading: section.heading }));
+      const positional = bullets.filter(({ text }) => !matchTypedEntry(text)?.text && !isPlaceholder(text));
+      return [...withIds, ...positional].map(withSection);
     }
-    return paragraphItems(text, '').map(i => ({ id: '', text: i.text, sectionHeading: section.heading }));
+    if (withIds.length > 0) return withIds.map(withSection);
+    return paragraphItems(text, '').map(i => withSection({ id: '', text: i.text }));
   };
 
   // Parse all sections and rebucket based on item bodies
@@ -463,21 +508,18 @@ function parseGoals(): { active: string[]; deferred: string[]; completed: string
   for (const item of allParsed) if (!item.id) item.id = `G${idx++}`;
   const parsed: Record<Bucket, ParsedItem[]> = { active: [], deferred: [], completed: [] };
   for (const item of allParsed) {
-    const { sectionHeading, ...cleanItem } = item as any;
-    const bucket = bucketOfItem(sectionHeading, item.text, item.body);
+    const { sectionHeading, ...cleanItem } = item;
+    const tombstone = isTombstone(item.text);
+    if (tombstone && !INCLUDE_SAMPLES) continue;
+    const bucket = tombstone ? bucketOf(sectionHeading) : bucketOfItem(sectionHeading, item.bulletText ?? item.text, item.body);
     if (bucket) parsed[bucket].push(cleanItem);
   }
 
-  // A goal whose text opens with `[DROPPED …]` keeps its positional ID (so G10
-  // stays G10 for every consumer) but does not render — the summary is the
-  // active list, not the graveyard.
   const format = (items: ParsedItem[], max: number): string[] =>
-    items.flatMap(item => {
-      const id = item.id;
-      if (/^\[DROPPED\b/i.test(item.text)) return [];
+    items.map(item => {
       // Split on " — " (em-dash with spaces) or sentence-ending period (not in URLs)
       const firstSentence = item.text.split(/\s—\s|(?<!\w\.\w)(?<=\w)\.\s/)[0].trim();
-      return [`- **${id}**: ${truncate(firstSentence, max)}`];
+      return `- **${item.id}**: ${truncate(firstSentence, max)}`;
     });
 
   return {
@@ -487,6 +529,17 @@ function parseGoals(): { active: string[]; deferred: string[]; completed: string
   };
 }
 
+function legacyTitleItems(content: string, id: RegExp, maxLevel: number): ParsedItem[] {
+  return content.split('\n').flatMap(line => {
+    const heading = matchTypedHeading(line);
+    if (!heading?.text || heading.level < 2 || heading.level > maxLevel || !id.test(heading.id)) return [];
+    if (isPlaceholder(line) || (!INCLUDE_SAMPLES && isTombstone(heading.text))) return [];
+    // Check the original title first so a stripped "(sample)" stays filtered.
+    const title = heading.text.match(/^(.+?)(?:\s*\(.*\))?$/)?.[1] ?? heading.text;
+    return [{ id: heading.id, text: title.trim() }];
+  });
+}
+
 /**
  * Parse problems from PROBLEMS.md (uses ## headers, not list items)
  */
@@ -494,17 +547,9 @@ function parseProblems(): string[] {
   const content = readTelosFile('PROBLEMS.md');
   const lines: string[] = [];
 
-  // Format: ## P0: Title (optional parenthetical)
-  // isPlaceholder on the whole matched line: the trailing-parenthetical strip
-  // above would otherwise quietly launder "## P0: A problem (sample)" into a
-  // clean-looking entry. public issue #1815, @tzioup (adjacent: sample text
-  // leaked through the plain-bullet and wisdom paths)
-  const headers = [...content.matchAll(/^##\s+(P\d+):\s*(.+?)(?:\s*\(.*\))?\s*$/gm)]
-    .filter(m => !isPlaceholder(m[0]));
-  for (const match of headers) {
-    const title = match[2].trim();
+  for (const { id, text: title } of legacyTitleItems(content, /^P\d+$/, 2)) {
     const short = title.length > 60 ? title.substring(0, 57) + '...' : title;
-    lines.push(`- **${match[1]}**: ${short}`);
+    lines.push(`- **${id}**: ${short}`);
   }
 
   // Fallback: try list items, then ID-less prose
@@ -526,14 +571,9 @@ function parseStrategies(): string[] {
   const content = readTelosFile('STRATEGIES.md');
   const lines: string[] = [];
 
-  // Extract strategy headers: ## S0: name or ### S1: name
-  // Same parenthetical-laundering gap as parseProblems — public issue #1815,
-  // @tzioup (adjacent: sample text leaked through the plain-bullet and wisdom paths)
-  const headers = [...content.matchAll(/^#{2,3}\s+(S\d+):\s*(.+?)(?:\s*\(.*\))?\s*$/gm)]
-    .filter(m => !isPlaceholder(m[0]));
-  for (const match of headers) {
-    const short = match[2].length > 60 ? match[2].substring(0, 57) + '...' : match[2];
-    lines.push(`- **${match[1]}**: ${short}`);
+  for (const { id, text } of legacyTitleItems(content, /^S\d+$/, 3)) {
+    const short = text.length > 60 ? text.substring(0, 57) + '...' : text;
+    lines.push(`- **${id}**: ${short}`);
   }
 
   // Fallback: ID-less prose
@@ -567,6 +607,24 @@ function parseProjects(): string[] {
     .filter(m => !isPlaceholder(m[0]));
   for (const match of headers) {
     lines.push(`- **${match[1]}**: ${truncate(match[2].trim(), 60)}`);
+  }
+
+  // Flat bullets of the form `- **P0 — Title:** status prose` (public issue #2601,
+  // @MatiasBarboza). Taken only when no heading matched and EVERY non-placeholder
+  // bullet has this shape, so any other bullet form keeps the fallback below.
+  // The captured P<n> is normalized to PJ<n>, the projects prefix.
+  if (headers.length === 0) {
+    const bullets = content.replace(/<!--[\s\S]*?-->/g, '').split('\n')
+      .filter(l => /^-\s+/.test(l) && !isPlaceholder(l));
+    const shape = /^-\s+\*\*PJ?(\d+)\s*[—–-]+\s*(.+?):\*\*\s*(.*)$/;
+    const parsedBullets = bullets.map(l => l.match(shape));
+    if (bullets.length > 0 && parsedBullets.every(m => m !== null)) {
+      for (const m of parsedBullets as RegExpMatchArray[]) {
+        const rest = m[3].trim();
+        lines.push(`- **PJ${m[1]}**: ${truncate(rest ? `${m[2].trim()} — ${rest}` : m[2].trim(), 90)}`);
+      }
+      return lines;
+    }
   }
 
   // Fallback: ID-less prose
@@ -609,17 +667,24 @@ function parseWisdom(): string[] {
 /**
  * Parse narratives from NARRATIVES.md
  */
+/** The install's pick of lead narratives by number (LIFEOS_CONFIG.toml [integrations.telos_summary] primaryNarratives), or null. */
+function pickedNarratives(): number[] | null {
+  try {
+    const v = (loadLifeosConfig().integrations as Record<string, { primaryNarratives?: unknown } | undefined>).telos_summary?.primaryNarratives;
+    return Array.isArray(v) && v.length && v.every((n) => Number.isInteger(n)) ? (v as number[]) : null;
+  } catch { return null; }
+}
+
 function parseNarratives(): { primary: string[]; secondary: string[] } {
   const content = readTelosFile('NARRATIVES.md');
   const items = parseItems(content, 'N');
+  const picked = pickedNarratives(); // with no pick, the first three lead
 
   const primary: string[] = [];
   const secondary: string[] = [];
 
-  for (const item of items) {
-    const num = parseInt(item.id.replace(/\D/g, ''), 10);
-
-    if ([0, 1, 7].includes(num)) {
+  for (const [index, item] of items.entries()) {
+    if (picked ? picked.includes(parseInt(item.id.replace(/\D/g, ''), 10)) : index < 3) {
       primary.push(`- **${item.id}**: ${truncate(item.text, 75)}`);
     } else {
       secondary.push(`${item.id}: ${truncate(item.text, 60)}`);
@@ -725,19 +790,22 @@ function parseModels(): string[] {
 
 /**
  * Parse the `## Risks (RN)` register — the principal's top life risks with the
- * current state of prevent, detect, and respond. Delegates to TelosRisks.ts so
- * the summary, Socrates, and Pulse read one parser. Empty when the section is
+ * current state of prevent, detect, and respond. The states come from Cassandra
+ * (LIFEOS/CASSANDRA/Cassandra.ts), so the summary, Socrates and Pulse /risk show the
+ * same cover. Empty when the section is
  * absent (a fresh install) or fails to parse (validate reports why).
  */
 function parseRisks(): string[] {
   const telosPath = join(TELOS_DIR, 'TELOS.md');
   if (!existsSync(telosPath)) return [];
-  const parsed = parseRisksMarkdown(exciseRegions(readFileSync(telosPath, 'utf-8')));
+  const src = loadSources(undefined, { telosPath });
+  const parsed = src.life;
   if (parsed.sectionLine === null) return [];
   if (parsed.errors.length > 0) {
     console.error(`⚠️  TELOS \`## Risks\` has ${parsed.errors.length} parse error(s) — run \`bun LIFEOS/TOOLS/TelosRisks.ts validate\`; rendering the rows that parsed.`);
   }
-  return riskSummaryLines(parsed.risks);
+  // Cassandra reads the section and judges it against the live sources (Cassandra ISA ISC-5, ISC-32).
+  return riskSummaryLines(src);
 }
 
 function generate(): string {
@@ -817,7 +885,13 @@ function generate(): string {
     principalName ? `# Principal TELOS — ${principalName}` : '# Principal TELOS',
     '',
     '> Auto-generated from TELOS source files. Do not edit manually.',
-    `> Generated: ${now} | Sources: MISSION, GOALS, PROBLEMS, STRATEGIES, PROJECTS, NARRATIVES, CHALLENGES, RISKS, WRONG, TRAUMAS, MODELS, WISDOM`,
+    // public issue #2235, @jacobo-ortiz: name only the sections that produced content.
+    `> Generated: ${now} | Sources: ${([
+      ['MISSION', missions.length], ['GOALS', goals.active.length + goals.deferred.length + goals.completed.length],
+      ['PROBLEMS', problems.length], ['STRATEGIES', strategies.length], ['PROJECTS', projects.length],
+      ['NARRATIVES', narratives.primary.length + narratives.secondary.length], ['CHALLENGES', challenges.length],
+      ['RISKS', risks.length], ['WRONG', wrong.length], ['TRAUMAS', traumas.length], ['MODELS', models.length], ['WISDOM', wisdom.length],
+    ] as Array<[string, number]>).filter(([, n]) => n > 0).map(([name]) => name).join(', ') || 'none'}`,
   ];
 
   // Same guard as Core Models and Active Projects below (public issue #1559): an
@@ -886,7 +960,7 @@ function generate(): string {
   // state, so steering sees what could take the principal off the path and how
   // ready the system is for each. Conditional like the others (public issue #1559).
   if (risks.length > 0) {
-    lines.push('', '## Top Risks (full register in TELOS.md § Risks)', '', ...RISK_HEADER, ...risks);
+    lines.push('', '## Top Risks (Cassandra, as shown on Pulse /risk; the words live in TELOS.md § Risks)', '', ...RISK_HEADER, ...risks);
   }
 
   // BLE 2026-08-23: Traumas/Wrong/Wisdom are context-flavor, not steering — the always-loaded

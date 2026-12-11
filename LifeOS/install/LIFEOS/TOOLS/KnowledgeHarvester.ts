@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.25
+ * @version 1.0.3.32
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -27,6 +27,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *   status               Archive health dashboard
  *   index                Regenerate all MOC dashboards
  *   contradictions       Find note pairs with high tag overlap (candidates for semantic review)
+ *   repair-links         Repoint broken [[wikilinks]] to the page they meant (--dry-run default, --apply writes)
  *
  * Examples:
  *   bun KnowledgeHarvester.ts harvest
@@ -40,12 +41,14 @@ import { parseArgs } from "util";
 import * as fs from "fs";
 import * as path from "path";
 import { homedir } from "node:os";
+import { execFileSync } from "node:child_process";
 import { getClaudeDir, getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { bumpMemoryGeneration } from "./MemoryRetriever";
-import { ALL_DIRS } from "./KnowledgeSchema.ts"; // public PR #2149, @Bowlerjim; PR #2143, @joecoxtech
+import { ALL_DIRS, DIR_TO_TYPE, normalize, parseNote, serializeNote, type CanonicalType, type ParsedNote } from "./KnowledgeSchema.ts"; // public PR #2149, @Bowlerjim; PR #2143, @joecoxtech
 import { assertAnswerArtifact } from "./AnswerArtifact";
 import { invariant } from "./Invariant";
 import { confinedPath } from "./lib/Boundary";
+import { foldAccents } from "./lib/FoldText"; // public issue #2505, @drpaulobernardy
 import { ErrataStore } from "../ERRATA/Store";
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
@@ -74,8 +77,7 @@ const ARCHIVE_DIR = path.join(KNOWLEDGE_DIR, "_archive");
  * Single-pass backlink index over KNOWLEDGE/ (public PR #1574, @asdf8675309).
  * Reads every note once and tallies [[target]] wikilinks into a
  * slug -> distinct-source-note-count Map. Replaces the per-note `rg -c` scan,
- * which made MOC regeneration and seedling expiry O(n^2) (~10 min measured on
- * a 6,419-note archive) and over-counted three ways: prefix match ([[foo]]
+ * which made MOC regeneration and seedling expiry quadratic and over-counted three ways: prefix match ([[foo]]
  * counted toward [[foo-bar]]), summed matching LINES instead of distinct
  * source notes, and included generated _*.md MOCs (whose link lists inflate
  * every count) plus self-links. New counts are therefore <= the old ones —
@@ -92,7 +94,7 @@ function computeBacklinks(): Map<string, number> {
       if (entry.name.startsWith("_")) continue; // generated MOCs/schema + _archive
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) { walk(full); continue; }
-      if (!entry.name.endsWith(".md")) continue;
+      if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
       const sourceSlug = entry.name.replace(/\.md$/, "").toLowerCase();
       let content = "";
       try { content = fs.readFileSync(full, "utf-8"); } catch { continue; }
@@ -158,7 +160,7 @@ interface HarvestState {
   totalHarvested: number;
 }
 
-interface HarvestCandidate {
+export interface HarvestCandidate {
   sourcePath: string;
   title: string;
   content: string;
@@ -205,22 +207,29 @@ export function confineHarvestPath(root: string, p: string): string {
  * in the target's own directory and are renamed over the target; rename replaces a
  * link at the target rather than following it, so no write ever leaves the tree.
  */
-export function writeHarvestedArtifact(targetPath: string, content: string, root?: string): void {
+export function writeHarvestedArtifact(targetPath: string, content: string, root?: string, replace = true): void {
   assertAnswerArtifact(content);
   const target = root ? confineHarvestPath(root, targetPath) : targetPath;
   const tmp = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}.${crypto.randomUUID()}.tmp`);
   const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
   try {
-    fs.writeSync(fd, content);
+    try { fs.writeFileSync(fd, content); } finally { fs.closeSync(fd); }
+    if (replace) fs.renameSync(tmp, target);
+    else fs.linkSync(tmp, target);
   } finally {
-    fs.closeSync(fd);
-  }
-  try {
-    fs.renameSync(tmp, target);
-  } catch (e) {
     fs.rmSync(tmp, { force: true });
-    throw e;
   }
+}
+
+function harvestDirectory(root: string, directory: string, create: true): string;
+function harvestDirectory(root: string, directory: string, create?: false): string | null;
+function harvestDirectory(root: string, directory: string, create = false): string | null {
+  const target = confineHarvestPath(root, directory);
+  const st = fs.lstatSync(target, { throwIfNoEntry: false });
+  if (!st && create) fs.mkdirSync(target, { recursive: true });
+  else if (!st) return null;
+  invariant(fs.lstatSync(target).isDirectory(), `expected a harvest directory: ${directory}`);
+  return target;
 }
 
 // ============================================================================
@@ -371,6 +380,18 @@ function scanResearch(state: HarvestState): HarvestCandidate[] {
   return candidates;
 }
 
+/**
+ * Dedupe key for a queue JSON candidate. A mined file (`mine_..._L<n>.json`) written before
+ * public issue #2713 (@drpaulobernardy) carries only its session id, which every candidate of
+ * that session shared, so the ones past the per-run cap were deduped forever. Those get the
+ * line appended, matching what SessionHarvester now writes.
+ */
+export function queueSourceKey(file: string, sourcePath: unknown): string {
+  if (typeof sourcePath !== "string" || !sourcePath) return `queue:${file}`;
+  const line = file.match(/^mine_.*_L(\d+)\.json$/)?.[1];
+  return line && !sourcePath.endsWith(`:L${line}`) ? `${sourcePath}:L${line}` : sourcePath;
+}
+
 function scanHarvestQueue(_state: HarvestState): HarvestCandidate[] {
   // Read-only scan (#1351): queue JSON candidates are no longer destroyed on
   // read. The file is unlinked only after its candidate is successfully staged
@@ -385,7 +406,7 @@ function scanHarvestQueue(_state: HarvestState): HarvestCandidate[] {
       if (!fs.statSync(queueFile).isFile()) continue;
       const data = JSON.parse(fs.readFileSync(queueFile, "utf-8"));
       candidates.push({
-        sourcePath: data.sourcePath || `queue:${file}`,
+        sourcePath: queueSourceKey(file, data.sourcePath),
         title: data.title || file.replace(/\.json$/, ""),
         content: data.content || "",
         domain: queueDomain(data.domain),
@@ -402,7 +423,7 @@ function scanHarvestQueue(_state: HarvestState): HarvestCandidate[] {
 // Classification & Extraction Helpers
 // ============================================================================
 
-function parseFrontmatter(content: string): Record<string, any> {
+export function parseFrontmatter(content: string): Record<string, any> {
   const match = content.match(/^---\n([\s\S]*?)\n---/);
   if (!match) return {};
   const result: Record<string, any> = {};
@@ -414,6 +435,12 @@ function parseFrontmatter(content: string): Record<string, any> {
       // Handle simple arrays
       if (value.startsWith("[") && value.endsWith("]")) {
         value = value.slice(1, -1).split(",").map((s: string) => s.trim().replace(/['"]/g, "")) as any;
+      } else if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+        // Unquote a double-quoted YAML scalar and undo \\ and \" (public issue #2722, @drpaulobernardy);
+        // titles from parseFrontmatter are display-only, no caller keys on them.
+        value = value.slice(1, -1).replace(/\\(["\\])/g, "$1");
+      } else if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
+        value = value.slice(1, -1).replace(/''/g, "'");
       }
       result[key] = value;
     }
@@ -501,11 +528,11 @@ function getSentimentForSession(dirName: string): number | null {
   const dateFormatted = dateTimePrefix.replace(
     /(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/,
     "$1-$2-$3T$4:$5"
-  ); // "2026-04-01T22:30"
+  ); // "2031-01-01T12:00"
   const dateOnly = dateTimePrefix.substring(0, 8).replace(
     /(\d{4})(\d{2})(\d{2})/,
     "$1-$2-$3"
-  ); // "2026-04-01"
+  ); // For example, "20310101" becomes "2031-01-01".
   try {
     const entries = new ErrataStore().all().filter((entry) => entry.rating !== null).slice(-50).reverse();
     // Check last 50 Errata ratings — prefer minute-level match, fall back to averaging same-day
@@ -528,10 +555,7 @@ function getSentimentForSession(dirName: string): number | null {
 }
 
 function toKebabCase(str: string): string {
-  return str
-    .toLowerCase()
-    .normalize("NFKD")
-    .replace(/\p{M}/gu, "") // strip diacritics: "ação" → "acao", not "ao" (public issue #2131, @drpaulobernardy)
+  return foldAccents(str) // "ação" → "acao", not "ao" (public issues #2131, #2505, @drpaulobernardy)
     .replace(/[^a-z0-9\s-]/g, "")
     .replace(/\s+/g, "-")
     .replace(/-+/g, "-")
@@ -546,7 +570,7 @@ function isDuplicate(candidate: HarvestCandidate, state: HarvestState): boolean 
   // Check if a note with very similar title already exists — committed or staged
   const slug = toKebabCase(candidate.title);
   const committedPath = path.join(KNOWLEDGE_DIR, candidate.domain, `${slug}.md`);
-  const stagedPath = path.join(HARVEST_QUEUE_DIR, candidate.domain, `${slug}.md`);
+  const stagedPath = stagedDestination(candidate);
   return fs.existsSync(committedPath) || fs.existsSync(stagedPath);
 }
 
@@ -558,11 +582,15 @@ function isDuplicate(candidate: HarvestCandidate, state: HarvestState): boolean 
  * Stage a harvested note into _harvest-queue/<Domain>/ for review.
  * Nothing lands in KNOWLEDGE/<Domain>/ until an explicit `promote`.
  */
-function stageNote(candidate: HarvestCandidate): string {
+function stagedDestination(candidate: HarvestCandidate): string {
+  return path.join(HARVEST_QUEUE_DIR, candidate.domain, `${toKebabCase(candidate.title)}.md`);
+}
+
+function stageNote(candidate: HarvestCandidate): string | null {
   const slug = toKebabCase(candidate.title);
   invariant(DOMAINS.includes(candidate.domain), `stageNote: domain is not a known domain: ${candidate.domain}`);
   const targetDir = path.join(HARVEST_QUEUE_DIR, candidate.domain);
-  const targetPath = path.join(targetDir, `${slug}.md`);
+  const targetPath = stagedDestination(candidate);
 
   if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
   // Staging must stay inside _harvest-queue even through symlinked components.
@@ -573,10 +601,46 @@ function stageNote(candidate: HarvestCandidate): string {
     `stageNote: staging dir escapes _harvest-queue: ${realTarget}`,
   );
 
-  const today = new Date().toISOString().split("T")[0];
+  const note = renderStagedNote(candidate, new Date().toISOString().split("T")[0], slug);
+  try {
+    writeHarvestedArtifact(targetPath, note, HARVEST_QUEUE_DIR, false);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return null;
+    throw error;
+  }
+  return targetPath;
+}
+
+/** Status of a note waiting in _harvest-queue/, and the status `promote` gives it in KNOWLEDGE/. */
+export const STAGED_STATUS = "inbox";
+export const PROMOTED_STATUS = "seedling";
+const HARVESTED_RESEARCH_CONFIDENCE = "0.7";
+
+function setHarvestType(parsed: ParsedNote, dirType: CanonicalType): void {
+  const type = parsed.fields.find(field => field.key === "type");
+  if (type && type.scalar !== dirType) {
+    type.scalar = dirType;
+    type.raw = type.raw.replace(/^type:[^\n]*/, `type: ${dirType}`);
+  }
+}
+
+function addHarvestedResearchConfidence(parsed: ParsedNote): void {
+  if (!parsed.fields.some(field => field.key === "confidence")) {
+    parsed.fields.push({ key: "confidence", scalar: HARVESTED_RESEARCH_CONFIDENCE, raw: `confidence: ${HARVESTED_RESEARCH_CONFIDENCE}` });
+  }
+}
+
+/**
+ * The staged note's text. Both status words come from KnowledgeSchema's STATUS_VALUES: a staged
+ * note is `inbox` (not yet reviewed), and `promote` makes it a `seedling`, the status the Cortex
+ * `develop` intent and KnowledgeDistill's seedling count look for (public issue #2504, @drpaulobernardy).
+ */
+export function renderStagedNote(candidate: HarvestCandidate, today: string, slug = toKebabCase(candidate.title)): string {
   const tagsStr = candidate.tags.map(t => `${t}`).join(", ");
   const projectLine = candidate.sourceProject ? `\nsource_project: ${candidate.sourceProject}` : "";
-  const answerProvenance = candidate.type === "research" ? "\nsource_kind: internal\nconfidence: 0.7" : "";
+  const dirType = DIR_TO_TYPE[candidate.domain];
+  const answerProvenance = candidate.type === "research"
+    ? `\nsource_kind: internal\nconfidence: ${HARVESTED_RESEARCH_CONFIDENCE}` : "";
 
   const note = `---
 title: "${candidate.title.replace(/"/g, '\\"')}"
@@ -586,7 +650,7 @@ tags: [${tagsStr}]
 created: ${today}
 updated: ${today}
 quality: 5
-status: pending-review
+status: ${STAGED_STATUS}
 harvested_from: ${candidate.sourcePath}${projectLine}${answerProvenance}
 ---
 
@@ -594,9 +658,28 @@ harvested_from: ${candidate.sourcePath}${projectLine}${answerProvenance}
 
 ${candidate.content}
 `;
+  // Check the original classification before mapping it to the destination type.
+  assertAnswerArtifact(note);
+  const parsed = parseNote(note);
+  setHarvestType(parsed, dirType);
+  if (dirType === "research") addHarvestedResearchConfidence(parsed);
+  return serializeNote(normalize(parsed, slug, dirType).fields, parsed.body);
+}
 
-  writeHarvestedArtifact(targetPath, note, HARVEST_QUEUE_DIR);
-  return targetPath;
+/**
+ * A promoted note's text: the staged marker (`inbox`, or the older `pending-review` still sitting in
+ * queues staged before #2504) becomes `seedling`, a note with no status gains one, and any other
+ * status a reviewer set by hand is kept.
+ */
+export function promotedNoteText(staged: string): string {
+  const fm = /^---\r?\n[\s\S]*?\r?\n---/.exec(staged);
+  if (!fm) return staged;
+  const block = fm[0];
+  const marker = /^status:[ \t]*["']?(?:inbox|pending-review)["']?[ \t]*$/m;
+  let next = block;
+  if (marker.test(block)) next = block.replace(marker, `status: ${PROMOTED_STATUS}`);
+  else if (!/^status:/m.test(block)) next = block.replace(/(\r?\n)---$/, `$1status: ${PROMOTED_STATUS}$1---`);
+  return next + staged.slice(block.length);
 }
 
 interface StagedNote {
@@ -658,14 +741,14 @@ function matchStaged(staged: StagedNote[], target: string): StagedNote[] {
 // ============================================================================
 
 function regenerateMOC(domain: string, backlinks: Map<string, number>): void {
-  const domainDir = path.join(KNOWLEDGE_DIR, domain);
-  if (!fs.existsSync(domainDir)) return;
+  const domainDir = harvestDirectory(KNOWLEDGE_DIR, path.join(KNOWLEDGE_DIR, domain));
+  if (!domainDir) return;
 
   const notes: Array<{ slug: string; title: string; quality: number; tags: string[]; updated: string; backlinkCount: number }> = [];
 
   for (const file of fs.readdirSync(domainDir)) {
     if (file === "_index.md" || !file.endsWith(".md")) continue;
-    const content = fs.readFileSync(path.join(domainDir, file), "utf-8");
+    const content = fs.readFileSync(confineHarvestPath(domainDir, path.join(domainDir, file)), "utf-8");
     const fm = parseFrontmatter(content);
     const slug = file.replace(/\.md$/, "");
 
@@ -749,23 +832,24 @@ ${sections.join("\n")}
 *Auto-generated by KnowledgeHarvester. ${notes.length} note${notes.length !== 1 ? "s" : ""} in domain.*
 `;
 
-  fs.writeFileSync(path.join(domainDir, "_index.md"), moc);
+  writeHarvestedArtifact(path.join(domainDir, "_index.md"), moc, domainDir);
 }
 
 function regenerateMasterMOC(): void {
+  const root = confineHarvestPath(MEMORY_DIR, KNOWLEDGE_DIR);
   const today = new Date().toISOString().split("T")[0];
   const domainStats: Array<{ name: string; count: number }> = [];
   const recentNotes: Array<{ slug: string; domain: string; title: string; updated: string }> = [];
 
   for (const domain of DOMAINS) {
-    const domainDir = path.join(KNOWLEDGE_DIR, domain);
-    if (!fs.existsSync(domainDir)) { domainStats.push({ name: domain, count: 0 }); continue; }
+    const domainDir = harvestDirectory(root, path.join(root, domain));
+    if (!domainDir) { domainStats.push({ name: domain, count: 0 }); continue; }
 
     let count = 0;
     for (const file of fs.readdirSync(domainDir)) {
       if (file === "_index.md" || !file.endsWith(".md")) continue;
       count++;
-      const content = fs.readFileSync(path.join(domainDir, file), "utf-8");
+      const content = fs.readFileSync(confineHarvestPath(domainDir, path.join(domainDir, file)), "utf-8");
       const fm = parseFrontmatter(content);
       recentNotes.push({
         slug: `${domain.toLowerCase()}/${file.replace(/\.md$/, "")}`,
@@ -819,7 +903,519 @@ ${recentList || "- (none yet)"}
 *Schema: [[_schema]]*
 `;
 
-  fs.writeFileSync(path.join(KNOWLEDGE_DIR, "_index.md"), moc);
+  writeHarvestedArtifact(path.join(root, "_index.md"), moc, root);
+}
+
+// ============================================================================
+// Wikilink targets: orphan definition and repair (repair-links)
+// ============================================================================
+//
+// One definition of "orphan" serves both `status` and `repair-links`, so the count
+// repair-links prints before and after is the count status shows. A link target is the
+// page part only: a trailing `\` (an escaped pipe inside a markdown table), a `#heading`
+// or `^block` anchor and a `|alias` are not part of the page name. A target resolves when
+// a note with that slug exists, or `domain/slug`, compared case-insensitively.
+
+export interface LinkNote { domain: string; slug: string; title: string }
+
+export interface LinkParts { base: string; anchor: string; bs: string; alias: string }
+
+/** Split the text between `[[` and `]]` into page, anchor, escaped-pipe backslash and alias. */
+export function splitLinkInner(inner: string): LinkParts {
+  const pipe = inner.indexOf("|");
+  const left = pipe === -1 ? inner : inner.slice(0, pipe);
+  const alias = pipe === -1 ? "" : inner.slice(pipe);
+  const bs = left.endsWith("\\") ? "\\" : "";
+  const noBs = bs ? left.slice(0, -1) : left;
+  const h = noBs.search(/[#^]/);
+  return { base: h === -1 ? noBs : noBs.slice(0, h), anchor: h === -1 ? "" : noBs.slice(h), bs, alias };
+}
+
+const WIKILINK_RE = /\[\[([^\]\n]+)\]\]/g;
+
+function linkBasesIn(content: string): string[] {
+  const out: string[] = [];
+  for (const m of content.matchAll(WIKILINK_RE)) out.push(splitLinkInner(m[1]).base.trim());
+  return out;
+}
+
+/** True when `base` names no existing note. Same-page anchors (empty base) and the schema pseudo-links never count. */
+export function isOrphanBase(base: string, resolvable: Set<string>): boolean {
+  if (base === "") return false;
+  if (resolvable.has(base.toLowerCase())) return false;
+  return !(base.includes("_index") || base.includes("_schema") || base.includes("kebab-case"));
+}
+
+function resolvableSet(notes: LinkNote[]): Set<string> {
+  const s = new Set<string>();
+  for (const n of notes) {
+    s.add(n.slug.toLowerCase());
+    s.add(`${n.domain.toLowerCase()}/${n.slug.toLowerCase()}`);
+  }
+  return s;
+}
+
+const NOTE_TITLE_RE = /^title:\s*["']?(.*?)["']?\s*$/m;
+
+function listNoteFiles(knowledgeDir: string, domains: readonly string[]): Array<{ domain: string; file: string }> {
+  const out: Array<{ domain: string; file: string }> = [];
+  for (const domain of domains) {
+    const dir = path.join(knowledgeDir, domain);
+    if (!fs.existsSync(dir)) continue;
+    for (const file of fs.readdirSync(dir)) {
+      if (file === "_index.md" || !file.endsWith(".md")) continue;
+      out.push({ domain, file });
+    }
+  }
+  return out;
+}
+
+/** Every note under the domain dirs with its slug and frontmatter title (slug when untitled). */
+export function loadLinkNotes(knowledgeDir: string, domains: readonly string[] = DOMAINS): LinkNote[] {
+  return listNoteFiles(knowledgeDir, domains).map(({ domain, file }) => {
+    const slug = file.replace(/\.md$/, "");
+    const head = fs.readFileSync(path.join(knowledgeDir, domain, file), "utf-8").match(/^---\n([\s\S]*?)\n---/);
+    const title = head?.[1].match(NOTE_TITLE_RE)?.[1]?.trim();
+    return { domain, slug, title: title || slug };
+  });
+}
+
+/** Distinct orphan targets over the archive, by the shared definition above. */
+export function countOrphans(knowledgeDir: string, domains: readonly string[] = DOMAINS): number {
+  const notes = loadLinkNotes(knowledgeDir, domains);
+  const resolvable = resolvableSet(notes);
+  const orphans = new Set<string>();
+  for (const { domain, file } of listNoteFiles(knowledgeDir, domains)) {
+    for (const b of linkBasesIn(fs.readFileSync(path.join(knowledgeDir, domain, file), "utf-8"))) {
+      if (isOrphanBase(b, resolvable)) orphans.add(b);
+    }
+  }
+  return orphans.size;
+}
+
+// ── Matching an orphan target to the page it meant ──
+
+const MATCH_STOPWORDS = new Set(["a", "an", "and", "the", "of", "for", "to", "in", "on", "with", "at", "by", "or", "is", "it", "as"]);
+/** Fuzzy tier bar: at least this many shared tokens, and this much token-set overlap (Jaccard). */
+export const FUZZY_MIN_SHARED_TOKENS = 3;
+export const FUZZY_MIN_JACCARD = 0.7;
+
+function normKey(s: string): string {
+  return foldAccents(s).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+/**
+ * The key the exact and title tiers compare: case, accents, runs of spaces, hyphens and
+ * underscores fold together and nothing else does. A `+`, `#`, `&`, `.` or digit stays in the
+ * key, so `C++` never equals `c`. (normKey, which drops every symbol, is for fuzzy tokens only.)
+ */
+function strictKey(s: string): string {
+  return foldAccents(s).toLowerCase().replace(/[\s_-]+/g, " ").trim();
+}
+
+/** A strict key shorter than this is too thin to name a page (`AI`, `Go`, `R`); it never matches. */
+export const MIN_EXACT_KEY_LENGTH = 3;
+
+function tokensOf(key: string): Set<string> {
+  return new Set(key.split(" ").filter((t) => t !== "" && !MATCH_STOPWORDS.has(t)));
+}
+
+/** Link-shaped text only: JSON fragments, escaped quotes and markup pasted into a note are not page names. */
+function looksLikeLinkTarget(t: string): boolean {
+  return t.trim() !== "" && !/["{}\[\]<>\\$*=;:|]/.test(t);
+}
+
+interface MatchIndex {
+  bySlug: Map<string, Array<{ note: LinkNote; via: "slug" | "alias" }>>;
+  byTitle: Map<string, LinkNote[]>;
+  tokenEntries: Array<{ note: LinkNote; tokens: Set<string> }>;
+  byToken: Map<string, number[]>;
+}
+
+const indexCache = new WeakMap<LinkNote[], { prefix: string; index: MatchIndex }>();
+
+function buildMatchIndex(notes: LinkNote[], prefix: string): MatchIndex {
+  const cached = indexCache.get(notes);
+  if (cached?.prefix === prefix) return cached.index;
+  const idx: MatchIndex = { bySlug: new Map(), byTitle: new Map(), tokenEntries: [], byToken: new Map() };
+  const push = <T,>(m: Map<string, T[]>, k: string, v: T) => { if (k) (m.get(k) ?? m.set(k, []).get(k)!).push(v); };
+  const addTokens = (note: LinkNote, key: string) => {
+    const tokens = tokensOf(key);
+    if (tokens.size === 0) return;
+    const i = idx.tokenEntries.push({ note, tokens }) - 1;
+    for (const t of tokens) push(idx.byToken, t, i);
+  };
+  for (const note of notes) {
+    push(idx.bySlug, strictKey(note.slug), { note, via: "slug" as const });
+    addTokens(note, normKey(note.slug));
+    if (prefix && note.slug.toLowerCase().startsWith(prefix.toLowerCase())) {
+      const alias = note.slug.slice(prefix.length);
+      push(idx.bySlug, strictKey(alias), { note, via: "alias" as const });
+      addTokens(note, normKey(alias));
+    }
+    push(idx.byTitle, strictKey(note.title), note);
+    addTokens(note, normKey(note.title));
+  }
+  indexCache.set(notes, { prefix, index: idx });
+  return idx;
+}
+
+function distinct(notes: LinkNote[]): LinkNote[] {
+  return [...new Set(notes)];
+}
+
+/** `Ideas/foo` -> the `Ideas` domain and `foo`; a prefix that is not a domain is not stripped. */
+export function splitDomainPrefix(target: string, domains: readonly string[]): { prefix: string | null; rest: string } {
+  const m = target.match(/^([^/]+)\/(.+)$/);
+  if (m && domains.some((d) => d.toLowerCase() === m[1].trim().toLowerCase())) return { prefix: m[1].trim(), rest: m[2] };
+  return { prefix: null, rest: target };
+}
+
+export type OrphanMatch = { match: LinkNote | null; how: string };
+
+/**
+ * Find the existing note a broken link meant. Confident tiers only:
+ *  - exact: the slug or title equals the target after folding case, accents, spaces, hyphens
+ *    and underscores and nothing else (a `+`, `#`, `&`, `.` or digit that would be dropped
+ *    disqualifies it), including aliases created by a configured slug prefix; a key under 3 characters never matches;
+ *  - domain-prefix: `Domain/foo` where foo is a slug elsewhere (slug equality only);
+ *  - fuzzy: three or more shared tokens and a token-set overlap of at least 0.7.
+ * One shared token, or two, is never enough. A tie between two different notes is
+ * `ambiguous` and gives no match: a wrong repair is worse than a broken link.
+ */
+export function matchOrphanTarget(target: string, notes: LinkNote[], domains: readonly string[] = DOMAINS, aliasPrefix = ""): OrphanMatch {
+  const none = (how: string): OrphanMatch => ({ match: null, how });
+  if (!looksLikeLinkTarget(target)) return none("no match");
+  const { prefix, rest } = splitDomainPrefix(target.trim(), domains);
+  const key = strictKey(rest);
+  if (key.length < MIN_EXACT_KEY_LENGTH) return none("no match");
+  const idx = buildMatchIndex(notes, aliasPrefix);
+
+  const slugHits = idx.bySlug.get(key) ?? [];
+  if (prefix) {
+    const hit = distinct(slugHits.map((h) => h.note));
+    if (hit.length === 1) return { match: hit[0], how: "domain-prefix" };
+    return hit.length > 1 ? none("ambiguous") : none("no match");
+  }
+  const exact = distinct([...slugHits.map((h) => h.note), ...(idx.byTitle.get(key) ?? [])]);
+  if (exact.length === 1) {
+    const viaAliasOnly = slugHits.length > 0 && slugHits.every((h) => h.via === "alias") && !(idx.byTitle.get(key)?.length);
+    return { match: exact[0], how: viaAliasOnly ? "slug-alias" : "exact" };
+  }
+  if (exact.length > 1) return none("ambiguous");
+
+  // The fuzzy tokens drop every symbol, so a target that carries one (`C++ memory`, `foo.bar.baz`) could
+  // land on a page with a different meaning; such a target is matched exactly or not at all.
+  if (/[^a-z0-9 ]/.test(key)) return none("no match");
+  const T = tokensOf(normKey(rest));
+  if (T.size < FUZZY_MIN_SHARED_TOKENS) return none("no match");
+  const shared = new Map<number, number>();
+  for (const t of T) for (const i of idx.byToken.get(t) ?? []) shared.set(i, (shared.get(i) ?? 0) + 1);
+  let best = 0;
+  let bestNotes: LinkNote[] = [];
+  for (const [i, s] of shared) {
+    if (s < FUZZY_MIN_SHARED_TOKENS) continue;
+    const e = idx.tokenEntries[i];
+    const j = s / (T.size + e.tokens.size - s);
+    if (j < FUZZY_MIN_JACCARD) continue;
+    if (j > best + 1e-9) { best = j; bestNotes = [e.note]; }
+    else if (Math.abs(j - best) <= 1e-9) bestNotes.push(e.note);
+  }
+  const top = distinct(bestNotes);
+  if (top.length === 1) return { match: top[0], how: "fuzzy" };
+  return top.length > 1 ? none("ambiguous") : none("no match");
+}
+
+// ── Rewriting link text, and only link text ──
+
+/** Leading blockquote markers (`>`, nested `> >`) of a line: how deep it is quoted, and what is left. */
+function splitQuote(bare: string): { q: number; rest: string } {
+  const m = bare.match(/^(?: {0,3}>[ ]?)*/)![0];
+  return { q: (m.match(/>/g) ?? []).length, rest: bare.slice(m.length) };
+}
+
+/** Leading whitespace width, a tab advancing to the next multiple of four. */
+function indentOf(rest: string): number {
+  let w = 0;
+  for (const ch of rest) {
+    if (ch === " ") w++;
+    else if (ch === "\t") w += 4 - (w % 4);
+    else break;
+  }
+  return w;
+}
+
+const LIST_MARKER = /^[ \t]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)/;
+
+/** An opening code fence at any indentation, or after list markers; null for text that merely starts with backticks. */
+function fenceOpener(rest: string): { ch: string; len: number; hadMarker: boolean } | null {
+  let r = rest;
+  let hadMarker = false;
+  for (let m = r.match(LIST_MARKER); m; m = r.match(LIST_MARKER)) {
+    r = r.slice(m[0].length);
+    hadMarker = true;
+  }
+  const f = r.replace(/^[ \t]+/, "").match(/^(`{3,}|~{3,})(.*)$/);
+  if (!f) return null;
+  if (f[1][0] === "`" && f[2].includes("`")) return null; // ```x``` is an inline code span
+  return { ch: f[1][0], len: f[1].length, hadMarker };
+}
+
+/**
+ * Where on this line a link must be left alone: inline code spans and HTML comments. A comment
+ * that opens here and does not close sets `state.inComment`; a comment still open from an earlier
+ * line is masked up to its `-->`. A line that starts with `<!--` is one HTML block, masked whole.
+ */
+function protectedRanges(line: string, startsComment: boolean, state: { inComment: boolean }): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  let pos = 0;
+  if (state.inComment) {
+    const e = line.indexOf("-->");
+    if (e === -1) return [[0, line.length]];
+    ranges.push([0, e + 3]);
+    state.inComment = false;
+    pos = e + 3;
+  }
+  const re = /(`+[^`]*`+)|<!--/g;
+  re.lastIndex = pos;
+  for (let m = re.exec(line); m; m = re.exec(line)) {
+    if (m[1] !== undefined) {
+      ranges.push([m.index, m.index + m[0].length]);
+      continue;
+    }
+    const e = line.indexOf("-->", m.index + 4);
+    if (e === -1) {
+      ranges.push([m.index, line.length]);
+      state.inComment = true;
+      break;
+    }
+    ranges.push([m.index, e + 3]);
+    re.lastIndex = e + 3;
+  }
+  if (startsComment) return [[0, line.length]];
+  return ranges;
+}
+
+/**
+ * Rewrite wikilink targets that `resolve` maps to a new page name. The `#anchor`, `^block`,
+ * escaped-pipe backslash and `|alias` stay exactly as written, every other byte is kept, and
+ * links are left alone in frontmatter, fenced code (``` or ~~~, at any indentation, inside a
+ * list item or a blockquote), indented code blocks (4+ spaces or a tab, outside a list and not
+ * continuing a paragraph), inline code, and HTML comments (single- or multi-line).
+ */
+export function repairLinkText(
+  text: string,
+  resolve: (base: string) => string | null,
+): { text: string; rewrites: Array<{ from: string; to: string }> } {
+  const rewrites: Array<{ from: string; to: string }> = [];
+  const lines = text.split(/(?<=\n)/);
+  let i = 0;
+  const out: string[] = [];
+
+  if (lines.length > 0 && /^---\s*$/.test(lines[0].replace(/\r?\n$/, ""))) {
+    const close = lines.findIndex((l, n) => n > 0 && /^(---|\.\.\.)\s*$/.test(l.replace(/\r?\n$/, "")));
+    if (close !== -1) {
+      out.push(...lines.slice(0, close + 1));
+      i = close + 1;
+    }
+  }
+
+  let fence: { ch: string; len: number; q: number; nested: boolean } | null = null;
+  const comment = { inComment: false };
+  let inList = false; // inside a list item: indented lines continue it and are not code
+  let prevPara = false; // the previous line was paragraph text: a 4-space line continues it, it is not code
+  for (; i < lines.length; i++) {
+    const line = lines[i];
+    const bare = line.replace(/\r?\n$/, "");
+    const { q, rest } = splitQuote(bare);
+    const blank = rest.trim() === "";
+
+    if (fence) {
+      if (q >= fence.q) {
+        const close = rest.match(/^[ \t]*(`{3,}|~{3,})[ \t]*$/);
+        if (close && close[1][0] === fence.ch && close[1].length >= fence.len) {
+          fence = null;
+          out.push(line);
+          prevPara = false;
+          continue;
+        }
+      }
+      // a quote that ended, or a list item that ended, takes its fence with it
+      if (q < fence.q || (fence.nested && !blank && indentOf(rest) === 0)) fence = null;
+      else {
+        out.push(line);
+        continue;
+      }
+    }
+
+    let startsComment = false;
+    if (!comment.inComment) {
+      if (blank) {
+        out.push(line);
+        prevPara = false;
+        continue;
+      }
+      const indent = indentOf(rest);
+      if (!inList && indent >= 4 && !prevPara) {
+        out.push(line); // indented code block
+        continue;
+      }
+      if (indent < 4 || inList) {
+        const f = fenceOpener(rest);
+        if (f) {
+          fence = { ch: f.ch, len: f.len, q, nested: inList || f.hadMarker };
+          if (f.hadMarker) inList = true;
+          out.push(line);
+          prevPara = false;
+          continue;
+        }
+      }
+      if (LIST_MARKER.test(rest) && (indent < 4 || inList)) inList = true;
+      else if (indent === 0) inList = false;
+      prevPara = !/^ {0,3}#{1,6}(?:[ \t]|$)/.test(rest);
+      startsComment = /^ {0,3}<!--/.test(rest);
+    }
+
+    const spans = protectedRanges(line, startsComment, comment);
+    out.push(
+      line.replace(WIKILINK_RE, (whole, inner: string, offset: number) => {
+        if (spans.some(([a, b]) => offset >= a && offset < b)) return whole;
+        const parts = splitLinkInner(inner);
+        const replacement = resolve(parts.base.trim());
+        if (replacement === null) return whole;
+        rewrites.push({ from: parts.base.trim(), to: replacement });
+        return `[[${replacement}${parts.anchor}${parts.bs}${parts.alias}]]`;
+      }),
+    );
+  }
+  return { text: out.join(""), rewrites };
+}
+
+// ── The repair run ──
+
+export interface RepairOrphan {
+  target: string;
+  match: LinkNote | null;
+  how: string;
+  /** Links that --apply would rewrite (outside code and frontmatter). */
+  occurrences: number;
+}
+
+export interface RepairReport {
+  applied: boolean;
+  /** Files with uncommitted changes that stopped an --apply, relative to the knowledge dir. */
+  refused: string[];
+  before: number;
+  after: number;
+  orphans: RepairOrphan[];
+  filesChanged: string[];
+  linksRewritten: number;
+}
+
+/** Files among `rels` that git reports as modified or untracked; [] when the dir is not in a repo. */
+function uncommittedFiles(knowledgeDir: string, rels: string[]): string[] {
+  let top: string;
+  try {
+    top = execFileSync("git", ["-C", knowledgeDir, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return [];
+  }
+  const realTop = fs.realpathSync(top);
+  const realRoot = fs.realpathSync(knowledgeDir);
+  const dirty = new Set<string>();
+  for (let n = 0; n < rels.length; n += 400) {
+    const abs = rels.slice(n, n + 400).map((r) => path.join(realRoot, r));
+    const out = execFileSync("git", ["-C", realTop, "status", "--porcelain", "-z", "--", ...abs], { encoding: "utf8" });
+    for (const entry of out.split("\0")) {
+      if (entry.length > 3) dirty.add(path.relative(realRoot, path.join(realTop, entry.slice(3))));
+    }
+  }
+  return rels.filter((r) => dirty.has(r));
+}
+
+/** Everything except link text must survive a rewrite: blank every wikilink and compare. */
+function onlyLinkTextDiffers(before: string, after: string): boolean {
+  const blank = (s: string) => s.replace(WIKILINK_RE, "[[]]");
+  return blank(before) === blank(after);
+}
+
+function writeRewritten(knowledgeDir: string, abs: string, original: string, rewritten: string): void {
+  invariant(onlyLinkTextDiffers(original, rewritten), `repair-links: rewrite of ${abs} changed more than link text`);
+  const target = confineHarvestPath(knowledgeDir, abs);
+  const mode = fs.statSync(target).mode & 0o777;
+  const tmp = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}.${crypto.randomUUID()}.tmp`);
+  fs.writeFileSync(tmp, rewritten, { mode, flag: "wx" });
+  try {
+    fs.renameSync(tmp, target);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
+export function repairLinks(opts: {
+  knowledgeDir: string;
+  apply: boolean;
+  domains?: readonly string[];
+  /** Refuse to rewrite files git shows as uncommitted (default on), so every rewrite is one `git checkout` from undone. */
+  guardGit?: boolean;
+  aliasPrefix?: string;
+}): RepairReport {
+  const domains = opts.domains ?? DOMAINS;
+  const files = listNoteFiles(opts.knowledgeDir, domains);
+  const notes = loadLinkNotes(opts.knowledgeDir, domains);
+  const resolvable = resolvableSet(notes);
+
+  // Pass 1: which orphan targets exist, and in which files.
+  const orphanFiles = new Map<string, Set<string>>(); // target -> files
+  for (const { domain, file } of files) {
+    const rel = `${domain}/${file}`;
+    for (const b of linkBasesIn(fs.readFileSync(path.join(opts.knowledgeDir, rel), "utf-8"))) {
+      if (!isOrphanBase(b, resolvable)) continue;
+      (orphanFiles.get(b) ?? orphanFiles.set(b, new Set()).get(b)!).add(rel);
+    }
+  }
+
+  const orphans: RepairOrphan[] = [];
+  const replacement = new Map<string, string>();
+  for (const target of [...orphanFiles.keys()].sort()) {
+    const { match, how } = matchOrphanTarget(target, notes, domains, opts.aliasPrefix);
+    orphans.push({ target, match, how, occurrences: 0 });
+    if (match) {
+      const { prefix } = splitDomainPrefix(target, domains);
+      replacement.set(target, prefix ? `${match.domain}/${match.slug}` : match.slug);
+    }
+  }
+
+  // Pass 2: only files holding a matched target are read again and rewritten in memory.
+  const pending: Array<{ rel: string; original: string; rewritten: string }> = [];
+  const byTarget = new Map(orphans.map((o) => [o.target, o]));
+  let linksRewritten = 0;
+  const matchedFiles = new Set<string>();
+  for (const [target, fs_] of orphanFiles) if (replacement.has(target)) for (const f of fs_) matchedFiles.add(f);
+  for (const rel of [...matchedFiles].sort()) {
+    const original = fs.readFileSync(path.join(opts.knowledgeDir, rel), "utf-8");
+    const { text, rewrites } = repairLinkText(original, (base) => replacement.get(base) ?? null);
+    for (const r of rewrites) byTarget.get(r.from)!.occurrences++;
+    if (rewrites.length > 0 && text !== original) {
+      pending.push({ rel, original, rewritten: text });
+      linksRewritten += rewrites.length;
+    }
+  }
+
+  const before = orphanFiles.size;
+  const base: RepairReport = { applied: false, refused: [], before, after: before, orphans, filesChanged: [], linksRewritten: 0 };
+  if (!opts.apply || pending.length === 0) return opts.apply ? { ...base, applied: true } : base;
+
+  if (opts.guardGit !== false) {
+    const refused = uncommittedFiles(opts.knowledgeDir, pending.map((p) => p.rel));
+    if (refused.length > 0) return { ...base, refused };
+  }
+
+  for (const p of pending) writeRewritten(opts.knowledgeDir, path.join(opts.knowledgeDir, p.rel), p.original, p.rewritten);
+  const after = countOrphans(opts.knowledgeDir, domains);
+  invariant(after <= before, `repair-links: orphan count rose from ${before} to ${after}`);
+  return { applied: true, refused: [], before, after, orphans, filesChanged: pending.map((p) => p.rel), linksRewritten };
 }
 
 // ============================================================================
@@ -854,8 +1450,8 @@ function getArchiveStats(): ArchiveStats {
       stats.byDomain[domain]++;
 
       const slug = file.replace(/\.md$/, "");
-      allSlugs.add(slug);
-      allSlugs.add(`${domain.toLowerCase()}/${slug}`);
+      allSlugs.add(slug.toLowerCase());
+      allSlugs.add(`${domain.toLowerCase()}/${slug.toLowerCase()}`);
 
       const content = fs.readFileSync(path.join(domainDir, file), "utf-8");
       const fm = parseFrontmatter(content);
@@ -868,10 +1464,7 @@ function getArchiveStats(): ArchiveStats {
       stats.byType[type] = (stats.byType[type] || 0) + 1;
 
       // Collect wikilinks
-      const links = content.matchAll(/\[\[([^\]|]+)(?:\|[^\]]+)?\]\]/g);
-      for (const match of links) {
-        allLinks.add(match[1]);
-      }
+      for (const base of linkBasesIn(content)) allLinks.add(base);
 
       // Check stale low-quality notes
       if (quality <= 2 && fm.created) {
@@ -886,10 +1479,7 @@ function getArchiveStats(): ArchiveStats {
 
   // Find orphan links
   for (const link of allLinks) {
-    const normalized = link.toLowerCase().replace(/\//g, "/");
-    if (!allSlugs.has(normalized) && !link.includes("_index") && !link.includes("_schema") && !link.includes("kebab-case")) {
-      stats.orphanLinks.push(link);
-    }
+    if (isOrphanBase(link, allSlugs)) stats.orphanLinks.push(link);
   }
 
   return stats;
@@ -897,12 +1487,14 @@ function getArchiveStats(): ArchiveStats {
 
 function expireStaleSeedlings(backlinks: Map<string, number>): string[] {
   const expired: string[] = [];
+  const root = confineHarvestPath(MEMORY_DIR, KNOWLEDGE_DIR);
   for (const domain of DOMAINS) {
-    const domainDir = path.join(KNOWLEDGE_DIR, domain);
-    if (!fs.existsSync(domainDir)) continue;
+    const domainDir = harvestDirectory(root, path.join(root, domain));
+    if (!domainDir) continue;
 
-    for (const file of fs.readdirSync(domainDir)) {
-      if (file === "_index.md" || !file.endsWith(".md")) continue;
+    for (const entry of fs.readdirSync(domainDir, { withFileTypes: true })) {
+      const file = entry.name;
+      if (!entry.isFile() || file === "_index.md" || !file.endsWith(".md")) continue;
       const filePath = path.join(domainDir, file);
       const content = fs.readFileSync(filePath, "utf-8");
       const fm = parseFrontmatter(content);
@@ -918,10 +1510,25 @@ function expireStaleSeedlings(backlinks: Map<string, number>): string[] {
       const slug = file.replace(/\.md$/, "").toLowerCase();
       if ((backlinks.get(slug) ?? 0) > 0) continue; // Has references, don't expire
 
-      // Move to archive
-      const archivePath = path.join(ARCHIVE_DIR, file);
-      if (!fs.existsSync(ARCHIVE_DIR)) fs.mkdirSync(ARCHIVE_DIR, { recursive: true });
-      fs.renameSync(filePath, archivePath);
+      const archive = harvestDirectory(root, ARCHIVE_DIR, true);
+      const dest = harvestDirectory(archive, path.join(archive, domain), true);
+      const source = confineHarvestPath(domainDir, filePath);
+      const sourceStat = fs.lstatSync(source);
+      const slugName = path.parse(file).name;
+      for (let version = 1; ; version++) {
+        const name = version === 1 ? file : `${slugName}-${version}.md`;
+        const target = confineHarvestPath(dest, path.join(dest, name));
+        try {
+          fs.linkSync(source, target);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+          const existing = fs.lstatSync(target);
+          // A prior attempt may have linked the note before it could unlink the source.
+          if (existing.dev !== sourceStat.dev || existing.ino !== sourceStat.ino) continue;
+        }
+        fs.unlinkSync(source);
+        break;
+      }
       expired.push(`${domain}/${file}`);
     }
   }
@@ -967,7 +1574,13 @@ function cmdHarvest(sourceFilter: string | null, dryRun: boolean, maxNotes: numb
   }
 
   // Deduplicate
-  allCandidates = allCandidates.filter(c => !isDuplicate(c, state));
+  const reserved = new Set<string>();
+  allCandidates = allCandidates.filter(candidate => {
+    const dest = stagedDestination(candidate);
+    if (reserved.has(dest) || isDuplicate(candidate, state)) return false;
+    reserved.add(dest);
+    return true;
+  });
   console.log(`\n  After dedup: ${allCandidates.length} candidates`);
 
   // Cap at max per harvest
@@ -979,6 +1592,7 @@ function cmdHarvest(sourceFilter: string | null, dryRun: boolean, maxNotes: numb
     return;
   }
 
+  let stagedCount = 0;
   for (const candidate of toHarvest) {
     if (dryRun) {
       console.log(`  [DRY RUN] Would stage: _harvest-queue/${candidate.domain}/${toKebabCase(candidate.title)}.md`);
@@ -987,6 +1601,11 @@ function cmdHarvest(sourceFilter: string | null, dryRun: boolean, maxNotes: numb
       console.log();
     } else {
       const stagedPath = stageNote(candidate);
+      if (!stagedPath) {
+        console.log(`  ⚠️  skipped ${candidate.title} — a staged note already occupies its destination`);
+        continue;
+      }
+      stagedCount++;
       state.harvestedPaths.push(candidate.sourcePath);
       // Queue JSON is only removed once its content is safely staged (#1351)
       if (candidate.queueFile) {
@@ -1008,7 +1627,7 @@ function cmdHarvest(sourceFilter: string | null, dryRun: boolean, maxNotes: numb
     // Save state
     state.lastHarvest = new Date().toISOString();
     saveHarvestState(state);
-    console.log(`\n  ✅ Harvest complete. ${toHarvest.length} note(s) staged to _harvest-queue/.`);
+    console.log(`\n  ✅ Harvest complete. ${stagedCount} note(s) staged to _harvest-queue/.`);
     console.log("  Review with `review`, then `promote <slug>` (or `promote --all`) / `reject <slug>`.");
   }
 }
@@ -1050,9 +1669,32 @@ export function promoteStagedNote(
   }
   const targetPath = confineHarvestPath(knowledgeDir, path.join(targetDir, `${s.slug}.md`));
   if (fs.existsSync(targetPath)) return "exists";
-  // Drop the pending-review marker; harvested_from provenance stays
-  const content = fs.readFileSync(source, "utf-8").replace(/^status: pending-review\n/m, "");
-  writeHarvestedArtifact(targetPath, content, knowledgeDir);
+  // Both the provenance guard and the schema expect LF delimiters. Leave all body bytes intact.
+  const frontmatter = /^---\r?\n(?:[^\n]*\n)*?---(?:\r?\n|$)/;
+  const staged = fs.readFileSync(source, "utf-8").replace(frontmatter, header => header.replace(/\r\n/g, "\n"));
+  // The staged marker becomes `seedling` (public issue #2504); harvested_from provenance stays
+  const content = promotedNoteText(staged);
+  // Quoted classifications still declare an answer artifact. Unquote them for the guard only.
+  assertAnswerArtifact(content.replace(frontmatter, header =>
+    header.replace(/^(type|authored_by):[ \t]*(["'])(.*?)\2[ \t]*$/gm, "$1: $3"),
+  ));
+  const parsed = parseNote(content);
+  let promoted = content;
+  if (parsed.hadFrontmatter && !parsed.malformed) {
+    const dirType = DIR_TO_TYPE[s.domain];
+    // The guard already required confidence for declared answers. Older harvests could use a different type.
+    const legacyResearch = dirType === "research"
+      && parsed.fields.some(field => field.key === "harvested_from" && field.scalar?.trim());
+    if (legacyResearch) addHarvestedResearchConfidence(parsed);
+    setHarvestType(parsed, dirType);
+    promoted = serializeNote(normalize(parsed, s.slug, dirType).fields, parsed.body);
+  }
+  try {
+    writeHarvestedArtifact(targetPath, promoted, knowledgeDir, false);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return "exists";
+    throw error;
+  }
   fs.unlinkSync(source);
   return "promoted";
 }
@@ -1100,6 +1742,7 @@ function cmdPromote(target: string | null, all: boolean): void {
   }
 
   if (affectedDomains.size > 0) {
+    confineHarvestPath(MEMORY_DIR, KNOWLEDGE_DIR);
     console.log("\n  📑 Regenerating MOCs...");
     const backlinks = computeBacklinks(); // once per run, not per domain
     for (const domain of affectedDomains) {
@@ -1286,7 +1929,51 @@ function cmdContradictions(): void {
   console.log("  Run `/knowledge contradictions` in Claude Code for semantic review.");
 }
 
+function formatRepairReport(r: RepairReport, apply: boolean): string[] {
+  const lines: string[] = [];
+  const matched = r.orphans.filter((o) => o.match);
+  lines.push(`🔗 repair-links (${apply ? "apply" : "dry-run"}) — ${r.orphans.length} orphan targets`);
+  for (const o of r.orphans) {
+    if (o.match) {
+      const note = `${o.match.domain}/${o.match.slug}`;
+      const skipped = o.occurrences === 0 ? " — only inside code/frontmatter, left alone" : "";
+      lines.push(`  [[${o.target}]] -> [[${note}]] (${o.how}, ${o.occurrences} link${o.occurrences === 1 ? "" : "s"})${skipped}`);
+    } else {
+      lines.push(`  [[${o.target}]] -> no match${o.how === "ambiguous" ? " (ambiguous: two notes fit equally)" : ""}`);
+    }
+  }
+  lines.push("");
+  lines.push(`  matched: ${matched.length}   no match: ${r.orphans.length - matched.length}`);
+  if (apply) {
+    if (r.refused.length > 0) {
+      lines.push(`  REFUSED: ${r.refused.length} file(s) to rewrite have uncommitted changes. Snapshot and commit them first, then rerun:`);
+      for (const f of r.refused.slice(0, 20)) lines.push(`    ${f}`);
+      if (r.refused.length > 20) lines.push(`    ... and ${r.refused.length - 20} more`);
+    } else {
+      lines.push(`  orphans before: ${r.before}   after: ${r.after}`);
+      lines.push(`  files changed: ${r.filesChanged.length}   links rewritten: ${r.linksRewritten}`);
+      if (r.filesChanged.length > 0) lines.push("  review with git diff, undo with git checkout -- <file>, in the repo that holds KNOWLEDGE/.");
+    }
+  } else {
+    lines.push(`  orphans: ${r.before}. Dry-run wrote nothing; rerun with --apply to rewrite matched links.`);
+  }
+  return lines;
+}
+
+function cmdRepairLinks(apply: boolean): void {
+  let aliasPrefix = "";
+  try {
+    const config = path.join(getLifeosDir(), "USER", "CONFIG", "knowledge.json");
+    const value: unknown = JSON.parse(fs.readFileSync(config, "utf8"))?.slugAliasPrefix;
+    if (typeof value === "string") aliasPrefix = value.trim();
+  } catch { /* No configured alias prefix. */ }
+  const report = repairLinks({ knowledgeDir: KNOWLEDGE_DIR, apply, aliasPrefix });
+  for (const line of formatRepairReport(report, apply)) console.log(line);
+  if (apply && report.refused.length > 0) process.exit(1);
+}
+
 function cmdIndex(): void {
+  confineHarvestPath(MEMORY_DIR, KNOWLEDGE_DIR);
   console.log("📑 Regenerating all MOC dashboards...");
   const backlinks = computeBacklinks(); // once per run, not per domain
   for (const domain of DOMAINS) {
@@ -1311,6 +1998,7 @@ const { values, positionals } = parseArgs({
     backfill: { type: "boolean" },
     limit: { type: "string", short: "n" },
     all: { type: "boolean" },
+    apply: { type: "boolean" },
     help: { type: "boolean", short: "h" },
   },
   allowPositionals: true,
@@ -1336,6 +2024,11 @@ Commands:
   status               Archive health dashboard
   index                Regenerate all MOC dashboards
   contradictions       Find note pairs with high tag overlap for semantic review
+  repair-links         Repoint broken [[wikilinks]] to the existing page they meant.
+                       --dry-run (default) lists each orphan with its match or "no match";
+                       --apply rewrites only the matched link text (keeping |alias and #anchor),
+                       refuses files with uncommitted git changes, and prints orphan counts
+                       before and after.
 
 Examples:
   bun KnowledgeHarvester.ts harvest
@@ -1373,6 +2066,13 @@ switch (command) {
     break;
   case "contradictions":
     cmdContradictions();
+    break;
+  case "repair-links":
+    if (values.apply && values["dry-run"]) {
+      console.error("repair-links: choose --dry-run or --apply, not both.");
+      process.exit(1);
+    }
+    cmdRepairLinks(!!values.apply);
     break;
   default:
     console.error(`Unknown command: ${command}. Use --help for usage.`);

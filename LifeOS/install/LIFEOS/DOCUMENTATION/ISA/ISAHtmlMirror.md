@@ -2,7 +2,7 @@
 last_updated: 2026-09-08T01:58:00Z
 last_updated_by: da
 convention: lifeos-freshness-v1
-version: 1.5.2
+version: 1.0.5.6
 ---
 
 # ISA HTML Mirror
@@ -11,11 +11,11 @@ The ISA is the canonical articulation of "done" for any Algorithm run. It lives 
 
 ## Canonical Theme — LifeOS Technical v1.0.0 (2026-05-13)
 
-**The LifeOS Technical theme is the official HTML format for every ISA in the system going forward.** Tokyo-Night-Storm-derived dark navy ground (`--lifeos-bg-base: #0d1325`), JetBrains Mono throughout, lavender-white type, calm cyan/violet accents, status-pill ISC rows that read "OPEN / DONE / WIP / ANTI / ANTE" at a glance. Lives at `~/.claude/LIFEOS/TOOLS/ISARender/template.css`. The same stylesheet is inlined by `LIFEOS/TOOLS/DocRender.ts` for any non-ISA document (an analysis or report) so prose pages and ISA pages share one theme source (`LIFEOS/DOCUMENTATION/Tools/Tools.md` § DocRender.ts).
+**The LifeOS Technical theme is the official HTML format for every ISA in the system going forward.** Tokyo-Night-Storm-derived dark navy ground (`--lifeos-bg-base: #0d1325`), JetBrains Mono throughout, lavender-white type, calm cyan/violet accents, status-pill ISC rows that read "OPEN / DONE / WIP / ANTI / ANTE" at a glance. Lives at `~/.claude/LIFEOS/TOOLS/ISARender/template.css`. It is for ISAs only; other documents render through `LIFEOS/TOOLS/DocRender.ts` and its own reading theme (`LIFEOS/DOCUMENTATION/Tools/Tools.md` § DocRender.ts).
 
 **Lineage.** The theme was specified by the Pulse-side parent design (token palette, naming convention, dimension preservation rules) and applied to the ISA mirror surface, plus a status-clarity refinement.
 
-**Replaces.** The prior `LifeOS Engineering Register v2.1.0` (sepia/parchment, EB Garamond) shipped 2026-05-12 and was deprecated 2026-05-13. Every existing `LIFEOS/MEMORY/WORK/*/ISA.html` has been backfilled to the new theme; no LifeOS Engineering Register renders remain on disk.
+**Replaces.** The current renderer replaces the LifeOS Engineering Register v2.1.0 theme.
 
 **Status visual contract.** Every ISC row leads with a status pill:
 
@@ -36,13 +36,11 @@ The kind classes (`anti`, `antecedent`, `tombstone`) also drive the row's left b
 
 Without a mirror, reading the ISA structure (phases, ISCs, anti-criteria, decisions, antecedents, verification) requires opening raw markdown in an editor. Prior tooling (`PreviewMarkdown.ts`) opens a new tab on every invocation, lacks LifeOS branding, loads `marked.js` from a CDN, and ignores ISA-specific semantics like ISC status tinting or phase progression.
 
-The Mirror reuses the McKinsey-styled branded template family already proven in a private consulting-template skill. ISAs structurally are "spec documents with verification rows" — they belong in that family.
+The Mirror uses a specification layout with dedicated verification rows.
 
 ## The trigger doctrine
 
-Three trigger primitives. None of them fire during in-flight authoring. The user-stated constraint is operative:
-
-> "I think it has to be when the ISA is actually completed, because there's going to be lots of phase changes as it's being written. We don't want to be constantly remaking the HTML file."
+The three triggers run outside draft authoring so phase changes do not continually regenerate the mirror.
 
 | Trigger | Hook | Fires When |
 |---|---|---|
@@ -75,7 +73,7 @@ The completion gate is the doctrinal centerpiece — "has this ISA ever been com
 | File | Purpose |
 |---|---|
 | `LIFEOS/TOOLS/ISARender/template.html` | Single HTML scaffold with named placeholders (`{{TITLE}}`, `{{CSS}}`, `{{HERO_CALLOUT}}`, `{{PHASE_BAR}}`, `{{SECTIONS}}`, etc.). Interpolation via plain `String.replaceAll`. |
-| `LIFEOS/TOOLS/ISARender/template.css` | Branded stylesheet inlined into the rendered HTML. Extracted from the private consulting-template skill's McKinsey template with cover-page and network-visual selectors stripped, ISA-specific selectors added. |
+| `LIFEOS/TOOLS/ISARender/template.css` | Branded stylesheet inlined into the rendered HTML. |
 | `LIFEOS/TOOLS/ISARender/htmlplan/` | The exhibit runtime (ported from html-plan; `UPSTREAM.md` records the source). ISARender inlines it only on a page that has an exhibit fence (`calls`, `machine`, `ask`, `draft`, `mock` and the rest) and lints that page; a page with no fence renders without it. Fence reference: `ISAFormat.md` § Exhibits and decisions in the body. |
 
 ISA-specific selectors:
@@ -99,7 +97,7 @@ Key behavior:
 - **Never opens a new tab.** If no matching tab exists, the refresh is a no-op.
 - **Multiple matches → all refreshed.**
 - **Failure is non-fatal.** If the Interceptor bridge is unresponsive or the extension service worker is asleep, the render itself still succeeds; the refresh emits a JSON `refresh_warning` and the operator can reload manually.
-- **Per-command timeout is 1.5s.** Fast-fail when the bridge is degraded; the operator does not wait on browser glue.
+- **Per-command timeout is 5s for `interceptor tabs --json` and 1.5s for each keys or tab-switch command** (`ISARender.ts`) (public issue #2725, @drpaulobernardy). Fast-fail when the bridge is degraded; the operator does not wait on browser glue.
 
 ## Anti-criteria (asserted in tests)
 
@@ -177,6 +175,6 @@ Before the `complete` transition the mirror never fires; after it, the sibling s
 
 ## Related doctrine
 
-- `LIFEOS/DOCUMENTATION/ISA/ISASystem.md` — twenty-one-section body, five identities, three-guardrail taxonomy
+- `LIFEOS/DOCUMENTATION/ISA/ISASystem.md` — twenty-two-section body, five identities, three-guardrail taxonomy
 - `LIFEOS/DOCUMENTATION/ISA/ISAFormat.md` — file-shape contract (frontmatter spec, locked section order)
-- `LIFEOS/ALGORITHM/v8.45.0.md` — the algorithm that produces ISAs, phase progression source
+- `LIFEOS/CONSTITUTION.md` § The Algorithm — the algorithm that produces ISAs, phase progression source

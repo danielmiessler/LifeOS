@@ -2,14 +2,14 @@ import { PRIVATE_SKILL_NAMES } from "../../TOOLS/CodeDataBoundary.ts";
 /**
  * Synapse Pulse module — read-only surface over the Synapse input router (the capture/grade/route loop).
  *
- * Composes live numbers from four independent probes (each fail-soft):
+ * Composes live numbers from independent probes (each fail-soft; a probe whose source was never set up is skipped, not failed):
  *   ledger    — the install's amber-ledger worker (/stats, /captures), discovered by name
  *   knowledge — MEMORY/KNOWLEDGE note counts by `created:` frontmatter
  *   bookmarks — SEEN_BOOKMARKS KV key count (Cloudflare API) + local social-platform skill state
- *   sheet     — per-path observed sends (cloud bookmark cron + surface saves);
- *               the hotkey path has no local counter and is labeled as such
+ *   sheet     — per-path observed sends, present only where a cloud bookmark job runs
  *
- * Route: GET /api/synapse → { generated_at, ledger, knowledge, bookmarks, sheet, inputs, errors }
+ * Route: GET /api/synapse → { generated_at, configured, ledger, knowledge, bookmarks, sheet, inputs, not_set_up?, errors? }
+ *   An install with no source at all answers { configured: false, reason } with HTTP 200.
  *
  * Instance wiring is resolved at runtime from USER-zone sources — nothing
  * principal-specific lives in this file: the workers.dev subdomain comes from
@@ -26,12 +26,17 @@ import { workflowsConfigPath } from "../../TOOLS/WorkflowsConfig";
 import { lifeosPath } from "../../TOOLS/Paths.ts";
 
 const MODULE_NAME = "synapse";
-const HOME = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
-const KNOWLEDGE_DIR = join(HOME, "LIFEOS", "MEMORY", "KNOWLEDGE");
-const X_STATE_DIR = join(HOME, "skills", PRIVATE_SKILL_NAMES.social, "State");
-const ENV_PATH = join(HOME, ".env");
-const WORKFLOWS_CFG = workflowsConfigPath();
-const WORKFLOWS_WORKERS = join(HOME, "LIFEOS", "USER", "CUSTOMIZATIONS", "WORKFLOWS", "Workers");
+// Every path is resolved when it is used, never when the module loads, so a test (or an install that moves its config
+// root) points the module at another tree by setting the environment.
+const claudeHome = (): string => process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+const knowledgeDir = (): string => join(claudeHome(), "LIFEOS", "MEMORY", "KNOWLEDGE");
+/** The social-platform skill's state directory; null when no skill fills the social role on this install. */
+const xStateDir = (): string | null => (PRIVATE_SKILL_NAMES.social ? join(claudeHome(), "skills", PRIVATE_SKILL_NAMES.social, "State") : null);
+const envPath = (): string => join(claudeHome(), ".env");
+const workflowsCfgPath = (): string => workflowsConfigPath(homedir());
+const workflowsWorkersDir = (): string => join(claudeHome(), "LIFEOS", "USER", "CUSTOMIZATIONS", "WORKFLOWS", "Workers");
+/** Optional install-owned mapping of extra ledger source tags onto catalog inputs: { "<input name>": ["<tag>", …] }. */
+const inputTagsPath = (): string => join(claudeHome(), "LIFEOS", "USER", "CUSTOMIZATIONS", "SYNAPSE", "inputs.json");
 
 const CACHE_TTL_MS = 60_000;
 
@@ -43,7 +48,7 @@ const state: { running: boolean; cache: { payload: unknown; expiresAt: number } 
 
 function workflowsCfg(key: string): string | null {
   try {
-    const m = readFileSync(WORKFLOWS_CFG, "utf8").match(new RegExp(`^\\s*${key}:\\s*["']?([^"'\\n]+)["']?\\s*$`, "m"));
+    const m = readFileSync(workflowsCfgPath(), "utf8").match(new RegExp(`^\\s*${key}:\\s*["']?([^"'\\n]+)["']?\\s*$`, "m"));
     return m ? m[1].trim() : null;
   } catch {
     return null;
@@ -56,9 +61,10 @@ function workflowsCfg(key: string): string | null {
  *  `name:` fields, KV bindings), never by hardcoded dir name. */
 function workerConfigs(): string[] {
   try {
-    return readdirSync(WORKFLOWS_WORKERS, { withFileTypes: true })
+    const dir = workflowsWorkersDir();
+    return readdirSync(dir, { withFileTypes: true })
       .filter((d) => d.isDirectory())
-      .map((d) => ["cloudflare.config.ts", "wrangler.jsonc"].map((f) => join(WORKFLOWS_WORKERS, d.name, f)).find((p) => existsSync(p)))
+      .map((d) => ["cloudflare.config.ts", "wrangler.jsonc"].map((f) => join(dir, d.name, f)).find((p) => existsSync(p)))
       .filter((p): p is string => !!p);
   } catch { return []; }
 }
@@ -95,7 +101,7 @@ function seenBookmarksKvId(): string | null {
 
 function cfToken(): string | null {
   try {
-    const m = readFileSync(ENV_PATH, "utf8").match(/^CLOUDFLARE_API_TOKEN=["']?([^"'\n]+)["']?/m);
+    const m = readFileSync(envPath(), "utf8").match(/^CLOUDFLARE_API_TOKEN=["']?([^"'\n]+)["']?/m);
     return m ? m[1].trim() : null;
   } catch {
     return null;
@@ -201,9 +207,8 @@ async function readNoteHead(file: string): Promise<NoteHead | null> {
   }
 }
 
-/** Async and head-only (ISA ISC-23): the old synchronous full-file scan of ~9.5k
- *  notes blocked the Pulse event loop for 10-17 s on every cache miss. */
-export async function knowledgeCounts(knowledgeDir: string = KNOWLEDGE_DIR, nowMs: number = Date.now()): Promise<KnowledgeCounts> {
+/** Read only note headers asynchronously so a cache miss does not block Pulse (ISA ISC-23). */
+export async function knowledgeCounts(knowledgeRoot: string = knowledgeDir(), nowMs: number = Date.now()): Promise<KnowledgeCounts> {
   const now = nowMs;
   const d7 = now - 7 * 86_400_000;
   const d30 = now - 30 * 86_400_000;
@@ -214,7 +219,7 @@ export async function knowledgeCounts(knowledgeDir: string = KNOWLEDGE_DIR, nowM
   const typeDirs = ["Ideas", "People", "Companies", "Research", "Blogs", "Books"];
   const seen = new Set<string>();
   for (const dir of typeDirs) {
-    const abs = join(knowledgeDir, dir);
+    const abs = join(knowledgeRoot, dir);
     let names: string[];
     try { names = await readdir(abs); } catch { continue; }
     const files = names.filter((f) => f.endsWith(".md") && !f.startsWith("_"));
@@ -242,7 +247,7 @@ export async function knowledgeCounts(knowledgeDir: string = KNOWLEDGE_DIR, nowM
     by_type[dir] = bucket;
   }
   // Drop cache entries for notes that are gone from this directory tree.
-  for (const p of noteHeads.keys()) if (p.startsWith(knowledgeDir) && !seen.has(p)) noteHeads.delete(p);
+  for (const p of noteHeads.keys()) if (p.startsWith(knowledgeRoot) && !seen.has(p)) noteHeads.delete(p);
   recent.sort((a, b) => b._t - a._t);
   return {
     total, last7d, last30d, amber_promoted, by_type, amber_notes,
@@ -261,8 +266,9 @@ export function localBookmarkState(): {
     const s = JSON.parse(readFileSync(join(lifeosPath("MEMORY", "STATE", "X"), "bookmarks-state.json"), "utf8"));
     local_seen = Array.isArray(s.seenIds) ? s.seenIds.length : 0;
   } catch { /* absent */ }
-  try {
-    const s = JSON.parse(readFileSync(join(X_STATE_DIR, "bookmark-issues.json"), "utf8"));
+  const stateDir = xStateDir();
+  if (stateDir) try {
+    const s = JSON.parse(readFileSync(join(stateDir, "bookmark-issues.json"), "utf8"));
     for (const v of Object.values(s) as any[]) {
       if (v?.skipped) { issues_skipped++; continue; }
       issues_created++;
@@ -276,21 +282,97 @@ export function localBookmarkState(): {
   return { local_seen, issues_created, issues_skipped, recent_issues: recent_issues.slice(0, 40) };
 }
 
-// The input catalog mirrors SynapseSystem.md §Inputs — static topology, joined
-// with live per-source ledger counts at request time.
-const INPUTS = [
-  { n: 1, name: "Summarize hotkey", trigger: "browser hotkey on any page", component: "summarize worker → sheet + ledger", status: "live", ledger_sources: [] as string[] },
-  { n: 2, name: "Bookmarks → idea-issues", trigger: "bookmark sweep", component: "social-bookmark skill → Type:queue", status: "live", ledger_sources: [] },
-  { n: 3, name: "Bookmarks → summarize (cloud)", trigger: "every-minute cron", component: "bookmark-summarize worker → sheet + ledger", status: "live", ledger_sources: ["x-bookmark"] },
-  { n: 4, name: "Harvest → Knowledge", trigger: "harvest on a URL/video/text", component: "harvest skill → classify worker", status: "live", ledger_sources: [] },
-  { n: 5, name: "Voice markers", trigger: "“begin idea … end idea” on the wearable", component: "lifelog skill", status: "live", ledger_sources: [] },
-  { n: 6, name: "Feed pipeline", trigger: "RSS/YouTube/social polling", component: "feed-api → poller → processor", status: "live", ledger_sources: ["feed"] },
-  { n: 7, name: "Reader save", trigger: "save/summarize in the reader", component: "summarize worker → ledger (service binding)", status: "live", ledger_sources: ["surface"] },
-  { n: 8, name: "CLI / skill capture", trigger: "amber capture <url|text>", component: "amber CLI → ledger", status: "live", ledger_sources: ["cli"] },
-  { n: 9, name: "Reader upvote → capture", trigger: "thumbs-up on a reader item", component: "—", status: "roadmap", ledger_sources: [] },
-  { n: 10, name: "Gesture / wearable trigger", trigger: "physical trigger from anywhere", component: "—", status: "roadmap", ledger_sources: [] },
-  { n: 11, name: "Email → capture", trigger: "forward to a capture address", component: "—", status: "roadmap", ledger_sources: [] },
+/**
+ * The input catalog mirrors SynapseSystem.md §Inputs: the ways a capture can arrive. An input is "live" only on evidence
+ * (ledger rows carrying one of its source tags, or the local bookmark record), "idle" when the mechanism exists but nothing
+ * has arrived through it on this install, and "roadmap" when it is not built. `ledger_sources` are the default tags; an
+ * install maps its own extra tags, and adds inputs of its own, in USER/CUSTOMIZATIONS/SYNAPSE/inputs.json.
+ */
+type InputDef = { name: string; trigger: string; component: string; roadmap?: boolean; ledger_sources: string[] };
+const INPUTS: InputDef[] = [
+  { name: "Summarize hotkey", trigger: "browser hotkey on any page", component: "summarize action → ledger", ledger_sources: ["hotkey", "summarize-hotkey"] },
+  { name: "Bookmarks → idea-issues", trigger: "bookmark sweep", component: "bookmark sweep → work queue", ledger_sources: [] },
+  { name: "Bookmarks → summarize (cloud)", trigger: "scheduled cloud job", component: "bookmark summarize job → ledger", ledger_sources: ["x-bookmark"] },
+  { name: "Harvest → Knowledge", trigger: "harvest on a URL, video or text", component: "harvest skill → classify", ledger_sources: ["harvest"] },
+  { name: "Voice markers", trigger: "“begin idea … end idea” spoken to a recorder", component: "lifelog capture", ledger_sources: ["lifelog"] },
+  { name: "Feed pipeline", trigger: "RSS, YouTube and social polling", component: "feed poller → processor", ledger_sources: ["feed"] },
+  { name: "CLI / skill capture", trigger: "amber capture <url|text>", component: "amber CLI → ledger", ledger_sources: ["cli"] },
+  { name: "Gesture / wearable trigger", trigger: "physical trigger from anywhere", component: "—", roadmap: true, ledger_sources: [] },
+  { name: "Email → capture", trigger: "forward to a capture address", component: "—", roadmap: true, ledger_sources: [] },
 ];
+
+/** The install's own extra ledger tags per input name; an absent, unreadable or malformed file adds none. */
+export function userInputTags(path: string = inputTagsPath()): Record<string, string[]> {
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const out: Record<string, string[]> = {};
+    for (const [name, tags] of Object.entries(raw as Record<string, unknown>)) {
+      if (Array.isArray(tags)) out[name] = tags.filter((t): t is string => typeof t === "string" && t.length > 0);
+    }
+    return out;
+  } catch { return {}; }
+}
+
+/**
+ * Inputs this install adds to the catalog: the `inputs` array of the same file, each `{ name, trigger, component,
+ * ledger_sources?, roadmap?, after? }`. `after` names the catalog input it follows; without it a built input goes
+ * before the first roadmap row and a roadmap one goes last. A malformed entry is skipped; a name already in the
+ * catalog is skipped too, so the shipped rows are never redefined.
+ */
+export function userInputDefs(path: string = inputTagsPath()): Array<InputDef & { after?: string }> {
+  try {
+    const raw = (JSON.parse(readFileSync(path, "utf8")) as { inputs?: unknown } | null)?.inputs;
+    if (!Array.isArray(raw)) return [];
+    const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+    const out: Array<InputDef & { after?: string }> = [];
+    for (const r of raw as Array<Record<string, unknown>>) {
+      const name = str(r?.name);
+      if (!name || INPUTS.some((i) => i.name === name) || out.some((i) => i.name === name)) continue;
+      const tags = Array.isArray(r.ledger_sources) ? r.ledger_sources.filter((t): t is string => typeof t === "string" && t.length > 0) : [];
+      out.push({ name, trigger: str(r.trigger) || "—", component: str(r.component) || "—", roadmap: r.roadmap === true, ledger_sources: tags, ...(str(r.after) ? { after: str(r.after) } : {}) });
+    }
+    return out;
+  } catch { return []; }
+}
+
+/** The shipped catalog with the install's own inputs placed in it. */
+export function catalogWith(extra: Array<InputDef & { after?: string }>): InputDef[] {
+  const rows: InputDef[] = [...INPUTS];
+  for (const { after, ...def } of extra) {
+    const at = after ? rows.findIndex((r) => r.name === after) : -1;
+    const firstRoadmap = rows.findIndex((r) => r.roadmap);
+    const index = at >= 0 ? at + 1 : def.roadmap || firstRoadmap < 0 ? rows.length : firstRoadmap;
+    rows.splice(index, 0, def);
+  }
+  return rows;
+}
+
+/** The catalog joined with this install's evidence: per-input ledger counts and a live / idle / roadmap status. */
+export function inputsWithEvidence(
+  bySource: Record<string, number>,
+  local: { local_seen: number; issues_created: number },
+  cloudParsed: number | null,
+  userTags: Record<string, string[]> = {},
+  extra: Array<InputDef & { after?: string }> = [],
+): Array<{ n: number; name: string; trigger: string; component: string; status: "live" | "idle" | "roadmap"; ledger_sources: string[]; ledger_count: number | null }> {
+  return catalogWith(extra).map((i, idx) => {
+    const tags = [...new Set([...i.ledger_sources, ...(userTags[i.name] ?? [])])];
+    const rows = tags.reduce((n, t) => n + (bySource[t] ?? 0), 0);
+    const evidence = rows > 0
+      || (i.name === "Bookmarks → idea-issues" && (local.issues_created > 0 || local.local_seen > 0))
+      || (i.name === "Bookmarks → summarize (cloud)" && (cloudParsed ?? 0) > 0);
+    return {
+      n: idx + 1,
+      name: i.name,
+      trigger: i.trigger,
+      component: i.component,
+      status: i.roadmap ? "roadmap" : evidence ? "live" : "idle",
+      ledger_sources: tags,
+      ledger_count: rows || null,
+    };
+  });
+}
 
 /** One ledger capture row → dashboard shape. The Cortex note link prefers the
  *  ledger's own stored `routed_refs` (written at route time — survives note
@@ -327,15 +409,33 @@ function mapCapture(c: any, knowledge: KnowledgeCounts | null): any {
   };
 }
 
-async function compose(): Promise<any> {
+/** What a source that was never set up says in plain words, keyed by the feed name the page uses. */
+const NOT_SET_UP = {
+  ledger: "No capture ledger is set up on this install yet.",
+  bookmarks_cloud: "No cloud bookmark job is set up on this install yet.",
+} as const;
+
+/**
+ * The report for /api/synapse. A source that was never set up is named in `not_set_up` and is not an error; `errors` holds
+ * only a source that was set up and then failed to read, and is left out when there are none. An install with no source at
+ * all answers `configured: false` with a plain-words reason, so the page draws its set-up state.
+ */
+export async function composeSynapse(): Promise<any> {
   const errors: Record<string, string> = {};
+  const notSetUp: Record<string, string> = {};
+  const failed = (key: string) => (e: unknown) => { errors[key] = String((e as Error)?.message ?? e); return null; };
+
+  const hasLedger = ledgerBase() !== null;
+  if (!hasLedger) notSetUp.ledger = NOT_SET_UP.ledger;
+  const hasCloud = seenBookmarksKvId() !== null;
+  if (!hasCloud) notSetUp.bookmarks_cloud = NOT_SET_UP.bookmarks_cloud;
 
   const [ledgerStats, ledgerRecent, ledgerAlerts, cloudParsed] = await Promise.all([
-    ledgerReq("/stats").catch((e) => { errors.ledger = String(e?.message ?? e); return null; }),
-    ledgerReq("/captures?limit=50").catch((e) => { errors.captures = String(e?.message ?? e); return null; }),
+    hasLedger ? ledgerReq("/stats").catch(failed("ledger")) : null,
+    hasLedger ? ledgerReq("/captures?limit=50").catch(failed("captures")) : null,
     // unacked security alerts — acked rows carry alert='security_critical:acked' and don't match
-    ledgerReq("/captures?alert=security_critical&limit=20").catch((e) => { errors.alerts = String(e?.message ?? e); return null; }),
-    countSeenBookmarksKV().catch((e) => { errors.bookmarks_cloud = String(e?.message ?? e); return null; }),
+    hasLedger ? ledgerReq("/captures?alert=security_critical&limit=20").catch(failed("alerts")) : null,
+    hasCloud ? countSeenBookmarksKV().catch(failed("bookmarks_cloud")) : null,
   ]);
 
   let knowledge: KnowledgeCounts | null = null;
@@ -343,13 +443,25 @@ async function compose(): Promise<any> {
 
   const local = localBookmarkState();
 
+  if (!hasLedger && !hasCloud && !(knowledge?.total) && local.local_seen === 0 && local.issues_created === 0 && Object.keys(errors).length === 0) {
+    return {
+      generated_at: new Date().toISOString(),
+      configured: false,
+      reason: "Synapse has nothing to show yet. It starts once you set up a capture source: a capture ledger, a bookmark job, or notes in your Knowledge Archive.",
+    };
+  }
+
   const bySource: Record<string, number> = {};
   for (const r of ledgerStats?.by_source ?? []) bySource[r.source] = r.n;
   const byStatus: Record<string, number> = {};
   for (const r of ledgerStats?.by_status ?? []) byStatus[r.status] = r.n;
 
+  const inputs = inputsWithEvidence(bySource, local, cloudParsed, userInputTags(), userInputDefs());
+  const hotkeyRows = inputs.find((i) => i.name === "Summarize hotkey")?.ledger_count ?? null;
+
   return {
     generated_at: new Date().toISOString(),
+    configured: true,
     ledger: ledgerStats
       ? {
           total: ledgerStats.total,
@@ -370,18 +482,16 @@ async function compose(): Promise<any> {
       ...local,
     },
     sheet: {
-      // No local Google Sheets credential exists (the worker holds it), so
-      // spreadsheet sends are reported per instrumented path, honestly.
-      paths: [
-        { name: "Bookmark cron → sheet", count: cloudParsed, note: "SEEN_BOOKMARKS KV keys — written only after a successful summarize → sheet send; 90-day KV TTL, so this is a rolling window. Ledger rows tag source=x-bookmark since 2026-08-28" },
-        { name: "App saves + hotkey → sheet", count: bySource["surface"] ?? null, note: "ledger rows with source=surface — every summarize call dual-writes sheet + ledger; reader saves and the browser hotkey share this tag (per-caller attribution is the open sliver)" },
+      // No local spreadsheet credential exists (the sending worker holds it), so sends are reported per instrumented path,
+      // and only on an install that runs the cloud bookmark job.
+      paths: cloudParsed === null ? [] : [
+        { name: "Bookmark job → sheet", count: cloudParsed, note: "Seen-bookmark keys, written only after a successful summarize and send. They expire after 90 days, so this is a rolling window." },
+        { name: "Hotkey and app saves → sheet", count: hotkeyRows, note: "Ledger rows from the hotkey and app saves. Every summarize writes the sheet and the ledger together." },
       ],
     },
-    inputs: INPUTS.map((i) => ({
-      ...i,
-      ledger_count: i.ledger_sources.reduce((n, s) => n + (bySource[s] ?? 0), 0) || null,
-    })),
-    errors: Object.keys(errors).length ? errors : null,
+    inputs,
+    ...(Object.keys(notSetUp).length ? { not_set_up: notSetUp } : {}),
+    ...(Object.keys(errors).length ? { errors } : {}),
   };
 }
 
@@ -393,7 +503,7 @@ let generation = 0; // bumped by an ack, so a compose begun before it never land
 function refresh(): Promise<unknown> {
   if (inflight) return inflight;
   const gen = generation;
-  const run: Promise<unknown> = compose()
+  const run: Promise<unknown> = composeSynapse()
     .then((payload) => {
       if (gen === generation) state.cache = { payload, expiresAt: Date.now() + CACHE_TTL_MS };
       return payload;
@@ -439,6 +549,8 @@ export async function handleRequest(req: Request, pathname: string): Promise<Res
   }
   if (pathname !== "/api/synapse" && pathname !== "/api/synapse/") return null;
   if (req.method !== "GET") return new Response("method not allowed", { status: 405 });
+  // ?fresh=1 rebuilds now, so a scheduled reader never gets an hours-old copy (public PR #2565, @hjbrandt).
+  if (new URL(req.url).searchParams.get("fresh") === "1") return Response.json(await refresh(), { headers: { "X-Synapse-Cache": "fresh" } });
   if (state.cache && state.cache.expiresAt > Date.now()) {
     return Response.json(state.cache.payload, { headers: { "X-Synapse-Cache": "hit" } });
   }

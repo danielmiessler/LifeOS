@@ -214,7 +214,6 @@ export function sanctionedCapture(cmd: string): SanctionedCapture | null {
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === "--out" || a === "--scale") { const v = args[++i]; if (!v || v.startsWith("-")) return null; if (a === "--out") out = v; continue; }
-    if (a.startsWith("--out=")) { out = a.slice(6); continue; }
     if (a === "--full" || a === "--pixel") continue;
     if (/^https?:\/\//i.test(a) && !url) { url = a; continue; }
     return null;
@@ -347,6 +346,7 @@ export function shapeOfStaged(staged: StagedEval, context: readonly string[] = [
         pending.push({ candidates, writers: [...writers] });
       }
       else if (ch.kind === "glance" && ch.question) { texts.push(ch.question.state.producer); graded.push(ch.question.state.producer); }
+      else if (ch.kind === "extract" && ch.extract) { texts.push(ch.extract.producer); graded.push(ch.extract.producer); }
       else if (ch.kind === "code") {
         code.push(ch.tool);
         here.push(writerOf(ch.tool));
@@ -424,6 +424,7 @@ export function namedOutputs(staged: StagedEval, candidates = true): string[] {
   for (const st of staged.stages) for (const ch of st.checks) {
     if (ch.kind === "code") texts.push(ch.tool);
     else if (ch.kind === "glance" && ch.question) texts.push(ch.question.state.producer);
+    else if (ch.kind === "extract" && ch.extract) texts.push(ch.extract.producer);
     else if (ch.kind === "eval" && ch.rubric) texts.push(ch.rubric.subject);
     else if (ch.kind === "pairwise" && candidates) texts.push(pairwiseCandidates(ch.tool).slice(1).filter((c) => !isSlot(c)).join(" "));
   }
@@ -536,7 +537,7 @@ export function pairwiseGaps(isaPath: string, text: string = readFileSync(isaPat
       const blockCode = codeCommands(staged);
       const subjects = staged?.stages.flatMap((st) => st.checks.flatMap((ch) => ch.kind === "eval" && ch.rubric ? [ch.rubric.subject] : [])) ?? [];
       const graded = [criterion, ...code.map((p) => p.tool), ...rows.filter((p) => p.type === "eval" && !evalRefOf(p.tool)).map((p) => p.tool),
-        ...(staged?.stages.flatMap((st) => st.checks.flatMap((ch) => ch.kind === "glance" && ch.question ? [ch.question.state.producer] : [])) ?? []),
+        ...(staged?.stages.flatMap((st) => st.checks.flatMap((ch) => ch.kind === "glance" && ch.question ? [ch.question.state.producer] : ch.kind === "extract" && ch.extract ? [ch.extract.producer] : [])) ?? []),
         ...blockCode].filter((t) => !sanctionedCapture(t));
       const pageUrls = gradedPages(subjects, graded);
       const stale = [...(shape.stale ?? [])];

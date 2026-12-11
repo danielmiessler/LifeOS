@@ -1,16 +1,16 @@
 import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { readText } from "../Cache";
+import { STARTUP_FILES } from "../../TOOLS/StartupContext";
 import type { State } from "../State";
 
 export interface ContextFile { bytes: number; name: string }
 
 const CACHE = "ctx-sizes.txt";
 
-/** The CLAUDE.md lines starting with "@", the marker stripped: the startup @-imports (paths relative to the claude dir). */
-export function claudeImports(state: State): string[] {
-  const text = readText(join(state.claude, "CLAUDE.md"));
-  return text === null ? [] : text.split("\n").filter(line => line.startsWith("@")).map(line => line.slice(1)).filter(Boolean);
+/** The startup files after the Constitution (paths relative to the claude dir): StartupContext's list, since CLAUDE.md is gone (2026-11-06). */
+export function claudeImports(_state: State): string[] {
+  return STARTUP_FILES.filter(rel => rel !== "LIFEOS/CONSTITUTION.md");
 }
 
 /** `wc -c`: the byte size of a plain file, 0 when unreadable. */
@@ -50,8 +50,7 @@ export function contextFiles(state: State): ContextFile[] {
     fresh.push(`${bytes}\t${path}`);
     found.push({ bytes, name });
   };
-  collect(join(state.root, "LIFEOS_SYSTEM_PROMPT.md"), "LIFEOS_SYSTEM_PROMPT.md");
-  collect(join(state.claude, "CLAUDE.md"), "CLAUDE.md");
+  collect(join(state.root, "CONSTITUTION.md"), "CONSTITUTION.md");
   for (const rel of claudeImports(state)) collect(`${state.claude}/${rel}`, basename(rel));
   // A path carrying a tab or newline is never cached.
   if (missed && fresh.length > 0 && fresh.every(entry => entry.split("\t").length === 2 && !entry.includes("\n"))) {

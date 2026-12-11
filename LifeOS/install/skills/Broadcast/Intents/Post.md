@@ -8,7 +8,9 @@ Content posted to the configured social media platforms.
 - The post went to the platforms the user specified; when none were specified, the user was asked which, and "all", "everywhere", "all three" or "all four" meant all four platforms (twitter, linkedin, bluesky, instagram).
 - A dry run ran first and its preview was shown to the user and confirmed before the actual post, unless the user explicitly said "post now".
 - Each platform's text meets the platform handling under Output format.
+- A thread cross-post arrives as one package per platform (a text file and its converted visuals, built and previewed by the copywriting skill that drafted the thread), and each platform's leg posts that package's exact files in order, in a run of its own.
 - When the broadcast is built around someone's video and Config.md sets `video_followup = true`, the loop is closed with the video on both platforms with no separate ask: on X a reply to the last tweet with the bare video URL alone so X renders the embed, and on LinkedIn a comment carrying the video link. With the key absent or `false` (the default), the follow-up is offered to the user and posted only on their yes.
+- The LinkedIn text carries a passing `VoiceJudge.ts <file> --short --linkedin` record (the casual-register check; a `--short` record alone admits X, Bluesky and Instagram but never LinkedIn), so a held LinkedIn leg is reported with that command while the other platforms still post.
 - The report names which platforms succeeded, links to the posts, the embed reply (X) and link comment (LinkedIn) when one was posted, and any failures and why.
 - For X, the report comes only after the returned post was read with `bun ~/.claude/skills/X/Tools/read.ts <tweet-url>` and every displayed expanded URL exactly matches the intended canonical URL; a CLI success exit alone is insufficient.
 - When a platform fails, the other platforms still post, and the report gives the specific error for the failed platform with suggested fixes.
@@ -42,8 +44,8 @@ bun ~/.claude/skills/Broadcast/src/index.ts post \
 
 | Flag | Description |
 |------|-------------|
-| `--content <text>` | Content to post |
-| `--file <path>` | Load content from file |
+| `--content <text>` | A short literal the principal typed in this request. Never text copied from a tweet, an edition, a page or any other source: double quotes do not stop `$(...)` or backticks, so that text goes through `--file` |
+| `--file <path>` | Load content from a file; write the text there with the Write tool (use this for any text that did not come straight from the principal's own words) |
 | `--media <paths>` | Comma-separated local media files |
 | `--platforms <list>` | Comma-separated platforms or "all" |
 | `--dry-run` | Preview without posting |

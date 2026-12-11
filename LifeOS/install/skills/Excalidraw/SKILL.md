@@ -2,7 +2,7 @@
 name: Excalidraw
 metadata:
   short-description: "Create and edit hand-drawn Excalidraw diagrams on a live canvas; import/export files, convert Mermaid, and share links. Use Art for polished static visuals."
-version: 1.0.7
+version: 1.0.0.9
 description: Sketches ideas as hand-drawn Excalidraw diagrams on a live local canvas via the pinned mcp-excalidraw-server CLI, with mermaid conversion, file I/O, and share links. USE WHEN excalidraw, whiteboard, canvas, sketch a diagram, draw this on a canvas, hand-drawn diagram, draw my idea, architecture sketch, live canvas, put this on the whiteboard, read my canvas, organize my whiteboard, .excalidraw file, mermaid to excalidraw. NOT FOR polished images (Art), web UI (Webdesign), video (HyperFrames).
 evals:
   manual:

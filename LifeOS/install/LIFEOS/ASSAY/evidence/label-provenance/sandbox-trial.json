@@ -1,0 +1,13 @@
+{
+  "synthetic": true,
+  "run_at": "2031-01-02T12:00:00.000Z",
+  "how": "Illustrative record for a disposable directory with generated input.",
+  "settings": {
+    "sandbox.enabled": true,
+    "sandbox.allowUnsandboxedCommands": false
+  },
+  "results": {
+    "read in project": "permitted",
+    "write outside project": "refused"
+  }
+}

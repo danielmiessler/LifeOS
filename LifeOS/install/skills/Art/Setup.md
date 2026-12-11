@@ -4,7 +4,7 @@ Status: bun ~/.claude/LIFEOS/TOOLS/Secrets.ts has GOOGLE_API_KEY · required
 
 ## What it does
 
-Art makes static images (blog headers, diagrams, infographics, comics, icons, wallpapers) by sending a prompt built from one of its named intents to an image model. The default model is Nano Banana Pro on the Google Gemini API; `flux` and `nano-banana` run on Replicate. The animated-diagram tool draws strokes from a spec and renders them through the HyperFrames video skill, with no image model and no key; it needs HyperFrames working, so set that up first if you want GIFs. Finished images are checked and handed over through the ArtDirection skill, which has its own setup guide.
+Art makes static images (blog headers, diagrams, infographics, comics, icons, wallpapers) by sending a prompt built from one of its named intents to an image model. The default model is Nano Banana on the Google Gemini API, where Nano Banana Pro also runs; `flux` runs on Replicate. The animated-diagram tool draws strokes from a spec and renders them through the HyperFrames video skill, with no image model and no key; it needs HyperFrames working, so set that up first if you want GIFs. Finished images are checked and handed over through the ArtDirection skill, which has its own setup guide.
 
 ## Fill in
 
@@ -16,7 +16,7 @@ Three things on your machine, then the optional config files under `LIFEOS/USER/
 cd ~/.claude/skills/Art/Tools && bun install
 ```
 
-2. For blog headers (`--thumbnail`) and background removal (`--remove-bg`), install `rembg`. `Generate.ts` looks for it at `~/.local/bin/rembg`, or at the path in the `REMBG_BIN` environment variable:
+2. The default model makes its own transparent images. For blog headers (`--thumbnail`) and background removal (`--remove-bg`) on `nano-banana-pro` or `flux`, for `--matting rembg`, and for cutting an existing image with `RemoveBg.ts`, install `rembg`. `Generate.ts` looks for it at `~/.local/bin/rembg`, or at the path in the `REMBG_BIN` environment variable:
 
 ```bash
 pipx install rembg
@@ -63,8 +63,8 @@ Add these to `~/.claude/.env`:
 
 | Name | Needed for | Account to open |
 |---|---|---|
-| `GOOGLE_API_KEY` | `nano-banana-pro`, the default model | A Google AI Studio account (aistudio.google.com), with an API key |
-| `REPLICATE_API_TOKEN` | the `flux` and `nano-banana` models only | A Replicate account (replicate.com), with an API token |
+| `GOOGLE_API_KEY` | `nano-banana`, the default model, and `nano-banana-pro` | A Google AI Studio account (aistudio.google.com), with an API key |
+| `REPLICATE_API_TOKEN` | the `flux` model only | A Replicate account (replicate.com), with an API token |
 
 `REPLICATE_API_TOKEN` is optional if you only use the default model. After editing `.env`, run `bun ~/.claude/LIFEOS/TOOLS/Secrets.ts seal`.
 
@@ -73,7 +73,7 @@ Add these to `~/.claude/.env`:
 ```bash
 bun ~/.claude/LIFEOS/TOOLS/Secrets.ts has GOOGLE_API_KEY REPLICATE_API_TOKEN
 bun ~/.claude/skills/Art/Tools/Generate.ts --help
-bun ~/.claude/skills/Art/Tools/Generate.ts --intent=Visualize --dry-run --model nano-banana-pro --prompt "Three boxes joined by arrows" --size 2K --aspect-ratio 16:9 --output "$TMPDIR/art-check.png"
+bun ~/.claude/skills/Art/Tools/Generate.ts --intent=Visualize --dry-run --model nano-banana --prompt "Three boxes joined by arrows" --size 2K --aspect-ratio 16:9 --output "$TMPDIR/art-check.png"
 command -v rembg magick
 ```
 

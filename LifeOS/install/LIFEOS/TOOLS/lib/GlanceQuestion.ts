@@ -1,11 +1,14 @@
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, join, relative, resolve, isAbsolute } from "node:path";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join, relative, resolve, isAbsolute, sep } from "node:path";
 import { isIP } from "node:net";
+import { homedir } from "node:os";
 import { addressClass } from "./SafeFetch.ts";
+import { credentialReadDenies } from "./Sandbox.ts";
 import { touchesSecret, normalizeCommand } from "../../../hooks/lib/texting-guard-core.ts";
 import { shellSteps } from "../../../hooks/lib/shell-commands.ts";
 import { hasGlob } from "../../../hooks/lib/shell-paths.ts";
 import { parseStateSource, sourceKind, type StateSource } from "./StateSources.ts";
+import { GIT_DIFFING, gitFilterDriversOff, hardenGitArgv } from "./GitHarden.ts";
 import type { Question } from "../../ASSAY/Engine.ts";
 
 export interface GlanceQuestion {
@@ -39,8 +42,6 @@ const PRODUCER_SECRET_RE = new RegExp([
 ].join("|"), "i");
 
 export const PRODUCER_COMMANDS =["cat", "curl", "bun", "rg", "jq", "git", "head", "tail", "ls"] as const;
-/** Words after `bun` that name a mode rather than a script to execute. */
-const BUN_SUBCOMMANDS = new Set(["run", "test", "x", "exec", "build", "repl", "init", "create", "link", "pm", "install", "add", "remove", "upgrade", "update"]);
 export type Producer = { file: string } | { argv: string[] } | { source: StateSource };
 
 /** One producer word, with the first character a POSIX shell would expand in it (quoting considered), or null. */
@@ -84,56 +85,53 @@ export function tokenizeProducer(producer: string): string[] {
 const BUN_SAFE_FLAGS = new Set(["--silent", "--bun", "--smol", "--bail", "--only", "--todo", "--coverage"]);
 const BUN_VALUE_FLAGS = new Set(["--timeout", "-t", "--test-name-pattern", "--rerun-each"]);
 
-/** How Bun reads one producer argv: its mode and, for `bun run`, the script it runs and the words it forwards. */
-type BunParse = { refused: string } | { mode: "run"; script: string; forwarded: string[] } | { mode: "test" | "script" };
+type BunParse = { refused: string } | { mode: "run"; script: string; forwarded: string[] } | { mode: "test" | "script"; files: number[] };
 
 /**
- * The one reading of a `bun` argv, shared by the mode check (bunModeRefusal) and the script lookup
- * (bunRunTarget), so the script that is judged is the script Bun runs (LOSIntegrity S062/S063).
+ * Parse the Bun mode and its targets once, using the same rules for validation and execution.
  * Bun 1.3.6, probed: run accepts the boolean flags in BUN_SAFE_FLAGS before or after `run` and
  * consumes them, so `bun run --silent evil` runs `evil`. The value flags are test-only: anywhere but
  * after `test`, Bun reads `--timeout` as a bare switch and the value as the script
  * (`bun --timeout 5 run evil` runs a script named `5`), so they are refused outside `bun test`.
  */
 function parseBun(tokens: string[]): BunParse {
-  const args = tokens.slice(1);
-  if (!args.length) return { refused: "a bare `bun` reads nothing" };
+  if (tokens.length < 2) return { refused: "a bare `bun` reads nothing" };
   const pathShaped = (a: string) => a.includes("/") || /\.[cm]?[jt]sx?$/.test(a);
-  let i = 0;
-  let mode: "run" | "test" | "script" | null = null;
-  while (i < args.length) {
-    const a = args[i]!;
+  let mode: "run" | "test" | null = null;
+  const files: number[] = [];
+  for (let i = 1; i < tokens.length; i++) {
+    const a = tokens[i]!;
     if (a.startsWith("-")) {
       const eq = a.indexOf("=");
       const name = eq > 0 ? a.slice(0, eq) : a;
-      if (BUN_SAFE_FLAGS.has(name) && (eq < 0 || name === "--bail")) { i++; continue; }
+      if (BUN_SAFE_FLAGS.has(name) && (eq < 0 || name === "--bail")) continue;
       if (BUN_VALUE_FLAGS.has(name)) {
         if (mode !== "test") return { refused: `producer denied bun flag ${a}: it takes a value only \`bun test\` reads; anywhere else Bun runs the value as the script` };
-        i += eq > 0 ? 1 : 2; continue;
+        if (eq < 0 && (!tokens[i + 1] || tokens[i + 1]!.startsWith("-"))) return { refused: `producer denied bun flag ${a}: missing value` };
+        if (eq < 0) i++;
+        continue;
       }
       return { refused: `producer denied bun flag ${a}: inline evaluation, preload and unlisted options do not run` };
     }
     if (mode === null) {
-      if (a === "run" || a === "test") { mode = a; i++; continue; }
+      if (a === "run" || a === "test") { mode = a; continue; }
       // Everything after the script path is the script's own argv, never a bun flag.
-      if (pathShaped(a)) { mode = "script"; i++; break; }
+      if (pathShaped(a)) return { mode: "script", files: [i] };
       return { refused: `producer denied bun mode ${a}: only \`bun run\`, \`bun test\` or a script path run` };
     }
-    break;
+    if (mode === "test") { files.push(i); continue; }
+    if (pathShaped(a)) return { mode: "script", files: [i] };
+    if (!/^[A-Za-z0-9][A-Za-z0-9:_-]*$/.test(a)) return { refused: `producer denied bun run target ${a}` };
+    return { mode, script: a, forwarded: tokens.slice(i + 1) };
   }
   if (mode === null) return { refused: "producer denied bun: no script or mode named" };
-  if (mode !== "run") return { mode };
-  if (i >= args.length) return { refused: "producer denied bun: `bun run` names no script" };
-  const script = args[i]!;
-  if (!pathShaped(script) && !/^[A-Za-z0-9][A-Za-z0-9:_-]*$/.test(script)) return { refused: `producer denied bun run target ${script}` };
-  return { mode, script, forwarded: args.slice(i + 1) };
+  if (mode === "test") return { mode, files };
+  return { refused: "producer denied bun: `bun run` names no script" };
 }
 
 /**
- * Which `bun` invocations a producer may be. Only `bun run <name|script>`,
- * `bun test ...` and `bun <script path>` run; inline evaluation (-e, -p),
- * package execution (x, exec, create), preload and every other mode are refused
- * because none of them names a script that could be confined.
+ * Check Bun syntax. The producer policy separately checks package script bodies
+ * and requires local trust and an ISA directory for executable producers.
  */
 export function bunModeRefusal(tokens: string[]): string | null {
   const parsed = parseBun(tokens);
@@ -185,57 +183,153 @@ function writeOutDirective(format: string): string | null {
   return null;
 }
 
-// ripgrep options a producer may use (LOSIntegrity S063): every option ripgrep 15.2.0 documents
-// except the four that spawn a program (--pre, --pre-glob, --hostname-bin, -z/--search-zip). An
+// ripgrep search options a producer may use (LOSIntegrity S063). An
 // allowlist, so whatever rg adds next is refused until it is reviewed. -f/--file and --ignore-file
 // read a file, as an rg path operand does; -f takes its path only as a separate word, so the path
 // is resolved and checked against the secret zones like any operand (an attached `-fPATH` is not).
-const RG_SHORT_BOOL = new Set(["i", "s", "S", "w", "x", "v", "c", "l", "n", "N", "F", "o", "u", "H", "I", "L", "U", "P", "0", "q", "a", "b", "p", "h", ".", "V"]);
+const RG_SHORT_BOOL = new Set(["i", "s", "S", "w", "x", "v", "c", "l", "n", "N", "F", "o", "H", "I", "U", "P", "0", "q", "a", "b", "p"]);
 const RG_SHORT_VALUE = new Set(["e", "f", "g", "t", "T", "A", "B", "C", "m", "d", "E", "M", "j", "r"]);
-/** Short value options whose value is a path: only the separate-word form is accepted. */
-const RG_SHORT_PATH_VALUE = new Set(["f"]);
 const RG_LONG_BOOL = new Set([...[
-  "auto-hybrid-regex", "binary", "block-buffered", "byte-offset", "column", "crlf", "fixed-strings", "follow", "glob-case-insensitive", "heading",
-  "hidden", "ignore", "ignore-dot", "ignore-exclude", "ignore-files", "ignore-global", "ignore-messages", "ignore-parent", "ignore-vcs",
+  "auto-hybrid-regex", "binary", "block-buffered", "byte-offset", "column", "crlf", "fixed-strings", "glob-case-insensitive", "heading",
+  "ignore", "ignore-dot", "ignore-exclude", "ignore-files", "ignore-global", "ignore-messages", "ignore-parent", "ignore-vcs",
   "ignore-file-case-insensitive", "include-zero", "invert-match", "json", "line-buffered", "line-number", "max-columns-preview", "messages", "mmap",
   "multiline", "multiline-dotall", "one-file-system", "pcre2", "pcre2-unicode", "require-git", "sort-files", "stats", "text", "trim", "unicode",
 ].flatMap((o) => [`--${o}`, `--no-${o}`]),
   "--case-sensitive", "--no-config", "--no-context-separator", "--count", "--count-matches", "--debug", "--trace", "--no-encoding", "--files",
-  "--files-with-matches", "--files-without-match", "--help", "--ignore-case", "--line-regexp", "--null", "--print0", "--null-data", "--only-matching",
-  "--passthru", "--passthrough", "--pcre2-version", "--no-pre", "--pretty", "--quiet", "--no-search-zip", "--smart-case", "--stop-on-nonmatch",
-  "--type-list", "--unrestricted", "--version", "--vimgrep", "--with-filename", "--no-filename", "--word-regexp"]);
+  "--files-with-matches", "--files-without-match", "--ignore-case", "--line-regexp", "--null", "--print0", "--null-data", "--only-matching",
+  "--no-follow", "--no-hidden", "--passthru", "--passthrough", "--no-pre", "--pretty", "--quiet", "--no-search-zip", "--smart-case", "--stop-on-nonmatch",
+  "--vimgrep", "--with-filename", "--no-filename", "--word-regexp"]);
 const RG_LONG_VALUE = new Set(["--regexp", "--file", "--glob", "--iglob", "--type", "--type-not", "--type-add", "--type-clear", "--after-context",
   "--before-context", "--context", "--max-count", "--max-depth", "--maxdepth", "--max-filesize", "--sort", "--sortr", "--color", "--colors", "--encoding",
   "--engine", "--max-columns", "--threads", "--replace", "--path-separator", "--context-separator", "--field-match-separator",
-  "--field-context-separator", "--ignore-file", "--dfa-size-limit", "--regex-size-limit", "--hyperlink-format", "--generate"]);
+  "--field-context-separator", "--ignore-file", "--dfa-size-limit", "--regex-size-limit", "--hyperlink-format"]);
 
-/** Why an rg argv (already tokenized, `rg` first) could do more than read, or null. */
-export function rgRefusal(tokens: string[]): string | null {
-  const args = tokens.slice(1);
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i]!;
-    if (a === "--") break; // everything after is a pattern or path operand
+type RgPath = { index: number; prefix: string };
+type RgWalk = { refused: string } | { search: number[]; pathOptions: RgPath[]; endOptions: number; noConfig: boolean };
+
+/** Find the exact argv words ripgrep uses as patterns, paths, and option values. */
+function rgWalk(tokens: string[]): RgWalk {
+  const operands: number[] = [];
+  const pathOptions: RgPath[] = [];
+  let endOptions = tokens.length;
+  let explicitPattern = false;
+  let filesOnly = false;
+  let noConfig = false;
+  for (let i = 1; i < tokens.length; i++) {
+    const a = tokens[i]!;
+    if (a === "--") {
+      endOptions = i;
+      for (let j = i + 1; j < tokens.length; j++) operands.push(j);
+      break;
+    }
     if (a.startsWith("--")) {
       const eq = a.indexOf("=");
       const name = eq > 0 ? a.slice(0, eq) : a;
+      if (name === "--follow") return { refused: "a producer cannot follow symlinks" };
+      if (name === "--files") filesOnly = true;
+      if (name === "--no-config") noConfig = true;
       if (RG_LONG_BOOL.has(name) && eq < 0) continue;
-      if (RG_LONG_VALUE.has(name)) { if (eq < 0) i++; continue; }
-      return `rg option ${name} is not on the read-only list; a producer only reads (no preprocessors or spawned programs)`;
+      if (RG_LONG_VALUE.has(name)) {
+        if (eq < 0 && tokens[++i] === undefined) return { refused: `rg ${name} has no value` };
+        if (name === "--file" || name === "--ignore-file") {
+          pathOptions.push({ index: i, prefix: eq < 0 ? "" : a.slice(0, eq + 1) });
+        }
+        if (name === "--regexp" || name === "--file") explicitPattern = true;
+        continue;
+      }
+      return { refused: `rg option ${name} is not on the scoped search list; a producer only reads` };
     }
     if (a.startsWith("-") && a.length > 1) {
       for (let j = 1; j < a.length; j++) {
         const c = a[j]!;
+        if (c === "L") return { refused: "a producer cannot follow symlinks" };
         if (RG_SHORT_BOOL.has(c)) continue;
         if (RG_SHORT_VALUE.has(c)) {
-          if (j === a.length - 1) i++;
-          else if (RG_SHORT_PATH_VALUE.has(c)) return `rg -${c} takes its path as a separate word here (\`-${c} <path>\`), so the path is checked like any operand`;
+          if (j === a.length - 1) {
+            if (tokens[++i] === undefined) return { refused: `rg -${c} has no value` };
+          } else if (c === "f") return { refused: "rg -f requires a separate path operand" };
+          if (c === "e" || c === "f") explicitPattern = true;
+          if (c === "f") pathOptions.push({ index: i, prefix: "" });
           break;
         }
-        return `rg option -${c} is not on the read-only list; a producer only reads (no preprocessors or spawned programs)`;
+        return { refused: `rg option -${c} is not on the scoped search list; a producer only reads` };
       }
-    }
+    } else operands.push(i);
   }
+  if (!explicitPattern && !filesOnly && !operands.length) return { refused: "rg requires a search pattern or --files" };
+  return { search: operands.slice(explicitPattern || filesOnly ? 0 : 1), pathOptions, endOptions, noConfig };
+}
+
+/** Why a tokenized rg command is refused, or null. */
+export function rgRefusal(tokens: string[], checkPath?: (path: string) => void): string | null {
+  const walk = rgWalk(tokens);
+  if ("refused" in walk) return walk.refused;
+  for (const { index, prefix } of walk.pathOptions) checkPath?.(tokens[index]!.slice(prefix.length));
+  for (const index of walk.search) checkPath?.(tokens[index]!);
   return null;
+}
+
+const RG_PROTECTED_NAMES = new Set(["credentials.env", "credentials", "security", "keychains", "systemkey"]);
+const RG_PROTECTED_GLOBS = [
+  ".*", ...RG_PROTECTED_NAMES, // Includes the standard .env* and credentials.env sandbox exclusions.
+  "**/LIFEOS/USER", "**/LIFEOS/RELAY/{bridge,state,host}",
+  "*{texting-auth,bridge-config,dashboard-token,device-code,poll-token,keychain,texting-locked-clis.json,TextingGuard.hook.ts,texting-guard-core,Countersign.ts,RelayHost,LifeOS Relay.app}*",
+  "*.{age,pem}", "*.{age,pem}[!a-z0-9_]*", "id_{rsa,ed25519,ecdsa}", "id_{rsa,ed25519,ecdsa}[!a-z0-9_]*",
+];
+
+function checkedRgArgv(tokens: string[], root: string | undefined, denied: (path: string) => boolean, inScript: boolean): string[] {
+  const refuse = (reason: string): never => { throw new Error(`producer denied rg: ${reason}`); };
+  if (root === undefined) return refuse("a search must be inside ISA directory");
+  const walk = rgWalk(tokens);
+  if ("refused" in walk) return refuse(walk.refused);
+  const credentials = credentialReadDenies(homedir());
+  const protectedPaths = [...credentials.subpath, ...credentials.literal];
+  const isProtected = (path: string) => denied(path) || protectedPaths.some((protectedPath) => !escapesDirectory(protectedPath, path));
+  if (isProtected(`${root}${sep}`) || RG_PROTECTED_NAMES.has(basename(root).toLowerCase())) {
+    return refuse("ISA directory is in a guard secret zone");
+  }
+  if (inScript && (!walk.noConfig || !walk.search.length)) {
+    return refuse("a package script must spell --no-config and name an explicit search file");
+  }
+  const check = (operand: string, fileOnly: boolean): string => {
+    const absolute = resolve(root, operand);
+    if (!operand || operand === "-" || operand.split(sep).includes("..") || escapesDirectory(root, absolute)) {
+      return refuse(`${operand} must name a path inside ISA directory`);
+    }
+    let path = root;
+    let entry: ReturnType<typeof lstatSync> | undefined;
+    const components = relative(root, absolute).split(sep).filter(Boolean);
+    for (const component of components) {
+      path = join(path, component);
+      if (component.startsWith(".") || RG_PROTECTED_NAMES.has(component.toLowerCase()) || isProtected(path)) {
+        return refuse(`${operand} names a hidden path or guard secret zone`);
+      }
+      entry = lstatSync(path, { throwIfNoEntry: false });
+      if (entry && !entry.isDirectory() && !entry.isFile()) return refuse(`${operand} must name a regular path without symlinks`);
+    }
+    if (fileOnly && (!components.length || (entry ? !entry.isFile() : inScript))) return refuse(`${operand} must name a regular file`);
+    return absolute;
+  };
+  const args = [...tokens];
+  for (const { index, prefix } of walk.pathOptions) args[index] = prefix + check(tokens[index]!.slice(prefix.length), true);
+  for (const index of walk.search) args[index] = check(tokens[index]!, inScript);
+  // A package script runs in its ISA directory. Only explicit regular files can be used there,
+  // since the script's recursive search argv cannot be rewritten with the exclusions below.
+  if (inScript) return tokens;
+  const zones = protectedPaths.filter((path) => !escapesDirectory(root, path))
+    .map((path) => `**/${relative(root, path).replace(/[\\*?[\]{}]/g, "\\$&")}`);
+  if (basename(root).toLowerCase() === "lifeos") zones.push("USER", "**/RELAY/{bridge,state,host}");
+  const guards = [
+    "--no-follow", "--no-hidden",
+    // Prevent automatic ignore discovery from opening hidden files or linked configuration.
+    "--no-ignore-dot", "--no-ignore-vcs", "--no-ignore-exclude", "--no-ignore-global", "--no-ignore-parent",
+    ...[...RG_PROTECTED_GLOBS, ...new Set(zones)].map((glob) => `--iglob=!${glob}`),
+  ];
+  // Later globs win. Place the exclusions after user options and before any `--`.
+  args.splice(walk.endOptions, 0, ...guards);
+  if (!walk.noConfig) args.splice(1, 0, "--no-config");
+  if (!walk.search.length) args.push(root);
+  return args;
 }
 
 /** IPv4 dotted quad → 32-bit number; null when not exactly four decimal octets. */
@@ -357,6 +451,8 @@ export function curlRefusal(tokens: string[]): string | null {
 export interface ProducerOptions {
   /** Resolution seam for curl hosts; defaults to one system lookup. Throws when the name does not resolve. */
   resolveHost?: (host: string) => string[];
+  /** Operator consent for code in locally owned questions. A question cannot grant itself trust. */
+  trustedLocalQuestion?: boolean;
 }
 
 /**
@@ -367,9 +463,149 @@ export interface ProducerOptions {
  * Throws with the reason when the producer may not run.
  */
 export function validateProducer(producer: string, isaPath?: string, opts: ProducerOptions = {}): Producer {
-  const checked = checkProducer(producer, isaPath);
+  const checked = checkProducer(producer, isaPath, opts.trustedLocalQuestion === true);
   if ("argv" in checked && checked.argv[0] === "curl") return { argv: pinProducerArgv(checked.argv, opts.resolveHost ?? resolveHostOnce) };
+  // Callers run the producer from the ISA's folder, so that repo's filter drivers are the ones to switch off.
+  if ("argv" in checked && checked.argv[0] === "git") return { argv: hardenGitArgv(checked.argv, isaPath ? gitFilterDriversOff(dirname(resolve(isaPath))) : []) };
   return checked;
+}
+
+/** Check the written path and its resolved target, including ancestors of a missing file. */
+function scopedPath(root: string, operand: string): string | undefined {
+  const absolute = isAbsolute(operand) ? operand : `${root}/${operand}`;
+  const outside = () => new Error(`producer denied file: ${operand} must be inside ISA directory`);
+  if (escapesDirectory(root, resolve(absolute))) throw outside();
+  for (let path = absolute; ; path = dirname(path)) {
+    let canonical: string;
+    try { canonical = realpathSync.native(path); }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT" || lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw outside();
+      continue;
+    }
+    if (escapesDirectory(root, canonical)) throw outside();
+    return path === absolute ? canonical : undefined;
+  }
+}
+
+function checkedBunArgv(command: string, tokens: string[], parsed: Exclude<BunParse, { refused: string }>, root: string | undefined, trustedLocalQuestion: boolean): string[] {
+  if (!trustedLocalQuestion) throw new Error("producer denied bun: executable producers require a trusted local question");
+  if (parsed.mode === "run") {
+    if (!root) throw new Error("producer denied bun scope: package.json must be inside ISA directory");
+    const refusal = namedBunRefusal(command, parsed, root);
+    if (refusal) throw new Error(`producer denied bun: ${refusal}`);
+    return tokens;
+  }
+  if (!root || !parsed.files.length) throw new Error("producer denied bun scope: name an explicit script file inside ISA directory");
+  const checked = [...tokens];
+  for (const i of parsed.files) {
+    try {
+      const file = scopedPath(root, tokens[i]!);
+      if (!file || !statSync(file).isFile()) throw new Error("not a file");
+      checked[i] = file;
+    } catch { throw new Error(`producer denied bun scope: ${tokens[i]} must be a script file inside ISA directory`); }
+  }
+  return checked;
+}
+
+const JQ_BOOL = new Set(["--null-input", "--raw-input", "--slurp", "--compact-output", "--raw-output", "--raw-output0",
+  "--join-output", "--ascii-output", "--sort-keys", "--color-output", "--monochrome-output", "--tab", "--unbuffered",
+  "--stream", "--stream-errors", "--seq", "--exit-status", "--version", "--build-configuration", "--help"]);
+
+function checkJq(tokens: string[], checkPath: (path: string) => string | undefined): void {
+  const programs: string[] = [];
+  const operands: { value: string; literal: boolean }[] = [];
+  let literalArgs = false;
+  let fromFile = false;
+  for (let i = 1; i < tokens.length; i++) {
+    const arg = tokens[i]!;
+    if (arg === "--") {
+      operands.push(...tokens.slice(i + 1).map(value => ({ value, literal: literalArgs })));
+      break;
+    }
+    if (arg === "--args" || arg === "--jsonargs") { literalArgs = true; continue; }
+    if (arg === "--arg" || arg === "--argjson") { i += 2; continue; }
+    if (arg === "--indent") { i++; continue; }
+    if (arg === "--slurpfile" || arg === "--rawfile" || arg === "--argfile") {
+      const path = tokens[i + 2];
+      if (path === undefined) throw new Error(`producer denied jq: ${arg} requires a file`);
+      checkPath(path);
+      i += 2;
+      continue;
+    }
+    if (arg === "-f" || arg === "--from-file") {
+      const file = checkPath(tokens[++i] ?? "");
+      if (!file || !statSync(file).isFile()) throw new Error("producer denied jq: name an existing filter file");
+      programs.push(readFileSync(file, "utf8"));
+      fromFile = true;
+      continue;
+    }
+    if (arg === "-L" || arg.startsWith("-L")) { checkPath(arg.length > 2 ? arg.slice(2) : tokens[++i] ?? ""); continue; }
+    if (JQ_BOOL.has(arg) || /^-[nRscrajSCMeVh]+$/.test(arg)) continue;
+    if (arg !== "-" && arg.startsWith("-")) throw new Error(`producer denied jq option: ${arg}`);
+    operands.push({ value: arg, literal: literalArgs });
+  }
+  if (!fromFile && operands.length) programs.push(operands.shift()!.value);
+  for (const program of programs) {
+    if (/(?<![.$\w])(?:import|include|modulemeta)\b/.test(program)) throw new Error("producer denied jq: modules can load additional files");
+    // Check all filter text, including expressions inside jq's interpolated strings.
+    if (/\benv\b|\$ENV\b/.test(program)) throw new Error("producer denied jq: environment access is not allowed");
+  }
+  for (const { value, literal } of operands) if (!literal) checkPath(value);
+}
+
+function checkFileOperands(tokens: string[], checkPath: (path: string) => void): void {
+  const command = tokens[0];
+  let options = true;
+  for (let i = 1; i < tokens.length; i++) {
+    const arg = tokens[i]!;
+    if (options && arg === "--") { options = false; continue; }
+    if (options && arg.startsWith("-") && arg !== "-") {
+      if (command === "ls") {
+        const follows = arg.startsWith("--") ? arg.length > 2 && "--dereference".startsWith(arg) : arg.includes("L");
+        if (follows) throw new Error("producer denied ls: a listing cannot follow symlinks");
+      }
+      if ((command === "head" || command === "tail") &&
+        ["-n", "-c", "--lines", "--bytes", "-s", "--sleep-interval", "--pid", "--max-unchanged-stats"].includes(arg)) i++;
+      continue;
+    }
+    checkPath(arg);
+  }
+}
+
+function checkGitOperands(tokens: string[], root: string, checkPath: (path: string) => void, confined: boolean): void {
+  let repo = root;
+  while (!existsSync(join(repo, ".git")) && dirname(repo) !== repo) repo = dirname(repo);
+  if (!existsSync(join(repo, ".git"))) repo = root;
+  const first = tokens.findIndex((arg, i) => i > 0 && !arg.startsWith("-"));
+  let pathspecs = false;
+  for (const arg of tokens.slice(first + 1)) {
+    if (!pathspecs && arg === "--") { pathspecs = true; continue; }
+    if (!pathspecs && arg.startsWith("-")) continue;
+    // Git accepts paths from the repository root as well as paths from cwd.
+    const magic = /^:\(([^)]*)\)(.*)$/.exec(arg);
+    const pathspecFlags = magic?.[1]?.split(",");
+    if (confined && pathspecs) {
+      // A pathspec must select paths. Exclusions and case folding can match outside the checked path.
+      const safeMagic = pathspecFlags?.every(flag => ["top", "literal", "glob"].includes(flag)) ?? /^:\/(?![\/!^:])/.test(arg);
+      if (arg.startsWith(":") && !safeMagic) {
+        throw new Error("producer denied git: pathspec must select paths inside ISA directory");
+      }
+      if (!pathspecFlags?.includes("literal") && /[?*\[\\]/.test(relative(repo, root))) {
+        throw new Error("producer denied git: pathspec must be literal inside this ISA directory");
+      }
+    }
+    if (magic) {
+      checkPath(pathspecFlags!.includes("top") ? `${repo}/${magic[2]}` : magic[2]!);
+      continue;
+    }
+    if (arg.startsWith(":/")) { checkPath(`${repo}/${arg.slice(2)}`); continue; }
+    const objectPath = !pathspecs && /^[^:]*:(.+)$/.exec(arg)?.[1];
+    if (objectPath) {
+      checkPath(/^\.{1,2}\//.test(objectPath) ? objectPath : `${repo}/${objectPath}`);
+      continue;
+    }
+    checkPath(arg);
+  }
 }
 
 /**
@@ -378,7 +614,7 @@ export function validateProducer(producer: string, isaPath?: string, opts: Produ
  * question file is checked with this at load time; validateProducer runs it at
  * execution time.
  */
-function checkProducer(producer: string, isaPath?: string): Producer {
+function checkProducer(producer: string, isaPath?: string, trustedLocalQuestion?: boolean, rgInScript = false): Producer {
   if (sourceKind(producer)) return { source: parseStateSource(producer, isaPath ? dirname(resolve(isaPath)) : process.cwd()) };
   const denied = (value: string) => touchesSecret(value) || PRODUCER_SECRET_RE.test(normalizeCommand(value)) || /(?:^|\/)LIFEOS\/USER(?:\/|$)/i.test(normalizeCommand(value));
   if (denied(producer)) throw new Error("producer denied path: guard secret zone or LIFEOS/USER");
@@ -394,41 +630,47 @@ function checkProducer(producer: string, isaPath?: string): Producer {
       if (denied(path) || denied(canonical)) throw new Error("producer denied path: resolved guard secret zone or LIFEOS/USER");
     }
   }
-  // `bun` on the allowlist is arbitrary code execution: the loop above only
-  // checks operands against the DENIED zones, so `bun ~/anything.ts` passes.
-  // A bun producer's script must resolve inside the ISA directory or under
-  // LIFEOS/TOOLS — the two places whose contents are already ours.
+  const checkPath = (path: string) => {
+    const canonical = scopedPath(root ?? realpathSync(process.cwd()), path);
+    if (canonical && denied(canonical)) throw new Error("producer denied path: resolved guard secret zone or LIFEOS/USER");
+    return canonical;
+  };
   if (tokens[0] === "curl") {
     const refusal = curlRefusal(tokens);
     if (refusal) throw new Error(`producer denied curl: ${refusal}`);
   }
   if (tokens[0] === "bun") {
-    const modeRefusal = bunModeRefusal(tokens);
-    if (modeRefusal) throw new Error(modeRefusal.startsWith("producer denied") ? modeRefusal : `producer denied bun: ${modeRefusal}`);
-    const toolsRoot = realpathSync(resolve(dirname(new URL(import.meta.url).pathname), ".."));
-    const pathShaped = (a: string) => a.includes("/") || /\.[cm]?[jt]sx?$/.test(a);
-    for (const arg of tokens.slice(1)) {
-      if (arg.startsWith("-") || BUN_SUBCOMMANDS.has(arg) || !pathShaped(arg)) continue;
-      let canonical: string;
-      try { canonical = realpathSync(resolve(root ?? process.cwd(), arg)); }
-      catch { throw new Error(`producer denied bun scope: ${arg} does not resolve to a file`); }
-      const inside = (base: string | undefined) => !!base && (canonical === base || canonical.startsWith(`${base}/`));
-      if (!inside(root) && !inside(toolsRoot)) {
-        throw new Error("producer denied bun scope: a bun script must resolve inside the ISA directory or under LIFEOS/TOOLS");
-      }
-    }
+    const parsed = parseBun(tokens);
+    if ("refused" in parsed) throw new Error(parsed.refused.startsWith("producer denied") ? parsed.refused : `producer denied bun: ${parsed.refused}`);
+    // The schema parses both local and remote questions. Trust is granted only at execution.
+    if (trustedLocalQuestion !== undefined) return { argv: checkedBunArgv(producer, tokens, parsed, root, trustedLocalQuestion) };
   }
   if (tokens[0] === "rg") {
-    const refusal = rgRefusal(tokens);
-    if (refusal) throw new Error(`producer denied rg: ${refusal}`);
-    // The executed argv never loads a ripgrep config file, which could add --pre behind the producer.
-    return { argv: tokens[1] === "--no-config" ? tokens : ["rg", "--no-config", ...tokens.slice(1)] };
+    return { argv: checkedRgArgv(tokens, root, denied, rgInScript) };
+  }
+  if (tokens[0] === "jq") checkJq(tokens, checkPath);
+  if (["cat", "head", "tail", "ls"].includes(tokens[0] ?? "")) checkFileOperands(tokens, checkPath);
+  if (tokens[0] === "git") {
+    if (trustedLocalQuestion !== undefined) {
+      const refusal = gitRefusal(tokens, trustedLocalQuestion);
+      if (refusal) throw new Error(`producer denied git: ${refusal}`);
+    }
+    const gitRoot = root ?? realpathSync(process.cwd());
+    const confined = trustedLocalQuestion === false && GIT_DIFFING.has(tokens[1]!);
+    checkGitOperands(tokens, gitRoot, checkPath, confined);
+    if (confined) {
+      const separator = tokens.indexOf("--", 2);
+      if (separator < 0) tokens.push("--");
+      if (separator < 0 || separator === tokens.length - 1) tokens.push(`:(literal)${gitRoot}`);
+    }
   }
   if ((PRODUCER_COMMANDS as readonly string[]).includes(tokens[0] ?? "")) return { argv: tokens };
   if (tokens.length === 1 && root) {
-    const file = realpathSync(resolve(root, tokens[0]!));
-    const rel = relative(root, file);
-    if (rel === ".." || rel.startsWith("../") || isAbsolute(rel) || !statSync(file).isFile()) {
+    const operand = tokens[0]!;
+    // Keep ENOENT for schema callers that permit an artifact produced by a later build.
+    const file = checkPath(operand);
+    if (!file) throw Object.assign(new Error(`ENOENT: producer file ${operand} does not exist`), { code: "ENOENT" });
+    if (!statSync(file).isFile()) {
       throw new Error("producer denied file: must be inside ISA directory");
     }
     return { file };
@@ -459,12 +701,19 @@ export function validateGlanceQuestion(raw: unknown, isaPath?: string): GlanceQu
   return raw as unknown as GlanceQuestion;
 }
 
+function escapesDirectory(dir: string, path: string): boolean {
+  const rel = relative(dir, path);
+  return rel === ".." || rel.startsWith("../") || isAbsolute(rel);
+}
+
 export function loadGlanceQuestion(isaPath: string, tool: string): GlanceQuestion {
   const m = /^glance:([A-Za-z0-9_-]+)(?:\.json)?#([A-Za-z0-9_.-]+)$/.exec(tool);
   if (!m) throw new Error("invalid glance pointer (expected glance:<question-file>#<question-id>)");
-  const root = realpathSync(join(dirname(isaPath), "Questions"));
+  const project = realpathSync(dirname(isaPath));
+  const root = realpathSync(join(project, "Questions"));
+  if (escapesDirectory(project, root)) throw new Error("Questions directory escapes ISA directory");
   const path = realpathSync(join(root, `${m[1]}.json`));
-  if (relative(root, path).startsWith("..")) throw new Error("question file escapes Questions directory");
+  if (escapesDirectory(root, path)) throw new Error("question file escapes Questions directory");
   const question = validateGlanceQuestion(JSON.parse(readFileSync(path, "utf8")), isaPath);
   if (question.id !== m[2]) throw new Error(`question file id mismatch: expected ${m[2]}`);
   return question;
@@ -479,8 +728,6 @@ export function engineQuestion(q: GlanceQuestion): Question {
 const MUTATING_WORDS = /\b(deploy|publish|push|release|ship|purge|ingest|upload|delete|destroy|remove|migrate|seed|reset|revert|rollback|install|write|send|sync|prune|clean|format|fix)\b/i;
 /** The only git subcommands that cannot change a repository. */
 const READ_ONLY_GIT = new Set(["log", "show", "diff", "status", "ls-files", "rev-parse", "cat-file", "describe", "blame"]);
-/** The only option git may take before its subcommand: -c, -C, --git-dir, --exec-path and the rest move the repo or run code. */
-const GIT_GLOBAL_OPTIONS = new Set(["--no-pager"]);
 /**
  * Options a read-only git subcommand may take. An allowlist, so
  * --output, --ext-diff, --textconv, --filters, --open-files-in-pager and whatever git adds next are
@@ -489,20 +736,34 @@ const GIT_GLOBAL_OPTIONS = new Set(["--no-pager"]);
  */
 const GIT_SAFE_FLAG = /^(?:-\d+|-[pnisztuwbcaM]|-U\d+|-M\d*%?|--(?:no-ext-diff|no-textconv|no-renames|no-color|full-history|oneline|stat|shortstat|numstat|name-only|name-status|others|ignored|exclude-standard|directory|cached|staged|modified|deleted|short|porcelain|abbrev-ref|show-toplevel|show-prefix|is-inside-work-tree|tags|always|reverse|patch|no-patch|first-parent|merges|no-merges|all|summary|ignore-all-space|ignore-space-change|minimal|long|verify|quiet|branch|graph|decorate|no-decorate|date-order|topo-order|follow|exit-code|word-diff|abbrev|exists))$/;
 const GIT_SAFE_VALUE_FLAG = /^--(?:unified|format|pretty|max-count|skip|since|until|after|before|author|committer|grep|abbrev|color|date|diff-filter|dirstat|stat|word-diff|relative|decorate|porcelain|untracked-files|ignore-submodules|find-renames|find-copies|batch-check)=[^\0]*$/;
+const UNTRUSTED_GIT = new Set(["diff", "log", "ls-files", "rev-parse", "status"]);
+const GIT_LOCATION_FLAGS = new Set(["--show-toplevel", "--show-prefix", "--is-inside-work-tree"]);
+const GIT_LOG_METADATA_FLAG = /^(?:-\d+|--(?:max-count|skip)=\d+|--(?:oneline|no-patch|first-parent|merges|no-merges|reverse|full-history))$/;
 
 /** Why a git argv (already tokenized, `git` first) is not a read-only producer, or null. */
-function gitRefusal(tokens: string[]): string | null {
-  let i = 1;
-  while (i < tokens.length && tokens[i]!.startsWith("-")) {
-    if (!GIT_GLOBAL_OPTIONS.has(tokens[i]!)) return `git option ${tokens[i]} before the subcommand is not allowed; a producer only reads`;
-    i++;
-  }
-  const sub = tokens[i];
+function gitRefusal(tokens: string[], trustedLocalQuestion: boolean): string | null {
+  const sub = tokens[1];
+  if (sub?.startsWith("-")) return `git option ${sub} before the subcommand is not allowed; a producer only reads`;
   if (!sub || !READ_ONLY_GIT.has(sub)) return `git ${sub ?? ""} is not one of the read-only subcommands`;
-  for (let j = i + 1; j < tokens.length; j++) {
+  if (!trustedLocalQuestion) {
+    if (!UNTRUSTED_GIT.has(sub)) return `git ${sub} requires a trusted local question`;
+    if (sub === "rev-parse" && (tokens.length === 2 || tokens.slice(2).some(arg => !GIT_LOCATION_FLAGS.has(arg)))) {
+      return "untrusted git rev-parse is limited to working-tree location flags";
+    }
+  }
+  for (let j = 2; j < tokens.length; j++) {
     const a = tokens[j]!;
     if (a === "--") break; // everything after is a pathspec
-    if (!a.startsWith("-")) continue; // a revision or path operand
+    if (sub === "log" && a === "-n" && /^\d+$/.test(tokens[j + 1] ?? "")) { j++; continue; }
+    if (!a.startsWith("-")) {
+      if (!trustedLocalQuestion && (sub === "log" || sub === "diff")) {
+        return `git ${sub} revision operands require a trusted local question; put paths after --`;
+      }
+      continue;
+    }
+    if (!trustedLocalQuestion && sub === "log" && !GIT_LOG_METADATA_FLAG.test(a)) {
+      return `untrusted git log option ${a} may only select commit metadata from the current history`;
+    }
     if (GIT_SAFE_FLAG.test(a) || GIT_SAFE_VALUE_FLAG.test(a)) continue;
     return `git ${sub} option ${a} is not on the read-only list; a producer only reads`;
   }
@@ -532,8 +793,7 @@ function gitRefusal(tokens: string[]): string | null {
  *   rather than re-escaped.
  * - The body passes the same checks a producer does (checkProducer: secret
  *   zones, LIFEOS/USER, bun scope; and this read-only check), and the argv
- *   checkProducer would execute must be the body's own (for rg, the body with
- *   the `--no-config` checkProducer adds). A curl body is refused because a
+ *   checkProducer would execute must be the body's own. A curl body is refused because a
  *   script's curl cannot be pinned to the address it was checked against.
  */
 function scriptBodyRefusal(name: string, scriptBody: string, isaDir: string, forwarded: readonly string[] = []): string | null {
@@ -561,22 +821,54 @@ function scriptBodyRefusal(name: string, scriptBody: string, isaDir: string, for
     return say(`runs \`${head}\`, which is not a reviewed read-only producer command`);
   }
   if (head === "curl") return say("runs curl, which a script cannot pin to the address it was checked against");
-  const inner = readOnlyRefusal(body, isaDir);
+  const inner = readOnlyRefusal(body, isaDir, { trustedLocalQuestion: true });
   if (inner) return say(`is not read-only: ${inner}`);
   let checked: Producer;
-  try { checked = checkProducer(body, join(isaDir, "ISA.md")); }
+  try { checked = checkProducer(body, join(isaDir, "ISA.md"), true, true); }
   catch (e) { return say(`is refused as a producer (${(e as Error).message})`); }
-  // checkProducer runs an rg producer as `rg --no-config …`; a script body cannot be rewritten, so its
-  // rg runs as written. That is the original behaviour (a config file comes only from the inherited
-  // RIPGREP_CONFIG_PATH, which the spawning caller owns); every word of the body is still judged.
-  const expected = head === "rg" && tokens[1] !== "--no-config" ? ["rg", "--no-config", ...tokens.slice(1)] : tokens;
-  if (!("argv" in checked) || checked.argv.length !== expected.length || checked.argv.some((w, i) => w !== expected[i])) {
+  if (!("argv" in checked) || checked.argv.length !== tokens.length || checked.argv.some((w, i) => w !== tokens[i])) {
     return say("would run something other than the producer checked");
   }
   return null;
 }
 
-export function readOnlyRefusal(command: string, isaDir: string): string | null {
+/** Resolve the named script and check each lifecycle body and the arguments Bun forwards. */
+function namedBunRefusal(command: string, parsed: Extract<BunParse, { mode: "run" }>, isaDir: string): string | null {
+  const { script, forwarded } = parsed;
+  // The script must be spelled as the plain word right after a plain `run` (`bun run read`,
+  // `bun --silent run read`), so the name a reader of the question file sees is, word for word,
+  // the name looked up and run. A quoted name or a bun flag between `run` and the name is
+  // refused, as the original whitespace lookup refused it (it found no such script). Anchored to
+  // the FIRST plain `run`, so a forwarded `run <name>` later in the line cannot spell it.
+  const words = command.trim().split(/\s+/);
+  const at = words.indexOf("run");
+  if (at < 0 || words[at + 1] !== script) {
+    return `spell the script as the plain word right after \`run\` (\`bun run ${script}\`), with no quotes or bun flags between them`;
+  }
+  let scripts: Record<string, unknown> | undefined;
+  try {
+    const path = scopedPath(isaDir, "package.json");
+    if (!path || !statSync(path).isFile()) throw new Error("package.json is not a file");
+    const pkg = JSON.parse(readFileSync(path, "utf8")) as { scripts?: Record<string, unknown> };
+    scripts = object(pkg.scripts) ? pkg.scripts : undefined;
+  } catch { return `cannot read package.json to see what \`${script}\` does, so it is not safe to run`; }
+  const own = (n: string) => scripts !== undefined && Object.prototype.hasOwnProperty.call(scripts, n);
+  if (!own(script) || !text(scripts![script])) return `package.json has no \`${script}\` script`;
+  const runs: Array<[string, readonly string[]]> = [];
+  if (own(`pre${script}`)) runs.push([`pre${script}`, []]);
+  runs.push([script, forwarded]);
+  if (own(`post${script}`)) runs.push([`post${script}`, []]);
+  for (const [n, args] of runs) {
+    const body = scripts![n];
+    if (typeof body !== "string") return `the \`${n}\` script is not a command string, so it is not safe to run`;
+    if (MUTATING_WORDS.test(body)) return `the \`${n}\` script mutates (${body.match(MUTATING_WORDS)![0]}); a producer only reads`;
+    const bodyRefusal = scriptBodyRefusal(n, body, isaDir, args);
+    if (bodyRefusal) return bodyRefusal;
+  }
+  return null;
+}
+
+export function readOnlyRefusal(command: string, isaDir: string, opts: Pick<ProducerOptions, "trustedLocalQuestion"> = {}): string | null {
   if (sourceKind(command)) {
     try { checkProducer(command, join(isaDir, "ISA.md")); return null; }
     catch (e) { return (e as Error).message; }
@@ -604,7 +896,7 @@ export function readOnlyRefusal(command: string, isaDir: string): string | null 
   }
   if (head === "git") {
     // Tokenized, not whitespace-split: a quoted "--output=x" is the same option to git.
-    const refusal = gitRefusal(tokens);
+    const refusal = gitRefusal(tokens, opts.trustedLocalQuestion === true);
     if (refusal) return refusal;
   }
   if (head === "rg") {
@@ -612,57 +904,12 @@ export function readOnlyRefusal(command: string, isaDir: string): string | null 
     if (refusal) return refusal;
   }
   if (head === "bun") {
-    if (tokens.length === 1) return "a bare `bun` reads nothing";
-    const modeRefusal = bunModeRefusal(tokens);
-    if (modeRefusal) return modeRefusal;
-    // `bun run <script>` hides whatever the script does, so resolve the body. Leading bun flags
-    // (`bun --silent run x`) do not move the subcommand out of view. Bun runs `pre<name>` before
-    // and `post<name>` after the script (with no arguments), and appends the words after the name
-    // to the script itself (Bun 1.3.6, probed), so every body that runs is judged as it runs.
-    const target = bunRunTarget(tokens);
-    if (target) {
-      const { script, forwarded } = target;
-      // The script must be spelled as the plain word right after a plain `run` (`bun run read`,
-      // `bun --silent run read`), so the name a reader of the question file sees is, word for word,
-      // the name looked up and run. A quoted name or a bun flag between `run` and the name is
-      // refused, as the original whitespace lookup refused it (it found no such script). Anchored to
-      // the FIRST plain `run`, so a forwarded `run <name>` later in the line cannot spell it.
-      const words = command.trim().split(/\s+/);
-      const at = words.indexOf("run");
-      if (at < 0 || words[at + 1] !== script) {
-        return `spell the script as the plain word right after \`run\` (\`bun run ${script}\`), with no quotes or bun flags between them`;
-      }
-      let scripts: Record<string, unknown> | undefined;
-      try {
-        const pkg = JSON.parse(readFileSync(join(isaDir, "package.json"), "utf8")) as { scripts?: Record<string, unknown> };
-        scripts = object(pkg.scripts) ? pkg.scripts : undefined;
-      } catch { return `cannot read package.json to see what \`${script}\` does, so it is not safe to run`; }
-      const own = (n: string) => scripts !== undefined && Object.prototype.hasOwnProperty.call(scripts, n);
-      if (!own(script) || !text(scripts![script])) return `package.json has no \`${script}\` script`;
-      const runs: Array<[string, readonly string[]]> = [];
-      if (own(`pre${script}`)) runs.push([`pre${script}`, []]);
-      runs.push([script, forwarded]);
-      if (own(`post${script}`)) runs.push([`post${script}`, []]);
-      for (const [n, args] of runs) {
-        const body = scripts![n];
-        if (typeof body !== "string") return `the \`${n}\` script is not a command string, so it is not safe to run`;
-        if (MUTATING_WORDS.test(body)) return `the \`${n}\` script mutates (${body.match(MUTATING_WORDS)![0]}); a producer only reads`;
-        const bodyRefusal = scriptBodyRefusal(n, body, isaDir, args);
-        if (bodyRefusal) return bodyRefusal;
-      }
-    }
+    const parsed = parseBun(tokens);
+    if ("refused" in parsed) return parsed.refused;
+    try { checkedBunArgv(command, tokens, parsed, realpathSync(isaDir), opts.trustedLocalQuestion === true); }
+    catch (e) { return (e as Error).message; }
   }
   return null;
-}
-
-/**
- * The script a tokenized `bun ... run ... <name> ...` executes, past the bun flags on either side of
- * `run`, and the words after the name that Bun forwards to it; null when it is not `bun run`. Read
- * by parseBun, the same reading bunModeRefusal checks, never a second walk.
- */
-function bunRunTarget(tokens: string[]): { script: string; forwarded: string[] } | null {
-  const parsed = parseBun(tokens);
-  return "mode" in parsed && parsed.mode === "run" ? { script: parsed.script, forwarded: parsed.forwarded } : null;
 }
 
 /** The options a pinned curl starts with: -q (skip ~/.curlrc; only honoured first), no proxy, no URL globbing. */

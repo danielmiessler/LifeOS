@@ -1,9 +1,10 @@
 "use client";
 
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { AlgorithmState, ClimbPoint } from "@/types/algorithm";
 import { LIFECYCLE_META } from "@/lib/lifecycle";
 import { fmtClock } from "@/lib/time";
+import { SERIES } from "@/lib/halo-series";
 
 // ─── ClimbChart — the ascent of a run ───
 //
@@ -31,19 +32,44 @@ interface XY {
   added?: number;
 }
 
+// The ribbon is a stacked chart whose classes must be told apart, so its segments take Halo series
+// colours (lib/halo-series.ts); "other" stays pewter. Only the ribbon segments use them.
 const RIBBON_COLORS: Record<string, string> = {
-  e: "#7dcfff", // exploring
-  b: "#e0af68", // building
-  v: "#34d399", // verifying
-  d: "#bb9af7", // delegating
-  o: "#565f89", // other
+  e: SERIES[1], // exploring (sky)
+  b: SERIES[3], // building (sand)
+  v: SERIES[2], // verifying (jade)
+  d: SERIES[4], // delegating (lilac)
+  o: "var(--pewter)", // other
 };
+
+// Halo: a finished climb is quiet ash, never green; a criterion added is warn ("look at this").
+const DONE_TONE = "var(--ash)";
+const ADDED_TONE = "var(--warn)";
 
 export default function ClimbChart({ state, variant }: ClimbChartProps) {
   const W = variant === "mini" ? 128 : 720;
   const H = variant === "mini" ? 30 : 150;
   const PAD = variant === "mini" ? 2 : 14;
   const RIBBON_H = 26;
+
+  // The full chart scales its 720-unit viewBox to the container, so a fixed
+  // fontSize shrank to ~5 px at 390 and grew at 1440. k converts screen px to
+  // viewBox units, keeping every label at a true 12 px (Halo: nothing under 11).
+  const boxRef = useRef<HTMLDivElement>(null);
+  const [k, setK] = useState(1);
+  useEffect(() => {
+    if (variant === "mini") return;
+    const el = boxRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      const w = el.clientWidth;
+      // maxHeight caps the drawing at 1:1, so it only ever scales down (k ≥ 1).
+      if (w > 0) setK(Math.max(1, W / w));
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [variant, W]);
+  const FS = 12 * k;
 
   const { donePath, doneArea, totalPath, dots, addMarkers, climbComplete, pct, maxTotal, start, end } =
     useMemo(() => {
@@ -126,13 +152,14 @@ export default function ClimbChart({ state, variant }: ClimbChartProps) {
       }));
   }, [state.activity, variant, start, end, W, PAD]);
 
-  const lineColor = climbComplete ? LIFECYCLE_META.cairn.color : state.active ? "#7dcfff" : "#565f89";
+  // Halo: the live ascent is the instrument (halo white); a finished climb is quiet ash.
+  const lineColor = climbComplete ? DONE_TONE : state.active ? "var(--halo)" : "var(--pewter)";
 
   if (variant === "mini") {
     return (
       <svg width={W} height={H} className="shrink-0" aria-label={`Climb ${pct}%`}>
         <path d={doneArea} fill={lineColor} opacity={0.08} />
-        <path d={totalPath} fill="none" stroke="#565f89" strokeWidth={1} opacity={0.6} strokeDasharray="2 2" />
+        <path d={totalPath} fill="none" stroke="var(--pewter)" strokeWidth={1} opacity={0.6} strokeDasharray="2 2" />
         <path d={donePath} fill="none" stroke={lineColor} strokeWidth={1.5} opacity={0.9} />
         {dots.map((p, i) => (
           <circle
@@ -140,7 +167,7 @@ export default function ClimbChart({ state, variant }: ClimbChartProps) {
             cx={p.x}
             cy={p.y}
             r={1.8}
-            fill={p.point && p.point.done === p.point.total ? LIFECYCLE_META.cairn.color : lineColor}
+            fill={p.point && p.point.done === p.point.total ? DONE_TONE : lineColor}
           />
         ))}
       </svg>
@@ -148,49 +175,56 @@ export default function ClimbChart({ state, variant }: ClimbChartProps) {
   }
 
   return (
-    <div className="w-full">
+    <div className="w-full" ref={boxRef}>
       <svg viewBox={`0 0 ${W} ${H}`} className="w-full" style={{ maxHeight: H }} aria-label={`Climb chart ${pct}%`}>
-        {/* criterion-count gridlines */}
+        {/* criterion-count gridlines; counts sit just above each line at the left
+            edge (inside the plot, where the ascent has not yet risen), so they
+            never collide with the +n markers that gather at the right. */}
         {Array.from({ length: Math.min(maxTotal, 4) }, (_, i) => {
           const count = Math.round(((i + 1) / Math.min(maxTotal, 4)) * maxTotal);
           const y = H - PAD - (count / maxTotal) * (H - PAD * 2);
           return (
             <g key={i}>
-              <line x1={PAD} x2={W - PAD} y1={y} y2={y} stroke="rgba(255,255,255,0.05)" strokeWidth={1} />
-              <text x={W - PAD + 2} y={y + 3} fontSize={8} fill="rgba(255,255,255,0.25)" fontFamily="monospace">
+              <line x1={PAD} x2={W - PAD} y1={y} y2={y} stroke="color-mix(in srgb, var(--ash) 13%, transparent)" strokeWidth={1} />
+              <text x={PAD + 2 * k} y={y - 3 * k} fontSize={FS} fill="var(--pewter)" fontFamily="var(--mono)">
                 {count}
               </text>
             </g>
           );
         })}
         {/* hill silhouette — total criteria */}
-        <path d={totalPath} fill="none" stroke="#565f89" strokeWidth={1.5} strokeDasharray="3 3" opacity={0.8} />
+        <path d={totalPath} fill="none" stroke="var(--pewter)" strokeWidth={1.5} strokeDasharray="3 3" opacity={0.8} />
         {/* the ascent — closed criteria */}
         <path d={doneArea} fill={lineColor} opacity={0.07} />
         <path d={donePath} fill="none" stroke={lineColor} strokeWidth={2} strokeLinejoin="round" />
         {/* +n markers where the hill grew */}
-        {addMarkers.map((m, i) => (
-          <text
-            key={i}
-            x={Math.min(m.x + 3, W - PAD - 14)}
-            y={Math.max(m.y - 4, PAD + 8)}
-            fontSize={9}
-            fill="#e0af68"
-            fontFamily="monospace"
-          >
-            +{m.n}
-          </text>
-        ))}
+        {addMarkers.map((m, i) => {
+          // Near the right edge the marker hangs left of its step instead of being clipped.
+          const nearEdge = m.x + 3 * k + 4 * FS * 0.62 > W - PAD;
+          return (
+            <text
+              key={i}
+              x={nearEdge ? m.x - 3 * k : m.x + 3 * k}
+              y={Math.max(m.y - 4 * k, PAD + FS * 0.8)}
+              fontSize={FS}
+              textAnchor={nearEdge ? "end" : "start"}
+              fill={ADDED_TONE}
+              fontFamily="var(--mono)"
+            >
+              +{m.n}
+            </text>
+          );
+        })}
         {dots.map((p, i) => (
-          <circle key={i} cx={p.x} cy={p.y} r={3} fill={p.point && p.point.done === p.point.total ? LIFECYCLE_META.cairn.color : lineColor}>
+          <circle key={i} cx={p.x} cy={p.y} r={3} fill={p.point && p.point.done === p.point.total ? DONE_TONE : lineColor}>
             <title>
               {p.point ? `${p.point.done}/${p.point.total} at ${fmtClock(p.point.ts)}` : ""}
             </title>
           </circle>
         ))}
-        {/* completion marker — resolved from the ascent table, same as the Kitty tab */}
+        {/* completion marker — resolved from the ascent table, same as the terminal tab */}
         {climbComplete && (
-          <text x={W - PAD - 4} y={PAD + 8} fontSize={10} textAnchor="end" fill={LIFECYCLE_META.cairn.color}>
+          <text x={W - PAD - 4 * k} y={PAD + FS * 0.8} fontSize={FS} fontWeight={700} textAnchor="end" fill={DONE_TONE} style={{ filter: "grayscale(1)" }}>
             {LIFECYCLE_META.cairn.icon} {LIFECYCLE_META.cairn.label.toLowerCase()}
           </text>
         )}
@@ -229,7 +263,7 @@ export default function ClimbChart({ state, variant }: ClimbChartProps) {
               </g>
             );
           })}
-          <text x={PAD} y={8} fontSize={7} fill="rgba(255,255,255,0.3)" fontFamily="monospace">
+          <text x={PAD} y={Math.min(FS, RIBBON_H - 2)} fontSize={Math.min(FS, RIBBON_H - 4)} fontWeight={600} fill="var(--pewter)">
             activity
           </text>
         </svg>

@@ -28,8 +28,6 @@ The `--file` markdown is converted as follows:
 | `- item`, `1. item` | list item blocks |
 | `> quote` | blockquote |
 | `**bold**`, `*italic*`, `~~strike~~` | inline style ranges |
-| `[text](url)` | link entity over the anchor text; the URL never shows in the body |
-| `![alt](./local.png)` on its own line | uploaded image, inline in the article |
 | an x.com status URL on its own line | embedded post |
 | a fenced code block | code block |
 | `---` | divider |

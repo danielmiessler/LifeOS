@@ -162,10 +162,25 @@ export function framingAt(keys: readonly { t: number; f: Framing }[], t: number)
   if (t <= keys[0].t) return keys[0].f;
   for (let i = 0; i + 1 < keys.length; i++) {
     const a = keys[i], b = keys[i + 1];
-    if (t < b.t) { const m = progress(t, a.t, b.t - a.t, "camera"); return { s: mix(a.f.s, b.f.s, m), tx: mix(a.f.tx, b.f.tx, m), ty: mix(a.f.ty, b.f.ty, m) }; }
+    if (t < b.t) { const m = progress(t, a.t, moveSeconds(a.f, b.f, b.t - a.t), "camera"); return { s: mix(a.f.s, b.f.s, m), tx: mix(a.f.tx, b.f.tx, m), ty: mix(a.f.ty, b.f.ty, m) }; }
   }
   return keys[keys.length - 1].f;
 }
+
+/**
+ * How long a camera move from `a` to `b` takes when the next key is `gap` seconds away: the whole gap, unless that
+ * would be slower than a move can go and still read as one. Under 4% zoom or 32 px of pan a second the video eval set
+ * reads a move as drift, a still (Assay VideoEvalChecks MOTION.drift), so a long gap no longer spreads one small move
+ * across it: the move runs at `CAMERA_MIN` and the camera holds on the new framing until the next arrival.
+ */
+export const CAMERA_MIN = { zoomPerSecond: 0.06, panPerSecond: 48, seconds: 0.6 } as const;
+export function moveSeconds(a: Framing, b: Framing, gap: number): number {
+  const zoom = Math.abs(Math.log(b.s / a.s)) / CAMERA_MIN.zoomPerSecond;
+  const c = FRAME_CENTRE;
+  const pan = Math.hypot(b.s * c.x + b.tx - (a.s * c.x + a.tx), b.s * c.y + b.ty - (a.s * c.y + a.ty)) / CAMERA_MIN.panPerSecond;
+  return Math.min(gap, Math.max(CAMERA_MIN.seconds, zoom, pan));
+}
+const FRAME_CENTRE = { x: 960, y: 540 } as const;
 
 /** Snap a time up to the next frame boundary, so a cued start never lands earlier than its cue. */
 export const snapUp = (t: number, fps: number): number => Math.ceil(t * fps - 1e-6) / fps;

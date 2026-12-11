@@ -5,10 +5,11 @@ Author a model-graded assertion — reluctantly, well, and with a plan to retire
 ## Ideal State
 
 - A judged check exists only where the author tried and failed to express the property deterministically; every checkable part (banned phrasings, structure, length, required content) is already a code assert.
-- It sits where its state lives: state that already exists takes a `glance` row with a question file beside the ISA; output generated fresh on each trial takes an assert in a suite (CreateSuite).
+- It sits where its state lives: state that already exists takes a `glance` row with a question file beside the ISA; output generated fresh on each trial takes an assert in a suite (CreateSuite). A value written in that state (an amount, a date, a count, a name) is read by an extract stage and compared in code, never asked as a question (SKILL.md § Choosing a check).
 - It asks one question in the shape its answer drives: a noul for an `if`, a choice for a `switch` over an unordered set, a score for a sort or threshold on an ordered ladder.
 - A score's ladder is anchored with a written description for every level from 1 to `scale`.
 - Its content is derived from the owning ISA (Vision, Principles, Articulation) and stamped with `derived_from: <isa-path>#<section>`; `reference:` carries the text it grades against.
+- Its question, rubric text and anchors were written by the smartest model we have, on the thinking lane (`bun LIFEOS/TOOLS/models.ts thinking` names it; the session itself when it runs on that model, otherwise a dispatch to it whose text the session writes down), and read by the strongest model of another vendor for an output that passes while missing the criterion, with each finding adopted, rebutted or deferred in the owning ISA's Decisions (`LIFEOS/DOCUMENTATION/Assay/AssaySystem.md` § Built slow, run fast).
 - It is calibrated against principal labels before its verdicts count; until then it runs at 'high' and its verdicts are provisional.
 
 ## Anti-criteria
@@ -18,6 +19,7 @@ Author a model-graded assertion — reluctantly, well, and with a plan to retire
 - A rubric with any level unanchored (it never reaches the judgment layer and counts as residue with reason `unanchored`).
 - Rubric text that restates the judge mechanics, or wording crafted to get around the UNKNOWN escape hatch.
 - A judge that is also the generator.
+- A question, rubric or anchor set written by a model below the top rung, or a judge moved up a rung at run time to make up for a rubric written in a hurry.
 - A threshold written into a question file.
 - A judge written against an ISA that has no Vision, Principles, or Articulation to derive from.
 
@@ -38,9 +40,6 @@ Split before you scale: many small questions, one property each. Reach for a mul
   "instructions": "Does the supplied README explain what the harness does and give a concrete command for using it? Answer no if either part is absent.",
   "state": { "producer": "README.md" }, "caller": "bunker-glance" }
 ```
-
-When a question answers wrong, or a criterion needed a question it lacked, the fix is `bunker miss` (Calibrate § Tool contract, The miss loop), never a longer rubric.
-> The Bunker CLI is maintainer-private and not in the public release; run code rows with `bun test ./<path>` and suite rows with `bun skills/Assay/Tools/EvalRunner.ts`.
 
 A derived rubric, stamped with where it came from:
 

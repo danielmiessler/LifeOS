@@ -7,7 +7,7 @@ evals:
   deterministic:
     - command: "bun skills/Fabric/Tools/CheckPatterns.ts"
       falsifier: "a key pattern (extract_wisdom, summarize, create_threat_model, analyze_claims) has no system.md under Patterns/"
-version: 1.3.0
+version: 1.0.3.8
 description: Our ideal-state ports of the most-used Fabric patterns, each an intent with its own Assay suite and code checker that beat the upstream prompt head to head (security, reasoning, reading, engineering, writing), plus every other Fabric pattern run natively from Patterns/. USE WHEN word summary, ws, N levels, fabric, fabric pattern, run fabric, update patterns, any Fabric pattern name, threat report, threat scenarios, security finding, analyze logs, malware, incident, semgrep rule, sigma rules, nuclei template, email headers, terraform plan, analyze claims, logical fallacies, falsifiable, compare and contrast, analyze paper, summarize, meeting summary, extract insights, extract ideas, extract references, design document, explain code, review design, pull request description, commit message, code rules, analyze prose, threat model, mermaid, STRIDE. NOT FOR multi-agent investigation (Research) or content-adaptive extraction (ExtractWisdom).
 ---
 
@@ -15,9 +15,9 @@ description: Our ideal-state ports of the most-used Fabric patterns, each an int
 
 **Contents:** Ideal State · Intent Routing · Data & Config · Gotchas · Examples
 
-Runs any of 240+ specialized prompt patterns across extraction, summarization, analysis, creation, improvement, security, and rating. Common ones: extract_wisdom, create_threat_model, analyze_claims, improve_writing, review_code, mermaid, youtube_summary. Patterns run natively: the model reads the pattern's system.md and applies it directly, with no CLI round-trip. The fabric CLI is used only for YouTube transcripts (-y) and URL fallback (-u). A summarize-family run on a URL or on text of 200 characters or more also fires the installed harvest skill on the same input, which writes a KNOWLEDGE note (`Intents/ExecutePattern.md` § Tool contract).
+Runs any of 240+ specialized prompt patterns across extraction, summarization, analysis, creation, improvement, security, and rating. Common ones: extract_wisdom, create_threat_model, analyze_claims, improve_writing, review_code, mermaid, youtube_summary. Patterns run natively: the model reads the pattern's system.md and applies it directly, with no CLI round-trip. The fabric CLI is used only for YouTube transcripts (-y) and URL fallback (-u). A summarize-family run on a URL or on text of 200 characters or more also fires the installed and configured harvest skill on the same input, which writes a KNOWLEDGE note (`Intents/ExecutePattern.md` § Tool contract).
 
-The skill also holds our own modernized versions of the patterns that rank highest on value, public use and our own use (`References/PortRanking.tsv`), written as ideal-state intents with their own Assay suite and code checker. A port routes only after it beats its upstream prompt head to head on held-out inputs (`Tools/PortDuel.ts`): 51 intents covering 57 patterns, WordSummary included, run instead of the upstream prompt. Seven more are still behind upstream and listed separately; their patterns run upstream until a revision wins.
+The skill also holds our own modernized versions of the patterns that rank highest on value, public use and our own use, written as ideal-state intents with their own Assay suite and code checker. A port routes only after it beats its upstream prompt head to head on held-out inputs (`Tools/PortDuel.ts`): 51 intents covering 57 patterns, WordSummary included, run instead of the upstream prompt. Seven more are still behind upstream and listed separately; their patterns run upstream until a revision wins.
 
 ## Ideal State
 
@@ -133,12 +133,9 @@ A bare "extract wisdom" with no mention of Fabric or the pattern goes to the Ext
 |------|-----------|
 | `Patterns/` | running a pattern: one `<name>/system.md` per pattern: upstream data synced by UpdatePatterns, plus the release-scrub edits and a few older patterns upstream has since dropped (Gotchas); `pattern_explanations.md` lists them all |
 | `Tools/CheckPatterns.ts` | checking the library: key patterns present, upstream coverage (`--upstream`), and new release-scan findings after a sync (`--scan-before`/`--scan-after`) |
-| `Tools/<Intent>Check.ts` | checking a port's output before delivery; each intent's Tool contract gives the exact command, and each has a `.help.md` and a `.test.ts` beside it |
+| `Tools/<Intent>Check.ts` | checking a port's output before delivery; each intent's Tool contract gives the exact command, and each has a `.help.md` beside it |
 | `Tools/PortDuel.ts` | judging a port against its upstream pattern on its held-out cases (`--help`) |
 | `Evals/HeldOut/` | the held-out cases each port is duelled on, written before the port; builders never read them |
-| `References/PortRanking.tsv` | why a pattern was or was not ported: every upstream pattern's grade, adoption, our usage and score |
-| `ISA.md` | the ports project: what done means, the decisions behind the selection, and what is still open (retiring the fabric program, the monthly proposals workflow) |
-| `extraction.md` | the absence review that added criteria to the ISA |
 | `EvalState.md` | checking the `fabric-analyzeclaims` eval score (machine-written by Assay, never hand-edited) |
 | `Setup.md` | first-time setup: the optional fabric program and yt-dlp for YouTube transcripts |
 

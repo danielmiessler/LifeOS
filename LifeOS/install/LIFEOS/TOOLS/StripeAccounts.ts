@@ -1,5 +1,5 @@
 /**
- * @version 1.0.1
+ * @version 1.0.0.1
  * StripeAccounts.ts — one resolver for "which env var holds this Stripe account's secret key", shared by
  * StripeRead.ts and InvoiceWatch.ts.
  *

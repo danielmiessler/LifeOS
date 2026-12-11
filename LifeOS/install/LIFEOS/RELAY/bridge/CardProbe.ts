@@ -6,11 +6,10 @@
  *
  *   bun LIFEOS/RELAY/bridge/CardProbe.ts --text-principal
  *
- * Without --text-principal it exits 2 and sends nothing: on 2026-10-11 a `fd Probe.ts | head -1` lookup picked this file instead of Probe.ts
- * and a three-step probe loop texted the principal the card three times.
+ * Without --text-principal it exits 2, so invoking this diagnostic by mistake sends no message.
  *
  * Exit 0 and one JSON line `{ "ok": true, ... }` when the stored text equals the card and the transport was handed md true; exit 1 otherwise.
- * The card carries the time, so a screenshot of it is easy to find. ISC-140 (how it looks on the phone) is his look.
+ * The card includes the time to make screenshots easy to match during the phone display check (ISC-140).
  */
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";

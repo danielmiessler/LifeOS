@@ -3,19 +3,23 @@
  * "Owed to you" card for Pulse /finances. Renders the output of `Recover.ts summary --json`.
  *
  * Everything here is React text with no raw-HTML sink. Titles come from sender-controlled
- * mail and state records, so they are drawn as text children (escaped by React) and stay inside data-sensitive
- * so Observer mode blurs them. The summary has no claim URLs, mailboxes or ids by contract, so rows carry none.
+ * mail and state records, so they are drawn as text children (escaped by React); observer mode withholds them at the
+ * daemon (Pulse ISA F73). The summary has no claim URLs, mailboxes or ids by contract, so rows carry none.
  */
 import {
   Clock,
   Gavel,
+  HandCoins,
   Landmark,
   Plane,
   Receipt,
   ShieldCheck,
   type LucideIcon,
 } from "lucide-react";
+import { useState, type ReactNode } from "react";
 import { Panel, Pill } from "@/components/ui/chrome";
+import { SERIES } from "@/lib/halo-series";
+import { tint } from "@/app/work/workPalette";
 
 // ─── Types: the Recover.ts summary --json contract (version 1) ───
 
@@ -148,7 +152,7 @@ function statusPhrase(r: OwedRow): string {
   if (r.status === "possible") return "possible, verify";
   // The title carries the reason (new sender, forwarded, off-domain claim site); every verify row needs the same act.
   if (r.status === "verify") return "verify sender first";
-  if (r.prepared === "gmail-draft") return "Gmail draft ready";
+  if (r.prepared === "gmail-draft") return "Email draft ready";
   if (r.prepared === "web-form") return "claim drafted";
   if (r.blocked) return "claim blocked";
   return "no claim yet";
@@ -167,38 +171,53 @@ const STATE_MARK: Record<string, { mark: string; color: string; word: string }> 
   searched: { mark: "✓", color: "var(--ok)", word: "searched" },
   "human-step": { mark: "✋", color: "var(--warn)", word: "needs a human step" },
   blocked: { mark: "⚠", color: "var(--warn)", word: "blocked" },
-  failed: { mark: "✗", color: "var(--err)", word: "failed" },
-  "not-run": { mark: "–", color: "var(--ink-3)", word: "not run yet" },
+  failed: { mark: "✗", color: "var(--flare)", word: "failed" },
+  "not-run": { mark: "–", color: "var(--pewter)", word: "not run yet" },
 };
 
 // ─── Rows ───
 
-function OwedRowView({ row }: { row: OwedRow }) {
+/**
+ * The summary cuts long titles with an ellipsis ("… BANK N.A (•…"). Draw the words it kept as a whole name: the ellipsis
+ * goes, and so does a fragment the cut left open (an unclosed bracket, a dangling bullet or colon).
+ */
+export function wholeTitle(title: string): string {
+  return title
+    .replace(/\s*\([^)]*…/g, "")
+    .replace(/[\s,.:;•(]*…/g, "")
+    .replace(/\s+·\s*$/, "")
+    .trim();
+}
+
+function OwedRowView({ row, accent }: { row: OwedRow; accent: string }) {
   const soon = row.days_left !== null && row.days_left <= DEADLINE_WINDOW_DAYS;
   const Icon = soon ? Clock : (KIND_ICON[row.kind] ?? Receipt);
-  const iconColor = soon ? "var(--warn)" : "var(--money)";
+  const iconColor = soon ? "var(--warn)" : accent;
   const unknownAmount = row.amount.type === "unknown";
   const right = unknownAmount && row.deadline ? `until ${monthDay(row.deadline)}` : fmtAmount(row.amount);
   const alsoDeadline = !unknownAmount && row.deadline ? ` · until ${monthDay(row.deadline)}` : "";
-  const kindLabel = kindPrefix(row.kind, row.title);
+  const title = wholeTitle(row.title);
+  const kindLabel = kindPrefix(row.kind, title);
   return (
-    <div className="flex items-start gap-3 py-2 border-b border-line-2 last:border-b-0" data-testid="owed-row" data-finding-status={row.status}>
-      <Icon className="w-4 h-4 mt-0.5 shrink-0" color={iconColor} aria-hidden />
+    <div className="flex items-start gap-3 py-2 border-b border-line-1 last:border-b-0 min-w-0" data-testid="owed-row" data-finding-status={row.status}>
+      <span className="inline-flex items-center justify-center w-6 h-6 rounded-md shrink-0" style={{ background: tint(iconColor, 16) }}>
+        <Icon className="w-3.5 h-3.5" color={iconColor} strokeWidth={1.8} aria-hidden />
+      </span>
       <div className="flex-1 min-w-0">
-        <div className="flex items-baseline gap-2">
-          <span className="text-sm font-medium line-clamp-2 min-w-0" data-sensitive>
-            {kindLabel && <span className="text-ink-2">{kindLabel} · </span>}
-            {row.title}
+        <div className="flex items-baseline gap-2 min-w-0">
+          <span className="text-[14.5px] font-semibold text-bone min-w-0 flex-1" data-sensitive>
+            {kindLabel && <span className="text-ash font-medium">{kindLabel} · </span>}
+            {title}
           </span>
           <span
-            className="ml-auto text-sm tabular-nums shrink-0 whitespace-nowrap"
-            style={{ color: soon && unknownAmount ? "var(--warn)" : "var(--money)" }}
+            className="ml-auto font-mono text-[13px] shrink-0 whitespace-nowrap"
+            style={{ color: soon && unknownAmount ? "var(--warn)" : unknownAmount ? "var(--ash)" : SERIES[2] }}
             data-sensitive
           >
             {right}
           </span>
         </div>
-        <div className="text-[12px] text-ink-2 mt-0.5">
+        <div className="font-mono text-[12px] text-pewter mt-0.5">
           {statusPhrase(row)} · {evidencePhrase(row)}
           {alsoDeadline}
         </div>
@@ -209,33 +228,59 @@ function OwedRowView({ row }: { row: OwedRow }) {
 
 // ─── Card ───
 
+/** The card's frame: a glass section with the accent along its top, as /finances and /life draw every section. */
+function OwedShell({ accent, children }: { accent: string; children: ReactNode }) {
+  return (
+    <section data-region="owed" data-accent={accent} className="min-w-0">
+      <Panel variant="crystal" className="h-full relative overflow-hidden flex flex-col"
+        style={{ backgroundImage: "linear-gradient(160deg, " + tint(accent, 9) + ", transparent 55%)", boxShadow: "inset 0 0 0 1px " + tint(accent, 18) }}>
+        <span aria-hidden className="absolute left-0 right-0 top-0 h-[2px]" style={{ background: "linear-gradient(90deg, " + accent + ", " + tint(accent, 0) + ")" }} />
+        {children}
+      </Panel>
+    </section>
+  );
+}
+
+function OwedHead({ accent, children }: { accent: string; children?: ReactNode }) {
+  return (
+    <div className="flex items-center gap-x-2.5 gap-y-1 flex-wrap mb-3 min-w-0">
+      <span className="inline-flex items-center justify-center w-7 h-7 rounded-md shrink-0" style={{ background: tint(accent, 18), color: accent }}>
+        <HandCoins className="w-4 h-4" strokeWidth={1.8} />
+      </span>
+      <span className="font-sans text-[17px] leading-[22px] font-bold text-halo whitespace-nowrap">Owed to you</span>
+      {children}
+    </div>
+  );
+}
+
 /**
  * `recovery` is what /api/life/finances sends: the summary, null when the tool failed, undefined when it is
  * not installed (the page does not render the card at all then).
  */
-export function OwedCard({ recovery }: { recovery: OwedSummaryData | null | undefined }) {
+export function OwedCard({ recovery, accent = SERIES[4] }: { recovery: OwedSummaryData | null | undefined; accent?: string }) {
+  const [open, setOpen] = useState(false);
   if (recovery === undefined) return null;
 
   if (recovery === null) {
     return (
-      <Panel className="border-l-[3px] [border-left-color:var(--warn)]" >
-        <span className="text-[13px] font-medium uppercase tracking-wider text-ink-2">Owed to you</span>
-        <p className="text-sm text-ink-2 mt-2" data-testid="owed-unavailable">
-          Recovery summary unavailable. Run the recovery summary in the CFO skill to see why.
+      <OwedShell accent={accent}>
+        <OwedHead accent={accent} />
+        <p className="text-[14px] text-warn" data-testid="owed-unavailable">
+          The recovery summary could not be read, so nothing is listed here until it can be.
         </p>
-      </Panel>
+      </OwedShell>
     );
   }
 
   const run = recovery.last_run;
   if (!run) {
     return (
-      <Panel className="border-l-[3px] [border-left-color:var(--money)]">
-        <span className="text-[13px] font-medium uppercase tracking-wider text-ink-2">Owed to you</span>
-        <p className="text-sm text-ink-2 mt-2" data-testid="owed-empty">
-          First run pending. The monthly recovery sweep fills this card with unclaimed property, refunds, compensation and settlements, each with its claim drafted.
+      <OwedShell accent={accent}>
+        <OwedHead accent={accent} />
+        <p className="text-[14px] text-ash" data-testid="owed-empty">
+          No recovery sweep has run yet. Once one has, this card lists unclaimed property, refunds, compensation and settlements, each with its claim drafted.
         </p>
-      </Panel>
+      </OwedShell>
     );
   }
 
@@ -255,71 +300,105 @@ export function OwedCard({ recovery }: { recovery: OwedSummaryData | null | unde
       : near
         ? `next deadline in ${near.days_left} days`
         : null;
+  const statusParts = [
+    { key: "open", label: "Open", value: Math.max(0, t.open_count - t.to_verify_count), color: SERIES[2] },
+    { key: "verify", label: "To verify", value: t.to_verify_count, color: "var(--warn)" },
+    { key: "untrusted", label: "Untrusted", value: t.untrusted_count, color: "var(--flare)" },
+    { key: "expired", label: "Past deadline", value: t.expired_count, color: "var(--pewter)" },
+  ].filter((p) => p.value > 0);
+  const statusTotal = statusParts.reduce((s, p) => s + p.value, 0);
+  const shownRows = open ? recovery.top : recovery.top.slice(0, CARD_ROWS);
+  const hiddenTop = Math.max(0, recovery.top.length - CARD_ROWS);
+  const moreCount = recovery.more + (open ? 0 : hiddenTop);
 
   return (
-    <Panel className="border-l-[3px] [border-left-color:var(--money)]">
-      <div className="flex items-baseline gap-2 flex-wrap">
-        <span className="text-[13px] font-medium uppercase tracking-wider text-ink-2 whitespace-nowrap">Owed to you</span>
-        {degraded && <Pill dim="creative" title="The last run did not finish every leg">{run.outcome}</Pill>}
-        <span className="ml-auto text-[12px] text-ink-2 tabular-nums whitespace-nowrap shrink-0" data-testid="owed-run">
+    <OwedShell accent={accent}>
+      <OwedHead accent={accent}>
+        {degraded && <Pill dim="warn" title="The last run did not finish every leg">{run.outcome}</Pill>}
+        <span className="ml-auto font-mono text-[12px] text-pewter whitespace-nowrap shrink-0" data-testid="owed-run">
           run {runDate}
           {run.scope === "inbox-only" && full ? ` · full run ${full.at.slice(0, 10)}` : ""}
         </span>
-      </div>
+      </OwedHead>
 
-      <div className="mt-1 text-2xl font-medium tabular-nums" style={{ color: "var(--money)", letterSpacing: "-0.01em" }} data-sensitive data-testid="owed-totals">
+      <div className="font-sans font-light text-[26px] leading-tight break-words" style={{ color: accent }} data-sensitive data-testid="owed-totals">
         {totalsLine(t)}
       </div>
 
-      {/* Plain inline text, not a flex row: it wraps by words and cannot overlap at phone width. */}
-      <div className="mt-1 text-sm text-ink-2 leading-relaxed" data-testid="owed-counts">
-        {countsBits.join(" · ")}
+      {/* Separate flex items that wrap whole: the counts, the deadline phrase and the state list each keep
+          their own box, so at phone width one moves to the next line instead of overlaying another. */}
+      <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[14px] text-ash leading-relaxed min-w-0" data-testid="owed-counts">
+        <span className="min-w-0">{countsBits.join(" · ")}</span>
         {deadlineBit && (
-          <>
-            {" · "}
-            <span style={inWindow > 0 ? { color: "var(--warn)", fontWeight: 500 } : undefined}>{deadlineBit}</span>
-          </>
-        )}
-        {recovery.states.length > 0 && (
-          <>
-            {" · "}
-            <span data-testid="owed-states">
-              {recovery.states.map((s) => {
-                const m = STATE_MARK[s.status] ?? STATE_MARK["not-run"];
-                return (
-                  <span key={s.state} className="mr-2 whitespace-nowrap" title={`${s.state}: ${m.word}`}>
-                    <span data-sensitive>{s.state}</span>{" "}
-                    <span style={{ color: m.color }}>{m.mark}</span>
-                  </span>
-                );
-              })}
-            </span>
-          </>
-        )}
-        {!recovery.states_complete && recovery.states.length > 0 && (
-          <span className="text-[12px]" style={{ color: "var(--warn)" }}>search incomplete</span>
+          <span className="min-w-0 max-w-full" style={inWindow > 0 ? { color: "var(--warn)", fontWeight: 500 } : undefined}>
+            <span className="text-pewter" style={{ fontWeight: 400 }} aria-hidden>· </span>
+            {deadlineBit}
+          </span>
         )}
       </div>
 
-      <div className="mt-3 border-t border-line-2">
+      {statusTotal > 0 && (
+        <div className="mt-2.5 min-w-0" data-sensitive>
+          <div data-segment-bar="owed-status" role="img" aria-label={statusParts.map((p) => p.label + " " + p.value).join(", ")}
+            className="flex rounded-full overflow-hidden gap-px w-full h-[8px]" style={{ background: "var(--lead)" }}>
+            {statusParts.map((p) => <span key={p.key} data-segment={p.key} title={p.label + " " + p.value} style={{ width: (p.value / statusTotal) * 100 + "%", background: p.color }} />)}
+          </div>
+          <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[12px] text-pewter">
+            {statusParts.map((p) => (
+              <span key={p.key} className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                <span aria-hidden className="w-2 h-2 rounded-[2px]" style={{ background: p.color }} />{p.label.toLowerCase()} {p.value}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {recovery.states.length > 0 && (
+        <div className="mt-2.5 flex flex-wrap items-center gap-1.5 min-w-0" data-testid="owed-states">
+          <span className="font-mono text-[12px] text-pewter mr-1">regions searched</span>
+          {recovery.states.map((s) => {
+            const m = STATE_MARK[s.status] ?? STATE_MARK["not-run"];
+            return (
+              <span key={s.state} title={`${s.state}: ${m.word}`}
+                className="inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-px text-[12px] font-semibold"
+                style={{ color: m.color, backgroundColor: tint(m.color, 12), boxShadow: "inset 0 0 0 1px " + tint(m.color, 28) }}>
+                <span data-sensitive className="text-bone">{s.state}</span>{" "}
+                <span>{m.mark}</span>{" "}
+              </span>
+            );
+          })}
+          {!recovery.states_complete && (
+            <span className="text-[12px] whitespace-nowrap" style={{ color: "var(--warn)" }}>search incomplete</span>
+          )}
+        </div>
+      )}
+
+      <div className="mt-3 border-t border-line-1 flex-1">
         {recovery.top.length === 0 ? (
-          <p className="text-sm text-ink-2 pt-3" data-testid="owed-none">Nothing owed right now. The next run checks again.</p>
+          <p className="text-[14px] text-ash pt-3" data-testid="owed-none">Nothing owed right now. The next run checks again.</p>
         ) : (
-          recovery.top.slice(0, CARD_ROWS).map((r) => <OwedRowView key={r.id} row={r} />)
+          shownRows.map((r) => <OwedRowView key={r.id} row={r} accent={accent} />)
         )}
       </div>
 
-      {recovery.more + Math.max(0, recovery.top.length - CARD_ROWS) > 0 && (
-        <div className="text-[12px] text-ink-2 pt-2" data-testid="owed-more">… {recovery.more + Math.max(0, recovery.top.length - CARD_ROWS)} more</div>
+      {(moreCount > 0 || (open && hiddenTop > 0)) && (
+        hiddenTop > 0 ? (
+          <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} data-testid="owed-more"
+            className="self-start font-mono text-[12px] text-pewter hover:text-halo pt-2 cursor-pointer">
+            {open ? (moreCount > 0 ? `… ${moreCount} more not listed · show fewer` : "show fewer") : `… ${moreCount} more`}
+          </button>
+        ) : (
+          <div className="font-mono text-[12px] text-pewter pt-2" data-testid="owed-more">… {moreCount} more</div>
+        )
       )}
       {(t.untrusted_count > 0 || t.expired_count > 0) && (
-        <div className="text-[12px] text-ink-3 pt-2" data-testid="owed-footnote">
+        <div className="text-[12.5px] font-semibold text-pewter pt-2" data-testid="owed-footnote">
           {[
             t.untrusted_count > 0 ? `${t.untrusted_count} flagged untrusted, nothing drafted` : null,
             t.expired_count > 0 ? `${t.expired_count} past their deadline` : null,
           ].filter(Boolean).join(" · ")}
         </div>
       )}
-    </Panel>
+    </OwedShell>
   );
 }

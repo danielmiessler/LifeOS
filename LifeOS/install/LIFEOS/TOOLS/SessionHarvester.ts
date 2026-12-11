@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.7.13
+ * @version 1.0.7.16
  * SessionHarvester - Extract learnings from Claude Code session transcripts
  *
  * Harvests insights from ~/.claude/projects/ sessions and writes to LEARNING/
@@ -122,6 +122,8 @@ const MINING_PATTERN_MAP: Record<MemoryType, RegExp[]> = {
 interface ProjectsEntry {
   sessionId?: string;
   type?: "user" | "assistant" | "summary";
+  promptSource?: string;
+  entrypoint?: string;
   /** Present when the "user" entry is a tool result the harness fabricated, not a typed message. */
   toolUseResult?: unknown;
   isMeta?: boolean;
@@ -187,10 +189,10 @@ function isConversationTranscript(filePath: string): boolean {
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      let rec: any;
+      let rec: ProjectsEntry | null;
       try { rec = JSON.parse(trimmed); } catch { continue; }
       if (rec?.type !== 'user' && rec?.type !== 'assistant') continue;
-      if (rec?.message?.role === rec.type) return true;
+      if (rec.message?.role === rec.type && !isSdkEntry(rec)) return true;
     }
     return false;
   } catch {
@@ -281,11 +283,7 @@ function ingestTranscriptText(sessionId: string, timestamp: string, raw: string)
 /**
  * A "user" entry in a transcript is not necessarily something the principal
  * typed: tool results, hook output, injected context blocks and file contents
- * all arrive under the same type. Harvesting those as corrections is how the
- * corpus filled with writing rubrics — a 5/5 sample of August's correction_*.md
- * files held `## RUBRIC` text under `## Learning` with an empty `## Context`,
- * because a rubric file read into the transcript contained the word "actually".
- * (improvement pass #4, 2026-08-20)
+ * all arrive under the same type. Exclude those entries so quoted file text or hook output cannot be harvested as a correction.
  */
 const SYNTHETIC_TURN_MARKERS: RegExp[] = [
   /^\s*</,                        // <system-reminder>, <lifeos-memory>, any injected block
@@ -311,6 +309,31 @@ export function isHumanTurn(entry: Pick<ProjectsEntry, "toolUseResult" | "isMeta
 /** Correction cues only count when they OPEN the remark, not when buried in pasted text. */
 const CORRECTION_LEAD_CHARS = 120;
 
+const HUMAN_PROMPT_SOURCES = new Set(["typed", "queued", "suggestion_accepted"]);
+
+function isHumanPrompt(entry: ProjectsEntry): boolean {
+  return entry.type === "user" && !entry.isMeta && entry.toolUseResult === undefined
+    && HUMAN_PROMPT_SOURCES.has(entry.promptSource ?? "");
+}
+
+function isSdkEntry(entry: ProjectsEntry, followsHumanPrompt = false): boolean {
+  if (entry.promptSource === "sdk" || entry.entrypoint === "sdk-cli") return true;
+  if (entry.entrypoint !== "sdk-ts" && entry.entrypoint !== "sdk-py") return false;
+  return !isHumanPrompt(entry) && !(entry.type === "assistant" && followsHumanPrompt);
+}
+
+/** SDK hosts can be interactive. Assistant rows inherit the preceding prompt's provenance. */
+function sdkEntryFilter(): (entry: ProjectsEntry) => boolean {
+  let humanEntrypoint: string | undefined;
+  return entry => {
+    if (entry.type === "user" && (entry.promptSource === "sdk"
+      || (!entry.isMeta && entry.toolUseResult === undefined && entry.promptSource !== "system"))) {
+      humanEntrypoint = isHumanPrompt(entry) ? entry.entrypoint : undefined;
+    }
+    return isSdkEntry(entry, entry.entrypoint === humanEntrypoint);
+  };
+}
+
 function matchesPatterns(text: string, patterns: RegExp[]): { matches: boolean; matchedPattern: string | null } {
   for (const pattern of patterns) {
     if (pattern.test(text)) {
@@ -332,12 +355,13 @@ function harvestLearnings(sessionPath: string): HarvestedLearning[] {
   const lines = content.split('\n').filter(line => line.trim());
 
   let previousContext = '';
+  const skipSdk = sdkEntryFilter();
 
   for (const line of lines) {
     try {
       const entry = JSON.parse(line) as ProjectsEntry;
 
-      if (!entry.message?.content) continue;
+      if (skipSdk(entry) || !entry.message?.content) continue;
 
       const timestamp = entry.timestamp || new Date().toISOString();
       const textContent = ingestTranscriptText(sessionId, timestamp, extractTextContent(entry.message.content));
@@ -416,12 +440,13 @@ function mineMemories(sessionPath: string): MinedMemory[] {
 
   const content = fs.readFileSync(sessionPath, 'utf-8');
   const lines = content.split('\n').filter(line => line.trim());
+  const skipSdk = sdkEntryFilter();
 
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
     try {
       const entry = JSON.parse(lines[lineIdx]) as ProjectsEntry;
 
-      if (!entry.message?.content) continue;
+      if (skipSdk(entry) || !entry.message?.content) continue;
       if (entry.type !== 'user' && entry.type !== 'assistant') continue;
 
       const timestamp = entry.timestamp || new Date().toISOString();
@@ -498,6 +523,13 @@ function confidenceIcon(c: number): string {
 
 const HARVEST_QUEUE_DIR = path.join(CLAUDE_DIR, "LIFEOS", "MEMORY", "KNOWLEDGE", "_harvest-queue");
 
+/** The harvester's dedupe key for one mined candidate: the session AND its line, so the
+ * candidates past one run's cap are not all marked harvested with the first five
+ * (public issue #2713, @drpaulobernardy). The session id stays in provenance. */
+export function minedSourceKey(mem: Pick<MinedMemory, "sessionId" | "sourceLine">): string {
+  return `${mem.sessionId}:L${mem.sourceLine}`;
+}
+
 function writeToQueue(mem: MinedMemory): string {
   if (!fs.existsSync(HARVEST_QUEUE_DIR)) {
     fs.mkdirSync(HARVEST_QUEUE_DIR, { recursive: true });
@@ -517,7 +549,7 @@ function writeToQueue(mem: MinedMemory): string {
     tags: [mem.memoryType, "mined"],
     confidence: mem.confidence,
     sourcePattern: mem.sourcePattern,
-    sourcePath: mem.sessionId,
+    sourcePath: minedSourceKey(mem),
     minedAt: now.toISOString(),
     provenance: {
       source: CAPTURE_SOURCE,

@@ -17,6 +17,9 @@ interface EmptyStateGuideProps {
   hideInterview?: boolean;
 }
 
+// Halo: a hairline section on the room (no card), Jura words, mono paths.
+const CODE = "px-1.5 py-0.5 rounded-sm bg-surface-1 text-halo text-[12.5px] font-mono";
+
 export default function EmptyStateGuide({
   section,
   description,
@@ -30,68 +33,66 @@ export default function EmptyStateGuide({
   const defaultDaPrompt = daPromptExample ?? `help me set up my ${section.toLowerCase()}`;
 
   return (
-    <div className="rounded-xl glass p-6">
-      <div className="flex items-start gap-3 mb-4">
-        <div className="rounded-lg bg-blue-500/10 p-2 mt-0.5">
-          <Sparkles className="w-5 h-5 text-blue-400" />
-        </div>
-        <div className="flex-1">
-          <h3 className="text-base font-semibold text-blue-50">
+    <div className="halo-section pb-2">
+      <div className="flex items-start gap-3 mb-4 min-w-0">
+        <Sparkles className="w-5 h-5 text-pewter mt-0.5 shrink-0" strokeWidth={1.5} />
+        <div className="flex-1 min-w-0">
+          <h3 className="text-[17px] font-bold text-halo">
             {section} is empty — let's fill it in
           </h3>
-          <p className="text-sm text-ink-2 mt-1">{description}</p>
+          <p className="text-[14.5px] font-medium text-ash mt-1">{description}</p>
         </div>
       </div>
 
-      <div className="space-y-2.5 ml-1">
+      <div className="space-y-2.5 ml-1 min-w-0">
         {!hideInterview && (
-          <div className="flex items-start gap-2.5 text-sm">
-            <MessageSquare className="w-4 h-4 text-blue-400 mt-0.5 shrink-0" />
-            <div>
-              <span className="text-ink-1">Run </span>
-              <code className="px-1.5 py-0.5 rounded bg-surface-3 text-blue-300 text-xs font-mono">
+          <div className="flex items-start gap-2.5 text-[14.5px] font-medium">
+            <MessageSquare className="w-4 h-4 text-pewter mt-0.5 shrink-0" strokeWidth={1.6} />
+            <div className="min-w-0 break-words">
+              <span className="text-bone">Run </span>
+              <code className={CODE}>
                 {interviewCommand}
               </code>
-              <span className="text-ink-2">
+              <span className="text-ash">
                 {" "}— your DA walks you through the questions and writes the answers to disk.
               </span>
             </div>
           </div>
         )}
 
-        <div className="flex items-start gap-2.5 text-sm">
-          <FolderOpen className="w-4 h-4 text-blue-400 mt-0.5 shrink-0" />
-          <div>
-            <span className="text-ink-1">Edit files at </span>
-            <code className="px-1.5 py-0.5 rounded bg-surface-3 text-blue-300 text-xs font-mono">
+        <div className="flex items-start gap-2.5 text-[14.5px] font-medium">
+          <FolderOpen className="w-4 h-4 text-pewter mt-0.5 shrink-0" strokeWidth={1.6} />
+          <div className="min-w-0 break-words">
+            <span className="text-bone">Edit files at </span>
+            <code className={`${CODE} break-all`}>
               {userPath}
             </code>
-            <span className="text-ink-2">
+            <span className="text-ash">
               {" "}— or import existing data (Obsidian, Notion, journals) with the{" "}
             </span>
-            <code className="px-1.5 py-0.5 rounded bg-surface-3 text-blue-300 text-xs font-mono">
+            <code className={CODE}>
               Migrate
             </code>
-            <span className="text-ink-2"> skill.</span>
+            <span className="text-ash"> skill.</span>
           </div>
         </div>
 
-        <div className="flex items-start gap-2.5 text-sm">
-          <BookOpen className="w-4 h-4 text-blue-400 mt-0.5 shrink-0" />
-          <div>
-            <span className="text-ink-1">Read </span>
-            <code className="px-1.5 py-0.5 rounded bg-surface-3 text-blue-300 text-xs font-mono">
+        <div className="flex items-start gap-2.5 text-[14.5px] font-medium">
+          <BookOpen className="w-4 h-4 text-pewter mt-0.5 shrink-0" strokeWidth={1.6} />
+          <div className="min-w-0 break-words">
+            <span className="text-bone">Read </span>
+            <code className={`${CODE} break-all`}>
               {readmePath}
             </code>
-            <span className="text-ink-2"> for the full layout and customization guide.</span>
+            <span className="text-ash"> for the full layout and customization guide.</span>
           </div>
         </div>
 
-        <div className="flex items-start gap-2.5 text-sm pt-1">
-          <Sparkles className="w-4 h-4 text-blue-400 mt-0.5 shrink-0" />
-          <div>
-            <span className="text-ink-1">Or just ask your DA: </span>
-            <span className="text-blue-300 italic">"{defaultDaPrompt}"</span>
+        <div className="flex items-start gap-2.5 text-[14.5px] font-medium pt-1">
+          <Sparkles className="w-4 h-4 text-pewter mt-0.5 shrink-0" strokeWidth={1.6} />
+          <div className="min-w-0 break-words">
+            <span className="text-bone">Or just ask your DA: </span>
+            <span className="text-halo italic">"{defaultDaPrompt}"</span>
           </div>
         </div>
       </div>

@@ -5,8 +5,8 @@
 ## References
 
 - **Patterns:** `LIFEOS/DOCUMENTATION/Writing/AIWritingPatterns.md` — exhaustive detection reference (word tables, pattern categories, severity tiers, context profiles)
-- **Voice — what to avoid:** `LIFEOS/USER/PRINCIPAL/WRITINGSTYLE.md` — the ban list, forbidden constructions, the negation rule
-- **Voice — what to aim at:** `<voice_dir>/VoiceProfile.md` — the corpus-derived positive model. Read this WITH the ban list; neither works alone.
+- **Voice — the principal's own description:** `LIFEOS/USER/PRINCIPAL/WRITINGSTYLE.md` — the principal's own account of their voice: a voice fingerprint, patterns they prefer, patterns they avoid, and reference work (public issue #2953, @drpaulobernardy)
+- **Voice — what to aim at:** `<voice_dir>/VoiceProfile.md` — the corpus-derived positive model. Read this WITH the style guide above; neither works alone.
 - **Voice — the anchor:** `anchor:` in `<voice_dir>/Corpus.md` names the piece the principal nominated; `VoiceProfile.md` § The anchor piece extracts its moves and `Exemplars.md` § Anchor carries the passages. When asked to write as the principal, read the anchor piece in full from `corpus_root` before drafting.
 - **Install notes:** `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Writing/Config.md` § Install notes, when present — this install's own rulings and lessons about the principal's voice. They outrank the general guidance here.
 - **Analytical voice:** `LIFEOS/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md` § Writing Style — the DA's voice (if auditing DA-authored content)
@@ -25,9 +25,10 @@ The skill config is `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Writing/Config.md`, read 
 | `corpus_cli` | no | A published-content index CLI (`status`, `opinion "<topic>"`, `post "<topic>" <n>`) the voice intents query for the principal's published positions. Unset means that check is skipped and reported as skipped |
 | `judge_hedge_examples`, `judge_plain_word_examples`, `judge_excitement_examples`, `judge_worry_examples` | no | Example phrases the voice judge quotes in its rubrics; unset, the rubrics point the judge at the exemplars |
 | `remedy_hedges`, `remedy_intensifiers` | no | Example words the voice gate prints in two of its remedies |
+| `sentence_reach_words` | no | The word range the principal's explanatory sentences reach (read it off `VoiceProfile.md`), e.g. `25-40`. The voice judge and gate name it; unset, they ask for long sentences with no range (public issue #2908, @drpaulobernardy) |
 | `banned_patterns`, `hard_zero`, `house_style_only` | no | Comma-separated construction names, or `none`, replacing the gate's defaults for what is counted, what fails a draft outright, and what is fixed as house style. Unset keeps the defaults; `Setup.md` lists the names |
 | `## Register rubric` section | no | Legacy home of the register rubric; `PREFERENCES.md` beside the config is its home now and wins when both are set |
-| `preview_browser` | for Preview | The browser app the Preview intent opens a rendered draft in (macOS `open -a`) |
+| `preview_browser` | no | Not used by Preview now: it hands over a share link and opens a browser only when the principal asks (`LIFEOS/TOOLS/ShowPrincipal.ts`) |
 | `## Short-form judge note` section | no | One standing note appended to every short-form judge rubric |
 | `## Install notes` section | no | Install-specific rulings and lessons the intents read |
 
@@ -41,7 +42,7 @@ With no config, `VoiceGate.ts` and `VoiceJudge.ts` stop with exit 2 and name `Se
 
 | Tool | What it does |
 |---|---|
-| `Tools/WritingConfig.ts` | Reads the skill config. `status` reports whether the voice model is configured (exit 0) or what is missing (exit 1). |
+| `Tools/WritingConfig.ts` | Reads the skill config. `status` reports whether the voice model is configured (exit 0) or what is missing (exit 1); an invalid config, such as a misspelled key, exits 2. |
 | `Tools/VoiceMetrics.ts` | Measures any text — sentence-length distribution, paragraph shape, fragment rate, first/second person, hedges, intensifiers, contractions, initial conjunctions, questions, clauses per sentence, and forbidden-construction counts. Prints JSON or a table. |
 | `Tools/BuildVoiceProfile.ts` | Runs the metrics across the corpus and emits the target bands. Re-run after any corpus edit. `--compare <draft>` shows a draft against every band side by side. |
 | `Tools/VoiceGate.ts` | The deterministic gate. Fails on any forbidden construction, any retired house-style habit, or three-plus collapsed core metrics — and prints a specific remedy per failing metric. Exit 0 pass, 1 fail, 2 the gate did not run (no config, no voice profile, or no draft given); treat exit 2 as a fail, never a pass. |
@@ -63,7 +64,7 @@ This skill can be invoked:
 - **Standalone:** "deai this post", "audit this draft for AI tells", "score this for AI"
 - **From a blog workflow:** rough dictated or spoken source material routes to Assemble before the blog draft wrapper. Finished supplied text and an explicit verbatim request remain verbatim placement.
 - **Before publishing:** run `detect` then `ScoreAI` — heuristic flag plus empirical Pangram score
-- **From a social-post workflow:** audit social copy before posting; `VoiceJudge.ts --short` grades it against `PostExemplars.md`
+- **From a social-post workflow:** audit social copy before posting; `VoiceJudge.ts --short` decides it with a blind AI-writing audit and reports it against `PostExemplars.md`; a LinkedIn post takes `--short --linkedin`, where a casual-register check (does it read as the author talking) decides beside the audit
 - **On any text:** Works on blog posts, newsletters, emails, social posts, documentation
 
 **detect** flags the AI-isms, **rewrite** fixes them, and **ScoreAI** reports what a trained detector makes of the text before and after. The score is reported alongside the revision, never used as a target or a pass/fail test. See `Intents/ScoreAI.md`.

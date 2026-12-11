@@ -1,73 +1,47 @@
-/* Pulse's shared spacecraft-display typography. Loaded after legacy themes. */
-@font-face {
-  font-family: 'Pulse Display';
-  src: url('/fonts/oxanium-700.ttf') format('truetype');
-  font-weight: 700;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: 'Pulse UI';
-  src: url('/fonts/rajdhani-600.ttf') format('truetype');
-  font-weight: 400 600;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: 'Pulse UI';
-  src: url('/fonts/rajdhani-700.ttf') format('truetype');
-  font-weight: 700 900;
-  font-style: normal;
-  font-display: swap;
-}
+/* Pulse Halo type layer (2026-11-16). Loaded after every bundled sheet.
+ * Words are Jura, numbers/times/codes are Geist Mono (both hosted under
+ * /fonts and declared in src/app/globals.css). This sheet only catches older
+ * markup that names a retired face inline or uses a legacy class, so it
+ * still draws in the Halo pair. Nothing here is the place for new styling;
+ * new code uses Tailwind font-sans / font-mono. See HALO-GUIDE.md.
+ */
 :root, html.dark {
-  --sans: 'Pulse UI', sans-serif;
-  --pulse-display: 'Pulse Display', sans-serif;
+  --sans: 'Jura', 'Segoe UI', system-ui, sans-serif;
+  --pulse-display: 'Jura', 'Segoe UI', system-ui, sans-serif;
 }
-body, body.font-sans, .font-sans,
-.hero-state-block, .hero-next-action,
-body .hero-state-card-body, body .hero-state-card-val {
-  font-family: var(--sans);
-  font-weight: 600;
+
+/* Inline styles that still name a retired word face → Jura */
+[style*="concourse"], [style*="advocate"], [style*="heliotrope"],
+[style*="valkyrie"], [style*="equity-text"], [style*="Pulse UI"],
+[style*="Pulse Display"], [style*="Oxanium"], [style*="Rajdhani"],
+[style*="Inter,"], [style*="'Inter'"] {
+  font-family: 'Jura', 'Segoe UI', system-ui, sans-serif !important;
 }
-/* Older components set these families inline; the shared theme owns UI type. */
-[style*="concourse"], [style*="advocate"], [style*="heliotrope-caps"] {
-  font-family: var(--sans) !important;
+/* Inline styles that still name a retired number face → Geist Mono */
+[style*="triplicate"], [style*="JetBrains"], [style*="Share Tech Mono"],
+[style*="SF Mono"], [style*="Menlo"] {
+  font-family: 'Geist Mono', ui-monospace, monospace !important;
 }
-body h1, body h2, body h3, body h4, body h5, body h6,
-body .modal-title, body .band-title,
-body .pulse-stat-value, body .frame .kpi-val,
-body .frame .metric-val, body .frame .stat-value {
-  font-family: var(--pulse-display) !important;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: -0.025em;
+
+/* Legacy display classes: Jura light for readouts, no forced caps */
+body .modal-title, body .band-title {
+  font-family: 'Jura', 'Segoe UI', system-ui, sans-serif;
   text-transform: none;
 }
-body .pulse-page-header h1 {
-  font-size: clamp(1.8rem, 3vw, 2.35rem);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+body .pulse-stat-value, body .frame .kpi-val,
+body .frame .metric-val, body .frame .stat-value {
+  font-family: 'Jura', 'Segoe UI', system-ui, sans-serif;
+  font-weight: 300;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+  text-transform: none;
 }
 body .pulse-stat-value {
-  font-size: clamp(1.65rem, 2.5vw, 2rem);
+  font-size: clamp(1.65rem, 2.5vw, 2.1rem);
   white-space: nowrap;
 }
-body .pulse-section-header > span:first-of-type,
-body .pulse-section-header::before,
-body .hero-next-tag, body .hero-meta-label,
-body .hero-ideal-label,
-body .hero-state-card-label, body .hero-state-card-key,
-body .metric-label,
-body .glass:has(.pulse-stat-value) > div:first-child > span,
-body .pulse-stat-label {
-  font-family: var(--sans) !important;
-  font-weight: 700;
-}
-body button, body nav, body .font-semibold {
-  font-weight: 700;
-}
-/* Keep true code and fixed-width data aligned, with a substantial stroke. */
-body .mono, body .font-mono, body code, body pre {
-  font-weight: 700;
+
+/* True code and fixed-width data: Geist Mono at its own weight */
+body .mono, body .font-mono, body code, body pre, body kbd {
+  font-family: 'Geist Mono', ui-monospace, monospace;
 }

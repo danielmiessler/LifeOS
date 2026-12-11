@@ -17,6 +17,7 @@
  */
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { parseDocument } from "yaml";
 import { CROSS_VENDOR } from "../../TOOLS/models.ts";
 import {
@@ -32,6 +33,8 @@ import {
   type V1Workflow,
 } from "./v1.ts";
 import { localHasSecret } from "./secrets.ts";
+import { readPauseNote, type PauseNote } from "./paused.ts";
+import { isStanding, standingFor, standingGap, type StandingGrant } from "./standing.ts";
 import { DefinitionError, issueOfError, locate, type Issue } from "./format-issues.ts";
 import {
   ARTIFACT_REF_FORMAT, ALL_TRIGGER_FIELDS, TRIGGER_FIELDS, artifactRefFields, glanceCallerNames, isCloudOnly, isResource, isTriggerRef, SECRET_NAME_RE,
@@ -96,9 +99,10 @@ const NON_EXECUTING = new Set([
   "echo", "printf", "cat", "bat", "grep", "egrep", "fgrep", "rg", "sed", "awk", "head", "tail", "ls", "eza", "fd", "find",
   "test", "[", "true", "false", "wc", "sort", "cut", "tr", "jq", "diff", "man", "which", "type", "less", "more", "tee", "export",
 ]);
-const HTTP_WRITE = /^(-d|--data(-[a-z]+)?|-F|--form|--upload-file|-T|--json|-X(POST|PUT|PATCH|DELETE)|POST|PUT|PATCH|DELETE)$/;
+const HTTP_WRITE = /^(?:-[dFT].*|--(?:data(?:-[a-z]+)?|form(?:-string)?|upload-file|json|post-(?:data|file)|body-(?:data|file))(?:=.*)?|(?:-X=?|--(?:request|method)=)?(?:POST|PUT|PATCH|DELETE))$/s;
+const PINNED_RELAY_SENDER = resolve(import.meta.dir, "../../RELAY/bridge/send.ts");
 // Two engine tests forbid the provider CLI's name and a bare short "c" flag literal in engine sources, so both are assembled.
-const CF_PROGRAMS = new RegExp("^(wrang" + "ler|cf|CfEnv\\.ts|cfenv)$");
+const CF_PROGRAMS = new RegExp("^(wrang" + "ler|cf|CfEnv\\.ts|cfenv|Airlock\\.ts|airlock)$");
 const FLAG_C = "-" + "c";
 
 export const EFFECT_SIGNATURES: readonly EffectSignature[] = [
@@ -116,7 +120,7 @@ export const EFFECT_SIGNATURES: readonly EffectSignature[] = [
   { effect: "deploy", label: "Uladmin live write (--yes)", tool: /^Uladmin\.ts$/, sub: /^link-(create|update|delete)(\s|$)/, anyArg: /^--yes$/ },
   { effect: "outbound", label: "gmail.ts send", tool: /^gmail\.ts$/, sub: /^send(\s|$)/, valueFlags: ["--account"] },
   { effect: "outbound", label: "Relay send.ts", tool: /^send\.ts$/i, principalPinned: true },
-  { effect: "outbound", label: "Relay send", tool: /^relay(\.ts)?$/i, sub: /^send(\s|$)/, principalPinned: true },
+  { effect: "outbound", label: "Relay send", tool: /^relay(\.ts)?$/i, sub: /^send(\s|$)/ },
   { effect: "outbound", label: "SMS send", tool: /^(sms|twilio)(\.ts)?$/i },
   { effect: "outbound", label: "Broadcast post", tool: /^Broadcast\.ts$/, sub: /^post(\s|$)/ },
   { effect: "outbound", label: "xurl post, reply, repost or DM", tool: /^xurl$/, sub: /^(post|reply|quote|repost|dm|delete)(\s|$)/ },
@@ -128,15 +132,28 @@ export const EFFECT_SIGNATURES: readonly EffectSignature[] = [
 
 /* ── Walking a command ──────────────────────────────────────────────────── */
 
-interface Invocation { program: string; args: string[]; code: boolean; script: boolean }
+interface Invocation { program: string; args: string[]; code: boolean; script: boolean; file?: string }
 
 const basename = (word: string): string => word.slice(word.lastIndexOf("/") + 1);
+const invocationFile = (word: string, cwd: string | undefined): string | undefined =>
+  isAbsolute(word) ? resolve(word) : cwd === undefined ? undefined : resolve(cwd, word);
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 const WRAPPERS = new Set(["exec", "env", "sudo", "nohup", "time", "command", "nice", "xargs", "builtin", "setsid", "timeout", "then", "do", "else", "if", "!", "{"]);
 const RUNNERS = new Set(["bun", "bunx", "node", "deno", "tsx", "ts-node", "npx", "pnpx", "npm", "pnpm", "yarn"]);
 const RUNNER_VALUE_FLAGS = ["--cwd", "--env-file", "--config", "--preload", "-r", "--require", "--import", "--loader", "--prefix", "-C"];
 const PACKAGE_RUNNERS = new Set(["npx", "bunx", "pnpx"]);
 const EVAL_FLAGS = /^(-e|--eval|-p|--print|-pe|-ep)$/;
+/** Options that take the next word as their value, per launcher: the walker steps over the value so it is not read as the program. */
+const WRAPPER_VALUE_FLAGS: Readonly<Record<string, readonly string[]>> = {
+  env: ["-u", "--unset", "-C", "--chdir"],
+  sudo: ["-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t", "--user", "--group", "--host", "--prompt", "--chdir", "--chroot"],
+  timeout: ["-s", "-k", "--signal", "--kill-after"],
+  nice: ["-n", "--adjustment"],
+  xargs: ["-I", "-n", "-P", "-L", "-s", "-d", "-E", "-a", "--max-args", "--max-procs", "--max-lines", "--max-chars", "--delimiter", "--arg-file", "--eof"],
+  time: ["-f", "-o", "--format", "--output"],
+  exec: ["-a"],
+};
+const SHELL_VALUE_FLAGS = ["-o", "-O", "--rcfile", "--init-file"];
 const MAX_DEPTH = 6;
 
 /** The simple commands of a shell script, each as unquoted words. Separators: ; & | newline ( ) ` and $( . */
@@ -189,13 +206,29 @@ function positionals(args: readonly string[], valueFlags: readonly string[] = []
   return out;
 }
 
+/**
+ * Where a launcher's own options end in its argument list: at the first word that is not an option (its script or
+ * program) or after `--`. A flag in valueFlags (and not written --flag=value) takes the next word. Words past this
+ * index belong to the script or program, never to the launcher.
+ */
+function optionsEnd(args: readonly string[], valueFlags: readonly string[] = []): number {
+  let i = 0;
+  while (i < args.length) {
+    const arg = args[i]!;
+    if (arg === "--") return i + 1;
+    if (!arg.startsWith("-") || arg.length < 2) break;
+    i += !arg.includes("=") && valueFlags.includes(arg) ? 2 : 1;
+  }
+  return Math.min(i, args.length);
+}
+
 /** The words of inline code (`bun -e`, `node -e`), each reduced to its basename; the code is not parsed, so every word may start a command. */
 function codeInvocations(code: string): Invocation[] {
   const words = code.split(/[\s"'`,;()[\]{}|&<>=]+/).filter(Boolean).map(basename);
   return words.map((program, i) => ({ program, args: words.slice(i + 1, i + 13), code: true, script: false }));
 }
 
-function invocationsOf(words: readonly string[], depth = 0): Invocation[] {
+function invocationsOf(words: readonly string[], cwd: string | undefined, depth = 0): Invocation[] {
   if (depth > MAX_DEPTH) return [];
   let i = 0;
   for (;;) {
@@ -204,21 +237,26 @@ function invocationsOf(words: readonly string[], depth = 0): Invocation[] {
     const wrapper = basename(words[i]!);
     if (!WRAPPERS.has(wrapper)) break;
     i++;
-    while (i < words.length && words[i]!.startsWith("-") && words[i] !== "-") { if (wrapper === "nice" && words[i] === "-n") i++; i++; }
+    const options = optionsEnd(words.slice(i), WRAPPER_VALUE_FLAGS[wrapper]);
+    if (options > 0 && (wrapper === "env" || wrapper === "sudo")) cwd = undefined;
+    i += options;
     if (wrapper === "timeout") i++;
   }
-  const program = basename(words[i]!);
+  const executable = words[i]!;
+  const program = basename(executable);
   const rest = words.slice(i + 1);
-  const plain: Invocation = { program, args: rest, code: false, script: false };
+  const plain: Invocation = { program, args: rest, code: false, script: false, file: executable.includes("/") ? invocationFile(executable, cwd) : undefined };
   if (program === "eval") return invocationsFromScript(rest.join(" "), depth);
   if (SHELLS.has(program)) {
-    const c = rest.findIndex(w => /^-[a-z]*c[a-z]*$/.test(w));
+    const file = optionsEnd(rest, SHELL_VALUE_FLAGS);
+    const c = rest.slice(0, file).findIndex(w => /^-[a-z]*c[a-z]*$/.test(w));
     if (c >= 0 && rest[c + 1] !== undefined) return [plain, ...invocationsFromScript(rest[c + 1]!, depth)];
-    const file = rest.findIndex(w => !w.startsWith("-"));
-    return file >= 0 ? invocationsOf(rest.slice(file), depth + 1) : [plain];
+    return file < rest.length ? invocationsOf(rest.slice(file), undefined, depth + 1) : [plain];
   }
   if (!RUNNERS.has(program)) return [plain];
-  const evalAt = rest.findIndex(w => EVAL_FLAGS.test(w));
+  const launcherOptions = rest.slice(0, optionsEnd(rest, RUNNER_VALUE_FLAGS));
+  if (launcherOptions.some(w => /^(?:--(?:cwd|prefix)(?:=|$)|-C)/.test(w))) cwd = undefined;
+  const evalAt = launcherOptions.findIndex(w => EVAL_FLAGS.test(w));
   if (evalAt >= 0 && rest[evalAt + 1] !== undefined) return [plain, ...codeInvocations(rest[evalAt + 1]!)];
   const at = (n: number): string | undefined => {
     let seen = 0;
@@ -236,18 +274,18 @@ function invocationsOf(words: readonly string[], depth = 0): Invocation[] {
     const target = at(1);
     if (target === undefined) return [plain];
     const from = rest.indexOf(target, Math.max(0, indexOfWord(word)));
-    return invocationsOf(rest.slice(from), depth + 1).map(inv => ({ ...inv, script: inv.script || !/[./]/.test(target) }));
+    return invocationsOf(rest.slice(from), cwd, depth + 1).map(inv => ({ ...inv, script: inv.script || !/[./]/.test(target) }));
   };
   if (["bun", "npm", "pnpm", "yarn", "deno"].includes(program) && ["run", "run-script", "x", "exec", "dlx"].includes(first)) return after(first);
-  if (PACKAGE_RUNNERS.has(program)) return invocationsOf(rest.slice(rest.indexOf(first)), depth + 1);
+  if (PACKAGE_RUNNERS.has(program)) return invocationsOf(rest.slice(rest.indexOf(first)), undefined, depth + 1);
   if (program === "npm" || program === "pnpm" || program === "yarn") return [plain];
   // bun / node / deno / tsx: the first positional is a script file, or for bun a package.json script by name.
   const file = rest.indexOf(first);
-  return [{ program: basename(first), args: rest.slice(file + 1), code: false, script: program === "bun" && !/[./]/.test(first) }, plain];
+  return [{ program: basename(first), args: rest.slice(file + 1), code: false, script: program === "bun" && !/[./]/.test(first), file: invocationFile(first, cwd) }, plain];
 }
 
 function invocationsFromScript(script: string, depth: number): Invocation[] {
-  return shellCommands(script).flatMap(command => invocationsOf(command, depth + 1));
+  return shellCommands(script).flatMap(command => invocationsOf(command, undefined, depth + 1));
 }
 
 function matches(sig: EffectSignature, inv: Invocation): boolean {
@@ -261,9 +299,14 @@ function matches(sig: EffectSignature, inv: Invocation): boolean {
 }
 
 /** The known deploy/send/pay signatures an argv carries. Pure. */
-export function argvSignatures(argv: readonly string[]): EffectSignature[] {
-  const invocations = invocationsOf(argv);
-  return EFFECT_SIGNATURES.filter(sig => invocations.some(inv => matches(sig, inv)));
+export function argvSignatures(argv: readonly string[], cwd: string = "."): EffectSignature[] {
+  const invocations = invocationsOf(argv, cwd);
+  return EFFECT_SIGNATURES.flatMap(sig => {
+    const matched = invocations.filter(inv => matches(sig, inv));
+    if (matched.length === 0) return [];
+    if (sig.principalPinned && matched.some(inv => inv.file !== PINNED_RELAY_SENDER)) return [{ ...sig, principalPinned: false }];
+    return [sig];
+  });
 }
 
 export const DATA_CLASSES = ["public", "internal", "confidential", "restricted"] as const;
@@ -289,6 +332,14 @@ export const DEFAULT_SANDBOX: Sandbox = "read-only";
 export const ALERTS = ["critical", "high", "normal"] as const;
 export type Alert = (typeof ALERTS)[number];
 
+/** What a run costs the Mac (ISC-609): browser runs go one at a time, heavy two, light ten; light is the default. */
+export const RESOURCES = ["light", "heavy", "browser"] as const;
+export type Resource = (typeof RESOURCES)[number];
+
+/** Whether a scheduled run starts while the Mac is over its limit (ISC-1396): `wait` is the default, `run` marks essential work. */
+export const UNDER_LOAD = ["wait", "run"] as const;
+export type UnderLoad = (typeof UNDER_LOAD)[number];
+
 /** Longest workflow deadline and step timer: 24 hours. */
 export const MAX_DEADLINE_MS = 86_400_000;
 export const MAX_CONCURRENT_RUNS = 10;
@@ -296,9 +347,8 @@ export const MAX_QUEUE_SIZE = 10_000;
 
 /**
  * The lanes a model or agent step may name: the OpenAI API lanes whose model
- * ids live in models.ts CROSS_VENDOR (openaiLow and openaiMedium are the low and medium
- * API lanes that replaced the retired luna and terra keys on 2026-10-07; Sol and Astra are the high and max lanes). A lane appears here only while models.ts
- * carries it, and no model id is ever written in this file.
+ * IDs live in CROSS_VENDOR in models.ts. openaiLow, openaiMedium, Sol, and Astra represent low through
+ * max effort. A lane appears here while models.ts carries it.
  */
 export const LANES: readonly string[] = ["openaiLow", "openaiMedium", "sol", "astra"].filter(lane => typeof CROSS_VENDOR[lane] === "string" && CROSS_VENDOR[lane].length > 0);
 
@@ -434,8 +484,14 @@ export interface DefinitionV2 {
   queue_size: number;
   /** false pauses the whole workflow; absent means enabled. */
   enabled?: boolean;
+  /** Why it is paused and what ends the pause; present only while enabled is false (ISC-1391). */
+  paused?: PauseNote;
   /** Severity a failed run's Vigil event carries. */
   alert: Alert;
+  /** What a run costs the Mac, which sets how many such runs go at once across all workflows (ISC-609). */
+  resource: Resource;
+  /** `run`: its scheduled runs start while the Mac is over its limit. Absent means `wait` (ISC-1396). */
+  under_load?: UnderLoad;
   /** Monthly spend ceiling in US dollars. */
   budget_usd_month?: number;
   /** Secret NAMES the workflow needs (never values). A local workflow is invalid while one is absent from the local env (ISC-33). */
@@ -457,7 +513,7 @@ export interface FeedV2 {
 const ROOT_KEYS = new Set([
   "version", "name", "description", "runs_on", "sop", "serves", "domains", "destination", "data_class",
   "triggers", "defaults", "concurrency", "input", "output", "result", "steps",
-  "deadline_ms", "max_concurrent_runs", "queue_size", "enabled", "alert", "budget_usd_month", "evaluate", "secrets", "feeds",
+  "deadline_ms", "max_concurrent_runs", "queue_size", "enabled", "paused", "alert", "resource", "under_load", "budget_usd_month", "evaluate", "secrets", "feeds",
 ]);
 const COMMON_STEP_KEYS = [
   "kind", "description", "needs", "with", "when", "side_effects", "recipient", "timeout_ms", "retries", "retry_delay_ms", "on_error",
@@ -618,7 +674,7 @@ function parseTriggerBody(t: Record<string, unknown>, type: TriggerV2["type"], l
 
 /* ── Steps ──────────────────────────────────────────────────────────────── */
 
-function parseStep(id: string, value: unknown): StepV2 {
+function parseStep(id: string, value: unknown, cwd: string): StepV2 {
   const label = `Step "${id}"`;
   const s = record(value, label);
   const kind: StepKind = s.kind === undefined
@@ -692,7 +748,7 @@ function parseStep(id: string, value: unknown): StepV2 {
       if (s.side_effects === undefined) {
         fail(`${label} is a command step and must declare side_effects: what it touches (read, write, outbound, money, deploy), or [none].`, `${where}.side_effects`, "missing-side-effects");
       }
-      for (const sig of argvSignatures(step.argv)) {
+      for (const sig of argvSignatures(step.argv, cwd)) {
         if (!side_effects.includes(sig.effect)) {
           fail(`${label} argv runs ${sig.label}, which is a ${sig.effect} action; declare side_effects including ${sig.effect}.`, `${where}.side_effects`, "undeclared-side-effect");
         }
@@ -904,7 +960,9 @@ function crossChecks(def: DefinitionV2): void {
   for (const { at, ref } of refsUnder(def.result, "result")) if (isTriggerRef(ref)) check(ref, at);
 }
 
-function parseV2(value: Record<string, unknown>, stem: string | null, opts: ParseOptions): DefinitionV2 {
+function parseV2(value: Record<string, unknown>, source: string | undefined, opts: ParseOptions): DefinitionV2 {
+  const stem = source ? stemOf(source) : null;
+  const cwd = source ? dirname(source) : ".";
   keysWithin(value, ROOT_KEYS, "Workflow");
   const name = text(value.name, "Workflow name");
   if (!NAME_RE.test(name)) fail(`Workflow name "${name}" must be lowercase letters, digits and hyphens.`);
@@ -920,6 +978,7 @@ function parseV2(value: Record<string, unknown>, stem: string | null, opts: Pars
     max_concurrent_runs: 1,
     queue_size: 0,
     alert: "normal",
+    resource: "light",
     steps: {},
   };
   if (value.description !== undefined) def.description = text(value.description, "Workflow description");
@@ -927,7 +986,14 @@ function parseV2(value: Record<string, unknown>, stem: string | null, opts: Pars
   if (value.max_concurrent_runs !== undefined) def.max_concurrent_runs = wholeNumber(value.max_concurrent_runs, 1, MAX_CONCURRENT_RUNS, "Workflow max_concurrent_runs", "max_concurrent_runs");
   if (value.queue_size !== undefined) def.queue_size = wholeNumber(value.queue_size, 0, MAX_QUEUE_SIZE, "Workflow queue_size", "queue_size");
   if (value.enabled !== undefined) def.enabled = flag(value.enabled, "Workflow enabled", "enabled");
+  if (value.paused !== undefined) {
+    const note = readPauseNote(value.paused, def.enabled);
+    if (typeof note === "string") fail(note, "paused", "invalid-paused");
+    def.paused = note as PauseNote;
+  }
   if (value.alert !== undefined) def.alert = oneOf(value.alert, ALERTS, "Workflow alert", "alert");
+  if (value.resource !== undefined) def.resource = oneOf(value.resource, RESOURCES, "Workflow resource", "resource");
+  if (value.under_load !== undefined) def.under_load = oneOf(value.under_load, UNDER_LOAD, "Workflow under_load", "under_load");
   if (value.budget_usd_month !== undefined) {
     const budget = value.budget_usd_month;
     if (typeof budget !== "number" || !Number.isFinite(budget) || budget <= 0) fail("Workflow budget_usd_month must be a positive number of US dollars.", "budget_usd_month", "out-of-range");
@@ -983,7 +1049,7 @@ function parseV2(value: Record<string, unknown>, stem: string | null, opts: Pars
   if (Object.keys(steps).length === 0) fail("Workflow must contain at least one step.");
   for (const [id, step] of Object.entries(steps)) {
     if (UNSAFE_KEYS.has(id)) fail(`Step id "${id}" is unsafe.`);
-    def.steps[id] = parseStep(id, step);
+    def.steps[id] = parseStep(id, step, cwd);
     if (def.steps[id].kind === "workflow" && def.steps[id].workflow === name) fail(`Step "${id}" runs its own workflow "${name}".`);
   }
 
@@ -1006,12 +1072,24 @@ function parseV2(value: Record<string, unknown>, stem: string | null, opts: Pars
     }
   }
 
+  // Standing approvals (standing.ts): a step naming a standing: authority must be covered by a current grant on this
+  // machine, for this workflow and every gated effect it declares; a definition parsed with no grants (the cloud, the
+  // embedded runner, any caller that did not load them) covers nothing, so the step fails here.
+  const standing = opts.standing ?? [];
+  for (const step of Object.values(def.steps)) {
+    if (!(step.authority ?? []).some(isStanding)) continue;
+    if (def.runs_on !== "local") fail(`Step "${step.id}" names a standing approval, which only a local workflow on the principal's machine can use.`, `steps.${step.id}.authority`, "standing-scope");
+    const gap = standingGap(def, step, standing);
+    if (gap) fail(gap, `steps.${step.id}.authority`, "standing-scope");
+  }
+
   // Anything that reaches outside needs a human approval upstream, enforced here rather than in prose; the
   // runner then refuses the step unless every one of those approvals answered approved: true (approvalGates).
   // A host-registered authority stands in for that human only when the definition is parsed for that host (ISC-253).
   for (const [id, humans] of approvalGates(def)) {
     const step = def.steps[id];
     if (authorities !== null && step.authority !== undefined && step.authority.every(name => authorities.has(name))) continue;
+    if (step.authority !== undefined && step.authority.every(isStanding) && standingGap(def, step, standing) === null) continue;
     if (!humans.length) {
       const gated = step.side_effects.filter(e => GATED_EFFECTS.includes(e));
       const why = gated.includes("outbound") && gated.length === 1
@@ -1094,6 +1172,7 @@ function liftV1(v1: V1Workflow): DefinitionV2 {
     max_concurrent_runs: 1,
     queue_size: 0,
     alert: "normal",
+    resource: "light",
     steps,
   };
   if (v1.description !== undefined) def.description = v1.description;
@@ -1110,6 +1189,8 @@ export interface ParseOptions {
    * an `authority:` field then satisfies nothing and the side-effect rule needs a human ancestor as always.
    */
   authorities?: Iterable<string>;
+  /** The principal's current standing grants on this machine (standing.ts); absent means none. */
+  standing?: readonly StandingGrant[];
 }
 
 /**
@@ -1136,7 +1217,7 @@ export function parseDefinitionText(yamlText: string, source?: string, opts: Par
     }
   }
   if (root.version !== 2) fail("Workflow version must be 1 or 2.");
-  return parseV2(root, source ? stemOf(source) : null, opts);
+  return parseV2(root, source, opts);
 }
 
 export interface LoadedDefinition {
@@ -1149,7 +1230,7 @@ export interface LoadedDefinition {
 
 export function loadDefinitionFile(path: string): LoadedDefinition {
   const content = readFileSync(path, "utf8");
-  return { path, text: content, hash: createHash("sha256").update(content).digest("hex"), def: parseDefinitionText(content, path) };
+  return { path, text: content, hash: createHash("sha256").update(content).digest("hex"), def: parseDefinitionText(content, path, { standing: standingFor(path) }) };
 }
 
 /* ── Analysis: connection classes and after-link typing ─────────────────── */
@@ -1208,6 +1289,8 @@ export interface AnalysisContext {
   hasSecret?: (name: string) => boolean;
   /** Authority names the validating host registers; passed to the parser (ISC-253). Absent means no host. */
   authorities?: Iterable<string>;
+  /** Standing grants on the validating machine; passed to the parser (standing.ts). Absent means none. */
+  standing?: readonly StandingGrant[];
 }
 
 /** Every secret NAME a definition declares, with where it was declared: the root `secrets` list and any bare SECRET_NAME step resource. */
@@ -1558,7 +1641,7 @@ export interface Verdict {
 export function checkDefinitionText(yamlText: string, source?: string, ctx: AnalysisContext = {}): Verdict {
   let def: DefinitionV2;
   try {
-    def = parseDefinitionText(yamlText, source, ctx.authorities === undefined ? {} : { authorities: ctx.authorities });
+    def = parseDefinitionText(yamlText, source, { ...(ctx.authorities === undefined ? {} : { authorities: ctx.authorities }), ...(ctx.standing ? { standing: ctx.standing } : {}) });
   } catch (error) {
     return { valid: false, errors: [issueOfError(error)], warnings: [] };
   }

@@ -52,7 +52,7 @@ interceptor act e5 --context "$INTERCEPTOR_TEST_CONTEXT_ID"
 interceptor inspect --context "$INTERCEPTOR_TEST_CONTEXT_ID"
 ```
 
-The launcher invokes the browser binary directly with `--profile-directory` and `--new-window` (macOS `open -a … --args` silently drops the args when Chrome is already running); Chrome’s process singleton opens one new window for that profile. Agents should not call it directly — `Tools/EnsureTestProfile.sh` wraps it behind a reconnect grace window, an already-open-window probe (`INTERCEPTOR_TEST_CHROME_PROFILE_NAME`), and a machine-wide launch lock, because a bare launch on every disconnect is how the test profile filled with blank windows on 2026-09-06.
+The launcher invokes the browser binary directly with `--profile-directory` and `--new-window` (macOS `open -a … --args` silently drops the args when Chrome is already running); Chrome’s process singleton opens one new window for that profile. Agents should not call it directly — `Tools/EnsureTestProfile.sh` wraps it behind a reconnect grace window, an already-open-window probe (`INTERCEPTOR_TEST_CHROME_PROFILE_NAME`), and a machine-wide launch lock, because launch only after checking for an existing test window, so a transient disconnect cannot create duplicates.
 
 ### Routing
 
@@ -73,15 +73,9 @@ Chrome creates a new profile directory inside the existing user-data-dir, typica
 
 In the new profile window, sign into Google with the operator's account (or a delegated account with access to what you need to test), then the other services the agent will verify (GitHub, your hosting dashboard, your site or CMS admin, admin dashboards). 2FA each one once; sessions persist in this profile thereafter.
 
-#### 3. Load the Interceptor extension into this profile
+#### 3. Add the Interceptor extension to this profile
 
-1. Open `chrome://extensions`.
-2. Toggle **Developer mode** on (top-right).
-3. Click **Load unpacked**.
-4. Select the extension folder: `/Library/Application Support/Interceptor/extension` when you installed the signed `.pkg`, or, for a from-source build, `~/.claude/skills/Interceptor/Extension` — a **pinned copy** (not a symlink) of upstream `extension/dist`, captured by `Tools/Pin.sh`, which creates it (it does not ship with the skill); provenance in `Extension/PINNED_FROM.txt`. Chrome disables unpacked extensions on every manifest bump, so re-pin and reload after any binary upgrade — the copy does NOT auto-follow upstream.
-5. Confirm the Interceptor card appears in this profile.
-
-The extension's deterministic `key` field means the extension ID matches the one already in the Default profile — that's fine; the daemon allowlist already includes it.
+In the new profile window, open https://chromewebstore.google.com/detail/interceptor/gomcpnagjjlhehnkoobkjgnkbleiooed and click **Add to Chrome**. Confirm the Interceptor card appears in `chrome://extensions` for this profile. The store copy updates itself; never load an unpacked copy beside it, since both use the same extension ID.
 
 #### 4. Name the context
 
@@ -133,7 +127,7 @@ interceptor open "https://example.com" --context "$INTERCEPTOR_TEST_CONTEXT_ID"
 ## Gotchas
 
 - **Don't use `--user-data-dir` here.** That gives you a fully-sandboxed Chrome with no auth, which is useless for testing the operator's authenticated tooling. The right boundary is profile, not user-data-dir.
-- **Extension reload after a bump.** A from-source `~/.claude/skills/Interceptor/Extension/` copy is pinned, not a symlink — after any binary upgrade, re-pin via `Tools/Pin.sh` (per the Update intent), then Load Unpacked again in **both** profiles (Default + test). With the signed `.pkg`, the installer refreshes `/Library/Application Support/Interceptor/extension`; reload the extension in each profile. Chrome disables unpacked extensions on every manifest version bump and never auto-refreshes them.
+- **Extension updates.** The Web Store copy updates itself within hours of a release. To pull one now: `chrome://extensions` → Developer mode → Update, then `interceptor reload --context "$INTERCEPTOR_TEST_CONTEXT_ID"`. Removing and re-adding the extension wipes its Context ID; re-set it with `interceptor contexts rename interceptor-test --context <uuid>`.
 - **Context ID must be unique.** Two contexts named `interceptor-test` makes `--context` routing ambiguous. One test profile per context name.
 - **Profile dir name confusion.** Chrome names the on-disk directories `Profile 1`, `Profile 2`, … even though you give the profile a friendly name like "Interceptor-Test". The launcher needs the on-disk name in `INTERCEPTOR_TEST_CHROME_PROFILE`; it has no default and refuses to launch without one.
 - **Lock conflict if you force `-n`.** Don't add `-n` (new instance) to the `open` command — two Chrome processes can't share the same user-data-dir. The launcher relies on the existing Chrome handling `--profile-directory` natively.

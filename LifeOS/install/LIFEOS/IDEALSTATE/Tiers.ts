@@ -23,9 +23,10 @@
  *   - 3 days: a wearable or a cache that misses one daily refresh is ordinary; three in a row
  *     means the measurement is gone and every target on it is blind.
  *
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 import type { PursuitRow } from "./Pursuit";
+import { rateTier } from "./Rate";
 import type { Rec } from "./Recommend";
 import type { RowReport } from "./Reconcile";
 import { formatMeasure, rowRef, type Row } from "./Rows";
@@ -93,6 +94,12 @@ export function assignTier(r: RowReport, ctx: TierContext): TierResult {
     return done("drift", `no reading for ${Math.floor(dark)} day(s)`);
   }
   if (!ctx.reason.ok) return done("needs-input", ctx.reason.why);
+  // A rate row tiers on its period's pace line (Rate.ts); its own first move is the move when nothing else moves it.
+  if (r.rate) {
+    const t = rateTier({ state: r.state === "on-track" ? "on-track" : "off-track", rate: r.rate });
+    const own: NextMove | null = r.move ? { kind: "decision", text: r.move } : null;
+    return { tier: t.tier, why: t.why, next_move: t.tier === "on-track" ? null : move ?? own ?? { kind: "decision", text: t.why } };
+  }
   if (r.state === "on-track") return done("on-track", "on pace");
 
   const gap = gapFraction(r, ctx.now);

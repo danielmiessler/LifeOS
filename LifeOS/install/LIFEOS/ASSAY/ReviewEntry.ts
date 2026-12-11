@@ -74,7 +74,7 @@ export async function suiteMain(argv: string[], deps: ReviewDeps = {}): Promise<
   const { log: _log, ...suiteDeps } = deps;
   const r = await runSuite({ ...suiteDeps, k, maxCalls, dryRun: argv.includes("--dry-run"), incumbent, candidate });
   if (argv.includes("--vigil") && r.mode !== "planned") {
-    try { const sent = (await import("../STATVS/index")).writeEvent(suiteEvent(r)) as { ok: boolean; refused?: string }; if (!sent.ok) console.error(`suite: STATVS refused the event: ${sent.refused}`); }
+    try { const sent = (await import("../REPLAY/index")).writeEvent(suiteEvent(r)) as { ok: boolean; refused?: string }; if (!sent.ok) console.error(`suite: Replay refused the event: ${sent.refused}`); }
     catch (e) { console.error(`suite: event write failed: ${(e as Error).message}`); }
   }
   if (argv.includes("--json")) log(JSON.stringify(r));

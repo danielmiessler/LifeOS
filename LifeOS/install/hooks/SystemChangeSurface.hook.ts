@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.5
+ * @version 1.0.0.8
  * SystemChangeSurface.hook.ts — makes self-modification VISIBLE in the response.
  *
  * TRIGGER: PostToolUse (Write, Edit, MultiEdit) — composed inside
@@ -9,19 +9,16 @@
  * WHY PostToolUse and not UserPromptSubmit: the line has to describe THIS turn's
  * writes, and it has to be in context before the model composes its final
  * message. UserPromptSubmit — where MemoryDeltaSurface lives — fires before the
- * turn's work happens, so a line built there is always one turn late. That lag
- * is exactly why the principal had never seen an ISA-updated readout. Stop is
- * worse: it fires after the message is on screen and its only enforcement is a
- * full re-emit, which prints the response twice (see FormatGate's header for
- * why that is forbidden).
+ * turn's work happens, so a line built there cannot show this turn's ISA changes.
+ * Stop fires after the message is on screen, when a correction would print
+ * the entire response again (see FormatGate's header).
  *
  * MECHANISM: every matching write appends to a per-SESSION ledger; each fire
  * re-emits the ACCUMULATED line, so whatever landed last before the model
  * composes is complete. `clearLedger()` is called at turn start from
  * MemoryTurnStart (the one UserPromptSubmit composer), which needs no new
- * settings.json registration — the memory surface's own history shows a fresh
- * registration is the fragile part (clobbered by a concurrent whole-file write,
- * dead for five days, invisible because change-only silence looks healthy).
+ * settings.json registration. A concurrent whole-file write can lose a
+ * registration, and a surface that reports only changes can fail silently.
  *
  * REJECTED, and why it matters: v0 used the mtime of the memory system's global
  * `delta-surface-heartbeat` as the turn boundary. That file is shared — so a
@@ -30,8 +27,8 @@
  * mid-turn. A turn boundary must be per-session or it is not a turn boundary.
  *
  * CONTRACT: the string is computed HERE and echoed verbatim, identical to the
- * 🧠 MEMORY line. A model-computed status line failed compliance repeatedly in
- * the 2026-05-28 experiment; never go back.
+ * 🧠 MEMORY line. The hook produces the exact wording so the model can echo it
+ * consistently.
  *
  * Failure mode: any error → return null. A maintenance readout must never be
  * why a tool call breaks. Subagents are skipped — the line is for the
@@ -47,14 +44,15 @@ import { getClaudeDir } from "./lib/paths"; // public issue #1665 @rogdex24 — 
 import { isSubagentContext as isSubagent } from './lib/subagent';
 import {
   classifySurface,
-  countClaims,
   renderSystemLine,
   type ChangeEntry,
 } from "./lib/system-surfaces";
 import { doctrineDir, doctrineLabel, recordWrite } from "../LIFEOS/TOOLS/DoctrineMark";
+import { claimsProgress, parseIsaClaimsText } from "../LIFEOS/TOOLS/lib/IsaClaims";
 
 const CLAUDE_ROOT = getClaudeDir();
 const LEDGER_DIR = pathResolve(CLAUDE_ROOT, "LIFEOS/MEMORY/STATE");
+const MAX_LABEL_CHARS = 80;
 
 interface LedgerEntry extends ChangeEntry {
   at: number;
@@ -113,6 +111,16 @@ function writeLedger(path: string, ledger: Ledger): void {
   }
 }
 
+/** Render filenames as single-line data inside PostToolObserver's context block. */
+function displayLabel(label: string): string {
+  const plain = label.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/gu, " ").trim();
+  const characters = Array.from(plain);
+  const bounded = characters.length > MAX_LABEL_CHARS
+    ? characters.slice(0, MAX_LABEL_CHARS - 1).join("") + "…"
+    : plain;
+  return bounded.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("·", "&#183;");
+}
+
 /**
  * The statusline's doctrine mark (ISA 20261025-doctrine-mark): note a write to the system prompt, the Algorithm or
  * the operating rules. Separate from run() because the plugin draws the ⚙️ line itself and run() is then skipped,
@@ -143,12 +151,12 @@ export function run(input: HookInput): string | null {
 
     const entry: LedgerEntry = { tier: surface.tier, label: surface.label, at: Date.now() };
 
-    // ISA: show a real criterion delta across the turn, which is the readout the
-    // principal actually asked for ("I'd like to see ISA updated").
+    // Show the change in completed ISA criteria across the turn.
     if (surface.tier === "isa") {
       let closed: number | undefined;
       try {
-        closed = countClaims(readFileSync(filePath, "utf8")).closed;
+        // The shared count (one criteria count, 2026-11-17): nested leaves count, a tombstone or a ladder box does not.
+        closed = claimsProgress(parseIsaClaimsText(readFileSync(filePath, "utf8")).claims).done;
       } catch {
         closed = undefined;
       }
@@ -163,7 +171,7 @@ export function run(input: HookInput): string | null {
     ledger.entries.push(entry);
     writeLedger(path, ledger);
 
-    return renderSystemLine(ledger.entries);
+    return renderSystemLine(ledger.entries.map((item) => ({ ...item, label: displayLabel(item.label) })));
   } catch {
     return null;
   }

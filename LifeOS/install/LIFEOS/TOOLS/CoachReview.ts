@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.5
+ * @version 1.0.0.8
  * CoachReview.ts — the daily DA-coaching miner.
  *
  * The Upgrades pattern pointed at the assistant instead of the system: turn the
@@ -25,10 +25,8 @@
  *      clean run (at-least-once gather + claim-hash dedupe = exactly-once at the
  *      store). Overflow past the cap is PERSISTED (never dropped) for tomorrow.
  *
- * ZERO EGRESS (CL-A1): reads local jsonl/dirs, writes local records + cursor +
- * an observability line. The single Inference call is subscription inference,
- * not a CoachLoop-specific network write. The downstream app mirror is PHASE 2 and is
- * NOT in this file.
+ * Records, cursor and observability stay local. Sending candidates for subscription
+ * inference requires explicit opt-in through `allow_remote_inference` in coach-review.json.
  *
  * HEADLESS (CL-6): this tool makes ZERO VoiceServer calls on any path. The
  * launchd job sets LIFEOS_NOTIFICATION_CHANNEL=headless; results surface only
@@ -60,6 +58,7 @@ export type Category = (typeof CATEGORIES)[number];
 // ── Config ──
 
 export interface CoachConfig {
+  allow_remote_inference?: boolean;
   lookback_hours: number;
   rating_threshold: number;
   min_confidence: number;
@@ -70,6 +69,7 @@ export interface CoachConfig {
 }
 
 const DEFAULT_CONFIG: CoachConfig = {
+  allow_remote_inference: false,
   lookback_hours: 26,
   rating_threshold: 4,
   min_confidence: 0.6,
@@ -133,6 +133,11 @@ export interface CoachState {
   schema_version: number;
   cursors: Record<SourceKind, string>;
   deferred: DraftedCandidate[];
+  /** Epoch ms lookback floor of the oldest aborted run not yet retried cleanly.
+   *  An abort keeps the cursor, but a daily run's own lookback floor would still
+   *  drop what the aborted run gathered; this floor keeps that window in reach.
+   *  Public issue #2779, @drpaulobernardy. */
+  retry_floor?: number;
 }
 
 export function defaultState(): CoachState {
@@ -147,6 +152,7 @@ export function loadState(statePath: string): CoachState {
         schema_version: s.schema_version ?? 1,
         cursors: { failures: "", ratings: "", reflections: "", ...(s.cursors ?? {}) },
         deferred: Array.isArray(s.deferred) ? s.deferred : [],
+        ...(typeof s.retry_floor === "number" && Number.isFinite(s.retry_floor) ? { retry_floor: s.retry_floor } : {}),
       };
     }
   } catch { /* corrupt cursor file → start clean rather than crash */ }
@@ -158,6 +164,7 @@ export function saveState(statePath: string, st: CoachState): void {
   // drops signals, so assert the shape before it lands (CL-10).
   invariant(st.cursors && typeof st.cursors === "object", "coach state has no cursors map");
   invariant(Array.isArray(st.deferred), "coach state deferred is not an array");
+  invariant(st.retry_floor === undefined || Number.isFinite(st.retry_floor), "coach state retry_floor is not a finite epoch");
   mkdirSync(join(statePath, ".."), { recursive: true });
   writeFileSync(statePath, JSON.stringify(st, null, 2));
 }
@@ -165,8 +172,8 @@ export function saveState(statePath: string, st: CoachState): void {
 // ── Timestamp helpers ──
 
 /** Epoch ms for a marker. ratings/reflections carry ISO timestamps (Z or offset);
- *  FAILURES markers are `YYYY-MM-DD-HHMMSS_<slug>` dir names, PST-stamped at
- *  capture, parsed as machine-local time (the machine's local zone). */
+ *  FAILURES markers use `YYYY-MM-DD-HHMMSS_<slug>` directory names,
+ *  parsed in the machine's local timezone. */
 export function markerEpoch(source: SourceKind, marker: string): number {
   if (!marker) return 0;
   if (source === "failures") {
@@ -417,11 +424,16 @@ function logRun(obsLog: string, entry: Record<string, unknown>): void {
 export async function run(opts: RunOptions = {}): Promise<RunResult> {
   const p = paths(opts);
   const config: CoachConfig = { ...loadConfig(p.configPath), ...(opts.config ?? {}) };
+  if (!opts.infer && config.allow_remote_inference !== true) {
+    return { status: "skipped", gathered: 0, written: [], folded: 0, deferred: 0, discarded: 0 };
+  }
   const infer = opts.infer ?? realInfer;
   const now = opts.now ?? new Date();
   const state = loadState(p.statePath);
 
-  const lookbackFloor = now.getTime() - config.lookback_hours * 3600_000;
+  // An earlier aborted run's floor reaches back past today's lookback so the
+  // signals it gathered are re-mined (public issue #2779, @drpaulobernardy).
+  const lookbackFloor = Math.min(now.getTime() - config.lookback_hours * 3600_000, state.retry_floor ?? Infinity);
   const floor = (src: SourceKind) => Math.max(lookbackFloor, markerEpoch(src, state.cursors[src]));
 
   // 1. Deterministic gather since the bounded cursor.
@@ -435,6 +447,9 @@ export async function run(opts: RunOptions = {}): Promise<RunResult> {
   // Empty window: no new signals AND nothing carried over → "skipped", not a
   // parse failure (the memory-reviewer empty-transcript lesson).
   if (gathered.length === 0 && deferred.length === 0) {
+    if (state.retry_floor !== undefined && !opts.dryRun) {
+      saveState(p.statePath, { schema_version: state.schema_version, cursors: state.cursors, deferred: state.deferred });
+    }
     logRun(p.obsLog, { status: "skipped", reason: "empty window", dry_run: !!opts.dryRun });
     return { status: "skipped", gathered: 0, written: [], folded: 0, deferred: 0, discarded: 0 };
   }
@@ -447,8 +462,7 @@ export async function run(opts: RunOptions = {}): Promise<RunResult> {
     const existing = listUpgrades({ source: "coach" }).map((r) => ({ id: r.id, claim: r.claim, status: r.status, category: r.category }));
     let judgments: Judgment[];
     try {
-      // Chunked: one 90s call over 20+ candidates timed out on 3 of 8 nights
-      // (2026-08-29..09-03). Judgment indices are local to the chunk; re-base them.
+      // Bound each inference request and convert chunk-local judgment indices to global indices.
       judgments = [];
       for (let start = 0; start < gathered.length; start += INFER_CHUNK) {
         const part = await infer(gathered.slice(start, start + INFER_CHUNK), existing);
@@ -457,6 +471,11 @@ export async function run(opts: RunOptions = {}): Promise<RunResult> {
     } catch (err) {
       // Inference failure aborts WITHOUT advancing the cursor — the window is
       // re-mined next run (at-least-once; claim-hash makes it exactly-once).
+      // The floor this run used is kept as retry_floor (oldest across repeated
+      // aborts) so the next run's lookback still reaches it (#2779).
+      if (!opts.dryRun) {
+        saveState(p.statePath, { schema_version: state.schema_version, cursors: state.cursors, deferred: state.deferred, retry_floor: lookbackFloor });
+      }
       logRun(p.obsLog, { status: "aborted", error: String(err), gathered: gathered.length });
       return { status: "aborted", gathered: gathered.length, written: [], folded: 0, deferred: deferred.length, discarded: 0, error: String(err) };
     }

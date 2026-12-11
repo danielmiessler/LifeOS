@@ -1,5 +1,5 @@
 /**
- * @version 1.0.0
+ * @version 1.0.0.2
  */
 export interface CaptureTimestamps {
   captured_at: string;
@@ -23,14 +23,21 @@ export function stripPrivateContent(input: string): string {
   // This catches NUL/control/format insertion, full-width Unicode, and a lost
   // closing angle bracket without attempting permissive HTML recovery.
   let failClosedAt = input.length;
-  for (let start = input.indexOf("<"); start >= 0; start = input.indexOf("<", start + 1)) {
-    const close = input.indexOf(">", start + 1);
-    const candidate = input.slice(start, close < 0 ? input.length : close + 1);
-    const normalized = candidate.slice(1, close < 0 ? undefined : -1).normalize("NFKC").replace(/[\p{Cc}\p{Cf}\s]/gu, "").toLowerCase();
+  const malformed = (start: number, end: number, closed: boolean): boolean => {
+    const normalized = input.slice(start + 1, end).normalize("NFKC").replace(/[\p{Cc}\p{Cf}\s]/gu, "").toLowerCase();
     const suspiciousOpener = normalized.startsWith("private");
-    const wellFormed = /^<\s*private\b(?:\s+[^<>]*?)?\s*>$/iu.test(candidate);
-    if (suspiciousOpener && !wellFormed) { failClosedAt = start; break; }
+    return suspiciousOpener && (!closed || !/^<\s*private\b(?:\s+[^<>]*?)?\s*>$/iu.test(input.slice(start, end + 1)));
+  };
+  let opening = -1;
+  for (const delimiter of input.matchAll(/[<>﹤﹥＜＞]/gu)) {
+    const closing = delimiter[0].normalize("NFKC") === ">";
+    if (opening >= 0 && malformed(opening, delimiter.index, closing)) {
+      failClosedAt = opening;
+      break;
+    }
+    opening = closing ? -1 : delimiter.index;
   }
+  if (failClosedAt === input.length && opening >= 0 && malformed(opening, input.length, false)) failClosedAt = opening;
   input = input.slice(0, failClosedAt);
 
   // Deliberately parse boundary tags instead of matching spans with a single

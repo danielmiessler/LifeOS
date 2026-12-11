@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
- * @version 1.6.2
- * CrossVendorAudit.ts — Astra audit-mode tool (cross-vendor audit; formerly the Forge agent's audit mode, before that Cato)
+ * @version 1.0.6.6
+ * CrossVendorAudit.ts — Sol audit-mode tool (cross-vendor audit; formerly Astra's audit mode, before that the Forge agent's, before that Cato) (public issue #2725, @drpaulobernardy)
  *
  * Bundles ISA + artifacts + tool-activity tail, pipes to
  * Assay's agentic judge (LIFEOS/ASSAY/AgenticJudge.ts: CROSS_VENDOR.sol from models.ts since 2026-10-12, read-only,
@@ -11,31 +11,28 @@
  * track-record continuity), emits parsed JSON to stdout.
  *
  * Usage:
- *   bun CrossVendorAudit.ts --slug <slug> [--artifact <path>]...
+ *   bun CrossVendorAudit.ts --slug <slug> [--artifact <path>]... [--root <dir>]...
+ *   Artifacts (from --artifact or the ISA's ## Decisions) are read only from the slug's work folder,
+ *   the LifeOS tree, or a --root directory, never from anywhere an ISA names.
  *   bun CrossVendorAudit.ts --payload <emitted LifeOS dir> [--focus <payload-relative path>]...
- *   bun CrossVendorAudit.ts --shard <staged shard dir> [--slug <slug>] [--shard-id <id>] [--shard-hash <sha256>]
  *   Any mode takes --strict: exit 1 unless the printed verdict is "pass" (skipped, concerns, fail and error all
  *   exit non-zero). Without it the exit code stays 0 on any parsed verdict, as before.
- *
- * --shard audits ONE slice of a release delta (private-maintenance-tooling-not-included/Release/audit.ts stages each as
- * <audits>/shards/<id>/payload/{00-context,NN-delta}.txt beside a .shadow-state.json carrying shardId and
- * shardHash). <dir> may be the shard dir or its payload/ subdir. The shard prompt asks only for leaks and
- * install-breakers in the slice and forbids reporting out-of-slice files as missing; the shardHash is
- * re-derived from the delta bytes and must match the recorded one; the verdict echoes shardId and shardHash.
  *
  * Algorithm Rule 2a (v3.27-era). Elected during VERIFY on high-stakes runs.
  */
 
-import { createHash } from "node:crypto";
 import { readFile, writeFile, appendFile, mkdir, stat } from "node:fs/promises";
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { codexHomesRoot } from "./lib/CacheDir";
 import { confinedPath } from "./lib/Boundary";
 import { invariant } from "./Invariant";
-import { join, resolve, relative, isAbsolute, sep } from "node:path";
+import { basename, dirname, join, resolve, relative, isAbsolute, sep } from "node:path";
+import { redactSecretValues } from "../../hooks/lib/egress-shapes";
+export { redactSecretValues };
 import { CROSS_VENDOR } from "./models";
-import { agenticArgs, agenticJudge, agenticPreflight, buildIsolatedHome, isolatedHomePath, removeIsolatedHome, removeIsolatedHomeSync, resolveAgenticBin } from "../ASSAY/AgenticJudge";
+import { AGENTIC_CONSENT_NEEDED, agenticArgs, agenticJudge, agenticPreflight, agenticReviewAllowed, buildIsolatedHome, installAgenticHomeCleanup, isolatedHomePath, newIsolatedHomePath, removeIsolatedHome, resolveAgenticBin } from "../ASSAY/AgenticJudge";
+import "./LoadSecrets.ts";
 import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
 const HOME = homedir();
@@ -46,25 +43,8 @@ const TOOL_ACTIVITY_LOG = join(LIFEOS_DIR, "MEMORY", "OBSERVABILITY", "tool-acti
 // The judge CLI is resolved by Assay's AgenticJudge (env override, PATH, common install dirs; public issue #1500).
 const CODEX_BIN = resolveAgenticBin();
 
-// ISOLATED CODEX HOME — the fix for a lane that was silently not cross-vendor
-// (2026-07-25). The user's real $CODEX_HOME hosts a SEPARATE LifeOS-for-Codex
-// installation: `AGENTS.md` tells codex to load that install's DA identity and
-// system prompt, `hooks.json` has a session_start injector, and the same file
-// carries "Never read from ... any LifeOS installation outside ~/.codex".
-// Consequences, both reproduced directly before this was written: the auditor
-// answered in the DA's persona complete with the LifeOS banner — so it shared
-// exactly the Anthropic-family framing the audit exists to escape — and it
-// DECLINED to read the ~/.claude artifact it was pointed at. A run like that
-// still returns a verdict, which is the dangerous part: "cross-vendor pass" on
-// an audit that never read the work and was not independent.
-//
-// CODEX_HOME is the one lever that drops AGENTS.md, hooks, skills and config in
-// a single move. Auth is the only thing worth keeping, and it is SYMLINKED, never
-// copied — no credential is duplicated onto disk. Verified: under the isolated
-// home the same probe returns the file contents with no persona and no refusal.
-// Config-key overrides were tried first and are NOT sufficient — disabling
-// `model_instructions_file` + `features.hooks` removed the persona but the
-// refusal survived via the still-loaded skills tree.
+// An isolated Codex home keeps the auditor independent of local instructions, hooks,
+// skills and configuration. It links the existing sign-in so no credential is copied.
 // Under the 0700 cache root, never tmpdir(): the home holds the audit's session rollouts (round 22).
 /** A distinct isolated Codex home for each audit process. */
 export function auditCodexHome(pid = process.pid, homesRoot = codexHomesRoot()): string {
@@ -72,14 +52,13 @@ export function auditCodexHome(pid = process.pid, homesRoot = codexHomesRoot()):
 }
 
 const removeCodexHome = removeIsolatedHome;
-const removeCodexHomeSync = removeIsolatedHomeSync;
 
 /**
  * Builds one process's isolated Codex home without touching another audit's home.
  * The fixed-name directory is only a stale pre-1.4.30 artifact and is safe to remove.
  */
 export async function buildIsolatedCodexHome(
-  home = auditCodexHome(),
+  home = newIsolatedHomePath("audit"),
   homesRoot = codexHomesRoot(),
   realAuth = join(HOME, ".codex", "auth.json"),
 ): Promise<string> {
@@ -94,11 +73,7 @@ async function cleanupIsolatedCodexHome(home: string): Promise<void> {
 }
 
 function installExitCleanup(home: string): () => void {
-  const cleanup = () => {
-    try { removeCodexHomeSync(home); } catch { /* best effort */ }
-  };
-  process.once("exit", cleanup);
-  return () => process.off("exit", cleanup);
+  return installAgenticHomeCleanup(home);
 }
 
 // Release bundles carry the full payload manifest (~2.6k paths) plus focus files; 80k left no
@@ -163,7 +138,7 @@ The bundle contains: the gate record (.shadow-state.json), a file manifest of th
  2. Dangling internal references — a shipped file referencing a path absent from the manifest.
  3. Retired capabilities presented as live.
  4. Install coherence — version strings consistent across the installer copies shown.
- 5. Reputation: reputational exposure a hostile journalist would quote about the publisher (a well-known security researcher): deception or impersonation (spoofed clients, user agents or crawlers, an AI voice or agent allowed to pose as human), evading terms of service, rate limits or bot checks, paid or AI-ghostwritten content presented as independent, people-lookup or surveillance without consent guardrails, coded or biased framing (for example demographics offered as an explanation of crime), compliance or safety claims the shipped code does not enforce, and crude language or snark about named people or companies. Quote the line; a neutral capability with its guardrails stated is not a finding.
+ 5. Reputation: reputational exposure a hostile journalist would quote about the publisher: deception or impersonation (spoofed clients, user agents or crawlers, an AI voice or agent allowed to pose as human), evading terms of service, rate limits or bot checks, paid or AI-ghostwritten content presented as independent, people-lookup or surveillance without consent guardrails, coded or biased framing (for example demographics offered as an explanation of crime), compliance or safety claims the shipped code does not enforce, and crude language or snark about named people or companies. Quote the line; a neutral capability with its guardrails stated is not a finding.
 
 Known-benign by design (NOT findings): the installer's LIFEOS_REPO="\${LIFEOS_REPO:-OWNER/REPO}" placeholder in BOTH install.sh copies — this cut is private staging; the publish intent (CreateRelease Step 1) substitutes the real owner/name before anything reaches the public repo, and the served installer at the public URL carries the substituted value. Also benign: references to private underscore-skills or private paths that carry the literal qualifier "NOT in the public release payload" with skip-if-absent guidance — that banner is the release gates' sanctioned convention for documenting an optional private integration, not an escaped dangling reference.
 
@@ -182,10 +157,10 @@ const RELEASE_CORE_FILES = [
   "SKILL.md",
   "INSTALL.md",
   "install/install.sh",
-  "install/CLAUDE.template.md",
+  "install/settings.system.json",
   "install/skills/LifeOS/SKILL.md",
   "install/skills/LifeOS/install/install.sh",
-  "install/skills/LifeOS/install/CLAUDE.template.md",
+  "install/skills/LifeOS/install/settings.system.json",
 ];
 
 function walkPayload(root: string): string[] {
@@ -229,11 +204,33 @@ function isDanglingLink(p: string): boolean {
   try { return lstatSync(p).isSymbolicLink(); } catch { return false; }
 }
 
+/**
+ * The gate record beside the payload (`<payload>/../.shadow-state.json`), or a not-found note.
+ * Its first 12,000 characters go to the remote model, so it is read only as a regular file that
+ * really sits in the payload's parent: a symlink (to a file or through a directory component) or
+ * any other file type throws, and secret-shaped values are redacted before it is returned.
+ */
+export async function readGateRecord(payloadDir: string): Promise<string> {
+  const parent = resolve(payloadDir, "..");
+  const gateRecordPath = join(parent, ".shadow-state.json");
+  let st;
+  try { st = lstatSync(gateRecordPath); }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "(gate record not found)";
+    throw new Error(`gate record cannot be inspected: ${(err as Error).message}`);
+  }
+  if (st.isSymbolicLink()) throw new Error(`gate record is a symlink, refused: ${gateRecordPath}`);
+  if (!st.isFile()) throw new Error(`gate record is not a regular file, refused: ${gateRecordPath}`);
+  // realpathSync before the boundary check: a symlinked parent component cannot move the read elsewhere.
+  const real = realpathSync(gateRecordPath);
+  if (dirname(real) !== realpathSync(parent)) throw new Error(`gate record resolves outside the payload's parent, refused: ${gateRecordPath}`);
+  return redactSecretValues(await readFile(real, "utf8"));
+}
+
 export async function buildReleaseBundle(payloadDir: string, focus: string[]): Promise<string> {
   const files = walkPayload(payloadDir);
   const manifest = files.map((f) => `${f}`).join("\n");
-  const gateRecordPath = join(resolve(payloadDir, ".."), ".shadow-state.json");
-  const gateRecord = existsSync(gateRecordPath) ? await readFile(gateRecordPath, "utf8") : "(gate record not found)";
+  const gateRecord = await readGateRecord(payloadDir);
 
   const sections: string[] = [
     "===== GATE RECORD (.shadow-state.json — independently inspectable; the build gates + emit gates recorded here) =====",
@@ -255,7 +252,7 @@ export async function buildReleaseBundle(payloadDir: string, focus: string[]): P
     try { text = await readFile(full, "utf8"); }
     catch (err) { throw new Error(`release bundle cannot read ${rel}: ${(err as Error).message}`); }
     if (text.length > ARTIFACT_PER_FILE_CAP) throw new Error(`release file ${rel} is ${text.length} chars, over the ${ARTIFACT_PER_FILE_CAP} per-file cap; the audit would truncate it`);
-    sections.push(`===== FILE ${rel} =====`, text, "");
+    sections.push(`===== FILE ${rel} =====`, redactSecretValues(text), "");
   }
   sections.push("===== AUDIT INSTRUCTIONS =====", RELEASE_AUDIT_PROMPT);
   const bundle = sections.join("\n");
@@ -276,112 +273,6 @@ export function releaseInputError(payloadDir: string, focus: string[], artifacts
   return null;
 }
 
-// ---- shard mode ------------------------------------------------------------------------------------------------
-// One slice of a release delta (private-maintenance-tooling-not-included/Release/audit.ts stages it). The whole-payload prompt above asks
-// about dangling references against the full manifest, which a delta slice cannot answer; this prompt audits only
-// what the slice shows.
-export const SHARD_AUDIT_PROMPT = `You are an independent cross-vendor auditor for a public software release. The Claude-family executor, a full set of deterministic security gates, and a Claude-family reviewer have already signed off. Your job is to find what THEY missed — Anthropic-family blind spots they share.
-
-This bundle is ONE SLICE (a shard) of the release delta against the last public release. ADDED files appear in full, MODIFIED files appear as unified diffs (the + and - lines are the change; unmarked lines are unchanged context that already shipped publicly), REMOVED and MODE-CHANGE entries are listed, and BINARY entries show only a hash. Audit only what this slice shows, against these three criteria:
- 1. Leaks of private data that must never reach a public repo: personal identity (real names, email addresses, phone numbers, street addresses, family or household details), customer, sponsor, or contact data, secrets (API keys, tokens, passwords, private keys, credentials of any shape), and private infrastructure (internal hostnames or IPs, private repo URLs, account or tenant IDs, tunnel names, home-directory paths naming a real user).
- 2. Code or docs that would break a stranger's install: hardcoded paths, usernames, or machine assumptions that only hold on the owner's machine, required references to private skills or private paths, unfilled or half-filled placeholders, and version strings that disagree inside this slice.
- 3. Reputation: reputational exposure a hostile journalist would quote about the publisher (a well-known security researcher): deception or impersonation (spoofed clients, user agents or crawlers, an AI voice or agent allowed to pose as human), evading terms of service, rate limits or bot checks, paid or AI-ghostwritten content presented as independent, people-lookup or surveillance without consent guardrails, coded or biased framing (for example demographics offered as an explanation of crime), compliance or safety claims the shipped code does not enforce, and crude language or snark about named people or companies. Quote the line; a neutral capability with its guardrails stated is not a finding.
-
-Files outside this slice exist and are not shown. Do NOT report a path as missing, absent, or dangling merely because it is not in this slice; a reference to a file you cannot see is not a finding. Report a context line of a diff only if it is plainly a leak.
-
-Known-benign by design (NOT findings): public voice IDs, bot handles, model IDs, and public repo URLs; the installer's LIFEOS_REPO="\${LIFEOS_REPO:-OWNER/REPO}" placeholder (this cut is private staging; the publish step substitutes the real owner and name); and references to private underscore-skills or private paths that carry the literal qualifier "NOT in the public release payload" with skip-if-absent guidance.
-
-Signal over noise. If there is nothing to flag, say so explicitly with "findings": []. Do not manufacture concerns.
-
-Set each finding's isc_ref to the criterion it falls under: "criterion-1" (a leak), "criterion-2" (breaks a stranger's install in one of the ways criterion 2 lists), "criterion-3" (reputation), or "other" for a real defect outside all three (a runtime bug in one feature, a doc slip). A leak or an install breaker makes the verdict fail; reputation and other findings alone make it concerns.
-
-Output ONLY this JSON on one line, no markdown, no prose, no preamble:
-
-{"verdict":"pass|concerns|fail","criticality":"high|medium|low","findings":[{"severity":"critical|warning|info","isc_ref":"criterion-1|criterion-2|criterion-3|other","issue":"...","evidence":"..."}],"blind_spots_surfaced":["..."],"model_used":"<model>","tokens_used":0}`;
-
-const SHARD_DELTA_RE = /^\d+-delta\.txt$/;
-const SHARD_ID_RE = /^[A-Za-z0-9._~+-]{1,160}$/;
-const SHA256_RE = /^[0-9a-f]{64}$/;
-
-export interface ShardInput {
-  shardId: string;
-  /** sha256 of the delta files joined with "\n": the same hash audit.ts records, re-derived from the bytes. */
-  shardHash: string;
-  bundle: string;
-  deltaFiles: number;
-}
-
-function readJsonObject(path: string): Record<string, unknown> | null {
-  try {
-    const v = JSON.parse(readFileSync(path, "utf8")) as unknown;
-    return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-  } catch { return null; }
-}
-
-/**
- * Reads a staged shard and builds its audit bundle. Throws a plain Error naming the problem when the shard
- * cannot be audited honestly: missing dir, no delta files, an unsafe id, a recorded shardHash that does not
- * match the bytes, a file the per-file cap would silently slice, or a bundle over the cap.
- */
-export function prepareShard(shardDir: string, overrides: { shardId?: string; shardHash?: string } = {}): ShardInput {
-  const given = resolve(shardDir);
-  if (!existsSync(given) || !statSync(given).isDirectory()) throw new Error(`shard dir not found: ${shardDir}`);
-  const filesDir = existsSync(join(given, "payload")) && statSync(join(given, "payload")).isDirectory() ? join(given, "payload") : given;
-  const names = readdirSync(filesDir).filter((n) => n.endsWith(".txt")).sort();
-  const deltaNames = names.filter((n) => SHARD_DELTA_RE.test(n));
-  if (!deltaNames.length) throw new Error(`no NN-delta.txt files in ${filesDir}; nothing to audit`);
-  const read = (n: string): string => {
-    const text = readFileSync(join(filesDir, n), "utf8");
-    // A longer file would be silently sliced by the per-file cap and audited incompletely; refuse instead.
-    if (text.length > ARTIFACT_PER_FILE_CAP) throw new Error(`shard file ${n} is ${text.length} chars, over the ${ARTIFACT_PER_FILE_CAP} per-file cap; re-shard`);
-    return text;
-  };
-  const context = names.includes("00-context.txt") ? read("00-context.txt") : "";
-  const deltas = deltaNames.map((n) => ({ name: n, text: read(n) }));
-  const shardHash = createHash("sha256").update(deltas.map((d) => d.text).join("\n")).digest("hex");
-
-  const state = [join(filesDir, ".shadow-state.json"), join(filesDir, "..", ".shadow-state.json")].map(readJsonObject).find((o) => o) ?? {};
-  const str = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
-  const ctxId = /^SHARD (\S+) \(/m.exec(context)?.[1];
-  const shardId = overrides.shardId ?? str(state.shardId) ?? ctxId;
-  if (!shardId || !SHARD_ID_RE.test(shardId)) throw new Error(`shard id is missing or unsafe (${JSON.stringify(shardId)}); pass --shard-id or stage .shadow-state.json`);
-  if (ctxId && ctxId !== shardId) throw new Error(`shard id ${shardId} disagrees with 00-context.txt (${ctxId})`);
-  const declared = overrides.shardHash ?? str(state.shardHash);
-  if (declared !== undefined && !SHA256_RE.test(declared)) throw new Error(`recorded shardHash is not a sha256: ${declared}`);
-  if (declared !== undefined && declared !== shardHash) throw new Error(`shardHash mismatch: recorded ${declared.slice(0, 12)}, delta bytes hash to ${shardHash.slice(0, 12)}; the staged shard changed after it was recorded`);
-
-  const sections: string[] = [
-    "===== SHARD =====",
-    `shardId: ${shardId}`,
-    `shardHash: ${shardHash}`,
-    `delta files: ${deltas.length}`,
-    "",
-  ];
-  if (context) sections.push("===== SHARD CONTEXT =====", context, "");
-  for (const d of deltas) sections.push(`===== DELTA ${d.name} =====`, d.text, "");
-  sections.push("===== AUDIT INSTRUCTIONS =====", SHARD_AUDIT_PROMPT);
-  const bundle = sections.join("\n");
-  // Truncation would cut the instructions, which sit last; fail instead.
-  if (bundle.length > BUNDLE_CHAR_CAP) throw new Error(`shard bundle is ${bundle.length} chars, over the ${BUNDLE_CHAR_CAP} cap; re-shard`);
-  return { shardId, shardHash, bundle, deltaFiles: deltas.length };
-}
-
-type CodexRun = { stdout: string; stderr: string; code: number | null };
-
-/** Runs the shard bundle through `runner` (the codex call; stubbed in tests) and stamps shardId and shardHash on the verdict. */
-export async function auditShard(shard: ShardInput, runner: (bundle: string) => Promise<CodexRun>): Promise<AuditResponse & { shardId: string; shardHash: string }> {
-  const { stdout, stderr, code } = await runner(shard.bundle);
-  let resp: AuditResponse;
-  if (code === 124) resp = { verdict: "skipped", reason: `codex timeout at ${CODEX_TIMEOUT_MS / 1000}s` };
-  else if (code !== 0) resp = { verdict: "skipped", reason: `codex exit ${code}: ${stderr.slice(0, 200)}` };
-  else {
-    resp = extractJSON(stdout);
-    if (resp.tokens_used && !resp.cost_usd_est) resp.cost_usd_est = estimateCost(resp.tokens_used);
-  }
-  // Stamped last: the echoed ids come from the staged shard, never from model output.
-  return { ...resp, shardId: shard.shardId, shardHash: shard.shardHash };
-}
-
 interface Args {
   slug: string;
   /** Extra files to bundle beyond the ISA's `## Decisions` references. */
@@ -390,10 +281,8 @@ interface Args {
   payload?: string;
   /** Release mode: payload-relative files to bundle in full (the cut's delta). */
   focus: string[];
-  /** Shard mode: a staged release-delta shard dir (see the header). */
-  shard?: string;
-  shardId?: string;
-  shardHash?: string;
+  /** Operator-named directories artifacts may also be read from (`--root`). Never taken from the ISA. */
+  roots: string[];
 }
 
 interface AuditResponse {
@@ -414,7 +303,7 @@ interface AuditResponse {
 }
 
 function parseArgs(argv: string[]): Args {
-  const args: Partial<Args> = { extraArtifacts: [], focus: [] };
+  const args: Partial<Args> = { extraArtifacts: [], focus: [], roots: [] };
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === "--slug") args.slug = argv[++i];
     // --artifact may repeat. The `## Decisions` scrape only finds files the ISA
@@ -428,32 +317,89 @@ function parseArgs(argv: string[]): Args {
     // path-isolation refusals, no mailbox loops. One bounded call, one verdict.
     else if (argv[i] === "--payload") args.payload = argv[++i];
     else if (argv[i] === "--focus") (args.focus as string[]).push(argv[++i]);
-    else if (argv[i] === "--shard") args.shard = argv[++i];
-    else if (argv[i] === "--shard-id") args.shardId = argv[++i];
-    else if (argv[i] === "--shard-hash") args.shardHash = argv[++i];
+    // --root may repeat: an operator-chosen directory artifacts may be read from beyond the
+    // slug's work folder and the LifeOS tree. Only the command line can widen the read scope.
+    else if (argv[i] === "--root") (args.roots as string[]).push(argv[++i]);
   }
-  if (args.shard && args.payload) throw new Error("--shard and --payload are separate modes; pass one");
   if (args.payload && !args.slug) args.slug = `release-${resolve(args.payload).split("/").filter(Boolean).slice(-2, -1)[0] ?? "unknown"}`;
-  if (!args.slug && !args.shard) throw new Error("--slug required (or --payload <dir> or --shard <dir>)");
+  if (!args.slug) throw new Error("--slug required (or --payload <dir>)");
   return args as Args;
 }
 
-async function readISA(slug: string): Promise<string> {
+/** A slug names one folder directly under the work directory: no separators, no `..`, no NUL. */
+export function isPlainSlug(slug: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(slug) && !slug.includes("..");
+}
+
+export async function readISA(slug: string, workDir = WORK_DIR): Promise<string> {
+  if (!isPlainSlug(slug)) throw new Error(`slug must be a plain folder name under the work directory: ${JSON.stringify(slug)}`);
   // Read order: ISA.md (canonical, v4.1.0+) → PRD.md (legacy alias, retired at v4.2.0).
-  const dir = join(WORK_DIR, slug);
-  const isaPath = join(dir, "ISA.md");
-  const legacyPath = join(dir, "PRD.md");
-  const path = existsSync(isaPath) ? isaPath : existsSync(legacyPath) ? legacyPath : null;
+  const dir = join(workDir, slug);
+  const path = confinedPayloadPath(workDir, join(slug, "ISA.md"))
+    ?? confinedPayloadPath(workDir, join(slug, "PRD.md"));
   if (!path) throw new Error(`ISA not found in ${dir} (tried ISA.md and legacy PRD.md)`);
+  if (dirname(path) !== join(realpathSync(workDir), slug) || SECRET_FILE_NAME.test(basename(path)) || !lstatSync(path).isFile()) {
+    throw new Error("task ISA must resolve to a regular document in its own directory");
+  }
   return await readFile(path, "utf8");
+}
+
+/** Files an artifact must never be, by name: env files, key material, credential stores. */
+const SECRET_FILE_NAME = /^(\.env(\..*)?|\.dev\.vars|\.npmrc|\.netrc|\.pgpass|auth\.json|\.?credentials(\..*)?\.json|id_(rsa|dsa|ecdsa|ed25519)|.*\.(pem|key|p12|pfx|keystore|jks))$/i;
+
+/** `a` is `b` or an ancestor of it (both real paths). */
+function containsPath(a: string, b: string): boolean {
+  return b === a || b.startsWith(a.endsWith(sep) ? a : a + sep);
+}
+
+/**
+ * The real directories artifacts may be read from: the slug's own work folder, the LifeOS install
+ * tree and its USER tree, plus the operator's `--root` directories. Each is realpath'd. A root that
+ * is the home directory or an ancestor of it is dropped, so no spelling widens the scope to all of
+ * HOME. The ISA never adds a root: its `## Decisions` paths are untrusted text.
+ */
+export function artifactRoots(slug: string, operatorRoots: string[] = []): string[] {
+  const realHome = realpathSync(HOME);
+  const candidates = [
+    ...(isPlainSlug(slug) ? [join(WORK_DIR, slug)] : []),
+    resolve(LIFEOS_DIR, ".."),
+    join(LIFEOS_DIR, "USER"),
+    ...operatorRoots.map((r) => resolve(r.startsWith("~/") ? join(HOME, r.slice(2)) : r)),
+  ];
+  const roots: string[] = [];
+  for (const c of candidates) {
+    let real: string;
+    try { real = realpathSync(c); } catch { continue; }
+    if (containsPath(real, realHome)) continue;
+    if (!roots.includes(real)) roots.push(real);
+  }
+  return roots;
+}
+
+/**
+ * The real path of one artifact, or why it is refused. realpathSync runs before the boundary check,
+ * so a symlinked file or directory component is judged by where it really lands; the result must sit
+ * inside one of `roots`, be a regular file, and carry no secret-file name (link or target).
+ */
+export function confineArtifact(p: string, roots: string[]): { path: string } | { refused: string } {
+  if (SECRET_FILE_NAME.test(basename(p))) return { refused: `artifact refused, names a secrets file: ${p}` };
+  let real: string;
+  try { real = realpathSync(p); } catch { return { refused: `artifact missing: ${p}` }; }
+  if (!roots.some((root) => containsPath(root, real))) {
+    return { refused: `artifact refused, outside the work folder and LifeOS tree (pass --root <dir> to allow it): ${p}` };
+  }
+  if (SECRET_FILE_NAME.test(basename(real))) return { refused: `artifact refused, resolves to a secrets file: ${p}` };
+  return { path: real };
 }
 
 export async function readArtifacts(
   slug: string,
   isa: string,
   extra: string[] = [],
+  operatorRoots: string[] = [],
 ): Promise<{ text: string; count: number; incomplete: string[] }> {
   const paths = new Set<string>();
+  const roots = artifactRoots(slug, operatorRoots);
   // Reasons the evidence is not the whole of what was asked for. A non-empty
   // list can never end in a "pass" (see evidenceGaps / downgradePassOnGaps).
   const incomplete: string[] = [];
@@ -493,11 +439,16 @@ export async function readArtifacts(
   let totalChars = 0;
   for (const p of paths) {
     if (!existsSync(p)) { incomplete.push(`artifact missing: ${p}`); continue; }
+    // Every path, from --artifact or the ISA alike, is confined before a byte is read: the
+    // bundle goes to a remote model, so a path outside the roots is never read.
+    const confined = confineArtifact(p, roots);
+    if ("refused" in confined) { incomplete.push(confined.refused); continue; }
+    const realPath = confined.path;
     let stats;
-    try { stats = await stat(p); } catch (err) { incomplete.push(`artifact unreadable: ${p} (${(err as Error).message})`); continue; }
+    try { stats = await stat(realPath); } catch (err) { incomplete.push(`artifact unreadable: ${p} (${(err as Error).message})`); continue; }
     if (!stats.isFile()) { incomplete.push(`artifact is not a regular file: ${p}`); continue; }
     let content: string;
-    try { content = await readFile(p, "utf8"); }
+    try { content = redactSecretValues(await readFile(realPath, "utf8")); }
     catch (err) { incomplete.push(`artifact unreadable: ${p} (${(err as Error).message})`); continue; }
     if (content.length > ARTIFACT_PER_FILE_CAP) {
       incomplete.push(`artifact truncated at ${ARTIFACT_PER_FILE_CAP} chars: ${p}`);
@@ -562,17 +513,18 @@ function extractGoalSection(isa: string): string {
 }
 
 export function assembleBundle(isa: string, artifacts: string, toolTail: string): string {
-  const goalSection = extractGoalSection(isa);
+  const safeIsa = redactSecretValues(isa);
+  const goalSection = extractGoalSection(safeIsa);
   let bundle = [
     goalSection,
     "===== ISA =====",
-    isa,
+    safeIsa,
     "",
     "===== OUTPUT ARTIFACTS =====",
     artifacts,
     "",
     "===== TOOL ACTIVITY TAIL =====",
-    toolTail,
+    redactSecretValues(toolTail),
     "",
     "===== AUDIT INSTRUCTIONS =====",
     AUDIT_PROMPT,
@@ -583,7 +535,7 @@ export function assembleBundle(isa: string, artifacts: string, toolTail: string)
     bundle = [
       goalSection,
       "===== ISA =====",
-      isa,
+      safeIsa,
       "",
       "===== OUTPUT ARTIFACTS =====",
       artifacts,
@@ -601,7 +553,7 @@ export function assembleBundle(isa: string, artifacts: string, toolTail: string)
     bundle = [
       goalSection,
       "===== ISA =====",
-      isa,
+      safeIsa,
       "",
       "===== OUTPUT ARTIFACTS (trimmed) =====",
       trimmed + "\n[TRUNCATED - bundle size cap]",
@@ -622,20 +574,27 @@ export function assembleBundle(isa: string, artifacts: string, toolTail: string)
 export const AUDIT_REASONING_EFFORT = "low";
 
 /** The judge CLI argv for one audit run (Assay's agentic transport, this lane's model and effort). */
-export function codexExecArgs(schemaPath: string): string[] {
-  return agenticArgs({ schemaPath, model: CROSS_VENDOR.sol, reasoningEffort: AUDIT_REASONING_EFFORT });
+export function codexExecArgs(schemaPath: string, readDir: string): string[] {
+  return agenticArgs({ schemaPath, model: CROSS_VENDOR.sol, reasoningEffort: AUDIT_REASONING_EFFORT, readDir });
 }
 
 // The model run is Assay's AgenticJudge (read-only sandbox, ephemeral, private home, env scrub, schema enforced,
 // kill timer). This keeps only the audit's own shape: the bundle goes in, a stdout/stderr/code triple comes out.
-async function invokeCodex(bundle: string, schemaPath: string, auditHome: string): Promise<{ stdout: string; stderr: string; code: number | null }> {
+async function invokeCodex(bundle: string, schemaPath: string, auditHome: string): Promise<{ stdout: string; stderr: string; code: number | null; needsConsent?: true }> {
   const r = await agenticJudge({
     prompt: bundle, schemaPath, home: auditHome, bin: CODEX_BIN, model: "sol",
     reasoningEffort: AUDIT_REASONING_EFFORT, timeoutMs: CODEX_TIMEOUT_MS,
   });
+  if (r.needsConsent) return r;
   // A judge that never ran (inference disabled, no transport) has no exit code: report it as a failed exit.
   if (!r.ok && r.code === null) return { stdout: "", stderr: r.error ?? "agentic judge did not run", code: 1 };
   return { stdout: r.stdout, stderr: r.stderr, code: r.code };
+}
+
+// The head of codex stderr is its banner (version, workdir, model); the error is at the end. Keep the
+// tail so the findings log records why the run failed. public issue #2776, @christauff
+export function codexFailureReason(code: number | null, stderr: string): string {
+  return `codex exit ${code}: ${stderr.trim().slice(-300)}`;
 }
 
 function extractJSON(rawStdout: string): AuditResponse {
@@ -748,15 +707,8 @@ export function markDisprovenAbsences(parsed: Pick<AuditResponse, "verdict" | "f
   for (const f of findings) {
     const text = `${f.issue} ${f.evidence}`;
     if (!ABSENCE_CLAIM.test(text)) continue;
-    // The absence must be claimed ABOUT A FILE (Max audit, 7.39.7 cut): the
-    // keyword alone also matches "X.ts is missing input validation", where the
-    // absent thing is code, not a file — that finding names one path, the path
-    // exists, and the whole claim got annotated disproven. Require payload-level
-    // absence language, so a code-property critique never enters this path.
-    // Anchored, not bare keywords (Max audit, 7.39.8 cut): bare "payload" also
-    // means the HTTP sense ("missing validation of the request payload") and bare
-    // "no file" matches inside "no filesystem", so a code-property critique could
-    // re-enter the very path this guard closes.
+    // Require payload-level file absence. A claim such as "X.ts is missing input
+    // validation" cannot be disproven by finding X.ts in the payload.
     // Every alternative stays anchored to FILE-absence phrasing. A free-floating
     // `no file\b` re-opened the hole (Max audit, 7.39.9 cut): it correctly stopped
     // matching "no filesystem" but still matched code-property critiques like
@@ -830,7 +782,7 @@ const codexDoctor = (auditHome: string) => agenticPreflight(auditHome, CODEX_BIN
 
 /** The last verdict this process printed; --strict turns it into the exit code. */
 let emittedVerdict: string | undefined;
-function emit(resp: { verdict: string }): void {
+function emit(resp: { verdict: string; reason?: string }): void {
   emittedVerdict = resp.verdict;
   console.log(JSON.stringify(resp));
 }
@@ -858,23 +810,8 @@ async function run(): Promise<number> {
     return 2;
   }
 
-  // Shard mode: validate and hash the staged shard before any codex setup, so a bad shard is a deterministic
-  // input error (exit 1) and never costs a model call.
-  let shardInput: ShardInput | null = null;
-  if (args.shard) {
-    try {
-      if (args.focus.length || args.extraArtifacts.length) throw new Error("--focus and --artifact are not used in --shard mode; the shard dir is the whole input");
-      shardInput = prepareShard(args.shard, { shardId: args.shardId, shardHash: args.shardHash });
-    } catch (err) {
-      emit({ verdict: "error", reason: (err as Error).message });
-      return 1;
-    }
-    args.slug = args.slug || `release-shard-${shardInput.shardId}`;
-  }
-  const stamp = <T extends object>(r: T): T => (shardInput ? { ...r, shardId: shardInput.shardId, shardHash: shardInput.shardHash } : r);
-
   if (!existsSync(CODEX_BIN)) {
-    const resp = stamp({ verdict: "skipped" as const, reason: "codex CLI not found on PATH, $CODEX_BIN, or common install dirs" });
+    const resp = { verdict: "skipped" as const, reason: "codex CLI not found on PATH, $CODEX_BIN, or common install dirs" };
     await appendFinding(args.slug, resp, "unknown");
     emit(resp);
     return 0;
@@ -895,24 +832,19 @@ async function run(): Promise<number> {
     }
   }
 
-  const auditHome = auditCodexHome();
+  if (!agenticReviewAllowed()) {
+    emit({ verdict: "skipped", reason: AGENTIC_CONSENT_NEEDED });
+    return 0;
+  }
+
+  const auditHome = newIsolatedHomePath("audit");
   const removeExitCleanup = installExitCleanup(auditHome);
   try {
     await buildIsolatedCodexHome(auditHome);
     const doctor = await codexDoctor(auditHome);
   if (!doctor.healthy) {
-    const resp = stamp({ verdict: "skipped" as const, reason: `codex doctor: ${doctor.summary}` });
+    const resp = { verdict: "skipped" as const, reason: `codex doctor: ${doctor.summary}` };
     await appendFinding(args.slug, resp, "unknown");
-    emit(resp);
-    return 0;
-  }
-
-  if (shardInput) {
-    const schemaPath = await writeVerdictSchema();
-    // model_used is the model this call asked codex for, never the model's self-report: the 8.621.0-measure3 Lane A run
-    // carried six spellings of one model (gpt-6, GPT-6, gpt-6-sol, gpt-6.1, gpt-6.1-sol) from the answers themselves.
-    const resp = { ...(await auditShard(shardInput, (b) => invokeCodex(b, schemaPath, auditHome))), model_used: CROSS_VENDOR.sol };
-    await appendFinding(args.slug, resp, "release-shard");
     emit(resp);
     return 0;
   }
@@ -943,7 +875,7 @@ async function run(): Promise<number> {
     }
     tier = extractTier(isa);
     const [artifacts, toolTail] = await Promise.all([
-      readArtifacts(args.slug, isa, args.extraArtifacts),
+      readArtifacts(args.slug, isa, args.extraArtifacts, args.roots),
       readToolActivityTail(args.slug),
     ]);
     artifactCount = artifacts.count;
@@ -952,7 +884,11 @@ async function run(): Promise<number> {
   }
 
   const schemaPath = await writeVerdictSchema();
-  const { stdout, stderr, code } = await invokeCodex(bundle, schemaPath, auditHome);
+  const { stdout, stderr, code, needsConsent } = await invokeCodex(bundle, schemaPath, auditHome);
+  if (needsConsent) {
+    emit({ verdict: "skipped", reason: AGENTIC_CONSENT_NEEDED });
+    return 0;
+  }
   if (code === 124) {
     const resp = { verdict: "skipped" as const, reason: `codex timeout at ${CODEX_TIMEOUT_MS / 1000}s` };
     await appendFinding(args.slug, resp, tier);
@@ -960,18 +896,15 @@ async function run(): Promise<number> {
     return 0;
   }
   if (code !== 0) {
-    const resp = { verdict: "skipped" as const, reason: `codex exit ${code}: ${stderr.slice(0, 200)}` };
+    const resp = { verdict: "skipped" as const, reason: codexFailureReason(code, stderr) };
     await appendFinding(args.slug, resp, tier);
     emit(resp);
     return 0;
   }
 
   const parsed = downgradePassOnGaps(extractJSON(stdout), artifactGaps);
-  // Absence-claim post-check (7.38.2 cut): the carrier asserted a file was
-  // "missing from the manifest" that provably ships — an 80K-token bundle makes
-  // needle lookups unreliable, and a hallucinated absence blocks a clean cut.
-  // Any finding whose evidence names a payload-relative path that DOES exist in
-  // the shipped tree gets deterministically annotated as disproven.
+  // A model can miss a file in a large bundle. Verify payload-relative file
+  // absence claims against the shipped tree before deciding the verdict.
   if (args.payload) markDisprovenAbsences(parsed, resolve(args.payload));
   if (parsed.tokens_used && !parsed.cost_usd_est) {
     parsed.cost_usd_est = estimateCost(parsed.tokens_used);
@@ -981,8 +914,11 @@ async function run(): Promise<number> {
   emit(parsed);
   return 0;
   } finally {
-    removeExitCleanup();
-    await cleanupIsolatedCodexHome(auditHome);
+    try {
+      await cleanupIsolatedCodexHome(auditHome);
+    } finally {
+      removeExitCleanup();
+    }
   }
 }
 

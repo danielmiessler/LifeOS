@@ -75,6 +75,7 @@ $3,000 - $15,000 depending on event type.
 | `## Topics` | What you speak on. The fit test: nothing outside these goes on the list |
 | `## Fee range` | What you charge; each event's pay tier is judged against it |
 | `## Excluded events` | Events never tracked or recommended, such as ones you help run |
+| `## Booking contact` | Optional. The person you take speaking asks to, name on the first line; the scheduled scout writes its text and digest for that conversation |
 | `## Speaker record` | Where your goals, published positions and credentials live. Each line can point at any file or URL (a notes file, a CV, a personal site, a TELOS file if you keep one). ProposeTalks states nothing about you that is not there |
 | `## Signature talking points` | Positions you have already worked out, usable as talk or panel material |
 | `## Highest-yield source` | Optional. The one source checked first on every run |
@@ -188,6 +189,43 @@ result: { $ref: steps.check.output }
 ```
 
 Check it with `bun LIFEOS/WORKFLOWS/workflow.ts validate speaking-deadlines`, then install the schedule with `bun LIFEOS/WORKFLOWS/engine/schedule-install.ts install speaking-deadlines`.
+
+### A scheduled scout (optional)
+
+A weekly search for conferences you have not heard of yet. It searches the live web once per topic in `## Topics`, keeps a ledger of every event it has seen, and sends one text through Vigil only when an event is new, a call for speakers opened, or one closes within 14 days. Name the person you take speaking asks to under `## Booking contact` in Config.md (first line: the name) and the text and digest are written for that conversation. It needs Workflows and the search tool at `LIFEOS/TOOLS/GeminiSearch.ts`; without Vigil, the digest at `Scout/latest.md` is the output. Save as `LIFEOS/USER/WORKFLOWS/speaking-scout.workflow.yaml`, with the cron and timezone set to yours:
+
+```yaml
+version: 2
+name: speaking-scout
+description: "Weekly scout for conferences that fit the speaking topics: search the live web per topic, record what is new or changed, and text the principal when an event is new or a call for speakers opens or is about to close."
+runs_on: local
+triggers:
+  - type: manual
+  - type: schedule
+    cron: "39 7 * * 1"
+    timezone: America/Chicago
+    missed_run: once
+steps:
+  discover:
+    kind: command
+    side_effects: [ read ]
+    timeout_ms: 2700000
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"; cd "$HOME/.claude" && exec bun skills/Speaking/Tools/Scout.ts discover' ]
+    output: { type: object, required: [ today, events, queries, failed ], properties: { today: { type: string }, events: { type: array }, queries: { type: array }, failed: { type: array } } }
+  record:
+    kind: command
+    needs: [ discover ]
+    with: { found: { $ref: steps.discover.output } }
+    side_effects: [ write, outbound ]
+    recipient: principal
+    env: [ SPEAKING_SCOUT_NOTIFY ]
+    timeout_ms: 120000
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"; cd "$HOME/.claude" && exec bun skills/Speaking/Tools/Scout.ts record' ]
+    output: { type: object, required: [ ok, new, digest, notify ], properties: { ok: { type: boolean }, new: { type: number }, digest: { type: string }, notify: { type: string } } }
+result: { $ref: steps.record.output }
+```
+
+Check it with `bun LIFEOS/WORKFLOWS/workflow.ts validate speaking-scout`, then `bun LIFEOS/WORKFLOWS/engine/schedule-install.ts install speaking-scout`. A first run with `SPEAKING_SCOUT_NOTIFY=off` records everything already out there without texting it; each search takes several minutes, so a run takes a quarter of an hour or more.
 
 ## Accounts and secrets
 

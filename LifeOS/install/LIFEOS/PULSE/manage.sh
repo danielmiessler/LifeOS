@@ -2,7 +2,14 @@
 # LifeOS Pulse — Process Management
 # Usage: manage.sh {start|stop|restart|status|install|uninstall}
 
-PULSE_DIR="$HOME/.claude/LIFEOS/PULSE"
+# Public issue #2492, @sabo961: this script lives at <config root>/LIFEOS/PULSE, so the root comes from where it
+# sits, not from a hard-coded ~/.claude. A ~/.claude install resolves to exactly "$HOME/.claude", as before.
+PULSE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_ROOT="$(dirname "$(dirname "$PULSE_DIR")")"
+if [ -d "$HOME/.claude" ] && [ "$(cd "$CONFIG_ROOT" && pwd -P)" = "$(cd "$HOME/.claude" && pwd -P)" ]; then
+  CONFIG_ROOT="$HOME/.claude"
+  PULSE_DIR="$CONFIG_ROOT/LIFEOS/PULSE"
+fi
 PLIST_NAME="com.lifeos.pulse"
 PLIST_SRC="$PULSE_DIR/$PLIST_NAME.plist"
 PLIST_DST="$HOME/Library/LaunchAgents/$PLIST_NAME.plist"
@@ -34,6 +41,73 @@ SERVICE_SRC="$PULSE_DIR/$PLIST_NAME.service"
 SYSTEMD_SERVICE_DIR="$HOME/.config/systemd/user"
 SERVICE_DST="$SYSTEMD_SERVICE_DIR/$PLIST_NAME.service"
 
+require_template() {
+  if [ ! -f "$1" ] || [ ! -r "$1" ]; then
+    printf 'ERROR: template missing at %s\n' "$1" >&2
+    exit 1
+  fi
+}
+
+sed_replacement() {
+  local value
+  value=$(printf '%s_' "$1" | sed 's/[\\&|]/\\&/g')
+  value=${value%_}
+  printf '%s' "${value//$'\n'/$'\\\n'}"
+}
+
+plist_replacement() {
+  sed_replacement "$(printf '%s' "$1" | sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')"
+}
+
+render_plist() {
+  local root home bun
+  local env_sed=()
+  root=$(plist_replacement "$CONFIG_ROOT")
+  home=$(plist_replacement "$HOME")
+  bun=$(plist_replacement "$BUN_PATH")
+  if [ "$CONFIG_ROOT" != "$HOME/.claude" ]; then
+    env_sed=(-e "s|<key>HOME</key>|<key>CLAUDE_CONFIG_DIR</key><string>$root</string><key>HOME</key>|")
+  fi
+  sed ${env_sed[@]+"${env_sed[@]}"} -e "s|__HOME__/\.claude|$root|g" -e "s|__HOME__|$home|g" -e "s|__BUN_PATH__|$bun|g"
+}
+
+unit_literal() {
+  local value=${1//%/%%}
+  value=${value//$'\n'/\\n}
+  printf '%s' "${value//$'\r'/\\r}"
+}
+
+unit_word() {
+  local value=$1
+  case "$value" in
+    *[[:space:]\"\'\\]*)
+      value=${value//\\/\\\\}
+      value=${value//\"/\\\"}
+      printf '"%s"' "$value"
+      ;;
+    *) printf '%s' "$value" ;;
+  esac
+}
+
+render_service() {
+  local root home bun home_env path_env root_env
+  local env_sed=()
+  root=$(sed_replacement "$(unit_literal "$CONFIG_ROOT")")
+  home=$(sed_replacement "$(unit_literal "$HOME")")
+  bun=$(unit_literal "$BUN_PATH")
+  bun=$(sed_replacement "$(unit_word "${bun//\$/\$\$}")")
+  home_env=$(sed_replacement "$(unit_word "HOME=$(unit_literal "$HOME")")")
+  path_env=$(sed_replacement "$(unit_word "PATH=$(unit_literal "$HOME")/.bun/bin:/usr/local/bin:/usr/bin:/bin")")
+  if [ "$CONFIG_ROOT" != "$HOME/.claude" ]; then
+    root_env=$(sed_replacement "$(unit_word "CLAUDE_CONFIG_DIR=$(unit_literal "$CONFIG_ROOT")")")
+    env_sed=(-e "/^Environment=\"\\{0,1\\}HOME=/s|^|Environment=$root_env\\
+|")
+  fi
+  sed -e "s|^Environment=HOME=__HOME__\$|Environment=$home_env|" \
+      -e "s|^Environment=PATH=__HOME__/\.bun/bin:/usr/local/bin:/usr/bin:/bin\$|Environment=$path_env|" \
+      ${env_sed[@]+"${env_sed[@]}"} -e "s|__HOME__/\.claude|$root|g" -e "s|__HOME__|$home|g" -e "s|__BUN_PATH__|$bun|g"
+}
+
 case "$1" in
   start)
     if [ "$OS" = "Linux" ]; then
@@ -41,16 +115,15 @@ case "$1" in
       echo "LifeOS Pulse started"
     else
       if [ ! -f "$PLIST_DST" ]; then
+        require_template "$PLIST_SRC"
         mkdir -p "$(dirname "$PLIST_DST")"
         # Substitute __HOME__ + __BUN_PATH__ placeholders (public template);
         # no-op on plists that already have literal paths.
-        sed -e "s|__HOME__|$HOME|g" -e "s|__BUN_PATH__|$BUN_PATH|g" "$PLIST_SRC" > "$PLIST_DST"
+        render_plist < "$PLIST_SRC" > "$PLIST_DST" || exit 1
       fi
       launchctl load "$PLIST_DST" 2>/dev/null
-      # `launchctl load` is a silent no-op when the agent is still registered
-      # (2026-09-06: restart printed "started" and left nothing on :31337 for
-      # a minute). Ask launchd, not the port — boot takes 10-15 s and a port
-      # poll would kickstart a healthy Pulse mid-start.
+      # If launchd still has the agent registered, load can succeed without starting it.
+      # Check registration and state directly because the port can stay closed during a healthy startup.
       sleep 1
       if ! launchctl print "gui/$(id -u)/$PLIST_NAME" 2>/dev/null | grep -q "state = running"; then
         launchctl kickstart -k "gui/$(id -u)/$PLIST_NAME" 2>/dev/null
@@ -103,14 +176,14 @@ case "$1" in
     if [ -f "$STATE_FILE" ]; then
       echo ""
       echo "Last job runs:"
-      bun -e "
-        const state = JSON.parse(require('fs').readFileSync('$STATE_FILE', 'utf-8'));
+      bun -e '
+        const state = JSON.parse(require("fs").readFileSync(process.argv[1], "utf-8"));
         for (const [name, info] of Object.entries(state.jobs)) {
           const ago = Math.round((Date.now() - info.lastRun) / 60000);
-          const status = info.consecutiveFailures > 0 ? ' [FAILING x' + info.consecutiveFailures + ']' : '';
-          console.log('  ' + name + ': ' + ago + ' min ago (' + info.lastResult + ')' + status);
+          const status = info.consecutiveFailures > 0 ? " [FAILING x" + info.consecutiveFailures + "]" : "";
+          console.log("  " + name + ": " + ago + " min ago (" + info.lastResult + ")" + status);
         }
-      " 2>/dev/null
+      ' "$STATE_FILE" 2>/dev/null
     fi
     ;;
 
@@ -118,6 +191,7 @@ case "$1" in
     mkdir -p "$PULSE_DIR/state" "$PULSE_DIR/logs"
 
     if [ "$OS" = "Linux" ]; then
+      require_template "$SERVICE_SRC"
       mkdir -p "$SYSTEMD_SERVICE_DIR"
       # Kill any prior pulse before installing fresh — prevents the stale-PID
       # / unbound-port half-dead state where a previous service-managed pulse
@@ -127,13 +201,14 @@ case "$1" in
       sleep 1
       # Substitute __HOME__ + __BUN_PATH__ placeholders (public template);
       # no-op on service files that already have literal paths.
-      sed -e "s|__HOME__|$HOME|g" -e "s|__BUN_PATH__|$BUN_PATH|g" "$SERVICE_SRC" > "$SERVICE_DST"
+      render_service < "$SERVICE_SRC" > "$SERVICE_DST" || exit 1
       # Ensure user services survive logout/reboot (no-op if already enabled)
       loginctl enable-linger "$USER" 2>/dev/null || true
       systemctl --user daemon-reload
       systemctl --user enable "$PLIST_NAME"
       systemctl --user start "$PLIST_NAME"
     else
+      require_template "$PLIST_SRC"
       # Cleanup any prior pulse before installing fresh — prevents the stale-PID
       # / unbound-port half-dead state where a previous launchd-managed pulse is
       # alive with open fds but never bound :31337.
@@ -146,7 +221,7 @@ case "$1" in
       # Substitute __HOME__ + __BUN_PATH__ placeholders (public template);
       # no-op on plists that already have literal paths.
       mkdir -p "$(dirname "$PLIST_DST")"
-      sed -e "s|__HOME__|$HOME|g" -e "s|__BUN_PATH__|$BUN_PATH|g" "$PLIST_SRC" > "$PLIST_DST"
+      render_plist < "$PLIST_SRC" > "$PLIST_DST" || exit 1
       # A failed load must not fall through to the port poll below: it reported
       # "did not bind" and pointed at a stderr log that never existed
       # (public issue #2256, @coygeek). Legacy `launchctl load` exits 0 on failure

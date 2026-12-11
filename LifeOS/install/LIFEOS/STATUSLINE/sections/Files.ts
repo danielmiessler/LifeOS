@@ -5,19 +5,19 @@ import type { State } from "../State";
 
 const GREEN = rgb(22, 163, 74);
 /**
- * Colour by share of the context window, tenths of a percent: under 10% green, 10–12% orange, over 12% up to 15%
- * coral, over 15% red (the principal, 2026-10-15).
+ * Colour by share of the context window, tenths of a percent: under 15% green, 15% up to 20% orange, 20% and over
+ * red.
  */
 export const sizeColor = (tenths: number): string =>
-  tenths > 150 ? P.ratingLow : tenths > 120 ? P.rating4 : tenths >= 100 ? P.rating5 : GREEN;
+  tenths >= 200 ? P.ratingLow : tenths >= 150 ? P.rating5 : GREEN;
 const tenthsOf = (bytes: number, max: number): number => max > 0 ? Math.trunc((Math.trunc(bytes / 4) * 1000) / max) : 0;
-/** The LD cell shows a whole percent (the principal, 2026-10-15); colour reads the shown number so the two agree. */
+/** The LD cell shows a whole percent; colour reads the shown number so the two agree. */
 const wholePercent = (tenths: number): number => Math.round(tenths / 10);
 
 /**
  * The startup-load cell: every startup file plus Claude Code's own skill, agent and MCP listings as one share of
  * the window (the last measured listing stands in until the transcript carries this session's). It sits at the
- * end of the CONTEXT row; the per-file breakdown rows were dropped on 2026-10-12, so the row is
+ * end of the CONTEXT row, so the row is
  * the context meter followed by one LD: N% cell.
  */
 export function startupLoad(state: State): { plain: string; cell: string } {

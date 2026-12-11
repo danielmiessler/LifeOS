@@ -3,7 +3,7 @@
  * Run: bun test .github/scripts/leak-scan.test.ts
  */
 import { test, expect } from 'bun:test';
-import { allowedSpans, scanText } from './leak-scan.ts';
+import { allowedSpans, RULES, scanText } from './leak-scan.ts';
 
 // scanText is the exported pure function; these assert rule behavior directly.
 
@@ -25,6 +25,17 @@ test('home path, private IP, and secret assignment are caught', () => {
   expect(scanText('f.ts', text, [homeRule], []).length).toBe(1);
   expect(scanText('f.ts', text, [ipRule], []).length).toBe(1);
   expect(scanText('f.ts', text, [envRule], []).length).toBe(1);
+});
+
+// The real home-path rule: exactly /Users/Shared (macOS's shared folder) passes; a user's home still fails.
+test('home-path: /Users/Shared is not a home; /Users/<name>, a longer name and /home/Shared still fail', () => {
+  const homePath = RULES.find((r) => r.id === 'home-path')!;
+  const hits = (line: string) => scanText('f.ts', line, [homePath], []).length;
+  expect(hits('const dir = "/Users/Shared/Plug-Ins"')).toBe(0);
+  expect(hits('readdirSync(SYS + "/Users/Shared")')).toBe(0);
+  expect(hits('const p = "/Users/alice/Library"')).toBe(1);
+  expect(hits('const p = "/Users/Sharedfolks/x"')).toBe(1);
+  expect(hits('const p = "/home/Shared/x"')).toBe(1);
 });
 
 // ISC-3: env indirection is NOT a finding.

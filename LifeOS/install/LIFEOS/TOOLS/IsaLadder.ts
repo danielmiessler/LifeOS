@@ -19,8 +19,9 @@
  *   verify-invariants --snapshot <file>               prove a migration changed none of them
  *   verify-commit <repo> <commit>                     same proof per ISA.md in one commit (parent vs commit), immune to later edits
  *   migrate <isa...> | --list … [--full] [--vendor v] [--level l] [--concurrency n] [--dry-run]
- *                                                     write the ladder (model authors L3/L2, and L1 with --full)
- *   drift <isa...> | --list … [--out file]            criteria-only restatement vs stated L3
+ *                                                     write and validate all required ladder levels
+ *   drift <isa...> | --list … [--out file] [--no-cache]  criteria-only restatement vs stated L3 (a verdict is reused until the L3,
+ *                                                     criteria, judge models or prompts change; --no-cache judges again)
  *   doc-sweep                                         live docs must not tell a writer to create `## Goal`
  *   list system|project|task                          print the discovered set
  *
@@ -28,12 +29,15 @@
  */
 
 import { createHash } from "crypto";
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync, lstatSync, realpathSync } from "fs";
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync, lstatSync, realpathSync, renameSync } from "fs";
 import { homedir } from "os";
-import { join, resolve, sep } from "path";
-import { invariant } from "./Invariant";
-import { getClaudeDir } from "./Paths";
+import { basename, dirname, join, resolve, sep } from "path";
+import { invariant, InvariantViolation } from "./Invariant";
+import type { InferenceOptions, InferenceResult } from "./Inference";
+import { expandPath, getClaudeDir } from "./Paths";
+import { lifeosUserDir } from "./LifeosConfig";
 import { isaBody, parseIsaClaimsText } from "./lib/IsaClaims";
+import { isaSections } from "./lib/IsaSections";
 
 const HOME = homedir();
 const CLAUDE = getClaudeDir();
@@ -53,9 +57,9 @@ export interface Ladder {
   l1: string | null;
 }
 
-function splitFrontmatter(text: string): { fm: string; body: string } {
-  const m = text.match(/^---\n[\s\S]*?\n---\n?/);
-  return m ? { fm: m[0], body: text.slice(m[0].length) } : { fm: "", body: text };
+function splitFrontmatter(text: string): { fm: string; body: string; yaml: string } {
+  const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---[^\S\r\n]*(?:\r?\n|$)/);
+  return m ? { fm: m[0], body: text.slice(m[0].length), yaml: m[1]! } : { fm: "", body: text, yaml: "" };
 }
 
 export function frontmatterMap(text: string): Record<string, string> {
@@ -69,40 +73,57 @@ export function frontmatterMap(text: string): Record<string, string> {
   return out;
 }
 
-/** Strip fenced code blocks so example headings inside them are never read as structure. */
-function maskFences(body: string): string {
-  return body.replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, (b) => b.replace(/[^\n]/g, " "));
+/** Only prose can supply a ladder level or its bullet points. */
+function ladderProse(body: string): string {
+  let fence: string | undefined;
+  return body.split("\n").map((line) => {
+    if (fence) {
+      const close = line.trim();
+      if (/^(?:`{3,}|~{3,})$/.test(close) && close[0] === fence[0] && close.length >= fence.length) fence = undefined;
+      return "";
+    }
+    const open = /^\s*(?:(`{3,})[^`]*|(~{3,}).*)$/.exec(line.replace(/\r$/, ""));
+    fence = open?.[1] ?? open?.[2];
+    return fence ? "" : line;
+  }).join("\n").trim();
 }
 
-/** H2 sections of the body, in order, with offsets into the ORIGINAL body. */
-export function h2Sections(body: string): { title: string; start: number; end: number; contentStart: number }[] {
-  const masked = maskFences(body);
+type H2Section = { title: string; start: number; end: number; contentStart: number };
+
+/** The historical H2 boundaries the ISA upgrade, thoroughness and template tools read. */
+export function h2Sections(body: string): H2Section[] {
+  const masked = body.replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, (b) => b.replace(/[^\n]/g, " "));
   const re = /^##[ \t]+([^\n]+)$/gm;
-  const heads: { title: string; start: number; contentStart: number }[] = [];
+  const heads: Omit<H2Section, "end">[] = [];
   let m: RegExpExecArray | null;
   while ((m = re.exec(masked))) heads.push({ title: m[1]!.trim(), start: m.index, contentStart: m.index + m[0].length + 1 });
-  return heads.map((h, i) => ({ ...h, end: i + 1 < heads.length ? heads[i + 1]!.start : body.length }));
+  return heads.map((h, i) => ({ ...h, end: heads[i + 1]?.start ?? body.length }));
+}
+
+/** H2 sections of the body, in order, with offsets into the original body. */
+export function isaH2Sections(body: string): H2Section[] {
+  const heads = isaSections(body).filter((h) => h.level === 2);
+  return heads.map((h, i) => ({ title: h.title, start: h.start, contentStart: h.bodyStart, end: heads[i + 1]?.start ?? body.length }));
 }
 
 function h3Blocks(section: string): Map<string, string> {
   const out = new Map<string, string>();
-  const re = /^###[ \t]+(L[123])\b[^\n]*$/gm;
-  const heads: { key: string; start: number; cstart: number }[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(section))) heads.push({ key: m[1]!, start: m.index, cstart: m.index + m[0].length });
-  heads.forEach((h, i) => out.set(h.key, section.slice(h.cstart, i + 1 < heads.length ? heads[i + 1]!.start : section.length).trim()));
+  for (const h of isaSections(section)) {
+    const key = h.level === 3 && /^(L[123])\b/.exec(h.title)?.[1];
+    if (key) out.set(key, section.slice(h.bodyStart, h.end).trim());
+  }
   return out;
 }
 
 export function parseLadder(text: string): Ladder {
   const { body } = splitFrontmatter(text);
-  const secs = h2Sections(body);
+  const secs = isaH2Sections(body);
   const idx = secs.findIndex((s) => /^Ideal State\s*$/i.test(s.title));
   const empty: Ladder = { present: false, firstSection: false, l3: null, l2Sentence: null, l2Bullets: [], l2Present: false, l1: null };
   if (idx === -1) return empty;
   const s = secs[idx]!;
   const blocks = h3Blocks(body.slice(s.contentStart, s.end));
-  const l2 = blocks.get("L2") ?? null;
+  const l2 = blocks.has("L2") ? ladderProse(blocks.get("L2")!) : null;
   let l2Sentence: string | null = null;
   const l2Bullets: string[] = [];
   if (l2) {
@@ -117,11 +138,11 @@ export function parseLadder(text: string): Ladder {
   return {
     present: true,
     firstSection: idx === 0,
-    l3: blocks.get("L3")?.replace(/\s+/g, " ").trim() || null,
+    l3: ladderProse(blocks.get("L3") ?? "").replace(/\s+/g, " ") || null,
     l2Sentence,
     l2Bullets,
     l2Present: l2 !== null,
-    l1: blocks.get("L1") || null,
+    l1: ladderProse(blocks.get("L1") ?? "") || null,
   };
 }
 
@@ -149,7 +170,7 @@ function isTaskScale(path: string): boolean {
 /** L2 is required on project, system, and feature-bearing ISAs. */
 function isaNeedsL2(path: string, text: string): boolean {
   if (!isTaskScale(path)) return true; // system + project ISAs
-  return /^##\s+Features\s*$/m.test(text) || /^##\s+Articulation\s*$/m.test(text) || /^###\s+L1\b/m.test(text);
+  return isaSections(text).some((h) => (h.level === 2 && /^(Features|Articulation)$/.test(h.title)) || (h.level === 3 && /^L1\b/.test(h.title)));
 }
 
 /** L1 is required on project and system ISAs; on a task ISA `## Vision` may carry the articulation. */
@@ -245,6 +266,25 @@ export function discover(scope: Scope, unreadable?: string[]): string[] {
   return settle(unreadable, (sink) => discoverInto(scope, sink));
 }
 
+/** Extra discovery roots and archive naming rules belong to the installation. */
+function discoveryRoots(unreadable: string[]): { roots: string[]; excludedNames: string[] } {
+  const path = join(lifeosUserDir(), "CONFIG", "isa-ladder.json");
+  const strings = (value: unknown): string[] => Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim())
+    : [];
+  try {
+    const config = JSON.parse(readFileSync(path, "utf8"));
+    return {
+      roots: strings(config.projectRoots).map((path) => resolve(HOME, expandPath(path))),
+      excludedNames: strings(config.excludeDirectoryNameContains).map((name) => name.toLowerCase()),
+    };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") unreadable.push(path);
+    return { roots: [], excludedNames: [] };
+  }
+}
+
 function discoverInto(scope: Scope, unreadable: string[]): string[] {
   const out: string[] = [];
   if (scope === "task") {
@@ -260,13 +300,14 @@ function discoverInto(scope: Scope, unreadable: string[]): string[] {
   } else if (scope === "system") {
     walkInto(CLAUDE, (dir) => /\/LIFEOS\/(MEMORY|LIFEOS_RELEASES)$/.test(dir) || /\/(projects|file-history|shell-snapshots|todos|debug|plugins)$/.test(dir), out, 0, unreadable);
   } else {
-    for (const root of [join(HOME, "Projects"), join(HOME, "LocalProjects")]) {
+    const { roots, excludedNames } = discoveryRoots(unreadable);
+    for (const root of roots) {
       if (!rootPresent(root, unreadable)) continue;
       for (const d of listRoot(root, unreadable) ?? []) {
         const repo = join(root, d);
-        if (/OLD-archived/i.test(d) || isLinkedWorktree(repo)) continue;
+        if (excludedNames.some((name) => d.toLowerCase().includes(name)) || isLinkedWorktree(repo)) continue;
         try { if (!statSync(repo).isDirectory()) continue; } catch { unreadable.push(repo); continue; }
-        // `runs/` holds generated benchmark artifacts (arc-code), which are data, never working ISAs.
+        // `runs/` holds generated benchmark artifacts rather than working ISAs.
         walkInto(repo, (dir) => isLinkedWorktree(dir) || /\/runs$/.test(dir), out, 0, unreadable);
       }
     }
@@ -295,7 +336,7 @@ export function checkText(path: string, text: string): CheckResult {
   const warnings: string[] = [];
   const L = parseLadder(text);
   const { body } = splitFrontmatter(text);
-  const titles = h2Sections(body).map((s) => s.title);
+  const titles = isaH2Sections(body).map((s) => s.title);
   if (!L.present) errors.push("no `## Ideal State` section");
   else {
     if (!L.firstSection) errors.push("`## Ideal State` is not the first body section");
@@ -339,7 +380,7 @@ export function invariantsOf(text: string): Record<string, string> {
   const boxes = text.split("\n").filter((l) => /^\s*-\s*\[[ xX]\]\s/.test(l)).map((l) => l.trim());
   const criteria = [...parsed, "--", ...boxes].join("\n");
   const { body } = splitFrontmatter(text);
-  const secs = h2Sections(body);
+  const secs = isaH2Sections(body);
   const ts = secs.find((s) => /^Test Strategy\b/i.test(s.title));
   // Every section except the three the ladder legitimately absorbs must survive.
   const sections = secs.map((s) => s.title).filter((x) => !/^(Goal|Articulation|Ideal State)\s*$/i.test(x)).sort().join("|");
@@ -360,11 +401,15 @@ export interface LadderWords { l3: string; l2_sentence?: string; l2_bullets?: st
 /** Rebuild the body so `## Ideal State` comes first; `## Goal` is removed and `## Articulation` moves into L1. */
 export function applyLadder(text: string, words: LadderWords): string {
   const { fm, body } = splitFrontmatter(text);
-  const secs = h2Sections(body);
+  const secs = isaH2Sections(body);
   const goal = secs.find((s) => /^Goal\s*$/i.test(s.title));
   const artic = secs.find((s) => /^Articulation\s*$/i.test(s.title));
   const existing = secs.find((s) => /^Ideal State\s*$/i.test(s.title));
-  const l1 = (artic ? body.slice(artic.contentStart, artic.end).trim() : words.l1?.trim()) || "";
+  const legacyProse = artic ? body.slice(artic.contentStart, artic.end).trim() : "";
+  const previousL1 = existing && h3Blocks(body.slice(existing.contentStart, existing.end)).get("L1");
+  let l1 = words.l1?.trim() ?? "";
+  if (legacyProse) l1 = ladderProse(legacyProse) ? legacyProse : [l1, legacyProse].filter(Boolean).join("\n\n");
+  else if (previousL1 && ladderProse(previousL1) === l1) l1 = previousL1;
   invariant(words.l3 && words.l3.trim().length > 0, "applyLadder called without an L3");
   invariant(!(words.l2_bullets && words.l2_bullets.length !== 4), `applyLadder called with ${words.l2_bullets?.length} L2 bullets`);
 
@@ -375,9 +420,9 @@ export function applyLadder(text: string, words: LadderWords): string {
   rest += body.slice(cursor);
 
   // Everything before the first H2 (a title line, preamble) stays above the ladder.
-  const firstH2 = rest.search(/^##[ \t]/m);
-  const preamble = firstH2 === -1 ? rest : rest.slice(0, firstH2);
-  const after = firstH2 === -1 ? "" : rest.slice(firstH2);
+  const firstH2 = isaH2Sections(rest)[0]?.start ?? rest.length;
+  const preamble = rest.slice(0, firstH2);
+  const after = rest.slice(firstH2);
 
   let ladder = `## Ideal State\n\n### L3 · One sentence\n\n${words.l3.trim()}\n`;
   if (words.l2_sentence && words.l2_bullets?.length === 4) {
@@ -405,14 +450,18 @@ Rules:
 
 Reply with JSON only: {"l3": "...", "l2_sentence": "...", "l2_bullets": ["...","...","...","..."], "l1": "..."} and omit keys you were not asked for.`;
 
+let inferenceModule: Promise<typeof import("./Inference")> | undefined;
+
 /** Ask a model for only the ladder levels that are missing or invalid; valid levels a human wrote are kept verbatim. */
-async function authorWords(path: string, text: string, keep: Partial<LadderWords>, opts: { full: boolean; vendor: string; level: string }): Promise<LadderWords> {
-  const { inference } = await import("./Inference");
+async function authorWords(path: string, text: string, keep: Partial<LadderWords>, opts: { vendor: string; level: string }): Promise<LadderWords> {
   const wantL3 = !keep.l3;
   const wantL2 = isaNeedsL2(path, text) && !keep.l2_sentence;
-  const wantL1 = opts.full && isaNeedsL1(path) && !keep.l1;
+  const { body } = splitFrontmatter(text);
+  const artic = isaH2Sections(body).find((s) => /^Articulation$/i.test(s.title));
+  const wantL1 = isaNeedsL1(path) && !keep.l1 && !(artic && ladderProse(body.slice(artic.contentStart, artic.end)));
   const asks = [...(wantL3 ? ["l3"] : []), ...(wantL2 ? ["l2_sentence", "l2_bullets"] : []), ...(wantL1 ? ["l1"] : [])];
   if (!asks.length) return keep as LadderWords;
+  const { inference } = await (inferenceModule ??= import("./Inference"));
   const clipped = text.length > 60_000 ? text.slice(0, 60_000) + "\n…[truncated]" : text;
   for (let attempt = 1; attempt <= 3; attempt++) {
     const r = await inference({
@@ -439,8 +488,14 @@ async function authorWords(path: string, text: string, keep: Partial<LadderWords
 }
 
 async function pool<T>(items: T[], n: number, fn: (t: T) => Promise<void>): Promise<void> {
-  let i = 0;
-  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (i < items.length) await fn(items[i++]!); }));
+  let next = 0, processed = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
+    while (next < items.length) {
+      await fn(items[next++]!);
+      processed++;
+    }
+  }));
+  invariant(processed === items.length, `processed ${processed} of ${items.length} selected ISAs`);
 }
 
 // ── Drift: does the criteria set add up to the stated L3? ───────────────────
@@ -469,29 +524,46 @@ function realUnder(root: string, p: string): string | null {
 /** A slug that names one WORK entry: a single path segment (no separator, no NUL), never `.` or `..`. */
 const CHILD_SLUG = /^(?!\.\.?$)[^/\0]+$/;
 
+function isaFrontmatter(text: string): Record<string, unknown> {
+  const { yaml } = splitFrontmatter(text);
+  return yaml ? Bun.YAML.parse(yaml) as Record<string, unknown> ?? {} : {};
+}
+
 /**
  * Child ISAs named in `children:` (ISAHierarchy). A parent holds the product's intent and
  * its children own the subsystem criteria, so drift on a parent must read the whole tree.
- * Resolved by slug: a task ISA under MEMORY/WORK, or any ISA.md under the parent's directory.
+ * Every parent can resolve slugs below its own directory. Only a task ISA directly under
+ * MEMORY/WORK can also resolve sibling tasks by WORK slug.
  * A location that cannot be read goes into `unreadable`; without it, the call throws
  * DiscoveryIncomplete, never returning a smaller tree (S077).
  */
 export function childIsaPaths(path: string, text: string, unreadable?: string[]): string[] {
-  const raw = frontmatterMap(text).children ?? "";
-  const slugs = raw.replace(/^\[|\]$/g, "").split(",").map((s) => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
-  if (!slugs.length) return [];
   return settle(unreadable, (sink) => {
+    let raw: unknown;
+    try { raw = isaFrontmatter(text).children; } catch {
+      sink.push(`${path} (invalid YAML frontmatter)`);
+      return [];
+    }
+    const slugs = typeof raw === "string" ? raw.split(",").map((s) => s.trim()) : raw ?? [];
+    if (!Array.isArray(slugs) || slugs.some((slug) => typeof slug !== "string" || !slug.trim())) {
+      sink.push(`${path} (invalid children list)`);
+      return [];
+    }
+    if (!slugs.length) return [];
+    let realParent: string;
+    try { realParent = realpathSync(path); } catch { sink.push(path); return []; }
+    const workTask = basename(realParent) === "ISA.md" && dirname(dirname(realParent)) === WORK_REAL;
     const local: string[] = [];
-    walkInto(join(path, ".."), () => false, local, 0, sink);
     const out: string[] = [];
+    let localScanned = false;
     for (const slug of slugs) {
       // WORK is searched only for a slug that is one entry name, and the hit must really sit under WORK: a traversal or
       // absolute slug, or a WORK entry that is a symlink out of WORK, would feed an unrelated file to the drift judge (S078).
       // The local lookup compares frontmatter slugs and builds no path, so every slug may use it, as before.
-      if (CHILD_SLUG.test(slug)) {
+      if (workTask && CHILD_SLUG.test(slug)) {
         const lexical = join(WORK, slug, "ISA.md");
         let present = false;
-        try { statSync(lexical); present = true; } catch (e) {
+        try { present = statSync(lexical).isFile(); } catch (e) {
           // existsSync reads a permission error as "absent"; only a true absence may fall through quietly.
           const code = (e as NodeJS.ErrnoException).code;
           if (code !== "ENOENT" && code !== "ENOTDIR") sink.push(join(WORK, slug));
@@ -499,8 +571,19 @@ export function childIsaPaths(path: string, text: string, unreadable?: string[])
         const work = present ? realUnder(WORK, lexical) : null;
         if (work) { out.push(work); continue; }
       }
-      const hit = local.find((p) => p !== path && frontmatterMap(readFileSync(p, "utf8")).slug === slug);
+      if (!localScanned) {
+        walkInto(dirname(realParent), (dir) => !workTask && dir === WORK_REAL, local, 0, sink);
+        localScanned = true;
+      }
+      const hit = local.find((p) => {
+        if (p === realParent) return false;
+        try { return isaFrontmatter(readFileSync(p, "utf8")).slug === slug; } catch {
+          sink.push(p);
+          return false;
+        }
+      });
       if (hit) out.push(hit);
+      else sink.push(`${path} (unresolved child ${slug})`);
     }
     return out;
   });
@@ -530,27 +613,111 @@ export function fitCriteria(criteria: string, budget: number): string {
 // "Cannot access 'INFERENCE_DISABLED_FLAG' before initialization" (Bun 1.3; see Review.ts defaultReviewer).
 let judgeModule: Promise<typeof import("../ASSAY/JudgeCall")> | null = null;
 
-async function driftOne(path: string): Promise<Record<string, unknown>> {
-  const { judgeText } = await (judgeModule ??= import("../ASSAY/JudgeCall"));
+/** Bump when a drift prompt, the criteria fit or the cached shapes change, so no verdict made under the old ones is reused. */
+export const DRIFT_CACHE_VERSION = "drift-1";
+const DRIFT_RESTATE_LANE = { vendor: "openai", level: "medium" } as const;
+const DRIFT_JUDGE_LANE = { vendor: "anthropic", level: "medium" } as const;
+
+type DriftKind = "restate" | "judge";
+export interface DriftCache {
+  get(kind: DriftKind, key: string): unknown;
+  set(kind: DriftKind, key: string, value: unknown): void;
+}
+export interface DriftDeps {
+  judge?: (o: InferenceOptions) => Promise<InferenceResult>;
+  /** Where verdicts are kept between runs; null runs with no cache. Default: the owner-only cache root. */
+  cache?: DriftCache | null;
+  /** Judge again even when a verdict is cached (the fresh answer is still stored). */
+  fresh?: boolean;
+  /** The models the two lanes resolve to, part of every cache key. Default: models.ts. */
+  modelIds?: { restate: string; judge: string };
+}
+
+const sha256 = (s: string): string => createHash("sha256").update(s).digest("hex");
+
+/** One JSON file per verdict under `dir`, written whole then renamed, so a torn write is never read. */
+export function driftFileCache(dir: string): DriftCache {
+  return {
+    get(kind, key) {
+      try { return JSON.parse(readFileSync(join(dir, `${kind}-${key}.json`), "utf8")); } catch { return undefined; } // a torn or unreadable entry is a miss: judge again
+    },
+    set(kind, key, value) {
+      invariant(kind === "restate" || kind === "judge", `unknown drift cache kind ${String(kind)}`);
+      invariant(/^[0-9a-f]{64}$/.test(key), `drift cache key ${key} is not a sha256`);
+      const file = join(dir, `${kind}-${key}.json`);
+      const tmp = `${file}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify(value));
+      renameSync(tmp, file);
+    },
+  };
+}
+
+async function defaultDriftCache(): Promise<DriftCache | null> {
+  try {
+    const { cacheDir } = await import("./lib/CacheDir");
+    return driftFileCache(cacheDir("lifeos-isa-drift"));
+  } catch (e) {
+    if (e instanceof InvariantViolation) throw e;
+    console.error(`IsaLadder: the drift cache is unavailable (${(e as Error).message}); judging without it`);
+    return null;
+  }
+}
+
+async function defaultDriftModelIds(): Promise<{ restate: string; judge: string }> {
+  const { CROSS_VENDOR, CURRENT, EFFORT_MODEL } = await import("./models");
+  const restate = CROSS_VENDOR.openaiMedium, judge = CURRENT[EFFORT_MODEL.medium];
+  invariant(restate && judge, "models.ts names no medium model for the drift lanes");
+  return { restate, judge };
+}
+
+const cachedRestatement = (v: unknown): string | null => (v && typeof v === "object" && typeof (v as { l3?: unknown }).l3 === "string" && (v as { l3: string }).l3.trim() ? (v as { l3: string }).l3 : null);
+const cachedJudgement = (v: unknown): { verdict: string; reason: string } | null => {
+  const j = v as { verdict?: unknown; reason?: unknown } | null | undefined;
+  return j && typeof j.verdict === "string" && JUDGED_VERDICTS.has(j.verdict) && typeof j.reason === "string" ? { verdict: j.verdict, reason: j.reason } : null;
+};
+
+export async function driftOne(path: string, deps: DriftDeps = {}): Promise<Record<string, unknown>> {
   const text = readFileSync(path, "utf8");
   const L = parseLadder(text);
-  // A child list read from a partly unreadable tree would judge part of the criteria as the whole (S077).
-  let children: string[];
-  try { children = childIsaPaths(path, text); } catch (e) {
-    if (e instanceof DiscoveryIncomplete) return { path, verdict: "error", error: e.message };
-    throw e;
+  const children: string[] = [];
+  const criteria = criteriaLines(text);
+  const visited = new Set([realpathSync(path)]);
+  try {
+    const pending = childIsaPaths(resolve(path), text);
+    for (let i = 0; i < pending.length; i++) {
+      const child = realpathSync(pending[i]!);
+      if (visited.has(child)) continue;
+      visited.add(child);
+      children.push(child);
+      const content = readFileSync(child, "utf8");
+      criteria.push(...criteriaLines(content).map((line) => `[child ISA] ${line}`));
+      pending.push(...childIsaPaths(child, content));
+    }
+  } catch (e) {
+    return { path, verdict: "error", error: (e as Error).message };
   }
-  const criteria = [
-    ...criteriaLines(text),
-    ...children.flatMap((c) => criteriaLines(readFileSync(c, "utf8")).map((l) => `[child ISA] ${l}`)),
-  ].join("\n");
   if (!L.l3) return { path, verdict: "no-l3" };
-  if (!criteria.trim()) return { path, verdict: "no-criteria", stated: L.l3 };
-  const r1 = await judgeText({ systemPrompt: RESTATE_SYSTEM, userPrompt: fitCriteria(criteria, 40_000), level: "medium", expectJson: true, vendor: "openai", timeout: 120_000 });
-  const inferred = (r1.parsed as { l3?: string } | undefined)?.l3;
-  if (!inferred) return { path, verdict: "error", error: r1.error ?? "no restatement" };
-  const r2 = await judgeText({ systemPrompt: JUDGE_SYSTEM, userPrompt: `STATED: ${L.l3}\n\nINFERRED: ${inferred}`, level: "medium", expectJson: true, vendor: "anthropic", timeout: 120_000 });
+  if (!criteria.length) return { path, verdict: "no-criteria", stated: L.l3 };
+  const judgeText = deps.judge ?? (await (judgeModule ??= import("../ASSAY/JudgeCall"))).judgeText;
+  const cache = deps.cache === undefined ? await defaultDriftCache() : deps.cache;
+  const ids = deps.modelIds ?? await defaultDriftModelIds();
+  const fitted = fitCriteria(criteria.join("\n"), 40_000);
+  const restateKey = sha256(JSON.stringify([DRIFT_CACHE_VERSION, "restate", RESTATE_SYSTEM, DRIFT_RESTATE_LANE, ids.restate, fitted]));
+  let inferred = deps.fresh ? null : cachedRestatement(cache?.get("restate", restateKey));
+  if (!inferred) {
+    const r1 = await judgeText({ systemPrompt: RESTATE_SYSTEM, userPrompt: fitted, level: DRIFT_RESTATE_LANE.level, expectJson: true, vendor: DRIFT_RESTATE_LANE.vendor, timeout: 120_000 });
+    const fresh = (r1.parsed as { l3?: string } | undefined)?.l3;
+    if (!fresh) return { path, verdict: "error", error: r1.error ?? "no restatement" };
+    if (r1.success) cache?.set("restate", restateKey, { l3: fresh });
+    inferred = fresh;
+  }
+  const judgeKey = sha256(JSON.stringify([DRIFT_CACHE_VERSION, "judge", JUDGE_SYSTEM, DRIFT_JUDGE_LANE, ids.judge, L.l3, inferred]));
+  const hit = deps.fresh ? null : cachedJudgement(cache?.get("judge", judgeKey));
+  if (hit) return { path, stated: L.l3, inferred, verdict: hit.verdict, reason: hit.reason, cached: true, ...(children.length ? { children } : {}) };
+  const r2 = await judgeText({ systemPrompt: JUDGE_SYSTEM, userPrompt: `STATED: ${L.l3}\n\nINFERRED: ${inferred}`, level: DRIFT_JUDGE_LANE.level, expectJson: true, vendor: DRIFT_JUDGE_LANE.vendor, timeout: 120_000 });
   const j = r2.parsed as { verdict?: string; reason?: string } | undefined;
+  const judged = r2.success ? cachedJudgement(j) : null;
+  if (judged) cache?.set("judge", judgeKey, judged);
   return { path, stated: L.l3, inferred, verdict: j?.verdict ?? "error", reason: j?.reason ?? r2.error, ...(children.length ? { children } : {}) };
 }
 
@@ -563,8 +730,7 @@ export const DOC_ROOTS = [
   "LIFEOS/DOCUMENTATION/Bunker",
   "skills/ISA",
   "skills/Development",
-  "LIFEOS/LIFEOS_SYSTEM_PROMPT.md",
-  "CLAUDE.md",
+  "LIFEOS/CONSTITUTION.md",
 ];
 const LEGACY_OK = /legacy|retired|retire|folded|folds|formerly|was `## |previous|pre-v2\.28|v2\.2[0-7]|Spec v2\.[0-9]\b|historical|still parse|accept|moves into|moved into|becomes|replaces|leftover/i;
 
@@ -581,7 +747,7 @@ export function docSweep(): { file: string; line: number; text: string }[] {
   };
   for (const r of DOC_ROOTS) walk(join(CLAUDE, r));
   if (unreadable.length) throw new DiscoveryIncomplete(unreadable);
-  const latest = join(CLAUDE, "LIFEOS/ALGORITHM", `v${readFileSync(join(CLAUDE, "LIFEOS/ALGORITHM/LATEST"), "utf8").trim()}.md`);
+  const latest = join(CLAUDE, "LIFEOS/CONSTITUTION.md"); // the Algorithm's home since 2026-11-06
   files.push(latest);
   for (const f of files) {
     readFileSync(f, "utf8").split("\n").forEach((l, i) => {
@@ -607,6 +773,14 @@ function targets(args: string[], unreadable?: string[]): string[] {
 function flag(args: string[], name: string, dflt: string): string {
   const i = args.indexOf(name);
   return i !== -1 && args[i + 1] ? args[i + 1]! : dflt;
+}
+
+function concurrency(args: string[], defaultValue: number): number {
+  const index = args.indexOf("--concurrency");
+  if (index === -1) return defaultValue;
+  const value = Number(args[index + 1]);
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error("--concurrency needs a positive integer");
+  return value;
 }
 
 export type VerifyGit = (...a: string[]) => { ok: boolean; out: string };
@@ -707,13 +881,14 @@ async function main(): Promise<number> {
       return v.bad.length || v.errors.length ? 1 : 0;
     }
     case "migrate": {
+      const workers = concurrency(args, 8);
       const unreadable: string[] = [];
       const paths = targets(args, unreadable);
-      const opts = { full: args.includes("--full"), vendor: flag(args, "--vendor", "openai"), level: flag(args, "--level", "medium") };
+      const opts = { vendor: flag(args, "--vendor", "openai"), level: flag(args, "--level", "medium") };
       const dry = args.includes("--dry-run");
       let done = 0, skipped = 0;
       const failed: string[] = [];
-      await pool(paths, Number(flag(args, "--concurrency", "8")), async (p) => {
+      await pool(paths, workers, async (p) => {
         const text = readFileSync(p, "utf8");
         if (!checkText(p, text).errors.length) { skipped++; return; }
         try {
@@ -725,6 +900,8 @@ async function main(): Promise<number> {
           if (L.l1) keep.l1 = L.l1;
           const words = await authorWords(p, text, keep, opts);
           const next = applyLadder(text, words);
+          const { errors } = checkText(p, next);
+          if (errors.length) throw new Error(errors.join("; "));
           if (dry) console.log(`--- ${p}\n${next.slice(0, 1600)}\n`);
           else writeFileSync(p, next);
           done++;
@@ -739,11 +916,12 @@ async function main(): Promise<number> {
       return failed.length ? 1 : 0;
     }
     case "drift": {
+      const workers = concurrency(args, 6);
       const unreadable: string[] = [];
       const paths = targets(args, unreadable);
       const out = flag(args, "--out", "");
       const rows: Record<string, unknown>[] = [];
-      await pool(paths, Number(flag(args, "--concurrency", "6")), async (p) => { rows.push(await driftOne(p)); });
+      await pool(paths, workers, async (p) => { rows.push(await driftOne(p, { fresh: args.includes("--no-cache") })); });
       if (out) writeFileSync(out, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
       const off = rows.filter((r) => r.verdict === "divergent" || r.verdict === "partial");
       for (const r of off) console.log(`${r.verdict === "divergent" ? "✗" : "~"} ${r.path}\n    stated:   ${r.stated}\n    inferred: ${r.inferred}\n    ${r.reason}`);

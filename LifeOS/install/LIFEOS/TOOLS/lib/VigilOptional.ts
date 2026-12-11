@@ -2,18 +2,18 @@
  * Optional Vigil access for files that ship publicly.
  *
  * Vigil (LIFEOS/VIGIL) is a private zone, so a shipped file never imports it by a literal or static path:
- * ShadowRelease's assertStagedOptionalImports refuses the cut when one does. These loaders resolve Vigil by a
+ * the release build's import check refuses the cut when one does. These loaders resolve Vigil by a
  * computed path and return null when it is absent, so a public install simply emits nothing. Loading is
  * synchronous (require), so a caller keeps its old sync semantics and an emit error still reaches it.
  *
  * VIGIL_DIR overrides the directory, the same variable EvalSample and ISAGate honour.
  *
- * STATVS migration (design §1.3, §3 Lane E1, S12): events are written by STATVS `writeEvent`
- * (LIFEOS/STATVS/lib/event.ts), loaded the same optional way, so this file keeps its name and exports and its
- * importers need no change. Adapter modules are looked up under STATVS/adapters first, then VIGIL/adapters (lane C
+ * Replay migration (design §1.3, §3 Lane E1, S12): events are written by Replay `writeEvent`
+ * (LIFEOS/REPLAY/lib/event.ts), loaded the same optional way, so this file keeps its name and exports and its
+ * importers need no change. Adapter modules are looked up under REPLAY/adapters first, then VIGIL/adapters (lane C
  * moves them in p2). Until p3: an explicit VIGIL_DIR still names the emitter (a test's fake Vigil, or a simulated
- * public install), and an install without STATVS falls back to Vigil's own emit.
- * @version 1.1.0
+ * public install), and an install without Replay falls back to Vigil's own emit.
+ * @version 1.0.1.0
  */
 import { existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -31,8 +31,8 @@ export type VigilEvent = {
 /** The Vigil code directory: VIGIL_DIR, else LIFEOS/VIGIL beside this tree. */
 export const vigilDir = (): string => process.env.VIGIL_DIR || join(import.meta.dir, "../../VIGIL");
 
-/** The STATVS code directory, LIFEOS/STATVS beside this tree. (STATVS_DIR names the record, never this.) */
-export const statvsCodeDir = (): string => join(import.meta.dir, "../../STATVS");
+/** The Replay code directory, LIFEOS/REPLAY beside this tree. (STATVS_DIR names the record, never this.) */
+export const replayCodeDir = (): string => join(import.meta.dir, "../../REPLAY");
 
 /** One Vigil module by file name, or null when Vigil is not installed. */
 export function loadVigilModule<T>(file: string): T | null {
@@ -41,8 +41,8 @@ export function loadVigilModule<T>(file: string): T | null {
   return require(path) as T;
 }
 
-/** One adapter module by file name, from the first of STATVS/adapters and VIGIL/adapters that holds it; null when neither does. */
-export function loadAdapterModule<T>(file: string, dirs: string[] = [join(statvsCodeDir(), "adapters"), join(vigilDir(), "adapters")]): T | null {
+/** One adapter module by file name, from the first of REPLAY/adapters and VIGIL/adapters that holds it; null when neither does. */
+export function loadAdapterModule<T>(file: string, dirs: string[] = [join(replayCodeDir(), "adapters"), join(vigilDir(), "adapters")]): T | null {
   for (const dir of dirs) {
     const path = join(dir, file);
     if (existsSync(path)) return require(path) as T;
@@ -50,7 +50,7 @@ export function loadAdapterModule<T>(file: string, dirs: string[] = [join(statvs
   return null;
 }
 
-/** What a write returns, narrowed from STATVS `writeEvent`'s outcome to what callers check. */
+/** What a write returns, narrowed from Replay `writeEvent`'s outcome to what callers check. */
 export type VigilWriteResult = { ok: true; event_id: string } | { ok: false; event_id: string; refused: string };
 type EventWriter = (event: VigilEvent) => VigilWriteResult;
 
@@ -67,13 +67,13 @@ function fromEmit(emit: (event: never) => unknown): EventWriter {
 
 /**
  * The event writer, or null when nothing is installed. An explicit VIGIL_DIR names the emitter (that directory's
- * Emit.ts, never STATVS), so a fake or absent Vigil stays exactly what a test made it. Otherwise STATVS `writeEvent`,
- * else Vigil's emit on an install without STATVS. Never throws for a refusal.
+ * Emit.ts, never Replay), so a fake or absent Vigil stays exactly what a test made it. Otherwise Replay `writeEvent`,
+ * else Vigil's emit on an install without Replay. Never throws for a refusal.
  */
 export function loadEventWriter(): EventWriter | null {
   const vigilEmit = () => loadVigilModule<{ emit: (event: never) => unknown }>("Emit.ts")?.emit ?? null;
   if (process.env.VIGIL_DIR) { const emit = vigilEmit(); return emit ? fromEmit(emit) : null; }
-  const path = join(statvsCodeDir(), "lib/event.ts");
+  const path = join(replayCodeDir(), "lib/event.ts");
   if (existsSync(path)) {
     const { writeEvent } = require(path) as { writeEvent: (event: VigilEvent) => VigilWriteResult };
     return (event) => {

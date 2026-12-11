@@ -6,8 +6,7 @@ import { promisify } from "node:util";
 import { synthesizeSpeech, transcribeAudio } from "./voice.ts";
 
 const execFileP = promisify(execFile);
-// An ordinary voice note. The opening words are checked on their own because the failure seen on 2026-09-24
-// was a transcriber silently dropping the first sentence while the rest scored fine.
+// Check the opening words separately so a missing first sentence fails even when the rest transcribes accurately.
 const source = "Remind me to call the dentist tomorrow. The meeting moved to Thursday at three.";
 const dir = mkdtempSync(join(tmpdir(), "relay-voice-probe-"));
 try {

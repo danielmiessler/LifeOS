@@ -8,11 +8,11 @@ The prompting skill is a library for writing, tightening and composing prompts. 
 
 ## Fill in
 
-Nothing to write in a file. Both packages, `handlebars` and `yaml`, are declared in the root `package.json` and arrive with the install's `bun install`; if you skipped that, run `cd ~/.claude && bun install`. To keep your own presets, put them under `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Prompting/` with a `PREFERENCES.md`, which overrides the skill's defaults. Example data for the shipped templates is in `Templates/Data/` (`Agents.yaml`, `ValidationGates.yaml`, `VoicePresets.yaml`), and the building blocks are `Templates/Primitives/` (`Briefing.hbs`, `Gate.hbs`, `Roster.hbs`, `Structure.hbs`, `Voice.hbs`).
+Nothing to write in a file. Both packages, `handlebars` and `yaml`, are declared in the install's runtime `package.json` (the installer copies it to `~/.claude/package.json` and runs `bun install`); if you skipped that, run `cd ~/.claude && bun install`. An install made before `handlebars` was added to that file keeps its old `package.json` (the installer only copies it when absent), so run `cd ~/.claude && bun add handlebars@4.7.8` once (public issue #2431, @jeroensangers). To keep your own presets, put them under `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Prompting/` with a `PREFERENCES.md`, which overrides the skill's defaults. Example data for the shipped templates is in `Templates/Data/` (`Agents.yaml`, `ValidationGates.yaml`, `VoicePresets.yaml`), and the building blocks are `Templates/Primitives/` (`Briefing.hbs`, `Gate.hbs`, `Roster.hbs`, `Structure.hbs`, `Voice.hbs`).
 
 ## Accounts and secrets
 
-None. The skill calls no service and reads no `~/.claude/.env` key. If a run stops with `Cannot find package 'handlebars'`, the root `bun install` has not run yet.
+None. The skill calls no service and reads no `~/.claude/.env` key. If a run stops with `Cannot find package 'handlebars'`, either `bun install` has not run in `~/.claude` or the install predates the `handlebars` entry: run `cd ~/.claude && bun add handlebars@4.7.8`.
 
 ## Prove it works
 

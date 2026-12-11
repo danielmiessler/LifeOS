@@ -17,11 +17,11 @@
  *   bun LedgerDeployEvent.ts list [--n 20] [--project <name>]
  *
  * Version resolution order (first hit wins):
- *   1. <repo>/VERSION file (single line, Major.Feature.Patch)
+ *   1. <repo>/VERSION file (single line, three or four numeric components)
  *   2. <repo>/package.json "version"
  *   3. null (SHA still recorded)
  *
- * @version 1.0.4
+ * @version 1.0.0.5
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
@@ -59,7 +59,7 @@ function resolveVersion(repo: string): string | null {
   const versionFile = join(repo, "VERSION");
   if (existsSync(versionFile)) {
     const v = readFileSync(versionFile, "utf8").trim();
-    if (/^\d+\.\d+\.\d+$/.test(v)) return v;
+    if (/^\d+(?:\.\d+){2,3}$/.test(v)) return v;
   }
   const pkgFile = join(repo, "package.json");
   if (existsSync(pkgFile)) {

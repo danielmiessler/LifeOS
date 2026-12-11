@@ -1,10 +1,10 @@
 ---
-last_updated: 2026-10-10T12:00:00.000Z
+last_updated: 2026-11-03
 last_updated_by: da
 last_reviewed: 2026-07-02
 last_reviewed_by: da
 convention: lifeos-freshness-v1
-version: 1.11.0
+version: 1.0.11.6
 ---
 
 # Custom Skill System
@@ -23,7 +23,7 @@ A skill's name encodes whether it ships publicly. There are exactly two valid fo
 
 | Skill type | Directory format | Example | Allowed content |
 |------------|------------------|---------|-----------------|
-| Public | `TitleCase` | `Research`, `Daemon`, `CreateSkill` | Templated, safe, generic, ready for public release |
+| Public | `TitleCase` | `Research`, `Explain`, `CreateSkill` | Templated, safe, generic, ready for public release |
 | Private | `_ALLCAPS` (underscore prefix, all uppercase) | `_MYFINANCES`, `_HOMELAB`, `_CLIENTWORK` | Skills whose core job cannot move into `Config.md` (§ Public vs Private Skills) |
 
 The leading underscore is the public-release boundary. Release tooling excludes every `_*` skill: `hooks/lib/containment-zones.ts` maps `skills/_*/**` to the `private-skills` zone. Public skills are mirrored as-is into the public LifeOS repo.
@@ -34,7 +34,7 @@ Sub-files follow TitleCase in both kinds of skill:
 |-----------|-------|---------|
 | Intent files | `create.md`, `update-info.md`, `SYNC_REPO.md` | `Create.md`, `UpdateInfo.md`, `SyncRepo.md` |
 | Reference docs | `prosody-guide.md`, `API_REFERENCE.md` | `ProsodyGuide.md`, `ApiReference.md` |
-| Tool files | `manage-server.ts`, `MANAGE_SERVER.ts` | `ManageServer.ts` |
+| Tool files | `tool-name.ts`, `TOOL_NAME.ts` | `ToolName.ts` |
 | Help files | `manage-server.help.md` | `ManageServer.help.md` |
 | YAML `name:` | `name: create-skill` | `name: CreateSkill` (public) or `name: _CREATESKILL` (private), matching the directory exactly |
 
@@ -94,7 +94,7 @@ A private skill that passes the test above becomes public by promotion, never by
 - `skills/<Name>/Setup.md` carries the four parts SetupInventory checks (What it does, Fill in, Accounts and secrets, Prove it works). It walks a first-time user to your working setup with made-up values, and SKILL.md's `## Data & Config` links it. Where the skill is extended with the user's own pieces (an adapter, a monitor, a scheduled workflow, a policy, a source), Setup.md also gives one generic worked example of each, made-up values only, for the reader to copy as the start of their own; your real ones stay in USER (2026-10-11). Its proof runs shipped code (a read-only command, a `--dry-run` or `--help`), never `bun test`: test files do not ship.
 - Setup.md teaches; it never ships the backend (2026-10-12). When the skill needs a service behind it (a Worker, a database, a scheduled pipeline), Setup.md explains how to build one: the parts, the endpoints, the auth split, what goes in `Config.md`, and the proof. The reader's own DA builds theirs from that. The working package (service source, wrangler config, migrations, deploy scripts) stays under `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/<Name>/`, and promotion never packages a deployable template. SkillHygieneGate fails any tracked deployable package inside `skills/` (`shipped-backend`).
 - The directory and frontmatter `name:` are TitleCase, every live caller uses the new name, and history records keep the old one.
-- SkillHygieneGate passes, and a fresh agent from another vendor reads the skill as a stranger would and finds nothing that identifies you or your setup. The September 2026 friend-build audits found leaks no string gate sees (a card roster, a worldview, a mail classifier's sender rules), so the stranger read is required.
+- SkillHygieneGate passes, and a fresh agent from another vendor reads the skill as a stranger would and finds nothing that identifies you or your setup. A fresh reader can recognize identifying context that a string scan misses.
 - The release owner has classified the new directory public.
 
 Listing skills by kind, from the install root:
@@ -198,13 +198,13 @@ One line: what this intent produces.
 
 A sub-heading (`###`) inside an allowed section is fine. An H2 outside the set is a lint warning: either it belongs in one of the eight, or it is choreography to cut.
 
-**Every intent names its eval set (principal directive, 2026-10-24).** Assay always compiles checks from an intent's Ideal State and Anti-criteria. `## Evals` makes the rest explicit: `- compiled: …` says those compiled checks are the whole set, `- library: <name>` inherits a shared code-check library from `skills/Assay/Libraries/` (a rendered video inherits `library: video`, whose checks include no frozen frames), and `- suite: <name>` a suite under `skills/Assay/Suites/`. The scaffold gives every new intent the `compiled` line, and a single-intent SKILL.md the same; an older intent without the section is read as `compiled` and is not flagged. A deliverable that leaves through a gated door must carry a fresh passing Assay receipt for its exact bytes: `ArtDirection/Tools/Deliver.ts` and `LIFEOS/TOOLS/YouTubeUpload.ts` (upload, thumbnail, publish) read it through `LIFEOS/TOOLS/lib/ProofReceipt.ts` and print the `Proof.ts run` command that writes it.
+**Every intent names its eval set.** Assay always compiles checks from an intent's Ideal State and Anti-criteria. `## Evals` makes the rest explicit: `- compiled: …` says those compiled checks are the whole set, `- library: <name>` inherits a shared code-check library from `skills/Assay/Libraries/` (a rendered video inherits `library: video`, whose checks include no frozen frames), and `- suite: <name>` a suite under `skills/Assay/Suites/`. The scaffold gives every new intent the `compiled` line, and a single-intent SKILL.md the same; an older intent without the section is read as `compiled` and is not flagged. A deliverable that leaves through a gated door must carry a fresh passing Assay receipt for its exact bytes: `ArtDirection/Tools/Deliver.ts` and `LIFEOS/TOOLS/YouTubeUpload.ts` (upload, thumbnail, publish) read it through `LIFEOS/TOOLS/lib/ProofReceipt.ts` and, on a refusal, print each exact command that clears it (the `Proof.ts run` command that writes the receipt for a file, the VideoEval command for a video).
 
 **Required intermediate outputs are outcomes, not steps.** When the deliverable depends on something produced first (the CSE before the essay, the storyboard before the render, the scope map before the recommendation), say so as an Ideal State bullet ("the storyboard existed and was checked before any render") and, when the output is a file, declare it in `contract.requires`. That keeps the reason an order mattered without scripting the model.
 
 **Ordered sequences survive only as tool contracts.** A deterministic recipe whose order the tools require (build, then deploy, then probe) lives under `## Tool contract`. A list of thinking moves does not survive anywhere. IntentLint's check for this is narrower than the rule: it warns (`numbered-list`) on a numbered list of five or more items outside a fence, `## Tool contract` and `## Output format`, so a shorter list, or one in either of those two sections, is left to review.
 
-**No voice block.** The intent voice (`hooks/lib/intent-voice.ts`, run from `hooks/EventLogger.hook.ts`) announces "Running the X intent in the Y skill" when an intent file is read during a skill's execution. Intents and SKILL.md carry no `## Voice Notification` section, no curl and no "Running the..." line.
+**No voice block.** Nothing announces a skill or an intent aloud: the intent voice was retired on 2026-12-01 (`../Notifications/NotificationSystem.md` § When the Voice Speaks). Intents and SKILL.md carry no `## Voice Notification` section, no curl and no "Running the..." line.
 
 **What IntentLint checks in an intent.** Errors: `ideal-state-missing`, `ideal-state-not-first`, `ideal-state-bullets`, `anti-criteria-missing`, `anti-criteria-not-second`, `anti-criteria-bullets`, `voice-section`, `voice-curl`, `running-line`, `done-heading`, `contents-missing` and `contents-stale`. Errors on an `## Evals` section: `evals-empty`, `evals-unknown-entry` (a bullet that is not `compiled`, `library:` or `suite:`) and `evals-missing-suite` (a named library or suite that does not exist). `ideal-state-uncompilable` (no Ideal State bullet Assay can compile, meaning no claim of three or more words) is an error for an intent born with `## Evals` and a warning for an older one. Warnings, which fail only under `--strict`: `extra-section` and `numbered-list` (both above) and `no-h1`, raised when the file has no `# IntentName` title. A voice or done heading is reported as its error, never also as `extra-section`. The order of the eight optional sections is convention and unenforced.
 
@@ -243,7 +243,7 @@ license: private                  # optional, descriptive
 - Keep the description under 500 characters where possible; 1024 is the ceiling, and `skills/CreateSkill/Tools/Scaffold.ts` refuses a longer one. The real limit is a shared budget, not a per-skill one: Claude Code reserves a fraction of the context window for all skill descriptions combined (`skillListingBudgetFraction`). The shipped `settings.system.json` sets 0.15. An install may lower it in its user settings. When the combined descriptions do not fit, skills drop to name-only entries in the listing, which leaves the model only the name to route on: with a large skill set, a fraction as low as 0.08 has left dozens of skills listed by name only. That is an observation of the listing; the cut-off rule inside Claude Code was not traced.
 - No gate checks the 500-character target, so descriptions drift past it. Every description costs context on every turn, so keep it to a brief summary plus trigger keywords and put detail in the body.
 
-Every skill carries its own `version:`, always three levels, `Major.Feature.Patch` (the system-wide scheme in `LIFEOS/DOCUMENTATION/Ledger/LedgerSystem.md` § The scheme). This is unenforced: no lint checks the field, and `BumpSkillVersions.ts` reads only a three-level `version:`, so it lists a changed skill whose line is missing or malformed as having no version and skips the bump without failing. It is independent of the OS version (`LIFEOS/VERSION`) and of every other skill. CreateSkill stamps `1.0.0` on a new skill. Bumps are never hand-applied where the maintainer flow exists: at private-sync time the release pipeline runs `BumpSkillVersions.ts`, which classifies each changed skill with `ClassifyChange --path skills/<name>`, bumps its `version:` (patch, feature, or major, with major human-gated), and records each bump in the SYSTEMUPDATES registry. On an install without that flow (no `BumpSkillVersions.ts`), the editor hand-bumps `version:` by the rubric in `skills/CreateSkill/References/Conventions.md` § Versioning as part of the edit and leaves `LIFEOS/VERSION` alone. A skill edit also rolls up into the OS version. Public skills inherit the private `version:` at release time; there is no separate public version line.
+Every skill carries its own `version:`, always four levels, `Major.Minor.Feature.Patch` (the system-wide scheme in `LIFEOS/DOCUMENTATION/Ledger/LedgerSystem.md` § The scheme). This is unenforced: no lint checks the field. It is independent of the OS version (`LIFEOS/VERSION`) and of every other skill. CreateSkill stamps `1.0.0` on a new skill. On an install without that flow, the editor hand-bumps `version:` by the rubric in `skills/CreateSkill/References/Conventions.md` § Versioning as part of the edit and leaves `LIFEOS/VERSION` alone. A skill edit also rolls up into the OS version. Public skills inherit the private `version:` at release time; there is no separate public version line.
 
 Every skill runs the same way: inline, through the Skill tool, in the conversation that invoked it. No skill gets a special execution mode (2026-10-11). The frontmatter keys are `name`, `description`, `version`, `metadata` and `evals`, plus `argument-hint` and `license`, which only describe the skill and change nothing about how it runs. Sub-agent work a skill needs is launched from that invoking conversation, and the skill's body describes plain skill behavior, never "you are a forked subagent" or "return your result to the parent".
 
@@ -251,7 +251,7 @@ Every skill runs the same way: inline, through the Skill tool, in the conversati
 
 These harness keys are banned because each makes one skill run differently from the rest: `context`, `background`, `disable-model-invocation`, `allowed-tools`, `effort`, `model`, `user-invocable` and `hooks`. The same goes for any other key that changes how the harness runs a skill. A model choice belongs to the agent or tool a skill calls, through the registry in `LIFEOS/TOOLS/models.ts`, never to the skill's frontmatter.
 
-`LIFEOS/TOOLS/SkillHygieneGate.ts` enforces this as an allowlist: any top-level SKILL.md key outside the permitted list fails as `frontmatter-key` (exit 1), and `disallowed-tools` passes only while it denies `Edit` and `Write`. The class is "not on the list", so a key the harness adds tomorrow fails the same way. No allowlist entry suppresses it. `/ic` runs the gate over every skill, and `skills/CreateSkill/Tools/Scaffold.ts` writes only permitted keys, which its tests check.
+`LIFEOS/TOOLS/SkillHygieneGate.ts` enforces this as an allowlist: any top-level SKILL.md key outside the permitted list fails as `frontmatter-key` (exit 1), and `disallowed-tools` passes only while it denies `Edit` and `Write`. The class is "not on the list", so a key the harness adds tomorrow fails the same way. No allowlist entry suppresses it. `/ic` runs the gate over every skill except the vendor-owned ones (top-level skill dirs git ignores), and `skills/CreateSkill/Tools/Scaffold.ts` writes only permitted keys, which its tests check.
 
 `implements` and `science_cycle_time` are not SKILL.md keys. They were optional markers for following the Science protocol, no skill declares them (measured 2026-10-11), and the gate fails them like any key off the list. A skill that follows the protocol says so in its body; the protocol is `skills/Science/Protocol.md`.
 
@@ -293,7 +293,7 @@ One paragraph: what the skill does, plus the declarative facts its intents share
 - **Every file is one hop from SKILL.md.** The intents table has Intent, Trigger, and File columns; intent names are TitleCase and match their file names exactly, and every file in `Intents/` has a row. A second table (File, Read when) names every `References/` file and every `.md` at the skill root. Other directories that hold `.md` files (templates, examples, pattern libraries) are named once as `Dir/`. A reference file may point at another, but the second one is also in the table, so nothing is two links deep: Claude often previews a nested file with `head` and misses the rest (Anthropic skill authoring guidance, re-raised 2026-10-09). The lint checks presence, not shape: each path (or `Dir/`) must appear somewhere in the routing section, and every `Intents/` or `References/` path named there must exist. The two-table shape, one row per intent and the TitleCase name match are unenforced.
 - **Long files open with a contents line.** Any SKILL.md, intent, `References/` file or `.md` at the skill root over 100 lines with two or more H2s carries `**Contents:** A · B · C` (every H2, in order) between its H1 and its first H2, so a partial read still shows everything the file covers. Files inside a directory routed as `Dir/` are exempt: neither IntentLint nor `SkillContents.ts` reads them. `bun LIFEOS/TOOLS/SkillContents.ts --write skills/<Skill>` writes and refreshes it; never type it by hand.
 - `bun LIFEOS/TOOLS/IntentLint.ts skills/<Skill>` checks SKILL.md with these error rules: `ideal-state-missing`, `ideal-state-not-first` and `ideal-state-bullets`; `anti-criteria-missing`, `anti-criteria-not-second` and `anti-criteria-bullets` (skills with no `Intents/`); `routing-missing`, `routing-not-early`, `unrouted-file`, `dead-route` and `nested-intent`; `contents-missing` and `contents-stale`; the frontmatter summary rules `summary-missing`, `summary-too-long`, `summary-malformed` and `frontmatter-invalid` (§ Frontmatter); and the retired-voice rules `voice-section`, `voice-curl`, `running-line` and `done-heading`; and, in a single-intent SKILL.md that carries `## Evals`, the `evals-*` rules and `ideal-state-uncompilable` as for an intent (§ Intent anatomy). It checks no other SKILL.md section: `## Data & Config`, `## Gotchas` and `## Examples` are required by this document and judged by CreateSkill's ValidateSkill, not linted, and an extra H2 in SKILL.md raises nothing.
-- `/ic` runs the same lint over every skill as its `intent-lint` check, and it blocks: with `INTENT_LINT_BLOCKING` set to `true` in `LIFEOS/TOOLS/IntegrityCheck.ts` (since 2026-10-10), every file with a lint error is its own blocking finding. Warnings never block.
+- `/ic` runs the same lint over every skill except the vendor-owned ones (top-level skill dirs git ignores) as its `intent-lint` check, and it blocks: with `INTENT_LINT_BLOCKING` set to `true` in `LIFEOS/TOOLS/IntegrityCheck.ts` (since 2026-10-10), every file with a lint error is its own blocking finding. Warnings never block.
 - Shared facts (the stack, key paths, defaults) can sit in the purpose paragraph or under a short heading of their own. Long reference moves into context files (§ Directory structure).
 - A gotcha needs provenance: a dated incident, a failing test, or a reproduction. Without one it is methodology, and it is cut (`LIFEOS/RULES/Philosophy.md` § Ideal-State Prompting).
 - A skill with no `Intents/` directory is its own single intent. After the purpose paragraph come `## Ideal State` and `## Anti-criteria`, then `## Intent Routing` when it has reference files to name, then `## Data & Config` when it reads USER data, `## Gotchas` and `## Examples`, the order `Tools/Scaffold.ts --single` writes. Only the first two, the routing position and `## Evals` are linted.
@@ -310,6 +310,8 @@ User: "Publish the AI agents post"
 ```
 
 ### How a skill loads and runs
+
+**A skill that owns how a kind of work is done is the way that work is done** (Constitution § Operational Rules, 2026-11-17). When a skill, one of its intents or its tool says how a task is done, the task runs through it from start to finish, however small it looks; doing it by hand from memory of the skill is the failure. Where the work leaves the machine, the owning skill's check is held in the tool that sends it, never left to the session: prose in the principal's voice or the DA's is the standing case, where the Writing skill's voice check records a verdict and the send and publish tools refuse text without one.
 
 At session start only the frontmatter of every SKILL.md loads, for routing. When a skill is invoked, its full SKILL.md body loads whole (so a SKILL.md stays short, a few hundred lines at most), and the routing table points at one intent. The model reads that intent and works until the output meets its Ideal State without tripping an Anti-criterion. It reads context files only when the intent or the work calls for them. The Examples show what a correct run produces; they are not a script.
 
@@ -339,7 +341,7 @@ evals:
 
 Every accepted form names what verifies the skill and how failure is recognized. A `pending` disposition stays pending and never counts as coverage. The former `declined:` form remains an advisory legacy record until the skill is touched, so the backlog does not become a breaking guard.
 
-Suites live only in the Assay runner's roots: the Assay skill's `Suites/` for generic suites, `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Assay/Suites/` for identity-bound ones, never in per-skill directories. Suites seed from real usage, never from invented cases. The source is the deterministic run ledger (`MEMORY/SKILLS/execution.jsonl`, one line per Skill-tool call with session, turn and run id, written by `hooks/EventLogger.hook.ts`), turned into cases by the Assay skill's FailureToCase tool.
+Suites live only in the Assay runner's roots: the Assay skill's `Suites/` for generic suites, `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Assay/Suites/` for identity-bound ones, never in per-skill directories. Suites seed from real usage, never from invented cases. The source is the deterministic run ledger (`MEMORY/SKILLS/execution.jsonl`, one line per Skill-tool call with session, turn and run id, written by `hooks/EventLogger.hook.ts`), where a failure is found; the Assay skill's FailureToCase tool then turns one failure into a draft case from its `--prompt`, `--banned` and `--expect` flags (it does not read the ledger itself).
 
 An intent's `## Ideal State` and `## Anti-criteria` are the criteria Assay checks. `Proof.ts run --intent <path>` checks one run's output against them, and a skill's eval suite builds its rubric from them. The definition of done the model reads is the same one its output is graded on. When the principal catches a miss that the bullets let through, the fix is a sharper Ideal State or Anti-criteria bullet, and every later Proof run and suite inherits it. Mechanics live in `skills/Assay`.
 
@@ -469,7 +471,7 @@ bun Generate.ts --prompt "..." --output /tmp/image.png
 
 # Full configuration
 bun Generate.ts \
-  --model nano-banana-pro \
+  --model nano-banana \
   --prompt "..." \
   --size 2K \
   --aspect-ratio 16:9 \
@@ -518,7 +520,7 @@ A skill needs canonicalizing when any of these is missing: an old YAML format, n
 
 Two tools prove the result. `bun LIFEOS/TOOLS/IntentLint.ts <skill>` checks every intent against § Intent anatomy and must report zero errors, with every remaining warning listed alongside the reason it is kept; only a newly scaffolded skill must also be clean under `--strict`, which fails on warnings too. `bun LIFEOS/TOOLS/IntentPreserve.ts --base <rev> <skill>` compares the skill against its state at `<rev>` and fails when any tool contract, path, flag, or code line present before is gone after. Canonicalizing changes the form of a skill, never what it does.
 
-`Skill("CreateSkill")` Canonicalize runs both. Structural skill work (creating a skill, adding, removing or renaming intents, tools or references, editing frontmatter, validating, canonicalizing) goes through CreateSkill rather than hand edits. The exceptions are the NOT-triggers in `skills/CLAUDE.md`: a typo fix in one intent, a new Gotchas entry in the SKILL.md body, and a new entry in an existing `References/` file stay direct edits.
+`Skill("CreateSkill")` Canonicalize runs both. Structural skill work (creating a skill, adding, removing or renaming intents, tools or references, editing frontmatter, validating, canonicalizing) goes through CreateSkill rather than hand edits.
 
 ---
 
@@ -628,7 +630,7 @@ The intent never says how to approach a conversion. It says what a correct answe
 - `skills/Prompting/Standards.md`: the same standard for every prompt, with the four keep-classes.
 - `skills/CreateSkill/SKILL.md`: scaffolds, validates, canonicalizes, and tests skills to this document.
 - `skills/Assay`: Proof and eval suites, which grade outputs against intent criteria.
-- `LIFEOS/DOCUMENTATION/Notifications/NotificationSystem.md`: voice, including the hook that announces intents.
+- `LIFEOS/DOCUMENTATION/Notifications/NotificationSystem.md`: voice, including when a finished turn is spoken.
 - `LIFEOS/DOCUMENTATION/Tools/CliFirstArchitecture.md`: CLI-first design for skill tools.
 - `LIFEOS/DOCUMENTATION/Skills/ProgressiveContext.md`: section-level context loading.
 - `LIFEOS/DOCUMENTATION/Memory/MemorySystem.md`: the knowledge archive (`LIFEOS/MEMORY/KNOWLEDGE/`), which research and analysis skills can query through the Cortex skill.

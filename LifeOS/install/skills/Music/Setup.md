@@ -47,7 +47,7 @@ last_updated: 2026-01-01
 - Favorites (⭐): 1 · Recommended (👂): 2
 ```
 
-Keep Artist in the second column and star only what you love. If you run the Hermes heartbeat's artist scan (`LIFEOS/HERMES/Heartbeat/ArtistScan.ts`), every ⭐ row's Artist cell becomes a live tour-date search, and a star on the wrong column would search for a genre instead.
+Keep Artist in the second column and star only what you love. If you run the artist-scan agent job (`LIFEOS/TOOLS/HeartbeatLoop/ArtistScan.ts`), every ⭐ row's Artist cell becomes a live tour-date search, and a star on the wrong column would search for a genre instead.
 
 **2. Config.md** at `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Music/Config.md`, optional. Smallest working example:
 
@@ -76,7 +76,7 @@ Corpus: `LIFEOS/USER/MUSIC/MusicReference.md`
 
 ## Accounts and secrets
 
-None for the skill itself. To check that a suggested artist exists, or to turn a playlist into a real Spotify playlist, install the Spotify skill and follow its guide. Its keys live in `~/.claude/.env`. Search, used for existence checks, needs only the app keys `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET`; creating a playlist also needs `SPOTIFY_REFRESH_TOKEN`, which that skill's sign-in step writes. Without the Spotify skill, suggestions are checked against a fetched web page and playlists come back as a list to paste into any service.
+None for the skill itself. Existence checks use Apple's public catalog search, which needs no key. Name your player in Config.md with a `Player:` line (for example `Player: Apple Music, Roon`); playlists come back as a list to paste into it, and a service gets a playlist created in it only when that line names it and a skill for it is installed.
 
 ## Prove it works
 

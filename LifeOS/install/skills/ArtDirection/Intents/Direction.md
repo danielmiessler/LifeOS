@@ -18,7 +18,7 @@ Constraints come from the brief and the anchored rubric (`../References/Rubric.m
 
 ## Tool contract
 
-No dedicated direction CLI exists; the four inline briefs launch as `general-purpose` agents per `../../Council/CouncilMembers.md`. Model selection follows the active routing configuration.
+No dedicated direction CLI exists; the four inline briefs launch as `general-purpose` agents, one topic-specific brief each (`LIFEOS/DOCUMENTATION/Agents/AgentSystem.md`, inline briefs). Model selection follows the active routing configuration.
 
 ## Examples
 

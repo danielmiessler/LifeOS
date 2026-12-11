@@ -38,12 +38,12 @@ A private repo proven safe to publish, dressed to land well with strangers, and 
 
 ## Tool contract
 
-**A run is a Workflow at the tier its parts set** (Router ISA F8, Algorithm § Routing; OPERATIONAL_PREFERENCES § Workflows is the opt-in): the parts this intent runs at the same time become lanes of a script written for that run, the dependent steps stay in order, and the main session stays the only writer of the deliverable.
+**A run is a Workflow at the tier its parts set** (`LIFEOS/DOCUMENTATION/Workflows/WorkflowsSystem.md` § Width tiers; PREFERENCES § Workflows is the opt-in): the parts this intent runs at the same time become lanes of a script written for that run, the dependent steps stay in order, and the main session stays the only writer of the deliverable.
 
 Run from `~/.claude`.
 
 ```bash
-bun skills/OpenSourceManagement/Tools/PublicReady.ts audit <repo> [--json] [--no-build] [--build "<cmd>"] [--history-ok] [--reviewed <sha>]
+bun skills/OpenSourceManagement/Tools/PublicReady.ts audit <repo> [--json] [--no-build] [--build "<reviewed-cmd>"] [--history-ok] [--reviewed <sha>]
 bun skills/OpenSourceManagement/Tools/PublicReady.ts export <repo> --out <empty-dir> [--json] [--no-build] [--build "<cmd>"] [--reviewed <sha>]
 #   exit 0 READY · 1 NOT READY · 2 usage or unreadable repo; full check list in Tools/PublicReady.help.md
 bun skills/ArtDirection/Tools/Critique.ts ...        # the social preview's critique panel (ArtDirection skill)
@@ -81,11 +81,11 @@ The social preview image is uploaded by hand in the repository's Settings → So
 - **History leaks more than secrets.** Commit author emails and UTC offsets show where the author was on each commit date; a repo flipped public publishes all of it. The export's single commit is dated +0000 for this reason.
 - **Design and eval receipts carry absolute home paths.** Critique JSON, Assay proposals and similar LifeOS artifacts embed `artifact` and `receipt` paths; they belong in `.publicignore`, not in a scrub.
 
-- **Agents cannot be dispatched into the export directory** (2026-10-12): it has no ISA, so `DevelopmentBuildGuard` reads any Opus dispatch naming it as a builder and refuses. Aim review agents at the source repo and list the public files in the brief.
-- **The OpenAI critique seat and `Review.ts` both run on the ChatGPT plan** (2026-10-12: both were unavailable on a usage cap). Report the seat as unavailable and run the fresh audit agent; never count a single-vendor critique as a pass.
+- **Agents cannot be dispatched into the export directory** (2026-10-12): it has no ISA, so a builder aimed at it has no criteria to work against. Aim review agents at the source repo and list the public files in the brief.
+- **Check both review providers.** The OpenAI seat and `Review.ts` can share a usage limit. Record an unavailable seat and run the fresh audit agent so a single-vendor critique cannot count as a pass.
 - **The Interceptor DOM capture drew runtime-created SVG as nothing** (2026-10-12, on a social card: script-built shapes were missing while script-built text rendered). Write card SVG statically, from a small generator if it has repeated geometry.
-- **A social preview that exists in the repo is not on the repo** (2026-10-15): the card was required and made, but nothing checked it was uploaded, and 59 of 66 public repos had none. `live` reads `usesCustomOpenGraphImage` from GitHub, so the upload is checked rather than assumed.
-- **A fix after the review is unreviewed code** (2026-10-15, Share): the only review ran before its own findings were fixed, and the fix commits reached the export with no second look; the next review found new issues in them. The `review` check now fails an export whose `--reviewed` commit is not the one exported.
+- **Verify the uploaded social preview.** `live` reads `usesCustomOpenGraphImage` from GitHub to check that the card is present on the repository.
+- **Review the exact export commit.** The `review` check requires the `--reviewed` commit to match the export, including fixes made after an earlier review.
 - **`new URL(..., import.meta.url).pathname` is percent-encoded** when the project path holds spaces or other encoded characters; use `fileURLToPath`.
 
 ## Output format

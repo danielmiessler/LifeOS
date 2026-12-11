@@ -12,13 +12,14 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { expandPathFrom, loadSecrets } from "../../../LIFEOS/TOOLS/Paths.ts";
 
 export const SERVER = "signal-mcp";
 export const PARTS = ["Scope", "Observed", "Analytical", "Freshness", "Caveats", "Tools"] as const;
 
 type McpMap = Record<string, unknown> | undefined;
 
-/** True when ~/.claude.json declares signal-mcp at user scope or in any project. */
+/** True when the Claude profile declares signal-mcp at user scope or in any project. */
 export function claudeHasServer(json: string): boolean {
   let data: { mcpServers?: McpMap; projects?: Record<string, { mcpServers?: McpMap }> };
   try {
@@ -75,14 +76,20 @@ function flag(args: string[], name: string): string | undefined {
   return v;
 }
 
+export function localSetup(args: string[]): SetupResult {
+  const home = homedir();
+  const profile = process.env.CLAUDE_CONFIG_DIR;
+  const claudeJson = flag(args, "--claude-json") ??
+    join(profile ? expandPathFrom(profile, home) : home, ".claude.json");
+  const codexConfig = flag(args, "--codex-config") ?? join(home, ".codex", "config.toml");
+  loadSecrets(["ROS_API_KEY"]);
+  return probeSetup({ claudeJson, codexConfig, env: process.env });
+}
+
 if (import.meta.main) {
   const [cmd, ...args] = process.argv.slice(2);
   if (cmd === "setup") {
-    const result = probeSetup({
-      claudeJson: flag(args, "--claude-json") ?? join(homedir(), ".claude.json"),
-      codexConfig: flag(args, "--codex-config") ?? join(homedir(), ".codex", "config.toml"),
-      env: process.env,
-    });
+    const result = localSetup(args);
     console.log(JSON.stringify({ ok: result.ready, ...result }));
     process.exit(result.ready ? 0 : 1);
   } else if (cmd === "shape") {

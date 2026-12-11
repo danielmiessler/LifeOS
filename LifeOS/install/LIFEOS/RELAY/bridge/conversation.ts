@@ -32,6 +32,13 @@ export interface ConversationMessage {
   speaker?: { id: string; name: string; role: "principal" | "contact" };
 }
 
+/** A reply prepared before its send, kept until the send is known to have gone out. Since Relay F51 it names where it
+ *  goes; older records carry only the request, the text and the masked copy. */
+export interface PendingReply { requestId: string; text: string; recorded?: string; sender?: string; thread?: string; chat?: string; rich?: boolean }
+export type DeliverableReply = PendingReply & { sender: string; thread: string; chat: string };
+/** The lead on a reply sent after its turn's own send failed or its process died; it may already have arrived. */
+export const RECOVERED_LEAD = "Recovered reply (may duplicate a previously delivered message): ";
+
 /** Called after a record lands (a new message, an edit or a retraction); the bridge mirrors it into the principal thread (Tex F19 ISC-244). */
 export type RecordObserver = (sender: string, thread: string, message: ConversationMessage) => void;
 /** Whether the principal thread log holds a record in its current form (thread.ts PrincipalThread.holds). */
@@ -55,22 +62,68 @@ export class ConversationStore {
     try { writeFileSync(path, "claimed\n", { flag: "wx", mode: 0o600 }); return true; }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") return false; throw error; }
   }
-  pending(sender: string, thread: string): Array<{ requestId: string; text: string; recorded?: string }> {
+  /** Relay F51 ISC-530: pending files whose reply this process is sending right now, by path. A sender takes a reply
+   *  (takeReply) before its send and lets go at finishReply or releaseReply, so the connect-time delivery never sends
+   *  one a turn is still sending, and two deliveries never send the same one. */
+  private readonly sending = new Set<string>();
+  private pendingPath(sender: string, thread: string, requestId: string): string {
+    return join(this.directory(sender, thread), `${hash(requestId)}.pending`);
+  }
+  /** Replies prepared on this thread and never finished; a sender still calls takeReply before sending one. */
+  pending(sender: string, thread: string): PendingReply[] {
     const dir = this.directory(sender, thread);
     if (!existsSync(dir)) return [];
     return readdirSync(dir).filter(f => f.endsWith(".pending")).map(f => JSON.parse(readFileSync(join(dir, f), "utf8")));
   }
+  /** Relay F51 ISC-530: every unfinished reply in the store that names its chat, so the bridge can send it when the inbox
+   *  link connects. Records written before F51 carry no chat and wait for the next text on their thread, as before;
+   *  an unreadable record is skipped and counted. */
+  pendingReplies(): { replies: DeliverableReply[]; unreadable: number } {
+    const replies: DeliverableReply[] = [];
+    let unreadable = 0;
+    if (!existsSync(this.root)) return { replies, unreadable };
+    for (const dir of readdirSync(this.root)) {
+      if (!/^[a-f0-9]{64}$/.test(dir)) continue;
+      for (const f of readdirSync(join(this.root, dir)).filter(f => f.endsWith(".pending"))) {
+        const path = join(this.root, dir, f);
+        if (this.sending.has(path)) continue;
+        try {
+          const p = JSON.parse(readFileSync(path, "utf8")) as PendingReply;
+          if (typeof p.sender === "string" && typeof p.thread === "string" && typeof p.chat === "string" && p.chat && typeof p.requestId === "string" && typeof p.text === "string"
+            && this.pendingPath(p.sender, p.thread, p.requestId) === path) replies.push(p as DeliverableReply);
+        } catch { unreadable++; }
+      }
+    }
+    return { replies, unreadable };
+  }
   /** `recorded` is the reply as the conversation record may hold it, with the turn's mail codes masked (Tex F22
-   *  ISC-348): the codes live in memory only, so a reply recovered after a restart could not be masked without it. */
-  prepareReply(sender: string, thread: string, requestId: string, text: string, recorded = text): void {
+   *  ISC-348): the codes live in memory only, so a reply recovered after a restart could not be masked without it.
+   *  `to` is where it goes (Relay F51 ISC-530): the transport chat and whether it is sent rich, so the bridge can send
+   *  it when the inbox link connects instead of at the next text. */
+  prepareReply(sender: string, thread: string, requestId: string, text: string, recorded = text, to?: { chat: string; rich: boolean }): void {
     invariant(requestId && text.trim() && recorded.trim(), "pending reply requires request and content");
+    invariant(to === undefined || to.chat.length > 0, "a pending reply's chat must be named");
     const path = join(this.ensure(sender, thread), `${hash(requestId)}.pending`);
     const tmp = `${path}.${randomUUID()}.tmp`;
-    writeFileSync(tmp, JSON.stringify(recorded === text ? { requestId, text } : { requestId, text, recorded }), { mode: 0o600 }); renameSync(tmp, path);
+    const record: PendingReply = { requestId, text, ...(recorded === text ? {} : { recorded }), ...(to ? { sender, thread, chat: to.chat, rich: to.rich } : {}) };
+    writeFileSync(tmp, JSON.stringify(record), { mode: 0o600 }); renameSync(tmp, path);
+  }
+  /** Takes a pending reply for sending in this process; false when something here is already sending it. */
+  takeReply(sender: string, thread: string, requestId: string): boolean {
+    const path = this.pendingPath(sender, thread, requestId);
+    if (this.sending.has(path)) return false;
+    this.sending.add(path);
+    return true;
+  }
+  /** A send of a pending reply failed: it stays on disk, unfinished, for the next connect or the next text. */
+  releaseReply(sender: string, thread: string, requestId: string): void {
+    this.sending.delete(this.pendingPath(sender, thread, requestId));
   }
   finishReply(sender: string, thread: string, requestId: string): void {
     invariant(requestId, "finished reply requires request");
-    rmSync(join(this.directory(sender, thread), `${hash(requestId)}.pending`), { force: true });
+    const path = this.pendingPath(sender, thread, requestId);
+    rmSync(path, { force: true });
+    this.sending.delete(path);
     writeFileSync(join(this.directory(sender, thread), `${hash(requestId)}.claim`), "completed\n", { mode: 0o600 });
   }
   incomplete(sender: string, thread: string, requestId: string): boolean {

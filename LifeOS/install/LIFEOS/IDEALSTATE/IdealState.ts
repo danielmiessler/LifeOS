@@ -7,6 +7,7 @@
  *   bun LIFEOS/IDEALSTATE/IdealState.ts ids [--write]        rows lacking an id; --write assigns them (the principal's word)
  *   bun LIFEOS/IDEALSTATE/IdealState.ts reconcile [--json]   daily measurement pass (workflow ideal-reconcile)
  *   bun LIFEOS/IDEALSTATE/IdealState.ts gap [--json]         the latest reconcile report, with each bound row's tier and next move
+ *   bun LIFEOS/IDEALSTATE/IdealState.ts output [--json]      every rate target measured now from its log: this week, today's need, month, year (read-only)
  *   bun LIFEOS/IDEALSTATE/IdealState.ts scoreboard [--json]  targets bound and closures verified (read-only)
  *   bun LIFEOS/IDEALSTATE/IdealState.ts recommend [--json]   weekly recommendations pass (workflow ideal-recommend)
  *   bun LIFEOS/IDEALSTATE/IdealState.ts list [--all] [--json] open recommendations
@@ -31,7 +32,7 @@
  * accept, `ids --write` and `bind --accept` are the only commands that edit an
  * ideal-state file, and all run on the principal's word. Nothing here writes TELOS.md.
  *
- * @version 1.6.0
+ * @version 1.0.6.0
  *
  * 1.6.0: `wants eval --labels` (precision and recall on the principal's labeled real outputs, ISC-31); `wants redomain`.
  * 1.5.0: `wants keep|drop|labels`, the principal's reversible labels on stored wants; `wants eval` reports and gates on the real-output precision.
@@ -40,11 +41,13 @@
  * 1.2.0: `bind`, the one-yes binding sitting; Socrates-bound rows in gap.
  */
 import { allRows, formatMeasure, formatPursuit, goalRows } from "./Rows";
+import { isRateMeasure, type RateMeasure } from "./Rows";
+import { measureRate, rateTier, readTimes, rowLabel, todayNeed } from "./Rate";
 import { acceptBatch, proposeAll } from "./Bind";
 import { assignRowIds, liveGoals } from "./Ids";
 import { reconcile, daysLeft, type ReconcileReport } from "./Reconcile";
 import { acceptRec, dismissRec, loadStore, recommend } from "./Recommend";
-import { readJson, readLines, statePath } from "./Store";
+import { readJson, readLines, statePath, userDir } from "./Store";
 import { scoreboard } from "./Scoreboard";
 import { liveUpgrades, type Verification } from "./Verify";
 import { activeWants, evalLabeledWants, evalWantSets, labelWants, loadWants, redomainWants, scanWants, wantLabelStats, wantsEvalPassed, WANT_SOURCES, type EvalResult, type LabelCounts, type LabelStats, type WantSource } from "./Wants";
@@ -88,7 +91,7 @@ async function main(): Promise<number> {
       const s = report.pursuit_summary!;
       out(id ? rows : { summary: s, rows }, () => [
         ...(id ? [] : [`targets: ${s.targets.pursued} pursued, ${s.targets.stalled} stalled, ${s.targets.unpursued} unpursued, ${s.targets.declined} declined of ${s.targets.total} (${s.targets.sensed} sensed)`, `goals:   ${s.goals.pursued} pursued, ${s.goals.stalled} stalled, ${s.goals.unpursued} unpursued, ${s.goals.declined} declined of ${s.goals.total} active`]),
-        ...rows.map((p) => `${p.id.padEnd(16)} ${p.state.padEnd(9)} ${p.sensed ? "sensed " : "       "} ${p.file} § ${p.section}${p.links.length ? "  ← " + p.links.map((l) => `${l.kind}/${l.name} (${l.live ? "live" : l.why})`).join(", ") : ""}${p.reason ? `  (${p.reason})` : ""}`),
+        ...rows.map((p) => `${p.id.padEnd(16)} ${p.state.padEnd(9)} ${p.sensed ? "sensed " : "       "} ${p.file} § ${p.section}${p.links.length ? "  ← " + p.links.map((l) => `${l.kind}/${l.name} (${l.watch ? "watch only, " : ""}${l.live ? "live" : l.why})`).join(", ") : ""}${p.reason ? `  (${p.reason})` : ""}`),
       ].join("\n"));
       return 0;
     }
@@ -105,6 +108,23 @@ async function main(): Promise<number> {
       out(report, () => [`${report.generated_at}  bound ${report.bound}  unbound targets ${report.unbound_targets}`,
         ...(report.tiers ? [`tiers: ${Object.entries(report.tiers).map(([t, n]) => `${n} ${t}`).join(", ")}`] : []),
         ...report.rows.map((r) => `${(r.tier ?? r.state).padEnd(12)} ${r.key.padEnd(14)} ${r.file.padEnd(18)} ${r.question ? `${r.question} answers ${r.answer ?? "unknown"}${r.by ? ` by ${r.by} (${daysLeft(r.by)}d)` : ""}` : `${r.value ?? "—"} → ${r.target} by ${r.by} (${daysLeft(r.by)}d)`}${r.error ? `  ${r.error}` : ""}${r.next_move ? `\n${" ".repeat(13)}next: ${r.next_move.kind}: ${r.next_move.text}` : ""}`)].join("\n"));
+      return 0;
+    }
+    case "output": {
+      // Measured now from the logs the rows name, so a morning or midday read is current; writes nothing (Loop ISA ISC-92.2).
+      const lines = allRows().filter((r) => r.measure && isRateMeasure(r.measure)).map((r) => {
+        const m = r.measure as RateMeasure;
+        const label = rowLabel(r.text);
+        try {
+          const p = measureRate(m, readTimes(m, userDir()), new Date());
+          const x = p.rate, need = todayNeed(x), t = rateTier(p).tier;
+          return { id: r.id ?? r.key, label, tier: t, week: x.horizons.week, today_need: need, month: x.horizons.month, year: x.horizons.year, last_period: x.last_period, move: r.move ?? null,
+            text: `${label}: ${x.count} of ${x.horizons[x.per].target} this ${x.per}${need ? `, ${need} needed today to stay on pace` : x.count >= x.horizons[x.per].target ? ", met" : ", on pace"} · month ${x.horizons.month.count}/${x.horizons.month.target} · year ${x.horizons.year.count}/${x.horizons.year.target}` };
+        } catch (e) {
+          return { id: r.id ?? r.key, label, tier: "unreadable", error: e instanceof Error ? e.message : String(e), text: `${label}: can't be measured (${e instanceof Error ? e.message : String(e)})` };
+        }
+      });
+      out({ rows: lines, behind: lines.filter((l) => l.tier === "drift" || l.tier === "close-now").length, unreadable: lines.filter((l) => l.tier === "unreadable").length }, () => lines.length ? lines.map((l) => `${l.tier === "on-track" ? "✅" : l.tier === "unreadable" ? "⚠️" : "🔴"} ${l.text}`).join("\n") : "no rate targets");
       return 0;
     }
     case "scoreboard": {

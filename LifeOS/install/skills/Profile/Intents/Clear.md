@@ -1,6 +1,6 @@
 # Clear
 
-Reset the user's profile to the blank template, with confirmation and a backup. The file is never deleted: CLAUDE.md @-imports it at every startup.
+Reset the user's profile to the blank template, with confirmation and a backup. The file is never deleted: it loads at every startup through `LIFEOS/TOOLS/StartupContext.ts`.
 
 ## Ideal State
 

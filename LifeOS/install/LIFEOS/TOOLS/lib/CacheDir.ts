@@ -18,6 +18,7 @@ import { chmodSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { invariant } from "../Invariant.ts";
+import { windowsOwnerOnly } from "./WindowsAcl.ts";
 
 /** The cache root itself (not created here). */
 export function cacheRoot(): string {
@@ -50,7 +51,8 @@ export function cacheDir(...name: string[]): string {
     if (uid !== undefined && st.uid !== uid) throw new Error(`cacheDir: ${cur} belongs to uid ${st.uid}, not ${uid}; refusing a private cache there`);
     // Exactly 0700: group/other bits removed AND the owner's rwx restored (a 0500 directory is private
     // but unusable, and every file a caller writes into it would fail).
-    if ((st.mode & 0o7777) !== 0o700) {
+    // Windows: stat reports 0o777 and chmod cannot narrow it; the ACL is checked once, below.
+    if (process.platform !== "win32" && (st.mode & 0o7777) !== 0o700) {
       try { chmodSync(cur, 0o700); } catch (e) { throw new Error(`cacheDir: cannot make ${cur} owner-only (${why(e)})`); }
     }
   }
@@ -60,7 +62,11 @@ export function cacheDir(...name: string[]): string {
   try { real = realpathSync(dir); rootReal = realpathSync(root); } catch (e) { throw new Error(`cacheDir: cannot resolve ${dir} (${why(e)})`); }
   if (real !== join(rootReal, ...parts)) throw new Error(`cacheDir: ${dir} resolves to ${real}, outside the checked path; refusing a private cache there`);
   const final = lstatSync(dir);
-  invariant(final.isDirectory() && !final.isSymbolicLink() && (final.mode & 0o777) === 0o700, `cacheDir: ${dir} is not an owner-only directory after setup (mode ${(final.mode & 0o777).toString(8)})`);
+  // Owner-only is the mode on POSIX and the ACL on Windows (public PR #2574, @JuckZ).
+  const owner = process.platform === "win32"
+    ? windowsOwnerOnly(dir)
+    : { ok: (final.mode & 0o777) === 0o700, reason: `mode ${(final.mode & 0o777).toString(8)}` };
+  invariant(final.isDirectory() && !final.isSymbolicLink() && owner.ok, `cacheDir: ${dir} is not an owner-only directory after setup (${owner.reason})`);
   return dir;
 }
 

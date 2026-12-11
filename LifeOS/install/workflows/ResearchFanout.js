@@ -1,12 +1,9 @@
 // ResearchFanout — a researcher fleet as one script: collect in parallel, merge into claims, verify by stakes and tier.
 //
-// Why this exists: twelve intents (OSINT lookups, people search, vulnerability sweeps, competitor profiles, upgrade
-// research, speaking opportunities) each launched seven to nine researchers by hand and merged them
-// in my head. The 709-intent read on 2026-10-16 found the same shape in all of them (Router ISA F8, R129). Here the
-// deadline, the fail-open behaviour, the merge and the verification are code; the report is still written by the DA,
-// because each intent's Output format is its own contract.
+// Centralize fanout deadlines, partial failures, merging and verification (Router ISA F8, R129).
+// The DA writes the report using the calling intent's output format.
 //
-// Tier (Algorithm § Routing) decides retries and checks, never the fleet: the
+// Tier (WorkflowsSystem.md § Width tiers) decides retries and checks, never the fleet: the
 // caller passes the researchers. Tier 4 retries a researcher that timed out or died, once. Tier 5, or any run whose
 // stakes name people or companies, sends every merged claim to three skeptics and keeps it only on a majority, then
 // runs a completeness critic. `stakes` adds verification and nothing else: this script sees no authorization record and
@@ -29,7 +26,7 @@ export const meta = {
   ],
 }
 
-// `args` can arrive as a JSON string (UpgradeFanout, run wf_2c46a8c5-435).
+// Callers can pass args as an object or a JSON string.
 const input = (() => {
   if (!args) return {}
   if (typeof args === 'string') { try { return JSON.parse(args) } catch { return {} } }
@@ -89,6 +86,7 @@ const REFUTE = {
   properties: {
     verdicts: { type: 'array', items: { type: 'object', properties: {
       id: { type: 'string' }, refuted: { type: 'boolean' }, reason: { type: 'string' },
+      core: { type: 'string' },
     }, required: ['id', 'refuted', 'reason'] } },
   },
   required: ['verdicts'],
@@ -100,14 +98,24 @@ const GAPS = {
   required: ['gaps'],
 }
 
+const laneNote = (r) => {
+  const t = String(r.agentType || '')
+  if (t === 'CodexResearcher') return 'Lane: OpenAI. Run your web searches through codex exec as skills/Research/Sources.md § Questions and the web shows, so this lane reads with a non-Claude model; fetch and verify pages yourself.\n\n'
+  if (t === 'GeminiResearcher') return 'Lane: Google. Run your web searches through LIFEOS/TOOLS/GeminiSearch.ts as skills/Research/Sources.md shows; fetch and verify pages yourself.\n\n'
+  if (t === 'PerplexityResearcher') return 'Lane: Perplexity. Run your web searches through LIFEOS/TOOLS/PerplexitySearch.ts as skills/Research/Sources.md shows, public queries only; fetch and verify pages yourself.\n\n'
+  return ''
+}
+
 const collectOne = (r) => withDeadline(agent(
   `${r.prompt}
 
 The question this fleet serves: ${question}
 
-Done looks like: every fact you found as its own finding, with the evidence and where you read it. A source you could not reach, or one that needs a key, plan or login, goes in notChecked with the reason; never guess past it. Read and look only: no writes, no sign-ups, no active scans unless your prompt names that scope.`,
-  { label: `collect:${r.key}`, phase: 'Collect', schema: FINDINGS, ...(r.agentType ? { agentType: r.agentType } : {}), ...(r.model ? { model: r.model } : {}) },
+${laneNote(r)}Done looks like: every fact you found as its own finding, with the evidence and where you read it. Return through StructuredOutput what you have once your area is covered or after about 60 tool calls, whichever comes first: a partial set of findings is kept, an answer that never arrives is lost. A source you could not reach, or one that needs a key, plan or login, goes in notChecked with the reason; never guess past it. Read and look only: no writes, no sign-ups, no active scans unless your prompt names that scope.`,
+  { label: `collect:${r.key}`, phase: 'Collect', schema: FINDINGS, ...(r.model ? { model: r.model } : {}) },
 ), r.key)
+// A turn cap can stop primary-record collectors before they return StructuredOutput.
+// Use the uncapped default agent and pass its research lane through laneNote().
 
 phase('Collect')
 let collected = await parallel(researchers.map((r) => () => collectOne(r)))
@@ -147,25 +155,29 @@ if (verifyAll && claims.length) {
   const batches = []
   for (let i = 0; i < claims.length; i += BATCH) batches.push(claims.slice(i, i + BATCH))
   const judged = await pipeline(batches, (batch, _b, bi) => parallel(Array.from({ length: SKEPTICS }, (_, v) => () => agent(
-    `You are a skeptic checking research claims${stakes !== 'public' ? ` about a real ${stakes === 'people' ? 'person' : 'company'}` : ''}. Try to refute each claim by opening its sources. Refute it when no source says it, the source is about a different entity, it is out of date, or it rests on one weak source. Default to refuted when you cannot confirm it.
+    `You are a skeptic checking research claims${stakes !== 'public' ? ` about a real ${stakes === 'people' ? 'person' : 'company'}` : ''}. Try to refute each claim by opening its sources. Refute it when no source says it, the source is about a different entity, it is out of date, or it rests on one weak source. Default to refuted when you cannot confirm it. When you refute a claim only for a qualifier or a detail (a word like "only", "first" or "the one record", a date, an amount) while its sources do confirm the rest, put that narrower confirmed statement in core, worded so it states nothing your sources do not.
 
 Claims (JSON):
 ${JSON.stringify(batch)}`,
     { label: `verify:B${bi}.${v}`, phase: 'Verify', schema: REFUTE, effort: 'high' },
   ))).then((votes) => ({ batch, votes: votes.filter(Boolean) })))
-  const keep = new Set(), drop = []
+  const keep = new Set(), drop = [], narrowed = []
   for (const j of judged.filter(Boolean)) {
     for (const c of j.batch) {
       const vs = j.votes.map((v) => v.verdicts.find((x) => x.id === c.id)).filter(Boolean)
       const upheld = vs.filter((v) => !v.refuted).length
       // A majority of the three skeptics asked, never of the ones that answered: a skeptic that died or timed out is not a vote to uphold.
-      if (upheld * 2 > SKEPTICS) keep.add(c.id)
-      else drop.push({ ...c, reasons: vs.filter((v) => v.refuted).map((v) => v.reason) })
+      if (upheld * 2 > SKEPTICS) { keep.add(c.id); continue }
+      drop.push({ ...c, reasons: vs.filter((v) => v.refuted).map((v) => v.reason) })
+      // A skeptic can reject a qualifier while confirming the core claim. Keep a
+      // narrowed claim when a majority supports its core.
+      const cores = vs.filter((v) => v.refuted && v.core && v.core.trim()).map((v) => v.core.trim())
+      if (cores.length && (upheld + cores.length) * 2 > SKEPTICS) narrowed.push({ ...c, id: c.id + 'n', claim: cores[0], narrowedFrom: c.claim, cores })
     }
   }
   refuted = drop
-  claims = claims.filter((c) => keep.has(c.id))
-  log(`${claims.length} claims survived verification, ${refuted.length} refuted or unconfirmed`)
+  claims = claims.filter((c) => keep.has(c.id)).concat(narrowed)
+  log(`${claims.length} claims survived verification (${narrowed.length} narrowed to a confirmed core), ${refuted.length} refuted or unconfirmed`)
 }
 
 let gaps = []

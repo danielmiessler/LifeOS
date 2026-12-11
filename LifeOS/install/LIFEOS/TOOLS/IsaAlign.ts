@@ -15,13 +15,14 @@
  *                 answered `discuss` block or clean `restate` follows it; two or more open asks
  *                 blocking the same criterion or Feature
  *       deepen:   five or more items in `## Not yet specified` once work has started, with no answered
- *                 `discuss` block in `deepen` mode in the Log
+ *                 `discuss` block in `deepen` mode in the Log; or a thoroughness score below its bar
+ *                 (lib/IsaThoroughness.ts: 7.0 project and system, 5.0 task ISAs started 2026-10-29 or later)
  *     ALIGNED whenever the ISA is complete or frozen. A dated `## Decisions` row naming
  *     "discuss skipped" (the logged principal `proceed`) clears every reason not newer than it.
  *
  *   checkpoint <isa> --topic "<t>" --mode <discover|align|deepen> (--text "<round>" | --file <path>)
  *              [--create] [--now "YYYY-MM-DD HH:MM"]
- *     Appends one round to the log's last block when it is today's discuss block on the same topic,
+ *     Appends one round to today's last Discuss block when the topic and mode match,
  *     else opens a new block. Demotes every `#`-led line and setext underline in the round to a
  *     blockquote, refuses a round with unbalanced code fences, refuses when `## Articulation Log`
  *     is not the last section, and asserts every earlier byte of the file is unchanged. `--create`
@@ -41,6 +42,7 @@ import { parseAsks } from "./IsaAsks";
 import { phaseHasWorkStarted } from "./ascent";
 import { getClaudeDir } from "./Paths";
 import { getPrincipalName } from "../../hooks/lib/identity";
+import { scoreText } from "./lib/IsaThoroughness";
 
 export type Mode = "discover" | "align" | "deepen";
 export type Depth = "quick" | "full";
@@ -122,6 +124,45 @@ export function logBlocks(text: string): LogBlock[] {
 /** A restate answer that is a plain yes: the principal confirmed the ladder and nothing else. */
 const CLEAN_YES = /^(?:y|yes|yep|yeah|yup|ok|okay|sure|correct|right|that'?s (?:it|right)|exactly|looks good|sounds good|lgtm|perfect|confirmed|go|do it|ship it|proceed|build (?:it|this)|yes,? (?:do it|build (?:it|this)|go|ship it))[\s.!]*$/i;
 /**
+ * This install's own approval phrases, for principals who answer in another language (public issue
+ * #2595, @drpaulobernardy; PR #2679): one phrase per line in USER/CONFIG/approval-phrases.txt, `#` starts a
+ * comment. No file, no extra phrases, so an install without one behaves exactly as CLEAN_YES alone. Any
+ * other read error yields an empty list plus one stderr line, never a throw.
+ */
+export const approvalPhrasesPath = (): string => join(getClaudeDir(), "LIFEOS", "USER", "CONFIG", "approval-phrases.txt");
+
+/** Case, accents (NFD, marks dropped), quotes and commas do not matter; spaces collapse. */
+export function foldApproval(s: string): string {
+  return s.normalize("NFD").replace(/\p{M}+/gu, "").toLowerCase().replace(/[,"\u201c\u201d]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+let approvalCache: Set<string> | null = null;
+export function approvalPhrases(path = approvalPhrasesPath()): Set<string> {
+  const isDefault = path === approvalPhrasesPath();
+  if (isDefault && approvalCache) return approvalCache;
+  let set = new Set<string>();
+  try {
+    set = new Set(readFileSync(path, "utf8").split("\n").map((l) => foldApproval(l.replace(/#.*$/, ""))).filter(Boolean));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      console.error(`IsaAlign: cannot read ${path} (${(e as Error).message}); no extra approval phrases`);
+    }
+  }
+  if (isDefault) approvalCache = set;
+  return set;
+}
+
+/**
+ * True when every sentence of the answer is one of the listed phrases: "sim. aceito." passes when both
+ * are listed, and "sim, mas o L2..." stays unclean because "sim mas o l2" is not a phrase. A question
+ * mark is kept, so "sim?" never matches "sim".
+ */
+export function isListedApproval(answer: string, phrases: Set<string>): boolean {
+  if (!phrases.size) return false;
+  const sentences = answer.split(/[.;!]+/).map(foldApproval).filter(Boolean);
+  return sentences.length > 0 && sentences.every((s) => phrases.has(s));
+}
+/**
  * Answer lines are labelled "Principal", "A", or the configured principal's name (full or first).
  * The name comes from identity at first use, never from a literal in source: the release sanitizer
  * rewrites identity literals, which would leave a placeholder no public install's log ever matches.
@@ -148,11 +189,12 @@ function answerWords(line: string): string {
  * second answer in the same block, and some blocks carry unrelated follow-up lines after the yes.
  * A correction made after a yes belongs in a new `restate` block.
  */
-export function restateIsClean(body: string): boolean | null {
-  if (/\bpending\b/i.test(body)) return null;
-  const answers = [...body.matchAll(answerRegex())].map((m) => answerWords(m[1] ?? m[2] ?? ""));
-  if (!answers.length) return null;
-  return answers.some((a) => CLEAN_YES.test(a));
+export function restateIsClean(body: string, phrases: Set<string> = approvalPhrases()): boolean | null {
+  const lines = maskedLines(body);
+  if (lines.some((line) => /^[ \t]*(?:[-*][ \t]+)?(?:restate:[ \t]*pending\b|pending[ \t]*$)/i.test(line))) return null;
+  const answers = [...lines.join("\n").matchAll(answerRegex())].map((m) => answerWords(m[1] ?? m[2] ?? ""));
+  if (!answers.length || answers.some((answer) => /^(?:pending\b|\[pending\]|\(pending\))/i.test(answer))) return null;
+  return answers.some((a) => CLEAN_YES.test(a) || isListedApproval(a, phrases));
 }
 
 /** A discuss block that actually held a conversation: rounds or answers, and nothing left pending. */
@@ -163,7 +205,7 @@ export function discussAnswered(body: string): boolean {
 }
 
 function blockMode(body: string): string | null {
-  return body.match(/^Mode:\s*(\w+)/m)?.[1]?.toLowerCase() ?? null;
+  return maskedLines(body).join("\n").match(/^Mode:[ \t]*(\w+)/m)?.[1]?.toLowerCase() ?? null;
 }
 
 function sectionLines(text: string, title: RegExp): string[] {
@@ -187,7 +229,19 @@ export function latestSkip(text: string): string | null {
   return latest;
 }
 
-function isTaskIsa(path: string): boolean {
+/**
+ * The principal has confirmed this ISA's direction: a `restate` block in the Log answered with a clean yes in the latest
+ * answered one, or a dated `## Decisions` row naming `restate skipped` or `discuss skipped` (the logged principal `proceed`).
+ * ISAGate H12 reads it.
+ */
+export function restateConfirmed(text: string): boolean {
+  // The latest answered restate decides: a yes later corrected is no longer a confirmation.
+  const answered = logBlocks(text).filter((b) => b.source === "restate" && restateIsClean(b.body) !== null);
+  if (answered.length && restateIsClean(answered[answered.length - 1]!.body) === true) return true;
+  return sectionLines(text, /^Decisions\b/i).some((l) => /(restate|discuss) skipped/i.test(l) && /\d{4}-\d{2}-\d{2}/.test(l));
+}
+
+export function isTaskIsa(path: string): boolean {
   const work = join(getClaudeDir(), "LIFEOS", "MEMORY", "WORK");
   let real = work;
   try { real = realpathSync(work); } catch { /* absent on a fresh install */ }
@@ -236,6 +290,14 @@ export function alignmentStatus(text: string, path: string): Status {
   const deepened = blocks.some((b) => b.source === "discuss" && blockMode(b.body) === "deepen" && discussAnswered(b.body));
   if (fog.length >= FOG_THRESHOLD && phaseHasWorkStarted(fm.phase) && !deepened) {
     reasons.push({ mode: "deepen", text: `${fog.length} items still in Not yet specified while ${fm.phase}` });
+  }
+
+  // Thoroughness (ISAFormat § Thoroughness): an ISA scored below its bar owes a deepen round built from its gaps.
+  // Undated, so a "discuss skipped" Decisions row clears it like the other standing reasons.
+  const t = scoreText(text, path);
+  if (t.applies && t.score < t.bar) {
+    const top = t.gaps.slice(0, 2).map((g) => g.text).join("; ");
+    reasons.push({ mode: "deepen", text: `thoroughness ${t.score}/10 is below the ${t.bar.toFixed(1)} bar (${top}); \`IsaThorough.ts score\` lists every gap` });
   }
 
   const skip = latestSkip(text);
@@ -296,7 +358,7 @@ export function checkpointText(text: string, opts: CheckpointOptions): { text: s
 
   const blocks = logBlocks(base + "\n");
   const last = blocks[blocks.length - 1];
-  const continues = !!last && last.source === "discuss" && last.date === date && last.topic === topic;
+  const continues = !!last && last.source === "discuss" && last.date === date && last.topic === topic && blockMode(last.body) === opts.mode;
   const n = continues ? (last!.body.match(/^\*\*Round \d+\*\*/gm)?.length ?? 0) + 1 : 1;
   const roundText = `**Round ${n}** (${time})\n\n${round}`;
   const addition = continues

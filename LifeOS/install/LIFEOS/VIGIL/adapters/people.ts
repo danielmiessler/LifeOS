@@ -1,6 +1,6 @@
-/** People source sync failures, human-grant blocks and recoveries. @version 0.3.0 */
+/** People source sync failures, human-grant blocks and recoveries. @version 0.0.3.0 */
 import { lifeosPath } from "../../TOOLS/Paths";
-import { readFileSync } from "node:fs"; import { join } from "node:path"; import type { VigilEvent } from "../../STATVS/lib/refuse"; import { clip, clock, event, need, withCursor } from "./common";
+import { readFileSync } from "node:fs"; import { join } from "node:path"; import type { VigilEvent } from "../../REPLAY/lib/refuse"; import { clip, clock, event, need, withCursor } from "./common";
 export type Snapshot = { at: string; sources: Record<string, string>; errors?: Record<string, string> };
 /** A source is down when the tick marks it `failed` (a code or remote fault) or `blocked` (it waits on a human grant, e.g. macOS Contacts access). People ISC-47: both reach Vigil. */
 const DOWN = new Set(["failed", "blocked"]);

@@ -6,7 +6,7 @@ evals:
     falsifier: "the reviewer finds a property cannot expose the stated invariant violation or a generated counterexample is not actionable"
 metadata:
   short-description: "Strengthen code tests using fast-check property-based testing and shrunk counterexamples. Use Assay for agent quality and Interceptor for UI verification."
-version: 1.2.1
+version: 1.0.2.4
 description: Hardens LifeOS tests via property-based testing with fast-check. USE WHEN harden, hardening, property test, property based testing, PBT, fast-check, strengthen tests, find bugs example tests miss, universal quantified claim, shrink counterexample, what bugs am I missing, test the tests. NOT FOR new feature tests (bun test directly), grading agent output (Assay), UI verification (Interceptor), finding security vulnerabilities, or building new functionality.
 ---
 
@@ -32,10 +32,13 @@ One intent ships. Mutation testing, complexity scoring, duplication scanning, an
 ## Integration Points
 
 - **Testing Doctrine Rule #12** — names fast-check as the property-testing primitive (`LIFEOS/DOCUMENTATION/Testing/TestingDoctrine.md`).
-- **ISA format** — the `bun-property` ISC type with `property | generator | runs` columns (`LIFEOS/DOCUMENTATION/ISA/ISAFormat.md` § ISC Type Vocabulary). A `bun-property` row is a first-class assert: it counts toward every-ISC-an-assert coverage (H8) and `bunker test` runs it like any deterministic row.
+- **ISA format** — the `bun-property` ISC type with `property | generator | runs` columns (`LIFEOS/DOCUMENTATION/ISA/ISAFormat.md` § ISC Type Vocabulary).
 - **Algorithm** — hardening is elected during verification when a run's criteria warrant property depth; spend is discovered from the work.
-- **System prompt** — Verification Is the Mechanism section at top (`LIFEOS/LIFEOS_SYSTEM_PROMPT.md`).
-> The Bunker CLI is maintainer-private and not in the public release; run code rows with `bun test ./<path>` and suite rows with `bun skills/Assay/Tools/EvalRunner.ts`.
+- **System prompt** — The Climb (CONSTITUTIONAL №2) section (`LIFEOS/CONSTITUTION.md`).
+
+## Data & Config
+
+No USER files, accounts or env keys. Property tests need the `fast-check` package in the project whose tests you harden (the LifeOS release ships no root package.json): run `bun add -d fast-check` there, then prove it with `bun -e 'import("fast-check").then(() => console.log("fast-check ok"))'`, which prints `fast-check ok`.
 
 ## Gotchas
 

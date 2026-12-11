@@ -61,14 +61,21 @@ export function trustRootValues(settings: unknown): TrustRootValues {
   return out;
 }
 
-/** Every (source, key) whose value differs from the committed one. Exact string
- *  comparison: any edit, even whitespace, needs the commit. */
+/** True when `value` in force matches `committed`. Exact string comparison: any edit, even whitespace, needs the
+ *  commit. The one allowance is an empty value where nothing is committed: it names no root, so it can grant
+ *  nothing an unset key does not, and it is what the shipped settings.system.json sets for a key the user overlay
+ *  leaves unset (public issue #2461, @jdrolls). The reverse (a committed "" removed live) stays drift. */
+export function trustRootMatches(value: string | undefined, committed: string | undefined): boolean {
+  return value === committed || (committed === undefined && value === "");
+}
+
+/** Every (source, key) whose value differs from the committed one (trustRootMatches). */
 export function trustRootDrift(committed: TrustRootValues, sources: TrustRootSource[]): TrustRootDrift[] {
   const drift: TrustRootDrift[] = [];
   for (const source of sources) {
     for (const key of TRUST_ROOT_KEYS) {
       if (source.overrideOnly && source.values[key] === undefined) continue;
-      if (source.values[key] !== committed[key]) {
+      if (!trustRootMatches(source.values[key], committed[key])) {
         drift.push({ key, source: source.label, value: source.values[key], committed: committed[key] });
       }
     }
@@ -120,7 +127,7 @@ export function checkTrustRootsCommitted(userDir: string, liveSettings: LiveSett
       if (typeof values === "string") errors.push(values);
       else sources.push({ label: file.label, values, overrideOnly: file.overrideOnly });
     }
-    const live = sources.flatMap((src) => TRUST_ROOT_KEYS.filter((k) => src.values[k] !== undefined)
+    const live = sources.flatMap((src) => TRUST_ROOT_KEYS.filter((k) => !trustRootMatches(src.values[k], undefined))
       .map((key) => ({ key, source: `${src.label} (no committed baseline: ${reason})`, value: src.values[key], committed: undefined })));
     if (live.length === 0 && errors.length === 0) return { kind: "skip", reason };
     return { kind: "checked", drift: live, errors, sources: sources.map((x) => x.label) };

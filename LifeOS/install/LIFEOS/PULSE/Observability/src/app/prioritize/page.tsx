@@ -1,39 +1,16 @@
 "use client";
 
 import { useState } from "react";
-import { useApi, apiSend } from "@/lib/api";
+import { useApi, apiSend, ApiError } from "@/lib/api";
 import { fmtDateTime } from "@/lib/time";
-import { RefreshCw, ListOrdered, ExternalLink } from "lucide-react";
-import {
-  PageShell,
-  PageHeader,
-  Panel,
-  PanelHeader,
-  Pill,
-  EmptyState,
-  dimStyle,
-  type Dim,
-} from "@/components/ui/chrome";
-
-interface Evidence {
-  ref: string;
-  source: string;
-  label: string;
-  url?: string;
-}
-
-interface Recommendation {
-  id: string;
-  category: string;
-  title: string;
-  why: string;
-  next_action: string;
-  priority: "now" | "soon" | "later";
-  confidence: 1 | 2 | 3 | 4 | 5;
-  evidence?: Evidence[];
-  first_seen: string;
-  seen_count: number;
-}
+import { RefreshCw, ListOrdered } from "lucide-react";
+import { PageShell, PageHeader } from "@/components/ui/chrome";
+import { QuietState } from "@/app/atlas/atlasMarks";
+import SampleMark from "@/components/SampleMark";
+import { sampleOf, type SampleTag } from "@/lib/samples";
+import { SampledCards } from "@/app/atlas/atlasMarks";
+import { countWord } from "@/lib/count-words";
+import { withLocalTimes, CategoryRegion, FocusRegion, InputsRegion, PriorityMatrix, RankChart, balanceColumns, categoryColor, orderCategories, plainSourceError, type Recommendation } from "./PrioritizeViews";
 
 interface LatestJson {
   version: number;
@@ -63,13 +40,11 @@ interface PrioritizeResponse {
   latest: LatestJson | null;
   status: StatusJson | null;
   dismissed_count: number;
+  configured?: false;
+  reason?: string;
+  /** The shipped sample's tag while Prioritize has never run (Pulse ISA F67). */
+  sample?: SampleTag;
 }
-
-const priorityColors: Record<"now" | "soon" | "later", Dim> = {
-  now: "err",
-  soon: "warn",
-  later: "ok",
-};
 
 function formatRelativeTime(iso: string): string {
   const now = new Date();
@@ -91,6 +66,8 @@ function formatAbsoluteTime(iso: string): string {
 
 export default function PrioritizePage() {
   const [refreshing, setRefreshing] = useState(false);
+  // Plain words when a refresh could not start (for example, the Prioritize skill is not installed here).
+  const [runNote, setRunNote] = useState<string | null>(null);
   // After a manual refresh, poll every 10s for up to 3 minutes.
   const [pollUntil, setPollUntil] = useState(0);
   const { data: apiData, error: apiError, refetch } = useApi<PrioritizeResponse>("/api/prioritize", {
@@ -101,11 +78,15 @@ export default function PrioritizePage() {
 
   const handleRefresh = async () => {
     setRefreshing(true);
+    setRunNote(null);
     try {
       await apiSend("/api/prioritize/run", "POST");
       setPollUntil(Date.now() + 180000);
-    } catch {
-      // the run did not start (e.g. 503 when the Prioritize skill is not installed), so there is nothing to poll for
+    } catch (e) {
+      // The run did not start, so there is nothing to poll for; say why.
+      let why = "The refresh could not start.";
+      if (e instanceof ApiError) { try { const b = JSON.parse(e.body); if (typeof b.unavailable === "string") why = `${b.unavailable}.`; } catch { /* keep the generic line */ } }
+      setRunNote(why);
     } finally {
       setRefreshing(false);
     }
@@ -120,9 +101,8 @@ export default function PrioritizePage() {
   if (error) {
     return (
       <PageShell>
-        <div className="text-warn text-sm">
-          Couldn&apos;t reach Prioritize API: {error}
-        </div>
+        <PageHeader icon={ListOrdered} title="Prioritize" />
+        <QuietState tone="warn" icon={<ListOrdered size={18} />} title="Prioritize could not be read just now" body="Pulse did not answer for the ranking. The last run is still saved; reload in a moment." />
       </PageShell>
     );
   }
@@ -130,232 +110,96 @@ export default function PrioritizePage() {
   if (!data) {
     return (
       <PageShell>
-        <div className="text-ink-3 text-sm">Loading…</div>
+        <div className="text-pewter text-[14px]">Loading…</div>
       </PageShell>
     );
   }
 
   const { latest, status } = data;
+  const now = Date.now();
+  // Never run: the page draws the shipped sample under its mark, and nothing on it writes (Pulse ISA F67, ISC-1325).
+  const sample = sampleOf(data);
 
-  const subtitle =
-    latest && status
-      ? `${formatRelativeTime(latest.generated_at)} · ${formatAbsoluteTime(latest.generated_at)} · ${latest.model} · ${Object.values(latest.inputs).reduce((a, b) => a + b, 0)} inputs`
+  const inputTotal = latest ? Object.values(latest.inputs).reduce((a, b) => a + b, 0) : 0;
+  // A sample is an example run, not a live one: no clock, no model id, no check line and no Refresh (Pulse ISA F67).
+  const subtitle = latest && sample
+    ? `Sample · an example run that read ${countWord(inputTotal, "input")} from ${countWord(Object.keys(latest.inputs).length, "source")}`
+    : latest && status
+      ? `${formatRelativeTime(latest.generated_at)} · ${formatAbsoluteTime(latest.generated_at)} · ${latest.model} · ${inputTotal} inputs`
       : "No data yet";
 
-  const groupedByCategory: Record<string, Recommendation[]> =
-    latest?.recommendations.reduce(
-      (acc, rec) => {
-        if (!acc[rec.category]) acc[rec.category] = [];
-        acc[rec.category].push(rec);
-        return acc;
-      },
-      {} as Record<string, Recommendation[]>
-    ) || {};
-
-  // Order categories: work, lifeos, research, project, telos, content, then unknown
-  const categoryOrder = [
-    "work",
-    "lifeos",
-    "research",
-    "project",
-    "telos",
-    "content",
-  ];
-  const orderedCategories = [
-    ...categoryOrder.filter((c) => c in groupedByCategory),
-    ...Object.keys(groupedByCategory).filter(
-      (c) => !categoryOrder.includes(c)
-    ),
-  ];
+  const recs = latest?.recommendations ?? [];
+  const order = orderCategories(recs);
+  const focus = latest ? recs.filter((r) => latest.focus.includes(r.id)) : [];
 
   return (
-    <PageShell className="max-w-[1200px]">
-      <div className="flex items-start justify-between">
-        <PageHeader
-          icon={ListOrdered}
-          title="Prioritize"
-          subtitle={subtitle}
-        />
-        <button
-          onClick={handleRefresh}
-          disabled={refreshing}
-          className="mt-6 px-3 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5"
-          style={dimStyle("ok", true)}
-        >
-          <RefreshCw size={12} className={refreshing ? "animate-spin" : ""} />
-          {refreshing ? "Refreshing…" : "Refresh now"}
-        </button>
-      </div>
+    <PageShell>
+      <PageHeader
+        icon={ListOrdered}
+        title="Prioritize"
+        subtitle={<span className="flex flex-col gap-0.5">
+          <span className="font-mono text-[13px] text-ash">{subtitle}</span>
+          {/* when it last looked, and why it wrote nothing new, in local times (it used to float alone below the focus cards) */}
+          {!sample && status?.last_check_at && (status.last_skip_reason || status.last_generated_at) && (
+            <span data-check-line className="text-[12.5px] text-pewter">
+              Checked {withLocalTimes(status.last_check_at)} · {status.last_skip_reason ? withLocalTimes(status.last_skip_reason) : "generated " + withLocalTimes(status.last_generated_at!)}
+            </span>
+          )}
+        </span>}
+        actions={
+          <span className="flex flex-wrap items-center gap-x-4 gap-y-2 min-w-0">
+          {sample && <SampleMark sample={sample} />}
+          {!sample && <button
+            onClick={handleRefresh}
+            disabled={refreshing}
+            className="inline-flex items-center gap-1.5 bg-transparent border-0 border-b border-[color:var(--hand)] rounded-none px-0 pb-0.5 font-sans text-[13.5px] font-bold text-hand cursor-pointer disabled:opacity-60 disabled:cursor-default whitespace-nowrap"
+          >
+            <RefreshCw size={14} className={refreshing ? "animate-spin" : ""} />
+            {refreshing ? "Refreshing…" : "Refresh now"}
+          </button>}
+          </span>
+        }
+      />
 
-      {/* Error lines */}
-      {latest?.errors && Object.keys(latest.errors).length > 0 && (
-        <div className="text-warn text-sm space-y-1">
-          {Object.entries(latest.errors).map(([source, msg]) => (
-            <div key={source}>
-              {source}: {msg}
+      <SampledCards sample={sample}>
+      {/* The summary and the three in focus are the page's answer and read first (F44 ISC-1042). */}
+      {latest?.summary && <FocusRegion summary={latest.summary} focus={focus} now={now} />}
+
+      {status?.last_error && <QuietState tone="warn" title="The last run stopped with an error" body={plainSourceError(status.last_error)} />}
+
+
+      {runNote && <div className="text-pewter text-[14px] -mt-3">{runNote}</div>}
+
+      {!latest && (
+        <QuietState icon={<ListOrdered size={18} />} title="No recommendations yet" body={data.reason ?? "Recommendations appear here after a Prioritize run."} />
+      )}
+
+      {latest && (
+        <div className="grid gap-5 xl:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)] min-w-0">
+          {recs.length > 0 ? <RankChart recs={recs} order={order} now={now} /> : <QuietState title="Nothing ranked this run" body="Every source was read and nothing rose above the line." />}
+          <div className="flex flex-col gap-5 min-w-0">
+            <InputsRegion inputs={latest.inputs} errors={latest.errors ?? {}} model={sample ? null : latest.model} runs={status?.runs} skips={status?.skips} dismissed={data.dismissed_count} />
+            {recs.length > 0 && <PriorityMatrix recs={recs} />}
+          </div>
+        </div>
+      )}
+
+      {/* One section per category, each in its own colour, in two columns of near-equal height; on a narrow screen the
+          columns dissolve and the cards stand in the page's order */}
+      {latest && order.length > 0 && (
+        <div data-category-columns className="flex flex-col gap-5 lg:grid lg:grid-cols-2 lg:items-start min-w-0">
+          {balanceColumns(order, recs).map((col, ci) => (
+            <div key={ci} className="contents lg:flex lg:flex-col lg:gap-5 min-w-0">
+              {col.map((category) => (
+                <div key={category} className="min-w-0" style={{ order: order.indexOf(category) }}>
+                  <CategoryRegion category={category} recs={recs.filter((r) => r.category === category)} color={categoryColor(order, category)} now={now} onDismiss={sample ? undefined : handleDismiss} />
+                </div>
+              ))}
             </div>
           ))}
         </div>
       )}
-
-      {status?.last_error && (
-        <div className="text-warn text-sm">{status.last_error}</div>
-      )}
-
-      {/* Status line */}
-      {(status?.last_skip_reason || (status?.last_generated_at === null && status?.last_check_at)) && (
-        <div className="text-ink-2 text-xs">
-          {status.last_skip_reason ? (
-            <>Checked {formatAbsoluteTime(status.last_check_at)} · {status.last_skip_reason}</>
-          ) : status.last_generated_at ? (
-            <>Checked {formatAbsoluteTime(status.last_check_at)} · generated {formatAbsoluteTime(status.last_generated_at)}</>
-          ) : null}
-        </div>
-      )}
-
-      {/* Focus panel */}
-      {latest?.summary && (
-        <section>
-          <Panel className="space-y-3">
-            <div className="text-ink-1 text-sm leading-relaxed">
-              {latest.summary}
-            </div>
-
-            {latest.focus.length > 0 && (
-              <div className="space-y-3 mt-4 pt-4 border-t border-line-1">
-                <div className="text-xs font-semibold text-ink-2 uppercase tracking-wide">
-                  Focus ({latest.focus.length})
-                </div>
-                {latest.recommendations
-                  .filter((r) => latest.focus.includes(r.id))
-                  .slice(0, 3)
-                  .map((rec) => (
-                    <Panel
-                      key={rec.id}
-                      className="space-y-2"
-                      style={{
-                        borderLeftWidth: "3px",
-                        borderLeftColor: `var(--${priorityColors[rec.priority]})`,
-                      }}
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex-1">
-                          <div className="font-medium text-sm text-ink-1">
-                            {rec.title}
-                          </div>
-                          <div className="text-xs text-ink-3 mt-1">
-                            {rec.priority} · {rec.confidence}/5
-                          </div>
-                        </div>
-                      </div>
-                      <div className="text-xs text-ink-2 leading-relaxed">
-                        {rec.why}
-                      </div>
-                      <div className="text-xs text-ink-3">
-                        Next: {rec.next_action}
-                      </div>
-                    </Panel>
-                  ))}
-              </div>
-            )}
-          </Panel>
-        </section>
-      )}
-
-      {!latest && (
-        <EmptyState
-          icon={ListOrdered}
-          title="No recommendations yet"
-          hint="The job runs every 2 hours."
-        />
-      )}
-
-      {/* Category panels */}
-      {latest &&
-        orderedCategories.map((category) => {
-          const categoryLabel: Record<string, string> = {
-            work: "Work queue",
-            lifeos: "LifeOS",
-            research: "Research",
-            project: "New projects",
-            telos: "TELOS updates",
-            content: "Content ideas",
-          };
-
-          return (
-            <section key={category} className="flex flex-col gap-3">
-              <PanelHeader
-                title={categoryLabel[category] || category.replace(/[-_]/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase())}
-                meta={
-                  <Pill dim="ok">
-                    {groupedByCategory[category].length}
-                  </Pill>
-                }
-              />
-              <div className="grid gap-3">
-                {groupedByCategory[category].map((rec) => (
-                  <Panel key={rec.id} className="space-y-2">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex-1">
-                        <div className="font-medium text-sm text-ink-1">
-                          {rec.title}
-                        </div>
-                        <div className="flex items-center gap-2 flex-wrap mt-1">
-                          <Pill dim={priorityColors[rec.priority]}>
-                            {rec.priority}
-                          </Pill>
-                          <span className="text-xs text-ink-3">
-                            {rec.confidence}/5
-                          </span>
-                          <span className="text-xs text-ink-3 whitespace-nowrap">
-                            first seen {formatRelativeTime(rec.first_seen)}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="text-xs text-ink-2 leading-relaxed">
-                      {rec.why}
-                    </div>
-
-                    <div className="text-xs text-ink-3 font-medium">
-                      Next: {rec.next_action}
-                    </div>
-
-                    {rec.evidence && rec.evidence.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5 pt-2">
-                        {rec.evidence.map((ev, i) => (
-                          <a
-                            key={i}
-                            href={ev.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title={ev.label}
-                            className="inline-flex items-center gap-1 max-w-[26rem] px-2 py-0.5 text-[11px] rounded-md bg-surface-3 border border-line-1 text-ink-2 hover:text-ink-1 transition-colors"
-                          >
-                            <span className="mono text-ink-3 shrink-0">{ev.ref}</span>
-                            <span className="truncate">{ev.label}</span>
-                            {ev.url && <ExternalLink size={10} className="shrink-0" />}
-                          </a>
-                        ))}
-                      </div>
-                    )}
-
-                    <div className="flex gap-2 pt-2">
-                      <button
-                        onClick={() => handleDismiss(rec.id)}
-                        className="px-2 py-1 text-xs rounded-md transition-colors"
-                        style={dimStyle("warn", true)}
-                      >
-                        Dismiss
-                      </button>
-                    </div>
-                  </Panel>
-                ))}
-              </div>
-            </section>
-          );
-        })}
+      </SampledCards>
     </PageShell>
   );
 }

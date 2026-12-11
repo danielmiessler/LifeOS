@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.17
+ * @version 1.0.3.21
  * LifeosUpgrade.ts — idempotent migration runner + diagnostic harness for LifeOS rebuild.
  *
  * Each migration knows how to detect its own applied state and is safe to re-run.
@@ -23,8 +23,9 @@
  *   3  action required: detect-only migrations are pending; NOTHING was modified
  */
 
-import { existsSync, readFileSync, lstatSync, readlinkSync } from "node:fs";
-import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { shellSteps } from "../../hooks/lib/shell-commands";
@@ -172,6 +173,36 @@ export function systemFileGuardRegistered(settings: unknown): boolean {
   });
 }
 
+function prePushGuardsInstalled(configRoot: string): boolean {
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME };
+  for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"]) delete env[key];
+  const candidates = [configRoot, join(configRoot, "LIFEOS", "USER")].filter(existsSync).map(path => realpathSync(path));
+  for (const tree of new Set(candidates)) {
+    if (!lstatSync(join(tree, ".git"), { throwIfNoEntry: false })) continue;
+    const git = (...args: string[]) => {
+      const result = spawnSync("git", ["-C", tree, ...args], { encoding: "utf8", env, timeout: 20_000 });
+      if (result.error) throw result.error;
+      return result;
+    };
+    const top = git("rev-parse", "--show-toplevel");
+    if (top.status !== 0 || realpathSync(top.stdout.trim()) !== tree) continue;
+    const redirect = git("config", "--get", "core.hooksPath");
+    if (redirect.status === 0 && redirect.stdout.trim()) continue;
+    if (redirect.status !== 0 && redirect.status !== 1) throw new Error("could not determine Git hooks configuration");
+
+    const common = git("rev-parse", "--git-common-dir");
+    if (common.status !== 0 || !common.stdout.trim()) throw new Error("could not determine the Git common directory");
+    const hooks = resolve(tree, common.stdout.trim(), "hooks");
+    if (!lstatSync(hooks, { throwIfNoEntry: false })?.isDirectory()) return false;
+    const hook = join(hooks, "pre-push");
+    const st = lstatSync(hook, { throwIfNoEntry: false });
+    if (!st?.isFile() || !(st.mode & 0o111)) return false;
+    const body = readFileSync(hook, "utf8");
+    if (!/^# lifeos-pre-push\b/m.test(body) || !/^exec bun "\$tool" "\$1" "\$2"\r?$/m.test(body)) return false;
+  }
+  return true;
+}
+
 interface MigrationContext {
   claudeRoot: string;
   dryRun: boolean;
@@ -212,21 +243,26 @@ const MIGRATIONS: Migration[] = [
   },
   {
     id: "m-002",
-    name: "Phase C — CLAUDE.md @-imports the five identity files directly + OPERATIONAL_PREFERENCES.md present",
+    name: "Phase C — CLAUDE.md @-imports the five identity files directly + PREFERENCES.md present",
     detectOnly: true,
     isApplied: ({ claudeRoot }) => {
       const claudeMd = join(claudeRoot, "CLAUDE.md");
-      if (!existsSync(claudeMd)) return false;
+      // No CLAUDE.md is the later layout (2026-11-06): StartupContext.ts loads the identity files and the
+      // Preferences for every door, so Phase C holds when those startup files exist.
+      if (!existsSync(claudeMd)) {
+        return ["LIFEOS/CONSTITUTION.md", "LIFEOS/USER/PRINCIPAL/PRINCIPAL_IDENTITY.md", "LIFEOS/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md", "LIFEOS/USER/CONFIG/PREFERENCES.md"]
+          .every((rel) => existsSync(join(claudeRoot, rel))) && existsSync(join(claudeRoot, "LIFEOS/TOOLS/StartupContext.ts"));
+      }
       const content = readFileSync(claudeMd, "utf8");
       const requiredImports = [
         "@LIFEOS/USER/TELOS/PRINCIPAL_TELOS.md",
         "@LIFEOS/USER/PRINCIPAL/PRINCIPAL_IDENTITY.md",
         "@LIFEOS/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md",
         "@LIFEOS/USER/PROJECTS.md",
-        "@LIFEOS/USER/CONFIG/OPERATIONAL_PREFERENCES.md",
+        "@LIFEOS/USER/CONFIG/PREFERENCES.md",
       ];
       const allImportsPresent = requiredImports.every((imp) => content.includes(imp));
-      const opRulesPresent = existsSync(join(claudeRoot, "LIFEOS/USER/CONFIG/OPERATIONAL_PREFERENCES.md"));
+      const opRulesPresent = existsSync(join(claudeRoot, "LIFEOS/USER/CONFIG/PREFERENCES.md"));
       return allImportsPresent && opRulesPresent;
     },
     apply: () => {
@@ -261,7 +297,7 @@ const MIGRATIONS: Migration[] = [
       }
     },
     apply: () => {
-      throw new Error("m-004 apply requires principal authorization for `gh repo create` + live tree move. Run the Phase G migration session interactively (its design record lives in the maintainer's private work tree), NOT via LifeosUpgrade.ts. This migration is detect-only.");
+      throw new Error("m-004 apply requires principal authorization for `gh repo create` + live tree move. Run the repository creation and tree move interactively after authorization. This migration is detect-only.");
     },
   },
   {
@@ -302,23 +338,11 @@ const MIGRATIONS: Migration[] = [
   },
   {
     id: "m-007",
-    name: "Phase G — pre-push hook syncs USER-data repo before push",
+    name: "Git pre-push guard installed in eligible LifeOS repositories",
     detectOnly: true,
-    isApplied: ({ claudeRoot }) => {
-      const hookPath = join(claudeRoot, ".git/hooks/pre-push");
-      if (!existsSync(hookPath)) return false;
-      try {
-        const content = readFileSync(hookPath, "utf8");
-        // Generic marker comments the installer writes — no principal-bound
-        // repo name in this check. The augmented hook is identified by the
-        // "# pai-user-data-sync" marker block AND the lfs handoff line.
-        return content.includes("# pai-user-data-sync") && content.includes("git lfs pre-push");
-      } catch {
-        return false;
-      }
-    },
+    isApplied: ({ claudeRoot }) => prePushGuardsInstalled(claudeRoot),
     apply: () => {
-      throw new Error("m-007 apply not implemented — pre-push hook installation belongs to Phase G execution session (G.4b). The auto-install path requires the user's USER-data repo to exist first; once Phase G EXECUTE runs, this migration's apply will write the hook content (including the `# pai-user-data-sync` marker comment) and back up the original to ~/.claude/.git/hooks/pre-push.pre-G-backup.");
+      throw new Error("Install the current guard with bun LIFEOS/TOOLS/Secrets.ts install-hook. That command also installs the pre-commit guard.");
     },
   },
 ];

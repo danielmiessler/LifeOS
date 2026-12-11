@@ -5,11 +5,11 @@
  */
 import { join } from "path"
 import { readFileSync } from "fs"
+import { getEnvPath, getLifeosDir } from "../TOOLS/Paths"
 
-// Load .env
-const envPath = join(homedir(), ".claude", ".env")
+// Load the install's .env
 try {
-  const envContent = readFileSync(envPath, "utf-8")
+  const envContent = readFileSync(getEnvPath(), "utf-8")
   for (const line of envContent.split("\n")) {
     const trimmed = line.trim()
     if (!trimmed || trimmed.startsWith("#")) continue
@@ -24,7 +24,6 @@ try {
 } catch {}
 
 import { loadConfig, spawnClaude, spawnScript, dispatch, isSentinel, log } from "./lib"
-import { homedir } from "node:os";
 
 const jobName = process.argv[2]
 if (!jobName) {
@@ -32,7 +31,7 @@ if (!jobName) {
   process.exit(1)
 }
 
-const PULSE_DIR = join(homedir(), ".claude", "LIFEOS", "PULSE")
+const PULSE_DIR = join(getLifeosDir(), "PULSE")
 const config = await loadConfig(PULSE_DIR)
 const job = config.jobs.find((j) => j.name === jobName)
 if (!job) {

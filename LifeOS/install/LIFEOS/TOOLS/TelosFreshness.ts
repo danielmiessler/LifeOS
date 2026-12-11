@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.5.0
+ * @version 1.0.5.5
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -55,7 +55,7 @@ const TELOS_PATH = join(LIFEOS_DIR, "USER", "TELOS", "TELOS.md");
 const DA_IDENTITY_PATH = join(LIFEOS_DIR, "USER", "DIGITAL_ASSISTANT", "DA_IDENTITY.md");
 const PRINCIPAL_IDENTITY_PATH = join(LIFEOS_DIR, "USER", "PRINCIPAL", "PRINCIPAL_IDENTITY.md");
 const PROJECTS_PATH = join(LIFEOS_DIR, "USER", "PROJECTS.md");
-const LIFEOS_SYSTEM_PROMPT_PATH = join(LIFEOS_DIR, "LIFEOS_SYSTEM_PROMPT.md");
+const CONSTITUTION_PATH = join(LIFEOS_DIR, "CONSTITUTION.md");
 const PRINCIPAL_TELOS_PATH = join(LIFEOS_DIR, "USER", "TELOS", "PRINCIPAL_TELOS.md");
 const ARCHITECTURE_SUMMARY_PATH = join(LIFEOS_DIR, "DOCUMENTATION", "ARCHITECTURE_SUMMARY.md");
 const LIFEOS_ARCHITECTURE_PATH = join(LIFEOS_DIR, "DOCUMENTATION", "LifeosSystemArchitecture.md");
@@ -114,7 +114,7 @@ export const STALENESS_THRESHOLDS: Record<string, number> = {
   da_identity: 180,
   principal_identity: 90,
   projects: 30,
-  lifeos_system_prompt: 90,
+  constitution: 90,
   principal_telos: 30,
   architecture_summary: 30,
 
@@ -168,14 +168,17 @@ export interface ContextFile {
   threshold_days: number;
   derived_from?: string;
   is_auto_generated: boolean;
+  /** The file carries per-H2 `<!-- updated -->` markers, so its file-level grade is
+   *  its most-overdue section's, not the frontmatter alone (public issue #2177, @jacobo-ortiz). */
+  sectioned?: boolean;
 }
 
 export const CONTEXT_FRESHNESS_REGISTRY: ContextFile[] = [
-  { slug: "telos", path: TELOS_PATH, threshold_days: 30, is_auto_generated: false },
+  { slug: "telos", path: TELOS_PATH, threshold_days: 30, is_auto_generated: false, sectioned: true },
   { slug: "da_identity", path: DA_IDENTITY_PATH, threshold_days: 180, is_auto_generated: false },
   { slug: "principal_identity", path: PRINCIPAL_IDENTITY_PATH, threshold_days: 90, is_auto_generated: false },
   { slug: "projects", path: PROJECTS_PATH, threshold_days: 30, is_auto_generated: false },
-  { slug: "lifeos_system_prompt", path: LIFEOS_SYSTEM_PROMPT_PATH, threshold_days: 90, is_auto_generated: false },
+  { slug: "constitution", path: CONSTITUTION_PATH, threshold_days: 90, is_auto_generated: false },
   { slug: "principal_telos", path: PRINCIPAL_TELOS_PATH, threshold_days: 30, derived_from: TELOS_PATH, is_auto_generated: true },
   { slug: "architecture_summary", path: ARCHITECTURE_SUMMARY_PATH, threshold_days: 30, derived_from: LIFEOS_ARCHITECTURE_PATH, is_auto_generated: true },
   { slug: "lifeos_system_architecture", path: LIFEOS_SYSTEM_ARCHITECTURE_PATH, threshold_days: 90, is_auto_generated: false },
@@ -395,7 +398,7 @@ export function sectionSlug(heading: string): string {
   // parenthetical (e.g. "Current State (The CURRENT -> IDEAL State)") used to
   // truncate mid-group, leaving an unclosed paren the trailing-paren regex
   // could not match — which made the Current/Ideal State sections invisible
-  // to their threshold keys (found 2026-08-11, interview-evidence upgrade).
+  // to their threshold keys.
   let h = heading;
   // Innermost-out so nested groups ("Wisdom (My ... Aphorisms (from others) ...)")
   // strip completely; bounded to keep pathological input from spinning.
@@ -455,7 +458,7 @@ export function parseDate(s: string | undefined): Date | null {
   return isNaN(d.getTime()) ? null : d;
 }
 
-export const MARKER_RE = /<!--\s*updated:\s*(\d{4}-\d{2}-\d{2})(?:\s+by:\s*([^\s>-]+))?\s*-->/;
+export const MARKER_RE = /<!--\s*updated:\s*(\d{4}-\d{2}-\d{2})(?:\s+by:\s*([^\r\n>]+?))?\s*-->/;
 
 function freshnessAge(updated: Date | null, now: Date): number | null {
   return updated ? daysBetween(updated, now) : null;
@@ -476,7 +479,8 @@ function fileFrontmatter(path: string): { fm: Record<string, string> | null; mis
 function upsertFrontmatterLine(block: string, key: string, value: string): string {
   const line = `${key}: ${value}`;
   const re = new RegExp(`^${key}:.*$`, "m");
-  if (re.test(block)) return block.replace(re, line);
+  // public issue #2743, @Luo0oo: function replacer, so $-patterns in a value stay literal.
+  if (re.test(block)) return block.replace(re, () => line);
   return block.length ? `${block}\n${line}` : line;
 }
 
@@ -632,7 +636,30 @@ export function pickMostStale(
   return all.find((file) => file.path === winner.derived_from) ?? winner;
 }
 
-function fileFreshnessFor(entry: ContextFile, now: Date): FileFreshness {
+/**
+ * The review clock of a sectioned file: the section furthest past its own
+ * threshold (an unmarked section counts as never reviewed). null when the file
+ * has no sections, so the caller falls back to frontmatter `last_reviewed`.
+ * public issue #2177, @jacobo-ortiz
+ */
+function sectionedReview(
+  path: string,
+  now: Date,
+): { reviewed: Date | null; ageDays: number | null; thresholdDays: number; slug: string } | null {
+  const { sections } = readTelosFreshness(path);
+  if (sections.length === 0) return null;
+  const over = (s: SectionFreshness) => (freshnessAge(s.updated, now) ?? 9999) - s.thresholdDays;
+  let worst = sections[0];
+  for (const s of sections) if (over(s) > over(worst)) worst = s;
+  return {
+    reviewed: worst.updated,
+    ageDays: freshnessAge(worst.updated, now),
+    thresholdDays: worst.thresholdDays,
+    slug: worst.slug,
+  };
+}
+
+export function fileFreshnessFor(entry: ContextFile, now: Date): FileFreshness {
     const own = fileFrontmatter(entry.path);
     const updated = own.fm ? parseDate(own.fm.last_updated) : null;
     const age_days = freshnessAge(updated, now);
@@ -666,13 +693,32 @@ function fileFreshnessFor(entry: ContextFile, now: Date): FileFreshness {
       why = "no frontmatter";
     }
 
+    // A sectioned file (TELOS.md) is graded from its sections, and its derivative
+    // inherits that grade, so the file grade can never contradict the section walk.
+    const sectionedPath = entry.sectioned
+      ? entry.path
+      : entry.derived_from && CONTEXT_FRESHNESS_REGISTRY.find((e) => e.path === entry.derived_from)?.sectioned
+        ? entry.derived_from
+        : null;
+    const sectionGrade = sectionedPath ? sectionedReview(sectionedPath, now) : null;
+    let sectionOverdue: string | undefined;
+    if (sectionGrade) {
+      effective_reviewed = sectionGrade.reviewed;
+      effective_reviewed_age_days = sectionGrade.ageDays;
+      effective_threshold_days = sectionGrade.thresholdDays;
+      sectionOverdue = sectionGrade.slug;
+      why = undefined;
+    }
+
     // Stale and grade are driven by REVIEW age, not write age.
     // No review marker → stale (and grade F).
     const stale =
       effective_reviewed_age_days === null ||
       effective_reviewed_age_days > effective_threshold_days;
     if (stale && why === undefined) {
-      why = effective_reviewed === null ? "never reviewed" : "review overdue";
+      why = sectionOverdue
+        ? `section overdue: ${sectionOverdue}`
+        : effective_reviewed === null ? "never reviewed" : "review overdue";
     }
 
     return {
@@ -791,6 +837,7 @@ function bumpTelosTimestampLocked(
 ): { changed: boolean; sectionFound: boolean } {
   const today = new Date().toISOString().slice(0, 10);
   const isoNow = new Date().toISOString();
+  const updatedBy = by.replace(/[\r\n\u2028\u2029]+/g, " ");
   let raw = readFileSync(path, "utf-8");
 
   // ─── Bump frontmatter (always) ───
@@ -798,16 +845,8 @@ function bumpTelosTimestampLocked(
     const end = raw.indexOf("\n---\n", 4);
     if (end !== -1) {
       let fmBlock = raw.slice(4, end);
-      if (/^last_updated:/m.test(fmBlock)) {
-        fmBlock = fmBlock.replace(/^last_updated:.*$/m, `last_updated: ${isoNow}`);
-      } else {
-        fmBlock += `\nlast_updated: ${isoNow}`;
-      }
-      if (/^last_updated_by:/m.test(fmBlock)) {
-        fmBlock = fmBlock.replace(/^last_updated_by:.*$/m, `last_updated_by: ${by}`);
-      } else {
-        fmBlock += `\nlast_updated_by: ${by}`;
-      }
+      fmBlock = upsertFrontmatterLine(fmBlock, "last_updated", isoNow);
+      fmBlock = upsertFrontmatterLine(fmBlock, "last_updated_by", updatedBy);
       raw = "---\n" + fmBlock + "\n---\n" + raw.slice(end + 5);
     }
   }
@@ -832,9 +871,10 @@ function bumpTelosTimestampLocked(
         }
       }
 
-      const newMarker = `<!-- updated: ${today} by:${by} -->`;
+      const markerAuthor = updatedBy.replace(/>+/g, " ").trim();
+      const newMarker = `<!-- updated: ${today}${markerAuthor ? ` by:${markerAuthor}` : ""} -->`;
       if (markerLine !== -1) {
-        lines[markerLine] = lines[markerLine].replace(MARKER_RE, newMarker);
+        lines[markerLine] = lines[markerLine].replace(MARKER_RE, () => newMarker);
       } else {
         // Insert immediately after the heading.
         lines.splice(i + 1, 0, newMarker);
@@ -938,7 +978,7 @@ function bumpReviewedTimestampLocked(filePath: string, by: string, lock: TelosLo
 export function stampContextWrite(
   filePath: string,
   by: string,
-): { changed: boolean; provenanceFlipped: boolean } {
+): { changed: boolean; provenanceFlipped: boolean; error?: string } {
   try {
     if (!existsSync(filePath)) return { changed: false, provenanceFlipped: false };
     const result = withTelosLock(filePath, (lock) => stampContextWriteLocked(filePath, by, lock));
@@ -948,8 +988,10 @@ export function stampContextWrite(
     // Never fail a caller's write because the header could not be stamped, but a
     // stamp skipped for a busy lock or a bad file is said out loud, never swallowed.
     if (err instanceof InvariantViolation) throw err;
-    console.error(`[TelosFreshness] stamp skipped for ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
-    return { changed: false, provenanceFlipped: false };
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[TelosFreshness] stamp skipped for ${filePath}: ${message}`);
+    // `error` tells a skipped stamp apart from "already stamped" (public issue #2501, @drpaulobernardy).
+    return { changed: false, provenanceFlipped: false, error: message };
   }
 }
 

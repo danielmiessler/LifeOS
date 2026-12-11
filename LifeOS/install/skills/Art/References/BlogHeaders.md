@@ -10,7 +10,7 @@ A blog header adds `--thumbnail` to the default command:
 bun run ${LIFEOS_SKILL_DIR}/Tools/Generate.ts \
   --intent=Essay \
   --slug <blog-post-slug> \
-  --model nano-banana-pro \
+  --model nano-banana \
   --prompt "[PROMPT]" \
   --size 2K \
   --aspect-ratio 16:9 \
@@ -36,7 +36,7 @@ This section is the canonical home for blog-header transparency; the blog-author
 - Listing thumbnail (frontmatter): opaque, flattened on the page ground, because the blog listing and RSS readers do not honor transparency and show white/black bleed-through.
 - Every blog header uses `--thumbnail`, which produces both.
 
-`--thumbnail` is the only correct flag for blog headers. It implicitly enables `--remove-bg` and produces both `output.png` (transparent) and `output-thumb.png` (page-ground background). Background removal runs locally via `rembg` (no external API). Nano Banana Pro often returns JPEG; `Generate.ts` renames the output from `.jpg` → `.png` after rembg processing so the final transparent file is a real PNG with a real alpha channel. A `.jpg` labeled "transparent" is not transparent. If `rembg` isn't installed at `~/.local/bin/rembg`, the tool fails loudly with install instructions rather than silently producing an opaque image. Install: `pipx install rembg` (or set `REMBG_BIN` env var to override the path).
+`--thumbnail` is the only correct flag for blog headers. It implicitly enables `--remove-bg` and produces both `output.png` (transparent) and `output-thumb.png` (page-ground background). On nano-banana the transparent image is the model's own RGBA PNG, and nothing is cut. On a model with no native transparency, or under `--matting rembg`, background removal runs locally via `rembg` (no external API). Nano Banana Pro often returns JPEG; `Generate.ts` renames the output from `.jpg` → `.png` after rembg processing so the final transparent file is a real PNG with a real alpha channel. A `.jpg` labeled "transparent" is not transparent. If `rembg` isn't installed at `~/.local/bin/rembg`, the tool fails loudly with install instructions rather than silently producing an opaque image. Install: `pipx install rembg` (or set `REMBG_BIN` env var to override the path).
 
 The thumbnail is the listing image, not the social card: X and LinkedIn read the post's OpenGraph image, which many blogs build (1200x630) from the largest image the post has, so keep the full-size header. Where the principal's site builds its social card is that site's business (its `PROJECTS.md` row or repo), not this skill's.
 
@@ -53,7 +53,7 @@ Wiring into the blog post:
 
 Never reuse the opaque thumbnail for the inline slot, and never reuse the transparent file for the listing thumbnail; they are two distinct outputs from one `--thumbnail` run.
 
-Sanctioned exception: transparent inline is the default for every blog header. The one exception is thin-linework/charcoal pieces where rembg strips the artwork itself (SKILL.md § Gotchas, on `--remove-bg` and thin linework). Those may ship an opaque inline image drawn on the page ground, which composites seamlessly on the matching page background. Opaque inline is a documented fallback for that failure mode, never a second default.
+Sanctioned exception: transparent inline is the default for every blog header. The one exception is thin-linework/charcoal pieces cut by rembg (a model with no native transparency), where rembg strips the artwork itself (SKILL.md § Gotchas, on `--remove-bg` and thin linework). Those may ship an opaque inline image drawn on the page ground, which composites seamlessly on the matching page background. Opaque inline is a documented fallback for that failure mode, never a second default.
 
 ## Background removal outside a blog header
 
@@ -70,5 +70,5 @@ bun ~/.claude/LIFEOS/TOOLS/RemoveBg.ts --batch image1.png image2.png image3.png
 
 ## Gotchas
 
-- **White-box-on-cream bug (2026-06-20): flattening an opaque jpeg on the page ground is a no-op.** nano-banana-pro returns an opaque JPEG; `magick -background "<ground>" -flatten` only fills *alpha*, so the model's baked near-white ground survives and paints a white rectangle on a tinted blog page. For inline blog headers, cut true alpha first (`bun ~/.claude/LIFEOS/TOOLS/RemoveBg.ts`), then derive the WebP, and verify `identify -format "%[channels]" inline.webp` == `srgba`. Opaque page-ground inline is valid only on an image that already has alpha. See Essay.md Step 7.0.5.
-- **Interior-white ban (2026-07-09, "giant white space" incident):** prompt large flat surfaces (desks, panels, windows, paper) in the page ground's tone ("warm cream paper tone" on a cream page), never bright white or unstated — baked-white interiors survive rembg intact and render as giant white rectangles on a tinted page. Inside-the-subject sibling of the 2026-06-20 white-box bug. Also trim white padding off any external screenshot before embedding (`magick -fuzz 4% -trim` + a page-ground border).
+- **Cut alpha before compositing on a tinted page.** Flattening an opaque JPEG preserves its baked ground. Run `bun LIFEOS/TOOLS/RemoveBg.ts` from the install root, derive the WebP, then verify that `identify -format "%[channels]" inline.webp` reports `srgba`. See Essay.md Step 7.0.5.
+- **Match large interior surfaces to the page tone.** Background removal preserves panels, windows and paper inside the subject, so prompt their intended colours explicitly. Trim white padding from external screenshots before embedding them.

@@ -5,7 +5,7 @@
  * how its predictions held up (hit rate and Brier score), writes a label batch so the v4 detector can
  * be checked against the principal, runs a fire drill on the daily watch, and reports the class trend.
  *
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 import { compare, type Data } from "./Metrics";
 import { controlChart, fireDrillSeries } from "./Watch";

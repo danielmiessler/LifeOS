@@ -22,6 +22,11 @@
 #
 # The older `[section].enabled` flags below still work and still win over these
 # defaults, so an existing config needs no changes.
+#
+# A surface whose backend this install does not carry (bunker, share, homesecurity
+# and the other components the public release leaves out) is reported off whatever
+# its line says, so its tab never shows. A line set to false still switches a
+# present surface off.
 # ported from public PR #1748, @elhoim
 [modules]
 # Read-only inventory of scheduled and on-demand workflows.
@@ -33,14 +38,18 @@ content = true
 health = true
 finances = true
 business = true
-growth = true       # audience metrics; needs USER/CUSTOMIZATIONS/TOOLS/Growth.ts
-local = true        # LocalIntelligence civic digest; needs a Hometown set
+growth = true       # audience metrics; left out of the nav unless USER/CUSTOMIZATIONS/TOOLS/Growth.ts exists
+local = true        # civic digest; left out of the nav until the local-intelligence skill or its digest is present
 gear = true
 atlas = true
 velocity = true    # commits-to-main across repos; needs USER/CONFIG/velocity.json
-share = true       # file-sharing library; needs the Share project CLI on PATH (~/.bun/bin/share)
+share = true       # file-sharing library; left out of the nav unless the share CLI is installed
 memory = true
 synapse = true
+homesecurity = true   # camera wall on /house; left out of the nav unless the home-security component is installed
+fleet = true          # machines and skiffs at /fleet; reads Fleet's check state and skiff-run rows
+hillclimb = true      # climbs, hills and ideas at /hillclimb; reads HillClimb's own ledger and survey
+assay = true          # the eval system at /assay; reads Assay's own overview (Assay.ts overview), starts runs through /api/workflows
 projects = true
 books = true
 prioritize = true
@@ -49,16 +58,17 @@ review = true      # LifeOS self-review: /review, /api/review (decide, label)
 today = true       # the default page: agenda, blockers, top work, next move, body and mood
 # System surfaces
 algorithm = true
-bunker = true
+bunker = true         # application-harness registry; left out of the nav unless the Bunker harness is installed
 conduit = true
 upgrades = true    # unified improvement queue; folds in Coach's source=coach DA-behavior recs
 hypotheses = true
 ledger = true
+replay = true      # can the record be trusted, and what was going on at any moment (/replay)
 usage = true
+router = true      # which models did the work, by turn, with routing changes marked (/router)
 performance = true
 evals = true
 threatmodel = true
-hermes = true
 docs = true
 # Opt-in surfaces. Each key here overrides its code default; omit a key to take
 # the default. voice defaults on; syslog and da default off. Turn
@@ -88,19 +98,9 @@ server = "ntfy.sh"
 enabled = true
 webhook = "${DISCORD_WEBHOOK}"
 
-[notifications.twilio]
-enabled = true
-to_number = "${TWILIO_TO_NUMBER}"
-
-[notifications.thresholds]
-long_task_minutes = 5
-
-[notifications.routing]
-task_complete = []
-long_task = ["ntfy"]
-background_agent = ["ntfy"]
-error = ["ntfy", "discord"]
-security = ["ntfy", "discord"]
+# Only ntfy and discord are shipped here. Event routing, thresholds and a Twilio block
+# had no reader and were removed (public issue #2386, @IvanLeontev-stack); interruption
+# decisions belong to Vigil, and NotifyPrincipal reads TWILIO_TO_NUMBER from the environment.
 
 [performance]
 enabled = true
@@ -121,10 +121,9 @@ enabled = true
 # SUPERSEDED: this legacy flag no longer gates the module on its own — pulse.ts
 # reads `[modules] bunker` (the layering set in #1748: defaults, then legacy
 # [section].enabled, then [modules]). To switch Bunker off, set it there.
-# Reads the app registry from ~/.claude/LIFEOS/PULSE/Bunker (maintainer-private) via its CLI (`bunker data`).
-# Override the harness location with the BUNKER_DIR env var. The CLI is private
-# infrastructure and is not in the public payload; when it is absent the module
-# logs one line at start and stays idle rather than polling. (public issue #1898)
+# Reads the app registry from the Bunker harness beside this file (LIFEOS/PULSE/Bunker) via its CLI.
+# Override the harness location with the BUNKER_DIR env var. The harness is not in the public
+# payload; when it is absent the module is switched off and its tab is left out of the nav. (public issue #1898)
 
 [syslog]
 enabled = false
@@ -197,12 +196,10 @@ output = "ntfy"
 # configured). Enable it in the user layer once sites are set. public PR #2208, @pai-scaffolde
 enabled = false
 
-# NOTE: cost-tracker moved to LIFEOS/USER/CONFIG/PULSE.user.toml on 2026-05-03 —
-# scans a user-specific call-site fingerprint, doesn't belong in the public template.
-# NOTE: airgradient-poll moved to LIFEOS/USER/CONFIG/PULSE.user.toml on 2026-07-17 —
-# polls a user's own sensors; shipped default-on it polled nothing forever on
-# fresh installs (public issue #1504, @tzioup). Machine-specific jobs live in the
-# user layer, never here — this file is the public template.
+# NOTE: jobs that read one person's own sensors, call sites or accounts live in
+# LIFEOS/USER/CONFIG/PULSE.user.toml, never here: shipped default-on, a job like that
+# polls nothing forever on a fresh install (public issue #1504, @tzioup). This file is
+# the public template.
 
 [[job]]
 name = "memory-consolidation"
@@ -214,7 +211,7 @@ schedule = "0 3 * * *"
 # timeout_ms is explicit because spawnScript's 60s default is far too short for
 # a 20-session harvest plus a week of pattern synthesis.
 type = "script"
-command = "bun run ~/.claude/LIFEOS/TOOLS/SessionHarvester.ts --recent 20 && bun run ~/.claude/LIFEOS/TOOLS/LearningPatternSynthesis.ts --week"
+command = "bun run ../TOOLS/SessionHarvester.ts --recent 20 && bun run ../TOOLS/LearningPatternSynthesis.ts --week"
 timeout_ms = 600000
 output = "log"
 enabled = true
@@ -231,7 +228,7 @@ schedule = "45 3 * * *"
 # section above it, which is why re-running finds nothing. Runs at :45 so it
 # collects whatever memory-consolidation (0 3) just wrote.
 type = "script"
-command = "bun run ~/.claude/LIFEOS/TOOLS/ProposalGC.ts --auto"
+command = "bun run ../TOOLS/ProposalGC.ts --auto"
 output = "log"
 enabled = true
 
@@ -274,13 +271,10 @@ command = "bun run Assistant/checks/growth.ts"
 output = "log"
 enabled = false
 
-# ── Migration note (2026-05-03) ──
-# All personal, principal-specific jobs (cost-tracker, monitor-*, lifelog-digest,
-# apple-health-ingest, local-intelligence-refresh, update-pai-state, the
-# disabled monitoring-spine scaffolding) moved to LIFEOS/USER/CONFIG/PULSE.user.toml.
-# Loader (lib.ts loadConfig) merges both files at runtime; user-tier overrides
-# system-tier by name. LIFEOS/USER/** is a containment-deletion zone, so shadow
-# releases automatically ship without personal jobs.
+# ── Where personal jobs live ──
+# Personal, machine-specific jobs belong in LIFEOS/USER/CONFIG/PULSE.user.toml. The loader
+# (lib.ts loadConfig) merges both files at runtime; the user tier overrides the system tier
+# by name. LIFEOS/USER/** is a containment-deletion zone, so a release ships without them.
 #
-# This file (PULSE.toml) is the public template. Add only generic, framework-
-# default cron jobs here. User-specific monitors belong in PULSE.user.toml.
+# This file (PULSE.toml) is the public template. Add only generic, framework-default cron
+# jobs here.

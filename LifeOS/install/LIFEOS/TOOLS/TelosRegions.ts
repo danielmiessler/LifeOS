@@ -33,7 +33,7 @@
  *       print-only: counts measured numerics (units, currency, metric labels) in the
  *       hand-written part of the section; exit 1 when any are found
  *
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 
 import { createHash } from "node:crypto";

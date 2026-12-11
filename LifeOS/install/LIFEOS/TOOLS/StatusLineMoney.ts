@@ -3,18 +3,12 @@
  * StatusLineMoney — the money row on the bash status line: whether this session is costing anything beyond the
  * subscriptions, and every other way money leaves this month.
  *
- * The principal, 2026-10-09: every way of spending beyond the subscriptions (extra credits, API costs and the rest)
- * is shown, on its own line with more detail, and a session that is on subscriptions says so.
- *
- * The row draws only as an alert, when something costs money beyond the subscriptions (2026-10-17): this session
- * paying or locked, extra-usage credits used this month, the emergency API lane spent or armed, or Anthropic API key
- * spend. A plain subscription month draws no row. It opens on the state, on a coloured band:
- *   Extra spend this month  this session is on subscription but the month has credits, lane or API-key spend (orange)
+ * A single row shows extra usage and API costs when the session is paying or locked. The payment label identifies
+ * subscription sessions separately. The row opens with the state on a coloured band:
  *   Paying · <source>    an Anthropic API key, extra-usage credits on the account it runs on, or the armed
  *                        emergency API lane (orange band)
  *   Locked · <window>    a window is capped and no credits can absorb it (red band)
- * then "<Mon>:", one entry per source, all on one row (2026-10-11). A source at $0 and
- * switched off is left out:
+ * The month follows, with one entry per source. Sources at $0 and switched off are omitted:
  *   OpenAI               this month's real OpenAI bill so far, org-wide, from the Costs API reading CostTracker writes
  *                        to openai-cost.json. Left out when there is no reading.
  *   <Mon> invoice        last month's real OpenAI invoice from vendor-costs.jsonl.
@@ -22,7 +16,7 @@
  *   Credits              Claude extra usage summed over the subscription accounts, and which have it on
  *   API lane             the emergency overage lane's month against its cap, and whether it is armed
  *   Google               this month's floor from Google Cloud budget alerts (the highest threshold crossed) and last
- *                        month's Google Cloud payments, both written by the CFO pull (budget-floors.json, vendor-costs.jsonl)
+ *                        month's Google Cloud payments, both written by a maintainer-side spend pull (budget-floors.json, vendor-costs.jsonl); a public install has none, so the source is left out
  *
  *   bun LIFEOS/TOOLS/StatusLineMoney.ts row --cols N [--session ID] [--session-cost USD] [--billing SUB|CREDITS|LOCKED|CAPPED --capped 5H] [--plain]
  *
@@ -43,8 +37,7 @@ import { obfuscation } from "./Obfuscate.ts";
 /**
  * OpenAI's own month-to-date bill for the whole organization, every key and project, as the Costs API reports it.
  * CostTracker's hourly `log` writes it to openai-cost.json with OPENAI_ADMIN_API_KEY; `usd` is null when that
- * reading failed, and `reason` says why (2026-10-11: the
- * OpenAI bill and amount owed must always be visible).
+ * reading failed, and `reason` explains why.
  */
 /** `estimateUsd` is our own estimate (OpenAiSpendEstimate.ts), present only when the real bill could not be read. */
 export interface OpenAiBill { month: string; usd: number | null; reason: string | null; estimateUsd?: number | null }
@@ -152,7 +145,7 @@ export function nextMonthStart(now: number): number {
 const isMonthUsd = (v: unknown): boolean =>
   v !== null && typeof v === "object" && typeof (v as { month?: unknown }).month === "string" && Number.isFinite((v as { usd?: unknown }).usd);
 
-/** True when a cached value has the shape computeMonthSources returns; anything else is a miss (Astra review, 2026-10-09). */
+/** A cached value must match the shape that computeMonthSources returns. */
 function validSources(c: Partial<MonthSourceCache>): boolean {
   const o = c.openai as Partial<OpenAiBill> | null | undefined;
   return (o === null || (o !== undefined && typeof o.month === "string" && (o.usd === null || Number.isFinite(o.usd))
@@ -238,8 +231,7 @@ export interface MoneyInput {
   now: number;
 }
 
-/** `alert`: the row draws only when something costs money beyond the subscriptions, this session or this month
- *  (principal directive, 2026-10-17: no on-subscription line; draw an alert line only for usage credits or other overage). */
+/** `alert` is set when this session is paying beyond its subscription or is usage-locked. */
 export interface MoneyRow { state: SessionState; head: Seg[]; month: Seg[][]; monthLabel: string; alert: boolean }
 
 const C = {
@@ -256,7 +248,7 @@ export function usd(v: number | null | undefined): string {
 }
 
 const local = (email: unknown, slug: unknown) => (typeof email === "string" && email ? email.split("@")[0] : String(slug));
-/** "2026-09" → "Sep" (short) or "September" (long). */
+/** "2031-01" gives "Jan" (short) or "January" (long). */
 const monthName = (key: string, style: "short" | "long" = "long") =>
   new Date(`${key}-15T00:00:00Z`).toLocaleString("en-US", { month: style, timeZone: "UTC" });
 const hhmm = (ms: number) => { const d = new Date(ms); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
@@ -306,13 +298,12 @@ export function moneyRow(i: MoneyInput): MoneyRow {
 
   // Month to date, one group per source; a group never splits across rows. Inside a group, status sits in
   // parentheses so " · " only ever separates one source from the next. A source at $0 and switched off says
-  // nothing and is left out (2026-10-11: the block is one line).
+  // nothing and is left out.
   const month: Seg[][] = [];
   const amt = (v: number, warnAt = 0.005) => S(usd(v), v > warnAt ? C.yellow : C.faint, v > warnAt);
-  // OpenAI shows only when OpenAI reported a bill; an unread one says nothing, with no
-  // needs-admin-key note (2026-10-12).
+  // Display the OpenAI bill when available.
   if (i.openai?.usd != null) month.push([S("OpenAI ", C.dim), amt(i.openai.usd)]);
-  // With no readable bill, our own estimate shows muted and marked "est." so it never reads as the bill (2026-10-14).
+  // Use a muted "est." label when only an estimate is available.
   else if (i.openai?.estimateUsd != null && i.openai.estimateUsd >= 0.01) month.push([S("OpenAI ", C.dim), S(`~${usd(i.openai.estimateUsd)} est.`, C.faint)]);
   if (i.openaiBill && i.openaiBill.usd > 0) month.push([S(`${monthName(i.openaiBill.month, "short")} invoice `, C.dim), S(usd(i.openaiBill.usd), C.orange, true)]);
   if (i.anthropicApi !== null && i.anthropicApi >= 0.01) month.push([S("API key ", C.dim), amt(i.anthropicApi)]);
@@ -339,11 +330,8 @@ export function moneyRow(i: MoneyInput): MoneyRow {
     if (armed) g.push(S(" (armed)", C.orange, true));
     month.push(g);
   }
-  const apiKey = i.anthropicApi !== null && i.anthropicApi >= 0.01;
-  // Under a cent is rounding noise, never an alert.
-  const alert = state !== "subs" || used >= 0.01 || ovSpent >= 0.01 || armed || apiKey;
-  // This session is on subscription but the month has extra spend: the head names it in place of a session state.
-  if (alert && state === "subs") head.push(S("⚠ Extra spend this month", C.orange, true));
+  // The row is visible when the current session is paying or locked.
+  const alert = state !== "subs";
   return { state, head, month, monthLabel: `${monthName(i.month, "short")}: `, alert };
 }
 
@@ -377,7 +365,7 @@ function clipSegs(segs: Seg[], max: number): Seg[] {
 }
 
 /**
- * One row (2026-10-11): the session state, then "Mon:" and
+ * The row starts with the session state, then the month and
  * each source joined by " · ". When that is too wide the state shortens to its first word ("✓ On Subscription"),
  * then sources that do not fit whole are counted in a closing "+N more" ("+N" when even that is too wide). The row is padded to `cols` so its band
  * runs the full width.

@@ -6,8 +6,8 @@
  *   --check  parses every inline script and reports syntax errors with the
  *            page line, so a page that would render blank is caught before
  *            any screenshot.
- *   bake     loads the page in the headless verifier (Interceptor's
- *            VerifyViewport), lets its scripts draw, then writes a copy with
+ *   bake     loads the page in the Interceptor test profile (Interceptor's
+ *            Viewport.ts), lets its scripts draw, then writes a copy with
  *            every script and inline handler removed and each canvas kept as
  *            an image. The copy renders anywhere scripts are blocked, such as
  *            a host that serves files under `Content-Security-Policy: sandbox`.
@@ -19,12 +19,12 @@
  * Exit: 0 ok · 1 refused (syntax error, or the page threw while rendering) · 2 usage · 3 verifier unavailable
  */
 
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
-import { dirname, join, resolve, sep } from "path";
+import { join, resolve } from "path";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 
-const VERIFY = join(import.meta.dir, "..", "..", "Interceptor", "Tools", "VerifyViewport.ts");
+const VERIFY = join(import.meta.dir, "..", "..", "Interceptor", "Tools", "Viewport.ts");
 const ENTRY = "/__bake__.html";
 
 export interface ScriptBlock { index: number; line: number; code: string }
@@ -96,7 +96,7 @@ export function countActive(html: string): { scripts: number; handlers: number }
   return { scripts, handlers };
 }
 
-/** The expression VerifyViewport evaluates in the page once it has rendered. */
+/** The expression Viewport.ts evaluates in the page once it has rendered. */
 export function bakeExpression(waitMs: number, dpr: number): string {
   return `async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -121,22 +121,17 @@ export function bakeExpression(waitMs: number, dpr: number): string {
 }`;
 }
 
-/** Serves the page's own directory so relative assets resolve, with the hooked page at ENTRY. */
-function serve(page: string, hooked: string) {
-  const root = realpathSync(dirname(page));
+/** Serve only the page being baked. Use a self-contained HTML input for relative dependencies. */
+export function bakePageResponse(hooked: string, req: Request): Response {
+  if (new URL(req.url).pathname !== ENTRY) return new Response("not found", { status: 404 });
+  return new Response(hooked, { headers: { "content-type": "text/html; charset=utf-8" } });
+}
+
+function serve(hooked: string) {
   return Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
-    fetch(req) {
-      const path = decodeURIComponent(new URL(req.url).pathname);
-      if (path === ENTRY) return new Response(hooked, { headers: { "content-type": "text/html; charset=utf-8" } });
-      const file = resolve(root, "." + path);
-      if (!existsSync(file)) return new Response("not found", { status: 404 });
-      const real = realpathSync(file);
-      if (real !== root && !real.startsWith(root + sep)) return new Response("forbidden", { status: 403 });
-      if (!statSync(real).isFile()) return new Response("not found", { status: 404 });
-      return new Response(Bun.file(real));
-    },
+    fetch(req) { return bakePageResponse(hooked, req); },
   });
 }
 
@@ -150,18 +145,13 @@ export interface BakeResult { html: string; canvases: number; errors: string[] }
 
 export async function bake(page: string, opts: { width: number; waitMs: number; dpr: number }): Promise<BakeResult> {
   const source = readFileSync(page, "utf8");
-  const server = serve(page, injectHook(source));
+  const server = serve(injectHook(source));
   const scratch = mkdtempSync(join(tmpdir(), "visualize-bake-"));
   try {
     const exprFile = join(scratch, "bake.js");
     writeFileSync(exprFile, bakeExpression(opts.waitMs, opts.dpr));
     const args = ["probe", `http://127.0.0.1:${server.port}${ENTRY}`, "--widths", String(opts.width), "--expr", `@${exprFile}`];
-    let r = await verify(args);
-    // A verifier left over from an earlier run can fail its liveness check; one restart clears it.
-    if (r.code !== 0 && /lifecycle is NOT live/i.test(r.err)) {
-      await verify(["stop"]);
-      r = await verify(args);
-    }
+    const r = await verify(args);
     if (r.code !== 0) throw new VerifierError(r.err.trim() || `verifier exited ${r.code}`);
     const value = JSON.parse(r.out)?.results?.[0]?.value;
     if (!value || typeof value.html !== "string") throw new VerifierError("verifier returned no page");

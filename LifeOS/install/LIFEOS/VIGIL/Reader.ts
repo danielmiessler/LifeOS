@@ -1,7 +1,7 @@
 /**
  * Vigil's one door to new state (Vigil ISC-437, ISC-438, migration design §3 Lane D).
  *
- * The tick reads new rows from STATVS through consumer `vigil-tick`: streams `event` and `cloud`
+ * The tick reads new rows from Replay through consumer `vigil-tick`: streams `event` and `cloud`
  * only, the classes in `policy.read_classes`, rows that carry a severity. It never reads stream
  * `vigil` or `vigil-log`, so Vigil never answers its own decisions. A missing or corrupt consumer
  * file baselines at the end of the record and writes one `vigil-log` `baseline` row; it never reads
@@ -12,9 +12,9 @@
  * `toEvent` maps a row back to the VigilEvent the routing functions take (§2.1 in reverse).
  *
  * p1: nothing in the live tick calls this; it is exercised by tests and the shadow pass.
- * @version 1.0.0
+ * @version 1.0.0.0
  */
-import { append, commit, readSince, type ConsumerPos, type ConsumerRow, type PrivacyClass, type StatvsRow } from "../STATVS/index";
+import { append, commit, readSince, type ConsumerPos, type ConsumerRow, type PrivacyClass, type ReplayRow } from "../REPLAY/index";
 import { invariant } from "../TOOLS/Invariant";
 import { DEFAULT_READ_CLASSES, type VigilPolicy } from "./Policy";
 import { KINDS, PRIVACY_CLASSES, SEVERITIES, type VigilEvent } from "./Schema";
@@ -74,7 +74,7 @@ export function readClasses(policy: Pick<VigilPolicy, "read_classes">): PrivacyC
  * from data.dedup_key ?? row.id. A redacted row (data null) keeps its envelope and is still routed. Null
  * for a row with no valid severity, which the tick never routes.
  */
-export function toEvent(row: StatvsRow): VigilEvent | null {
+export function toEvent(row: ReplayRow): VigilEvent | null {
   const severity = (SEVERITIES as readonly string[]).includes(row.severity ?? "") ? row.severity as VigilEvent["severity"] : null;
   if (!severity) return null;
   const d = isObj(row.data) ? row.data : {};

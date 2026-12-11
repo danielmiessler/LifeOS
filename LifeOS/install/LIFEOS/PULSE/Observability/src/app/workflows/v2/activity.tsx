@@ -75,9 +75,9 @@ function RunSteps({ row }: { row: ActivityRow }) {
               </div>
               {s.error && <div className="wf2-log-note wf2-step-error">{s.error}</div>}
               {v && v.stored && (
-                <div className="wf2-step-values">
-                  <div><span className="wf2-step-k">input</span><pre className="mono">{v.input}</pre></div>
-                  <div><span className="wf2-step-k">output</span><pre className="mono">{v.output}</pre></div>
+                <div className="wf2-step-values" data-literal>
+                  <div><span className="wf2-step-k">input</span><pre className="mono" title={v.input}>{v.input}</pre></div>
+                  <div><span className="wf2-step-k">output</span><pre className="mono" title={v.output}>{v.output}</pre></div>
                 </div>
               )}
               {v && !v.stored && <div className="wf2-step-absent"><strong>not stored</strong> · {v.reason}</div>}
@@ -235,7 +235,7 @@ export function ActivityLog({
                   <span className="mono wf2-log-time">{hhmm(a.at)}</span>
                   <span className="wf2-dot" style={{ background: r ? RUNTIME_META[r.runtime].color : "var(--ink-3)" }} aria-hidden />
                   <span className="wf2-log-titlecell">
-                    <span className="wf2-log-title">“{r?.title ?? a.recordId}”</span>
+                    <span className="wf2-log-title" title={r?.title ?? a.recordId}>“{r?.title ?? a.recordId}”</span>
                     <AppIcons apps={r?.apps} />
                   </span>
                   <span className="wf2-muted wf2-log-trigger">
@@ -266,7 +266,7 @@ export function ActivityLog({
                       {a.runId && <div><dt>Run id</dt><dd className="mono">{a.runId}</dd></div>}
                       <div><dt>Source</dt><dd className="mono">{a.source ? <PathText value={a.source} /> : "—"}</dd></div>
                       {a.events.length > 0 && <div><dt>Events</dt><dd className="mono">{a.events.join(" → ")}</dd></div>}
-                      {a.detail && <div><dt>{a.status === "error" ? "Error" : "Note"}</dt><dd className="wf2-log-note">{a.detail}</dd></div>}
+                      {a.detail && <div><dt>{a.status === "error" ? "Error" : "Note"}</dt><dd className="wf2-log-note" data-literal title={a.detail}>{a.detail}</dd></div>}
                     </dl>
                     {a.runId && <RunSteps row={a} />}
                     <div className="wf2-log-actions">
@@ -298,31 +298,32 @@ export function ActivityStyles() {
     <style>{`
 .wf2-facets{display:flex;flex-direction:column;gap:6px;margin:4px 0 12px}
 .wf2-facet{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
-.wf2-facet-k{font-size:11px;text-transform:uppercase;letter-spacing:.06em;opacity:.6;min-width:64px}
-.wf2-fchip{display:inline-flex;gap:6px;align-items:center;border:1px solid var(--line,#333);background:transparent;color:inherit;border-radius:999px;padding:3px 10px;font-size:12px;cursor:pointer}
-.wf2-fchip[aria-pressed="true"]{background:var(--ink-1,#eee);color:var(--bg,#111)}
+.wf2-facet-k{font-size:12.5px;font-weight:600;color:var(--pewter);min-width:64px}
+.wf2-fchip{display:inline-flex;gap:6px;align-items:center;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--bone);border-radius:0;padding:3px 6px;font-size:13px;font-weight:600;cursor:pointer}
+.wf2-fchip:hover{color:var(--halo)}
+.wf2-fchip[aria-pressed="true"]{color:var(--hand);border-bottom-color:var(--hand)}
 .wf2-fchip[data-zero="1"]{opacity:.55}
-.wf2-fchip:focus-visible{outline:2px solid #3b82f6;outline-offset:2px}
-.wf2-fdot{width:8px;height:8px;border-radius:50%;background:var(--ink-3,#888)}
-.wf2-fdot[data-o="succeeded"]{background:var(--ok,#22c55e)}
-.wf2-fdot[data-o="failed"]{background:var(--err,#ef4444)}
-.wf2-fdot[data-o="timed_out"]{background:#f97316}
-.wf2-fdot[data-o="abandoned"]{background:var(--warn,#f59e0b)}
-.wf2-fdot[data-o="stopped"]{background:#94a3b8}
-.wf2-fdot[data-o="running"]{background:#3b82f6}
-.wf2-steps{margin:10px 0;border-top:1px solid var(--line,#2a2a2a);padding-top:10px}
+.wf2-fchip:focus-visible{outline:2px solid var(--halo);outline-offset:2px}
+.wf2-fdot{width:8px;height:8px;border-radius:50%;background:var(--ink-3)}
+.wf2-fdot[data-o="succeeded"]{background:var(--ok)}
+.wf2-fdot[data-o="failed"]{background:var(--flare)}
+.wf2-fdot[data-o="timed_out"]{background:var(--flare)}
+.wf2-fdot[data-o="abandoned"]{background:var(--warn)}
+.wf2-fdot[data-o="stopped"]{background:var(--ash)}
+.wf2-fdot[data-o="running"]{background:var(--halo)}
+.wf2-steps{margin:10px 0;border-top:1px solid var(--line-1);padding-top:10px}
 .wf2-steps-head{font-size:12px;font-weight:600;margin-bottom:6px}
 .wf2-steps-err{color:var(--err)}
 .wf2-steps ol{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
-.wf2-step{border:1px solid var(--line,#2a2a2a);border-radius:8px;padding:8px 10px}
+.wf2-step{border:1px solid var(--line-1);border-radius:8px;padding:8px 10px}
 .wf2-step-line{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;font-size:12px}
 .wf2-step-id{font-weight:600}
-.wf2-step-status{font-size:11px;border-radius:999px;padding:1px 8px;border:1px solid var(--line,#333)}
+.wf2-step-status{font-size:11px;border-radius:999px;padding:1px 8px;border:1px solid var(--line-2)}
 .wf2-step-status[data-status="succeeded"]{color:var(--ok);border-color:currentColor}
 .wf2-step-status[data-status="failed"]{color:var(--err);border-color:currentColor}
 .wf2-step-values{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin-top:6px}
-.wf2-step-values pre{white-space:pre-wrap;word-break:break-word;font-size:11px;margin:2px 0 0;padding:6px;border-radius:6px;background:rgba(127,127,127,.08);max-height:240px;overflow:auto}
-.wf2-step-k{font-size:10px;text-transform:uppercase;letter-spacing:.06em;opacity:.6}
+.wf2-step-values pre{white-space:pre-wrap;word-break:break-word;font-size:11px;margin:2px 0 0;padding:6px;border-radius:6px;background:color-mix(in srgb, var(--ash) 8%, transparent);max-height:240px;overflow:auto}
+.wf2-step-k{font-size: 11px;letter-spacing: 0.01em;opacity:.6}
 .wf2-step-absent{font-size:12px;margin-top:6px;opacity:.85}
 .wf2-step-error{margin-top:4px;font-size:12px}
 `}</style>

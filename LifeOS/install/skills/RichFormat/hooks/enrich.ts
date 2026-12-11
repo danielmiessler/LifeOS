@@ -7,7 +7,8 @@
 // lines open with RESET_FG before their spaces. Inline markdown in item text is left
 // as written. Fail open: any doubt returns [line].
 import { displayWidth } from './flow'
-import { BOLD, paintBold, paintFg, RESET_FG, RESET_WEIGHT } from './palette'
+import { GLYPHS } from './glyph-core'
+import { BOLD, FG, paintBold, paintFg, RESET_FG, RESET_WEIGHT } from './palette'
 
 export type Section = 'none' | 'change' | 'verify' | 'open'
 export type EnrichContext = { width: number; section: Section }
@@ -27,11 +28,16 @@ const NUMBERED = /^( *)(\d{1,3}[.)]) +(\S.*)$/
 const CLOSER = /^(\u{1F5E3}️?[ \t]+)([^:\n*]{1,40}?)(:.*)$/u
 const SPAN = /`[^`]*`|\[[^\]]*\]\([^)]*\)/g
 
-/** Cells the text takes once drawn: `**`, `__` and backticks vanish; a link shows its text and url. */
-function visibleWidth(text: string): number {
+/**
+ * Cells the text takes once drawn: emphasis markers (`**`, `__`, `~~`, a lone `*` or `_` around a word) and backticks
+ * vanish; a link shows its text and url. Shared with stream.ts, which counts the rows an item drew by it.
+ */
+export function visibleWidth(text: string): number {
   const shown = text
     .replace(/\[([^\]]*)\]\(([^)]*)\)/g, '$1 ($2)')
-    .replace(/\*\*|__|`/g, '')
+    .replace(/\*\*|__|~~|`/g, '')
+    .replace(/(^|[^\w*])\*(?=\S)([^*]*?\S)\*(?![\w*])/g, '$1$2')
+    .replace(/(^|[^\w_])_(?=\S)([^_]*?\S)_(?![\w_])/g, '$1$2')
   return displayWidth(shown)
 }
 
@@ -78,16 +84,75 @@ function wrap(text: string, avail: number): string[] {
   return lines
 }
 
+const OPEN_STOP = /^⛔\u{FE0F}?/u
+const OPEN_STAKES = /^🚨\u{FE0F}?/u
+
+/** An emphasis delimiter: a pair marker, or a lone `*` or `_`. */
+/** What may sit between a question mark and the pick: the markers and punctuation that close the question. */
+const CLOSING = /[*_~)"”'’]/
+/** A pick the colour may cover: a space, then plain words and everyday punctuation to the end of the item. */
+const PLAIN_PICK = /^\s[\p{L}\p{N} .,;:!'’%$+–—-]*$/u
+
+/**
+ * Where the pick of an OPEN item starts in its unwrapped text, or -1 for no pick: after its last `?` and the markers and
+ * punctuation that close the question, and only when what follows is a space and then plain words to the end. The mod
+ * writes its colour codes before the engine reads the markdown and reads no inline markdown itself, so it colours only
+ * where nothing could be split: a pick with no marker, backtick, bracket, quote mark, slash or web address cannot close
+ * an emphasis pair, a code span or a link opened before it, and cannot be part of a bare web address. Any other item
+ * is left untoned, which is always right.
+ */
+function pickStart(text: string): number {
+  const q = text.lastIndexOf('?')
+  if (q < 0) return -1
+  let at = q + 1
+  while (at < text.length && CLOSING.test(text[at]!)) at++
+  const pick = text.slice(at)
+  return PLAIN_PICK.test(pick) && !/www\./i.test(pick) ? at : -1
+}
+
+/**
+ * The wrapped rows of an ❓ OPEN item toned: the words after its last `?` (outside code spans and links) in the pick colour,
+ * a leading ⛔ as its symbol in amber and a leading 🚨 in red. An item with neither comes back unchanged. The pick is found
+ * on the unwrapped `text` (pickStart) and carried over to `rows` by counting its non-space characters, which wrapping
+ * never changes.
+ */
+function toneOpen(text: string, rows: string[]): string[] {
+  const out = [...rows]
+  const start = pickStart(text)
+  let left = 0
+  for (let i = 0; i < start; i++) if (text[i] !== ' ') left++
+  for (let r = 0; start >= 0 && r < rows.length; r++) {
+    const row = rows[r]!
+    let i = 0
+    for (; i < row.length && left > 0; i++) if (row[i] !== ' ') left--
+    if (left > 0) continue
+    const rest = row.slice(i)
+    const pad = rest.length - rest.trimStart().length
+    if (rest.trim() !== '') out[r] = row.slice(0, i + pad) + paintFg('info', rest.slice(pad))
+    for (let k = r + 1; k < rows.length; k++) out[k] = paintFg('info', rows[k]!)
+    break
+  }
+  const first = out[0]!
+  const stop = OPEN_STOP.exec(first)
+  // The ⛔ symbol and a space take the emoji's two cells, as glyph-core draws it, in amber instead of its own colour.
+  if (stop) out[0] = FG.caution + GLYPHS.locked.glyph + RESET_FG + ' ' + first.slice(stop[0].length)
+  const stakes = OPEN_STAKES.exec(first)
+  if (stakes) out[0] = paintFg('fail', stakes[0]) + first.slice(stakes[0].length)
+  return out
+}
+
 /**
  * One list item: `lead` is the already-painted marker (starts with an SGR escape),
  * `indent` the spaces before it, `markerCells` the marker plus its trailing space.
+ * An item under ❓ OPEN is toned (toneOpen).
  */
-function item(lead: string, indent: string, markerCells: number, text: string, width: number): string[] | null {
+function item(lead: string, indent: string, markerCells: number, text: string, width: number, open = false): string[] | null {
   const hang = indent.length + markerCells
   const avail = width - MARGIN - hang
   if (avail < 1) return null
-  const rows = wrap(text, avail)
-  if (rows.length === 0) return null
+  const wrapped = wrap(text, avail)
+  if (wrapped.length === 0) return null
+  const rows = open ? toneOpen(text, wrapped) : wrapped
   // an indented first line opens with RESET_FG so markdown never sees leading spaces
   const first = `${indent === '' ? '' : RESET_FG + indent}${lead} ${rows[0]}`
   return [first, ...rows.slice(1).map(r => RESET_FG + ' '.repeat(hang) + r)]
@@ -126,7 +191,7 @@ export function enrichLine(line: string, ctx: EnrichContext): string[] {
     if (ctx.section === 'verify' && (text.startsWith('✓') || text.startsWith('✗'))) return [line]
     const nested = indent.length >= 2
     const lead = nested ? paintFg('frame', '◦') : paintFg('accent', '•')
-    return item(lead, indent, 2, text, width) ?? [line]
+    return item(lead, indent, 2, text, width, ctx.section === 'open') ?? [line]
   }
 
   const n = NUMBERED.exec(src)
@@ -134,14 +199,14 @@ export function enrichLine(line: string, ctx: EnrichContext): string[] {
     const indent = n[1]!
     const mark = n[2]!
     const lead = paintFg(ctx.section === 'open' ? 'open' : 'accent', mark)
-    return item(lead, indent, mark.length + 1, n[3]!, width) ?? [line]
+    return item(lead, indent, mark.length + 1, n[3]!, width, ctx.section === 'open') ?? [line]
   }
 
   return [line]
 }
 
-// The closer may carry Fish Drama 3 performance tags for the voice (`[sigh]`, `<emphasis>…</emphasis>`).
-// They are performed, never read, so the drawn line hides them. Kept in step with LIFEOS/TOOLS/VoiceTags.ts;
+// The closer carries ElevenLabs v4 audio tags for the voice (`[sigh]`, `[annoyed, under breath]`); an older closer may still
+// carry `<emphasis>…</emphasis>`-style angle tags. They are performed, never read, so the drawn line hides them. Kept in step with LIFEOS/TOOLS/VoiceTags.ts;
 // the plugin stays self-contained, so the two patterns are duplicated on purpose.
 const VOICE_PAIRED = /<\/?(?:emphasis|stress|soft|whisper|fast|slow|forceful)>/g
 const VOICE_BRACKET = /\[[A-Za-z][A-Za-z ,'\-]{0,60}\](?!\()/g

@@ -2,6 +2,19 @@
 
 import { useEffect, useRef, useCallback } from "react";
 import * as d3 from "d3";
+import { SERIES } from "@/lib/halo-series";
+import { resolveColor, THEME_EVENT } from "@/lib/themes";
+
+// Canvas cannot paint var(); resolve against the live theme, cached until THEME_EVENT.
+const colorCache = new Map<string, string>();
+function rc(css: string): string {
+  let v = colorCache.get(css);
+  if (v === undefined) {
+    v = resolveColor(css);
+    colorCache.set(css, v);
+  }
+  return v;
+}
 
 interface GraphNode {
   id: string;
@@ -22,19 +35,134 @@ interface KnowledgeGraphProps {
   onNodeClick?: (slug: string, category: string) => void;
   hiddenCategories?: Set<string>;
   searchQuery?: string;
-  // When provided (memory-graph mode), color by this map (category=community id)
-  // and lay out cluster centers dynamically on a ring instead of the 5 fixed domains.
+  // When provided (memory-graph mode), color by this map (category=community id).
+  // Every category, mapped or not, gets its own packed cluster (knowledgeLayout).
   colorMap?: Record<string, string>;
 }
 
-const CATEGORY_COLORS: Record<string, string> = {
-  "system-doc": "#22d3ee",
-  person: "#38bdf8",
-  company: "#fbbf24",
-  idea: "#a78bfa",
-  blog: "#f472b6",
-  book: "#f87171",
-};
+// Every category is a cluster, so each takes its own series colour (lib/halo-series.ts; canvas resolves them at
+// draw time). Eight series slots cover the eight largest categories; system docs take the instrument colour (halo)
+// and the handful of wisdom notes the secondary ink (ash). No flare or hand: a category is never an alarm or "now".
+// The legend on /system/graph renders this same list, so the two cannot drift.
+export const KNOWLEDGE_CATEGORIES: ReadonlyArray<{ key: string; label: string; color: string }> = [
+  { key: "lesson", label: "Lessons", color: SERIES[1] },
+  { key: "idea", label: "Ideas", color: SERIES[4] },
+  { key: "blog", label: "Blogs", color: SERIES[6] },
+  { key: "isa", label: "ISAs", color: SERIES[5] },
+  { key: "book", label: "Books", color: SERIES[2] },
+  { key: "research", label: "Research", color: SERIES[7] },
+  { key: "company", label: "Companies", color: SERIES[3] },
+  { key: "person", label: "People", color: SERIES[0] },
+  { key: "system-doc", label: "System", color: "var(--halo)" },
+  { key: "wisdom", label: "Wisdom", color: "var(--ash)" },
+];
+const CATEGORY_COLORS: Record<string, string> = Object.fromEntries(KNOWLEDGE_CATEGORIES.map((c) => [c.key, c.color]));
+
+/**
+ * The knowledge graph's layout, sized to the graph so any node count spreads across the field (ThemeISA HALO-21).
+ * Each category is one cluster whose area grows with its count: the clusters are circle-packed, the pack is scaled
+ * to the field (and stretched sideways on a wide field), and the charge is set so a cluster settles at its packed
+ * size, since a cluster of m nodes settles at a radius of about sqrt(m * charge / gravity). Dots shrink with the
+ * node count so the whole graph covers about 30% of the field. With fixed forces and dot sizes, dense graphs
+ * spread beyond the viewport, and applying collision forces to every node makes each tick more expensive.
+ */
+export interface KnowledgeLayout {
+  centers: Record<string, { x: number; y: number }>;
+  /** Each cluster's packed radius in px (vertical; the x axis is stretched by `stretch`). */
+  radii: Record<string, number>;
+  /** How much wider than tall the pack is drawn on a wide field (1 to 1.5). */
+  stretch: number;
+  /** The base dot radius in px. */
+  dot: number;
+  gravity: number;
+  charge: number;
+  theta: number;
+  alphaDecay: number;
+  /** Collision only pays for itself on small graphs. */
+  collide: boolean;
+  /** null keeps d3's default (1 / the smaller endpoint degree). */
+  linkStrength: number | null;
+}
+
+const LAYOUT_GRAVITY = 0.12;
+const LAYOUT_FILL = 0.3;
+const BIG_GRAPH = 5000;
+
+export function knowledgeLayout(counts: Record<string, number>, width: number, height: number): KnowledgeLayout {
+  const keys = Object.keys(counts).filter((k) => counts[k] > 0).sort((a, b) => counts[b] - counts[a] || a.localeCompare(b));
+  const n = keys.reduce((t, k) => t + counts[k], 0);
+  const circles = keys.map((k) => ({ k, r: Math.sqrt(counts[k]), x: 0, y: 0 }));
+  d3.packSiblings(circles);
+  const margin = Math.min(80, Math.min(width, height) * 0.11);
+  const ex = Math.max(1, ...circles.map((c) => Math.abs(c.x) + c.r));
+  const ey = Math.max(1, ...circles.map((c) => Math.abs(c.y) + c.r));
+  const scale = Math.max(0.1, Math.min((height / 2 - margin) / ey, (width / 2 - margin) / ex));
+  const stretch = Math.max(1, Math.min((width / 2 - margin) / (ex * scale), 1.5));
+  const centers: Record<string, { x: number; y: number }> = {};
+  const radii: Record<string, number> = {};
+  for (const c of circles) { centers[c.k] = { x: width / 2 + c.x * scale * stretch, y: height / 2 + c.y * scale }; radii[c.k] = c.r * scale; }
+  const big = n > BIG_GRAPH;
+  return {
+    centers,
+    radii,
+    stretch,
+    dot: Math.min(4.5, Math.sqrt((LAYOUT_FILL * width * height) / (Math.PI * Math.max(n, 1)))),
+    gravity: LAYOUT_GRAVITY,
+    charge: LAYOUT_GRAVITY * (0.78 * scale) ** 2,
+    theta: big ? 1.1 : 0.9,
+    alphaDecay: big ? 0.035 : 0.02,
+    collide: n <= 2000,
+    linkStrength: big ? 0.05 : null,
+  };
+}
+
+/** The force simulation for a laid-out graph. d3 starts it at once; the caller attaches its tick handler. */
+export function layoutSimulation(simNodes: Array<{ category: string; r: number }>, simEdges: Array<{ source: unknown; target: unknown }>, lay: KnowledgeLayout) {
+  const sparse = simEdges.length / Math.max(simNodes.length, 1) < 0.1;
+  const link = d3.forceLink(simEdges as any).id((d: any) => d.id).distance(sparse ? 15 : Math.min(50, lay.dot * 8));
+  if (lay.linkStrength !== null) link.strength(lay.linkStrength);
+  const sim = d3
+    .forceSimulation(simNodes as any)
+    .force("link", link)
+    .force("charge", d3.forceManyBody().strength(-lay.charge).theta(lay.theta))
+    .force("x", d3.forceX((d: any) => lay.centers[d.category].x).strength(lay.gravity))
+    .force("y", d3.forceY((d: any) => lay.centers[d.category].y).strength(lay.gravity))
+    .velocityDecay(0.4)
+    .alphaDecay(lay.alphaDecay);
+  if (lay.collide) sim.force("collision", d3.forceCollide().radius((d: any) => d.r + 1));
+  return sim;
+}
+
+const GOLDEN = Math.PI * (3 - Math.sqrt(5));
+
+/**
+ * A large graph's layout without a force simulation: each category's nodes are laid on a sunflower spiral inside the
+ * cluster's packed circle, the most-linked nodes at its centre. It is computed once, in one pass, so a graph of tens
+ * of thousands of nodes can draw without running a live force simulation on the main thread.
+ * Mutates and returns the nodes. Pure apart from that.
+ */
+export function placeOnSpirals<T extends { category: string; backlinkCount: number; x: number; y: number }>(nodes: T[], lay: KnowledgeLayout, width: number, height: number, pad = 20): T[] {
+  const byCat = new Map<string, T[]>();
+  for (const n of nodes) { const l = byCat.get(n.category); if (l) l.push(n); else byCat.set(n.category, [n]); }
+  for (const [cat, list] of byCat) {
+    const c = lay.centers[cat] ?? { x: width / 2, y: height / 2 };
+    const R = Math.max(4, (lay.radii[cat] ?? 20) * 0.92);
+    list.sort((a, b) => (b.backlinkCount || 0) - (a.backlinkCount || 0));
+    const m = list.length;
+    for (let i = 0; i < m; i++) {
+      const rad = R * Math.sqrt((i + 0.5) / m);
+      const a = i * GOLDEN;
+      list[i]!.x = Math.max(pad, Math.min(width - pad, c.x + rad * Math.cos(a) * lay.stretch));
+      list[i]!.y = Math.max(pad, Math.min(height - pad, c.y + rad * Math.sin(a)));
+    }
+  }
+  return nodes;
+}
+
+/** A node's dot: the base size, growing with the square root of its backlinks, up to three times the base. */
+export function dotRadius(dot: number, backlinks: number): number {
+  return Math.min(dot * 3, dot * (1 + 0.35 * Math.sqrt(Math.max(0, backlinks))));
+}
 
 interface SimNode extends GraphNode {
   x: number;
@@ -112,6 +240,43 @@ export default function KnowledgeGraph({ nodes, edges, onNodeClick, hiddenCatego
     // Labels fade in with zoom; highlight state overrides the threshold.
     const zoomLabelAlpha = Math.max(0, Math.min(1, (transform.k - 1.6) / 0.8));
 
+    // With no highlight, batch edges into one path and nodes into one path per color.
+    if (!active && dim === 0) {
+      ctx.globalAlpha = 0.25;
+      ctx.strokeStyle = rc("var(--slate)");
+      ctx.lineWidth = 0.5 / transform.k;
+      ctx.beginPath();
+      for (const e of simEdges) {
+        const s = e.source as SimNode, t = e.target as SimNode;
+        ctx.moveTo(s.x, s.y);
+        ctx.lineTo(t.x, t.y);
+      }
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      const byColor = new Map<string, SimNode[]>();
+      for (const n of simNodes) {
+        const color = cmap?.[n.category] || CATEGORY_COLORS[n.category] || "var(--pewter)";
+        const l = byColor.get(color); if (l) l.push(n); else byColor.set(color, [n]);
+      }
+      for (const [color, list] of byColor) {
+        ctx.fillStyle = rc(color);
+        ctx.beginPath();
+        for (const n of list) { ctx.moveTo(n.x + n.r, n.y); ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2); }
+        ctx.fill();
+      }
+      if (zoomLabelAlpha > 0) {
+        ctx.textAlign = "center";
+        ctx.textBaseline = "bottom";
+        ctx.font = `600 ${Math.max(3, 10 / transform.k)}px 'Jura', system-ui, sans-serif`;
+        ctx.globalAlpha = zoomLabelAlpha;
+        ctx.fillStyle = rc("var(--pewter)");
+        for (const n of simNodes) ctx.fillText(n.title.length > 25 ? n.title.slice(0, 22) + "..." : n.title, n.x, n.y - n.r - 2);
+        ctx.globalAlpha = 1;
+      }
+      ctx.restore();
+      return;
+    }
+
     // Edges
     for (const e of simEdges) {
       const s = e.source as SimNode;
@@ -119,15 +284,15 @@ export default function KnowledgeGraph({ nodes, edges, onNodeClick, hiddenCatego
       const connects = active !== null && (s.id === active || t.id === active);
       if (active && !connects) {
         ctx.globalAlpha = 0.25 * dimAlpha;
-        ctx.strokeStyle = "rgba(51,65,85,1)";
+        ctx.strokeStyle = rc("var(--slate)");
         ctx.lineWidth = 0.5 / transform.k;
       } else if (connects) {
         ctx.globalAlpha = 0.25 + dim * 0.35;
-        ctx.strokeStyle = "rgba(148,163,184,1)";
+        ctx.strokeStyle = rc("var(--ash)");
         ctx.lineWidth = (0.5 + dim) / transform.k;
       } else {
         ctx.globalAlpha = 0.25;
-        ctx.strokeStyle = "rgba(51,65,85,1)";
+        ctx.strokeStyle = rc("var(--slate)");
         ctx.lineWidth = 0.5 / transform.k;
       }
       ctx.beginPath();
@@ -142,15 +307,16 @@ export default function KnowledgeGraph({ nodes, edges, onNodeClick, hiddenCatego
       const isActive = n.id === active;
       const isNeighbor = activeNeighbors?.has(n.id) ?? false;
       const dimmed = active !== null && !isActive && !isNeighbor;
-      const color = cmap?.[n.category] || CATEGORY_COLORS[n.category] || "#64748b";
+      const color = cmap?.[n.category] || CATEGORY_COLORS[n.category] || "var(--pewter)";
 
       ctx.globalAlpha = dimmed ? dimAlpha : 1;
       ctx.beginPath();
       ctx.arc(n.x, n.y, isActive ? n.r * (1 + dim * 0.35) : n.r, 0, Math.PI * 2);
-      ctx.fillStyle = color;
+      ctx.fillStyle = rc(color);
       ctx.fill();
       if (isActive) {
-        ctx.strokeStyle = "rgba(255,255,255," + (0.4 + dim * 0.6) + ")";
+        ctx.globalAlpha = 0.4 + dim * 0.6;
+        ctx.strokeStyle = rc("var(--halo)");
         ctx.lineWidth = 1.5 / transform.k;
         ctx.stroke();
       }
@@ -162,7 +328,7 @@ export default function KnowledgeGraph({ nodes, edges, onNodeClick, hiddenCatego
       ctx.textAlign = "center";
       ctx.textBaseline = "bottom";
       const fontSize = Math.max(3, 10 / transform.k);
-      ctx.font = `${fontSize}px 'concourse-t3', sans-serif`;
+      ctx.font = `600 ${fontSize}px 'Jura', system-ui, sans-serif`;
 
       for (const n of simNodes) {
         const isActive = n.id === active;
@@ -177,7 +343,7 @@ export default function KnowledgeGraph({ nodes, edges, onNodeClick, hiddenCatego
         if (alpha <= 0.02) continue;
 
         ctx.globalAlpha = alpha;
-        ctx.fillStyle = isActive ? "#f1f5f9" : isNeighbor ? "#94a3b8" : "#64748b";
+        ctx.fillStyle = rc(isActive ? "var(--halo)" : isNeighbor ? "var(--ash)" : "var(--pewter)");
         const label = n.title.length > 25 ? n.title.slice(0, 22) + "..." : n.title;
         ctx.fillText(label, n.x, n.y - n.r - 2);
       }
@@ -221,36 +387,20 @@ export default function KnowledgeGraph({ nodes, edges, onNodeClick, hiddenCatego
       neighbors.get(e.target)!.add(e.source);
     }
 
-    // Category cluster centers. Default: 5 fixed domain centers (knowledge-graph mode).
-    // colorMap mode (memory graph): lay distinct categories out on a ring so each
-    // discovered community gets its own gravitational center.
-    let cats: Record<string, { x: number; y: number }>;
-    if (colorMap) {
-      cats = {};
-      const keys = Array.from(new Set(visibleNodes.map((n) => n.category)));
-      const R = Math.min(width, height) * 0.38;
-      keys.forEach((k, i) => {
-        const a = (i / Math.max(keys.length, 1)) * Math.PI * 2;
-        cats[k] = { x: width / 2 + Math.cos(a) * R, y: height / 2 + Math.sin(a) * R };
-      });
-    } else {
-      cats = {
-        "system-doc": { x: width * 0.25, y: height * 0.3 },
-        person: { x: width * 0.75, y: height * 0.3 },
-        company: { x: width * 0.25, y: height * 0.7 },
-        idea: { x: width * 0.75, y: height * 0.7 },
-        book: { x: width * 0.5, y: height * 0.5 },
-      };
-    }
+    // Every category gets its own cluster, sized to its count and packed to fill the field (knowledgeLayout).
+    const counts: Record<string, number> = {};
+    for (const n of visibleNodes) counts[n.category] = (counts[n.category] ?? 0) + 1;
+    const lay = knowledgeLayout(counts, width, height);
+    const cats = lay.centers;
 
     // Build simulation nodes with initial positions near their cluster center
     const simNodes: SimNode[] = visibleNodes.map((n) => {
-      const c = cats[n.category] || { x: width / 2, y: height / 2 };
+      const c = cats[n.category];
       return {
         ...n,
-        x: c.x + (Math.random() - 0.5) * width * 0.3,
-        y: c.y + (Math.random() - 0.5) * height * 0.3,
-        r: Math.max(3, Math.sqrt(n.backlinkCount || 1) * 2.5 + 2),
+        x: c.x + (Math.random() - 0.5) * width * 0.1,
+        y: c.y + (Math.random() - 0.5) * height * 0.1,
+        r: dotRadius(lay.dot, n.backlinkCount || 0),
       };
     });
     const nodeById = new Map(simNodes.map((n) => [n.id, n]));
@@ -258,18 +408,29 @@ export default function KnowledgeGraph({ nodes, edges, onNodeClick, hiddenCatego
       .filter((e) => nodeById.has(e.source) && nodeById.has(e.target))
       .map((e) => ({ source: e.source, target: e.target }));
 
-    const edgeRatio = simEdges.length / Math.max(simNodes.length, 1);
-    const isSparse = edgeRatio < 0.1;
+    const pad0 = 20;
+    const reportSettled = () => {
+      // The container reports the share of nodes held at the field's edge, so a probe can check the graph spread
+      // across its field instead of piling against the containment (ThemeISA HALO-21).
+      const held = simNodes.filter((n) => n.x <= pad0 + 0.5 || n.x >= width - pad0 - 0.5 || n.y <= pad0 + 0.5 || n.y >= height - pad0 - 0.5).length;
+      const el = containerRef.current;
+      if (el) { el.dataset.settled = "1"; el.dataset.edgeShare = (held / Math.max(simNodes.length, 1)).toFixed(4); }
+    };
+    if (simNodes.length > BIG_GRAPH) {
+      // A big graph is laid out once, on spirals inside its packed clusters, with no simulation left running.
+      placeOnSpirals(simNodes, lay, width, height, pad0);
+      for (const e of simEdges) { e.source = nodeById.get(e.source as string)!; e.target = nodeById.get(e.target as string)!; }
+      simulationRef.current = null;
+      stateRef.current = {
+        simNodes, nodeById, simEdges, neighbors,
+        transform: stateRef.current?.transform ?? { x: 0, y: 0, k: 1 },
+        transformAnim: null, focused: null, hovered: null, dim: 0, dragNode: null, needsRender: true, width, height,
+      };
+      reportSettled();
+      return;
+    }
 
-    const simulation = d3
-      .forceSimulation(simNodes as any)
-      .force("link", d3.forceLink(simEdges as any).id((d: any) => d.id).distance(isSparse ? 15 : 50))
-      .force("charge", d3.forceManyBody().strength(isSparse ? -5 : -80))
-      .force("x", d3.forceX((d: any) => (cats[d.category]?.x ?? width / 2)).strength(0.15))
-      .force("y", d3.forceY((d: any) => (cats[d.category]?.y ?? height / 2)).strength(0.15))
-      .force("collision", d3.forceCollide().radius((d: any) => d.r + 1))
-      .velocityDecay(0.4)
-      .alphaDecay(0.02)
+    const simulation = layoutSimulation(simNodes, simEdges, lay)
       .on("tick", () => {
         // Soft viewport containment — without it the dense communities push
         // themselves off-frame and the initial view opens on empty space.
@@ -279,7 +440,10 @@ export default function KnowledgeGraph({ nodes, edges, onNodeClick, hiddenCatego
           n.y = Math.max(pad, Math.min(height - pad, n.y));
         }
         markDirty();
-      });
+      })
+      // When the layout settles, the container reports the share of nodes held at the field's edge, so a probe can
+      // check the graph spread across its field instead of piling against the containment (ThemeISA HALO-21).
+      .on("end", reportSettled);
 
     // A few warmup ticks so the first painted frame is clustered, not exploded —
     // the visible part of the settle still plays out live.
@@ -302,6 +466,16 @@ export default function KnowledgeGraph({ nodes, edges, onNodeClick, hiddenCatego
       height,
     };
   }, [nodes, edges, hiddenCategories, colorMap, markDirty]);
+
+  // Theme change: drop cached colours and repaint without a reload
+  useEffect(() => {
+    const onTheme = () => {
+      colorCache.clear();
+      markDirty();
+    };
+    window.addEventListener(THEME_EVENT, onTheme);
+    return () => window.removeEventListener(THEME_EVENT, onTheme);
+  }, [markDirty]);
 
   // Animation / render loop — paints only when something changed or is animating
   useEffect(() => {
@@ -412,7 +586,7 @@ export default function KnowledgeGraph({ nodes, edges, onNodeClick, hiddenCatego
       padding: "8px 12px",
       opacity: "0",
       zIndex: "100",
-      fontFamily: "'concourse-t3', sans-serif",
+      fontFamily: "var(--jura)",
       transition: "opacity 0.15s",
     });
     canvas.parentElement?.appendChild(tooltipEl);
@@ -420,8 +594,8 @@ export default function KnowledgeGraph({ nodes, edges, onNodeClick, hiddenCatego
     function showTooltip(n: SimNode, mx: number, my: number) {
       const state = stateRef.current;
       if (!state) return;
-      const color = colorMapRef.current?.[n.category] || CATEGORY_COLORS[n.category] || "#94a3b8";
-      // GHSA-f3j2-2rq6-34g4 (@elhoim): treat note metadata as text in the tooltip.
+      const color = colorMapRef.current?.[n.category] || CATEGORY_COLORS[n.category] || "var(--ash)";
+      // GHSA-f3j2-2rq6-34g4: treat note metadata as text in the tooltip.
       const row = (style: string, content: string): HTMLDivElement => {
         const el = document.createElement("div");
         el.setAttribute("style", style);
@@ -429,10 +603,10 @@ export default function KnowledgeGraph({ nodes, edges, onNodeClick, hiddenCatego
         return el;
       };
       tooltipEl.replaceChildren(
-        row(`font-family: 'advocate-c14', sans-serif; font-size: 10px; letter-spacing: 0.05em; color: ${color}`, n.category.replace("-", " ").toUpperCase()),
-        row("font-size: 12px; color: var(--ink-1); margin-top: 2px", n.title),
-        ...(n.backlinkCount > 0 ? [row("font-size: 10px; color: var(--ink-2); margin-top: 2px", `${n.backlinkCount} backlinks`)] : []),
-        row("font-size: 9px; color: var(--ink-3); margin-top: 3px", state.focused === n.id ? "click again to open" : "click to focus · drag to move"),
+        row(`font-size: 12.5px; font-weight: 700; color: ${color}`, n.category.replace("-", " ")),
+        row("font-size: 14px; font-weight: 700; color: var(--halo); margin-top: 2px", n.title),
+        ...(n.backlinkCount > 0 ? [row("font-family: var(--mono); font-size: 12px; color: var(--ash); margin-top: 2px", `${n.backlinkCount} backlinks`)] : []),
+        row("font-size: 12px; font-weight: 600; color: var(--pewter); margin-top: 3px", state.focused === n.id ? "click again to open" : "click to focus · drag to move"),
       );
       tooltipEl.style.opacity = "1";
       tooltipEl.style.left = mx + 12 + "px";
@@ -495,6 +669,7 @@ export default function KnowledgeGraph({ nodes, edges, onNodeClick, hiddenCatego
         const w = toWorld(mx, my);
         state.dragNode.fx = w.x;
         state.dragNode.fy = w.y;
+        if (!simulationRef.current) { state.dragNode.x = w.x; state.dragNode.y = w.y; state.needsRender = true; }
         hideTooltip();
         return;
       }
@@ -591,8 +766,15 @@ export default function KnowledgeGraph({ nodes, edges, onNodeClick, hiddenCatego
   }, [draw]);
 
   return (
-    <div ref={containerRef} className="relative w-full h-full">
-      <canvas ref={canvasRef} className="w-full h-full" />
+    // The graph draws on its own field (ThemeISA HALO-16), so the room's grid and horizon never show behind the nodes.
+    <div ref={containerRef} className="relative w-full h-full" style={{ background: "var(--field)" }}>
+      {nodes.length === 0 ? (
+        <div className="absolute inset-0 flex items-center justify-center px-6 text-center text-[14px] font-semibold text-ash">
+          Nothing to draw yet. The graph fills in as your notes link to each other.
+        </div>
+      ) : (
+        <canvas ref={canvasRef} className="w-full h-full" />
+      )}
     </div>
   );
 }

@@ -1,17 +1,17 @@
 ---
-version: 1.0.1
+version: 1.0.0.2
 ---
 
 # Security Rings
 
 Security Rings decides how much of LifeOS a person or a conversation can reach. There are four rings. Each ring holds its members and one policy, and a conversation takes the ring of its least-trusted member.
 
-| Ring | Who is in it | What it gets |
-|---|---|---|
-| 0 | The principal, on their own channels (the terminal, their locked text thread, their phone line) | The whole system, under the Permission Boundaries table in the system prompt |
-| 1 | The inner circle: people the principal trusts, who still never reach Ring 0's tools or data | Chat, a short list of skills run on our side by a confined runner, and a message passed to the principal |
-| 2 | People the principal knows who are not inner circle | A plain acknowledgement and their message passed to the principal |
-| 3 | Everyone and everything else | Nothing acts for them; their words are dropped or passed on only as quoted data |
+| Ring | Who is in it | What the policy gives it | What is built today |
+|---|---|---|---|
+| 0 | The principal, on their own channels (the terminal, their locked text thread, their phone line) | The whole system, under the Permission Boundaries table in the system prompt | As the policy says |
+| 1 | The inner circle: people the principal trusts, who still never reach Ring 0's tools or data | Chat, a short list of skills run on our side by a confined runner, and a message passed to the principal | Chat only, on Relay, with a model that has no tools (`LIFEOS/RELAY/bridge/chat.ts`). The confined runner and pass-a-message are not built |
+| 2 | People the principal knows who are not inner circle | A plain acknowledgement and their message passed to the principal | Not built: Relay answers no one outside Rings 0 and 1. A reply from someone the DA texted recently is forwarded to the principal as plain text, whatever their ring (`LIFEOS/RELAY/bridge/handler.ts`) |
+| 3 | Everyone and everything else | Nothing acts for them; their words are dropped or passed on only as quoted data | As the policy says, through the same drop-or-forward path |
 
 ## How it works
 
@@ -27,9 +27,9 @@ Security Rings decides how much of LifeOS a person or a conversation can reach. 
 
 ## Why limits, not detectors
 
-Security Rings follows Bitter Lesson Engineering. A smarter model changes neither who may authorize what nor what a process can reach, so those are enforced in code: a lower ring's runner starts with only its ring's skills, no access to the principal's files or credentials, and no subscription billing. Detecting prompt injection by its wording is the opposite kind of control: it bets on how attackers phrase things, and better models make it less needed. Injection checks in Security Rings only measure (an eval each release); they never sit in a message path.
+Security Rings follows Bitter Lesson Engineering. A smarter model changes neither who may authorize what nor what a process can reach, so those belong in code, not in a prompt. Today that holds for chat: a Ring 1 reply comes from a model started with no tools (`LIFEOS/RELAY/bridge/chat.ts`, through `LIFEOS/TOOLS/Inference.ts` with `--tools ''`). The design for skills is a runner that starts with only its ring's skills, no access to the principal's files or credentials, and no subscription billing; that runner is not built. Detecting prompt injection by its wording is the opposite kind of control: it bets on how attackers phrase things, and better models make it less needed. So injection checks in Security Rings are meant only to measure, never to sit in a message path; the per-release injection eval is planned, not running (ISC-9).
 
-Ring 0's protection against outside words follows the same rule. Every consequential action, including any send to someone other than the principal, passes one point that asks the principal first.
+Ring 0's protection against outside words follows the same rule. The design routes every send to someone other than the principal through one function that asks the principal first; that function is not built (ISC-17). Today nothing asks the principal before every such send: the shipped native `ask` rules cover Slack MCP sends only, other sends from a Ring 0 session reach the auto-mode judge when the session runs in auto mode, and send tools that call `LIFEOS/TOOLS/lib/SendGate.ts` check the exact bytes before they transmit (`Security/SecurityModel.md` § Agent and harness security).
 
 ## Files
 

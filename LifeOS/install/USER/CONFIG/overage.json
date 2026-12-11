@@ -1,4 +1,4 @@
 {
-  "_about": "Monthly ceiling in USD for the emergency API lane (Overage.ts), across both vendors. 0 or a missing file means the built-in default. Set your own number; the lane refuses to arm once the month's spend reaches it.",
+  "_about": "Monthly ceiling in USD for the emergency API lane (Overage.ts), across both vendors. A missing file or a missing ceilingUsd key means the built-in default; 0 keeps the lane closed (nothing bills and it cannot arm). Set your own positive number to open it; the lane refuses to arm once the month's spend reaches it.",
   "ceilingUsd": 0
 }

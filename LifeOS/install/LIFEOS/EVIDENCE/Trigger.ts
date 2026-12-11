@@ -1,5 +1,5 @@
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Trigger.ts — files the label model's confident misses into Errata as source `detected`.
  *
  * A human turn qualifies when its ds-v1 P(bad) is at or above the cut `label` chose on the gold set

@@ -58,7 +58,7 @@ Exit 1 prints every refusal: a citation that does not resolve (a missing file, a
 
 ## Gotchas
 
-- **Past ~16 connections the full web is spaghetti, and a fact-check catches what a first read misses.** On a reader app (20 parts, 29 links) the all-connections view was unreadable, so pages with more than 16 edges open on the first flow. The same run had 4 wrong claims out of 48 (a nonexistent Apple sign-in, the wrong API auth header) until a fresh reviewer checked every cited line; on a large target, run that check before rendering the final page. (2026-09-22)
+- **Open on the first flow when a diagram has more than 16 edges.** A focused view makes dense diagrams easier to read. For a large target, have a reviewer verify every cited claim before rendering.
 - **Evidence line numbers count `split("\n")`**, so a file with a trailing newline reports one more line than an editor shows. Cite the line where the thing happens; minified or one-line files make line cites coarse but still valid.
 - **The page lands inside the target repo, untracked.** It will show in `git status` there. The skill never commits or gitignores it; that stays the principal's call per repo.
 - **Paths outside the target root resolve relative to it** (`../OTHER/file.ts`). Citing them is fine when a component genuinely lives there; the coverage line counts only the target's own tracked files.

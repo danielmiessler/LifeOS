@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.3
+ * @version 1.0.0.3
  */
 // GenerateStarHistory.ts — render a self-hosted star-history SVG for a repo.
 // Born 2026-07-17: star-history.com's embed API timed out (10s ceiling on their

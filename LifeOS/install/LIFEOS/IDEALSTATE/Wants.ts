@@ -44,17 +44,17 @@
  *
  * Overrides: IDEALSTATE_STATE_DIR (Store.ts), IDEALSTATE_WANTS_PROJECTS_DIR (prompt transcripts).
  *
- * @version 1.1.0
+ * @version 1.0.1.0
  *
  * 1.1.0: refusalShape (ISC-31), mission and identity domains, evalLabeledWants, redomainWants.
  */
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { invariant } from "../TOOLS/Invariant";
 import { getClaudeDir } from "../TOOLS/Paths";
 import { emitVigilEvent, vigilEvent } from "../TOOLS/lib/VigilOptional";
-import { appendState, readJson, readLines, statePath, updateState, withLocks } from "./Store";
+import { appendState, readJson, readLines, statePath, updateState, userDir, withLocks } from "./Store";
 
 export const WANTS_FILE = "wants.jsonl";
 const SCAN_STATE = "wants-scan.json";
@@ -187,10 +187,9 @@ const NAMES_SYSTEM = /\b(?:lifeos|pulse|vigil|errata|telos|assay|claude|codex|ch
 
 // ── shapes that read as a want and are not one (ISC-31) ────────────────────
 //
-// The principal's labels on the first real backfill named these: pleasantries to a guest or an
-// audience, templates and example lists inside an essay, filler idioms, wishes about other people
-// or the world, process remarks inside a task, and a pick among options on screen. Each rule
-// names a shape, never a past sentence. Purchases and things he wants to have are wants.
+// Exclude social pleasantries, illustrative lists, idioms, wishes about other people or
+// the world, task-process remarks, and selections from options. Count things the user
+// wants to buy or own as wants.
 
 export type RefusalShape = "pleasantry" | "template" | "filler" | "world-wish" | "process" | "pick";
 
@@ -343,8 +342,8 @@ async function liveInfer(opts: Record<string, unknown>): ReturnType<InferLike> {
 
 const VERDICTS: readonly Verdict[] = ["want", "retraction", "reject"];
 /** Code gate on one batch answer: unknown indexes, verdicts or domains fall to reject or other. */
-export function parseClassification(parsed: unknown, n: number): Classification[] {
-  const out: Classification[] = Array.from({ length: n }, (_, i) => ({ i, verdict: "reject" as Verdict }));
+export function parseClassificationPartial(parsed: unknown, n: number): { answered: Classification[]; missing: number[] } {
+  const got = new Map<number, Classification>();
   const items = parsed && typeof parsed === "object" && Array.isArray((parsed as { items?: unknown }).items) ? (parsed as { items: unknown[] }).items : [];
   for (const raw of items) {
     if (!raw || typeof raw !== "object") continue;
@@ -353,9 +352,19 @@ export function parseClassification(parsed: unknown, n: number): Classification[
     if (!Number.isInteger(i) || i < 0 || i >= n || !VERDICTS.includes(r.verdict as Verdict)) continue;
     const domain = typeof r.domain === "string" && (WANT_DOMAINS as readonly string[]).includes(r.domain) ? r.domain : "other";
     const supersedes = Array.isArray(r.supersedes) ? r.supersedes.filter((s): s is string => typeof s === "string" && /^W-[0-9a-f]{8}$/.test(s)) : [];
-    out[i] = { i, verdict: r.verdict as Verdict, domain, supersedes };
+    got.set(i, { i, verdict: r.verdict as Verdict, domain, supersedes });
   }
-  return out;
+  return { answered: [...got.values()], missing: Array.from({ length: n }, (_, i) => i).filter((i) => !got.has(i)) };
+}
+
+/**
+ * The batch answer, whole. An item the model left out, gave an unknown verdict for, or answered in a reply of the wrong shape has no
+ * verdict: reading that as "reject" would drop a want for good once the scan's watermark moves on, so it throws.
+ */
+export function parseClassification(parsed: unknown, n: number): Classification[] {
+  const { answered, missing } = parseClassificationPartial(parsed, n);
+  if (missing.length) throw new Error(`wants classifier answered ${n - missing.length} of ${n} items`);
+  return answered.sort((a, b) => a.i - b.i);
 }
 
 /** One OpenAI-lane call per batch. Throws on a failed call or an answer from another vendor. */
@@ -365,11 +374,21 @@ export async function openAiClassify(items: RawLine[], existing: Want[], opts: {
   const out: Classification[] = [];
   for (let start = 0; start < items.length; start += size) {
     const batch = items.slice(start, start + size);
-    const user = JSON.stringify({ items: batch.map((b, i) => ({ i, text: b.text, source: b.source, said: b.said_at.slice(0, 10) })), existing: known });
-    const res = await infer(classifierRequest(CLASSIFIER_SYSTEM, user, opts.flex));
-    if (!res.success) throw new Error(`wants classifier failed: ${res.error ?? "unknown"}`);
-    if (res.vendor !== undefined && res.vendor !== "openai") throw new Error(`wants classifier must run on the openai lane, got ${res.vendor}`);
-    for (const c of parseClassification(res.parsed, batch.length)) out.push({ ...c, i: c.i + start });
+    // Asked for every item; the ones with no usable answer are asked again once, alone, and a second miss fails the scan.
+    const answers = new Map<number, Classification>();
+    let pending = batch.map((_, bi) => bi);
+    for (let attempt = 0; attempt < 2 && pending.length; attempt++) {
+      const asked = pending;
+      const user = JSON.stringify({ items: asked.map((bi, i) => ({ i, text: batch[bi]!.text, source: batch[bi]!.source, said: batch[bi]!.said_at.slice(0, 10) })), existing: known });
+      const res = await infer(classifierRequest(CLASSIFIER_SYSTEM, user, opts.flex));
+      if (!res.success) throw new Error(`wants classifier failed: ${res.error ?? "unknown"}`);
+      if (res.vendor !== undefined && res.vendor !== "openai") throw new Error(`wants classifier must run on the openai lane, got ${res.vendor}`);
+      const { answered, missing } = parseClassificationPartial(res.parsed, asked.length);
+      for (const c of answered) answers.set(asked[c.i]!, { ...c, i: asked[c.i]! + start });
+      pending = missing.map((m) => asked[m]!);
+    }
+    if (pending.length) throw new Error(`wants classifier left ${pending.length} of ${batch.length} items without a verdict after a retry`);
+    for (let bi = 0; bi < batch.length; bi++) out.push(answers.get(bi)!);
   }
   return out;
 }
@@ -516,16 +535,13 @@ export async function readPromptLines(opts: { root?: string; since: Date }): Pro
 
 export type Run = (args: string[]) => { code: number; stdout: string; stderr: string };
 
-// release-allow: private-skill-names (optional readers: each script is looked up at runtime and a typed error names the missing skill when it is not installed)
-/** Skill-relative script paths of the optional live readers, resolved under the skills directory only when the file exists. */
-const OPTIONAL_READER_SCRIPTS = {
-  lifelog: ["_LIFELOG", "Tools", "Bee.ts"],
-  corpus: ["_CORPUS", "corpus.ts"],
-} as const;
-/** The absolute path of an optional reader's script, or null when the skill that owns it is not installed. */
-function optionalReaderScript(reader: keyof typeof OPTIONAL_READER_SCRIPTS): string | null {
-  const path = join(getClaudeDir(), "skills", ...OPTIONAL_READER_SCRIPTS[reader]);
-  return existsSync(path) ? path : null;
+/** Optional scripts are configured in USER/CONFIG/wants-readers.json. Missing readers are skipped. */
+function optionalReaderScript(reader: "lifelog" | "corpus"): string | null {
+  const config = readJson<Partial<Record<typeof reader, string>> | null>(join(userDir(), "CONFIG", "wants-readers.json"), null);
+  const configured = config?.[reader];
+  if (typeof configured !== "string" || !configured.trim()) return null;
+  const path = isAbsolute(configured) ? configured : join(getClaudeDir(), "skills", configured);
+  try { return statSync(path).isFile() ? path : null; } catch { return null; }
 }
 function spawnRun(cmd: string[]): Run {
   return (args) => {
@@ -545,7 +561,7 @@ export async function readLifelogLines(opts: { since: Date; run?: Run; limit?: n
   let bee = opts.run;
   if (!bee) {
     const script = optionalReaderScript("lifelog");
-    if (!script) return { lines: [], error: "lifelog reader not installed (no lifelog skill); lifelog lines skipped" };
+    if (!script) return { lines: [], error: null };
     bee = (args: string[]) => args[0] === "status" ? spawnRun(["bee"])(args) : spawnRun(["bun", script])(args);
   }
   const status = bee(["status"]);
@@ -580,7 +596,7 @@ export async function readCorpusLines(opts: { since: Date; run?: Run }): Promise
   let run = opts.run;
   if (!run) {
     const script = optionalReaderScript("corpus");
-    if (!script) return { lines: [], error: "corpus reader not installed (no corpus skill); corpus lines skipped" };
+    if (!script) return { lines: [], error: null };
     run = spawnRun(["bun", script]);
   }
   const from = opts.since.toISOString().slice(0, 10);

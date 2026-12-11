@@ -1,4 +1,4 @@
-import { writeFileSync, renameSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, writeFileSync, renameSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 
 /**
@@ -18,7 +18,10 @@ import { dirname } from "node:path";
  * public PR #1643, @elhoim
  */
 function atomicWrite(filePath: string, content: string, mode?: number): void {
-  mkdirSync(dirname(filePath), { recursive: true });
+  // Only a missing parent is made: Bun on Windows throws EEXIST on a recursive mkdir of one that exists, so a bare
+  // filename (dirname ".") was refused (public issue #2774, @AmanzioJW).
+  const dir = dirname(filePath);
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   // GHSA-mqwg-v87w-pggm (@elhoim): preserve existing permissions unless mode is explicit.
   let effective = mode;
   if (effective === undefined) {
@@ -32,7 +35,7 @@ function atomicWrite(filePath: string, content: string, mode?: number): void {
   try {
     // `mode` is applied at CREATE time, not chmod-after-rename: a rename-then-chmod
     // leaves the file readable at the default 0644 for a window on every write,
-    // and re-creating drops whatever mode the previous file had. (Astra review, 2026-07-29.)
+    // and re-creating drops whatever mode the previous file had.
     writeFileSync(tmp, content, effective === undefined ? { encoding: "utf8" } : { encoding: "utf8", mode: effective });
     renameSync(tmp, filePath);
   } catch (error) {

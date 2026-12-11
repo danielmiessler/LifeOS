@@ -17,7 +17,7 @@
  * calls the Cloudflare API.
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { realpathSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import type { BunPlugin } from "bun";
 import { resolveActionSource } from "../engine/runner.ts";
@@ -55,7 +55,6 @@ export function bindingFor(action: string): string {
 
 /** The deployed action Worker's script name: an explicit override, else the fleet convention: the `wf` prefix, a dash, then the action id lowercased with dashes for underscores. */
 export function scriptFor(action: string, overrides: Record<string, string>): string {
-  // The fleet's Worker-name prefix became `wf` on 2026-09-29.
   return overrides[action] ?? `wf-${action.toLowerCase().replace(/_/g, "-")}`;
 }
 
@@ -65,33 +64,43 @@ export function scriptFor(action: string, overrides: Record<string, string>): st
  * virtual path under /lifeos, so no home-directory path is baked in and no local
  * path is reachable from the cloud.
  */
-const virtualDirPlugin: BunPlugin = {
-  name: "virtual-import-meta-dir",
-  setup(build) {
-    build.onLoad({ filter: /\.ts$/ }, async args => {
-      const text = await Bun.file(args.path).text();
-      const virtual = `/lifeos/${relative(LIFEOS_DIR, dirname(args.path))}`;
-      return { contents: text.replaceAll("import.meta.dir", JSON.stringify(virtual)).replaceAll("import.meta.path", JSON.stringify(`${virtual}/module.ts`)), loader: "ts" };
-    });
-  },
-};
+function virtualDirPlugin(compiled: Map<string, string>): BunPlugin {
+  return {
+    name: "virtual-import-meta-dir",
+    setup(build) {
+      build.onLoad({ filter: /.*/ }, async args => {
+        const typescript = args.loader === "ts" || args.loader === "tsx";
+        const path = resolve(args.path);
+        const tracked = !path.includes("/node_modules/");
+        if (!tracked && !typescript) return;
+        const bytes = new Uint8Array(await Bun.file(path).arrayBuffer());
+        if (tracked) compiled.set(path, sha256(bytes));
+        if (!typescript) return { contents: bytes, loader: args.loader };
+        const text = new TextDecoder().decode(bytes);
+        const virtual = `/lifeos/${relative(LIFEOS_DIR, dirname(path))}`;
+        return { contents: text.replaceAll("import.meta.dir", JSON.stringify(virtual)).replaceAll("import.meta.path", JSON.stringify(`${virtual}/module.ts`)), loader: args.loader };
+      });
+    },
+  };
+}
 
-function sha256File(path: string): string {
-  return createHash("sha256").update(readFileSync(path)).digest("hex");
+function sha256(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
 }
 
 /**
  * Bundles a Worker entry the way every Workflows Worker is bundled (runners and the wf-clock): the engine compiled
  * from source, import.meta.dir made virtual, and the bundler's CommonJS shim replaced by one workerd can run.
  */
-export async function bundleWorker(entry: string): Promise<{ code: string; inputs: string[] }> {
+export async function bundleWorker(entry: string): Promise<{ code: string; inputs: string[]; compiled: Map<string, string> }> {
+  const compiled = new Map<string, string>();
   const built = await Bun.build({
     entrypoints: [entry],
     target: "node",
     format: "esm",
     minify: true,
     external: ["node:*", "bun"],
-    plugins: [virtualDirPlugin],
+    plugins: [virtualDirPlugin(compiled)],
     metafile: true,
   } as Parameters<typeof Bun.build>[0]);
   if (!built.success) throw new Error(`Bundle failed: ${built.logs.map(l => String(l)).join("; ")}`);
@@ -106,17 +115,22 @@ export async function bundleWorker(entry: string): Promise<{ code: string; input
   if (!shimName && code.includes("createRequire")) throw new Error("The bundle calls createRequire in an unrecognised shape; the Worker would fail to load");
   if (shimName) code = code.replace(shim, () => `import*as __wfBuffer from"node:buffer";const ${shimName}=()=>(n)=>{if(n==="buffer"||n==="node:buffer")return __wfBuffer;if(n==="process"||n==="node:process")return globalThis.process??{env:{},emitWarning(){}};throw new Error("require("+n+") is not available in a Workflows runner")};`);
   const inputs = Object.keys((built as unknown as { metafile?: { inputs: Record<string, unknown> } }).metafile?.inputs ?? {});
-  return { code, inputs };
+  return { code, inputs, compiled };
 }
 
 export async function buildRunner(definitionPath: string, scriptOverrides: Record<string, string> = {}, outRoot: string = OUT_DIR): Promise<BuildResult> {
-  const text = readFileSync(definitionPath, "utf8");
+  const definitionBytes = readFileSync(definitionPath);
+  const text = definitionBytes.toString("utf8");
+  const embedded = new Map<string, string>([[resolve(definitionPath), sha256(definitionBytes)]]);
   const parsed = parseDefinitionText(text, definitionPath);
   const actions: Record<string, CloudActionManifest> = {};
   for (const step of Object.values(parsed.steps)) {
     if (step.kind !== "action" || !step.uses || Object.hasOwn(actions, step.uses)) continue;
     const source = resolveActionSource(step.uses);
-    const manifest = JSON.parse(readFileSync(join(source.path, "action.json"), "utf8")) as { input?: unknown; output?: unknown };
+    const contractPath = resolve(source.path, "action.json");
+    const contractBytes = readFileSync(contractPath);
+    embedded.set(contractPath, sha256(contractBytes));
+    const manifest = JSON.parse(contractBytes.toString("utf8")) as { input?: unknown; output?: unknown };
     actions[step.uses] = { binding: bindingFor(step.uses), script: scriptFor(step.uses, scriptOverrides), input: manifest.input, output: manifest.output };
   }
   const runnerManifest: RunnerManifest = { definition: text, definitionHash: await sha256Hex(text), actions };
@@ -128,6 +142,8 @@ export async function buildRunner(definitionPath: string, scriptOverrides: Recor
   rmSync(outDir, { recursive: true, force: true });
   mkdirSync(outDir, { recursive: true });
   const entry = join(outDir, "entry.ts");
+  // The bundler reports inputs by their real path, so on macOS a tmpdir entry under /var shows up under /private/var.
+  const entryReal = join(realpathSync(outDir), "entry.ts");
   writeFileSync(entry, [
     `import { createRunner } from ${JSON.stringify(join(CLOUD_DIR, "runner.ts"))};`,
     `const runner = createRunner(${JSON.stringify(runnerManifest)});`,
@@ -135,20 +151,26 @@ export async function buildRunner(definitionPath: string, scriptOverrides: Recor
     "",
   ].join("\n"));
 
-  let bundled: { code: string; inputs: string[] };
+  let bundled: Awaited<ReturnType<typeof bundleWorker>>;
   try {
     bundled = await bundleWorker(entry);
   } finally {
     rmSync(entry, { force: true });
   }
-  const { code, inputs } = bundled;
+  const { code, inputs, compiled } = bundled;
+  const sources = inputs.map(p => resolve(p)).filter(p => p !== resolve(entry) && p !== entryReal && !p.includes("/node_modules/"));
+  for (const path of sources) {
+    if (!compiled.has(path)) throw new Error(`The compiler did not record the bytes for ${path}`);
+  }
+  const inputHashes = Object.fromEntries([...new Set([...sources, ...embedded.keys()])].sort()
+    .map(p => [relative(outDir, p), compiled.get(p) ?? embedded.get(p)]));
   const spec = join(outDir, ".cloudflare", "output", "v0");
   const workerDir = join(spec, "workers", "default");
   mkdirSync(join(workerDir, "bundle"), { recursive: true });
   const worker = join(workerDir, "bundle", "worker.js");
   writeFileSync(worker, code);
 
-  const engineFiles = inputs.map(p => resolve(p)).filter(p => !p.includes("/node_modules/") && (p.startsWith(join(WORKFLOWS_DIR, "engine")) || p.startsWith(join(WORKFLOWS_DIR, "v1"))))
+  const engineFiles = sources.filter(p => p.startsWith(join(WORKFLOWS_DIR, "engine")) || p.startsWith(join(WORKFLOWS_DIR, "v1")))
     .map(p => relative(LIFEOS_DIR, p)).sort();
   if (!engineFiles.some(f => f.startsWith("WORKFLOWS/engine/"))) throw new Error("The bundle compiled no engine source; ISC-32 needs the current engine, not a copy");
   const provenance = join(outDir, "provenance.json");
@@ -156,7 +178,10 @@ export async function buildRunner(definitionPath: string, scriptOverrides: Recor
     workflow: def.name,
     definition_hash: runnerManifest.definitionHash,
     bundle_sha256: createHash("sha256").update(code).digest("hex"),
-    engine_files: Object.fromEntries(engineFiles.map(f => [f, sha256File(join(LIFEOS_DIR, f))])),
+    engine_files: Object.fromEntries(engineFiles.map(f => [f, compiled.get(join(LIFEOS_DIR, f))])),
+    // Every file the bundle was compiled from or embeds, packages and the generated entry aside, relative to this build
+    // dir: the pre-deploy review reads exactly these once their hashes still match (ISC-592; predeploy-review ISC-87).
+    bundle_inputs: inputHashes,
   }, null, 2)}\n`);
 
   writeFileSync(join(spec, "config.json"), `${JSON.stringify({ buildContext: { isPreview: false, mode: "production" } })}\n`);
@@ -167,7 +192,9 @@ export async function buildRunner(definitionPath: string, scriptOverrides: Recor
     compatibilityFlags: ["nodejs_compat"],
     workersDev: true,
     previewUrls: false,
-    triggers: def.triggers.some(t => t.type === "schedule") ? [{ type: "scheduled", schedule: "* * * * *" }] : [],
+    // Every runner needs a cron: the quarter-hour tick sweeps dead in-flight runs and prunes old claims (runner.ts
+    // scheduled). A workflow with a schedule is matched every minute; any other wakes on the quarter hour alone.
+    triggers: [{ type: "scheduled", schedule: def.triggers.some(t => t.type === "schedule") ? "* * * * *" : "*/15 * * * *" }],
     env: {
       STATE: { type: "kv", id: PLACEHOLDER_KV },
       CLAIMS: { type: "d1", name: CLAIMS_DATABASE },

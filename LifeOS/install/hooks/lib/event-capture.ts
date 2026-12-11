@@ -1,5 +1,5 @@
 /**
- * @version 1.0.1
+ * @version 1.0.0.4
  * event-capture.ts — what EventLogger.hook.ts writes to disk, and how.
  *
  * Extracted from EventLogger.hook.ts so the capture logic is testable without
@@ -19,6 +19,7 @@ import { execFileSync } from 'node:child_process';
 import { dirname } from 'node:path';
 import { isSecretLabel, redactLabelled, redactStructured } from './label-redact';
 import { invariant } from '../../LIFEOS/TOOLS/Invariant';
+import { windowsOwnerOnly, type AclVerdict } from '../../LIFEOS/TOOLS/lib/WindowsAcl';
 
 /** Extra text redacted past the cut point before truncating. A token that starts
  * inside the kept window and runs past it is still a shape match on this span,
@@ -125,8 +126,37 @@ export function appendPrivateLine(filePath: string, record: unknown): void {
 
 const PRIVATE_DIR_MODE = 0o700;
 
-/** Create `dir` (and parents) 0700, and strip group/other bits from an existing `dir`. */
-export function ensurePrivateDir(dir: string): void {
+/** Where the owner-only check runs: the platform, the Windows ACL reader, and the paths this
+ * process has already seen pass. Tests pass `win32`, a fake reader and a fresh set. */
+export interface PrivacyHost {
+  platform: NodeJS.Platform;
+  ownerOnly: (path: string) => AclVerdict;
+  verified: Set<string>;
+}
+
+const nativePrivacyHost: PrivacyHost = { platform: process.platform, ownerOnly: windowsOwnerOnly, verified: new Set() };
+
+/**
+ * Windows: `path` must be owner-only by its ACL, which stat and chmod cannot see or narrow there.
+ * It is read (an icacls spawn) the first time this process uses `path`, whether this call created
+ * it or it was already there, as POSIX re-verifies the mode of an existing directory; a pass is
+ * cached so later hook events skip the spawn, and a failure is never cached (public PR #2574, @JuckZ).
+ */
+function assertOwnerOnlyAcl(path: string, what: string, host: PrivacyHost): void {
+  if (host.verified.has(path)) return;
+  const acl = host.ownerOnly(path);
+  invariant(acl.ok, `${what} is owner-only (${acl.reason})`);
+  host.verified.add(path);
+}
+
+/** Create `dir` (and parents) 0700, and strip group/other bits from an existing `dir`. On Windows
+ * the directory's ACL must be owner-only instead, new or existing. */
+export function ensurePrivateDir(dir: string, host: PrivacyHost = nativePrivacyHost): void {
+  if (host.platform === 'win32') {
+    mkdirSync(dir, { recursive: true });
+    assertOwnerOnlyAcl(dir, 'private record directory', host);
+    return;
+  }
   mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
   const mode = statSync(dir).mode & 0o777;
   if (mode & 0o077) chmodSync(dir, mode & PRIVATE_DIR_MODE);
@@ -134,9 +164,16 @@ export function ensurePrivateDir(dir: string): void {
 }
 
 /** appendPrivateLine into a private directory: the file is 0600 and its directory owner-only,
- * whether either existed before or not (2026-10-14). */
-export function appendPrivateRecord(filePath: string, record: unknown): void {
-  ensurePrivateDir(dirname(filePath));
+ * whether either existed before or not (2026-10-14). On Windows an existing file's ACL is checked
+ * before the line is written, and a new file's after it is created. */
+export function appendPrivateRecord(filePath: string, record: unknown, host: PrivacyHost = nativePrivacyHost): void {
+  ensurePrivateDir(dirname(filePath), host);
+  if (host.platform === 'win32') {
+    if (existsSync(filePath)) assertOwnerOnlyAcl(filePath, 'private record file', host);
+    appendPrivateLine(filePath, record);
+    assertOwnerOnlyAcl(filePath, 'private record file', host);
+    return;
+  }
   appendPrivateLine(filePath, record);
   invariant((statSync(filePath).mode & 0o777) === PRIVATE_MODE, 'private record file is 0600');
 }
@@ -170,21 +207,14 @@ const CREDENTIAL_CONTAINERS = new Set(['env', 'headers']);
 /**
  * True when a settings key labels its value as a secret: the shared classifier in
  * label-redact.ts (`isSecretLabel`), judged by the key's last word or two, so
- * `apiKeyHelper` (a script path) and `maxTokens` (a count) stay readable. A private
- * word list here drifted from the shared one and let `pwd` and `apikey` values
- * persist in snapshots (2026-10-14).
+ * `apiKeyHelper` (a script path) and `maxTokens` (a count) stay readable.
  */
 export function isSecretKey(key: string): boolean {
   return isSecretLabel(key);
 }
 
-/** Redact every string leaf, and hash every leaf a key labels as a secret or that
- * sits in a credential container. Value-shape redaction alone missed secrets with
- * no recognisable shape (`"password": "hunter2"`, an `X-API-Key` header), which
- * the snapshot then kept (LOSIntegrity 2026-10-13). Walking
- * the parsed value (instead of redacting the serialized JSON) keeps the result
- * valid JSON: a PEM header with no END would otherwise redact through the
- * closing quotes. */
+/** Redact each string leaf and hash values labelled as credentials. Walk parsed values to preserve
+ * valid JSON even when a credential delimiter is unmatched. */
 function redactDeep(value: unknown, sensitive = false): unknown {
   if (Array.isArray(value)) return value.map((v) => redactDeep(v, sensitive));
   if (value && typeof value === 'object') {

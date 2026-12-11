@@ -4,13 +4,14 @@ import { basename, dirname, extname, join, relative, resolve, sep } from 'node:p
 import { parseArgs } from 'node:util';
 import { invariant } from '../../../LIFEOS/TOOLS/Invariant.ts';
 import { createHash } from 'node:crypto';
-import { receiptId, releaseAdmission, sha256File, type ProofFinding } from '../../../LIFEOS/TOOLS/lib/ProofReceipt.ts';
+import { receiptId, refusalText, releaseAdmission, sha256File, type ProofFinding } from '../../../LIFEOS/TOOLS/lib/ProofReceipt.ts';
 import { recordOutput, redactTarget, type RecordResult } from '../../../LIFEOS/TOOLS/lib/OutputLedger.ts';
 import { recheckCodeTier, recheckLine } from '../../../LIFEOS/TOOLS/lib/VideoRecheck.ts';
+import { fileSha256 } from '../../../LIFEOS/TOOLS/lib/FileSha.ts';
 
 /** sha256 of a file, or of a directory as every entry's relative path plus its bytes (symlinks by target, never followed). */
 export function contentDigest(path: string): string {
-  const fileSha = (p: string) => createHash('sha256').update(readFileSync(p)).digest('hex');
+  const fileSha = fileSha256;
   const info = lstatSync(path);
   if (info.isFile()) return fileSha(path);
   invariant(info.isDirectory(), `contentDigest needs a file or directory: ${path}`);
@@ -33,6 +34,22 @@ export interface CopiedFile { source: string; dest: string; bytes: number }
 export interface DeliveryResult { files: CopiedFile[]; flags: ProofFinding[]; flagLine: string | null; /** For a video: what the hand-off re-measured on its bytes. */ recheckLine?: string | null; /** For a video: the output line the hand-off wrote (OutputLedger), so an Errata complaint about it can join. */ output?: RecordResult | null }
 /** The video re-measure Deliver runs (VideoRecheck.recheckCodeTier); a test hands in a stub for byte strings that are not video. */
 export interface DeliveryDeps { recheck?: typeof recheckCodeTier }
+/** A shell word: as is when it needs no quoting, else single-quoted. */
+const shq = (s: string) => (/^[\w@%+=:,./~-]+$/.test(s) ? s : `'${s.split("'").join(`'\\''`)}'`);
+/** The critique command that writes the Critique.json delivery reads, beside the artifact (ISC-7: refusals name it exactly). */
+export function critiqueCommand(artifact: string): string {
+  return `bun ~/.claude/skills/ArtDirection/Tools/Critique.ts ${/\.(mp4|mov|m4v|webm|mkv)$/i.test(artifact) ? '--video' : '--image'} ${shq(resolve(artifact))} --brief <its Brief.json>`;
+}
+/** This hand-off as the exact command to run again once its refusal is cleared. */
+export function deliverCommand(o: DeliveryOptions): string {
+  // A `<placeholder>` is the caller's to fill in, so it is quoted as written, never resolved into a path.
+  const p = (s: string) => shq(s.startsWith('<') ? s : resolve(s));
+  return `bun ~/.claude/skills/ArtDirection/Tools/Deliver.ts --artifact ${p(o.artifact)}${o.critique ? ` --critique ${p(o.critique)}` : ''} --to ${p(o.to)}`;
+}
+/** A refusal that names what clears it: the reason, then the exact command(s), then the hand-off to run again. */
+function refusal(options: DeliveryOptions, reason: string, clear: string): Error {
+  return new Error(`${reason}. To clear it: ${clear}; then hand it off again: ${deliverCommand(options)}`);
+}
 /** Resolve existing ancestors too, so a destination symlink cannot point into the source. */
 function canonical(file: string): string {
   const path = resolve(file);
@@ -74,7 +91,7 @@ function deckFrame(deck: string, critique: Record<string, unknown>): { frame: st
   const frame = critique.artifact;
   if (typeof frame !== 'string' || !existsSync(frame) || !statSync(frame).isFile()) throw new Error('Deck critique must name the exported slide frame it scored (artifact)');
   if (critique.artifactMtime !== statSync(frame).mtime.toISOString()) throw new Error('Stale critique: the critiqued slide frame changed after the critique');
-  if (typeof critique.artifactSha256 !== 'string' || critique.artifactSha256 !== createHash('sha256').update(readFileSync(frame)).digest('hex')) throw new Error('Stale critique: slide frame sha256 does not match the critique receipt');
+  if (typeof critique.artifactSha256 !== 'string' || critique.artifactSha256 !== fileSha256(frame)) throw new Error('Stale critique: slide frame sha256 does not match the critique receipt');
   if (newestMtimeMs(deck) > statSync(frame).mtimeMs) throw new Error('Stale critique: the deck changed after its slides were exported and critiqued; export and critique again');
   return { frame, deckSha256: now };
 }
@@ -87,68 +104,79 @@ function deckFrame(deck: string, critique: Record<string, unknown>): { frame: st
 export async function deliverChecked(options: DeliveryOptions, deps: DeliveryDeps = {}): Promise<DeliveryResult> {
   const artifact = resolve(options.artifact), to = canonical(options.to);
   const deck = extname(artifact).toLowerCase() === '.key';
-  if (deck ? !existsSync(artifact) : !statSync(artifact).isFile()) throw new Error(`Artifact is not a file: ${artifact}`);
+  if (deck ? !existsSync(artifact) : !statSync(artifact).isFile()) throw new Error(`Artifact is not a file: ${artifact}. To clear it, name the file: ${deliverCommand({ ...options, artifact: '<the file>' })}`);
   const critiqueFile = resolve(options.critique ?? join(dirname(artifact), 'Critique.json'));
-  if (!existsSync(critiqueFile)) throw new Error(`Missing critique: ${critiqueFile}`);
+  // What makes a fresh critique: the artifact's own critique, or, for a deck, its digest taken into the slides brief and a critique of the exported frame.
+  const recritique = deck
+    ? `export the slides, put the deck digest (bun ~/.claude/skills/ArtDirection/Tools/Deliver.ts --deck-digest ${shq(artifact)}) into the slides Brief.json as deckSha256, and critique the exported frame: bun ~/.claude/skills/ArtDirection/Tools/Critique.ts --image <the exported slide frame> --brief <that Brief.json>`
+    : `critique these bytes: ${critiqueCommand(artifact)}`;
+  if (!existsSync(critiqueFile)) throw refusal(options, `Missing critique: ${critiqueFile}`, recritique);
   let critique: unknown;
   try { critique = JSON.parse(readFileSync(critiqueFile, 'utf8')); }
   catch (error) {
-    if (error instanceof SyntaxError) throw new Error(`Invalid critique JSON: ${critiqueFile}`);
+    if (error instanceof SyntaxError) throw refusal(options, `Invalid critique JSON: ${critiqueFile}`, recritique);
     throw error;
   }
-  if (typeof critique !== 'object' || critique === null || Array.isArray(critique) || !('verdict' in critique) || typeof critique.verdict !== 'string' || !('artifactMtime' in critique) || typeof critique.artifactMtime !== 'string') throw new Error('Invalid critique shape: verdict and artifactMtime must be strings');
-  if (critique.verdict !== 'pass') throw new Error(`Critique verdict is ${critique.verdict}; delivery requires pass`);
+  if (typeof critique !== 'object' || critique === null || Array.isArray(critique) || !('verdict' in critique) || typeof critique.verdict !== 'string' || !('artifactMtime' in critique) || typeof critique.artifactMtime !== 'string') throw refusal(options, 'Invalid critique shape: verdict and artifactMtime must be strings', recritique);
+  if (critique.verdict !== 'pass') throw refusal(options, `Critique verdict is ${critique.verdict}; delivery requires pass`, `fix what ${critiqueFile} names, then ${recritique}`);
   // The file the critique scored and the Proof receipt must describe: the artifact itself, or a deck's exported slide frame.
-  const bound = deck ? deckFrame(artifact, critique as Record<string, unknown>) : null;
+  let bound: { frame: string; deckSha256: string } | null = null;
+  if (deck) {
+    try { bound = deckFrame(artifact, critique as Record<string, unknown>); }
+    catch (error) { throw refusal(options, error instanceof Error ? error.message : String(error), recritique); }
+  }
   const scored = bound ? bound.frame : artifact;
   if (!deck) {
-    if (critique.artifactMtime !== statSync(artifact).mtime.toISOString()) throw new Error('Stale critique: artifact mtime does not match artifactMtime');
+    if (critique.artifactMtime !== statSync(artifact).mtime.toISOString()) throw refusal(options, 'Stale critique: artifact mtime does not match artifactMtime', recritique);
     // Bound by sha: Critique.ts writes artifactSha256, the sha256 of the bytes it scored. A critique without it, or with
     // another file's, is refused: mtime alone can match changed bytes, and a hand-written Critique.json has no binding.
-    if (!('artifactSha256' in critique) || typeof critique.artifactSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(critique.artifactSha256)) throw new Error(`Unbound critique: ${critiqueFile} carries no artifactSha256, so it is not tied to these bytes; run the critique (skills/ArtDirection/Tools/Critique.ts) on ${artifact}`);
-    if (critique.artifactSha256 !== createHash('sha256').update(readFileSync(artifact)).digest('hex')) throw new Error('Stale critique: artifact sha256 does not match the critique receipt');
+    if (!('artifactSha256' in critique) || typeof critique.artifactSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(critique.artifactSha256)) throw refusal(options, `Unbound critique: ${critiqueFile} carries no artifactSha256, so it is not tied to these bytes`, recritique);
+    if (critique.artifactSha256 !== fileSha256(artifact)) throw refusal(options, 'Stale critique: artifact sha256 does not match the critique receipt', recritique);
   }
   const deckDest = join(to, basename(artifact));
+  const elsewhere = `hand it off to another directory: ${deliverCommand({ ...options, to: '<another directory>' })}`;
   const files: CopiedFile[] = deck ? [] : [{ source: artifact, dest: deckDest, bytes: statSync(artifact).size }];
   const directories = [to], review = join(dirname(artifact), 'review');
   function collect(source: string, dest: string, label = 'Review'): void {
     const info = lstatSync(source);
-    if (info.isSymbolicLink()) throw new Error(`${label} symlinks are not supported: ${source}`);
+    if (info.isSymbolicLink()) throw refusal(options, `${label} symlinks are not supported: ${source}`, `replace the link with the file it points at: cp -L ${shq(source)} ${shq(`${source}.copy`)} && mv ${shq(`${source}.copy`)} ${shq(source)}`);
     if (info.isDirectory()) {
       directories.push(dest);
       for (const name of readdirSync(source).sort()) collect(join(source, name), join(dest, name), label);
     } else if (info.isFile()) files.push({ source, dest, bytes: info.size });
-    else throw new Error(`${label} entry is not a regular file or directory: ${source}`);
+    else throw refusal(options, `${label} entry is not a regular file or directory: ${source}`, `move it out of ${dirname(source)}: mv ${shq(source)} <somewhere outside it>`);
   }
   if (deck) {
     const inside = relative(canonical(artifact), canonical(deckDest));
-    if (inside === '' || (!inside.startsWith(`..${sep}`) && inside !== '..')) throw new Error('Deck destination must not be inside the deck');
+    if (inside === '' || (!inside.startsWith(`..${sep}`) && inside !== '..')) throw new Error(`Deck destination must not be inside the deck. To clear it: ${elsewhere}`);
     // Copying a package over an older one would leave the older one's files inside it.
-    if (existsSync(deckDest) && lstatSync(deckDest).isDirectory()) throw new Error(`Deck destination already exists: ${deckDest}; move it aside first`);
+    if (existsSync(deckDest) && lstatSync(deckDest).isDirectory()) throw refusal(options, `Deck destination already exists: ${deckDest}`, `move it aside first: mv ${shq(deckDest)} ${shq(`${deckDest}.old`)}`);
     collect(artifact, deckDest, 'Deck');
   }
   if (extname(artifact).toLowerCase() === '.mp4' && existsSync(review)) {
     const destinationReview = canonical(join(to, 'review')), sourceReview = canonical(review);
     const inside = relative(sourceReview, destinationReview);
-    if (inside === '' || (!inside.startsWith(`..${sep}`) && inside !== '..')) throw new Error('Review destination must not be inside source review');
+    if (inside === '' || (!inside.startsWith(`..${sep}`) && inside !== '..')) throw new Error(`Review destination must not be inside source review. To clear it: ${elsewhere}`);
     collect(review, join(to, 'review'));
   }
   for (const file of files) {
-    if (canonical(file.source) === canonical(file.dest) || existsSync(file.dest) && statSync(file.source).dev === statSync(file.dest).dev && statSync(file.source).ino === statSync(file.dest).ino) throw new Error(`Destination would replace source: ${file.dest}`);
+    if (canonical(file.source) === canonical(file.dest) || existsSync(file.dest) && statSync(file.source).dev === statSync(file.dest).dev && statSync(file.source).ino === statSync(file.dest).ino) throw new Error(`Destination would replace source: ${file.dest}. To clear it: ${elsewhere}`);
   }
   // The one release rule (ProofReceipt.releaseAdmission), shared with the YouTubeUpload gates: any receipt for these
-  // bytes that records a failure refuses; a reference or critique-only receipt refuses; a video needs its VideoEval receipt.
+  // bytes that records an open failure refuses; a reference or critique-only receipt refuses; a video needs its VideoEval
+  // receipt. The refusal names the commands that clear it (ReleaseAdmission.clear).
   const scoredSha = await sha256File(scored);
   const proof = await releaseAdmission({ artifact: scored, sha256: scoredSha, boundary: 'handoff', name: basename(artifact) });
-  if (!proof.ok) throw new Error(`No passing Assay receipt for ${scored}: ${proof.reason}. Run: ${proof.video ? proof.fix : `bun skills/Assay/Tools/Proof.ts run --artifact ${scored}`}`);
+  if (!proof.ok) throw new Error(`No passing Assay receipt for ${scored}: ${refusalText(proof)}; then hand it off again: ${deliverCommand(options)}`);
   // A video is re-measured at hand-off too (VideoRecheck, shared with the YouTubeUpload gates): the code tier fresh on
   // these bytes, the skip list from the intent file, and the DA essay badge origin rule. The receipt only adds failures.
   let rechecked: string | null = null;
   if (proof.video && !deck) {
     invariant(proof.receipt !== null, 'an admitted video has the receipt it was admitted on');
     const c = await (deps.recheck ?? recheckCodeTier)(artifact, scored, proof.receipt);
-    if (c.problem) throw new Error(`Refusing to hand off ${scored}: ${c.problem}. Fix the render, then: ${proof.fix}`);
-    if (await sha256File(scored) !== scoredSha) throw new Error(`Refusing to hand off ${scored}: it changed while it was being re-measured`);
+    // VideoRecheck's problem names what clears it (re-render, re-evaluate, or the environment to fix).
+    if (c.problem) throw new Error(`Refusing to hand off ${scored}: ${c.problem}; then hand it off again: ${deliverCommand(options)}`);
+    if (await sha256File(scored) !== scoredSha) throw refusal(options, `Refusing to hand off ${scored}: it changed while it was being re-measured`, `let whatever is writing it finish, then evaluate the new bytes: ${proof.fix}`);
     rechecked = recheckLine(c);
   }
   function assertPassing(): void {

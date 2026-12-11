@@ -4,48 +4,50 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Components } from "react-markdown";
 
+// Halo markdown: Jura words in bone, headings in halo, hairline tables with
+// pewter column labels, mono code on sunken glass. No boxes, no caps.
 const components: Components = {
   table: ({ children }) => (
     <div className="overflow-x-auto my-3">
-      <table className="w-full text-sm border-collapse">{children}</table>
+      <table className="w-full text-[14px] border-collapse">{children}</table>
     </div>
   ),
   thead: ({ children }) => (
-    <thead className="border-b border-line-2 bg-surface-1">{children}</thead>
+    <thead className="border-b border-line-2">{children}</thead>
   ),
-  tbody: ({ children }) => <tbody className="divide-y divide-line-1">{children}</tbody>,
+  tbody: ({ children }) => <tbody>{children}</tbody>,
   tr: ({ children }) => (
-    <tr className="hover:bg-surface-3 transition-colors">{children}</tr>
+    <tr className="border-b border-line-1 hover:bg-surface-3 transition-colors">{children}</tr>
   ),
   th: ({ children }) => (
-    <th className="px-3 py-2 text-left text-xs font-semibold text-ink-2 uppercase tracking-wider">{children}</th>
+    <th className="px-3 py-1.5 text-left text-[12.5px] font-semibold text-pewter">{children}</th>
   ),
   td: ({ children }) => (
-    <td className="px-3 py-2 text-sm text-ink-2">{children}</td>
+    <td className="px-3 py-1.5 text-[14px] font-medium text-ash">{children}</td>
   ),
-  h1: ({ children }) => <h1 className="text-xl font-semibold text-ink-1 mt-4 mb-2">{children}</h1>,
-  h2: ({ children }) => <h2 className="text-lg font-semibold text-ink-1 mt-4 mb-2">{children}</h2>,
-  h3: ({ children }) => <h3 className="text-base font-medium text-ink-1 mt-3 mb-1">{children}</h3>,
-  h4: ({ children }) => <h4 className="text-sm font-medium text-ink-1 mt-2 mb-1">{children}</h4>,
-  p: ({ children }) => <p className="text-sm text-ink-2 leading-relaxed my-1.5">{children}</p>,
-  ul: ({ children }) => <ul className="list-disc list-inside space-y-0.5 my-2 text-sm text-ink-2">{children}</ul>,
-  ol: ({ children }) => <ol className="list-decimal list-inside space-y-0.5 my-2 text-sm text-ink-2">{children}</ol>,
-  li: ({ children }) => <li className="text-sm text-ink-2">{children}</li>,
-  strong: ({ children }) => <strong className="text-ink-1 font-semibold">{children}</strong>,
-  em: ({ children }) => <em className="text-ink-2 italic">{children}</em>,
+  h1: ({ children }) => <h1 className="text-[22px] font-light text-halo mt-5 mb-2">{children}</h1>,
+  h2: ({ children }) => <h2 className="text-[17px] font-bold text-halo mt-5 mb-2 pb-1.5 border-b border-line-1">{children}</h2>,
+  h3: ({ children }) => <h3 className="text-[15.5px] font-bold text-halo mt-4 mb-1">{children}</h3>,
+  h4: ({ children }) => <h4 className="text-[14px] font-bold text-bone mt-3 mb-1">{children}</h4>,
+  p: ({ children }) => <p className="text-[14.5px] font-medium text-bone leading-relaxed my-1.5">{children}</p>,
+  ul: ({ children }) => <ul className="list-disc list-inside space-y-0.5 my-2 text-[14.5px] font-medium text-bone marker:text-pewter">{children}</ul>,
+  ol: ({ children }) => <ol className="list-decimal list-inside space-y-0.5 my-2 text-[14.5px] font-medium text-bone marker:text-pewter">{children}</ol>,
+  li: ({ children }) => <li className="text-[14.5px] text-bone">{children}</li>,
+  strong: ({ children }) => <strong className="text-halo font-bold">{children}</strong>,
+  em: ({ children }) => <em className="text-ash italic">{children}</em>,
   a: ({ href, children }) => (
-    <a href={href} className="text-blue-400 hover:text-blue-300 underline underline-offset-2" target="_blank" rel="noopener noreferrer">{children}</a>
+    <a href={href} className="text-halo underline decoration-[color:var(--slate)] underline-offset-2 hover:decoration-[color:var(--halo)]" target="_blank" rel="noopener noreferrer">{children}</a>
   ),
   hr: () => <hr className="border-line-1 my-4" />,
   blockquote: ({ children }) => (
-    <blockquote className="border-l-2 border-line-2 pl-4 my-3 text-ink-2 italic">{children}</blockquote>
+    <blockquote className="border-l-2 border-line-2 pl-4 my-3 text-ash italic">{children}</blockquote>
   ),
   code: ({ children, className }) => {
     const isBlock = className?.includes("language-");
     if (isBlock) {
-      return <code className={`block bg-surface-1 rounded-lg p-3 text-xs font-mono text-ink-2 overflow-x-auto my-2 ${className || ""}`}>{children}</code>;
+      return <code className={`block glass-sunken rounded-md p-3 text-[12.5px] font-mono text-bone overflow-x-auto my-2 ${className || ""}`}>{children}</code>;
     }
-    return <code className="bg-surface-3 rounded px-1.5 py-0.5 text-xs font-mono text-ink-2">{children}</code>;
+    return <code className="bg-surface-1 rounded-sm px-1.5 py-0.5 text-[12.5px] font-mono text-bone">{children}</code>;
   },
   pre: ({ children }) => <pre className="my-2">{children}</pre>,
 };

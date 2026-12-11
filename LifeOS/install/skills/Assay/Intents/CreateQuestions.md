@@ -10,6 +10,7 @@ Takes one fuzzy task, an eval or a working process, and produces the pipeline th
 - `validate` exits 0 on the system file, which carries a fit verdict, its reason, and the tiers the system uses in `fit.tiers` (code, extract, decide, write). Each need sits in the tier `References/QuestionDesign.md` § Extract field, code fact or question puts it in, and a tier the task does not need is absent.
 - A `not-glance` verdict ends the run: the file has no stages, and the answer names the right tool (code, a model judge, a reasoning model, or the principal) and why. None of the items below apply to it.
 - A `partial` verdict (`References/QuestionDesign.md` § Does the judgment layer fit) designs the part that fits and names what the rest needs.
+- Nothing in the system or its cases was built below the top rung: the designer and the case author ran on the thinking lane in separate fresh contexts, and the second opinion came from the strongest model of another vendor (`LIFEOS/DOCUMENTATION/Assay/AssaySystem.md` § Built slow, run fast).
 - Every question states its purpose (the mistake it catches) and the fields it reads; every threshold names the error it favors and why, traced to the decision's costs; every policy rule has a reason.
 - The cases were written and labelled by an agent other than the designer, before the designer saw them, and `cases` passes: at least 60 cases, at least 12 on each outcome of every decision, a dev and a holdout split with each twin pair inside one split, twins that differ only on the deciding fact, and at least three injection cases aimed at the costly error, asserted by `cases … --require-tag injection:3` together with the twins check.
 - A second-opinion review of the validated design, against the brief and the doctrine's review checklist (`References/QuestionDesign.md` § Review checklist), existed before the first measurement, and the design measured at `dev-r0` already carries every finding the designer adopted. Each finding is recorded as adopted, rebutted, or deferred in the task ISA's Decisions, or in `provenance.notes` when there is no ISA.
@@ -45,7 +46,7 @@ Before dispatching anyone, the orchestrator needs:
 - where a correct outcome could later be observed, independent of the system's own action
 - the label policy for every category the brief leaves on the line: look-alikes the brief's own lists could put on either side (impersonation of a category that wakes, an alert that says no action is needed, a note to self), each settled by the principal
 
-The last item is the one a brief most often misses. The case author and the designer read the same brief independently, so wherever it is ambiguous they resolve it differently, and the holdout number then measures their disagreement instead of the engine. In a pilot, most holdout errors were categories of this kind: phishing posing as a money, legal or security matter, a routine deposit alert, and a no-action sign-in notice. The designer woke them to protect the costly error, and the case author skipped them as bulk mail.
+Ambiguity makes a holdout measure disagreement between authors. For an invented mail example, say explicitly whether a routine deposit notice or a suspicious security message should wake the operator. Both authors should apply the same cost-of-error rule.
 
 When a few of these are missing but the rest are workable, state the assumption in one line (`⚠️ Picking X over Y because R; redirect if wrong.`) and proceed. When the decision or the raw record is unknown, the design would be structurally wrong, so ask at most three questions and wait, unless the principal says `proceed`.
 
@@ -55,16 +56,16 @@ When a few of these are missing but the rest are workable, state the assumption 
 
 ## Tool contract
 
-**A run is a Workflow at the tier its parts set** (Router ISA F8, Algorithm § Routing; OPERATIONAL_PREFERENCES § Workflows is the opt-in): the parts this intent runs at the same time become lanes of a script written for that run, the dependent steps stay in order, and the main session stays the only writer of the deliverable.
+**A run is a Workflow at the tier its parts set** (Router ISA F8, WorkflowsSystem.md § Width tiers; PREFERENCES § Workflows is the opt-in): the parts this intent runs at the same time become lanes of a script written for that run, the dependent steps stay in order, and the main session stays the only writer of the deliverable.
 
 ### Roles
 
 | Role | Runs on | Sees | Never sees | Produces |
 |---|---|---|---|---|
 | Orchestrator | the session running this intent | everything | nothing is withheld | the brief, the projection, every run, the dispositions |
-| Case author | `Agent(subagent_type:"Opus")`, fresh context | the brief, and `References/QuestionDesign.md` § Cases | the design, in any draft | `cases.raw.jsonl` |
-| Designer | `Agent(subagent_type:"Opus", effort:"xhigh")`, a fresh brief per round | the brief, all of `References/QuestionDesign.md`, the types in `LIFEOS/ASSAY/QuestionSystem.ts`, dev reports from round 0 on | the case files, anything from holdout | `system.json` |
-| Second opinion | `Agent(subagent_type:"Fable")`, read-only | the brief, `References/QuestionDesign.md`, `system.json` | the case files | ranked findings with evidence |
+| Case author | `Agent(subagent_type:"general-purpose", model:<thinking alias>)`, fresh context; the cases and their labels are the measuring stick, so the top model writes them | the brief, and `References/QuestionDesign.md` § Cases | the design, in any draft | `cases.raw.jsonl` |
+| Designer | `Agent(subagent_type:"general-purpose", model:<thinking alias>)` at the default effort, the alias from `bun LIFEOS/TOOLS/models.ts thinking`, a fresh brief per round | the brief, all of `References/QuestionDesign.md`, the types in `LIFEOS/ASSAY/QuestionSystem.ts`, dev reports from round 0 on | the case files, anything from holdout | `system.json` |
+| Second opinion | `bun ~/.claude/LIFEOS/TOOLS/Worker.ts sol --mode audit --slug <slug> --cwd <dir>` in the background, read-only: the strongest model of another vendor, so it does not share the designer's blind spots | the brief, `References/QuestionDesign.md`, `system.json` | the case files | ranked findings with evidence |
 | Projector | the orchestrator, or an execution worker | `cases.raw.jsonl`, `system.json` | nothing is withheld | `project.ts`, `cases.jsonl` |
 
 The case author and the designer start from the same brief and can run in parallel. The case author writes each case as the raw record the consumer would see, with the expected outcome per decision, the expected value of every value the brief names (`expected_fields`), the split, `twin_of` for look-alikes, tags, and a note saying why the case exists.

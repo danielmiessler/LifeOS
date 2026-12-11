@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.6.3
+ * @version 1.0.6.9
  * ============================================================================
  * UpdateModels — drift check + safe registry bump for model IDs
  * ============================================================================
@@ -25,9 +25,10 @@
  *     xAI) with keys from ~/.claude/.env and reports per CROSS_VENDOR
  *     pin: CURRENT / NEWER (candidates) / MISSING / roster-unavailable.
  *     With --sync, a NEWER candidate in the SAME CLASS (same family, stability
- *     not lower: GA->GA, preview->GA, preview->preview) is live-probed with our
- *     key and, on success, written to CROSS_VENDOR — the principal's standing
- *     rule (2026-09-03): always the latest model of the same class. Cross-class
+ *     not lower: GA->GA, preview->GA, preview->preview) is live-probed with the
+ *     configured vendor credential and, on success, written to CROSS_VENDOR. A vendor the
+ *     price table already bills gets the candidate's price row from its public
+ *     page in the same write, or no write (Model Estate ISC-57/58). Cross-class
  *     (flash->pro) or GA->preview stays a proposal. Probe failure = no write.
  *     ModelSync --daily runs --sync every day; Upgrade runs it too.
  *
@@ -44,10 +45,12 @@
  * ============================================================================
  */
 
-import { readFileSync, writeFileSync, appendFileSync, readdirSync, mkdirSync, existsSync, mkdtempSync, rmSync } from "fs";
+import "./LoadSecrets.ts"; // keys from .env, not the shell (injection-defense ISC-7)
+import { readFileSync, writeFileSync, appendFileSync, readdirSync, mkdirSync, existsSync, mkdtempSync, rmSync, renameSync } from "fs";
 import { join, dirname } from "path";
 import { homedir, tmpdir } from "os";
 import { invariant } from "./Invariant";
+import { maskComments } from "./lib/JsMask.ts";
 import { CURRENT, EFFORT_MODEL, CLAUDE_ID_PATTERN, CROSS_VENDOR, cmpClaudeVersion, parseClaudeId, type ClaudeTier } from "./models";
 
 const CLAUDE_DIR = join(import.meta.dir, "..", "..");
@@ -77,6 +80,8 @@ export const SCAN_EXCLUDES = [
   "/State/",                // skill runtime state (cached scan results), not source
   "MEMORY/WORK",         // ISA bodies may quote IDs as evidence
   "ISA.md",              // every ISA (project ISAs too) quotes ids as evidence of what ran, never as a selection
+  "ISA.html",            // the generated render of an ISA carries the same quoted evidence, and goes stale until re-rendered
+  "LIFEOS/PULSE/samples/", // mock dashboard bodies: sample data shaped like real rows, never a model selection
   "history.jsonl",
   "cache/",
   // Harness runtime data, not source: transcripts, telemetry, edit snapshots,
@@ -89,6 +94,7 @@ export const SCAN_EXCLUDES = [
   join(CLAUDE_DIR, "plans") + "/",
   ".bak",
   "/test/",              // test fixtures intentionally use old/new IDs
+  "/__fixtures__/",      // ditto: saved vendor pages (a price page lists every id the vendor ever sold)
   ".test.",              // ditto for co-located tests (.test.ts/.test.mjs — e.g. Inference.verification.test.ts,
                          // whose mock modelUsage envelopes pin arbitrary IDs by design)
   "Evals/",              // evals PIN a model on purpose — reproducible apples-to-apples comparison; aliasing would break the eval
@@ -98,7 +104,7 @@ export const SCAN_EXCLUDES = [
   "TOOLS/models.json",   // generated registry export (ModelEstate.ts) — a copy of models.ts by design
   "LIFEOS/TOOLS/models.ts", // the registry cites superseded IDs in comments
   "DOCUMENTATION/",      // docs reference old IDs as examples
-  // Policy exclusions (principal 2026-10-11 old-model cleanup): vendored upstream content, dated
+  // Policy exclusions: vendored upstream content, dated
   // history, and fixtures whose purpose is parsing or comparing old ids.
   "skills/Fabric/Patterns/", // vendored upstream Fabric patterns; we do not own their model refs
   "MEMORY/",             // dated history: sessions, decisions, observability logs
@@ -211,9 +217,11 @@ export const MODEL_RELEASES_PATH = join(CLAUDE_DIR, "LIFEOS", "MEMORY", "OBSERVA
 export function buildActionCommands(ids: string[]): string[] {
   return ids.map((id) => {
     const t = tierOf(id);
-    return t
-      ? `bun ~/.claude/LIFEOS/TOOLS/UpdateModels.ts --apply ${t} ${id} && bun ~/.claude/LIFEOS/TOOLS/UpdateModels.ts --check`
-      : `review ${id} (unparseable tier)`;
+    // Only a whole, well-formed id goes into a command line (the same check --apply makes before it writes): an id that
+    // carries anything else is named for review as data, never spliced into a shell command.
+    if (!t) return `review ${JSON.stringify(id)} (unparseable tier)`;
+    if (claudeIdProblem(t, id) !== null) return `review ${JSON.stringify(id)} (not a full Claude model id)`;
+    return `bun ~/.claude/LIFEOS/TOOLS/UpdateModels.ts --apply ${t} ${id} && bun ~/.claude/LIFEOS/TOOLS/UpdateModels.ts --check`;
   });
 }
 
@@ -281,7 +289,7 @@ function isExcluded(path: string): boolean {
 export const VENDOR_ID_PATTERN =
   /\b(?:gpt-\d[A-Za-z0-9.-]*|gemini-\d[A-Za-z0-9.-]*|grok-\d[A-Za-z0-9.-]*|glm-\d[A-Za-z0-9.-]*|sonar(?:-[a-z]+)*|whisper-\d|flux-\d[A-Za-z0-9.-]*|chirp-v[0-9-]+)\b/g;
 
-/** Media/voice/search ids (2026-09-22 lanes): always a real model selection, so
+/** Media, voice, and search IDs always select a model, so
  * they skip the version-shape heuristic below. */
 const MEDIA_ID = /^(?:sonar(?:-[a-z]+)*|whisper-\d|flux-\d[A-Za-z0-9.-]*|chirp-v[0-9-]+)$/;
 
@@ -327,7 +335,7 @@ export type LaneVerdict = {
 };
 
 /** A roster entry: a bare ID, or an ID with the vendor's release timestamp
- * (epoch seconds) when the API provides one (OpenRouter, OpenAI). */
+ * (epoch seconds) when the API provides one (OpenAI, xAI). */
 export type RosterEntry = string | { id: string; created?: number };
 const entryId = (e: RosterEntry): string => (typeof e === "string" ? e : e.id);
 const entryCreated = (e: RosterEntry): number | undefined => (typeof e === "string" ? undefined : e.created);
@@ -371,6 +379,38 @@ export function laneVerdict(lane: string, pin: string, roster: RosterEntry[]): L
   return { lane, pin, status: pinEntry ? "CURRENT" : "MISSING", candidates: [] };
 }
 
+/** Words in an id that say what a model is for, never how strong it is. A successor has to match the pin on these. */
+const PURPOSE_TOKENS = new Set(["image", "tts", "transcribe", "audio", "embedding", "embed", "live", "realtime", "robotics", "computer", "use", "video", "search", "banana", "omni"]);
+const purposeOf = (id: string): string => parseModelId(id).family.split("-").slice(1).filter((t) => PURPOSE_TOKENS.has(t)).sort().join("-");
+
+/** The generation an id states right after its vendor word (gemini-4-neon → 4, gpt-6.2-sol → 6), or null when the second
+ * token is no version: gpt-4o-2024-08-06 has none there, and its date must never read as generation 2024. */
+const generationOf = (id: string): number | null => {
+  const t = (id.includes("/") ? id.slice(id.indexOf("/") + 1) : id).split("-")[1] ?? "";
+  return /^\d+(?:\.\d+)*$/.test(t) ? Number(t.split(".")[0]) : null;
+};
+
+/**
+ * Roster models a generation above the pin: the same vendor word (gemini, gpt, grok), a higher major version,
+ * generally available, and built for the same purpose, so a text pin never reads an image or speech model as its
+ * successor. laneVerdict compares models within a family, so this check can find a successor even when
+ * the vendor renames the family for a new generation (Model Estate ISA ISC-77). Newest first, one id per release. Pure.
+ */
+export function generationAhead(pin: string, roster: RosterEntry[]): string[] {
+  const p = parseModelId(pin);
+  const gen = generationOf(pin);
+  if (p.stability === "alias" || gen === null) return [];
+  const word = p.family.split("-")[0];
+  const purpose = purposeOf(pin);
+  const seen = new Set<string>();
+  return roster
+    .map((r) => ({ id: entryId(r), m: parseModelId(entryId(r)) }))
+    .filter(({ id, m }) => m.stability === "ga" && m.family.split("-")[0] === word && (generationOf(id) ?? -1) > gen && purposeOf(id) === purpose)
+    .sort((a, b) => cmpVersion(b.m.version, a.m.version) || a.id.localeCompare(b.id))
+    .filter(({ m }) => { const k = `${m.family}@${m.version.join(".")}`; if (seen.has(k)) return false; seen.add(k); return true; })
+    .map(({ id }) => id);
+}
+
 const STABILITY_RANK: Record<Stability, number> = { preview: 0, ga: 1, alias: 2 };
 
 /** Same class = same family AND the candidate is at least as stable as the pin.
@@ -381,7 +421,9 @@ export function sameClass(pin: string, candidate: string): boolean {
   const a = parseModelId(pin);
   const b = parseModelId(candidate);
   if (a.stability === "alias" || b.stability === "alias") return false;
-  return a.family === b.family && STABILITY_RANK[b.stability] >= STABILITY_RANK[a.stability];
+  // ISC-76: never a lower version. A roster ranks by release date, so a later-dated snapshot of the previous release reads as newer
+  // there; it is reported for a call instead of being written.
+  return a.family === b.family && STABILITY_RANK[b.stability] >= STABILITY_RANK[a.stability] && cmpVersion(b.version, a.version) >= 0;
 }
 
 /** Rewrite one CROSS_VENDOR[lane] id in models.ts source. Only the quoted id
@@ -412,21 +454,192 @@ type Vendor = "google" | "openai" | "xai";
 
 /** Pins with no public roster to probe: a vendor with no model-listing API we can
  * compare versions against (Perplexity, Replicate slugs, Workers AI `@cf/` ids, Suno),
- * or a TypeSafe `jev-` id (Jev, retired 2026-10-10 as the judgment engine).
+ * or a model ID from the legacy integration (retired 2026-10-10).
  * Never roster-checked or auto-bumped here; the Upgrade Models procedure researches
  * them. Exported for tests. */
 export function isRosterless(pin: string): boolean {
-  return pin.startsWith("jev-") /* TypeSafe, retired 2026-10-10 as our engine */ || /^sonar\b/.test(pin) || pin.startsWith("chirp-") || pin.includes("/") || vendorOf(pin) === null;
+  return /^sonar\b/.test(pin) || pin.startsWith("chirp-") || pin.includes("/") || vendorOf(pin) === null;
 }
 
 /** The vendor whose roster we can probe, or null when we have none for this pin.
- * A new lane on an unmapped vendor (Muse, 2026-10-12) is reported as rosterless,
- * never thrown: a throw here stopped every other lane's check for ten days. */
+ * Report an unmapped vendor as rosterless so its pin cannot interrupt checks for other lanes. */
 export function vendorOf(pin: string): Vendor | null {
   if (pin.startsWith("gemini-")) return "google";
   if (pin.startsWith("gpt-") || pin.startsWith("whisper-")) return "openai";
   if (pin.startsWith("grok-")) return "xai";
   return null;
+}
+
+// ── Vendor prices on release day (Model Estate ISA F6, ISC-57..59) ─────────────
+// Overage refuses to bill an unpriced model. A same-class bump includes its public vendor price row
+// in the same write so an updated lane stays usable.
+
+export const VENDOR_PRICING_PATH = join(import.meta.dir, "vendor-pricing.json");
+export type VendorPrice = { input: number; cachedInput: number; output: number };
+export interface VendorPriceFile { fetched: string; source: string; note?: string; models: Record<string, VendorPrice & { displayName?: string }> }
+export type PriceReader = (vendor: Vendor, id: string) => Promise<VendorPrice | null>;
+
+/** Public price pages, one per vendor with a parser below. Page text is data: only cells that parse as dollars are used. */
+export const PRICE_PAGES: Partial<Record<Vendor, string>> = { openai: "https://developers.openai.com/api/docs/pricing.md" };
+
+const money = (cell: string | undefined): number => {
+  const m = (cell ?? "").trim().match(/^\$(\d+(?:\.\d+)?)$/);
+  return m ? Number(m[1]) : NaN;
+};
+
+/**
+ * Standard short-context $/MTok for `id` from OpenAI's markdown price page, or null when the
+ * page has no complete row for it. Only the "Standard pricing data" section is read: the Batch,
+ * Flex, Fast and Ultrafast sections list the same ids at other rates. A section can hold more
+ * than one table (long-context models, then older ones), so each `| Model |` row resets the
+ * column map. Pure.
+ */
+export function parseOpenAiStandardPrice(page: string, id: string): VendorPrice | null {
+  const lines = page.split("\n");
+  const start = lines.findIndex((l) => /^#+\s*Standard pricing data\s*$/i.test(l.trim()));
+  if (start < 0) return null;
+  let header: string[] | null = null;
+  for (const raw of lines.slice(start + 1)) {
+    const line = raw.trim();
+    if (line.startsWith("#")) break;
+    if (!line.startsWith("|")) continue;
+    const c = line.split("|").slice(1, -1).map((x) => x.trim());
+    if (/^model$/i.test(c[0] ?? "")) { header = c.map((h) => h.toLowerCase()); continue; }
+    if (!header || c[0] !== id) continue;
+    const col = (...names: string[]) => header!.findIndex((h) => names.includes(h));
+    const p = {
+      input: money(c[col("short context input", "input")]),
+      cachedInput: money(c[col("short context cached input", "cached input")]),
+      output: money(c[col("short context output", "output")]),
+    };
+    return Object.values(p).every((v) => Number.isFinite(v)) ? p : null;
+  }
+  return null;
+}
+
+const PRICE_PARSERS: Partial<Record<Vendor, (page: string, id: string) => VendorPrice | null>> = { openai: parseOpenAiStandardPrice };
+
+const pricePages = new Map<string, Promise<string | null>>();
+/** Live price for one id: the vendor's page is fetched once per run, bounded, and parsed. Null when there is no page, parser or row. */
+export const readVendorPrice: PriceReader = async (vendor, id) => {
+  const url = PRICE_PAGES[vendor];
+  const parse = PRICE_PARSERS[vendor];
+  if (!url || !parse) return null;
+  if (!pricePages.has(url)) {
+    pricePages.set(url, fetch(url, { signal: AbortSignal.timeout(20_000), headers: { accept: "text/markdown, text/plain" } })
+      .then((r) => (r.ok ? r.text() : null)).catch(() => null));
+  }
+  const page = await pricePages.get(url)!;
+  return page ? parse(page, id) : null;
+};
+
+/** Vendors the price table bills, read from its own rows rather than a list. Pure. */
+export function pricedVendors(table: VendorPriceFile): Set<Vendor> {
+  return new Set(Object.keys(table.models).map(vendorOf).filter((v): v is Vendor => v !== null));
+}
+
+/** Model families the price table bills (`gpt-sol`, `gpt-astra`), read from its own rows, so a family gains the rule the day it gains a row
+ *  and a family nothing bills (whisper, realtime, transcribe) is never held for a price. Pure. */
+export function pricedFamilies(table: VendorPriceFile): Set<string> {
+  return new Set(Object.keys(table.models).map((id) => parseModelId(id).family));
+}
+
+/**
+ * The price a same-class bump needs before it is written (ISC-57, ISC-58).
+ * `priced`: the table already has the id. `unbilled`: nothing bills this vendor from the table, so no row is needed.
+ * `new`: read just now, to be written with the bump. Null: the vendor is billed and the id cannot be priced, so the lane stays.
+ */
+export async function priceForBump(vendor: Vendor, id: string, table: VendorPriceFile, read: PriceReader = readVendorPrice):
+  Promise<{ state: "priced" | "unbilled" } | { state: "new"; price: VendorPrice } | null> {
+  if (table.models[id]) return { state: "priced" };
+  if (!pricedVendors(table).has(vendor) || !pricedFamilies(table).has(parseModelId(id).family)) return { state: "unbilled" };
+  const price = await read(vendor, id);
+  return price ? { state: "new", price } : null;
+}
+
+/** `gpt-6.2-sol` → `GPT-6.2 Sol`; any other shape keeps its id. Pure. */
+export function priceDisplayName(id: string): string {
+  const m = id.match(/^gpt-(\d+(?:\.\d+)*)-([a-z]+)$/);
+  return m ? `GPT-${m[1]} ${m[2][0].toUpperCase()}${m[2].slice(1)}` : id;
+}
+
+/** The table with new rows first and a fresh fetched stamp. Never drops or rewrites an existing row: old ids stay priced for history. Pure. */
+export function withPriceRows(table: VendorPriceFile, rows: Record<string, VendorPrice>, now: string): VendorPriceFile {
+  const added = Object.fromEntries(Object.entries(rows).filter(([id]) => !table.models[id]).map(([id, p]) => [id, { displayName: priceDisplayName(id), ...p }]));
+  return { ...table, fetched: now, models: { ...added, ...table.models } };
+}
+
+/**
+ * Rows for pinned ids of a priced vendor that the table lacks (ISC-68), read from the vendor's page.
+ * `staged` rows (this run's bumps) count as present. Ids the page cannot price come back in `unpriced`.
+ */
+export async function healPrices(pins: string[], table: VendorPriceFile, staged: Record<string, VendorPrice> = {}, read: PriceReader = readVendorPrice):
+  Promise<{ rows: Record<string, VendorPrice>; unpriced: string[] }> {
+  const families = pricedFamilies(table);
+  const rows: Record<string, VendorPrice> = {}, unpriced: string[] = [];
+  for (const id of [...new Set(pins)]) {
+    const vendor = vendorOf(id);
+    if (!vendor || !families.has(parseModelId(id).family) || table.models[id] || staged[id] || isRosterless(id)) continue;
+    const price = await read(vendor, id);
+    if (price) rows[id] = price; else unpriced.push(id);
+  }
+  return { rows, unpriced };
+}
+
+/**
+ * The release-day write order (ISC-69): price rows first, then the registry. A price write that throws
+ * returns its error before the registry is touched. Null when everything landed.
+ */
+export function applyReleaseWrites(rows: Record<string, VendorPrice>, writePrices: (rows: Record<string, VendorPrice>) => void, writeRegistry: (() => string | null) | null): string | null {
+  if (Object.keys(rows).length) {
+    try { writePrices(rows); }
+    catch (e) { return `vendor-pricing.json write FAILED (${(e as Error).message}); models.ts left as it was, nothing moved`; }
+  }
+  return writeRegistry ? writeRegistry() : null;
+}
+
+export function readVendorPriceFile(path = VENDOR_PRICING_PATH): VendorPriceFile {
+  const t = JSON.parse(readFileSync(path, "utf8")) as VendorPriceFile;
+  invariant(t && typeof t.models === "object" && t.models !== null, "vendor-pricing.json has a models map");
+  return t;
+}
+
+export function writeVendorPriceFile(table: VendorPriceFile, path = VENDOR_PRICING_PATH): void {
+  for (const [id, p] of Object.entries(table.models)) invariant([p.input, p.cachedInput, p.output].every((v) => Number.isFinite(v) && v >= 0), `price row ${id} is finite and non-negative`);
+  const tmp = `${path}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(table, null, 2) + "\n");
+  renameSync(tmp, path);
+}
+
+// ── Bench releases on release day (ISC-64) ────────────────────────────────────
+// Gauntlet pins a model's bench lanes by release (CLAUDE_RELEASES, OPENAI_RELEASES in models.ts) so saved
+// rows keep the model that answered them. A move of a family that has a pinned release adds the new id as
+// its own release key in the same registry write, and Gauntlet derives a lane from every key (ISC-65).
+
+/** `gpt-6.2-sol` → `sol62`, `gpt-6-astra` → `astra6`, `claude-fable-5-2` → `fable52`; null for any other shape. Pure. */
+export function releaseKeyOf(id: string): string | null {
+  const g = id.match(/^gpt-(\d+(?:\.\d+)*)-([a-z]+)$/);
+  if (g) return `${g[2]}${g[1].replace(/\./g, "")}`;
+  const c = id.match(/^claude-([a-z]+)-(\d+)-(\d+)$/);
+  return c ? `${c[1]}${c[2]}${c[3]}` : null;
+}
+
+const releaseFamily = (key: string) => key.replace(/\d+$/, "");
+
+/** Add `id` to the release map for its vendor when that map already pins its family and lacks the key. Unchanged otherwise. Pure. */
+export function addReleaseKey(src: string, id: string): string {
+  const key = releaseKeyOf(id);
+  if (!key) return src;
+  const map = id.startsWith("gpt-") ? "OPENAI_RELEASES" : "CLAUDE_RELEASES";
+  const re = new RegExp(`^(export const ${map} = \\{)([^}]*)(\\} as const;)$`, "m");
+  const m = src.match(re);
+  if (!m) return src;
+  const keys = [...m[2].matchAll(/([A-Za-z0-9_]+):\s*"([^"]+)"/g)].map((x) => ({ key: x[1], id: x[2] }));
+  if (keys.some((k) => k.key === key || k.id === id)) return src;
+  if (!keys.some((k) => releaseFamily(k.key) === releaseFamily(key))) return src;
+  const bad = vendorIdProblem(id);
+  invariant(bad === null, `refusing to write release id into TypeScript source: ${bad}`);
+  return src.replace(re, (_x, a: string, body: string, z: string) => `${a}${body.trimEnd()}, ${key}: "${id}" ${z}`);
 }
 
 /** Fetch one vendor's live model roster. Returns null on missing key/error.
@@ -515,7 +728,7 @@ export async function probeModel(vendor: Vendor, id: string, env: Record<string,
  * not only called over the API. The vendor API probe above cannot speak for that
  * account: an id the API serves can still be refused by Codex. A same-class bump on
  * one of these lanes is written only after probeCodex passes too. */
-export const CODEX_LANES: ReadonlySet<string> = new Set(["astra", "sol", "luna", "terra", "codexResearcher", "codexResearcherFast", "computerUse", "pentest"]);
+export const CODEX_LANES: ReadonlySet<string> = new Set(["astra", "sol", "luna", "terra", "codexResearcher", "codexResearcherFast", "pentest"]);
 
 export type CodexRunner = (argv: string[], timeoutMs: number) => { exitCode: number | null; stdout: string; stderr: string };
 const defaultCodexRunner: CodexRunner = (argv, timeoutMs) => {
@@ -545,21 +758,64 @@ export function probeCodex(id: string, run: CodexRunner = defaultCodexRunner): s
   }
 }
 
+/** The file after `--report`, or undefined when there is none or the next word is another flag. Pure. */
+export function reportPathArg(args: string[]): string | undefined {
+  const r = args.indexOf("--report");
+  const v = r >= 0 ? args[r + 1] : undefined;
+  return v && !v.startsWith("-") ? v : undefined;
+}
+
+/** Call `fn` once per key and hand every later caller the first answer (ISC-75: one probe per candidate id, however many lanes move to it). */
+export function onceEach<V>(fn: (key: string) => V): (key: string) => V {
+  const seen = new Map<string, V>();
+  return (key) => { if (!seen.has(key)) seen.set(key, fn(key)); return seen.get(key)!; };
+}
+
+/** What one --cross-vendor --sync run found, written with --report so the daily can say what happened (ISC-73). */
+export interface CrossVendorOutcome { writeError: string | null; unpriced: string[]; probeFailed: string[]; crossClass: string[]; missing: string[]; badId: string[]; generationBehind?: string[] }
+
+/** The daily summary's lines for one cross-vendor run. Exit 1 covers all of these, so each is named for what it is. Pure. */
+export function crossVendorProblems(status: number | null, o?: CrossVendorOutcome | null): string[] {
+  if (status !== 1) return [];
+  if (!o) return ["The cross-vendor check left lanes that need a look (UpdateModels --cross-vendor)."];
+  const out: string[] = [];
+  if (o.writeError) out.push(`Cross-vendor write failed, so nothing moved: ${o.writeError}.`);
+  if (o.unpriced.length) out.push(`Not moved, unpriced (no price could be read): ${o.unpriced.join(", ")}.`);
+  if (o.probeFailed.length) out.push(`Not moved because the live probe failed: ${o.probeFailed.join(", ")}.`);
+  if (o.badId.length) out.push(`Not moved because the roster id is not a plain model id: ${o.badId.join(", ")}.`);
+  if (o.missing.length) out.push(`Pinned model no longer on its vendor's roster: ${o.missing.join(", ")}.`);
+  if (o.crossClass.length) out.push(`Waiting on your call (cross-class or lower version): ${o.crossClass.join(", ")}.`);
+  if (o.generationBehind?.length) out.push(`A generation behind the vendor's newest models, a family change that waits on your call: ${o.generationBehind.join("; ")}.`);
+  return out.length ? out : ["The cross-vendor check left lanes that need a look (UpdateModels --cross-vendor)."];
+}
+
 /** --cross-vendor [--sync]: live roster probe per CROSS_VENDOR lane. Exit 0
  * fresh (or every NEWER lane synced), 1 open findings (cross-class NEWER /
  * MISSING / probe-failed sync), 2 only-roster-failures. Report mode never
  * writes; --sync writes same-class bumps that pass a live probe. */
-async function crossVendorCheck(syncMode = false): Promise<number> {
+async function crossVendorCheck(syncMode = false, reportPath?: string): Promise<number> {
+  const outcome: CrossVendorOutcome = { writeError: null, unpriced: [], probeFailed: [], crossClass: [], missing: [], badId: [], generationBehind: [] };
+  const done = (code: number): number => {
+    // A report that cannot be written (a full disk, the case it most often describes) must not turn the run into a crash.
+    if (reportPath) { try { writeFileSync(reportPath, JSON.stringify(outcome) + "\n"); } catch (e) { console.error(`report not written: ${(e as Error).message}`); } }
+    return code;
+  };
   const env = readEnv();
   const originalRegistrySrc = readFileSync(REGISTRY_PATH, "utf8");
   let registrySrc = originalRegistrySrc;
   const bumped: string[] = [];
+  // ISC-57/58: a bump carries its price row, or does not happen. Read once; rows land after the registry write succeeds.
+  const priceTable = readVendorPriceFile();
+  const newPriceRows: Record<string, VendorPrice> = {};
   const vendors = [...new Set(Object.values(CROSS_VENDOR).map(vendorOf).filter((v): v is Vendor => v !== null))];
   const rosters = new Map<Vendor, RosterEntry[] | null>();
   await Promise.all(vendors.map(async (v) => rosters.set(v, await fetchRoster(v, env))));
 
   let findings = 0;
   let failures = 0;
+  // ISC-75: several lanes moving to one id share one live probe and one codex probe, so the run fits the daily's time limit.
+  const probeOnce = onceEach((key) => { const [v, id] = [key.slice(0, key.indexOf(":")) as Vendor, key.slice(key.indexOf(":") + 1)]; return probeModel(v, id, env); });
+  const codexOnce = onceEach((id) => probeCodex(id));
   console.log(`Cross-vendor lane freshness (live rosters, ${syncMode ? "same-class auto-sync" : "report only"}):`);
   for (const [lane, pin] of Object.entries(CROSS_VENDOR)) {
     const vendor = vendorOf(pin);
@@ -574,32 +830,48 @@ async function crossVendorCheck(syncMode = false): Promise<number> {
       continue;
     }
     const v = laneVerdict(lane, pin, roster);
-    if (v.status === "CURRENT" || v.status === "ALIAS") {
+    const ahead = v.status === "CURRENT" ? generationAhead(pin, roster) : [];
+    if (ahead.length > 0) {
+      // ISC-77: the newest of a family the vendor has moved past is not current. A family change is never an automatic write.
+      findings++;
+      outcome.generationBehind!.push(`${lane}: ${pin} (now ${ahead.slice(0, 4).join(", ")})`);
+      console.log(`  ⏫ ${lane}: '${pin}' is the newest of its family, and a generation behind ${vendor}'s lineup: ${ahead.slice(0, 4).join(", ")} (a family change, your call)`);
+    } else if (v.status === "CURRENT" || v.status === "ALIAS") {
       console.log(`  ✅ ${lane}: '${pin}' (${v.status.toLowerCase()})`);
     } else if (v.status === "NEWER") {
       const best = v.candidates[0];
       if (syncMode && sameClass(pin, best) && vendorIdProblem(best) !== null) {
         findings++;
+        outcome.badId.push(`${lane}: ${best}`);
         console.log(`  ⛔ ${lane}: '${pin}' → roster id is not a plain model id (${vendorIdProblem(best)}) — not written`);
       } else if (syncMode && sameClass(pin, best)) {
-        const apiErr = await probeModel(vendor, best, env);
+        const apiErr = await probeOnce(`${vendor}:${best}`);
         // Codex lanes need the Codex account to accept the id as well (Upgrade Models intent).
-        const err = apiErr ?? (CODEX_LANES.has(lane) ? (() => { const c = probeCodex(best); return c === null ? null : `codex probe: ${c}`; })() : null);
-        if (err === null) {
-          registrySrc = applyToCrossVendorSource(registrySrc, lane, best);
+        const err = apiErr ?? (CODEX_LANES.has(lane) ? (() => { const c = codexOnce(best); return c === null ? null : `codex probe: ${c}`; })() : null);
+        const priced = err === null ? await priceForBump(vendor, best, priceTable) : null;
+        if (err === null && priced === null) {
+          findings++;
+          outcome.unpriced.push(`${lane}: ${best}`);
+          console.log(`  ⛔ ${lane}: '${pin}' → '${best}' same class, live probe ok, but unpriced: no row on ${PRICE_PAGES[vendor] ?? `a ${vendor} price page`} — not written (no price, no move)`);
+        } else if (err === null) {
+          if (priced?.state === "new") newPriceRows[best] = priced.price;
+          registrySrc = addReleaseKey(applyToCrossVendorSource(registrySrc, lane, best), best);
           bumped.push(`${lane}: ${pin} → ${best}`);
           console.log(`  ⬆️  ${lane}: '${pin}' → '${best}' (same class, live probe ok — bumped)`);
         } else {
           findings++;
+          outcome.probeFailed.push(`${lane}: ${best}`);
           console.log(`  ⛔ ${lane}: '${pin}' → '${best}' same class but live probe FAILED (${err}) — not written`);
         }
       } else {
         findings++;
+        outcome.crossClass.push(`${lane}: ${best}`);
         const why = syncMode ? " (cross-class — your call)" : "";
         console.log(`  🆕 ${lane}: '${pin}' → newer in lane: ${v.candidates.slice(0, 3).join(", ")}${why}`);
       }
     } else {
       findings++;
+      outcome.missing.push(`${lane}: ${pin}`);
       console.log(`  ❌ ${lane}: '${pin}' — ${v.status} from ${vendor} roster`);
     }
   }
@@ -612,20 +884,33 @@ async function crossVendorCheck(syncMode = false): Promise<number> {
     for (const { path, hit } of codeHits) console.log(`  ${path.replace(CLAUDE_DIR + "/", "")}: '${hit.id}'`);
   }
 
-  if (bumped.length > 0) {
-    const exportErr = commitRegistry(REGISTRY_PATH, originalRegistrySrc, registrySrc);
-    if (exportErr) { console.error(`\n⛔ ${exportErr}`); return 1; }
-    console.log(`\n✅ models.ts updated: ${bumped.join("; ")}`);
+  // ISC-68: add a price row for an unpriced ID even when its lane stays pinned.
+  if (syncMode) {
+    const healed = await healPrices(Object.values(CROSS_VENDOR), priceTable, newPriceRows);
+    Object.assign(newPriceRows, healed.rows);
+    for (const id of healed.unpriced) console.log(`  ⚠️  '${id}' is pinned but unpriced, and its vendor's page has no row for it`);
   }
+
+  // ISC-69: the price rows land before the registry, so a failed price write can never leave a moved lane unpriced.
+  const writeErr = applyReleaseWrites(
+    newPriceRows,
+    (rows) => {
+      writeVendorPriceFile(withPriceRows(priceTable, rows, new Date().toISOString()));
+      console.log(`✅ vendor-pricing.json: ${Object.entries(rows).map(([id, p]) => `${id} $${p.input}/$${p.cachedInput}/$${p.output}`).join("; ")}`);
+    },
+    bumped.length > 0 ? () => commitRegistry(REGISTRY_PATH, originalRegistrySrc, registrySrc) : null,
+  );
+  if (writeErr) { outcome.writeError = writeErr; console.error(`\n⛔ ${writeErr}`); return done(1); }
+  if (bumped.length > 0) console.log(`\n✅ models.ts updated: ${bumped.join("; ")}`);
   if (findings > 0) {
     console.log(syncMode
-      ? "\nRemaining 🆕/❌/⛔ need a decision: edit CROSS_VENDOR in models.ts (one line)."
+      ? "\nRemaining 🆕/⏫/❌/⛔ need a decision: edit CROSS_VENDOR in models.ts (one line)."
       : "\nSame-class 🆕 lanes auto-apply via --cross-vendor --sync (ModelSync --daily runs it); cross-class ones are the principal's call.");
-    return 1;
+    return done(1);
   }
-  if (failures > 0) return 2;
+  if (failures > 0) return done(2);
   console.log("✅ All cross-vendor pins current against live rosters.");
-  return 0;
+  return done(0);
 }
 
 /** A vendor ID is a real "model selection" (vs. a prose mention or an agent
@@ -689,7 +974,11 @@ export type ScanResult = { path: string; hit: DriftHit };
  * dropping excluded paths and every occurrence on a line that carries EXAMPLE_MARKER.
  * `readLine` is injected so tests run without disk. Pure apart from it.
  */
-export function dropMarkedLines(rgOutput: string, readLine: (path: string, line: number) => string | undefined): string {
+export function dropMarkedLines(
+  rgOutput: string,
+  readLine: (path: string, line: number) => string | undefined,
+  codeLine?: (path: string, line: number) => string | undefined,
+): string {
   const out: string[] = [];
   for (const raw of rgOutput.split("\n")) {
     if (!raw.trim()) continue;
@@ -698,9 +987,28 @@ export function dropMarkedLines(rgOutput: string, readLine: (path: string, line:
     const [, path, lineNo, id] = m;
     if (isExcluded(path)) continue; // never read history or transcripts just to check a marker
     if ((readLine(path, Number(lineNo)) ?? "").includes(EXAMPLE_MARKER)) continue;
+    // A code file's comments are documentation. Dropped only when the id is gone from the line once comments are blanked; an
+    // unreadable file stays flagged (undefined, not "").
+    if (codeLine && COMMENT_AWARE.test(path)) {
+      const code = codeLine(path, Number(lineNo));
+      if (code !== undefined && !code.includes(id)) continue;
+    }
     out.push(`${path}:${id}`);
   }
   return out.join("\n");
+}
+
+/** Code files whose comments are not selections: a model id inside `//` or `/* *\/` there is documentation, not a pin. */
+const COMMENT_AWARE = /\.(?:ts|tsx|js|mjs|cjs)$/;
+/** Per-run reader of a code file's lines with comments blanked, for dropMarkedLines. */
+function cachedCodeReader(): (path: string, line: number) => string | undefined {
+  const cache = new Map<string, string[]>();
+  return (path, line) => {
+    if (!cache.has(path)) {
+      try { cache.set(path, maskComments(readFileSync(path, "utf8")).split("\n")); } catch { cache.set(path, []); }
+    }
+    return cache.get(path)![line - 1];
+  };
 }
 
 /** File line reader with a per-run cache, for dropMarkedLines. */
@@ -720,7 +1028,7 @@ function rgIds(pattern: string, root: string, globs: string[] = []): string {
     ["rg", "--no-heading", "-n", "-o", pattern, root, "--glob", "!**/node_modules/**", ...globs.flatMap((g) => ["-g", g])],
     { stdout: "pipe", stderr: "pipe" },
   );
-  return dropMarkedLines(rgStdout(proc), cachedLineReader());
+  return dropMarkedLines(rgStdout(proc), cachedLineReader(), cachedCodeReader());
 }
 
 /**
@@ -840,7 +1148,7 @@ export function scanOlderVendors(root: string = CLAUDE_DIR, registry: Record<str
 
 /**
  * Categorize `rg -o -N` output (path:id per line) into two action classes.
- * Pure — tests drive it without spawning rg. Cato's blind-spot lesson: a dated
+ * Pure. Tests drive it without spawning rg. A dated pin that
  * pin that EQUALS current today is still a landmine (it silently rots on the
  * next bump), so "current-but-pinned" in live code is reported, not just stale.
  *   - stale:    dated pin ≠ registry → wrong now
@@ -866,8 +1174,8 @@ export function categorizeScanLines(rgOutput: string): { stale: ScanResult[]; la
   return { stale, landmine, ahead };
 }
 
-function scanTree(): { stale: ScanResult[]; landmine: ScanResult[]; ahead: ScanResult[] } {
-  return categorizeScanLines(rgIds(CLAUDE_ID_PATTERN.source, CLAUDE_DIR));
+export function scanTree(root: string = CLAUDE_DIR): { stale: ScanResult[]; landmine: ScanResult[]; ahead: ScanResult[] } {
+  return categorizeScanLines(rgIds(CLAUDE_ID_PATTERN.source, root));
 }
 
 /**
@@ -913,7 +1221,7 @@ function check(): number {
   try {
     // Every vendor, not only Claude (2026-09-22): a model id in code that is not a
     // registry lane has no upgrade path, so it fails the check the same way.
-    // Old generations too (principal 2026-10-11, "old models as well"): Claude 3 and earlier
+    // Old generations too: Claude 3 and earlier
     // shapes, and OpenAI/Google/xAI ids older than their lanes, in code, config and instructions.
     scans = { claude: scanTree(), vendorHits: scanVendorTree(), legacy: scanLegacyClaude(), older: scanOlderVendors() };
   } catch (e) {
@@ -989,18 +1297,17 @@ function apply(tier: string, newId: string): number {
   return 0;
 }
 
-/** Exit code for a crash. Exit 1 means "open findings", so an uncaught throw (which bun
- * exits 1) read as a waiting proposal in ModelSync for ten days (2026-10-12 → 10-22). */
+/** A crash has its own exit code because Bun's default unhandled-error status also means open findings in ModelSync. */
 export const EXIT_CRASH = 3;
 
 if (import.meta.main) {
   const args = process.argv.slice(2);
   try {
     if (args[0] === "--check") process.exit(check());
-    else if (args[0] === "--cross-vendor") process.exit(await crossVendorCheck(args.includes("--sync")));
+    else if (args[0] === "--cross-vendor") process.exit(await crossVendorCheck(args.includes("--sync"), reportPathArg(args)));
     else if (args[0] === "--apply" && args[1] && args[2]) process.exit(apply(args[1], args[2]));
     else {
-      console.error("Usage: UpdateModels.ts --check | --cross-vendor [--sync] | --apply <opus|sonnet|haiku|fable> <new-id>");
+      console.error("Usage: UpdateModels.ts --check | --cross-vendor [--sync] [--report <file>] | --apply <opus|sonnet|haiku|fable> <new-id>");
       process.exit(2);
     }
   } catch (err) {

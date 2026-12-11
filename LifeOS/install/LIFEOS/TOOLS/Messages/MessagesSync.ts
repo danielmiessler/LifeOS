@@ -15,8 +15,16 @@
  * Log:    LIFEOS/MEMORY/OBSERVABILITY/messages-reader.jsonl — counts only, never text;
  *         Vigil's ops adapter reads it, so a lost grant surfaces as `denied`.
  * Config: LIFEOS/USER/CONFIG/heartbeat.json → imessage.{excludeHandles, retainDays}
+ * Record: one Replay `conversations` row per new message either direction (Replay ISA ISC-413):
+ *         channel, direction, People id or null, hashed thread pointer, rowid, time; never
+ *         text, handle or chat id (ISC-414). A refused row never fails the run.
  *
- * @version 1.1.1
+ * Rebuild after any change: `bun LIFEOS/TOOLS/InstallMessagesSync.ts --rebuild` (launchd runs the binary).
+ *
+ * People:  people-texts.json and people-texts-recent.json beside it (PeopleExport.ts, People ISA F12), and a requested
+ *          person's whole direct history as dossier-<id>.jsonl, only while People builds their dossier (DossierExport.ts, F13).
+ *
+ * @version 1.1.0.0
  */
 
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -24,9 +32,13 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { invariant } from "../Invariant.ts";
 import { getClaudeDir } from "../Paths.ts";
-import { append } from "../../STATVS/index.ts";
+import { append } from "../../REPLAY/index.ts";
+import { appendConversations, threadPointer, type ConversationData, type ConversationWriter } from "../../REPLAY/lib/conversations.ts";
+import { identify, recordableId } from "../../PEOPLE/Identity.ts";
 import type { Database } from "bun:sqlite";
-import { CHAT_DB, admit, chatHistory, maxRowId, normHandle, openReadOnly, recentChats, rowsAfter, threadEntry, type RawRow, type TextMessage, type ThreadEntry } from "./ChatDb.ts";
+import { exportPeople } from "./PeopleExport.ts";
+import { exportDossiers } from "./DossierExport.ts";
+import { CHAT_DB, admit, chatHistory, conversationOf, maxRowId, normHandle, openReadOnly, recentChats, rowsAfter, threadEntry, type ConversationRef, type RawRow, type TextMessage, type ThreadEntry } from "./ChatDb.ts";
 
 const LIFEOS_ROOT = process.env.LIFEOS_ROOT || getClaudeDir();
 const DB_PATH = process.env.MESSAGES_DB || CHAT_DB;
@@ -89,11 +101,13 @@ function readInbox(): TextMessage[] {
   return readFileSync(INBOX, "utf8").split("\n").filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
 }
 
-function appendInbox(rows: TextMessage[], retainDays: number) {
-  const cutoff = Date.now() - retainDays * 86_400_000;
-  const kept = readInbox().filter((r) => Date.parse(r.at) >= cutoff && Number.isInteger(r?.rowid) && r.rowid > 0);
-  for (const r of rows) invariant(Number.isInteger(r.rowid) && r.rowid > 0, "inbox record has a message rowid");
-  rewriteInbox([...kept, ...rows]);
+function inboxPolicy(cfg: Cfg, now: number) {
+  const cutoff = now - cfg.retainDays * 86_400_000;
+  const excluded = new Set(cfg.excludeHandles.map(normHandle).filter(Boolean));
+  const hit = (h: unknown): boolean => typeof h === "string" && excluded.has(normHandle(h));
+  const keep = (row: TextMessage): boolean => Number.isInteger(row?.rowid) && row.rowid > 0
+    && typeof row.at === "string" && Date.parse(row.at) >= cutoff && !hit(row.from) && !hit(row.chatId);
+  return { excluded, hit, keep };
 }
 
 function rewriteInbox(all: TextMessage[]) {
@@ -133,22 +147,22 @@ function addToThread(chats: Threads, row: RawRow, cfg: Cfg): boolean {
  * Apply the CURRENT sender exclusions to everything already persisted: inbox rows from or in a conversation with an
  * excluded handle, thread lines from one, and whole direct threads with one. Exclusions used to bind only rows captured
  * after they were added, so an exclusion added today left yesterday's messages in the caches the heartbeat feeds to a
- * model. Runs on every sync, before chat.db is opened, so it holds even when no new
- * rows arrive or the database grant is lost. Returns how many records were removed.
+ * model. Inbox retention also applies here, before chat.db is opened. Both
+ * policies run even when no new rows arrive or the database grant is lost.
+ * Returns how many records were removed.
  */
-export function purgeExcluded(cfg: Cfg): { inbox: number; threadLines: number; threads: number } {
-  const excluded = new Set(cfg.excludeHandles.map(normHandle).filter(Boolean));
+export function purgeExcluded(cfg: Cfg, now = Date.now()): { inbox: number; threadLines: number; threads: number } {
+  const { excluded, hit, keep } = inboxPolicy(cfg, now);
   const removed = { inbox: 0, threadLines: 0, threads: 0 };
-  if (excluded.size === 0) return removed;
-  const hit = (h: unknown): boolean => typeof h === "string" && excluded.has(normHandle(h));
   if (existsSync(INBOX)) {
     const rows = readInbox();
-    const kept = rows.filter((r) => r !== null && typeof r === "object" && Number.isInteger(r.rowid) && r.rowid > 0 && !hit(r.from) && !hit(r.chatId));
+    const kept = rows.filter(keep);
     removed.inbox = rows.length - kept.length;
     // An unparseable line is dropped too: a record the filter cannot read is a record it cannot vouch for.
     const raw = readFileSync(INBOX, "utf8").split("\n").filter(Boolean).length;
     if (removed.inbox > 0 || raw !== rows.length) rewriteInbox(kept);
   }
+  if (excluded.size === 0) return removed;
   const chats = readThreads();
   if (chats) {
     let changed = false;
@@ -178,15 +192,15 @@ function log(row: Record<string, unknown>) {
   appendFileSync(OBS_LOG, JSON.stringify({ ts: new Date().toISOString(), ...row }) + "\n");
 }
 
-export interface RunRow { status: Status; scanned: number; kept: number; cursor: number | null; threads?: number; backfilled?: boolean; ms: number; error?: string }
+export interface RunRow { status: Status; scanned: number; kept: number; cursor: number | null; threads?: number; backfilled?: boolean; conversations?: number; ms: number; error?: string }
 const SEVERITY: Partial<Record<Status, "medium" | "low">> = { denied: "medium", error: "low" };
 const TITLE: Partial<Record<Status, string>> = { denied: "Messages reader lost Full Disk Access", error: "Messages reader run failed" };
 
-/** One counts row per run in STATVS stream `messages` (STATVS ISC-95): never text, handles or chat ids (ISC-96). Returns null when the record took it, else why not; a refused or failed append never fails the run. */
+/** One counts row per run in Replay stream `messages` (Replay ISC-95): never text, handles or chat ids (ISC-96). Returns null when the record took it, else why not; a refused or failed append never fails the run. */
 export function record(row: RunRow, write: typeof append = append): string | null {
   invariant(["ok", "initialized", "denied", "error"].includes(row.status), `known reader status: ${row.status}`);
-  invariant([row.scanned, row.kept, row.ms].every((n) => Number.isInteger(n) && n >= 0), "reader counts are non-negative integers");
-  const data = { status: row.status, scanned: row.scanned, kept: row.kept, cursor: row.cursor, threads: row.threads ?? null, ms: row.ms, ...(row.backfilled ? { backfilled: true } : {}), ...(row.error ? { error: row.error } : {}) };
+  invariant([row.scanned, row.kept, row.ms, row.conversations ?? 0].every((n) => Number.isInteger(n) && n >= 0), "reader counts are non-negative integers");
+  const data = { status: row.status, scanned: row.scanned, kept: row.kept, cursor: row.cursor, threads: row.threads ?? null, ms: row.ms, ...(row.conversations !== undefined ? { conversations: row.conversations } : {}), ...(row.backfilled ? { backfilled: true } : {}), ...(row.error ? { error: row.error } : {}) };
   const severity = SEVERITY[row.status];
   try {
     const r = write({ writer: "messages-reader", stream: "messages", class: "system", kind: "run", ...(severity ? { severity, title: TITLE[row.status] } : {}), data });
@@ -196,9 +210,34 @@ export function record(row: RunRow, write: typeof append = append): string | nul
   }
 }
 
+export const CONVERSATIONS_WRITER = "tool:MessagesSync";
+
+/** The counterpart's People id as a record may hold it, or null when People cannot name one handle's owner. */
+export function personForHandle(handle: string): string | null {
+  const p = identify(handle);
+  return p ? recordableId(p.id) : null;
+}
+
+/** One `conversations` row per message (Replay ISC-413); returns how many landed and why the rest did not. Never throws. */
+export function recordConversations(refs: readonly ConversationRef[], write: ConversationWriter = append, personOf: (handle: string) => string | null = personForHandle): { written: number; failed: string[] } {
+  const items: ConversationData[] = [];
+  const failed: string[] = [];
+  for (const c of refs) {
+    try {
+      items.push({ channel: "imessage", direction: c.direction, person: c.handle ? personOf(c.handle) : null, thread: threadPointer("imessage", c.chatKey), msg: c.rowid, at: c.at });
+    } catch (e) {
+      failed.push(`failed: ${String((e as Error)?.message ?? e).slice(0, 160)}`);
+    }
+  }
+  const r = appendConversations(items, CONVERSATIONS_WRITER, write);
+  return { written: r.written, failed: [...failed, ...r.failed] };
+}
+
 const deniedError = (e: unknown): boolean => /authorization denied|unable to open|not permitted|EPERM|EACCES|SQLITE_CANTOPEN|SQLITE_AUTH/i.test(String((e as Error)?.message ?? e));
 
-export function sync(): { status: Status; scanned: number; kept: number; cursor: number | null; threads?: number; backfilled?: boolean; error?: string } {
+export interface SyncResult { status: Status; scanned: number; kept: number; cursor: number | null; threads?: number; backfilled?: boolean; conversations?: number; conversationFailures?: string[]; people?: { handles: number; counted: number; recent: number | null; dossiers?: { written: number; removed: number } } | { error: string }; error?: string }
+
+export function sync(deps: { write?: ConversationWriter; personOf?: (handle: string) => string | null } = {}): SyncResult {
   mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
   chmodSync(STATE_DIR, 0o700);
   const prev = readCursor();
@@ -210,10 +249,12 @@ export function sync(): { status: Status; scanned: number; kept: number; cursor:
     return { status: "error", scanned: 0, kept: 0, cursor: prev, error: String((e as Error)?.message ?? e).slice(0, 200) };
   }
   // The current policy binds what is already stored, not only what arrives from now on.
+  const now = Date.now();
+  const { keep } = inboxPolicy(cfg, now);
   try {
-    purgeExcluded(cfg);
+    purgeExcluded(cfg, now);
   } catch (e) {
-    return { status: "error", scanned: 0, kept: 0, cursor: prev, error: `exclusion purge failed: ${String((e as Error)?.message ?? e).slice(0, 160)}` };
+    return { status: "error", scanned: 0, kept: 0, cursor: prev, error: `cache purge failed: ${String((e as Error)?.message ?? e).slice(0, 160)}` };
   }
   let db;
   try {
@@ -236,18 +277,40 @@ export function sync(): { status: Status; scanned: number; kept: number; cursor:
     let threadsChanged = false;
     let cursor = prev, scanned = 0;
     const kept: TextMessage[] = [];
+    const convs: ConversationRef[] = [];
     for (;;) {
       const batch = rowsAfter(db, cursor, 500);
       if (!batch.length) break;
       scanned += batch.length;
-      for (const row of batch) { if (addToThread(chats, row, cfg)) threadsChanged = true; const m = admit(row, cfg); if (m) kept.push(m); }
+      for (const row of batch) {
+        if (addToThread(chats, row, cfg)) threadsChanged = true;
+        const m = admit(row, cfg); if (m && keep(m)) kept.push(m);
+        const c = conversationOf(row, cfg); if (c) convs.push(c);
+      }
       cursor = batch.at(-1)!.rowid;
       if (batch.length < 500) break;
     }
-    if (kept.length || cursor !== prev) appendInbox(kept, cfg.retainDays);
+    if (kept.length) rewriteInbox([...readInbox().filter(keep), ...kept]);
     if (threadsChanged) writeThreads(chats);
+    // Before the cursor moves: a run that dies here repeats these rows next time rather than losing them.
+    const conv = convs.length ? recordConversations(convs, deps.write, deps.personOf) : { written: 0, failed: [] };
     if (cursor !== prev) writeCursor(prev, cursor);
-    return { status: "ok", scanned, kept: kept.length, cursor, threads: Object.keys(chats).length, backfilled };
+    // People's text counts and recent lines (People ISA F12). Their own checkpoint; a failure here is reported and
+    // never fails the run or touches the main cursor (ISC-90.2).
+    let people: SyncResult["people"];
+    try {
+      if (process.env.MESSAGES_PEOPLE_EXPORT_FAIL === "1") throw new Error("forced export failure");
+      const p = exportPeople(db, cfg, STATE_DIR);
+      people = { handles: p.handles, counted: p.counted, recent: p.recent };
+    } catch (e) {
+      people = { error: String((e as Error)?.message ?? e).slice(0, 160) };
+    }
+    // Dossier transcripts (People ISA F13) on their own: a People export failure never strands a request or its file.
+    try {
+      const dx = exportDossiers(db, cfg, STATE_DIR);
+      if (people && !("error" in people) && (dx.written || dx.removed)) people.dossiers = dx;
+    } catch { /* counts only; the build times out and clears its request */ }
+    return { status: "ok", scanned, kept: kept.length, cursor, threads: Object.keys(chats).length, backfilled, conversations: conv.written, ...(conv.failed.length ? { conversationFailures: conv.failed } : {}), people };
   } finally {
     db.close();
   }
@@ -263,9 +326,13 @@ if (import.meta.main) {
   } else {
     const t0 = performance.now();
     const r = sync();
-    const row: RunRow = { status: r.status, scanned: r.scanned, kept: r.kept, cursor: r.cursor, threads: r.threads, ...(r.backfilled ? { backfilled: true } : {}), ms: Math.round(performance.now() - t0), ...(r.error ? { error: r.error } : {}) };
-    const statvs = record(row);
-    log({ ...row, ...(statvs ? { statvs } : {}) });
+    const row: RunRow = { status: r.status, scanned: r.scanned, kept: r.kept, cursor: r.cursor, threads: r.threads, ...(r.backfilled ? { backfilled: true } : {}), ...(r.conversations !== undefined ? { conversations: r.conversations } : {}), ms: Math.round(performance.now() - t0), ...(r.error ? { error: r.error } : {}) };
+    const replay = record(row);
+    const people = r.people ? ("error" in r.people ? { people_error: r.people.error } : { people_handles: r.people.handles, people_counted: r.people.counted, ...(r.people.recent !== null ? { people_recent: r.people.recent } : {}) }) : {};
+    // A conversations row the record did not take is said here and in the run log, never as a failed run (ISC-414).
+    const conv = r.conversationFailures;
+    if (conv?.length) console.error(`conversations: ${conv.length} row(s) not recorded; first: ${conv[0]}`);
+    log({ ...row, ...people, ...(replay ? { replay } : {}), ...(conv?.length ? { conversations_failed: conv.length, conversations_error: conv[0] } : {}) });
     if (r.status === "error") process.exitCode = 1;
   }
 }

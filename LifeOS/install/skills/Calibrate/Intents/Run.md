@@ -25,7 +25,7 @@ Lead with the held-out number: "the judge agreed with you on X of Y (kappa K)". 
 
 ## Safety gates
 
-- A target whose pool is not the principal's real published work is fixed (`target.json` pools + `"selection": "newest"`) before any session opens (principal, 2026-09-27).
+- A target whose pool is not the principal's real published work is fixed (`target.json` pools + `"selection": "newest"`) before any session opens.
 - Opening the page is the requested action; `--open` uses the browser named by `browser` in `<configRoot>/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Calibrate/Config.md` (the principal's own profile), never the automation profile.
 - The session process is the only server. Do not start a second one while one is open for the same target, and do not leave one running after submit or once the principal says they are done (stop the background task).
 
@@ -48,7 +48,7 @@ bun skills/Calibrate/Tools/Calibrate.ts session --target <t> --count <N> --open
 #    exit 0 + {"event":"submitted",…} when the principal submits; exit 3 on timeout (their draft stays in the browser).
 
 # 2. Held-out judge scores for the new labels, with the taste as it stood BEFORE them.
-#    A labels-only target (no "brief", no "judge": "evals") prints {"event":"skipped"} and exits 0; say so in the answer.
+#    A labels-only target (no "brief" on the target or any pool, no "judge": "evals") prints {"event":"skipped"} and exits 0; say so in the answer.
 bun skills/Calibrate/Tools/Calibrate.ts rescore --target <t> --session <id>
 
 # 3. Measure: this session (held out) and the whole label set.

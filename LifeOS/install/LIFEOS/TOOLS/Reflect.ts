@@ -1,34 +1,14 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.3
+ * @version 1.0.1.6
  * Reflect.ts — the reflection writer. Schema 9.
  *
- * WHY THIS EXISTS (2026-07-24, spend-dial fix F3/F4):
- * Reflections were appended by hand, so the corpus drifted: only 100 of 1,225
- * records carried schema 7, `context_sufficient` was null in 987 of them, and
- * one malformed line (an unescaped \Z) made the whole file unstreamable by jq —
- * the file the /algo loop reads.
+ * Reflect serializes records under a consistent schema (F3/F4), keeping the JSONL readable by the algorithm loop.
  *
- * The worse defect was `within_budget`. Algorithm criterion 15 checks spend via
- * "SELF + reflection within_budget", and self-attestation returned true in
- * nearly all records. Over the same period SpendAuditor — which already runs
- * on its own trigger set — disagreed on the large majority of them. Two
- * contradicting signals with nothing joining them.
+ * `within_budget` and `spend.verdict` are null because the SpendAuditor no longer writes audit records (public issue #2673).
+ * The fields stay in schema 9 for existing readers. The `spend` object records dispatch telemetry.
  *
- * So `within_budget` is now DERIVED here and the caller cannot supply it:
- *   spend-audit verdict "match"                  -> true
- *   spend-audit verdict "underspend"/"overspend" -> false
- *   no audit for the session                     -> null  (never true)
- *
- * That last line is the point. Absence of measurement is not a pass. A null
- * reads as "unmeasured" in the corpus instead of silently inflating the
- * pass rate, which is exactly how the 95% number was manufactured.
- *
- * SCHEMA 9 (2026-07-28): the self-critique channel (Q1–Q3 lineage, "what would
- * a smarter run have done") was orphaned in the 7→8 rebuild — schema 8 kept
- * only optional notes, so the corpus's improvement signal went dark on
- * 2026-07-11 and nothing noticed for 17 days. Schema 9 restores it as ONE
- * required `reflection` field. Operational notes stay in `notes`.
+ * Schema 9 requires a `reflection` field for self-critique. Operational notes stay in `notes`.
  *
  * Usage:
  *   bun Reflect.ts --session <id> --slug <slug> --reflection "..."
@@ -47,13 +27,12 @@ import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918
 
 const LIFEOS = getLifeosDir();
 const REFLECTIONS = join(LIFEOS, "MEMORY", "LEARNING", "REFLECTIONS", "algorithm-reflections.jsonl");
-const SPEND_AUDIT = join(LIFEOS, "MEMORY", "OBSERVABILITY", "spend-audit.jsonl");
 const SUBAGENT_EVENTS = join(LIFEOS, "MEMORY", "OBSERVABILITY", "subagent-events.jsonl");
 
 const SCHEMA = 9;
 
 export interface SpendFacts {
-  /** SpendAuditor verdict for this session, or null when never audited. */
+  /** Retired with SpendAuditor (#2673): always null. Kept so schema 9 records keep their shape. */
   verdict: "match" | "underspend" | "overspend" | null;
   verdict_confidence: number | null;
   /** Agent dispatches observed for this session. */
@@ -72,7 +51,7 @@ export interface Reflection {
   claims_closed: string[];
   evidence_classes: string[];
   deploys: string[];
-  /** DERIVED — never caller-supplied. null means unmeasured, not pass. */
+  /** Retired (#2673): always null, never caller-supplied. null means unmeasured, not pass. */
   within_budget: boolean | null;
   spend: SpendFacts;
   context_sufficient: boolean | null;
@@ -93,19 +72,10 @@ function readJsonl(path: string): Record<string, unknown>[] {
 }
 
 /**
- * Join SpendAuditor + dispatch telemetry for a session. This is the whole
- * point of the tool: the numbers come from what the system observed, not from
- * what the run says about itself.
+ * Dispatch telemetry for a session: the numbers come from what the system observed, not from what the run says
+ * about itself. The SpendAuditor verdict join is retired (#2673): its source has had no writer since 2026-09-21.
  */
 export function deriveSpend(sessionId: string): SpendFacts {
-  const audits = readJsonl(SPEND_AUDIT)
-    .filter((r) => r.session_id === sessionId)
-    .filter((r) => r.verdict && typeof r.verdict === "object");
-
-  const last = audits.at(-1);
-  const v = (last?.verdict ?? null) as { verdict?: string; confidence?: number } | null;
-  const verdict = (v?.verdict as SpendFacts["verdict"]) ?? null;
-
   const rung_mix: Record<string, number> = {};
   let dispatches = 0;
   for (const e of readJsonl(SUBAGENT_EVENTS)) {
@@ -116,21 +86,15 @@ export function deriveSpend(sessionId: string): SpendFacts {
     rung_mix[m] = (rung_mix[m] ?? 0) + 1;
   }
 
-  return {
-    verdict: verdict === "match" || verdict === "underspend" || verdict === "overspend" ? verdict : null,
-    verdict_confidence: typeof v?.confidence === "number" ? v.confidence : null,
-    dispatches,
-    rung_mix,
-  };
+  return { verdict: null, verdict_confidence: null, dispatches, rung_mix };
 }
 
 /**
- * within_budget from measured spend. `null` when the session was never
- * audited — an unmeasured run must never read as a passing one.
+ * within_budget is retired (public issue #2673, @drpaulobernardy): its only source, SpendAuditor's spend-audit.jsonl,
+ * was cut on 2026-09-21, so nothing measures spend per session. Always null: an unmeasured run never reads as a pass or a fail.
  */
-export function deriveWithinBudget(spend: SpendFacts): boolean | null {
-  if (spend.verdict === null) return null;
-  return spend.verdict === "match";
+export function deriveWithinBudget(_spend: SpendFacts): null {
+  return null;
 }
 
 /**
@@ -209,7 +173,7 @@ if (import.meta.main) {
     process.exit(1);
   }
   if (process.argv.includes("--within-budget")) {
-    console.error("Reflect.ts: within_budget is derived from spend-audit.jsonl and cannot be supplied (F3/C11).");
+    console.error("Reflect.ts: within_budget is retired (always null since SpendAuditor was cut) and cannot be supplied (F3/C11).");
     process.exit(1);
   }
 
@@ -247,6 +211,5 @@ if (import.meta.main) {
   // so the very first reflection on a fresh install threw instead of writing.
   mkdirSync(dirname(REFLECTIONS), { recursive: true });
   appendFileSync(REFLECTIONS, line + "\n", "utf8");
-  const wb = record.within_budget === null ? "null (unaudited)" : String(record.within_budget);
-  console.log(`✅ reflection appended · within_budget=${wb} · verdict=${spend.verdict ?? "none"} · dispatches=${spend.dispatches}`);
+  console.log(`✅ reflection appended · within_budget=null (retired) · dispatches=${spend.dispatches}`);
 }

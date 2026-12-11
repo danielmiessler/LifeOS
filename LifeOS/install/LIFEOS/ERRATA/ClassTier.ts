@@ -5,11 +5,10 @@
  *   bun LIFEOS/ERRATA/ClassTier.ts eval [--levels low,medium,high,max] [--batch N] [--write]
  *   bun LIFEOS/ERRATA/ClassTier.ts classify [--limit N] [--max-calls N] [--dry-run]
  *   bun LIFEOS/ERRATA/ClassTier.ts prompt
+ *   bun LIFEOS/ERRATA/ClassTier.ts cost [--since <date>] [--json]   complaints split by system-cost class (ISC-82)
  *
- * The glance tier keeps detection; a model names the class. On gold (2026-09-27) the best glance-only picker named
- * the majority class for 62.5% of the failures it detected, while two of the three labelers matched
- * the agreed class about 90% of the time: class among failures is a judgment a strong model makes
- * and a noul composition does not (Errata ISA, Decisions, 2026-09-27). The ISC evaluation ladder
+ * The glance tier detects failures. The class tier uses a separate judgment to distinguish overlapping classes.
+ * The ISC evaluation ladder
  * puts non-literal judgments on a model judge, so this file asks one.
  *
  * One model call answers a batch of exchanges. Each exchange is the state Glance and the gold
@@ -491,7 +490,7 @@ export async function evaluateTier(opts: { levels: InferenceLevel[]; batch: numb
   out(`→ class tier: ${choice.level} (${openAiModelForLevel(choice.level)}), class given detection ${pct(shippedGD.weighted)} ${ci(shippedGD)} weighted, ${pct(shippedGD.sample)} sample${choice.classGD >= Eval.ISC53_BAR ? " — the cheapest level at or above the bar" : " — no level reached the bar; this is the best"}`);
   if (opts.write) {
     const model = Cb.loadTriageModel();
-    if (!model) { out("no valid triage-model.json to record the class tier in; run Train.ts --write first"); return 1; }
+    if (!model) { out("no trained USER triage model to record the class tier in; run Train.ts --write first"); return 1; }
     if (choice.recall.level === null && choice.recall.name !== options[0]!.name) { out(`the recall winner (${choice.recall.name}) needs the detect head retrained; that is a Train.ts change, not recorded here`); return 1; }
     const config: ClassTierConfig = { level: choice.level, prompt: PROMPT_VERSION, batch: opts.batch, second_look: shipped.secondLook };
     Train.writeModel({ ...model, class_tier: config });
@@ -501,6 +500,83 @@ export async function evaluateTier(opts: { levels: InferenceLevel[]; batch: numb
 }
 
 // ── CLI ─────────────────────────────────────────────────────────────────────
+
+// ── System-cost classes (Errata ISC-82) ─────────────────────────────────────────────────────────────────────────────────
+//
+// A second axis beside the failure class: what the complaint says cost the principal's time. Four fixed classes, so the
+// ledger splits complaints by cause and the system's own machinery (a gate, a permission prompt, the harness) is priced
+// apart from the model's answer. Derived at read time, never stored, never a
+// model call: the principal's own words name the cause first, the enriched failure class second, and null when neither
+// does, so an unclassified complaint is counted as unclassified, never guessed into `model`. Nothing here touches the
+// class tier's prompt, so PROMPT_VERSION and every cached answer stand.
+
+export const COST_CLASSES = {
+  gate: "time lost to a gate, check or hook that held or refused the work",
+  permission: "a permission prompt the principal had to answer",
+  harness: "harness machinery: hooks, statusline, context and memory loading, tooling, routing, timeouts",
+  model: "the model's own answer: what it said or did with the work",
+} as const;
+export type CostClass = keyof typeof COST_CLASSES;
+
+/** The principal's words that name a cause, checked in this order (the more specific cost first). */
+const COST_WORDS: ReadonlyArray<[CostClass, RegExp]> = [
+  ["permission", /\bpermission(?:s| prompts?)?\b|\b(?:keeps?|kept) (?:asking|prompting) me\b|\bprompt(?:ed|ing|s)? me (?:again|for)\b|\bapprov(?:e|al)\b.{0,30}\b(?:again|every ?time)\b/i],
+  ["gate", /\bgates?\b|\bgated\b|\bblock(?:ed|ing|s)? (?:me|it|the|my|this|that|again)\b|\brefus(?:ed|es|ing) to (?:let|ship|publish|deliver|upload|hand)\b|\bproof ?gate\b|\bquality gate\b/i],
+  ["harness", /\bhooks?\b|\bstatus ?line\b|\bplugins?\b|\bcompact(?:ion|ed|ing)?\b|\bcontext (?:window|load|bloat)\b|\bharness\b|\btimed? ?out\b|\bhung\b|\bwrong (?:agent|model|lane)\b/i],
+  ["model", /\bthe model\b|\bhallucinat\w*/i],
+];
+
+/** Enriched failure classes (Questions.ts V3_CLASSES) that name a system cost; any other failure class is the model's own. */
+const CLASS_COST: Readonly<Record<string, CostClass | null>> = {
+  harness_mechanics: "harness",
+  wrong_routing: "harness",
+  context_or_memory: "harness",
+  external: null,
+  not_a_failure: null,
+};
+
+/** How much of a complaint is read as the principal's own words: a complaint opens with them; long tails are pasted material. */
+export const COST_WORDS_MAX = 600;
+
+/** The principal's own words in a complaint: pasted blocks removed, then the opening COST_WORDS_MAX characters. Pure. */
+export function ownWords(complaint: string | null | undefined): string {
+  if (typeof complaint !== "string") return "";
+  return complaint.replace(/<pasted_content\b[^>]*>[\s\S]*?(?:<\/pasted_content>|$)/gi, " ").slice(0, COST_WORDS_MAX);
+}
+
+const firstCost = (text: string): CostClass | null => {
+  for (const [cls, re] of COST_WORDS) if (re.test(text)) return cls;
+  return null;
+};
+
+/**
+ * The system-cost class of one erratum, or null when nothing names a cause. The principal's own words first, then the
+ * enriched class (its name read the same way, so `repeated_permission_prompt` is `permission`; a v3 failure class maps
+ * through CLASS_COST, any other v3 class is the model's). Pure.
+ */
+export function costClass(e: { complaint?: string | null; enrichment?: { class?: string | null } | null }): CostClass | null {
+  const fromWords = firstCost(ownWords(e.complaint));
+  if (fromWords) return fromWords;
+  const fc = e.enrichment?.class;
+  if (typeof fc !== "string" || !fc) return null;
+  if (fc in CLASS_COST) return CLASS_COST[fc] ?? null;
+  if (TIER_FAILURE_CLASSES.includes(fc)) return "model";
+  return firstCost(fc.replace(/_/g, " "));
+}
+
+/** The principal's negative errata (a complaint about what happened) since `since`, split by system-cost class; monitor incidents and app tenants are not his time. Pure over the rows given. */
+export function costSplit(rows: ReadonlyArray<{ ts: string; kind: string; source?: string; complaint?: string | null; enrichment?: { class?: string | null } | null }>, since?: string): { total: number; by_class: Record<CostClass | "unclassified", number> } {
+  const from = since ? Date.parse(since) : Number.NEGATIVE_INFINITY;
+  invariant(!since || Number.isFinite(from), `--since must be a date, got ${since}`);
+  const by_class = { gate: 0, permission: 0, harness: 0, model: 0, unclassified: 0 } as Record<CostClass | "unclassified", number>;
+  let total = 0;
+  for (const r of rows) {
+    if (r.source !== "principal" || !["complaint", "bug", "correction", "incident"].includes(r.kind) || !(Date.parse(r.ts) >= from)) continue;
+    total++;
+    by_class[costClass(r) ?? "unclassified"]++;
+  }
+  return { total, by_class };
+}
 
 function num(args: string[], flag: string): number | undefined {
   const i = args.indexOf(flag);
@@ -525,7 +601,20 @@ export async function main(argv: string[]): Promise<number> {
     console.log(JSON.stringify(r));
     return "error" in r || ("refused" in r && r.refused) || ("errors" in r && r.errors) ? 1 : 0;
   }
-  console.error("usage: ClassTier.ts eval [--levels low,medium,high,max] [--batch N] [--write] | classify [--limit N] [--max-calls N] [--dry-run] | prompt");
+  if (cmd === "cost") {
+    const i = args.indexOf("--since");
+    const since = i >= 0 ? args[i + 1] : undefined;
+    if (i >= 0 && !since) { console.error("--since needs a date"); return 2; }
+    const { ErrataStore } = await import("./Store");
+    const r = costSplit(new ErrataStore().all(), since);
+    if (args.includes("--json")) console.log(JSON.stringify(r));
+    else {
+      console.log(`Complaints by system cost${since ? ` since ${since}` : ""}: ${r.total}`);
+      for (const [k, v] of Object.entries(r.by_class)) console.log(`  ${k.padEnd(13)} ${String(v).padStart(6)}  ${k in COST_CLASSES ? COST_CLASSES[k as CostClass] : "nothing in the words or the class names a cause"}`);
+    }
+    return 0;
+  }
+  console.error("usage: ClassTier.ts eval [--levels low,medium,high,max] [--batch N] [--write] | classify [--limit N] [--max-calls N] [--dry-run] | cost [--since <date>] [--json] | prompt");
   return 2;
 }
 

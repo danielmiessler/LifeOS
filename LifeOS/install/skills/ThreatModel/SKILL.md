@@ -6,8 +6,8 @@ evals:
     falsifier: "the reviewer finds a material asset, boundary, scenario, or risk treatment missing or misclassified"
 metadata:
   short-description: "Map sensitive data and agent trust boundaries, model compromise scenarios, and maintain estate risks. Excludes active pentests and incident execution."
-version: 1.3.2
-description: Defensive threat modeling of your own estate: sensitive-data map, trust boundaries, compromise scenarios, a scored risk register via CLI. USE WHEN run a full security audit, security audit, how exposed am I, threat model, risk register, risk assessment, what if X got hacked, compromise scenario, blast radius, sensitive data map, data classification, add a risk, accept a risk, injection surfaces, trust boundaries, lethal trifecta. NOT FOR pentesting (a private-only offensive skill), futures or stress-testing an idea (RedTeam, Research), running IR.
+version: 1.0.4.2
+description: "Defensive threat modeling of your own estate: sensitive-data map, trust boundaries, compromise scenarios, a scored risk register via CLI. USE WHEN run a full security audit, security audit, how exposed am I, threat model, risk register, risk assessment, external risk assessment, era, comprehensive risk assessment, cra, external attack surface, how do we look from the outside, what if X got hacked, compromise scenario, blast radius, sensitive data map, data classification, add a risk, accept a risk, injection surfaces, trust boundaries, lethal trifecta. NOT FOR pentesting (a private-only offensive skill), futures or stress-testing an idea (RedTeam, Research), running IR."
 ---
 
 # ThreatModel
@@ -21,7 +21,8 @@ Threat modeling for the estate you actually run. Three moves: classify where sen
 - Every artifact a run produces (data map, scenario, injection map, target model, register entry) sits in the private data dir with no secret value in it, and the skill tree holds code only.
 - Impact and likelihood rest on evidence: data classes and what an asset can reach for impact, exposure for likelihood, Atlas output where the install has it and a stated hand-built inventory where it does not.
 - Every real risk a run surfaces lands in the register through the CLI with a score, a scope and a review date, so the Socrates review loop (`References/Continuous.md`) reviews it instead of it being forgotten.
-- The estate is modeled, never touched: no run exploits, scans or changes an asset, and the audit writes none of the registers it reads.
+- The estate is modeled, never attacked: no run exploits or changes an asset, the audit writes none of the registers it reads, and the only requests a run sends are RiskAssessment's outside view of assets we own.
+- A risk assessment at either scope, external or comprehensive, leaves the register, Achilles and the threat model documents agreeing with what a three-lab red team and council found in this run's evidence.
 
 ## Intent Routing
 
@@ -29,10 +30,11 @@ Threat modeling for the estate you actually run. Three moves: classify where sen
 |----------|---------|------|
 | **SensitiveDataMap** | "where is our sensitive data", "data classification", "which assets hold sensitive data" | `Intents/SensitiveDataMap.md` |
 | **CompromiseScenario** | "what if X got hacked", "compromise scenario", "blast radius of X" | `Intents/CompromiseScenario.md` |
-| **ThreatModelTarget** | "threat model X", "threat model the estate", "risk assessment of X" | `Intents/ThreatModelTarget.md` |
+| **ThreatModelTarget** | "threat model X", "threat model the estate", "risk assessment of X" (one target) | `Intents/ThreatModelTarget.md` |
 | **InjectionSurfaceMap** | "prompt injection", "injection surfaces", "where can untrusted content get in", "trust boundaries", "what can inject into the agent", "lethal trifecta" | `Intents/InjectionSurfaceMap.md` |
 | **RiskRegister** | "risk register", "add a risk", "risk review", "accept risk", "close risk" | `Intents/RiskRegister.md` |
-| **SecurityAudit** | "run a full security audit", "security audit", "how exposed am I", "audit our security", "latest audit" | `Intents/SecurityAudit.md` |
+| **SecurityAudit** | "run a full security audit", "security audit", "how exposed am I", "audit our security", "latest audit", "sa", "security assessment" (the comprehensive run) | `Intents/SecurityAudit.md` |
+| **RiskAssessment** | "risk assessment", "external risk assessment", "era", "comprehensive risk assessment", "cra", "how do we look from the outside", "external attack surface", "what do we have exposed" (the whole estate at one scope, with a red team and a council) | `Intents/RiskAssessment.md` |
 
 | File | Read when |
 |------|-----------|
@@ -62,21 +64,21 @@ Likelihood is anchored to exposure (public URL, auth boundary, patch state, cred
 
 ## Asset Graph Integration
 
-If the install has Atlas (`~/.claude/LIFEOS/ATLAS/Atlas.ts`), intents use it as the current-state source of truth:
+If the install has Atlas (`~/.claude/LIFEOS/CENSUS/estate/Estate.ts`), intents use it as the current-state source of truth:
 
 ```bash
-bun ~/.claude/LIFEOS/ATLAS/Atlas.ts blast <key>     # what relies on this asset
-bun ~/.claude/LIFEOS/ATLAS/Atlas.ts owns <key>      # what deleting/losing it orphans
-bun ~/.claude/LIFEOS/ATLAS/Atlas.ts exposed <key>   # which credentials it would leak, priority-ordered
-bun ~/.claude/LIFEOS/ATLAS/Atlas.ts injection       # ingestion surfaces by trust class + control coverage
-bun ~/.claude/LIFEOS/ATLAS/Atlas.ts reach <key>     # what an injection at a surface could ultimately drive
-bun ~/.claude/LIFEOS/ATLAS/Atlas.ts sql "SELECT ..."  # read-only census queries
+bun ~/.claude/LIFEOS/CENSUS/estate/Estate.ts blast <key>     # what relies on this asset
+bun ~/.claude/LIFEOS/CENSUS/estate/Estate.ts owns <key>      # what deleting/losing it orphans
+bun ~/.claude/LIFEOS/CENSUS/estate/Estate.ts exposed <key>   # which credentials it would leak, priority-ordered
+bun ~/.claude/LIFEOS/CENSUS/estate/Estate.ts injection       # ingestion surfaces by trust class + control coverage
+bun ~/.claude/LIFEOS/CENSUS/estate/Estate.ts reach <key>     # what an injection at a surface could ultimately drive
+bun ~/.claude/LIFEOS/CENSUS/estate/Estate.ts list --kind <k,..>  # assets with their attrs, filtered (--status, --collector, --fresh, --match)
 ```
 
 `exposed` makes the "one hop of trust" step deterministic instead of a judgment call: it returns the credentials an asset holds, transitively through what it owns, compromise-tier first. Pair it with a DEPENDS_ON query for the data stores an asset can reach:
 
 ```bash
-bun ~/.claude/LIFEOS/ATLAS/Atlas.ts sql "SELECT a.kind, a.canonical_key FROM edge e JOIN asset a ON a.id=e.dst WHERE e.kind='DEPENDS_ON' AND e.status='active' AND e.src=(SELECT id FROM asset WHERE canonical_key='<key>')"
+bun ~/.claude/LIFEOS/CENSUS/estate/Estate.ts edges <key> --kind DEPENDS_ON
 ```
 
 Without Atlas, intents fall back to what the user enumerates plus repo/config inspection, and say so in the output. Never invent an inventory.
@@ -112,7 +114,15 @@ User: "What happens if our analytics worker gets popped?"
 → Scenario doc to private data dir; risks added to register with scores
 ```
 
-**Example 3: Risk review**
+**Example 3: External risk assessment**
+```
+User: "era"
+→ RiskAssessment, scope external: evidence pack of everything public and every key,
+  a three-lab red team, a checked three-lab council verdict
+→ Register rows and Achilles entries updated; the reply opens on the Exposure line
+```
+
+**Example 4: Risk review**
 ```
 User: "Run a risk review"
 → RiskRegister: lists overdue + open risks by score, walks disposition

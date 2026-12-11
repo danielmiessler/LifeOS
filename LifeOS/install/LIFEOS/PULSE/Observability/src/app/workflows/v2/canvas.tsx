@@ -4,7 +4,7 @@
  * Pipelines tab: the pan/zoom canvas. Read-only by design (editing
  * definitions from here is out of scope), so nodes do not drag or connect.
  *
- * Drawn the way Maestro Cue draws its pipelines (principal directive, 2026-09-29): every frame is one pipeline in its
+ * Drawn the way Maestro Cue draws its pipelines: every frame is one pipeline in its
  * own colour, carried by the frame tint, label, trigger cap, step bars,
  * handles and edges. The tab opens on All Pipelines, the whole machine fitted
  * to the pane; zoomed out, each frame's name is drawn at a fixed screen size
@@ -62,7 +62,7 @@ import { RunButton } from "./run";
 import { AppIcons } from "./app-icons";
 
 const TRIGGER_ICON = { schedule: Clock, daemon: InfinityIcon, "on-demand": Hand } as const;
-const RING_COLOR = { high: "var(--err)", medium: "var(--warn)", low: "rgba(251,191,36,0.55)" } as const;
+const RING_COLOR = { high: "var(--err)", medium: "var(--warn)", low: "color-mix(in srgb, var(--warn) 55%, transparent)" } as const;
 const MAX_FRAME_ZOOM = 1.1;
 /** Opening one pipeline never zooms below this: node titles stay readable. */
 const FRAME_MIN_ZOOM = 0.7;
@@ -130,7 +130,7 @@ const TriggerPill = memo(function TriggerPill({ data }: NodeProps<TriggerNode>) 
       <span className="nodrag nopan wf2-pill-run">
         <RunButton record={r} compact />
       </span>
-      <Handle type="source" position={Position.Right} isConnectable={false} className="wf2-handle" style={handleStyle(failing ? "#f87171" : color)} />
+      <Handle type="source" position={Position.Right} isConnectable={false} className="wf2-handle" style={handleStyle(failing ? "var(--flare)" : color)} />
     </div>
   );
 });
@@ -219,14 +219,14 @@ function minimapColor(n: Node): string {
     case "frame":
       return hexAlpha(node.data.color, 0.22);
     case "trigger":
-      return node.data.health === "fail" ? "#F87171" : node.data.color;
+      return node.data.health === "fail" ? "var(--flare)" : node.data.color;
     case "step":
     case "dest":
       return hexAlpha(node.data.color, 0.75);
     case "skill":
-      return node.data.health === "fail" ? "#F87171" : "rgba(148,163,184,0.6)";
+      return node.data.health === "fail" ? "var(--flare)" : "color-mix(in srgb, var(--ash) 60%, transparent)";
     default:
-      return "rgba(130,157,187,0.45)";
+      return "color-mix(in srgb, var(--ash) 45%, transparent)";
   }
 }
 
@@ -284,7 +284,7 @@ export function PipelineCanvas(props: CanvasProps) {
               aria-selected={props.where === w}
               className="wf2-where-tab"
               onClick={() => props.onWhere(w)}
-              title={w === "local" ? "Workflows that run on this Mac" : "Workflows that run on the Cloudflare fleet"}
+              title={w === "local" ? "Workflows that run on this machine" : "Workflows that run on the Cloudflare fleet"}
             >
               <Icon size={14} aria-hidden /> {label} <span className="mono wf2-muted">{props.whereCounts[w]}</span>
             </button>
@@ -493,7 +493,7 @@ function Pane(props: CanvasProps & { byId: Map<string, WorkflowRecord> }) {
         proOptions={{ hideAttribution: true }}
         aria-label="Workflow pipelines canvas"
       >
-        <Background variant={BackgroundVariant.Dots} gap={22} size={1.2} color="#1f3656" />
+        <Background variant={BackgroundVariant.Dots} gap={22} size={1.2} color="var(--lead)" />
         <Controls position="bottom-left" showFitView={false} showInteractive>
           <ControlButton onClick={() => showAll(true)} title="All pipelines" aria-label="Show all pipelines">
             <LayoutGrid size={13} aria-hidden />
@@ -507,8 +507,8 @@ function Pane(props: CanvasProps & { byId: Map<string, WorkflowRecord> }) {
           nodeStrokeWidth={0}
           nodeBorderRadius={3}
           style={{ width: 200, height: 120 }}
-          maskColor="rgba(5,11,23,0.72)"
-          bgColor="rgba(10,21,40,0.92)"
+          maskColor="color-mix(in srgb, var(--abyss) 72%, transparent)"
+          bgColor="color-mix(in srgb, var(--midnight) 92%, transparent)"
           ariaLabel="Minimap"
         />
       </ReactFlow>
@@ -518,7 +518,7 @@ function Pane(props: CanvasProps & { byId: Map<string, WorkflowRecord> }) {
             <span
               key={f.key}
               className="wf2-flabel"
-              style={{ left: f.x * zoom + tx, top: f.y * zoom + ty, maxWidth: Math.max(60, f.w * zoom), color: f.color, background: `color-mix(in srgb, ${f.color} 20%, #07101d)`, borderColor: hexAlpha(f.color, 0.6) }}
+              style={{ left: f.x * zoom + tx, top: f.y * zoom + ty, maxWidth: Math.max(60, f.w * zoom), color: f.color, background: `color-mix(in srgb, ${f.color} 20%, var(--midnight))`, borderColor: hexAlpha(f.color, 0.6) }}
             >
               {f.label}
             </span>

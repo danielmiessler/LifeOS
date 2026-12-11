@@ -7,6 +7,7 @@
 
 import { usePathname } from "next/navigation";
 import { useApi } from "@/lib/api";
+import { useTemplateMode } from "@/lib/use-template-mode";
 import { FreshnessIndicator, type FreshnessData } from "./FreshnessIndicator";
 
 const TAB_FROM_PATH: Array<{ prefix: string; tabId: string }> = [
@@ -16,15 +17,27 @@ const TAB_FROM_PATH: Array<{ prefix: string; tabId: string }> = [
   { prefix: "/finances", tabId: "finances" },
   { prefix: "/business", tabId: "business" },
   { prefix: "/local", tabId: "local" },
-  { prefix: "/assistant", tabId: "assistant" },
   { prefix: "/agents", tabId: "agents" },
   { prefix: "/memory/knowledge", tabId: "knowledge" },
+  { prefix: "/memory/health", tabId: "memory-health" },
   { prefix: "/docs", tabId: "docs" },
   { prefix: "/skills", tabId: "skills" },
   { prefix: "/hooks", tabId: "hooks" },
   { prefix: "/workflows", tabId: "workflows" },
   { prefix: "/security", tabId: "security" },
+  { prefix: "/risk", tabId: "risk" },
   { prefix: "/performance", tabId: "performance" },
+  { prefix: "/today", tabId: "today" },
+  { prefix: "/algorithm", tabId: "algorithm" },
+  { prefix: "/synapse", tabId: "synapse" },
+  { prefix: "/fleet", tabId: "fleet" },
+  { prefix: "/hillclimb", tabId: "hillclimb" },
+  { prefix: "/assay", tabId: "assay" },
+  { prefix: "/replay", tabId: "replay" },
+  { prefix: "/campaigns", tabId: "campaigns" },
+  { prefix: "/ledger", tabId: "ledger" },
+  { prefix: "/gear", tabId: "gear" },
+  { prefix: "/atlas", tabId: "atlas" },
 ];
 
 function activeTabId(pathname: string | null): string | null {
@@ -51,9 +64,11 @@ export function TabFreshnessPill({ className = "" }: { className?: string }) {
     }),
   });
 
-  if (!tabId) return null;
-  const data: FreshnessData | null = isError
-    ? { dataDate: null, label: "freshness check failed", daysOld: null, tier: "unknown", perFile: [] }
-    : fetched ?? null;
-  return <FreshnessIndicator freshness={data} className={className} compact />;
+  // While Pulse draws the shipped template, the tab's files are the template's, dated by the install, so a pill would call
+  // invented content "Fresh · today" (Pulse ISA F67); it draws nothing until the reader's own data is there.
+  const template = useTemplateMode();
+  // A failed read says nothing about the data's age, so it draws nothing rather than a pill that would read "never";
+  // nor does a read still on its way.
+  if (!tabId || isError || !fetched || template) return null;
+  return <FreshnessIndicator freshness={fetched} className={className} compact />;
 }

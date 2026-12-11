@@ -1,9 +1,9 @@
 #!/usr/bin/env bun
 /**
- * @version 1.5.12
+ * @version 1.0.5.21
  * MODELS — the tables code imports when it needs to name a model.
  *
- * Doctrine lives in OPERATIONAL_PREFERENCES § Model selection and Algorithm §Spend, never here.
+ * Doctrine lives in PREFERENCES § Model selection and Algorithm §Spend, never here.
  * This file holds data, not policy.
  *
  * Prefer a tier ALIAS ("opus"/"sonnet"/"haiku"/"fable") everywhere: the `claude` CLI resolves
@@ -96,7 +96,7 @@ export type EffortLevel = "max" | "high" | "medium" | "low";
  * are distinct models, which is what makes the Inference.ts max→high fallback a real degrade
  * rather than a no-op.
  *
- * Sonnet is the FLOOR here (Algorithm § Routing owns the ladder), and `Router.ts status` fails on a haiku
+ * Sonnet is the FLOOR here (PREFERENCES § Routing owns the ladder), and `Router.ts status` fails on a haiku
  * value: these levels feed wrappers and the Inference fallback. Near-mechanical work dispatches to the Haiku
  * agent on the low rung of WORK_LADDER below instead.
  */
@@ -118,13 +118,12 @@ export const DISPATCH_EXECUTES_FABLE = true;
 
 /**
  * Three separate "level" dials — this file maps 1↔2:
- *   1. MODEL (EFFORT_MODEL): which Claude model runs. Settled by config and native
- *      routing — the carrier in settings.json, `advisorModel` for up-motion, a tier
- *      alias on dispatch for down-motion. Not something a run decides turn by turn.
+ *   1. MODEL (EFFORT_MODEL): which Claude model runs. The carrier in settings.json runs the
+ *      session; work that earns Fable goes up through a Fable dispatch or the thinking alias
+ *      (`thinkingModel()`), and execution goes down through a tier alias on dispatch.
  *   2. REASONING EFFORT (HarnessEffort): how hard a model thinks. THIS is the dial that
  *      moves with the work. Claude Code owns the setting (`/effort`, settings, `--effort`, agent
- *      frontmatter); since 2026-09-25 the router also moves it per turn on the main loop through
- *      the LifeOSHooks `turn.step` hook, only on PER_MESSAGE_EFFORT_MODELS (Router ISA R42).
+ *      frontmatter). Harness effort is set when the session starts (Router ISA R42).
  *   3. COMPOSITION (ultracode): whether to fan a task into a multi-agent Workflow. Not an
  *      effort level; orthogonal to 1 and 2.
  */
@@ -132,12 +131,11 @@ export type HarnessEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
 /**
  * Models that take a per-message effort change, which keeps the prompt cache. Anthropic's effort
- * docs (read 2026-09-25): "On Claude Fable 5.1, Claude Mythos 5.1, Claude Opus 5.5, and Claude Opus 5,
- * use a per-message effort change, which keeps the prompt cache. On other models, set a new
- * top-level value on the next request, which starts the cache over." The router changes the
- * carrier's effort only on these (Router ISA R42–R43).
+ * docs (read 2026-11-09) list Fable 5.2, Mythos 5.2, Opus 5.5, Opus 5, Sonnet 5.5 and Haiku 5.5.
+ * Only current models are listed: "Fable" means Fable 5.2 and we never run older versions.
+ * The router changes the carrier's effort only on these (Router ISA R42–R43).
  */
-export const PER_MESSAGE_EFFORT_MODELS: readonly string[] = ["claude-fable-5-1", "claude-mythos-5-1", "claude-opus-5-5", "claude-opus-5"];
+export const PER_MESSAGE_EFFORT_MODELS: readonly string[] = ["claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"];
 /** The effort a request runs at when it names none (same docs): medium on Opus 5.5, high on the others. */
 export function defaultEffortFor(model: string): HarnessEffort {
   return model.replace(/\[1m\]$/i, "") === "claude-opus-5-5" ? "medium" : "high";
@@ -145,12 +143,37 @@ export function defaultEffortFor(model: string): HarnessEffort {
 
 /** Default effort for the Inference.ts subprocess lane only — NOT a claim that the
  *  system runs uniformly at `high`. Interactive effort is driven per-session and
- *  per-agent (OPERATIONAL_PREFERENCES § Model selection). */
+ *  per-agent (PREFERENCES § Model selection). */
 export const UNIFORM_HARNESS_EFFORT: HarnessEffort = "high";
 
 /** Auto-tracking alias for an effort level (preferred — never drifts). */
 export function modelForEffort(level: EffortLevel): string {
   return EFFORT_MODEL[level];
+}
+
+/**
+ * The thinking lane: the one alias every launcher that dispatches a plan, a ruling, a critique or an /a pass names
+ * (PREFERENCES § Routing says what earns it). Fable while the Fable budget is open or behind pace, the top-effort
+ * Opus otherwise. It derives from EFFORT_MODEL (`max` when open, `high` when not), so a lineup change that moves
+ * Fable moves this too. Pure over the status; `thinkingModel()` is the live read.
+ */
+export function thinkingFor(budgetOpen: boolean): ClaudeTier {
+  return budgetOpen ? EFFORT_MODEL.max : EFFORT_MODEL.high;
+}
+
+/**
+ * The thinking alias right now. FableBudget reads two or three small local files (the usage poll the accounts poller
+ * already writes, the registry, the switch settings): no network on this path, and an unreadable or stale poll is
+ * `unknown`, which is not open, so the answer is the Opus side. Workflow scripts cannot import this file, so their
+ * caller runs `bun LIFEOS/TOOLS/models.ts thinking` and passes the printed alias in as `args.thinking`.
+ */
+export function thinkingModel(env: NodeJS.ProcessEnv = process.env, now: number = Date.now()): ClaudeTier {
+  // Loaded on first call, not at import: this file is a leaf that ModelEstate copies elsewhere and imports on its own.
+  const { fableOpen, readFableBudget } = require("../ROUTER/FableBudget") as typeof import("../ROUTER/FableBudget");
+  // A router mode that holds Fable (Router ISA F40, R392) answers the Opus side whatever the budget reads.
+  const { fableHold } = require("../ROUTER/Mode") as typeof import("../ROUTER/Mode");
+  if (fableHold(env)) return thinkingFor(false);
+  return thinkingFor(fableOpen(readFableBudget(env, now).status));
 }
 
 /** Pinned ID for an effort level (only where an exact ID is required). */
@@ -164,11 +187,25 @@ export function pinnedModelForEffort(level: EffortLevel): string {
  * rewrites these safely.
  */
 export const CURRENT: Record<ClaudeTier, string> = {
-  fable: "claude-fable-5-1",
+  fable: "claude-fable-5-2",
   opus: "claude-opus-5-5",
   sonnet: "claude-sonnet-5-5",
   haiku: "claude-haiku-5-5",
 };
+
+/**
+ * Claude releases a bench pins by id instead of following its tier, so a benchmark's lanes and judge seats stay on the
+ * model its scores were graded with when the tier moves. Gauntlet stayed on 5.1 when the fable tier moved to 5.2: the
+ * `fable` lane and Fable judge seat pin `fable51`, the new `fable52` lane pins 5.2.
+ */
+export const CLAUDE_RELEASES = { fable51: "claude-fable-5-1", fable52: "claude-fable-5-2" } as const;
+
+/**
+ * OpenAI releases a bench pins by id, for the same reason: CROSS_VENDOR.sol and CROSS_VENDOR.astra follow the newest
+ * release (the daily sync moves them), so a bench lane reading the tier would change model under its saved rows. The
+ * Gauntlet's `sol` and `astra` lanes pin `sol61` and `astra6`; the `sol62` and `astra62` lanes pin the 2026-11-17 releases.
+ */
+export const OPENAI_RELEASES = { sol61: "gpt-6.1-sol", sol62: "gpt-6.2-sol", astra6: "gpt-6-astra", astra62: "gpt-6.2-astra" } as const;
 
 /**
  * The carrier as settings.json states it — a tier alias ("fable", "opus[1m]") or a pinned
@@ -192,11 +229,11 @@ export function currentModel(tier: ClaudeTier): string {
  * Pay-per-token Anthropic Messages API lanes for unattended work: Inference.ts and AgentJob.ts
  * vendor `anthropic-api` (ISA 20261007-haiku-replaces-luna-terra, HAI-5). Tiers, never ids: the
  * model resolves through CURRENT, so a ModelSync bump moves the lane. Only low and medium are
- * served; high and max stay on their own lanes and fail loud here. Low is Haiku at high effort
- * (principal's corrected ladder, ISA Decisions 2026-10-07); medium is Sonnet at medium effort.
+ * served; high and max stay on their own lanes and fail loud here. Low is Haiku at low effort;
+ * medium is Sonnet at medium effort.
  */
 export const ANTHROPIC_API_LANE: Partial<Record<EffortLevel, { tier: ClaudeTier; effort: HarnessEffort }>> = {
-  low: { tier: "haiku", effort: "low" },    // principal 2026-10-08: low-effort Haiku, fast and cheap
+  low: { tier: "haiku", effort: "low" },    // Fast classification and other inexpensive calls.
   medium: { tier: "sonnet", effort: "medium" },
 };
 
@@ -214,57 +251,61 @@ export function anthropicApiLane(level: EffortLevel): { model: string; effort: H
  * non-Claude pin from a stale Claude one.
  */
 /** Reasoning effort per OpenAI API lane, sent as `reasoning.effort`. A lane not listed runs at the model default. The medium lane
- * shares the low lane's model, so its higher effort is what keeps it a step up (principal 2026-10-08: Terra retired). */
+ * shares the low lane's model, so its higher effort is what keeps it a step up. */
 export const OPENAI_LANE_EFFORT: Partial<Record<EffortLevel, "low" | "medium" | "high">> = { medium: "high" };
 
 export const CROSS_VENDOR: Record<string, string> = {
-  pentestLow: "gpt-6-luna",              // OpenAI — Pentest's own low delegation (Luna) rung; Pentest keeps its OpenAI lineup. Terra rung dropped 2026-10-08 — Astra now carries Pentest's extreme thinking/planning, Sol and Luna the work
-  codexResearcher: "gpt-6.1-sol",      // OpenAI (Tier-2 egress); Sol since 2026-10-12 (principal: OpenAI use moves to Sol)
-  computerUse: "gpt-6-astra",          // OpenAI (Tier-2 egress) — ComputerUse skill's Astra leg via `codex exec` computer_use; passed as -m on every spawn (skills/ComputerUse/Tools/Run.ts)
-  codexResearcherFast: "gpt-6.1-sol", // OpenAI (Tier-2 egress); breadth-first sweep rung
-  rpgSummary: "gpt-6.1-sol",           // OpenAI (Tier-2 egress; Sol since 2026-10-12) — nightly session/campaign/character roll-ups: a few calls a night, quality over cost
-  rpgLabel: "gpt-6.1-sol",           // OpenAI (Tier-2 egress) — transcript diarization, beats, roll-ups over the API in parallel; live-probed 2026-09-05 (JSON mode, ~3s a chunk)
-  geminiResearcher: "gemini-3.8-flash",// Google (trusted vendor since 2026-10-10; secret values never leave) — research lane; live-verified with our key + search grounding 2026-08-15
-  gemini: "gemini-3.8-flash",          // Google (trusted vendor since 2026-10-10; secret values never leave) — vision judges (Assay, ArtDirection, video and film judges); moved off 3.1-pro-preview 2026-09-30. The agent moved to its own `argon` pin 2026-10-13, so judges stay on Flash and keep their calibration
-  geminiImage: "gemini-3-pro-image", // Google (trusted vendor since 2026-10-10; secret values never leave) — image generation (Art and the video/headshot tools); was hardcoded in three Tools until 2026-09-03
-  muse: "muse-wonder-full-1.0", // Meta — Muse agent via LIFEOS/TOOLS/Muse.ts on the Muse Code subscription (Wonder Full is subscription-only, no API); PUBLIC data ceiling, contributor mode always off
-  grok: "grok-4.7", // xAI (Tier-2 egress; PUBLIC ceiling, INTERNAL only while XaiZdr.ts verifies zero retention — principal call 2026-09-22; non-sensitive tasks only, never reasoning/audit lanes)
-  openaiLive: "gpt-live-1",           // OpenAI — GPT-Live full-duplex voice front end for the phone lines (Pulse modules/gptlive.ts); $0.05/min voice layer, brain stays Claude via client delegation (2026-09-10)
-  // Unattended lanes (2026-09-07, OPERATIONAL_PREFERENCES § Model selection: scheduled jobs and helper inference off the
-  // Anthropic subscription). AgentJob.ts `lane:` and Inference.ts `--vendor openai` resolve here;
-  // OpenAI is a trusted vendor for Restricted Data (OPERATIONAL_PREFERENCES § Model selection).
-  openaiLow: "gpt-6-luna",           // OpenAI — the low API lane; scheduled jobs + classification-shaped helpers; stays on Luna (principal 2026-10-08, after Haiku 5.5 measured costlier for no gain)
-  openaiMedium: "gpt-6-luna",          // OpenAI — the medium API lane: Luna at high reasoning (OPENAI_LANE_EFFORT), in place of Terra (principal 2026-10-08). AA index: Luna high 32.9 at $0.029/task vs Terra default 30.1 at $0.18
-  openaiHigh: "gpt-6.1-sol",         // OpenAI (GPT-6.1 Sol since 2026-09-29) — API lane: no function tools with reasoning (verified on a sibling synth tool); text-only over the API. Through `codex exec` it calls tools fine (live probe 2026-09-09, low effort) — see the `sol` agent lane below
-  openaiMax: "gpt-6.1-sol",            // OpenAI — the max API lane; Sol since 2026-10-12 (principal: "it's the better model right now")
-  openaiJudge: "gpt-6.1-sol",          // OpenAI — the cross-vendor judge seats (ArtDirection critique, Assay vision and level judges)
+  pentestLow: "gpt-6-luna",              // OpenAI — Pentest delegation lane
+  codexResearcher: "gpt-6.2-sol",      // OpenAI (Tier-2 egress)
+  codexResearcherFast: "gpt-6.2-sol", // OpenAI (Tier-2 egress); breadth-first sweep rung
+  rpgSummary: "gpt-6.2-sol",          // OpenAI (Tier-2 egress) — session, campaign, and character roll-ups
+  rpgLabel: "gpt-6.2-sol",            // OpenAI (Tier-2 egress) — transcript diarization and beat extraction
+  geminiResearcher: "gemini-4-hydrogen", // Google — grounded research (GeminiSearch.ts and GeminiResearcher)
+  gemini: "gemini-3.8-flash",          // Google — independent pin for calibrated vision, privacy, and audio judges
+  geminiImage: "gemini-nano-banana-3", // Google — default image lane. ImageModels.ts defines supported inputs.
+  geminiImagePro: "gemini-3-pro-image", // Google — premium lane for reference-driven images, Headshot, and StoryFilm
+  get local() {                       // Fleet model alias configured by the operator.
+    try {
+      const { loadRoster } = require("../FLEET/lib/roster") as typeof import("../FLEET/lib/roster");
+      return loadRoster().aliases?.default?.trim() || "qwen:unconfigured";
+    } catch { return "qwen:unconfigured"; }
+  },
+  grok: "grok-4.7", // xAI (Tier-2 egress; PUBLIC ceiling, INTERNAL only while XaiZdr.ts verifies zero retention)
+  // Unattended API lanes resolve here for AgentJob.ts and Inference.ts.
+  openaiLow: "gpt-6-luna",            // Scheduled jobs and classification-shaped helpers
+  openaiMedium: "gpt-6-luna",         // Medium API lane uses the higher reasoning effort above
+  openaiHigh: "gpt-6.2-sol",          // Text-only API lane. The Sol agent can use tools through codex.
+  openaiMax: "gpt-6.2-sol",           // Max API lane
+  openaiJudge: "gpt-6.2-sol",          // OpenAI — the cross-vendor judge seats (ArtDirection critique, Assay vision and level judges)
   // Agent lanes. Key = the
   // agent's subagent_type with a lower-cased first letter — AgentInvocation resolves the DISPATCH model from it
   // and ModelMix attributes the tokens. CodexProgress.ts `--lane <key>` resolves the model the same way.
-  astra: "gpt-6-astra",                // OpenAI — Astra agent (named Max until 2026-09-10; agents carry their model's name): Astra at MEDIUM reasoning, audit mode (read-only deep analysis + the cross-vendor audit) and build mode (absorbed the Forge agent 2026-09-10 — same lane, one agent per model). The Anthropic counterpart is the Opus agent on CURRENT.opus; Fable.md holds the in-family xhigh seat
-  argon: "gemini-4-argon",           // Google (trusted vendor; secret values never leave) — Argon agent via GeminiSearch.ts --pro; Gemini 4 Argon GA in the Gemini API 2026-10-13, live-probed with our key the same day (modelVersion gemini-4-argon), paid tier only
-  sol: "gpt-6.1-sol",                // OpenAI — Sol worker agent via codex, workspace-write; GPT-6.1 Sol, at Sonnet's rank for execution since 2026-09-29
-  luna: "gpt-6-luna",                // OpenAI — bench lane via codex (principal, 2026-10-14); newest Luna in the codex model roster
-  terra: "gpt-5.6-terra",            // OpenAI — bench lane via codex (principal, 2026-10-14); newest Terra in the codex model roster (no GPT-6 Terra there)
+  astra: "gpt-6.2-astra",             // OpenAI — audit and build agent via codex
+  argon: "gemini-4-argon",            // Google — Argon research agent and judge seat
+  carbon: "gemini-4-carbon",         // Google — Gauntlet Carbon lane
+  neon: "gemini-4-neon",              // Google — Neon research agent and Gauntlet lane
+  sol: "gpt-6.2-sol",                // OpenAI — Sol execution agent via codex
+  luna: "gpt-6-luna",                // OpenAI — Luna bench lane via codex
+  terra: "gpt-6.1-terra",            // OpenAI — Terra bench lane via codex
   // Media, voice and search lanes. Skill Tools read their model ids from here, never hardcode them. Vendors with no public model roster
-  // (Perplexity, Replicate, Suno) are checked by the Upgrade Models intent instead of the roster probe.
+  // (ElevenLabs, Perplexity, Replicate, Suno) are checked by the Upgrade Models intent instead of the roster probe.
   openaiTranscribe: "whisper-1",       // OpenAI — speech-to-text (ExtractTranscript, SplitAndTranscribe)
-  localTranscribeVoice: "mlx-community/whisper-large-v3-turbo", // Local Whisper on this Mac — short voice notes (Tex) since 2026-10-12, free and private, instead of the OpenAI API
-  openaiTranscribeVoice: "gpt-transcribe", // OpenAI — short voice notes (Tex); probed 2026-09-24 over 6 syntheses: 0 dropped openings vs whisper-1 with a vocabulary hint 2/6, and it hears proper names whisper-1 garbled
-  fluxImage: "black-forest-labs/flux-1.1-pro", // Replicate — Flux image generation (Art, video skill Generate --model flux)
-  nanoBananaImage: "google/nano-banana", // Replicate — Gemini image via Replicate (Art, video skill Generate --model nano-banana)
-  fishVoice: "drama-3",                // Fish Audio — the DA's voice (Pulse VoiceServer, FishTTS): free-form directions + per-word tags, 0.6–1.3 s per closer (2026-10-14)
+  localTranscribeVoice: "mlx-community/whisper-large-v3-turbo", // Local Whisper for voice notes
+  openaiTranscribeVoice: "gpt-transcribe", // OpenAI transcription for voice notes
+  fluxImage: "black-forest-labs/flux-3-image", // Replicate — Flux image generation
+  // ElevenTTS.ts uses ElevenLabs v4. It supports square-bracket audio tags and ignores voice_settings.speed.
+  elevenVoice: "eleven_v4",           // Narration, article audio, and voice notes
+  elevenFast: "eleven_v4_turbo",      // Low-latency voice for Pulse and calls
   perplexity: "sonar",                 // Perplexity — fast grounded search (PerplexitySearch default)
   perplexityPro: "sonar-pro",          // Perplexity — deeper synthesis
   perplexityReasoning: "sonar-reasoning", // Perplexity — reasoning + citations
   suno: "chirp-v3-5",                  // Suno — music generation default (music-generation skill)
-  clef: "@cf/cloudflare/clef",        // Cloudflare Workers AI — a bake-off alternate only (Assay ISA "One engine": Clef-omni is the one engine); no caller routes to it; only the bake-off tools call it, through LIFEOS/ASSAY/Engine.ts
-  clefFlash: "@cf/cloudflare/clef-flash", // Cloudflare Workers AI — Clef's fast variant; a bake-off alternate only, exactly as clef
-  clefOmni: "@cf/cloudflare/clef-omni",   // Cloudflare Workers AI — Clef's 30B MoE (3B active) successor, added 2026-10-09; reads text, images, audio and video
-  // Assay's judgment engine: Clef-omni is the one engine. Cloudflare Workers AI on our own account is a
-  // trusted vendor for this lane; secret values are refused before fetch. Client: LIFEOS/ASSAY/Engine.ts.
+  clef: "@cf/cloudflare/clef",        // Cloudflare Workers AI — selectable per caller through judge_model
+  clefFlash: "@cf/cloudflare/clef-flash", // Cloudflare Workers AI — fast Clef variant
+  clefOmni: "@cf/cloudflare/clef-omni",   // Cloudflare Workers AI — text, image, audio, and video
+  // Assay selects the judgment engine per check. Engine.ts rejects secret values before sending requests.
   assayEngine: "@cf/cloudflare/clef-omni",
-  // Assay's extraction engine (preview, 2026-10-19): typed field values copied, computed or estimated from a state; client LIFEOS/ASSAY/Extract.ts, called only through Assay's extract().
+  // Typed field extraction through Assay.extract(). Client: LIFEOS/ASSAY/Extract.ts.
   assayExtract: "@cf/cloudflare/clairic",
 };
 
@@ -283,10 +324,10 @@ export const STRONGEST: Record<'anthropic' | 'openai' | 'google', string> = { an
  * strongest model right now). On a lineup change move the value; never rename an agent to match.
  */
 export const INTELLIGENCE_AGENT: Record<string, string> = {
-  // Max-level work is carried by Opus. Fable is spent gently: hardest judgment while LIFEOS/ROUTER/FableBudget.ts reads open, else by name (2026-10-16).
+  // Fable plans, architects and gives the hardest rulings in think legs (2026-11-09, Router ISA F21, F22) while LIFEOS/ROUTER/FableBudget.ts reads open; Opus carries the session and builds, and takes the thinking at xhigh when the budget is not open.
   "max intelligence": "Fable",   // the top model; read-only, so it evaluates rather than builds
   "second opinion": "Sol",       // the cross-vendor eye, in audit mode; Astra until 2026-10-12, Fable until 2026-10-03
-  "deep thinking": "Opus",       // max-level work is carried by Opus
+  "deep thinking": "Fable",      // a think leg authors the plan (F22); Opus at xhigh when the budget is not open
   "max creativity": "Opus",
   "max intelligence creative": "Opus",
   "exhaustive coverage": "Sol",   // audit mode: find every last detail in something giant (Astra until 2026-10-12)
@@ -295,22 +336,23 @@ export const INTELLIGENCE_AGENT: Record<string, string> = {
 
 /**
  * The work ladder: which agents carry a dispatched piece of work at each rung. A rung lists every
- * agent that may carry it, default first; which one is picked is the third lane axis
- * (hooks/lib/lane-rules.ts ROUTING_RULES) — Opus carries judgment at high and max, Sonnet carries
+ * agent that may carry it, default first; which one is picked follows PREFERENCES § Routing, applied by the
+ * session model — Fable carries judgment at max while its budget has room (Opus otherwise), Opus at high, Sonnet carries
  * execution at high once the approach is set (2026-09-28), Sol shares Sonnet's rank for execution at high (2026-09-29, GPT-6.1 Sol),
- * Fable is the max second opinion, and Sol in audit mode carries exhaustive coverage (Astra until 2026-10-12).
+ * and Sol in audit mode carries exhaustive coverage (Astra until 2026-10-12).
  *
- * Model-selection policy lives in LIFEOS/USER/CONFIG/OPERATIONAL_PREFERENCES.md § Model selection.
+ * Model-selection policy lives in LIFEOS/USER/CONFIG/PREFERENCES.md § Model selection.
  *
- * The low rung is Haiku (2026-10-07): the Haiku agent (effort high), in-process on the subscription, for
- * near-mechanical work. Medium is Sonnet at medium effort and Sol. Policy lives in Algorithm § Routing;
+ * The low rung is Haiku (2026-10-07): Haiku at effort high, dispatched natively in-process on the subscription (no agent file since 2026-11-20), for
+ * near-mechanical work. Medium is Sonnet at medium effort and Sol. Policy lives in PREFERENCES § Routing;
  * `Router.ts status` holds this table to it.
  */
+// The max rung is also the max-intelligence panel: the maintainer-side efficacy audit seats every agent listed here (`models.ts ladder max`), so a lineup change moves the panel with it.
 export const WORK_LADDER: Record<EffortLevel, readonly string[]> = {
-  max: ["Opus", "Fable", "Sol"],   // 2026-09-24: Opus carries max work, Fable second-opines; Sol in audit mode for exhaustive coverage (Astra until 2026-10-12)
+  max: ["Fable", "Opus", "Sol"],   // 2026-11-13 (Router F27): Fable takes max work while its budget has room, Opus when it does not; Sol in audit mode for exhaustive coverage
   high: ["Opus", "Sonnet", "Sol"], // 2026-09-28: Sonnet 5.5 takes execution work off Opus
   medium: ["Sonnet", "Sol"],       // 2026-10-07: Sonnet at medium effort (the Agent tool's effort parameter, 2026-10-15), or Sol
-  low: ["Haiku"],                  // 2026-10-07: the Haiku agent, effort high
+  low: ["Haiku"],                  // 2026-10-07: Haiku, effort high (native dispatch since 2026-11-20, Router R319)
 };
 
 /**
@@ -346,3 +388,9 @@ export function agentForIntelligence(phrase: string): string | null {
  * Used by the drift scanner to find pinned IDs that may be stale.
  */
 export const CLAUDE_ID_PATTERN = /claude-(opus|sonnet|haiku|fable)-\d+(?:-\d+)?(?:-\d{8})?/g;
+
+if (import.meta.main) {
+  if (process.argv[2] === "thinking") console.log(thinkingModel());
+  else if (process.argv[2] === "ladder" && Object.hasOwn(WORK_LADDER, process.argv[3] ?? "max")) console.log(JSON.stringify(WORK_LADDER[(process.argv[3] ?? "max") as EffortLevel]));
+  else { console.error("usage: bun LIFEOS/TOOLS/models.ts thinking        # prints the thinking-lane alias: fable while the Fable budget has room, else opus\n       bun LIFEOS/TOOLS/models.ts ladder [level]  # prints a WORK_LADDER rung as JSON (default max: the max-intelligence panel)"); process.exit(2); }
+}

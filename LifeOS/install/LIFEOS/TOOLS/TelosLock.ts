@@ -34,7 +34,7 @@
  * a lock that was cleared out from under a stalled holder fails loud instead of
  * writing.
  *
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 
 import { randomBytes } from "node:crypto";

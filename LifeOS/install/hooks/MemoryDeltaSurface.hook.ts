@@ -1,10 +1,10 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.19
+ * @version 1.0.0.22
  * MemoryDeltaSurface — UserPromptSubmit hook that makes the autonomic memory
- * loop VISIBLE in every response, Hermes-style.
+ * loop VISIBLE in every response.
  *
- * ALWAYS-ON (2026-06-11 redesign, principal-directed): every primary-session
+ * ALWAYS-ON: every primary-session
  * prompt gets a `<lifeos-memory-delta>` block with one verbatim 🧠 MEMORY line:
  *
  *   - DELTA form (loop wrote since last surfaced turn):
@@ -15,9 +15,7 @@
  * The line answers the principal's two standing questions in one glance:
  * "are you keeping our framework fresh?" (delta / last-curation heartbeat) and
  * "how fresh is it?" (A–F grade + fresh count + stalest file from the
- * freshness cache). All values are computed HERE, deterministically — the
- * model only echoes the string (the 2026-05-28 model-self-computed line failed
- * compliance repeatedly; never go back).
+ * freshness cache). This hook computes each value deterministically for the model to echo.
  *
  * Two guards, both load-bearing, because for a change-only surface silence IS the healthy
  * state and a dead hook is indistinguishable from a quiet week: (1) this hook touches
@@ -30,12 +28,13 @@
  * Subagent skip: the per-turn surface is for the principal's primary session.
  */
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { resolve as pathResolve, dirname } from "node:path";
 import { isSubagentContext as isSubagent } from './lib/subagent';
 import { isInstructionShaped } from '../LIFEOS/TOOLS/InjectionShapes';
 import { getClaudeDir } from "./lib/paths"; // public issue #1665 @rogdex24, #1584 @ramazanpolat — aliased resolve sites missed by the 09-03 sweep
 import { readTail } from "../LIFEOS/TOOLS/lib/LedgerCore";
+import { shQuote } from "./lib/subagent-sandbox-wrap";
 
 const CLAUDE_ROOT = getClaudeDir();
 const WRITES_LOG = pathResolve(CLAUDE_ROOT, "LIFEOS/MEMORY/LEDGER/cortex-events.jsonl");
@@ -52,6 +51,7 @@ const AUTONOMIC_WRITER = "MemorySystem.add";
 const WRITE_KIND = "memory/set";
 const FRESHNESS_MAX_AGE_MS = 24 * 60 * 60 * 1000; // older cache → warn, don't lie
 const LINE_HARD_CAP = 180;
+const LEDGER_TAIL_BYTES = 4 * 1024 * 1024;
 
 interface WriteRow {
   ts: string;
@@ -61,6 +61,45 @@ interface WriteRow {
   accepted?: number;
   additions?: string[];
   evictions?: string[];
+}
+
+/** Read newline-terminated rows from newest to oldest, one chunk at a time. */
+function* ledgerTail(path: string, maxRows: number): Generator<string> {
+  const fd = openSync(path, "r");
+  try {
+    const file = fstatSync(fd);
+    if (!file.isFile()) return;
+    const floor = Math.max(0, file.size - LEDGER_TAIL_BYTES);
+    let offset = file.size;
+    let complete = false;
+    let carried: Buffer[] = [];
+    while (offset > floor) {
+      const size = Math.min(64 * 1024, offset - floor);
+      const chunk = Buffer.allocUnsafe(size);
+      offset -= size;
+      if (readSync(fd, chunk, 0, size, offset) !== size) return;
+      let end = size;
+      for (let newline = chunk.lastIndexOf(10); newline >= 0; newline = newline === 0 ? -1 : chunk.lastIndexOf(10, newline - 1)) {
+        if (complete) {
+          const line = Buffer.concat([chunk.subarray(newline + 1, end), ...carried]).toString("utf8");
+          carried = [];
+          if (line.trim()) {
+            yield line;
+            if (--maxRows === 0) return;
+          }
+        }
+        complete = true;
+        end = newline;
+      }
+      if (complete) carried.unshift(chunk.subarray(0, end));
+    }
+    if (floor === 0 && complete) {
+      const line = Buffer.concat(carried).toString("utf8");
+      if (line.trim()) yield line;
+    }
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function readCursor(): string {
@@ -170,27 +209,47 @@ function nextActionSegment(): string | null {
 }
 
 /** Just the "N/M fresh" count (or the warning verbatim), grade letter dropped —
- * the A–F scold was the report-card feel the principal rejected. */
+ * the line displays a numeric score. */
 function freshCount(): string {
   const seg = freshnessSegment();
   const m = seg.match(/\((\d+\/\d+ fresh)\)/);
   return m ? m[1] : seg;
 }
 
-/** Latest critical health row → loud 🩺 nag (unchanged from v1). */
+const HEALTH_FINDING_IDS = new Set([
+  "hook-file-missing", "tool-file-missing", "settings-missing", "settings-hook-missing",
+  "delta-surface-dead", "ledger-drift-invalid", "ledger-drift-redacted", "ledger-fold-drift",
+  "ledger-verify-error", "state-corrupt", "principal-memory-missing", "da-memory-missing",
+  "markers-corrupt", "reviewer-eat-cap", "cortex-threshold-invalid", "reviewer-evidence-invalid",
+  "reviewer-latest-failed", "reviewer-latest-parse-failed", "reviewer-latest-timed-out",
+  "index-integrity-mismatch", "index-manifest-invalid",
+]);
+const HEALTH_FILE_NAMES = new Set(["PRINCIPAL_MEMORY.md", "DA_MEMORY.md", "settings.json"]);
+
+/** Surface known diagnostic metadata from the latest critical health row. */
 function criticalHealthLine(): string | null {
   try {
     if (!existsSync(HEALTH_LOG)) return null;
-    // Only the last complete row matters; the log passed 64 MB and was read whole on every prompt (2026-10-16 native-unblock ISC-18).
+    // Read the last complete row without loading the history on every prompt (ISC-18).
     const tail = readTail(HEALTH_LOG);
     if (!tail) return null;
     const last = JSON.parse(tail);
     if (last?.overall !== "critical") return null;
-    const blockers = (last.findings ?? [])
-      .filter((f: any) => f.severity === "critical")
-      .map((f: any) => f.message)
-      .slice(0, 3);
-    return `🩺 MEMORY HEALTH: CRITICAL — ${blockers.join(" · ") || `${last.counts?.critical ?? "?"} blocker(s)`}. Fix: bun ~/.claude/LIFEOS/TOOLS/MemoryHealthCheck.ts`;
+    const findings: Array<{ id?: unknown; severity?: unknown }> = Array.isArray(last.findings) ? last.findings : [];
+    const critical = findings.filter((finding) => finding?.severity === "critical");
+    const blockers = new Set<string>();
+    let heal = false;
+    for (const { id } of critical) {
+      if (typeof id !== "string") continue;
+      const [code, file] = id.split(":", 2);
+      if (!HEALTH_FINDING_IDS.has(code!)) continue;
+      if (code === "ledger-drift-redacted") heal = true;
+      blockers.add(file && HEALTH_FILE_NAMES.has(file) ? `${code} (${file})` : code!);
+    }
+    const count = critical.length || (Number.isSafeInteger(last.counts?.critical) && last.counts.critical > 0 ? last.counts.critical : 0);
+    const tool = shQuote(pathResolve(CLAUDE_ROOT, "LIFEOS/TOOLS", heal ? "CortexLedger.ts" : "MemoryHealthCheck.ts"));
+    const details = [...blockers].slice(0, 3).join(", ");
+    return `🩺 MEMORY HEALTH: CRITICAL — ${count ? `${count} ${count === 1 ? "finding" : "findings"}` : "health check required"}${details ? ` — ${details}` : ""}. Run bun ${tool}${heal ? " fold --heal" : ""}.`;
   } catch {
     return null;
   }
@@ -218,10 +277,10 @@ export function run(): string | null {
     let lastAutonomic: WriteRow | null = null;
 
     if (existsSync(WRITES_LOG)) {
-      // Tail-bounded scan: rows are append-only chronological; cursor advances
-      // every prompt, so only the tail can hold unsurfaced rows.
-      const allLines = readFileSync(WRITES_LOG, "utf8").split("\n").filter((l) => l.trim().length > 0);
-      for (const line of allLines.slice(-500)) {
+      // A new cursor starts with the latest 500 rows. Subsequent prompts stop at
+      // the saved cursor, within the same bounded byte window.
+      const newRows: WriteRow[] = [];
+      for (const line of ledgerTail(WRITES_LOG, cursor ? Infinity : 500)) {
         let row: WriteRow;
         try { row = JSON.parse(line); } catch { continue; }
         if (!row.ts) continue;
@@ -229,9 +288,12 @@ export function run(): string | null {
         if (row.kind !== undefined && row.kind !== WRITE_KIND) continue;
         const isTestRow = (row.additions ?? []).some((e) => /SmokeTest|smoke-test/i.test(e));
         if (isTestRow) continue;
-        lastAutonomic = row; // chronological — last one wins
+        lastAutonomic ??= row;
+        if (cursor && row.ts <= cursor) break;
+        newRows.push(row);
         if (row.ts > maxTs) maxTs = row.ts;
-        if (cursor && row.ts <= cursor) continue; // already surfaced
+      }
+      for (const row of newRows.reverse()) {
         const adds = row.additions ?? [];
         const evs = row.evictions ?? [];
         learned += adds.length;
@@ -247,7 +309,7 @@ export function run(): string | null {
     if (healthLine) {
       out +=
         `<lifeos-memory-health>\n` +
-        `Memory subsystem health is CRITICAL. Surface this line VERBATIM in your response so it cannot be ignored:\n` +
+        `Tell the user about this memory health finding and the repair command.\n` +
         `${healthLine}\n` +
         `</lifeos-memory-health>\n`;
     }

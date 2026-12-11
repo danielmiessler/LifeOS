@@ -23,7 +23,12 @@ export function definitionsDir(): string {
 
 export function ledgerPath(): string {
   const override = process.env.LIFEOS_WORKFLOWS_LEDGER;
-  return override && override.trim() ? resolve(override) : join(LIFEOS_DIR, "MEMORY", "STATE", "workflows", "runs.jsonl");
+  return override && override.trim() ? resolve(override) : defaultLedgerPath();
+}
+
+/** The live runs ledger, whatever LIFEOS_WORKFLOWS_LEDGER points a process at. */
+export function defaultLedgerPath(): string {
+  return join(LIFEOS_DIR, "MEMORY", "STATE", "workflows", "runs.jsonl");
 }
 
 /** The append-only rename alias map (one `{from, to, at}` line per rename), beside the ledger so it moves with it. */

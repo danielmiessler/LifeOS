@@ -8,19 +8,19 @@ A Mermaid-structured technical diagram (flowchart, sequence, state, class, ER, G
 
 ## Ideal State
 
-- A 24-item story explanation of the content, made with /cse, existed before the diagram type and structure were chosen, with its structural elements (processes, decisions, states, entities, flows, conditions) identified in the CSE analysis shape under Output format; the diagram is derived from it.
+- A 24-item story explanation of the content, made with the StoryExplanation skill, existed before the diagram type and structure were chosen, with its structural elements (processes, decisions, states, entities, flows, conditions) identified in the CSE analysis shape under Output format; the diagram is derived from it.
 - The prompt names every node and every arrow of that structure (the NODE and ARROW entries in the template), and the image shows exactly those: every element from the CSE represented, no extra node, no missing or misspelled label, no arrow pointing to the wrong node. One garbled label fails the diagram.
 - The diagram uses the PRIMARY Mermaid diagram type that captures the content's main structure and follows that type's conventions: decision diamonds with exactly two exits for flowcharts, lifelines with time flowing down for sequence diagrams, a filled initial state and a double-circle final state for state diagrams, cardinality on class and ER relationships.
 - It looks sketched on a whiteboard in the Excalidraw style: wobbly shapes with no perfect rectangles or circles, sketchy arrows with organic curves, hand-lettered text with a natural slant, variable line weight, and organic joins.
 - It keeps the house editorial style: black dominant for most structure, indigo on critical nodes (10-20%), green on secondary (5-10%), charcoal text, 3 typography tiers clear, flat colors with no gradients; indigo and green play the roles the diagram-type table under Output format gives them.
 - It is readable and clear despite the sketch style: all labels legible, the flow obvious, the critical path clear through indigo highlights, spacing adequate, and readable at thumbnail and full-size.
-- It was generated with nano-banana-pro at the aspect ratio its diagram type calls for (16:9 by default), kept on a white background as a one-off or quick preview, and drawn on the destination page's own ground (PREFERENCES.md § Color palette) when it goes into a blog or website, so it composites with no visible seam and needs no background cut.
+- It was generated with nano-banana at the aspect ratio its diagram type calls for (16:9 by default), kept on a white background as a one-off or quick preview, and drawn on the destination page's own ground (PREFERENCES.md § Color palette) when it goes into a blog or website, so it composites with no visible seam and needs no background cut.
 
 ## Anti-criteria
 
-- Never skips the story-explanation step, and never derives the diagram structure from a glance at the content: the diagram is always derived from the written 24-item analysis, never manually specified. Where `/cse` and the StoryExplanation skill are not installed (they are maintainer-side, not in the public release payload), write the 24 numbered items yourself in the same CSE analysis shape; that is the step, not a skip.
+- Never skips the story-explanation step, and never derives the diagram structure from a glance at the content: the diagram is always derived from the written 24-item analysis, never manually specified. Where the StoryExplanation skill is not installed, write the 24 numbered items yourself in the same CSE analysis shape; that is the step, not a skip.
 - Never declares completion until validation passes.
-- Never runs `RemoveBg.ts` or `--remove-bg` on the diagram: rembg reads thin black linework on a light field as background and strips it to a near-empty ghost (SKILL.md Gotchas, 2026-05-11 flowchart).
+- Never runs `RemoveBg.ts` or `--matting rembg` on the diagram (a transparent diagram comes from `--remove-bg` on nano-banana, which returns the model's own alpha): rembg reads thin black linework on a light field as background and strips it to a near-empty ghost (SKILL.md Gotchas, 2026-05-11 flowchart).
 - Never perfect geometric shapes, ruler-straight arrows, digital precision, smooth curves (too polished), perfect alignment, or vector crispness.
 
 ## Inputs
@@ -30,14 +30,11 @@ Content with inherent diagram structure (flow, sequence, states, relationships, 
 ## Tool contract
 
 ```bash
-/cse [content or URL]   # maintainer-side; on a public install write the 24 numbered items yourself
-```
-
-```bash
 ART_DIR=<working dir outside Downloads>   # e.g. scratchpad/art/<slug>; SKILL.md § Output staging
 bun run ~/.claude/skills/Art/Tools/Generate.ts \
   --intent=Mermaid \
-  --model nano-banana-pro \
+  --model nano-banana \
+  --thinking high \
   --prompt "[YOUR COMPREHENSIVE PROMPT]" \
   --size 2K \
   --aspect-ratio [chosen ratio] \

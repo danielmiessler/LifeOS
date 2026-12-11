@@ -6,7 +6,7 @@ provenance: template
 
 The calendar and mail integrations read one credential file per Google account here. Each file holds `client_id`, `client_secret` and `refresh_token`.
 
-A file Google Cloud Console downloads is an OAuth client, not a credential: it has no refresh token. Make the first credential with `LIFEOS/TOOLS/GoogleMailboxAuth.ts`, following "First mailbox credential" in the inbox skill's Setup.md or "First credential, step by step" in the calendar skill's Setup.md. The flattened client file is kept as `client_secret.json`, which the mailbox scan skips.
+Follow the [Google setup guide](../../../../DOCUMENTATION/Setup/Google.md) to create an OAuth client and mint the first mailbox credential with `LIFEOS/TOOLS/GoogleMailboxAuth.ts`. Keep the original OAuth client download as `client_secret.json` for YouTube and Ads, and save the flat copy as `seed.oauth.json` for mailbox authorization. The mailbox scan skips both client files.
 
 Which credential a tool uses when none is named on the command line, in order:
 
@@ -15,4 +15,4 @@ Which credential a tool uses when none is named on the command line, in order:
 3. `credentials.json` in this directory, if it exists.
 4. The only credential file here. With several and none of the above set, the tool stops and asks you to name one. A scheduled job must carry the variable in its own launchd plist.
 
-Nothing in this directory ships; it is yours alone.
+Your OAuth client and account credential files stay in your private USER tree.

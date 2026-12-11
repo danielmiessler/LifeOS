@@ -155,7 +155,7 @@ function mix(a: number, b: number, f: number): number {
  * The mark as four Raster cells, for a terminal that draws an Image's alt (herdr, tmux): each staircase
  * column becomes a lower block as tall as its tiles (▂▃▅█), lit columns in their top tile's colour, the
  * rest dim, so the same climb and breath show where pixels cannot (live probe, 2026-10-14). The heights never
- * change: a climb that resized the columns read as dots jittering (principal, 2026-10-14), so only colour moves.
+ * change: a climb that resized the columns read as dots jittering, so only colour moves.
  */
 export function markCells(o: MarkOptions = {}): Cell[] {
   const lit = o.lit ?? TILES.length;
@@ -248,22 +248,20 @@ export function gradientBar(columns: number, fraction: number, shimmerAt: number
 
 // ── Agents ───────────────────────────────────────────────────────────────────────────────────────
 
-export type Vendor = "anthropic" | "openai" | "google" | "xai" | "meta";
+export type Vendor = "anthropic" | "openai" | "google" | "xai";
 
 export const VENDOR_COLOR: Record<Vendor, number> = {
   anthropic: 0xff9e64,
   openai: 0x73daca,
   google: 0x7aa2f7,
   xai: 0xa9b1d6,
-  meta: 0xbb9af7,
 };
 
 /** The vendor an agent type runs on; anything unnamed is Claude Code's own (Anthropic). */
 export function agentVendor(type: string): Vendor {
   if (/^(Sol|Astra|CodexResearcher)/i.test(type)) return "openai";
-  if (/^(Argon|Gemini)/i.test(type)) return "google";
+  if (/^(Argon|Carbon|Neon|Gemini)/i.test(type)) return "google";
   if (/^Grok/i.test(type)) return "xai";
-  if (/^Muse/i.test(type)) return "meta";
   return "anthropic";
 }
 
@@ -313,5 +311,5 @@ export function progressOf(progress: string | undefined): { closed: number; tota
   return m ? { closed: Number(m[1]), total: Number(m[2]) } : null;
 }
 
-/** A deploy-verification run whose success earns the chime (ISC-181): `bun …VerifyDeploy…` or a CfEnv deploy, never a command that only names one (`rg VerifyDeploy`). */
-export const VERIFY_CMD = /(?:^|[;&|(]\s*|\s)bun\s+(?:run\s+)?\S*(?:VerifyDeploy|verify-deploy)\S*|(?:^|[;&|(]\s*|\s)bun\s+\S*CfEnv\.ts\b[^\n]*\bdeploy\b/;
+/** A deploy-verification run whose success earns the chime (ISC-181): `bun …VerifyDeploy…` or a Airlock deploy, never a command that only names one (`rg VerifyDeploy`). */
+export const VERIFY_CMD = /(?:^|[;&|(]\s*|\s)bun\s+(?:run\s+)?\S*(?:VerifyDeploy|verify-deploy)\S*|(?:^|[;&|(]\s*|\s)bun\s+\S*(?:CfEnv|Airlock)\.ts\b[^\n]*\bdeploy\b/;

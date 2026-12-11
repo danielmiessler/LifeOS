@@ -176,7 +176,7 @@ cd {output_dir} && bun install
 
 # after writing {output_dir}/lib/report-data.ts (mapping below)
 cd {output_dir} && bun dev
-# Opens at http://localhost:3000
+# The template binds to loopback at http://127.0.0.1:3000
 ```
 
 ### Artifacts → ReportData mapping
@@ -256,17 +256,12 @@ const reportData = {
 The Executive Summary includes the **interview count** (total interviews conducted) and the **roles interviewed** (by role category, not by name):
 
 ```
-Interviews Conducted: 12
+Fictional example
+Interviews Conducted: 10
 Roles Interviewed:
-- Chief Executive Officer
-- Chief Technology Officer
-- VP of Product
-- Product Managers (3)
-- Engineering Leadership (2)
-- Customer Success Leadership
-- SOC Leadership
-- Sales Leadership
-```
+- Engineering (4)
+- Operations (3)
+- Support (3)
 
 ### Content Review Checklist
 

@@ -23,7 +23,7 @@ export function tokens(text: string): string[] {
   add(/`([^`\n]+)`/g, 1);                                                   // backtick spans
   add(/(?:~|\.{1,2})?\/?[\w.@-]+(?:\/[\w.@-]+)+\/?/g);                       // paths with a slash
   add(/\b[\w-]+\.(?:md|ts|js|json|jsonl|yaml|yml|toml|sh|txt|plist)\b/g);   // bare filenames
-  add(/\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b/g);                                     // env vars, OPERATIONAL_PREFERENCES
+  add(/\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b/g);                                     // env vars, PREFERENCES
   add(/\b[A-Z]{3,}\b/g);                                                     // ALL_CAPS names (USER, ISA)
   add(/(?<![\w-])--[a-z][\w-]*/g);                                          // flags
   add(/\b[A-Z][a-z0-9]+[A-Z]\w*\b/g);                                       // CamelCase names

@@ -3,9 +3,16 @@
   "_entry_shape": "{ \"path\": \"<configRoot-relative path>\", \"retired\": \"YYYY-MM-DD\", \"note\": \"why it went away\" }",
   "_rules": [
     "path must be a strict descendant of an overlay-owned root: hooks/, skills/, agents/, commands/, or LIFEOS/{TOOLS,DOCUMENTATION,ALGORITHM,RULES,PULSE,ATLAS,HERMES,USER_TEMPLATES,ROUTER,ASSAY,ERRATA,SOCRATES,VERA,PEOPLE,RELAY,CODEX,PI,AS3,GAUNTLET,MAESTRO,WORKFLOWS,DICTATION,LOCATION,REVIEW,SETUP,EVIDENCE,IDEALSTATE,STATUSLINE}/",
-    "bare roots, CLAUDE.md, LIFEOS/LIFEOS_SYSTEM_PROMPT.md, settings*.json, .env*, USER, and LIFEOS/USER or LIFEOS/MEMORY are refused",
+    "bare roots, CLAUDE.md, CONSTITUTION.md, settings*.json, .env*, USER, and LIFEOS/USER or LIFEOS/MEMORY are refused",
     "path is relative, never absolute and never containing a dot segment or backslash",
     "an already-absent path is a no-op; present paths are moved into .retired-* and never deleted"
+  ],
+  "envKeys": [
+    {
+      "prefix": "FISH_",
+      "retired": "2026-10-29",
+      "note": "Fish Audio voice. Voice is ElevenLabs: ELEVENLABS_API_KEY and a voice_id in LIFEOS_CONFIG.toml. ImportPrevious lists these keys as retired and never asks for them."
+    }
   ],
   "retirements": [
     {
@@ -2854,26 +2861,6 @@
       "note": "Pulse Data Plane retired 2026-10-14: nothing had rendered its pages since Pulse moved to the Next app (6492e33a42), yet DerivedSync rebuilt them with a model on every watched USER edit. LIFEOS/MEMORY/PULSE_DATA/ data is left in place."
     },
     {
-      "path": "LIFEOS/TOOLS/AccountPool.ts",
-      "retired": "2026-10-14",
-      "note": "Removed from the public release. Pulse /usage reads an empty account list without it."
-    },
-    {
-      "path": "LIFEOS/TOOLS/AccountSwitch.ts",
-      "retired": "2026-10-14",
-      "note": "Removed from the public release."
-    },
-    {
-      "path": "hooks/AccountSwitchNotice.hook.ts",
-      "retired": "2026-10-14",
-      "note": "Removed from the public release. InstallHooks prunes its settings registration on update."
-    },
-    {
-      "path": "commands/acct.md",
-      "retired": "2026-10-14",
-      "note": "Removed from the public release."
-    },
-    {
       "path": "skills/AccountPool",
       "retired": "2026-10-14",
       "note": "Removed from the public release."
@@ -2917,6 +2904,21 @@
       "path": "LIFEOS/ROUTER/AgentVariants.ts",
       "retired": "2026-10-15",
       "note": "Generator of the six effort-variant agent files, retired with them; effort is now the Agent tool's parameter."
+    },
+    {
+      "path": "agents/Opus.md",
+      "retired": "2026-11-20",
+      "note": "The Agent tool's model and effort parameters do its job: dispatch general-purpose with model opus. Its rules live in AgentSystem.md § Builder contract."
+    },
+    {
+      "path": "agents/Sonnet.md",
+      "retired": "2026-11-20",
+      "note": "The Agent tool's model and effort parameters do its job: dispatch general-purpose with model sonnet. Its rules live in AgentSystem.md § Builder contract."
+    },
+    {
+      "path": "agents/Haiku.md",
+      "retired": "2026-11-20",
+      "note": "The Agent tool's model and effort parameters do its job: dispatch general-purpose with model haiku. Its rules live in AgentSystem.md § Builder contract."
     },
     {
       "path": "skills/Suno",
@@ -3065,38 +3067,1271 @@
     },
     {
       "path": "LIFEOS/PI/Bridge.ts",
-      "retired": "2026-10-24",
-      "note": "The Pi front door was retired on the principal's word; the file is removed."
+      "note": "Remove this retired Pi component on upgrade."
     },
     {
       "path": "LIFEOS/PI/Extension.ts",
-      "retired": "2026-10-24",
-      "note": "The Pi front door was retired on the principal's word; the file is removed."
+      "note": "Remove this retired Pi component on upgrade."
     },
     {
       "path": "LIFEOS/PI/Mount.ts",
-      "retired": "2026-10-24",
-      "note": "The Pi front door was retired on the principal's word; the file is removed."
+      "note": "Remove this retired Pi component on upgrade."
     },
     {
       "path": "LIFEOS/PI/Render.ts",
-      "retired": "2026-10-24",
-      "note": "The Pi front door was retired on the principal's word; the file is removed."
+      "note": "Remove this retired Pi component on upgrade."
     },
     {
       "path": "LIFEOS/PI/bunker.config.ts",
-      "retired": "2026-10-24",
-      "note": "The Pi front door was retired on the principal's word; the file is removed."
+      "note": "Remove this retired Pi component on upgrade."
     },
     {
       "path": "LIFEOS/DOCUMENTATION/Pi",
-      "retired": "2026-10-24",
-      "note": "The Pi front door was retired on the principal's word; the folder is removed."
+      "note": "Remove the retired Pi documentation directory on upgrade."
     },
     {
       "path": "LIFEOS/TOOLS/PiSync.sh",
+      "note": "Remove this retired Pi component on upgrade."
+    },
+    {
+      "path": "LIFEOS/HERMES/Health.ts",
+      "retired": "2026-11-01",
+      "note": "Hermes sidecar retired: replaced by Relay, the native Claude Code agent over iMessage (LIFEOS/RELAY)"
+    },
+    {
+      "path": "LIFEOS/HERMES/LogAnalysis.ts",
+      "retired": "2026-11-01",
+      "note": "Hermes sidecar retired: replaced by Relay, the native Claude Code agent over iMessage (LIFEOS/RELAY)"
+    },
+    {
+      "path": "LIFEOS/HERMES/Mount.ts",
+      "retired": "2026-11-01",
+      "note": "Hermes sidecar retired: replaced by Relay, the native Claude Code agent over iMessage (LIFEOS/RELAY)"
+    },
+    {
+      "path": "LIFEOS/HERMES/Observe.ts",
+      "retired": "2026-11-01",
+      "note": "Hermes sidecar retired: replaced by Relay, the native Claude Code agent over iMessage (LIFEOS/RELAY)"
+    },
+    {
+      "path": "LIFEOS/HERMES/Policy.ts",
+      "retired": "2026-11-01",
+      "note": "Hermes sidecar retired: replaced by Relay, the native Claude Code agent over iMessage (LIFEOS/RELAY)"
+    },
+    {
+      "path": "LIFEOS/HERMES/RenderSoul.ts",
+      "retired": "2026-11-01",
+      "note": "Hermes sidecar retired: replaced by Relay, the native Claude Code agent over iMessage (LIFEOS/RELAY)"
+    },
+    {
+      "path": "LIFEOS/HERMES/bunker.config.ts",
+      "retired": "2026-11-01",
+      "note": "Hermes sidecar retired: replaced by Relay, the native Claude Code agent over iMessage (LIFEOS/RELAY)"
+    },
+    {
+      "path": "LIFEOS/HERMES/plugin",
+      "retired": "2026-11-01",
+      "note": "Hermes sidecar retired: replaced by Relay, the native Claude Code agent over iMessage (LIFEOS/RELAY)"
+    },
+    {
+      "path": "LIFEOS/HERMES/Heartbeat",
+      "retired": "2026-11-01",
+      "note": "Hermes sidecar retired: replaced by Relay, the native Claude Code agent over iMessage (LIFEOS/RELAY); the heartbeat pre-scripts moved to LIFEOS/TOOLS/HeartbeatLoop/"
+    },
+    {
+      "path": "LIFEOS/DOCUMENTATION/Hermes",
+      "retired": "2026-11-01",
+      "note": "Hermes sidecar retired: replaced by Relay, the native Claude Code agent over iMessage (LIFEOS/RELAY)"
+    },
+    {
+      "path": "LIFEOS/DOCUMENTATION/Setup/Hermes.md",
+      "retired": "2026-11-01",
+      "note": "Hermes sidecar retired: replaced by Relay, the native Claude Code agent over iMessage (LIFEOS/RELAY)"
+    },
+    {
+      "path": "LIFEOS/PULSE/modules/hermes.ts",
+      "retired": "2026-11-01",
+      "note": "Hermes sidecar retired: replaced by Relay, the native Claude Code agent over iMessage (LIFEOS/RELAY)"
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/components/HermesFiles.tsx",
+      "retired": "2026-11-01",
+      "note": "Hermes sidecar retired: replaced by Relay, the native Claude Code agent over iMessage (LIFEOS/RELAY)"
+    },
+    {
+      "path": "skills/Hermes",
+      "retired": "2026-11-01",
+      "note": "Hermes sidecar retired: replaced by Relay, the native Claude Code agent over iMessage (LIFEOS/RELAY)"
+    },
+    {
+      "path": "skills/LifeOS/References/HermesSidecar.md",
+      "retired": "2026-11-01",
+      "note": "Hermes sidecar retired: replaced by Relay, the native Claude Code agent over iMessage (LIFEOS/RELAY)"
+    },
+    {
+      "path": "hooks/Safety.hook.ts",
       "retired": "2026-10-24",
-      "note": "The Pi front door was retired on the principal's word; the file is removed."
+      "note": "The per-call permission auto-approver, deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it here prunes its PermissionRequest registration on installs upgraded in place from 7.x (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/AgentBudget.hook.ts",
+      "retired": "2026-10-24",
+      "note": "Per-call guard hook deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it prunes its hook registration on installs upgraded in place (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/BashSystemWriteGuard.hook.ts",
+      "retired": "2026-10-24",
+      "note": "Per-call guard hook deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it prunes its hook registration on installs upgraded in place (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/CommunicationSkillGuard.hook.ts",
+      "retired": "2026-10-24",
+      "note": "Per-call guard hook deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it prunes its hook registration on installs upgraded in place (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/EgressClassGuard.hook.ts",
+      "retired": "2026-10-24",
+      "note": "Per-call guard hook deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it prunes its hook registration on installs upgraded in place (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/ISAStaleWriteGuard.hook.ts",
+      "retired": "2026-10-24",
+      "note": "Per-call guard hook deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it prunes its hook registration on installs upgraded in place (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/PreToolGuard.hook.ts",
+      "retired": "2026-10-24",
+      "note": "Per-call guard hook deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it prunes its hook registration on installs upgraded in place (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/PublicPushGate.hook.ts",
+      "retired": "2026-10-24",
+      "note": "Per-call guard hook deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it prunes its hook registration on installs upgraded in place (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/SubagentFallbackGuard.hook.ts",
+      "retired": "2026-10-24",
+      "note": "Per-call guard hook deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it prunes its hook registration on installs upgraded in place (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/SubagentShipGuard.hook.ts",
+      "retired": "2026-10-24",
+      "note": "Per-call guard hook deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it prunes its hook registration on installs upgraded in place (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/SystemFileGuard.hook.ts",
+      "retired": "2026-10-24",
+      "note": "Per-call guard hook deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it prunes its hook registration on installs upgraded in place (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/TaintGuard.hook.ts",
+      "retired": "2026-10-24",
+      "note": "Per-call guard hook deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it prunes its hook registration on installs upgraded in place (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/VoiceEgressGuard.hook.ts",
+      "retired": "2026-10-24",
+      "note": "Per-call guard hook deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it prunes its hook registration on installs upgraded in place (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/WorkerRanGuard.hook.ts",
+      "retired": "2026-10-24",
+      "note": "Per-call guard hook deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it prunes its hook registration on installs upgraded in place (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/WorkerWrapperGuard.hook.ts",
+      "retired": "2026-10-24",
+      "note": "Per-call guard hook deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it prunes its hook registration on installs upgraded in place (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/ContextReduction.hook.sh",
+      "retired": "2026-10-24",
+      "note": "Per-call guard hook deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it prunes its hook registration on installs upgraded in place (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/lib/data-classification.ts",
+      "retired": "2026-10-24",
+      "note": "Library of the per-call guard hooks deleted with them (native-security ISC-7, GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/lib/development-build-guard-core.ts",
+      "retired": "2026-10-24",
+      "note": "Library of the per-call guard hooks deleted with them (native-security ISC-7, GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/lib/development-edit-gate-core.ts",
+      "retired": "2026-10-24",
+      "note": "Library of the per-call guard hooks deleted with them (native-security ISC-7, GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/lib/egress-class-core.ts",
+      "retired": "2026-10-24",
+      "note": "Library of the per-call guard hooks deleted with them (native-security ISC-7, GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/lib/enforcer-shapes.ts",
+      "retired": "2026-10-24",
+      "note": "Library of the per-call guard hooks deleted with them (native-security ISC-7, GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/lib/env-read.ts",
+      "retired": "2026-10-24",
+      "note": "Library of the per-call guard hooks deleted with them (native-security ISC-7, GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/lib/gate-code-files.ts",
+      "retired": "2026-10-24",
+      "note": "Library of the per-call guard hooks deleted with them (native-security ISC-7, GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/lib/owned-destination.ts",
+      "retired": "2026-10-24",
+      "note": "Library of the per-call guard hooks deleted with them (native-security ISC-7, GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/lib/publish-shape.ts",
+      "retired": "2026-10-24",
+      "note": "Library of the per-call guard hooks deleted with them (native-security ISC-7, GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/lib/safety-classifier.ts",
+      "retired": "2026-10-24",
+      "note": "Library of the per-call guard hooks deleted with them (native-security ISC-7, GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/lib/skill-creation-guard-core.ts",
+      "retired": "2026-10-24",
+      "note": "Library of the per-call guard hooks deleted with them (native-security ISC-7, GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/lib/untrusted-bash-sources.ts",
+      "retired": "2026-10-24",
+      "note": "Library of the per-call guard hooks deleted with them (native-security ISC-7, GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "LIFEOS/TOOLS/GuardReplay.ts",
+      "retired": "2026-10-24",
+      "note": "Replay harness for the per-call guard hooks, deleted with them (native-security ISC-7, GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "LIFEOS/ASSAY/Replay.ts",
+      "retired": "2026-10-24",
+      "note": "Replay harness for the per-call guard hooks, deleted with them (native-security ISC-7, GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/FleetFreezeGuard.hook.ts",
+      "retired": "2026-10-24",
+      "note": "Per-call guard hook deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it prunes its hook registration on installs upgraded in place (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/McpSendGateWrapper.hook.ts",
+      "retired": "2026-10-24",
+      "note": "Per-call guard hook deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it prunes its hook registration on installs upgraded in place (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/ProofGate.hook.ts",
+      "retired": "2026-10-24",
+      "note": "Per-call guard hook deleted in favour of Claude Code native permission rules (native-security ISC-7). Retiring it prunes its hook registration on installs upgraded in place (GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/lib/record-verdict.ts",
+      "retired": "2026-10-24",
+      "note": "Library of the per-call guard hooks deleted with them (native-security ISC-7, GHSA-mvr8-hph6-wxhm, @mj-deving)."
+    },
+    {
+      "path": "hooks/UpdateCounts.hook.ts",
+      "retired": "2026-11-09",
+      "note": "SessionEnd hook folded into hooks/SessionEndMaintenance.hook.ts, which runs the same count update in process under one timeout (FUNCTIONHOOKS ISA ISC-240). Retiring it prunes its SessionEnd registration on installs upgraded in place."
+    },
+    {
+      "path": "hooks/DocIntegrity.hook.ts",
+      "retired": "2026-11-09",
+      "note": "SessionEnd hook folded into hooks/SessionEndMaintenance.hook.ts, which runs the same doc-integrity steps in process under one timeout (FUNCTIONHOOKS ISA ISC-240). Retiring it prunes its SessionEnd registration on installs upgraded in place."
+    },
+    {
+      "path": "hooks/IntegrityCheck.hook.ts",
+      "retired": "2026-11-09",
+      "note": "SessionEnd hook folded into hooks/SessionEndMaintenance.hook.ts, which runs the same system-integrity step in process under one timeout; the old name collided with /ic (FUNCTIONHOOKS ISA ISC-240). Retiring it prunes its SessionEnd registration on installs upgraded in place."
+    },
+    {
+      "path": "hooks/HookHealer.hook.ts",
+      "retired": "2026-11-09",
+      "note": "SessionStart exec-bit sweep with nothing left to heal once every hook registers as bun <path> (FUNCTIONHOOKS ISA ISC-241); deleted as an unused hook (ISC-230). Retiring it prunes its SessionStart registration on installs upgraded in place."
+    },
+    {
+      "path": "skills/LifeOS/install/CLAUDE.template.md",
+      "retired": "2026-11-08",
+      "note": "The public install no longer places a CLAUDE.md (Release ISA ISC-48): the lifeos launcher loads the startup files through LIFEOS/TOOLS/StartupContext.ts, as on the private install. OverlaySystem backs up and removes a config-root CLAUDE.md written from this template and leaves one the user wrote."
+    },
+    {
+      "path": "skills/LifeOS/Tools/ActivateImports.ts",
+      "retired": "2026-11-08",
+      "note": "Setup step 8 uncommented the identity @-imports in the template CLAUDE.md; with no CLAUDE.md shipped there is nothing to activate (Release ISA ISC-48)."
+    },
+    {
+      "path": "LIFEOS/ROUTER/CheckerYield.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/Depth.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/FableLegs.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/FrontDoor.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/Holdout.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/LaneConsensus.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/LaneEval.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/LaneQuestions.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/LaneTrain.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/RealPrompts.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/RouteAudit.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/RouteCheck.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/RouterQuestions.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/ThinkingQuestions.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/ThinkingRules.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/FableThink.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/fixtures/labels",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/fixtures/lane-eval.jsonl",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/fixtures/lane-holdout.jsonl",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/lane-model.json",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/ROUTER/thinking-model.json",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/SOCRATES/adapters/router.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/TOOLS/AgentState.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/TOOLS/BriefGate.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "LIFEOS/TOOLS/RouteTrail.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "hooks/lib/delegation.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "hooks/lib/lane-rules.ts",
+      "retired": "2026-11-10",
+      "note": "Routing machinery cut (overengineered): routing is PREFERENCES § Routing, applied by the session model. Router.ts keeps lanes, resolve, status and models."
+    },
+    {
+      "path": "agents/Gemini.md",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "hooks/handlers/DocCrossRefIntegrity.ts",
+      "retired": "2026-11-08",
+      "note": "Dead hook handler removed; nothing registered or imported it. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "hooks/lib/spend-auditor-prompt.md",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "hooks/lib/taint.ts",
+      "retired": "2026-11-01",
+      "note": "Removed with the code that claimed a retired injection protection; prompt-injection defense is one system (Security/SecurityModel.md). Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "hooks/LoopDetector.hook.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "LIFEOS/ALGORITHM/AlgorithmReference.md",
+      "retired": "2026-11-06",
+      "note": "Its sections moved into the Constitution; the file was removed. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/ALGORITHM/v8.45.0.md",
+      "retired": "2026-11-03",
+      "note": "Superseded Algorithm version; only the version LATEST names ships. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/Censvs.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/genera.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/ids.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/index.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/live/atlas.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/live/isa.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/live/proposal.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/live/run.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/res.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/resolve.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/situation.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/sources/achilles.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/sources/atlas.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/sources/common.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/sources/errata.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/sources/hooks.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/sources/isa.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/sources/people.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/sources/skills.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/sources/socrates.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/sources/upgrades.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/sources/workflows.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/CENSVS/tools/seed-proposals.ts",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/DOCUMENTATION/Censvs/CensvsSystem.md",
+      "retired": "2026-11-05",
+      "note": "CENSVS was renamed Census (LIFEOS/CENSUS); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/DOCUMENTATION/Setup/Statvs.md",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/DOCUMENTATION/Statvs/StatvsSystem.md",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/PULSE/checks/life-morning-brief.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "LIFEOS/PULSE/checks/notification-governor.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "LIFEOS/PULSE/edit/edit-handler.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "LIFEOS/PULSE/HerdrBridge/bridge.ts",
+      "retired": "2026-10-29",
+      "note": "The Herdr bridge (remote terminal control) is maintainer-side and no longer ships. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/PULSE/HerdrBridge/lib.ts",
+      "retired": "2026-10-29",
+      "note": "The Herdr bridge (remote terminal control) is maintainer-side and no longer ships. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/PULSE/HerdrBridge/manage.ts",
+      "retired": "2026-10-29",
+      "note": "The Herdr bridge (remote terminal control) is maintainer-side and no longer ships. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/PULSE/HerdrBridge/package.json",
+      "retired": "2026-10-29",
+      "note": "The Herdr bridge (remote terminal control) is maintainer-side and no longer ships. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/PULSE/HerdrBridge/page.html",
+      "retired": "2026-10-29",
+      "note": "The Herdr bridge (remote terminal control) is maintainer-side and no longer ships. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/PULSE/lib/homographs.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "LIFEOS/PULSE/lib/provenance-watcher.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/public/fonts/FONTS-README.md",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/assistant/page.tsx",
+      "retired": "2026-10-28",
+      "note": "The Pulse /assistant page was removed. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/atlas/AtlasGraph.tsx",
+      "retired": "2026-11-05",
+      "note": "The Atlas map moved onto the shared Cortex graph renderer; AtlasGraph was removed. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/memory/knowledge/layout.tsx",
+      "retired": "2026-11-12",
+      "note": "Cortex now opens on the graph with a wiki sidebar; the old knowledge layout was removed. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/DEPLOY-V4.md",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/lib/canonical.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/lib/checkpoint.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/lib/mask.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/lib/merkle.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/lib/provenance.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/lib/row.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/lib/ship.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/lib/subject.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/tools/backfill-subject.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/tools/erase.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/tools/mask-audit.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/tools/mask-done.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/tools/rebuild.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/tools/rows-by-subject.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/tools/ship.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/tools/witness.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/worker/.gitignore",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/worker/CHANGELOG.md",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/worker/cloudflare.config.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/worker/package.json",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/worker/schema/control.sql",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/worker/schema/index.sql",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/worker/schema/migrations/0004_subject.sql",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/worker/src/erasure.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/worker/src/index-store.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/worker/src/index.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/worker/src/sequencer.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/core/worker/vite.config.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/index.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/backup.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/cloud.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/cloudRead.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/collect.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/collectConfig.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/collectState.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/compareCloud.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/consumer.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/cutover.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/drill.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/event.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/legacyOutbox.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/quality.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/reconcile.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/record.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/refuse.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/seal.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/turn.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/types.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/lib/views.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/Rewind.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/Statvs.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/streams.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/tools/Coverage.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/tools/MoveCursors.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/views/cloud-ids.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/views/event-keys.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/views/people-history.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/views/things.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/views/vigil-ledger.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/views/work.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/worker/.gitignore",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/worker/cloudflare.config.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/worker/package.json",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/worker/schema.sql",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/worker/src/index.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/STATVS/worker/vite.config.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/TOOLS/ApproveCurrentStateEntries.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "LIFEOS/TOOLS/CfEnv.help.md",
+      "retired": "2026-10-28",
+      "note": "CfEnv was renamed Airlock; the old help page was removed. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/TOOLS/ComputeGap.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "LIFEOS/TOOLS/FishTTS.ts",
+      "retired": "2026-10-29",
+      "note": "Fish Audio voice retired; ElevenLabs (ElevenTTS.ts) is the voice engine. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/TOOLS/InstallInboxSweep.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "LIFEOS/TOOLS/ProposeCurrentStateEntry.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "LIFEOS/TOOLS/StatvsAppRows.ts",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/TOOLS/Transcribe-bun.lock",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "LIFEOS/TOOLS/Transcribe-package.json",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "LIFEOS/TOOLS/VoiceMaster.ts",
+      "retired": "2026-10-29",
+      "note": "The voice server speaks every voice through ElevenTTS; VoiceMaster was removed. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "LIFEOS/TOOLS/WisdomCrossFrameSynthesizer.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "LIFEOS/TOOLS/WisdomDomainClassifier.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "LIFEOS/TOOLS/WisdomFrameUpdater.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Art/Lib/discord-bot.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Art/Lib/midjourney-client.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Art/Tools/GenerateMidjourneyImage.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Art/Tools/GeneratePrompt.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Council/RoundStructure.md",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/CreateCLI/Patterns.md",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/CreateCLI/TypescriptPatterns.md",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Fabric/Patterns/create_clint_summary/system.md",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Fabric/Patterns/threshold/system.md",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Interceptor/Tools/Pin.sh",
+      "retired": "2026-11-03",
+      "note": "Interceptor installs its extension from the Chrome Web Store and a signed package; the local extension pin and Pin.sh were retired. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "skills/Interceptor/Tools/VerifyViewport.ts",
+      "retired": "2026-11-02",
+      "note": "VerifyViewport's second browser was removed; Viewport.ts on the test profile replaces it. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "skills/LifeOSHooks/hooks/lib/injection-shapes.ts",
+      "retired": "2026-11-01",
+      "note": "Removed with the code that claimed a retired injection protection; prompt-injection defense is one system (Security/SecurityModel.md). Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "skills/Loop/SKILL.md",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Prompting/Templates/Evals/Comparison.hbs",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Prompting/Templates/Evals/Judge.hbs",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Prompting/Templates/Evals/Report.hbs",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Prompting/Templates/Evals/Rubric.hbs",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Prompting/Templates/Evals/TestCase.hbs",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Prompting/Templates/Tools/.gitignore",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Prompting/Templates/Tools/bun.lock",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Prompting/Templates/Tools/index.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Prompting/Templates/Tools/package.json",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Prompting/Templates/Tools/README.md",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Prompting/Templates/Tools/RenderTemplate.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Prompting/Templates/Tools/tsconfig.json",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Prompting/Templates/Tools/ValidateTemplate.ts",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/Statvs/Intents/Append.md",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "skills/Statvs/Intents/Coverage.md",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "skills/Statvs/Intents/Onboard.md",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "skills/Statvs/Intents/Query.md",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "skills/Statvs/Intents/Rebuild.md",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "skills/Statvs/Intents/Rewind.md",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "skills/Statvs/Intents/Status.md",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "skills/Statvs/SKILL.md",
+      "retired": "2026-11-02",
+      "note": "STATVS was renamed Replay (LIFEOS/REPLAY, skills/Replay); this is the old name's file. Public 8.761.0 shipped it, so an upgrade would leave it behind."
+    },
+    {
+      "path": "skills/Telos/ReportTemplate/public/Fonts/FONTS-README.md",
+      "retired": "2026-10-27",
+      "note": "Shipped by public v7.40.4; not in 8.761.0."
+    },
+    {
+      "path": "skills/BrightData",
+      "retired": "2026-11-28",
+      "note": "Folded into Research: its fetch ladder and MarkdownPreCheck.ts moved to skills/Research; the paid Bright Data tiers were dropped (no key held)."
+    },
+    {
+      "path": "skills/ComputerUse/Tools/BakeOff.ts",
+      "retired": "2026-11-29",
+      "note": "The second vision leg (OpenAI computer use through codex) was removed; with one leg there is nothing to compare."
+    },
+    {
+      "path": "skills/ComputerUse/Intents/BakeOff.md",
+      "retired": "2026-11-29",
+      "note": "The second vision leg (OpenAI computer use through codex) was removed; with one leg there is nothing to compare."
+    },
+    {
+      "path": "skills/ComputerUse/Instructions.md",
+      "retired": "2026-11-29",
+      "note": "Instructions file for the removed codex vision leg. The remaining leg carries its step prompt in Tools/ClaudeLeg.ts."
     },
     {
       "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/1255-03abe64618dd94f9.js",
@@ -3154,279 +4389,1119 @@
       "note": "Shipped by public v7.40.4; not in 8.761.0."
     },
     {
-      "path": "LIFEOS/PULSE/Observability/public/fonts/FONTS-README.md",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/DOCUMENTATION/Bunker/BunkerSystem.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "LIFEOS/PULSE/checks/life-morning-brief.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/DOCUMENTATION/Feed/FeedSystem.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "LIFEOS/PULSE/checks/notification-governor.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/DOCUMENTATION/Lockbox/LockboxSystem.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "LIFEOS/PULSE/edit/edit-handler.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/DOCUMENTATION/Pulse/DaSubsystem.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "LIFEOS/PULSE/lib/homographs.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/ERRATA/triage-model.json",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "LIFEOS/PULSE/lib/provenance-watcher.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Dashboard/preview.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "LIFEOS/TOOLS/ApproveCurrentStateEntries.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/index.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "LIFEOS/TOOLS/ComputeGap.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/1252-c2a8acec76a9aedd.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "LIFEOS/TOOLS/InstallInboxSweep.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/1255-7c565b91f1c0321f.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "LIFEOS/TOOLS/ProposeCurrentStateEntry.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/1409-41b1b739bac2a194.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "LIFEOS/TOOLS/Transcribe-bun.lock",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/1511.4f3908670f085edd.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "LIFEOS/TOOLS/Transcribe-package.json",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/1a258343-673a5dd2fa216e2a.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "LIFEOS/TOOLS/WisdomCrossFrameSynthesizer.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/2389.c2b875b85539f7e2.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "LIFEOS/TOOLS/WisdomDomainClassifier.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/2401-cd976205aebe32d5.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "LIFEOS/TOOLS/WisdomFrameUpdater.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/2460-5a069c3ae33c1b0f.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "agents/Gemini.md",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/3050-9a2973a5eb31e305.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "hooks/BashSystemWriteGuard.hook.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/3090-71379c7cfe9f8fe1.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "hooks/CommunicationSkillGuard.hook.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/3443-30a7ef6b97379995.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "hooks/ContextReduction.hook.sh",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/3556-93bc8796b628573b.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "hooks/EgressClassGuard.hook.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/3623-8d23d7fe0c66c55f.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "hooks/ISAStaleWriteGuard.hook.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/3850-53c8297145480689.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "hooks/LoopDetector.hook.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/4022.f6fd1fdb7a8dc18f.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "hooks/PreToolGuard.hook.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/4209-6973cc5ce14bc982.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "hooks/PublicPushGate.hook.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/443-a060a224894e4da3.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "hooks/Safety.hook.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/4676-e90c1535244fb9a2.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "hooks/SystemFileGuard.hook.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/4702-a4d446d12fdcfc20.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "hooks/VoiceEgressGuard.hook.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/4782-cd976205aebe32d5.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "hooks/lib/data-classification.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/5369-32af7f56960756f0.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "hooks/lib/egress-class-core.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/5490-98196d1616395030.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "hooks/lib/safety-classifier.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/5689-639f436a05250ed8.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "hooks/lib/spend-auditor-prompt.md",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/6076-ccced6eee6351144.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Art/Lib/discord-bot.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/6108-0451c412091bb274.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Art/Lib/midjourney-client.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/6329-72bd64ad2062b97c.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Art/Tools/GenerateMidjourneyImage.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/6993-468b5f1903171e72.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Art/Tools/GeneratePrompt.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/6998-33f1313aec88109d.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Council/RoundStructure.md",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/7031-caaecdcc36b03ca1.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/CreateCLI/Patterns.md",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/7163-cd976205aebe32d5.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/CreateCLI/TypescriptPatterns.md",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/7290-26bba30f9820bdf1.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Fabric/Patterns/create_clint_summary/system.md",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/7802-76834193b2189374.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Fabric/Patterns/threshold/system.md",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/7871.c429fcb5f93b0f3e.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Loop/SKILL.md",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/7892-dbab9098d2e3b155.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Prompting/Templates/Evals/Comparison.hbs",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/7954-df25c39985e1884e.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Prompting/Templates/Evals/Judge.hbs",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/8128-102c92c7038c9bf0.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Prompting/Templates/Evals/Report.hbs",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/8331-cb9253db956e953c.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Prompting/Templates/Evals/Rubric.hbs",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/9389-12398a9d410b2e84.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Prompting/Templates/Evals/TestCase.hbs",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/9456-c4c2a4a1e00b45e7.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Prompting/Templates/Tools/.gitignore",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/_not-found/page-c8b8f1e8fe493083.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Prompting/Templates/Tools/README.md",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/achilles/page-21ca4cf76ed39ec7.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Prompting/Templates/Tools/RenderTemplate.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/agents/page-038a3cc09bc16a05.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Prompting/Templates/Tools/ValidateTemplate.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/air/page-bcac734b5adf1e54.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Prompting/Templates/Tools/bun.lock",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/algorithm/page-998ef54cfe2f5be3.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Prompting/Templates/Tools/index.ts",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/assets/page-1dabac2aa256deba.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Prompting/Templates/Tools/package.json",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/assistant/page-3328f763f25cf3e1.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Prompting/Templates/Tools/tsconfig.json",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/atlas/page-52a8f4aa1835eafd.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     },
     {
-      "path": "skills/Telos/ReportTemplate/public/Fonts/FONTS-README.md",
-      "retired": "2026-10-27",
-      "note": "Shipped by public v7.40.4; not in 8.761.0."
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/books/page-f6fcb662f8a75cd4.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/bunker/page-0fb23996145c86f5.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/business/page-71f42f7b80df88c5.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/conduit/page-20ed1568087ff2eb.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/content/page-f58ce06c9db178d0.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/corpus/page-d47cecca1d32d9a4.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/docs/layout-c0326b0fb3f39464.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/docs/page-360be19808a4113f.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/finances/page-ce2866ef49d33cc7.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/gear/page-8522ae5627bbf3d9.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/growth/page-57e09689c2b775cb.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/health/page-baa6c71e8d7bd242.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/hooks/page-aea48611ac10b63c.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/house/page-3c1504de81ead121.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/hypotheses/page-f41b22a8870c27ea.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/knowledge/graph/page-a2e9f048c66f3b69.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/knowledge/page-ed5448cdec7be324.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/layout-de62d8e4d2d2fb88.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/ledger/page-258828676878f2b7.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/life/page-4b7b59d5ed82428c.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/local/page-ef1f0bda16267092.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/memory/graph/page-59f7aa3c381a1227.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/memory/knowledge/layout-9e5284e353d6f582.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/memory/knowledge/page-c3a05b831f27e563.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/memory/page-283fe61cabab4dd7.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/page-3b90e8e317421cfd.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/performance/page-76f1d6ef3b35f520.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/prioritize/page-d441750582819f24.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/projects/page-31309ae77e307338.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/relay/page-37d37f3fa84e725c.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/review/page-204f0016829fedc8.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/running/page-2afbf916ed676eb2.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/security/page-39aa86f8155b346e.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/share/page-ff7033914f043098.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/skills/page-d0779a2048728e85.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/socrates/page-abc5a2be8252074a.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/styleguide/page-27f82031b0538885.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/synapse/page-82b80f5724b05dce.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/system/graph/page-590d102668245e5e.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/system/layout-064ba261e6baec10.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/system/page-d62b8d03d4ee9652.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/telos/item/page-1faeb6b125653800.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/telos/page-bdd6ffb1a09cf0a0.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/today/page-f5737e1ac375d0b2.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/upgrades/page-181bd0cd105e09f3.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/usage/page-7363e4dd8e5af885.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/velocity/commits/page-3c81e89a272f53b2.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/velocity/page-453e0c0b5ce6145f.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/velocity/prs/page-7d36a6fdcd98333b.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/vera/page-2cae0aeefc649487.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/vigil/page-bf102772343dc933.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/work/page-cd9f846762bb5261.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/workflows/page-8310f971b3fdc3a5.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/workflows/v2/page-f9d75d01e4a98748.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/main-app-c040eb5795fd69c4.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/main-b5b34f995c4f61d5.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/webpack-708ba210c6beec98.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/css/6e08742c73bab2fe.css",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/css/a543aa355651937f.css",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/release-f8ced2d7c1dd01d763600678/_buildManifest.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/release-f8ced2d7c1dd01d763600678/_ssgManifest.js",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/assets.html",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/assets.txt",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/assistant.html",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/assistant.txt",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/hypotheses.html",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/hypotheses.txt",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/knowledge.html",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/knowledge.txt",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/knowledge/graph.html",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/knowledge/graph.txt",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/projects.html",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/projects.txt",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/running.html",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/running.txt",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/upgrades.html",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/upgrades.txt",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/workflows/v2.html",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/workflows/v2.txt",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/assets/page.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/house/camera-previews.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/hypotheses/page.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/knowledge/graph/page.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/knowledge/page.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/projects/page.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/running/page.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/telos/_v7/dimension-bars.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/telos/_v7/hat.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/telos/_v7/horizon.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/telos/_v7/modal.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/telos/_v7/rings.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/telos/_v7/trace.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/telos/_v7/why.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/upgrades/page.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/workflows/principal-tz.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/workflows/sample.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/workflows/v2/page.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/components/LifeCard.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/components/SystemHealthPanel.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/components/activity/AgentSwimLane.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/components/activity/ChartRenderer.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/components/activity/EventRow.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/components/activity/EventTimeline.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/components/activity/IntensityBar.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/components/activity/LivePulseChart.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/components/health/TrendBoard.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/components/ui/badge.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/components/ui/card.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/components/ui/chart.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/components/ui/progress.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/components/ui/separator.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/components/wiki/MarkdownRenderer.test.tsx",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/hooks/useAdvancedMetrics.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/hooks/useAgentEvents.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/hooks/useChartData.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/hooks/useHeatLevel.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/lib/local-api.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Tools/MarkTemplate.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/checks/example-check.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/checks/poller-meta-monitor.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/lib/cache.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/modules/wiki.ts.gotchas.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/pulse-old.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/start-pulse.sh",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/TOOLS/DevGate.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/TOOLS/IscTier.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/TOOLS/Muse.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "hooks/lib/intent-voice.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "hooks/lib/progressive-memory.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "hooks/lib/retrieval-worker.ts",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Fabric/Evals/HeldOut/RhetoricalLens.json",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/HillClimb/Tools/fixtures/film-30s-r2-a-round-1.json",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/HillClimb/Tools/fixtures/film-30s-r2-a-round-2.json",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/HillClimb/Tools/fixtures/film-30s-r3-a-round-1.json",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/HillClimb/Tools/fixtures/film-30s-r3-a-round-2.json",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/HillClimb/Tools/fixtures/film-30s-r4-a-round-1.json",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/HillClimb/Tools/fixtures/film-30s-r4-a-round-2.json",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Interceptor/.gitignore",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Interceptor/Intents/CaptureBackgroundedApp.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Interceptor/Intents/DispatchAppleEvent.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Interceptor/Intents/DriveBackgroundedApp.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Interceptor/Intents/DriveRichEditor.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Interceptor/Intents/MultiPageCompare.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Interceptor/Intents/OverrideXhr.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Interceptor/Intents/ReadAndExtract.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Interceptor/Intents/ReadAxTree.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Interceptor/Intents/RecordAndReplayMacFlow.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Interceptor/Intents/ScreenshotForVlm.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Interceptor/Intents/TrustedInputGate.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Interceptor/Intents/VmLifecycle.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Interceptor/References/CommandReference.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Research/Intents/AnalyzeAiTrends.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Research/Intents/ClaudeResearch.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Research/Intents/DeepInvestigation.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Research/Intents/ExtensiveResearch.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Research/Intents/ExtractAlpha.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Research/Intents/ExtractKnowledge.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Research/Intents/Fabric.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Research/Intents/QuickResearch.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Research/Intents/Retrieve.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Research/Intents/StandardResearch.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Research/Intents/Verify.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Research/Intents/WebScraping.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Research/Intents/YoutubeExtraction.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Research/Intents/research.mjs",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Research/QuickReference.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Research/SourceRoutingProtocol.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Research/Templates/MarketResearch.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "skills/Research/Templates/ThreatLandscape.md",
+      "retired": "2026-12-10",
+      "note": "Shipped by public v8.761.0; not in v10.0.215.1."
     }
   ]
 }

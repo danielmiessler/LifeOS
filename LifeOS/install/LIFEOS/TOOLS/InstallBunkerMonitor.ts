@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.11
+ * @version 1.0.3.11
  * InstallBunkerMonitor.ts — Materialize com.lifeos.bunkermonitor.plist.template and bootstrap it.
  *
  *   bun ~/.claude/LIFEOS/TOOLS/InstallBunkerMonitor.ts             # install

@@ -27,8 +27,7 @@ bun ${LIFEOS_SKILL_DIR}/Tools/SuiteManager.ts list      # what exists + last res
 
 Every run persists full per-trial transcripts to `MEMORY/STATE/Evals-Results/<suite>/<run_id>/run.json` (Anthropic gate: never trust a score until the transcripts are read).
 
-A `glance` row is answered by `bunker test` in the Bunker runner, never here (CreateSuite § Inputs, Suite or glance row). The Bunker runner is maintainer-only; on a public install, run a judged-assert suite here instead.
-> The Bunker CLI is maintainer-private and not in the public release; run code rows with `bun test ./<path>` and suite rows with `bun skills/Assay/Tools/EvalRunner.ts`.
+On a public install, run a judged-assert suite here instead.
 
 ## Output format
 

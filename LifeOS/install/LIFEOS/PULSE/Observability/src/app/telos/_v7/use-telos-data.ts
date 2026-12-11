@@ -1,8 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiError, useApi } from "@/lib/api";
-import { TELOS as FALLBACK, type Telos } from "./data";
+import { useTemplateMode } from "@/lib/use-template-mode";
+import { isScaffoldRow, sampleOf, type SampleTag } from "@/lib/samples";
+import { ownTelosDimensions, type Telos } from "./data";
+import { plainDeep } from "./plain";
 
 // Type-stable skeleton for personalized installs where the API returns null
 // for a field that hasn't been populated yet. Substituting empty arrays /
@@ -39,31 +42,77 @@ const EMPTY: Telos = {
   recommendedNextAction: null,
 };
 
-// Three rendering states, decided by the API's `meta.isPersonalized` flag:
-//
-//   FRESH INSTALL   — meta.isPersonalized === false  → showcase fixture
-//                     (so the dashboard isn't empty before /interview runs)
-//   PERSONALIZED    — meta.isPersonalized === true   → real where populated,
-//                     null/empty elsewhere (renderers show empty-state hints)
-//   API ERROR       — meta missing / network failure → showcase fixture
-//                     (keep the page useful when the daemon isn't reachable)
-//
-// Empty arrays and null fields stay empty/null on personalized installs so a
-// half-populated TELOS renders accurately — never with sample data leaking in.
-type ApiTelos = Partial<Telos> & { meta?: { isPersonalized?: boolean } };
+// The page draws only what the API returned: real where populated, null/empty
+// elsewhere (renderers show the shared empty state). `meta.isPersonalized` says
+// whether any TELOS content exists yet; a fresh install is the same payload with
+// nothing in it, so it draws the invitation to set Telos up, never sample data.
+// An unreachable daemon is an error state (see useTelosData), not a page of samples.
+export type ApiTelos = Partial<Telos> & { meta?: { isPersonalized?: boolean } };
 
-function mergeTelos(api: ApiTelos | null): { telos: Telos; isPersonalized: boolean } {
-  if (!api) return { telos: FALLBACK, isPersonalized: false };
+/** The TELOS lists whose rows carry an id other rows link to. */
+const ID_LISTS = ["problems", "missions", "goals", "challenges", "strategies"] as const;
+/** Prose the server writes from the rows; one that quotes a placeholder is the template's sentence, not the reader's. */
+const PROSE = ["currentStateNarrative", "idealStateNarrative", "synthesisParagraph", "recommendedNextAction"] as const;
+const QUOTES_SCAFFOLD = /\(sample\b/i;
+
+type Row = Record<string, unknown>;
+const rowsOf = (v: unknown): Row[] | null => (Array.isArray(v) ? (v.filter((r) => r && typeof r === "object") as Row[]) : null);
+
+/**
+ * A set-up TELOS without the shipped scaffold's placeholder rows (Pulse ISA F67). A reader who has written some of TELOS
+ * still has the scaffold's `(sample) …` rows in the sections they have not reached; those are not theirs and no Sample
+ * mark covers them, so the page leaves them out, along with every link to them and any server prose that quotes them.
+ * Pure: the answer is never changed.
+ */
+export function withoutScaffold(api: ApiTelos): ApiTelos {
+  const out: Row = { ...api };
+  const gone = new Set<string>();
+  for (const key of ID_LISTS) {
+    const rows = rowsOf(api[key]);
+    if (!rows) continue;
+    out[key] = rows.filter((r) => {
+      const placeholder = isScaffoldRow(r.title);
+      if (placeholder && r.id != null) gone.add(String(r.id));
+      return !placeholder;
+    });
+  }
+  // A row of the reader's that links to a placeholder keeps the link to nothing out.
+  const unlink = (r: Row): Row =>
+    Object.fromEntries(Object.entries(r).map(([k, v]) => [k, Array.isArray(v) && v.every((x) => typeof x === "string") ? v.filter((x) => !gone.has(x)) : v]));
+  if (gone.size) for (const key of ID_LISTS) out[key] = rowsOf(out[key])?.map(unlink) ?? out[key];
+  for (const key of ["dimensions", "snapshot"] as const) {
+    const rows = rowsOf(api[key]);
+    if (rows) out[key] = rows.filter((r) => !isScaffoldRow(r.label));
+  }
+  for (const key of ["currentStateBullets", "idealStateBullets"] as const) {
+    const rows = rowsOf(api[key]);
+    if (!rows) continue;
+    const mine = rows.filter((r) => !isScaffoldRow(r.label) && !isScaffoldRow(r.value));
+    out[key] = mine.length ? mine : null;
+  }
+  const prefs = api.preferences as Record<string, unknown> | undefined;
+  if (prefs && typeof prefs === "object") {
+    out.preferences = Object.fromEntries(Object.entries(prefs).map(([k, v]) => [k, Array.isArray(v) ? v.filter((x) => !isScaffoldRow(x)) : v]));
+  }
+  for (const key of PROSE) if (typeof api[key] === "string" && QUOTES_SCAFFOLD.test(api[key] as string)) out[key] = null;
+  const segments = rowsOf(api.synthesisSegments);
+  if (segments?.some((s) => QUOTES_SCAFFOLD.test(String(s.text ?? "")) || (s.id != null && gone.has(String(s.id))))) out.synthesisSegments = null;
+  return out as ApiTelos;
+}
+
+export function mergeTelos(given: ApiTelos | null): { telos: Telos; isPersonalized: boolean } {
+  if (!given) return { telos: EMPTY, isPersonalized: false };
+  // The shipped sample is drawn whole under its mark; the reader's own TELOS is drawn without the scaffold's placeholders.
+  const api = sampleOf(given) ? given : withoutScaffold(given);
   const isPersonalized = api.meta?.isPersonalized === true;
-  if (!isPersonalized) return { telos: FALLBACK, isPersonalized: false };
 
-  // Personalized: pass through what the API returned, but for null/missing
-  // fields use EMPTY (type-stable blanks) — never FALLBACK fixture content.
-  // This is what gives the renderer "real or empty, never sample".
+  // Pass through what the API returned, but for null/missing fields use EMPTY
+  // (type-stable blanks). This is what gives the renderer "real or empty".
   const passthrough = <K extends keyof Telos>(key: K): Telos[K] => {
     const v = api[key];
     if (v === null || v === undefined) return EMPTY[key];
-    return v as Telos[K];
+    // Display strings in plain words (no .md names, backticks or file stems as words); ids and file names untouched.
+    return plainDeep(v as Telos[K]);
   };
   return {
     isPersonalized,
@@ -103,17 +152,17 @@ export function useTelosData(): {
   refetch: () => void;
   error: string | null;
   isPersonalized: boolean;
+  /** The shipped sample's tag while TELOS was never set up (Pulse ISA F67); null on the reader's own TELOS. */
+  sample: SampleTag | null;
 } {
-  // Start null (renders the loading state), NOT the FALLBACK fixture. With
-  // FALLBACK as initial state, every fetch-latency window and every failed
-  // fetch showed SAMPLE DATA on a fully personalized install — the principal
-  // sees "sample build push" template text over his real life data
-  // (2026-06-09 incident). Fixture is allowed ONLY after the API confirms
-  // meta.isPersonalized === false (a genuine fresh install).
+  // Start null (renders the loading state). A fetch-latency window or a failed
+  // fetch must never draw a stand-in page over a personalized install.
   const [telos, setTelos] = useState<Telos | null>(null);
   const [isPersonalized, setIsPersonalized] = useState<boolean>(false);
   const [payloadError, setPayloadError] = useState<string | null>(null);
   const query = useApi<any>("/api/telos/overview");
+  // The same flag /life and the "template content" banner read: the template's sample currents are not the reader's own.
+  const template = useTemplateMode();
   const { refetch: queryRefetch, data: payload, error: fetchError } = query;
 
   const refetch = useCallback(() => {
@@ -128,8 +177,7 @@ export function useTelosData(): {
       setIsPersonalized(merged.isPersonalized);
       setPayloadError(null);
     } else {
-      // Error from the API: keep telos null so the page shows the error
-      // state — never the sample fixture.
+      // Error from the API: keep telos null so the page shows the error state.
       setPayloadError(payload?.error ?? "empty response");
     }
   }, [payload]);
@@ -139,5 +187,10 @@ export function useTelosData(): {
     ? fetchError instanceof ApiError ? `status ${fetchError.status}` : fetchError.message
     : payloadError;
 
-  return { telos, refetch, error, isPersonalized };
+  // The shipped sample's dimensions are drawn as the sample they are, under its mark; only the template's own placeholder
+  // currents, with no sample over them, read as not measured.
+  const sample = sampleOf(payload);
+  const own = useMemo(() => (telos && template && !sample ? { ...telos, dimensions: ownTelosDimensions(telos.dimensions, true) } : telos), [telos, template, sample]);
+
+  return { telos: own, refetch, error, isPersonalized, sample };
 }

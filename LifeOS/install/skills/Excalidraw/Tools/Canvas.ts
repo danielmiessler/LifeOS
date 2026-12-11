@@ -14,7 +14,8 @@ const PORT = process.env.EXCALIDRAW_PORT ?? "3579";
 
 const proc = Bun.spawn(["bunx", PKG, ...process.argv.slice(2)], {
   env: {
-    ...process.env,
+    // Third-party package: never hand it the session's secrets (API keys, tokens, passwords).
+    ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/KEY|TOKEN|SECRET|PASSWORD|PASSPHRASE|CREDENTIAL/i.test(k))),
     PORT,
     EXPRESS_SERVER_URL: process.env.EXPRESS_SERVER_URL ?? `http://127.0.0.1:${PORT}`,
   },

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.7.20
+ * @version 1.0.7.27
  * LearningPatternSynthesis - Aggregate ratings into actionable patterns
  *
  * Analyzes the Errata ledger (replacement since 2026-09-20) to find recurring patterns
@@ -45,7 +45,9 @@ import {
 } from "./RecurrenceLedger";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { bumpMemoryGeneration } from "./MemoryRetriever";
+import { invariant } from "./Invariant";
 import { ErrataStore } from "../ERRATA/Store";
+import type { Erratum } from "../ERRATA/Schema";
 
 // ============================================================================
 // Configuration
@@ -93,12 +95,24 @@ interface Rating {
   comment?: string;
 }
 
-function loadRatings(): Rating[] {
-  return new ErrataStore().all().flatMap((e) => {
-    if (e.rating === null && e.kind !== "praise") return [];
+/** Errata ledger lines that did not parse, from the last loadRatings() call (public issue #2511, @drpaulobernardy). */
+let lastRatingsSkipped = 0;
+
+/** The kinds Errata counts as a complaint (the same set as NEGATIVE_KINDS in LIFEOS/ERRATA/Errata.ts). */
+const NEGATIVE_KINDS: ReadonlySet<string> = new Set(["complaint", "correction", "bug", "incident"]);
+
+/**
+ * Errata rows → rating signals. An unrated correction or complaint (SatisfactionCapture writes them with no number,
+ * and RecurrenceLedger leaves them to this path) enters as an implicit 1, so it reaches the deriver; a duplicate row
+ * never counts twice (public issue #2842, @drpaulobernardy). Unrated praise is an implicit 10, as before.
+ */
+export function ratingsFromErrata(rows: Pick<Erratum, "ts" | "rating" | "kind" | "status" | "complaint" | "context">[]): Rating[] {
+  return rows.flatMap((e) => {
+    const unratedNegative = e.rating === null && NEGATIVE_KINDS.has(e.kind) && e.status !== "duplicate";
+    if (e.rating === null && e.kind !== "praise" && !unratedNegative) return [];
     return [{
       timestamp: e.ts,
-      rating: e.rating ?? 10,
+      rating: e.rating ?? (unratedNegative ? 1 : 10),
       session_id: e.context.session_id ?? "",
       source: e.rating === null ? "implicit" : "explicit",
       sentiment_summary: e.complaint,
@@ -108,10 +122,22 @@ function loadRatings(): Rating[] {
   });
 }
 
+function loadRatings(): Rating[] {
+  const store = new ErrataStore();
+  lastRatingsSkipped = store.rawLines().skipped;
+  return ratingsFromErrata(store.all());
+}
+
+/** Mean of the explicitly rated rows, or null when none was rated: a placeholder rating is never printed as a mean (#2842). */
+function ratedMean(rows: Rating[]): number | null {
+  const rated = rows.filter((r) => r.source === "explicit");
+  return rated.length ? rated.reduce((s, r) => s + r.rating, 0) / rated.length : null;
+}
+
 interface PatternGroup {
   pattern: string;
   count: number;
-  avgRating: number;
+  avgRating: number | null; // null when no row in the group carried a rating (#2842)
   avgConfidence: number;
   examples: string[];
 }
@@ -162,9 +188,7 @@ function groupToPatternGroups(
       examples.some(e => e === r.sentiment_summary)
     );
 
-    const avgRating = matchingRatings.length > 0
-      ? matchingRatings.reduce((sum, r) => sum + r.rating, 0) / matchingRatings.length
-      : 5;
+    const avgRating = ratedMean(matchingRatings);
 
     const avgConfidence = matchingRatings.length > 0
       ? matchingRatings.reduce((sum, r) => sum + r.confidence, 0) / matchingRatings.length
@@ -222,7 +246,7 @@ function analyzeRatings(ratings: Rating[], period: string): SynthesisResult {
   // Generate top issues (most common frustrations)
   const topIssues = frustrations
     .slice(0, 3)
-    .map(f => `${f.pattern} (${f.count} occurrences, avg rating ${f.avgRating.toFixed(1)})`);
+    .map(f => `${f.pattern} (${f.count} occurrences${f.avgRating === null ? "" : `, avg rating ${f.avgRating.toFixed(1)}`})`);
 
   // Generate recommendations based on patterns
   const recommendations: string[] = [];
@@ -288,7 +312,7 @@ ${result.topIssues.length > 0
       content += `### ${f.pattern}
 
 - **Occurrences:** ${f.count}
-- **Avg Rating:** ${f.avgRating.toFixed(1)}
+- **Avg Rating:** ${f.avgRating === null ? "unrated" : f.avgRating.toFixed(1)}
 - **Confidence:** ${(f.avgConfidence * 100).toFixed(0)}%
 - **Examples:**
 ${f.examples.map(e => `  - "${e}"`).join('\n')}
@@ -308,7 +332,7 @@ ${f.examples.map(e => `  - "${e}"`).join('\n')}
       content += `### ${s.pattern}
 
 - **Occurrences:** ${s.count}
-- **Avg Rating:** ${s.avgRating.toFixed(1)}
+- **Avg Rating:** ${s.avgRating === null ? "unrated" : s.avgRating.toFixed(1)}
 - **Examples:**
 ${s.examples.map(e => `  - "${e}"`).join('\n')}
 
@@ -353,7 +377,7 @@ function writeSynthesis(result: SynthesisResult, period: string): string {
 // Hypothesis Generation (Proactive Deriver Loop)
 // ============================================================================
 //
-// Reads recent Errata (replacement since 2026-09-20), REFLECTIONS, FAILURES, and WORK/*/ISA.md
+// Reads recent Errata, REFLECTIONS, FAILURES, and WORK/*/ISA.md
 // content within a window. Clusters by lexical overlap. Emits ≤3 hypothesis
 // notes per run that meet floors (confidence ≥ 0.6, sample ≥ 5).
 // Idempotent via claim-hash dedup against the prior 30 days.
@@ -374,14 +398,14 @@ interface HypothesisFrontmatter {
 // replay fixture that PROVES the class isn't handled yet. The fix is done
 // through the normal Algorithm; a now-green fixture is promoted into the
 // blocking corpus by the fixture promoter. No model-authored code touches a hook.
-interface HealingFixtureProposal {
+export interface HealingFixtureProposal {
   rationale: string;
   surface: "hook" | "rule" | "skill" | "settings";
   fixture: object;      // ReplayFixture-shaped, validated + verified RED at draft
   pending_slug: string; // where it landed under test/regression/pending/
 }
 
-interface HypothesisCandidate {
+export interface HypothesisCandidate {
   slug: string;
   claim: string;
   target_frame: string;
@@ -397,10 +421,24 @@ interface HypothesisCandidate {
   healing?: HealingFixtureProposal;
 }
 
-interface DeriverState {
+/**
+ * What the healing step last ruled for one failure class. A "drafted" ruling keeps its fixture in pending/ until a human promotes or removes it;
+ * "context-only" and "already-green" are the model's answers that no fixture is wanted now, kept for a cooldown and for the hook inventory they were made against.
+ */
+export interface HealingRuling {
+  outcome: "drafted" | "context-only" | "already-green";
+  ruled_at: string;
+  inventory: string;
+  rationale?: string;
+  surface?: HealingFixtureProposal["surface"];
+  pending_slug?: string;
+}
+
+export interface DeriverState {
   schema_version: number;
   last_run: string | null;
   claim_hashes: Record<string, { hash: string; archived_at: string | null; status: string }>;
+  healing_rulings?: Record<string, HealingRuling>;
 }
 
 function parseWindow(arg: string | undefined): number {
@@ -412,18 +450,35 @@ function parseWindow(arg: string | undefined): number {
   return n;
 }
 
-function readDeriverState(): DeriverState {
+function readDeriverState(repair: boolean): DeriverState {
   if (!fs.existsSync(HYPOTHESES_STATE_FILE)) {
     return { schema_version: 1, last_run: null, claim_hashes: {} };
   }
   try {
     return JSON.parse(fs.readFileSync(HYPOTHESES_STATE_FILE, "utf-8"));
-  } catch {
+  } catch (e) {
+    // An unparseable state file is kept aside and named, never replaced silently, so the claim-hash dedupe it
+    // holds survives (public issue #2709, @drpaulobernardy).
+    const reason = e instanceof Error ? e.message : String(e);
+    if (repair) {
+      const aside = `${HYPOTHESES_STATE_FILE}.corrupt-${Date.now()}`;
+      try { fs.renameSync(HYPOTHESES_STATE_FILE, aside); } catch { /* best effort: still start empty */ }
+      console.error(`[hypotheses] state file unreadable (${reason}); moved aside to ${aside} and starting empty`);
+    } else {
+      console.error(`[hypotheses] state file unreadable (${reason}); left unchanged for preview`);
+    }
     return { schema_version: 1, last_run: null, claim_hashes: {} };
   }
 }
 
+const RULING_OUTCOMES: readonly string[] = ["drafted", "context-only", "already-green"];
+
 function writeDeriverState(state: DeriverState): void {
+  for (const [classId, r] of Object.entries(state.healing_rulings ?? {})) {
+    invariant(classId.length > 0 && RULING_OUTCOMES.includes(r.outcome), `healing ruling for "${classId}" has an unknown outcome ${String(r.outcome)}`);
+    invariant(Number.isFinite(Date.parse(r.ruled_at)) && typeof r.inventory === "string" && r.inventory.length > 0, `healing ruling for "${classId}" lacks a date or hook inventory`);
+    invariant(r.outcome !== "drafted" || (typeof r.pending_slug === "string" && r.pending_slug.length > 0), `drafted healing ruling for "${classId}" names no pending fixture`);
+  }
   const tmp = HYPOTHESES_STATE_FILE + ".tmp";
   fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
   fs.renameSync(tmp, HYPOTHESES_STATE_FILE);
@@ -502,19 +557,26 @@ function listExistingFrames(): { name: string; body: string }[] {
   return out;
 }
 
-function suggestTargetFrame(claim: string, frames: { name: string; body: string }[]): string {
-  const claimTokens = new Set(claim.toLowerCase().split(/[^a-z0-9]+/).filter(t => t.length > 3));
-  let best = { name: "new", overlap: 0 };
+// public issue #2379, @czarekzm — the target is chosen from the hypothesis topic
+// only (its pattern name or class id), never the templated claim text, and only
+// against frame NAMES, never bodies. Scoring the claim against bodies let template
+// words ("recurring failure class events example") push every hypothesis to the
+// first graduated frame. A frame named exactly like the slug is the target; else a
+// frame matches only when every name token longer than 3 chars is in the topic, the
+// frame with the most such tokens wins, and anything else is "new" (ISA ISC-37/38).
+export function suggestTargetFrame(topic: string, slug: string, frames: { name: string; body: string }[]): string {
+  const tokens = (s: string) => s.toLowerCase().split(/[^a-z0-9]+/).filter(t => t.length > 3);
+  const bySlug = frames.find(f => f.name === slug);
+  if (bySlug) return bySlug.name;
+  const topicTokens = new Set(tokens(topic));
+  let best = { name: "new", hits: 0 };
   for (const f of frames) {
-    const titleTokens = new Set(f.name.toLowerCase().split(/[^a-z0-9]+/).filter(t => t.length > 3));
-    let overlap = 0;
-    for (const t of claimTokens) if (titleTokens.has(t)) overlap += 2;
-    // Body token overlap (cheap top-line heuristic — count claim tokens appearing in body)
-    const bodyLower = f.body.toLowerCase();
-    for (const t of claimTokens) if (bodyLower.includes(t)) overlap += 1;
-    if (overlap > best.overlap) best = { name: f.name, overlap };
+    const nameTokens = tokens(f.name);
+    if (nameTokens.length === 0) continue;
+    if (!nameTokens.every(t => topicTokens.has(t))) continue;
+    if (nameTokens.length > best.hits) best = { name: f.name, hits: nameTokens.length };
   }
-  return best.overlap >= 3 ? best.name : "new";
+  return best.name;
 }
 
 function alreadyInFrame(claim: string, frames: { name: string; body: string }[]): boolean {
@@ -540,7 +602,7 @@ function slugifyClaim(claim: string): string {
     .slice(0, 60) || "untitled";
 }
 
-function buildHypothesisFromCluster(
+export function buildHypothesisFromCluster(
   patternName: string,
   examples: string[],
   ratings: Rating[],
@@ -556,10 +618,13 @@ function buildHypothesisFromCluster(
   const confidence = Math.min(avgConfidence * 0.6 + sizeFactor * 0.4, 1.0);
   if (confidence < HYPO_CONFIDENCE_FLOOR) return null;
 
+  // Direction reads every signal (an unrated correction counts as a 1); the claim prints a mean only over rated
+  // rows, and none when the cluster had no rated row (public issue #2842, @drpaulobernardy).
   const avgRating = matching.reduce((s, r) => s + r.rating, 0) / matching.length;
   const direction = avgRating <= 4 ? "frustration" : avgRating >= 7 ? "satisfaction" : "mixed";
+  const shownMean = ratedMean(matching);
 
-  const claim = `Recurring ${patternName.toLowerCase()} pattern (${matching.length} signals, avg rating ${avgRating.toFixed(1)}/10) — ${direction} cluster.`;
+  const claim = `Recurring ${patternName.toLowerCase()} pattern (${matching.length} signals${shownMean === null ? "" : `, avg rating ${shownMean.toFixed(1)}/10`}) — ${direction} cluster.`;
 
   if (alreadyInFrame(claim, frames)) return null;
 
@@ -571,10 +636,11 @@ function buildHypothesisFromCluster(
       ? `Refuted if next ${matching.length} signals matching "${patternName}" average rating ≤ 4.`
       : `Refuted if next ${matching.length} signals matching "${patternName}" cluster confidence < ${HYPO_CONFIDENCE_FLOOR}.`;
 
+  const slug = slugifyClaim(`${patternName}-${direction}`);
   return {
-    slug: slugifyClaim(`${patternName}-${direction}`),
+    slug,
     claim,
-    target_frame: suggestTargetFrame(claim, frames),
+    target_frame: suggestTargetFrame(patternName, slug, frames),
     confidence: Number(confidence.toFixed(2)),
     evidence_signals: evidence,
     falsifier,
@@ -586,9 +652,7 @@ function buildHypothesisFromCluster(
   };
 }
 
-// Classes the deriver must NOT hypothesize about — mechanism-free noise that
-// two improvement passes (2026-08-10, 2026-08-17) both dispositioned STALE and
-// archived, only for raw event volume to regenerate the same dead hypothesis.
+// Exclude mechanism-free event classes: volume alone cannot identify a fixable cause.
 // A class earns a row here only via an improvement-pass disposition; remove the
 // row if the class ever correlates with a captured failure.
 const SUPPRESSED_OBS_CLASSES = new Set<string>([
@@ -606,10 +670,11 @@ function buildObservabilityCandidate(
   const confidence = Math.min(0.6 + cluster.count * 0.02, 0.95);
   const topExample = cluster.examples[0] ? ` Top example: ${cluster.examples[0].slice(0, 160)}` : "";
   const claim = `Recurring failure class ${cluster.classId} — ${cluster.count} events in ${windowDays}d, last ${cluster.lastSeen.slice(0, 10)}.${topExample}`;
+  const slug = slugifyClaim(cluster.classId.replace(/[:]/g, " "));
   return {
-    slug: slugifyClaim(cluster.classId.replace(/[:]/g, " ")),
+    slug,
     claim,
-    target_frame: suggestTargetFrame(claim, frames),
+    target_frame: suggestTargetFrame(cluster.classId, slug, frames),
     confidence: Number(confidence.toFixed(2)),
     evidence_signals: cluster.sigRefs,
     falsifier: `Refuted if class ${cluster.classId} logs zero events over the next ${windowDays}d of normal operation.`,
@@ -668,7 +733,13 @@ function validateDraftedFixture(raw: any, log: string[], classId: string): any |
   };
 }
 
-export async function proposeHealingFixture(c: HypothesisCandidate, log: string[]): Promise<HealingFixtureProposal | null> {
+/** Where a class's drafted fixture lands under pending/: class-derived and safe as a directory name. */
+export const pendingSlugFor = (classId: string): string => slugifyClaim(classId.replace(/[:]/g, " ")).slice(0, 60) || "unknown";
+
+/** What the model ruled when it answered but drafted no fixture; a failed or malformed call is never reported here. */
+export type HealingRuled = (outcome: "context-only" | "already-green") => void;
+
+export async function proposeHealingFixture(c: HypothesisCandidate, log: string[], ruled?: HealingRuled): Promise<HealingFixtureProposal | null> {
   const { inference } = await import("./Inference");
   // The hook-replay harness lives in test/, which does not ship in the public
   // payload — degrade gracefully instead of crashing the deriver on installs
@@ -725,6 +796,8 @@ export async function proposeHealingFixture(c: HypothesisCandidate, log: string[
 
   if (!out.surface || out.surface === "context" || !out.fixture) {
     log.push(`fixture-context-only: ${c.class_id}`);
+    // A reply with a surface is a ruling that no fixture is wanted; one with no surface is malformed, and is asked again.
+    if (out.surface) ruled?.("context-only");
     return null;
   }
   const fixture = validateDraftedFixture(out.fixture, log, c.class_id!);
@@ -733,10 +806,10 @@ export async function proposeHealingFixture(c: HypothesisCandidate, log: string[
   // Verify the fixture is RED right now — that IS the proof the gap is real.
   // A green fixture means the class is already handled; don't file it.
   const result = runFixture(fixture);
-  if (result.ok) { log.push(`fixture-already-green: ${c.class_id} (class already handled)`); return null; }
+  if (result.ok) { log.push(`fixture-already-green: ${c.class_id} (class already handled)`); ruled?.("already-green"); return null; }
 
   // Land it in the quarantine dir (non-blocking). Slug is class-derived + safe.
-  const pendingSlug = slugifyClaim(c.class_id!.replace(/[:]/g, " ")).slice(0, 60) || "unknown";
+  const pendingSlug = pendingSlugFor(c.class_id!);
   const dir = path.join(PENDING_DIR, pendingSlug);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, "fixture.json"), JSON.stringify(fixture, null, 2) + "\n");
@@ -888,15 +961,71 @@ function appendDeriverLog(lines: string[]): void {
   fs.appendFileSync(DERIVER_LOG, entry);
 }
 
+export const HEALING_RULING_COOLDOWN_DAYS = 14;
+
+export interface HealingDeps {
+  /** Classes whose fixture was promoted: never drafted again. */
+  healed: Set<string>;
+  propose: (c: HypothesisCandidate, log: string[], ruled: HealingRuled) => Promise<HealingFixtureProposal | null>;
+  /** Identifies the hooks the model chose among; a ruling made against other hooks is asked again. */
+  inventory: string;
+  pendingDir?: string;
+  now?: number;
+}
+
+/**
+ * The healing step for the candidates about to be emitted. A class whose drafted fixture still waits in pending/ keeps it (the live
+ * hypothesis shows it again) and is not drafted over; a class the model ruled needs no fixture (context-only, already green) is not asked
+ * again inside the cooldown or while the hook inventory it was ruled against stands. Only an answer is remembered: a failed, unparseable or
+ * malformed call leaves no ruling and is asked again next run.
+ */
+export async function draftHealingFixtures(emit: HypothesisCandidate[], state: DeriverState, log: string[], deps: HealingDeps): Promise<void> {
+  const rulings = (state.healing_rulings ??= {});
+  const pendingDir = deps.pendingDir ?? PENDING_DIR;
+  const now = deps.now ?? Date.now();
+  let drafted = 0;
+  for (const c of emit) {
+    if (drafted >= HEALING_MAX_PER_RUN) break;
+    if (c.source !== "observability" || !c.class_id) continue;
+    if (c.cluster_size < HEALING_RECURRENCE_THRESHOLD || deps.healed.has(c.class_id)) continue;
+    const prior = rulings[c.class_id];
+    if (prior?.outcome === "drafted" && prior.pending_slug) {
+      const file = path.join(pendingDir, prior.pending_slug, "fixture.json");
+      if (fs.existsSync(file)) {
+        try {
+          c.healing = { rationale: prior.rationale ?? "", surface: prior.surface ?? "hook", fixture: JSON.parse(fs.readFileSync(file, "utf-8")), pending_slug: prior.pending_slug };
+          c.enforcement_surface = c.healing.surface;
+          log.push(`fixture-pending-kept: ${c.class_id} → pending/${prior.pending_slug}`);
+          continue;
+        } catch { /* an unreadable pending fixture is drafted again below */ }
+      }
+    } else if (prior && prior.inventory === deps.inventory && now - Date.parse(prior.ruled_at) < HEALING_RULING_COOLDOWN_DAYS * 86_400_000) {
+      log.push(`healing-ruling-cached: ${c.class_id} (${prior.outcome}, ruled ${prior.ruled_at.slice(0, 10)})`);
+      continue;
+    }
+    try {
+      const ruled: { v: "context-only" | "already-green" | null } = { v: null };
+      const h = await deps.propose(c, log, (o) => { ruled.v = o; });
+      const at = new Date(now).toISOString();
+      if (h) {
+        c.healing = h; drafted++;
+        rulings[c.class_id] = { outcome: "drafted", ruled_at: at, inventory: deps.inventory, rationale: h.rationale, surface: h.surface, pending_slug: h.pending_slug };
+      } else if (ruled.v) {
+        rulings[c.class_id] = { outcome: ruled.v, ruled_at: at, inventory: deps.inventory };
+      }
+    } catch (e: any) {
+      log.push(`fixture-step-error: ${c.class_id} — ${String(e?.message ?? e).split("\n")[0]}`);
+    }
+  }
+}
+
 export async function runDeriver(opts: { window: number; dryRun: boolean; noInference?: boolean }): Promise<{ emitted: number; updated: number; expired: number }> {
   const log: string[] = [];
   log.push(`run: window=${opts.window}d dry-run=${opts.dryRun}`);
 
-  fs.mkdirSync(HYPOTHESES_DIR, { recursive: true });
-  fs.mkdirSync(HYPOTHESES_ARCHIVE_DIR, { recursive: true });
+  if (!opts.dryRun) fs.mkdirSync(HYPOTHESES_ARCHIVE_DIR, { recursive: true });
 
-  let state = readDeriverState();
-  state = pruneStateClaimHashes(state);
+  const state = pruneStateClaimHashes(readDeriverState(!opts.dryRun));
 
   const expired = opts.dryRun ? 0 : expirySweep(state, log);
 
@@ -904,12 +1033,16 @@ export async function runDeriver(opts: { window: number; dryRun: boolean; noInfe
   const cutoff = Date.now() - opts.window * 86400 * 1000;
   const allRatings = loadRatings();
   const ratings = allRatings.filter(r => new Date(r.timestamp).getTime() >= cutoff);
-  const obsClusters = collectObservabilityClusters(opts.window);
-  log.push(`signals: total=${allRatings.length} in_window=${ratings.length} obs_clusters=${obsClusters.length}`);
+  let obsSkipped = 0;
+  const obsClusters = collectObservabilityClusters(opts.window, () => { obsSkipped++; });
+  const skippedLines = lastRatingsSkipped + obsSkipped;
+  log.push(`signals: total=${allRatings.length} in_window=${ratings.length} obs_clusters=${obsClusters.length} skipped_lines=${skippedLines}`);
+  if (skippedLines > 0) console.error(`[deriver] ${skippedLines} unparseable line(s) skipped (errata=${lastRatingsSkipped}, observability=${obsSkipped})`);
 
   if (ratings.length === 0 && obsClusters.length === 0) {
     log.push("no signals in window — nothing to do");
-    if (!opts.dryRun) appendDeriverLog(log);
+    if (opts.dryRun) console.log(log.join("\n"));
+    else appendDeriverLog(log);
     return { emitted: 0, updated: 0, expired };
   }
 
@@ -964,7 +1097,7 @@ export async function runDeriver(opts: { window: number; dryRun: boolean; noInfe
   if (opts.dryRun) {
     log.push(`dry-run: would emit ${emit.length} hypotheses`);
     for (const c of emit) log.push(`  ${c.slug} (src=${c.source}, conf=${c.confidence}, samples=${c.cluster_size})`);
-    appendDeriverLog(log);
+    console.log(log.join("\n"));
     return { emitted: emit.length, updated: 0, expired };
   }
 
@@ -972,19 +1105,7 @@ export async function runDeriver(opts: { window: number; dryRun: boolean; noInfe
   // draft ≤PATCH_MAX_PER_RUN diffs. Failures degrade to prose-only notes.
   if (!opts.noInference) {
     // Already-healed classes (a fixture landed and was promoted) are skipped.
-    const healed = new Set(readPatchRegistry().map(p => p.class_id));
-    let drafted = 0;
-    for (const c of emit) {
-      if (drafted >= HEALING_MAX_PER_RUN) break;
-      if (c.source !== "observability" || !c.class_id) continue;
-      if (c.cluster_size < HEALING_RECURRENCE_THRESHOLD || healed.has(c.class_id)) continue;
-      try {
-        const h = await proposeHealingFixture(c, log);
-        if (h) { c.healing = h; drafted++; }
-      } catch (e: any) {
-        log.push(`fixture-step-error: ${c.class_id} — ${String(e?.message ?? e).split("\n")[0]}`);
-      }
-    }
+    await draftHealingFixtures(emit, state, log, { healed: new Set(readPatchRegistry().map(p => p.class_id)), propose: proposeHealingFixture, inventory: claimHash(hookInventory()) });
   }
 
   let emitted = 0;
@@ -1103,7 +1224,15 @@ if (values.hypothesize) {
     console.error("error:", e.message);
     process.exit(1);
   }
-  const { emitted, updated, expired } = await runDeriver({ window: windowDays, dryRun: !!values["dry-run"], noInference: !!values["no-inference"] });
+  let derived: { emitted: number; updated: number; expired: number };
+  try {
+    derived = await runDeriver({ window: windowDays, dryRun: !!values["dry-run"], noInference: !!values["no-inference"] });
+  } catch (e: any) {
+    // The failure lands in deriver.log beside the successful runs (public issue #2511, @drpaulobernardy).
+    if (!values["dry-run"]) { try { appendDeriverLog([`error: ${String(e?.message ?? e).slice(0, 500)}`]); } catch { /* the log is best-effort */ } }
+    throw e;
+  }
+  const { emitted, updated, expired } = derived;
   if (values["once-daily"] && !values["dry-run"]) {
     try { fs.writeFileSync(onceStamp, `${localToday}\n`); } catch { /* stamp failure never fails the run */ }
   }

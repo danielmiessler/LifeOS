@@ -11,7 +11,8 @@
  */
 import { existsSync, readdirSync, realpathSync, readFileSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { loadRegistry } from "../../ASSAY/Assay.ts";
+// The registry reader alone: Assay.ts would bring the whole eval engine, its label and proof stores, into every cloud runner bundle (2026-11-24).
+import { readRegistry } from "../../ASSAY/Registry.ts";
 
 const LIFEOS_DIR = resolve(import.meta.dir, "..", "..");
 
@@ -169,7 +170,7 @@ export function readPromptFile(home: string, file: string): string {
 
 /** The registered Glance caller names, read through Glance's own registry loader. */
 export function glanceCallerNames(): Set<string> {
-  return new Set(Object.keys(loadRegistry().callers));
+  return new Set(Object.keys(readRegistry().callers));
 }
 
 /* ── SOP resolution (ISC-139) ───────────────────────────────────────────── */

@@ -2,7 +2,8 @@
 import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { atomicWriteText } from "../lib/atomic-write";
-import { parseFrontmatter, serializeFrontmatter } from "../lib/frontmatter";
+import { parseFrontmatter, setFrontmatterKeys } from "../lib/frontmatter";
+import { dayKey } from "../../TOOLS/lib/Timezone";
 
 const args = process.argv.slice(2);
 if (args.length === 0 || args[0] === "--help") {
@@ -16,12 +17,14 @@ if (!existsSync(target)) {
   process.exit(1);
 }
 
-const fm = parseFrontmatter(readFileSync(target, "utf8"));
+const original = readFileSync(target, "utf8");
+const fm = parseFrontmatter(original);
 if (fm.data.provenance === "customized") {
   console.log(`already customized: ${target}`);
   process.exit(0);
 }
 
-const next = serializeFrontmatter({ ...fm.data, provenance: "customized", last_updated: new Date().toISOString().slice(0, 10) }, fm.body);
+// Edit the two keys in place: nested YAML and key order stay as written (public issue #2532).
+const next = setFrontmatterKeys(original, { provenance: "customized", last_updated: dayKey(new Date())! }); // local day, not UTC: public issue #2851, @MatiasBarboza
 atomicWriteText(target, next);
 console.log(`✓ marked customized: ${target}`);

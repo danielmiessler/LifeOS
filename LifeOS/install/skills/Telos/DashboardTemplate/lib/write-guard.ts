@@ -24,7 +24,7 @@ type HeaderSource = { get(name: string): string | null }
  * neither header is a command-line client, not a browser, and passes.
  * TELOS_DASHBOARD_ALLOWED_HOSTS (comma separated host:port) extends the host list.
  */
-export function crossOriginRefusal(headers: HeaderSource, env: NodeJS.ProcessEnv = process.env): string | null {
+export function crossOriginRefusal(headers: HeaderSource, env: Record<string, string | undefined> = process.env): string | null {
   const host = (headers.get('host') ?? '').toLowerCase()
   const hostname = host.replace(/:\d+$/, '')
   const extra = (env.TELOS_DASHBOARD_ALLOWED_HOSTS ?? '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean)
@@ -118,7 +118,7 @@ const REGION_RE = /^<!--\s*AUTOMATED:BEGIN\s+([A-Za-z0-9_-]+)\s*-->\s*$[\s\S]*?^
 export function changedAutomatedRegions(before: string, after: string): string[] {
   const regions = (text: string) => {
     const out = new Map<string, string>()
-    for (const m of text.matchAll(REGION_RE)) out.set(m[1], (out.get(m[1]) ?? '') + m[0])
+    for (const [whole, name] of text.matchAll(REGION_RE)) if (name) out.set(name, (out.get(name) ?? '') + whole)
     return out
   }
   const a = regions(before)

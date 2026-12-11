@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.4.15
+ * @version 1.0.4.18
  * DocCheck.ts — Documentation integrity verifier
  *
  * Extracts path references from markdown docs, verifies they exist on disk,
@@ -156,9 +156,9 @@ function extractPathRefs(content: string, docPath: string): PathRef[] {
 const incomplete: string[] = [];
 
 /** List a directory. ENOENT on an optional dir is a legitimate absence; any other failure removes checks and is recorded. */
-function listDir(dir: string, optional: boolean): string[] {
+function listDir(dir: string, optional: boolean) {
   try {
-    return readdirSync(dir);
+    return readdirSync(dir, { withFileTypes: true });
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (!(optional && code === 'ENOENT')) {
@@ -171,20 +171,24 @@ function listDir(dir: string, optional: boolean): string[] {
 function findDocs(): string[] {
   const docs: string[] = [];
 
-  // LifeOS system docs (LIFEOS_SYSTEM_PROMPT.md still lives at LifeOS root)
-  for (const f of listDir(LIFEOS_DIR, false)) {
+  // LifeOS system docs (CONSTITUTION.md still lives at LifeOS root)
+  for (const { name: f } of listDir(LIFEOS_DIR, false)) {
     if (f.endsWith('.md')) docs.push(join(LIFEOS_DIR, f));
   }
 
   // LifeOS documentation subsystem docs (relocated from LifeOS root in v5)
-  const docsDir = join(LIFEOS_DIR, 'DOCUMENTATION');
-  for (const f of listDir(docsDir, true)) {
-    if (f.endsWith('.md')) docs.push(join(docsDir, f));
+  function addSystemDocs(dir: string, optional: boolean): void {
+    for (const entry of listDir(dir, optional)) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) addSystemDocs(path, false);
+      else if (entry.name.endsWith('.md')) docs.push(path);
+    }
   }
+  addSystemDocs(join(LIFEOS_DIR, 'DOCUMENTATION'), true);
 
   // Security docs
   const secDir = join(LIFEOS_DIR, 'USER', 'SECURITY');
-  for (const f of listDir(secDir, true)) {
+  for (const { name: f } of listDir(secDir, true)) {
     // ported from public PR #1741, @elhoim — `.yml` is as valid a YAML suffix as `.yaml`
     if (f.endsWith('.md') || f.endsWith('.yaml') || f.endsWith('.yml')) docs.push(join(secDir, f));
   }

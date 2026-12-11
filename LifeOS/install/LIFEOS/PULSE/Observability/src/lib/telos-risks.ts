@@ -24,8 +24,8 @@ export function riskHref(id: string): string | null {
 export function parseLifeRiskData(value: unknown): LifeRiskData | null {
   if (!value || typeof value !== "object") return null;
   const body = value as Record<string, unknown>;
-  if (!Array.isArray(body.risks) || !Array.isArray(body.errors)) return null;
-  const errors = body.errors.filter((e): e is string => typeof e === "string");
+  if (!Array.isArray(body.risks)) return null;
+  const errors = Array.isArray(body.errors) ? body.errors.filter((e): e is string => typeof e === "string") : [];
   const text = (v: unknown) => typeof v === "string" ? v : "";
   const coverage = (value: unknown): Coverage => {
     if (!value || typeof value !== "object") return { state: "unknown", text: "" };

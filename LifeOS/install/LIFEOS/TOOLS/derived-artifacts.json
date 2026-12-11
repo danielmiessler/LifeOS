@@ -1,7 +1,7 @@
 [
   { "path": "MEMORY/STATE/advisory-readback.json", "writer": "hooks/lib/advisory-readback.ts", "maxAgeHours": 24, "note": "Updated by the per-session SessionStart advisory readback." },
   { "path": "MEMORY/STATE/algorithm-tab-summary.json", "writer": "LIFEOS/PULSE/modules/algorithm-tab.ts", "maxAgeHours": null, "note": "Generated only when the Algorithm tab explicitly requests regeneration." },
-  { "path": "MEMORY/STATE/atlas-insights.json", "writer": "LIFEOS/PULSE/modules/atlas.ts", "maxAgeHours": null, "note": "Generated only when the Atlas surface explicitly requests inference." },
+  { "path": "MEMORY/STATE/atlas-insights.json", "writer": "LIFEOS/CENSUS/estate/Insights.ts", "maxAgeHours": null, "note": "Generated only when the Atlas surface explicitly requests inference." },
   { "path": "MEMORY/STATE/capabilities-statusline.txt", "writer": "LIFEOS/TOOLS/Doctor.ts", "maxAgeHours": null, "note": "Written only when the explicit Doctor capability probe runs." },
   { "path": "MEMORY/STATE/delta-surface-heartbeat", "writer": "hooks/MemoryDeltaSurface.hook.ts", "maxAgeHours": 24, "note": "Updated by the per-turn memory delta hook." },
   { "path": "MEMORY/STATE/estate-chip.json", "writer": "LIFEOS/TOOLS/EstateChip.ts", "maxAgeHours": null, "note": "Written only when the estate chip is explicitly refreshed." },
@@ -14,14 +14,11 @@
   { "path": "MEMORY/STATE/session-labels.json", "writer": "hooks/lib/session-identity.ts", "maxAgeHours": 24, "note": "Updated by per-turn session identity hooks." },
   { "path": "MEMORY/STATE/session-names.json", "writer": "hooks/lib/session-identity.ts", "maxAgeHours": 24, "note": "Updated by per-turn session identity hooks." },
   { "path": "MEMORY/STATE/skill-gap-nudge.json", "writer": "hooks/AlgorithmNudge.hook.ts", "maxAgeHours": null, "note": "Cross-session cooldown stamp, written only when the skill-gap nudge fires; its age measures quiet time, not staleness." },
-  { "path": "MEMORY/STATE/skill-usewhen-index.json", "writer": "hooks/AlgorithmNudge.hook.ts", "maxAgeHours": 24, "note": "Refreshed by the per-turn Algorithm nudge hook when its source generation changes." },
   { "path": "MEMORY/STATE/usage-cache.json", "writer": "hooks/handlers/UpdateCounts.ts", "maxAgeHours": 24, "note": "Updated by the per-turn usage-count handler." },
   { "path": "MEMORY/STATE/version-drift-nag.json", "writer": "hooks/VersionDrift.hook.ts", "maxAgeHours": null, "note": "Nag cooldown stamp, written only when VersionDrift nags; its age measures quiet time, not staleness." },
   { "path": "MEMORY/STATE/work-attention.json", "writer": "LIFEOS/TOOLS/WorkSweep.ts", "maxAgeHours": 26, "note": "Produced by the daily work sweep, with two hours of scheduling slack." },
   { "path": "MEMORY/STATE/work-digest.md", "writer": "LIFEOS/TOOLS/WorkSweep.ts", "maxAgeHours": 26, "note": "Produced by the daily work sweep, with two hours of scheduling slack." },
   { "path": "MEMORY/STATE/work.json", "writer": "hooks/lib/work-events.ts", "maxAgeHours": 24, "note": "Updated by per-turn work lifecycle hooks." },
-  { "path": "MEMORY/STATE/dev-gate-trivial.jsonl", "writer": "LIFEOS/TOOLS/DevGate.ts", "maxAgeHours": null, "note": "Appended only when a file is declared trivial through DevGate.ts trivial." },
-  { "path": "MEMORY/STATE/intent-voice", "writer": "hooks/lib/intent-voice.ts", "maxAgeHours": null, "note": "Per-session dedupe files, written when an intent is announced." },
   { "path": "MEMORY/STATE/isa-gate-deferred.jsonl", "writer": "hooks/ISAGate.hook.ts", "maxAgeHours": null, "note": "Appended only when ISAGate defers a finding." },
   { "path": "MEMORY/STATE/session-name-recalibration.json", "writer": "hooks/lib/session-identity.ts", "maxAgeHours": null, "note": "Written only when PromptProcessing recalibrates a native session name or a principal rename pins one; read by the session-naming hooks." }
 ]

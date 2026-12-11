@@ -6,7 +6,7 @@ evals:
     falsifier: "the reviewer finds the candidates materially repetitive, off-brief, or unable to support the requested choice"
 metadata:
   short-description: "Brainstorm diverse ideas in one pass, or expand seed corpora into synthetic examples and test sets. Multi-round evolution is HillClimb Ideate."
-version: 1.3.1
+version: 1.0.3.4
 description: "Single-pass divergent ideation via Verbalized Sampling: surfaces the strongest of several diverse candidates, or expands a seed corpus into an eval dataset. USE WHEN be creative, brainstorm, divergent ideas, creative solutions, maximum creativity, tree of thoughts, radically different, name this, creative angle, technical creativity, novel ideas, expand this corpus, synthetic data, generate diverse examples, create test set. NOT FOR evolving ideas over several rounds, multi-cycle ideation, breakthrough ideas, ideate or id8 (HillClimb Ideate), new causal explanations of a phenomenon (Novelty), or adversarial critique (RedTeam)."
 ---
 
@@ -49,7 +49,7 @@ First-time setup for the TechnicalCreativity vendor split is in [Setup.md](Setup
 
 ## Gotchas
 
-- **Verbalized Sampling adds nothing on tasks with one correct answer.** Use it where many answers are valid. A hill climb has one metric but many valid changes, so VS applies to its proposals (HillClimb Ideate), never to its keep decision (2026-10-11 analysis).
+- **Verbalized Sampling adds nothing on tasks with one correct answer.** Use it where many answers are valid. A hill climb has one metric but many valid changes, so VS applies to its proposals (HillClimb Ideate), never to its keep decision.
 - **The model's self-reported probabilities are not evidence of novelty.** Compare the candidates to each other.
 - **A single model's "diverse" set shares that model's defaults.** When diversity really matters (TechnicalCreativity, and HillClimb Ideate's rosters), generate or judge on a second vendor through `LIFEOS/TOOLS/Inference.ts --vendor`.
 - **Taste-judged briefs (voice, naming, visual concepts) belong on the Anthropic lanes; correctness-judged ones (algorithms, architectures) on the OpenAI lanes.** Pick the `--vendor` accordingly when an intent calls a model directly.

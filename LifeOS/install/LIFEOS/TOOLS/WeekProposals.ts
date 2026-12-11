@@ -3,7 +3,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getPrincipal } from "../../hooks/lib/identity";
-import { PRIVATE_SKILL_NAMES } from "./CodeDataBoundary.ts";
+import { PRIVATE_SKILL_NAMES, privateSkillsConfigPath } from "./CodeDataBoundary.ts";
 import { getClaudeDir, lifeosPath } from "./Paths";
 import { invariant } from "./Invariant";
 import { inference, type InferenceResult } from "./Inference";
@@ -38,6 +38,8 @@ export interface WeekProposalsResult {
   content: string;
 }
 
+const CALENDAR_READ_TIMEOUT_MS = 120_000;
+
 function localDate(date: Date): string {
   const parts = new Intl.DateTimeFormat("en-US", { timeZone: getPrincipal().timezone, year: "numeric", month: "2-digit", day: "2-digit" })
     .formatToParts(date);
@@ -49,17 +51,23 @@ function eventStart(event: CalendarEvent): string {
   return event.start?.dateTime ?? event.start?.date ?? "unscheduled";
 }
 
-// The calendar skill is private, so its name comes from the one boundary map
-// (the 8.0.0 release scrub replaced a hardcoded path here with a stub that
-// always threw, and the Sunday job failed silently for a week). An install
-// without one gets a failure artifact that says what to add, never a silent skip.
+// Resolve the calendar skill through the boundary map. If it is unconfigured, write a failure artifact
+// with setup information so the job's status stays visible.
 async function readCalendar(from: string, to: string): Promise<CalendarEvent[]> {
   const script = join(getClaudeDir(), "skills", PRIVATE_SKILL_NAMES.calendar, "Tools", "gcal.ts");
-  if (!existsSync(script)) {
-    throw new Error(`calendar integration not configured: no ${script}. Install a calendar skill whose Tools/gcal.ts answers \`list --from <iso> --to <iso> --max <n>\` with JSON {items: [...]}, and name its directory in LIFEOS_PRIVATE_SKILL_CALENDAR if it is not ${PRIVATE_SKILL_NAMES.calendar}`);
+  if (!PRIVATE_SKILL_NAMES.calendar || !existsSync(script)) {
+    throw new Error(`calendar integration not configured: no ${script}. Install a calendar skill whose Tools/gcal.ts answers \`list --from <iso> --to <iso> --max <n>\` with JSON {items: [...]}, and name its directory as "calendar" in ${privateSkillsConfigPath()} (or LIFEOS_PRIVATE_SKILL_CALENDAR)`);
   }
+  return runCalendarScript(script, from, to);
+}
+
+/** One `gcal.ts list` read; the calendar tool answers on its own clock, so a hung one is killed rather than waited on. */
+export async function runCalendarScript(script: string, from: string, to: string, timeoutMs = CALENDAR_READ_TIMEOUT_MS): Promise<CalendarEvent[]> {
   const child = Bun.spawn([process.execPath, script, "list", "--from", from, "--to", to, "--max", "100"], { stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
+  const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]).finally(() => clearTimeout(timer));
+  if (timedOut) throw new Error(`calendar read timed out after ${timeoutMs}ms`);
   if (code !== 0) throw new Error(`calendar read failed (${code}): ${stderr.trim() || stdout.trim()}`);
   const parsed = JSON.parse(stdout) as { items?: unknown; degraded?: unknown };
   if (!Array.isArray(parsed.items) || (Array.isArray(parsed.degraded) && parsed.degraded.length > 0)) {

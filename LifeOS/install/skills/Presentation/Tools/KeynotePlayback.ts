@@ -9,13 +9,11 @@
  * play them, each with `automaticPlay`; the last step is the advance to the next slide. Any earlier step
  * that is not automatic waits for a click: to the speaker, a slide that looks duplicated until advanced,
  * because the animation only starts on the second press. This is the oracle for autoplay.
- * KeynoteAutoplay.ts --check only rereads the field it wrote, and on 2026-10-04 that check passed while the
- * deck the speaker opened (an iCloud autosave of the build, never patched) waited for a click on every GIF.
+ * KeynoteAutoplay.ts --check reads values from the patched archive. Test the actual saved deck because another
+ * copy can have different playback settings.
  *
- * Why the export and not the slideshow: driving the slideshow ("show next", or arrow keys through System
- * Events) worked once, then failed with "No window" whenever another deck was open (2026-10-04). The export
- * agreed with the slideshow click count on patched and unpatched test decks, needs no focus, and never takes
- * over the speaker's screen. The deck is closed without saving.
+ * The HTML export provides the click count without relying on which Keynote window has focus or taking over the
+ * presentation display. The deck is closed without saving.
  * Exit: 0 no extra clicks, 1 extra clicks found, 2 usage or Keynote error.
  */
 
@@ -37,7 +35,7 @@ function run(argv) {
   for (let i = 0; !doc && i < 120; i++) { delay(0.5); doc = byName(); } // a large deck takes seconds to appear
   if (!doc) throw new Error("Keynote did not open " + path);
   // A large deck exports for longer than an AppleEvent waits (2 min). Keynote keeps exporting, so the deck stays
-  // open and the caller waits for the files to settle before closing it (2026-10-17, a 706 MB deck).
+  // open and the caller waits for the exported files to settle before closing it.
   try { K.export(doc, { to: Path(out), as: "HTML" }); }
   catch (e) { if (e.errorNumber === -1712) return "exporting"; try { doc.close({ saving: "no" }); } catch (e2) {} throw e; }
   try { doc.close({ saving: "no" }); } catch (e) {}

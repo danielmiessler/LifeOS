@@ -1,247 +1,300 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+// The Halo shell, adapted to a scrolling app. Brand mark (a ring with a chartreuse hand), Pulse, the page title,
+// the principal-zone date and clock, the controls with Agents pinned at the right, then the grouped nav
+// (components/nav/GroupNav, Pulse ISA F47): six groups named for what they are for, each opening a panel of its
+// pages with an icon and a plain line, the current group and page lit.
+//
+// Nav manifest is shared with the command palette — single source of truth.
+import { useState, useEffect, useMemo, useRef } from "react";
 import Link from "next/link";
-import Image from "next/image";
 import { usePathname } from "next/navigation";
 import { cn } from "@/lib/utils";
-import { Menu, X, Eye, Ghost } from "lucide-react";
+import { Eye, Ghost, LayoutGrid, MessageCircle, Search, SlidersHorizontal } from "lucide-react";
+import { headerAskAllowed, useAsk } from "@/components/Ask";
 import { useObserverMode } from "@/contexts/ObserverModeContext";
 import { TabFreshnessPill } from "@/components/TabFreshnessPill";
-// Nav manifest is shared with the command palette — single source of truth.
-// AGENTS (metaNav) is pinned in the right cluster on EVERY page — it's the
-// meta view of the system working on itself, never part of the scrolling row.
-// Row 2 (componentNav + internalNav) is the machine plane, PERMANENT on every
-// page: named components, a divider, then the internals — all flat links.
-// The SYSTEM mode-switch is gone (2026-08-28).
-import { tier1Nav, componentNav, internalNav, metaNav, type NavItem } from "@/lib/palette/nav-manifest";
+import { ThemePicker } from "@/components/ThemePicker";
+import { currentNavItem, isActiveHref, navGroups, navItems, navLabel, pinnedNav } from "@/lib/palette/nav-manifest";
+import { GroupNav } from "@/components/nav/GroupNav";
+import { AgentsCrown } from "@/components/AgentsCrown";
+import { AgentsDial } from "@/components/AgentsDial";
 import { useEnabledModules } from "@/lib/use-enabled-modules";
+import { useApi } from "@/lib/api";
+import { own } from "@/lib/samples";
+import { ACHILLES_BANNER, type BannerData } from "@/components/AchillesBanner";
+import { openPalette } from "@/lib/palette/events";
+import { toggleRoomReveal } from "@/lib/room-field/reveal";
+import { LiveEarth } from "@/components/theme/LiveEarth";
+import { fmtClock, fmtLongDay, zonedDayKey } from "@/lib/time";
+import { MISSING_PAGE_TITLE, usePageMissing } from "@/lib/missing-page";
 
-const fontStyle = { fontFamily: "'concourse-t3', sans-serif" };
+/** The Security group's colour while nothing of the reader's own is open: a quiet neutral, never an alarm hue. */
+export const SECURITY_CALM = "var(--ash)";
+
+/**
+ * Whether the Security group draws calm: its module is off (nothing of the reader's can be open), or the banner's answer
+ * is in and the reader's own registry holds no open critical or high work. A sampled answer is passed as no alert.
+ */
+export function securityCalm(achillesOn: boolean, answered: boolean, ownAlert: boolean): boolean {
+  return !achillesOn || (answered && !ownAlert);
+}
+
+/**
+ * The header's page title. On the not-found page it says the page is missing, never the name the address spells: an
+ * address the install has no page for must not name a module that is not there (Pulse ISA F67, wave 9).
+ */
+export function headerPageTitle(pathname: string, missing: boolean, personalTitle?: string): string {
+  if (missing) return MISSING_PAGE_TITLE;
+  if (personalTitle) return personalTitle;
+  const current = currentNavItem(pathname, navItems);
+  const seg = pathname.split("/")[1] ?? "";
+  return current ? navLabel(current.label) : seg ? seg.charAt(0).toUpperCase() + seg.slice(1) : "Today";
+}
+
+/** The browser tab's name, "Pulse | <Page>", keyed off the first path segment; "Pulse | Not found" on the not-found page. */
+export function tabTitle(pathname: string, missing: boolean, personalTitle?: string): string {
+  if (missing) return "Pulse | Not found";
+  if (personalTitle) return `Pulse | ${personalTitle}`;
+  const seg = pathname.split("/")[1] ?? "";
+  const page = seg === "" ? "Home" : seg === "telos" ? "TELOS" : seg.charAt(0).toUpperCase() + seg.slice(1);
+  return `Pulse | ${page}`;
+}
+
+function BrandMark() {
+  return (
+    <svg viewBox="0 0 24 24" className="w-6 h-6 shrink-0" aria-hidden>
+      <circle cx="12" cy="12" r="9.5" fill="none" stroke="var(--halo)" strokeWidth="1.6" />
+      <line x1="12" y1="1" x2="12" y2="8.5" stroke="var(--hand)" strokeWidth="2.6" />
+    </svg>
+  );
+}
+
+/** Live principal-zone date and clock; drawn after mount so the static export never hydrates a stale time. */
+function HeaderClock() {
+  const [now, setNow] = useState<{ day: string; clock: string } | null>(null);
+  useEffect(() => {
+    const tick = () => setNow({ day: fmtLongDay(zonedDayKey()), clock: fmtClock(new Date()) });
+    tick();
+    const t = setInterval(tick, 10_000);
+    return () => clearInterval(t);
+  }, []);
+  if (!now) return <span className="h-5" aria-hidden />;
+  return (
+    <span className="flex items-center gap-2 whitespace-nowrap text-[13px] sm:text-[15px] leading-5">
+      <span className="font-semibold text-bone">{now.day}</span>
+      <span className="text-slate" aria-hidden>·</span>
+      <span className="font-mono font-medium text-halo">{now.clock}</span>
+    </span>
+  );
+}
 
 export default function AppHeader() {
   const pathname = usePathname();
-  // A tab whose module is switched off in PULSE.toml would open a page with no
-  // backend answering it, so drop it from both rows and the mobile menu.
+  const missing = usePageMissing();
+  // A page whose module is switched off in PULSE.toml would open with no backend answering it, so it leaves the
+  // nav; a group left with no pages leaves with it.
   // ported from public PR #1749, @elhoim
   const isEnabled = useEnabledModules();
-  const tier1 = tier1Nav.filter(isEnabled);
-  const components = componentNav.filter(isEnabled);
-  const internals = internalNav.filter(isEnabled);
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const mobileMenuRef = useRef<HTMLDivElement>(null);
+  // The Security group wears its alarm-red series colour only while the reader's own Achilles registry holds open
+  // critical or high work, the same answer the banner above reads (one query). With the answer in and nothing of the
+  // reader's open (a clean install, or one drawn from the shipped sample), it is the calm ash instead, so a first boot
+  // never shows a red Security chip over invented data (Pulse ISA F67). Until the answer lands, or if it fails, the
+  // group keeps its own colour.
+  const achillesOn = isEnabled({ module: "achilles" });
+  const { data: banner, isSuccess: bannerIn } = useApi<BannerData>(achillesOn ? ACHILLES_BANNER : null, { refetchInterval: 60_000 });
+  const calmSecurity = securityCalm(achillesOn, bannerIn, own(banner)?.alert === true);
+  // The principal's own pages (LIFEOS/USER/PULSE/pages) that ask for a nav group join it, read at run time, so an install
+  // with none shows none and no page of anyone's is written into the shipped nav (Pulse ISA ISC-1342).
+  const { data: personal } = useApi<{ pages: { slug: string; title: string; href: string; nav: string | null }[] }>("/api/personal-pages", { staleTime: 60_000 });
+  const groups = useMemo(
+    () =>
+      navGroups
+        .map((g) => ({
+          ...g,
+          accent: g.id === "security" && calmSecurity ? SECURITY_CALM : g.accent,
+          items: [
+            ...g.items.filter(isEnabled),
+            ...(personal?.pages ?? []).filter((p) => p.nav === g.id).map((p) => ({ href: p.href, label: p.title.toUpperCase(), icon: LayoutGrid, description: "Your own page" })),
+          ],
+        }))
+        .filter((g) => g.items.length > 0),
+    [isEnabled, calmSecurity, personal],
+  );
+  // On a personal page (/<slug>, or /mine?p=<slug>) the header and tab carry the page's own name. The query is read
+  // after mount: the static export has none.
+  const [mineSlug, setMineSlug] = useState<string | null>(null);
+  useEffect(() => setMineSlug(pathname === "/mine" ? new URLSearchParams(window.location.search).get("p") : pathname.split("/")[1] || null), [pathname]);
+  const personalTitle = personal?.pages.find((p) => p.slug === mineSlug)?.title;
   const { observerMode, toggleObserverMode } = useObserverMode();
+  const { openAsk, daName } = useAsk();
 
-  useEffect(() => { setMobileMenuOpen(false); }, [pathname]);
+  // The phone's More panel (theme and Observer): Escape or a press outside closes it, and so does a route change.
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRoot = useRef<HTMLDivElement>(null);
+  const moreButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => setMoreOpen(false), [pathname]);
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setMoreOpen(false);
+      moreButton.current?.focus();
+    };
+    const onDown = (e: PointerEvent) => {
+      if (moreRoot.current && !moreRoot.current.contains(e.target as Node)) setMoreOpen(false);
+    };
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("pointerdown", onDown);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("pointerdown", onDown);
+    };
+  }, [moreOpen]);
 
   // Browser-tab naming: every page reads "Pulse | <Page>" keyed off the first path segment.
   // Next's streamed metadata commit can land AFTER this effect on initial load and reset the
   // title to the layout default, so re-assert via a short-lived observer until it settles.
   useEffect(() => {
-    const seg = pathname.split("/")[1] ?? "";
-    const page = seg === "" ? "Home" : seg === "telos" ? "TELOS" : seg.charAt(0).toUpperCase() + seg.slice(1);
-    const want = `Pulse | ${page}`;
+    const want = tabTitle(pathname, missing, personalTitle);
     const assert = () => { if (document.title !== want) document.title = want; };
     assert();
     const obs = new MutationObserver(assert);
     obs.observe(document.head, { childList: true, characterData: true, subtree: true });
     const settle = setTimeout(() => obs.disconnect(), 3000);
     return () => { obs.disconnect(); clearTimeout(settle); };
-  }, [pathname]);
+  }, [pathname, missing, personalTitle]);
 
-  useEffect(() => {
-    if (!mobileMenuOpen) return;
-    const h = (e: MouseEvent) => {
-      if (mobileMenuRef.current && !mobileMenuRef.current.contains(e.target as Node)) setMobileMenuOpen(false);
-    };
-    document.addEventListener("mousedown", h);
-    return () => document.removeEventListener("mousedown", h);
-  }, [mobileMenuOpen]);
+  const isActive = (href: string) => isActiveHref(pathname, href);
+  const agentsItem = pinnedNav;
+  const pageTitle = headerPageTitle(pathname, missing, personalTitle);
 
-  const isActive = (href: string) =>
-    href === "/" ? pathname === "/"
-      // Today is the root page, so its tab is lit on "/" as well.
-      : href === "/today" ? pathname === "/" || pathname.startsWith("/today")
-      : pathname.startsWith(href);
-
-  const agentsItem = metaNav[0];
-  const AgentsIcon = agentsItem.icon;
-
-  const mobileLink = (item: NavItem, size: "lg" | "sm") => {
-    const active = isActive(item.href);
-    const Icon = item.icon;
-    return (
-      <Link key={item.href} href={item.href}
-        className={cn("flex items-center gap-2.5 px-3 rounded-lg transition-colors",
-          size === "lg" ? "py-2.5 text-[15px] tracking-[0.12em]" : "py-2 text-[13px] tracking-[0.08em]",
-          active
-            ? size === "lg" ? "bg-white/15 text-ink-1 font-semibold" : "bg-white/10 text-ink-1"
-            : size === "lg" ? "font-medium text-ink-2 hover:text-ink-1 hover:bg-white/5" : "text-ink-3 hover:text-ink-2 hover:bg-white/5"
-        )} style={fontStyle}>
-        <Icon className={size === "lg" ? "w-4 h-4" : "w-3.5 h-3.5"} />{item.label}
-      </Link>
-    );
-  };
-
-  const machineLink = (item: NavItem) => {
-    const active = isActive(item.href);
-    const Icon = item.icon;
-    return (
-      <Link
-        key={item.href}
-        href={item.href}
-        className={cn(
-          "flex items-center gap-1.5 px-2.5 py-1.5 text-[13px] tracking-[0.08em] rounded transition-colors shrink-0",
-          active ? "bg-white/10 text-ink-1" : "text-ink-3 hover:text-ink-2 hover:bg-white/5"
-        )}
-        style={fontStyle}
-      >
-        <Icon className="w-3.5 h-3.5 shrink-0" />
-        {item.label}
-      </Link>
-    );
-  };
+  const agentsActive = isActive(agentsItem.href);
 
   return (
-    <header className="sticky top-0 z-50 px-3 sm:px-6 pt-3">
-      <div
-        className="max-w-[1920px] mx-auto rounded-2xl overflow-visible"
-        style={{
-          background:
-            "var(--sheet-bg)",
-          backdropFilter: "blur(28px) saturate(1.5)",
-          WebkitBackdropFilter: "blur(28px) saturate(1.5)",
-          border: "1px solid rgba(255,255,255,0.16)",
-          boxShadow:
-            "var(--glass-shadow)",
-        }}
-      >
-      {/* ── Row 1 — the life plane (persistent global nav) ── */}
-      <div className="border-b border-line-1">
-        <div className="max-w-[1920px] mx-auto px-4 sm:px-6">
-          <div className="flex items-center min-h-14 py-1.5 gap-4 lg:gap-6">
-            <Link href="/" className="flex items-center gap-3 shrink-0">
-              <Image src="/lifeos-logo.png" alt="LifeOS" width={28} height={28} className="h-7 w-7 object-contain" />
-              <span className="text-lg tracking-[0.25em] text-ink-1" style={{ fontFamily: "'advocate-c14', sans-serif", fontWeight: 600 }}>
-                PULSE
-              </span>
-            </Link>
-
-            {/* Wraps to additional lines when items overflow — same pattern as the
-                machine row. Never clips items behind a hidden scrollbar. */}
-            <nav
-              className="hidden md:flex flex-wrap flex-1 items-center justify-start xl:justify-center gap-1 gap-y-1 min-w-0"
+    <header className="pulse-app-header relative lg:sticky top-0 z-50">
+      <div className="max-w-[1920px] mx-auto px-4 sm:px-8 xl:flex xl:gap-8">
+        <div className="min-w-0 xl:flex-1">
+        {/* ── Ident. Laptop: brand and page title, date, clock and freshness, then the controls with Agents pinned at the
+            right. Phone: one row of brand, title and three 44 px buttons (search, Agents, More for the theme and
+            Observer), then one line of date, clock and freshness, so the groups sit near the top. ── */}
+        <div className="flex flex-wrap items-center gap-x-3 sm:gap-x-6 gap-y-1.5 pt-3 pb-2.5 sm:pt-3.5 sm:gap-y-2">
+          <Link href="/" className="order-1 flex items-center gap-[11px] min-w-0 max-sm:flex-1 sm:shrink-0" aria-label="Pulse home">
+            <BrandMark />
+            {/* On a phone the ring alone carries the brand, so the page title has the room. */}
+            <span className="shrink-0 max-sm:hidden text-[22px] leading-7 font-bold tracking-[0.03em] text-halo">Pulse</span>
+            <span
+              className="min-w-0 text-[19px] sm:text-[22px] leading-7 font-normal tracking-[0.01em] text-halo sm:pl-3 sm:border-l border-[color:color-mix(in_srgb,var(--halo)_28%,transparent)] sm:whitespace-nowrap max-sm:leading-6 max-sm:break-words"
+              title={pageTitle}
             >
-              {tier1.map((item) => {
-                const active = isActive(item.href);
-                const Icon = item.icon;
-                return (
-                  <Link
-                    key={item.label}
-                    href={item.href}
-                    className={cn(
-                      "flex items-center gap-1.5 px-2 lg:px-2.5 xl:px-3 py-2 text-[12px] lg:text-[13px] xl:text-[14px] tracking-[0.08em] xl:tracking-[0.1em] rounded-md transition-all duration-200 shrink-0",
-                      active ? "bg-blue-500/20 text-ink-1 font-semibold" : "font-medium text-ink-3 hover:text-ink-1 hover:bg-white/5"
-                    )}
-                    style={fontStyle}
-                  >
-                    <Icon className="w-4 h-4 shrink-0" />
-                    {item.label}
-                  </Link>
-                );
-              })}
-            </nav>
+              {pageTitle}
+            </span>
+          </Link>
 
-            {/* ── Right cluster: AGENTS (meta, pinned) · Observer ── */}
-            <div className="flex items-center gap-2 shrink-0 ml-auto">
-              <Link
-                href={agentsItem.href}
-                className={cn(
-                  "hidden md:flex items-center gap-1.5 px-3 py-2 text-[13px] xl:text-[14px] tracking-[0.12em] rounded-md transition-all duration-200 shrink-0",
-                  isActive(agentsItem.href)
-                    ? "text-ink-1 font-semibold"
-                    : "font-medium text-ink-2 hover:text-ink-1"
-                )}
-                style={{
-                  ...fontStyle,
-                  background: isActive(agentsItem.href) ? "rgba(59,130,246,0.15)" : "transparent",
-                  border: isActive(agentsItem.href) ? "1px solid rgba(154,203,255,0.3)" : "1px solid var(--line-2)",
-                }}
-              >
-                <AgentsIcon className="w-4 h-4 shrink-0" />
-                {agentsItem.label}
-              </Link>
-
-              <button
-                onClick={toggleObserverMode}
-                className={cn(
-                  "flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[12px] tracking-[0.1em] transition-all duration-200",
-                  observerMode
-                    ? "text-warn"
-                    : "text-ink-3 hover:text-ink-2 hover:bg-white/5"
-                )}
-                style={observerMode ? { background: "rgba(251,191,36,0.14)", border: "1px solid rgba(251,191,36,0.3)" } : undefined}
-                title={observerMode ? "Observer mode ON — sensitive data hidden" : "Toggle observer mode"}
-              >
-                {observerMode ? <Ghost className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                <span className="hidden sm:inline" style={fontStyle}>OBSERVER</span>
-              </button>
-              <button
-                onClick={() => setMobileMenuOpen((prev) => !prev)}
-                className="flex md:hidden items-center justify-center w-10 h-10 rounded-lg text-ink-3 hover:text-ink-1 hover:bg-white/5 transition-colors"
-              >
-                {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* The light thread — a blue→ember filament between the planes; the one
-          warm signature detail that keeps the technical frame human. */}
-      <div
-        aria-hidden
-        className="h-px w-full"
-        style={{
-          marginTop: "-1px",
-          background:
-            "linear-gradient(90deg, transparent 4%, rgba(59,130,246,0.45) 30%, rgba(154,203,255,0.35) 50%, rgba(224,164,88,0.4) 72%, transparent 96%)",
-        }}
-      />
-
-      {/* ── Row 2 — the machine plane, PERMANENT. Named major components, a
-          divider, then the internals — every page one click, no dropdowns. Lighter
-          ground + smaller type keep it visually second-rank without hiding it. ── */}
-      <div className="rounded-b-2xl" style={{ background: "var(--surface-1)" }}>
-        <div className="max-w-[1920px] mx-auto px-4 sm:px-6">
-          <div className="hidden md:flex items-center min-h-11 py-1 gap-1">
-            <nav className="flex flex-wrap flex-1 items-center justify-start gap-1 gap-y-1.5 min-w-0">
-              {components.map(machineLink)}
-
-              {internals.length > 0 && <span aria-hidden className="mx-1 h-4 w-px shrink-0" style={{ background: "var(--line-1)" }} />}
-
-              {internals.map(machineLink)}
-            </nav>
+          <div className="order-3 sm:order-2 flex items-center gap-x-4 min-w-0 max-sm:basis-full">
+            <HeaderClock />
             <TabFreshnessPill className="shrink-0" />
           </div>
-        </div>
-      </div>
 
-      {/* Mobile menu */}
-      {mobileMenuOpen && (
-        <div ref={mobileMenuRef} className="md:hidden border-b border-line-1 rounded-b-2xl overflow-hidden" style={{ background: "rgba(5, 8, 20, 0.9)", backdropFilter: "blur(22px) saturate(1.6)", WebkitBackdropFilter: "blur(22px) saturate(1.6)" }}>
-          <nav className="flex flex-col px-4 py-3 gap-1">
-            <div className="text-xs uppercase tracking-wider text-ink-3 px-3 py-1">Sections</div>
-            {tier1.map((item) => mobileLink(item, "lg"))}
-            <div className="text-xs uppercase tracking-wider text-ink-3 px-3 py-1 mt-2">Meta</div>
-            {metaNav.map((item) => mobileLink(item, "lg"))}
-            <div className="text-xs uppercase tracking-wider text-ink-3 px-3 py-1 mt-2">Components</div>
-            {components.map((item) => mobileLink(item, "sm"))}
-            {internals.length > 0 && <div className="text-xs uppercase tracking-wider text-ink-3 px-3 py-1 mt-2">Internals</div>}
-            {internals.map((item) => mobileLink(item, "sm"))}
-          </nav>
+          <div ref={moreRoot} className="order-2 sm:order-3 relative flex items-center gap-x-4 max-sm:gap-x-0.5 ml-auto shrink-0">
+            {/* Theme and Observer: inline from sm up; on a phone, a panel under the More button. */}
+            <div
+              id="pulse-header-more"
+              className={cn(
+                "sm:flex sm:items-center sm:gap-x-4",
+                moreOpen
+                  ? "max-sm:flex max-sm:flex-col max-sm:items-stretch max-sm:gap-1 max-sm:absolute max-sm:right-0 max-sm:top-full max-sm:mt-2 max-sm:z-[60] max-sm:w-[min(300px,calc(100vw-32px))] max-sm:rounded-lg max-sm:border max-sm:border-line-2 max-sm:bg-midnight max-sm:p-2 max-sm:shadow-[0_24px_60px_-12px_rgba(0,0,0,0.7)] max-sm:[&>*]:min-h-[44px] max-sm:[&>*]:px-2 max-sm:[&_button]:min-h-[44px] max-sm:[&_button]:min-w-[44px]"
+                  : "max-sm:hidden",
+              )}
+            >
+              <ThemePicker />
+              <button
+                type="button"
+                onClick={toggleObserverMode}
+                aria-pressed={observerMode}
+                className={cn("flex items-center gap-1.5 text-[13px] font-semibold transition-colors", observerMode ? "text-halo" : "text-ash hover:text-halo")}
+                title={observerMode ? "Observer mode on: example data stands in for private values" : "Toggle observer mode"}
+              >
+                {observerMode ? <Ghost className="w-4 h-4" strokeWidth={1.6} /> : <Eye className="w-4 h-4" strokeWidth={1.6} />}
+                <span>Observer</span>
+                <span className="font-mono text-[12px] text-pewter">{observerMode ? "on" : "off"}</span>
+              </button>
+              {/* The Easter egg's door (ThemeISA HALO-39): a faint Earth that fades the page away to show the
+                  backdrop, the same as pressing B. On a phone it sits in the More panel. It is drawn as Earth
+                  is right now, its phase and lit side as the backdrop shows them (HALO-40). */}
+              <button
+                type="button"
+                onClick={toggleRoomReveal}
+                className="flex items-center gap-1.5 text-[13px] font-semibold text-ash opacity-60 hover:opacity-100 hover:text-halo transition-[opacity,color]"
+                title="Show the background (B, or hold B to peek)"
+                aria-label="Show the background"
+              >
+                <LiveEarth />
+                <span className="sm:hidden">Background</span>
+              </button>
+            </div>
+
+            {/* Ask the DA about this page (Pulse ISA F62, ISC-1183); "." opens the same ask from anywhere outside a text box. */}
+            {headerAskAllowed(pathname) && !observerMode && (
+              <button
+                type="button"
+                data-ask="page"
+                onClick={() => openAsk(null)}
+                className="flex items-center justify-center gap-1.5 text-ash hover:text-halo transition-colors max-sm:w-11 max-sm:h-11"
+                title={"Ask " + daName + " about this page (.)"}
+                aria-label={"Ask " + daName + " about this page"}
+              >
+                <MessageCircle className="w-4 h-4 max-sm:w-5 max-sm:h-5" strokeWidth={1.6} />
+                <span className="text-[13px] font-semibold max-sm:hidden">Ask</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => openPalette(null)}
+              className="flex items-center justify-center gap-1.5 text-ash hover:text-halo transition-colors max-sm:w-11 max-sm:h-11"
+              title="Jump to anything (⌘K)"
+              aria-label="Jump to anything (⌘K)"
+            >
+              <Search className="w-4 h-4 max-sm:w-5 max-sm:h-5" strokeWidth={1.6} />
+              <span className="font-mono text-[12px] text-pewter max-sm:hidden">⌘K</span>
+            </button>
+
+            {/* Agents: pinned on every page, drawn as the live crown (ISC-916): no text beside it, the picture is the status. */}
+            <Link
+              href={agentsItem.href}
+              aria-current={agentsActive ? "page" : undefined}
+              className="flex xl:hidden items-center justify-center shrink-0 max-sm:w-11 max-sm:h-11 rounded-full transition-[filter] hover:brightness-125"
+            >
+              <AgentsCrown active={agentsActive} />
+            </Link>
+
+            <button
+              type="button"
+              ref={moreButton}
+              onClick={() => setMoreOpen((v) => !v)}
+              aria-expanded={moreOpen}
+              aria-controls="pulse-header-more"
+              aria-label={"Theme and Observer" + (observerMode ? ", Observer on" : "")}
+              className={cn("sm:hidden flex items-center justify-center w-11 h-11 rounded-md", moreOpen ? "bg-surface-3 text-halo" : observerMode ? "text-halo" : "text-ash")}
+            >
+              {observerMode ? <Ghost className="w-5 h-5" strokeWidth={1.6} /> : <SlidersHorizontal className="w-5 h-5" strokeWidth={1.6} />}
+            </button>
+          </div>
         </div>
-      )}
+
+        {/* ── The grouped nav ── */}
+        <GroupNav groups={groups} pathname={pathname} />
+        </div>
+
+        {/* ── Agents, pinned: at laptop widths the big live dial in its own column (ISC-934); narrower, the crown above. ── */}
+        <Link
+          href={agentsItem.href}
+          aria-current={agentsActive ? "page" : undefined}
+          className="group/dial relative hidden xl:flex items-center shrink-0 py-[3px] rounded-lg"
+        >
+          <AgentsDial active={agentsActive} />
+        </Link>
       </div>
     </header>
   );

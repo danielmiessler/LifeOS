@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.4.2
+ * @version 1.0.4.4
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -26,7 +26,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *   - PRINCIPAL_IDENTITY.md and anything under IDEAL_STATE/ are protected: they
  *     commit only through a single-item --approve/--modify that also passes
  *     --confirm-protected <same id>. Bulk commands never write them.
- *   - --approve-all skips proposals under BULK_MIN_CONFIDENCE (0.60) and
+ *   - Bulk approval skips proposals under BULK_MIN_CONFIDENCE (0.60) and
  *     leaves them pending for a single-item approve.
  *   - A chunk whose normalized text already appears in the target is skipped
  *     as a duplicate and left pending (reject it with --reject).
@@ -44,18 +44,20 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *                                                    Commit a proposal targeting a protected file
  *   bun MigrateApprove.ts --modify <id> --target X   Change target then commit
  *   bun MigrateApprove.ts --reject <id>              Drop single proposal
- *   bun MigrateApprove.ts --approve-target <target>  Bulk approve all proposals for target (never protected)
+ *   bun MigrateApprove.ts --approve-target <target>  Bulk approve proposals for target at >=60% confidence (never protected)
  *   bun MigrateApprove.ts --approve-all              Commit pending proposals at >=60% confidence (never protected)
  *   bun MigrateApprove.ts --reset                    Clear queue (use carefully)
  */
 
 import { readFileSync, writeFileSync, existsSync, appendFileSync, mkdirSync, readdirSync, realpathSync, statSync, lstatSync } from "fs";
 import { TelosLockTimeout, withTelosLock } from "./TelosLock";
-import { join, dirname, basename, sep } from "path";
+import { join, dirname, basename, isAbsolute, sep } from "path";
+import { pathToFileURL } from "node:url";
 import { homedir } from "node:os";
 import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { bumpMemoryGeneration } from "./MemoryRetriever";
 import { invariant } from "./Invariant";
+import { DIR_TO_TYPE, mintId, parseNote, SCHEMA_VERSION, serializeNote, validate } from "./KnowledgeSchema";
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -69,7 +71,7 @@ const LIFEOS_DIR = getLifeosDir();
 const QUEUE_FILE = join(LIFEOS_DIR, "MEMORY", "MIGRATION", "migration-proposals.jsonl");
 const COMMITTED_LOG = join(LIFEOS_DIR, "MEMORY", "MIGRATION", "committed.jsonl");
 
-/** --approve-all commits nothing below this classification confidence. */
+/** Bulk approval commits nothing below this classification confidence. */
 export const BULK_MIN_CONFIDENCE = 0.6;
 
 type Proposal = {
@@ -237,7 +239,7 @@ function knowledgeDirTexts(dir: string): string[] {
  * Commit one proposal. `confirmedProtected` is true only when the caller is a
  * single-item command whose --confirm-protected value matched this proposal.
  */
-function commitProposal(p: Proposal, confirmedProtected: boolean): CommitOutcome {
+function commitProposal(p: Proposal, confirmedProtected: boolean, batchKnowledge?: Map<string, string[]>): CommitOutcome {
   if (p.proposed_target === "UNCLEAR") {
     return { kind: "refused", reason: "Cannot commit UNCLEAR proposal. Use --modify first." };
   }
@@ -278,30 +280,58 @@ function commitProposal(p: Proposal, confirmedProtected: boolean): CommitOutcome
 
   // Knowledge dir = new file per chunk
   if (p.proposed_target.startsWith("MEMORY/KNOWLEDGE/")) {
-    if (isAlreadyPresent(p.content_full, knowledgeDirTexts(targetPath))) {
+    const domain = p.proposed_target.split("/")[2];
+    if (!Object.hasOwn(DIR_TO_TYPE, domain)) {
+      return { kind: "refused", reason: `Unknown knowledge domain ${domain}; use a canonical archive directory.` };
+    }
+    const type = DIR_TO_TYPE[domain];
+    const canonicalTarget = canonicalDestination(targetPath) ?? targetPath;
+    let known = batchKnowledge?.get(canonicalTarget);
+    if (!known) {
+      known = knowledgeDirTexts(targetPath).map(normalizeForDedupe);
+      batchKnowledge?.set(canonicalTarget, known);
+    }
+    const needle = normalizeForDedupe(p.content_full);
+    if (known.some((text) => text.includes(needle))) {
       return { kind: "duplicate", path: targetPath };
     }
-    if (!existsSync(targetPath)) mkdirSync(targetPath, { recursive: true });
     const slug = p.source_section
       .replace(/[^a-z0-9]+/gi, "-")
       .toLowerCase()
       .slice(0, 40);
-    const filePath = join(targetPath, `migrated_${slug}_${p.id.slice(0, 8)}.md`);
-    const type = p.proposed_target.split("/").pop()?.toLowerCase().replace(/s$/, "") || "idea";
-    const content = `---
-title: ${p.source_section}
-type: ${type}
-tags: [migrated]
-created: ${new Date().toISOString().slice(0, 10)}
-source: "${p.source_file}"
----
-
-${p.content_full}
-`;
+    const noteSlug = `migrated_${slug}_${p.id.slice(0, 8)}`;
+    const filePath = join(targetPath, `${noteSlug}.md`);
+    const now = new Date().toISOString();
+    const sourceUrl = type === "research" && p.source_file && p.source_file !== "<stdin>"
+      ? isAbsolute(p.source_file)
+        ? pathToFileURL(p.source_file).href
+        : p.source_file.split(sep).map(encodeURIComponent).join("/")
+      : undefined;
+    const fields = {
+      id: mintId(noteSlug, now),
+      type,
+      title: JSON.stringify(p.source_section),
+      tags: "[migrated]",
+      quality: p.content_full.trim().length < 400 ? "2" : "5",
+      quality_inferred: "true",
+      source_name: JSON.stringify(p.source_file),
+      ...(sourceUrl ? { source_url: JSON.stringify(sourceUrl) } : {}),
+      created: now,
+      updated: now,
+      convention: SCHEMA_VERSION,
+    };
+    const content = serializeNote(Object.entries(fields).map(([key, scalar]) => ({ key, raw: `${key}: ${scalar}` })), `---\n\n${p.content_full}\n`);
+    const parsed = parseNote(content);
+    const violations = validate(parsed, noteSlug, type);
+    if (!parsed.hadFrontmatter || parsed.malformed || violations.length) {
+      return { kind: "refused", reason: `Invalid knowledge note: ${violations.map(({ key, problem }) => `${key} (${problem})`).join(", ") || "invalid frontmatter"}` };
+    }
     invariant(isInLifeosTree(filePath), `knowledge note ${filePath} resolves outside ${LIFEOS_DIR}`);
     invariant(!existsSync(filePath), `knowledge note ${filePath} already exists; a migration commit never overwrites a note`);
     invariant(!protectedByPath(filePath) || confirmedProtected, `protected note ${filePath} reached the write without a per-item confirm`);
-    writeFileSync(filePath, content);
+    mkdirSync(targetPath, { recursive: true });
+    writeFileSync(filePath, content, { flag: "wx" });
+    known.push(normalizeForDedupe(content));
     logCommit({ ...p, committed_at: new Date().toISOString(), target_path: filePath });
     bumpMemoryGeneration();
     return { kind: "committed", path: filePath };
@@ -447,12 +477,26 @@ function cmdReject(id: string | undefined): number {
 /** Commit each candidate; return the ids that committed. Never commits a protected target. */
 function commitBatch(candidates: Proposal[]): Set<string> {
   const committed = new Set<string>();
+  const knowledge = new Map<string, string[]>();
   for (const p of candidates) {
-    const outcome = commitProposal(p, false);
+    const outcome = commitProposal(p, false, knowledge);
     reportOutcome(p, outcome);
     if (outcome.kind === "committed") committed.add(p.id);
   }
   return committed;
+}
+
+function hasBulkConfidence(p: Proposal): boolean {
+  return Number.isFinite(p.classification_confidence) && p.classification_confidence >= BULK_MIN_CONFIDENCE;
+}
+
+function reportLowConfidence(proposals: Proposal[]) {
+  if (!proposals.length) return;
+  console.log(`⚠️  Skipped ${proposals.length} under ${BULK_MIN_CONFIDENCE * 100}% confidence (approve one at a time with --approve <id>):`);
+  for (const p of proposals) {
+    const confidence = Number.isFinite(p.classification_confidence) ? `${Math.round(p.classification_confidence * 100)}%` : "invalid confidence";
+    console.log(`    ${p.id.slice(0, 8)}  →  ${p.proposed_target}  (${confidence})`);
+  }
 }
 
 function cmdApproveTarget(target: string | undefined): number {
@@ -473,10 +517,12 @@ function cmdApproveTarget(target: string | undefined): number {
     console.log(`No pending proposals for target ${target}`);
     return 0;
   }
-  console.log(`Committing ${matching.length} proposals for ${target}...`);
-  const committed = commitBatch(matching);
+  const candidates = matching.filter(hasBulkConfidence);
+  console.log(`Committing ${candidates.length} proposals for ${target}...`);
+  const committed = commitBatch(candidates);
   saveQueue(queue.filter((p) => !committed.has(p.id)));
   console.log(`✅ Committed ${committed.size}/${matching.length} proposals for ${target}; ${matching.length - committed.size} left pending`);
+  reportLowConfidence(matching.filter((p) => !hasBulkConfidence(p)));
   return 0;
 }
 
@@ -489,7 +535,7 @@ function cmdApproveAll(): number {
     (p) =>
       p.proposed_target !== "UNCLEAR" &&
       !isProtectedTarget(p.proposed_target) &&
-      !(Number.isFinite(p.classification_confidence) && p.classification_confidence >= BULK_MIN_CONFIDENCE),
+      !hasBulkConfidence(p),
   );
   const skip = new Set([...unclear, ...protectedOnes, ...lowConf].map((p) => p.id));
   const candidates = pending.filter((p) => !skip.has(p.id));
@@ -503,11 +549,7 @@ function cmdApproveAll(): number {
   saveQueue(queue.filter((p) => !committed.has(p.id)));
 
   console.log(`✅ Committed ${committed.size}/${candidates.length}`);
-  if (lowConf.length) {
-    console.log(`⚠️  Skipped ${lowConf.length} under ${BULK_MIN_CONFIDENCE * 100}% confidence (approve one at a time with --approve <id>):`);
-    for (const p of lowConf)
-      console.log(`    ${p.id.slice(0, 8)}  →  ${p.proposed_target}  (${Math.round((Number(p.classification_confidence) || 0) * 100)}%)`);
-  }
+  reportLowConfidence(lowConf);
   if (protectedOnes.length) {
     console.log(`🔒 Skipped ${protectedOnes.length} protected (PRINCIPAL_IDENTITY / IDEAL_STATE; per-item --confirm-protected):`);
     for (const p of protectedOnes) console.log(`    ${p.id.slice(0, 8)}  →  ${p.proposed_target}`);

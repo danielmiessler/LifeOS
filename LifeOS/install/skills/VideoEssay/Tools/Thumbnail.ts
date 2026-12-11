@@ -88,8 +88,7 @@ if (import.meta.main) {
   const bg = backgroundPath(dir, script, argValue(argv, "--bg"));
   invariant(!bg || existsSync(bg), `background image missing at ${bg}`);
   // The seam renders only what is local to the project: the plate is converted to a JPEG beside the avatar.
-  // Blurred past legibility: the plate is colour and shape only. At 0x5 its labels and arrows still read, so the
-  // layout judges saw the title and the avatar colliding with them (Proof, 2026-10-25).
+  // Blur the plate until its text is illegible so it does not compete with the title or avatar.
   if (bg) await sh(["magick", bg, "-resize", "1920x1080^", "-blur", "0x18", "-quality", "90", join(stage, "background.jpg")]);
   const da = loadLifeosConfig().da;
   const palette = loadPalette();

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * VoiceMode.hook.ts — voice mode's per-prompt half (UserPromptSubmit).
  *
  * When voice mode is on for this session (LIFEOS/TOOLS/VoiceMode.ts):

@@ -1,14 +1,12 @@
 /**
  * EvalRoute.ts — the router's answer to "which model does an eval use?"
  *
- * Two roles, two answers (principal directive, 2026-09-28: the router picks eval models):
+ * Two roles, two answers:
  *
  *   subject — the model under test. An eval of the DA's behaviour must run on the model the DA
- *             runs on, the carrier, or its verdict describes a different model. Before this
- *             file, the subject rode Inference's helper default (inference-vendor.json →
- *             openai), so every DA-dispositions trial from 2026-09-15 ran on an OpenAI lane.
+ *             runs on. The carrier is selected independently of the helper inference configuration.
  *   judge   — the model grading the output. Judges are helper inference and ride the helper
- *             lanes named in USER/CONFIG/inference-vendor.json (the 2026-09-07 directive).
+ *             lanes named in USER/CONFIG/inference-vendor.json.
  *   helper  — a suite that pins `agent_level` is testing a helper-lane job (a blind judge, a
  *             low-tier reader, an echo), so its subject rides the same helper lanes at that level.
  *
@@ -33,7 +31,7 @@ export interface EvalSubject {
 
 const SETTINGS_JSON = join(import.meta.dir, "..", "..", "settings.json");
 
-/** The router's default rung when nothing is pinned (lane-rules: Opus is the default when unsure). */
+/** The default rung when nothing is pinned: Opus carries the session (PREFERENCES § Routing). */
 export const DEFAULT_SUBJECT_TIER: ClaudeTier = "opus";
 
 /** The model under test for any eval of the DA or a skill the DA runs: the carrier. */

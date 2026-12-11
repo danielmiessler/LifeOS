@@ -4,7 +4,7 @@
  *
  *   bun Intake.ts --story <path.md> [--run <slug|dir>] [--json]
  *
- * Frontmatter: `title`, `author`, `audio_voice` (a Fish role, `fish:<reference id>`, or a configured voice id) are read when present.
+ * Frontmatter: `title`, `author`, `audio_voice` (an ElevenLabs role, `eleven:<voice id>`, or a configured voice id) are read when present.
  * Body: paragraphs become beats; a line of `* * *` (or `***`, `---`) is a scene break and
  * bumps the scene index. Markdown emphasis is stripped from the beat text; the words are verbatim.
  */

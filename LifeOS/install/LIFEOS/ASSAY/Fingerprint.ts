@@ -202,12 +202,12 @@ export async function main(argv: string[]): Promise<number> {
   }
   const r = await runCanary({ dryRun: argv.includes("--dry-run"), caller: arg("--caller", argv) });
   if (argv.includes("--vigil") && !argv.includes("--dry-run")) {
-    // STATVS writeEvent (migration design §2.1) never throws on a refusal; it returns ok:false, which is logged the same way.
-    const statvsPath = join(import.meta.dir, "../STATVS/index.ts");
-    if (existsSync(statvsPath)) {
+    // Replay writeEvent (migration design §2.1) never throws on a refusal; it returns ok:false, which is logged the same way.
+    const replayPath = join(import.meta.dir, "../REPLAY/index.ts");
+    if (existsSync(replayPath)) {
       try {
-        const sent = (await import(statvsPath)).writeEvent(canaryEvent(r)) as { ok: boolean; refused?: string };
-        if (!sent.ok) console.error(`[Fingerprint] STATVS refused the canary event: ${sent.refused}`);
+        const sent = (await import(replayPath)).writeEvent(canaryEvent(r)) as { ok: boolean; refused?: string };
+        if (!sent.ok) console.error(`[Fingerprint] Replay refused the canary event: ${sent.refused}`);
       } catch (e) { console.error(`[Fingerprint] canary event write failed: ${(e as Error)?.message ?? e}`); }
     }
   }

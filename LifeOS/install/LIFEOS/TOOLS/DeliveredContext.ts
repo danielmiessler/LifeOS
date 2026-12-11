@@ -1,17 +1,23 @@
 /**
  * DeliveredContext.ts — the one reader of what the principal actually texted (Tex ISA F19, ISC-233/234).
  *
- * The bridge's turn builder (LIFEOS/RELAY/bridge/thread.ts buildTurnPrompt) sends a text in one of three shapes:
+ * The bridge's turn builder (LIFEOS/RELAY/bridge/thread.ts buildTurn) sends a user turn in one of two shapes:
+ *
+ *   turn     `<turn>\n<turn state>\n</turn>\n<request>`   (principal thread, a fresh text)
+ *   bare     `<request>`                                   (a resumed session, contacts, probes, no thread)
+ *
+ * Since Relay ISC-434 (2026-11-01) recorded history rides in the session's system prompt, never in the user turn, so a
+ * user turn carries no history. Transcripts written before that hold two older shapes, still read here:
  *
  *   view     `<chat>\n<view lines>\n</chat>\n<turn>\n<turn state>\n</turn>\n<request>`   (principal thread, F18)
  *   history  `## Delivered conversation context\n...\n## Current request\n<request>` (contacts, probes, no thread)
- *   bare     `<request>`                                                         (a resumed session)
  *
  * Every memory consumer (MemoryTurnStart, MemoryReviewer, SatisfactionCapture, PromptProcessing) reads a prompt
- * through readTextTurn, so the view or the history is never taken for the principal's words. Neither frame can be
- * forged from inside a message: view lines are flattened to one line each with every <chat>/<turn> tag defanged,
- * and history records are one JSON line each, so the FIRST boundary after the header is the real one and anything
- * after it is the request, even when the request quotes a marker.
+ * through readTextTurn, so turn state, a view or history is never taken for the principal's words. No frame can be
+ * forged from inside a message: turn-state lines are written by the bridge one per line, view lines are flattened to
+ * one line each with every <chat>/<turn> tag defanged, and history records are one JSON line each, so the FIRST
+ * boundary after the header is the real one and anything after it is the request, even when the request quotes a
+ * marker.
  *
  * principalThreadDir prefers the marker the bridge writes when it opens the principal thread (thread.ts
  * writeActiveThreadMarker), because the bridge resolves once at startup and the shared resolver can pick another
@@ -24,7 +30,7 @@ import { join, sep } from "node:path";
 import { ConversationStore } from "../RELAY/bridge/conversation.ts";
 import { THREAD_ROOT, readActiveThreadDir, resolvePrincipalThread, threadDir } from "../RELAY/bridge/thread.ts";
 
-export type TextShape = "view" | "history" | "bare" | "unreadable";
+export type TextShape = "turn" | "view" | "history" | "bare" | "unreadable";
 
 export interface DeliveredTurn {
   /** What the principal sent this turn, byte for byte. Empty for an unreadable frame: nothing in it is theirs. */
@@ -43,6 +49,7 @@ export interface ReadOptions {
 const HISTORY_HEADER = "## Delivered conversation context";
 const HISTORY_MARKER = "\n## Current request\n";
 const VIEW_OPEN = "<chat>\n";
+const TURN_OPEN = "<turn>\n";
 /** The "\n" that ends "<chat>\n" (empty view) or the last view line, then the close and the turn's open. */
 const VIEW_CLOSE = "\n</chat>\n<turn>\n";
 const TURN_CLOSE = "\n</turn>\n";
@@ -50,6 +57,7 @@ const REPLY_CHARS = 2000;
 
 /** The request, reply target and frame of any prompt; a prompt with no frame is returned whole as "bare". */
 export function readTextTurn(text: string, options: ReadOptions = {}): DeliveredTurn {
+  if (text.startsWith(TURN_OPEN)) return readTurnFrame(text, TURN_OPEN.length, "turn", options.threadRoot ?? THREAD_ROOT);
   if (text.startsWith(VIEW_OPEN)) return readView(text, options.threadRoot ?? THREAD_ROOT);
   if (text.startsWith(HISTORY_HEADER)) return readHistory(text);
   return { request: text, replyTarget: null, shape: "bare" };
@@ -76,19 +84,24 @@ function readHistory(text: string): DeliveredTurn {
   return { request: text.slice(at + HISTORY_MARKER.length), replyTarget, shape: "history" };
 }
 
+/** A legacy F18 prompt: the view, then the <turn> frame. The first "</chat>" boundary is the real one. */
 function readView(text: string, threadRoot: string): DeliveredTurn {
   const close = text.indexOf(VIEW_CLOSE, VIEW_OPEN.length - 1);
   if (close < 0) return unreadable();
-  const turnStart = close + VIEW_CLOSE.length;
-  const turnEnd = text.indexOf(TURN_CLOSE, turnStart - 1);
+  return readTurnFrame(text, close + VIEW_CLOSE.length, "view", threadRoot);
+}
+
+/** The <turn> frame whose state starts at `stateStart`, then the request after its first close. */
+function readTurnFrame(text: string, stateStart: number, shape: "turn" | "view", threadRoot: string): DeliveredTurn {
+  const turnEnd = text.indexOf(TURN_CLOSE, stateStart - 1);
   if (turnEnd < 0) return unreadable();
-  const turn = text.slice(turnStart, turnEnd);
+  const turn = text.slice(stateStart, turnEnd);
   const request = text.slice(turnEnd + TURN_CLOSE.length);
   const reply = /^They replied to message (\d+): zoom it before answering\.$/m.exec(turn)?.[1];
-  if (reply === undefined) return { request, replyTarget: null, shape: "view" };
+  if (reply === undefined) return { request, replyTarget: null, shape };
   const dir = /^Thread directory: (.+) \(zoom files are in its zoom\/ folder\)$/m.exec(turn)?.[1];
   const replyTarget = (dir === undefined ? null : zoomedMessage(dir, Number(reply), threadRoot)) ?? `message ${reply}`;
-  return { request, replyTarget, shape: "view" };
+  return { request, replyTarget, shape };
 }
 
 /** Message `id` whole from its zoom file, read only when the directory really sits under the thread root. */

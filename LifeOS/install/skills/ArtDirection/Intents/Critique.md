@@ -6,6 +6,7 @@ Scores one artifact with two vendors' vision judges against the anchored rubric 
 
 - A current `Critique.json` exists plus immutable round history, with both vendors' per-sample evidence, every rubric axis, ranked located defects, medians, and an honest pass/fail/unavailable verdict.
 - The brief follows `../References/Rubric.md`.
+- When the principal approved a reference with an image, the brief names that file, so every judge compared the artifact with it at full size.
 - The verdict is pass only when both vendor medians reach bar minus 0.5, the pooled median reaches the bar, and no UNKNOWN or critical defect remains.
 - Each run's defects are written into the artifact's `assay-receipt/1`, bound to the artifact's sha256.
 
@@ -18,7 +19,7 @@ Scores one artifact with two vendors' vision judges against the anchored rubric 
 ## Gotchas
 
 - Video requires ffprobe/ffmpeg. Sampling skips the first and last 2%; one sample is the midpoint. `sharp` is optional: without it, no contact strip is built and motion review is an explicit outstanding item. Sparse strips cannot prove easing or audio sync; a panel pass is not complete motion verification.
-- Each sample/vendor gets at most two attempts, and an UNKNOWN score blocks pass.
+- Each sample/vendor gets at most two attempts, and an UNKNOWN score blocks pass. Detail sheets (`../References/Rubric.md`, "Finish is judged at full size"; `Tools/DetailSheet.ts`) add up to three calls per vendor, doubled by a second reference; a sheet with no verdict blocks pass, and one that could not be built is listed in `outstanding`. Reports carry them as `details`, each compared one marked `paired` when its rows show the same content from the reference and the artifact, found by content rather than position.
 - Defects merge by normalized equality or containment of at least 12 characters; counts track distinct sample/vendor pairs within each merged group.
 - `Critique.json` is the latest report; `Critique/round-N.json` preserves rounds. Round numbering counts existing round files, so retain contiguous history; collisions are refused, not overwritten.
 - Identity-named headshot paths require explicit `--allow-identity`; the inference-disabled guard aborts even injected judge requests.

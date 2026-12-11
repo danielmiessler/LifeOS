@@ -24,6 +24,12 @@ export interface ConduitConfig {
   /** Absolute repo paths watched for new commits. Empty by default. */
   repos: string[];
   /**
+   * Folders whose direct child git repos are watched too (a repo joins a poll once its
+   * reflog changed since the last one), so a new project is counted without editing
+   * this file. Empty by default.
+   */
+  repoRoots: string[];
+  /**
    * GitHub login whose commit/PR activity the github source captures. Empty →
    * the adapter resolves it from `gh api user` (the authenticated account).
    */
@@ -47,6 +53,7 @@ export const DEFAULT_CONFIG: ConduitConfig = {
   pollIntervalSec: 120,
   sources: { appFocus: true, git: true, claudeSession: true, github: false },
   repos: [],
+  repoRoots: [],
   retentionDays: 30,
 };
 
@@ -67,6 +74,7 @@ export function clampConfig(raw: Partial<ConduitConfig>): ConduitConfig {
       github: raw.sources?.github === true, // opt-in: off unless explicitly enabled
     },
     repos: Array.isArray(raw.repos) ? raw.repos.filter((r) => typeof r === "string") : [],
+    repoRoots: Array.isArray(raw.repoRoots) ? raw.repoRoots.filter((r) => typeof r === "string") : [],
     githubUser: typeof raw.githubUser === "string" && raw.githubUser.trim() ? raw.githubUser.trim() : undefined,
     githubConfigDir: typeof raw.githubConfigDir === "string" && raw.githubConfigDir.trim() ? raw.githubConfigDir.trim() : undefined,
     retentionDays: Math.max(0, Math.floor(num(raw.retentionDays, DEFAULT_CONFIG.retentionDays))),

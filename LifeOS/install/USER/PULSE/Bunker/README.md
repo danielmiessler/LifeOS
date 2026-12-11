@@ -23,10 +23,7 @@ None of these are hand-written. They appear once the launchd monitor
 ## Registering an app
 
 Bunker discovers apps from a `bunker.config.ts` at the root of each project.
-It names the app, its type and
-platform, and the path to its ISA (for example `name: "my-app"`,
-`type: "web-static"`, `isa: "./ISA.md"`). The Bunker docs in
-`~/.claude/LIFEOS/DOCUMENTATION/Bunker/BunkerSystem.md` list every field.
+It names the app, its type and platform, and the path to its ISA (for example `name: "my-app"`, `type: "web-static"`, `isa: "./ISA.md"`).
 
 ## Privacy
 

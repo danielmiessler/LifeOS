@@ -23,7 +23,15 @@ import { readFileSync, statSync } from 'fs';
 import { BaseAdapter } from './base';
 import { formatForLinkedIn, truncateCodePoints, escapeLittleText, assertLittleText } from '../format/linkedin-formatter';
 import { formatBlocked, gatedTransmit, type GateDeps } from '../../../../LIFEOS/TOOLS/lib/SendGate.ts';
-import type { Platform, PostResult, LinkedInCredentials, MediaAttachment } from '../types';
+import { safeFetch, SafeFetchRefusal, type SafeFetchOptions } from '../../../../LIFEOS/TOOLS/lib/SafeFetch.ts';
+import type { Platform, PostResult, LinkedInCredentials, MediaAttachment, Credentials } from '../types';
+
+/**
+ * Redirect hops followed for the link-card page and its og:image. Each hop is resolved and checked
+ * by SafeFetch before anything is sent, and the connection is pinned to the checked address.
+ */
+const PREVIEW_MAX_REDIRECTS = 5;
+const PREVIEW_TIMEOUT_MS = 20_000;
 
 // LinkedIn API version (YYYYMM format)
 // Versions sunset after ~1 year. Check: https://learn.microsoft.com/en-us/linkedin/marketing/versioning
@@ -94,6 +102,19 @@ export class LinkedInAdapter extends BaseAdapter {
   readonly maxLength = 3000;
 
   private userUrn: string | null = null;
+
+  /**
+   * The page a link card previews and the og:image it names are chosen by someone else, so both go
+   * through SafeFetch: only public addresses, checked after DNS on every redirect hop. `previewFetch`
+   * is a test seam (a fake resolver, an allowed class); production passes nothing.
+   */
+  constructor(credentials: Credentials, private readonly previewFetch: SafeFetchOptions = {}) {
+    super(credentials);
+  }
+
+  private previewFetchOptions(): SafeFetchOptions {
+    return { maxRedirects: PREVIEW_MAX_REDIRECTS, timeoutMs: PREVIEW_TIMEOUT_MS, ...this.previewFetch };
+  }
 
   isConfigured(): boolean {
     const creds = this.credentials.linkedin;
@@ -263,17 +284,18 @@ export class LinkedInAdapter extends BaseAdapter {
 
   /**
    * Fetch OpenGraph metadata (title, description, image) from a URL.
-   * Returns whatever it could parse; never throws.
+   * Returns whatever it could parse; never throws. A page (or a redirect hop) on a loopback,
+   * private, link-local or reserved address is refused, and the card goes out with no metadata.
    */
   private async fetchOgMetadata(url: string): Promise<OgMetadata> {
     try {
-      const res = await fetch(url, {
+      const res = await safeFetch(url, {
         headers: {
           // An honest, identifiable UA: this is our own tool fetching a page for its preview metadata.
           'User-Agent': 'Mozilla/5.0 (compatible; LifeOS-Broadcast/1.0)',
         },
         redirect: 'follow',
-      });
+      }, this.previewFetchOptions());
       if (!res.ok) return {};
       const html = await res.text();
 
@@ -288,23 +310,32 @@ export class LinkedInAdapter extends BaseAdapter {
         description: rawDesc ? this.decodeEntities(rawDesc.trim()) : undefined,
         imageUrl: imageUrl ? this.decodeEntities(imageUrl.trim()) : undefined,
       };
-    } catch {
+    } catch (e) {
+      if (e instanceof SafeFetchRefusal) {
+        console.error(`LinkedIn link card: page not fetched (${e.reason}); the card goes out without preview metadata.`);
+      }
       return {};
     }
   }
 
   /**
-   * Download image bytes from a URL. Returns null on any failure.
+   * Download image bytes from a URL. Returns null on any failure. The og:image URL comes from a
+   * remote page, so a URL or redirect hop that resolves to a loopback, private, link-local or
+   * reserved address is refused before any request is sent: the post goes out without a thumbnail
+   * rather than publishing an internal endpoint's bytes.
    */
   private async downloadImageBytes(imageUrl: string): Promise<{ buffer: Uint8Array; mimeType: string } | null> {
     try {
-      const res = await fetch(imageUrl, { redirect: 'follow' });
+      const res = await safeFetch(imageUrl, { redirect: 'follow' }, this.previewFetchOptions());
       if (!res.ok) return null;
       const mimeType = (res.headers.get('content-type') || 'image/png').split(';')[0].trim();
       if (!mimeType.startsWith('image/')) return null;
       const ab = await res.arrayBuffer();
       return { buffer: new Uint8Array(ab), mimeType };
-    } catch {
+    } catch (e) {
+      if (e instanceof SafeFetchRefusal) {
+        console.error(`LinkedIn link card: og:image not fetched (${e.reason}); the card goes out without a thumbnail.`);
+      }
       return null;
     }
   }

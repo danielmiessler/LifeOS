@@ -1,7 +1,7 @@
 "use client";
 
 // Pulse command palette (⌘K). Two lanes in P1:
-//   local  — pages from nav-manifest + frecency recents (no network)
+//   local  — pages from nav-manifest + frecency recents (no network), and commands when the words typed match one
 //   wiki   — /api/wiki/search (MiniSearch), debounced
 
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
@@ -23,10 +23,11 @@ import {
 import { wikiPageUrl } from "@/lib/wiki-links";
 import { paletteEntries, type NavItem } from "@/lib/palette/nav-manifest";
 import { useEnabledModules } from "@/lib/use-enabled-modules";
-import { fuzzyScore } from "@/lib/palette/fuzzy";
+import { pageMatchScore, PageRowText } from "@/components/nav/palette-page";
 import { recordSelection, frecencyBoost, topRecents, loadStore } from "@/lib/palette/frecency";
 import { PALETTE_OPEN_EVENT, type PaletteScope } from "@/lib/palette/events";
-import { apiFetch } from "@/lib/api";
+import { matchCommands, type PaletteCommand } from "@/lib/palette/commands";
+import { apiFetch, isObserverWithheld } from "@/lib/api";
 
 interface WikiResult {
   slug: string;
@@ -39,6 +40,7 @@ interface WikiResult {
 
 type Row =
   | { kind: "page"; entry: NavItem; recent?: boolean }
+  | { kind: "command"; command: PaletteCommand }
   | { kind: "wiki"; result: WikiResult };
 
 const WIKI_ICONS: Record<string, LucideIcon> = {
@@ -58,8 +60,9 @@ const WIKI_ICONS: Record<string, LucideIcon> = {
 // the WIKI scope chip so the old muscle memory keeps working.
 const WIKI_SCOPED_PREFIXES = ["/docs", "/memory/knowledge", "/system"];
 
-const font = { fontFamily: "'concourse-t3', sans-serif" };
-const mono = { fontFamily: "'triplicate-a-code', monospace" };
+// Halo type: words in Jura, codes and keys in Geist Mono.
+const font = { fontFamily: "var(--jura)" };
+const mono = { fontFamily: "var(--mono)" };
 
 export default function CommandPalette() {
   const [open, setOpen] = useState(false);
@@ -68,6 +71,7 @@ export default function CommandPalette() {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [wikiResults, setWikiResults] = useState<WikiResult[]>([]);
   const [wikiLoading, setWikiLoading] = useState(false);
+  const [wikiFailed, setWikiFailed] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const openRef = useRef(open);
   const pathnameRef = useRef("/");
@@ -126,9 +130,16 @@ export default function CommandPalette() {
     if (open) setTimeout(() => inputRef.current?.focus(), 30);
   }, [open]);
 
-  // Wiki lane: debounced 150ms, only when it can matter.
+  // Jumping to a page whose module is switched off lands on an empty view, so
+  // the palette searches the same filtered set the nav renders.
+  // ported from public PR #1749, @elhoim
+  const isEnabled = useEnabledModules();
+  const wikiOn = isEnabled({ module: "docs" });
+
+  // Wiki lane: debounced 150ms, only when it can matter (the docs module is on, the palette is open to it, two letters typed).
   useEffect(() => {
-    if (!open || scope === "pages" || query.trim().length < 2) {
+    setWikiFailed(false);
+    if (!wikiOn || !open || scope === "pages" || query.trim().length < 2) {
       setWikiResults([]);
       setWikiLoading(false);
       return;
@@ -142,21 +153,22 @@ export default function CommandPalette() {
         });
         setWikiResults(data.results ?? []);
         setWikiLoading(false);
-      } catch {
-        // aborted (query moved on) or network hiccup — local lane still works
-        if (!controller.signal.aborted) setWikiLoading(false);
+      } catch (err) {
+        // Aborted (the query moved on): the next run owns the state. Otherwise the search failed: drop the stale rows and
+        // say so; the page lane still works. Observer mode withholds note search: no hits, and no failure to report (F73).
+        if (controller.signal.aborted) return;
+        if (isObserverWithheld(err)) { setWikiResults([]); setWikiLoading(false); return; }
+        setWikiResults([]);
+        setWikiFailed(true);
+        setWikiLoading(false);
       }
     }, 150);
     return () => {
       clearTimeout(timer);
       controller.abort(); // kill in-flight fetch so a stale response can't land
     };
-  }, [open, query, scope]);
+  }, [open, query, scope, wikiOn]);
 
-  // Jumping to a page whose module is switched off lands on an empty view, so
-  // the palette searches the same filtered set the nav renders.
-  // ported from public PR #1749, @elhoim
-  const isEnabled = useEnabledModules();
   const entries = useMemo(() => paletteEntries.filter(isEnabled), [isEnabled]);
 
   // Local lane + merge.
@@ -177,12 +189,13 @@ export default function CommandPalette() {
         entries
           .map((entry) => ({
             entry,
-            score: fuzzyScore(q, entry.label, entry.keywords) + frecencyBoost(entry.href, store),
+            score: pageMatchScore(q, entry) + frecencyBoost(entry.href, store),
           }))
           .filter((s) => s.score - frecencyBoost(s.entry.href, store) > 0)
           .sort((a, b) => b.score - a.score)
           .slice(0, 9)
           .forEach(({ entry }) => out.push({ kind: "page", entry }));
+        matchCommands(q).forEach((command) => out.push({ kind: "command", command }));
       }
     }
     if (scope !== "pages") {
@@ -199,6 +212,17 @@ export default function CommandPalette() {
 
   const activate = useCallback(
     (row: Row, newTab: boolean) => {
+      if (row.kind === "command") {
+        setOpen(false);
+        const to = row.command.href;
+        if (to) {
+          if (newTab) window.open(to, "_blank");
+          else router.push(to);
+        } else {
+          row.command.run?.();
+        }
+        return;
+      }
       const href =
         row.kind === "page" ? row.entry.href : wikiPageUrl(row.result.category, row.result.slug);
       if (row.kind === "page") recordSelection(row.entry.href);
@@ -239,30 +263,47 @@ export default function CommandPalette() {
   if (!open) return null;
 
   const pageRows = rows.filter((r) => r.kind === "page");
+  const commandRows = rows.filter((r) => r.kind === "command");
   const wikiRows = rows.filter((r) => r.kind === "wiki");
   const recentCount = pageRows.filter((r) => r.kind === "page" && r.recent).length;
 
   const renderRow = (row: Row, idx: number) => {
     const isSelected = idx === clampedIndex;
     const base = `w-full text-left px-4 py-2.5 flex items-center gap-3 transition-colors border-l-2 ${
-      isSelected ? "bg-[#3b82f6]/10 border-[#3b82f6]" : "border-transparent hover:bg-surface-3"
+      isSelected ? "bg-[color:var(--surface-3)] border-[color:var(--hand)]" : "border-transparent hover:bg-[color:var(--surface-2)]"
     }`;
     if (row.kind === "page") {
       const Icon = row.entry.icon;
       return (
         <button key={`page-${row.entry.href}`} onClick={() => activate(row, false)} className={base}>
-          <Icon className={`w-4 h-4 shrink-0 ${isSelected ? "text-[#3b82f6]" : "text-ink-3"}`} />
-          <span
-            className={`flex-1 truncate text-sm ${isSelected ? "text-ink-1" : "text-ink-2"}`}
-            style={font}
-          >
-            {row.entry.label}
-          </span>
+          <Icon className={`w-4 h-4 shrink-0 ${isSelected ? "text-halo" : "text-pewter"}`} />
+          <PageRowText entry={row.entry} selected={isSelected} font={font} />
           <span className="shrink-0 text-[12px] text-ink-3" style={mono}>
             {row.entry.href}
           </span>
           {isSelected && (
-            <kbd className="shrink-0 text-[12px] px-1.5 py-0.5 rounded bg-surface-3 border border-line-2 text-ink-3" style={mono}>
+            <kbd className="shrink-0 text-[12px] px-1.5 py-0.5 rounded-[3px] border border-line-2 text-ash" style={mono}>
+              ⏎
+            </kbd>
+          )}
+        </button>
+      );
+    }
+    if (row.kind === "command") {
+      const Icon = row.command.icon;
+      return (
+        <button key={`command-${row.command.id}`} onClick={() => activate(row, false)} className={base}>
+          <Icon className={`w-4 h-4 shrink-0 ${isSelected ? "text-halo" : "text-pewter"}`} />
+          <span className="flex-1 min-w-0 flex flex-col">
+            <span className={`truncate text-sm ${isSelected ? "text-ink-1" : "text-ink-2"}`} style={font}>
+              {row.command.label}
+            </span>
+            <span className="truncate text-[13px] text-ink-3" style={font}>
+              {row.command.description}
+            </span>
+          </span>
+          {isSelected && (
+            <kbd className="shrink-0 text-[12px] px-1.5 py-0.5 rounded-[3px] border border-line-2 text-ash" style={mono}>
               ⏎
             </kbd>
           )}
@@ -272,7 +313,7 @@ export default function CommandPalette() {
     const Icon = WIKI_ICONS[row.result.category] ?? FileText;
     return (
       <button key={`wiki-${row.result.category}-${row.result.slug}`} onClick={() => activate(row, false)} className={base}>
-        <Icon className={`w-4 h-4 shrink-0 ${isSelected ? "text-[#a855f7]" : "text-ink-3"}`} />
+        <Icon className={`w-4 h-4 shrink-0 ${isSelected ? "text-halo" : "text-pewter"}`} />
         <span className="flex-1 min-w-0 flex flex-col">
           <span className={`truncate text-sm ${isSelected ? "text-ink-1" : "text-ink-2"}`} style={font}>
             {row.result.title}
@@ -283,7 +324,7 @@ export default function CommandPalette() {
             </span>
           )}
         </span>
-        <span className="shrink-0 text-[11px] uppercase tracking-wider text-ink-3" style={font}>
+        <span className="shrink-0 text-[12px] text-pewter" style={mono}>
           {row.result.category}
         </span>
       </button>
@@ -298,9 +339,9 @@ export default function CommandPalette() {
       className="fixed inset-0 z-[100] flex items-start justify-center pt-[16vh]"
       onClick={close}
     >
-      <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" />
+      <div className="absolute inset-0 backdrop-blur-sm" style={{ background: "color-mix(in srgb, var(--abyss) 62%, transparent)" }} />
       <div
-        className="relative w-full max-w-xl glass-raised rounded-2xl overflow-hidden"
+        className="relative w-full max-w-xl mx-4 glass-raised rounded-xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Input row */}
@@ -308,7 +349,7 @@ export default function CommandPalette() {
           <Search className="w-4 h-4 text-ink-3 shrink-0" />
           {scope && (
             <span
-              className="shrink-0 text-[11px] uppercase tracking-widest px-2 py-0.5 rounded bg-[#3b82f6]/15 text-[#3b82f6] border border-[#3b82f6]/30"
+              className="shrink-0 text-[12px] px-1.5 py-0.5 rounded-[3px] text-halo border border-line-2"
               style={mono}
             >
               {scope}
@@ -321,10 +362,10 @@ export default function CommandPalette() {
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleInputKeyDown}
             placeholder={scope === "wiki" ? "Search docs and knowledge..." : "Jump to anything..."}
-            className="flex-1 bg-transparent text-[15px] text-ink-1 placeholder:text-ink-3 outline-none caret-[#3b82f6]"
+            className="flex-1 bg-transparent text-[15px] text-ink-1 placeholder:text-ink-3 outline-none caret-[color:var(--hand)]"
             style={font}
           />
-          <kbd className="text-[12px] px-1.5 py-0.5 rounded bg-surface-3 border border-line-2 text-ink-3" style={mono}>
+          <kbd className="text-[12px] px-1.5 py-0.5 rounded-[3px] border border-line-2 text-ash" style={mono}>
             ESC
           </kbd>
         </div>
@@ -332,27 +373,36 @@ export default function CommandPalette() {
         {/* Results */}
         <div className="max-h-[52vh] overflow-y-auto">
           {rows.length === 0 && (
-            <div className="px-4 py-8 text-center text-xs text-ink-3" style={font}>
-              {wikiLoading ? "Searching..." : query ? `No results for "${query}"` : "Nothing here yet"}
+            <div className="px-4 py-8 text-center text-[13px] text-pewter" style={font}>
+              {wikiLoading ? "Searching..." : wikiFailed ? "Wiki search is unavailable right now" : query ? `No results for "${query}"` : "Nothing here yet"}
             </div>
           )}
 
           {recentCount > 0 && (
-            <div className="px-4 py-2 text-[11px] text-ink-3 uppercase tracking-widest border-b border-line-1" style={font}>
+            <div className="px-4 py-2 text-[12.5px] font-semibold text-pewter border-b border-line-1" style={font}>
               Recent
             </div>
           )}
           {pageRows.slice(0, recentCount).map((row) => renderRow(row, rowIndex++))}
           {pageRows.length > recentCount && (recentCount > 0 || wikiRows.length > 0) && (
-            <div className="px-4 py-2 text-[11px] text-ink-3 uppercase tracking-widest border-b border-line-1" style={font}>
+            <div className="px-4 py-2 text-[12.5px] font-semibold text-pewter border-b border-line-1" style={font}>
               Pages
             </div>
           )}
           {pageRows.slice(recentCount).map((row) => renderRow(row, rowIndex++))}
 
+          {commandRows.length > 0 && (
+            <>
+              <div className="px-4 py-2 text-[12.5px] font-semibold text-pewter border-y border-line-1" style={font}>
+                Commands
+              </div>
+              {commandRows.map((row) => renderRow(row, rowIndex++))}
+            </>
+          )}
+
           {wikiRows.length > 0 && (
             <>
-              <div className="px-4 py-2 text-[11px] text-ink-3 uppercase tracking-widest border-y border-line-1" style={font}>
+              <div className="px-4 py-2 text-[12.5px] font-semibold text-pewter border-y border-line-1" style={font}>
                 Wiki
               </div>
               {wikiRows.map((row) => renderRow(row, rowIndex++))}
@@ -361,7 +411,7 @@ export default function CommandPalette() {
         </div>
 
         {/* Footer */}
-        <div className="flex items-center gap-4 px-4 py-2 border-t border-line-1 text-[12px] text-ink-3" style={font}>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2 border-t border-line-1 text-[12px] text-pewter" style={mono}>
           <span>↑↓ navigate</span>
           <span>⏎ open</span>
           <span>⌘⏎ new tab</span>

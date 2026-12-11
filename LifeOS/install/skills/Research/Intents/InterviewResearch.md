@@ -6,7 +6,7 @@ Research on a company plus 10 surprise-maximizing interview questions (Shannon s
 
 ## Ideal State
 
-- StandardResearch findings on {company_name} covering all five areas existed before any question was written: recent activity and announcements (last 6 months), technical innovation, social media and thought leadership, competitive landscape, and future direction.
+- Answer-intent findings (cross-checked, four vendors) on {company_name} covering all five areas existed before any question was written: recent activity and announcements (last 6 months), technical innovation, social media and thought leadership, competitive landscape, and future direction.
 - A COMPANY SUMMARY of 2-3 paragraphs states what they're building and why it matters, recent momentum and achievements, what they seem most excited about, and key differentiators from competition.
 - Exactly 10 INTERVIEW QUESTIONS are delivered, written in the question style set in `<configRoot>/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Research/PREFERENCES.md` § InterviewResearch when that file sets one, else the Question principles under References (unexpected angles, implicit assumptions challenged, "production function" thinking), to maximize surprise and information content per the Shannon principle; they elicit stories, not just facts, and reveal mental models and decision-making processes.
 - The questions cover the three required themes, each reframed in a novel way: problem definition and origin story, competitive differentiation and strategy, and future vision and industry evolution.
@@ -24,7 +24,7 @@ A company name for an interview, often a tech startup (PREFERENCES.md § Intervi
 
 ### Research Protocol
 
-Run the StandardResearch intent (`Intents/StandardResearch.md`) on **{company_name}** across these areas:
+Run the Answer intent (`Answer.md`) at cross-checked depth on **{company_name}** across these areas:
 
 1. **Recent Activity & Announcements** (last 6 months)
    - Product launches and updates

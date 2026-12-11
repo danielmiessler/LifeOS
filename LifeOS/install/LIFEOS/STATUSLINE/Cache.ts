@@ -1,6 +1,16 @@
 import { chmodSync, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import nodePath, { isAbsolute, join, type PlatformPath } from "node:path";
 import { invariant } from "../TOOLS/Invariant";
+
+/**
+ * `path` sits directly in `dir`. A path test, not `path.startsWith(dir + "/")`: join() separates with "\\" on
+ * Windows, where that prefix never matched and every render and refresh threw (public issue #2567, @bcbeatty;
+ * public PR #2575, @JuckZ). On macOS and Linux it holds for exactly the paths the prefix test passed, because
+ * every caller asks about join(dir, plainName). Tests pass `path.win32`.
+ */
+export function directlyIn(dir: string, path: string, p: PlatformPath = nodePath): boolean {
+  return dir !== "" && p.dirname(path) === dir;
+}
 
 export function readText(path: string): string | null {
   try { return readFileSync(path, "utf8"); } catch { return null; }
@@ -110,7 +120,7 @@ export class Cache {
 
   remove(name: string): void {
     const path = this.path(name);
-    invariant(path.startsWith(this.root + "/"), "cache removal must stay in its root");
+    invariant(directlyIn(this.root, path), "cache removal must stay in its root");
     try { unlinkSync(path); } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }

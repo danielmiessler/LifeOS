@@ -1,5 +1,5 @@
 /**
- * @version 1.2.1
+ * @version 1.0.2.1
  * subagent.ts — the single answer to "am I running inside a subagent?"
  *
  * Eight hooks each carried their own copy of this test, and the copies had

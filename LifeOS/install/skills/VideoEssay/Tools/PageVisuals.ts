@@ -13,6 +13,7 @@
 import type { CaptureMeta, RaceLane, RaceVisual, ReadPost, Region, Visual, Word } from "./CompositionTypes.ts";
 import { DIAGRAM, layoutDiagram, type DiagramText, type Measure, type PlacedNode } from "./DiagramLayout.ts";
 import { cueOf, drawSeconds, frameBox, framingAt, holdSeconds, tourZoom, type Box, type Framing, lastMentionOf, mix, MOTION, multiDigitFigures, progress, readScrollPlan, span, SWAP, wordCount, type SpokenWord } from "./Motion.ts";
+import { followCamera, sceneInsertOf, sceneLabels } from "./Scenes.ts";
 import { highlightBoxes, highlightLines, postColumn, readCamera, readFrameAt, type ReadCamera } from "./ReadCamera.ts";
 import { CODE_GROUND_DARKEN, COLLISION, FACES, family, FILL, FRAME, GRID, HIGHLIGHT, KEEP_OUT, OPTICAL, READ, SAFE, TYPE, houseTitleCase, type Ink, type Rect, type TypeName } from "./Theme.ts";
 
@@ -158,7 +159,7 @@ export interface Insert extends Part { block: HTMLElement; /** Beat-local second
  * build runs after it starts: a start so late that the build would still be moving when the beat cuts away moves up
  * just enough to settle first. Callers pass a tail only for builds the voice does not cue (the sync rule binds the rest).
  */
-const at = (env: Env, cue: number | undefined, fallback: number, tail = 0): number => {
+export const at = (env: Env, cue: number | undefined, fallback: number, tail = 0): number => {
   const latest = Math.floor((env.seconds - SWAP - tail) * env.fps + 1e-6) / env.fps;
   const t = Math.ceil(Math.max(env.start, cue ?? fallback) * env.fps - 1e-6) / env.fps;
   return Math.max(env.start, Math.min(t, latest));
@@ -286,15 +287,15 @@ export function placeBlock(block: HTMLElement, narrow?: (dy: number) => void): {
 }
 
 /** The insert's root: a full-frame layer carrying the DOM contract (data-ve-beat, data-ve-type, data-ve-settle). */
-function insertRoot(id: string, type: string, block: HTMLElement, ...extra: HTMLElement[]): HTMLElement {
+export function insertRoot(id: string, type: string, block: HTMLElement, ...extra: HTMLElement[]): HTMLElement {
   const el = h("div", { ...FILL_FRAME, pointerEvents: "none" }, block, ...extra);
   el.dataset.veBeat = id;
   el.dataset.veType = type;
   block.dataset.veBlock = id;
   return el;
 }
-const reveal = (el: Element, label: string): void => { el.setAttribute("data-ve-reveal", label); };
-function finish(root: HTMLElement, block: HTMLElement, first: number, settle: number, layout: () => void, update: (t: number) => void): Insert {
+export const reveal = (el: Element, label: string): void => { el.setAttribute("data-ve-reveal", label); };
+export function finish(root: HTMLElement, block: HTMLElement, first: number, settle: number, layout: () => void, update: (t: number) => void): Insert {
   root.dataset.veSettle = settle.toFixed(3);
   return { el: root, block, first, settle, layout, update };
 }
@@ -321,6 +322,7 @@ export function insertCues(v: Visual, words: readonly SpokenWord[]): InsertCues 
     case "title": return cuesOver([v.title, ...(v.subtitle ? [v.subtitle] : [])], words);
     case "race": return cuesOver(v.lanes.map((l) => l.label), words);
     case "code": return { words: 0, figures: 0 };
+    case "tree": case "editor": case "terminal": case "stack": case "sort": case "fanout": case "grow": return cuesOver(sceneLabels(v), words);
     default: return { words: 0, figures: 0 };
   }
 }
@@ -361,9 +363,10 @@ function heroSize(env: Env, value: string): number {
   const base = TYPE.hero.size;
   if (!ctx) return base;
   ctx.font = `${FACES[TYPE.hero.face].weight} ${base}px ${family(TYPE.hero.face)}`;
-  const w = ctx.measureText(value).width;
+  // Measure the transformed text and constrain it to the grid even at the legibility floor.
+  const w = ctx.measureText(cased("hero", value)).width;
   const minSize = 180 / 0.68;
-  return w > 1200 ? Math.max(minSize, (base * 1200) / w) : base;
+  return w > 1200 ? Math.min(Math.max(minSize, (base * 1200) / w), (base * GRID.width * 0.95) / w) : base;
 }
 
 /** The largest a bare stat's figure grows to meet the fill floor (cap height 326 px, 30% of the frame). */
@@ -376,7 +379,9 @@ function statInsert(env: Env, id: string, v: { value: string; label: string }): 
   const claim = text("claim", v.label, I.ink, { textAlign: "center", maxWidth: 1200, margin: "40px auto 0", textWrap: "balance" });
   const part = partOfWhole(v.value, v.label);
   const figCue = at(env, cueOf(v.value, env.words), env.start);
-  const claimAt = figCue + 0.2;
+  // A claim the voice says before the figure builds on its own words; otherwise it follows the figure.
+  const labelCue = cueOf(v.label, env.words);
+  const claimAt = labelCue !== undefined && at(env, labelCue, figCue) < figCue - 0.5 ? at(env, labelCue, figCue) : figCue + 0.2;
   let bar: { el: HTMLElement; fill: HTMLElement; track: HTMLElement; nTick: HTMLElement; mTick: HTMLElement; fillAt: number } | undefined;
   if (part) {
     const W = 1200;
@@ -398,7 +403,7 @@ function statInsert(env: Env, id: string, v: { value: string; label: string }): 
   reveal(figure, v.value);
   reveal(claim, v.label);
   const settle = bar ? bar.fillAt + MOTION.bar + MOTION.enterLine : claimAt + MOTION.enterLine;
-  return finish(insertRoot(id, "stat", block), block, figCue, settle, () => {
+  return followCamera(finish(insertRoot(id, "stat", block), block, Math.min(figCue, claimAt), Math.max(settle, figCue + MOTION.heroMask), () => {
     // A stat with no part-to-whole bar owns the frame through its figure: one narrower than 55% of the grid grows (to
     // 480 px at most) until it is that wide, so the block clears the 55% fill floor.
     if (!bar) {
@@ -418,7 +423,7 @@ function statInsert(env: Env, id: string, v: { value: string; label: string }): 
       css(bar.fill, { transform: `scaleX(${f.toFixed(4)})` });
       css(bar.nTick, enterStyle(t, bar.fillAt + MOTION.bar, MOTION.enterLine, 0));
     }
-  });
+  }), env, () => (claimAt < figCue ? [{ t: claimAt, el: claim }, { t: figCue, el: figure }] : []));
 }
 
 // ---------- compare ----------
@@ -575,10 +580,13 @@ function textCompare(env: Env, id: string, sides: [Side, Side]): Insert {
     const col = h("div", { position: "absolute", top: 0, width: colW, textAlign: sides.indexOf(s) === 1 ? "right" : "left" }, kicker, body);
     reveal(col, s.label);
     const cue = [cueOf(s.label, env.words), cueOf(s.text, env.words)].filter((c): c is number => c !== undefined);
-    return { col, cue: cues0(cue) };
+    return { col, kicker, body, cue: cues0(cue), textCue: cueOf(s.text, env.words) };
   });
-  const times = cols.map((c, k) => at(env, c.cue, env.start + k * 0.6));
-  if (times[1] < times[0]) times[1] = times[0];
+  // Each side builds when it is first spoken, in the order spoken (an unspoken side follows the other by 0.6 s).
+  const spoken = cols.map((c) => c.cue);
+  const times = cols.map((c, k) => at(env, c.cue, spoken[1 - k] !== undefined ? spoken[1 - k]! + 0.6 : env.start + k * 0.6));
+  // A side's text comes in on its own words when they come later than its label.
+  const bodyAt = cols.map((c, k) => (c.textCue !== undefined && c.textCue > times[k] + MOTION.enterBlock ? at(env, c.textCue, times[k]) : times[k]));
   const rule = h("div", { position: "absolute", top: 0, width: 2, background: I.rule });
   rule.setAttribute("data-ink", "");
   const block = h("div", { position: "absolute", left: 0, top: 0, width: FRAME.w }, cols[0].col, rule, cols[1].col);
@@ -588,12 +596,12 @@ function textCompare(env: Env, id: string, sides: [Side, Side]): Insert {
     css(cols[1].col, { left: left + colW + gutter, width: colW });
     css(rule, { left: left + colW + gutter / 2 - 1, height: Math.max(...cols.map((c) => c.col.getBoundingClientRect().height * stageFrame().k)) });
   };
-  const settle = times[1] + MOTION.enterBlock;
-  return finish(insertRoot(id, "compare", block), block, times[0], settle, () => { lay(GRID.x0, GRID.x1); placeBlock(block, () => lay(FRAME.w - narrowRight(), narrowRight())); }, (t) => {
-    cols.forEach((c, k) => css(c.col, enterStyle(t, times[k])));
-    const p = progress(t, times[0], MOTION.bar, "draw");
+  const settle = Math.max(...times, ...bodyAt) + MOTION.enterBlock;
+  return followCamera(finish(insertRoot(id, "compare", block), block, Math.min(...times), settle, () => { lay(GRID.x0, GRID.x1); placeBlock(block, () => lay(FRAME.w - narrowRight(), narrowRight())); }, (t) => {
+    cols.forEach((c, k) => { css(c.col, enterStyle(t, times[k])); css(c.body, bodyAt[k] > times[k] ? enterStyle(t, bodyAt[k]) : { opacity: "", transform: "", visibility: "" }); });
+    const p = progress(t, Math.min(...times), MOTION.bar, "draw");
     css(rule, { transform: `scaleY(${p.toFixed(4)})`, transformOrigin: "top", visibility: p > 0 ? "visible" : "hidden" });
-  });
+  }), env, () => cols.flatMap((c, k) => (bodyAt[k] > times[k] ? [{ t: times[k], el: c.kicker }, { t: bodyAt[k], el: c.col }] : [{ t: times[k], el: c.col }])));
 }
 const cues0 = (c: number[]): number | undefined => (c.length ? Math.min(...c) : undefined);
 
@@ -632,7 +640,10 @@ function pointsInsert(env: Env, id: string, v: { heading?: string; points: strin
   const list = h("div", { position: "relative" }, ...items.map((it) => it.el));
   const inner = h("div", { position: "absolute", left: 0, top: 0, width: measureW, paddingLeft: 72 }, head, list);
   const block = h("div", { position: "absolute", left: 0, top: 0, width: FRAME.w }, inner);
-  const headAt = head ? Math.min(stateStart[0], at(env, cueOf(v.heading!, env.words), stateStart[0])) : 0;
+  // A heading the voice names builds on its word; one it never names frames the list from the beat's start, so a
+  // list whose first point is named late never leaves the last picture holding on screen.
+  const headCue = head ? cueOf(v.heading!, env.words) : undefined;
+  const headAt = head ? (headCue !== undefined ? Math.min(stateStart[0], at(env, headCue, stateStart[0])) : env.start) : 0;
   const settle = items[items.length - 1].r + MOTION.enterBlock;
   // Only the last state is on screen at settle, so layout (and centring) is measured on it.
   const showState = (s: number) => items.forEach((it) => css(it.el, { display: it.state === s ? "block" : "none" }));
@@ -648,7 +659,7 @@ function pointsInsert(env: Env, id: string, v: { heading?: string; points: strin
       css(it.el, { marginTop: i % POINTS_PER_STATE === 0 ? 0 : 40 * k });
     });
   };
-  return finish(insertRoot(id, "points", block), block, head ? Math.min(headAt, items[0].r) : items[0].r, settle, () => {
+  return followCamera(finish(insertRoot(id, "points", block), block, head ? Math.min(headAt, items[0].r) : items[0].r, settle, () => {
     showState(states - 1);
     const u = union(inkRects(block));
     const floorW = FILL.points.either * GRID.width + 4, floorH = FILL.points.either * SAFE.h + 4;
@@ -670,7 +681,7 @@ function pointsInsert(env: Env, id: string, v: { heading?: string; points: strin
       const color = mixColor(I.ink, I.secondary, dim);
       css(it.body, { color });
     });
-  });
+  }), env, () => [...(head ? [{ t: headAt, el: head }] : []), ...items.map((it) => ({ t: it.r, el: it.el }))]);
 }
 
 // ---------- quote and title ----------
@@ -750,8 +761,8 @@ interface DrawnNode { node: PlacedNode; g: SVGElement; texts: SVGElement[]; shel
 interface DrawnEdge { path: SVGElement; head: SVGElement; label?: SVGElement; leader?: SVGElement; from: string; to: string; start: number; dur: number; length: number; carried: boolean }
 
 /**
- * The diagram's camera (ISC-51): it opens close on the first node and pulls back as each node arrives, travelling the
- * whole gap between arrivals, so the build reads as one move that ends on the rest view. Every framing keeps the nodes
+ * The diagram's camera (ISC-51): it opens close on the first node and pulls back as each node arrives, one move per
+ * arrival (brisk enough to read as a move, Motion.ts moveSeconds), so the build ends on the rest view. Every framing keeps the nodes
  * shown so far inside the graphics-safe box left of the badge. Camera transforms are in the svg's own px: the block sits
  * at (dx, dy), so a frame framing F' = s·F + t is s·L + (s·d + t − d) on the svg.
  */
@@ -1009,7 +1020,7 @@ function raceInsert(env: Env, id: string, v: RaceVisual): Insert {
     const stopX = RACE.trackLeft + stop * trackW;
     const numeric = pieces.every((p) => /^[\d\s.,%x×+-]+$/i.test(p));
     const color = !named ? I.muted : accent ? I.accent : I.ink;
-    const resultEls = pieces.map((p) => h("span", { ...typeStyle(numeric ? "tick" : "sentence", color), marginRight: 18, whiteSpace: "nowrap", background: I.ground, padding: "0 6px" }, p));
+    const resultEls = pieces.map((p) => h("span", { ...typeStyle(numeric ? "tick" : "sentence", color), marginRight: 18, whiteSpace: "nowrap", background: I.ground, padding: "0 6px" }, cased(numeric ? "tick" : "sentence", p)));
     // The result sits just after the stop, past the closed gate on a gated lane so the gate that held the dot stays in
     // view; it carries the ground behind it, so the untravelled track never runs through its letters. One that would
     // run into the frame edge sits under the track, ending at the stop.
@@ -1017,7 +1028,7 @@ function raceInsert(env: Env, id: string, v: RaceVisual): Insert {
     const resultLeft = Math.max(stopX + 24, wall + 16);
     // The result's width from the embedded faces' advances (each piece plus its 18 px margin and 2×6 px padding), not a
     // DOM read: a read taken while the stage is scaled for a host came back inflated and threw a fitting result off the track.
-    const resultW = pieces.reduce((sum, p) => sum + env.measure(p, "node") + 18 + 12, 0);
+    const resultW = pieces.reduce((sum, p) => sum + env.measure(cased(numeric ? "tick" : "sentence", p), "node") + 18 + 12, 0);
     const result = h("div", { position: "absolute", top: y - (numeric ? TYPE.tick.size : TYPE.sentence.size) * 0.62, left: resultLeft, display: "flex", whiteSpace: "nowrap" }, ...resultEls);
     const el = h("div", { position: "absolute", left: 0, top: 0 }, label, track, ...gates, dot, result);
     reveal(el, lane.label);
@@ -1088,7 +1099,8 @@ function codeInsert(env: Env, id: string, v: { code: string; lang: string; highl
   const elision = () => h("div", { minHeight: TYPE.code.size * TYPE.code.leading, color: I.secondary }, "…");
   const above = elision(), below = elision();
   // A line past 60 columns wraps inside the block (hanging under itself) rather than shrink the type or leave the frame.
-  const card = h("div", { ...typeStyle("code", I.ink), background: ground, borderRadius: 4, padding: 48, minWidth: FILL.code.width * GRID.width, maxWidth: `calc(${CODE_MAX_COLUMNS}ch + 96px)`, boxSizing: "border-box", display: "inline-block" }, above, ...rows, below);
+  // A <code> element, so the type check (Assay type-rendered) reads these lines as code, never as a mono label.
+  const card = h("code", { ...typeStyle("code", I.ink), background: ground, borderRadius: 4, padding: 48, minWidth: FILL.code.width * GRID.width, maxWidth: `calc(${CODE_MAX_COLUMNS}ch + 96px)`, boxSizing: "border-box", display: "inline-block" }, above, ...rows, below);
   const block = h("div", { position: "absolute", left: 0, top: 0, width: FRAME.w, textAlign: "left", display: "flex", justifyContent: "center" }, card);
   card.setAttribute("data-ink", "");
   // A block taller than the safe height keeps the lines around its highlight, never a smaller size and never overflow.
@@ -1118,8 +1130,7 @@ function codeInsert(env: Env, id: string, v: { code: string; lang: string; highl
 /**
  * The capture card: 1280 wide (76% of the grid, so a card shortened to end on a paragraph still fills the frame by
  * width) and at most 778 tall (80% of the safe height), clear of the badge when centred, a source line under it.
- * Corners are rounded at 24 px (1080p), and the card's `overflow: hidden` clips the picture and its fades to that radius
- * (principal directive, 2026-10-24; Assay's video eval set measures it as `card-corners`, ≥ 16 px).
+ * Corners are rounded at 24 px (1080p), and the card's `overflow: hidden` clips the picture and its fades to that radius.
  */
 export const CARD = { w: 1280, h: 778, border: 2, radius: 24, sourceGap: 16, fade: 48, margin: 32 } as const;
 /** A capture is shown at a scale where its body text's x-height is at least this (px at 1080p), as the read beats are. */
@@ -1275,8 +1286,7 @@ function captureInsert(env: Env, id: string, type: "screenshot" | "scroll" | "zo
   const blocks = lay ? captureBlocks(lay) : [];
   const unfitted = (v: { y: number }, h: number) => ({ y: v.y, h, topFade: CARD.fade, bottomFade: CARD.fade });
   const keep: [number, number] | undefined = region && type !== "scroll" ? [region.y, region.y + region.h] : undefined;
-  // A trim to whole blocks that leaves under half the card means the next block is taller than the card (an image-led
-  // post's header image after its nav, 2026-10-24): the card shrank to the nav strip. Show the full card with its fades.
+  // If whole-block trimming would leave under half the card, show the full card with fades.
   const fitted = lay ? fitRest(blocks, lay.xHeight, to, H, keep) : unfitted(to, H);
   // An image is shown whole: the card is the picture's own height (never past the card), with no paragraph trim and no
   // fades at rest; the paragraph fitting is for pages.
@@ -1382,6 +1392,12 @@ export function pageLayer(post: ReadPost, words: readonly Word[], highlight: str
 // ---------- router ----------
 
 export function beatInsert(env: Env, a: { id: string; visual: Visual & { tokens?: CodeToken[][] }; regions: Record<string, Region>; captures: Record<string, CaptureMeta> }): Insert {
+  const ins = insertOf(env, a);
+  // Captures tour themselves; every other insert lands with the camera (a diagram has its own) and is toured once it settles.
+  return a.visual.type === "screenshot" || a.visual.type === "scroll" || a.visual.type === "zoom" ? ins : followCamera(ins, env, () => [], undefined, { land: a.visual.type !== "diagram" });
+}
+
+function insertOf(env: Env, a: { id: string; visual: Visual & { tokens?: CodeToken[][] }; regions: Record<string, Region>; captures: Record<string, CaptureMeta> }): Insert {
   const v = a.visual;
   switch (v.type) {
     case "title": return titleInsert(env, a.id, v);
@@ -1396,6 +1412,7 @@ export function beatInsert(env: Env, a: { id: string; visual: Visual & { tokens?
     case "screenshot": return captureInsert(env, a.id, "screenshot", v.url, a.captures[a.id], a.regions[a.id], v.caption, {});
     case "zoom": return captureInsert(env, a.id, "zoom", v.url, a.captures[a.id], a.regions[a.id], v.caption, {});
     case "read": throw new Error(`${a.id}: a read beat is the page layer, not an insert`);
+    default: return sceneInsertOf(env, a.id, v);
   }
 }
 

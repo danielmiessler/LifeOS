@@ -4,6 +4,7 @@
  * Layout (Restricted Data, git-versioned — git IS the version layer):
  *   $VERA_DATA_DIR/people/<slug>/claims.jsonl   one row per line
  *   $VERA_DATA_DIR/people/<slug>/Profile.md     generated view (Profile.ts)
+ *   $VERA_DATA_DIR/companies/<slug>/...         the same two files for a company (Cortex Companies slug)
  *   $VERA_DATA_DIR/axes.json                    the axes tree (view config)
  *
  * VERA_DATA_DIR defaults to ~/.claude/LIFEOS/USER/VERA (symlinked private repo).
@@ -15,10 +16,10 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { invariant } from "../TOOLS/Invariant";
 import { lifeosPath } from "../TOOLS/Paths";
-import { type AxesTree, type ClaimRow, validateRow } from "./Schema";
+import { type AxesTree, type ClaimRow, type SubjectKind, subjectOf, validateRow } from "./Schema";
 
 /** Resolved per call: bun test shares one process across files, so an import-time constant pins the first
- * importer's VERA_DATA_DIR for every later suite (2026-09-05, found by bisecting a polluted run). */
+ * importer's VERA_DATA_DIR for every later suite. */
 export function veraDataDir(): string {
   return process.env.VERA_DATA_DIR ?? lifeosPath("USER", "VERA");
 }
@@ -67,12 +68,17 @@ export const DEFAULT_AXES: AxesTree = {
 };
 
 export function personDir(slug: string): string {
-  invariant(/^[a-z0-9][a-z0-9-]*$/.test(slug), `invalid person slug: ${slug}`);
-  return join(veraDataDir(), "people", slug);
+  return subjectDir(slug, "person");
 }
 
-export function ledgerPath(slug: string): string {
-  return join(personDir(slug), "claims.jsonl");
+/** A subject's folder: people/<slug> or companies/<slug>. */
+export function subjectDir(slug: string, kind: SubjectKind = "person"): string {
+  invariant(/^[a-z0-9][a-z0-9-]*$/.test(slug), `invalid ${kind} slug: ${slug}`);
+  return join(veraDataDir(), kind === "company" ? "companies" : "people", slug);
+}
+
+export function ledgerPath(slug: string, kind: SubjectKind = "person"): string {
+  return join(subjectDir(slug, kind), "claims.jsonl");
 }
 
 export function loadAxes(): AxesTree {
@@ -90,8 +96,8 @@ export function ensureAxesFile(): string {
   return p;
 }
 
-export function readLedger(slug: string): ClaimRow[] {
-  const p = ledgerPath(slug);
+export function readLedger(slug: string, kind: SubjectKind = "person"): ClaimRow[] {
+  const p = ledgerPath(slug, kind);
   if (!existsSync(p)) return [];
   const rows: ClaimRow[] = [];
   for (const line of readFileSync(p, "utf8").split("\n")) {
@@ -103,7 +109,15 @@ export function readLedger(slug: string): ClaimRow[] {
 }
 
 export function listPeople(): string[] {
-  const root = join(veraDataDir(), "people");
+  return listSubjects("person");
+}
+
+export function listCompanies(): string[] {
+  return listSubjects("company");
+}
+
+function listSubjects(kind: SubjectKind): string[] {
+  const root = join(veraDataDir(), kind === "company" ? "companies" : "people");
   if (!existsSync(root)) return [];
   return readdirSync(root, { withFileTypes: true })
     .filter((d) => d.isDirectory())
@@ -113,28 +127,39 @@ export function listPeople(): string[] {
 
 /**
  * True when the ledger already carries this claim — by id, or by identical
- * statement text for the same person. Id formulas have changed across
- * versions (the 2026-09-07 import-kb re-run duplicated rows on id alone),
- * so bulk importers must dedupe on content, not only on id.
+ * statement text for the same person. Bulk imports also deduplicate on content because ID formulas can change.
  */
-export function hasClaim(rows: ClaimRow[], row: Pick<ClaimRow, "id" | "person" | "statement">): boolean {
-  return rows.some((r) => r.id === row.id || (r.person === row.person && r.statement === row.statement));
+export function hasClaim(rows: ClaimRow[], row: Pick<ClaimRow, "id" | "person" | "company" | "statement">): boolean {
+  const s = subjectOf(row);
+  return rows.some((r) => r.id === row.id || (subjectOf(r).kind === s.kind && subjectOf(r).slug === s.slug && r.statement === row.statement));
+}
+
+/** Why a row's supersede link cannot stand against its ledger, or null: the target must be an earlier row of the same ledger. */
+export function supersedeProblem(ledger: ClaimRow[], row: Pick<ClaimRow, "id" | "supersedes">): string | null {
+  if (row.supersedes === undefined) return null;
+  if (row.supersedes === row.id) return "a row cannot supersede itself";
+  return ledger.some((r) => r.id === row.supersedes) ? null : `supersede target ${row.supersedes} is not in this ledger`;
 }
 
 /** Append one validated row. Throws InvariantViolation on malformed input. */
 export function addClaim(row: ClaimRow): void {
   const errs = validateRow(row);
   invariant(errs.length === 0, `claim row invalid: ${errs.map((e) => `${e.field}: ${e.problem}`).join("; ")}`);
-  const existing = readLedger(row.person);
+  const { kind, slug } = subjectOf(row);
+  const existing = readLedger(slug, kind);
   invariant(!existing.some((r) => r.id === row.id), `duplicate claim id ${row.id}`);
+  const sp = supersedeProblem(existing, row);
+  invariant(sp === null, `supersede refused: ${sp}`);
   if (row.kind === "verifiable" && row.resolution === undefined) row.resolution = "pending";
-  mkdirSync(personDir(row.person), { recursive: true });
-  appendFileSync(ledgerPath(row.person), JSON.stringify(row) + "\n");
+  mkdirSync(subjectDir(slug, kind), { recursive: true });
+  appendFileSync(ledgerPath(slug, kind), JSON.stringify(row) + "\n");
 }
 
-/** Display title for a person: the Cortex People note's title, else the slug. Resolved per call (see veraDataDir). */
-export function titleFor(slug: string): string {
-  const kb = process.env.VERA_KB_PEOPLE_DIR ?? lifeosPath("MEMORY", "KNOWLEDGE", "People");
+/** Display title: the Cortex People (or Companies) note's title, else the slug. Resolved per call (see veraDataDir). */
+export function titleFor(slug: string, kind: SubjectKind = "person"): string {
+  const kb = kind === "company"
+    ? (process.env.VERA_KB_COMPANIES_DIR ?? lifeosPath("MEMORY", "KNOWLEDGE", "Companies"))
+    : (process.env.VERA_KB_PEOPLE_DIR ?? lifeosPath("MEMORY", "KNOWLEDGE", "People"));
   const p = join(kb, `${slug}.md`);
   if (existsSync(p)) {
     const m = readFileSync(p, "utf8").match(/^title:\s*"?([^"\n]+)"?\s*$/m);
@@ -201,9 +226,22 @@ export function staleAnalyses(slugs: string[] = listPeople()): { slug: string; s
   return out;
 }
 
+/** Mark an existing row as replaced by another existing row of the same ledger. Rewrites the ledger (git shows the diff); the replaced row stays. */
+export function supersedeClaim(slug: string, newId: string, oldId: string, kind: SubjectKind = "person"): ClaimRow {
+  const rows = readLedger(slug, kind);
+  const row = rows.find((r) => r.id === newId);
+  invariant(row !== undefined, `no claim ${newId} for ${slug}`);
+  invariant(row.supersedes === undefined || row.supersedes === oldId, `claim ${newId} already supersedes ${row.supersedes}`);
+  const sp = supersedeProblem(rows, { id: newId, supersedes: oldId });
+  invariant(sp === null, `supersede refused: ${sp}`);
+  row.supersedes = oldId;
+  writeFileSync(ledgerPath(slug, kind), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  return row;
+}
+
 /** Resolve a verifiable row. Rewrites the ledger (git shows the diff). */
-export function resolveClaim(slug: string, id: string, outcome: "resolved_true" | "resolved_false", date?: string): ClaimRow {
-  const rows = readLedger(slug);
+export function resolveClaim(slug: string, id: string, outcome: "resolved_true" | "resolved_false", date?: string, kind: SubjectKind = "person"): ClaimRow {
+  const rows = readLedger(slug, kind);
   const idx = rows.findIndex((r) => r.id === id);
   invariant(idx >= 0, `no claim ${id} for ${slug}`);
   const row = rows[idx]!;
@@ -211,6 +249,6 @@ export function resolveClaim(slug: string, id: string, outcome: "resolved_true" 
   row.resolution = outcome;
   row.resolved = date ?? new Date().toISOString().slice(0, 10);
   const out = rows.map((r) => JSON.stringify(r)).join("\n") + "\n";
-  writeFileSync(ledgerPath(slug), out);
+  writeFileSync(ledgerPath(slug, kind), out);
   return row;
 }

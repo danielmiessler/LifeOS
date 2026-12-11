@@ -34,12 +34,17 @@ import { parseArgs } from 'node:util';
 import { createHash, randomInt } from 'node:crypto';
 import { invariant } from '../../../LIFEOS/TOOLS/Invariant.ts';
 import { getClaudeDir } from '../../../LIFEOS/TOOLS/Paths.ts';
+import { DEFAULT_IMAGE_MODEL, imageModelId, isImageModel } from '../../../LIFEOS/TOOLS/ImageModels.ts';
 import { parseBrief } from '../../ArtDirection/Tools/Critique.ts';
 import { LADDER_REFERENCE_MIN_WORDS } from '../../Assay/Tools/VisionJudge.ts';
 import { mean, pairedDiff } from '../../Assay/Tools/Stats.ts';
 
 // ── tool paths ───────────────────────────────────────────────────────────────
 const SKILLS = resolve(import.meta.dir, '..', '..');
+function quoteShellWord(word: string): string {
+  return "'" + word.replaceAll("'", "'\\''") + "'";
+}
+
 export const TOOLS = {
   asserts: join(SKILLS, 'Assay', 'Tools', 'ImageAsserts.ts'),
   vision: join(SKILLS, 'Assay', 'Tools', 'VisionJudge.ts'),
@@ -59,7 +64,7 @@ export interface CritiqueStage extends StageBase {
   status: 'ok' | 'UNKNOWN';
   verdict: 'pass' | 'fail' | 'unavailable' | null;
   median: number | null;
-  perVendorMedian: { google: number | null; openai: number | null };
+  perVendorMedian: Record<string, number | null>;
   topDefects: CritiqueDefect[];
   /** the Critique.json Deliver.ts pairs with the artifact (--critique <report>) */
   report: string | null;
@@ -86,6 +91,15 @@ export interface CandidateRow {
   ladder: LadderStage | Skipped;
   critique: CritiqueStage | Skipped;
   tournament: { wins: number; stableWinner: boolean };
+}
+
+/**
+ * The generator as a model id. The tournament flags a judge from the generator's own family by reading the id, and a
+ * Generate.ts model name such as "nano-banana" names no family, so a name is resolved through the registry first.
+ */
+export function generatorModelId(generator?: string): string {
+  const name = generator ?? DEFAULT_IMAGE_MODEL;
+  return isImageModel(name) ? imageModelId(name) : name;
 }
 
 export interface StageOptions { allowIdentity: boolean; minWidth: number; wordRatio: number; generator: string; critiqueRepeats: number }
@@ -166,18 +180,19 @@ export function parseLadderOutput(stdout: string): Omit<LadderStage, 'ms'> {
 }
 
 const num = (x: unknown): number | null => (typeof x === 'number' && Number.isFinite(x) ? x : null);
+const parseVendorMedians = (value: object): Record<string, number | null> =>
+  Object.fromEntries(Object.entries(value).map(([vendor, score]) => [vendor, num(score)]));
 /** A Critique.json report → the fields a round needs. Shape is checked; anything off is UNKNOWN, never a zero. */
 export function parseCritiqueReport(x: unknown, reportPath: string): Omit<CritiqueStage, 'ms'> {
   const r = x as Record<string, unknown> | null;
   const verdict = r?.verdict;
   if (!r || typeof r !== 'object' || (verdict !== 'pass' && verdict !== 'fail' && verdict !== 'unavailable') || !Array.isArray(r.defects) || typeof r.perVendorMedian !== 'object' || r.perVendorMedian === null) {
-    return { status: 'UNKNOWN', verdict: null, median: null, perVendorMedian: { google: null, openai: null }, topDefects: [], report: null, error: 'Critique.json has an unexpected shape' };
+    return { status: 'UNKNOWN', verdict: null, median: null, perVendorMedian: {}, topDefects: [], report: null, error: 'Critique.json has an unexpected shape' };
   }
-  const pv = r.perVendorMedian as Record<string, unknown>;
   const topDefects = (r.defects as Record<string, unknown>[])
     .filter((d) => d && typeof d.what === 'string' && ['critical', 'major', 'minor'].includes(String(d.severity)))
     .map((d) => ({ severity: d.severity as CritiqueDefect['severity'], what: String(d.what), count: num(d.count) ?? 1 }));
-  return { status: 'ok', verdict, median: num(r.median), perVendorMedian: { google: num(pv.google), openai: num(pv.openai) }, topDefects, report: reportPath };
+  return { status: 'ok', verdict, median: num(r.median), perVendorMedian: parseVendorMedians(r.perVendorMedian), topDefects, report: reportPath };
 }
 
 /** Tournament `--json` → winner, stability, and pair wins per candidate across both brackets. */
@@ -279,7 +294,7 @@ export const realStages: StageDeps = {
     const images = repeats.length ? ['--images', join(outDir, 'repeat-samples', `*${extname(file) || '.png'}`)] : [];
     const r = await runProcess([bun, TOOLS.critique, '--image', file, ...images, '--brief', briefPath, '--out', outDir, ...identity(o)], signal);
     const fresh = existsSync(report) && statSync(report).mtimeMs > before;
-    if (r.timedOut || !fresh) return { status: 'UNKNOWN', verdict: null, median: null, perVendorMedian: { google: null, openai: null }, topDefects: [], report: null, ms: r.ms, error: fresh ? procError('critique', r) : `${procError('critique', r)}; no fresh Critique.json` };
+    if (r.timedOut || !fresh) return { status: 'UNKNOWN', verdict: null, median: null, perVendorMedian: {}, topDefects: [], report: null, ms: r.ms, error: fresh ? procError('critique', r) : `${procError('critique', r)}; no fresh Critique.json` };
     return { ...parseCritiqueReport(JSON.parse(readFileSync(report, 'utf8')), report), ms: r.ms };
   },
   async tournament(files, question, o, signal) {
@@ -422,7 +437,7 @@ export async function runRound(o: RoundOptions, deps: StageDeps = realStages): P
   if (files.length === 0) throw new Error('no candidates');
   for (const f of files) if (!existsSync(f) || !statSync(f).isFile()) throw new Error(`candidate is not a file: ${f}`);
   const names = candidateNames(files);
-  const stageOpts: StageOptions = { allowIdentity: o.allowIdentity ?? false, minWidth: o.minWidth ?? 1200, wordRatio: o.wordRatio ?? 0.6, generator: o.generator ?? 'nano-banana-pro', critiqueRepeats: o.critiqueRepeats ?? 3 };
+  const stageOpts: StageOptions = { allowIdentity: o.allowIdentity ?? false, minWidth: o.minWidth ?? 1200, wordRatio: o.wordRatio ?? 0.6, generator: generatorModelId(o.generator), critiqueRepeats: o.critiqueRepeats ?? 3 };
   invariant(Number.isInteger(stageOpts.critiqueRepeats) && stageOpts.critiqueRepeats >= 1, 'critique repeats must be a positive integer');
   const assertMs = o.assertTimeoutMs ?? 30_000, judgeMs = o.judgeTimeoutMs ?? 105_000;
   const limit = limiter(o.concurrency ?? 16);
@@ -434,7 +449,7 @@ export async function runRound(o: RoundOptions, deps: StageDeps = realStages): P
   const survivors = judgedFiles.filter((_, i) => asserts[i]!.status === 'pass');
 
   const unknownLadder = (error: string, ms: number): LadderStage => ({ status: 'UNKNOWN', rung: null, description: null, reason: '', ms, error });
-  const unknownCritique = (error: string, ms: number): CritiqueStage => ({ status: 'UNKNOWN', verdict: null, median: null, perVendorMedian: { google: null, openai: null }, topDefects: [], report: null, ms, error });
+  const unknownCritique = (error: string, ms: number): CritiqueStage => ({ status: 'UNKNOWN', verdict: null, median: null, perVendorMedian: {}, topDefects: [], report: null, ms, error });
   const zeroWins = () => Object.fromEntries(survivors.map((f) => [f, 0]));
   const tournamentRun: Promise<TournamentStage> = survivors.length < 2
     ? Promise.resolve({ status: 'skipped', winner: survivors[0] ?? null, stable: false, summary: survivors.length ? 'one survivor: no comparison to run' : 'no survivors', wins: zeroWins(), ms: 0 })
@@ -460,7 +475,7 @@ export async function runRound(o: RoundOptions, deps: StageDeps = realStages): P
     elapsedSec: Math.round((Date.now() - started) / 100) / 10,
     rule: WINNER_RULE, rows, tournament,
     winner: pick.winner?.file ?? null, carryForward: pick.carryForward?.file ?? null, why: pick.why, clearsBar: pick.clearsBar,
-    deliver: pick.clearsBar && winnerCritique?.report ? `bun ${TOOLS.deliver} --artifact ${pick.winner!.file} --critique ${winnerCritique.report} --to <destination>` : null,
+    deliver: pick.clearsBar && winnerCritique?.report ? `bun ${quoteShellWord(TOOLS.deliver)} --artifact ${quoteShellWord(pick.winner!.file)} --critique ${quoteShellWord(winnerCritique.report)} --to <destination>` : null,
     exit,
   };
 }
@@ -484,14 +499,22 @@ export function writeRecord(out: string, result: RoundResult): string {
 const cell = (s: string, w: number) => (s.length > w ? `${s.slice(0, w - 1)}…` : s.padEnd(w));
 export function renderTable(r: RoundResult): string {
   const lines: string[] = [];
-  const head = `${cell('candidate', 34)} ${cell('assert', 7)} ${cell('rung', 5)} ${cell('critique (G/O)', 22)} ${cell('tourn', 9)}`;
+  const vendors = [...new Set(r.rows.flatMap(({ critique }) => critique.status === 'ok' ? Object.keys(critique.perVendorMedian) : []))].sort();
+  const vendorWidth = (vendor: string) => Math.max(8, vendor.length);
+  const head = [cell('candidate', 34), cell('assert', 7), cell('rung', 5), cell('critique', 22),
+    ...vendors.map((v) => cell(v, vendorWidth(v))), cell('tourn', 9)].join(' ');
   lines.push(head, '-'.repeat(head.length));
   for (const row of r.rows) {
     const rung = row.ladder.status === 'ok' ? String(row.ladder.rung) : row.ladder.status === 'skipped' ? '-' : '?';
     const c = row.critique;
-    const crit = c.status === 'ok' ? `${c.verdict} ${c.median ?? '?'} (${c.perVendorMedian.google ?? '?'}/${c.perVendorMedian.openai ?? '?'})` : c.status === 'skipped' ? '-' : 'UNKNOWN';
+    const crit = c.status === 'ok' ? `${c.verdict} ${c.median ?? '?'}` : c.status === 'skipped' ? '-' : 'UNKNOWN';
+    const scores = vendors.map((v) => {
+      const score = c.status === 'ok' && Object.hasOwn(c.perVendorMedian, v) ? c.perVendorMedian[v] : null;
+      return cell(String(score ?? (c.status === 'skipped' ? '-' : '?')), vendorWidth(v));
+    });
     const tourn = r.tournament.status === 'ok' ? `${row.tournament.wins}w${row.tournament.stableWinner ? ' WIN' : ''}` : r.tournament.status === 'skipped' ? '-' : '?';
-    lines.push(`${cell(`${row.incumbent ? '* ' : ''}${row.name}`, 34)} ${cell(row.assert.status, 7)} ${cell(rung, 5)} ${cell(crit, 22)} ${cell(tourn, 9)}`);
+    lines.push([cell(`${row.incumbent ? '* ' : ''}${row.name}`, 34), cell(row.assert.status, 7), cell(rung, 5),
+      cell(crit, 22), ...scores, cell(tourn, 9)].join(' '));
   }
   lines.push('');
   for (const row of r.rows) {
@@ -786,8 +809,7 @@ export function parseReading(x: unknown, path: string): Reading {
     for (const [vendor, score] of Object.entries(s.scores as Record<string, unknown>)) scores[vendor] = num((score as { overall?: unknown } | null)?.overall);
     return { id: s.id, t: num(s.t), scores };
   });
-  const perVendorMedian: Record<string, number | null> = {};
-  for (const [vendor, m] of Object.entries(r.perVendorMedian as Record<string, unknown>)) perVendorMedian[vendor] = num(m);
+  const perVendorMedian = parseVendorMedians(r.perVendorMedian);
   return { path, sampleSeed: num(r.sampleSeed), sampleSpan: num(r.sampleSpan), median: num(r.median), verdict: typeof r.verdict === 'string' ? r.verdict : null, perVendorMedian, samples };
 }
 
@@ -1232,7 +1254,7 @@ if (import.meta.main && Bun.argv.slice(2).includes('--video')) {
 }
 
 if (import.meta.main) {
-  const usage = 'EvalRound — one parallel image eval round\n\n  bun EvalRound.ts --candidates a.png,b.png|"<glob>" --reference "<argument summary>" --brief Brief.json \\\n    --question "<tournament question>" --out <dir> [--incumbent last-winner.png] [--generator nano-banana-pro]\n    [--timeout 105] [--concurrency 16] [--min-width 1200] [--word-ratio 0.6] [--allow-identity] [--json]\n\nExit 0 winner clears the bar · 1 no candidate clears it · 2 no judge produced a result.';
+  const usage = 'EvalRound — one parallel image eval round\n\n  bun EvalRound.ts --candidates a.png,b.png|"<glob>" --reference "<argument summary>" --brief Brief.json \\\n    --question "<tournament question>" --out <dir> [--incumbent last-winner.png] [--generator nano-banana]\n    [--timeout 105] [--concurrency 16] [--min-width 1200] [--word-ratio 0.6] [--allow-identity] [--json]\n\nExit 0 winner clears the bar · 1 no candidate clears it · 2 no judge produced a result.';
   try {
     const { values: v } = parseArgs({ args: Bun.argv.slice(2), strict: true, options: {
       candidates: { type: 'string' }, reference: { type: 'string' }, brief: { type: 'string' }, question: { type: 'string' },

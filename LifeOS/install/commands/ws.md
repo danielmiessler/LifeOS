@@ -2,7 +2,7 @@
 name: ws
 description: Word summary — anything told at N levels, from N words down to 1 word, for anything: a topic ("russian literature"), a URL, YouTube link, file, pasted text, a question, or "this". A leading number sets N (5 by default). Shortcut for the Fabric skill's WordSummary intent.
 argument-hint: "[N] <topic | url | youtube | file | text | question | \"this\">"
-version: 2.0.0
+version: 2.0.0.0
 ---
 
 # ws — Word summary (N levels)

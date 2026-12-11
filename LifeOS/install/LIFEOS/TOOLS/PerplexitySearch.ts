@@ -1,10 +1,12 @@
 #!/usr/bin/env bun
 /**
- * PerplexitySearch.ts - Perplexity Sonar API web research client
+ * PerplexitySearch.ts - Perplexity Agent API web research client
  *
- * Real-time, grounded web research with inline citations via Perplexity's Sonar
- * models. Returns a synthesized answer plus a numbered citation list. Used by the
- * Research skill / PerplexityResearcher agent as the primary web-research tool.
+ * Real-time, grounded web research with inline citations via Perplexity's Agent API
+ * (POST https://api.perplexity.ai/v1/agent; Sonar Chat Completions was retired).
+ * Returns a synthesized answer plus a numbered citation list. Used by the Research
+ * skill / PerplexityResearcher agent as the primary web-research tool. Other tools
+ * import perplexityAgent() from here instead of calling the API themselves.
  *
  * Usage:
  *   bun ~/.claude/LIFEOS/TOOLS/PerplexitySearch.ts "<query>"
@@ -20,7 +22,9 @@
  *   perplexityReasoning  Chain-of-thought reasoning + citations
  *
  * Options:
- *   --model <lane|id>  a models.ts lane (perplexity, perplexityPro, perplexityReasoning) or a raw Sonar id (default: perplexity)
+ *   --model <lane|id>  a models.ts lane (perplexity, perplexityPro, perplexityReasoning), a Sonar id
+ *                      (mapped to an Agent API effort level), an effort word (fast|low|medium|high|xhigh),
+ *                      or a provider/model id (sent with web_search on) (default: perplexity)
  *   --recency <span>   Freshness filter: hour | day | week | month | year
  *   --system <prompt>  Override the system prompt
  *   --max-tokens <n>   Cap output tokens (default: 2048)
@@ -32,7 +36,7 @@
  * Exit codes: 0 ok, 1 error (missing key, API failure, empty response)
  *
  * @author LifeOS System
- * @version 1.0.3
+ * @version 1.0.0.6
  */
 
 import { readFileSync } from 'fs'
@@ -63,12 +67,89 @@ function loadEnv(): Record<string, string> {
   return env
 }
 
-const env = loadEnv()
-const API_KEY = process.env.PERPLEXITY_API_KEY || env.PERPLEXITY_API_KEY
-const API_URL = 'https://api.perplexity.ai/chat/completions'
 const DEFAULT_MODEL = CROSS_VENDOR.perplexity
 
-interface Parsed { content: string; citations: string[]; usage: any }
+// Perplexity ended Sonar Chat Completions (2026-09-27): /chat/completions now answers
+// "Sonar is now the Agent API". Requests go to the Agent API (public issue #2610 and
+// PR #2611, @pareidox). The URL is a constant on purpose: the bearer key may only ever
+// be sent to Perplexity's own host, so there is no env or flag override for it.
+export const PERPLEXITY_AGENT_URL = 'https://api.perplexity.ai/v1/agent'
+
+// Sonar ids (still the models.ts lane values) map to an Agent API `effort` level, per
+// docs.perplexity.ai/docs/agent-api/migrate-from-sonar/how-to. Effort levels search the
+// web and cite inline by default. Any other id is a provider/model id, sent as `model`
+// with the web_search tool switched on, since a direct model does not search by itself.
+const SONAR_TO_EFFORT: Record<string, string> = {
+  'sonar': 'fast', 'sonar-pro': 'fast',
+  'sonar-reasoning': 'low', 'sonar-reasoning-pro': 'low',
+  'sonar-deep-research': 'high',
+}
+const EFFORT_LEVELS = ['fast', 'low', 'medium', 'high', 'xhigh']
+
+export function effortFor(model: string): string {
+  return SONAR_TO_EFFORT[model] ?? (EFFORT_LEVELS.includes(model) ? model : '')
+}
+
+export interface AgentRequest { query: string; system?: string; model: string; maxTokens?: number; recency?: string }
+
+export function agentRequestBody(r: AgentRequest): Record<string, unknown> {
+  const body: Record<string, unknown> = { input: r.query }
+  if (r.system) body.instructions = r.system
+  if (r.maxTokens) body.max_output_tokens = r.maxTokens
+  const search: Record<string, unknown> = { type: 'web_search' }
+  if (r.recency) search.filters = { search_recency_filter: r.recency }
+  const effort = effortFor(r.model)
+  if (effort) {
+    body.effort = effort
+    if (r.recency) body.tools = [search]
+  } else {
+    body.model = r.model
+    body.tools = [search]
+  }
+  return body
+}
+
+export interface Parsed { content: string; citations: string[]; usage: any }
+
+const citeId = (r: any) => Number(String(r?.id ?? '').match(/\d+$/)?.[0] ?? Number.MAX_SAFE_INTEGER)
+
+export function parseAgentResponse(data: any): Parsed {
+  const out: any[] = Array.isArray(data?.output) ? data.output : []
+  const fromItems = out.filter(o => o?.type === 'message').flatMap(o => o.content ?? [])
+    .filter((c: any) => typeof c?.text === 'string').map((c: any) => c.text).join('')
+  // Some Agent models leak internal citation tokens ("citeturn0search0", wrapped in
+  // private-use characters); the [n] and link citations stay.
+  const content = String(data?.output_text || fromItems || '')
+    .replace(/ ?[-]*cite(?:[-]*turn\d+[a-z]+\d+)+[-]*/g, '')
+    .replace(/ +\./g, '.').replace(/ +$/gm, '')
+  const results: any[] = out.filter(o => o?.type === 'search_results').flatMap(o => o.results ?? [])
+  results.sort((a, b) => citeId(a) - citeId(b))
+  const citations = [...new Set(results.map(r => r?.url).filter((u): u is string => typeof u === 'string' && u.length > 0))]
+  return { content: content.trim(), citations, usage: data?.usage ?? {} }
+}
+
+export async function perplexityAgent(apiKey: string, r: AgentRequest, timeoutMs = 120_000): Promise<Parsed> {
+  const res = await fetch(PERPLEXITY_AGENT_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(agentRequestBody(r)),
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+  // public issue #2776, @christauff: read the body as text first so a non-JSON 502/429 keeps its status; the error carries status and a body slice only, never the URL or headers.
+  const rawBody = await res.text()
+  let data: any
+  try { data = JSON.parse(rawBody) } catch {
+    throw new Error(`HTTP ${res.status}: non-JSON response: ${rawBody.slice(0, 200).replace(/\s+/g, ' ').trim()}`)
+  }
+  if (!res.ok || data.error) {
+    throw new Error(typeof data.error === 'string' ? data.error : (data.error?.message || `HTTP ${res.status}`))
+  }
+  return parseAgentResponse(data)
+}
 
 function parseArgs(argv: string[]) {
   const opts = {
@@ -91,41 +172,6 @@ function parseArgs(argv: string[]) {
   return { opts, query: rest.join(' ').trim() }
 }
 
-async function perplexity(query: string, opts: ReturnType<typeof parseArgs>['opts']): Promise<Parsed> {
-  const body: Record<string, unknown> = {
-    model: opts.model,
-    messages: [
-      { role: 'system', content: opts.system },
-      { role: 'user', content: query },
-    ],
-    max_tokens: opts.maxTokens,
-    temperature: 0.2,
-    return_citations: true,
-    return_images: false,
-  }
-  if (opts.recency) body.search_recency_filter = opts.recency
-
-  const res = await fetch(API_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${API_KEY}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(120_000),
-  })
-
-  const data = await res.json() as any
-  if (!res.ok || data.error) {
-    throw new Error(typeof data.error === 'string' ? data.error : (data.error?.message || `HTTP ${res.status}`))
-  }
-
-  const content = data.choices?.[0]?.message?.content ?? ''
-  const citations = Array.isArray(data.citations) ? data.citations : []
-  return { content: content.trim(), citations, usage: data.usage ?? {} }
-}
-
 const USAGE = `Usage: bun ~/.claude/LIFEOS/TOOLS/PerplexitySearch.ts [options] "<query>"
 
 Options:
@@ -137,16 +183,14 @@ Options:
 async function main() {
   const argv = process.argv.slice(2)
 
-  // --help must NEVER reach the API. Without this guard, `--help` was parsed as a
-  // QUERY and billed as a live Perplexity call (found 2026-07-27 when an audit
-  // probed the tool's own documented health check and got charged an essay about
-  // the help flag). A usage probe has to be free, or nobody will run it.
+  // Handle usage locally so help and health checks never make a billed API call.
   if (argv.length === 0 || argv.includes('--help') || argv.includes('-h')) {
     console.log(USAGE)
     process.exit(argv.length === 0 ? 1 : 0)
   }
 
   const { opts, query } = parseArgs(argv)
+  const API_KEY = process.env.PERPLEXITY_API_KEY || loadEnv().PERPLEXITY_API_KEY
 
   if (!API_KEY) {
     console.error(`${colors.red}Error: PERPLEXITY_API_KEY not set in ~/.claude/.env${colors.reset}`)
@@ -160,7 +204,7 @@ async function main() {
 
   let result: Parsed
   try {
-    result = await perplexity(query, opts)
+    result = await perplexityAgent(API_KEY, { query, system: opts.system, model: opts.model, maxTokens: opts.maxTokens, recency: opts.recency })
   } catch (e: any) {
     console.error(`${colors.red}Perplexity API error: ${e.message}${colors.reset}`)
     process.exit(1)
@@ -183,4 +227,4 @@ async function main() {
   }
 }
 
-main()
+if (import.meta.main) main()

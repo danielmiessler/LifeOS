@@ -6,20 +6,20 @@ evals:
   manual:
     reason: "whether an edit matches what the principal asked is a judgment about their intent, which no fixture holds"
     falsifier: "the reviewed identity file omits the requested change, contains an unapproved change, or a clear operation leaves retained profile data"
-version: 1.1.1
+version: 1.0.1.3
 description: "View, edit, or clear the LifeOS User Model (PRINCIPAL_IDENTITY.md) — persistent identity context loaded at session startup. Three intents: View, Edit (identity, goals, constraints, preferences), Clear (reset). Read by Algorithm OBSERVE and skills for personalization. USE WHEN profile, show profile, view profile, who am I, my profile, edit profile, update profile, clear profile, user model, PRINCIPAL_IDENTITY. NOT FOR settings.json or CLAUDE.md edits (use update-config)."
 ---
 
 # Profile Skill
 
-Views, edits, or resets the LifeOS User Model — the `PRINCIPAL_IDENTITY.md` file that holds persistent identity context and loads at the start of every session through the CLAUDE.md @-import. Three operations: View shows the current model, Edit updates its sections, and Clear resets it to a blank template (it never deletes the file). The Algorithm reads it when writing ISCs and choosing capabilities, and other skills read it for personalization, so this skill keeps that context visible and current in one place.
+Views, edits, or resets the LifeOS User Model — the `PRINCIPAL_IDENTITY.md` file that holds persistent identity context and loads at the start of every session through `LIFEOS/TOOLS/StartupContext.ts`. Three operations: View shows the current model, Edit updates its sections, and Clear resets it to a blank template (it never deletes the file). The Algorithm reads it when writing ISCs and choosing capabilities, and other skills read it for personalization, so this skill keeps that context visible and current in one place.
 
 ## Ideal State
 
 - The identity file always exists and loads at startup; Clear replaces its contents and never deletes it.
 - Every change touches only what the principal asked for, leaves the Memory-System Proposals queue to the memory curation loop, and bumps `last_updated` but never `last_reviewed`, so the freshness grade stays honest.
 - Clear never overwrites the file without a verified backup and the principal's explicit yes.
-- The file holds context about who the principal is, never executable directives (those belong in CLAUDE.md or the system prompt).
+- The file holds context about who the principal is, never executable directives (those belong in the Constitution or the Preferences).
 - Off-limits categories (health, relationship, financial details) enter the file only when the principal explicitly asks for them.
 
 ## Intent Routing
@@ -57,7 +57,7 @@ The same frontmatter also holds the header facts that code reads, so a change to
 | `preferences` | `getPrincipalPreferences()` in `hooks/lib/identity.ts` |
 | `tech_stack` | `getTechStack()` in `hooks/lib/identity.ts`, its only source |
 
-`LIFEOS/TOOLS/HeaderMirror.ts` copies these keys into a generated block in the body, because @-import strips frontmatter; `DerivedSync.ts` runs it on every hand edit.
+`LIFEOS/TOOLS/HeaderMirror.ts` copies these keys into a generated block in the body, because startup loading strips frontmatter (`LIFEOS/TOOLS/StartupContext.ts`); `DerivedSync.ts` runs it on every hand edit.
 
 The blank template (`Intents/Edit.md` § Output format) starts the file with four sections: Quick Reference, Worldview, Work Patterns & Communication, and Preferences. Users add their own sections over time, and the memory curation loop may keep an auto-append Memory-System Proposals queue at the bottom. Edit changes the sections that exist in the user's file; it does not impose the template's schema on it. First-time setup, a worked example and a read-only proof: [`Setup.md`](Setup.md).
 

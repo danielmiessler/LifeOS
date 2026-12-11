@@ -1,10 +1,10 @@
 ---
-last_updated: 2026-07-02
+last_updated: 2026-11-12
 last_updated_by: da
 last_reviewed: 2026-07-02
 last_reviewed_by: da
 convention: lifeos-freshness-v1
-version: 1.0.3
+version: 1.0.0.5
 ---
 
 # Custom Tooltips
@@ -23,12 +23,11 @@ This is a deliberate design choice. A dashboard dense enough to be useful is den
 
 The tooltip system is part of the Pulse Observability dashboard (a Next.js app):
 
-- `LIFEOS/PULSE/Observability/src/components/ui/chart.tsx` — the shared `ChartTooltip` used across every chart.
 - `LIFEOS/PULSE/Observability/src/components/FreshnessIndicator.tsx` — the per-panel freshness marker.
 - `LIFEOS/PULSE/Observability/src/app/globals.css` — tooltip styling.
 - `LIFEOS/PULSE/modules/tab-freshness.ts` — the freshness data each indicator reads.
 
-Individual insight panels (phase-bottleneck, mode-escalation, agent-constellation, error-heatmap, knowledge-graph, and the business/growth/finances views) each attach their own tooltips through the shared components above.
+Individual panels (the system-health vitals, the Work board, and the business, growth and finances views among them) each attach their own tooltips through the shared components above.
 
 ## Related
 

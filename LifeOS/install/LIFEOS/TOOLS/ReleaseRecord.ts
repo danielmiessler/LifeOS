@@ -2,25 +2,27 @@
 /**
  * ReleaseRecord — every deploy carries its version and CHANGELOG entry.
  *
- * One deployed app sat at the same
- * version through three months of shipped features
- * so the record is now part of the process everywhere, not left to memory.
- * CfEnv.ts runs `check` before every deploy, so the record is kept by the deploy path itself,
+ * Record shipped changes with their version so the release history reflects what was deployed.
+ * Airlock.ts runs `check` before every deploy, so the record is kept by the deploy path itself,
  * in every repo.
  *
  *   bun ReleaseRecord.ts status  [dir] [--json]   version, last release marker, unrecorded commits
  *   bun ReleaseRecord.ts check   [dir]            exit 1 when shipping commits are not recorded or the newest release left
- *                                                 its governing ISA out of sync (no criterion change), 2 when git history cannot be read
+ *                                                 its governing ISA out of sync (no criterion change, or a change-record gap), 2 when git history cannot be read
  *
- * Code sync (ISASystem.md § Code sync, {{PRINCIPAL_NAME}} 2026-10-24): `prepare` refuses, and `check` fails, a release whose
+ * Code sync (ISASystem.md § Code sync): `prepare` refuses, and `check` fails, a release whose
  * shipping commits change code governed by an ISA (IsaGoverning.ts) with no criterion line added, ticked or changed
  * in that ISA over the same range. This is the ship gate, so a feature cannot reach a release with its ISA untouched.
+ * Since 2026-12-05 it also reads that ISA's change record over the range (ISASystem.md § The change record), through
+ * the reader the finish check uses, so a release cannot carry a new criterion that has no Decisions row.
  *   bun ReleaseRecord.ts prepare [dir] --notes "<what shipped, in plain words>" [--isc "ISC-12,ISC-13"] [--caps N] [--no-commit]
  *
  * The record: a section on top of CHANGELOG.md per release, `## <version> — <date>`, then
  * `<!-- release: <sha> -->` naming the last commit it covers, then the notes. The version
- * lives in package.json when present, else VERSION. Bump: minor + one per Deeds cap in range,
- * else patch + 1; a repo's first release is one minor step; never major (human-gated).
+ * lives in package.json when present, else VERSION. Versions are four-level Major.Minor.Feature.Patch
+ * through Version.ts (LedgerSystem.md § The scheme); a legacy three-level M.F.P is converted to M.0.F.P on
+ * its next release. Bump: one feature step per Deeds cap in range, else patch + 1; a repo's first release
+ * is one feature step; never minor or major (both human-gated).
  * `check` is pure git so a model outage can never block a deploy; only `prepare` calls Deeds.
  */
 import { spawnSync } from "node:child_process";
@@ -29,12 +31,14 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { invariant } from "./Invariant";
 import { changedCriteria, CRITERION_ID, governingIsa, isCodeFile } from "./IsaGoverning";
-import { appNameFor, recordAppRow, releaseRow } from "./StatvsAppRows";
+import { changeRecord, commonRecord, recordGaps } from "./lib/IsaChangeRecord";
+import { commitOwn } from "./CommitOwn";
+import { appNameFor, recordAppRow, releaseRow } from "./ReplayAppRows";
+import { formatVersion, isFourLevel, parseVersion } from "./Version";
 
 const MARKER = /<!-- release: ([0-9a-f]{7,40}) -->/;
 const MARKER_ALL = /<!-- release: ([0-9a-f]{7,40}) -->/g;
 const ISC_MARKER = /<!-- isc: ([^>]*) -->/;
-const VERSION_RE = /^(\d+)\.(\d+)\.(\d+)$/;
 
 export type Commit = { sha: string; subject: string; files: string[]; pkgVersionOnly?: boolean };
 export type Status = {
@@ -57,7 +61,7 @@ export function repoRoot(dir: string): string {
   return r.out;
 }
 
-const isRecordFile = (f: string) => f.endsWith(".md") || basename(f) === "ISA.html" || f === "VERSION";
+const isRecordFile = (f: string) => f.endsWith(".md") || basename(f) === "ISA.html" || f === "VERSION" || f === "LIFEOS/VERSION"; // git-root-relative: LIFEOS/VERSION when the root is ~/.claude (public issue #2450, @Hoyass)
 
 /**
  * A commit that ships nothing: every file it touches is a doc or a record. Only the file list decides, never the
@@ -80,6 +84,12 @@ export function allMarkers(changelog: string | null): string[] {
 /** The day the code-sync rule began; release sections dated earlier predate it and are not held to it. */
 export const CODE_SYNC_SINCE = "2026-10-24";
 
+/**
+ * The first whole day under the change-record rule, which landed during 2026-12-04. A commit dated earlier was made
+ * before the rule existed and is never charged for it at ship.
+ */
+export const CHANGE_RECORD_SINCE = "2026-12-05";
+
 /** The date on the newest release section header (`## 1.2.3 — 2026-10-24`), or null. */
 export function newestSectionDate(changelog: string | null): string | null {
   return changelog?.match(/^## \S+ — (\d{4}-\d{2}-\d{2})/m)?.[1] ?? null;
@@ -99,20 +109,10 @@ export function parseIscs(list: string): string[] {
   return [...new Set(list.split(/[\s,]+/).map((x) => x.trim().toUpperCase()).filter((x) => CRITERION_ID.test(x)))];
 }
 
-/**
- * Code sync at ship time (ISASystem.md § Code sync): when the shipping commits in `from..HEAD` change code governed
- * by an ISA, the release names the criteria it ships (`iscs`), and at least one of them has its criterion line
- * added, ticked or changed in that ISA over the same range. Naming them is what stops an unrelated tick (a prior
- * release's acceptance landing after it) from passing for this release. Null when in sync; else the message.
- * A first release (`from` null) has no range to compare and is not checked.
- */
-export function isaProblem(root: string, from: string | null, iscs: string[] = []): string | null {
-  if (!from) return null;
-  const repo = realpathSync(repoRoot(root));
-  const pkgRel = relative(repo, join(root, "package.json"));
-  const shipping = commitsSince(root, from, releaseScope(root, repo), pkgRel).filter((c) => !isRecordOnly(c));
+/** The ISAs inside this repo that govern code the commits touch, each with the files of theirs that changed. */
+function owedIsas(repo: string, commits: Commit[]): Map<string, Set<string>> {
   const owed = new Map<string, Set<string>>();
-  for (const c of shipping) {
+  for (const c of commits) {
     for (const f of c.files) {
       if (!isCodeFile(join(repo, f))) continue;
       const isa = governingIsa(join(repo, f));
@@ -121,23 +121,103 @@ export function isaProblem(root: string, from: string | null, iscs: string[] = [
       owed.get(isa)!.add(f);
     }
   }
+  return owed;
+}
+
+const fileList = (files: Set<string>) => [...files].slice(0, 5).join(", ") + (files.size > 5 ? `, …and ${files.size - 5} more` : "");
+
+/**
+ * Code sync at ship time (ISASystem.md § Code sync): when the shipping commits in `from..HEAD` change code governed
+ * by an ISA, the release names the criteria it ships (`iscs`), and at least one of them has its criterion line
+ * added, ticked or changed in that ISA over the same range. Naming them is what stops an unrelated tick (a prior
+ * release's acceptance landing after it) from passing for this release. The ISA's change record over the range is
+ * read too (changeRecordProblem). Null when both hold; else the message.
+ * A first release (`from` null) has no range to compare and is not checked.
+ */
+export function isaProblem(root: string, from: string | null, iscs: string[] = []): string | null {
+  if (!from) return null;
+  const repo = realpathSync(repoRoot(root));
+  const pkgRel = relative(repo, join(root, "package.json"));
+  const shipping = commitsSince(root, from, releaseScope(root, repo), pkgRel).filter((c) => !isRecordOnly(c));
   const missing: string[] = [];
-  for (const [isa, files] of owed) {
+  for (const [isa, files] of owedIsas(repo, shipping)) {
     const d = git(repo, ["diff", `${from}..HEAD`, "--", relative(repo, isa)]);
     if (!d.ok) throw new Error(`could not diff ${relative(repo, isa)} over ${from.slice(0, 7)}..HEAD (git exited ${d.code ?? "on a signal"}); the ISA cannot be called in sync`);
     const changed = changedCriteria(d.out);
     if (iscs.some((id) => changed.has(id))) continue;
-    const list = [...files].slice(0, 5).join(", ") + (files.size > 5 ? `, …and ${files.size - 5} more` : "");
     // Naming stays required (an unrelated tick must not pass), but the refusal lists what did change so the
     // fix is one rerun, never a hunt through the ISA diff.
     const seen = changed.size ? ` (criteria changed in this range: ${[...changed].join(", ")})` : " (no criterion line changed in this range)";
     const why = !iscs.length
       ? `the release names no criteria${seen}`
       : `none of ${iscs.join(", ")} had its criterion line added, ticked or changed there${seen}`;
-    missing.push(`  ${relative(repo, isa)} — code changed (${list}), but ${why}`);
+    missing.push(`  ${relative(repo, isa)} — code changed (${fileList(files)}), but ${why}`);
   }
-  if (!missing.length) return null;
-  return `the ISA is not in sync with the code this release ships (ISASystem.md § Code sync):\n${missing.join("\n")}\nAdd or tick the criteria for what changed, with their evidence, commit the ISA, and name them on the release: prepare … --isc "ISC-12,ISC-13".`;
+  const sync = missing.length
+    ? `the ISA is not in sync with the code this release ships (ISASystem.md § Code sync):\n${missing.join("\n")}\nAdd or tick the criteria for what changed, with their evidence, commit the ISA, and name them on the release: prepare … --isc "ISC-12,ISC-13".`
+    : null;
+  const record = changeRecordProblem(root, from, shipping);
+  return sync && record ? `${sync}\n${record}` : sync ?? record;
+}
+
+/**
+ * The change record at ship time (ISASystem.md § The change record): an ISA whose governed code ships in commits
+ * dated on or after CHANGE_RECORD_SINCE carries, over that stretch, what the one reader (lib/IsaChangeRecord.ts)
+ * asks of a turn. Three things keep it from stopping a release that owes nothing. A commit made before the rule is
+ * never charged: the ISA at HEAD is compared with the ISA at the last release and at each newest commit in range
+ * made before the rule (a branch merged late gives more than one), and only what is new against every one of them
+ * is new. An ISA that existed at none of them is skipped, as the finish check skips one new this turn. And no Errata
+ * ledger is read, because on a shared ISA a teammate's id lives on their machine. The read spans the whole stretch,
+ * so one Decisions row covers every criterion opened in it: this is a floor, never proof that each change had its
+ * own row. A merge commit lists no files (as everywhere in this record), and an ISA moved with its code reads as new.
+ */
+export function changeRecordProblem(root: string, from: string, shipping?: Commit[]): string | null {
+  const repo = realpathSync(repoRoot(root));
+  const log = git(repo, ["log", "--format=%H%x09%cs%x09%P", `${from}..HEAD`]);
+  if (!log.ok) throw new Error(`could not read the commit dates ${from.slice(0, 7)}..HEAD in ${repo} (git exited ${log.code ?? "on a signal"}); the change record cannot be called whole`);
+  const range = log.out ? log.out.split("\n").map((l) => { const [sha, day, parents] = l.split("\t"); return { sha: sha!, day: day!, parents: (parents ?? "").split(" ").filter(Boolean) }; }) : [];
+  const underRule = new Set(range.filter((c) => c.day >= CHANGE_RECORD_SINCE).map((c) => c.sha));
+  const commits = (shipping ?? commitsSince(root, from, releaseScope(root, repo), relative(repo, join(root, "package.json"))).filter((c) => !isRecordOnly(c))).filter((c) => underRule.has(c.sha));
+  const owed = owedIsas(repo, commits);
+  if (!owed.size) return null;
+  // The older history the range holds: every commit made before the rule that no other such commit descends from.
+  const byId = new Map(range.map((c) => [c.sha, c]));
+  const older = range.filter((c) => !underRule.has(c.sha));
+  const covered = new Set<string>();
+  for (const c of older) {
+    const walk = [...c.parents];
+    while (walk.length) {
+      const p = walk.pop()!;
+      if (covered.has(p) || !byId.has(p)) continue;
+      covered.add(p);
+      walk.push(...byId.get(p)!.parents);
+    }
+  }
+  const bases = [from, ...older.filter((c) => !covered.has(c.sha)).map((c) => c.sha)];
+  const lines: string[] = [];
+  for (const [isa, files] of owed) {
+    const rel = relative(repo, isa);
+    /** The ISA's text at a revision; null when that revision has no such file. A read git refuses throws. */
+    const at = (rev: string): string | null => {
+      const ls = git(repo, ["ls-tree", "--name-only", rev, "--", rel]);
+      if (!ls.ok) throw new Error(`could not read ${rel} at ${rev.slice(0, 7)} (git exited ${ls.code ?? "on a signal"}); the change record cannot be called whole`);
+      if (!ls.out) return null;
+      const show = git(repo, ["show", `${rev}:${rel}`]);
+      if (!show.ok) throw new Error(`could not read ${rel} at ${rev.slice(0, 7)} (git exited ${show.code ?? "on a signal"}); the change record cannot be called whole`);
+      return show.out;
+    };
+    const now = at("HEAD");
+    const before = bases.map(at).filter((t): t is string => t !== null);
+    if (now === null || !before.length) continue;
+    let gaps: string[];
+    if (before.includes(now)) {
+      // An ISA untouched since the last release is already refused by the code-sync check, in words that say how to fix it.
+      gaps = bases.length === 1 ? [] : [`Nothing in it changed in the commits dated ${CHANGE_RECORD_SINCE} or later, while code it governs did (${fileList(files)}).`];
+    } else gaps = recordGaps(commonRecord(before.map((t) => changeRecord(t, now))));
+    for (const g of gaps) lines.push(`  ${rel} — ${g}`);
+  }
+  if (!lines.length) return null;
+  return `the change record is not whole for the code this release ships (ISASystem.md § The change record):\n${lines.join("\n")}\nAdd what is missing to the ISA, commit it, and run this again.`;
 }
 
 /** True when the commit's package.json differs from its parent's in the version field alone; any doubt is false (shipping). */
@@ -149,6 +229,11 @@ function packageVersionOnly(root: string, sha: string, pkgRel = "package.json"):
   };
   const now = read(sha), before = read(`${sha}^`);
   if (!now || !before) return false;
+  return versionOnlyChange(before, now);
+}
+
+/** True when two parsed package manifests differ in their "version" field alone; shared with Review's tier (Review ISA ISC-593). Pure. */
+export function versionOnlyChange(before: Record<string, unknown>, now: Record<string, unknown>): boolean {
   const { version: _a, ...restNow } = now;
   const { version: _b, ...restBefore } = before;
   return isDeepStrictEqual(restNow, restBefore);
@@ -216,11 +301,13 @@ export function releaseScope(root: string, repo: string): string[] {
   let declared: unknown;
   try { declared = (JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { releaseScope?: unknown }).releaseScope; } catch { declared = undefined; }
   const list = Array.isArray(declared) && declared.length > 0 && declared.every((p) => typeof p === "string" && p.length > 0) ? (declared as string[]) : ["."];
-  return list.map((p) => {
+  const paths = list.map((p) => {
     const rel = relative(repo, resolve(root, p));
     invariant(!rel.startsWith(".."), `releaseScope path ${p} in ${root}/package.json leaves the repo`);
-    return rel || ".";
+    return rel;
   });
+  // A path that is the repo root covers everything; `:(top).` would match nothing, and the record would see no commit.
+  return paths.includes("") ? [] : paths;
 }
 
 export function status(dir: string): Status {
@@ -235,14 +322,16 @@ export function status(dir: string): Status {
   return { root, version, versionFile: file, marker, markerInHistory, unrecorded };
 }
 
-/** Next version: a first release is one minor step; caps add one minor step each; else a patch. Never major. */
+/**
+ * Next version, always four-level: a first release is one feature step; caps add one feature step each; else a
+ * patch. A legacy three-level M.F.P reads as M.0.F.P, so it converts on this bump. Never minor or major.
+ */
 export function nextVersion(current: string | null, caps: number, firstRelease: boolean): string {
-  const m = (current ?? "0.0.0").match(VERSION_RE);
-  invariant(m, `version "${current}" is not x.y.z; fix it by hand before a release record`);
-  const [maj, min, pat] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const v = parseVersion(current ?? "0.0.0.0");
+  invariant(v, `version "${current}" is not Major.Minor.Feature.Patch (or legacy M.F.P); fix it by hand before a release record`);
   invariant(Number.isInteger(caps) && caps >= 0, `cap count must be a non-negative integer, got ${caps}`);
-  if (firstRelease || caps > 0) return `${maj}.${min + Math.max(caps, 1)}.0`;
-  return `${maj}.${min}.${pat + 1}`;
+  if (firstRelease || caps > 0) return formatVersion({ ...v, feature: v.feature + Math.max(caps, 1), patch: 0 });
+  return formatVersion({ ...v, patch: v.patch + 1 });
 }
 
 /** The CHANGELOG with a release section on top; everything that was there stays byte-identical below it. */
@@ -275,18 +364,38 @@ function countCaps(root: string, shas: string[], oldestIso: string): number | nu
   }
 }
 
+/** A package.json's text with its version field set, every other byte unchanged. */
+function withPkgVersion(text: string, version: string): string {
+  const next = text.replace(/("version"\s*:\s*")[^"]*(")/, (_m, a, b) => `${a}${version}${b}`);
+  invariant(next !== text || text.includes(`"version": "${version}"`), "package.json version field not rewritten");
+  return next;
+}
+
 function writeVersion(root: string, file: Status["versionFile"], version: string): string {
-  invariant(VERSION_RE.test(version), `refusing to write malformed version ${version}`);
+  invariant(isFourLevel(version), `refusing to write a version that is not four-level: ${version}`);
   if (file === "package.json") {
     const p = join(root, "package.json");
-    const text = readFileSync(p, "utf8");
-    const next = text.replace(/("version"\s*:\s*")[^"]*(")/, (_m, a, b) => `${a}${version}${b}`);
-    invariant(next !== text || text.includes(`"version": "${version}"`), "package.json version field not rewritten");
-    writeFileSync(p, next);
+    writeFileSync(p, withPkgVersion(readFileSync(p, "utf8"), version));
     return "package.json";
   }
   writeFileSync(join(root, "VERSION"), `${version}\n`);
   return "VERSION";
+}
+
+/** A file as HEAD has it, bytes exact, or null when HEAD has no such file. Paths are relative to root. */
+function headText(root: string, path: string): string | null {
+  const r = spawnSync("git", ["show", `HEAD:./${path}`], { cwd: root, encoding: "utf8", maxBuffer: 64 << 20 });
+  return r.status === 0 ? r.stdout : null;
+}
+
+/** Stages text as path's index entry without touching the working tree. */
+function stageText(root: string, path: string, text: string): void {
+  const blob = spawnSync("git", ["hash-object", "-w", "--stdin"], { cwd: root, encoding: "utf8", input: text });
+  invariant(blob.status === 0, `git hash-object failed for ${path}: ${blob.stderr}`);
+  // --cacheinfo reads its path from the top of the repo, not from root, so a nested record folder needs its prefix.
+  const prefix = spawnSync("git", ["rev-parse", "--show-prefix"], { cwd: root, encoding: "utf8" }).stdout.trim();
+  const upd = spawnSync("git", ["update-index", "--add", "--cacheinfo", `100644,${blob.stdout.trim()},${prefix}${path}`], { cwd: root, encoding: "utf8" });
+  invariant(upd.status === 0, `git update-index failed for ${path}: ${upd.stderr}`);
 }
 
 function localDate(): string {
@@ -313,17 +422,25 @@ export function prepare(dir: string, notes: string, opts: { caps?: number; commi
   const version = nextVersion(s.version, caps ?? 0, firstRelease);
   const clPath = join(s.root, "CHANGELOG.md");
   const before = existsSync(clPath) ? readFileSync(clPath, "utf8") : null;
-  const after = insertSection(before, sectionFor(version, localDate(), head, notes, opts.iscs ?? []));
+  const section = sectionFor(version, localDate(), head, notes, opts.iscs ?? []);
+  const after = insertSection(before, section);
   invariant(before === null || after.endsWith(before.replace(/^# [^\n]*\n\n*/, "")), "earlier CHANGELOG content would change");
   writeFileSync(clPath, after);
   const files = ["CHANGELOG.md", writeVersion(s.root, s.versionFile, version)];
   if (opts.commit !== false) {
-    const add = git(s.root, ["add", "--", ...files]);
-    invariant(add.ok, "git add of the release files failed");
-    const c = spawnSync("git", ["commit", "-q", "--only", "-m", `release: v${version}`, "--", ...files], { cwd: s.root, encoding: "utf8" });
-    invariant(c.status === 0, `release commit failed: ${c.stderr}`);
+    // The commit carries HEAD's copy of each file with only this release's edit, so an edit someone left
+    // uncommitted in package.json or CHANGELOG.md stays in the working tree and out of the release (say, a dependency
+    // bump another session left in package.json, which would otherwise ride into the next releases). commitOwn
+    // --staged runs the hooks and leaves every other staged entry where it was.
+    for (const f of files) {
+      const base = headText(s.root, f);
+      const text = f === "CHANGELOG.md" ? insertSection(base, section) : f === "package.json" && base !== null ? withPkgVersion(base, version) : f === "VERSION" ? `${version}\n` : readFileSync(join(s.root, f), "utf8");
+      stageText(s.root, f, text);
+    }
+    const c = commitOwn(files, [`release: v${version}`], s.root, { staged: true });
+    invariant(c.ok, `release commit failed: ${c.error}`);
   }
-  // The same release, in STATVS (ISC-111).
+  // The same release, in Replay (ISC-111).
   const commit = opts.commit !== false ? git(s.root, ["rev-parse", "HEAD"]).out : head;
   recordAppRow(releaseRow({ app: appNameFor(s.root).app, from: s.version, to: version, caps, notes, commit, repo: s.root }));
   return { version, files, capsUsed: caps, note };
@@ -333,7 +450,7 @@ function prepareHint(root: string): string {
   return `bun ${join(import.meta.dir, "ReleaseRecord.ts")} prepare ${JSON.stringify(root)} --notes "<what shipped, in plain words>" --isc "<the criteria it ships, when the repo has an ISA>"`;
 }
 
-/** The check CfEnv runs before a deploy: null when the record covers HEAD, else why not. */
+/** The check Airlock runs before a deploy: null when the record covers HEAD, else why not. */
 export function checkProblem(s: Status): string | null {
   if (!s.marker) return `no release record in ${s.root}/CHANGELOG.md yet. Write the first one:\n  ${prepareHint(s.root)}`;
   if (!s.markerInHistory) return `the last release marker ${s.marker.slice(0, 7)} is not in this branch's history. Write a fresh record:\n  ${prepareHint(s.root)}`;

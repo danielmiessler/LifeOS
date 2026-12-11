@@ -1,9 +1,8 @@
 /**
- * @version 3.0.1
+ * @version 3.0.0.4
  * prompt-origin — did the principal type this prompt, or did a machine deliver it?
  *
- * Two command hooks act on "the principal spoke": Safety clears the taint mark and
- * SendOverride mints a send-release token. Task notifications, peer messages, (maintainer-side; not in the public release)
+ * Principal-only actions require evidence of who supplied the prompt. Task notifications, peer messages,
  * scheduled triggers and channel deliveries fire the same UserPromptSubmit hooks,
  * and Claude Code 2.1.287 builds that hook's input without its `source` field
  * (the binary spreads `...!1` where `source` would go). So a command hook cannot
@@ -22,11 +21,8 @@
  * whose sha matches. A `source` field, when a later build sends it, wins over
  * the record.
  *
- * 3.0.0 (2026-10-14): absence never counts.
- * A missing state file, and an unarmed session with no matching record, used to
- * read as the principal (the older "no delivery record" reading), so Safety
- * could clear taint and the send-override hook mint a release on no evidence at all. Now
- * every path without a fresh principal record for this exact text, or a
+ * Require positive evidence before marking the principal as the origin. Missing state or a missing
+ * record cannot authorize a send override. Every path without a fresh principal record for this exact text, or a
  * principal `source`, is UNKNOWN origin. The `armed` flag is still written and
  * survives record expiry, but no decision depends on it any more.
  */

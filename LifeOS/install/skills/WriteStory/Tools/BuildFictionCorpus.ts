@@ -21,6 +21,7 @@
  * 900 words are dropped (the long-form register is the one being modeled).
  */
 import { mkdirSync, existsSync, writeFileSync, readFileSync } from "node:fs";
+import { foldAccents } from "../../../LIFEOS/TOOLS/lib/FoldText.ts"; // public issue #2505, @drpaulobernardy
 
 type Book = { id: number; author: string; title: string; skip?: string[]; anchorStory?: string };
 type Config = { root: string; books: Book[]; anchor?: string };
@@ -29,7 +30,7 @@ const arg = (k: string) => { const i = process.argv.indexOf(k); return i > 0 ? p
 const expand = (p: string) => p.replace(/^~/, process.env.HOME ?? "");
 
 export function slugify(s: string): string {
-  return s.toLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g, "")
+  return foldAccents(s)
     .replace(/[’']/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 }
 
@@ -109,6 +110,7 @@ if (import.meta.main) {
   const rows: { slug: string; title: string; author: string; book: string; words: number }[] = [];
   const usedSlugs = new Set<string>();
   for (const b of cfg.books) {
+    if (!Number.isInteger(b.id) || b.id <= 0) throw new Error(`Corpus.json book id must be a positive integer (Project Gutenberg number), got ${JSON.stringify(b.id)}`);
     const rawPath = `${root}/raw/${b.id}.txt`;
     if (!existsSync(rawPath)) {
       if (!process.argv.includes("--fetch")) throw new Error(`missing ${rawPath} (pass --fetch)`);

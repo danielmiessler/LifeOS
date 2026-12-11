@@ -1,6 +1,6 @@
 ---
 name: Calibrate
-version: 1.1.2
+version: 1.0.1.7
 metadata:
   short-description: "Shows the principal real outputs from an eval, collects 0–10 scores and notes, and tunes the judge to match their taste."
 evals:
@@ -71,7 +71,7 @@ Targets, labels, sessions and taste profiles live at `<configRoot>/LIFEOS/USER/C
 
 Under `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Calibrate/Targets/<target>/` (override the root with `LIFEOS_CALIBRATE_DIR`; stored eval outputs are read from `LIFEOS/MEMORY/STATE/Evals-Results/`, override with `LIFEOS_EVALS_RESULTS_DIR`):
 
-- `target.json`: only for configured targets. Name, title, the question shown on the page, the owning skill and intent, pools, the judge brief and `bar`, plus optional `selection` (`newest` or `spread`), `count` (the session default, 16 when unset) and `likeAt`. Pool kinds are `evals` (`suite`: that suite's stored outputs with its judge's verdicts), `frontmatter` (published documents whose frontmatter names an image: the real published outputs; needs `imageField` and `localRoot`), `evalround` (EvalRound.json records, which carry the art panel's scores) and `files` (a glob of images or `.txt`/`.md`; `groupPattern` is a regex whose first capture names the source round). An eval suite used directly needs no `target.json`.
+- `target.json`: only for configured targets. Name, title, the question shown on the page, the owning skill and intent, pools, the judge brief and `bar`, plus optional `selection` (`newest` or `spread`), `count` (the session default, 16 when unset) and `likeAt`. Pool kinds are `evals` (`suite`: that suite's stored outputs with its judge's verdicts), `frontmatter` (published documents whose frontmatter names an image: the real published outputs; needs `imageField` and `localRoot`), `evalround` (EvalRound.json records, which carry the art panel's scores) and `files` (a glob of images, films (`.mp4`, `.mov`, `.webm`, played on the page and judged by the critique's `--video` path) or `.txt`/`.md`; `groupPattern` is a regex whose first capture names the source round). An eval suite used directly needs no `target.json`.
 - `Brief.json`: the ArtDirection brief used by `rescore` on image targets. A target with neither a brief nor `"judge": "evals"` is labels-only: `rescore` skips it with that reason, and `report` measures the labels against the judge snapshot its pool carried.
 - `labels.jsonl`: one principal label per line, append-only. Only the page's submit writes it.
 - `sessions/<id>.json`, `Taste.json`, `rescore.jsonl`: tracked. `artifacts/` (content-addressed copies of labeled outputs), `rescore/` and `hash-cache.json` are local-only.
@@ -89,11 +89,11 @@ Agreement floors come from `LIFEOS/TOOLS/lib/Calibration.ts`, the one definition
 
 - Never write a label on the principal's behalf, including from something they said in chat. Chat feedback goes in as a new session or stays out; `label_source.kind` is always `principal` and always came from the page.
 - Pools live in scratch and download folders that get cleaned. Submit keeps a hashed copy under `artifacts/`, and labels point at the copy, so rescoring still works after the source is gone.
-- Report bands and the threshold sweep are relative to the target's own scores. On 2026-09-27 a whole calibration pool had no image scored 8.0 or above, so fixed bands would have left one band empty (the run's detail is in the USER extension's `History.md` when present).
+- Report bands and the threshold sweep use the target's own scores so a narrowly distributed pool can still fill its bands.
 - Rescoring the labels a taste was built from is in-sample and flatters the taste. The Run intent rescores a new session before distilling, so its agreement is held out; `report --rescored` prints which taste version judged each output and leaves out every label that version was distilled from.
 - Image rescore spends two vision calls per image per repeat; text rescore one judge call per judged assert. `--dry-run` prints the count first.
-- Rescore gives the judge the same caption the principal saw (the post title goes into that item's brief). On 2026-09-28 the first rescore used one generic brief, so the judge could not tell whether a header fit its post.
-- Discovery matches whole words. On 2026-09-27 substring matching ranked a coding-error suite for "blog header art" because "art" sits inside "start".
+- Give the rescore judge each item's original caption and, for headers, the post title so it can judge fit.
+- Match whole words in discovery so short query terms do not match inside unrelated words.
 
 ## Examples
 

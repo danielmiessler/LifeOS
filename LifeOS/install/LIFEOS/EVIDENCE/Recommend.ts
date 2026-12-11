@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Recommend.ts — weekly recommendation cards from the evidence index (execution-evidence ISC-29..31).
  *
  * It evaluates only the comparisons registered below, fixed in advance and versioned, so a card can never come

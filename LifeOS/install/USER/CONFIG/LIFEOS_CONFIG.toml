@@ -19,17 +19,31 @@ currency = "USD"                   # optional — ISO 4217, drives Pulse Finance
 
 [da]
 name = "Aria"                      # required — your DA's name (rename to anything)
+# confirmed = true                 # set this only if the name you chose IS "Aria", so it is not read as the unanswered default
 full_name = ""
 display_name = ""
 color = "#3B82F6"
 
 [da.voices.main]
-fish_reference_id = "YOUR_FISH_REFERENCE_ID"  # your Fish Audio voice model id (Interview sets it); voice stays off until FISH_API_KEY is set
-fish_speed = 1.0
+voice_id = "21m00Tcm4TlvDq8ikWAM"  # ElevenLabs voice_id (public default; the Interview sets yours); voice stays off until ELEVENLABS_API_KEY is set
+voice_name = "Rachel"
+volume = 1.0                       # playback volume, 0 to 1.0
 
 [integrations.cloudflare]
 # Token lives in ~/.claude/.env (never here). Account ID is non-secret.
 token_env_var = "CLOUDFLARE_API_TOKEN"
+
+[integrations.people]
+profile_inference_consent = false       # Share contact details and recent interaction subjects with the configured inference provider.
+profile_direct_messages_consent = false # Also share recent direct-message excerpts. Requires profile_inference_consent.
+
+[integrations.errata]
+recommendation_openai_consent = false   # Share conversation excerpts for Errata recommendations and rechecks.
+
+[launcher]
+start_in_config_root = false       # Start Claude in the config root unless --local is passed.
+subscription_only = false          # Remove ANTHROPIC_API_KEY from Claude's environment for subscription login.
+update_with_git = false            # This config root is a LifeOS source checkout; 'lifeos update' refuses and says to use git.
 
 [paths]
 # user_dir and projects_dir are resolved by LifeosConfig.ts. The values below are

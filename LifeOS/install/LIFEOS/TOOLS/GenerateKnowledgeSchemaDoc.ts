@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.3
+ * @version 1.0.1.3
  * GenerateKnowledgeSchemaDoc — regenerate `MEMORY/KNOWLEDGE/_schema.md` FROM
  * `KnowledgeSchema.ts`, so the human-readable schema doc is derived from the code
  * and can never drift from it (the two-homes drift that produced three dialects

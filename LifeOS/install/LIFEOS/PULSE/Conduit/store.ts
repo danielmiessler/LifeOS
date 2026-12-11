@@ -48,27 +48,56 @@ export function readDayEvents(date: string): ConduitEvent[] {
 
 type ConduitState = Record<string, unknown>;
 
-/** Read durable adapter state (last-poll cursors, last rollup date, etc.). */
-export function readState(): ConduitState {
+/** Thrown when state.json exists but cannot be read or parsed. Absent is not this: absent is {}. */
+export class StateUnreadableError extends Error {
+  constructor(public readonly path: string, cause: unknown) {
+    super(`conduit: state file ${path} exists but is unreadable (${(cause as Error)?.message ?? cause}); refusing to overwrite it`);
+    this.name = "StateUnreadableError";
+  }
+}
+
+/** Strict read: absent → {}; present but unreadable or not an object → throws StateUnreadableError.
+ *  public issue #2509, @drpaulobernardy */
+export function readStateStrict(path: string = STATE_PATH): ConduitState {
+  if (!existsSync(path)) return {};
   try {
-    if (!existsSync(STATE_PATH)) return {};
-    return JSON.parse(readFileSync(STATE_PATH, "utf8")) as ConduitState;
+    const v = JSON.parse(readFileSync(path, "utf8"));
+    if (v === null || typeof v !== "object" || Array.isArray(v)) throw new Error("not a JSON object");
+    return v as ConduitState;
+  } catch (e) {
+    throw new StateUnreadableError(path, e);
+  }
+}
+
+/** Read durable adapter state (last-poll cursors, last rollup date, etc.). Readers stay lenient: an
+ *  unreadable file reads as {} so a poll still runs, but writeState refuses to write over it and
+ *  stateUnreadable() reports it. */
+export function readState(path: string = STATE_PATH): ConduitState {
+  try {
+    return readStateStrict(path);
   } catch {
     return {};
   }
 }
 
-const STATE_LOCK = `${STATE_PATH}.lock`;
-const STATE_LOCK_PID = join(STATE_LOCK, "pid");
+/** The reason state.json is unreadable, or null when it is absent or fine. Feeds the menu-bar row. */
+export function stateUnreadable(path: string = STATE_PATH): string | null {
+  try {
+    readStateStrict(path);
+    return null;
+  } catch (e) {
+    return (e as Error).message;
+  }
+}
 
 /** Liveness of the process that currently holds the lock.
  * `false` = a PID is recorded and that process is gone (provably stale);
  * `true` = recorded and alive (genuine contention);
  * `null` = no readable PID yet (holder just mkdir'd, hasn't stamped) — treat as alive. */
-function lockOwnerAlive(): boolean | null {
+function lockOwnerAlive(lock: string): boolean | null {
   let pid: number;
   try {
-    pid = parseInt(readFileSync(STATE_LOCK_PID, "utf8").trim(), 10);
+    pid = parseInt(readFileSync(join(lock, "pid"), "utf8").trim(), 10);
   } catch {
     return null; // no stamp yet
   }
@@ -90,23 +119,23 @@ function lockOwnerAlive(): boolean | null {
  * throw so the caller's next poll retries cleanly. The atomic tmp+rename write below still
  * guarantees no reader ever sees a torn file.
  */
-function withStateLock<T>(fn: () => T): T {
+function withStateLock<T>(lock: string, fn: () => T): T {
   const deadline = Date.now() + 2000;
   let held = false;
   while (Date.now() < deadline) {
     try {
-      mkdirSync(STATE_LOCK); // atomic — throws if the lock dir already exists
+      mkdirSync(lock); // atomic — throws if the lock dir already exists
       held = true;
       break;
     } catch {
       Bun.sleepSync(20);
     }
   }
-  if (!held && lockOwnerAlive() === false) {
+  if (!held && lockOwnerAlive(lock) === false) {
     // Provably-stale lock (holder crashed without releasing). Reclaim it once.
     try {
-      rmSync(STATE_LOCK, { recursive: true, force: true });
-      mkdirSync(STATE_LOCK);
+      rmSync(lock, { recursive: true, force: true });
+      mkdirSync(lock);
       held = true;
     } catch {
       /* lost the reclaim race to another poll — fall through to the throw */
@@ -116,7 +145,7 @@ function withStateLock<T>(fn: () => T): T {
     throw new Error("conduit: state lock held by a live process after 2s; skipping write to avoid a lost update (next poll retries)");
   }
   try {
-    writeFileSync(STATE_LOCK_PID, String(process.pid)); // stamp owner for staleness checks
+    writeFileSync(join(lock, "pid"), String(process.pid)); // stamp owner for staleness checks
   } catch {
     /* best-effort stamp; absence just means a future timeout treats us as alive */
   }
@@ -124,7 +153,7 @@ function withStateLock<T>(fn: () => T): T {
     return fn();
   } finally {
     try {
-      rmSync(STATE_LOCK, { recursive: true, force: true });
+      rmSync(lock, { recursive: true, force: true });
     } catch {
       /* ignore */
     }
@@ -136,13 +165,16 @@ function withStateLock<T>(fn: () => T): T {
  * lock stops a manual run and a launchd poll from clobbering each other's cursors via
  * read-modify-write; the rename stops any reader seeing a half-written state.json.
  */
-export function writeState(patch: ConduitState): void {
-  mkdirSync(dirname(STATE_PATH), { recursive: true });
-  withStateLock(() => {
-    const next = { ...readState(), ...patch };
-    const tmp = `${STATE_PATH}.${process.pid}.tmp`;
+export function writeState(patch: ConduitState, path: string = STATE_PATH): void {
+  mkdirSync(dirname(path), { recursive: true });
+  withStateLock(`${path}.lock`, () => {
+    // An unreadable file is never merged into {} and renamed over: that would erase every cursor
+    // (lastGitPollTs, lastClaudeCursor, lastRollupDate) without a word. Throws StateUnreadableError
+    // naming the path; absent is fine. public issue #2509, @drpaulobernardy
+    const next = { ...readStateStrict(path), ...patch };
+    const tmp = `${path}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(next, null, 2));
-    renameSync(tmp, STATE_PATH);
+    renameSync(tmp, path);
   });
 }
 

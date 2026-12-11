@@ -9,7 +9,7 @@
  * (or an exhausted retry count) earned on one ISA or revision never carries to
  * another, and ISAGate never skips an ISA it has not checked.
  *
- * @version 2.0.1
+ * @version 2.0.0.1
  */
 
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, renameSync } from "fs";

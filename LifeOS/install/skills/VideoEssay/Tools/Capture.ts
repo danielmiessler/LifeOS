@@ -18,7 +18,7 @@
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ensureInstalled } from "../../../LIFEOS/TOOLS/HyperFrames/run.ts";
+import { CHROME_NO_KEYCHAIN_ARGS, ensureInstalled } from "../../../LIFEOS/TOOLS/HyperFrames/run.ts";
 import { CdpClient, descendants, devtoolsEndpoint } from "./DesignAudit.ts";
 import { getSkillsDir } from "../../../LIFEOS/TOOLS/Paths.ts";
 import { lifeosUserDir } from "../../../LIFEOS/TOOLS/LifeosConfig.ts";
@@ -175,7 +175,7 @@ interface EmbedShot { box: EmbedBox; png: Buffer }
 async function headlessEmbedShots(url: string, view: { w: number; h: number; dpr: number }): Promise<EmbedShot[]> {
   const { browserPath } = await ensureInstalled();
   const profile = mkdtempSync(join(tmpdir(), "ve-embed-"));
-  const proc = Bun.spawn([browserPath, "--headless", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check",
+  const proc = Bun.spawn([browserPath, ...CHROME_NO_KEYCHAIN_ARGS, "--headless", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check",
     "--disable-sync", "--hide-scrollbars", "--force-color-profile=srgb", `--window-size=${view.w},${view.h}`, "about:blank"], { stdout: "ignore", stderr: "pipe", stdin: "ignore" });
   let cdp: CdpClient | undefined;
   try {
@@ -257,8 +257,8 @@ export function boxesMatch(page: (EmbedBox | null)[], reference: EmbedBox[]): st
 async function openSettled(url: string, ctx: string, scale?: number): Promise<EmbedShot[]> {
   await run(["interceptor", "open", url, "--context", ctx, "--reuse"]);
   await run(["interceptor", "wait-stable", "--context", ctx], { allowFail: true });
-  // The site's look is set, never inherited from whatever the test profile last saved (principal directive, 2026-10-25: the blog
-  // "should always be rendered in its sepia form"; the profile held a dark theme preference). A changed value reloads.
+  // Apply the configured site preset so the capture is independent of the test
+  // profile's previous settings. Reload after any value changes.
   const preset = capturePresetFor(url);
   if (Object.keys(preset).length) {
     const changed = (await evalJs(`(() => { const p = ${JSON.stringify(preset)}; let n = 0; for (const [k, v] of Object.entries(p)) if (localStorage.getItem(k) !== v) { localStorage.setItem(k, v); n++; } return n; })()`, ctx, "main")) as number | null;
@@ -270,7 +270,13 @@ async function openSettled(url: string, ctx: string, scale?: number): Promise<Em
   }
   // The state read only reads the DOM, which both worlds share, so it takes the isolated-first path: a strict-CSP page
   // (GitHub, 2026-10-24) refuses page-context eval and failed every capture of it as "embed state unreadable".
-  const first = (await evalJs(EMBED_STATE_JS, ctx)) as EmbedState | null;
+  // Components can still be mounting when the first DOM read runs. Let the page settle
+  // and retry before reporting that the embed state is unreadable.
+  let first = (await evalJs(EMBED_STATE_JS, ctx)) as EmbedState | null;
+  if (!first || !Array.isArray(first.frames)) {
+    await run(["interceptor", "wait-stable", "--context", ctx], { allowFail: true });
+    first = (await evalJs(EMBED_STATE_JS, ctx)) as EmbedState | null;
+  }
   invariant(first && Array.isArray(first.frames), `embed state unreadable on ${url}`);
   let shots: EmbedShot[] = [];
   if (first.frames.length || first.loading.length) {
@@ -522,15 +528,15 @@ export async function markedRegion(markedPng: string, cleanPng: string, dpr: num
  * Isolated-world eval first; strict-CSP pages refuse it, so fall back to the page context (--main).
  * `main` goes straight to the page context, for scripts that await promises or use page-origin fetch.
  */
-async function evalJs(js: string, ctx: string, world: "isolated-first" | "main" = "isolated-first"): Promise<unknown> {
-  for (const extra of world === "main" ? [["--main"]] : [[], ["--main"]]) {
-    const { out, err } = await run(["interceptor", "eval", js, "--context", ctx, ...extra], { allowFail: true });
+export async function evalJs(js: string, ctx: string, world: "isolated-first" | "isolated" | "main" = "isolated-first", evalRun = run): Promise<unknown> {
+  for (const extra of world === "main" ? [["--main"]] : world === "isolated" ? [[]] : [[], ["--main"]]) {
+    const { out, err } = await evalRun(["interceptor", "eval", js, "--context", ctx, ...extra], { allowFail: true });
     const text = out + err;
     if (/CSP blocks eval|Isolated eval is unavailable|chrome.userScripts.execute is unavailable/i.test(text)) continue;
     if (/^error:/m.test(text)) throw new Error(`interceptor eval failed: ${text.slice(-300)}`);
     return parseEval(out);
   }
-  throw new Error("interceptor eval refused in both worlds (CSP)");
+  throw new Error(`interceptor eval unavailable in ${world} mode`);
 }
 
 function parseEval(out: string): unknown {
@@ -802,7 +808,7 @@ async function shootPost(post: Post, url: string, assets: string, ctx: string, c
     await paintFrames(ctx, painted, shots, (await imageSize(clean)).width / dims.w, assets);
     const probes = fonts.embedded.length ? (await evalJs(fontProbesJs(fonts.embedded, probeColors(post, MAX_PROBES)), ctx, "main")) as FontProbe[] : [];
     invariant(Array.isArray(probes), "font probe script returned no list");
-    await evalJs(markSentencesJs(post), ctx);
+    await evalJs(markSentencesJs(post), ctx, "isolated");
     if (fonts.embedded.length && !probes.length) throw new Error(`no font probe found on ${url}: web fonts ${fonts.embedded.join(", ")} are embedded but no single-line text tells them from the fallback`);
     await run([captureSh, "--current", "--full", "--scale", String(POST_CAPTURE_SCALE), "--out", marked]);
     const { probeInk, ...result } = await sentenceRegions(clean, marked, post, probes.length);
@@ -874,7 +880,7 @@ export async function capture(runDir: string, opts: { force?: boolean; only?: st
     await evalJs(REMOVE_FONTS_JS, ctx);
     // An image URL is the original file at its own pixels, never a screenshot of Chrome's image viewer: the viewer fit
     // the image to the window and the 2x capture scaled it back up, which cost about a third of its edge detail and read
-    // as blur (principal directive, 2026-10-24), and its dark page read as letterbox bands. A region still uses
+    // as blur, and its dark page read as letterbox bands. A region still uses
     // the screenshot, so its coordinates stay in the screenshot's pixel space.
     let kept = size, css = dims;
     if (isImageUrl(v.url) && !wantRegion) {

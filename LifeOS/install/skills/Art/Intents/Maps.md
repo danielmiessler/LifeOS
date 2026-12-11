@@ -39,14 +39,15 @@ The field or topic to map, with its domains and how they relate. Conceptual maps
 ART_DIR=<working dir outside Downloads>   # e.g. scratchpad/art/<slug>; SKILL.md § Output staging
 bun run ~/.claude/skills/Art/Tools/Generate.ts \
   --intent=Maps \
-  --model nano-banana-pro \
+  --model nano-banana \
+  --thinking high \
   --prompt "[YOUR PROMPT]" \
   --size 2K \
   --aspect-ratio 16:9 \
   --output "$ART_DIR"/conceptual-map.png
 ```
 
-**Model Recommendation:** nano-banana-pro (best for territory labels) or flux (stylistic variety). For flux, swap the size flags for `--size 16:9` (no `--aspect-ratio`); `--size 2K` fails validation for flux (`References/Models.md`).
+**Model Recommendation:** nano-banana at `--thinking high` (territory labels) or flux (stylistic variety). For flux, swap the size flags for `--size 16:9` (no `--aspect-ratio`); `--size 2K` fails validation for flux (`References/Models.md`).
 
 Look at the image with the Read tool before judging it. Open it for the principal only after the quality loop in SKILL.md passes:
 ```bash

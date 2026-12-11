@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 0.4.0
+ * @version 0.0.4.0
  * ReviewSuite — replays a past code review on a miss and scores whether the reviewer catches it now
  * (review-miss-evals ISA, F5 and F7).
  *
@@ -18,7 +18,7 @@
  * A sample catches when any finding names a labelled file within LINE_SLACK lines of a labelled line (ISC-18). A sample
  * with any failed reviewer call is no result, never a miss or a clean pass (ISC-33). Replay calls the reviewer directly
  * and never Review.ts's review(), so no record is written and no deploy base moves (ISC-32). Every result is appended
- * to the STATVS `review-replay` stream (ISC-19) and to a local file the suite report reads.
+ * to the Replay `review-replay` stream (ISC-19) and to a local file the suite report reads.
  *
  * The morning run (F7, `suite`) replays only cells it has no result for: a cell is one case under one reviewer
  * fingerprint (ISC-24, ISC-39), so a day with no new case and no reviewer change makes zero reviewer calls. It scores
@@ -46,7 +46,7 @@ import { assertEvaluatorVendor } from "./lib/EvaluatorEgress";
 import { redact } from "./lib/Boundary";
 import { OPENAI_LANE_EFFORT, pinnedModelForEffort, UNIFORM_HARNESS_EFFORT } from "./models";
 import { openAiModelForLevel } from "./Inference";
-import { batchDiff, buildUserPrompt, defaultReviewStatvsWriter, DIFF_BUDGET, EXCLUDES, HIGH_PATH, ISA_BUDGET, LEVEL, MAX_BATCHES, REVIEW_VERSION, parseVerdict, stateDir, SYSTEM_PROMPT, type Finding, type ReviewRecord, type ReviewRequest, type ReviewerResult, type Tier, type Vendor, type Verdict } from "./Review";
+import { batchDiff, buildUserPrompt, defaultReviewReplayWriter, DIFF_BUDGET, EXCLUDES, HIGH_PATH, ISA_BUDGET, LEVEL, MAX_BATCHES, REVIEW_VERSION, parseVerdict, stateDir, SYSTEM_PROMPT, type Finding, type ReviewRecord, type ReviewRequest, type ReviewerResult, type Tier, type Vendor, type Verdict } from "./Review";
 import { casesPath, readCases, readJudgments, readLabels, type ReviewCase } from "./ReviewCases";
 import { rebuildInput } from "./ReviewReplay";
 
@@ -270,7 +270,7 @@ export function limiter(n: number): Gate {
 
 let secretCheck: ((t: string) => string | null) | null = null;
 const scrub = (t: string): string => {
-  secretCheck ??= (require("../STATVS/lib/refuse") as { credentialRefusal: (t: string) => string | null }).credentialRefusal;
+  secretCheck ??= (require("../REPLAY/lib/refuse") as { credentialRefusal: (t: string) => string | null }).credentialRefusal;
   if (secretCheck(t)) return "[withheld: secret-shaped text]";
   // Error text from git or a transport can carry absolute paths; they never reach a row or an event.
   return t.replace(/(?:~|\/)(?:[\w.@+-]+\/)+[\w.@+-]*/g, "[path]");
@@ -314,9 +314,9 @@ export async function replayCase(c: ReviewCase, opts: ReplayOpts = {}): Promise<
     mkdirSync(join(replaysPath(), ".."), { recursive: true });
     appendFileSync(replaysPath(), JSON.stringify(r) + "\n");
     try {
-      const w = (opts.write ?? defaultReviewStatvsWriter)({ writer: "tool:ReviewSuite", stream: "review-replay", class: "personal", kind: "review-replay", title: `replay ${r.error ? "error" : "done"}`, data: { ...r, fix: r.fix.slice(0, 12) } });
+      const w = (opts.write ?? defaultReviewReplayWriter)({ writer: "tool:ReviewSuite", stream: "review-replay", class: "personal", kind: "review-replay", title: `replay ${r.error ? "error" : "done"}`, data: { ...r, fix: r.fix.slice(0, 12) } });
       const refused = (w as { refused?: string } | null)?.refused;
-      if (refused) process.stderr.write(`replay: the STATVS row was refused (${refused}); the result is in ${replaysPath()}\n`);
+      if (refused) process.stderr.write(`replay: the Replay row was refused (${refused}); the result is in ${replaysPath()}\n`);
     } catch { /* the result is on disk */ }
     return r;
   };
@@ -600,7 +600,7 @@ export async function runSuite(opts: SuiteOpts = {}): Promise<SuiteResult> {
     if (r.note) r.note = scrub(r.note);
     mkdirSync(join(suitePath(), ".."), { recursive: true });
     appendFileSync(suitePath(), JSON.stringify(r) + "\n");
-    try { (opts.write ?? defaultReviewStatvsWriter)({ writer: "tool:ReviewSuite", stream: "review-replay", class: "personal", kind: "review-suite", title: `suite ${r.mode}`, data: r }); } catch { /* the run is on disk */ }
+    try { (opts.write ?? defaultReviewReplayWriter)({ writer: "tool:ReviewSuite", stream: "review-replay", class: "personal", kind: "review-suite", title: `suite ${r.mode}`, data: r }); } catch { /* the run is on disk */ }
     return r;
   };
   // A scheduled run scores the committed reviewer; a candidate run's incumbent is already HEAD's copy, so a dirty Review.ts is the point of it.
@@ -735,7 +735,7 @@ if (import.meta.main) {
     }
     const r = await runSuite({ maxCalls: flag("--max-calls", SUITE_MAX_CALLS), dryRun: args.includes("--dry-run"), incumbent, candidate });
     if (args.includes("--vigil") && r.mode !== "planned") {
-      try { const sent = (await import("../STATVS/index")).writeEvent(suiteEvent(r)) as { ok: boolean; refused?: string }; if (!sent.ok) console.error(`suite: STATVS refused the event: ${sent.refused}`); }
+      try { const sent = (await import("../REPLAY/index")).writeEvent(suiteEvent(r)) as { ok: boolean; refused?: string }; if (!sent.ok) console.error(`suite: Replay refused the event: ${sent.refused}`); }
       catch (e) { console.error(`suite: event write failed: ${(e as Error).message}`); }
     }
     if (args.includes("--json")) console.log(JSON.stringify(r));

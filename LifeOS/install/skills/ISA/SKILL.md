@@ -2,7 +2,7 @@
 name: ISA
 metadata:
   short-description: "Scaffolds, restates, discusses, rates, renders, and maintains the Ideal State Artifact that says what done means and keeps it aligned."
-version: 1.7.3
+version: 1.0.7.15
 evals:
   manual:
     reason: "artifact quality depends on the project's intent"
@@ -36,7 +36,7 @@ bun "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS/TOOLS/ContextLoad.ts" ISA load <
 
 The bundle returns required ISA constraints, operation instructions, and internal references with source hashes. Follow every returned requirement, including conditional reads. Skill-local paths resolve from the skill root; `LIFEOS/` paths resolve from the install root. Do not reread unchanged context still present; after compaction or a source change, reload the relevant bundle.
 
-Set the shell and any code-mode wrapper output budget to 30000 tokens. Treat any truncation warning as a failed load, even when `END CONTEXTLOAD` appears. Use `list` to discover bundles and `search "<query>"` to search the complete guide. A failed search does not prove absence: inspect the index, broaden the query, or load `full`. If routing is uncertain, a bundle is absent, or the loader fails, load or read `References/CompleteGuide.md` in full before acting.
+Where the front door has a tool output budget you can set (Codex, a code-mode wrapper), set it to 30000 tokens; Claude Code's shell tool has none to set. Treat any truncation warning as a failed load, even when `END CONTEXTLOAD` appears. Use `list` to discover bundles and `search "<query>"` to search the complete guide. A failed search does not prove absence: inspect the index, broaden the query, or load `full`. If routing is uncertain, a bundle is absent, or the loader fails, load or read `References/CompleteGuide.md` in full before acting.
 
 When the verb is ambiguous, default to Scaffold for a new ISA and CheckCompleteness for an audit.
 
@@ -58,8 +58,8 @@ When the verb is ambiguous, default to Scaffold for a new ISA and CheckCompleten
 
 | File | Read when |
 |------|-----------|
-| `References/CompleteGuide.md` | the full contract: the twenty-one-section body, the Test Strategy vocabulary and progressive runs, anti-criteria rules, the three-guardrail taxonomy, the substance-scaled completeness gate and who enforces it, the gotchas, the example catalog, and the Algorithm relationship (the `full` bundle) |
-| `References/Discussion.md` | running any interviewing surface: the ladder shown first, frontier rounds, recommended answers, the challenge question, depth (quick, full, deep with a coverage map), stop conditions, checkpointing to the Articulation Log, folding and the say-back |
+| `References/CompleteGuide.md` | the full contract: the twenty-two-section body, the Test Strategy vocabulary and progressive runs, anti-criteria rules, the three-guardrail taxonomy, the substance-scaled completeness gate and who enforces it, the gotchas, the example catalog, and the Algorithm relationship (the `full` bundle) |
+| `References/Discussion.md` | running any interviewing surface: the ladder shown first, frontier rounds, open direction questions and recommended answers, the challenge question, depth (quick, full, deep with a coverage map), stop conditions, checkpointing to the Articulation Log, folding and the say-back |
 | `References/ExtractionPass.md` | Scaffold runs the Extraction Pass (new-product / new-surface substantial work, or any ask naming a product or URL): source classes, the exemplar comparator contract, total disposition, milestone scope |
 | `References/AmbiguityQuestions.md` | Scaffold's ambiguity check finds material ambiguity, or late information would have changed the ladder: provenance escalation, the one-message template, the `proceed` match and what it records, re-check later |
 | `References/RowClassification.md` | Scaffold writes a Test Strategy row for a criterion that is not plainly deterministic: the three questions behind `eval`, `pairwise`, staged and `manual` rows |
@@ -74,9 +74,9 @@ The format authority is ISAFormat and `References/CompleteGuide.md`; this skill 
 
 These three bite every intent, so they live here; the rest are in `References/CompleteGuide.md` § Gotchas.
 
-- **Test Strategy tables must carry the canonical six columns, `isc | type | check | threshold | tool | anchors_to`.** The shipped parser (`LIFEOS/TOOLS/lib/IsaTestStrategy.ts`, which `ISAGate.ts` runs) maps cells by the header row and falls back to these canonical positions (`anchors_to` at cell index 5) for any column the header does not name, so a row whose cells do not line up with its header shifts the anchor into the wrong slot; `ISAGate.ts` then hard-fails `anchors-missing` on rows that visibly show an anchor, and the message points at the anchors rather than at the column count. Drop `threshold` only by writing an empty cell, never by removing the column. (Hit live 2026-07-27 on a large ISA where every flagged row was anchored; incident detail in the USER extension `History.md`.)
+- **Test Strategy tables must carry the canonical six columns, `isc | type | check | threshold | tool | anchors_to`.** The shipped parser (`LIFEOS/TOOLS/lib/IsaTestStrategy.ts`, which `ISAGate.ts` runs) maps cells by the header row and falls back to the canonical positions for unnamed columns. A shifted cell can put the anchor in the wrong slot and trigger `anchors-missing`. Leave an empty cell when a row has no `threshold`.
 - **The Articulation Log tolerates no embedded headings.** Inside a log block, no line may start with `#`: demote pasted or transcribed headings to bold or blockquote them (`> ## Original`). `CRITERIA_HEADING_RE` accepts `### Criteria` and `parseCapabilities` opens on H3 `Capabilities`, so on a criteria-less ISA (exactly what Discuss creates before Scaffold runs) an unquoted transcript heading becomes the first parser match and everything after it parses as criteria. Only the block's own `### YYYY-MM-DD HH:MM · <source>` headers are legal.
-- **Browser/HTML view of an ISA goes through `bun LIFEOS/TOOLS/ISARender.ts <slug-or-path> [--output <path>]`, never a hand-rolled renderer or the generic HTML skill.** It emits the canonical technical ISA template, deterministic and offline, with per-ISC status pills, the ascent strip, and the Test Strategy table. (2026-08-31: an ISA was hand-rendered twice, first as a distilled report, then as generic markdown-to-HTML, because this tool was referenced nowhere in the skill; the principal's correction encoded here.)
+- **Browser/HTML view of an ISA goes through `bun LIFEOS/TOOLS/ISARender.ts <slug-or-path> [--output <path>]`.** It emits the canonical technical ISA template, deterministic and offline, with per-ISC status pills, the ascent strip, and the Test Strategy table.
 
 ## Examples
 
@@ -95,7 +95,7 @@ User: "Extend the Lighthouse ISA with a new Feature F7, then restate L3/L2"
 ```
 Restate answer: "sort of, but it is really for teams, not solo users"
 → Discuss intent (bundle `discuss`), align mode, quick depth
-→ The ladder shown as it stands, one round of up to four recommended-answer questions including a challenge, the round checkpointed, L1/L2/L3 and the criteria folded, then the corrected L3 and L2 restated
+→ The ladder shown as it stands, one round of up to four questions including a challenge (direction asked open, facts with my recommendation), the round checkpointed, L1/L2/L3 and the criteria folded, then the corrected L3 and L2 restated
 ```
 
 ```

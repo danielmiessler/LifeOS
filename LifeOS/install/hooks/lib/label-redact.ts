@@ -1,5 +1,5 @@
 /**
- * @version 1.1.1
+ * @version 1.0.2.3
  * label-redact.ts — the one label-aware secret redactor for captured and judged text.
  *
  * `redactSecretValues` (egress-shapes.ts) is shape-based: it replaces values that LOOK
@@ -26,51 +26,85 @@
  */
 
 import { redactSecretValues } from './egress-shapes';
+import {
+  DECOR_AFTER_SRC, DECOR_BEFORE_SRC, LOOSE_NAME_SRC, LOOSE_SEP_SRC,
+  NOT_DECOR_VALUE_SRC, SCHEME_SRC, SHORT_PW_NAME_SRC, SPACED_NAME_SRC,
+} from '../../LIFEOS/REPLAY/core/lib/label-syntax';
 
 const MARK = '[REDACTED]';
+
+/** Between a credential label and its value: a closing quote, markdown decoration on either side of a ":" and an auth
+ * scheme word, all syntax kept in clear (`**Password:** x`, `` `token`: x ``, `token: Bearer x`), so the value after them
+ * is what gets replaced, never the decoration or the scheme word (public issues #2434 and #2435). The decoration and
+ * scheme sources are Replay mask's own (label-syntax.ts), so the two detectors read a label the same way. */
+const LABEL_SEP = String.raw`(?:\\?["'])?${DECOR_BEFORE_SRC}\s*(?:=|:${DECOR_AFTER_SRC})\s*${SCHEME_SRC}`;
 
 /** Words that make a key or label a credential label. Matched as the LAST word of the label
  * (camelCase, snake_case and kebab-case split), so `apiKeyHelper` and `maxTokens` stay readable. */
 const LABEL_LAST_WORD = 'password|passwd|passphrase|passcode|pwd|secret|token|cookie|credentials?|authorization|apikey|api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|session[_-]?key|signing[_-]?key';
 
-/** A labelled value: quoted (escaped-quote, double or single) or bare up to whitespace / delimiter.
- * A value opened by an escaped quote (`\"…\"`, JSON inside a JSON string) closes at the next escaped
- * quote; a value opened by a plain quote closes only at an unescaped one, so an embedded `\"` stays
- * inside the redacted value (2026-10-14). */
-const VALUE =
-  String.raw`(?:\\"(?:[^"\\\n]|\\(?!")[^\n])*(?:\\"|(?=\n)|$)|"(?:[^"\\\n]|\\[^\n])*(?:"|(?=\n)|$)|'[^'\n]*'|(?!\[REDACTED\])[^\s,;&|)}\]"']+)`;
+/** A quoted value closes at the corresponding unescaped delimiter. */
+const QUOTED_VALUE = String.raw`\\"(?:[^"\\\n]|\\(?!")[^\n])*(?:\\"|(?=\n)|$)|"(?:[^"\\\n]|\\[^\n])*(?:"|(?=\n)|$)|'[^'\n]*'`;
+const CODE_VALUE = String.raw`\x60[^\x60\n]+\x60(?=$|[\s,;&|)}\]"'.])`;
+// Bare values can contain punctuation and spaces. A shell line continuation extends the value.
+const BARE_VALUE = String.raw`${NOT_DECOR_VALUE_SRC}(?=\S)(?:\\\r?\n|[^\r\n])+`;
+/** The opening quote of a quoted value, kept around the mark. */
+const OPEN_QUOTE = /^(\\?["']|\x60(?=[^\x60\n]+\x60$))/;
 
-/** `label = value`, `label: value`, `"label":"value"`, `label=\"value\"`. Group 1 is the label and
- * separator, kept; the value is replaced. The label must end the key: `[A-Za-z0-9_-]*` before it
- * allows prefixes like `DB_PASSWORD`, `x-api-key`, `githubToken`. */
-const LABELLED_ASSIGNMENT = new RegExp(
-  String.raw`(\b[A-Za-z0-9_-]*?(?:${LABEL_LAST_WORD})(?:\\?["'])?\s*[=:]\s*)` + VALUE,
-  'gi',
-);
+/** `label = value`, `label: value`, `"label":"value"`, `label=\"value\"`, `**label:** value`. Group 1 is the
+ * label and separator (LABEL_SEP), kept; the value is replaced. The label must end the key:
+ * `[A-Za-z0-9_-]*` before it allows prefixes like `DB_PASSWORD`, `x-api-key`, `githubToken`. */
+const LABELLED_ASSIGNMENT =
+  String.raw`((?<![A-Za-z0-9_-])(?:${SPACED_NAME_SRC}|${SHORT_PW_NAME_SRC}|[A-Za-z0-9_-]*?(?:${LABEL_LAST_WORD}))${LABEL_SEP})`;
+
+const LABELLED_PROSE = String.raw`((?<![A-Za-z0-9_-])${LOOSE_NAME_SRC}(?![A-Za-z0-9_-])(?:\\?["'])?${DECOR_BEFORE_SRC}${LOOSE_SEP_SRC}[ \t]+${SCHEME_SRC})`;
+
+function scrubLabelledValue(match: string, label: string): string {
+  const value = match.slice(label.length);
+  const quote = value.match(OPEN_QUOTE)?.[1] ?? '';
+  const tableEnd = !quote && label.includes('|') ? (/[ \t]+\|[ \t]*$/.exec(value)?.[0] ?? '') : '';
+  return label + quote + MARK + quote + tableEnd;
+}
+
+/** A dash or copula binds even a one-character value. A bare space alone can be ordinary prose. */
+function redactProse(text: string, value: string): string {
+  const re = new RegExp(LABELLED_PROSE + value, 'gi');
+  let out = '';
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const [whole, label, dash, copula] = match;
+    if (!dash && !copula) {
+      // This apparent value may itself begin an explicit credential label.
+      re.lastIndex = match.index + 1;
+      continue;
+    }
+    out += text.slice(last, match.index) + scrubLabelledValue(whole, label!);
+    last = re.lastIndex;
+  }
+  return last === 0 ? text : out + text.slice(last);
+}
 
 /** CLI flags: `--password hunter2`, `--token=abc`, `-p` is too ambiguous and is left alone. A double-quoted
  * value closes only at an unescaped quote. */
-const FLAG_VALUE = String.raw`(?!\[REDACTED\])(?:"(?:[^"\\\n]|\\[^\n])*(?:"|(?=\n)|$)|'[^'\n]*'|[^\s"'-][^\s]*)`;
-const LABELLED_FLAG = new RegExp(String.raw`(--(?:[A-Za-z0-9]+-)*(?:${LABEL_LAST_WORD})(?:=|\s+))` + FLAG_VALUE, 'gi');
+const LABELLED_FLAG = String.raw`(--(?:[A-Za-z0-9]+-)*(?:${LABEL_LAST_WORD})(?:=|\s+))`;
 
 /** PIN flags: `--pin 4821`, `--card-pin=1234`, `--pin-code 1234`. `--pinned` and `--spin` do not match. */
-const PIN_FLAG = new RegExp(String.raw`(--(?:[A-Za-z0-9]+-)*(?:pin(?:-?(?:code|number))?)(?:=|\s+))` + FLAG_VALUE, 'gi');
+const PIN_FLAG = String.raw`(--(?:[A-Za-z0-9]+-)*(?:pin(?:-?(?:code|number))?)(?:=|\s+))`;
 
-/** HTTP-style headers: `Authorization: Basic abc`, `Cookie: sid=1`. The whole rest of the line goes. */
-const LABELLED_HEADER = /(\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*)(?!\[REDACTED\])[^\s"][^\n"]*/gi;
+/** HTTP-style headers: `Authorization: Basic abc`, `Cookie: sid=1`. The whole rest of the line goes.
+ * Remove every quote inside it, including escaped ones, because a header value can carry JSON. */
+const LABELLED_HEADER = /(\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*)(?!\[REDACTED\][ \t]*(?:\n|$))\S[^\n]*/gi;
 
 /** An unquoted passphrase runs to the end of its line (`passphrase: correct horse battery staple`,
  * `my passphrase is …`). Quoted values are left to LABELLED_ASSIGNMENT, which closes at the quote. */
 const PASSPHRASE_LINE =
-  /(\b[A-Za-z0-9_-]*?pass[ _-]?phrase(?:\\?["'])?(?:\s*[=:]\s*|\s+(?:is|was)\s*:?\s*))(?!\[REDACTED\])(?!\\?["'])(?=\S)[^\n]*/gi;
+  /(\b[A-Za-z0-9_-]*?pass[ _-]?phrase(?:\\?["'])?(?:\s*[=:]\s*|\s+(?:is|was)\s*:?\s*))(?!\[REDACTED\][ \t]*(?:\n|$))(?!\\?["'])(?=\S)[^\n]*/gi;
 
 /** A key that ends in pin, passcode, pin code or pin number (`pin`, `PIN`, `user_pin`, `pinCode`,
  * `card_pin_number`), followed by an assignment. The key is confirmed by `isPinLabel` in the replacer,
  * so a lexical match on `hairpin` or `spin` is rejected. Group 1: label and separator. Group 2: the key. */
-const PIN_KEYED = new RegExp(
-  String.raw`(\b([A-Za-z0-9_-]*?(?:pin|passcode)(?:[_-]?(?:code|number))?)(?:\\?["'])?\s*[=:]\s*)` + VALUE,
-  'gi',
-);
+const PIN_KEYED = String.raw`(\b([A-Za-z0-9_-]*?(?:pin|passcode)(?:[_-]?(?:code|number))?)${LABEL_SEP})`;
 
 /** PIN in prose: `PIN is 4821`, `my pin 4821`, `pin code: 4821`, `passcode is 1234567`. The value must be
  * a 4-16 character token holding a digit, so `the pin is broken` and `pin 3 of the header` stay. */
@@ -113,8 +147,8 @@ function redactVerificationCodes(text: string): string {
 
 /** Replace each PIN-keyed assignment whose key `isPinLabel` confirms. A rejected lexical match
  * (`hairpin=…`) advances one character, so a real PIN key inside its value is still found. */
-function redactPinKeyed(text: string): string {
-  const re = new RegExp(PIN_KEYED.source, 'gi');
+function redactPinKeyed(text: string, value: string): string {
+  const re = new RegExp(PIN_KEYED + value, 'gi');
   let out = '';
   let last = 0;
   let m: RegExpExecArray | null;
@@ -124,8 +158,7 @@ function redactPinKeyed(text: string): string {
       re.lastIndex = m.index + 1;
       continue;
     }
-    const quote = m[0].slice(label.length).match(/^(\\?["'])/)?.[1] ?? '';
-    out += text.slice(last, m.index) + label + quote + MARK + quote;
+    out += text.slice(last, m.index) + scrubLabelledValue(m[0], label);
     last = m.index + m[0].length;
   }
   return last === 0 ? text : out + text.slice(last);
@@ -137,15 +170,17 @@ function redactPinKeyed(text: string): string {
 export function redactLabelled(text: string): string {
   if (!text) return text;
   let out = redactSecretValues(text);
+  // A mark introduced by the shape pass can precede more of the same secret.
+  const mark = out === text ? String.raw`(?!\[REDACTED\](?=\s|$))` : String.raw`(?!\[REDACTED\](?=\r?\n|$))`;
+  const value = `(?:${QUOTED_VALUE}|${CODE_VALUE}|${mark}${BARE_VALUE})`;
+  const flagValue = `(?:${QUOTED_VALUE}|${mark}(?!-)${BARE_VALUE})`;
   out = out.replace(LABELLED_HEADER, (_m, label: string) => label + MARK);
-  out = out.replace(LABELLED_FLAG, (_m, label: string) => label + MARK);
-  out = out.replace(PIN_FLAG, (_m, label: string) => label + MARK);
+  out = out.replace(new RegExp(LABELLED_FLAG + flagValue, 'gi'), (_m, label: string) => label + MARK);
+  out = out.replace(new RegExp(PIN_FLAG + flagValue, 'gi'), (_m, label: string) => label + MARK);
   out = out.replace(PASSPHRASE_LINE, (_m, label: string) => label + MARK);
-  out = out.replace(LABELLED_ASSIGNMENT, (m: string, label: string) => {
-    const quote = m.slice(label.length).match(/^(\\?["'])/)?.[1] ?? '';
-    return label + quote + MARK + quote;
-  });
-  out = redactPinKeyed(out);
+  out = out.replace(new RegExp(LABELLED_ASSIGNMENT + value, 'gi'), scrubLabelledValue);
+  out = redactProse(out, value);
+  out = redactPinKeyed(out, value);
   out = out.replace(PIN_PROSE, (_m, label: string) => label + MARK);
   return redactVerificationCodes(out);
 }
@@ -200,7 +235,7 @@ export function isVerificationCode(text: string): boolean {
   return false;
 }
 
-/** A structured value with every leaf under a secret-labelled key replaced by [REDACTED] and every
+/** A structured value with each secret-labelled field replaced by [REDACTED] and every
  * other string leaf run through `redactLabelled`. Keys are kept. A reference back to an ancestor
  * becomes [CIRCULAR]; an object shared by siblings is copied each time. Pure. */
 export function redactStructured(value: unknown, sensitive = false): unknown {
@@ -208,19 +243,20 @@ export function redactStructured(value: unknown, sensitive = false): unknown {
 }
 
 function walkStructured(value: unknown, sensitive: boolean, ancestors: Set<object>): unknown {
+  // A structured credential can carry secret material in its keys as well as its leaves.
+  if (sensitive && value !== null && value !== undefined && value !== '') return MARK;
   if (value && typeof value === 'object') {
     if (ancestors.has(value)) return '[CIRCULAR]';
     ancestors.add(value);
     try {
-      if (Array.isArray(value)) return value.map((v) => walkStructured(v, sensitive, ancestors));
+      if (Array.isArray(value)) return value.map((v) => walkStructured(v, false, ancestors));
       const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = walkStructured(v, sensitive || isSecretLabel(k), ancestors);
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = walkStructured(v, isSecretLabel(k), ancestors);
       return out;
     } finally {
       ancestors.delete(value);
     }
   }
-  if (sensitive && value !== null && value !== undefined && value !== '') return MARK;
   if (typeof value === 'string') return redactLabelled(value);
   return value;
 }

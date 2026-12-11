@@ -17,7 +17,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { hermesHealth, type HermesHealth } from "./scheduled.ts"
 import { workflowsConfigPath } from "../../TOOLS/WorkflowsConfig"
 
 const MODULE_NAME = "menubar"
@@ -40,25 +39,12 @@ interface FeedItem {
   actionable: boolean
 }
 
-/** The sidecar as the menu bar needs it — status word plus the one-line summary. */
-interface HermesBlock {
-  // Taken from the health probe rather than restated, so a new status there
-  // can't silently fail to reach the menu bar.
-  status: HermesHealth["status"]
-  summary: string
-  channels: string
-}
-
 interface MenuBarPayload {
   generatedAt: string
   daemon: { status: string; label: string; uptimeSec: number; failingJobs: number; jobCount: number }
   counts: { amber: number; conduitMinutes: number; memory: number; memoryPending: number; work: number }
-  hermes: HermesBlock
   feed: FeedItem[]
 }
-
-/** Absent is the safe default: an uninstalled sidecar must add no row and no noise. */
-const HERMES_ABSENT: HermesBlock = { status: "absent", summary: "not installed", channels: "" }
 
 // ---------- helpers ----------
 
@@ -130,6 +116,16 @@ const MAX_FAILURES = 3
  * Older state files lack enabledJobs: count every job, as before, rather than zero
  * (public issue #2204, @bak3r).
  */
+/** Feed line for one ledger row: a refusal names its code and file; a write names its file (public issue #2502). */
+export function memoryFeedTitle(o: Record<string, unknown>): string {
+  const base = (v: unknown) => String(v).split("/").pop()
+  if (o.kind === "memory/rejected" || o.rejected === true) {
+    return `Memory write refused: ${o.rejection_code ?? "unknown"}${o.file ? ` on ${base(o.file)}` : ""}`
+  }
+  const what = o.target_kind || o.file || o.target_file || o.kind || "memory write"
+  return `Memory wrote ${base(what)}`
+}
+
 export function countFailingJobs(st: { jobs?: unknown; enabledJobs?: unknown }): number {
   const jobs = st.jobs && typeof st.jobs === "object" ? (st.jobs as Record<string, unknown>) : {}
   const enabled = Array.isArray(st.enabledJobs) ? new Set(st.enabledJobs.filter((n): n is string => typeof n === "string")) : undefined
@@ -272,7 +268,7 @@ async function buildPayload(): Promise<MenuBarPayload> {
       conduitMinutes = rec.creationMinutes
       // public issue #2064, @0bsolescence: A zero-minute day is not an event.
       // A Conduit that is installed but dark (config present, nothing captured)
-      // must add no row — the same rule the Hermes block applies to an absent sidecar.
+      // must add no row.
       // Verified 2026-09-04: the row was showing "Conduit 0m creation today" on every LifeOS bar.
       if (rec && typeof rec.creationMinutes === "number" && rec.creationMinutes > 0) {
         // Stable "today" stamp — a daily summary row, not a discrete event, so it must not
@@ -301,7 +297,8 @@ async function buildPayload(): Promise<MenuBarPayload> {
     for (const line of tailLines(LEDGER_EVENTS, 500)) {
       try {
         const o = JSON.parse(line)
-        if (o.kind !== undefined && o.kind !== "memory/set" && o.kind !== "memory/rejected") continue
+        // A refused write changed nothing, so it is not a write (public issue #2502, @drpaulobernardy).
+        if (o.kind !== undefined && o.kind !== "memory/set") continue
         if (new Date(o.ts || 0).getTime() >= dayAgo) ledgerWritesToday++
       } catch { /* skip */ }
     }
@@ -345,8 +342,8 @@ async function buildPayload(): Promise<MenuBarPayload> {
     try {
       const o = JSON.parse(line)
       const ts = new Date(o.ts || o.timestamp || Date.now()).getTime()
-      const what = o.target_kind || o.kind || o.target_file || "memory write"
-      feed.push({ subsystem: "memory", glyph: "✧", title: `Memory wrote ${String(what).split("/").pop()}`, tsMs: ts, ago: agoFrom(ts), actionable: false })
+      const title = memoryFeedTitle(o)
+      feed.push({ subsystem: "memory", glyph: "✧", title, tsMs: ts, ago: agoFrom(ts), actionable: false })
     } catch {
       /* skip */
     }
@@ -372,50 +369,12 @@ async function buildPayload(): Promise<MenuBarPayload> {
     feed.push({ subsystem: "system", glyph: "⚠", title: `${daemon.failingJobs} job${daemon.failingJobs === 1 ? "" : "s"} failing`, tsMs: ts, ago: agoFrom(ts), actionable: true })
   }
 
-  // Hermes sidecar — its own process tree, so its health is independent of every
-  // count above. Best-effort like the rest: a broken sidecar degrades to absent.
-  let hermes: HermesBlock = HERMES_ABSENT
-  try {
-    const h = hermesHealth()
-    if (h?.installed) {
-      const connected = h.platforms.filter((p) => p.state === "connected").length
-      hermes = {
-        status: h.status,
-        summary: h.summary,
-        channels: h.platforms.length ? `${connected}/${h.platforms.length}` : "",
-      }
-      // Only acute states earn a feed entry. `degraded` is usually a standing
-      // config gap (a channel that was never given its credentials) — it belongs
-      // in the persistent Hermes row, not in a badge that re-fires forever.
-      if (h.status === "down" || h.status === "flapping") {
-        // Stamped from the sidecar's own last state write, never Date.now() —
-        // a poll-time stamp re-badges every 5s and the unseen count never clears.
-        // Clamp once, then use the clamped value for BOTH fields: the raw
-        // Date.parse NaN used to reach agoFrom and render "NaNd".
-        // ported from public PR #1736, @elhoim
-        const parsed = h.stateUpdatedAt ? Date.parse(h.stateUpdatedAt) : startOfTodayMs()
-        const ts = Number.isFinite(parsed) ? parsed : startOfTodayMs()
-        feed.push({
-          subsystem: "hermes",
-          glyph: "⚠",
-          title: `Hermes sidecar ${h.status} — ${h.summary}`,
-          tsMs: ts,
-          ago: agoFrom(ts),
-          actionable: true,
-        })
-      }
-    }
-  } catch {
-    /* sidecar absent or unreadable — HERMES_ABSENT stands */
-  }
-
   feed.sort((a, b) => b.tsMs - a.tsMs)
 
   return {
     generatedAt: new Date().toISOString(),
     daemon,
     counts: { amber: amberCount, conduitMinutes, memory: memoryToday, memoryPending, work: work.count },
-    hermes,
     feed: feed.slice(0, 20),
   }
 }
@@ -446,7 +405,6 @@ export async function handleRequest(_req: Request, pathname: string): Promise<Re
         generatedAt: new Date().toISOString(),
         daemon: daemonBlock(),
         counts: { amber: 0, conduitMinutes: 0, memory: 0, memoryPending: 0, work: 0 },
-        hermes: HERMES_ABSENT,
         feed: [],
         error: String(err),
       })

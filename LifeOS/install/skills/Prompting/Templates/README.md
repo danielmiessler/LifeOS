@@ -1,6 +1,6 @@
 # LifeOS Templating System
 
-**Version:** 1.0.0
+**Version:** 1.0.0.0
 **Rollback Point:** v2.5.0
 
 ## Overview
@@ -64,7 +64,7 @@ Standardized multi-step execution patterns.
 
 **Use Cases:**
 - Phased analysis (RedTeam 5-phase)
-- Round-based debate (Council 3-round)
+- Round-based debate (Council)
 - Sequential pipeline (Development gates)
 
 ### 4. BRIEFING — Agent Context Handoff

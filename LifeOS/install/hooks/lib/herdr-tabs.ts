@@ -13,20 +13,18 @@
  * env (the Pulse voice daemon) does not paint herdr.
  */
 
-import { fitNameLines, SURFACE_WIDTHS } from './fit-name';
+import { fitNameLines, herdrSidebarCols, SURFACE_WIDTHS } from './fit-name';
 import { getClaudeDir, getLifeosDir } from './paths';
 import { getNotificationChannel } from './notification-channel';
 import { execFileSync, spawn } from 'child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { basename, join } from 'path';
 import { invariant, InvariantViolation } from '../../LIFEOS/TOOLS/Invariant';
 import { ASCENT } from '../../LIFEOS/TOOLS/ascent';
 import { kindTokens, workKindIcon } from './work-kind';
 import { stripVoiceTags } from '../../LIFEOS/TOOLS/VoiceTags';
 
-// Herdr's ids are base-36-ish counters, not decimals: this machine has run
-// workspaces wC, wD, wE and wF, whose panes a `\d+` pattern refused outright, so
-// their sidebar rows never got painted (2026-09-18). Alphanumeric after each
+// Herdr IDs can have alphanumeric counters, so digit-only matching misses some pane rows. Alphanumeric after each
 // letter accepts every real id and still refuses '', 'w6', '--help',
 // 'w6:p1; rm' and '../w6:p1'.
 const PANE_ID_RE = /^w[0-9A-Za-z]+:p[0-9A-Za-z]+$/;
@@ -63,9 +61,8 @@ const MAX_TOKEN_VALUE = 40;
 // Herdr's own token syntax: `$name` in the row template. Anything else cannot
 // be placed in a config and has no business reaching the CLI.
 const TOKEN_NAME_RE = /^[a-z][a-z0-9_]*$/;
-// Herdr refuses a report that sets or clears more than 16 tokens (`invalid_metadata_token`,
-// found 2026-10-15 when the kind symbols pushed the line-two report to 19). The builder asserts
-// it, so an overflow fails a test instead of silently dropping a whole row's update.
+// Herdr rejects the entire report if it sets or clears more than 16 tokens.
+// The builder checks that limit so an oversized row update fails a test.
 export const HERDR_MAX_TOKENS = 16;
 // One stable reporter identity, so herdr attributes every token LifeOS writes to
 // the same source and a later report replaces the earlier one.
@@ -110,7 +107,7 @@ export function spaceLabelLines(name: string | null | undefined): { line1: strin
  * Line one of the spaces row: the kind-of-work symbol, then the session name's first line
  * (ISA 20261015-herdr-sidebar-status F4, F7). One token on purpose: herdr puts ` · ` between
  * any two text tokens on a row and has no setting to drop it, so a symbol on its own token
- * cost three columns of dot (principal directive, 2026-10-16). Herdr's own state icon already leads the
+ * cost three columns of dot. Herdr's own state icon already leads the
  * row, so the run-state glyph the head carries is dropped. With no session name yet, the
  * head's words stand in for the name. Pure.
  */
@@ -172,7 +169,7 @@ function capAtWord(text: string, max: number): string {
 
 /** What the herdr tab shows, and the head the workspace row is built from. Pure.
  * The title is split at the pipe FIRST and each part is capped on its own: capping
- * the composed string first let a long label eat the description (2026-10-09: "APPROV"). */
+ * the composed string first lets a long label consume the space reserved for the description. */
 export function herdrTabLabels(title: string, ownsWorkspace: boolean): { head: string; tabLabel: string } {
   const { head, tail } = splitTitle(title.trim());
   const cappedHead = capAtWord(head, MAX_LABEL);
@@ -238,8 +235,7 @@ export type HerdrTokens = Record<string, string | number | null | undefined>;
 /** Strip control characters and newlines, collapse the rest, cap the length.
  * A token value crosses a CLI boundary into a one-line sidebar row: a newline
  * would break the row and a long value would push the row off screen. A cut value
- * ends on a whole word plus an ellipsis; a hard cut read as a typo ("and hint ta",
- * 2026-10-13). */
+ * ends on a whole word plus an ellipsis to keep the truncated hint readable. */
 function cleanTokenValue(value: string | number): string {
   const flat = String(value)
     .replace(/[\u0000-\u001f\u007f]+/g, ' ')
@@ -346,7 +342,7 @@ export function countOpenItems(message: string): number {
   return count;
 }
 
-/** Local wall clock as HH:mm (24-hour, OPERATIONAL_PREFERENCES § Time display). */
+/** Local wall clock as HH:mm (24-hour, PREFERENCES § Time display). */
 function clock(now: Date): string {
   return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
 }
@@ -354,9 +350,7 @@ function clock(now: Date): string {
 /**
  * State labels: the text herdr's `state_text` token shows for each agent state. Herdr
  * picks the label for the state it detects, so the row's word always matches the real
- * state. The `$since` token they replace said "idle since 21:18" on a pane that was
- * working, because a turn resumed by a background-task notification never runs the
- * prompt hook (2026-10-13, two of six live agents).
+ * state. Prompt timestamps alone cannot track a turn resumed by a background-task notification.
  *
  * They go out under their own source: herdr keeps one title, display agent and label set
  * per source, so a report from `lifeos` (the status line's display-agent beat) would wipe
@@ -525,10 +519,36 @@ export type StateKind = 'st_working' | 'st_bg' | 'st_done' | 'st_failed' | WaitT
 export const STATE_TOKENS: readonly StateKind[] = ['st_working', 'st_bg', 'st_done', 'st_failed', ...WAIT_TIERS];
 export type StateLine = { kind: StateKind; label: string } | null;
 
-/** One state token set, the other six cleared; null clears all seven. Pure. */
+// ── State band (ISA F8) ──────────────────────────────────────────────────────
+// Herdr 0.9 cannot paint a row background, so each space gets a solid band of full blocks
+// straight above its name, in the state's colour: the nearest thing to a tinted row
+// Red signals a problem, orange a question or action, blue active work, and green completion.
+
+export type BandToken = 'band_red' | 'band_orange' | 'band_blue' | 'band_green';
+export const BAND_TOKENS: readonly BandToken[] = ['band_red', 'band_orange', 'band_blue', 'band_green'];
+
+/** The band colour a state stands for. Pure. */
+export function bandFor(kind: StateKind): BandToken {
+  if (kind === 'st_failed') return 'band_red';
+  if (kind === 'st_done') return 'band_green';
+  if (kind === 'st_working' || kind === 'st_bg') return 'band_blue';
+  return 'band_orange';
+}
+
+let bandCache: string | null = null;
+/** The band itself: full blocks as wide as the name column, so herdr never truncates it. */
+export function bandGlyphs(cols = herdrSidebarCols()): string {
+  return '█'.repeat(Math.min(MAX_TOKEN_VALUE, Math.max(8, cols)));
+}
+
+/** One state token and its band set, the rest cleared; null clears all eleven. Pure apart
+ * from reading the sidebar width once. */
 export function stateTokens(line: StateLine): HerdrTokens {
   const out: HerdrTokens = {};
   for (const kind of STATE_TOKENS) out[kind] = line && line.kind === kind ? line.label : null;
+  const band = line ? bandFor(line.kind) : null;
+  bandCache ??= bandGlyphs();
+  for (const token of BAND_TOKENS) out[token] = token === band ? bandCache : null;
   return out;
 }
 
@@ -550,15 +570,51 @@ const GO_AHEAD_RE = /\b(say y|y to|your call|your go-?ahead|want me to|shall I|s
 /** A closer that names work still coming, with nothing asked. */
 const BACKGROUND_RE = /\b(comes? back|still running|is running|are running|in the background|in (about |roughly )?(a few|a couple of|\d+|one|two|five|ten|fifteen|twenty|thirty) (min|minutes?|hours?)|when (it|they) (finish|finishes|land|lands)|once (it|they) (finish|finishes|land|lands))\b/i;
 
-/** How a finished turn left things, from its open items and its spoken closer. Pure. */
-export function turnState(lastMessage: string, open: number, failed = false): TurnState {
+/** Done words in a closer, and the forms that negate or defer them. Doctrine requires a finished
+ * job's closer to say it is done (Constitution § Output Format), so the closer is the session's own
+ * declaration of whether the work it was asked for is finished (Helm ISA F6). */
+const DONE_WORD = String.raw`done|finished|fixed|shipped|landed|merged|deployed|pushed|verified|live|complete|completed|in place|holds|passes|pass|works now|it works`;
+const DONE_RE = new RegExp(String.raw`\b(?:${DONE_WORD})\b`, 'i');
+const NOT_DONE_RE = new RegExp(String.raw`\b(?:not|isn't|wasn't|aren't|never|almost|nearly|mostly|partly|half|once|when|until|after|before|if)\b\s+(?:[\w']+\s+){0,2}(?:${DONE_WORD})\b|\bnot (?:yet )?(?:proven|verified|checked|seen)\b|\b(?:haven't|have not|hasn't|has not)\b|\b(?:blocked|stuck|need (?:your|you to)|before I can|until you)\b`, 'i');
+
+/** Whether the spoken closer declares the asked work finished. Pure. */
+export function declaresDone(said: string): boolean {
+  return DONE_RE.test(said) && !NOT_DONE_RE.test(said);
+}
+
+/**
+ * The in-flight count a turn end reads. The answer is the session's own statement of where the
+ * work stands: when its closer declares the asked work done and names nothing still coming, a
+ * background task the harness still lists (a dev server, a shell nobody stopped) is not work in
+ * flight, and the count reads 0 (rex-sidebar-status ISC-35). Pure.
+ *
+ * Agents still working (`agentsWorking`, from their own transcripts) are never zeroed by the
+ * wording: a closer that calls one part merged or done while teammates are still building left a
+ * session green for a whole team run.
+ */
+export function workInFlight(lastMessage: string, inFlight?: number, agentsWorking = 0): number | undefined {
+  if (inFlight === undefined || inFlight <= 0) return inFlight;
+  const lines = [...(lastMessage || '').matchAll(/^🗣️?\s*[^:\n]{1,20}:\s*(.+)$/gmu)];
+  const spoken = stripVoiceTags(lines.at(-1)?.[1] ?? '').trim();
+  return declaresDone(spoken) && !BACKGROUND_RE.test(spoken) ? Math.min(inFlight, Math.max(0, agentsWorking)) : inFlight;
+}
+
+/** How a finished turn left things, from its open items, the harness's count of work still in
+ * flight (`inFlight`: background tasks plus scheduled wakeups) and its spoken closer. When the
+ * harness gives the count, it decides "still running" unless the closer declares the asked work
+ * done (`workInFlight`): a turn with none in flight is never "still running" however the closer
+ * reads. The closer's wording is the fallback only when no count came. Pure. */
+export function turnState(lastMessage: string, open: number, failed = false, rawInFlight?: number, agentsWorking = 0): TurnState {
+  const inFlight = workInFlight(lastMessage, rawInFlight, agentsWorking);
   if (failed) return 'failed';
   if (open > 0) return 'needs';
+  if (inFlight !== undefined && inFlight > 0) return 'background';
   const lines = [...(lastMessage || '').matchAll(/^🗣️?\s*[^:\n]{1,20}:\s*(.+)$/gmu)];
   const spoken = stripVoiceTags(lines.at(-1)?.[1] ?? '').trim();
   if (!spoken) return 'done';
   if (GO_AHEAD_RE.test(spoken)) return 'needs';
   if (nextLines(lastMessage).next === '✓ Done') return 'done';
+  if (inFlight !== undefined) return 'done';
   return BACKGROUND_RE.test(spoken) ? 'background' : 'done';
 }
 
@@ -702,7 +758,7 @@ export function progressBar(done: number, total: number, cells = BAR_CELLS): str
   return '▰'.repeat(filled) + '▱'.repeat(cells - filled);
 }
 
-/** The space row's `$isa` value: `▰▰▰▰▰▰▰▱ 133/144`, or `✓ ▰▰▰▰▰▰▰▰ 11/11` once finished. Pure. */
+/** The space row's `$isa` value shows a progress bar and count, with a check mark when complete. Pure. */
 export function isaProgressLabel(done: number, total: number): string {
   if (!(total > 0)) return '';
   return `${done === total ? '✓ ' : ''}${progressBar(done, total)} ${done}/${total}`;
@@ -713,8 +769,14 @@ export function workingLabels(since: string): Partial<Record<HerdrStatus, string
   return { working: `working since ${since}` };
 }
 
-/** Labels for a finished turn at `at`. Pure. */
-export function idleLabels(at: string): Partial<Record<HerdrStatus, string>> {
+/** Labels for a finished turn at `at`. Herdr reads its idle and done icons off the screen, and
+ * a report cannot override them, so with work still in flight both carry a
+ * label saying so, and the row never reads done while something is pending. Pure. */
+export function idleLabels(at: string, inFlight = 0): Partial<Record<HerdrStatus, string>> {
+  if (inFlight > 0) {
+    const label = `still running: ${inFlight} background ${inFlight === 1 ? 'task' : 'tasks'} since ${at}`;
+    return { idle: label, done: label };
+  }
   return { idle: `idle since ${at}`, done: `done at ${at}` };
 }
 
@@ -741,22 +803,107 @@ export function reportHerdrTurnStart(now: Date = new Date()): boolean {
   return reportHerdrMetadata('pane', { open: '', since: null });
 }
 
-export function reportHerdrTurnEnd(lastMessage: string, now: Date = new Date(), failed = false): boolean {
+/** The harness's labels for a subagent and a named teammate in `background_tasks`. */
+const AGENT_TASK_TYPES = new Set(['subagent', 'teammate']);
+/** How much of an agent transcript's end is read to find its last turn. */
+const AGENT_TAIL_BYTES = 256 * 1024;
+
+/**
+ * Whether an agent has stopped working, from its own record: the harness marked it finished and
+ * has written nothing to its transcript since, or its transcript ends on a completed turn (a
+ * named teammate sitting idle). Anything else, an unreadable record included, reads as still
+ * working. Pure.
+ */
+export function agentIsIdle(meta: { finished?: unknown } | null, metaMtimeMs: number, transcriptMtimeMs: number, transcriptTail: string): boolean {
+  if (meta?.finished === true && transcriptMtimeMs <= metaMtimeMs + 2000) return true;
+  const lines = transcriptTail.split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    let row: any;
+    try { row = JSON.parse(lines[i]); } catch { continue; }
+    if (row?.type === 'user') return false;
+    if (row?.type === 'assistant') {
+      const stop = row.message?.stop_reason;
+      return typeof stop === 'string' && stop !== 'tool_use' && stop !== 'pause_turn';
+    }
+  }
+  return false;
+}
+
+/**
+ * How many of this session's agents are still working, read from the agent records the harness
+ * keeps beside the transcript (`<session>/subagents/agent-*.jsonl` and `.meta.json`). Undefined
+ * when there is no transcript path or the records cannot be listed, so the caller keeps the
+ * harness's own count.
+ */
+export function activeAgentCount(transcriptPath: string | undefined): number | undefined {
+  if (!transcriptPath || !transcriptPath.endsWith('.jsonl')) return undefined;
+  const dir = join(transcriptPath.slice(0, -'.jsonl'.length), 'subagents');
+  let names: string[];
+  try { names = readdirSync(dir).filter((n) => n.startsWith('agent-') && n.endsWith('.jsonl')); } catch { return undefined; }
+  let active = 0;
+  for (const name of names) {
+    const file = join(dir, name);
+    try {
+      const metaFile = file.slice(0, -'.jsonl'.length) + '.meta.json';
+      let meta: { finished?: unknown } | null = null;
+      let metaMtime = 0;
+      try { meta = JSON.parse(readFileSync(metaFile, 'utf8')); metaMtime = statSync(metaFile).mtimeMs; } catch { /* no record: the transcript alone decides */ }
+      const st = statSync(file);
+      const start = Math.max(0, st.size - AGENT_TAIL_BYTES);
+      const buf = Buffer.alloc(st.size - start);
+      const fd = openSync(file, 'r');
+      try { readSync(fd, buf, 0, buf.length, start); } finally { closeSync(fd); }
+      if (!agentIsIdle(meta, metaMtime, st.mtimeMs, buf.toString('utf8'))) active++;
+    } catch { active++; }
+  }
+  return active;
+}
+
+/** Work still in flight when a turn stops, from the Stop hook's input: the harness's background
+ * tasks (shells, subagents, monitors, workflows) plus its scheduled wakeups. The harness keeps
+ * listing an agent as running after it has handed back its report, and a named teammate for as
+ * long as the session lives, so `activeAgents` (`activeAgentCount`) caps the agents counted at
+ * the ones still working. Undefined when the harness sent neither field, so the caller can
+ * tell "none" from "not told". Pure. */
+export function inFlightCount(input: { background_tasks?: unknown; session_crons?: unknown }, activeAgents?: number): number | undefined {
+  const tasks = Array.isArray(input.background_tasks) ? input.background_tasks : undefined;
+  const crons = Array.isArray(input.session_crons) ? input.session_crons : undefined;
+  if (!tasks && !crons) return undefined;
+  const agents = (tasks ?? []).filter((t) => AGENT_TASK_TYPES.has((t as { type?: unknown } | null)?.type as string)).length;
+  const others = (tasks?.length ?? 0) - agents;
+  const working = activeAgents === undefined ? agents : Math.min(agents, Math.max(0, activeAgents));
+  return others + working + (crons?.length ?? 0);
+}
+
+/** How many listed agents are still working, from their own records; 0 when none is listed. */
+export function liveAgentsWorking(input: { background_tasks?: unknown; transcript_path?: string }): number {
+  const listed = Array.isArray(input.background_tasks) ? input.background_tasks.filter((t) => AGENT_TASK_TYPES.has((t as { type?: unknown } | null)?.type as string)).length : 0;
+  if (listed === 0) return 0;
+  const active = activeAgentCount(input.transcript_path);
+  return active === undefined ? listed : Math.min(listed, active);
+}
+
+/** The in-flight count for a Stop input, reading the agent records only when the harness lists an agent. */
+export function liveInFlightCount(input: { background_tasks?: unknown; session_crons?: unknown; transcript_path?: string }): number | undefined {
+  const listsAgent = Array.isArray(input.background_tasks) && input.background_tasks.some((t) => AGENT_TASK_TYPES.has((t as { type?: unknown } | null)?.type as string));
+  return inFlightCount(input, listsAgent ? activeAgentCount(input.transcript_path) : undefined);
+}
+
+export function reportHerdrTurnEnd(lastMessage: string, now: Date = new Date(), failed = false, inFlight?: number, agentsWorking = 0): boolean {
   const paneKey = herdrStateKey();
   if (!paneKey) return false;
   const open = countOpenItems(lastMessage || '');
   const at = clock(now);
   const prev = readTurn(paneKey);
   const ws = prev?.ws ?? ownedWorkspace(herdrPaneId());
-  const mark = turnAfterEnd(prev, open, at, now.getTime(), ws, turnState(lastMessage, open, failed));
+  const mark = turnAfterEnd(prev, open, at, now.getTime(), ws, turnState(lastMessage, open, failed, inFlight, agentsWorking));
   const line = stateLineFor(mark, now.getTime());
   // The spaces panel is where the principal looks for which work to go back to: the state
   // line says working, waiting on him, or done (ISA F6), and a wait carries its age.
   if (ws && defaultWaitReport(ws, turnEndTokens(lastMessage, line)) && mark.waitAt !== undefined && line) mark.waitShown = line.label;
   try { writeTurn(paneKey, mark); } catch (err) { if (err instanceof InvariantViolation) throw err; }
-  sendStateLabels(idleLabels(at));
-  // `$doing` is cleared here rather than left to its ttl: an idle row naming a tool read
-  // as a live action (2026-10-13).
+  sendStateLabels(idleLabels(at, workInFlight(lastMessage, inFlight, agentsWorking) ?? 0));
+  // Clear `$doing` immediately so idle rows stop naming a tool as a live action.
   return reportHerdrMetadata('pane', {
     open: open > 0 ? `${open} open for you` : '',
     since: null,
@@ -766,7 +913,7 @@ export function reportHerdrTurnEnd(lastMessage: string, now: Date = new Date(), 
 
 /**
  * The space row's next-step lines (`$next`, `$next2`), from the closer of the answer that
- * just ended (2026-10-15, {{PRINCIPAL_NAME}}: the commit line meant nothing to him; the system commits).
+ * just ended.
  * The closer already carries my read plus the one next action, or says the work is done, so
  * this reuses it rather than asking me to write anything new: its spoken words, last sentence,
  * fitted over two sidebar lines. A closer that opens on done with no action reads `✓ Done`.
@@ -830,8 +977,7 @@ export function reportHerdrAgents(names: readonly string[]): boolean {
 
 /**
  * The `$workers` line: codex legs sent down with Worker.ts. They run as background shell
- * processes, so the plugin's roster (which only sees Agent-tool delegates) never lists them,
- * and the row kept naming the carrier while Astra or Sol did the work (2026-09-21).
+ * processes outside the plugin's Agent-tool roster. Listing them distinguishes the worker from the carrier.
  * Each running leg is one file named for the helper's pid under the pane's directory; the
  * label is composed from the files whose pid is still alive, so a crashed leg drops off at
  * the next report instead of sticking. One file per pid means two legs never race on a write.

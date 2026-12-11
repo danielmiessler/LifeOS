@@ -28,7 +28,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *   YOUTUBE_CHANNEL_ID   Channel ID (required for channel/videos/search)
  *
  * @author LifeOS System
- * @version 1.0.3
+ * @version 1.0.0.4
  */
 
 import { readFileSync } from 'fs'
@@ -169,6 +169,13 @@ async function getRecentVideos(count: number = 10): Promise<void> {
   }
 }
 
+/** An ISO 8601 duration ("PT1M5S", "P0D") in seconds; null when it does not parse. */
+export function isoSeconds(d: string): number | null {
+  const m = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(d ?? '')
+  if (!m) return null
+  return (Number(m[1] ?? 0) * 86400) + (Number(m[2] ?? 0) * 3600) + (Number(m[3] ?? 0) * 60) + Number(m[4] ?? 0)
+}
+
 async function getCatalog(): Promise<void> {
   const channels = await apiGet<any>('/channels', { part: 'contentDetails', id: CHANNEL_ID })
   const playlistId = channels.items?.[0]?.contentDetails?.relatedPlaylists?.uploads
@@ -195,6 +202,13 @@ async function getCatalog(): Promise<void> {
     }
     if (pageToken) params.pageToken = pageToken
     const page = await apiGet<SearchResponse>('/playlistItems', params)
+    // Each upload's length, so a reader can tell a Short from a video (Loop ISA F11: clips and videos are counted apart).
+    const ids = page.items.map((v) => v.contentDetails.videoId)
+    const lengths = new Map<string, number>()
+    if (ids.length) {
+      const details = await apiGet<{ items: Array<{ id: string; contentDetails: { duration: string } }> }>('/videos', { part: 'contentDetails', id: ids.join(','), maxResults: '50' })
+      for (const d of details.items) { const s = isoSeconds(d.contentDetails.duration); if (s !== null) lengths.set(d.id, s) }
+    }
     for (const video of page.items) {
       const thumbnail = video.snippet.thumbnails.maxres ?? video.snippet.thumbnails.high ?? video.snippet.thumbnails.medium ?? video.snippet.thumbnails.default
       console.log(JSON.stringify({
@@ -202,6 +216,7 @@ async function getCatalog(): Promise<void> {
         title: video.snippet.title,
         description: video.snippet.description,
         publishedAt: video.snippet.publishedAt,
+        seconds: lengths.get(video.contentDetails.videoId) ?? null,
         thumbnailUrl: thumbnail?.url ?? null
       }))
     }

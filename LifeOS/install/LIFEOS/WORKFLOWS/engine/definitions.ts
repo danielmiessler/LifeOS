@@ -25,10 +25,12 @@ import { isDocument, parseDocument, type Document } from "yaml";
 import { invariant } from "../../TOOLS/Invariant.ts";
 import { checkDefinitionText, message, parseDefinitionText, type DefinitionV2, type Verdict } from "./format.ts";
 import { issueOfError, type Issue } from "./format-issues.ts";
+import { standingFor } from "./standing.ts";
 import { cloudSecretCheck, type CloudCheckOptions } from "../cloud/secret-check.ts";
 import { DEFINITION_SUFFIX, definitionsDir, ledgerPath, NAME_RE, pathForName, renameAliasPath } from "./paths.ts";
 import { emitToVigil, type VigilEvent } from "./vigil-emit.ts";
 import { definitionResolver, resolveActions } from "./runner.ts";
+import { renderTemplate, type TemplateKind } from "./templates.ts";
 
 /* ── Confinement ────────────────────────────────────────────────────────── */
 
@@ -90,7 +92,7 @@ export function writeDefinition(name: string, text: string, opts: WriteOptions):
   invariant(typeof text === "string" && text.length > 0 && !text.includes("\0"), "A definition to write must be non-empty text");
   let parsed: DefinitionV2 | null = null;
   try {
-    parsed = parseDefinitionText(text, path);
+    parsed = parseDefinitionText(text, path, { standing: standingFor(path) });
   } catch (error) {
     invariant(false, `Refusing to write ${name}: the text is not a valid definition (${message(error)})`);
   }
@@ -162,13 +164,13 @@ export interface Checked {
 export async function checkText(text: string, source: string, home: string = definitionsDir(), cloud: CloudCheckOptions = {}): Promise<Checked> {
   let def: DefinitionV2;
   try {
-    def = parseDefinitionText(text, source);
+    def = parseDefinitionText(text, source, { standing: standingFor(source) });
   } catch (error) {
-    const verdict = checkDefinitionText(text, source);
+    const verdict = checkDefinitionText(text, source, { standing: standingFor(source) });
     return { valid: false, issues: verdict.errors.length ? verdict.errors : [issueOfError(error)], warnings: verdict.warnings, verdict };
   }
   const actions = await resolveActions(def);
-  const verdict = checkDefinitionText(text, source, { contracts: actions.contracts, resolveWorkflow: definitionResolver(home), home });
+  const verdict = checkDefinitionText(text, source, { contracts: actions.contracts, resolveWorkflow: definitionResolver(home), home, standing: standingFor(source) });
   const issues = [...verdict.errors];
   if (def.runs_on === "local") {
     for (const [name, why] of actions.missing) {
@@ -422,7 +424,7 @@ async function editLocked(name: string, mutate: Mutator, opts: EditOptions, home
   if (opts.baseHash !== undefined && opts.baseHash !== textHash(before)) return staleRefusal(name, path);
   let def: DefinitionV2;
   try {
-    def = parseDefinitionText(before, path);
+    def = parseDefinitionText(before, path, { standing: standingFor(path) });
   } catch (error) {
     return refusal("not-editable", `${name} does not validate as it stands (${message(error)}); fix it before editing.`, [issueOfError(error)], path);
   }
@@ -476,7 +478,7 @@ async function replaceLocked(name: string, text: string, opts: EditOptions, home
   if (def.name !== name) return refusal("invalid", `The text names "${def.name}", but this file is "${name}"; a definition keeps its name here (rename it with \`workflow rename\`).`, [{ path: "name", code: "name-changed", message: `name must stay "${name}"` }], path);
   let beforeDef: DefinitionV2 | undefined;
   try {
-    beforeDef = parseDefinitionText(before, path);
+    beforeDef = parseDefinitionText(before, path, { standing: standingFor(path) });
   } catch {
     beforeDef = undefined; // the file on disk was broken; replacing it with valid text is the fix
   }
@@ -506,11 +508,58 @@ export function readDefinitionText(name: string, home: string = definitionsDir()
   return { path, text, hash: textHash(text) };
 }
 
-/** Writes a brand-new definition after validating it; refuses an existing name and writes nothing when invalid. */
-export async function createDefinition(name: string, text: string, opts: Omit<EditOptions, "baseHash" | "lockTimeoutMs"> = {}): Promise<EditDone | EditRefused> {
+/** The catalog template a page creation names; the server renders it, so no caller text reaches disk. */
+export interface TemplateSpec {
+  kind: TemplateKind;
+  /** after-chain: the upstream workflow, whose declared output becomes the new workflow's input. */
+  after?: string;
+}
+
+export type CreateOptions = Omit<EditOptions, "baseHash" | "lockTimeoutMs"> & {
+  /** Required when origin is "page": the page creates only a catalog template, exactly as the server renders it. */
+  template?: TemplateSpec;
+};
+
+/**
+ * The text a page creation must equal: the named template rendered here, from the name, the kind and the
+ * upstream's output as the home holds it now (ISC-172, the catalog-template exemption). A refusal when it
+ * cannot be rendered.
+ */
+export function pageTemplateText(name: string, spec: TemplateSpec | undefined, home: string = definitionsDir()): { ok: true; text: string } | EditRefused {
+  const path = pathForName(name, home);
+  if (!spec) return refusal("invalid", "The page creates a workflow only from a catalog template; name the template. Nothing was written.", [{ path: "template", code: "page-template-required", message: "page creation needs a template" }], path);
+  let upstreamOutput: unknown;
+  if (spec.after !== undefined) {
+    const upstream = definitionResolver(home)(spec.after);
+    if (!upstream) return refusal("not-found", `No workflow named "${spec.after}" to run after. Nothing was written.`, [], path);
+    upstreamOutput = upstream.output;
+  }
+  try {
+    return { ok: true, text: renderTemplate(spec.kind, name, spec.after !== undefined ? { after: spec.after, upstreamOutput } : {}) };
+  } catch (error) {
+    return refusal("invalid", `${message(error)} Nothing was written.`, [], path);
+  }
+}
+
+/**
+ * Writes a brand-new definition after validating it; refuses an existing name and writes nothing when invalid.
+ * From the page (origin "page") the text must be byte for byte what `opts.template` renders here, so the page
+ * installs a template's fixed command lines and nothing else; an added or altered step is refused (ISC-172).
+ */
+export async function createDefinition(name: string, text: string, opts: CreateOptions = {}): Promise<EditDone | EditRefused> {
   const home = opts.home ?? definitionsDir();
   const path = confinedPath(name, home);
   if (entryAt(path)) return refusal("exists", `Refused: ${path} already exists; new never overwrites a definition.`, [], path);
+  if (opts.origin === "page") {
+    const expected = pageTemplateText(name, opts.template, home);
+    if (!expected.ok) return expected;
+    if (text !== expected.text) {
+      let ids: string[] = [];
+      try { ids = commandLineChanges(undefined, parseDefinitionText(text, path, { standing: standingFor(path) })); } catch { ids = []; }
+      const kind = opts.template?.kind ?? "";
+      return refusal("invalid", `The page creates a workflow only as the ${kind} template renders it, and this text differs${ids.length ? ` (command step ${ids.map(i => `"${i}"`).join(", ")})` : ""}. Set command lines from the terminal: workflow new ${name} --template ${kind}, then workflow step set. Nothing was written.`, [{ path: ids.length ? `steps.${ids[0]}.argv` : "steps", code: "command-line-page", message: "the page creates only an unmodified catalog template" }], path);
+    }
+  }
   const checked = await checkText(text, path, home, opts.cloud);
   if (!checked.valid) return refusal("invalid", summary(checked.issues), checked.issues, path);
   try {
@@ -544,7 +593,7 @@ export function referencesTo(name: string, home: string = definitionsDir()): str
     const other = file.slice(0, -DEFINITION_SUFFIX.length);
     if (other === name) continue;
     let def: DefinitionV2;
-    try { def = parseDefinitionText(readFileSync(join(realHome(home), file), "utf8"), file); } catch { continue; }
+    try { def = parseDefinitionText(readFileSync(join(realHome(home), file), "utf8"), file, { standing: standingFor(join(realHome(home), file)) }); } catch { continue; }
     const byAfter = def.triggers.some(t => t.type === "after" && (t as { workflow?: string }).workflow === name);
     const byStep = Object.values(def.steps).some(s => s.kind === "workflow" && s.workflow === name);
     if (byAfter || byStep) out.push(other);
@@ -569,7 +618,7 @@ export async function removeWorkflow(name: string, opts: EditOptions = {}): Prom
     const refs = referencesTo(name, home);
     if (refs.length) return refusal("invalid", `${name} cannot be removed: ${refs.join(", ")} ${refs.length === 1 ? "names" : "name"} it in an after: trigger or a workflow step. Nothing was removed.`, [], path);
     let before: DefinitionV2 | null = null;
-    try { before = parseDefinitionText(text, path); } catch { before = null; }
+    try { before = parseDefinitionText(text, path, { standing: standingFor(path) }); } catch { before = null; }
     removeDefinition(name, home);
     recordEdit(home, { name, action: "remove", origin: opts.origin ?? "cli", before_hash: textHash(text), after_hash: null }, opts.onEvent);
     return { ok: true, name, path, previous: text, before };

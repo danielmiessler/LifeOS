@@ -3,9 +3,9 @@ import { copyFileSync, existsSync, readdirSync, readFileSync, renameSync, rmSync
 import { basename, extname, join, resolve } from "node:path";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { loadLifeosConfig } from "../../../LIFEOS/TOOLS/LifeosConfig.ts";
-import { REQUEST_CHAR_LIMIT, type Alignment, alignmentToWords, applyPronunciations, chunkHash, concatWithGaps, daVoice, fishSynthesizer, loadPronunciations, principalVoice, probeDuration, toWav, voiceModel, type Synthesizer, type VoiceSettings } from "./Narrate.ts";
+import { REQUEST_CHAR_LIMIT, type Alignment, alignmentToWords, applyPronunciations, chunkHash, concatWithGaps, daVoice, elevenSynthesizer, loadPronunciations, principalVoice, probeDuration, toWav, voiceModel, type Synthesizer, type VoiceSettings } from "./Narrate.ts";
 import { PARAGRAPH_SPANS_FILE, PITCH_SAMPLE_RATE, TAKE_SCORE_RULE, argValue, ensureDir, loadSkillConfig, normalizeLabel, skipParagraphPatterns, validCaptureUrl, paragraphPitch, readJson, resolveRunDir, runPaths, scoreTake, sha256, spansFromWords, writeJson, type ParagraphPitch, type ParagraphSpan, type ParagraphSpansRecord, type Post, type RunMeta, type SynthesizedNarrator, type TakeScore, type Word } from "./Lib.ts";
-import { daNarratorConfig } from "./Setup.ts";
+import { daNarratorConfig, loadDisclaimers, presenterConfig, runDisclaimer, type Disclaimers } from "./Setup.ts";
 
 /**
  * Inline formatting joins its neighbours ("im<em>prove</em>d"); every other tag (a paragraph, a
@@ -429,7 +429,7 @@ export function takeChunks(post: Post, limit: number): TakeChunk[] {
  * re-synthesizes the whole take; a take interrupted part-way resumes from its synthesized chunks. A chunk that comes
  * back empty or misaligned throws TakeRejected and is never cached. Other takes in `dir` are left alone (pruneTakes).
  */
-export async function cloneTake(post: Post, dir: string, voice: VoiceSettings, synth: Synthesizer = fishSynthesizer, limit = REQUEST_CHAR_LIMIT): Promise<string[]> {
+export async function cloneTake(post: Post, dir: string, voice: VoiceSettings, synth: Synthesizer = elevenSynthesizer, limit = REQUEST_CHAR_LIMIT): Promise<string[]> {
   invariant(post.paragraphs.length > 0 && voice.voice_id, "clone needs paragraphs and a configured voice");
   ensureDir(dir);
   const hash = chunkHash(spokenPost(post), voice);
@@ -556,7 +556,7 @@ export function takesKey(post: Post, voice: VoiceSettings, takes: number, limit:
 export async function bestTake(post: Post, dir: string, voice: VoiceSettings, takes: number, opts: { synth?: Synthesizer; measure?: TakeMeasure; limit?: number; log?: (s: string) => void } = {}): Promise<string[]> {
   invariant(Number.isInteger(takes) && takes >= 1, `take count must be a positive integer, got ${takes}`);
   invariant(voice.seed !== undefined && Number.isInteger(voice.seed), "best-of-N needs a base seed in the voice profile");
-  const { synth = fishSynthesizer, measure = measureTakePitch, limit = REQUEST_CHAR_LIMIT, log = (s: string) => console.log(s) } = opts;
+  const { synth = elevenSynthesizer, measure = measureTakePitch, limit = REQUEST_CHAR_LIMIT, log = (s: string) => console.log(s) } = opts;
   ensureDir(dir);
   const key = takesKey(post, voice, takes, limit), recordPath = join(dir, TAKES_FILE);
   if (existsSync(recordPath)) {
@@ -661,7 +661,7 @@ export interface NarrationVoice { voice: VoiceSettings; takes: number }
 
 /**
  * The voice for a synthesized narrator. `clone`: [principal.voice] with the clone's voice id from env. `da`: the
- * DA's voice (Narrate.ts daVoice, [da.voices.main] on Fish at its fish_speed) with the seed and take
+ * DA's voice (Narrate.ts daVoice, [da.voices.main] on ElevenLabs) with the seed and take
  * count from Config.json narrators.da, since that profile carries none.
  */
 export function narrationVoice(narrator: SynthesizedNarrator, deps: { da?: () => VoiceSettings; daNarrator?: () => { seed: number; takes: number } } = {}): NarrationVoice {
@@ -684,11 +684,19 @@ export interface IngestDeps {
   /** Injecting blogBaseUrl means Config.json is not read; skipParagraphs then defaults to none. */
   blogBaseUrl?: string;
   skipParagraphs?: readonly RegExp[];
+  /** The disclaimer texts a clone run is checked against before synthesis (Config.json `disclaimer` when unset). */
+  disclaimers?: Disclaimers;
+  /** The author's badge label {LABEL} fills when the run sets none (Config.json presenter, Setup presenterConfig, when unset). */
+  presenterLabel?: () => string | undefined;
   log?: (s: string) => void;
 }
 
 export async function ingest(run: string, input: string, opts: { audio?: string; narrator?: SynthesizedNarrator; label?: string; captureUrl?: string }, deps: IngestDeps = {}): Promise<void> {
   invariant(Boolean(opts.audio) !== Boolean(opts.narrator), "choose exactly one of --audio and --narrator (clone or da)");
+  // A clone run opens on its disclaimer card (Setup runDisclaimer): one with no Config.json disclaimer.clone is refused
+  // here, before the post is fetched, anything is written or a take is bought, not at build after the paid synthesis.
+  // With no label anywhere {LABEL} fills empty for this check; Build fills the real one and checks the length again.
+  if (opts.narrator === "clone") runDisclaimer("clone", opts.label ?? (deps.presenterLabel ?? (() => presenterConfig()?.label))() ?? "", deps.disclaimers ?? loadDisclaimers());
   const log = deps.log ?? ((s: string) => console.log(s));
   const paths = runPaths(resolveRunDir(run));
   let text: string;

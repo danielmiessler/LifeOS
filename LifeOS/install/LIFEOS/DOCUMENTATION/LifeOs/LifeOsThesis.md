@@ -1,10 +1,6 @@
 ---
-last_updated: 2026-10-08T07:30:00.000Z
-last_updated_by: da
-last_reviewed: 2026-07-16
-last_reviewed_by: da
 convention: lifeos-freshness-v1
-version: 1.4.1
+version: 1.0.4.3
 ---
 
 # LifeOS — The Life Operating System Thesis
@@ -159,7 +155,7 @@ Pulse is not LifeOS. Pulse is one window onto LifeOS. A LifeOS with no dashboard
 
 ## Respark — The Human Reclamation Layer
 
-A LifeOS that optimizes only for productivity is a prison. The principal's thesis (captured in today's recording, 2026-04-11) is that any real LifeOS must also integrate **respark** — the deliberate reclamation of childhood dreams, play, creativity, and self-belief that adult life and corporate existence systematically beat out of people.
+LifeOS treats **respark** as part of personal development: making space for play, creative work, and interests a person wants to revisit.
 
 Respark is not a feature. It is a first-class concept inside Telos, woven into the way LifeOS helps you define your ideal state. "What did you want to be when you were seven?" is a legitimate input to your current-state-to-ideal-state hill-climb. Play is where imagination fires. Most people lose play by age twenty. LifeOS exists in part to give it back.
 
@@ -249,7 +245,7 @@ The diagram is the thesis in one frame: current state and ideal state are two in
 |--------------------|----------------|
 | `LIFEOS/DOCUMENTATION/LifeosSystemArchitecture.md` | Master architecture — subsystems, pipelines, instruction hierarchy |
 | `LIFEOS/DOCUMENTATION/Pulse/PulseSystem.md` | The Life Dashboard — modules, subsystems, operational details |
-| `LIFEOS/LIFEOS_SYSTEM_PROMPT.md` | Constitutional rules — what the DA must always do |
+| `LIFEOS/CONSTITUTION.md` | Constitutional rules — what the DA must always do |
 | The public LifeOS repo on GitHub (README) | Public-facing pitch — open-source LifeOS framework |
 | `LIFEOS/USER/TELOS/` | Personal goals, mission, strategies — the ideal-state input |
 

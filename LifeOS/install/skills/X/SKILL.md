@@ -11,8 +11,8 @@ evals:
   manual:
     reason: "X actions change a live account and external API state, so a real write must not be used as an automated test"
     falsifier: "the returned or fetched post, thread, bookmark, profile, or media state differs from the approved requested operation"
-version: 1.4.3
-description: Runs all X (Twitter) operations via X API v2 and the xurl CLI: post tweets and threads with media, publish X Articles, search, fetch bookmarks, sweep new bookmarks into idea-issues with LifeOS Upgrade analysis, look up profiles, read tweets. USE WHEN post to X, tweet, post thread, search X, search Twitter, X bookmarks, fetch bookmarks, pull bookmarks, check bookmarks, twitter bookmarks, what have I bookmarked, bookmarks for upgrades, tb, bookmark sweep, bookmark ideas, read tweet, X article, X profile, Twitter profile, lookup user, who is on X, authorize X. NOT FOR posting the same content to several platforms at once, writing social copy, Instagram/LinkedIn/TikTok data (Apify within each platform’s terms), bulk reads beyond what the X API plan allows (use your own exported data or a data product X licenses).
+version: 1.0.4.11
+description: "Runs all X (Twitter) operations via X API v2 and the xurl CLI: post tweets and threads with media, publish X Articles, search, fetch bookmarks, sweep new bookmarks into idea-issues with LifeOS Upgrade analysis, look up profiles, read tweets. USE WHEN post to X, tweet, post thread, search X, search Twitter, X bookmarks, fetch bookmarks, pull bookmarks, check bookmarks, twitter bookmarks, what have I bookmarked, bookmarks for upgrades, tb, bookmark sweep, bookmark ideas, read tweet, X article, X profile, Twitter profile, lookup user, who is on X, authorize X. NOT FOR posting the same content to several platforms at once, writing social copy, Instagram/LinkedIn/TikTok data (Research, through treg per its Rules.md § Platforms), bulk reads beyond what the X API plan allows (use your own exported data or a data product X licenses)."
 ---
 
 # X — Unified X (Twitter) API
@@ -48,14 +48,15 @@ Not for posting the same content to several platforms (`Broadcast`), writing soc
 
 ## Tools Reference
 
-All tools are in `~/.claude/skills/X/Tools/` and run with `bun`. Each intent carries the command for its own tool (`post.ts`, `search.ts`, `profile.ts`, `read.ts`, `bookmarks.ts`, and `bookmark-issue.ts` for the sweep's `check`, `create`, `skip` and `audit`); this table holds only the tools no intent owns. Which auth mode each path uses is in Gotchas.
+All tools are in `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/X/Tools/` and run with `bun`. Each intent carries the command for its own tool (`post.ts`, `search.ts`, `profile.ts`, `read.ts`, `bookmarks.ts`, and `bookmark-issue.ts` for the sweep's `check`, `create`, `skip` and `audit`); this table holds only the tools no intent owns. Which auth mode each path uses is in Gotchas.
 
 | Tool | Purpose | Usage |
 |------|---------|-------|
 | `x-client.ts` | Credential loader, token store, auth helpers | Imported by the other tools |
-| `media.ts` | Chunked media upload (video/image/GIF) | `bun run media.ts upload clip.mp4` |
-| `article.ts` | Long-form X Articles: markdown to `content_state`, draft, publish | `bun run article.ts create --file piece.md --publish` |
-| `delete.ts` | Delete tweets by id | `bun run delete.ts <id> [<id> ...]` |
+| `media.ts` | Chunked media upload (video/image/GIF) | `bun "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/X/Tools/media.ts" upload clip.mp4` |
+| `article.ts` | Long-form X Articles: markdown to `content_state`, draft, publish | `bun "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/X/Tools/article.ts" create --file piece.md --publish` |
+| `delete.ts` | Delete tweets by id | `bun "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/X/Tools/delete.ts" <id> [<id> ...]` |
+| `account.ts` | The signed-in account's newest followers, private metrics on its own posts (≤30 days), replies to it (≤7 days); capped reads, `account.help.md` | `bun "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/X/Tools/account.ts" followers --n 100 --json` |
 | send gate, video PII gate | What stops a post and how each block is reported | Post intent § Tool contract (`Intents/Post.md`) |
 
 ## CLI: xurl
@@ -70,8 +71,7 @@ xurl /2/tweets/1234567890
 # Search
 xurl "/2/tweets/search/recent?query=from:<username>&max_results=10"
 
-# Post (use Tools/post.ts instead for threads)
-xurl -X POST /2/tweets -d '{"text":"Hello"}'
+# Posting is never raw xurl: Tools/post.ts carries the send gate and the voice check, and xurl writes are denied.
 ```
 
 ## Data & Config
@@ -92,7 +92,9 @@ Secrets, all from `~/.claude/.env`, loaded by `Tools/x-client.ts` and never hard
 
 ## Gotchas
 
+- **Anything this skill writes in the principal's voice passes the Writing skill's voice check before the principal sees it or it goes out:** `bun "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/Writing/Tools/VoiceJudge.ts" <file with the exact text> --blind` (`--short` for a social post, `--short --linkedin` for a LinkedIn post, which must also read as the principal talking casually) must exit 0. The send and publish tools refuse text with no passing check; a draft handed over to paste has only this rule, so the check runs every time. A flagged line is cut or plainly restated, never dressed up with feeling.
 - **A published X Article cannot be deleted or edited through the API.** X documents `POST /2/articles/draft` and `POST /2/articles/{id}/publish` and nothing else — no GET, no PATCH, no DELETE. Drafts are free to create and invisible until published, so iterate on drafts and treat `--publish` as one-way. `article.ts` defaults to draft-only for exactly this reason. The X web UI does offer Edit and Delete on a published Article, so a bad publish is recoverable by hand in the browser, not in code.
+- **Article drafts are capped at 10 per user per day, and a 503 can mean bad content (2026-10-29).** `x-user-limit-24hour-limit: 10` on `POST /2/articles/draft`, and failed attempts count, so bisecting a failure by drafting pieces burns the day's budget fast. A body with `###` sub-headings or keycap emoji (1️⃣) answered 503 every time while a two-paragraph draft passed; use `article.ts render` to inspect the content locally before spending drafts. When the budget is gone, the X web editor in the Interceptor test profile works: paste HTML through a synthetic `paste` event, upload the cover through `interceptor upload` on the file input. Run `interceptor tab keepalive <id>` first, because the Articles editor stays blank in a hidden background tab.
 - **Article `content_state` is DraftJS in snake_case**, not the camelCase DraftJS raw state every online example shows: `inline_style_ranges`, `entity_ranges`, and a flat `entities` array of `{key, value}` rather than an `entityMap` object. Offsets index the stripped text (markers removed). Images, embedded posts, code and dividers are `atomic` blocks whose single-space text is covered entirely by one entity range — a zero-length atomic block is rejected.
 - **X's 280-character limit is weighted, not JavaScript `text.length`.** HTTP(S) URLs count as exactly 23 characters and emoji/Unicode follow X weighting in `Tools/TwitterText.ts`. `Tools/post.ts` sends the exact caller input or rejects it (Post intent).
 - **`read.ts` returns article and long-tweet text in one call.** It requests `tweet.fields=article,note_tweet`, while X answers WebFetch with 402 and automation browsers are usually logged out, so any other route first only burns time.
@@ -108,7 +110,7 @@ Secrets, all from `~/.claude/.env`, loaded by `Tools/x-client.ts` and never hard
 **Example 1: Read a tweet link**
 ```
 User: "read this: https://x.com/<user>/status/<id>"
-→ bun run Tools/read.ts <url> (immediately — no browser attempts)
+→ bun "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/X/Tools/read.ts" <url> (immediately — no browser attempts)
 → Returns the tweet, plus the full article plain_text when the post carries an X Article
 ```
 `read.ts` takes a status URL or a numeric tweet ID. A bare `x.com/i/article/<id>` link is an article ID, not a tweet ID, and the API has no read-by-article-ID call; use the status URL of the post that carries the article.
@@ -116,7 +118,7 @@ User: "read this: https://x.com/<user>/status/<id>"
 **Example 2: Fetch recent bookmarks**
 ```
 User: "show my last 20 X bookmarks"
-→ Bookmarks intent: bun run Tools/bookmarks.ts fetch 20
+→ Bookmarks intent: bun "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/X/Tools/bookmarks.ts" fetch 20
 → Author, text and links per bookmark
 ```
 

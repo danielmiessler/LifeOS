@@ -1,6 +1,6 @@
 ---
 name: ArtDirection
-version: 1.1.4
+version: 1.0.1.8
 metadata:
   short-description: "Runs the quality loop for artistic work: a direction council, a two-vendor critique against an anchored rubric, iteration to the bar, and gated delivery."
 evals:
@@ -64,8 +64,9 @@ User customizations live at `<configRoot>/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/ArtD
 
 ## Gotchas
 
-- Hand-over is gated by `Deliver.ts` because a first-draft video reached the principal with no critique on 2026-09-17, while the rule lived only in prose (the story is in the USER extension's `History.md`).
-- The rubric leads with `concept` (does the artifact carry its idea as one metaphor a stranger reads at a glance), and overall follows concept most. Changed 2026-09-28 after the principal's first Calibrate scores showed the old craft-first rubric ranking the scored artifacts almost at random (the measurement is in the USER extension's `History.md`).
+- `Deliver.ts` checks for a passing critique before it hands over an artifact.
+- The rubric's web tells apply to these critiques.
+- The rubric leads with `concept` because the artifact's central idea should be clear to a stranger at a glance. Concept gets the most weight in the overall assessment.
 
 ## Examples
 

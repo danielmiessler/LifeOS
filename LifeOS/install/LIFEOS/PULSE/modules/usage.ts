@@ -11,7 +11,7 @@
  *
  * SOURCES (all read-only, produced elsewhere):
  *   - MEMORY/OBSERVABILITY/anthropic-cost.jsonl  — live subscription 5h/7d % + admin cost_report monthly $ (CostTracker cron)
- *   - MEMORY/OBSERVABILITY/usage-daily.jsonl     — DURABLE per-day token/cost/model rollup (UsageAggregator nightly launchd)
+ *   - MEMORY/OBSERVABILITY/usage-daily.jsonl     — DURABLE per-day token/cost/model rollup (UsageAggregator nightly: launchd on macOS, a systemd --user timer on Linux; public issue #2725)
  *
  * No secret is read or emitted here — only the already-computed aggregates.
  */
@@ -19,6 +19,8 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { readJsonlCached, readJsonlTail } from "../lib/jsonl-window.ts";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { dayKey } from "../../TOOLS/lib/Timezone.ts"; // public PR #2294, @jacobo-ortiz
+import { callerRefusedResponse, moduleCallerRefusal } from "../lib/module-caller.ts";
 
 const MODULE_NAME = "usage";
 const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
@@ -31,26 +33,44 @@ const OVERAGE_STATE = join(OBS_DIR, "overage-state.json");
 const OVERAGE_CONFIG = join(CLAUDE_DIR, "LIFEOS", "USER", "CONFIG", "overage.json");
 const OVERAGE_CEILING_DEFAULT_USD = 1000;
 
-/** The ceiling Overage.ts enforces. Read from the same config file so this surface and the
- *  CLI can never quote different numbers (ISC O1). */
-function overageCeiling(): number {
+/** How the monthly ceiling was arrived at. "default": no file, or a file that sets none, so the built-in ceiling applies.
+ *  "set": a positive ceiling the principal chose. "closed": the file sets 0, which keeps the emergency lane shut (the
+ *  shipped template does this, and Overage.ts refuses to bill on it), so the ceiling shown is 0, the number the CLI enforces.
+ *  "unreadable": the file exists but cannot supply a ceiling, so the shown ceiling is the default by fallback, not by choice
+ *  (public issue #2508, @drpaulobernardy). Absent is never unreadable. */
+export type OverageCeilingState = { ceilingUsd: number; kind: "default" | "set" | "closed" | "unreadable" };
+
+/** The ceiling this surface quotes, read from the same config file Overage.ts reads (ISC O1). */
+export function overageCeilingState(path: string = OVERAGE_CONFIG): OverageCeilingState {
+  if (!existsSync(path)) return { ceilingUsd: OVERAGE_CEILING_DEFAULT_USD, kind: "default" };
   try {
-    const n = Number((JSON.parse(readFileSync(OVERAGE_CONFIG, "utf8")) as { ceilingUsd?: unknown }).ceilingUsd);
-    if (Number.isFinite(n) && n > 0) return n;
-  } catch { /* no config → the default */ }
-  return OVERAGE_CEILING_DEFAULT_USD;
+    const j = JSON.parse(readFileSync(path, "utf8")) as { ceilingUsd?: unknown } | null;
+    if (j === null || typeof j !== "object" || Array.isArray(j)) return { ceilingUsd: OVERAGE_CEILING_DEFAULT_USD, kind: "unreadable" };
+    if (j.ceilingUsd === undefined) return { ceilingUsd: OVERAGE_CEILING_DEFAULT_USD, kind: "default" };
+    if (j.ceilingUsd === 0) return { ceilingUsd: 0, kind: "closed" };
+    const n = Number(j.ceilingUsd);
+    return Number.isFinite(n) && n > 0 ? { ceilingUsd: n, kind: "set" } : { ceilingUsd: OVERAGE_CEILING_DEFAULT_USD, kind: "unreadable" };
+  } catch { return { ceilingUsd: OVERAGE_CEILING_DEFAULT_USD, kind: "unreadable" }; }
 }
 
 /** The live arm state, so a recompute never reports "disarmed" while the lane is on. */
-function overageArm(): { armed: boolean; sessionId?: string; reason?: string; expiresAt?: number } {
+export function overageArm(path: string = OVERAGE_STATE): { armed: boolean; sessionId?: string; reason?: string; expiresAt?: number; unreadable?: boolean } {
+  // A state file that exists but cannot be read says "unknown", never "Disarmed" (public issue #2508, @drpaulobernardy).
+  if (existsSync(path)) {
+    try { JSON.parse(readFileSync(path, "utf8")); } catch { return { armed: false, unreadable: true }; }
+  }
   try {
-    const s = JSON.parse(readFileSync(OVERAGE_STATE, "utf8")) as { armed?: boolean; expiresAt?: number };
+    const s = JSON.parse(readFileSync(path, "utf8")) as { armed?: boolean; expiresAt?: number };
     if (!s?.armed) return { armed: false };
     if (typeof s.expiresAt === "number" && s.expiresAt > 0 && s.expiresAt <= Math.floor(Date.now() / 1000)) return { armed: false };
     return s as { armed: boolean };
   } catch { return { armed: false }; }
 }
 const state = { running: false };
+
+/** The last failure per polled source, cleared by the next success. Poll failures used to reach only
+ *  the console, so the page showed the same empty state it shows before the first poll (public issue #2508, @drpaulobernardy). */
+export const pollFailures: { accounts?: { at: string; message: string }; codex?: { at: string; message: string } } = {};
 
 interface ModelAgg { messages: number; totalTokens: number; costUsd: number }
 interface DayAgg {
@@ -65,7 +85,13 @@ interface OverageCall {
 interface OverageSummary {
   month: string; ceilingUsd: number; spentUsd: number; remainingUsd: number;
   byVendor: (Pick<OverageCall, "vendor" | "lane" | "model" | "inputTokens" | "outputTokens" | "costUsd"> & { calls: number })[];
-  armed: { armed: boolean; sessionId?: string; reason?: string; expiresAt?: number };
+  armed: { armed: boolean; sessionId?: string; reason?: string; expiresAt?: number; unreadable?: boolean };
+  /** Set when overage.json exists but gave no usable ceiling, so ceilingUsd is the fallback default. */
+  ceilingUnreadable?: boolean;
+  /** Set when no ceiling was chosen, so ceilingUsd is the built-in default. */
+  ceilingDefault?: boolean;
+  /** Set when overage.json sets the ceiling to 0: the emergency lane is closed until the principal opens it. */
+  ceilingClosed?: boolean;
   recent: OverageCall[]; updated: string;
 }
 
@@ -73,24 +99,30 @@ interface OverageSummary {
 
 /** Last non-empty JSON line of a jsonl file, or null. */
 function lastLine<T = any>(path: string): T | null {
-  // Byte-bounded tail (2026-09-04): anthropic-cost.jsonl is 21 MB and grows.
+  // Bound the read by bytes so a growing cost log stays cheap to poll.
   const rows = readJsonlTail(path, 1, 64 * 1024);
   return rows.length ? (rows[rows.length - 1] as T) : null;
 }
 
+/** LIFEOS_USAGE_DAILY points the module at a fixture store (tests); read per call. */
+function usageDailyPath(): string { return process.env.LIFEOS_USAGE_DAILY || USAGE_DAILY; }
 function readDaily(): DayAgg[] {
-  if (!existsSync(USAGE_DAILY)) return [];
-  const out = readJsonlCached(USAGE_DAILY) as DayAgg[];
+  const path = usageDailyPath();
+  if (!existsSync(path)) return [];
+  const out = readJsonlCached(path) as DayAgg[];
   return [...out].sort((a, b) => a.date.localeCompare(b.date));
 }
 
-function monthNow(): string { return new Date().toISOString().slice(0, 7); }
+/** Current month ("YYYY-MM") in the principal's zone (public PR #2294, @jacobo-ortiz). */
+function monthNow(): string { return (dayKey(new Date()) ?? new Date().toISOString().slice(0, 10)).slice(0, 7); }
 function asNumber(value: unknown): number { return typeof value === "number" && Number.isFinite(value) ? value : 0; }
 function roundUsd(value: number): number { return Math.round(value * 100) / 100; }
-function emptyOverage(): OverageSummary {
+export function emptyOverage(configPath: string = OVERAGE_CONFIG): OverageSummary {
+  const ceiling = overageCeilingState(configPath);
   return {
-    month: monthNow(), ceilingUsd: overageCeiling(), spentUsd: 0, remainingUsd: overageCeiling(),
+    month: monthNow(), ceilingUsd: ceiling.ceilingUsd, spentUsd: 0, remainingUsd: ceiling.ceilingUsd,
     byVendor: [], armed: overageArm(), recent: [], updated: new Date().toISOString(),
+    ...(ceiling.kind === "unreadable" ? { ceilingUnreadable: true } : ceiling.kind === "default" ? { ceilingDefault: true } : ceiling.kind === "closed" ? { ceilingClosed: true } : {}),
   };
 }
 
@@ -153,10 +185,13 @@ function sumDays(days: DayAgg[]): Totals {
 }
 function round2(t: Totals): Totals { return { ...t, costUsd: Math.round(t.costUsd * 100) / 100 }; }
 
-/** ISO date string N days before today (UTC). */
+/** Date key N calendar days before today, where today is the principal's local day (public PR #2294, @jacobo-ortiz).
+ *  Subtracts calendar days from the local key, not multiples of 24 h, so a DST change cannot move the cut. */
 function daysAgo(n: number): string {
-  const ms = Date.now() - n * 86_400_000;
-  return new Date(ms).toISOString().slice(0, 10);
+  const today = dayKey(new Date()) ?? new Date().toISOString().slice(0, 10);
+  const d = new Date(`${today}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - n);
+  return d.toISOString().slice(0, 10);
 }
 function isoWeek(date: string): string {
   const d = new Date(date + "T00:00:00Z");
@@ -220,16 +255,19 @@ export async function pollAccounts(ext?: AccountsExtension | null): Promise<void
     const e = ext === undefined ? await loadAccountsExtension() : ext;
     if (!e || !(await e.configured())) return;
     await e.poll();
+    delete pollFailures.accounts;
   } catch (err) {
     console.error(`[${MODULE_NAME}] account poll failed: ${String(err)}`);
+    pollFailures.accounts = { at: new Date().toISOString(), message: String(err) };
   }
 }
 
 /** The extension's post-poll step; a failure is logged and never escapes the usage timer. */
-async function afterAccountsPoll(): Promise<void> {
+export async function afterAccountsPoll(): Promise<void> {
   try {
     const e = await loadAccountsExtension();
-    if (e?.afterPoll) await e.afterPoll();
+    // An install with no accounts set up has nothing to switch between.
+    if (e?.afterPoll && (await e.configured())) await e.afterPoll();
   } catch (err) {
     console.error(`[${MODULE_NAME}] post-poll step failed: ${String(err)}`);
   }
@@ -255,8 +293,12 @@ export function activeRow(state: any): any | null {
 
 function buildAccounts() {
   const path = accountsStatePath();
-  if (!existsSync(path)) return { fetched_at: null, active_email: null, active_slug: null, accounts: [], recommendation: null, stale: true };
-  return accountsView(JSON.parse(readFileSync(path, "utf8")));
+  if (!existsSync(path)) return { fetched_at: null, active_email: null, active_slug: null, accounts: [], recommendation: null, stale: true, configured: false, reason: "No Claude accounts are set up for per-account tracking yet." };
+  // Absent is the normal fresh install; present but unreadable is a failure the page must say (public issue #2508).
+  let raw: any;
+  try { raw = JSON.parse(readFileSync(path, "utf8")); }
+  catch (err) { return { fetched_at: null, active_email: null, active_slug: null, accounts: [], recommendation: null, stale: true, error: `accounts state unreadable: ${String((err as Error)?.message ?? err)}` }; }
+  return accountsView(raw);
 }
 
 /** A needs-login card carries the one command that logs that account in (the extension's
@@ -280,7 +322,10 @@ export async function buildAccountsWithLogin(ext?: AccountsExtension | null) {
   const e = ext === undefined ? await loadAccountsExtension() : ext;
   const raw = buildAccounts();
   const state = e?.showsRecommendation?.() === true ? raw : { ...raw, recommendation: null };
-  return e ? withLoginHints(state, (slug) => e.loginCommand(slug)) : state;
+  const withHints = e ? withLoginHints(state, (slug) => e.loginCommand(slug)) : state;
+  const pollErr = pollFailures.accounts ? `account poll failed: ${pollFailures.accounts.message}` : null;
+  const error = [(withHints as { error?: string }).error, pollErr].filter(Boolean).join("; ");
+  return error ? { ...withHints, error } : withHints;
 }
 
 // ── Codex accounts (the ChatGPT plan the codex workers ride) ─────────────────
@@ -288,8 +333,7 @@ export async function buildAccountsWithLogin(ext?: AccountsExtension | null) {
 // LIFEOS/TOOLS/CodexUsage.ts is the statusline's fetcher: endpoint first, newest
 // rollout row as fallback, one owner-only cache carrying percentages, plan and
 // email, never a token. Pulse reads the same cache so the two cannot disagree,
-// and refreshes it on the accounts timer. One login today; the array shape is
-// for the day there is a second.
+// and refreshes the array of accounts on its timer.
 
 // Registry (USER data): LIFEOS/USER/CONFIG/openai-accounts.json. The `default` row is the
 // login in ~/.codex, which the codex workers ride; every other row has its own CODEX_HOME at
@@ -298,11 +342,19 @@ const CODEX_REGISTRY = join(CLAUDE_DIR, "LIFEOS", "USER", "CONFIG", "openai-acco
 interface CodexRow { slug: string; email: string; default?: boolean }
 interface CodexRegistry { configDirRoot: string; accounts: CodexRow[] }
 
-function codexRegistry(): CodexRegistry | null {
+export function codexRegistry(path: string = CODEX_REGISTRY): CodexRegistry | null {
   try {
-    const r = JSON.parse(readFileSync(CODEX_REGISTRY, "utf8")) as CodexRegistry;
-    return Array.isArray(r?.accounts) && typeof r.configDirRoot === "string" ? r : null;
+    const r = JSON.parse(readFileSync(path, "utf8")) as CodexRegistry;
+    if (!Array.isArray(r?.accounts) || typeof r.configDirRoot !== "string") return null;
+    // The shipped template's placeholder row is no one's login: a registry of only those is no registry (Pulse ISA F67).
+    return r.accounts.some((a) => !isPlaceholderLogin(String(a?.email ?? ""))) ? r : null;
   } catch { return null; }
+}
+
+/** A login the shipped registry templates name in place of the reader's (`your-email@example.com`): reserved
+ *  documentation domains only, so no real account is ever read as a placeholder. */
+export function isPlaceholderLogin(email: string): boolean {
+  return /@example\.(?:com|org|net)$/i.test(email.trim());
 }
 export function codexHomeFor(reg: Pick<CodexRegistry, "configDirRoot">, slug: string): string {
   return join(reg.configDirRoot.replace(/^~(?=\/|$)/, homedir()), slug);
@@ -322,8 +374,10 @@ async function pollCodex(): Promise<void> {
       if (!existsSync(join(home, "auth.json"))) continue; // not logged in yet: the card says so
       await refresh({ auth: readAuth(home), roots: [join(home, "sessions")], path: codexCacheFor(cachePath(), row) });
     }
+    delete pollFailures.codex;
   } catch (err) {
     console.error(`[${MODULE_NAME}] codex poll failed: ${String(err)}`);
+    pollFailures.codex = { at: new Date().toISOString(), message: String(err) };
   }
 }
 
@@ -336,12 +390,24 @@ interface CodexCache {
 /** Every registry account: its usage row when a cache exists, else a needs-login row carrying the
  *  one command that logs it in. No registry → the single default login, as before. */
 export function buildCodexAll(defaultCache: string, reg: CodexRegistry | null, now = Date.now()) {
-  if (!reg) return buildCodex(defaultCache, now);
+  const pollErr = pollFailures.codex ? `codex poll failed: ${pollFailures.codex.message}` : null;
+  const withPoll = <T extends { error?: string }>(r: T): T => {
+    const error = [r.error, pollErr].filter(Boolean).join("; ");
+    return error ? { ...r, error } : r;
+  };
+  if (!reg) {
+    const only = buildCodex(defaultCache, now);
+    // No cache and nothing failed: Codex usage was never set up here, which is a state, not a fault.
+    const unset = only.accounts.length === 0 && !only.error && !pollFailures.codex
+      ? { configured: false, reason: "Codex usage is not set up yet. Once Codex is signed in on this machine, its plan limits appear here." } : {};
+    return withPoll({ ...only, ...unset });
+  }
+  const errors: string[] = [];
   const accounts = reg.accounts.map((row) => {
-    let got = buildCodex(codexCacheFor(defaultCache, row), now).accounts[0];
-    // A cache signed in as some other address is that account's usage, not this row's: the
-    // default home held one account's login while the registry named it as another, and Pulse
-    // drew one plan under two names (2026-09-22). Only a matching (or unknown) email counts.
+    const built = buildCodex(codexCacheFor(defaultCache, row), now);
+    if (built.error) errors.push(`${row.slug}: ${built.error}`);
+    let got = built.accounts[0];
+    // Reject a cache whose signed-in email belongs to another account. An unknown email cannot establish a mismatch.
     let same = !got?.email || got.email.toLowerCase() === row.email.toLowerCase();
     // The default row whose ~/.codex is someone else's may still have its own cache, written from another machine.
     if (row.default && got && !same) {
@@ -349,23 +415,26 @@ export function buildCodexAll(defaultCache: string, reg: CodexRegistry | null, n
       if (own && (!own.email || own.email.toLowerCase() === row.email.toLowerCase())) { got = own; same = true; }
     }
     if (got && same) return { slug: row.slug, status: "ok" as const, ...got, email: got.email || row.email };
-    // Always the account's own store, never ~/.codex: a login started there and abandoned
-    // deletes the workers' live auth.json (2026-09-22). A later switch moves it in.
-    const home = `${reg.configDirRoot}/${row.slug}`;
+    // Use the account's own store so an interrupted login cannot replace credentials used by workers.
+    // A later switch moves the selected account into the default store.
+    const home = codexHomeFor(reg, row.slug);
+    const quotedHome = "'" + home.replaceAll("'", "'\\''") + "'";
     return {
       slug: row.slug, status: "needs-login" as const, email: row.email, plan: "", source: "", limit_reached: false,
       // codex refuses a CODEX_HOME that does not exist yet, so the hint creates it first.
-      fetched_at: null, stale: true, windows: [], login: `mkdir -p ${home} && CODEX_HOME=${home} codex login --device-auth`,
+      fetched_at: null, stale: true, windows: [], login: `mkdir -p -- ${quotedHome} && CODEX_HOME=${quotedHome} codex login --device-auth`,
     };
   });
-  return { accounts };
+  return withPoll({ accounts, ...(errors.length ? { error: errors.join("; ") } : {}) } as { accounts: typeof accounts; error?: string });
 }
 
-export function buildCodex(cachePath: string, now = Date.now()) {
+export function buildCodex(cachePath: string, now = Date.now()): { accounts: any[]; error?: string } {
   if (!existsSync(cachePath)) return { accounts: [] };
   let c: CodexCache;
-  try { c = JSON.parse(readFileSync(cachePath, "utf8")) as CodexCache; } catch { return { accounts: [] }; }
-  if (!c || !Array.isArray(c.windows)) return { accounts: [] };
+  // Absent stays "no usage yet"; a cache that exists but is corrupt or has no windows is an error, not an empty list (public issue #2508).
+  try { c = JSON.parse(readFileSync(cachePath, "utf8")) as CodexCache; }
+  catch (err) { return { accounts: [], error: `codex cache unreadable: ${String((err as Error)?.message ?? err)}` }; }
+  if (!c || !Array.isArray(c.windows)) return { accounts: [], error: "codex cache has no usage windows" };
   const nowSec = Math.floor(now / 1000);
   const iso = (sec: number) => (sec > 0 ? new Date(sec * 1000).toISOString() : null);
   return {
@@ -409,7 +478,22 @@ export function buildSummary(accounts: any = buildAccounts()) {
     month: round2(sumDays(days.filter((d) => d.date >= monthCut))),
     hasDaily: days.length > 0,
     daysTracked: days.length,
+    ...(!active && usageNeverSetUp() ? { configured: false, reason: USAGE_UNSET_REASON } : {}),
   };
+}
+
+const USAGE_UNSET_REASON = "Usage is not tracked yet: no daily rollup and no cost ledger have been written on this install.";
+
+/** Neither the daily rollup nor the cost ledger was ever written: usage tracking was never set up (Pulse ISA F67). */
+export function usageNeverSetUp(): boolean {
+  return !existsSync(usageDailyPath()) && !existsSync(ANTHROPIC_COST);
+}
+
+const OVERAGE_UNSET_REASON = "The emergency API lane has never been used here: no overage call has been logged.";
+
+/** No overage ledger and no summary: the emergency lane was never used (Pulse ISA F67). */
+export function overageNeverUsed(): boolean {
+  return !existsSync(OVERAGE_LEDGER) && !existsSync(OVERAGE_SUMMARY);
 }
 
 function buildTrend(range: string) {
@@ -489,17 +573,35 @@ export async function stop(): Promise<void> {
   state.running = false;
   if (accountsTimer) { clearInterval(accountsTimer); accountsTimer = null; }
 }
-export function health(): { status: string; details?: Record<string, unknown> } {
-  return { status: state.running ? "healthy" : "stopped", details: { hasDaily: existsSync(USAGE_DAILY) } };
+export function healthStatus(running: boolean, failing: boolean): string {
+  return !running ? "stopped" : failing ? "degraded" : "healthy";
 }
-export async function handleRequest(req: Request, pathname: string): Promise<Response | null> {
+export function health(): { status: string; details?: Record<string, unknown> } {
+  const failing = Object.keys(pollFailures).length > 0;
+  return {
+    status: healthStatus(state.running, failing),
+    details: { hasDaily: existsSync(USAGE_DAILY), ...(failing ? { pollFailures } : {}) },
+  };
+}
+/**
+ * These answers carry account emails, organization and plan, spend and recent sessions, so this
+ * door checks its caller itself (lib/module-caller.ts), the same check pulse.ts runs ahead of
+ * routing: a process on this Mac or one of the principal's tailnet devices with the principal's
+ * identity, and a loopback or own Host. `peerAddress` is the socket's remote address; with LAN
+ * access on, a request whose address is unknown is refused.
+ */
+export async function handleRequest(req: Request, pathname: string, peerAddress?: string | null): Promise<Response | null> {
+  if (pathname !== "/api/usage" && !pathname.startsWith("/api/usage/")) return null;
+  const refusal = moduleCallerRefusal(req, peerAddress);
+  if (refusal) return callerRefusedResponse(refusal);
   const url = new URL(req.url);
   const sub = pathname.replace(/^\/api\/usage/, "") || "/";
   try {
     if (sub === "/" || sub === "/summary") return Response.json(buildSummary());
-    if (sub === "/trend") return Response.json(buildTrend(url.searchParams.get("range") || "daily"));
-    if (sub === "/models") return Response.json(buildModels(url.searchParams.get("window") || "30"));
-    if (sub === "/overage") return Response.json(buildOverageSummary());
+    const unset = usageNeverSetUp() ? { configured: false, reason: USAGE_UNSET_REASON } : {};
+    if (sub === "/trend") return Response.json({ ...buildTrend(url.searchParams.get("range") || "daily"), ...unset });
+    if (sub === "/models") return Response.json({ ...buildModels(url.searchParams.get("window") || "30"), ...unset });
+    if (sub === "/overage") return Response.json({ ...buildOverageSummary(), ...(overageNeverUsed() ? { configured: false, reason: OVERAGE_UNSET_REASON } : {}) });
     if (sub === "/accounts") return Response.json(await buildAccountsWithLogin());
     if (sub === "/codex") return Response.json(buildCodexAll(await codexCachePath(), codexRegistry()));
     if (sub === "/status" || sub === "/health") return Response.json(health());

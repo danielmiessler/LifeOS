@@ -1,6 +1,6 @@
 ---
 name: Vigil
-version: 1.1.3
+version: 1.0.1.7
 evals:
   deterministic:
     - command: "bun LIFEOS/VIGIL/Vigil.ts heartbeat"

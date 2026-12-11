@@ -1,6 +1,6 @@
 # VideoMeaning — the meaning layer for video
 
-The `VideoEssay` and `Video` consumers are optional and are NOT in the public release payload. VideoMeaning's commands work without those consumers.
+VideoMeaning's commands work without those consumers.
 
 Decomposes a piece of content into a **MeaningMap**, directs every beat of the video from it as a **Direction**, and reviews that plan with two judges on two vendors before anything renders. It is engine-agnostic: nothing here imports a renderer. `VideoEssay` (voice and essay modes) and `Video` (Enhance/Augment overlays) consume the Direction.
 
@@ -49,4 +49,4 @@ A plan passes only when both judges answered, no defect is critical, and the med
 
 ## Speakers (overlay.ts)
 
-A speaker-labelled transcript is one where every block names its speaker. On one, the map pass also requires every claim and unit to name its speaker, from the transcript's own ids. Three more failures send the map back for repair: a claim given to someone who says nothing in its units, a unit given to someone silent in its span, and a unit keyLine that is not its speaker's own words. `Video`'s `skills/_VIDEO/Tools/CardMap.ts` (not in the public release) runs the same attribution check as a hard refusal before any card is rendered.
+A speaker-labelled transcript is one where every block names its speaker. On one, the map pass also requires every claim and unit to name its speaker, from the transcript's own ids. Three more failures send the map back for repair: a claim given to someone who says nothing in its units, a unit given to someone silent in its span, and a unit keyLine that is not its speaker's own words.

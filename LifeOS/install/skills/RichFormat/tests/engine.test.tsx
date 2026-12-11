@@ -1,7 +1,9 @@
 // The mod loaded by the engine's own host: `classic.MessageDisplay` streamed flush by
-// flush, and `prompt.compose`. Run with `claude plugin test .`.
+// flush, and `prompt.compose`. Run with `bun tests/engine-run.ts`, which stages the folder with
+// its manifest: run in place, the test host finds no manifest, fills no option default in, and
+// the mod stays off.
 import type { On } from 'claude-code'
-import { describe, expect, test } from 'claude-code/testing'
+import { describe, expect, test, type Engine } from 'claude-code/testing'
 
 const FENCE = '```'
 const FLOW_SECTION_ID = 'rich-format:flow'
@@ -19,11 +21,15 @@ function engineCompose(on: On): void {
 }
 
 /** Compose as an interactive terminal session, the only kind this mod draws in. */
-async function interactive($: { prompt: { compose: (e: unknown) => Promise<unknown> } }, on: On): Promise<void> {
+async function interactive($: Engine, on: On): Promise<void> {
   engineCompose(on)
   engineDisplay(on)
   await $.prompt.compose({ ...FACTS, surfaces: ['terminal'], traits: [] })
 }
+
+/** A real delay: the sandbox has timers but this folder's tsconfig loads no lib that types them. */
+const wait = (ms: number): Promise<void> =>
+  new Promise(r => (globalThis as unknown as { setTimeout: (fn: () => void, ms: number) => unknown }).setTimeout(r, ms))
 
 const flush = (message_id: string, index: number, delta: string, final: boolean) => ({
   turn_id: 't1',
@@ -85,6 +91,28 @@ describe('engine', () => {
     expect(out.displayContent).toBeUndefined()
   })
 
+  test('one-row list items across two flushes sit together, and an item holding a nested one keeps one blank row below it', async ($, on) => {
+    await interactive($, on)
+    const first = await $.classic.MessageDisplay(flush('m6', 0, '- one\n', false))
+    expect(strip(first.displayContent ?? '')).toBe('• one\n')
+    const second = await $.classic.MessageDisplay(flush('m6', 1, '- two\n  - nested\n\n\n- three', true))
+    expect(strip(second.displayContent ?? '')).toBe('• two\n  ◦ nested\n\n• three')
+  })
+
+  test('a typed agents line is shown as written and the mod adds no second', async ($, on) => {
+    await interactive($, on)
+    const out = await $.classic.MessageDisplay(flush('m7', 0, 'Done.\n\n🤖 AGENTS: Opus ✓\n\n🗣️ Ada: Done.', true))
+    const text = strip(out.displayContent ?? '')
+    expect(text.split('AGENTS:').length - 1).toBe(1)
+    expect(text).toContain('AGENTS: Opus ✓')
+  })
+
+  test('with the option off a list is left alone', { options: { enabled: false } }, async ($, on) => {
+    await interactive($, on)
+    const out = await $.classic.MessageDisplay(flush('m8', 0, '- one\n- two\n', true))
+    expect(out.displayContent).toBeUndefined()
+  })
+
   test('ISC-234 a table answer draws a framed grid', async ($, on) => {
     await interactive($, on)
     const out = await $.classic.MessageDisplay(flush('m4', 0, '| Model | Score |\n|---|---:|\n| Opus | 412 |\n\nDone.', true))
@@ -92,5 +120,26 @@ describe('engine', () => {
     expect(text).toContain('╭')
     expect(text).not.toContain('|---')
     expect(text.endsWith('Done.')).toBe(true)
+  })
+
+  test('ISC-253 flushes that finish out of order still draw in flush order', async ($, on) => {
+    engineCompose(on)
+    // The first flush is slow below this mod, as it is live when it waits on a fetch.
+    on('classic.MessageDisplay', async (_$, e) => {
+      if (e.index === 0) await wait(80)
+      return {}
+    })
+    await $.prompt.compose({ ...FACTS, surfaces: ['terminal'], traits: [] })
+    const outs = await Promise.all([
+      $.classic.MessageDisplay(flush('m9', 0, '◆\n\n| Probe | Note |\n|---|---|\n| One | first |\n', false)),
+      $.classic.MessageDisplay(flush('m9', 1, '| Two | second |\n| Three | third |\n', false)),
+      $.classic.MessageDisplay(flush('m9', 2, '\nDone.\n\n🗣️ Ada: Done.', true)),
+    ])
+    const text = strip(outs.map(o => o.displayContent ?? '').join(''))
+    expect(text).not.toContain('| Two |')
+    expect(text.split('╭').length - 1).toBe(1)
+    expect(text).toContain('│ Three │')
+    expect(text.split('◆ LifeOS').length - 1).toBe(1)
+    expect(text.indexOf('◆ LifeOS') >= 0 && text.indexOf('◆ LifeOS') < text.indexOf('╭')).toBe(true)
   })
 })

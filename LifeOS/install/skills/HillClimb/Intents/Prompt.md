@@ -27,7 +27,7 @@ Climb a prompt, an agent file, a system-prompt section, or a doctrine rule that 
 
 ## Safety gates
 
-- The system prompt, the Algorithm, CLAUDE.md, the operational-rules file and the identity files are doctrine, under the doctrine hold in SKILL.md § Safety gates.
+- The Constitution (which holds the Algorithm), the Preferences and the identity files are doctrine, under the doctrine hold in SKILL.md § Safety gates.
 - A system-prompt edit is behavior-defining: after a kept change, run `bun LIFEOS/TOOLS/ConfigEvalOnChange.ts`.
 
 ## Tool contract

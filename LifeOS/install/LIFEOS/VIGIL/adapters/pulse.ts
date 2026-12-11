@@ -1,6 +1,6 @@
-/** Pulse cron jobs that latch failing and recover, read from Pulse's own state.json. @version 0.1.0 */
+/** Pulse cron jobs that latch failing and recover, read from Pulse's own state.json. @version 0.0.1.0 */
 import { lifeosPath } from "../../TOOLS/Paths";
-import { join } from "node:path"; import type { VigilEvent } from "../../STATVS/lib/refuse"; import { clock, event, jsonFile, need, withCursor } from "./common";
+import { join } from "node:path"; import type { VigilEvent } from "../../REPLAY/lib/refuse"; import { clock, event, jsonFile, need, withCursor } from "./common";
 /** Pulse stops retrying a job at this many consecutive failures and its /healthz turns degraded (pulse.ts MAX_FAILURES); a single failure is routine and stays silent. */
 export const LATCH = 3;
 export type Snapshot = Record<string, { failures: number; at: string }>;

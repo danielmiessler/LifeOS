@@ -29,7 +29,7 @@ const STATUSES: Status[] = ["open", "mitigating", "accepted", "closed"];
  * scope on a legacy row reads as `personal`. The list is data, not code:
  * `scopes.json` in the data dir (`{ "scopes": ["personal", "acme"] }`), so an
  * operator scopes rows to their own entities; the shipped default is
- * `["personal", "business"]` (in-family audit, round 11, 7.52.0 cut).
+ * `["personal", "business"]`.
  */
 export type Scope = string;
 export const DEFAULT_SCOPE: Scope = "personal";
@@ -215,7 +215,9 @@ function detail(r: Risk): string {
 /** Markdown view of a set of rows. `scope` narrows to one scope and labels the document for that entity. */
 export function renderMarkdown(store: Store, scope?: Scope): string {
   const rows = scope ? store.risks.filter((r) => scopeOf(r) === scope) : store.risks;
-  const open = rows.filter((r) => r.status !== "closed").sort((a, b) => b.score - a.score);
+  const open = rows.filter((r) => r.status === "open" || r.status === "mitigating").sort((a, b) => b.score - a.score);
+  // Accepted risks always get their own section, even when empty, so the register always shows what has been accepted.
+  const accepted = rows.filter((r) => r.status === "accepted").sort((a, b) => b.score - a.score);
   const closed = rows.filter((r) => r.status === "closed").sort((a, b) => b.updated.localeCompare(a.updated));
   const row = (r: Risk) =>
     `| ${r.id} | ${r.level} | ${r.score} | ${r.status} | ${scopeOf(r)} | ${r.telos_ref || "—"} | ${r.title} | ${r.assets.join(", ")} | ${r.data_classes.join(", ")} | ${r.owner || "—"} | ${r.review_by || "—"} |`;
@@ -230,6 +232,11 @@ export function renderMarkdown(store: Store, scope?: Scope): string {
     header,
     ...open.map(row),
     ``,
+    `## Accepted (${accepted.length})`,
+    ``,
+    accepted.length ? header : `_No accepted risks._`,
+    ...accepted.map(row),
+    ``,
     `## Closed (${closed.length})`,
     ``,
     header,
@@ -237,7 +244,7 @@ export function renderMarkdown(store: Store, scope?: Scope): string {
     ``,
     `## Detail`,
     ``,
-    ...open.map((r) => "```\n" + detail(r) + "\n```\n"),
+    ...[...open, ...accepted].map((r) => "```\n" + detail(r) + "\n```\n"),
   ].join("\n");
 }
 

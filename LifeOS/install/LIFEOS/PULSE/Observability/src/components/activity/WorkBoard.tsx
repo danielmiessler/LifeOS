@@ -1,14 +1,22 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useState, type CSSProperties } from "react";
+import { useApi } from "@/lib/api";
+import { own } from "@/lib/samples";
+import { selectAgents, useAgentsSelection } from "@/lib/agents-selection";
 import { AnimatePresence, motion } from "framer-motion";
 import { useAlgorithmState } from "@/hooks/useAlgorithmState";
-import type { AlgorithmState, AlgorithmCriterion, ActivityClass } from "@/types/algorithm";
-import { deriveLifecycle, LIFECYCLE_META, LIFECYCLE_ORDER, formatElapsed, formatAgo, type Lifecycle } from "@/lib/lifecycle";
+import type { AlgorithmState, AlgorithmCriterion } from "@/types/algorithm";
+import type { EventActor } from "@/lib/activity-attribution";
+import { deriveLifecycle, LIFECYCLE_META, formatElapsed, formatAgo, type Lifecycle } from "@/lib/lifecycle";
+import { ACTIVITY_FRESH_MS, ACTIVITY_LABEL, deltaText, laneColumns, modelIndex } from "./kanban-model";
+import { KanbanLanes, KindChip, markModel } from "./kanban-board";
+import { VendorMark } from "@/components/ui/VendorMark";
 import ClimbChart from "./ClimbChart";
 import { fmtClock } from "@/lib/time";
 import QuickPulseStrip from "./QuickPulseStrip";
 import EmptyStateGuide from "@/components/EmptyStateGuide";
+import SampleMark from "@/components/SampleMark";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   CheckCircle2,
@@ -44,27 +52,8 @@ const FILTERS: { value: BoardFilter; label: string }[] = [
 
 // ─── ISA badge — marks a tracked run, carries the ISC count ───
 
-/** Criterion counts with a legacy fallback: rows written before the progress
- *  normalization can carry 0/0 while their criteria[] are fully populated. */
-export function claimCounts(s: AlgorithmState): { done: number; total: number } {
-  if ((s.progress?.total ?? 0) > 0) return s.progress;
-  const claims = s.criteria?.filter((c) => c.type !== "anti-criterion") ?? [];
-  return { done: claims.filter((c) => c.status === "completed").length, total: claims.length };
-}
-
-/** Explicit absence marker — "no badge" was invisible convention (2026-07-15). */
-function NoISAChip({ size = "sm" }: { size?: "sm" | "xs" }) {
-  return (
-    <span
-      className={`inline-flex items-center rounded-full border border-white/[0.08] bg-white/[0.02] text-ink-3 shrink-0 ${
-        size === "sm" ? "px-2 py-0.5 text-[11px]" : "px-1.5 py-px text-[10px]"
-      } font-medium tracking-wide`}
-      title="Untracked session — no ISA, no criteria; liveness only"
-    >
-      NO ISA
-    </span>
-  );
-}
+export { claimCounts } from "@/lib/claim-counts";
+import { claimCounts } from "@/lib/claim-counts";
 
 // ─── Activity chip — what the tool stream says the run is doing RIGHT NOW ───
 //
@@ -72,63 +61,65 @@ function NoISAChip({ size = "sm" }: { size?: "sm" | "xs" }) {
 // state from ISA data; this chip is the live state derived server-side from
 // tool-activity.jsonl. Shown only while fresh (< 5 min since last tool call).
 
-const ACTIVITY_META: Record<ActivityClass, { label: string; color: string }> = {
-  exploring: { label: "Exploring", color: "#7dcfff" },
-  building: { label: "Building", color: "#e0af68" },
-  verifying: { label: "Verifying", color: "#34d399" },
-  delegating: { label: "Delegating", color: "#bb9af7" },
-  other: { label: "Working", color: "#c0caf5" },
-};
+// Halo: the chip is a status word, so it takes no series colour (ACTIVITY_LABEL, kanban-model.ts). Its bead is
+// chartreuse because the chip shows only while the run is working this minute (now); the word is bone.
 
-const ACTIVITY_FRESH_MS = 5 * 60 * 1000;
+// Halo tone per run state. The ascent table's own colours are terminal-tab colours (a blue-to-green ramp),
+// not Halo ones, so the board maps each state to its Halo role: in-flight states are the instrument
+// (halo), Traverse is body text (bone), a finished Cairn is quiet ash (never green), Camped is pewter.
+function laneTone(lc: Lifecycle): string {
+  switch (lc) {
+    case "marking":
+    case "ascending":
+    case "anchoring":
+      return "var(--halo)";
+    case "traverse":
+      return "var(--bone)";
+    case "cairn":
+      return "var(--ash)";
+    default:
+      return "var(--pewter)";
+  }
+}
+
+/** An ascent emoji drawn as a one-colour silhouette (ash by default): the glyph stays, its own colours go. */
+function glyphStyle(tone = "var(--ash)"): CSSProperties {
+  return { color: "transparent", textShadow: `0 0 0 ${tone}` };
+}
 
 function ActivityChip({ s, size = "sm" }: { s: AlgorithmState; size?: "sm" | "xs" }) {
   const a = s.activity;
   if (!s.active || !a?.state || !a.lastTs || Date.now() - a.lastTs > ACTIVITY_FRESH_MS) return null;
   // A completed run is closed — residual tool calls in the same terminal are
-  // post-run chatter, not run work. Done cards never advertise live activity
-  // (principal directive, 2026-07-22).
+  // post-run chatter, not run work. Done cards never advertise live activity.
   // A run in the learn wrap-up (phase not yet COMPLETE) keeps the chip: wrap-up
   // is real work. (Was "Summit keeps the chip" — summit folded into cairn 2026-07-30.)
   if (s.currentPhase === "COMPLETE") return null;
-  const meta = ACTIVITY_META[a.state];
+  const meta = { label: ACTIVITY_LABEL[a.state] };
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded-full border shrink-0 font-medium tracking-wide ${
-        size === "sm" ? "px-2 py-0.5 text-[11px]" : "px-1.5 py-px text-[10px]"
-      }`}
-      style={{ color: meta.color, borderColor: `${meta.color}30`, backgroundColor: `${meta.color}0d` }}
+      // Halo Pill: a bead and a word, no capsule.
+      className={`inline-flex items-center gap-1.5 shrink-0 font-semibold text-bone ${size === "sm" ? "text-[12.5px]" : "text-[12px]"}`}
       title={a.lastTool ? `${meta.label} — last tool ${a.lastTool} ${formatAgo(a.lastTs)}` : meta.label}
     >
-      <span className="w-1.5 h-1.5 rounded-full animate-pulse" style={{ backgroundColor: meta.color }} />
+      <span className="w-1.5 h-1.5 rounded-full bg-hand" />
       {meta.label}
       {size === "sm" && a.lastTool && <span className="opacity-60 font-mono">{a.lastTool}</span>}
     </span>
   );
 }
 
-/** ISC delta text — "+2 · ✓3 (1h)" — only when something actually moved. */
-function deltaText(s: AlgorithmState): string | null {
-  const d = s.iscDeltas;
-  if (!d || (d.added1h === 0 && d.closed1h === 0)) return null;
-  const parts: string[] = [];
-  if (d.added1h > 0) parts.push(`+${d.added1h}`);
-  if (d.closed1h > 0) parts.push(`✓${d.closed1h}`);
-  return `${parts.join(" · ")} (1h)`;
-}
-
 function ISABadge({ s, size = "sm" }: { s: AlgorithmState; size?: "sm" | "xs" }) {
-  if (!s.tracked) return <NoISAChip size={size} />;
+  if (!s.tracked) return <KindChip tracked={false} />;
   const { done, total } = claimCounts(s);
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded-full border border-sky-500/25 bg-sky-500/[0.08] text-sky-300 shrink-0 ${
-        size === "sm" ? "px-2 py-0.5 text-[11px]" : "px-1.5 py-px text-[10px]"
-      } font-semibold tracking-wide`}
+      // Halo Pill: icon, word and a mono count, no capsule.
+      className={`inline-flex items-center gap-1 text-halo shrink-0 whitespace-nowrap ${size === "sm" ? "text-[12.5px]" : "text-[12px]"} font-semibold`}
       title={`ISA-tracked — ${done}/${total} criteria verified`}
     >
       <Mountain className={size === "sm" ? "w-3 h-3" : "w-2.5 h-2.5"} />
-      ISA{total > 0 ? ` ${done}/${total}` : ""}
+      ISA{total > 0 ? <span className="font-mono"> {done}/{total}</span> : ""}
     </span>
   );
 }
@@ -147,8 +138,9 @@ const CLAIM_COLUMNS: {
 }[] = [
   // "In progress" column removed 2026-07-22: no writer has ever emitted
   // in_progress (parser is pending|completed) — the column was permanently empty.
-  { key: "open", label: "Open", color: "#7dcfff", match: (c) => c.status !== "completed" && c.status !== "failed" },
-  { key: "verified", label: "Verified", color: "#34d399", match: (c) => c.status === "completed" },
+  // Halo: open claims are the instrument (halo), verified ones are quiet (ash), failed ones flare.
+  { key: "open", label: "Open", color: "var(--halo)", match: (c) => c.status !== "completed" && c.status !== "failed" },
+  { key: "verified", label: "Verified", color: "var(--ash)", match: (c) => c.status === "completed" },
 ];
 
 function splitEvidence(c: AlgorithmCriterion): [string, string] {
@@ -164,23 +156,26 @@ function ClaimsKanban({ s }: { s: AlgorithmState }) {
   const cols = [
     ...CLAIM_COLUMNS,
     ...(failed.length > 0
-      ? [{ key: "failed", label: "Failed", color: "#f7768e", match: (c: AlgorithmCriterion) => c.status === "failed" }]
+      ? [{ key: "failed", label: "Failed", color: "var(--flare)", match: (c: AlgorithmCriterion) => c.status === "failed" }]
       : []),
   ];
 
   return (
-    <div className={`grid gap-2`} style={{ gridTemplateColumns: `repeat(${cols.length}, minmax(0, 1fr))` }}>
+    <div
+      className="grid grid-cols-1 gap-2 sm:[grid-template-columns:repeat(var(--cols),minmax(0,1fr))]"
+      style={{ ["--cols" as string]: cols.length } as CSSProperties}
+    >
       {cols.map((col) => {
         const cards = claims.filter(col.match);
         return (
-          <div key={col.key} className="rounded-lg border border-white/[0.05] bg-white/[0.01] min-h-[80px]">
+          <div key={col.key} className="border-t border-line-2 min-h-[80px]">
             <div
-              className="px-2.5 py-1.5 flex items-center gap-1.5 border-b border-white/[0.04]"
+              className="px-2.5 py-1.5 flex items-center gap-1.5 border-b border-line-1"
               style={{ color: col.color }}
             >
               <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: col.color }} />
-              <span className="text-[11px] font-semibold uppercase tracking-wider">{col.label}</span>
-              <span className="text-[11px] font-mono ml-auto opacity-60">{cards.length}</span>
+              <span className="text-[12px] font-semibold">{col.label}</span>
+              <span className="text-[12px] font-mono ml-auto opacity-60">{cards.length}</span>
             </div>
             <div className="p-1.5 space-y-1.5">
               {cards.map((c) => {
@@ -188,24 +183,24 @@ function ClaimsKanban({ s }: { s: AlgorithmState }) {
                 return (
                   <div
                     key={c.id}
-                    className="rounded px-2 py-1.5 bg-white/[0.02] border border-white/[0.04]"
+                    className="px-2 py-1.5 border-b border-line-1"
                     title={evidenceText ? `${claimText}\n\nEvidence: ${evidenceText}` : claimText}
                     data-sensitive
                   >
-                    <div className="text-[11px] font-mono mb-0.5" style={{ color: `${col.color}99` }}>
+                    <div className="text-[12px] font-mono mb-0.5" style={{ color: `${col.color}99` }}>
                       {c.id}
                     </div>
-                    <p className="text-[12px] leading-snug text-ink-2 line-clamp-3">{claimText}</p>
+                    <p className="text-[13px] font-medium leading-snug text-bone line-clamp-3">{claimText}</p>
                     {col.key === "verified" && evidenceText && (
-                      <p className="text-[11px] leading-snug text-ink-3 line-clamp-2 mt-1">
-                        <span className="text-emerald-400/60">✓ </span>
+                      <p className="text-[12px] leading-snug text-pewter line-clamp-2 mt-1">
+                        <span className="text-ok">✓ </span>
                         {evidenceText}
                       </p>
                     )}
                   </div>
                 );
               })}
-              {cards.length === 0 && <div className="text-[11px] text-ink-3 italic px-1 py-2">—</div>}
+              {cards.length === 0 && <div className="text-[12px] text-pewter italic px-1 py-2">—</div>}
             </div>
           </div>
         );
@@ -220,11 +215,11 @@ function ClaimRow({ c }: { c: AlgorithmCriterion }) {
   const isAnti = c.type === "anti-criterion";
   const icon =
     c.status === "completed" ? (
-      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+      <CheckCircle2 className="w-3.5 h-3.5 text-ok shrink-0 mt-0.5" />
     ) : c.status === "failed" ? (
-      <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+      <XCircle className="w-3.5 h-3.5 text-flare shrink-0 mt-0.5" />
     ) : (
-      <Circle className="w-3.5 h-3.5 text-ink-3 shrink-0 mt-0.5" />
+      <Circle className="w-3.5 h-3.5 text-pewter shrink-0 mt-0.5" />
     );
 
   // Evidence is embedded in descriptions as "Evidence: …" — split it out so
@@ -236,17 +231,17 @@ function ClaimRow({ c }: { c: AlgorithmCriterion }) {
   }, [c.description, c.evidence]);
 
   return (
-    <div className={`flex items-start gap-2 px-3 py-1.5 rounded ${isAnti ? "bg-rose-500/[0.03]" : "bg-white/[0.015]"}`} data-sensitive>
-      {isAnti ? <Shield className="w-3.5 h-3.5 text-rose-300/70 shrink-0 mt-0.5" /> : icon}
+    <div className={`flex items-start gap-2 px-3 py-1.5 rounded ${isAnti ? "" : ""}`} data-sensitive>
+      {isAnti ? <Shield className="w-3.5 h-3.5 text-ash shrink-0 mt-0.5" /> : icon}
       <div className="min-w-0 flex-1">
         <div className="flex items-baseline gap-2">
-          <span className="text-[13px] font-mono text-ink-3 shrink-0">{c.id}</span>
-          {isAnti && <span className="text-[11px] uppercase tracking-wider text-rose-300/60 shrink-0">guardrail</span>}
+          <span className="text-[13px] font-mono text-pewter shrink-0">{c.id}</span>
+          {isAnti && <span className="text-[12px] text-ash shrink-0">guardrail</span>}
         </div>
-        <p className={`text-sm leading-snug ${c.status === "completed" ? "text-ink-2" : "text-ink-1"}`}>{claimText}</p>
+        <p className={`text-[14px] leading-snug ${c.status === "completed" ? "text-ash" : "text-halo"}`}>{claimText}</p>
         {evidenceText && c.status === "completed" && (
-          <p className="text-[13px] text-ink-3 leading-snug mt-0.5 line-clamp-2">
-            <span className="text-emerald-400/60">evidence</span> {evidenceText}
+          <p className="text-[13px] text-pewter leading-snug mt-0.5 line-clamp-2">
+            <span className="text-ok">evidence</span> {evidenceText}
           </p>
         )}
       </div>
@@ -257,10 +252,9 @@ function ClaimRow({ c }: { c: AlgorithmCriterion }) {
 // ─── Expanded view for an untracked session ───
 //
 // Everything work.json knows about a session with no ISA: the opening ask,
-// timing, liveness. Exists because "I don't know anything about them"
-// (principal, 2026-07-15) — every card must open into whatever we do know.
+// timing, liveness. Every card must open into whatever we do know.
 
-function SessionExpanded({ s, bare = false }: { s: AlgorithmState; bare?: boolean }) {
+export function SessionExpanded({ s, bare = false }: { s: AlgorithmState; bare?: boolean }) {
   // bare: plain always-open panel for the spotlight — see ClimbExpanded.
   const Wrapper = bare ? "div" : motion.div;
   const motionProps = bare
@@ -274,31 +268,43 @@ function SessionExpanded({ s, bare = false }: { s: AlgorithmState; bare?: boolea
   return (
     <Wrapper
       {...(motionProps as object)}
-      className="overflow-hidden border-b border-white/[0.06]"
+      className="overflow-hidden border-b border-line-1"
     >
       <div className="px-5 py-4 space-y-3">
         {s.rawTask && (
           <div>
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-3 mb-1">Opening ask</div>
-            <p className="text-sm text-ink-1 leading-relaxed" data-sensitive>“{s.rawTask}”</p>
+            <div className="text-[12px] font-semibold text-pewter mb-1">Opening ask</div>
+            <p className="text-[14px] text-halo leading-relaxed" data-sensitive>“{s.rawTask}”</p>
           </div>
         )}
-        <div className="flex flex-wrap gap-x-6 gap-y-1 text-[13px] text-ink-2">
+        <div className="flex flex-wrap gap-x-6 gap-y-1 text-[13px] text-ash">
           <span>
-            <span className="text-ink-3">started </span>
+            <span className="text-pewter">started </span>
             {fmtClock(s.algorithmStartedAt)}
-            <span className="text-ink-3"> · running </span>
-            {formatElapsed(Date.now() - (s.algorithmStartedAt || Date.now()))}
+            {/* public issue #2663 / PR #2664, @rfdiazpr: a closed session stops saying "running" and its time stops growing */}
+            {s.active ? (
+              <>
+                <span className="text-pewter"> · running </span>
+                {formatElapsed(Date.now() - (s.algorithmStartedAt || Date.now()))}
+              </>
+            ) : s.currentPhase === "COMPLETE" && s.completedAt ? (
+              <>
+                <span className="text-pewter"> · ended after </span>
+                {formatElapsed(s.completedAt - s.algorithmStartedAt)}
+              </>
+            ) : (
+              <span className="text-pewter"> · not active, end not recorded</span>
+            )}
           </span>
           <span>
-            <span className="text-ink-3">last activity </span>
+            <span className="text-pewter">last activity </span>
             {formatAgo(s.phaseStartedAt || s.algorithmStartedAt)}
           </span>
           {s.sessionUUID && (
-            <span className="font-mono text-[11px] text-ink-3 self-center">{s.sessionUUID.slice(0, 8)}</span>
+            <span className="font-mono text-[12px] text-pewter self-center">{s.sessionUUID.slice(0, 8)}</span>
           )}
         </div>
-        <p className="text-[12px] text-ink-3 leading-snug">
+        <p className="text-[12px] text-pewter leading-snug">
           Untracked session — no ISA, so no criteria, no climb. If this becomes real work, the run writes an ISA and
           this card graduates to a tracked climb automatically.
         </p>
@@ -309,7 +315,7 @@ function SessionExpanded({ s, bare = false }: { s: AlgorithmState; bare?: boolea
 
 // ─── Expanded view for a tracked run ───
 
-function ClimbExpanded({ s, bare = false }: { s: AlgorithmState; bare?: boolean }) {
+export function ClimbExpanded({ s, bare = false }: { s: AlgorithmState; bare?: boolean }) {
   const claims = s.criteria.filter((c) => c.type !== "anti-criterion");
   const guards = s.criteria.filter((c) => c.type === "anti-criterion");
   // bare: render as a plain always-open panel (the spotlight). The 0→auto
@@ -327,30 +333,30 @@ function ClimbExpanded({ s, bare = false }: { s: AlgorithmState; bare?: boolean 
   return (
     <Wrapper
       {...(motionProps as object)}
-      className="overflow-hidden border-b border-white/[0.06]"
+      className="overflow-hidden border-b border-line-1"
     >
       <div className="px-5 py-4 space-y-4">
         {((s.climb?.length ?? 0) > 0 || (s.activity?.ribbon?.length ?? 0) > 0) && (
-          <div className="rounded-lg border border-white/[0.05] bg-white/[0.01] p-3">
+          <div className="border-t border-line-1 pt-3">
             <ClimbChart state={s} variant="full" />
           </div>
         )}
 
         {s.intent && !s.criteria.length && (
-          <p className="text-sm text-ink-2 leading-relaxed" data-sensitive>{s.intent}</p>
+          <p className="text-[14px] text-ash leading-relaxed" data-sensitive>{s.intent}</p>
         )}
 
         {claims.length > 0 && (
           <div className="space-y-1.5">
-            <div className="flex items-center gap-2 mb-1.5">
-              <Target className="w-3.5 h-3.5 text-sky-400" />
-              <span className="text-xs font-semibold uppercase tracking-wider text-ink-2">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mb-1.5">
+              <Target className="w-3.5 h-3.5 text-pewter" />
+              <span className="text-[12.5px] font-semibold text-ash whitespace-nowrap">
                 Criteria {claimCounts(s).done}/{claimCounts(s).total}
               </span>
               {s.iscDeltas && (s.iscDeltas.addedTotal > 0 || s.iscDeltas.closedTotal > 0) && (
-                <span className="text-[11px] font-mono text-ink-3">
+                <span className="text-[12px] font-mono text-pewter whitespace-nowrap">
                   {s.iscDeltas.addedTotal} added · {s.iscDeltas.closedTotal} closed
-                  {deltaText(s) && <span className="text-amber-400/80"> · {deltaText(s)}</span>}
+                  {deltaText(s) && <span className="text-warn"> · {deltaText(s)}</span>}
                 </span>
               )}
             </div>
@@ -361,8 +367,8 @@ function ClimbExpanded({ s, bare = false }: { s: AlgorithmState; bare?: boolean 
         {guards.length > 0 && (
           <div className="space-y-1">
             <div className="flex items-center gap-2 mb-1.5">
-              <Shield className="w-3.5 h-3.5 text-rose-300/70" />
-              <span className="text-xs font-semibold uppercase tracking-wider text-ink-2">Guardrails</span>
+              <Shield className="w-3.5 h-3.5 text-ash" />
+              <span className="text-[12.5px] font-semibold text-ash">Guardrails</span>
             </div>
             {guards.map((c) => (
               <ClaimRow key={c.id} c={c} />
@@ -371,25 +377,38 @@ function ClimbExpanded({ s, bare = false }: { s: AlgorithmState; bare?: boolean 
         )}
 
         {s.criteriaParseWarning && (
-          <p className="text-[13px] text-amber-400/70">
+          <p className="text-[13px] text-warn">
             ISA criteria could not be parsed ({s.criteriaParseWarning}) — showing frontmatter progress only.
           </p>
         )}
 
-        {(s.agents?.length ?? 0) > 0 && (
+        {((s.agents?.length ?? 0) > 0 || !!s.model) && (
+          // The crew with each one's model and its maker's mark (F41 ISC-786, ISC-792); "unknown" when no record names it.
           <div className="flex flex-wrap gap-1.5">
-            {s.agents.map((a, i) => (
+            {s.model && (
+              <span
+                className={`inline-flex items-center gap-1.5 text-[12px] px-2 py-0.5 rounded-sm border ${s.active ? "text-hand border-[color:var(--hand)]" : "text-pewter border-line-1"}`}
+                title="The session itself"
+              >
+                lead
+                <VendorMark model={s.model} size={14} />
+                <span className="font-mono">{markModel({ model: s.model })}</span>
+              </span>
+            )}
+            {(s.agents ?? []).map((a, i) => (
               <span
                 key={i}
-                className={`text-[12px] px-2 py-0.5 rounded-full border ${
+                className={`inline-flex items-center gap-1.5 text-[12px] px-2 py-0.5 rounded-sm border ${
                   a.status === "active"
-                    ? "text-sky-300 border-sky-500/30 bg-sky-500/10"
-                    : "text-ink-3 border-white/[0.06] bg-white/[0.02]"
+                    ? "text-hand border-[color:var(--hand)]"
+                    : "text-pewter border-line-1"
                 }`}
-                title={a.task || a.name}
+                title={`${a.task || a.name}\n${a.agentType}`}
                 data-sensitive
               >
-                ⬡ {a.name.split("::").pop()} · {a.agentType}
+                ⬡ {a.name.split("::").pop()}
+                <VendorMark model={a.model ?? null} size={14} />
+                <span className="font-mono">{markModel({ model: a.model ?? null })}</span>
               </span>
             ))}
           </div>
@@ -412,6 +431,7 @@ function BoardRow({
 }) {
   const lc = deriveLifecycle(s);
   const meta = LIFECYCLE_META[lc];
+  const tone = laneTone(lc);
   const rework = (s.iteration ?? 1) > 1;
   const elapsed = s.active
     ? formatElapsed(Date.now() - (s.algorithmStartedAt || Date.now()))
@@ -425,23 +445,23 @@ function BoardRow({
       <button
         type="button"
         onClick={expandable ? onToggle : undefined}
-        className={`w-full flex items-center gap-3 px-4 py-2.5 border-b border-white/[0.04] text-left transition-colors ${
-          expandable ? "hover:bg-white/[0.02] cursor-pointer" : "cursor-default"
+        className={`w-full flex items-center gap-3 px-4 py-2.5 border-b border-line-1 text-left transition-colors ${
+          expandable ? "hover:bg-surface-3 cursor-pointer" : "cursor-default"
         }`}
       >
         {/* liveness dot */}
         <span
-          className={`w-2 h-2 rounded-full shrink-0 ${s.active ? "animate-pulse" : ""}`}
-          style={{ backgroundColor: meta.color, opacity: meta.dim ? 0.5 : 1 }}
+          className={`w-2 h-2 rounded-full shrink-0 ${s.active ? "ring-1 ring-[color:var(--hand)] ring-offset-1 ring-offset-[color:var(--midnight)]" : ""}`}
+          style={{ backgroundColor: tone, opacity: meta.dim ? 0.5 : 1 }}
         />
 
         {/* lifecycle pill */}
         <span
-          className="text-[11px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full shrink-0 border"
+          className="text-[12.5px] font-semibold px-2 py-0.5 rounded-sm shrink-0 border"
           style={{
-            color: meta.color,
-            borderColor: `${meta.color}30`,
-            backgroundColor: `${meta.color}0d`,
+            color: tone,
+            borderColor: `${tone}30`,
+
             opacity: meta.dim ? 0.7 : 1,
           }}
         >
@@ -449,7 +469,7 @@ function BoardRow({
         </span>
 
         {/* title */}
-        <span className={`text-sm truncate flex-1 ${s.active ? "text-ink-1" : "text-ink-2"}`} data-sensitive>
+        <span className={`text-[14px] truncate flex-1 ${s.active ? "text-halo" : "text-ash"}`} data-sensitive>
           {s.taskDescription}
         </span>
 
@@ -461,7 +481,7 @@ function BoardRow({
 
         {/* rework badge */}
         {rework && (
-          <span className="flex items-center gap-1 text-amber-400/80 shrink-0" title={`Iteration ${s.iteration}`}>
+          <span className="flex items-center gap-1 text-warn shrink-0" title={`Iteration ${s.iteration}`}>
             <RotateCcw className="w-3.5 h-3.5" />
             <span className="text-[12px] font-mono">×{s.iteration}</span>
           </span>
@@ -475,14 +495,14 @@ function BoardRow({
           s.rawTask &&
           !s.taskDescription.toLowerCase().startsWith(s.rawTask.toLowerCase().slice(0, 24)) &&
           !s.rawTask.toLowerCase().startsWith(s.taskDescription.toLowerCase().slice(0, 24)) && (
-            <span className="text-[13px] text-ink-3 truncate max-w-[280px] shrink-0" data-sensitive>{s.rawTask}</span>
+            <span className="text-[13px] text-pewter truncate max-w-[280px] shrink-0" data-sensitive>{s.rawTask}</span>
           )}
 
-        <span className="text-[13px] font-mono text-ink-3 shrink-0 w-16 text-right">{elapsed}</span>
+        <span className="text-[13px] font-mono text-pewter shrink-0 w-16 text-right">{elapsed}</span>
 
         {expandable && (
           <ChevronRight
-            className={`w-4 h-4 text-ink-3 shrink-0 transition-transform ${expanded ? "rotate-90" : ""}`}
+            className={`w-4 h-4 text-pewter shrink-0 transition-transform ${expanded ? "rotate-90" : ""}`}
           />
         )}
       </button>
@@ -508,101 +528,19 @@ function BoardRow({
 // character changes — the old Scoping/Climbing/Learning trio was static by
 // construction (see lib/lifecycle.ts). Left→right is the arc of a run.
 // Lane glyphs are the ascent-table emoji (LIFECYCLE_META.icon) — the EXACT
-// glyph the Kitty tab, status line, and ISA mirror show. The old
+// glyph the terminal tab, status line, and ISA mirror show. The old
 // local lucide "twin" map drifted from the table by construction and was
-// deleted 2026-07-28 (principal directive) — an icon change in
+// removed — an icon change in
 // ascent.ts now propagates here with no board edit.
 
-// Lane membership is TABLE POLICY (ascent.ts `board` field), never a list
-// spelled here — the local list drifted twice on 2026-07-28 alone. Columns are
-// STATIC (principal directive, 2026-07-30): every
-// run state is a permanent column, populated or not; only 'hidden' (idle)
-// never renders. The conditional placements ('laneWhenPopulated', 'list') and
-// the separate Done ledger they produced are retired.
-const LANE_STATES: Lifecycle[] = LIFECYCLE_ORDER.filter(
-  (lc) => LIFECYCLE_META[lc].board === "lane",
-);
+// Lane membership is TABLE POLICY (ascent.ts `board` field), resolved in kanban-model.ts (LANE_STATES), never a
+// list spelled here. Columns are STATIC: every run state is a column; an empty one folds to
+// a rail (F41 ISC-788) but still shows its name and its 0. The lanes and cards themselves are kanban-board.tsx
+// (F41 ISC-786, ISC-787): hook-free, so this component owns the polling and passes the data in.
 
-function SessionCard2({
-  s,
-  selected,
-  onSelect,
-}: {
-  s: AlgorithmState;
-  selected: boolean;
-  onSelect: () => void;
-}) {
-  const lc = deriveLifecycle(s);
-  const meta = LIFECYCLE_META[lc];
-  const rework = (s.iteration ?? 1) > 1;
-  // Metadata footer (2026-07-28): everything here already rides AlgorithmState —
-  // last tool from the live stream, rope team size, ISC movement. The card says
-  // what the run is DOING, not just what it's called.
-  const lastToolFresh =
-    s.active && s.activity?.lastTool && s.activity.lastTs && Date.now() - s.activity.lastTs < ACTIVITY_FRESH_MS
-      ? s.activity
-      : null;
-  const activeAgents = s.agents?.filter((a) => a.status === "active").length ?? 0;
-  const delta = s.tracked ? deltaText(s) : null;
-  return (
-    <button
-      type="button"
-      onClick={onSelect}
-      className={`w-full text-left rounded-lg border p-2.5 transition-colors ${
-        selected
-          ? "border-sky-500/40 bg-sky-500/[0.06]"
-          : "border-white/[0.05] bg-white/[0.015] hover:bg-white/[0.03]"
-      }`}
-    >
-      <div className="flex items-center gap-1.5 mb-1.5">
-        <span
-          className={`w-1.5 h-1.5 rounded-full shrink-0 ${s.active ? "animate-pulse" : ""}`}
-          style={{ backgroundColor: meta.color }}
-        />
-        <ISABadge s={s} size="xs" />
-        <ActivityChip s={s} size="xs" />
-        {rework && (
-          <span className="text-[10px] font-mono text-amber-400/80 shrink-0">×{s.iteration}</span>
-        )}
-        <span className="text-[11px] font-mono text-ink-3 ml-auto shrink-0">
-          {s.active
-            ? formatElapsed(Date.now() - (s.algorithmStartedAt || Date.now()))
-            : formatAgo(s.completedAt || s.phaseStartedAt || s.algorithmStartedAt)}
-        </span>
-      </div>
-      <p className="text-[13px] leading-snug text-ink-1 line-clamp-2 mb-1.5" data-sensitive>{s.taskDescription}</p>
-      {s.tracked && s.progress.total > 0 && (
-        <div className="flex items-center gap-2">
-          <ClimbChart state={s} variant="mini" />
-        </div>
-      )}
-      {/* untracked: show the opening ask so the card says WHAT it is */}
-      {!s.tracked && s.rawTask && !s.taskDescription.toLowerCase().startsWith(s.rawTask.toLowerCase().slice(0, 24)) && (
-        <p className="text-[12px] leading-snug text-ink-3 line-clamp-2 mb-1" data-sensitive>“{s.rawTask}”</p>
-      )}
-      {(lastToolFresh || activeAgents > 0 || delta) && (
-        <div className="flex items-center gap-2 text-[11px] font-mono text-ink-3 truncate">
-          {lastToolFresh && (
-            <span title={`Last tool call ${formatAgo(lastToolFresh.lastTs!)}`} className="truncate">
-              ⌘ {lastToolFresh.lastTool}
-              <span className="opacity-60"> {formatAgo(lastToolFresh.lastTs!)}</span>
-            </span>
-          )}
-          {activeAgents > 0 && (
-            <span className="text-cyan-300/80 shrink-0" title={`${activeAgents} delegate agent${activeAgents > 1 ? "s" : ""} active`}>
-              ⬡ {activeAgents}
-            </span>
-          )}
-          {delta && (
-            <span className="text-amber-400/80 shrink-0" title="ISC movement, last hour">
-              {delta}
-            </span>
-          )}
-        </div>
-      )}
-    </button>
-  );
-}
+// A dispatcher-started session links back to its card on /work (Work ISA ISC-78); the map comes from the work-board
+// Replay stream. Models come from the actors /api/events/recent already serves (the Activity tab's own read).
+type EventsBody = { actors?: Record<string, EventActor> } | unknown[];
 
 // Wall mode (2026-09-10, Pulse Dashboard): "lanes" fills its viewport with the six
 // lanes and no spotlight; "spotlight" renders only the spotlight panel, full height.
@@ -622,25 +560,15 @@ function BoardKanban({
 }) {
   // Camped is tracked-only by construction (deriveLifecycle); untracked
   // quiet rows land in "idle", which the table marks 'hidden'.
-  // Static columns (principal, 2026-07-30): every lane renders every load —
-  // no populated-only filter, no separate Done block. Cairn is a column.
-  const byLane = LANE_STATES.map((lc) => ({
-    lc,
-    label: LIFECYCLE_META[lc].label,
-    icon: LIFECYCLE_META[lc].icon,
-    items: sessions
-      .filter((s) => deriveLifecycle(s) === lc)
-      .sort((a, b) =>
-        lc === "cairn"
-          ? (b.completedAt || b.phaseStartedAt || 0) - (a.completedAt || a.phaseStartedAt || 0)
-          : (b.phaseStartedAt || 0) - (a.phaseStartedAt || 0),
-      ),
-  }));
+  const lanes = useMemo(() => laneColumns(sessions), [sessions]);
+  const { data: linkData } = useApi<{ sessionToCard?: Record<string, number> }>("/api/work/links", { refetchInterval: 60_000, retry: false });
+  // The Kanban cards are the reader's own runs: a sampled Activity answer lends them no models (Pulse ISA F67, ISC-1326).
+  const events = own(useApi<EventsBody>("/api/events/recent", { refetchInterval: 30_000, retry: false }).data);
+  const models = useMemo(() => modelIndex(Array.isArray(events) ? null : events?.actors), [events]);
 
   const selected = sessions.find((s) => s.sessionId === selectedId) || null;
 
   // The detail panel sits ABOVE the lanes and is always populated, spotlighting one active task
-  // (principal directive, 2026-07-22).
   // Manual selection wins; otherwise auto-spotlight the most recently active
   // tracked run so the climb visualization is live by default.
   const autoSpotlight =
@@ -654,18 +582,18 @@ function BoardKanban({
       <div className="flex-1 min-h-0 flex flex-col overflow-hidden" data-board="spotlight">
         {displayed ? (
           <div className="flex-1 min-h-0 overflow-y-auto">
-            <div className="px-4 py-2 flex items-center gap-2 bg-surface-1 sticky top-0 backdrop-blur-sm z-10">
-              <span className={`w-2 h-2 rounded-full shrink-0 ${displayed.active ? "bg-sky-400 animate-pulse" : "bg-ink-3"}`} />
+            <div className="px-4 py-2 flex items-center gap-2 bg-[color:color-mix(in_srgb,var(--midnight)_94%,transparent)] border-b border-line-1 sticky top-0 backdrop-blur-sm z-10">
+              <span className={`w-2 h-2 rounded-full shrink-0 ${displayed.active ? "bg-hand" : "bg-pewter"}`} />
               <ISABadge s={displayed} />
-              <span className="text-sm text-ink-1 truncate">{displayed.taskDescription}</span>
+              <span className="text-[14px] text-halo truncate">{displayed.taskDescription}</span>
               {!selected && (
-                <span className="text-[11px] uppercase tracking-wider text-sky-400/60 ml-auto shrink-0">live spotlight</span>
+                <span className="text-[12px] text-hand ml-auto shrink-0">live spotlight</span>
               )}
             </div>
             {displayed.tracked ? <ClimbExpanded s={displayed} bare /> : <SessionExpanded s={displayed} bare />}
           </div>
         ) : (
-          <div className="flex-1 flex items-center justify-center text-ink-3 text-sm">No active climb to spotlight.</div>
+          <div className="flex-1 flex items-center justify-center text-pewter text-[14px]">No active climb to spotlight.</div>
         )}
       </div>
     );
@@ -679,59 +607,18 @@ function BoardKanban({
     // never below the fold — the 2026-07-22 rule holds). The Done list is the
     // LOWEST block on the page, past the spotlight — scroll to reach it, and
     // it never steals height from the columns.
-    <div className={lanesWall ? "flex-1 min-h-0 flex flex-col overflow-hidden" : "flex-1 min-h-0 overflow-y-auto"} data-board={lanesWall ? "lanes" : "board"}>
-      {/* All lanes fit the viewport width — minmax(0,1fr) with no min floor, no
-          horizontal scroll (2026-07-20). Cards clamp text so narrow lanes hold. */}
-      <div
-        className={lanesWall ? "grid gap-2 p-3 flex-1 min-h-0" : "grid gap-2 p-3"}
-        style={{ gridTemplateColumns: `repeat(${byLane.length}, minmax(0, 1fr))` }}
-      >
-        {byLane.map((lane) => {
-          const meta = LIFECYCLE_META[lane.lc];
-          return (
-            <div
-              key={lane.lc}
-              className={lanesWall ? "rounded-lg border min-w-0 min-h-0 flex flex-col" : "rounded-lg border min-h-[120px] min-w-0"}
-              data-lane={lane.lc}
-              style={{ borderColor: `${meta.color}40`, backgroundColor: `${meta.color}14` }}
-            >
-              <div
-                className="px-2.5 py-1.5 flex items-center gap-1.5 border-b"
-                style={{ borderColor: `${meta.color}33`, backgroundColor: `${meta.color}26` }}
-              >
-                {/* lane icon carries the liveness pulse (replaced the bare dot, 2026-07-20) */}
-                <span
-                  className={`text-[13px] leading-none shrink-0 ${lane.items.some((s) => s.active) ? "animate-pulse" : ""}`}
-                  aria-hidden
-                >
-                  {lane.icon}
-                </span>
-                <span className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: meta.color }}>
-                  {lane.label}
-                </span>
-                <span className="text-[11px] font-mono text-ink-3 ml-auto">{lane.items.length}</span>
-              </div>
-              {/* Columns fill the viewport down to the spotlight, scrolling
-                  internally past that (principal, 2026-09-28: the spotlight
-                  halved so the lanes get the room). Grid stretch keeps every
-                  lane the height of the tallest one. */}
-              <div className={lanesWall ? "p-1.5 space-y-1.5 flex-1 min-h-0 overflow-y-auto overflow-x-hidden" : "p-1.5 space-y-1.5 min-h-[max(384px,58vh)] max-h-[max(780px,58vh)] overflow-y-auto"} data-lane-cards>
-                {lane.items.map((s) => (
-                  <SessionCard2
-                    key={s.sessionId}
-                    s={s}
-                    selected={displayed?.sessionId === s.sessionId}
-                    onSelect={() => onSelect(selectedId === s.sessionId ? null : s.sessionId)}
-                  />
-                ))}
-                {lane.items.length === 0 && (
-                  <div className="text-[11px] text-ink-3 italic px-1 py-2">—</div>
-                )}
-              </div>
-            </div>
-          );
-        })}
-      </div>
+    <div className={lanesWall ? "flex-1 min-h-0 flex flex-col overflow-y-auto md:overflow-hidden" : "flex-1 min-h-0 overflow-y-auto"} data-board={lanesWall ? "lanes" : "board"}>
+      {/* All lanes fit the viewport width with no horizontal scroll: a column with cards takes minmax(0,1fr), an empty
+          one a 44 px rail. Phone (< md): the lanes stack as one column, so six lanes never crush into slivers at 390. */}
+      <KanbanLanes
+        lanes={lanes}
+        highlightId={displayed?.sessionId ?? null}
+        onPick={(id) => onSelect(selectedId === id ? null : id)}
+        lanesWall={lanesWall}
+        links={linkData?.sessionToCard ?? {}}
+        models={models}
+        now={Date.now()}
+      />
 
       {/* Spotlight — the selected (or auto-selected active) run's expanded
           detail. Sticky bottom: rides the viewport while the lanes scroll,
@@ -741,16 +628,19 @@ function BoardKanban({
         // sticky bottom: the live area rides the viewport — never below the
         // fold no matter the screen height or scroll position. Opaque ground
         // so lanes don't bleed through while scrolling behind it.
-        // Half height (principal, 2026-09-28): 42vh → 21vh; the lanes take the space.
-        <div className="mx-3 mb-3 shrink-0 sticky bottom-3 z-20 rounded-lg glass-raised max-h-[21vh] overflow-y-auto">
-          <div className="px-4 py-2 flex items-center gap-2 bg-surface-1 sticky top-0 backdrop-blur-sm">
+        // Half height (21vh): the lanes take the space.
+        // Halo: a hairline section, not a box: a rule on top with one lit tick at its start, no rim, no
+        // rounding, no glass. The room's deepest tone sits under it only so lanes scrolling behind stay hidden.
+        <div className="relative mx-3 shrink-0 sticky bottom-0 z-20 border-t border-line-2 bg-[color:color-mix(in_srgb,var(--midnight)_94%,transparent)] backdrop-blur-sm max-h-[21vh] overflow-y-auto">
+          <span aria-hidden className="absolute left-0 top-0 w-[2px] h-[9px] bg-halo opacity-80" />
+          <div className="px-4 py-2 flex items-center gap-2 bg-[color:color-mix(in_srgb,var(--midnight)_94%,transparent)] sticky top-0">
             <span
-              className={`w-2 h-2 rounded-full shrink-0 ${displayed.active ? "bg-sky-400 animate-pulse" : "bg-ink-3"}`}
+              className={`w-2 h-2 rounded-full shrink-0 ${displayed.active ? "bg-hand" : "bg-pewter"}`}
             />
             <ISABadge s={displayed} />
-            <span className="text-sm text-ink-1 truncate">{displayed.taskDescription}</span>
+            <span className="text-[14px] text-halo truncate">{displayed.taskDescription}</span>
             {!selected && (
-              <span className="text-[11px] uppercase tracking-wider text-sky-400/60 ml-auto shrink-0">
+              <span className="text-[12px] text-hand ml-auto shrink-0">
                 live spotlight
               </span>
             )}
@@ -759,7 +649,7 @@ function BoardKanban({
         </div>
       )}
 
-      {/* The separate Done/cairn ledger is GONE (principal, 2026-07-30): columns
+      {/* The separate Done/cairn ledger is GONE: columns
           are static and cairn is a real column like every other state. */}
     </div>
   );
@@ -779,12 +669,107 @@ function SectionHeader({
   tone: string;
 }) {
   return (
-    <div className="px-4 py-1.5 flex items-center gap-2 border-b border-white/[0.05] bg-surface-1">
+    <div className="px-4 py-1.5 flex items-center gap-2 border-b border-line-1">
       {icon}
-      <span className="text-sm font-semibold uppercase tracking-wider" style={{ color: tone }}>
+      <span className="text-[15.5px] font-bold" style={{ color: tone }}>
         {label}
       </span>
-      <span className="text-xs text-ink-3 ml-auto font-mono">{count}</span>
+      <span className="text-[12.5px] text-pewter ml-auto font-mono">{count}</span>
+    </div>
+  );
+}
+
+// ─── Toolbar: filters, the criteria count, the List/Kanban switch ───
+//
+// One row from sm up (filters left, count and switch right). On a phone it wraps into two clean rows (F41 ISC-796):
+// the filters and the switch share the first, the count takes the whole second; every piece is one unbroken line,
+// so the counts stay together and the switch keeps its spacing.
+
+export interface ToolbarTotals {
+  done: number;
+  total: number;
+  added1h: number;
+  closed1h: number;
+}
+
+export function BoardToolbar({
+  filter,
+  onFilter,
+  totals,
+  view,
+  onView,
+  showSwitch,
+}: {
+  filter: BoardFilter;
+  onFilter: (f: BoardFilter) => void;
+  totals: ToolbarTotals;
+  view: "list" | "kanban";
+  onView: (v: "list" | "kanban") => void;
+  showSwitch: boolean;
+}) {
+  const { done, total, added1h, closed1h } = totals;
+  return (
+    <div data-board-toolbar className="px-4 py-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-line-1 min-w-0">
+      <div className="flex items-end gap-4 shrink-0">
+        {FILTERS.map((f) => (
+          <button
+            key={f.value}
+            onClick={() => onFilter(f.value)}
+            className={`-mb-px pb-1 pt-0.5 text-[13.5px] font-semibold whitespace-nowrap transition-colors border-b-2 ${
+              filter === f.value
+                ? "text-hand font-bold border-[color:var(--hand)]"
+                : "text-ash hover:text-halo border-transparent"
+            }`}
+          >
+            {f.label}
+          </button>
+        ))}
+      </div>
+
+      {total > 0 && (
+        <div
+          data-toolbar-criteria
+          className="order-last basis-full sm:order-none sm:basis-auto sm:ml-auto flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12.5px] min-w-0"
+        >
+          <span className="inline-flex items-center gap-2 whitespace-nowrap">
+            <Target className="w-3.5 h-3.5 text-pewter shrink-0" />
+            <span className="text-pewter">Criteria</span>
+            <span className="font-mono text-halo">
+              {done}/{total}
+            </span>
+          </span>
+          {(added1h > 0 || closed1h > 0) && (
+            <span className="font-mono text-warn whitespace-nowrap" title="ISC movement across active climbs, last hour">
+              {added1h > 0 && `+${added1h}`}
+              {added1h > 0 && closed1h > 0 && " · "}
+              {closed1h > 0 && `✓${closed1h}`}
+            </span>
+          )}
+        </div>
+      )}
+
+      {showSwitch && (
+        <div data-view-switch className={`flex items-center gap-4 shrink-0 ml-auto ${total > 0 ? "sm:ml-0" : ""}`}>
+          <button
+            onClick={() => onView("list")}
+            className={`pb-1 flex items-center gap-1 whitespace-nowrap text-[12.5px] border-b-2 transition-colors ${
+              view === "list" ? "text-hand font-bold border-[color:var(--hand)]" : "border-transparent text-ash hover:text-halo"
+            }`}
+            title="List view"
+          >
+            <List className="w-3.5 h-3.5" /> List
+          </button>
+          <button
+            onClick={() => onView("kanban")}
+            className={`pb-1 flex items-center gap-1 whitespace-nowrap text-[12.5px] border-b-2 transition-colors ${
+              view === "kanban" ? "text-hand font-bold border-[color:var(--hand)]" : "border-transparent text-ash hover:text-halo"
+            }`}
+            title="Kanban view — lifecycle lanes"
+          >
+            <Columns3 className="w-3.5 h-3.5" /> Kanban
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -792,9 +777,14 @@ function SectionHeader({
 // ─── Main board ───
 
 export default function WorkBoard({ wall }: { wall?: BoardWall } = {}) {
-  const { algorithmStates, pulseStrip, isLoading } = useAlgorithmState();
+  const { algorithmStates, pulseStrip, isLoading, error: stateError, sample } = useAlgorithmState();
   const [filter, setFilter] = useState<BoardFilter>("all");
-  const [expandedId, setExpandedId] = useState<string | null>(null);
+  // The picked card is the page's one selection (src/lib/agents-selection.ts): picking it here puts it on the
+  // band above, and a row picked in the band's index opens here. A wall embed has no band, so it keeps its own.
+  const shared = useAgentsSelection();
+  const [wallId, setWallId] = useState<string | null>(null);
+  const expandedId = wall ? wallId : shared?.kind === "run" ? shared.id : null;
+  const setExpandedId = (id: string | null) => (wall ? setWallId(id) : selectAgents(id ? { kind: "run", id } : null));
   // Key bumped to v2 (2026-07-20): kanban is the default, and stale "list"
   // prefs saved under the old key must not override it.
   const [view, setView] = useState<"list" | "kanban">(() => {
@@ -808,12 +798,8 @@ export default function WorkBoard({ wall }: { wall?: BoardWall } = {}) {
     } catch {}
   };
 
-  // Satisfaction pulses, windowed to the last 24h — a week-old rating has no
-  // business setting today's mood (2026-07-14 review: widget read a low score off
-  // one stale rating). dayAgo is computed INSIDE the memo, not as a dep: a fresh
-  // Date.now() every render would change the dep on every render and defeat the
-  // memo entirely (full recompute per render). The window instead re-evaluates
-  // whenever the data actually changes, which is the correct trigger.
+  // Summarize satisfaction from the last 24 hours. Compute the cutoff inside the memo so it refreshes
+  // when the rating data changes.
   const pulses = useMemo(() => {
     const dayAgo = Date.now() - 24 * 60 * 60 * 1000;
     const all = [...(pulseStrip ?? []), ...algorithmStates.flatMap((s) => s.ratings ?? [])];
@@ -847,15 +833,24 @@ export default function WorkBoard({ wall }: { wall?: BoardWall } = {}) {
 
   if (isLoading) {
     return (
-      <div className="flex items-center justify-center h-full text-ink-3">
+      <div className="flex items-center justify-center h-full text-pewter">
         <Loader2 className="w-4 h-4 animate-spin mr-2" />
-        <span className="text-sm">Loading work...</span>
+        <span className="text-[14px]">Loading work...</span>
       </div>
     );
   }
 
   const empty =
     activeClimbs.length + liveSessions.length + resumable.length + doneList.length === 0;
+
+  // A read that failed is not an empty board: say so, and let the next poll replace it.
+  if (stateError && algorithmStates.length === 0) {
+    return (
+      <div className="px-6 pt-5 text-[14px] font-semibold text-pewter">
+        The work board could not be read just now ({stateError}). It tries again on its own.
+      </div>
+    );
+  }
 
   if (empty && filter === "all") {
     return (
@@ -878,68 +873,24 @@ export default function WorkBoard({ wall }: { wall?: BoardWall } = {}) {
 
   return (
     <div className="flex flex-col flex-1 min-h-0 overflow-hidden">
+      {/* No work session has run here yet: the board is the shipped sample, under its mark (Pulse ISA F67, ISC-1325). */}
+      {sample && (
+        <div data-work-sample className="px-4 pt-3 pb-1 min-w-0">
+          <SampleMark sample={sample} compact />
+        </div>
+      )}
       {!wall && <QuickPulseStrip pulses={pulses} />}
 
       {/* Summary + filter bar (hidden in spotlight wall: the embedder frames it) */}
       {wall !== "spotlight" && (
-      <div className="px-4 py-2 flex items-center gap-4 border-b border-white/[0.04]">
-        <div className="flex items-center gap-1.5">
-          {FILTERS.map((f) => (
-            <button
-              key={f.value}
-              onClick={() => setFilter(f.value)}
-              className={`px-3 py-1 rounded-full text-[13px] font-medium transition-colors border ${
-                filter === f.value
-                  ? "bg-[rgba(125,207,255,0.12)] text-ink-1 border-[rgba(125,207,255,0.3)]"
-                  : "bg-surface-1 text-ink-3 hover:text-ink-2 border-transparent"
-              }`}
-            >
-              {f.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="flex items-center gap-3 ml-auto">
-          {totalClaims > 0 && (
-            <div className="flex items-center gap-2 text-xs">
-              <Target className="w-3.5 h-3.5 text-sky-400" />
-              <span className="text-ink-3">Criteria</span>
-              <span className="font-mono text-ink-1">
-                {totalDone}/{totalClaims}
-              </span>
-              {(added1h > 0 || closed1h > 0) && (
-                <span className="font-mono text-amber-400/80" title="ISC movement across active climbs, last hour">
-                  {added1h > 0 && `+${added1h}`}
-                  {added1h > 0 && closed1h > 0 && " · "}
-                  {closed1h > 0 && `✓${closed1h}`}
-                </span>
-              )}
-            </div>
-          )}
-          {!wall && (
-          <div className="flex items-center rounded-full border border-white/[0.08] overflow-hidden">
-            <button
-              onClick={() => switchView("list")}
-              className={`px-2.5 py-1 flex items-center gap-1 text-[12px] transition-colors ${
-                view === "list" ? "bg-white/[0.08] text-ink-1" : "text-ink-3 hover:text-ink-2"
-              }`}
-              title="List view"
-            >
-              <List className="w-3.5 h-3.5" /> List
-            </button>
-            <button
-              onClick={() => switchView("kanban")}
-              className={`px-2.5 py-1 flex items-center gap-1 text-[12px] transition-colors ${
-                view === "kanban" ? "bg-white/[0.08] text-ink-1" : "text-ink-3 hover:text-ink-2"
-              }`}
-              title="Kanban view — lifecycle lanes"
-            >
-              <Columns3 className="w-3.5 h-3.5" /> Kanban
-            </button>
-          </div>
-          )}
-        </div>
-      </div>
+        <BoardToolbar
+          filter={filter}
+          onFilter={setFilter}
+          totals={{ done: totalDone, total: totalClaims, added1h, closed1h }}
+          view={view}
+          onView={switchView}
+          showSwitch={!wall}
+        />
       )}
 
       {view === "kanban" && (
@@ -960,10 +911,10 @@ export default function WorkBoard({ wall }: { wall?: BoardWall } = {}) {
         {activeClimbs.length > 0 && (
           <div>
             <SectionHeader
-              icon={<Mountain className="w-3.5 h-3.5" style={{ color: "#7dcfff" }} />}
+              icon={<Mountain className="w-3.5 h-3.5" style={{ color: "var(--halo)" }} />}
               label="Active climbs"
               count={activeClimbs.length}
-              tone="#7dcfff"
+              tone="var(--halo)"
             />
             {activeClimbs.map((s) => (
               <BoardRow
@@ -979,10 +930,10 @@ export default function WorkBoard({ wall }: { wall?: BoardWall } = {}) {
         {liveSessions.length > 0 && (
           <div>
             <SectionHeader
-              icon={<Terminal className="w-3.5 h-3.5" style={{ color: "#c0caf5" }} />}
+              icon={<Terminal className="w-3.5 h-3.5" style={{ color: "var(--bone)" }} />}
               label="Live sessions"
               count={liveSessions.length}
-              tone="#c0caf5"
+              tone="var(--bone)"
             />
             {/* Live rows drew a chevron that did nothing — same toggle as every
                 other section. ported from public PR #1735, @elhoim */}
@@ -1000,10 +951,10 @@ export default function WorkBoard({ wall }: { wall?: BoardWall } = {}) {
         {resumable.length > 0 && (
           <div>
             <SectionHeader
-              icon={<Clock className="w-3.5 h-3.5" style={{ color: "#e0af68" }} />}
+              icon={<Clock className="w-3.5 h-3.5" style={{ color: "var(--ash)" }} />}
               label="Resumable"
               count={resumable.length}
-              tone="#e0af68"
+              tone="var(--ash)"
             />
             {resumable.map((s) => (
               <BoardRow
@@ -1019,10 +970,10 @@ export default function WorkBoard({ wall }: { wall?: BoardWall } = {}) {
         {doneList.length > 0 && (
           <div>
             <SectionHeader
-              icon={<span className="text-[13px] leading-none" aria-hidden>{LIFECYCLE_META.cairn.icon}</span>}
+              icon={<span className="text-[13px] leading-none" style={glyphStyle()} aria-hidden>{LIFECYCLE_META.cairn.icon}</span>}
               label={LIFECYCLE_META.cairn.label}
               count={doneList.length}
-              tone={LIFECYCLE_META.cairn.color}
+              tone={laneTone("cairn")}
             />
             {doneList.map((s) => (
               <BoardRow

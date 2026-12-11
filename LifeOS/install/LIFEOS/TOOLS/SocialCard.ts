@@ -10,10 +10,9 @@
 // (X: twitter:image, else og:image; LinkedIn: og:image) and checks it is a real image of at least
 // 1200x600. An image whose size cannot be read fails. A non-HTML response (an API host) is skipped.
 // A bare host also checks a sample of its deep pages from the sitemap: the newest few plus a random
-// few. Roots alone hid broken cards on every blog post for months (2026-10-08: the root passed on
-// every deploy while thousands of posts had 512px images X would not draw).
+// few. Root metadata can be correct even when detail pages have unusable card images.
 // A skipped target is an unverified one: unless it is declared (--allow-skip <host|url>, or `socialCardSkip: ["host"]` in the
-// --config file) the run exits 4, never 0. A sitemap that exists but could not be fetched fails the host; only a 404/410 means
+// --config file) the run exits 4, never 0; the one skip that needs no declaration is a root that redirects to its own sign-in page. A sitemap that exists but could not be fetched fails the host; only a 404/410 means
 // "no sitemap". Exit codes: 0 every target checked and ok · 1 a card is broken or a sitemap fetch failed · 3 nothing checked
 // · 4 a target was skipped without being declared.
 // The deploy tooling runs this after every real deploy, because a site can go live with og:image but
@@ -107,15 +106,16 @@ const REQUIRED: Record<keyof typeof UAS, string[]> = {
 };
 const WARN = ["og:description", "og:url", "og:type"];
 
-type Result = { url: string; ok: boolean; skipped?: string; problems: string[]; warnings: string[]; image?: string };
+type Result = { url: string; ok: boolean; skipped?: string; signIn?: boolean; problems: string[]; warnings: string[]; image?: string };
 
 // A page nobody can share needs no card: a login wall, an Access gate, a redirect to another host,
 // a noindex page, or a root that does not answer 2xx (an API or a site with no homepage).
-function privateReason(requested: string, finalUrl: string, html: string): string | null {
+/** Why a page is not a shareable one. `signIn` marks the one case the tool proves by itself: the host sent us to its own sign-in page. */
+function privateReason(requested: string, finalUrl: string, html: string): { why: string; signIn: boolean } | null {
   const from = new URL(requested), to = new URL(finalUrl);
-  if (to.host !== from.host) return `redirects to ${to.host}`;
-  if (/login|signin|sign-in|auth/i.test(to.pathname)) return `redirects to ${to.pathname}`;
-  if (/<meta\b[^>]*name\s*=\s*["']robots["'][^>]*noindex/i.test(html)) return "noindex page";
+  if (to.host !== from.host) return { why: `redirects to ${to.host}`, signIn: false };
+  if (/login|signin|sign-in|auth/i.test(to.pathname)) return { why: `redirects to ${to.pathname}`, signIn: to.pathname !== from.pathname };
+  if (/<meta\b[^>]*name\s*=\s*["']robots["'][^>]*noindex/i.test(html)) return { why: "noindex page", signIn: false };
   return null;
 }
 
@@ -180,7 +180,7 @@ async function check(input: string): Promise<Result> {
     if (!(res.headers.get("content-type") ?? "").includes("text/html")) return { url, ok: true, skipped: "not an HTML page", problems: [], warnings: [] };
     const html = await res.text();
     const priv = privateReason(url, finalUrl, html);
-    if (priv) return { url, ok: true, skipped: `not shared (${priv})`, problems: [], warnings: [] };
+    if (priv) return { url, ok: true, skipped: `not shared (${priv.why})`, ...(priv.signIn ? { signIn: true } : {}), problems: [], warnings: [] };
     const tags = metaTags(html);
     for (const t of REQUIRED[who]) if (!tags.get(t)?.trim()) problems.push(`${who}: missing ${t}`);
     if (who === "linkedin") for (const t of WARN) if (!tags.get(t)?.trim()) warnings.push(`missing ${t}`);
@@ -215,8 +215,7 @@ async function check(input: string): Promise<Result> {
 }
 
 // Every public host a config serves: `domains: [...]`, plus route patterns (`pattern: "host/*"` →
-// the host; `pattern: "host/path*"` → that page). Route-only configs used to yield nothing, so the
-// deploy logged "no domains" and checked no card (2026-10-09: 27 of 60 deploys).
+// the host; `pattern: "host/path*"` → that page). Including route-only configurations keeps their cards in scope.
 export function domainsFromConfig(path: string): string[] {
   const text = readFileSync(path, "utf8");
   const block = text.match(/\bdomains\s*:\s*\[([^\]]*)\]/)?.[1] ?? "";
@@ -328,10 +327,11 @@ export function skipIsDeclared(url: string, allow: readonly string[]): boolean {
  * The run's exit code. A broken card or failed sitemap fetch is 1; a skipped target that was not declared leaves the site
  * unverified (4) even when another target passed; nothing checked is 3; otherwise 0.
  */
-export function finalExit(results: readonly Pick<Result, "ok" | "skipped" | "url">[], allow: readonly string[], sitemapFailures = 0): number {
+export function finalExit(results: readonly Pick<Result, "ok" | "skipped" | "url" | "signIn">[], allow: readonly string[], sitemapFailures = 0): number {
   const bad = results.filter((r) => !r.ok).length + sitemapFailures;
   const checked = results.filter((r) => !r.skipped).length;
-  const undeclared = results.filter((r) => r.ok && r.skipped && !skipIsDeclared(r.url, allow)).length;
+  // A sign-in wall the tool saw for itself is a verified "nothing public here"; it needs no declaration (Airlock ISA ISC-77).
+  const undeclared = results.filter((r) => r.ok && r.skipped && !r.signIn && !skipIsDeclared(r.url, allow)).length;
   return bad ? 1 : undeclared ? 4 : checked ? 0 : 3;
 }
 
@@ -363,7 +363,7 @@ if (import.meta.main) {
   const report = (r: Result) => {
     results.push(r);
     if (json) console.log(JSON.stringify(r));
-    else if (r.skipped) console.log(`– ${r.url}  skipped: ${r.skipped}${skipIsDeclared(r.url, allowSkip) ? " (declared)" : "  NOT VERIFIED: declare it with --allow-skip or socialCardSkip, or fix the page"}`);
+    else if (r.skipped) console.log(`– ${r.url}  skipped: ${r.skipped}${r.signIn ? " (sign-in wall: no public page to card)" : skipIsDeclared(r.url, allowSkip) ? " (declared)" : "  NOT VERIFIED: declare it with --allow-skip or socialCardSkip, or fix the page"}`);
     else console.log(r.ok ? `✓ ${r.url}  card ok${r.warnings.length ? `  (could add: ${r.warnings.map((w) => w.replace("missing ", "")).join(", ")})` : ""}` : `✗ ${r.url}\n${r.problems.map((p) => `    ${p}`).join("\n")}`);
   };
   for (const t of targets) {

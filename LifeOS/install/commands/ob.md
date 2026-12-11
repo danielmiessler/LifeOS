@@ -2,7 +2,7 @@
 name: ob
 description: Toggle obfuscation, the stream-safe mode. While it is on, the statusline names subscription accounts by nickname instead of email and Pulse turns on Observer mode. OBS running turns it on by itself. Bare "ob" means the same thing.
 argument-hint: [on | off | auto | status]
-version: 1.0.0
+version: 1.0.0.0
 ---
 
 # ob — obfuscation, on or off

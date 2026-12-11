@@ -6,7 +6,7 @@ Brings mid-run doubt about the ideal state to the principal as a queue of `ask` 
 
 - When a run hits a question about what done means that only the principal can settle (intent, taste, priority, a fork that changes what gets built), the question exists as an `ask` fence directly under the criterion it changes, before any work built on a guess. The fence carries my recommended pick marked `x`, `blocks` naming the criteria whose shape depends on it, `raised-by` naming what surfaced it, and `looked-up` naming what I checked first, so it reads as a decision and never a fact I could have found.
 - The ask goes to the principal immediately only when the answer changes which criteria get built and either about an hour or more of work depends on it or the work is production-bound. Every other ask is queued: the reversible default is built, and unblocked criteria keep climbing.
-- Queued asks reach the principal at a natural break: a milestone closing, before a deploy, before a fan-out, when no unblocked criterion is left, and at close. They come in rounds of at most three, blocking ones first (`IsaAsks.ts list --open`), each with my recommended answer first and a one-line objection to my own pick when it is low-confidence. At the terminal the round is one AskUserQuestion call.
+- Queued asks reach the principal at a natural break: a milestone closing, before a deploy, before a fan-out, when no unblocked criterion is left, and at close. They come in rounds of at most three, blocking ones first (`IsaAsks.ts list --open`), direction and taste asks open with my pick shown after the answer, fact-shaped asks with my recommended answer first and a one-line objection to my own pick when it is low-confidence. At the terminal the round is one AskUserQuestion call.
 - Each answer is recorded through `IsaAsks.ts answer` with the principal's words verbatim in `--note`, so the fence shows it answered and the Articulation Log holds the raw record.
 - The same turn, the answer is folded: L1 rewritten where it changed what the thing is, L2 and L3 re-derived, criteria added, split, tightened or killed with a `refined:` row in Decisions, and `bun LIFEOS/TOOLS/IsaLadder.ts drift <isa>` run again with any `partial` or `divergent` verdict resolved. Restate runs only when L3 or L2 changed structurally.
 - Asks that cluster become one conversation, not a string of single questions: when an answer would change L3 or L2, or when two or more open asks block the same Feature or criterion, the round runs as a Discuss align round (`Skill("ISA", "discuss <isa>")`, the shared engine with the ladder shown first and a challenge question). Its answers are recorded against each fence through `IsaAsks.ts answer`, the one writer for ask rounds, and are not checkpointed a second time. Unrelated local asks stay queued for the next break. `bun LIFEOS/TOOLS/IsaAlign.ts status <isa>` reports that threshold.
@@ -20,7 +20,7 @@ Brings mid-run doubt about the ideal state to the principal as a queue of `ask` 
 - Never lets an unanswered ask block close or stop unblocked criteria from climbing.
 - Never records a default taken without an answer as the principal's agreement.
 - Never edits an earlier Articulation Log block; answers only append.
-- Never asks without a recommended pick, and never asks in prose alone: the fence is the record.
+- Every ask has my pick on record in its fence; a direction or taste ask shows it only after the principal answers, a fact-shaped ask shows it first (`References/Discussion.md`). Never asks in prose alone: the fence is the record.
 
 ## Inputs
 
@@ -55,12 +55,12 @@ bun LIFEOS/TOOLS/IsaLadder.ts drift <isa>
 
 ## Gotchas
 
-- **Asks need a home to be cheap.** Before this intent existed, almost no touched ISA recorded fog and none recorded an ask, so mid-run doubt was guessed past rather than written down (analysis 2026-10-10). The cost case (2026-10-07) was a page that reached production broken while its experiential criterion stayed open and no question was asked: a rendered capture with a default is often the right ask. The install's own numbers and incident live in the USER extension `History.md`.
+- **Asks need a home to be cheap.** Record uncertainty while a criterion is open so the user can answer before release. For an experiential criterion, a rendered capture paired with a proposed default can make the ask easy to answer.
 - **An ask is not fog.** Fog (`## Not yet specified`) is a question too dim to answer yet; an ask is a decision ready to be made. A fog line that sharpens into a decision becomes an ask.
 
 ## Output format
 
-A round at the terminal is one AskUserQuestion call of up to three questions, recommended option first. The report after a round names each ask answered, what changed in the ladder and criteria, and the drift verdict. The closing report names every ask settled as `default-unratified`.
+A round at the terminal is one AskUserQuestion call of up to three questions: direction and taste asks open, fact-shaped asks with the recommended option first. The report after a round names each ask answered, what changed in the ladder and criteria, and the drift verdict. The closing report names every ask settled as `default-unratified`.
 
 ## References
 

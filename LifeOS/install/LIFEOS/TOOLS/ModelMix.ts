@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.1
+ * @version 1.0.3.4
  * ============================================================================
  * MODELMIX — session-scoped intelligence-rung mix for the statusline
  * ============================================================================
@@ -39,7 +39,7 @@
  * transcript's [birth, mtime] window (±slop) — the transcripts never capture
  * the codex session id, so window overlap is the strongest available link.
  * The astra share joins the rung percentages in ONE denominator, so all five
- * sum to 100 (principal 2026-08-06: SOL renders a percentage like the rungs).
+ * sum to 100.
  *
  * KNOWN GAPS (deliberate, do not "fix" by guessing):
  *   - A concurrent OTHER session dispatching codex inside the same window
@@ -111,8 +111,7 @@ export const RUNG_TIER: Record<EffortLevel, ClaudeTier> = { ...EFFORT_MODEL, low
  * OpenAI-family subset ONLY, by pinned model prefix. crossVendorUsage() feeds
  * the ASTRA (astra) mix and measures tokens from codex rollout logs — a Gemini
  * or Grok dispatch matching the broad set would light SOL "used" for work
- * OpenAI never did (latent since geminiResearcher; material once the Grok
- * lane landed 2026-08-12).
+ * OpenAI never did.
  */
 const OPENAI_CV_AGENTS = new Set(
   Object.keys(CROSS_VENDOR).filter(k => CROSS_VENDOR[k].startsWith('gpt-')).map(k => k.toLowerCase())
@@ -137,6 +136,35 @@ export interface Mix {
   total: number;
   crossVendor: boolean;
   unknownModels: string[];
+  /** Output tokens per rung per reasoning effort, from the `effort` field the harness writes on each assistant entry. */
+  effort: Record<EffortLevel, EffortTokens>;
+  /** The same per non-Claude lane: codex rollouts' turn_context effort and the model-use log's effort field (R200). */
+  laneEffort: Partial<Record<UseLane, EffortTokens>>;
+}
+
+/** Reasoning effort levels the harness records per call, in rising order. */
+export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+export type CallEffort = (typeof EFFORT_LEVELS)[number];
+export type EffortTokens = Partial<Record<CallEffort, number>>;
+const isCallEffort = (v: unknown): v is CallEffort => typeof v === 'string' && (EFFORT_LEVELS as readonly string[]).includes(v);
+const zeroEffort = (): Record<EffortLevel, EffortTokens> => ({ max: {}, high: {}, medium: {}, low: {} });
+/** Add tokens at one effort level; a level outside the five the ladder draws adds nothing. */
+function addEffort(into: EffortTokens, level: unknown, n: number): void {
+  if (isCallEffort(level) && n > 0) into[level] = (into[level] ?? 0) + n;
+}
+
+/**
+ * Every Claude subagent transcript under a session: the direct agents, and each Workflow run's agents, which the
+ * harness writes one level down under `workflows/wf_<id>/` (R201: those were never read, so a Workflow's models and
+ * their effort were missing from the ladder). Meta files sit beside each transcript.
+ */
+function subagentDirs(subagentDir: string): string[] {
+  const dirs = [subagentDir];
+  const wf = join(subagentDir, 'workflows');
+  try {
+    for (const d of readdirSync(wf, { withFileTypes: true })) if (d.isDirectory()) dirs.push(join(wf, d.name));
+  } catch { /* no Workflow ran in this session */ }
+  return dirs;
 }
 
 const zero = (): Record<EffortLevel, number> => ({ max: 0, high: 0, medium: 0, low: 0 });
@@ -186,13 +214,15 @@ interface State {
   files: Record<string, FileState>;
   tokens: Record<EffortLevel, number>;
   calls: Record<EffortLevel, number>;
+  effort: Record<EffortLevel, EffortTokens>;
   unknownModels: string[];
 }
 
-const STATE_VERSION = 2;
+/** 3 (2026-11-01): adds per-rung effort; an older state recounts from the start so effort covers the whole session. */
+const STATE_VERSION = 3;
 
 function freshState(): State {
-  return { version: STATE_VERSION, files: {}, tokens: zero(), calls: zero(), unknownModels: [] };
+  return { version: STATE_VERSION, files: {}, tokens: zero(), calls: zero(), effort: zeroEffort(), unknownModels: [] };
 }
 
 function loadState(path: string): State {
@@ -200,7 +230,7 @@ function loadState(path: string): State {
     const s = JSON.parse(readFileSync(path, 'utf-8')) as State;
     if (s?.version !== STATE_VERSION) return freshState();
     // Defensive: a hand-edited or partially-written state must not poison counts.
-    if (!s.files || !s.tokens || !s.calls) return freshState();
+    if (!s.files || !s.tokens || !s.calls || !s.effort) return freshState();
     return s;
   } catch { return freshState(); }
 }
@@ -263,8 +293,13 @@ function foldFile(path: string, fs_: FileState, state: State): FileState {
       }
       continue;
     }
-    state.tokens[rung] += Number(msg?.usage?.output_tokens ?? 0);
+    const output = Number(msg?.usage?.output_tokens ?? 0);
+    state.tokens[rung] += output;
     state.calls[rung] += 1;
+    if (isCallEffort(e.effort) && output > 0) {
+      invariant(Number.isFinite(output), 'effort tokens must be finite');
+      state.effort[rung][e.effort] = (state.effort[rung][e.effort] ?? 0) + output;
+    }
   }
   return { offset: newOffset, size, ids };
 }
@@ -311,6 +346,8 @@ const getRolloutRoots = (): string[] => {
 interface CrossVendorUsage {
   used: boolean;
   lanes: Record<'astra' | 'sol', number>;
+  /** Output tokens per lane per reasoning effort, from each rollout's turn_context (R200). */
+  effort: Record<'astra' | 'sol', EffortTokens>;
 }
 
 /**
@@ -321,40 +358,41 @@ interface CrossVendorUsage {
  */
 function crossVendorUsage(subagentDir: string): CrossVendorUsage {
   const emptyLanes: Record<'astra' | 'sol', number> = { astra: 0, sol: 0 };
-  if (!existsSync(subagentDir)) return { used: false, lanes: emptyLanes };
+  const emptyEffort = (): Record<'astra' | 'sol', EffortTokens> => ({ astra: {}, sol: {} });
+  if (!existsSync(subagentDir)) return { used: false, lanes: emptyLanes, effort: emptyEffort() };
   let used = false;
   const windows: Array<[number, number]> = [];
-  for (const f of readdirSync(subagentDir)) {
+  for (const dir of subagentDirs(subagentDir)) for (const f of readdirSync(dir)) {
     if (!f.endsWith('.meta.json')) continue;
     try {
-      const meta = JSON.parse(readFileSync(join(subagentDir, f), 'utf-8'));
+      const meta = JSON.parse(readFileSync(join(dir, f), 'utf-8'));
       const type = String(meta?.agentType ?? '').toLowerCase();
       const custom = String(meta?.customAgentType ?? '').toLowerCase();
       if (!OPENAI_CV_AGENTS.has(type) && !OPENAI_CV_AGENTS.has(custom)
           && !String(meta?.model ?? '').toLowerCase().startsWith('gpt-')) continue;
       used = true;
-      const transcript = join(subagentDir, f.replace(/\.meta\.json$/, '.jsonl'));
+      const transcript = join(dir, f.replace(/\.meta\.json$/, '.jsonl'));
       if (!existsSync(transcript)) continue;
       const st = statSync(transcript);
       windows.push([(st.birthtimeMs || st.mtimeMs) - WINDOW_SLOP_MS, st.mtimeMs + WINDOW_SLOP_MS]);
     } catch { /* unreadable meta is not evidence of anything */ }
   }
-  if (windows.length === 0) return { used, lanes: emptyLanes };
-  return { used, lanes: rolloutTokensIn(windows) };
+  if (windows.length === 0) return { used, lanes: emptyLanes, effort: emptyEffort() };
+  return { used, ...rolloutTokensIn(windows) };
 }
 
 /**
  * Sum output tokens per lane of every codex rollout whose lifetime overlaps a window,
  * across all rollout roots (main home + isolated agent homes).
- * Rollout filenames stamp their start in LOCAL time (rollout-<ts>-<uuid>.jsonl,
- * verified 2026-08-06: an 18-26-03 filename opens with an 01:26Z first event),
- * and the day dirs are local dates — iterate days by calendar date, not 24h
+ * Rollout filenames and day directories use local calendar time, while event timestamps can use UTC.
+ * Iterate days by calendar date instead of 24-hour offsets.
  * steps, so a DST boundary cannot skip a dir.
  */
-function rolloutTokensIn(windows: Array<[number, number]>): Record<'astra' | 'sol', number> {
+function rolloutTokensIn(windows: Array<[number, number]>): { lanes: Record<'astra' | 'sol', number>; effort: Record<'astra' | 'sol', EffortTokens> } {
   const roots = getRolloutRoots();
   const lanes: Record<'astra' | 'sol', number> = { astra: 0, sol: 0 };
-  if (roots.length === 0) return lanes;
+  const effort: Record<'astra' | 'sol', EffortTokens> = { astra: {}, sol: {} };
+  if (roots.length === 0) return { lanes, effort };
   const lo = Math.min(...windows.map(w => w[0]));
   const hi = Math.max(...windows.map(w => w[1]));
   for (const root of roots) {
@@ -374,11 +412,14 @@ function rolloutTokensIn(windows: Array<[number, number]>): Record<'astra' | 'so
         try { mtime = statSync(p).mtimeMs; } catch { continue; }
         if (!windows.some(([a, b]) => start <= b && mtime >= a)) continue;
         const result = lastRolloutOutputTokens(p);
-        if (result) lanes[result.lane] += result.outputTokens;
+        if (result) {
+          lanes[result.lane] += result.outputTokens;
+          addEffort(effort[result.lane], result.effort, result.outputTokens);
+        }
       }
     }
   }
-  return lanes;
+  return { lanes, effort };
 }
 
 type Lane = 'astra' | 'sol';
@@ -403,10 +444,8 @@ export function laneFromModel(model: string): Lane | null {
 }
 
 /**
- * The model id lives in the rollout's FIRST line (session_meta), which carries the full
- * instructions payload — 20 KB+ on a real codex run (verified 2026-09-17: first "model" at byte
- * 22152). A fixed 4 KB head read never reached it, so every rollout fell to the astra default.
- * Read the whole first line (capped), then fall back to any "model" in the text handed in.
+ * The model ID lives in the first rollout line (session_meta), after the instructions payload. A
+ * fixed-size prefix can miss it. Read the whole first line (capped), then fall back to any model field in the text.
  */
 const HEAD_CAP = 1024 * 1024;
 function rolloutModel(path: string, size: number, tailText: string): string {
@@ -422,11 +461,37 @@ function rolloutModel(path: string, size: number, tailText: string): string {
 }
 
 /**
+ * The reasoning effort a rollout ran at: codex writes it into every turn's turn_context line. The last one in the
+ * tail wins (the run's latest turn); a short rollout whose tail holds none is read from its head. "" when absent.
+ */
+const TURN_EFFORT = /"type":"turn_context".*?"effort":"([a-z]+)"/;
+export function rolloutEffort(path: string, size: number, tailText: string): string {
+  const fromLines = (text: string, last: boolean): string => {
+    const lines = text.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const m = TURN_EFFORT.exec(lines[last ? lines.length - 1 - i : i]!);
+      if (m) return m[1]!;
+    }
+    return '';
+  };
+  const tail = fromLines(tailText, true);
+  if (tail) return tail;
+  try {
+    const fd = openSync(path, 'r');
+    try {
+      const buf = Buffer.alloc(Math.min(HEAD_CAP, size));
+      const read = readSync(fd, buf, 0, buf.length, 0);
+      return fromLines(buf.subarray(0, read).toString('utf-8'), false);
+    } finally { closeSync(fd); }
+  } catch { return ''; }
+}
+
+/**
  * A rollout's token_count events are CUMULATIVE — the last one is the total.
  * Read only the tail: rollouts reach MB and the statusline ticks every 5s.
  * Returns { lane, outputTokens } or null if not found.
  */
-function lastRolloutOutputTokens(path: string): { lane: Lane; outputTokens: number } | null {
+function lastRolloutOutputTokens(path: string): { lane: Lane; outputTokens: number; effort: string } | null {
   try {
     const size = statSync(path).size;
     // Tail first: the last token_count is the rollout's total.
@@ -446,7 +511,7 @@ function lastRolloutOutputTokens(path: string): { lane: Lane; outputTokens: numb
         const out = Number(e?.payload?.info?.total_token_usage?.output_tokens ?? 0);
         if (out > 0) {
           const lane = laneFromModel(rolloutModel(path, size, text));
-          return lane ? { lane, outputTokens: out } : null;
+          return lane ? { lane, outputTokens: out, effort: rolloutEffort(path, size, text) } : null;
         }
       } catch { /* clipped line at the tail boundary — keep scanning back */ }
     }
@@ -522,6 +587,8 @@ export function computeMix(sessionId: string, transcriptOverride?: string): Mix 
     total: 0,
     crossVendor: false,
     unknownModels: [],
+    effort: zeroEffort(),
+    laneEffort: {},
   };
   // A session id becomes a filename under STATE_DIR: only a plain token may pass,
   // never path separators or "..".
@@ -540,8 +607,8 @@ export function computeMix(sessionId: string, transcriptOverride?: string): Mix 
   const subagentDir = join(dirname(main), sessionId, 'subagents');
   const files = [main];
   if (existsSync(subagentDir)) {
-    for (const f of readdirSync(subagentDir)) {
-      if (f.startsWith('agent-') && f.endsWith('.jsonl')) files.push(join(subagentDir, f));
+    for (const dir of subagentDirs(subagentDir)) for (const f of readdirSync(dir)) {
+      if (f.startsWith('agent-') && f.endsWith('.jsonl')) files.push(join(dir, f));
     }
   }
 
@@ -564,19 +631,27 @@ export function computeMix(sessionId: string, transcriptOverride?: string): Mix 
   // (Inference subprocesses never reach the transcript). Astra and Sol take the larger of rollout and log, since an
   // agent's Worker run appears in both; every other lane is measured by the log alone.
   const rungs = { ...state.tokens };
+  // A copy: the persisted fold state holds transcript effort only, so logged calls are added fresh each read.
+  const effort = Object.fromEntries(RUNGS.map((r) => [r, { ...state.effort[r] }])) as Record<EffortLevel, EffortTokens>;
+  const laneEffort: Partial<Record<UseLane, EffortTokens>> = {};
   const logged: Record<LoggedLane, number> = zeroLogged();
   const loggedCodex = { astra: 0, sol: 0 };
   const seen = new Set<string>();
   for (const use of readModelUse(sessionId)) {
     const rung = rungForModel(use.model);
     const lane = rung ? null : laneForUse(use.model);
-    if (rung) rungs[rung] += use.output;
-    else if (lane === "astra" || lane === "sol") loggedCodex[lane] += use.output;
-    else if (lane) logged[lane] += use.output;
+    if (rung) { rungs[rung] += use.output; addEffort(effort[rung], use.effort, use.output); }
+    else if (lane) {
+      if (lane === "astra" || lane === "sol") loggedCodex[lane] += use.output;
+      else logged[lane] += use.output;
+      addEffort((laneEffort[lane] ??= {}), use.effort, use.output);
+    }
     if (rung || lane) seen.add(rung ?? lane!);
   }
+  // Astra and Sol take the larger of rollout and log (see above); their effort comes from the same source.
+  for (const l of ['astra', 'sol'] as const) if (cv.lanes[l] > loggedCodex[l]) laneEffort[l] = cv.effort[l];
   const lanes = { astra: Math.max(cv.lanes.astra, loggedCodex.astra), sol: Math.max(cv.lanes.sol, loggedCodex.sol) };
-  // ONE denominator across all rungs + lanes (principal 2026-08-06 / 2026-09-17): every share sums to 100 together.
+  // ONE denominator across all rungs + lanes: every share sums to 100 together.
   const combined = toPct({ ...rungs, ...lanes, ...logged });
   const astraPct = combined.astra;
   const lanePct = { astra: combined.astra, sol: combined.sol };
@@ -596,6 +671,8 @@ export function computeMix(sessionId: string, transcriptOverride?: string): Mix 
     total: RUNGS.reduce((s, r) => s + rungs[r], 0) + totalLaneTokens,
     crossVendor: cv.used || seen.has("astra") || seen.has("sol"),
     unknownModels: state.unknownModels,
+    effort,
+    laneEffort,
   };
 }
 
@@ -609,7 +686,13 @@ export function mixKvText(mix: Mix): string {
     .map(([lane, pct]) => `mix_${lane}=${pct}`)
     .join('\n');
   const loggedLines = LOGGED_LANES.map(l => `mix_${l}=${mix.loggedPct[l]}`).join('\n');
-  return `${rungLines}\n${laneLines}\n${loggedLines}\nmix_total=${mix.total}\nmix_astra_used=${mix.crossVendor ? 1 : 0}`;
+  // eff_<rung>=high:7000,medium:300 — levels with tokens, most tokens first; omitted when the rung has none.
+  // Non-Claude lanes follow the rungs in roster order, eff_sol=high:900 (R200).
+  const effortLines = ([...RUNGS.map((r) => [r, mix.effort?.[r]]), ...USE_LANES.map((l) => [l, mix.laneEffort?.[l]])] as Array<[string, EffortTokens | undefined]>).flatMap(([key, levels]) => {
+    const parts = Object.entries(levels ?? {}).filter(([, n]) => (n ?? 0) > 0).sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0));
+    return parts.length ? [`eff_${key}=${parts.map(([l, n]) => `${l}:${Math.round(n ?? 0)}`).join(',')}`] : [];
+  });
+  return `${rungLines}\n${laneLines}\n${loggedLines}\nmix_total=${mix.total}\nmix_astra_used=${mix.crossVendor ? 1 : 0}${effortLines.map((l) => `\n${l}`).join('')}`;
 }
 
 // ── CLI ──────────────────────────────────────────────────────────────────────

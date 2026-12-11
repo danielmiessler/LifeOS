@@ -25,27 +25,45 @@ import type { ConduitEvent } from "./types.ts";
 import { CONDUIT_VERSION } from "./version.ts";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 
+/** One poll step that threw. The poll still runs every other step, but the failure is
+ * reported instead of passing for an idle day (public issue #2707, @drpaulobernardy). */
+export type StepFailure = { step: string; message: string };
+
+/** Run `fn`; on a throw, record it in `failures` and carry on. */
+export function isolated(failures: StepFailure[], step: string, fn: () => void): void {
+  try {
+    fn();
+  } catch (e) {
+    failures.push({ step, message: String((e as Error)?.message ?? e).split("\n")[0].slice(0, 200) });
+  }
+}
+
+/** The capture command's one-line report: the event count, plus every step that failed. */
+export function captureLine(n: number, failures: StepFailure[]): string {
+  const base = `captured ${n} event(s)`;
+  return failures.length ? `${base}, ${failures.length} step failure(s): ${failures.map((f) => `${f.step}: ${f.message}`).join("; ")}` : base;
+}
+
 /** Run one poll: gather from every enabled, fault-isolated adapter. */
-function runCapture(): number {
+function runCapture(failures: StepFailure[] = []): number {
   const config = loadConfig();
   if (!config.enabled) return 0;
 
   const events: ConduitEvent[] = [];
-  const runners: Array<[boolean, () => ConduitEvent[]]> = [
-    [config.sources.appFocus, () => captureAppFocus(config)],
-    [config.sources.git, () => captureGit(config)],
-    [config.sources.claudeSession, () => captureClaude()],
+  const runners: Array<[string, boolean, () => ConduitEvent[]]> = [
+    ["appFocus", config.sources.appFocus, () => captureAppFocus(config)],
+    ["git", config.sources.git, () => captureGit(config)],
+    ["claudeSession", config.sources.claudeSession, () => captureClaude()],
   ];
-  for (const [enabled, run] of runners) {
+  for (const [name, enabled, run] of runners) {
     if (!enabled) continue;
-    try {
+    // one adapter down never aborts the poll, but it is reported
+    isolated(failures, name, () => {
       for (const e of run()) {
         appendEvent(e);
         events.push(e);
       }
-    } catch {
-      /* one adapter down never aborts the poll */
-    }
+    });
   }
 
   // github is special-cased: its cursor must advance only over events that
@@ -53,27 +71,19 @@ function runCapture(): number {
   // adapter itself is a pure read.
   if (config.sources.github) {
     const appended: ConduitEvent[] = [];
-    try {
+    isolated(failures, "github", () => {
       for (const e of captureGithub(config)) {
         appendEvent(e);
         events.push(e);
         appended.push(e);
       }
-    } catch {
-      /* one adapter down never aborts the poll */
-    }
-    try {
-      commitGithubCursor(appended);
-    } catch {
-      /* cursor commit is best-effort — a miss re-scans (SHA-deduped) next poll */
-    }
+    });
+    // a missed cursor commit re-scans (SHA-deduped) next poll
+    isolated(failures, "github-cursor", () => commitGithubCursor(appended));
   }
 
-  try {
-    lazyRollUnrolledDays();
-  } catch {
-    /* the FS tail (rollup/prune/state) is best-effort — never abort the poll */
-  }
+  // the FS tail (rollup/prune/state) never aborts the poll
+  isolated(failures, "rollup", () => lazyRollUnrolledDays(failures));
   return events.length;
 }
 
@@ -82,24 +92,20 @@ function runCapture(): number {
  * A multi-day gap (laptop asleep over a weekend coalesces into a single wake-up poll)
  * therefore loses no days; each un-rolled day gets its record before its raw is pruned.
  */
-function lazyRollUnrolledDays(): void {
+function lazyRollUnrolledDays(failures: StepFailure[] = []): void {
   const today = localDate(new Date());
   const config = loadConfig();
   for (const date of listEventDates()) {
     if (date >= today || dailyRecordExists(date)) continue;
-    try {
+    // one bad day never blocks the others
+    isolated(failures, `rollup ${date}`, () => {
       const rec = buildDailyRecord(date, readDayEvents(date), config.pollIntervalSec, CONDUIT_VERSION);
       writeDailyRecord(rec);
       writeState({ lastRollupDate: date });
-    } catch {
-      /* one bad day never blocks the others */
-    }
+    });
   }
-  try {
-    pruneOldEvents(config.retentionDays); // discard raw beyond retention (guarded by record-exists)
-  } catch {
-    /* ignore */
-  }
+  // discard raw beyond retention (guarded by record-exists)
+  isolated(failures, "prune", () => pruneOldEvents(config.retentionDays));
   writeState({ lastCaptureDate: today });
 }
 
@@ -142,11 +148,18 @@ function doInit(): void {
   }
 }
 
-const cmd = process.argv[2] ?? "status";
+const cmd = import.meta.main ? (process.argv[2] ?? "status") : "";
 switch (cmd) {
+  case "": break; // imported (tests): run no command
   case "capture": {
-    const n = runCapture();
-    console.log(`captured ${n} event(s)`);
+    const failures: StepFailure[] = [];
+    const n = runCapture(failures);
+    console.log(captureLine(n, failures));
+    // A failed step exits 1 and lands in the job's error log, so a fault never reads as an idle day.
+    if (failures.length) {
+      console.error(captureLine(n, failures));
+      process.exitCode = 1;
+    }
     break;
   }
   case "rollup":

@@ -29,7 +29,3 @@ Unranked bullets (a "More options" list) and the source links in "What's moving"
 ## Exit codes
 
 `0` every check passed · `1` a check failed (each failure printed) · `2` no file given or a file could not be read.
-
-## Tests
-
-The synthetic-fixture tests in `CheckHistory.test.ts` live in the maintainer source tree and are not in the public release; there, `bun test ./skills/Gifts` runs them.

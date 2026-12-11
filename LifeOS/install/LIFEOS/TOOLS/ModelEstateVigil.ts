@@ -18,7 +18,7 @@ export function estateEvent(e: {
 }): VigilEvent {
   return {
     id: randomUUID(), source: e.source, ts: new Date().toISOString(), kind: "ai", severity: e.severity,
-    title: e.title.slice(0, 200), summary: e.summary.slice(0, 1200), ref: null, url: null,
+    title: e.title.slice(0, 140), summary: e.summary.slice(0, 1000), ref: null, url: null, // the event limits (REPLAY/lib/refuse.ts validateEvent); a longer text was refused whole and the line lost
     privacy_class: "personal", dedup_key: e.dedup, ...(e.meta ? { meta: e.meta } : {}),
   };
 }
@@ -39,16 +39,49 @@ export function laneMoves(before: RegistryExport | null, after: RegistryExport):
     .map((e) => ({ lane: e.lane, from: before.lanes[e.lane].id, to: e.id }));
 }
 
-/** One line per daily model-sync run. */
-export function modelSyncEvent(moves: LaneMove[], problems: string[], day: string): VigilEvent {
+/** What the rest of a release-day run did after the moves (Model Estate ISA F6). Every field is optional: a quiet run has none. */
+export interface SyncReport {
+  /** New id → its price in plain words (`$2 in / $10 out`), or null when no price table bills it. */
+  prices?: Record<string, string | null>;
+  /** The registry commit (ISC-60): its short sha, or the reason it did not land. */
+  commit?: { sha: string | null; error?: string };
+  /** The tests that name a moved id (ISC-61). */
+  tests?: { files: number; pass: number; fail: number; failing: string[] } | null;
+  /** Gauntlet lanes a move created (ISC-64..66). */
+  bench?: string[];
+}
+
+/** The moved lanes grouped by the id they moved to, so twelve OpenAI lanes moving to one Sol read as one move. Pure. */
+function movesByTarget(moves: LaneMove[]): Array<{ to: string; from: string[]; lanes: string[] }> {
+  const by = new Map<string, { to: string; from: Set<string>; lanes: string[] }>();
+  for (const m of moves) { const g = by.get(m.to) ?? { to: m.to, from: new Set(), lanes: [] }; g.from.add(m.from); g.lanes.push(m.lane); by.set(m.to, g); }
+  return [...by.values()].map((g) => ({ to: g.to, from: [...g.from], lanes: g.lanes }));
+}
+
+/** One line per daily model-sync run. A run that moved a lane names the moves, then the price, commit, tests and bench lanes it handled. */
+export function modelSyncEvent(moves: LaneMove[], problems: string[], day: string, report: SyncReport = {}): VigilEvent {
   const moved = moves.map((m) => `${m.lane}: ${m.from} → ${m.to}`);
+  const groups = movesByTarget(moves);
+  const moveText = groups.map((g) => {
+    const price = report.prices?.[g.to];
+    return `${g.from.join(", ")} → ${g.to}${price ? ` (${price})` : ""} on ${g.lanes.length} lane${g.lanes.length === 1 ? "" : "s"}`;
+  });
+  const after: string[] = [];
+  if (moves.length && report.commit) after.push(report.commit.sha ? `Committed ${report.commit.sha}.` : `Not committed: ${report.commit.error ?? "unknown"}.`);
+  if (moves.length && report.tests) {
+    const t = report.tests;
+    after.push(t.fail ? `Tests naming them: ${t.pass} pass, ${t.fail} fail (${t.failing.slice(0, 3).join("; ")}${t.failing.length > 3 ? "; …" : ""}).` : `Tests naming them: all ${t.pass} pass.`);
+  } else if (moves.length && report.tests === null) after.push("Tests naming them did not run.");
+  if (moves.length && report.bench?.length) after.push(`New bench lane${report.bench.length === 1 ? "" : "s"}: ${report.bench.join(", ")}.`);
   return estateEvent({
     source: "model-sync",
+    // Medium reaches the digest. High would route to a text, which Vigil sends only for text-trusted sources;
+    // model-sync is not one yet (ISC-63, held for the principal), and an untrusted high lands in Pulse alone.
     severity: moves.length ? "medium" : problems.length ? "low" : "info",
-    title: moves.length ? `Models moved: ${moves.map((m) => m.lane).join(", ")}` : "Model sync ran: nothing moved",
-    summary: [moves.length ? `Moved ${moves.length} lane(s): ${moved.join("; ")}.` : "No lane moved.", ...problems].join(" "),
+    title: moves.length ? `Models moved: ${groups.map((g) => g.to).join(", ")}` : "Model sync ran: nothing moved",
+    summary: [moves.length ? `Moved ${moveText.join("; ")}.` : "No lane moved.", ...after, ...problems].join(" "),
     dedup: `model-sync:${day}:${moved.join("|") || "none"}`,
-    meta: { moved: moves.length, problems: problems.length },
+    meta: { moved: moves.length, problems: problems.length, ...(report.commit?.sha ? { commit: report.commit.sha } : {}), ...(report.tests ? { tests_failed: report.tests.fail } : {}) },
   });
 }
 

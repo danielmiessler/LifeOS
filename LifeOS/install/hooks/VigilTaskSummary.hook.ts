@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.1
+ * @version 1.0.1.3
  * VigilTaskSummary.hook.ts — logs one Vigil event per finished task that changed something.
  *
  * TRIGGER: Stop (async, so it never holds the turn).
@@ -8,9 +8,9 @@
  * contract reserves for turns that mutated something. Conversational turns log nothing.
  * The event is `info`, so policy.json routes it to the dashboard only, never a text.
  *
- * Written through STATVS writeEvent (hooks/lib/handoff-state writeStatvsEvent; STATVS migration Lane E2): in p1 that is
+ * Written through Replay writeEvent (hooks/lib/handoff-state writeReplayEvent; Replay migration Lane E2): in p1 that is
  * Vigil's local outbox, which the five-minute tick ships to the store, plus the record under dual-write. A refusal or a
- * missing STATVS prints one stderr line and nothing else.
+ * missing Replay prints one stderr line and nothing else.
  * Public: ships with the Vigil engine it imports (classification.txt: public LIFEOS/VIGIL/, publish ISA F5).
  * Fail-soft by contract: always exits 0.
  */
@@ -18,22 +18,23 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import { readJson, statePath, writeJson } from "../LIFEOS/VIGIL/State";
-import { statvsIndexPath, writeStatvsEvent } from "./lib/handoff-state";
+import { stripPrivateContent } from "../LIFEOS/TOOLS/CaptureEnvelope";
+import { replayIndexPath, writeReplayEvent } from "./lib/handoff-state";
 
-/** The event this hook writes: Vigil's event shape, as STATVS writeEvent takes it. */
+/** The event this hook writes: Vigil's event shape, as Replay writeEvent takes it. */
 export type TaskEvent = {
   id: string; source: string; ts: string; kind: string; severity: string; title: string; summary: string;
   ref: string | null; url: string | null; privacy_class: string; dedup_key: string; meta?: Record<string, unknown>;
 };
 
 /**
- * The refusal rules STATVS's event writer applies (STATVS `validateEvent`), loaded by the same computed, optional path
- * as the writer. LIFEOS/STATVS ships in every payload; the optional load only covers an install whose STATVS was
- * removed. With no STATVS there is no rule to check and no writer either, so the event is kept as built and
- * writeStatvsEvent reports it unwritten.
+ * The refusal rules Replay's event writer applies (Replay `validateEvent`), loaded by the same computed, optional path
+ * as the writer. LIFEOS/REPLAY ships in every payload; the optional load only covers an install whose Replay was
+ * removed. With no Replay there is no rule to check and no writer either, so the event is kept as built and
+ * writeReplayEvent reports it unwritten.
  */
 function validator(): ((event: unknown) => void) | null {
-  const path = statvsIndexPath();
+  const path = replayIndexPath();
   if (!existsSync(path)) return null;
   return (require(path) as { validateEvent: (event: unknown) => void }).validateEvent;
 }
@@ -67,32 +68,54 @@ export function leadLine(answer: string): string {
   return "Task finished";
 }
 
+function validateWithIsaPointers(event: TaskEvent, check: (event: unknown) => void): TaskEvent | null {
+  try { check(event); return event; } catch { /* retry without the ISA path */ }
+  let candidate = event;
+  if (candidate.ref !== null) {
+    candidate = { ...candidate, ref: null };
+    try { check(candidate); return candidate; } catch { /* the slug itself may be refused */ }
+  }
+  if (candidate.meta?.isa != null) {
+    candidate = { ...candidate, meta: { ...candidate.meta, isa: null } };
+    try { check(candidate); return candidate; } catch { /* no ISA fields remain */ }
+  }
+  return null;
+}
+
 export function buildEvent(answer: string, session: string, cwd: string, isa: string | null, now = new Date(), validate?: ((event: unknown) => void) | null): TaskEvent | null {
-  const changes = sectionBullets(answer, /^🔧\s*CHANGE:/u);
+  const publicAnswer = stripPrivateContent(answer);
   if (!/^🔧\s*CHANGE:/mu.test(answer.split("\n").map((l) => l.trim()).join("\n"))) return null;
-  const verify = sectionBullets(answer, /^✅\s*VERIFY:/u);
+  const changeSection = /^🔧\s*CHANGE:/u;
+  const verifySection = /^✅\s*VERIFY:/u;
+  const changes = sectionBullets(publicAnswer, changeSection);
+  const verify = sectionBullets(publicAnswer, verifySection);
+  const stripped = publicAnswer !== answer;
+  const changeCount = stripped ? sectionBullets(answer, changeSection).length : changes.length;
+  const verifyCount = stripped ? sectionBullets(answer, verifySection).length : verify.length;
+  const counts = `Changed ${changeCount}, verified ${verifyCount}.`;
   const project = cwd ? basename(cwd) : "unknown";
-  const key = createHash("sha256").update(`${session}\n${changes.join("\n")}\n${verify.join("\n")}`).digest("hex").slice(0, 12);
+  const key = createHash("sha256").update(`${session}\n${changes.join("\n")}\n${verify.join("\n")}${stripped ? `\n${counts}` : ""}`).digest("hex").slice(0, 12);
   const summary = [
     changes.length ? `Changed: ${changes.join("; ")}.` : "",
     verify.length ? `Verified: ${verify.join("; ")}.` : "",
   ].filter(Boolean).join(" ");
+  const privateOnly = stripped && !summary;
   const base: TaskEvent = {
     id: randomUUID(), source: SOURCE, ts: now.toISOString(), kind: "life", severity: "info",
-    title: `${project}: ${leadLine(answer)}`.slice(0, 140),
-    summary: (summary || "Work changed something; no bullets given.").slice(0, 1000),
+    title: `${project}: ${privateOnly ? "task finished" : leadLine(publicAnswer)}`.slice(0, 140),
+    summary: (privateOnly ? counts : summary || "Work changed something; no bullets given.").slice(0, 1000),
     ref: isa ? `MEMORY/WORK/${isa}/ISA.md` : null, url: null, privacy_class: "personal",
     dedup_key: `${SOURCE}:${session || "nosession"}:${key}`,
-    meta: { session: session || null, project, isa, changes: changes.length, verified: verify.length },
+    meta: { session: session || null, project, isa, changes: changeCount, verified: verifyCount },
   };
-  // Loaded only once there is an event to check, so a turn that changed nothing never loads STATVS.
+  // Loaded only once there is an event to check, so a turn that changed nothing never loads Replay.
   const check = validate === undefined ? validator() : validate;
-  try { check?.(base); return base; }
-  catch {
-    // The answer quoted something the schema refuses (a token shape, an email header): keep the
-    // fact that the task happened, drop the text.
-    return { ...base, title: `${project}: task finished`, summary: `Changed ${changes.length} things, verified ${verify.length}. Text withheld: it failed Vigil's content check.` };
-  }
+  if (!check) return base;
+  return validateWithIsaPointers(base, check) ?? validateWithIsaPointers({
+    ...base,
+    title: `${project}: task finished`,
+    summary: `${counts} Text withheld: it failed Vigil's content check.`,
+  }, check);
 }
 
 /** One event per turn: a gate-held turn fires Stop again with the same answer. */
@@ -115,7 +138,7 @@ async function main() {
     try { isa = findActiveSessionByUUID(session)?.slug ?? null; } catch {}
     const event = buildEvent(answer, session, String((input as { cwd?: unknown }).cwd ?? ""), isa);
     if (!event || alreadyLogged(session || "nosession", event.dedup_key)) return;
-    const written = writeStatvsEvent(event);
+    const written = writeReplayEvent(event);
     if (!written.ok) console.error("[VigilTaskSummary] event not written:", written.reason);
   } catch (err) { console.error("[VigilTaskSummary]", err instanceof Error ? err.message : err); }
 }

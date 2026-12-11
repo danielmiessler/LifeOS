@@ -19,6 +19,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
+import { confinedPath } from '../../../LIFEOS/TOOLS/lib/Boundary.ts';
 import { tmpdir } from 'node:os';
 import { parseArgs } from 'node:util';
 import { invariant } from '../../../LIFEOS/TOOLS/Invariant.ts';
@@ -28,7 +29,7 @@ import type { AssertResult } from './Assertions.ts';
 
 export const NARRATION_MATCH_VERSION = '1.1.0';
 
-// ── Thresholds (calibrated 2026-10-15 on the r3 and r4 films and the v3 slice; evidence in NarrationMatch.help.md) ──
+// ── Narration matching thresholds. See NarrationMatch.help.md. ──
 export const THRESHOLDS = {
   /** A frame is blank when luma stddev AND edge density are both under their floors. */
   blankStdFloor: 6,
@@ -62,7 +63,7 @@ export type Sentence = { text: string; start: number; end: number; beat: string 
 /**
  * `feature` is the feature the narration is about during the shot; `shows` is the feature its asset actually
  * shows (from the asset audit). When both are given and differ, the shot borrows another feature's screen, which
- * no judge can see from pixels alone (2026-10-15: both vendors scored HillClimb narration over the Review page 1.0).
+ * a pixel judge cannot identify without knowing the intended feature.
  */
 export type Shot = { start: number; end: number; label?: string; asset?: string; rest?: number; beat?: string; feature?: string; shows?: string };
 export type Frame = { w: number; h: number; data: Uint8Array };
@@ -121,8 +122,9 @@ export function wordsFromJson(raw: unknown, baseDir: string, offsets?: Record<st
     if (typeof row.segmentId !== 'string' || typeof row.timestampsFile !== 'string') continue;
     const offset = offsets[row.segmentId];
     if (typeof offset !== 'number') continue;
-    const file = resolve(baseDir, row.timestampsFile);
-    if (!existsSync(file)) throw new UsageError(`manifest segment ${row.segmentId}: ${file} not found`);
+    const file = confinedPath(baseDir, row.timestampsFile);
+    if (!file) throw new UsageError(`manifest segment ${row.segmentId}: timestamps must stay under the manifest directory`);
+    if (!existsSync(file) || !statSync(file).isFile()) throw new UsageError(`manifest segment ${row.segmentId}: timestamps file not found`);
     const seg = JSON.parse(readFileSync(file, 'utf8')) as { words?: unknown[] };
     if (!Array.isArray(seg.words)) throw new UsageError(`manifest segment ${row.segmentId}: no words list`);
     const trimStart = typeof row.trim?.startMs === 'number' ? row.trim.startMs / 1000 : 0;
@@ -597,7 +599,7 @@ export function buildNarrationReceipt(a: { video: string; sha256: string; size: 
     brief_sha256: a.brief ? createHash('sha256').update(a.brief).digest('hex') : null,
     ideal_state: { kind: 'ask', sha256: createHash('sha256').update(narrationText + (a.brief ?? '')).digest('hex') },
     check_set: { version: createHash('sha256').update(JSON.stringify({ t: a.thresholds, shots: a.shots.map(({ start, end, label, asset, beat, feature, shows }) => ({ start, end, label, asset, beat, feature, shows })) })).digest('hex'), source: null },
-    evaluators: { 'narration-match': NARRATION_MATCH_VERSION, ...(a.judged ? { judge: 'VisionJudge panel (openai+anthropic), unearned' } : {}) },
+    evaluators: { 'narration-match': NARRATION_MATCH_VERSION, ...(a.judged ? { judge: 'visionjudge-panel:openai+anthropic:unearned' } : {}) },
     destination: 'none', verdict_at_boundary: { verdict, counts, findings: findings.length, at: ran_at },
   };
 }

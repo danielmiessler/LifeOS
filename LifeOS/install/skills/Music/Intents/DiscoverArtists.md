@@ -9,7 +9,7 @@
 - Output is grouped by anchor using the `Because you have <Anchor> → ...` line, each new artist tagged honestly as safe fit (clearly in lane) or stretch (adjacent reach), with a starter track offered per new artist so they can sample fast.
 - Each new artist's offered starter track is a representative recording of that artist, and when the Taste Profile states a recording or production preference, an artist whose catalog does not meet it is left out.
 - The list is kept tight: each anchor (or cluster) carries only a few high-confidence finds, never more than its 2–4, rather than a flood.
-- Every new artist and starter track exists as named and is credited to the right artist, confirmed by a fetched source or a Spotify search hit; one that could not be confirmed is marked unverified, never stated as fact.
+- Every new artist and starter track exists as named and is credited to the right artist, confirmed by a fetched source or an Apple Music catalog hit; one that could not be confirmed is marked unverified, never stated as fact.
 - The answer offers to log keepers via AddMusic, tagged 👂 until they confirm they're favorites.
 
 ## Anti-criteria
@@ -23,4 +23,4 @@
 
 ## Tool contract
 
-Existence check, when the Spotify skill is installed (otherwise a fetched web source): `bun skills/Spotify/Tools/Spotify.ts search --query "<artist> <track>" --type track` (or `--type artist` / `--type album`). Search needs the Spotify app keys (`SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`) but no user sign-in or refresh token.
+Existence check: `curl -s "https://itunes.apple.com/search?entity=song&limit=5&term=<artist>+<track>"` (or `entity=musicArtist` / `entity=album`): Apple's public catalog search, no key. A hit with the right artist confirms it; otherwise fetch another source.

@@ -2,7 +2,7 @@
 name: Visualize
 metadata:
   short-description: "Visualizes anything as a short console summary plus a designed HTML page, with every fact labelled by where it came from."
-version: 1.2.3
+version: 1.0.2.8
 evals:
   deterministic:
     - command: "bun LIFEOS/TOOLS/SkillHygieneGate.ts --skill Visualize"
@@ -66,7 +66,7 @@ Flags shared by both renderers (`--check` validates without writing):
 
 ## Gotchas
 
-- **"Visualize" on a physical plan is still this skill.** A request to visualize a drum-kit order was once built as a hand-written one-off page because the description only named code. The Plan route and renderer exist so that doesn't happen again. (2026-09-24)
+- **Use the Plan route and renderer for physical plans.**
 - **Share hosts serve HTML under `Content-Security-Policy: sandbox`**, which blocks every script, and their preview page shows HTML as source. A scripted page uploaded raw renders blank; upload the baked copy and give the raw link. (2026-10-06) The same sandbox blocks new tabs, so a `target="_blank"` link does nothing on a plain click; `Bake.ts` strips those targets, so link rows only work in the baked copy. (2026-10-12)
 
 ## Examples

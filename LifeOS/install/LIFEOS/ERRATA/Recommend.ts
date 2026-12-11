@@ -22,7 +22,7 @@
  * add_rule). No id of any kind reaches the model.
  *
  * Glance then checks every recommendation in one judgeMany pool. The check item (recommendation,
- * rule, existing Upgrades, target head, examples) asks whether it is already done or queued, whether
+ * rule, existing Upgrades, examples) asks whether it is already done or queued, whether
  * it answers an enforce_rule cluster with more prose, and whether it would have prevented the
  * exemplars. The doctrine check (ISC-55) retrieves the DOCTRINE_RULES rules nearest the change with
  * the same BM25 retriever over the same rule index coverage uses (the covering rule's own section
@@ -40,16 +40,20 @@
  * Survivors go to LIFEOS/USER/ERRATA/v4/recommendations-<date>.jsonl and the dropped ones, with their
  * reasons, to recommendations-dropped-<date>.jsonl. Only `--file` writes to the Upgrades store
  * (`source: errata`, deduped there by claim hash), each record citing at least MIN_EXEMPLARS
- * exchange ids, and appends the filing to filed.jsonl so the weekly report can show the cluster's
- * rate before and after its Upgrade was applied.
+ * exchange ids and listing as `answers` the ledger ids of the errata its exemplars captured (answersFor, ISC-243), and
+ * appends the filing to filed.jsonl so the weekly report can show the cluster's rate before and after its Upgrade was
+ * applied. The weekly pass runs with filing on (ISC-242).
  */
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { judgeMany, type CallerConfig } from "../ASSAY/Assay";
 import { invariant, InvariantViolation } from "../TOOLS/Invariant";
 import { inference, openAiModelForLevel, type InferenceOptions, type InferenceResult } from "../TOOLS/Inference";
-import { addUpgrade as addUpgradeReal, getUpgrade as getUpgradeReal, listUpgrades as listUpgradesReal, type UpgradeInput, type UpgradeRecord } from "../TOOLS/Upgrades";
-import { v4Dir, type Exchange } from "./Exchanges";
+import { loadLifeosConfig } from "../TOOLS/LifeosConfig";
+import { addUpgrade as addUpgradeReal, getUpgrade as getUpgradeReal, isAnswerRef, listUpgrades as listUpgradesReal, type UpgradeInput, type UpgradeRecord } from "../TOOLS/Upgrades";
+import { captureIndex, captureMatch, loadExchanges, nextPromptTimes, v4Dir, type Exchange } from "./Exchanges";
+import { ERRATA_DIR, ErrataStore } from "./Store";
+import type { Erratum } from "./Schema";
 import { exchangeView, scrub, STATE_MAX } from "./Triage4";
 import { ACT_CALLER, DOCTRINE_DROP_OF, DOCTRINE_DROPS, DOCTRINE_QUESTION_IDS, DOCTRINE_QUESTIONS, REC_QUESTIONS, RULE_QUESTIONS, doctrineYes, recommendationDrops, recommendationFlags, validRecCheck, type ActCuts, type DoctrineQuestion, type DropReason, type Flag, type FixType, type RecCheck } from "./ActQuestions";
 import { actCaller, ruleExcerpt, type CoverageEntry, type Failure } from "./Coverage";
@@ -61,10 +65,8 @@ export const MAX_EXEMPLARS = 8;
 /** Clusters considered per fix type (enforce_rule, add_rule). */
 export const TOP_PER_FIX = 5;
 /**
- * Doctrine rules set beside each recommendation for the conflict check. Ten: on 2026-09-27 the Route
- * paragraph that keeps lower verdicts advisory and records the old depth-check hook's retirement ranked ninth of 455
- * for the recommendation that made every router verdict binding, so eight left it out (the paragraph
- * that ranked eighth was its neighbour, "A MAX verdict is binding"). Each rule is also asked alone,
+ * Include nearby doctrine rules in the conflict check so a direct
+ * constraint can still reach the check when a related rule ranks higher. Each rule is also asked alone,
  * so the count costs calls, never excerpt room.
  */
 export const DOCTRINE_RULES = 10;
@@ -80,7 +82,6 @@ export const FIX_TYPES: readonly FixType[] = ["enforce_rule", "add_rule"];
 export const REC_LEVEL = "max" as const;
 const MODEL_TIMEOUT_MS = 300_000;
 const CALL_TIMEOUT_MS = 15_000;
-const CLAUDE_ROOT = resolve(import.meta.dir, "../..");
 const OPEN_STATUSES: ReadonlySet<string> = new Set(["recommended", "accepted"]);
 const APPLIED_STATUSES: ReadonlySet<string> = new Set(["applied", "verified"]);
 
@@ -143,7 +144,7 @@ export function relatedUpgrades(upgrades: UpgradeRecord[], query: string, open =
 }
 
 /** One line per existing hook: its name and what its header says it does. */
-export function hookCatalog(root = CLAUDE_ROOT): string[] {
+export function hookCatalog(root = resolve(import.meta.dir, "../..")): string[] {
   const dir = join(root, "hooks");
   if (!existsSync(dir)) return [];
   return readdirSync(dir).filter((f) => f.endsWith(".hook.ts")).sort().map((f) => {
@@ -155,21 +156,6 @@ export function hookCatalog(root = CLAUDE_ROOT): string[] {
     const desc = (m?.[1] ?? first ?? "").replace(/\n \*/g, " ").replace(/\s+/g, " ").trim();
     return `${f}: ${head(scrub(desc), 200)}`;
   });
-}
-
-/** The start of the target file when it exists inside the LifeOS root, for the "already done?" check. */
-export function targetHead(target: string, root = CLAUDE_ROOT): string {
-  const rel = target.split(/\s+§|\s+\(|\s+—/)[0]!.trim().replace(/^~\/\.claude\//, "");
-  if (!rel || rel.startsWith("/") || rel.split(/[\\/]/).includes("..")) return "(target is not a path inside LifeOS)";
-  const p = resolve(root, rel);
-  try {
-    const real = realpathSync(p);
-    const inside = [realpathSync(root), ...["LIFEOS/USER", "LIFEOS/MEMORY"].flatMap((d) => { try { return [realpathSync(join(root, d))]; } catch { return []; } })]
-      .some((base) => real === base || real.startsWith(base + sep));
-    if (!inside) return "(target is outside LifeOS)";
-    if (!statSync(real).isFile()) return "(target is a directory)";
-    return head(scrub(readFileSync(real, "utf8").slice(0, 700)), 600);
-  } catch { return "(target does not exist yet)"; }
 }
 
 // ── Doctrine nearest a change (ISC-55) ──────────────────────────────────────
@@ -290,6 +276,17 @@ export function isLapse(r: Pick<Written, "target">): boolean {
   return r.target.trim().toLowerCase() === "none";
 }
 
+/** The dropped-list row of a lapse: never checked, so it carries no check answers. */
+function lapseRecommendation(d: Draft & { written: Written }): Recommendation {
+  const rec: Recommendation = {
+    ...d.written, cluster: d.c.key, bucket: d.c.bucket, rule: d.c.rule, fix_type: d.c.fix_type,
+    count: d.c.count, sessions: d.c.sessions, score: d.c.score, exemplar_ids: d.exemplarIds ?? d.ex.map((f) => f.ex.id),
+    model: d.model, level: REC_LEVEL, checks: null, drops: [LAPSE_DROP], flags: [], doctrine: [],
+  };
+  invariant(validRecommendation(rec), `invalid lapse recommendation for ${d.c.key}`);
+  return rec;
+}
+
 export function systemPrompt(fixType: FixType): string {
   return [
     "You improve LifeOS, a personal AI harness built on Claude Code: a system prompt, operational rules, the Algorithm doctrine, Claude Code hooks (PreToolUse guards, UserPromptSubmit injectors, Stop gates) in hooks/*.hook.ts, skills in skills/<Name>/SKILL.md, and TypeScript tools in LIFEOS/TOOLS/.",
@@ -300,7 +297,7 @@ export function systemPrompt(fixType: FixType): string {
       ? "A written rule already covers these failures (`rule`) and it was broken anyway. LifeOS's placement rule for fixes decides the shape: a hook may only check a property of an artifact the assistant produced (a file, a page, a deploy, a message about to be sent) or gate an irreversible act. A hook must never police how the assistant works or whether it remembered a rule it already has; a gate to catch the assistant ignoring loaded doctrine is the wrong fix, and so is more prose restating the same rule. Choose in this order. (1) If the broken rule is about a checkable artifact property or an irreversible act, a hook, test or check on that artifact; prefer extending an existing hook from `existing_hooks`. (2) Otherwise, if the exemplars show why the rule loses (buried, contradicted by another rule, too long, ambiguous, or not loaded where it applies), the doctrine change that fixes that cause: merge, move, shorten, or remove the conflicting text, naming the file and section and giving the exact words. (3) Otherwise set target to \"none\" and say in `change` that this is a lapse under a loaded rule that needs no patch."
       : "No written rule covers these failures. The change may be a new rule (name the file and section and give the exact words), or a hook, tool or skill change when that prevents the failure better. Check `existing_hooks` before proposing a new hook.",
     "`existing_upgrades` lists changes already queued or applied; never propose one of them again.",
-    'Return ONLY a JSON object: {"title": "<short name>", "target": "<file, hook or tool to create or edit, as a path relative to the LifeOS root, e.g. hooks/StopGates.hook.ts or LIFEOS/USER/CONFIG/OPERATIONAL_PREFERENCES.md § Section>", "change": "<what to write or enforce, specific enough to build from, at most 120 words>", "falsifier": "<the check that would show the change failed, at most 50 words>"}',
+    'Return ONLY a JSON object: {"title": "<short name>", "target": "<file, hook or tool to create or edit, as a path relative to the LifeOS root, e.g. hooks/StopGates.hook.ts or LIFEOS/USER/CONFIG/PREFERENCES.md § Section>", "change": "<what to write or enforce, specific enough to build from, at most 120 words>", "falsifier": "<the check that would show the change failed, at most 50 words>"}',
   ].join("\n");
 }
 
@@ -313,6 +310,10 @@ export type RecommendOptions = {
   listUpgrades?: () => UpgradeRecord[];
   addUpgrade?: (input: UpgradeInput) => { created: boolean; id: string; reason?: string };
   hooks?: string[];
+  /** The Errata ledger the exemplars' captured errata are looked up in; the ledger that holds `dir` when unset. */
+  errata?: () => Erratum[];
+  /** Every exchange, for each exemplar's next prompt in its session; the exchanges beside `dir` when unset. */
+  exchanges?: () => Pick<Exchange, "id" | "session" | "ts">[];
 };
 export type ByFix = Record<FixType, number>;
 export type RecommendResult = {
@@ -320,7 +321,17 @@ export type RecommendResult = {
   eligible_by_fix: ByFix; considered_by_fix: ByFix; considered_keys: string[];
   survivors: Recommendation[]; dropped: Recommendation[];
   filed: { cluster: string; upgrade_id: string; created: boolean }[]; paths: { survivors: string | null; dropped: string | null };
+  consentNeeded?: string;
 };
+
+/** Recommendation writing and rechecks both send conversation excerpts to inference. */
+export function recommendationConsentNeeded(): string | undefined {
+  try {
+    const config = loadLifeosConfig().integrations.errata as { recommendation_openai_consent?: boolean } | undefined;
+    if (config?.recommendation_openai_consent === true) return;
+  } catch { /* A missing or unreadable config carries no consent. */ }
+  return "Errata recommendations need consent to send conversation excerpts to OpenAI: set [integrations.errata] recommendation_openai_consent = true in LIFEOS_CONFIG.toml.";
+}
 
 const bucketToken = (bucket: string): string => `cluster:${bucket}`;
 const ruleToken = (rule: string): string => `rule:${rule}`;
@@ -334,30 +345,73 @@ export function chooseClusters(eligible: Cluster[], perFix = TOP_PER_FIX): Clust
   return FIX_TYPES.flatMap((ft) => eligible.filter((c) => c.fix_type === ft).sort(rank).slice(0, perFix));
 }
 
-/** Pure: is this cluster already under an open Upgrade (its bucket token, or its rule token)? */
-export function underOpenUpgrade(c: Pick<Cluster, "bucket" | "rule">, upgrades: UpgradeRecord[]): boolean {
+/** A cluster whose record was decided (applied, rejected, expired) this recently is not filed again: the answer stands. */
+export const REFILE_DAYS = 60;
+
+/**
+ * Pure: is this cluster already under an Upgrade (its bucket token, or its rule token)? An open record covers it, and so
+ * does one of any status filed in the last REFILE_DAYS days, so a weekly pass that files never re-files what was just
+ * rejected, expired or applied under new wording.
+ */
+export function underOpenUpgrade(c: Pick<Cluster, "bucket" | "rule">, upgrades: UpgradeRecord[], now: Date = new Date()): boolean {
   const tokens = [bucketToken(c.bucket), ...(c.rule ? [ruleToken(c.rule)] : [])];
-  return upgrades.some((u) => OPEN_STATUSES.has(u.status) && tokens.some((t) => upgradeText(u).includes(t)));
+  const recent = (u: UpgradeRecord) => now.getTime() - Date.parse(u.created) < REFILE_DAYS * 86_400_000;
+  return upgrades.some((u) => (OPEN_STATUSES.has(u.status) || recent(u)) && tokens.some((t) => upgradeText(u).includes(t)));
 }
 
 /** Pure: the Glance state for one recommendation, at most STATE_MAX chars. */
-export function checkState(w: Written, fixType: FixType, ruleText: string | null, existing: { status: string; claim: string }[], head0: string, examples: string[]): string {
-  const lim = { change: 700, rule: 450, existing: 140, head: 500, example: 220 };
+export function checkState(w: Written, fixType: FixType, ruleText: string | null, existing: { status: string; claim: string }[], examples: string[]): string {
+  const lim = { change: 700, rule: 450, existing: 140, example: 220 };
   for (let round = 0; round < 50; round++) {
     const out = JSON.stringify({
       recommendation: { title: head(scrub(w.title), 160), fix_type: fixType, target: head(scrub(w.target), 200), change: head(scrub(w.change), lim.change), falsifier: head(scrub(w.falsifier), 300) },
       rule: ruleText === null ? "(none: no written rule covers these failures)" : head(scrub(ruleText), lim.rule),
-      existing: { queued_or_applied: existing.map((e) => `${e.status}: ${head(e.claim, lim.existing)}`), target_head: head(head0, lim.head) },
+      existing: { queued_or_applied: existing.map((e) => `${e.status}: ${head(e.claim, lim.existing)}`) },
       examples: examples.map((e) => head(e, lim.example)),
     });
     if (out.length <= STATE_MAX) return out;
-    if (lim.head > 150) lim.head = Math.floor(lim.head * 0.7);
-    else if (lim.existing > 70) lim.existing = Math.floor(lim.existing * 0.8);
+    if (lim.existing > 70) lim.existing = Math.floor(lim.existing * 0.8);
     else if (lim.example > 90) lim.example = Math.floor(lim.example * 0.8);
     else if (lim.rule > 150) lim.rule = Math.floor(lim.rule * 0.8);
     else lim.change = Math.floor(lim.change * 0.8);
   }
   return JSON.stringify({ recommendation: { title: head(w.title, 120), fix_type: fixType, change: head(scrub(w.change), 800) } }).slice(0, STATE_MAX);
+}
+
+/**
+ * The errata a filed record answers (ISC-243): for each exemplar the exchange extract marked `captured`, the ledger row
+ * that captured it, by the extract's own join (Exchanges.captureMatch): same session, then the same words, else an
+ * erratum stamped inside the capture window; the nearest in time wins. An exchange carries no prompt index, so no
+ * `session:turn` can be built from one, and an exemplar with no captured erratum is left out, never invented. Pure.
+ */
+export function answersFor(exemplars: Exchange[], errata: Erratum[], nextPrompt: Map<string, number>): string[] {
+  const bySession = new Map<string, Erratum[]>();
+  for (const e of errata) {
+    // Only the principal's own rows are answers: a hook, job or detected row is no complaint to write a fix back to.
+    if (e.source !== "principal") continue;
+    const sid = e.context?.session_id;
+    if (sid) bySession.set(sid, [...(bySession.get(sid) ?? []), e]);
+  }
+  const out: string[] = [];
+  for (const ex of exemplars) {
+    if (!ex.captured) continue;
+    const rows = bySession.get(ex.session) ?? [];
+    // The window stops at the session's next prompt, as the extract's own join does: an erratum that prompt filed is not this one's.
+    const how = (e: Erratum) => captureMatch(ex, captureIndex([e]), nextPrompt.get(ex.id) ?? Infinity);
+    const byText = rows.filter((e) => how(e) === "text");
+    const pool = byText.length ? byText : rows.filter((e) => how(e) === "time");
+    const t = Date.parse(ex.ts);
+    const hit = pool.sort((a, b) => Math.abs(Date.parse(a.ts) - t) - Math.abs(Date.parse(b.ts) - t))[0];
+    if (hit && isAnswerRef(hit.id) && !out.includes(hit.id)) out.push(hit.id);
+  }
+  return out;
+}
+
+/** The ledger a v4 dir belongs to: the live one for the live dir's parent, else the directory above `dir` (a test's temp root). */
+function ledgerOf(dir: string): ErrataStore {
+  const parent = resolve(dir, "..");
+  const canon = (p: string) => (existsSync(p) ? realpathSync(p) : resolve(p));
+  return canon(parent) === canon(ERRATA_DIR) ? new ErrataStore() : new ErrataStore(parent, join(parent, "tenants"));
 }
 
 export const recommendationsPath = (dir: string, day: string, dropped = false): string => join(dir, `recommendations${dropped ? "-dropped" : ""}-${day}.jsonl`);
@@ -383,6 +437,13 @@ function writeJsonl(path: string, dir: string, rows: unknown[]): void {
 }
 
 export async function recommend(opts: RecommendOptions): Promise<RecommendResult> {
+  const consentNeeded = opts.dryRun ? undefined : recommendationConsentNeeded();
+  if (consentNeeded) {
+    return {
+      eligible: 0, considered: 0, written: 0, eligible_by_fix: countByFix([]), considered_by_fix: countByFix([]),
+      considered_keys: [], survivors: [], dropped: [], filed: [], paths: { survivors: null, dropped: null }, consentNeeded,
+    };
+  }
   const dir = opts.dir ?? v4Dir();
   const log = opts.log ?? ((s: string) => process.stderr.write(`${s}\n`));
   const cuts = opts.cuts ?? actCaller(opts.cfg).cuts;
@@ -437,11 +498,12 @@ export async function recommend(opts: RecommendOptions): Promise<RecommendResult
 
   // 2. The Glance checks of every written recommendation, one pool.
   const done = drafts.filter((d): d is Draft & { written: Written } => d.written !== null);
-  const checked = await checkDrafts(done, { rules: opts.rules, cuts, judge: opts.judge });
   // A lapse under a loaded rule takes no patch (SelfHealing.md): it stays visible in the dropped list and is never filed.
-  const survivors = checked.survivors.filter((r) => !isLapse(r));
-  // A lapse's drop reason is the lapse; the checks judge a change, and "none" is not one.
-  const dropped = [...checked.dropped, ...checked.survivors.filter(isLapse)].map((r) => (isLapse(r) ? { ...r, drops: [LAPSE_DROP] } : r));
+  // The checks judge a change and "none" is not one, so code settles a lapse before any check is asked.
+  const lapses = done.filter((d) => isLapse(d.written));
+  const checked = await checkDrafts(done.filter((d) => !isLapse(d.written)), { rules: opts.rules, cuts, judge: opts.judge });
+  const survivors = checked.survivors;
+  const dropped = [...checked.dropped, ...lapses.map(lapseRecommendation)];
 
   const day = (opts.now ?? new Date()).toISOString().slice(0, 10);
   mkdirSync(dir, { recursive: true });
@@ -453,9 +515,25 @@ export async function recommend(opts: RecommendOptions): Promise<RecommendResult
   const filed: RecommendResult["filed"] = [];
   if (opts.file) {
     const add = opts.addUpgrade ?? addUpgradeReal;
+    // The ledger is read once, only when something will be filed. A ledger that cannot be read files the records
+    // without answers and says so; it never stops the filing.
+    let errata: Erratum[] = [];
+    let nextPrompt = new Map<string, number>();
+    if (survivors.length) {
+      try { errata = (opts.errata ?? (() => ledgerOf(dir).all()))(); }
+      catch (e) { if (e instanceof InvariantViolation) throw e; log(`recommend: Errata ledger unreadable, filing without answers (${e instanceof Error ? e.message : String(e)})`); }
+      // Without the exchanges no window can be bounded, so no answer is taken by time: an unbounded window steals the next prompt's erratum.
+      try { nextPrompt = nextPromptTimes((opts.exchanges ?? (() => loadExchanges(dir)))()); }
+      catch (e) { if (e instanceof InvariantViolation) throw e; errata = []; log(`recommend: exchanges unreadable, filing without answers (${e instanceof Error ? e.message : String(e)})`); }
+    }
+    // One record per bucket in a run: a bucket split into several clusters files its first survivor only.
+    const filedBuckets = new Set<string>();
     for (const rec of survivors) {
+      if (filedBuckets.has(rec.bucket)) { log(`recommend: ${rec.cluster} not filed, its bucket already filed in this run`); continue; }
       invariant(rec.exemplar_ids.length >= MIN_EXEMPLARS, `recommendation ${rec.cluster} would file with fewer than ${MIN_EXEMPLARS} exchange ids`);
       invariant(rec.drops.length === 0, "a dropped recommendation reached filing");
+      const answers = answersFor(rec.exemplar_ids.map((id) => byId.get(id)?.ex).filter((x): x is Exchange => !!x), errata, nextPrompt);
+      invariant(answers.every(isAnswerRef), `recommendation ${rec.cluster} would file answers that are not ledger ids`);
       const res = add({
         claim: `${rec.title}: ${rec.change}`.slice(0, 1000),
         source: "errata",
@@ -463,9 +541,11 @@ export async function recommend(opts: RecommendOptions): Promise<RecommendResult
         recommendation: `target: ${rec.target}\nchange: ${rec.change}\nfalsifier: ${rec.falsifier}`,
         target_surface: rec.target,
         evidence: rec.exemplar_ids,
+        ...(answers.length ? { answers } : {}),
       });
       if (!res.created && res.reason !== "duplicate") { log(`recommend: filing ${rec.cluster} refused (${res.reason ?? "unknown"})`); continue; }
       filed.push({ cluster: rec.cluster, upgrade_id: res.id, created: res.created });
+      filedBuckets.add(rec.bucket);
       if (res.created) {
         const cl = opts.clusters.find((c) => c.key === rec.cluster)!;
         const row = { bucket: rec.bucket, cluster: rec.cluster, rule: rec.rule, upgrade_id: res.id, filed: new Date().toISOString(), exemplar_ids: rec.exemplar_ids, members: cl.members };
@@ -532,7 +612,7 @@ export async function checkDrafts(done: (Draft & { written: Written })[], opts: 
   const items = done.flatMap((d) => [
     {
       key: d.c.key, questions: REC_QUESTIONS,
-      state: checkState(d.written, d.c.fix_type, d.ruleText, d.related, targetHead(d.written.target), d.ex.slice(0, 5).map((f) => scrub(f.ex.prompt, f.ex.session).replace(/\s+/g, " "))),
+      state: checkState(d.written, d.c.fix_type, d.ruleText, d.related, d.ex.slice(0, 5).map((f) => scrub(f.ex.prompt, f.ex.session).replace(/\s+/g, " "))),
     },
     { key: `${d.c.key}${DOCTRINE_KEY}`, questions: DOCTRINE_QUESTIONS, state: doctrineState(d.written, nearest.get(d.c.key)!) },
     ...nearest.get(d.c.key)!.map((x, i) => ({ key: `${d.c.key}${NEAREST_KEY}${i}`, questions: RULE_QUESTIONS, state: ruleDoctrineState(d.written, x) })),
@@ -611,7 +691,9 @@ export type RecheckOptions = Pick<RecommendOptions, "dir" | "rules" | "judge" | 
  * the diagnosis that picked them changes. Writes recommendations-recheck-<day>[-<tag>].jsonl beside
  * the day's files and never touches them or Upgrades.
  */
-export async function recheck(opts: RecheckOptions): Promise<{ survivors: Recommendation[]; dropped: Recommendation[]; path: string }> {
+export async function recheck(opts: RecheckOptions): Promise<Pick<RecommendResult, "survivors" | "dropped" | "consentNeeded"> & { path: string | null }> {
+  const consentNeeded = recommendationConsentNeeded();
+  if (consentNeeded) return { survivors: [], dropped: [], path: null, consentNeeded };
   invariant(/^\d{4}-\d{2}-\d{2}$/.test(opts.day), "recheck needs a YYYY-MM-DD day");
   invariant(opts.tag === undefined || /^[a-z0-9][a-z0-9-]{0,40}$/.test(opts.tag), "recheck tag must be lowercase letters, digits and dashes");
   const dir = opts.dir ?? v4Dir();
@@ -654,7 +736,7 @@ export function loadFiled(dir = v4Dir()): FiledRow[] {
 
 /**
  * Pure: `filed` plus a row for each source:errata Upgrade that cites exchange ids but was never written to
- * filed.jsonl (the 2026-09-28 filings were made by hand, ISC-37). Its bucket is the one most of its cited
+ * filed.jsonl (ISC-37). Its bucket is the one most of its cited
  * failures fall in; an Upgrade whose cited ids match no bucketed failure gets no row.
  */
 export function withHandFiled(filed: FiledRow[], upgrades: Pick<UpgradeRecord, "id" | "source" | "evidence" | "created">[], failures: Failure[], table: Map<string, CoverageEntry>): FiledRow[] {
@@ -731,8 +813,9 @@ function matchLines(x: Recommendation, rules: Map<string, Rule>, over: DoctrineM
  * drop and a placement flag each name the rule they matched; with `cuts` too, only the questions that
  * fired are named.
  */
-export function formatRecommendations(r: Pick<RecommendResult, "survivors" | "dropped">, rules?: Map<string, Rule>, cuts?: ActCuts): string[] {
+export function formatRecommendations(r: Pick<RecommendResult, "survivors" | "dropped" | "consentNeeded">, rules?: Map<string, Rule>, cuts?: ActCuts): string[] {
   const lines = ["## Recommendations"];
+  if (r.consentNeeded) return [...lines, r.consentNeeded, ""];
   if (!r.survivors.length && !r.dropped.length) return [...lines, "No recommendation this run.", ""];
   for (const ft of FIX_TYPES) {
     const group = r.survivors.filter((x) => x.fix_type === ft);

@@ -4,6 +4,7 @@ import { fmtDateTime } from "@/lib/time";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, CalendarClock, Cloud, GitFork, LayoutDashboard, Network, RefreshCw, Search, TriangleAlert, Workflow, X } from "lucide-react";
 import { EmptyState, PageHeader, PageShell, Panel, TabBar, type TabSpec } from "@/components/ui/chrome";
+import { readerText } from "@/lib/plain-text";
 import { WorkflowCard } from "../card";
 import {
   ALL_RUNTIMES,
@@ -25,16 +26,20 @@ import { CloudWorkers, SecurityScanStrip } from "../cloud";
 import { ActivityLog, ActivityStyles } from "./activity";
 import { parseOutcomes, type Outcome } from "./activity-model";
 import { useApi } from "@/lib/api";
+import SampleMark, { ObserverRowsNote } from "@/components/SampleMark";
+import { sampleOf } from "@/lib/samples";
 import { ACTIVITY_LIMIT, describeFailure, isUnreachable, parseActivity, parseLive, type ActivityResponse, type ActivityRow, type LiveState } from "./api";
 import { PipelineCanvas, whereOf, type Where } from "./canvas";
 import { Dashboard, type DashboardStats } from "./dashboard";
+import { daemonSetupWords } from "./daemon-tile";
 import { RunProvider } from "./run";
+import { PLAIN_RUNTIME, plainTitle, plainTrigger, sampleHealth, withSampleRuns } from "./first-runs";
 import { V2Styles } from "./styles";
 import { ControlsStyles, GlobalPauseIndicator, LinkPanel, WaitingPanel } from "./controls";
 import { EditorStyles } from "./editor";
-import { DefinitionCanvas, DefinitionList, DefsEmpty, DefsLoading, DefsRetry, DefsStyles, UntypedScheduled, type DefRowFacts, type DefsLoad } from "./defs";
+import { DefinitionCanvas, DefinitionList, DefsEmpty, DefsEmptyEditable, DefsLoading, DefsRetry, DefsStyles, UntypedScheduled, type DefRowFacts, type DefsLoad } from "./defs";
 import { HEALTH_FILTERS, deriveHealth, parseGraphs, type DefHealth, type HealthFilter } from "./defs-model";
-import { setPrincipalTz } from "../principal-tz";
+import { setPrincipalTz } from "@/lib/principal-tz";
 
 // Workflows — every piece of work LifeOS runs, shown the way Maestro Cue
 // shows its pipelines (UI design credit: the Maestro project,
@@ -43,7 +48,7 @@ import { setPrincipalTz } from "../principal-tz";
 // destination, one coloured frame per pipeline), an Activity log of real
 // runs, and Workers: the attack-surface scan and the Cloudflare Worker source
 // browser that used to be the separate Cloud Workflows page. Served at /workflows (the V1 table page was
-// retired 2026-09-29; /workflows/v2 redirects here).
+// retired 2026-09-29).
 //
 // Reads GET /api/workflows, /api/workflows/live and /api/workflows/activity;
 // writes only through POST /api/workflows/run, behind a confirmation.
@@ -57,6 +62,21 @@ const DAY_MS = 24 * 3_600_000;
 const DEFS_REFRESH_MS = 30_000;
 
 type Tab = "dashboard" | "canvas" | "scheduled" | "pipelines" | "activity" | "workers";
+
+/**
+ * The inventory with each card's text slots (purpose, input, output, destination) as a reader reads them: no home
+ * folder, no "~/", no ".md", no closing slash (Pulse ISA ISC-830). Ids, paths used for actions and triggers stay as sent.
+ */
+/** A collector's source as its file name alone ("~/…/workflows/foo.workflow.yaml" reads "foo"). Pure. */
+export function sourceName(source: string): string {
+  const base = source.split(/[\\/]/).filter(Boolean).pop() ?? source;
+  return base.replace(/\.workflow\.ya?ml$|\.(ya?ml|json|ts|toml|plist)$/i, "") || base;
+}
+
+function readableInventory(inv: Inventory): Inventory {
+  const clean = (s: string | null) => (s == null ? s : readerText(s));
+  return { ...inv, records: inv.records.map((r) => ({ ...r, card: { ...r.card, purpose: clean(r.card.purpose), input: clean(r.card.input), output: clean(r.card.output), destination: clean(r.card.destination) } })) };
+}
 const TABS: readonly Tab[] = ["dashboard", "canvas", "scheduled", "pipelines", "activity", "workers"];
 
 const SEARCH_PLACEHOLDER: Record<Tab, string> = {
@@ -163,6 +183,9 @@ export default function WorkflowsPage() {
   const liveQ = useApi("/api/workflows/live", { refetchInterval: LIVE_REFRESH_MS });
   const defsQ = useApi("/api/workflows/graphs", { refetchInterval: DEFS_REFRESH_MS });
   const refreshing = invQ.isFetching;
+  // No run recorded anywhere yet: the Activity tab and the day ring draw the shipped sample under its mark (Pulse ISA F67,
+  // ISC-1325). parseActivity keeps only the rows, so the tag is read from the answer itself.
+  const activitySample = sampleOf(actQ.data);
 
   // Inventory: parse each answer; a bad answer or a failed read keeps the last good inventory on screen.
   useEffect(() => {
@@ -173,7 +196,7 @@ export default function WorkflowsPage() {
     if (!parsed.ok) {
       setLoad({ state: "error", message: `the API answered, but ${parsed.reason}` });
     } else {
-      setInv(parsed.inv);
+      setInv(readableInventory(parsed.inv));
       setDropped(parsed.dropped);
       setSample(false);
       setLoad({ state: "ready" });
@@ -188,8 +211,8 @@ export default function WorkflowsPage() {
     // Development only: `next dev` has no Pulse API behind it. The production
     // build drops this branch (and the fixture) at compile time.
     if (process.env.NODE_ENV !== "production" && isUnreachable(e)) {
-      import("../sample").then(({ SAMPLE_INVENTORY }) => {
-        setInv(SAMPLE_INVENTORY);
+      import("../../../../../samples/bodies/workflows").then(({ sampleInventory }) => {
+        setInv(sampleInventory(new Date()));
         setDropped(0);
         setSample(true);
         setLoad({ state: "ready" });
@@ -351,12 +374,35 @@ export default function WorkflowsPage() {
   /** Only the sources on the canvas's current side (Local or Cloud). */
   const canvasRuntimeCounts = useMemo(() => countRuntimes(true), [countRuntimes]);
 
+  // While nothing has run, the Activity answer is the shipped sample (Pulse ISA F67, Decisions 2026-12-06 14:20). The
+  // workflow list stays the install's own, named in words; the run history and everything drawn from it (the ring, the
+  // tiles, health, each row's last run and runs) read the sample's rows under its mark (first-runs.ts, ISC-1340). Real
+  // runs replace the sample as they arrive: a set-up install's answer carries no sample and draws exactly as before.
+  const firstBoot = !!activitySample;
+  const sampleRows = firstBoot ? (activity?.rows ?? null) : null;
+  const dashScheduled = useMemo(
+    () => (firstBoot
+      ? scheduledAndDaemon.map((r) => {
+          const s = sampleRows ? withSampleRuns(r, sampleRows) : r;
+          return { ...s, title: plainTitle(s.title, s.trigger.display), trigger: { ...s.trigger, display: plainTrigger(s.trigger.display) } };
+        })
+      : scheduledAndDaemon),
+    [scheduledAndDaemon, firstBoot, sampleRows],
+  );
+  const dashHealth = useMemo(
+    () => (firstBoot ? new Map<string, Health>(dashScheduled.map((r) => [r.id, sampleHealth(r)])) : healthMap),
+    [firstBoot, dashScheduled, healthMap],
+  );
+  const dashById = useMemo(() => (firstBoot ? new Map([...byId, ...dashScheduled.map((r) => [r.id, r] as const)]) : byId), [firstBoot, byId, dashScheduled]);
+  /** The run history the Dashboard draws: the Activity answer, the marked sample's rows on a first boot. */
+  const ownRuns = activity?.rows ?? null;
+
   const dashboardRows = useMemo(
     () =>
-      scheduledAndDaemon
+      dashScheduled
         .filter(passes)
-        .sort((a, b) => HEALTH_META[healthMap.get(a.id) ?? "unknown"].order - HEALTH_META[healthMap.get(b.id) ?? "unknown"].order || a.title.localeCompare(b.title)),
-    [scheduledAndDaemon, passes, healthMap],
+        .sort((a, b) => HEALTH_META[dashHealth.get(a.id) ?? "unknown"].order - HEALTH_META[dashHealth.get(b.id) ?? "unknown"].order || a.title.localeCompare(b.title)),
+    [dashScheduled, passes, dashHealth],
   );
 
   // Activity applies only the runtime filter here; the search and the outcome
@@ -383,33 +429,37 @@ export default function WorkflowsPage() {
   const stats = useMemo<DashboardStats>(() => {
     const daemons = scheduledAndDaemon.filter((r) => r.trigger.kind === "daemon");
     const daemonIds = new Set(daemons.map((r) => r.id));
-    const attention = scheduledAndDaemon.filter((r) => {
-      const h = healthMap.get(r.id);
+    const daemonsRunning = live && live.launchctlRead ? live.running.filter((x) => daemonIds.has(x.id)).length : null;
+    const attention = dashScheduled.filter((r) => {
+      const h = dashHealth.get(r.id);
       return h === "fail" || h === "warn";
     }).length;
     let runs24h: number | null = null;
     let failed24h: number | null = null;
     let runsFloor = false;
-    if (activity) {
+    if (ownRuns) {
       const since = now - DAY_MS;
-      const recent = activity.rows.filter((a) => a.status !== "skipped" && Date.parse(a.at) >= since);
+      const recent = ownRuns.filter((a) => a.status !== "skipped" && Date.parse(a.at) >= since);
       runs24h = recent.length;
       failed24h = recent.filter((a) => a.status === "error").length;
-      const oldest = activity.rows[activity.rows.length - 1];
-      runsFloor = activity.truncated && !!oldest && Date.parse(oldest.at) >= since;
+      const oldest = ownRuns[ownRuns.length - 1];
+      runsFloor = !firstBoot && !!activity?.truncated && !!oldest && Date.parse(oldest.at) >= since;
     }
     return {
       scheduled: scheduledAndDaemon.filter((r) => r.trigger.kind === "schedule").length,
       daemons: daemons.length,
-      daemonsRunning: live && live.launchctlRead ? live.running.filter((x) => daemonIds.has(x.id)).length : null,
+      daemonsRunning,
+      daemonSetup: daemonSetupWords(daemons, daemonsRunning),
       attention,
       runs24h,
       failed24h,
       runsFloor,
     };
-  }, [scheduledAndDaemon, healthMap, activity, live, now]);
+  }, [scheduledAndDaemon, dashScheduled, dashHealth, ownRuns, firstBoot, activity, live, now]);
 
   const defList = defs.state === "ready" ? defs.value.definitions : [];
+  /** Each typed workflow's own next fire time, by record id: a first boot places a workflow that has not run yet in time. */
+  const nextAt = useMemo(() => new Map(defList.flatMap((d) => (d.next ? [[`workflow:${d.name}`, d.next] as const] : []))), [defList]);
   const defFacts = useMemo(() => {
     const m = new Map<string, DefRowFacts>();
     for (const d of defList) {
@@ -427,7 +477,8 @@ export default function WorkflowsPage() {
   }, [defList, byId, findingsMap, runsByRecord, now]);
   const defHealth = useMemo(() => new Map([...defFacts].map(([k, v]) => [k, v.health])), [defFacts]);
 
-  const runningRuns = useMemo(() => (activity?.rows ?? []).filter((a) => a.status === "running"), [activity]);
+  // Active runs lists only this machine's own runs in flight; a sample's run is never listed there.
+  const runningRuns = useMemo(() => (firstBoot ? [] : (ownRuns ?? []).filter((a) => a.status === "running")), [firstBoot, ownRuns]);
 
   /* ── Actions ── */
 
@@ -461,7 +512,7 @@ export default function WorkflowsPage() {
     { id: "canvas", label: "Canvas", icon: GitFork, hint: defs.state === "ready" ? defList.length : undefined },
     { id: "scheduled", label: "Scheduled", icon: CalendarClock },
     { id: "pipelines", label: "Pipelines", icon: Workflow, hint: canvasRecords.length + (canvasSkills.length > 0 ? ` + ${canvasSkills.length}` : "") },
-    { id: "activity", label: "Activity", icon: Activity, hint: activity ? activityRows.length : undefined },
+    { id: "activity", label: "Activity", icon: Activity, hint: activity && !activitySample ? activityRows.length : undefined },
     { id: "workers", label: "Workers", icon: Cloud },
   ];
 
@@ -485,7 +536,7 @@ export default function WorkflowsPage() {
             <GlobalPauseIndicator tick={pollTick} />
             {inv && (
               <span className="wf-muted wf-generated" title={inv.generatedAt ? `Inventory built ${fmtDateTime(inv.generatedAt)}` : undefined}>
-                inventory {hhmm(inv.generatedAt || null)} · {relativeAgo(inv.generatedAt || null, now)}
+                {firstBoot ? "list read " : "inventory "}{hhmm(inv.generatedAt || null)} · {firstBoot ? "runs are a sample" : relativeAgo(inv.generatedAt || null, now)}
               </span>
             )}
             <button type="button" className="wf-refresh" onClick={reloadAll} disabled={refreshing} aria-label="Reload the inventory, activity and live state">
@@ -495,6 +546,7 @@ export default function WorkflowsPage() {
           </>
         }
       />
+      <ObserverRowsNote data={invQ.data} className="-mt-4" />
 
       {sample && (
         <div className="wf-notice" data-tone="info" role="status">
@@ -512,9 +564,21 @@ export default function WorkflowsPage() {
         <div className="wf-notice" data-tone="warn">
           <TriangleAlert size={14} aria-hidden />
           <span>
-            {collectorErrors.length > 0 && `${collectorErrors.length} collector${collectorErrors.length === 1 ? "" : "s"} reported an error (${collectorErrors.map((e) => e.source).join(", ")}), so the inventory may be incomplete. `}
+            {collectorErrors.length > 0 && `${collectorErrors.length} workflow source${collectorErrors.length === 1 ? "" : "s"} could not be read, so the inventory may be incomplete. `}
             {dropped > 0 && `${dropped} malformed record${dropped === 1 ? "" : "s"} skipped.`}
           </span>
+          {collectorErrors.length > 0 && (
+            <details className="basis-full min-w-0">
+              <summary className="cursor-pointer text-[12.5px] font-semibold text-ash">Which ones</summary>
+              <ul className="mt-1.5 flex flex-col gap-1 text-[12.5px] min-w-0">
+                {collectorErrors.map((e) => (
+                  <li key={e.source + e.message} className="min-w-0 [overflow-wrap:anywhere]">
+                    <span className="font-semibold text-bone">{sourceName(e.source)}</span> · <span className="text-ash">{readerText(e.message)}</span>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
         </div>
       )}
 
@@ -587,7 +651,7 @@ export default function WorkflowsPage() {
                     onClick={() => toggleRuntime(runtime)}
                   >
                     <span className="wf2-dot" style={{ background: RUNTIME_META[runtime].color }} aria-hidden />
-                    {RUNTIME_META[runtime].label}
+                    {firstBoot ? PLAIN_RUNTIME[runtime] : RUNTIME_META[runtime].label}
                     <span className="mono wf2-muted">({count})</span>
                   </button>
                 ))}
@@ -598,23 +662,33 @@ export default function WorkflowsPage() {
           {view.tab === "dashboard" && (
             <Dashboard
               rows={dashboardRows}
-              healthMap={healthMap}
+              healthMap={dashHealth}
               stats={stats}
               live={live}
               liveProblem={sample ? "Needs the Pulse API." : liveProblem}
               runningRuns={runningRuns}
-              byId={byId}
+              byId={dashById}
               now={now}
               onView={viewInPipeline}
               onOpenCard={openCard}
               filtered={!!view.rt || !!q}
+              history={ownRuns}
+              firstBoot={activitySample}
+              nextAt={nextAt}
             />
           )}
 
           {(view.tab === "canvas" || view.tab === "scheduled") && (
             defs.state === "loading" ? <DefsLoading /> :
             defs.state === "error" ? <DefsRetry message={defs.message} onRetry={fetchGraphs} /> :
-            defList.length === 0 ? <DefsEmpty dir={defs.value.dir} /> :
+            defList.length === 0 ? (
+              <>
+                {view.tab === "canvas"
+                  ? <DefsEmptyEditable dir={defs.value.dir} onChanged={fetchGraphs} onOpen={(name) => patch({ wf: name, node: name ? "trigger" : null })} />
+                  : <DefsEmpty dir={defs.value.dir} />}
+                {view.tab === "scheduled" && <UntypedScheduled records={inv.records} q={view.q} now={now} />}
+              </>
+            ) :
             <>
               {view.tab === "canvas" && (
                 <DefinitionCanvas
@@ -675,6 +749,7 @@ export default function WorkflowsPage() {
             </>
           )}
 
+          {view.tab === "activity" && activitySample && <SampleMark sample={activitySample} />}
           {view.tab === "activity" && (
             <ActivityLog
               activity={activity}

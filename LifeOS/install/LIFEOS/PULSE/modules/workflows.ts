@@ -1,12 +1,17 @@
 import { existsSync, openSync, readFileSync, readSync, closeSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { buildInventory } from "../../WORKFLOWS/Inventory.ts";
+import type { Sources } from "../../WORKFLOWS/Inventory.ts";
 import { attachApps, loadAppConfig, resolveIcon } from "./workflowApps.ts";
 import type { Inventory, WorkflowRecord } from "../../WORKFLOWS/types.ts";
 import { invariant } from "../../TOOLS/Invariant.ts";
 import { principalTimezone } from "../../TOOLS/lib/Timezone.ts";
-import { buildActivity, buildLiveState, decideRun, describeRunValues, kickstartArgv, LABEL_RE, ledgerRows, type LedgerRunLike, type RunLogReader } from "./workflowsV2.ts";
+import { callerRefusedResponse, moduleCallerRefusal } from "../lib/module-caller.ts";
+import { isObservedRequest } from "../lib/observer-project.ts";
+import { carryRows, shippedActivity, shippedGraphs, shippedInventory } from "../lib/observer-public.ts";
+import { buildActivity, buildLiveState, countActivity, decideRun, describeRunValues, emptyCounts, evidenceRow, kickstartArgv, LABEL_RE, ledgerRows, ledgerStatus, parseRunLog, type ActivityCountsResponse, type ActivityRow, type ActivityStatus, type LedgerRunLike, type ParsedRunLog, type RunLogReader, type StatusCounts } from "./workflowsV2.ts";
+import { open } from "node:fs/promises";
+import { scanJsonlWindow, type WindowSpec } from "../lib/jsonl-compact-window.ts";
 import { readdirSync } from "node:fs";
 import { DEFINITION_SUFFIX, artifactsRoot, definitionsDir, ledgerPath } from "../../WORKFLOWS/engine/paths.ts";
 import { LANES, loadDefinitionFile, parseDefinitionText, SIDE_EFFECTS, STEP_KINDS } from "../../WORKFLOWS/engine/format.ts";
@@ -18,7 +23,7 @@ import { addAfterLink, addStep, changeSchedule, connectSteps, disconnectSteps, E
 import { syncLaunchd as engineSyncLaunchd, type LaunchdSync } from "../../WORKFLOWS/engine/launchd-sync.ts";
 import { renderTemplate, TEMPLATE_CATALOG, isTemplateKind } from "../../WORKFLOWS/engine/templates.ts";
 import { deployDrift, lastDeploys } from "../../WORKFLOWS/engine/deploy-record.ts";
-import { stopRun } from "../../WORKFLOWS/engine/workflow-ops.ts";
+import { activeRuns, stopRun, type ActiveRun } from "../../WORKFLOWS/engine/workflow-ops.ts";
 import { answerHumanStep, readAnswer, readWaiting } from "../../WORKFLOWS/engine/human.ts";
 import { readPendingApprovals } from "../../WORKFLOWS/engine/human-queue.ts";
 import { definitionResolver, resumeRun, runDefinition } from "../../WORKFLOWS/engine/runner.ts";
@@ -45,6 +50,7 @@ import {
 //   GET  /api/workflows            the inventory (V1 and V2)
 //   GET  /api/workflows/summary    its summary
 //   GET  /api/workflows/activity   real runs, newest first (V2 Activity tab)   ?limit=1..5000
+//        /api/workflows/activity?since=<ISO>   counts of those runs by status since a time, no rows
 //   GET  /api/workflows/live       Run Now eligibility + what launchd has running (V2)
 //   GET  /api/workflows/run-values ?run=<run_id>  one typed run's step inputs/outputs from the value store, or why not stored
 //   GET  /api/workflows/graphs     every v2 definition as the CLI describes it (graph + next), for the Canvas and Scheduled tabs
@@ -54,7 +60,9 @@ import {
 //   GET  /api/workflows/waiting    runs parked on a human step (engine/human-queue.ts)
 //   GET  /api/workflows/pause-state whether workflow pause --all is engaged (engine/pause.ts, when installed)
 //   GET  /api/workflows/app-icon/<slug>  an app's favicon from the USER-zone app map (workflowApps.ts)
-// pulse.ts routes every /api/workflows* path here, after its cross-site write guard.
+// pulse.ts routes every /api/workflows* path here, after its cross-site write guard, and hands the socket's peer address.
+// Every route, reads and each state-changing branch (Run Now, the V2 run, the page edits), runs the module caller gate at
+// this door too (lib/module-caller.ts), so the handler refuses a foreign caller even when reached some other way.
 
 const CACHE_MS = 30_000;
 const SPAWN_TIMEOUT_MS = 10_000;
@@ -67,7 +75,14 @@ const MAX_ACTIVITY_LIMIT = 5000;
 const AGENT_JOB_STATE_DIR = join(import.meta.dir, "../../USER/MEMORY/STATE/agent-jobs");
 const JOB_ID_RE = /^[A-Za-z0-9._-]+$/;
 
-const state: { running: boolean; cache: { value: Inventory; until: number } | null } = { running: false, cache: null };
+const state: {
+  running: boolean;
+  cache: { value: Inventory; until: number } | null;
+  /** The build in flight, shared by every caller that finds the cache stale meanwhile. */
+  building: Promise<Inventory> | null;
+  /** Bumped by invalidateInventory so a build that started before an invalidation is never cached. */
+  generation: number;
+} = { running: false, cache: null, building: null, generation: 0 };
 export function start(): void { state.running = true; console.log("[workflows] Started — serving /api/workflows"); }
 export function health(): { running: boolean } { return { running: state.running }; }
 
@@ -76,9 +91,81 @@ const APP_MAP_PATH = join(import.meta.dir, "../../USER/CONFIG/workflow-apps.json
 const APP_ICONS_DIR = join(import.meta.dir, "../../USER/CONFIG/workflow-app-icons");
 const APP_ICON_PREFIX = "/api/workflows/app-icon/";
 
-function inventory(): Inventory {
-  if (!state.cache || state.cache.until <= Date.now()) state.cache = { value: attachApps(buildInventory(), loadAppConfig(APP_MAP_PATH)), until: Date.now() + CACHE_MS };
-  return state.cache.value;
+/** A build that has not answered by then is abandoned, its worker replaced, and the request fails. */
+const INVENTORY_BUILD_TIMEOUT_MS = 60_000;
+let inventoryWorker: Worker | null = null;
+let inventorySeq = 0;
+const inventoryWaiters = new Map<number, (m: { value?: Inventory; error?: string }) => void>();
+
+function dropInventoryWorker(reason: string): void {
+  inventoryWorker?.terminate();
+  inventoryWorker = null;
+  for (const done of inventoryWaiters.values()) done({ error: reason });
+  inventoryWaiters.clear();
+}
+
+function inventoryBuilder(): Worker {
+  if (inventoryWorker) return inventoryWorker;
+  const w = new Worker(new URL("./workflows-inventory.worker.ts", import.meta.url).href);
+  w.onmessage = (e: MessageEvent) => { const m = e.data as { id: number }; inventoryWaiters.get(m.id)?.(e.data); inventoryWaiters.delete(m.id); };
+  w.onerror = (e) => {
+    console.error(`[workflows] inventory worker failed: ${(e as ErrorEvent).message ?? e}`);
+    dropInventoryWorker("the inventory worker failed");
+  };
+  (w as unknown as { unref?: () => void }).unref?.(); // Bun's Worker has unref; the DOM type lacks it
+  return (inventoryWorker = w);
+}
+
+/**
+ * attachApps(buildInventory(opts), loadAppConfig(appMap)), computed on the inventory worker so the
+ * main thread never runs the build. Rejects with the worker's error, or after INVENTORY_BUILD_TIMEOUT_MS.
+ */
+export function buildInventoryOffThread(opts: Partial<Sources> = {}, appMap: string = APP_MAP_PATH): Promise<Inventory> {
+  return new Promise<Inventory>((resolve, reject) => {
+    const id = ++inventorySeq;
+    const timer = setTimeout(() => {
+      inventoryWaiters.delete(id);
+      dropInventoryWorker(`the inventory build passed ${INVENTORY_BUILD_TIMEOUT_MS / 1000}s`);
+      reject(new Error(`workflow inventory build took longer than ${INVENTORY_BUILD_TIMEOUT_MS / 1000}s`));
+    }, INVENTORY_BUILD_TIMEOUT_MS);
+    inventoryWaiters.set(id, (m) => {
+      clearTimeout(timer);
+      if (m.error !== undefined || !m.value) reject(new Error(`workflow inventory build failed: ${m.error ?? "no inventory came back"}`));
+      else resolve(m.value);
+    });
+    try {
+      inventoryBuilder().postMessage({ id, appMap, opts });
+    } catch (e) {
+      clearTimeout(timer);
+      inventoryWaiters.delete(id);
+      reject(new Error(`workflow inventory build could not start: ${String(e)}`));
+    }
+  });
+}
+
+/**
+ * The inventory, at most CACHE_MS old, as before; a stale cache now waits on a build running on the
+ * worker instead of building on the main thread, and concurrent callers share that one build.
+ */
+function inventory(): Promise<Inventory> {
+  if (state.cache && state.cache.until > Date.now()) return Promise.resolve(state.cache.value);
+  if (!state.building) {
+    const generation = state.generation;
+    const build = buildInventoryOffThread().then((value) => {
+      if (generation === state.generation) state.cache = { value, until: Date.now() + CACHE_MS };
+      return value;
+    });
+    state.building = build;
+    build.then(() => undefined, () => undefined).finally(() => { if (state.building === build) state.building = null; });
+  }
+  return state.building;
+}
+
+/** Forget the inventory so the next read builds anew, never reusing a build that began before this call. */
+function invalidateInventory(): void {
+  state.cache = null;
+  state.building = null;
+  state.generation++;
 }
 
 /** GET /api/workflows/app-icon/<slug>: the app's own favicon, read from the USER-zone icons directory (confined, never fetched from the live site). */
@@ -98,11 +185,12 @@ function appIcon(slug: string): Response {
 
 const tilde = (p: string) => { const h = homedir(); return p === h || p.startsWith(`${h}/`) ? `~${p.slice(h.length)}` : p; };
 
+const agentRunLogPath = (r: WorkflowRecord): string | null => (JOB_ID_RE.test(r.name) ? join(AGENT_JOB_STATE_DIR, `${r.name}.jsonl`) : null);
+
 /** Reads an agent job's `<id>.jsonl`, tail-bounded so a runaway log cannot stall the request. */
 const readAgentRunLog: RunLogReader = (r: WorkflowRecord) => {
-  if (!JOB_ID_RE.test(r.name)) return null;
-  const path = join(AGENT_JOB_STATE_DIR, `${r.name}.jsonl`);
-  if (!existsSync(path)) return null;
+  const path = agentRunLogPath(r);
+  if (!path || !existsSync(path)) return null;
   try {
     const size = statSync(path).size;
     const start = Math.max(0, size - MAX_LOG_BYTES);
@@ -143,7 +231,7 @@ const spawnWithTimeout: Spawner = async (argv) => {
 };
 
 export interface RunDeps {
-  inventory: () => Inventory;
+  inventory: () => Inventory | Promise<Inventory>;
   spawn: Spawner;
   uid: () => string;
   now: () => number;
@@ -170,7 +258,7 @@ export function createRunHandler(deps: RunDeps): (req: Request) => Promise<Respo
     try { body = JSON.parse(raw); } catch { return refuse(400, "The request body is not valid JSON."); }
     const id = typeof body === "object" && body !== null && !Array.isArray(body) ? (body as Record<string, unknown>).id : undefined;
 
-    const decision = decideRun(deps.inventory(), id);
+    const decision = decideRun(await deps.inventory(), id);
     if (!decision.ok) return refuse(decision.status, decision.reason);
     const { record, label } = decision;
 
@@ -181,7 +269,7 @@ export function createRunHandler(deps: RunDeps): (req: Request) => Promise<Respo
     }
 
     const argv = kickstartArgv(deps.uid(), label);
-    invariant(deps.inventory().records.some((r) => r.id === record.id), "run target is in the current inventory");
+    invariant((await deps.inventory()).records.some((r) => r.id === record.id), "run target is in the current inventory");
     invariant(LABEL_RE.test(label), "run label is a com.lifeos.* label");
     invariant(argv.length === 3 && argv[0] === "launchctl" && argv[1] === "kickstart", "argv is launchctl kickstart <target>");
     invariant(!argv.includes("-k") && !argv.includes("-p") && argv[2].endsWith(`/${label}`), "argv never kills an in-flight run");
@@ -196,7 +284,7 @@ export function createRunHandler(deps: RunDeps): (req: Request) => Promise<Respo
       return Response.json({ ok: false, id: record.id, label, reason: `launchctl refused: ${why}` }, { status: 502 });
     }
     console.log(`[workflows] run ${record.id}: kickstarted ${label}`);
-    state.cache = null; // the next inventory read picks up the new run's evidence
+    invalidateInventory(); // the next inventory read picks up the new run's evidence
     return Response.json({ ok: true, id: record.id, title: record.title, label, startedAt });
   };
 }
@@ -237,6 +325,13 @@ async function readJsonBody(req: Request): Promise<{ ok: true; body: unknown } |
 }
 
 /** 64 KiB: a run input can carry more than the 4 KiB a launchd id needs. */
+/** A clean read carries no `errors` field at all; the key appears only when a source could not be read. */
+export function withoutEmptyErrors<T extends { errors?: unknown[] }>(body: T): T {
+  if (!Array.isArray(body.errors) || body.errors.length > 0) return body;
+  const { errors: _none, ...rest } = body;
+  return rest as T;
+}
+
 const MAX_WRITE_BODY_BYTES = 64 * 1024;
 
 const EDIT_STATUS: Record<EditRefused["refused"], number> = { invalid: 422, "not-found": 404, "not-editable": 409, exists: 409, unsupported: 422, stale: 409 };
@@ -244,7 +339,7 @@ const EDIT_STATUS: Record<EditRefused["refused"], number> = { invalid: 422, "not
 /**
  * Every edit's answer. A success carries the new hash (the page's base for its
  * next edit) and, when the file changed, the previous text for Undo (ISC-163)
- * and, for a cloud workflow, that the deploy waits for "y" (ISC-165).
+ * and, for a cloud workflow, that the deploy is a separate step nothing here runs (ISC-165).
  */
 function editResponse(result: EditDone | EditRefused, extra: Record<string, unknown> = {}): Response {
   if (!result.ok) return Response.json({ ok: false, refused: result.refused, reason: result.error, issues: result.issues, ...extra }, { status: EDIT_STATUS[result.refused] });
@@ -339,7 +434,10 @@ export function createWriteHandler(deps: WriteDeps): (req: Request, pathname: st
         const p = parseNameBody(body);
         if (!p.ok) return refuse(400, p.reason);
         const enabled = pathname.endsWith("/resume");
-        const result = await editDefinition(p.value.name, setEnabled(enabled), { home: deps.home(), origin: "page" });
+        // Workflows ISC-1391: a pause from the page carries a note too; the page may send its own `until`, else the note says who paused it.
+        const sent = (body as Record<string, unknown>).until;
+        const until = typeof sent === "string" && sent.trim() ? sent.trim().slice(0, 200) : undefined;
+        const result = await editDefinition(p.value.name, setEnabled(enabled, until, new Date(), "Paused from the Workflows page; resume it when its owner says"), { home: deps.home(), origin: "page" });
         if (!result.ok) return editResponse(result);
         const launchd = await launchdSafely(deps, result.name, result.definition.triggers, enabled);
         return done(editResponse(result, { launchd }));
@@ -428,7 +526,7 @@ export function createWriteHandler(deps: WriteDeps): (req: Request, pathname: st
         }
         try { text = renderTemplate(template, name, after ? { after, upstreamOutput } : {}); }
         catch (e) { return refuse(422, String(e instanceof Error ? e.message : e)); }
-        const result = await createDefinition(name, text, { home: deps.home(), origin: "page" });
+        const result = await createDefinition(name, text, { home: deps.home(), origin: "page", template: { kind: template, ...(after ? { after } : {}) } });
         return done(editResponse(result, { template }));
       }
       case "/api/workflows/remove": {
@@ -454,33 +552,46 @@ const writeDeps: WriteDeps = {
     runDefinition(path, { input, occurrenceKey })
       .then((r) => console.log(`[workflows] run ${r.workflow} ${r.run_id ?? ""}: ${r.status ?? (r.success ? "succeeded" : `refused ${r.refused ?? ""}`)}`))
       .catch((e) => console.warn(`[workflows] run of ${path} failed: ${String(e)}`))
-      .finally(() => { state.cache = null; });
+      .finally(() => { invalidateInventory(); });
   },
   resume: (runId) => {
     resumeRun(runId)
       .then((r) => console.log(`[workflows] resumed ${runId}: ${r ? r.status ?? (r.success ? "succeeded" : "failed") : "not resumable yet"}`))
       .catch((e) => console.warn(`[workflows] resume of ${runId} failed: ${String(e)}`));
   },
-  invalidate: () => { state.cache = null; graphState.cache = null; },
+  invalidate: () => { invalidateInventory(); graphState.cache = null; },
 };
 const handleWrite = createWriteHandler(writeDeps);
 
 /** GET /api/workflows/pause-state: whether `workflow pause --all` is engaged (engine/pause.ts), or that the module is not there yet. */
-async function globalPauseState(): Promise<{ available: boolean; paused: boolean | null; reason?: string }> {
+async function globalPauseState(): Promise<{ available: boolean; paused: boolean | null; reason?: string; until?: string }> {
   const modPath = join(import.meta.dir, "../../WORKFLOWS/engine/pause.ts");
   if (!existsSync(modPath)) return { available: false, paused: null, reason: "engine/pause.ts is not installed yet" };
   try {
-    const mod = (await import(modPath)) as { isGloballyPaused?: (ledger?: string) => boolean };
+    const mod = (await import(modPath)) as { isGloballyPaused?: (ledger?: string) => boolean; globalPauseNote?: (ledger?: string) => { until: string | null } | null };
     if (typeof mod.isGloballyPaused !== "function") return { available: false, paused: null, reason: "engine/pause.ts has no isGloballyPaused export" };
-    return { available: true, paused: mod.isGloballyPaused(ledgerPath()) === true };
+    const paused = mod.isGloballyPaused(ledgerPath()) === true;
+    // Workflows ISC-1391: the global pause says what ends it; the page can show it.
+    const until = paused && typeof mod.globalPauseNote === "function" ? mod.globalPauseNote(ledgerPath())?.until ?? null : null;
+    return { available: true, paused, ...(until ? { until } : {}) };
   } catch (e) {
     return { available: false, paused: null, reason: `engine/pause.ts could not be read: ${String(e).slice(0, 200)}` };
   }
 }
 
-export async function handleRequest(req: Request, pathname: string): Promise<Response | null> {
+/**
+ * `peerAddress` is the socket's remote address (Bun's server.requestIP). Run Now starts launchd jobs and the page edits
+ * rewrite workflow definitions, so every route here refuses a caller pulse.ts would refuse before it reads a body.
+ */
+export async function handleRequest(req: Request, pathname: string, peerAddress?: string | null): Promise<Response | null> {
+  if (!pathname.startsWith("/api/workflows")) return null;
+  const refusal = moduleCallerRefusal(req, peerAddress);
+  if (refusal) return callerRefusedResponse(refusal);
+  // Under observer mode only shipped workflows are answered; the reader's own definitions stay home (ISC-1466).
+  const observed = isObservedRequest(req);
   if (pathname.startsWith(APP_ICON_PREFIX)) {
     if (req.method !== "GET" && req.method !== "HEAD") return new Response("method not allowed", { status: 405 });
+    if (observed) return refuse(404, "No shipped workflow app icon.");
     try { return appIcon(decodeURIComponent(pathname.slice(APP_ICON_PREFIX.length))); }
     catch (e) { return new Response(String(e).slice(0, 200), { status: 400 }); }
   }
@@ -501,6 +612,7 @@ export async function handleRequest(req: Request, pathname: string): Promise<Res
     catch (e) { return Response.json({ ok: false, reason: String(e) }, { status: 500 }); }
   }
   if (pathname === "/api/workflows/definition" && req.method === "GET") {
+    if (observed) return Response.json({ ok: false, reason: "No shipped workflow by that name." }, { status: 404 });
     try { return definitionForEditor(new URL(req.url).searchParams.get("name") ?? ""); }
     catch (e) { return Response.json({ ok: false, reason: String(e) }, { status: 500 }); }
   }
@@ -519,11 +631,12 @@ export async function handleRequest(req: Request, pathname: string): Promise<Res
   }
   if (pathname === "/api/workflows/graphs") {
     if (req.method !== "GET") return new Response("method not allowed", { status: 405 });
-    try { return Response.json(await graphs()); }
+    try { return Response.json(withoutEmptyErrors((observed ? shippedGraphs((await graphs()) as { definitions?: Array<{ path?: unknown }> }) : await graphs()) as { errors?: unknown[] })); }
     catch (e) { return Response.json({ error: String(e) }, { status: 500 }); }
   }
   if (pathname === "/api/workflows/run-values") {
     if (req.method !== "GET") return new Response("method not allowed", { status: 405 });
+    if (observed) return refuse(404, "No shipped workflow run values.");
     try {
       const runId = new URL(req.url).searchParams.get("run") ?? "";
       if (!RUN_ID_RE.test(runId)) return Response.json({ error: "The request needs a run id." }, { status: 400 });
@@ -534,16 +647,83 @@ export async function handleRequest(req: Request, pathname: string): Promise<Res
   if (pathname !== "/api/workflows" && pathname !== "/api/workflows/summary" && pathname !== "/api/workflows/activity" && pathname !== "/api/workflows/live") return null;
   if (req.method !== "GET") return new Response("method not allowed", { status: 405 });
   try {
-    const inv = inventory();
+    const all = await inventory();
+    const inv = observed ? shippedInventory(all) : all;
     if (pathname === "/api/workflows/activity") {
+      const since = new URL(req.url).searchParams.get("since");
+      if (since !== null) {
+        const sinceMs = Date.parse(since);
+        if (!Number.isFinite(sinceMs)) return Response.json({ error: "since must be an ISO time, for example 2026-11-30T05:00:00Z." }, { status: 400 });
+        const counts = await activityCounts(inv, sinceMs, undefined, observed);
+        if (observed) return Response.json(carryRows({ ...counts, ...activityUnset(readerRuns(counts.total, inv, shippedHousekeeping(), sinceMs)) }, inv, ["runs"]));
+        return Response.json({ ...counts, ...activityUnset(readerRuns(counts.total, inv, shippedHousekeeping(), sinceMs)) });
+      }
       const asked = Number(new URL(req.url).searchParams.get("limit") ?? DEFAULT_ACTIVITY_LIMIT);
       const limit = Number.isFinite(asked) ? Math.min(MAX_ACTIVITY_LIMIT, Math.max(1, Math.floor(asked))) : DEFAULT_ACTIVITY_LIMIT;
-      return Response.json(buildActivity(inv, readAgentRunLog, new Date(), limit, ledgerActivity()));
+      const built = buildActivity(inv, readAgentRunLog, new Date(), limit, ledgerActivity());
+      const activity = observed ? shippedActivity(built, all) : built;
+      return Response.json({ ...activity, ...activityUnset(readerRuns(activity.total, inv, shippedHousekeeping())) });
     }
-    if (pathname === "/api/workflows/live") return Response.json(buildLiveState(inv, launchctlList(), new Date()));
+    if (pathname === "/api/workflows/live") {
+      const live = buildLiveState(inv, launchctlList(), new Date());
+      return Response.json(observed ? carryRows(live, inv, ["runnable", "running"]) : live);
+    }
     // The page's clocks read the principal's configured zone, not the browser's (ISC-107).
-    return Response.json(pathname.endsWith("/summary") ? inv.summary : { ...inv, timezone: principalTimezone() });
+    return Response.json(pathname.endsWith("/summary") ? inv.summary : withoutEmptyErrors({ ...inv, timezone: principalTimezone() }));
   } catch (e) { return Response.json({ error: String(e) }, { status: 500 }); }
+}
+
+export const ACTIVITY_UNSET_REASON = "No workflow run has been recorded on this install yet. Runs appear here once a workflow or scheduled job has run.";
+
+/** The PULSE.toml that ships with Pulse: its jobs are the release's, never the reader's (theirs live in PULSE.user.toml). */
+const SHIPPED_PULSE_TOML = join(import.meta.dir, "..", "PULSE.toml");
+
+/**
+ * Pulse's own housekeeping (Pulse ISA F67, Decisions 2026-12-06 05:25): the record ids (`pulse-cron:<name>`) of every
+ * [[job]] the shipped PULSE.toml switches on. They run on every install from the first boot (cost-aggregation every 15
+ * minutes), so a run of theirs says nothing about whether the reader has run anything. Read from the shipped file, so a
+ * job added to it later is covered without naming it here; a reader's override of one keeps its name and stays Pulse's.
+ * An unreadable file names no job, so every run counts as the reader's: the page then shows their runs, never a sample.
+ */
+export function shippedHousekeeping(pulseToml: string = SHIPPED_PULSE_TOML): ReadonlySet<string> {
+  let parsed: unknown;
+  try {
+    parsed = Bun.TOML.parse(readFileSync(pulseToml, "utf8"));
+  } catch (e) {
+    console.warn(`[workflows] shipped PULSE.toml unreadable at ${tilde(pulseToml)}: ${String(e)}`);
+    return new Set();
+  }
+  const jobs = isObject(parsed) && Array.isArray(parsed.job) ? parsed.job : [];
+  return new Set(jobs.filter((j): j is { name: string; enabled?: unknown } => isObject(j) && typeof j.name === "string" && j.name !== "" && j.enabled !== false).map((j) => `pulse-cron:${j.name}`));
+}
+
+/**
+ * How many of an Activity answer's `total` runs are the reader's own: all of them but the rows Pulse's shipped
+ * housekeeping jobs add. A Pulse cron job reaches Activity only as its one evidence row (buildActivity and countActivity
+ * both read it through evidenceRow), so that row, inside the same window, is exactly what is taken off. Pure.
+ */
+export function readerRuns(total: number, inv: Inventory, housekeeping: ReadonlySet<string>, sinceMs: number = Number.NEGATIVE_INFINITY): number {
+  let pulseOwn = 0;
+  for (const r of inv.records) {
+    if (r.runtime !== "pulse-cron" || !housekeeping.has(r.id)) continue;
+    const row = evidenceRow(r);
+    if (row && Date.parse(row.at) >= sinceMs) pulseOwn++;
+  }
+  return Math.max(0, total - pulseOwn);
+}
+
+/**
+ * Never set up (Pulse ISA F67, ISC-1327): the run ledger file does not exist and no source holds a single run of the
+ * reader's (`rows` comes through readerRuns, so Pulse's shipped housekeeping is never counted). A ledger that exists,
+ * even with no run in the window, is set up. Pure but for the one existence check.
+ */
+export function activityNeverRan(rows: number, ledger: string = ledgerPath()): boolean {
+  return rows === 0 && !existsSync(ledger);
+}
+
+/** The unset flag and reason, added beside the Activity answer and never in place of it. */
+function activityUnset(rows: number): Record<string, unknown> {
+  return activityNeverRan(rows) ? { configured: false, reason: ACTIVITY_UNSET_REASON } : {};
 }
 
 /* ── Typed-workflow runs: the v2 ledger and its value store (Activity tab) ── */
@@ -560,11 +740,141 @@ function ledgerActivity(): { rows: ReturnType<typeof ledgerRows>["rows"]; path: 
   const path = ledgerPath();
   try {
     const { rows, skipped } = ledgerRows(ledgerRecords(), tilde(path));
-    return { rows, path: tilde(path), skipped };
+    return { rows: [...rows, ...liveClaimRows(tilde(path))], path: tilde(path), skipped };
   } catch (e) {
     console.warn(`[workflows] ledger unreadable at ${tilde(path)}: ${String(e)}`);
     return null;
   }
+}
+
+/* ── Activity counts (?since) ── */
+
+const isIsoTime = (v: unknown): v is string => typeof v === "string" && Number.isFinite(Date.parse(v));
+const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object";
+
+/**
+ * The ledger as a compact window: per record its start, its workflow's record id and its Activity
+ * status, accepted by the same rules readLedger and ledgerRows apply. The walk stops by the newest
+ * time a record carries, since records are appended when a run ends.
+ */
+const LEDGER_RUNS: WindowSpec = {
+  name: "workflow-ledger-runs",
+  stopTime(r) {
+    if (!isObject(r)) return NaN;
+    const s = isIsoTime(r.started_at) ? Date.parse(r.started_at) : NaN;
+    const f = isIsoTime(r.finished_at) ? Date.parse(r.finished_at) : NaN;
+    return Number.isNaN(f) ? s : Number.isNaN(s) ? f : Math.max(s, f);
+  },
+  project(r) {
+    if (!isObject(r) || typeof r.run_id !== "string" || typeof r.workflow !== "string" || typeof r.occurrence_key !== "string" || !isIsoTime(r.started_at)) return null;
+    return { t: Date.parse(r.started_at), key: `workflow:${r.workflow}`, tag: ledgerStatus(r.status) };
+  },
+};
+
+/** An agent job's run log read without holding the event loop; same tail bound as readAgentRunLog. */
+async function readAgentRunLogAsync(r: WorkflowRecord, dir: string): Promise<{ text: string; path: string; cut: boolean } | { error: string; path: string } | null> {
+  if (!JOB_ID_RE.test(r.name)) return null;
+  const path = join(dir, `${r.name}.jsonl`);
+  try {
+    const fh = await open(path, "r");
+    try {
+      const size = (await fh.stat()).size;
+      const start = Math.max(0, size - MAX_LOG_BYTES);
+      const buf = Buffer.alloc(size - start);
+      await fh.read(buf, 0, buf.length, start);
+      let text = buf.toString("utf8");
+      if (start > 0) text = text.slice(text.indexOf("\n") + 1); // drop the partial first line
+      return { text, path: tilde(path), cut: start > 0 };
+    } finally {
+      await fh.close();
+    }
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+    return { error: String(e), path: tilde(path) };
+  }
+}
+
+/** Where activityCounts reads; the route passes the live paths, tests pass fixtures. */
+export interface CountSources { ledger: string; agentDir: string; claims: (source: string) => ActivityRow[]; now: Date }
+
+/**
+ * GET /api/workflows/activity?since=<ISO>: how many runs the Activity list holds since then, by
+ * status. The ledger is read through the compact window (the whole span since `since`, not the
+ * 16 MB tail the row list reads), the agent logs one at a time, and nothing is held as rows.
+ */
+export async function activityCounts(
+  inv: Inventory,
+  sinceMs: number,
+  src: CountSources = { ledger: ledgerPath(), agentDir: AGENT_JOB_STATE_DIR, claims: liveClaimRows, now: new Date() },
+  onlyInventoryRecords = false,
+): Promise<ActivityCountsResponse> {
+  const runLogs = new Map<string, ParsedRunLog>();
+  for (const r of inv.records) {
+    if (r.runtime !== "agent-job") continue;
+    const log = await readAgentRunLogAsync(r, src.agentDir);
+    runLogs.set(r.id, log && "text" in log ? { ...parseRunLog(log.text, r.id, log.path, src.now.getTime()), path: log.path, cut: log.cut } : log);
+  }
+  let ledger: { byRecord: Map<string, StatusCounts>; path: string } | null = null;
+  try {
+    const byRecord = new Map<string, StatusCounts>();
+    const visibleIds = onlyInventoryRecords ? new Set(inv.records.map((r) => r.id)) : null;
+    const bump = (id: string, status: ActivityStatus) => {
+      if (visibleIds && !visibleIds.has(id)) return;
+      let c = byRecord.get(id);
+      if (!c) { c = emptyCounts(); byRecord.set(id, c); }
+      c[status]++;
+    };
+    await scanJsonlWindow(LEDGER_RUNS, src.ledger, sinceMs, (id, status) => bump(id, status as ActivityStatus));
+    for (const row of src.claims(tilde(src.ledger))) if (Date.parse(row.at) >= sinceMs) bump(row.recordId, row.status);
+    ledger = { byRecord, path: tilde(src.ledger) };
+  } catch (e) {
+    console.warn(`[workflows] ledger unreadable at ${tilde(src.ledger)}: ${String(e)}`);
+  }
+  return countActivity(inv, runLogs, src.now, sinceMs, ledger);
+}
+
+/** A claim that names no deadline gets the queue's own default (engine/queue.ts). */
+const DEFAULT_CLAIM_DEADLINE_MS = 30 * 60_000;
+
+/**
+ * ISC-54: a run with a start row and no finish row. Inside its definition's timeout it is running; past it, nothing is
+ * running any more and the row reads incomplete, which the page shows as abandoned. It is never left "running" or
+ * called overdue. Pure: the claims and the clock come in.
+ */
+export function claimRows(runs: ActiveRun[], now: Date, source: string): ActivityRow[] {
+  const rows: ActivityRow[] = [];
+  for (const r of runs) {
+    const started = Date.parse(r.started_at);
+    if (!Number.isFinite(started)) continue;
+    const deadline = r.deadline_at ? Date.parse(r.deadline_at) : started + DEFAULT_CLAIM_DEADLINE_MS;
+    const abandoned = Number.isFinite(deadline) && deadline <= now.getTime();
+    rows.push({
+      key: `workflow:${r.workflow}@${r.run_id}#claim`,
+      recordId: `workflow:${r.workflow}`,
+      at: r.started_at,
+      startedAt: r.started_at,
+      endedAt: null,
+      durationMs: null,
+      status: abandoned ? "incomplete" : "running",
+      origin: "run-log",
+      source,
+      detail: abandoned ? "Started, and no finish row was written before the definition's timeout. Nothing is running." : "Started, and no finish row yet.",
+      events: [],
+      dryRun: false,
+      runId: r.run_id,
+      trigger: r.occurrence_key.includes(":") ? r.occurrence_key.slice(0, r.occurrence_key.indexOf(":")) : null,
+      timedOut: false,
+      steps: [],
+      dataClass: null,
+    });
+  }
+  return rows;
+}
+
+/** The claims on disk as Activity rows; an unreadable claims directory drops only this leg. */
+function liveClaimRows(source: string): ActivityRow[] {
+  try { return claimRows(activeRuns(), new Date(), source); }
+  catch (e) { console.warn(`[workflows] claims unreadable: ${String(e)}`); return []; }
 }
 
 /** GET /api/workflows/run-values?run=<id>: one run's step values through the store's own reader. */
@@ -602,9 +912,25 @@ function definitionForEditor(name: string): Response {
 /* ── Definitions graph (Canvas and Scheduled tabs) ── */
 
 const WORKFLOW_CLI = join(import.meta.dir, "../../WORKFLOWS/workflow.ts");
-const GRAPH_CACHE_MS = 15_000;
+/** ISC-54: The graph rebuild spawns the workflow CLI twice per definition. Cache across multiple dashboard polls. */
+export const GRAPH_CACHE_MS = 60_000;
 const MAX_DEFINITIONS = 200;
-const graphState: { cache: { value: unknown; until: number } | null; pending: Promise<unknown> | null } = { cache: null, pending: null };
+export interface GraphState { cache: { value: unknown; until: number; key: string } | null; pending: Promise<unknown> | null }
+const graphState: GraphState = { cache: null, pending: null };
+
+/**
+ * What a definitions directory looks like right now: its own mtime (a definition added, removed or renamed), the file
+ * count, and the newest definition mtime (one edited in place, which leaves the directory's mtime alone).
+ * One stat per file, no CLI.
+ */
+export function definitionsKey(dir: string): string {
+  try {
+    const files = readdirSync(dir).filter((f) => f.endsWith(DEFINITION_SUFFIX));
+    let newest = 0;
+    for (const f of files) { try { newest = Math.max(newest, statSync(join(dir, f)).mtimeMs); } catch { /* removed between readdir and stat: the count/dir mtime move too */ } }
+    return `${statSync(dir).mtimeMs}:${files.length}:${newest}`;
+  } catch { return "unreadable"; }
+}
 
 /** Runs one read-only CLI verb (graph | next) with an argv array and a timeout; returns its parsed JSON or an error sentence. */
 async function cliJson(verb: "graph" | "next", path: string): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; error: string }> {
@@ -706,13 +1032,18 @@ async function buildGraphs(): Promise<unknown> {
   return { generatedAt: new Date().toISOString(), dir: tilde(dir), definitions, errors };
 }
 
-/** Cached for GRAPH_CACHE_MS; concurrent callers share one build. */
-async function graphs(): Promise<unknown> {
-  if (graphState.cache && graphState.cache.until > Date.now()) return graphState.cache.value;
-  if (!graphState.pending) {
-    graphState.pending = buildGraphs()
-      .then((value) => { graphState.cache = { value, until: Date.now() + GRAPH_CACHE_MS }; return value; })
-      .finally(() => { graphState.pending = null; });
+/**
+ * Served from cache while the definitions directory is unchanged (same key) and the entry is under GRAPH_CACHE_MS old;
+ * the age bound keeps each trigger's "next run" time from going stale. Concurrent callers share one build.
+ */
+export async function cachedGraphs(st: GraphState, deps: { build: () => Promise<unknown>; key: () => string; now: () => number }): Promise<unknown> {
+  const key = deps.key();
+  if (st.cache && st.cache.key === key && st.cache.until > deps.now()) return st.cache.value;
+  if (!st.pending) {
+    st.pending = deps.build()
+      .then((value) => { st.cache = { value, until: deps.now() + GRAPH_CACHE_MS, key }; return value; })
+      .finally(() => { st.pending = null; });
   }
-  return graphState.pending;
+  return st.pending;
 }
+const graphs = () => cachedGraphs(graphState, { build: buildGraphs, key: () => definitionsKey(definitionsDir()), now: Date.now });

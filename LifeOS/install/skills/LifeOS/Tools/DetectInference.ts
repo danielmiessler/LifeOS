@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * DetectInference — Setup step 5.5. Finds the Claude and Codex logins already on this machine and writes
+ * DetectInference — Setup step 5b. Finds the Claude and Codex logins already on this machine and writes
  * `LIFEOS/USER/CONFIG/inference-vendor.json` (the file LIFEOS/TOOLS/Inference.ts `loadVendorConfig` reads)
  * from what it found. It detects which vendor CLIs are signed in and never reads out or writes a credential
  * (`anthropic` = the signed-in claude CLI, `openai` = the signed-in codex CLI with a ChatGPT login).

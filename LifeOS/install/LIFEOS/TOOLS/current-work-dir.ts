@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.6
+ * @version 1.0.1.8
  * current-work-dir.ts
  *
  * Prints the work directory (absolute path) of the principal's current active
@@ -14,7 +14,7 @@
  * it was a read-only contract on a nonexistent producer. The canonical
  * session-state registry is MEMORY/STATE/work.json, written by the hook
  * pipeline (SessionStart, ToolActivityTracker, ISASync, etc.) and consumed
- * by Pulse, the maintainer-side work-sync hook, SessionCleanup, and WorkCompletionLearning.
+ * by Pulse, SessionCleanup, and WorkCompletionLearning.
  *
  * Resolution precedence:
  *   1. CLAUDE_SESSION_ID env var → exact sessionUUID match, phase != complete
@@ -35,7 +35,7 @@
  */
 
 import { readFileSync, existsSync } from 'fs';
-import { dirname } from 'path';
+import { dirname, isAbsolute } from 'path';
 import { lifeosPath } from "./Paths";
 
 interface SessionEntry {
@@ -127,7 +127,9 @@ function main(): void {
   const [slug, session] = resolveActiveSession(work);
   // isa is guaranteed non-empty by resolveActiveSession's filter
   const isaRelative = session.isa as string;
-  const isaPath = lifeosPath(isaRelative);
+  // work.json holds both LIFEOS-relative and absolute ISA paths (project ISAs
+  // live outside LIFEOS); joining an absolute one onto LIFEOS doubled the path.
+  const isaPath = isAbsolute(isaRelative) ? isaRelative : lifeosPath(isaRelative);
   const workDir = dirname(isaPath);
 
   if (args.includes('--json')) {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.8
+ * @version 1.0.3.10
  * InstallCoach.ts — Materialize com.lifeos.coach.plist.template and bootstrap it.
  *
  *   bun ~/.claude/LIFEOS/TOOLS/InstallCoach.ts             # install
@@ -10,7 +10,7 @@
  * Reads $HOME, substitutes {{HOME}}/{{BUN}}/{{BUN_DIR}} in the template, writes
  * ~/Library/LaunchAgents/com.lifeos.coach.plist, and runs `launchctl bootstrap`.
  *
- * Opt-in daily job (06:30 PT) that runs the CoachLoop miner. A fresh install
+ * Opt-in daily job that runs the CoachLoop miner at a configured local time. A fresh install
  * that never runs this is clean, not broken (CL-9). Idempotent — re-running
  * install bootouts the prior load before bootstrapping the fresh plist.
  */
@@ -18,8 +18,9 @@
 import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync } from "fs";
 import { join } from "path";
 import { homedir } from "node:os";
-import { lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { getClaudeDir, lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { installVerb } from "./lib/InstallVerb";
+import { withRootEnv } from "./lib/PlistRootEnv";
 
 declare const Bun: { spawn: (cmd: string[], opts?: any) => any };
 
@@ -28,6 +29,16 @@ const TEMPLATE_PATH = lifeosPath("TOOLS", "com.lifeos.coach.plist.template");
 const LAUNCH_AGENTS_DIR = join(HOME, "Library", "LaunchAgents");
 const TARGET_PLIST = join(LAUNCH_AGENTS_DIR, "com.lifeos.coach.plist");
 const LABEL = "com.lifeos.coach";
+const CONFIG_PATH = lifeosPath("USER", "CONFIG", "coach.json");
+
+export function coachSchedule(path = CONFIG_PATH): { hour: number; minute: number } | null {
+  if (!existsSync(path)) return null;
+  const config = JSON.parse(readFileSync(path, "utf8")) as { schedule?: unknown } | null;
+  if (config?.schedule === undefined) return null;
+  const match = typeof config.schedule === "string" && /^([01]\d|2[0-3]):([0-5]\d)$/.exec(config.schedule);
+  if (!match) throw new Error("coach.json schedule must be a local HH:MM time");
+  return { hour: Number(match[1]), minute: Number(match[2]) };
+}
 
 async function uid(): Promise<string> {
   const proc = Bun.spawn(["id", "-u"], { stdout: "pipe", stderr: "ignore" });
@@ -54,6 +65,11 @@ async function detectBun(): Promise<string> {
 }
 
 async function install(): Promise<void> {
+  const schedule = coachSchedule();
+  if (!schedule) {
+    console.log("[InstallCoach] Set schedule (local HH:MM) in USER/CONFIG/coach.json to enable the daily job.");
+    return;
+  }
   if (!existsSync(TEMPLATE_PATH)) {
     console.error(`[InstallCoach] template missing at ${TEMPLATE_PATH}`);
     process.exit(1);
@@ -63,9 +79,12 @@ async function install(): Promise<void> {
   console.log(`[InstallCoach] detected bun at ${bunPath}`);
   const template = readFileSync(TEMPLATE_PATH, "utf-8");
   const materialized = template
+    .replace(/\{\{HOME\}\}\/\.claude/g, getClaudeDir()) // the resolved install root before bare {{HOME}} (public issue #2812, @ronaldomt)
     .replace(/\{\{HOME\}\}/g, HOME)
     .replace(/\{\{BUN\}\}/g, bunPath)
-    .replace(/\{\{BUN_DIR\}\}/g, bunDir);
+    .replace(/\{\{BUN_DIR\}\}/g, bunDir)
+    .replace(/(<key>Hour<\/key>\s*<integer>)\d+/, (_, prefix: string) => prefix + schedule.hour)
+    .replace(/(<key>Minute<\/key>\s*<integer>)\d+/, (_, prefix: string) => prefix + schedule.minute);
   if (!existsSync(LAUNCH_AGENTS_DIR)) mkdirSync(LAUNCH_AGENTS_DIR, { recursive: true });
 
   const u = await uid();
@@ -73,7 +92,7 @@ async function install(): Promise<void> {
     await launchctl(["bootout", `gui/${u}`, TARGET_PLIST]);
   }
 
-  writeFileSync(TARGET_PLIST, materialized);
+  writeFileSync(TARGET_PLIST, withRootEnv(materialized)); // the install-root variables (public issue #2812, @ronaldomt)
   console.log(`[InstallCoach] wrote ${TARGET_PLIST}`);
 
   const r = await launchctl(["bootstrap", `gui/${u}`, TARGET_PLIST]);
@@ -81,7 +100,7 @@ async function install(): Promise<void> {
     console.error(`[InstallCoach] bootstrap failed: ${r.err.trim()}`);
     process.exit(1);
   }
-  console.log(`[InstallCoach] launchd bootstrap OK — ${LABEL} active (daily 06:30 PT)`);
+  console.log(`[InstallCoach] launchd bootstrap OK — ${LABEL} active (daily at the configured local time)`);
 
   const status = await launchctl(["print", `gui/${u}/${LABEL}`]);
   if (status.ok) {

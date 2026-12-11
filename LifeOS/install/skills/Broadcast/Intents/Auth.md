@@ -42,11 +42,12 @@ bun ~/.claude/skills/Broadcast/Tools/LinkedInAuth.ts status    # days left (intr
 bun ~/.claude/skills/Broadcast/Tools/LinkedInAuth.ts login     # one-time interactive bootstrap
 bun ~/.claude/skills/Broadcast/Tools/LinkedInAuth.ts renew     # silent re-auth, zero clicks
 bun ~/.claude/skills/Broadcast/Tools/LinkedInAuth.ts ensure    # cron entrypoint: renew if <14 days left
+bun ~/.claude/skills/Broadcast/Tools/LinkedInAuth.ts sync       # push the stored token to every worker in linkedin_token_workers (Config.md)
 ```
 
 **Why this works:** standard apps never get refresh tokens (Marketing-partner-only), but LinkedIn officially bypasses the consent screen when the member is logged into linkedin.com AND the current token hasn't expired yet — the auth flow 302s straight back with a fresh code. `ensure` on a daily schedule renews inside that window forever. Full contract: `Tools/LinkedInAuth.help.md`.
 
-**Requirements (one-time):** `LINKEDIN_CLIENT_ID` + `LINKEDIN_CLIENT_SECRET` in `~/.claude/.env`, and `http://localhost:8917/callback` registered as an authorized redirect URL in the app (developer portal → Auth tab).
+**Requirements (one-time):** `LINKEDIN_CLIENT_ID` + `LINKEDIN_CLIENT_SECRET` in `~/.claude/.env`, and `http://localhost:3000/callback` registered as an authorized redirect URL in the app (developer portal → Auth tab).
 
 **Legacy manual path** (fallback if the token fully lapses and the browser session is gone): Token Generator in the developer portal with `w_member_social`, then `bun ~/.claude/skills/Broadcast/Tools/Broadcast.ts auth linkedin --password ACCESS_TOKEN`.
 

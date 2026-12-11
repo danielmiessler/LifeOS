@@ -1,12 +1,14 @@
 ---
-version: 1.0.3
-last_updated: 2026-09-10
+version: 1.0.0.5
+last_updated: 2026-11-04
 convention: lifeos-freshness-v1
 ---
 
 # The TELOS Risk Register (`## Risks (RN)`)
 
 > The ten scenarios most likely to take you off the path to your ideal state, across every domain of your life, each carrying the current state of **prevent**, **detect**, and **respond** and links into the systems that already watch it. It lives in your TELOS because a risk is a claim about the gap between current and ideal state, and the whole system exists to close that gap.
+
+> Cassandra (`Cassandra/CassandraSystem.md`) owns the register as a system: she reads this section and the estate register as one tree, checks each written word against what stands behind it, and shows the result on Pulse `/risk`. The words stay here.
 
 ## Why it lives in TELOS
 
@@ -35,7 +37,7 @@ So the register is a TELOS section, not another tool. Its ids follow the TELOS c
 | `owner` | who carries it (you, your DA, a named person) |
 | `review_by` | `YYYY-MM-DD`; cadence follows level (Critical 30d, High 60d, Medium 90d) |
 | `scenario` | the bad day, in one or two sentences, as you would describe it to a friend |
-| `prevent` / `detect` / `respond` | opens with `none`, `partial`, `have`, or `unknown` (nobody has checked; never counts as coverage), then the concrete current state: the control, the question, the runbook, or the named absence. `have` is the word that rots fastest; the review date is what keeps it honest |
+| `prevent` / `detect` / `respond` | opens with `none`, `partial`, `have`, `unknown` (nobody has checked; never counts as coverage), or `outside` (not LifeOS's to answer; never counts as coverage either), then the concrete current state: the control, the question, the runbook, or the named absence. `have` is the word that rots fastest; the review date is what keeps it honest |
 | `links` | comma-separated tokens: `R-NNN` (ThreatModel estate register), `SOC-NNNN` (Socrates), `ACH-NNNN` (Achilles), `INC-YYYYMMDD-slug` (incident record), `Tn` / `Tn.m` (SecurityPosture threat id), a TELOS id (`G3`, `C7`), `runbook:<path>`, `doc:<path>` |
 
 Ten is the number because a register anyone will actually re-read is short. Everything below the cut goes in one "watched but not in the ten" sentence under the entries, so the cut is visible.
@@ -53,9 +55,9 @@ bun ~/.claude/LIFEOS/TOOLS/TelosRisks.ts summary              # one line per ris
 
 | Consumer | What it does |
 |---|---|
-| `GenerateTelosSummary.ts` | renders a `## Top Risks` block into `PRINCIPAL_TELOS.md`, so every session starts knowing the ten and their P/D/R states |
+| `GenerateTelosSummary.ts` | renders a `## Top Risks` block into `PRINCIPAL_TELOS.md` with the P/D/R states Cassandra shows on Pulse `/risk` (the words stay in TELOS), so every session starts knowing the ten and their states and the summary can never disagree with the page |
 | `TelosFreshness.ts` | scores the section on a 30-day threshold; the Interview skill walks stale risks per entry like any typed-ID section |
-| Socrates `telos-risks` adapter | three daily questions: `overdue-review` (a risk past its review date), `unwatched` (detect `none` or `unknown` and no link to an ACTIVE standing question — an unanswerable question is a wish and an Achilles link is a weakness; neither counts as watching), `broken-links` (the section fails to parse or a link no longer resolves). Persisting failures route to Achilles like any other question |
+| Socrates `telos-risks` adapter | three daily questions: `overdue-review` (a risk past its review date), `unwatched` (a risk whose detect leg Cassandra does not count as covered, other than `outside`, and that nothing watches: no ACTIVE Socrates question it links and no finder Achilles knows on an open estate child — an unanswerable question is a wish and free text is not a watcher), `broken-links` (Cassandra's `validate`: a parse error, an unresolved link token, an estate row naming no life risk, an open High or Critical estate row with no parent, or a source that failed to load). `overdue-review` also counts a risk with no review date. Persisting failures route to Achilles like any other question |
 | Pulse | `GET /api/telos/risks` — the parsed register, for a card or the DA panel |
 | ThreatModel `RiskRegister.ts` | an estate row carries `--telos-ref Rn`, validated against the section; every open High or Critical row should have one, so a failure there reads as "Rn detect went red" |
 | Incident runbooks (an install-local skill, where one exists) | every runbook is the respond leg of some `Rn`; open an incident by naming the risk |

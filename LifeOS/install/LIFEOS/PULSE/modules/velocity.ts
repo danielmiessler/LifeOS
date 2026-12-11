@@ -9,18 +9,34 @@
  *   GET  /api/velocity/presets                  → compare presets (model switches, feature tags)
  *   GET  /api/velocity/deeds?range=30d         → caps, fixes and tends as three separate numbers, weekly trend, per-repo, every cap in range
  *   GET  /api/velocity/prs?range=30d           → merged pull requests, weekly and per repo, over the same repos
+ *   GET  /api/velocity/workshop?range=30d      → the direct band (per typed-to model: prompts, redirects = mid-turn prompts + ESC
+ *                                                 aborts, questions, corrections, tool errors, work per prompt, tool mix, agent-hours),
+ *                                                 the delegate band (per brief-driven model: runs by source, agent-hours, p90 minutes
+ *                                                 per run, tool calls and errors, failed share), agent-hours direct against delegated
+ *                                                 by day, agent-minutes per prompt, turnaround, commits per 100 prompts by month, and
+ *                                                 projects started against projects active 5+ days
  *   POST /api/velocity/refresh                  → re-run LIFEOS/TOOLS/ShippingVelocity.ts (202)
  *
  * Holds ZERO truth and never runs git on GET: it reads MEMORY/STATE/velocity/ written by the
  * collector (nightly com.lifeos.velocity, or the refresh route) and reloads when meta.json's
- * mtime moves. No file paths, no secrets in any payload beyond the repo tilde paths in meta.
+ * mtime moves. The workshop route reads only agents/agents.json (written by LIFEOS/TOOLS/VelocityAgents.ts)
+ * and the commit records; it never opens a transcript or the Replay record. No file paths, no secrets in any payload beyond the repo tilde paths in meta.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { principalTimezone } from "../../TOOLS/lib/Timezone";
+import { agentsView, projectMonths, type AgentsCache } from "../../TOOLS/VelocityAgents";
 
 const MODULE_NAME = "velocity";
+/** What every view says before the first collection has run. */
+const VELOCITY_UNSET = "No shipping data has been counted yet. Press Recount now to count your repos.";
+/** What Deeds and PRs say before their collector has ever run: they need a deeds block in velocity.json, then a recount. */
+const DEEDS_UNSET = "No deeds or pull requests have been counted yet. Add a deeds block to the velocity config, then press Recount now.";
+/** What Workshop says before its collector has ever read a transcript. */
+const WORKSHOP_UNSET = "No agent work has been read yet. Run the Velocity agents collector once to read your session transcripts.";
+/** A state file that exists but cannot be parsed: set up and broken, never "not set up". */
+const STATE_UNREADABLE = "The collected numbers could not be read. Press Recount now to write them again.";
 const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
 const LIFEOS_DIR = join(CLAUDE_DIR, "LIFEOS");
 const TOOL = join(LIFEOS_DIR, "TOOLS", "ShippingVelocity.ts");
@@ -85,7 +101,9 @@ const addDays = (day: string, n: number) => { const d = new Date(day + "T12:00:0
 const daysBetween = (a: string, b: string) => Math.round((Date.parse(b + "T12:00:00Z") - Date.parse(a + "T12:00:00Z")) / 86_400_000);
 const weekStart = (day: string) => { const d = new Date(day + "T12:00:00Z"); return addDays(day, -((d.getUTCDay() + 6) % 7)); };
 const monthStart = (day: string) => day.slice(0, 7) + "-01";
-function todayLocal(tz: string) { return new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()); }
+function todayLocal(tz: string) { return dayLocal(tz, Date.now()); }
+/** The calendar day of an instant in the collector's zone, the zone `today` and every range use; a UTC slice put an evening switch on the next day. public issue #2851, @MatiasBarboza */
+function dayLocal(tz: string, at: number) { return new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(at)); }
 
 /** Same calendar day N years away; Feb 29 clamps to Feb 28. */
 export function addYears(day: string, n: number): string { const yy = +day.slice(0, 4) + n; const md = day.slice(5); return md === "02-29" ? `${yy}-02-28` : `${yy}-${md}`; }
@@ -208,7 +226,7 @@ function query(params: URLSearchParams) {
       if (b > a) wins.push({ label: pins[i].label, vendor: pins[i].vendor, from: new Date(a).toISOString(), to: new Date(b).toISOString(), days: Math.round(((b - a) / 86_400_000) * 10) / 10 });
     }
     const now = pins[pins.length - 1];
-    return { lane, vendor: now.vendor, now: now.label, since: new Date(now.at).toISOString().slice(0, 10), windows: wins };
+    return { lane, vendor: now.vendor, now: now.label, since: dayLocal(meta.timezone, now.at), windows: wins };
   }).filter((l) => l.windows.length > 0);
   const disp = (meta.dispatches ?? []).filter((d) => d.day >= from && d.day <= to);
   const vendorTotals = new Map<string, number>(); for (const d of disp) vendorTotals.set(d.vendor, (vendorTotals.get(d.vendor) ?? 0) + d.n);
@@ -230,8 +248,8 @@ function query(params: URLSearchParams) {
   const repoName = new Map(meta.repos.map((r) => [r.id, r.name]));
   const events = [
     ...meta.tags.filter((t) => t.day >= from && t.day <= to && t.kind !== "patch" && (!f.project || repoName.get(t.repo) === f.project)).map((t) => ({ type: "tag" as const, day: t.day, label: t.tag, project: repoName.get(t.repo) ?? t.repo, kind: t.kind })),
-    ...switches.filter((s) => s.at >= fromMs && s.at < toMs).map((s) => ({ type: "model" as const, day: new Date(s.at).toISOString().slice(0, 10), label: s.label, project: null, kind: "model" })),
-    ...allLanes.filter((l) => l.lane !== "carrier" && l.at >= fromMs && l.at < toMs).map((l) => ({ type: "lane" as const, day: new Date(l.at).toISOString().slice(0, 10), label: `${l.lane} → ${l.label}`, project: null, kind: l.vendor })),
+    ...switches.filter((s) => s.at >= fromMs && s.at < toMs).map((s) => ({ type: "model" as const, day: dayLocal(meta.timezone, s.at), label: s.label, project: null, kind: "model" })),
+    ...allLanes.filter((l) => l.lane !== "carrier" && l.at >= fromMs && l.at < toMs).map((l) => ({ type: "lane" as const, day: dayLocal(meta.timezone, l.at), label: `${l.lane} → ${l.label}`, project: null, kind: l.vendor })),
     ...meta.events.filter((e) => e.date >= from && e.date <= to).map((e) => ({ type: "custom" as const, day: e.date, label: e.label, project: null, kind: "custom" })),
   ].sort((a, b) => a.day.localeCompare(b.day));
 
@@ -264,6 +282,15 @@ interface PrsFile { generated: string; since: string; repos: { repo: string; tar
 
 const fileCache = new Map<string, { mtime: number; data: unknown }>();
 /** Parsed JSON state file, re-read only when its mtime moves; null when absent or unreadable. */
+/**
+ * The answer for a view whose state file did not parse. Never set up (the file was never written) is `configured: false`
+ * with the view's reason, which the dashboard may lay a sample over; a file that exists and does not parse is set up and
+ * broken, so it says so and is never sampled (Pulse ISA F67, ISC-1327).
+ */
+function missingState(name: string, reason: string): { configured: false; reason: string } | { error: string } {
+  return existsSync(join(stateDir(), name)) ? { error: STATE_UNREADABLE } : { configured: false, reason };
+}
+
 function readState<T>(name: string): T | null {
   const p = join(stateDir(), name);
   try {
@@ -312,9 +339,11 @@ function repoAliaser(): (repo: string, target?: string) => string {
 }
 
 /** Range for the deeds and prs views: the same range values as /query, in the collector's timezone (meta.json when present). */
-function viewRange(params: URLSearchParams, since: string) {
+function viewRange(params: URLSearchParams, since?: string) {
   const tz = (readState<Meta>("meta.json")?.timezone) || principalTimezone();
-  const { from, to } = parseRange(params.get("range"), todayLocal(tz), since);
+  const today = todayLocal(tz);
+  // With no collected data there is no first day to start "all" from: the year so far stands in.
+  const { from, to } = parseRange(params.get("range"), today, since ?? `${today.slice(0, 4)}-01-01`);
   return { from, to, days: daysBetween(from, to) + 1 };
 }
 /** Every Monday from the first one on or after `from` up to `to`: the weeks that belong to the range. */
@@ -326,8 +355,8 @@ function mondaysIn(from: string, to: string): string[] {
 
 function deedsView(params: URLSearchParams) {
   const file = readState<DeedsFile>("deeds.json");
-  const range = viewRange(params, file?.since ?? "2009-01-31");
-  if (!file) return { available: false, generated: null, range, totals: { cap: 0, fix: 0, tend: 0 }, coverage: { repos: 0, commits: 0, judged: 0, notJudged: 0, cached: 0 }, weeks: [], repos: [], caps: [], errors: [] };
+  const range = viewRange(params, file?.since);
+  if (!file) return { available: false, ...missingState("deeds.json", DEEDS_UNSET), generated: null, range, totals: { cap: 0, fix: 0, tend: 0 }, coverage: { repos: 0, commits: 0, judged: 0, notJudged: 0, cached: 0 }, weeks: [], repos: [], caps: [] };
   const mondays = mondaysIn(range.from, range.to); const inWeeks = new Set(mondays);
   const totals = { cap: 0, fix: 0, tend: 0 };
   const coverage = { repos: 0, commits: 0, judged: 0, notJudged: 0, cached: 0 };
@@ -352,13 +381,13 @@ function deedsView(params: URLSearchParams) {
   }
   repos.sort((a, b) => b.cap - a.cap || a.repo.localeCompare(b.repo));
   caps.sort((a, b) => b.date.localeCompare(a.date) || a.repo.localeCompare(b.repo) || a.name.localeCompare(b.name));
-  return { available: true, generated: file.generated, range, totals, coverage, weeks: [...byWeek.values()], repos, caps, errors };
+  return { available: true, generated: file.generated, range, totals, coverage, weeks: [...byWeek.values()], repos, caps, ...(errors.length ? { errors } : {}) };
 }
 
 function prsView(params: URLSearchParams) {
   const file = readState<PrsFile>("prs.json");
-  const range = viewRange(params, file?.since ?? "2009-01-31");
-  if (!file) return { available: false, generated: null, range, total: 0, weeks: [], repos: [] };
+  const range = viewRange(params, file?.since);
+  if (!file) return { available: false, ...missingState("prs.json", DEEDS_UNSET), generated: null, range, total: 0, weeks: [], repos: [] };
   const mondays = mondaysIn(range.from, range.to); const inWeeks = new Set(mondays);
   const byWeek = new Map(mondays.map((w) => [w, { week: w, merged: 0 }]));
   const repos: { repo: string; merged: number }[] = [];
@@ -374,6 +403,27 @@ function prsView(params: URLSearchParams) {
   }
   repos.sort((a, b) => b.merged - a.merged || a.repo.localeCompare(b.repo));
   return { available: true, generated: file.generated, range, total, weeks: [...byWeek.values()], repos };
+}
+
+// ---------- workshop (read from the VelocityAgents collector's view cache) ----------
+
+/** Commits per local day over [from, to] from the commit cache (state.rows: tracked authors, excluded subjects already dropped). */
+export function commitsByDay(rows: { day: string }[], from: string, to: string): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const r of rows) if (r.day >= from && r.day <= to) out[r.day] = (out[r.day] ?? 0) + 1;
+  return out;
+}
+
+/** The Workshop view: both bands from agents/agents.json, projects and commits from the commit records. Missing data is null or empty arrays, never an error. */
+function workshopRoute(params: URLSearchParams) {
+  const cache = readState<AgentsCache>(join("agents", "agents.json"));
+  const haveCommits = load();
+  const tz = state.meta?.timezone || cache?.timezone || principalTimezone();
+  const today = todayLocal(tz);
+  const { from, to } = parseRange(params.get("range"), today, state.meta?.since ?? cache?.since ?? today);
+  const projects = haveCommits ? projectMonths(state.rows, from, to) : [];
+  const commits = haveCommits ? commitsByDay(state.rows, from, to) : {};
+  return { available: cache !== null, ...(cache === null ? missingState(join("agents", "agents.json"), WORKSHOP_UNSET) : {}), ...agentsView(cache, { from, to }, today, projects, commits) };
 }
 
 // ---------- refresh ----------
@@ -401,7 +451,13 @@ export async function handleRequest(req: Request, pathname: string): Promise<Res
   const url = new URL(req.url);
   if (pathname === "/api/velocity/deeds") return Response.json(deedsView(url.searchParams));
   if (pathname === "/api/velocity/prs") return Response.json(prsView(url.searchParams));
-  if (!load()) return Response.json({ available: false, refreshing: state.refreshing, error: state.lastRefreshError ?? "run bun LIFEOS/TOOLS/ShippingVelocity.ts once, or POST /api/velocity/refresh" });
+  if (pathname === "/api/velocity/workshop") return Response.json(workshopRoute(url.searchParams));
+  if (!load()) {
+    // Never counted is a state to set up; a count that was tried and failed is the one error.
+    return Response.json(state.lastRefreshError
+      ? { available: false, refreshing: state.refreshing, error: state.lastRefreshError }
+      : { available: false, configured: false, reason: VELOCITY_UNSET, refreshing: state.refreshing });
+  }
   const meta = state.meta!;
   if (pathname === "/api/velocity/meta" || pathname === "/api/velocity") {
     const authors = [...new Set(state.rows.map((r) => r.a))];
@@ -417,8 +473,8 @@ export async function handleRequest(req: Request, pathname: string): Promise<Res
     const presets: { id: string; label: string; a: { from: string; to: string }; b: { from: string; to: string } }[] = [];
     switches.forEach((s, i) => {
       if (i === 0) return;
-      const day = new Date(s.at).toISOString().slice(0, 10);
-      const next = i + 1 < switches.length ? addDays(new Date(switches[i + 1].at).toISOString().slice(0, 10), -1) : today;
+      const day = dayLocal(meta.timezone, s.at);
+      const next = i + 1 < switches.length ? addDays(dayLocal(meta.timezone, switches[i + 1].at), -1) : today;
       const len = Math.max(7, Math.min(28, daysBetween(day, next) + 1));
       presets.push({ id: `model-${i}`, label: `${switches[i - 1].label} → ${s.label} (${day})`, a: { from: addDays(day, -len), to: addDays(day, -1) }, b: { from: day, to: addDays(day, len - 1) < today ? addDays(day, len - 1) : today } });
     });

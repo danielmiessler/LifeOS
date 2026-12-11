@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.2.3
+ * @version 1.0.3.2
  * VerificationGate.hook.ts — task-aware verification gate (Stop).
  *
  * 1.2.0 (2026-10-14): an honest downgrade covers only its own claim
@@ -9,15 +9,12 @@
  * (agentVerifiedClaim); dedupe is bound to the turn; every claim in the reply is judged (classifyClaims). Items 2
  * and 5 of the firing rule below read with those changes.
  *
- * Replaces the deregistered SuccessClaimGate. Thesis: THE MESSAGE IS A CLAIM;
- * THE TRANSCRIPT IS THE EVIDENCE. The old hook graded the message's own prose
- * ("interceptor-verified") and died from false positives + missed the class
- * where the prose overclaims (Apple: "live and verified" citing a button-render
- * screenshot while the login callback 500'd). This hook detects claims from the
- * last message but detects EVIDENCE only from the transcript's actual tool calls.
+ * Replaces the deregistered SuccessClaimGate. This hook detects claims in the
+ * last message and looks for supporting tool calls in the transcript. A screenshot
+ * of a sign-in button shows that the button rendered. It cannot show whether the
+ * callback succeeds after sign-in.
  *
- * Firing rule (Fable + Forge synthesis, 2026-07-08) — BLOCK iff ALL hold; any
- * failure ⇒ PASS (default pass):
+ * The gate blocks only when all of the following conditions hold. Otherwise it passes.
  *   1. not a stop-hook recovery pass (loop guard)
  *   2. a verification/behavior claim of a blocking type survives every guard
  *      (negation, question, intent/future, conditional, quote, narration,
@@ -29,36 +26,24 @@
  *      the claim wasn't already blocked once (fingerprint dedupe)
  *
  * Teeth by type: T1 web-deploy / T2 interactive-flow / T3 visual-appearance BLOCK.
- * T4 code-logic BLOCKS as of 2026-08-17 (adoption of improvement-pass NP3: its
- * log-until-clean corpus came back clean across two passes and T1-T3 blocking
- * demonstrably killed the false-completion class). Kill-switch: VERIFGATE_T4=0.
- * T6 media-modality ("the clip is centered/fixed") is LOG-ONLY (VERIFGATE_T6=0
- * silences it) — added 2026-08-20 from improvement pass #4, observing until its
- * false-positive surface is measured. T7 artifact-created (a `🔧 CHANGE:` line
- * naming a path as New:/created) BLOCKS when the path is absent — a filesystem
- * fact, language-independent, no `acted` gate: the founding incident made four
- * reads, wrote nothing, and reported a counted description of a file that did
- * not exist (public issue #1917, @jlacour-git). Present-but-older-than-the-turn
- * is LOG-ONLY until its corpus proves clean. VERIFGATE_T7=0 silences it. T5 publicity ("X is public/live/released") BLOCKS by default. VERIFGATE_T5=logonly
- * downgrades it to observation, VERIFGATE_T5=off disables it. Shipped armed rather
- * than log-only-first (Max recommended the latter on false-positive cost grounds):
- * The principal asked for teeth the same night the class produced three fabrications,
- * and the FP surface tested clean across 11 negatives — staged/local/private-push
- * phrasing, questions, attributed relays, negations, and bare version statements. T5 is the only
- * type that skips BOTH the act-then-claim precondition and the sub-agent bypass —
- * see the rationale block at its call site.
- *
- * HISTORY, because this header used to lie: from 2026-07-08 to 2026-07-31 it read
- * "T5 factual NEVER blocks" while the type union was T1|T2|T3|T4|null and no T5
- * code path existed. A documented type that was never built, in the header of the
- * gate whose entire thesis is that claims need evidence. It was found only after
- * the gap it described let three fabricated publicity claims through in one
- * session. Do not describe intended behavior here as though it ships.
+ * T4 code-logic (NP3) blocks claims of verification after a code edit unless
+ * a relevant check passed after the last edit. `VERIFGATE_T4=0` disables the block.
+ * T6 logs media verification claims, such as clip alignment, to track potential
+ * false positives without blocking the reply. VERIFGATE_T6=0 silences it.
+ * T7 artifact-created (a `🔧 CHANGE:` line naming a path as New:/created)
+ * BLOCKS when the path is absent — a filesystem
+ * fact independent of language or tool history (public issue #1917, @jlacour-git).
+ * Present-but-older-than-the-turn is LOG-ONLY. VERIFGATE_T7=0 silences it.
+ * T5 publicity ("X is public/live/released") BLOCKS by default because publication
+ * can be checked directly. The classifier excludes local, staged and private-push
+ * statements, questions, attributed relays, negations and bare version statements.
+ * VERIFGATE_T5=logonly records the finding and VERIFGATE_T5=off disables the check.
+ * T5 skips the act-then-claim precondition and checks evidence for each claim.
  * Per-type env kill switches (VERIFGATE_T1=0 …); VERIFGATE_OFF=1 disables all.
- * Fail-OPEN on any internal error — the gate must never be why a Stop breaks. An unreadable transcript is not such
- * an error (2026-10-15, S046/S047): it is unknown evidence, so it clears no claim (see the strict read in run()).
+ * Fail open on internal errors so a gate failure cannot prevent Stop from completing.
+ * An unreadable transcript is unknown evidence and cannot clear a claim. See the strict read in run().
  *
- * TA — ask coverage (the done-check, 2026-10-08). AskPin.hook.ts (maintainer-side, not shipped) pins the explicit
+ * TA — ask coverage. AskPin.hook.ts (maintainer-side, not shipped) pins the explicit
  * asks of the principal's request at prompt time. A reply that claims done (a CHANGE
  * section, no partial-progress wording) BLOCKS when it never mentions a pinned
  * list item, or when an edit this turn broke a language-only constraint ("Java
@@ -73,7 +58,7 @@ import { readHookInput } from "./lib/hook-io";
 import {
   parseTurnEvents, turnStartMs,
   hadDeploy, hadCodeEdit, hadFrontendEdit, hadFlowEdit, spawnedAgent,
-  probedAfterDeploy, flowExercised, pixelViewed, testPassedAfterEdit, mediaInspected,
+  probedAfterDeploy, flowExercised, pixelViewed, testPassedAfterEdit, refusedVerifierAfterEdit, mediaInspected,
   type TxEvent,
 } from "./lib/transcript-evidence";
 import { programName, shellSteps } from "./lib/shell-commands";
@@ -97,13 +82,9 @@ export function splitIntoUnits(text: string): string[] {
   // Split on commas/semicolons too, so each claim in a comma-run summary is
   // judged against its OWN evidence type (FP-B) instead of one compound unit.
   //
-  // The lookarounds keep dotted numbers intact: a separator only splits when it
-  // is NOT sitting between two digits. A plain `[.!?;,\n]+` split shredded
-  // "7.23.2 is public" into ["7", "23", "2 is public"], destroying the version
-  // token and leaving a fragment `unitIsClaimable` rejected outright, so the
-  // claim vanished before any type could see it. That blind spot hit every type
-  // carrying a version, IP, or decimal. Found 2026-07-31 by testing the gate
-  // against the exact sentence it was built to catch.
+  // The lookarounds preserve punctuation between digits so versions, IP addresses,
+  // and decimals stay intact. Splitting those tokens can leave fragments that
+  // `unitIsClaimable` discards before evidence is checked.
   //
   // A newline is exempt from that protection and ALWAYS splits: no number is
   // written across two lines, so the lookarounds only ever fused unrelated lines
@@ -208,10 +189,7 @@ export function unitIsClaimable(u: string, opts?: { allowNarration?: boolean }):
   if (NONCLAIM.test(u)) return false;
   if (ATTRIBUTION.test(u)) return false;
   // NARRATION exists so re-describing an earlier turn's work isn't re-blocked.
-  // T5 opts out: for publicity, the narration words ARE the dangerous phrasing.
-  // "already published", "shipped earlier" assert public state just as hard as
-  // the present tense, and the founding incident's real sentence ended "...doc
-  // mismatches ALREADY in it", which this guard suppressed on its own.
+  // T5 checks narration because "already published" still asserts current public state.
   if (!opts?.allowNarration && NARRATION.test(u)) return false;
   return true;
 }
@@ -225,11 +203,9 @@ const T2_FLOW = /\b(log[\s-]?in|sign[\s-]?in|sign[\s-]?up|auth(entication|orizat
 const T2_WORKS = /\b(works?(\s+(now|end[\s-]?to[\s-]?end|fine|correctly|great))?|working|functional|verified(\s+working)?|confirmed\s+working|succeeds?|can\s+(now\s+)?(log|sign)\s+in|completes?|goes?\s+through)\b/i;
 const T3_VISUAL = /\b(logo|image|icon|favicon|thumbnail|hero|banner|button|layout|header|footer|nav(bar)?|wordmark|graphic|background|colou?r)\b/i;
 const T3_LOOK = /\b(renders?|rendered|displays?|displayed|looks?\s+(right|correct|good|great|fine)|is\s+(now\s+)?(centered|centred|aligned|transparent|visible|positioned|the\s+(right|correct)\s+colou?r))\b/i;
-// T6 — media modality (improvement pass #4, 2026-08-20). A claim that a VIDEO or
-// AUDIO artifact is right closes on the artifact, never on its transcript. Burned
-// 2026-08-18: a reported clip-framing defect was answered by verifying the
-// transcript and the defect shipped. LOG-ONLY on arrival — no new blocking
-// surface without a clean observation corpus (the T4 precedent).
+// T6 checks media claims against the video or audio artifact itself. A transcript
+// cannot show whether a clip is framed correctly. The check records observations
+// while its false-positive rate is being assessed.
 const T6_MEDIA = /\b(video|clip|reel|short|footage|render|audio|voice[\s-]?over|track|episode|cut)\b/i;
 const T6_RIGHT = /\b(centered|centred|framed|in\s+frame|cropped|aligned|synced|in\s+sync|looks?\s+(right|correct|good)|renders?\s+(right|correctly)|fixed|correct(ed)?)\b/i;
 // A transcript/caption check is the wrong-modality evidence this type exists to catch.
@@ -237,41 +213,26 @@ const T6_TEXT_PROXY = /\b(transcript|caption|subtitle|srt|vtt|word[\s-]?level)\b
 
 const T4_CODE = /\b(tests?\s+(pass|green|passing)|\d+\s*\/\s*\d+\s+(pass|green)|all\s+(green|passing)|verified\s+(with|via)\s+a?\s*(run|test)|it\s+works\b)\b/i;
 
-// ── T5: publicity claims (2026-07-31) ────────────────────────────────────────
-// The narrow subclass where "did you check?" is answerable deterministically.
-// Origin: three fabrications in one session, the third nested inside the
-// correction of the second — "7.23.2 is public right now" (public was 22 feature
-// versions behind), then "public is at v7.1.1, last commit 2026-07-29" (that
-// commit was local-only, one ahead of origin, never pushed).
-//
-// Why THIS subclass and not "factual claims" generally: OPERATIONAL_PREFERENCES already
-// legislates the vocabulary ("shipped/live/released mean PUBLIC — only after
-// CreateRelease"), so the detector enforces an existing contract instead of
-// inventing a taxonomy, and the evidence set is one command rather than semantic
-// entity-matching. Generic file-content and bare-version detectors were designed
-// and CUT: they reintroduce the false-positive death that killed SuccessClaimGate,
-// and a version detector would have blocked truth constantly while still missing
-// this incident — the number was right, the PUBLICITY was invented.
-// A bare semver counts as a release surface ONLY because the publicity predicate
-// is required alongside it. "LifeOS is at 7.24.2" has no predicate and never
-// fires; "7.24.2 is public" does. Dropping semver from this set was my first
-// implementation bug — it made the gate miss the exact sentence it was built for.
-const T5_SURFACE = /\b(public\s+repo|public\s+repository|github|the\s+public|docs\s+site|release[ds]?|published|v?\d+\.\d+\.\d+)\b/i;
+// ── T5: publicity claims ───────────────────────────────────────────────────
+// A remote query can establish whether the claimed release is public. A local
+// tag can exist before publication, so the query must check the public repository.
+// A semantic version qualifies as a release surface when paired with a publicity
+// predicate. For example, "v1.2.3 is public" is a claim a remote query can verify.
+const T5_SURFACE = /\b(public\s+repo|public\s+repository|github|the\s+public|docs\s+site|release[ds]?|published|v?\d+\.\d+\.\d+(?:\.\d+)?)\b/i;
 const T5_PREDICATE = /\b(is|are|'s|was|were|now|already)\s+(public|live|released|shipped|published|out)\b/i;
 // Local/staged nouns in the unit ⇒ it's a private-tree statement, not a publicity
 // claim. "The payload is staged" and "local is ahead of origin" must never block.
 const T5_LOCAL = /\b(local(ly)?|staged?|staging|payload|private\s+repo|~\/\.claude|LIFEOS_RELEASES|candidate|shadow\s+release)\b/i;
 
-// A claim must name a public place, not just use a publicity word (2026-10-15 native-unblock ISC-9). "Both items were
-// published at 10:13" (a local file), "is live in TaintGuard 4.1.0" (an internal module) and "out of the release env
-// template" blocked turns. A strong place (public repo, GitHub, the public, docs site) takes any predicate; a release
-// word or bare version needs a word that only means public, or the version itself said to be out or live.
+// ISC-9: a public destination such as GitHub or a docs site makes the intended
+// surface explicit. With a release word or bare version, require a publication
+// predicate or a direct assertion that the version is out or live.
 const T5_PLACE = /\b(public\s+repo|public\s+repository|github|the\s+public|docs\s+site)\b/i;
 const T5_PUBLIC_ONLY = /\b(is|are|'s|was|were|now|already)\s+(public|released|shipped|published)\b/i;
-const T5_VERSION_OUT = /\bv?\d+\.\d+\.\d+\s+(is|was|'s)\s+(now\s+)?(out|live)\b/i;
+const T5_VERSION_OUT = /\bv?\d+\.\d+\.\d+(?:\.\d+)?\s+(is|was|'s)\s+(now\s+)?(out|live)\b/i;
 export function namesPublicPlace(unit: string): boolean {
   if (T5_PLACE.test(unit)) return true;
-  if (!/\b(release[ds]?|v?\d+\.\d+\.\d+)\b/i.test(unit)) return false;
+  if (!/\b(release[ds]?|v?\d+\.\d+\.\d+(?:\.\d+)?)\b/i.test(unit)) return false;
   return T5_PUBLIC_ONLY.test(unit) || T5_VERSION_OUT.test(unit);
 }
 
@@ -281,9 +242,8 @@ export type ClaimType = "T1" | "T2" | "T3" | "T4" | "T5" | "T6" | null;
 // Paths on a `New:`-labelled line inside the `🔧 CHANGE:` block. Backticks are
 // stripped; a path token preceded by `//` is a URL, not a file; a token ending
 // in `.git` is a repo, not a file. Only the block is read — narration elsewhere
-// in the message is not a creation claim. Bare `created|wrote|written` used to
-// count too, which blocked on "Removed x (created earlier)" and "wrote og.png
-// to R2" (2026-09-03 /LI audit, finding 4) — the label is the claim.
+// in the message is not a creation claim. Unlabelled verbs can describe an
+// earlier creation or a write to remote storage, so only `New:` names a local artifact to check.
 const T7_CREATED = /(^|\W)new:/i;
 const T7_PATH = /(?:~\/|\.{1,2}\/|\/)?[\w@+-]+(?:\.[\w@+-]+)*(?:\/[\w@.+-]+)+\.[A-Za-z0-9]{1,8}(?![\w/])/g;
 
@@ -321,7 +281,7 @@ export function classifyMediaClaim(message: string): string | null {
 export function usesTextProxy(unit: string): boolean { return T6_TEXT_PROXY.test(unit); }
 
 /**
- * Every unit in the message that asserts something is PUBLIC without hedging, in order (S049, 2026-10-15).
+ * Every unit in the message that asserts something is PUBLIC without hedging, in order.
  * Each is judged on its own evidence: a verified first claim no longer hides an unverified later one.
  */
 export function publicityClaimUnits(message: string): string[] {
@@ -708,13 +668,13 @@ function inertFilter(argv: string[]): boolean {
 }
 
 /**
- * The one public query a command line makes, when its output can only be that query's answer (S047, 2026-10-15),
+ * The one public query a command line makes, when its output can only be that query's answer,
  * or null. Read through the shared shell parser: every simple command the line runs must be the query, one `cd`
  * before it, or a filter after it that passes the answer through. Anything else (an echo, a nested shell, a
  * subshell, a branch that may not run, a comment, input fed from a heredoc or file, a write elsewhere, a second
- * query) makes the output something the line could have authored, so it is not evidence. Fix round 2: a comment's
- * text is parsed as commands for the guards that refuse, so a line with one is not evidence; the cd must run in the
- * shell itself (not forked, not after `&&`/`||`), and its directory binds the query only through the checkout git
+ * query) prevents reliable attribution. The refusal guards parse comment text as commands, so lines with
+ * comments provide no evidence. The cd must run in the shell itself (not forked, not after `&&`/`||`),
+ * and its directory binds the query only through the checkout git
  * finds there now, never through its name. With one cd and nothing else that can fail before the query, `cd X ||
  * query` runs the query only when cd failed, and then X cannot be read either.
  * Residuals: a working directory the line does not name is unknown (a remote name then binds nothing); a
@@ -908,12 +868,12 @@ export interface VersionClaim {
 }
 
 /**
- * What a publicity claim binds its evidence to (S048/S049, 2026-10-15). Each version carries the repository the
+ * What a publicity claim binds its evidence to. Each version carries the repository the
  * claim names for it: a GitHub `owner/repo` (owner and name must both match), or the product word just before it
- * (`Fabric v1.2.3`, `deeds@0.9.9`), whose repository name must match. A version with neither falls back to the
+ * (`Fabric v1.2.3`, `sample-widget@1.2.3`), whose repository name must match. A version with neither falls back to the
  * unit's GitHub slugs, then to the names of repositories queried this session that the unit mentions. With none
  * of those the version itself is the only binding. `subject` is what the claim names before its predicate
- * (`Deeds is public`), the binding of a claim that carries no version (fix round 2).
+ * (`ExampleWidget is public`), the binding of a claim that carries no version (fix round 2).
  */
 export function claimBindings(unit: string, queried: Iterable<string>): { versions: VersionClaim[]; slugs: string[]; names: string[]; subject: { slugs: string[]; name: string | null }; subjects: Array<{ slugs: string[] } | { names: string[] }> } {
   const slugs = [...new Set([...unit.matchAll(/\bgithub\.com\/([\w.-]+)\/([\w.-]+)/gi)].map((m) => slugOf(m[1], m[2])).filter((s): s is string => s !== null))];
@@ -923,7 +883,7 @@ export function claimBindings(unit: string, queried: Iterable<string>): { versio
     if (name.length >= 3 && new RegExp(`(?<![\\w.-])${escapeRe(name)}(?![\\w-])`, "i").test(unit)) names.add(name);
   }
   const versions: VersionClaim[] = [];
-  for (const m of unit.matchAll(/\bv?(\d+\.\d+\.\d+)\b/g)) {
+  for (const m of unit.matchAll(/\bv?(\d+\.\d+\.\d+(?:\.\d+)?)\b/g)) {
     const before = namedBefore(unit.slice(0, m.index ?? 0));
     let vSlugs = before.slugs;
     if (before.name && !vSlugs.length) vSlugs = slugs.filter((s) => s.split("/")[1] === before.name); // `Fabric v1 (github.com/o/fabric)`
@@ -936,8 +896,8 @@ export function claimBindings(unit: string, queried: Iterable<string>): { versio
 
 /**
  * Every repository a unit names as the subject of one of its predicates without a version (S049 final round). Every
- * predicate is read, not only the first, so `Fabric is public on GitHub and Deeds is public on GitHub` and
- * `Fabric v1.2.3 and Deeds are public` each ask for the evidence of both repositories. Each predicate's clause (the text since the
+ * predicate is read, not only the first, so `Fabric is public on GitHub and ExampleWidget is public on GitHub` and
+ * `Fabric v1.2.3 and ExampleWidget are public` each ask for the evidence of both repositories. Each predicate's clause (the text since the
  * previous predicate) is split at its conjunctions; a part that carries a version is bound by that version, and every
  * other part that names something binds it. A bare name narrows to the unit's github.com slugs with that name.
  */
@@ -948,7 +908,7 @@ function claimSubjects(unit: string, unitSlugs: string[]): Array<{ slugs: string
     const clause = unit.slice(from, m.index ?? 0);
     from = (m.index ?? 0) + m[0].length;
     for (const part of clause.split(/[,;&]|\b(?:and|plus|as well as)\b/i)) {
-      if (/\bv?\d+\.\d+\.\d+\b/.test(part)) continue;
+      if (/\bv?\d+\.\d+\.\d+(?:\.\d+)?\b/.test(part)) continue;
       const s = namedBefore(`${part} `);
       if (s.slugs.length) { out.push({ slugs: s.slugs }); continue; }
       if (!s.name) continue;
@@ -972,7 +932,7 @@ function answersFor(q: PublicQuery, want: { slugs: string[] } | { names: string[
  * claim names must be in the answer of a probe of the repository the claim names for that version
  *: a probe of the repo that shows v7.0.0 does not prove "7.9.9 is public", and a probe
  * of another repository that shows the same version proves nothing about this one. A claim with no version is bound
- * to the repository it names before its predicate (fix round 2): evidence for Fabric does not prove "Deeds is public".
+ * to the repository it names before its predicate (fix round 2): a claim about another repository needs its own evidence.
  */
 export function publicStateProbed(ev: ProbeEvent[], claimUnit?: string): boolean {
   const answered = ev.filter(isSuccessfulPublicProbe).map((e) => ({ e, q: eventQuery(e)! }));
@@ -1039,11 +999,8 @@ export function classifyClaims(message: string): { type: Exclude<ClaimType, null
 
 // ── TF: contradicted completion ──────────────────────────────────────────────
 // The turn's FINAL tool result is a hard failure (traceback / exit≠0 / not
-// found), nothing ran after it, yet the message claims completion. Class
-// tool:bash:exit-code-traceback-most-recent-call-last (9 events/7d, deriver
-// 2026-07-16): "python3 -c … dies with Traceback, then the turn ends claiming
-// success." Deliberately narrow: hard-failure text only — an HTTP 4xx status
-// line alone never fires this (negative-control probes are legitimate).
+// found), nothing ran after it, yet the message claims completion. Require hard
+// failure text so that an expected HTTP error in a negative-control probe can pass.
 const HARD_FAIL =
   /\btraceback\s*\(most recent call last\)|\bcommand not found\b|\bpermission denied\b|\bno such file or directory\b|\bexit(ed)?(\s+with)?(\s+code)?\s+[1-9]\d*\b|\bsegmentation fault\b|\bpanic:\s/i;
 const COMPLETION =
@@ -1121,7 +1078,9 @@ function fingerprint(session: string, type: string, unit: string, turn = ""): st
 /** The current turn's identity for dedupe; unknown means no dedupe at all, so the obligation is never lost. */
 function turnKey(transcriptPath: unknown): string {
   let start: number | null = null;
-  try { start = typeof transcriptPath === "string" ? turnStartMs(transcriptPath) : null; } catch { start = null; }
+  // Scope (Upgrades c62f69): the run. A claim blocked once is not blocked again in the same run (its Stop hook
+  // feedback is the same run), and blocks again in the next one.
+  try { start = typeof transcriptPath === "string" ? turnStartMs(transcriptPath, "run") : null; } catch { start = null; }
   return start == null ? `unknown-${Date.now()}-${Math.random().toString(36).slice(2)}` : `turn-${start}`;
 }
 function alreadyBlocked(fp: string): boolean {
@@ -1141,14 +1100,19 @@ function recordBlocked(fp: string): void {
     writeFileSync(STATE_PATH, JSON.stringify(arr));
   } catch {}
 }
+/** The session this Stop belongs to, set once in run() so every verdict row carries it (Replay ISA F23). */
+let obsSession: string | undefined;
 function obs(rec: Record<string, unknown>): void {
-  try { mkdirSync(dirname(OBS_PATH), { recursive: true }); appendFileSync(OBS_PATH, JSON.stringify({ ts: new Date().toISOString(), ...rec }) + "\n"); } catch {}
+  try { mkdirSync(dirname(OBS_PATH), { recursive: true }); appendFileSync(OBS_PATH, JSON.stringify({ ts: new Date().toISOString(), ...(obsSession ? { session: obsSession } : {}), ...rec }) + "\n"); } catch {}
+  // The verdict also goes to Replay's `verification` stream, so a commit's turn says how it was checked. Loaded lazily
+  // and never throws: the record can never change or delay what the gate decided.
+  try { (require("../LIFEOS/REPLAY/lib/verification") as typeof import("../LIFEOS/REPLAY/lib/verification")).recordVerification(rec, obsSession); } catch {}
 }
 
 const BLOCK_MSGS: Record<string, (unit: string, ev: string) => string> = {
   T1: (u, ev) => `LifeOS: WEB-DEPLOY VERIFICATION GAP. You claimed: "${u}". The transcript shows the deployed thing was never probed after the deploy — ${ev}. Deployed ≠ live. Do ONE, then restate: (a) probe the deployed origin — an Interceptor navigate/screenshot of the live URL, or a curl returning 2xx/3xx — after the deploy; or (b) downgrade honestly ("deployed, not verified live"). This gate reads the transcript's real tool calls, not your wording — rewording won't pass it; verifying or downgrading will.`,
-  T2: (u, ev) => `LifeOS: FLOW VERIFICATION GAP. You claimed: "${u}". The transcript shows the flow was never exercised — ${ev}. A render/screenshot proves a page painted; it does NOT prove the flow works (this exact gap shipped a 500ing Apple login). Do ONE, then restate: (a) drive the real flow — navigate + interact (submit/consent) + read the post-action state, or hit the endpoint and show the 2xx/3xx + Set-Cookie/redirect; or (b) downgrade honestly ("deployed, flow NOT exercised", ISC [DEFERRED-VERIFY]). This gate reads the transcript, not your wording — only verifying or downgrading passes it.`,
-  T3: (u, ev) => `LifeOS: APPEARANCE VERIFICATION GAP. You claimed: "${u}". The transcript shows no pixel image was captured AND read after the last frontend edit — ${ev}. A DOM read proves an element exists; only a viewed pixel proves it LOOKS right (this shipped the wrong logo 3×). Capture a non-blank image, Read it, then restate — or downgrade ("placed, not pixel-viewed").`,
+  T2: (u, ev) => `LifeOS: FLOW VERIFICATION GAP. You claimed: "${u}". The transcript shows the flow was never exercised — ${ev}. A screenshot shows the page rendered. Verify the response after interacting with it. Do ONE, then restate: (a) drive the real flow — navigate + interact (submit/consent) + read the post-action state, or hit the endpoint and show the 2xx/3xx + Set-Cookie/redirect; or (b) downgrade honestly ("deployed, flow NOT exercised", ISC [DEFERRED-VERIFY]). This gate reads the transcript, not your wording — only verifying or downgrading passes it.`,
+  T3: (u, ev) => `LifeOS: APPEARANCE VERIFICATION GAP. You claimed: "${u}". The transcript shows no pixel image was captured AND read after the last frontend edit — ${ev}. A DOM read shows the element exists. Inspect the rendered image to verify its appearance. Capture a non-blank image, Read it, then restate — or downgrade ("placed, not pixel-viewed").`,
   T4: (u, ev) => `LifeOS: CODE-CLAIM VERIFICATION GAP. You claimed: "${u}". The transcript shows code was edited this turn but no test/check ran and passed AFTER the last edit — ${ev}. "Tests pass" is a claim about a tool run, not about the code's intent. Run the suite (or the relevant check) and show it green after the final edit, then restate — or downgrade honestly ("edited, not yet re-tested"). This gate reads the transcript's real tool results — rewording won't pass it.`,
 };
 
@@ -1183,11 +1147,15 @@ function evaluateClaim(
       evSummary: "no capture+Read of a pixel image after the last frontend edit",
     };
   }
-  // T4 — blocking since 2026-08-17. T5 never reaches here; it resolves before the bypass.
+  // T4 checks for a passing run after the edit. T5 resolves before the bypass.
+  // A refused runner changes only the words: the verdict is testPassedAfterEdit alone.
+  const refused = refusedVerifierAfterEdit(ev);
   return {
     acted: hadCodeEdit(ev),
     verified: testPassedAfterEdit(ev),
-    evSummary: "no passing test/check run after the last code edit",
+    evSummary: refused
+      ? `a test runner did run after the last edit (\`${refused}\`), but piped, chained or redirected, so the shell's exit status belongs to the last command, not the runner, and cannot count. Run the runner bare (at most one leading cd), let its own summary show, then restate`
+      : "no passing test/check run after the last code edit",
   };
 }
 
@@ -1248,7 +1216,8 @@ export async function askCoverage(transcriptPath: unknown, message: string, sess
   const created: string[] = [];
   let didWork = false;
   try {
-    for (const e of parseTurnEvents(transcriptPath as string)) {
+    // Scope: the prompt. The pinned asks are the principal's prompt, so work done anywhere since it is credit.
+    for (const e of parseTurnEvents(transcriptPath as string, { scope: "prompt" })) {
       if (e.isToolError) continue;
       if (e.kind === "edit") { edited.push(e.target); if (e.tool === "Write") created.push(e.target); didWork = true; }
       else if (e.command) {
@@ -1290,11 +1259,11 @@ export async function askCoverage(transcriptPath: unknown, message: string, sess
 
 /**
  * Returns a decision object to emit, or null. Pure — no exit, no stdout.
- * TA (ask coverage) is advisory since 2026-10-15 (native-unblock ISC-10): it runs with no judge veto, so the stop
- * path calls no model, and a finding is shown as a non-blocking note only when no other check blocks. Its veto lifted
- * two thirds of its own blocks, so a block from it was more often wrong than right.
+ * TA (ask coverage, ISC-10) is advisory because a missing mention alone cannot establish that work was skipped.
+ * The stop path calls no model. A finding appears as a non-blocking note only when no other check blocks.
  */
 export async function run(input: NonNullable<Awaited<ReturnType<typeof readHookInput>>>): Promise<object | null> {
+  obsSession = typeof input.session_id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(input.session_id) ? input.session_id : undefined;
   const message = input.last_assistant_message ?? "";
   let advisory: string | null = null;
   if (process.env.VERIFGATE_OFF !== "1" && input.stop_hook_active !== true && message.trim() && process.env.VERIFGATE_ASKS !== "0") {
@@ -1331,25 +1300,31 @@ async function runClaims(input: NonNullable<Awaited<ReturnType<typeof readHookIn
   // which passes every act-then-claim type. Unknown history now clears no claim: T5 still judges its evidence, and
   // T1-T4 claims are treated as acted and unverified. With a transcript reader that has no strict mode the option
   // is ignored and behaviour is as before.
+  // Scope (Upgrades c62f69): TF judges the run (its final tool result, its own Agent call as the only excuse); T1-T4,
+  // T6 and the subagent evidence read everything since the principal's prompt, because a claim speaks for that work
+  // and its evidence counts wherever it ran after the last mutation.
+  let runEv: TxEvent[] = [];
   let ev: TxEvent[] = [];
   let unreadable = false;
   try {
-    ev = parseTurnEvents(input.transcript_path as string, { strict: true } as { sessionWindow?: boolean });
+    runEv = parseTurnEvents(input.transcript_path as string, { strict: true, scope: "run" });
+    ev = parseTurnEvents(input.transcript_path as string, { strict: true, scope: "prompt" });
   } catch {
     unreadable = true;
     obs({ decision: "transcript-unreadable" });
     // Final round 2: the lenient read HEAD used still feeds TF, which can only block. A failure the readable lines show
     // (`false` → `command not found`, then a torn line) contradicts "Done." as it did in HEAD. Nothing read this
     // way clears a claim: T1-T4 stay acted-and-unverified and T5 falls back to no evidence.
-    try { ev = parseTurnEvents(input.transcript_path); } catch { ev = []; }
+    try { runEv = parseTurnEvents(input.transcript_path, { scope: "run" }); } catch { runEv = []; }
+    ev = runEv;
   }
 
   // TF — contradicted completion (final tool event hard-failed, message says done).
   // Checked before type classification: the contradiction is more specific than
   // any T1-T4 typing of the same prose. Subagent confounder applies (the agent
   // may hold the recovery evidence); VERIFGATE_TF=0 kills it.
-  if (process.env.VERIFGATE_TF !== "0" && !spawnedAgent(ev)) {
-    const tfUnit = contradictedCompletionUnit(claimText, ev);
+  if (process.env.VERIFGATE_TF !== "0" && !spawnedAgent(runEv)) {
+    const tfUnit = contradictedCompletionUnit(claimText, runEv);
     if (tfUnit) {
       const fp = fingerprint(session, "TF", tfUnit, turn);
       if (!alreadyBlocked(fp)) {
@@ -1364,7 +1339,7 @@ async function runClaims(input: NonNullable<Awaited<ReturnType<typeof readHookIn
     } else {
       // Swallowed-status hole: final event printed hard-failure text but exited 0,
       // so the block above (which requires is_error) can't fire. Log, never block.
-      const suppressed = suppressedContradictionUnit(claimText, ev);
+      const suppressed = suppressedContradictionUnit(claimText, runEv);
       if (suppressed) obs({ decision: "log-suppressed", type: "TF", reason: "hard-fail-text-but-exit-0", unit: suppressed });
     }
   }
@@ -1377,7 +1352,7 @@ async function runClaims(input: NonNullable<Awaited<ReturnType<typeof readHookIn
   if (process.env.VERIFGATE_T7 !== "0") {
     const claimed = artifactClaimPaths(message);
     if (claimed.length > 0) {
-      const start = turnStartMs(input.transcript_path);
+      const start = turnStartMs(input.transcript_path, "prompt"); // credit: written any time since the prompt
       const missing: string[] = [];
       const stale: string[] = [];
       for (const raw of claimed) {
@@ -1394,7 +1369,7 @@ async function runClaims(input: NonNullable<Awaited<ReturnType<typeof readHookIn
           obs({ decision: "block", type: "T7", unit, missing });
           return {
             decision: "block",
-            reason: `LifeOS: ARTIFACT VERIFICATION GAP. Your CHANGE block names ${missing.length === 1 ? "a file" : "files"} as created — ${missing.join(", ")} — but ${missing.length === 1 ? "it does not exist" : "they do not exist"} on disk. A completion report about a file that was never written is the founding incident of this check. Fix it: write the file and then restate, or state honestly that it was not written. This gate stats the path — rewording won't pass it.`,
+            reason: `LifeOS: ARTIFACT VERIFICATION GAP. Your CHANGE block names ${missing.length === 1 ? "a file" : "files"} as created — ${missing.join(", ")} — but ${missing.length === 1 ? "it does not exist" : "they do not exist"} on disk. Fix it: write the file and then restate, or state honestly that it was not written. This gate stats the path — rewording won't pass it.`,
           };
         }
         obs({ decision: "pass-dedupe", type: "T7" });
@@ -1406,10 +1381,8 @@ async function runClaims(input: NonNullable<Awaited<ReturnType<typeof readHookIn
     }
   }
 
-  // T6 — media modality. LOG-ONLY by design on arrival (VERIFGATE_T6=0 silences it):
-  // the class is real (a clip-framing defect shipped after the transcript was
-  // verified instead of the frame) but its false-positive surface is untested,
-  // and T1-T4 all earned their teeth from a clean observation corpus first.
+  // T6 logs observations while its false-positive rate is being assessed.
+  // VERIFGATE_T6=0 disables the check.
   if (process.env.VERIFGATE_T6 !== "0") {
     const mediaUnit = classifyMediaClaim(claimText);
     if (mediaUnit && !mediaInspected(ev)) {
@@ -1423,22 +1396,11 @@ async function runClaims(input: NonNullable<Awaited<ReturnType<typeof readHookIn
     }
   }
 
-  // T5 — publicity. Checked BEFORE the subagent bypass and WITHOUT act-then-claim,
-  // both deliberately (2026-07-31):
-  //   * No subagent bypass: there is no "the agent holds the evidence" story here.
-  //     The cure is one git command the parent runs in five seconds. The incident
-  //     that motivated T5 had TWO audit subagents running, neither of which had
-  //     probed the repo either.
-  //   * No act-then-claim: the other types require mutation before scrutiny, which
-  //     is what killed their false positives. A publicity claim's failure mode is
-  //     asserting WITHOUT acting — the failing turn deployed nothing and edited
-  //     nothing, so an acted-gate would have passed it even with the bypass closed.
-  // The FP surface that act-then-claim would have covered is bought back by
-  // session-window evidence (a probe earlier in the session counts). T5 blocks by
-  // default (see the header): VERIFGATE_T5=logonly downgrades it to observation,
-  // VERIFGATE_T5=off disables it.
+  // T5 checks publicity claims before the subagent bypass, even when the turn
+  // made no changes. A matching probe from earlier in the session counts.
+  // VERIFGATE_T5=logonly records the finding and VERIFGATE_T5=off disables the check.
   if (process.env.VERIFGATE_T5 !== "off") {
-    // Every publicity claim is judged on its own (S049, 2026-10-15); the first unverified one blocks.
+    // Every publicity claim is judged on its own; the first unverified one blocks.
     const pubUnits = publicityClaimUnits(claimText);
     let sessionEv: TxEvent[] | null = null;
     for (const pubUnit of pubUnits) {
@@ -1458,7 +1420,7 @@ async function runClaims(input: NonNullable<Awaited<ReturnType<typeof readHookIn
           obs({ decision: "block", type: "T5", unit: pubUnit });
           return {
             decision: "block",
-            reason: `LifeOS: UNPROBED PUBLICITY CLAIM. You asserted: "${pubUnit}" — but nothing in this session probed the public surface (no git ls-remote, no gh api/release/repo, no github.com fetch). Public state is not knowable from a local checkout: a local clone can sit ahead of origin with commits that were never pushed, which is exactly how this gate's founding incident happened. The probe must ask the repository the claim names (its owner too, when the claim gives a github.com URL) and its output must be that one query's answer, with no other command on the line printing. Run the probe and cite it, or downgrade the claim ("staged", "pushed private", "local") or attribute it ("Max reports X"). This gate reads the transcript's real tool calls — rewording won't pass it.`,
+            reason: `LifeOS: UNPROBED PUBLICITY CLAIM. You asserted: "${pubUnit}" — but nothing in this session probed the public surface (no git ls-remote, no gh api/release/repo, no github.com fetch). Public state is not knowable from a local checkout: a local clone can sit ahead of origin with commits that were never pushed. The probe must ask the repository the claim names (its owner too, when the claim gives a github.com URL) and its output must be that one query's answer, with no other command on the line printing. Run the probe and cite it, or downgrade the claim ("staged", "pushed private", "local") or attribute it ("the release team reports it is public"). This gate reads the transcript's real tool calls — rewording won't pass it.`,
           };
         }
       }
@@ -1468,8 +1430,8 @@ async function runClaims(input: NonNullable<Awaited<ReturnType<typeof readHookIn
   // Every claim is judged against its own evidence; the first unverified one blocks.
   let claims = classifyClaims(claimText);
   // Type a terse "live and verified" from what the session actually TOUCHED:
-  // auth/flow edits ⇒ it's a flow claim. This is the Apple-miss catch. The same
-  // unit typed T1 is judged as the flow claim instead, as before.
+  // After authentication or flow edits, apply T2's evidence requirements to a
+  // generic verification claim even when the same text also matches T1.
   if (!claims.some((c) => c.type === "T2")) {
     const gu = genericFlowClaimUnit(claimText);
     if (gu && hadFlowEdit(ev)) claims = [...claims.filter((c) => !(c.type === "T1" && c.unit === gu)), { type: "T2", unit: gu }];
@@ -1478,10 +1440,11 @@ async function runClaims(input: NonNullable<Awaited<ReturnType<typeof readHookIn
 
   for (const claim of claims) {
     // Per-type teeth switches: T1-T4 all block unless disabled (VERIFGATE_<T>=0).
-    // T4 promoted from log-only 2026-08-17 (NP3 adoption; corpus clean two passes).
     const blockingType = process.env[`VERIFGATE_${claim.type}`] !== "0";
     const { acted, verified, evSummary } = unreadable
       ? { acted: true, verified: false, evSummary: "the transcript of this turn could not be read, so no evidence can be shown" }
+      // Use the full prompt for edits and verification. A claim in a wake run
+      // can refer to earlier edits under the same prompt. The test must follow the last edit.
       : evaluateClaim(claim, ev);
 
     if (!acted) { obs({ decision: "pass-no-activity", type: claim.type }); continue; }

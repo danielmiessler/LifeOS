@@ -1,8 +1,6 @@
 #!/usr/bin/env bun
 /**
- * AgentComment — every GitHub comment the DA posts on the principal's behalf says so (2026-10-26, tstack harvest:
- * "Prefix every agent-authored comment left on the user's behalf"). Comments go out from the principal's own account,
- * so without this a reader cannot tell the DA's words from the principal's.
+ * AgentComment labels agent-written GitHub comments because they are posted through the operator's account.
  *
  * The header is a GitHub note callout naming the DA and the principal, read from identity, never hardcoded:
  *
@@ -25,11 +23,20 @@ export function attributionHeader(da = getDAName(), principal = getPrincipalName
   return `> [!NOTE]\n> ${AGENT_MARK} **${da} (AI assistant) responding on behalf of ${principal}**`;
 }
 
+/**
+ * True when the body already opens with an attribution header: line one is exactly the note marker and line two opens
+ * with the mark. Readers that ask "did an agent write this?" use the same test, so text this function passes through
+ * unmarked can never be read as a person's. A looser test let a long first line carry the mark far from the top.
+ */
+export function isAttributed(body: string): boolean {
+  const [first, second] = body.replace(/^\s+/, "").split("\n");
+  return first?.trim() === "> [!NOTE]" && typeof second === "string" && second.replace(/^>\s*/, "").startsWith(AGENT_MARK);
+}
+
 /** The body with the header in front, unless it already opens with one. Pure apart from the identity read. */
 export function attribute(body: string, header = attributionHeader()): string {
-  const trimmed = body.replace(/^\s+/, "");
-  if (trimmed.startsWith("> [!NOTE]") && trimmed.split("\n").slice(0, 2).join("\n").includes(AGENT_MARK)) return body;
-  return `${header}\n\n${trimmed}`;
+  if (isAttributed(body)) return body;
+  return `${header}\n\n${body.replace(/^\s+/, "")}`;
 }
 
 if (import.meta.main) {

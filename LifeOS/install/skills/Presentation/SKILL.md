@@ -2,7 +2,7 @@
 name: Presentation
 metadata:
   short-description: "Makes talks and slide decks, either a read-aloud lecture built in Keynote or HTML or a cue-card HTML deck served with speaker view."
-version: 1.3.1
+version: 1.0.3.12
 description: "Makes talks, slide decks and sales pitches: a read-aloud lecture in Keynote or HTML, a cue-card HTML deck, or a pitch from product docs (value story, talking points, charcoal sketch). USE WHEN presentation, make me a deck, slides, slide deck, present on, give a talk on, keynote, speaker notes, present this, serve the deck, presenter mode, lecture, read-aloud talk, script for a talk, turn this essay or dictation into a talk, move this slide, reprocess the talk file, make that slide a diagram, find footage of the films I mention, make the animations autoplay, real book cover, real screenshot, too much white space, image too small, export to PPTX, sales pitch, sales narrative, sales deck, pitch deck, sales package, sales script, sales materials, product pitch, create a sales story, visual for this sales story, elevator pitch, value proposition, turn this into a pitch. NOT FOR images (Art), video (HyperFrames), web design (Webdesign), voice reading (ReadIt)."
 evals:
   deterministic:
@@ -44,7 +44,7 @@ Pick lecture mode when the speaker says they will read it, or hands over a talk 
 
 ## Ideal State
 
-- Every talk has an ISA before its slides do (principal, 2026-10-21). Its L3 names what the audience believes or does by the end, its criteria hold the time budget (spoken words at about 135 per minute, slide count) and the arc, and every cut, move or added slide traces to L3. A change of thesis updates the ISA first, then the order and the script.
+- Every talk has an ISA before its slides do. Its L3 names what the audience believes or does by the end, its criteria hold the time budget (spoken words at about 135 per minute, slide count) and the arc, and every cut, move or added slide traces to L3. A change of thesis updates the ISA first, then the order and the script.
 - The speaker gets a deck they can present from: in lecture mode the notes are the talk file word for word, in deck mode every slide carries one claim and glanceable notes, and the talk file or script stays the one source the deck is rebuilt from.
 - Everything real the talk names is on screen as itself: the speaker's registered things (`RealThings.json`) with their registered picture, everything else sourced through `Intents/MediaSourcing.md`. Every outside picture and clip has rounded corners (12 pt in Keynote, 12 px in an HTML deck) and its credit (film and year, site, publisher) in the small bottom-left source line, never the subtitle.
 - Generated art appears only where it carries something words cannot, and every number on a chart was verified this session or its source line says "illustrative". In lecture mode, on-slide text is a few words that echo the line being read, and where a visual adds nothing a plain text slide is right.
@@ -95,10 +95,12 @@ First-time setup for these files and the tools each lane needs is in [Setup.md](
 
 ## Gotchas
 
+- **Anything this skill writes in the principal's voice passes the Writing skill's voice check before the principal sees it or it goes out:** `bun skills/Writing/Tools/VoiceJudge.ts <file with the exact text> --blind` (`--short` for a social post, `--short --linkedin` for a LinkedIn post, which must also read as the principal talking casually) must exit 0. The send and publish tools refuse text with no passing check; a draft handed over to paste has only this rule, so the check runs every time. A flagged line is cut or plainly restated, never dressed up with feeling.
 - **Keynote AppleScript cannot delete through a live `repeat with im in images of slide N` reference** (2026-10-21): it fails with "Can't get item 1 of every image of slide N" even when the slide holds that image. Take the list first (`set imgs to every image of slide N of d`, then `item i of imgs`) and delete from it. The same failure was first misread as "Keynote cannot work while the screen is locked"; Keynote answers AppleScript and edits decks with the screen locked.
 - **A sentence that names a real film, character, product or person is a media ask even without a `>` direction.**
-- **A reference deck put a drawn book where the real cover belonged** (2026-10-02): the slide naming the speaker's own book carried an essay illustration of an open book. Real things are `media` now, and registered ones are enforced in code on every build.
+- **Use the real asset for a named item.** Use `media` for covers and other source assets. The build enforces this for registered assets.
 - Mode-specific gotchas: Keynote builds in `References/KeynoteGotchas.md`, HTML decks in `References/HtmlDecks.md`, lecture writing in `Intents/Write.md` § Gotchas.
+- **Slide images are edited and cut by the image model, not rebuilt.** `~/.claude/LIFEOS/TOOLS/ImageOps.ts` (contract: `ImageOps.help.md` beside it; what the model can do: `skills/Art/References/Models/NanoBanana3.md`): `cutout --subject` puts a real object or person on a transparent ground for a slide; `cutout --exact` cuts a screenshot or logo and keeps its own pixels; `edit --where "<region>"` fixes one label or corner of a slide image and leaves the rest untouched; `upscale` makes a small source fill the slide sharply.
 
 ## Examples
 

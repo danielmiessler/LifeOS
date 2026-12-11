@@ -33,7 +33,7 @@ import { ledgerPath } from "./paths.ts";
 
 export const YES_TAPBACK = "👍";
 export const NO_TAPBACK = "👎";
-/** The Relay text limit for anything sent to the principal's line (OPERATIONAL_PREFERENCES § Urgent notifications). */
+/** The Relay text limit for anything sent to the principal's line (PREFERENCES § Urgent notifications). */
 export const TEXT_LIMIT = 400;
 export const RELAY_ORIGIN = "workflows";
 /** A send that has not finished in this long is killed and counted as failed. */

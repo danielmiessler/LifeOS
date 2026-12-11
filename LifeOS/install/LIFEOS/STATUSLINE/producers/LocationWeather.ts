@@ -79,6 +79,8 @@ export function locationWeatherRefresh(state: State, deps?: Partial<LocationWeat
           if (locAge > TTL.location) {
             cache.put("location-cache.json", `${JSON.stringify({
               city, regionName: record.region, region: abbreviate(record.country, record.region), countryCode: record.country,
+              // His own name for the place, drawn in the header in place of the town (Location ISA ISC-160).
+              place: record.place ?? null, spot: record.spot ?? null,
               lat: record.lat, lon: record.lon, timezone: record.timezone, at_home: record.at_home, source: "lifeos-location",
               // The header draws the fix's age from these at render time (Location ISA ISC-125, ISC-126).
               fix_at: record.fix_at, stale_after_min: (await import("../../LOCATION/Here")).staleHours(locationDir) * 60,

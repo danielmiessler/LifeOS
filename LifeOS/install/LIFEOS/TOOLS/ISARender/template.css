@@ -611,16 +611,9 @@ blockquote {
   gap: 10px;
 }
 
-.hero-callout-label::before {
-  content: "// principal_stated_goal";
-  color: var(--lifeos-accent-purple);
-  font-weight: 700;
-  letter-spacing: 1.2px;
-  text-transform: lowercase;
-  font-size: 11px;
-}
-
-.hero-callout-label::after {
+/* The goal card alone is the principal's verbatim words; the L3 card is ours. One visible label per card
+   (2026-11-28: a "// principal_stated_goal" key beside the label read as a duplicate, and it sat on the L3 card too). */
+.hero-callout.goal .hero-callout-label::after {
   content: "verbatim · locked";
   margin-left: auto;
   color: var(--lifeos-text-muted);
@@ -1389,11 +1382,40 @@ td code { font-size: 11px; padding: 1px 5px; }
   .brand-bar { flex-direction: column; align-items: flex-start; gap: 12px; }
   .phase-bar { grid-template-columns: repeat(4, 1fr); }
   .phase-slot { border-bottom: var(--hairline) solid var(--lifeos-border-soft); }
-  .isc { grid-template-columns: 22px 80px 1fr; gap: 8px; }
+  /* Phone: status and ID share a line so the criterion can take the full width below. */
+  .isc { grid-template-columns: max-content max-content minmax(0, 1fr); gap: 8px 10px; align-items: center; }
+  .isc .isc-body { grid-column: 1 / -1; font-size: 15px; line-height: 1.55; hyphens: none; }
+  /* Phone: each field label sits above its value, so values get the full width. */
+  .metadata .meta-line { grid-template-columns: minmax(0, 1fr); gap: 4px; padding: 10px 16px; }
+  .badge-icon { display: none; }
+  .isc.pending .isc-glyph { color: var(--lifeos-text-secondary); border-color: var(--lifeos-text-muted); }
+  .hero-callout-label { color: var(--lifeos-text-secondary); font-size: 12px; }
+  .metadata .meta-line::before { display: none; }
+  .metadata dt { letter-spacing: 1px; font-size: 11px; }
+  .metadata dd { font-size: 13.5px; }
+  .isc-glyph { width: auto; height: 28px; padding: 0 12px; box-sizing: border-box; }
+  .isc-id { height: 28px; box-sizing: border-box; padding: 0 12px; }
+  .isc.passed .isc-glyph, .isc.passed .isc-id { box-shadow: 0 0 5px rgba(158, 206, 106, 0.30); }
+  .metadata .meta-line { padding-top: 7px; padding-bottom: 7px; }
+  .hero-callout { padding: 14px 16px 16px; margin: 16px 0 24px; }
+  .hero-callout-label { margin-bottom: 8px; }
+  .progress-rail { gap: 10px; }
+  .progress-rail .text { letter-spacing: 0.4px; }
+  .progress-rail .rail { background: rgba(122, 162, 247, 0.22); }
+  .badge .label { color: var(--lifeos-text-secondary); }
+  .progress-rail .text { color: var(--lifeos-text-secondary); font-size: 12px; }
+  .progress-rail .text .num { font-size: 14px; }
+  .progress-rail .rail { height: 8px; }
+  .hero-callout.goal .hero-callout-label::after { display: none; }
+  .isc.passed .isc-id { background: transparent; color: var(--lifeos-state-success); border: 1px solid rgba(158, 206, 106, 0.55); box-shadow: none; }
+  .isc-glyph::after { font-size: 12px; }
+  .isc-glyph::before { font-size: 13px; }
+  .isc-id { font-size: 13px; padding: 4px 12px; }
+  .hero-callout-text { font-size: 15.5px; line-height: 1.6; }
   table { font-size: 11px; }
   .toc-list { grid-template-columns: 1fr; font-size: 12px; }
   .hero-callout-label { flex-wrap: wrap; }
-  .hero-callout-label::after { margin-left: 0; flex-basis: 100%; }
+  .hero-callout.goal .hero-callout-label::after { margin-left: 0; flex-basis: 100%; }
 }
 
 @media print {

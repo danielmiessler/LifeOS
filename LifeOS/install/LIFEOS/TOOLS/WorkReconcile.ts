@@ -1,19 +1,17 @@
 #!/usr/bin/env bun
 /**
- * @version 1.1.4
+ * @version 1.0.1.9
  * WorkReconcile.ts — heal work.json drift against ISA frontmatter.
  *
  * WHY: ISASync only fires on Write/Edit tool events against the ISA path.
  * Any ISA change that bypasses that trigger (Bash sed, git operations,
- * another machine, a missed hook) leaves the work.json row stale forever —
- * the 2026-07-20 case: an ISA at `phase: complete` whose row still said
- * `climbing`, parked in the kanban's Paused lane for hours.
+ * another machine or a missed hook) can leave the work board out of sync with the ISA.
  *
  * WHAT: for every registry row backed by an ISA file, if the file's mtime
  * moved since the last sweep, re-read frontmatter + criteria and reconcile
  * the row's phase / progress / iteration / criteria / sessionName. ISA
- * frontmatter is the state of record (CLAUDE.md: "each ISA's frontmatter
- * (phase:/progress:) is the open/closed signal") — on drift, the ISA wins.
+ * frontmatter is the state of record (PREFERENCES § Context sources: "ISA
+ * frontmatter says open or closed") — on drift, the ISA wins.
  *
  * Deliberately NARROW: never touches bodyHash (Resume-After-Complete stays
  * ISASync's job), never writes back to ISA files, never deletes rows
@@ -27,7 +25,7 @@
  */
 
 import { readFileSync, statSync, writeFileSync, mkdirSync } from 'fs';
-import { dirname, join } from 'path';
+import { dirname, isAbsolute, join } from 'path';
 import {
   parseFrontmatter,
   parseCriteriaList,
@@ -35,10 +33,26 @@ import {
   writeRegistry,
   applyAscent,
 } from '../../hooks/lib/isa-utils';
-import { lifeosPath } from "./Paths";
+import { lifeosPath, liveTreePath } from "./Paths";
+import { claimsProgressText } from "./lib/IsaClaims";
 import { projectSessionIdentity } from "../../hooks/lib/session-identity";
 
 const STATE_PATH = lifeosPath('MEMORY', 'STATE', 'work-reconcile.json');
+
+/**
+ * The row's progress: counted from the ISA's checkboxes through IsaClaims, the canonical claims parse ISASync's
+ * derivedProgress uses, so this reconcile and the hook write one number. A hand-kept frontmatter fraction drifts
+ * when someone ticks a box without updating it. When no criteria parse, use the frontmatter fraction
+ * if one exists.
+ */
+export function reconciledProgress(content: string, fmProgress: unknown, criteria: Array<{ status?: string }>): string {
+  try {
+    const counted = claimsProgressText(content);
+    if (counted !== null) return counted;
+  } catch { /* fall through to the hand-kept value */ }
+  if (/^\d+\s*\/\s*\d+$/.test(String(fmProgress || ''))) return String(fmProgress).replace(/\s+/g, '');
+  return `${criteria.filter((c) => c.status === 'completed').length}/${criteria.length}`;
+}
 const DEBOUNCE_MS = 60_000;
 
 interface ReconcileState {
@@ -78,7 +92,9 @@ function main() {
 
   for (const [slug, session] of Object.entries(registry.sessions) as [string, any][]) {
     if (!session || typeof session.isa !== 'string' || !session.isa) continue;
-    const isaPath = join(lifeosDir, session.isa);
+    // Rows written before the relative-path fix may hold an absolute worktree path; map it to its
+    // live twin (public issue #2396, @jacobo-ortiz).
+    const isaPath = isAbsolute(session.isa) ? liveTreePath(session.isa) : join(lifeosDir, session.isa);
 
     let mtimeMs: number;
     try {
@@ -96,7 +112,8 @@ function main() {
     if (applyAscent(session)) changes.push(`ascent→${session.ascent.key}`);
 
     // Everything below re-reads the ISA — skip when the file hasn't moved.
-    if (state.isas[slug] === mtimeMs) {
+    // --force re-reads every ISA, so a row made stale by an older rule heals without its file changing.
+    if (!force && state.isas[slug] === mtimeMs) {
       if (changes.length > 0) {
         session.updatedAt = new Date().toISOString();
         drifted++;
@@ -141,11 +158,8 @@ function main() {
       }
     }
 
-    // Progress — frontmatter fraction wins; anything else derives from criteria.
-    const criteria: any[] = session.criteria || [];
-    const progressValue = /^\d+\s*\/\s*\d+$/.test(String(fm.progress || ''))
-      ? String(fm.progress).replace(/\s+/g, '')
-      : `${criteria.filter((c) => c.status === 'completed').length}/${criteria.length}`;
+    // Progress — counted from the checkboxes (reconciledProgress), never the hand-kept fraction.
+    const progressValue = reconciledProgress(content, fm.progress, session.criteria || []);
     if (progressValue !== session.progress) {
       changes.push(`progress ${session.progress}→${progressValue}`);
       session.progress = progressValue;
@@ -172,9 +186,8 @@ function main() {
     // Re-derive: this pass may have just moved phase and/or progress, which the
     // blob is computed from. Idempotent with the pre-gate call above — that one
     // heals a stale blob on an unchanged ISA, this one keeps the row honest
-    // after a real frontmatter reconcile (2026-07-30: a row reconciled to
-    // `climbing 6/7` kept rendering 📐 Marking on the status line — the blob's
-    // only consumer; the Pulse board re-derives and was never affected).
+    // when frontmatter changes. The status line reads the stored ascent while
+    // the Pulse board derives it directly.
     if (applyAscent(session)) changes.push(`ascent→${session.ascent.key}`);
 
     if (changes.length > 0) {
@@ -201,4 +214,5 @@ function main() {
   }
 }
 
-main();
+// Run only as a script (EventLogger spawns it), so importing reconciledProgress never reconciles the live registry.
+if (import.meta.main) main();

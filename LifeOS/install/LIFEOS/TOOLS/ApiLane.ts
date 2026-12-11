@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.4
+ * @version 1.0.0.7
  * ApiLane.ts — Astra and Fable over pay-per-token API, for a capped subscription window only.
  *
  * WHY: Astra rides the ChatGPT plan through `codex exec` and
@@ -9,7 +9,7 @@
  * canonical .env — and it will not run unless the principal has armed it for this session.
  *
  * It is NOT a cheaper road for routine work. Routine work goes down the ladder
- * (OPERATIONAL_PREFERENCES § Model selection); this exists for a capped window.
+ * (PREFERENCES § Model selection); this exists for a capped window.
  *
  *   bun LIFEOS/TOOLS/ApiLane.ts astra --prompt "..." [--system "..."] [--session <id>]
  *   bun LIFEOS/TOOLS/ApiLane.ts fable --prompt "..." [--max-tokens 4096]
@@ -127,10 +127,7 @@ export async function run(lane: Lane, opts: RunOptions): Promise<LaneResult> {
     const call = spec.vendor === "openai" ? callOpenAi : callAnthropic;
     const out = await call(spec, key, opts, doFetch, timeout);
     if (!out.ok) return out;
-    // A 200 that carries usage HAS billed, so the ledger row is written before anything else
-    // can go wrong with it. An empty answer is still a spend (2026-09-20: a 60-token cap was
-    // eaten entirely by reasoning, returned "" and billed $0.0032 — ok:true would have been
-    // a silent failure that cost money).
+    // Record usage before checking the answer. A successful HTTP response can bill even when the answer is empty.
     const row = record({
       vendor: spec.vendor,
       lane: spec.lane,
@@ -168,6 +165,8 @@ const callOpenAi: Caller = async (spec, key, opts, doFetch, timeoutMs) => {
     headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
+    // Bun aborts a fetch after 300 s on its own; off, so the signal above is the real deadline (R205, fast-benches 2026-11-12).
+    timeout: false,
   });
   const payload = (await res.json().catch(() => ({}))) as any;
   if (res.status !== 200) return refusal(spec, `OpenAI ${res.status}: ${String(payload?.error?.message ?? "").slice(0, 200)}`);
@@ -199,6 +198,8 @@ const callAnthropic: Caller = async (spec, key, opts, doFetch, timeoutMs) => {
     headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "Content-Type": "application/json" },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
+    // Bun aborts a fetch after 300 s on its own; off, so the signal above is the real deadline (R205, fast-benches 2026-11-12).
+    timeout: false,
   });
   const payload = (await res.json().catch(() => ({}))) as any;
   if (res.status !== 200) return refusal(spec, `Anthropic ${res.status}: ${String(payload?.error?.message ?? "").slice(0, 200)}`);

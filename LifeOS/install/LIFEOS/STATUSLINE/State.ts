@@ -62,7 +62,7 @@ export interface NativeUsage {
 
 export interface LocationSettings { city: string; region: string; lat: string; lon: string; countryCode: string }
 export type PaymentKind = "DIRECT" | "API" | "POOL";
-export interface Payment { label: PaymentKind; rows: string }
+export interface Payment { label: PaymentKind; rows: string; collapsed?: () => string }
 
 export interface State {
   input: JsonObject;
@@ -91,6 +91,8 @@ export interface State {
   ultracode: string;
   /** The same chips in their short form (⚡UC, Pn), for rows too narrow for the full words. */
   ultracodeShort: string;
+  /** The tightest chip form, flush and FLEET as its mark alone (Fleet ISA ISC-1125); empty when no chip is on. */
+  ultracodeTiny?: string;
   /** Claude Code's stdin `fast_mode` is true: fast mode is on for this session (Router ISA F10, R142). */
   fastMode: boolean;
   /** True when the install root could not be made absolute: the caller prints the bare name and exits 0. */
@@ -120,17 +122,22 @@ export interface State {
   timezoneOverride: boolean;
 }
 
-/** A literal `$HOME`, `${HOME}` or `~/` prefix is expanded, a Windows drive path is made POSIX, and anything still relative or unexpanded is refused. */
-export function expandRoot(dir: string, home: string, cygpath: (path: string) => string = () => ""): string | null {
+/**
+ * A literal `$HOME`, `${HOME}` or `~/` prefix is expanded, a Windows drive path is made POSIX, and anything still relative or unexpanded is refused.
+ * On win32 the drive path stays native: Bun there is a Windows process, so `/c/...` would read as `C:\c\...` (public issue #2774, @AmanzioJW).
+ */
+export function expandRoot(dir: string, home: string, cygpath: (path: string) => string = () => "", platform: string = process.platform): string | null {
   let d = dir;
   if (d.startsWith("$HOME")) d = home + d.slice(5);
   else if (d.startsWith("${HOME}")) d = home + d.slice(7);
   else if (d.startsWith("~/")) d = `${home}/${d.slice(2)}`;
   if (!d.startsWith("/")) {
     if (!/^[A-Za-z]:[/\\]/.test(d)) return null;
-    const converted = cygpath(d) || `/${d[0]!.toLowerCase()}${d.slice(d.indexOf(":") + 1).replaceAll("\\", "/")}`;
-    if (!converted.startsWith("/")) return null;
-    d = converted;
+    if (platform !== "win32") {
+      const converted = cygpath(d) || `/${d[0]!.toLowerCase()}${d.slice(d.indexOf(":") + 1).replaceAll("\\", "/")}`;
+      if (!converted.startsWith("/")) return null;
+      d = converted;
+    }
   }
   return d.includes("$HOME") || d.includes("${HOME}") || d.includes("~") ? null : d;
 }
@@ -165,7 +172,10 @@ export function resolveTimezone(settingsZone: string, env: Record<string, string
     if (link) return link;
   } catch { /* not a symlink */ }
   const zone = (readText("/etc/timezone") ?? "").replace(/\s/g, "");
-  return zone || "UTC";
+  if (zone) return zone;
+  // public issue #2961, @yashmimani3107: Windows and minimal containers have neither file, so ask the runtime before UTC
+  try { const intl = Intl.DateTimeFormat().resolvedOptions().timeZone; if (intl) return intl; } catch { /* no Intl zone */ }
+  return "UTC";
 }
 
 function nativeUsage(input: JsonObject): NativeUsage {
@@ -223,9 +233,24 @@ export function bandArmed(root: string, session: string, now: number): boolean {
   return at > 0 && Math.ceil(Math.max(0, now - at) / 60) < 10080 && (readText(path) ?? "").includes('"band"');
 }
 
-export function buildState(rawInput: string, env: Record<string, string | undefined> = process.env, nowMs = Date.now()): State {
+/**
+ * The environment the frame reads. Claude Code sends stdin `rate_limits` only on a Claude.ai subscription session, so
+ * when they are present the session bills the subscription, whatever ANTHROPIC_API_KEY this process sees: Bun loads a
+ * `.env` from the session's working directory into the status line, where an emergency-lane key would otherwise flip
+ * the payment to API ("Paying · Anthropic API key"). The key is dropped from that view; nothing else changes
+ * (public issue #2442). Without `rate_limits` (an API session, or before the first reply) the env stands as given.
+ */
+export function frameEnv(env: Record<string, string | undefined>, input: JsonObject): Record<string, string | undefined> {
+  const subscription = input.rate_limits !== null && input.rate_limits !== undefined && input.rate_limits !== false;
+  if (!subscription || env.ANTHROPIC_API_KEY === undefined) return env;
+  const { ANTHROPIC_API_KEY: _billedElsewhere, ...rest } = env;
+  return rest;
+}
+
+export function buildState(rawInput: string, givenEnv: Record<string, string | undefined> = process.env, nowMs = Date.now()): State {
   let input: JsonObject = {};
   try { input = object(JSON.parse(rawInput)); } catch { /* Malformed input uses the legacy defaults. */ }
+  const env = frameEnv(givenEnv, input);
   const home = systemHome(env);
   const expanded = env.LIFEOS_DIR ? expandRoot(env.LIFEOS_DIR, home) : null;
   const failClosed = Boolean(env.LIFEOS_DIR) && expanded === null;

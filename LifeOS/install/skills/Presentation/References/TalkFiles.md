@@ -12,4 +12,4 @@ A talk file the speaker hands over is Markdown, and its Markdown structure is th
 
 When the speaker provides a title, it is used. Everything they did not provide (a talking point's subtitle, the titles and subtitles of its later slides, every title in an untitled point) is written by the designer, consistent with the headings around it. To change a provided title for good, edit the heading in the talk file; `--set` edits last only until that point is redesigned.
 
-The talk file (READ.md for Keynote, SCRIPT.md for an HTML lecture) is the source, and the deck is regenerated from it. Edits made inside Keynote, or through an HTML template's in-place editor, are lost on the next build. Lasting changes go in the talk file, or into a section's design with `Keynote.ts --section N --direction`. (Reference talk, 2026-09-30; first Keynote build, 2026-10-01.)
+The talk file (READ.md for Keynote, SCRIPT.md for an HTML lecture) is the source used to regenerate the deck. Make lasting changes in the talk file or in a section's design with `Keynote.ts --section N --direction`.

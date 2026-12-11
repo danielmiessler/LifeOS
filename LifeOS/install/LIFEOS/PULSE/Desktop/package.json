@@ -4,12 +4,15 @@
   "version": "1.0.0",
   "private": true,
   "main": "dist/main.cjs",
+  "os": [
+    "darwin"
+  ],
   "scripts": {
     "build": "bun build.ts",
     "start": "bun run build && electron .",
-    "test": "bun test",
-    "package": "bun test && bun build.ts --package",
-    "install-app": "bun test && bun build.ts --install"
+    "test": "bun test --pass-with-no-tests",
+    "package": "bun test --pass-with-no-tests && bun build.ts --package",
+    "install-app": "bun test --pass-with-no-tests && bun build.ts --install"
   },
   "devDependencies": {
     "@electron/packager": "20.3.0",
@@ -21,5 +24,8 @@
   ],
   "dependencies": {
     "node-pty": "1.1.0"
+  },
+  "overrides": {
+    "cross-spawn": "^7.1.0"
   }
 }

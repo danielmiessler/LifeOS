@@ -1,5 +1,5 @@
 /**
- * @version 1.9.7
+ * @version 1.0.9.13
  * tab-setter.ts - Unified tab state setter.
  *
  * Single function that:
@@ -16,6 +16,7 @@ import { execSync, execFileSync } from 'child_process';
 import { TAB_COLORS, ACTIVE_TAB_BG, ACTIVE_TAB_FG, type TabState } from './tab-constants';
 import {isPulseTerminal,readPulseTab,writePulseTab} from './pulse-tabs';
 import { herdrStateKey, writeHerdrTab } from './herdr-tabs';
+import { rexTask } from './rex-status';
 import {
   ASCENT,
   ASCENT_GERUNDS,
@@ -34,8 +35,7 @@ import {
 // retired station strings that may still sit in a stale tab-state file.
 const GENERIC_PHASE_GERUNDS = new Set([
   ...ASCENT_GERUNDS,
-  // Retired ascent gerunds (renamed 2026-08-13 — a tab read "Climbing" while
-  // the official state is Ascending): strip forever from stale tab-state files.
+  // Strip retired ascent labels when restoring older tab-state files.
   'Climbing.', 'Testing the hold.',
   'Observing.', 'Thinking.', 'Planning.', 'Building.', 'Executing.',
   'Verifying.', 'Learning.', 'Complete.', 'Starting.', 'Scoping.',
@@ -74,16 +74,14 @@ function kittenBin(): string {
  * Resolution order:
  * 1. Process env vars (direct terminal context — always correct)
  * 2. Per-session file: kitty-sessions/{sessionId}.json (no shared state, no races)
- * 3. Default socket at /tmp/kitty-$USER (fallback for socket-only configs)
  *
- * IMPORTANT: listenOn MUST be set for remote control to work safely.
- * Without it, kitten @ commands fall back to escape-sequence IPC which
- * leaks garbage text into the terminal output. See PR #493.
+ * Remote commands require a socket and window ID from the same source. A
+ * window ID on its own can still look up the local tab-state file.
  */
 function getKittyEnv(sessionId?: string): { listenOn: string | null; windowId: string | null } {
   // Try environment first (direct terminal calls)
-  let listenOn = process.env.KITTY_LISTEN_ON || null;
-  let windowId = process.env.KITTY_WINDOW_ID || null;
+  const listenOn = process.env.KITTY_LISTEN_ON || null;
+  const windowId = verifiedKittyWindow(process.env.KITTY_WINDOW_ID);
   if (listenOn && windowId) return { listenOn, windowId };
 
   // Per-session file lookup (preferred — no shared mutable state)
@@ -92,31 +90,19 @@ function getKittyEnv(sessionId?: string): { listenOn: string | null; windowId: s
       const sessionPath = join(KITTY_SESSIONS_DIR, `${sessionId}.json`);
       if (existsSync(sessionPath)) {
         const entry = JSON.parse(readFileSync(sessionPath, 'utf-8'));
-        listenOn = listenOn || entry.listenOn || null;
-        windowId = windowId || entry.windowId || null;
-        if (listenOn && windowId) return { listenOn, windowId };
+        const savedId = verifiedKittyWindow(entry.windowId);
+        if (typeof entry.listenOn === 'string' && entry.listenOn && savedId) {
+          return { listenOn: entry.listenOn, windowId: savedId };
+        }
       }
     } catch { /* silent */ }
   }
 
-  // Fallback: check default socket path used by kitty's listen_on config.
-  // This prevents escape-sequence IPC when KITTY_LISTEN_ON isn't propagated
-  // to subprocess contexts (the root cause of terminal garbage in #493).
-  if (!listenOn) {
-    const defaultSocket = `/tmp/kitty-${process.env.USER}`;
-    try {
-      if (existsSync(defaultSocket)) {
-        listenOn = `unix:${defaultSocket}`;
-      }
-    } catch { /* silent */ }
-  }
+  return { listenOn: null, windowId };
+}
 
-  // Log when kitty env lookup fails with a session ID (diagnostic for compaction issues)
-  if (sessionId && !listenOn && !windowId) {
-    console.error(`[tab-setter] getKittyEnv: no kitty env found for session ${sessionId.slice(0, 8)} (no env vars, no session file, no default socket)`);
-  }
-
-  return { listenOn, windowId };
+function verifiedKittyWindow(value: unknown): string | null {
+  return typeof value === 'string' && /^[1-9][0-9]*$/.test(value) ? value : null;
 }
 
 /**
@@ -206,11 +192,29 @@ function cleanupStaleStateFiles(): void {
   } catch { /* silent — cleanup is best-effort */ }
 }
 
-/** A headless process has no tab of its own. Its terminal env (or kitty's default
- *  socket) points at whoever spawned it, so painting would rename someone else's tab
- *  and write their tab-state file (2026-10-09: Bridge.test.ts renamed a live pane). */
+/** A headless process has no tab of its own. Its terminal environment or kitty's
+ *  default socket can target the spawning process's tab. Skip painting to protect
+ *  that tab's title and state file. */
 function noTerminal(): boolean {
   return getNotificationChannel() === 'headless';
+}
+
+function paintKittyTab(target: ReturnType<typeof getKittyEnv>, title: string, idle: boolean, colors: { inactiveBg: string; inactiveFg: string }): boolean {
+  if (!target.listenOn || !target.windowId) return false;
+  const kitten = kittenBin();
+  const to = `--to=${target.listenOn}`;
+  // Window and tab IDs occupy different namespaces. Match the tab by the
+  // window it contains. Both titles let the tab survive OSC title resets.
+  const windowMatch = `--match=id:${target.windowId}`;
+  const tabMatch = `--match=window_id:${target.windowId}`;
+  const options = { stdio: 'ignore', timeout: 2000 } as const;
+  execFileSync(kitten, ['@', to, 'set-tab-title', tabMatch, title], options);
+  execFileSync(kitten, ['@', to, 'set-window-title', windowMatch, title], options);
+  const palette = idle
+    ? ['active_bg=none', 'active_fg=none', 'inactive_bg=none', 'inactive_fg=none']
+    : [`active_bg=${ACTIVE_TAB_BG}`, `active_fg=${ACTIVE_TAB_FG}`, `inactive_bg=${colors.inactiveBg}`, `inactive_fg=${colors.inactiveFg}`];
+  execFileSync(kitten, ['@', to, 'set-tab-color', tabMatch, ...palette], options);
+  return true;
 }
 
 export function setTabState(opts: SetTabOptions): void {
@@ -227,57 +231,7 @@ export function setTabState(opts: SetTabOptions): void {
 
   paint: try {
     if (herdrKey) { writeHerdrTab(title, sessionId ? readCanonicalName(sessionId) : null); break paint; }
-    // Need either TERM=xterm-kitty OR a valid KITTY_LISTEN_ON to proceed
-    const isKitty = process.env.TERM === 'xterm-kitty' || kittyEnv.listenOn;
-    if (!isKitty) return;
-
-    // CRITICAL: Always use --to flag for socket-based remote control.
-    // Without it, kitten @ falls back to escape-sequence IPC which leaks
-    // garbage text (e.g. "P@kitty-cmd{...}") into terminal output when
-    // running in subprocess contexts. See PR #493.
-    if (!kittyEnv.listenOn) {
-      console.error(`[tab-setter] No kitty socket available, skipping tab update to prevent escape sequence leaks`);
-      return;
-    }
-
-    // Set BOTH tab title AND window title. Kitty's tab_title_template uses
-    // {active_window.title} (the window title). OSC escape codes from Claude Code
-    // reset set-tab-title overrides, so the template falls back to window title.
-    // By setting both, our title survives OSC resets.
-    const toArg = `--to=${kittyEnv.listenOn}`;
-    // When called from a process without a focused kitty window (e.g. the Pulse
-    // daemon) we must target by window id — otherwise kitten defaults to the
-    // currently focused window, which may belong to a different session.
-    //
-    // CRITICAL: kitty has SEPARATE id-spaces for windows and tabs. `set-window-title`
-    // matches windows, so `id:<windowId>` is correct. But `set-tab-title` and
-    // `set-tab-color` match TABS, where `id:<n>` means TAB id — a different object.
-    // Passing `id:<windowId>` to a tab command lands on whatever tab happens to hold
-    // that id (tab-id ≠ window-id → off-by-one), painting our title onto another
-    // session's tab. The right field for tab commands is `window_id:<windowId>`,
-    // which selects the tab CONTAINING our window. This was the cross-session bleed.
-    const { windowId: kWinId } = kittyEnv;
-    const winMatch = kWinId ? `--match=id:${kWinId}` : null;              // window commands
-    const tabMatch = kWinId ? `--match=window_id:${kWinId}` : null;       // tab commands
-    const kitten = kittenBin();
-    console.error(`[tab-setter] Setting tab: "${title}" via ${toArg} tab=${tabMatch ?? '(no match)'}`);
-    const titleArgs = tabMatch
-      ? ['@', toArg, 'set-tab-title', tabMatch, title]
-      : ['@', toArg, 'set-tab-title', title];
-    const winTitleArgs = winMatch
-      ? ['@', toArg, 'set-window-title', winMatch, title]
-      : ['@', toArg, 'set-window-title', title];
-    // Argument arrays, never a shell string: GHSA-pv2m-jc3r-32fw, @Nosferatuvjr @turnerlk
-    execFileSync(kitten, titleArgs, { stdio: 'ignore', timeout: 2000 });
-    execFileSync(kitten, winTitleArgs, { stdio: 'ignore', timeout: 2000 });
-
-    // set-tab-color is a TAB command: match the tab holding our window, or fall
-    // back to --self when called from the tab's own process (no windowId resolved).
-    const colorTargetArg = tabMatch ?? '--self';
-    const colorArgs = state === 'idle'
-      ? ['@', toArg, 'set-tab-color', colorTargetArg, 'active_bg=none', 'active_fg=none', 'inactive_bg=none', 'inactive_fg=none']
-      : ['@', toArg, 'set-tab-color', colorTargetArg, `active_bg=${ACTIVE_TAB_BG}`, `active_fg=${ACTIVE_TAB_FG}`, `inactive_bg=${colors.inactiveBg}`, `inactive_fg=${colors.inactiveFg}`];
-    execFileSync(kitten, colorArgs, { stdio: 'ignore', timeout: 2000 });
+    if (!paintKittyTab(kittyEnv, title, state === 'idle', colors)) return;
     console.error(`[tab-setter] Tab commands completed successfully`);
   } catch (err) {
     console.error(`[tab-setter] Error setting tab:`, err);
@@ -375,10 +329,8 @@ const SESSION_NOISE = new Set([
  *  SAME source of record the Pulse board reads (`readRegistry`). This is what
  *  makes the tab, the dashboard, and the status line agree by construction: the
  *  tab label is a short form of the row's `sessionName`, and the tab color is
- *  the row's derived ascent — never the frozen first-prompt stores that drifted
- *  the moment a session became an ISA or was renamed (found 2026-09-07: a
- *  climbing ISA showed its first-prompt name and ⚡/🪨 on the tab while Pulse
- *  showed the ISA name and 🧗). One harness UUID can span multiple ISA rows
+ *  the row's derived ascent. First-prompt metadata can go stale when an ISA becomes active or gets renamed.
+ *  One harness UUID can span multiple ISA rows
  *  (isa-utils note); `boundRowSlug` picks the ISA row it last worked in. Fail-open: null on
  *  any read error, so every caller falls back to its prior behavior. */
 export interface ResolvedSessionRow {
@@ -387,8 +339,11 @@ export interface ResolvedSessionRow {
   hasIsa: boolean;
   /** The ISA names this session: a WORK ISA, written for this one piece of work. A
    *  project ISA outlives every session on it, so the session keeps its own name
-   *  and `sessionName` comes back null (2026-10-16: a session became "TEXTUS"). */
+   *  and `sessionName` comes back null (else every session on a project would take the project's name). */
   namedByIsa: boolean;
+  /** The ISA name this session's own WORK ISA let go of when the session moved to other work,
+   *  in the ISA's spelling; null unless the session made the ISA and the release still stands. */
+  releasedName: string | null;
 }
 export function resolveSessionRow(sessionId: string): ResolvedSessionRow | null {
   if (!sessionId) return null;
@@ -403,10 +358,17 @@ export function resolveSessionRow(sessionId: string): ResolvedSessionRow | null 
     // or works on a project ISA, keeps its own name. A row never re-synced since
     // `createdBy` landed falls back to its bound session.
     const creator = best.createdBy || best.sessionUUID;
-    const namedByIsa = !!best.isa && String(best.isa).includes('MEMORY/WORK/') && creator === sessionId;
+    // An ISA with no `name:` of its own has only its task sentence to offer, which is no
+    // name: the session keeps its own and stays in the recheck. A row synced before the
+    // field existed reads as authored, as it always did.
+    // Once the recheck finds the session on other work, the row records the name it let go of
+    // (`nameReleased`) and stops naming the session; an ISA given a new name names it again (F16).
+    const released = typeof best.nameReleased === 'string' && best.nameReleased === best.sessionName;
+    const namedByIsa = !!best.isa && String(best.isa).includes('MEMORY/WORK/') && creator === sessionId && best.nameAuthored !== false && !released;
     const ownsName = !best.isa || namedByIsa;
     const name = ownsName && best.sessionName && String(best.sessionName).trim() ? String(best.sessionName).trim() : null;
-    return { sessionName: name, ascent, hasIsa: !!best.isa, namedByIsa };
+    const releasedName = released && creator === sessionId && String(best.isa ?? '').includes('MEMORY/WORK/') ? String(best.nameReleased).trim() : null;
+    return { sessionName: name, ascent, hasIsa: !!best.isa, namedByIsa, releasedName };
   } catch {
     return null;
   }
@@ -540,11 +502,9 @@ export function authoredFitsCanonical(authored: string, canonical: string): bool
   return authored.split(/\s+/).filter(Boolean).every((w) => haystack.includes(w.toUpperCase()));
 }
 
-/** The session name fitted to the label width, upper-cased — the label the tab,
- *  the status line and Pulse all agree on. It is a whole-word prefix of the name,
- *  so it READS AS the session name (principal, 2026-09-16); since 2026-10-09 its
- *  length is set by columns, not by a three-word count (fitName). Pure so the
- *  regression cases can pin it. */
+/** Fit an uppercase whole-word prefix to the available columns. The tab,
+ *  status line and Pulse use this label so each surface shows the same
+ *  recognizable part of the session name. */
 export function shortenNameToLabel(fullUpper: string | null | undefined): string | null {
   if (!fullUpper) return null;
   return fitName(fullUpper.toUpperCase(), SURFACE_WIDTHS.label.cols) || null;
@@ -556,8 +516,7 @@ const SHORT_LABEL_MAX = 40;
 
 /**
  * Bare state words and transient stamps are never task descriptions. A title
- * carrying one of these tells the user nothing ("🪨 WORKING" on a completed
- * tab, found live 2026-08-12) — filter it and fall back to something honest.
+ * carrying one of these gives no task identity. Fall back to a descriptive title.
  */
 export function isDegenerateDesc(desc: string): boolean {
   const d = (desc || '').trim();
@@ -573,9 +532,7 @@ export function isDegenerateDesc(desc: string): boolean {
  * Title shape: `{glyph} {LABEL} | {desc}` — ONE glyph (see `tabGlyph`): ⏳ when
  * The principal is the blocker, ⚡ for work with no ISA behind it, and the run's own
  * ascent icon otherwise. LABEL is the short session name so a glance says WHICH
- * session, and desc is the activity. A tab reading only the activity
- * ("posture") told the principal nothing about which session it belonged to
- * (2026-08-19). Defaults come from `defaultTabActivity`; only the
+ * session, and desc is the activity. Defaults come from `defaultTabActivity`; only the
  * question/approval stamps override.
  */
 export function composeAscentTitle(
@@ -650,8 +607,7 @@ export interface AscentTabOptions {
  *
  * Called whenever the run's derived ascent state changes. Every glyph, color and
  * fallback gerund comes from `LIFEOS/TOOLS/ascent.ts` — the same table Pulse and
- * the status line read, so a tab can never disagree with the board. Since
- * 2026-08-12 the tab background IS the board color (ASCENT.tabBg === color),
+ * the status line read. The tab background uses the board color (ASCENT.tabBg === color),
  * and the question/approval stamps route through here too, so every painted
  * tab is one of the six run-state colors.
  */
@@ -669,6 +625,9 @@ export function setAscentTab(state: AscentState, sessionId: string, summary?: st
     activity: opts.activity,
     literal: opts.literal,
   });
+  // Rex reads the task off this title for its status record; approval and failure stamps
+  // are reported by their own hooks, so only a real task title goes (ISA 20261108-rex-sidebar-status).
+  if (!opts.literal) { try { rexTask(title, state, undefined, readCanonicalName(sessionId) ?? undefined); } catch (err) { console.error('[tab-setter] rex task report failed:', err); } }
   if(writePulseTab({...opts,title,state:state==='cairn'?'completed':'working',ascent:state,inactiveBg:config.tabBg,inactiveFg:config.tabFg,activeBg:ACTIVE_TAB_BG,activeFg:ACTIVE_TAB_FG},sessionId))return;
   const kittyEnv = getKittyEnv(sessionId);
 
@@ -676,39 +635,7 @@ export function setAscentTab(state: AscentState, sessionId: string, summary?: st
   const herdrKey = herdrStateKey();
   paint: try {
     if (herdrKey) { writeHerdrTab(title, sessionId ? readCanonicalName(sessionId) : null); break paint; }
-    const isKitty = process.env.TERM === 'xterm-kitty' || kittyEnv.listenOn;
-    if (!isKitty) return;
-
-    // CRITICAL: Require socket for remote control. See PR #493.
-    if (!kittyEnv.listenOn) {
-      console.error(`[tab-setter] No kitty socket available, skipping phase tab update`);
-      return;
-    }
-
-    const toArg = `--to=${kittyEnv.listenOn}`;
-    // See setTabState: tab commands (set-tab-title, set-tab-color) match TABS via
-    // window_id:<id>; window commands (set-window-title) match WINDOWS via id:<id>.
-    // Mixing them is the cross-session tab-title bleed.
-    const { windowId: kWinId } = kittyEnv;
-    const winMatch = kWinId ? `--match=id:${kWinId}` : null;
-    const tabMatch = kWinId ? `--match=window_id:${kWinId}` : null;
-    const colorTargetArg = tabMatch ?? '--self';
-    const kitten = kittenBin();
-
-    const titleArgs = tabMatch
-      ? ['@', toArg, 'set-tab-title', tabMatch, title]
-      : ['@', toArg, 'set-tab-title', title];
-    const winTitleArgs = winMatch
-      ? ['@', toArg, 'set-window-title', winMatch, title]
-      : ['@', toArg, 'set-window-title', title];
-    // Argument arrays, never a shell string: GHSA-pv2m-jc3r-32fw, @Nosferatuvjr @turnerlk
-    execFileSync(kitten, titleArgs, { stdio: 'ignore', timeout: 2000 });
-    execFileSync(kitten, winTitleArgs, { stdio: 'ignore', timeout: 2000 });
-
-    const colorArgs = state === 'idle'
-      ? ['@', toArg, 'set-tab-color', colorTargetArg, 'active_bg=none', 'active_fg=none', 'inactive_bg=none', 'inactive_fg=none']
-      : ['@', toArg, 'set-tab-color', colorTargetArg, `active_bg=${ACTIVE_TAB_BG}`, `active_fg=${ACTIVE_TAB_FG}`, `inactive_bg=${config.tabBg}`, `inactive_fg=${config.tabFg}`];
-    execFileSync(kitten, colorArgs, { stdio: 'ignore', timeout: 2000 });
+    if (!paintKittyTab(kittyEnv, title, state === 'idle', { inactiveBg: config.tabBg, inactiveFg: config.tabFg })) return;
     console.error(`[tab-setter] Ascent tab: "${title}" (${state}, bg=${config.tabBg})`);
   } catch (err) {
     console.error(`[tab-setter] Error setting ascent tab:`, err);

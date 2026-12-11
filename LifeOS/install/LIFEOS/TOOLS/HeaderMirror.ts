@@ -3,11 +3,9 @@
  * HeaderMirror.ts - Copy the facts in each auto-loaded file's YAML header into its body.
  *
  * Claude Code strips YAML frontmatter from @-imported files before they reach the
- * model. A fact kept only in frontmatter is therefore invisible every session, even
- * though the file shows as loaded (a voice-clone id kept only in PRINCIPAL_IDENTITY.md
- * frontmatter went unseen, and the assistant reported that no clone existed).
+ * model. Mirror load-bearing frontmatter into the body so visible instructions can use it.
  *
- * For CLAUDE.md and every file it @-imports, this renders the frontmatter's
+ * For every startup file (and CLAUDE.md with its @-imports on installs that have one), this renders the frontmatter's
  * non-bookkeeping keys into a generated block right after the header. Freshness
  * bookkeeping (last_updated, version, ...) is left out so routine touches never churn.
  *
@@ -16,13 +14,14 @@
  *
  * Callers: DerivedSync.ts (runs mirrorAll before hashing), IntegrityCheck.ts (header-mirror).
  *
- * @version 1.0.3
+ * @version 1.0.0.5
  */
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getClaudeDir } from "./Paths";
 import { invariant } from "./Invariant";
+import { STARTUP_FILES } from "./StartupContext";
 
 export const BOOKKEEPING_KEYS = new Set([
   "last_updated",
@@ -54,7 +53,8 @@ export function factsYaml(frontmatter: string): string {
   for (const line of frontmatter.split("\n")) {
     const top = line.match(/^([A-Za-z_][\w-]*):/);
     if (top) keep = !BOOKKEEPING_KEYS.has(top[1]);
-    if (keep) kept.push(line);
+    // A YAML comment is history for whoever edits the file (voice-pick notes, say), never a header fact the model needs.
+    if (keep && !/^\s*#/.test(line)) kept.push(line);
   }
   return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
@@ -62,7 +62,7 @@ export function factsYaml(frontmatter: string): string {
 function renderBlock(facts: string): string {
   return [
     BEGIN,
-    "**Header facts** (this file's frontmatter, which @-import strips before it reaches the model):",
+    "**Header facts** (this file's frontmatter, which startup loading strips before it reaches the model):",
     "",
     "```yaml",
     facts,
@@ -94,18 +94,9 @@ export function withoutMirror(text: string): string {
   return `---\n${split.frontmatter}\n---\n\n${split.body.replace(BLOCK_RE, "\n").replace(/^\n+/, "")}`;
 }
 
-/** CLAUDE.md plus every file it @-imports, resolved relative to CLAUDE.md. */
+/** The startup files that carry frontmatter: StartupContext's list after the Constitution. */
 export function importedFiles(claudeDir: string = getClaudeDir()): string[] {
-  const root = join(claudeDir, "CLAUDE.md");
-  if (!existsSync(root)) return [];
-  const files = [root];
-  for (const line of readFileSync(root, "utf-8").split("\n")) {
-    const im = line.match(/^@(\S+)/);
-    if (!im) continue;
-    const target = join(dirname(root), im[1]);
-    if (existsSync(target)) files.push(target);
-  }
-  return files;
+  return STARTUP_FILES.filter((rel) => rel !== "LIFEOS/CONSTITUTION.md").map((rel) => join(claudeDir, rel)).filter((f) => existsSync(f));
 }
 
 export function staleFiles(files: string[] = importedFiles()): string[] {

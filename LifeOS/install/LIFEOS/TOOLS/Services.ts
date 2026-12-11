@@ -1,7 +1,9 @@
 #!/usr/bin/env bun
 import { PRIVATE_SKILL_NAMES } from "./CodeDataBoundary.ts";
 /**
- * @version 1.1.41
+ * @version 1.0.1.49
+ * 1.1.42 (2026-10-28): uninstall without --yes is a dry preview (public issue #2423, @jacobo-ortiz); a failed install or
+ *   uninstall prints the first non-banner error line (public issue #2416, @selinium).
  * 1.1.39 (2026-10-13): install and uninstall run as argument arrays
  *   (cmd/splitCommand/runCommand), the default uninstall validates the label, and a service named
  *   with --only whose installer is absent exits 1 instead of reporting success.
@@ -14,7 +16,8 @@ import { PRIVATE_SKILL_NAMES } from "./CodeDataBoundary.ts";
  *   bun Services.ts install [--all|--only a,b] [--yes] [--strict]
  *                                       # exit 1 when an install fails or an opt-in service named in --only
  *                                       # has no installer here; --strict makes every missing installer fatal
- *   bun Services.ts uninstall --only a,b
+ *   bun Services.ts uninstall --only a,b [--yes]
+ *                                       # without --yes it only prints what it would remove, like install
  *   bun Services.ts doc                 # emit the canonical markdown table (for the doc)
  *
  * launchctl install/uninstall are the privileged steps; `status`/`doc` are read-only.
@@ -22,16 +25,20 @@ import { PRIVATE_SKILL_NAMES } from "./CodeDataBoundary.ts";
  * Linux: `status`/`doc` branch on `process.platform` to read systemd --user
  * units instead of launchd plists (same pattern as InstallWorkSweep.ts and
  * the sibling Install*.ts scripts, which each materialize a systemd unit
- * pair on Linux). `install` needs no branch here — it just runs each service's
- * `install:` command, which is itself platform-dispatching inside the
- * Install*.ts script. `uninstall` DOES branch: most entries define no explicit
+ * pair on Linux). `install` runs each service's `install:` command, which is
+ * itself platform-dispatching inside the Install*.ts script; its one platform
+ * check is a row's `platforms` list, so a row with no installer for this
+ * platform (the macOS menu-bar app on Linux) is reported unavailable instead of
+ * run (public issues #2993, #3030). `uninstall` DOES branch: most entries define no explicit
  * `uninstall:`, so the default command is written here and must speak systemd
- * on Linux and launchd on macOS. Services with no systemd unit yet (macOS
- * menu-bar app, deriver — both launchd-only by design) correctly report
- * "✗ missing" on Linux; that's fact, not a bug.
+ * on Linux and launchd on macOS. The macOS menu-bar app has no systemd unit
+ * (launchd-only by design) and correctly reports "✗ missing" on Linux; that's
+ * fact, not a bug. The deriver installs a systemd timer on Linux through
+ * manage-deriver.sh (public PR #2815, @Heretic-tripto).
  *
  * ported from public PR #1705, @takanorinishida
  */
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -45,7 +52,6 @@ const TOOLS = join(LIFEOS, "TOOLS");
 const PULSE = join(LIFEOS, "PULSE");
 const LAUNCH_AGENTS = join(HOME, "Library", "LaunchAgents");
 const SYSTEMD_USER = join(HOME, ".config", "systemd", "user");
-const HERMES = join(LIFEOS, "HERMES");
 
 /**
  * Shell-safe command construction. A path that holds a space or a
@@ -108,12 +114,34 @@ export interface Svc {
   /** True for entries loaded from the USER-tree config — per-instance private
    *  machinery. `doc` renders these with a containment marker instead of the
    *  raw install command, so the shipped generated table never carries a
-   *  private path even when regenerated (Max audit, 7.31.3: the hand-edited
-   *  table row was reverted by its own generator — third occurrence of the
-   *  self-referential-redaction blind spot). */
+   *  private path when regenerated. */
   perInstance?: boolean;
   /** Document a conditional maintainer service without exposing its unshipped installer path. */
   maintainerOnly?: boolean;
+  /** Platforms this row has an installer for. Absent: every platform (each Install*.ts dispatches itself). Public issues #2993, #3030. */
+  platforms?: NodeJS.Platform[];
+  /** A host tool the installer cannot work without. When it is missing the row is skipped and reported, never run. */
+  needs?: Needs;
+}
+
+export interface Needs { ok: () => boolean; what: string }
+
+/** swiftc from the Xcode Command Line Tools. xcode-select -p is asked first because on a Mac without them xcrun opens
+ *  Apple's install dialog; a stock Mac skips the menu-bar app instead of failing the whole core install. */
+export const SWIFTC: Needs = {
+  what: "the Xcode Command Line Tools: run xcode-select --install, then bun LIFEOS/TOOLS/Services.ts install --only pulse-menubar --yes",
+  ok: () => spawnSync("xcode-select", ["-p"], { stdio: "ignore" }).status === 0
+    && spawnSync("xcrun", ["--find", "swiftc"], { stdio: "ignore" }).status === 0,
+};
+
+/** True when the row names its platforms and this one is not among them (public issues #2993, #3030). */
+export function unavailableOn(s: Pick<Svc, "platforms">, platform: NodeJS.Platform = process.platform): boolean {
+  return Array.isArray(s.platforms) && !s.platforms.includes(platform);
+}
+
+/** The install line for such a row. No "⏭": InstallAll.parseSkippedInstallers reads ⏭ lines as absent installers. */
+export function unavailableLine(label: string, platform: NodeJS.Platform = process.platform): string {
+  return `  ${label} … ⊘  unavailable on ${platform} (no installer for this platform; nothing installed)`;
 }
 
 // Canonical registry: the human-meaningful metadata. Mechanical facts (cadence,
@@ -124,33 +152,26 @@ export const SERVICES: Svc[] = [
     install: cmd("bash", join(PULSE, "manage.sh"), "install") },
   { label: "com.lifeos.pulse-menubar", title: "Pulse menu-bar app", category: "pulse", optIn: false,
     purpose: "macOS menu-bar app for Pulse — quick status + open the dashboard.",
+    platforms: ["darwin"], needs: SWIFTC, // its installer builds with swiftc; on Linux it failed the core install (public issues #2993, #3030)
     install: cmd("bash", join(PULSE, "MenuBar/install.sh")) },
-  { label: "com.lifeos.deriver", title: "Pulse deriver", category: "pulse", optIn: false,
-    purpose: "Regenerates Pulse's derived Data-Plane pages on a cadence.",
+  { label: "com.lifeos.deriver", title: "Pulse deriver", category: "pulse", optIn: true,
+    purpose: "Once a day, LearningPatternSynthesis --hypothesize turns the learning record into hypotheses (nightly; the Data-Plane pages it once rebuilt were retired 2026-10-14).", // public issue #2725, @drpaulobernardy
     install: cmd("bash", join(PULSE, "manage-deriver.sh"), "install") },
-  { label: "com.lifeos.herdr-bridge", title: "Herdr web bridge", category: "pulse", optIn: true,
+  // Maintainer-side: remote terminal control stays out of the public payload.
+  ...(existsSync(join(PULSE, "HerdrBridge", "manage.ts")) ? [
+  { label: "com.lifeos.herdr-bridge", title: "Herdr web bridge", category: "pulse" as Cat, optIn: true, maintainerOnly: true,
     purpose: "Phone-browser view and control of herdr agent panes, on loopback behind tailnet-only Tailscale serve, refusing any caller but the principal's Tailscale login.",
     install: cmd("bun", join(PULSE, "HerdrBridge/manage.ts"), "install"),
-    uninstall: cmd("bun", join(PULSE, "HerdrBridge/manage.ts"), "uninstall") },
-  // Separate but integrated: Hermes runs its own process tree under its own
-  // vendor label, and LifeOS owns its health. Registered here so the sidecar
-  // can't be up-or-down without the service surface knowing.
-  // Listed only while a Hermes home exists: an install that never mounted the
-  // sidecar (or stepped off it) must not carry a permanently-missing row.
-  ...(existsSync(process.env.HERMES_HOME || join(HOME, ".hermes")) ? [
-  { label: "ai.hermes.gateway", title: "Hermes sidecar (gateway)", category: "sidecar" as Cat, optIn: true,
-    purpose: "The second front door — Hermes gateway mounting this LifeOS install, serving its message channels. Health probe: `bun LIFEOS/HERMES/Health.ts`.",
-    install: cmd("bun", join(HERMES, "Mount.ts")) }] : []),
-  { label: "com.lifeos.conduit", title: "Conduit (sensory capture)", category: "capture", optIn: false,
+    uninstall: cmd("bun", join(PULSE, "HerdrBridge/manage.ts"), "uninstall") }] : []),
+  { label: "com.lifeos.conduit", title: "Conduit (sensory capture)", category: "capture", optIn: true,
     purpose: "Local current-state capture — feeds memory + TELOS current state.",
     install: cmd("bun", join(PULSE, "Conduit/InstallConduit.ts")) },
-  { label: "com.lifeos.conduit.insight", title: "Conduit insight builder", category: "capture", optIn: false,
+  { label: "com.lifeos.conduit.insight", title: "Conduit insight builder", category: "capture", optIn: true,
     purpose: "Builds insights from Conduit's captured signal.",
     install: cmd("bun", join(PULSE, "Conduit/InstallConduitInsight.ts")) },
-  { label: "com.lifeos.synthesis", title: "Synthesis", category: "maintenance", optIn: true,
-    purpose: "Periodic synthesis pass over recent state/memory (weekly-style rollup).",
-    install: `# installed with the Pulse/Conduit stack — see PULSE/` },
-  { label: "com.lifeos.distill", title: "Cortex distill (weekly digest)", category: "maintenance", optIn: true,
+  // com.lifeos.synthesis removed: no plist or installer ever shipped for it, and LearningPatternSynthesis --week
+  // runs as a Pulse job (PULSE.toml). public issue #2757, @gjaworski86
+  { label: "com.lifeos.distill", title: "Cortex distill (daily ideas digest)", category: "maintenance", optIn: true,
     purpose: "Weekly harvest of the Knowledge Archive into a routed digest — content ideas, upgrades, archive health.",
     install: `# manual plist (no shipped installer yet; public issue #2248, @mj-deving) — it runs bun ${join(TOOLS, "KnowledgeDistill.ts")} run --headless` },
   { label: "com.lifeos.conveyor-watcher", title: "Conveyor inbox watcher", category: "capture", optIn: true,
@@ -166,8 +187,8 @@ export const SERVICES: Svc[] = [
     purpose: "Reconciles the Atlas asset graph — 15-min tick (hourly full sync) + event-hint targeted syncs via WatchPaths.",
     // InstallAtlas.ts renders the shipped template (launchd or systemd); the row
     // used to point at a hand-made plist. public issue #2246, @mj-deving
-    install: cmd("bun", join(LIFEOS, "ATLAS", "InstallAtlas.ts")),
-    uninstall: cmd("bun", join(LIFEOS, "ATLAS", "InstallAtlas.ts"), "--uninstall") },
+    install: cmd("bun", join(LIFEOS, "CENSUS", "estate", "InstallAtlas.ts")),
+    uninstall: cmd("bun", join(LIFEOS, "CENSUS", "estate", "InstallAtlas.ts"), "--uninstall") },
   // Listed only where the Apple Contacts Swift adapter exists (the private contacts skill, not
   // in the public release): without it the hourly tick's first source throws every run, so the
   // row collapses instead of registering a core service that fails out of the box (round 23).
@@ -177,7 +198,7 @@ export const SERVICES: Svc[] = [
     install: cmd("bun", join(LIFEOS, "PEOPLE", "InstallPeople.ts")),
     uninstall: cmd("bun", join(LIFEOS, "PEOPLE", "InstallPeople.ts"), "--uninstall") }] : []),
   { label: "com.lifeos.derivedsync", title: "Derived-file sync", category: "sync", optIn: true,
-    purpose: "Watches 31 USER source files; regenerates PRINCIPAL_TELOS, LIFEOS_STATE, Data-Plane on hand-edits.",
+    purpose: "Regenerates PRINCIPAL_TELOS, LIFEOS_STATE and the deny hashes when a USER source file changes. macOS: the derivedsync Workflow polls every 5 minutes (DeployComponents installs it; this row then hides, and InstallDerivedSync refuses the launchd file watch beside it). Linux: a systemd path unit.",
     install: cmd("bun", join(TOOLS, "InstallDerivedSync.ts")) },
   { label: "com.lifeos.velocity", title: "Shipping velocity sync", category: "sync", optIn: true,
     purpose: "Nightly 03:30 (and once at load): recounts commits-to-main across every configured repo into MEMORY/STATE/velocity.json for the Pulse /velocity tab.",
@@ -210,15 +231,15 @@ export const SERVICES: Svc[] = [
   ...(existsSync(join(CLAUDE, "skills", PRIVATE_SKILL_NAMES.inbox, "com.lifeos.inboxsweep.plist.template")) ? [
   { label: "com.lifeos.inboxsweep", title: "Inbox sweep", category: "sweep", optIn: true,
     maintainerOnly: true,
-    purpose: "Every 5 min: deterministic Gmail triage — archives marketing/notification (podcast pitches, cold outreach) via the inbox sender taxonomy; keep-classes hard-guarded.",
+    purpose: "Applies configured inbox triage rules while preserving protected message classes.",
     install: cmd("bun", join(TOOLS, "InstallInboxSweep.ts")), // maintainer-side, listed only where its private template exists
     uninstall: cmd("bun", join(TOOLS, "InstallInboxSweep.ts"), "--uninstall") }, // maintainer-side
   ] as Svc[] : []),
   { label: "com.lifeos.commitmentsweep", title: "Commitment sweep", category: "sweep", optIn: true,
-    purpose: "Sweeps commitments/reminders on a cadence.",
+    purpose: "Sweeps open Type:commitment issues on a cadence.", // public issue #2725, @drpaulobernardy
     install: cmd("bun", join(TOOLS, "InstallCommitmentSweep.ts")) },
   { label: "com.lifeos.coach", title: "Coach review (DA self-improvement)", category: "maintenance", optIn: true,
-    purpose: "Daily 06:30 PT, headless: mines the principal's corrections of the DA (FAILURES/ratings/reflections) into source=coach Upgrade records for the Pulse /upgrades queue (Coach source filter). Zero egress, zero voice.",
+    purpose: "Reviews corrections and feedback on a schedule and queues improvement proposals in Pulse.",
     install: cmd("bun", join(TOOLS, "InstallCoach.ts")),
     uninstall: cmd("bun", join(TOOLS, "InstallCoach.ts"), "--uninstall") },
   // Blog discovery ranks against the maintainer's own product taxonomy; the tool is maintainer-side
@@ -249,7 +270,7 @@ export const SERVICES: Svc[] = [
     install: cmd("bun", join(TOOLS, "InstallOrphanReaper.ts")),
     uninstall: cmd("bun", join(TOOLS, "InstallOrphanReaper.ts"), "--uninstall") },
   { label: "com.lifeos.pegwatch", title: "PegWatch (CPU/GPU peg detector)", category: "sweep", optIn: true,
-    purpose: "Every 16 min: detects pegged CPU/GPU, attributes a likely cause from the process table, surfaces a recommendation via silent Pulse banner + pegwatch.jsonl.",
+    purpose: "Every 16 min: detects pegged CPU/GPU and short memory, attributes a likely cause from the process table, surfaces a recommendation via silent Pulse banner + pegwatch.jsonl.",
     install: cmd("bun", join(TOOLS, "InstallPegWatch.ts")),
     uninstall: cmd("bun", join(TOOLS, "InstallPegWatch.ts"), "--uninstall") },
   { label: "com.lifeos.bunkermonitor", title: "Bunker app monitor", category: "sweep", optIn: true,
@@ -295,25 +316,40 @@ export function loadUserServices(): Svc[] {
   try {
     const raw = JSON.parse(readFileSync(USER_SERVICES_PATH, "utf8"));
     if (!Array.isArray(raw)) return [];
+    // A per-install row is an opt-in extra unless it says `optIn: false`. A row that omitted the field reached
+    // `status --json` with no optIn, and InstallAll stopped on it (public issue #2465, @mj-deving).
     return raw
       .filter(isServiceRow)
-      .map((s) => ({ ...s, perInstance: true } as Svc));
+      .map((s) => ({ ...s, optIn: (s as { optIn?: unknown }).optIn !== false, perInstance: true } as Svc));
   } catch { return []; }
 }
 
 /** The full registry: shipped system services + this install's per-instance ones. */
 /**
- * Nothing runs outside Workflows (OPERATIONAL_PREFERENCES § Workflows, 2026-10-22). A registry service whose work moved into
- * a Workflow definition of the same name (`com.lifeos.<x>` → `<x>` with dots as dashes) is no longer a launchd job, so
+ * Workflows own their schedules. When a service moves into a Workflow definition,
+ * its matching launchd job (`com.lifeos.<x>` → `<x>` with dots as dashes) is retired, so
  * no consumer expects it loaded, reports it missing, or reinstalls it beside the workflow.
+ *
+ * macOS only: the one dispatcher that schedules local workflows is a launchd job. A Linux install can hold the same
+ * definition (the shipped USER templates are copied on every platform) with nothing to run it, so there the service
+ * stays a service and keeps its systemd units (public issue #2322, @cristbc: derivedsync's definition ships to every install).
  */
-export function movedToWorkflow(label: string, defsDir: string = join(LIFEOS, "USER", "WORKFLOWS")): boolean {
+export function movedToWorkflow(label: string, defsDir: string = join(LIFEOS, "USER", "WORKFLOWS"), platform: NodeJS.Platform = process.platform): boolean {
+  if (platform !== "darwin") return false;
   if (!label.startsWith("com.lifeos.")) return false;
   return existsSync(join(defsDir, `${label.slice("com.lifeos.".length).replaceAll(".", "-")}.workflow.yaml`));
 }
 
 export function allServices(): Svc[] {
-  return [...SERVICES, ...loadUserServices()].filter((s) => !movedToWorkflow(s.label));
+  return registryServices().filter((s) => !movedToWorkflow(s.label));
+}
+
+/**
+ * The documentation uses the unfiltered registry for consistent output across installations.
+ * Status, install and the Workflows inventory keep allServices().
+ */
+export function registryServices(): Svc[] {
+  return [...SERVICES, ...loadUserServices()];
 }
 
 function sh(command: string): { code: number; out: string } {
@@ -335,6 +371,18 @@ function runArgv(argv: string[]): { code: number; out: string } {
 export function runCommand(command: string): { code: number; out: string } {
   const argv = splitCommand(command);
   return argv ? runArgv(argv) : sh(command);
+}
+
+/**
+ * The first line of a failed command's output that says what went wrong. A crashing Bun script ends its
+ * output with the runtime banner (`Bun v1.3.9 (Linux x64)`), so the old `split("\n").pop()` printed only the
+ * banner, which reads like a runtime crash and hides the cause. Banner, blank and whitespace-only lines are
+ * skipped; output that is nothing but the banner falls back to the banner itself.
+ * public issue #2416, @selinium
+ */
+export function firstErrorLine(out: string): string {
+  const lines = out.split("\n").map((l) => l.trim()).filter(Boolean);
+  return lines.find((l) => !/^Bun v\d/.test(l)) ?? lines[0] ?? "";
 }
 
 /** A service label becomes a plist or unit file name and a launchctl target: letters, digits, dot, underscore, dash only. */
@@ -370,19 +418,41 @@ export function installerScript(install: string): string | null {
   return m ? m[1]! : null;
 }
 
-export function installExitCode(failed: number, skippedRequested: number): number {
-  return failed > 0 || skippedRequested > 0 ? 1 : 0;
+/** unavailableRequested: rows named with --only (or under --strict) that have no installer for this platform (public issues #2993, #3030). */
+export function installExitCode(failed: number, skippedRequested: number, unavailableRequested = 0): number {
+  return failed > 0 || skippedRequested > 0 || unavailableRequested > 0 ? 1 : 0;
 }
 
 /**
  * Every label launchd currently has loaded. Membership is tested by exact label,
  * so there is nothing to gain by pre-filtering the list — and a `lifeos` filter
- * silently reports any service under a vendor label (the Hermes sidecar) as
+ * silently reports any service under a vendor label (a third-party sidecar) as
  * missing forever, which is the kind of bug that hides a dead service.
  */
 function loadedLabelsDarwin(): Set<string> {
-  const r = sh("launchctl list 2>/dev/null | awk '{print $3}'");
-  return new Set(r.out.split("\n").map((s) => s.trim()).filter(Boolean));
+  // Plain `launchctl list` sees no gui-domain jobs from a sandboxed, SSH or launchd shell, so every running
+  // core service read as down. Ask the gui domain by name first, with no shell; `list` is the fallback.
+  // public issue #2681, @glitchking1337
+  const uid = process.getuid?.() ?? Number(runArgv(["id", "-u"]).out);
+  const print = runArgv(["launchctl", "print", `gui/${uid}`]);
+  const fromPrint = print.code === 0 ? parseLaunchdServices(print.out) : new Set<string>();
+  if (fromPrint.size) return fromPrint;
+  const list = runArgv(["launchctl", "list"]);
+  if (list.code !== 0) return new Set();
+  return new Set(list.out.split("\n").slice(1).map((l) => l.split("\t").pop()?.trim() ?? "").filter(Boolean));
+}
+
+/** The labels in the `services = { ... }` block of `launchctl print gui/<uid>`; each line ends `<tab><label>`. */
+export function parseLaunchdServices(printOut: string): Set<string> {
+  const labels = new Set<string>();
+  let inBlock = false;
+  for (const line of printOut.split("\n")) {
+    if (!inBlock) { inBlock = /^\tservices = \{\s*$/.test(line); continue; }
+    if (/^\t\}\s*$/.test(line)) break;
+    const label = line.trim().split(/\s+/).pop();
+    if (label) labels.add(label);
+  }
+  return labels;
 }
 
 /**
@@ -443,7 +513,7 @@ function findPlistLinux(label: string): { path: string; installed: boolean } | n
   // as a bare `.service` in PULSE/ (its own __HOME__/__BUN_PATH__ sed step) —
   // the same dual pattern findPlistDarwin already handles on the plist side.
   for (const ext of ["timer", "path", "service"]) {
-    for (const base of [TOOLS, PULSE, join(PULSE, "MenuBar"), join(PULSE, "Conduit"), join(LIFEOS, "ATLAS")]) {
+    for (const base of [TOOLS, PULSE, join(PULSE, "MenuBar"), join(PULSE, "Conduit"), join(LIFEOS, "CENSUS", "estate")]) {
       for (const cand of [`${label}.${ext}.template`, `${label}.${ext}`]) {
         const p = join(base, cand);
         if (existsSync(p)) return { path: p, installed: false };
@@ -522,6 +592,8 @@ if ((cmd === "status" || cmd === "list") && process.argv.includes("--json")) {
         installed: pl?.installed ?? false,
         available: Boolean(pl),
         cadence: pl ? cadenceOf(pl.path) : null,
+        // Only on a row with no installer for this platform, so every other row prints exactly as before (public issues #2993, #3030).
+        ...(unavailableOn(s) ? { platformUnavailable: true } : {}),
       };
     }),
     null,
@@ -543,17 +615,16 @@ if ((cmd === "status" || cmd === "list") && process.argv.includes("--json")) {
     }
   }
   const missingCore = REGISTRY.filter((s) => !s.optIn && !loaded.has(s.label));
-  if (missingCore.length) console.log(`\n  ⚠️ core not running: ${missingCore.map((s) => s.label).join(", ")}`);
+  // A gui domain always holds jobs; seeing none means this shell cannot read it, not that core is down (public issue #2681, @glitchking1337).
+  if (!IS_LINUX && loaded.size === 0) console.log(`\n  ⚠️ could not read the gui launchd domain from this shell; running state unknown`);
+  else if (missingCore.length) console.log(`\n  ⚠️ core not running: ${missingCore.map((s) => s.label).join(", ")}`);
 } else if (cmd === "doc") {
   console.log("| Service | Category | Cadence | Opt-in | Purpose | Install |");
   console.log("|---------|----------|---------|--------|---------|---------|");
-  // Per-instance entries never render as rows: this table lands in shipped
-  // DOCUMENTATION, and a row carries the maintainer's real job ids, cron cadence,
-  // and purposes (business schedule, mailbox convention) even with a containment
-  // marker on it — the marker only exempted the path-leak gate, it did nothing about
-  // disclosure (Max in-family audit, 7.50.6 cut). One summary line stands in.
+  // Omit per-instance entries from shipped documentation so job IDs, schedules,
+  // and purposes stay local. One summary line represents these entries.
   let perInstance = false;
-  for (const s of REGISTRY) {
+  for (const s of registryServices()) {   // unfiltered: the table is the same on every machine (public issue #2749)
     if (s.perInstance) { perInstance = true; continue; }
     const pl = findPlist(s.label);
     const cad = pl ? cadenceOf(pl.path) : "—";
@@ -562,6 +633,7 @@ if ((cmd === "status" || cmd === "list") && process.argv.includes("--json")) {
     console.log(`| **${s.title}** \`${s.label}\` | ${s.category} | ${cad} | ${s.optIn ? "yes" : "core"} | ${purpose} | ${inst} |`);
   }
   if (perInstance) console.log("\n_Per-install private services are defined in `LIFEOS/USER/CONFIG/services.json` and are not listed here._");
+  console.log("\n_On macOS a service whose work has a same-named definition in `LIFEOS/USER/WORKFLOWS` (`com.lifeos.<x>` → `<x>.workflow.yaml`) runs as that workflow instead; `Services.ts status` and `install` then skip it._");
 } else if (cmd === "install") {
   const targets = REGISTRY.filter(pick).filter((s) => (all || onlyArg ? true : !s.optIn) && !s.install.startsWith("#"));
   // An explicit --only that matches nothing installable is a caller error, not a
@@ -591,8 +663,24 @@ if ((cmd === "status" || cmd === "list") && process.argv.includes("--json")) {
   // every skip a failure. Core services keep the reported skip (InstallAll reads the "⏭" line and
   // lists them as skippedInstallers), as does any service in a default or --all sweep.
   const strict = process.argv.includes("--strict");
-  let failed = 0, skipped = 0, skippedRequested = 0;
+  let failed = 0, skipped = 0, skippedRequested = 0, unavailableRequested = 0;
   for (const s of targets) {
+    // A row with no installer for this platform is reported, not run (public issues #2993, #3030). A default or
+    // --all sweep moves on; any row named with --only, core or opt-in, or any row under --strict fails the run,
+    // because an explicit request for something that cannot be installed here must not exit 0.
+    if (unavailableOn(s)) {
+      const requested = strict || Boolean(onlyArg);
+      console.log(unavailableLine(s.label) + (requested ? " — REQUESTED, NOT INSTALLED" : ""));
+      if (requested) unavailableRequested++;
+      continue;
+    }
+    if (s.needs && !s.needs.ok()) {
+      const requested = strict || Boolean(onlyArg);
+      console.log(`  ${s.label} … ⏭  skipped${requested ? " — REQUESTED, NOT INSTALLED" : ""} (needs ${s.needs.what})`);
+      skipped++;
+      if (requested) skippedRequested++;
+      continue;
+    }
     const script = installerScript(s.install);
     if (script && script.startsWith("/") && !existsSync(script)) {
       const requested = strict || (Boolean(onlyArg) && s.optIn);
@@ -604,7 +692,7 @@ if ((cmd === "status" || cmd === "list") && process.argv.includes("--json")) {
     process.stdout.write(`  ${s.label} … `);
     const r = runCommand(s.install);
     if (r.code === 0) console.log("✅");
-    else { console.log(`⚠️ (${r.out.split("\n").pop()})`); failed++; }
+    else { console.log(`⚠️ (${firstErrorLine(r.out)})`); failed++; } // public issue #2416, @selinium
   }
   console.log(`\nRun \`bun Services.ts status\` to confirm.${skipped ? ` ${skipped} ${skippedRequested ? "requested installer(s) missing" : "optional installer(s) skipped"}.` : ""}`);
   // Exit non-zero when something actually failed or a requested installer was missing. The old
@@ -612,21 +700,32 @@ if ((cmd === "status" || cmd === "list") && process.argv.includes("--json")) {
   // the exit code as truth recorded a false success.
   if (failed > 0) console.error(`${failed} service install(s) FAILED.`);
   if (skippedRequested > 0) console.error(`${skippedRequested} requested service installer(s) not present: nothing was installed for them.`);
-  process.exitCode = installExitCode(failed, skippedRequested);
+  if (unavailableRequested > 0) console.error(`${unavailableRequested} requested service(s) not available on this platform (${process.platform}): nothing was installed for them.`); // public issues #2993, #3030
+  process.exitCode = installExitCode(failed, skippedRequested, unavailableRequested);
 } else if (cmd === "uninstall") {
   if (!onlyArg) { console.error("uninstall requires --only <labels> (refusing to remove everything at once)"); process.exit(1); }
-  for (const s of REGISTRY.filter(pick)) {
+  // Like install, uninstall without --yes is a dry preview: it prints what it would remove and changes
+  // nothing (public issue #2423, @jacobo-ortiz: it used to boot the service out and delete its plist on the
+  // first call). Callers that mean it, such as skills/LifeOS/Tools/Uninstall.ts, pass --yes.
+  const victims = REGISTRY.filter(pick);
+  if (!yes) {
+    console.log(`Would uninstall ${victims.length} service(s):`);
+    console.log("  (dry preview — re-run with --yes to execute)");
+    for (const s of victims) console.log(`  ${s.label}: ${(s.uninstall ?? "launchctl bootout / systemctl --user disable --now, then delete its plist or unit files").replace(HOME, "~")}`);
+    process.exit(0);
+  }
+  for (const s of victims) {
     // The DEFAULT uninstall is platform-dispatched here — unlike install, which
     // delegates to each service's own platform-aware Install*.ts. Only 2 of the
     // registry entries define an explicit `uninstall:`, so without this branch
     // the other 18 ran a launchd-only command that always failed on Linux
     // (Max audit, 7.31.5, on the PR #1705 port).
     // defaultUninstall runs argument arrays on a validated label; `.path` is in the
-    // Linux set because WatchPaths services (derivedsync) materialize a path unit, and omitting it
-    // left an enabled orphan firing into a deleted service (Max audit, 7.31.6).
+    // Linux set so a WatchPaths unit (such as derivedsync) cannot stay enabled
+    // and keep triggering a deleted service.
     process.stdout.write(`  ${s.label} … `);
     const r = s.uninstall ? runCommand(s.uninstall) : defaultUninstall(s.label);
-    console.log(r.code === 0 ? "🧹" : `⚠️ (${r.out.split("\n").pop()})`);
+    console.log(r.code === 0 ? "🧹" : `⚠️ (${firstErrorLine(r.out)})`); // public issue #2416, @selinium
     if (r.code !== 0 && !SAFE_LABEL.test(s.label)) process.exitCode = 1;
   }
 } else {

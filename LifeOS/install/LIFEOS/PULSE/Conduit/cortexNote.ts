@@ -1,6 +1,6 @@
 /**
- * Cortex leg of the daily rollup — everything Conduit senses lands in Cortex
- * (principal directive, 2026-08-27). Each daily record persists as one typed Knowledge
+ * Cortex leg of the daily rollup — everything Conduit senses lands in Cortex.
+ * Each daily record persists as one typed Knowledge
  * note in KNOWLEDGE/Research, slug `conduit-day-<date>`, carrying the
  * deterministic record plus the hourly content-type read's narrative when one
  * exists. The note carries `source_conduit_date:` back to the record; the

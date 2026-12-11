@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Advocate — the judgment for research, prepare and background (Vigil F16, STATVS migration design Lane D/G).
+ * Advocate — the judgment for research, prepare and background (Vigil F16, Replay migration design Lane D/G).
  *
  * Each tick, beside the new rows, the advocate reads {{PRINCIPAL_NAME}}'s TELOS goals and the latest current-to-ideal
  * gap (ISC-442): the dimension percentages in USER/TELOS/LIFEOS_STATE.json, the goals and the tiered target
@@ -25,11 +25,13 @@
  * label, or an explicit ignored, is a `proxy` `unsure` label, which Assay records and never counts. Each write
  * is idempotent by label id (vigil-advocate:<decision>:<used|rejected|ignored>), so a re-run adds nothing.
  *
- * @version 1.1.0
+ * @version 1.0.1.0
  */
-import { existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import type { AppendResult, ReplayInput } from "../REPLAY/index";
 import { invariant } from "../TOOLS/Invariant";
 import { getPrincipalName } from "../../hooks/lib/identity";
 /** The principal as the prompts address them: the first word of the configured name. */
@@ -305,6 +307,202 @@ export async function writeAdvocateLabels(report: AdvocateReport, opts: { path?:
   return { written, existing };
 }
 
+// ── Prepare handlers: conversations (ISC-438, ISC-439, ISC-506..507) ─────────
+
+/**
+ * The advocate's first prepare path. Each run reads the new rows of Replay stream `conversations` (Replay ISA F21: one
+ * personal-class row per message, pointers only, never text) through its own consumer cursor, groups them by thread,
+ * resolves each thread to its chat in the Messages reader's threads.json by hashing chat keys, and hands the thread to
+ * every registered prepare handler that takes it: plans first (F20, Plans.ts planHandler), then promises (Promises.ts).
+ *
+ * ISC-438: every row read ends in exactly one outcome. A thread's rows are answered together by ONE personal-class
+ * decision row (stream `vigil`, kind `advocate-decision`) whose `answers` names every row id; a row that cannot be read
+ * gets a decision row of its own. ISC-439: the row carries the outcome, the reason and each handler's verdict, and an
+ * invariant refuses it if any message text of the thread appears inside it.
+ *
+ * A handler that cannot finish yet (the reader's threads.json behind the record, a failed engine call) asks for a
+ * retry: the thread is carried in the advocate's own state and handed over again on the next run with no new rows,
+ * for at most PENDING_MAX_MS, after which it is answered let-be with the reason. Handlers are idempotent (plans keeps
+ * its rowid cursor and added ledger, promises its seen and commitment ledgers), so a retry never acts twice. Row ids
+ * already answered are remembered, so a crash between the decision row and the cursor commit never answers twice.
+ */
+export const CONVERSATIONS_STREAM = "conversations";
+export const PREPARE_CONSUMER = "vigil-advocate";
+export const PREPARE_WRITER = "wf:vigil-advocate";
+export const PREPARE_KIND = "advocate-decision";
+export const PREPARE_STREAM = "vigil";
+/** ISC-438's outcomes, as written in decision rows. */
+export const PREPARE_OUTCOMES = ["let-be", "pulse", "research", "prepare", "background", "tell-now"] as const;
+export type PrepareOutcome = typeof PREPARE_OUTCOMES[number];
+/** When handlers disagree, the outcome that does the most for {{PRINCIPAL_NAME}} answers the thread. */
+const OUTCOME_RANK: Record<PrepareOutcome, number> = { "let-be": 0, pulse: 1, research: 2, background: 3, prepare: 4, "tell-now": 5 };
+/** A thread waiting on a retry is answered let-be after this long. */
+export const PENDING_MAX_MS = 60 * 60_000;
+/** With no `conversations` row for this long, the plans threads.json scan runs beside the advocate (livePrepare). */
+export const FALLBACK_SILENCE_MS = 24 * 3_600_000;
+/** How many answered row ids are remembered against a crash between decision and commit. */
+export const ANSWERED_KEEP = 5_000;
+
+/** One `conversations` row (Replay ISA F21 contract). */
+export interface ConversationRow { id: string; channel: "imessage" | "mail"; direction: "in" | "out"; person: string | null; thread: string; msg: string; at: string }
+/** One message of a chat as the Messages reader writes it to threads.json (the same shape Plans.ts reads). */
+export interface ChatEntry { rowid: number; at: string; fromMe: boolean; from: string; text: string }
+export interface Chat { name: string | null; group: boolean; last: number; messages: ChatEntry[] }
+/** What a handler is handed: the thread's new rows and, when it resolves, its chat key and messages. */
+export interface ThreadWork { thread: string; rows: ConversationRow[]; key: string | null; chat: Chat | null }
+type Scalar = string | number | boolean | null;
+export type HandlerData = Record<string, Scalar | Array<Record<string, Scalar>>>;
+export interface HandlerResult { outcome: PrepareOutcome; reason: string; retry?: boolean; data?: HandlerData }
+export interface PrepareHandler { name: string; handles(w: ThreadWork): boolean; handle(w: ThreadWork): Promise<HandlerResult> }
+
+export interface PrepareDeps {
+  /** New rows of the `conversations` stream and the commit that moves the advocate's cursor past them. */
+  read(): { rows: Array<{ id: string; data: unknown }>; commit(): void };
+  /** The reader's chats (threads.json `chats`), or null when absent. */
+  threads(): Record<string, Chat> | null;
+  append(input: ReplayInput): AppendResult;
+  handlers: PrepareHandler[];
+  now(): Date;
+  /** The advocate's own state directory (pending threads, answered ids). */
+  stateDir: string;
+}
+
+export interface PrepareSummary { ok: boolean; read: number; threads: number; decisions: number; pending: number; outcomes: Record<string, number> }
+
+/** The `thread` value of a chat key: Plans.ts pointerOf without the rowid, `messages:<first 16 hex of sha256(key)>`. */
+export const threadOf = (key: string): string => `messages:${createHash("sha256").update(key).digest("hex").slice(0, 16)}`;
+
+/** `messages:<16 hex>` for iMessage (the chat key's hash, as threads.json files it), `mail:<16 hex>` for a Gmail thread (REPLAY/lib/conversations.ts threadPointer). */
+const THREAD_RE = /^(messages|mail):[0-9a-f]{16}$/;
+/** A conversations row in the contract's shape, or null. */
+export function parseConversationRow(id: string, data: unknown): ConversationRow | null {
+  const d = (data ?? {}) as Record<string, unknown>;
+  if (typeof id !== "string" || !id) return null;
+  if (d.channel !== "imessage" && d.channel !== "mail") return null;
+  if (d.direction !== "in" && d.direction !== "out") return null;
+  if (typeof d.thread !== "string" || !THREAD_RE.test(d.thread)) return null;
+  if ((typeof d.msg !== "string" && typeof d.msg !== "number") || String(d.msg) === "") return null;
+  if (typeof d.at !== "string" || !Number.isFinite(Date.parse(d.at))) return null;
+  if (d.person !== null && d.person !== undefined && typeof d.person !== "string") return null;
+  return { id, channel: d.channel, direction: d.direction, person: typeof d.person === "string" ? d.person : null, thread: d.thread, msg: String(d.msg), at: d.at };
+}
+
+interface PrepareState { pending: Record<string, { since: string; rows: ConversationRow[]; reason: string }>; answered: string[] }
+
+function loadPrepareState(path: string): PrepareState {
+  try {
+    const s = JSON.parse(readFileSync(path, "utf8")) as Partial<PrepareState>;
+    return { pending: s.pending && typeof s.pending === "object" ? s.pending : {}, answered: Array.isArray(s.answered) ? s.answered.filter((x): x is string => typeof x === "string") : [] };
+  } catch { return { pending: {}, answered: [] }; }
+}
+
+function savePrepareState(path: string, s: PrepareState): void {
+  invariant(Object.values(s.pending).every((p) => p.rows.length > 0 && Number.isFinite(Date.parse(p.since))), "advocate: a pending thread holds rows and a start time");
+  invariant(s.answered.length <= ANSWERED_KEEP, "advocate: the answered set is bounded");
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(s), { mode: 0o600 });
+  renameSync(tmp, path);
+}
+
+/** Every string in a value, flattened. */
+function stringsIn(v: unknown, out: string[] = []): string[] {
+  if (typeof v === "string") out.push(v);
+  else if (Array.isArray(v)) v.forEach((x) => stringsIn(x, out));
+  else if (v && typeof v === "object") Object.values(v).forEach((x) => stringsIn(x, out));
+  return out;
+}
+
+/** True when a message of the chat (8+ characters) appears inside the value: a decision row never carries text. */
+export function carriesChatText(data: unknown, chat: Chat | null): boolean {
+  if (!chat) return false;
+  const hay = stringsIn(data).join("\n").toLowerCase();
+  return chat.messages.some((m) => typeof m.text === "string" && m.text.trim().length >= 8 && hay.includes(m.text.trim().toLowerCase()));
+}
+
+function writePrepareDecision(deps: PrepareDeps, chat: Chat | null, d: { thread: string | null; answers: string[]; outcome: PrepareOutcome; reason: string; handlers: Record<string, HandlerResult> }): void {
+  const handlers = Object.fromEntries(Object.entries(d.handlers).map(([name, r]) => [name, { outcome: r.outcome, reason: r.reason.slice(0, 300), ...(r.data ?? {}) }]));
+  const data = { thread: d.thread, answers: d.answers, outcome: d.outcome, reason: d.reason.slice(0, 500), handlers };
+  invariant(d.answers.length > 0 && d.answers.every((id) => typeof id === "string" && id.length > 0), "advocate: a decision row answers at least one row");
+  invariant((PREPARE_OUTCOMES as readonly string[]).includes(d.outcome), `advocate: unknown outcome ${d.outcome}`);
+  invariant(!carriesChatText(data, chat), "advocate: a decision row may never carry message text");
+  const res = deps.append({ writer: PREPARE_WRITER, stream: PREPARE_STREAM, class: "personal", kind: PREPARE_KIND, ...(d.thread ? { ref: d.thread } : {}), data });
+  // A refused decision row is an impossible state for the record this writer owns: fail loud so the cursor is not committed.
+  invariant(res.ok, `advocate: decision row refused: ${"refused" in res ? String((res as { refused?: unknown }).refused) : "unknown"}`);
+}
+
+/** One advocate run over the new `conversations` rows. Never commits the cursor before every row read is answered or pending. */
+export async function runPrepare(deps: PrepareDeps): Promise<PrepareSummary> {
+  const now = deps.now();
+  const statePath = join(deps.stateDir, "prepare.json");
+  const state = loadPrepareState(statePath);
+  const answered = new Set(state.answered);
+  const pending = { ...state.pending };
+  const { rows: raw, commit } = deps.read();
+  const groups = new Map<string, ConversationRow[]>();
+  for (const [thread, p] of Object.entries(pending)) groups.set(thread, [...p.rows]);
+  const unreadable: string[] = [];
+  for (const r of raw) {
+    if (answered.has(r.id)) continue;
+    const row = parseConversationRow(r.id, r.data);
+    if (!row) { unreadable.push(r.id); continue; }
+    const g = groups.get(row.thread) ?? [];
+    if (!g.some((x) => x.id === row.id)) g.push(row);
+    groups.set(row.thread, g);
+  }
+  const chats = groups.size ? deps.threads() : null;
+  const keyOf = new Map<string, string>();
+  for (const key of Object.keys(chats ?? {})) keyOf.set(threadOf(key), key);
+
+  const outcomes: Record<string, number> = {};
+  let decisions = 0;
+  const persist = () => {
+    const kept = [...answered].slice(-ANSWERED_KEEP);
+    savePrepareState(statePath, { pending, answered: kept });
+  };
+  const decide = (chat: Chat | null, d: Parameters<typeof writePrepareDecision>[2]) => {
+    writePrepareDecision(deps, chat, d);
+    d.answers.forEach((id) => answered.add(id));
+    outcomes[d.outcome] = (outcomes[d.outcome] ?? 0) + 1;
+    decisions++;
+  };
+
+  for (const [thread, rows] of groups) {
+    const key = keyOf.get(thread) ?? null;
+    const chat = key ? chats![key] ?? null : null;
+    const work: ThreadWork = { thread, rows, key, chat };
+    const results: Record<string, HandlerResult> = {};
+    for (const h of deps.handlers) {
+      if (!h.handles(work)) continue;
+      try { results[h.name] = await h.handle(work); }
+      catch (e) { results[h.name] = { outcome: "let-be", reason: `${h.name} failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`, retry: true }; }
+    }
+    const retrying = Object.values(results).filter((r) => r.retry);
+    const since = pending[thread]?.since ?? now.toISOString();
+    if (retrying.length && now.getTime() - Date.parse(since) < PENDING_MAX_MS) {
+      pending[thread] = { since, rows, reason: retrying.map((r) => r.reason).join("; ").slice(0, 300) };
+      persist();
+      continue;
+    }
+    const best = Object.values(results).reduce<PrepareOutcome>((b, r) => (OUTCOME_RANK[r.outcome] > OUTCOME_RANK[b] ? r.outcome : b), "let-be");
+    const names = Object.keys(results);
+    const channels = [...new Set(rows.map((r) => `${r.channel}/${r.direction}`))].join(", ");
+    const reason = !names.length ? `no prepare handler takes ${channels}`
+      : `${retrying.length ? `gave up retrying after ${Math.round(PENDING_MAX_MS / 60_000)} min; ` : ""}${names.map((n) => results[n]!.reason).join("; ")}`;
+    delete pending[thread];
+    decide(chat, { thread, answers: rows.map((r) => r.id), outcome: best, reason, handlers: results });
+    persist();
+  }
+  for (const id of unreadable) {
+    decide(null, { thread: null, answers: [id], outcome: "let-be", reason: "unreadable conversations row (not the F21 contract shape)", handlers: {} });
+    persist();
+  }
+  invariant([...unreadable, ...raw.map((r) => r.id)].every((id) => answered.has(id) || Object.values(pending).some((p) => p.rows.some((x) => x.id === id))), "advocate: every row read is answered or pending before the cursor moves");
+  if (!groups.size && !unreadable.length) persist();
+  commit();
+  return { ok: true, read: raw.length, threads: groups.size, decisions, pending: Object.keys(pending).length, outcomes };
+}
+
 // ── CLI ─────────────────────────────────────────────────────────────────────
 
 async function main(argv: string[]): Promise<number> {
@@ -318,7 +516,7 @@ async function main(argv: string[]): Promise<number> {
   if (cmd === "report") {
     const i = rest.indexOf("--days"), days = i >= 0 ? Number(rest[i + 1]) : 7;
     invariant(Number.isFinite(days) && days > 0, "--days is a positive number");
-    const { scan } = await import("../STATVS/index");
+    const { scan } = await import("../REPLAY/index");
     const since = Date.now() - days * 86_400_000;
     const rows = scan({ streams: ["vigil", "vigil-log", "event"], fromDate: new Date(since).toISOString().slice(0, 10) }).rows;
     const report = advocateReport(rows, { days, since });
@@ -327,8 +525,60 @@ async function main(argv: string[]): Promise<number> {
     console.log(JSON.stringify({ ...counts, assay: { ...assay, labels: labelsOut.length, caller: ADVOCATE_CALLER, question: ADVOCATE_QUESTION } }));
     return 0;
   }
-  console.error("usage: Advocate.ts context [--json] | report [--days N] [--dry-run]");
+  if (cmd === "prepare") {
+    let s: Awaited<ReturnType<typeof livePrepare>>;
+    try { s = await livePrepare(); }
+    catch (e) {
+      // The workflow step reads one JSON line; a failure says why and exits non-zero so the run is marked failed.
+      console.log(JSON.stringify({ ok: false, error: String((e as Error)?.message ?? e).slice(0, 300) }));
+      return 1;
+    }
+    console.log(rest.includes("--json") ? JSON.stringify(s) : `advocate prepare: ${s.read} rows, ${s.threads} threads, ${s.decisions} decisions, ${s.pending} pending${s.fallback ? ` (${s.fallback})` : ""}; reminders ${s.reminders.sent} sent`);
+    return 0;
+  }
+  console.error("usage: Advocate.ts context [--json] | report [--days N] [--dry-run] | prepare [--json]");
   return 2;
+}
+
+/**
+ * The live prepare run: the conversations pass with the plan and promise handlers, then the promise due-day sweep.
+ * While the `conversations` stream is not registered or its writer has been silent for FALLBACK_SILENCE_MS (Replay F21
+ * not landed, or broken), the plan handler's old threads.json scan also runs, so plans are never left unread; the
+ * summary says so in `fallback`.
+ */
+export async function livePrepare(): Promise<PrepareSummary & { fallback?: string; reminders: { sent: number; due: number } }> {
+  const replay = await import("../REPLAY/index");
+  const plans = await import("./Plans");
+  const promises = await import("./Promises");
+  const { stateDir } = await import("./State");
+  let summary: PrepareSummary & { fallback?: string } = { ok: true, read: 0, threads: 0, decisions: 0, pending: 0, outcomes: {} };
+  const registered = replay.streamDef(CONVERSATIONS_STREAM) !== null;
+  if (registered) {
+    const promiseDeps = await promises.livePromiseDeps();
+    summary = await runPrepare({
+      read: () => {
+        const r = replay.readSince(PREPARE_CONSUMER, { streams: [CONVERSATIONS_STREAM], classes: ["personal"], baselineDays: 1 });
+        return { rows: r.rows.map((x) => ({ id: x.id, data: x.data })), commit: () => { replay.commit(PREPARE_CONSUMER, r.next); } };
+      },
+      threads: () => plans.readThreads(plans.defaultThreadsPath()),
+      append: (input) => replay.append(input),
+      handlers: [plans.planHandler(() => plans.liveDeps()), promises.promiseHandler(promiseDeps)],
+      now: () => new Date(),
+      stateDir: join(stateDir(), "advocate"),
+    });
+  }
+  // The iMessage writer is live when it wrote an iMessage row in the last day (the mail writer is a separate reader, so a
+  // mail row proves nothing about texts). Until then, or if it breaks, the plan handler's old threads.json scan also
+  // runs; it shares the plan cursor, so a thread the advocate already judged is not judged again.
+  const since = Date.now() - FALLBACK_SILENCE_MS;
+  const writerLive = registered && replay.scan({ streams: [CONVERSATIONS_STREAM], fromDate: new Date(since).toISOString().slice(0, 10) }).rows
+    .some((x) => Date.parse(x.ts) >= since && (x.data as { channel?: unknown } | null)?.channel === "imessage");
+  if (!writerLive) {
+    const s = await plans.runOnce(await plans.liveDeps());
+    summary = { ...summary, fallback: `${registered ? `no iMessage ${CONVERSATIONS_STREAM} row in the last ${FALLBACK_SILENCE_MS / 3_600_000} h` : `stream ${CONVERSATIONS_STREAM} not registered`}; ran the threads.json plan scan (${s.judged} judged)` };
+  }
+  const r = await promises.remindDue(await promises.livePromiseDeps());
+  return { ...summary, reminders: { sent: r.sent, due: r.due } };
 }
 
 if (import.meta.main) process.exit(await main(process.argv.slice(2)));

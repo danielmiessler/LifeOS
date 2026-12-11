@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1
+ * @version 1.0.0.1
  * TrafficSnapshot.ts — what a zone and its Worker actually saw, as one JSON.
  *
  * The first stage of Bunker's code sweep (the white-box leg of the security

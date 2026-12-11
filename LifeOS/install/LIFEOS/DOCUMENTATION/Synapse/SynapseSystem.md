@@ -1,8 +1,6 @@
 ---
-last_updated: 2026-10-20T00:00:00Z
-last_updated_by: da
 convention: lifeos-freshness-v1
-version: 2.1.1
+version: 2.0.1.6
 status: named-and-documented
 ---
 
@@ -14,7 +12,7 @@ status: named-and-documented
 
 > **Renamed from Amber, 2026-07-28.** The old name described only one stage — preservation — while the system's real identity is the router. The metaphor survives at the scope it earned: the append-only journal is still called the **amber ledger**, because an insect in amber is preserved perfectly, permanently, the moment it's caught, and that is precisely the ledger's guarantee. Prior doc: `DOCUMENTATION/Amber/AmberSystem.md` (see git history).
 
-> **Criteria live in the ISA.** This doc explains; the maintainer-side `LIFEOS/SYNAPSE/ISA.md` (a per-instance state file, not in the public release payload) carries the subsystem's criteria with the probes that would falsify them. The concrete instance map — hostnames, worker URLs, the newsletter sheet — lives in the USER-zone ISA per `LIFEOS/DOCUMENTATION/SystemUserBoundary.md`. Deployed infrastructure keeps its internal names (the capture-ledger worker, `amber` D1, `com.lifeos.amberroute` launchd job, the `amber` CLI): identity is what changed, not plumbing.
+> **Criteria live in the ISA.** This doc explains. The concrete instance map — hostnames, worker URLs, the newsletter sheet — lives in the USER-zone ISA per `LIFEOS/DOCUMENTATION/SystemUserBoundary.md`. Deployed infrastructure keeps its internal names (the capture-ledger worker, `amber` D1, `amberroute` workflow (a launchd job until 2026-10-22, label `com.lifeos.amberroute`), the `amber` CLI): identity is what changed, not plumbing.
 
 ---
 
@@ -28,7 +26,7 @@ status: named-and-documented
 | — journal | the amber ledger | write-ahead, append-only, permanent; nothing entering Synapse is ever lost |
 | **Store** | Cortex | curated KNOWLEDGE promoted from the ledger; hot-layer; retrieval |
 
-Feed and Conduit sense; Synapse decides; Cortex keeps. Before the rename these functions were smeared across three overlapping identities — "Amber" claimed capture, preservation, grading, *and* routing, while Feed ran its own grade/route stages. The carving above is the fix: the pipeline stages Feed runs (summarize, rate, route) are conceptually Synapse's work executed in Feed's plumbing.
+The senses perceive; Synapse decides; Cortex keeps. Grading and routing belong to Synapse wherever they run: a source poller that summarizes, rates and routes its items is doing Synapse's work in its own plumbing.
 
 ---
 
@@ -59,23 +57,11 @@ Feed and Conduit sense; Synapse decides; Cortex keeps. Before the rename these f
 
 ## Inputs (the capture surfaces)
 
-Everything that can drop a signal into Synapse. Each is real unless marked `roadmap`. Component names are LifeOS-internal; exact hosts/URLs are in the instance ISA.
+Any tool that follows the capture contract can send signals to Synapse. For example, a browser action can capture a URL, a bookmark importer can queue work ideas, and a scheduled workflow can summarize a feed.
 
-| # | Input | Trigger | LifeOS component | Status |
-|---|-------|---------|------------------|--------|
-| 1 | **Summarize hotkey** | browser hotkey on any page | a Workflows summarization action | live |
-| 2 | **Bookmarks → idea-issues** | bookmark sweep (`tb`) | the X bookmarks skill → `Type:queue` work issues | live |
-| 3 | **Bookmarks → summarize (cloud)** | hourly cron | Workflows bookmark-summarize worker → sheet | live |
-| 4 | **Harvest → Knowledge** | the harvest intent on a URL/video/text (`/ha` where that private skill is installed; not shipped) | the harvest skill → Workflows harvest + classify workers | live |
-| 5 | **Voice markers** | "begin idea … end idea" on the wearable | the lifelog skill's idea sweep → email → blogging | live (extract loop scheduled) |
-| 6 | **Feed pipeline** | RSS/YouTube/social source polling | the Feed project | live (rules engine designed) |
-| 7 | **Reader extraction** | the reader curates + extracts ideas | the reader app | live (extraction sparse) |
-| 8 | **Report-only mine** | the harvest Mine intent for LifeOS-system usefulness (private skill; not shipped) | the harvest skill's Mine intent | live (feeds decisions, not the store) |
-| 9 | Reader upvote → capture | thumbs-up on a reader item | — | **roadmap** |
-| 10 | Gesture / wearable ad-hoc trigger | a physical trigger from anywhere | — | **roadmap** |
-| 11 | Email → capture (via assistant) | forward to a capture address | partial | **roadmap** |
+The Pulse page draws the inputs every install has; an input that belongs to one install (a reader app, its own capture tool) is declared in `LIFEOS/USER/CUSTOMIZATIONS/SYNAPSE/inputs.json` with its ledger tags and appears beside them, and an input reads live only once rows carrying its tags have arrived.
 
-Adding input #12 means "wire it to the capture contract," never "invent a new pipeline." That is the entire payoff of having a named router.
+Register a new input through the capture contract so it can reuse the existing router.
 
 ---
 
@@ -149,7 +135,7 @@ telos_modification | work_item | reminder | blog_seed | question | none
 
 Routing rules: the classification picks the lane, not a score cutoff. `work_item` opens a `Type:queue` work issue, `project_integration` a `Type:project` issue and `reminder` a `[Reminder]` issue; `tech_upgrade` and `telos_modification` enter the Upgrades review queue and are never auto-applied; `blog_seed` and `question` append one line to their inbox queues. Every non-quarantined capture also becomes a Cortex note: knowledge-class and security-critical items get a full analysis pass, everything else a link-and-summary note that carries the score. Each delivery dedups on the capture id and is recorded on the ledger row as a typed `routed_refs` entry. A security-critical capture is also judged against the stack manifest and registered with Achilles. A capture whose source reads as instruction-shaped is quarantined: it stays in the ledger and produces no note, issue or queue entry.
 
-Two flags sit beside the class, because one class cannot say everything a capture is. `project_idea` marks a project, tool, repo, model, SDK or technique we could build or build with: `core` (squarely in the principal's work) opens a `Type:project` issue labelled `Priority:P1`, `adjacent` one labelled `Priority:P2`, whatever the class, with a short pitch in the body. News of an incident or event is never a project. `quote` carries the exact words of a quotable line, which append to the quotes queue. Before router v7 the class alone decided, and a bookmarked project almost always landed as knowledge or an upgrade: 1 of 60 recent bookmarks became an issue. `route.ts --regrade --id=<capture>` re-checks routed captures for these two lanes only, merging into their existing refs.
+Two flags sit beside the class, because one class cannot say everything a capture is. `project_idea` marks a project, tool, repo, model, SDK or technique we could build or build with: `core` (squarely in the principal's work) opens a `Type:project` issue labelled `Priority:P1`, `adjacent` one labelled `Priority:P2`, whatever the class, with a short pitch in the body. News of an incident or event is never a project. `quote` carries the exact words of a quotable line, which append to the quotes queue. The project flag lets a capture open a project issue even when its primary class is knowledge or an upgrade. `route.ts --regrade --id=<capture>` re-checks routed captures for these two lanes only, merging into their existing refs.
 
 ### Destinations
 
@@ -170,9 +156,8 @@ Two flags sit beside the class, because one class cannot say everything a captur
 | System | Job | Relationship to Synapse |
 |--------|-----|-------------------------|
 | **Conduit** | senses *you* — attention, commits, sessions | an internal sense; its record feeds Cortex/TELOS, not the ledger |
-| **Feed** | polls sources, normalizes the outside world | the external sense; its rate/route stages are Synapse's work in Feed's plumbing |
 | **The reader** | curates the incoming stream; deletes items after ~5 days | an **input**, and the case-in-chief for the ledger's permanence |
-| **Harvest skill** (Mine intent; private, not shipped) | report-only — mines content for LifeOS upgrades | a **decision tool**, writes nothing to the store |
+| **Harvest skill** (Mine intent) | report-only — mines content for how it benefits the principal and LifeOS | a **decision tool**, writes nothing to the store |
 | **Cortex** | stores and retrieves what the system knows | the **store** Synapse promotes into; never a second router |
 
 Synapse is the routing and orchestration layer that makes these pieces one system. It doesn't replace any of them.
@@ -189,7 +174,7 @@ Synapse is the routing and orchestration layer that makes these pieces one syste
 
 ## Roadmap
 
-The roadmap is criteria, not prose: the maintainer-side `LIFEOS/SYNAPSE/ISA.md` (not in the public release payload) carries every phase with the probe that would falsify it — input breadth (one gesture from every surface), content-type fidelity (transcript for video, body for articles, extracted text for PDFs), the skill, and closing the newsletter loop (ledger as source, sheet as generated view). Phases 1–2 (the ledger, auto-routing) shipped 2026-07-08 and are live-verified.
+Phases 1–2 (the ledger, auto-routing) shipped 2026-07-08 and are live-verified.
 
 ---
 
@@ -226,11 +211,10 @@ sequenceDiagram
 
 ## Cross-References
 
-- Subsystem criteria: `LIFEOS/SYNAPSE/ISA.md` (maintainer-side per-instance state; not in the public release payload)
-- Capture endpoint: `LIFEOS/USER/CUSTOMIZATIONS/WORKFLOWS/summarize/` (per-install private infrastructure — NOT in the public release payload; each install wires its own)
+- Capture endpoint: `LIFEOS/USER/CUSTOMIZATIONS/WORKFLOWS/summarize/`
 - TELOS-graded routing: the Workflows harvest + harvest-classify workers and the harvest skill's executor (private, release-excluded — it needs the Workflows worker and a bearer token; public issue #1991, @xmasyx)
 - Knowledge Archive schema: `LIFEOS/MEMORY/KNOWLEDGE/_schema.md` in the private memory tree (kb-v3, `idea` note type; the release ships the archive README, and the schema is written on first Cortex use)
 - Work System: `LIFEOS/DOCUMENTATION/Work/WorkSystem.md`
-- Senses: `LIFEOS/DOCUMENTATION/Conduit/ConduitSystem.md` (internal) · `LIFEOS/DOCUMENTATION/Feed/FeedSystem.md` (external)
+- Senses: `LIFEOS/DOCUMENTATION/Conduit/ConduitSystem.md` (internal)
 - Cortex (the store): `LIFEOS/DOCUMENTATION/Memory/MemorySystem.md`
 - System/User boundary: `LIFEOS/DOCUMENTATION/SystemUserBoundary.md`

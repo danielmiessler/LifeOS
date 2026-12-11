@@ -1,16 +1,17 @@
 "use client";
 
-// /memory lands on the knowledge wiki — the section's default child.
+// /memory lands on the graph (Pulse ISA F17, ISC-541); an old note link with a
+// category or slug still opens that note in the wiki.
 import { Suspense, useEffect } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
+import { memoryLanding } from "./memory-nav";
 
 function MemoryIndexRedirect() {
   const router = useRouter();
   const params = useSearchParams();
 
   useEffect(() => {
-    const qs = params.toString();
-    router.replace(`/memory/knowledge${qs ? `?${qs}` : ""}`);
+    router.replace(memoryLanding(new URLSearchParams(params.toString())));
   }, [router, params]);
 
   return null;

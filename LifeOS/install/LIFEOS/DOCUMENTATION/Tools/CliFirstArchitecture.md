@@ -1,5 +1,5 @@
 ---
-version: 1.3.4
+version: 1.0.3.5
 ---
 
 # CLI-First Architecture Pattern
@@ -289,9 +289,9 @@ The gap in many systems: CLI tools have rich configuration options, but intents 
 
 | User Says | Flag | When to Use |
 |-----------|------|-------------|
-| "fast", "quick" | `--model nano-banana` | Speed over quality |
+| "fast", "quick" | `--size 1K --thinking minimal` | Speed over quality |
 | "high quality", "best" | `--model flux` | Maximum quality |
-| (default) | `--model nano-banana-pro` | Balanced default |
+| (default) | `--model nano-banana` | Balanced default |
 
 ### Post-processing options
 

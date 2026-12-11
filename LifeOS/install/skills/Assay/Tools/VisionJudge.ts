@@ -29,7 +29,7 @@ import type { Assertion, AssertResult } from './Assertions.ts';
 import { VISION_RUBRIC_SYSTEM, anchorBlock, referenceBlock } from '../../../LIFEOS/TOOLS/lib/JudgePrompts.ts';
 import { judgeAssertion, extractJson, type JudgeOptions } from './Judge.ts';
 import { inferenceDisabledBy } from '../../../LIFEOS/TOOLS/Inference.ts';
-import { resolveVisionJudge, type VisionRubricConfig } from '../../../LIFEOS/TOOLS/lib/VisionJudgeConfig.ts';
+import { IMAGE_CONSENT_NEEDED, privateImagesAllowed, resolveVisionJudge, type VisionRubricConfig } from '../../../LIFEOS/TOOLS/lib/VisionJudgeConfig.ts';
 import { guardVisionRequest, openAiVision, type VisionResponse } from './OpenAIVision.ts';
 import { gemini, imgPart, judgeImage } from '../../../LIFEOS/ASSAY/JudgeCall.ts';
 import { assertEvaluatorVendor, type MaterialClass } from '../../../LIFEOS/TOOLS/lib/EvaluatorEgress.ts';
@@ -40,7 +40,7 @@ type PanelVendor = 'openai' | 'anthropic';
 export const PANEL_VENDORS: readonly PanelVendor[] = ['openai', 'anthropic'];
 
 /** The Anthropic vision seat: Assay's anthropicVision (AnthropicVision.ts), the one Inference.ts image path. Exported so the seat is testable. */
-export function anthropicVisionSeat(file: string, prompt: string, allowIdentity: boolean, deps: Parameters<typeof anthropicVision>[3] = {}): Promise<VisionResponse> {
+export function anthropicVisionSeat(file: string | string[], prompt: string, allowIdentity: boolean, deps: Parameters<typeof anthropicVision>[3] = {}): Promise<VisionResponse> {
   return anthropicVision(file, prompt, allowIdentity, deps);
 }
 
@@ -63,22 +63,25 @@ export function parseVisionRubricVerdict(text: string): { score: number; passed:
   return { score: j.score, passed: j.pass, reason: String(j.reason ?? '') };
 }
 
-export async function judgeImageRubric(file: string, rubric: string, anchors?: Record<string, string>, opts: { weight?: number; threshold?: number; allowIdentity?: boolean; reference?: string; suite?: string; publicMaterial?: boolean } = {}, deps: {
+export async function judgeImageRubric(file: string | string[], rubric: string, anchors?: Record<string, string>, opts: { weight?: number; threshold?: number; allowIdentity?: boolean; assertIdentityFree?: boolean; reference?: string; suite?: string; publicMaterial?: boolean } = {}, deps: {
   config?: VisionRubricConfig;
-  request?: (provider: VisionProvider, file: string, prompt: string, allowIdentity: boolean) => Promise<VisionResponse>;
+  /** One seat call; `file` is one image, or several read together in order (the frames of one clip). */
+  request?: (provider: VisionProvider, file: string | string[], prompt: string, allowIdentity: boolean) => Promise<VisionResponse>;
 } = {}): Promise<AssertResult> {
   const weight = opts.weight ?? 1;
   const threshold = opts.threshold ?? 0.6;
   try {
-    guardVisionRequest(file, opts.allowIdentity ?? false);
+    for (const f of typeof file === 'string' ? [file] : file) guardVisionRequest(f, opts.allowIdentity ?? false);
     const config = deps.config ?? resolveVisionJudge(opts.suite);
     // Google on private material is refused here, before any request, whatever the config says.
     if (config.provider === 'google') assertEvaluatorVendor('google', 'VisionJudge.rubric', opts.publicMaterial ? 'public' : 'private');
+    if (!deps.request && opts.publicMaterial !== true && !privateImagesAllowed()) {
+      return { type: 'vision-rubric', passed: false, score: 0, reason: IMAGE_CONSENT_NEEDED, weight, unavailable: true };
+    }
     const prompt = buildVisionRubricPrompt(rubric, anchors, opts.reference, opts.threshold);
-    const request = deps.request ?? ((provider: VisionProvider, file: string, prompt: string, allowIdentity: boolean) => judgeImage(provider, file, prompt, allowIdentity, { publicMaterial: opts.publicMaterial, caller: 'VisionJudge.rubric' }));
+    const request = deps.request ?? ((provider: VisionProvider, file: string | string[], prompt: string, allowIdentity: boolean) => judgeImage(provider, file, prompt, allowIdentity, { publicMaterial: opts.publicMaterial, assertIdentityFree: opts.assertIdentityFree, caller: 'VisionJudge.rubric' }));
     const attempt = async (provider: VisionProvider) => {
-      // An unparseable reply is intermittent (2026-10-10: one OpenAI reply stopped a calibration run; the same
-      // prompt parsed on every re-ask), so it is re-asked once, and a second miss names what came back.
+      // Retry one malformed reply before reporting the provider response as unavailable.
       let response = await request(provider, file, prompt, opts.allowIdentity ?? false);
       let verdict = parseVisionRubricVerdict(response.text);
       if (!verdict) { response = await request(provider, file, prompt, opts.allowIdentity ?? false); verdict = parseVisionRubricVerdict(response.text); }
@@ -180,6 +183,7 @@ export async function judgeMeaningLadder(file: string, assert: Assertion, opts: 
   const weight = assert.weight ?? 1;
   try {
     const description = await (opts.describe ?? describeImageBlind)(file, opts.allowIdentity ?? false, opts.publicMaterial ?? false);
+    if (description === IMAGE_CONSENT_NEEDED) return { type: 'meaning-ladder', passed: false, score: 0, reason: description, weight, unavailable: true };
     const r = await (opts.judge ?? judgeAssertion)(description, assert, { level: opts.level ?? 'high', timeout: opts.timeout });
     return { ...r, type: 'meaning-ladder', reason: `${r.reason} · blind description: "${description.slice(0, 160)}${description.length > 160 ? '…' : ''}"`, description };
   } catch (e) {

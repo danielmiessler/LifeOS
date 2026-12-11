@@ -50,9 +50,15 @@ export function decayWeight(iso: string, cfg: ScoringConfig, now = Date.now()): 
   return Math.pow(0.5, ageYears(iso, now) / cfg.halfLifeYears);
 }
 
-/** Rows eligible for scoring at all: public sensitivity only. */
+/** Ids of rows that a later row replaces; they stay in the ledger but no longer count. */
+export function supersededIds(rows: ClaimRow[]): Set<string> {
+  return new Set(rows.flatMap((r) => (r.supersedes ? [r.supersedes] : [])));
+}
+
+/** Rows eligible for scoring at all: public sensitivity only, and not replaced by a later row. */
 export function scoreable(rows: ClaimRow[]): ClaimRow[] {
-  return rows.filter((r) => r.sensitivity === "public");
+  const gone = supersededIds(rows);
+  return rows.filter((r) => r.sensitivity === "public" && !gone.has(r.id));
 }
 
 /** Rows a given leaf may read: axis-tag match, sensitivity filter applied. */
@@ -89,8 +95,7 @@ function rowValue(r: ClaimRow, leafType: "accuracy" | "judged" | "structural"): 
   // Judged rows: explicit assessed value, else legacy fallback to confidence.
   // Biographical rows: explicit value, else a modest positive default — the
   // fact was recorded because it evidences standing; recorder confidence is a
-  // WEIGHT, not a quality verdict (2026-08-28 audit: confidence-as-value made
-  // a landmark design credit at import-confidence 0.4 read as mediocre evidence).
+  // Confidence weights how much evidence contributes. Low source confidence does not lower the evidence's quality score.
   if (r.value !== undefined) return r.value;
   return r.kind === "biographical" ? BIOGRAPHICAL_DEFAULT_VALUE : r.confidence;
 }
@@ -196,8 +201,7 @@ function round3(x: number): number {
 }
 
 /**
- * Composite VERA score, 1-100 (principal override 2026-08-28; supersedes the
- * original root-is-a-shape rule). 100 = a perfectly kind, perfectly intelligent
+ * Composite VERA score, 1–100. 100 = a perfectly kind, perfectly intelligent
  * ASI: every leaf at 1.0 with strong evidence. Real humans top out well below.
  *
  * Evidence-weighted mean over leaves: a leaf with more (decayed) evidence
@@ -238,7 +242,7 @@ export function composite(leaves: LeafScore[], neutralPrior = DEFAULT_CONFIG.neu
 }
 
 /**
- * Raw→display calibration (principal directive, 2026-08-28). The evidence math compresses
+ * Raw→display calibration. The evidence math compresses
  * humans into roughly 0.45-0.75 raw, so a linear ×100 read the strongest
  * evidence profiles as high-60s. This tanh expansion spreads the human band while keeping BOTH
  * anchors: 50 = neutral/unknown, 100 = the perfect-ASI asymptote (reached

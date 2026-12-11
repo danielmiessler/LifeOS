@@ -2,14 +2,14 @@
  * Send-time liveness for Achilles escalation texts (Vigil ISC-79), outside the adapter tree.
  *
  * The logic is copied from LIFEOS/VIGIL/adapters/achilles.ts `stillLive` (migration design §1.3, Lane D):
- * the adapters move to STATVS, but Vigil's tick still asks this question just before it sends, so the
+ * the adapters move to Replay, but Vigil's tick still asks this question just before it sends, so the
  * answer lives in TOOLS where Vigil (through LIFEOS/VIGIL/Liveness.ts) and AchillesRemediate can both
  * reach it. The adapter keeps its own copy until p3; the two must answer alike, and the liveness test
  * checks both.
  *
  * Unknown or unreadable intent stays live: only matched, persisted evidence may suppress a decision the
  * principal still needs to hear.
- * @version 1.0.0
+ * @version 1.0.0.0
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";

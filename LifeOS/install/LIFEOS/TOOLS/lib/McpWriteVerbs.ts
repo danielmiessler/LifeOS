@@ -14,7 +14,7 @@
  * Known edge, by design: the first verb wins, so get_or_create_x and list_and_comment read as reads, and a read noun in front
  * of a write (status_update, info_set) reads as a read. A server that names tools like that needs an explicit decision.
  *
- * @version 2.0.0
+ * @version 2.0.0.0
  */
 import { statSync } from "node:fs";
 import { homedir } from "node:os";

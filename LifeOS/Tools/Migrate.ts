@@ -21,12 +21,13 @@
  * Imports stay inside the skill: this runs from the download directory before ../../../LIFEOS exists.
  */
 
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
+import { constants, copyFileSync, existsSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { claudeDirFor } from "./lib/claude-dir";
 import { refuseDevInstallWrites } from "./InstallEngine";
-import { atomicWriteJSON, atomicWriteText } from "./lib/atomic-write";
+import { atomicWriteJSON, atomicWriteText, privateDirectory, unlinkedPath } from "./lib/atomic-write";
 import { configuredTemplatesDir } from "./lib/skill-config";
 import { MIGRATIONS, type Effects, type Migration } from "./lib/migrations";
 
@@ -35,15 +36,22 @@ function invariant(cond: unknown, msg: string): asserts cond { if (!cond) throw 
 
 // ── versions ─────────────────────────────────────────────────────────
 
-export function parseVersion(v: string): [number, number, number] | null {
-  const m = v.trim().match(/^v?(\d+)\.(\d+)\.(\d+)$/);
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+// Inlined on purpose: this tool runs from a fetched release payload before the tree is laid down, so it
+// cannot import LIFEOS/TOOLS/Version.ts. Same rules as that library: four levels Major.Minor.Feature.Patch,
+// and a legacy three-level Major.Feature.Patch reads as Major.0.Feature.Patch (8.822.0 == 8.0.822.0).
+/** Parse a four-level version or a legacy three-level one (a leading v is allowed) into [major, minor, feature, patch]. */
+export function parseVersion(v: string): [number, number, number, number] | null {
+  const s = v.trim().replace(/^v/, "");
+  let m = s.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (m) return [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  m = s.match(/^(\d+)\.(\d+)\.(\d+)$/);
+  return m ? [Number(m[1]), 0, Number(m[2]), Number(m[3])] : null;
 }
 
 export function compareVersions(a: string, b: string): number {
   const x = parseVersion(a), y = parseVersion(b);
-  if (!x || !y) throw new Error(`not a three-level version: ${!x ? a : b}`);
-  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i];
+  if (!x || !y) throw new Error(`not a four-level (or legacy three-level) version: ${!x ? a : b}`);
+  for (let i = 0; i < 4; i++) if (x[i] !== y[i]) return x[i] - y[i];
   return 0;
 }
 
@@ -66,7 +74,7 @@ export interface MigrationRecord { schema: 1; pendingFrom?: string; applied: App
 export const recordPath = (userDir: string): string => join(userDir, "CONFIG", "migrations.json");
 
 export function readRecord(userDir: string): MigrationRecord {
-  const p = recordPath(userDir);
+  const p = unlinkedPath(userDir, recordPath(userDir));
   if (!existsSync(p)) return { schema: 1, applied: [] };
   const v = JSON.parse(readFileSync(p, "utf8"));
   if (!v || typeof v !== "object" || !Array.isArray(v.applied)) throw new Error(`${p} is not a migration record (needs an "applied" array)`);
@@ -78,7 +86,7 @@ function writeRecord(userDir: string, rec: MigrationRecord): void {
   const ids = rec.applied.map((a) => a.id);
   invariant(new Set(ids).size === ids.length, "an applied migration id is recorded twice");
   invariant(rec.pendingFrom === undefined || parseVersion(rec.pendingFrom), `pendingFrom is not a version: ${rec.pendingFrom}`);
-  atomicWriteJSON(recordPath(userDir), rec);
+  atomicWriteJSON(unlinkedPath(userDir, recordPath(userDir), true), rec);
 }
 
 // ── from-version ─────────────────────────────────────────────────────
@@ -87,7 +95,7 @@ export interface FromVersion { version: string; source: "--from" | "pendingFrom"
 
 export function resolveFromVersion(configRoot: string, rec: MigrationRecord, explicit?: string): FromVersion {
   if (explicit !== undefined) {
-    if (!parseVersion(explicit)) throw new Error(`--from must be a three-level version, got ${explicit}`);
+    if (!parseVersion(explicit)) throw new Error(`--from must be a four-level (or legacy three-level) version, got ${explicit}`);
     return { version: explicit.replace(/^v/, ""), source: "--from" };
   }
   if (rec.pendingFrom) return { version: rec.pendingFrom, source: "pendingFrom" };
@@ -107,22 +115,14 @@ export interface Action { op: "write" | "retire"; path: string; backup: string |
 /** Confine a USER-relative path to the real USER root (symlinks resolved before the boundary check). */
 function confine(userReal: string, rel: string): string {
   invariant(!isAbsolute(rel) && !normalize(rel).split(sep).includes(".."), `migration path escapes USER: ${rel}`);
-  const abs = join(userReal, rel);
-  let probe = dirname(abs);
-  while (!existsSync(probe)) probe = dirname(probe);
-  const real = realpathSync(probe);
-  invariant(real === userReal || real.startsWith(userReal + sep), `migration path resolves outside USER: ${rel} → ${real}`);
-  if (existsSync(abs)) {
-    if (lstatSync(abs).isSymbolicLink()) throw new Error(`refusing to touch a symlink in USER: ${rel}`);
-  }
-  return abs;
+  return unlinkedPath(userReal, join(userReal, rel));
 }
 
 function makeEffects(userReal: string, backupDir: string, apply: boolean, actions: Action[]): Effects {
   const backup = (rel: string, abs: string): string => {
-    const dest = join(backupDir, rel);
-    mkdirSync(dirname(dest), { recursive: true });
-    copyFileSync(abs, dest);
+    const root = privateDirectory(dirname(userReal), backupDir);
+    const dest = unlinkedPath(root, join(root, rel), true);
+    copyFileSync(abs, dest, constants.COPYFILE_EXCL);
     invariant(readFileSync(dest).equals(readFileSync(abs)), `backup of ${rel} does not match the original`);
     return dest;
   };
@@ -180,7 +180,7 @@ export function runMigrations(o: RunOpts): MigrateReport {
   invariant(existsSync(o.userDir), `no USER tree at ${o.userDir}`);
   const userReal = realpathSync(o.userDir);
   const now = o.now ?? new Date();
-  const stamp = now.toISOString().replace(/[:.]/g, "-");
+  const stamp = `${now.toISOString().replace(/[:.]/g, "-")}-${randomUUID()}`;
   const backupDir = join(dirname(userReal), ".lifeos-migration-backups", stamp);
   const rec = readRecord(userReal);
   const from = resolveFromVersion(o.configRoot, rec, o.from);
@@ -219,7 +219,7 @@ export function runMigrations(o: RunOpts): MigrateReport {
 
 /** Remember the version an install had before an upgrade rewrites VERSION; an earlier remembered version wins. */
 export function markFrom(userDir: string, version: string, apply: boolean): { ok: boolean; dryRun: boolean; pendingFrom: string; record: string } {
-  if (!parseVersion(version)) throw new Error(`--mark-from must be a three-level version, got ${version}`);
+  if (!parseVersion(version)) throw new Error(`--mark-from must be a four-level (or legacy three-level) version, got ${version}`);
   invariant(existsSync(userDir), `no USER tree at ${userDir}`);
   const userReal = realpathSync(userDir);
   const rec = readRecord(userReal);

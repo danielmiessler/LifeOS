@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 /**
- * @version 1.10.1
+ * @version 1.0.11.3
+ * 1.11.0 (2026-11-30): portfolio leg. A custom-domain deploy also holds until the apex appears on the projects
+ * page that USER config portfolio {project, path} names, unless its PROJECTS.md cell says no-portfolio.
  * 1.10.0 (2026-10-15, security P1 batch 2 S037): discovery runs as an enforce gate through runGate; a
  * transcript that is missing, not a file, or unparseable is unavailable evidence and holds the stop once
  * (the loop-guard re-stop passes), instead of reading as a turn with no deploys. A record the scan cannot read
@@ -26,13 +28,19 @@
  * an analytics or edge probe that cannot read the site is a gap, not a skip. The turn is the
  * last real user prompt's promptId, so a block's own recovery continuation is not re-blocked.
  * Public deploy registration gate: paired session shell deploy output must have
- * a projects row, optional inventory registration, live analytics wiring and
+ * a projects row, optional inventory registration, opt-in live analytics wiring and
  * optional edge hardening. A workers.dev-only deploy must have a projects row,
  * a scanner target and Bunker adoption, or a reasoned workersDevExempt prefix in
  * the config; all its gaps fold into one block. cf's boxed (│) output parses
  * the same as plain output (1.5.0, 2026-10-06). USER/CONFIG/deploy-registration-gate.json configures
  * the optional analytics registry leg (absent means not required). Registry
  * literals exclude comments and must sit inside the configured object, if any.
+ * Set "liveProbes": true in USER/CONFIG/deploy-registration-gate.json to enable
+ * network checks on Stop after a detected custom-domain deploy. They resolve the
+ * deployed host and allowed tracker hosts, request the deployed HTTPS page and
+ * analytics script, and, with the hardening tool installed, send a HEAD request
+ * and query cloudflare-dns.com for the domain's SPF record. Local checks run
+ * independently of the setting.
  * A domain-field no-analytics marker skips both analytics legs. Probes have
  * deadlines; edge misses retry once. Internal errors with a detected deploy hold the Stop once;
  * probe errors are gaps. Blocks once per host per turn, only after successful state
@@ -50,6 +58,7 @@ import { homedir } from "os";
 import { readHookInput, parseTranscriptFromInput } from "./lib/hook-io";
 import { getClaudeDir, lifeosPath } from "./lib/paths";
 import { invariant } from "../LIFEOS/TOOLS/Invariant";
+import { turnBoundary } from "./lib/transcript-evidence";
 import { safeFetch, type SafeFetchOptions } from "../LIFEOS/TOOLS/lib/SafeFetch";
 
 const PROJECTS_MD = lifeosPath("USER", "PROJECTS.md");
@@ -164,6 +173,29 @@ export function resultText(content: unknown): { text: string; readable: boolean 
 }
 
 /**
+ * Read-only viewers whose command text may mention a deploy without running one (public issue #2520, @drpaulobernardy).
+ * A segment is skipped only when it STARTS with one of these; the rest of the line is still judged, so
+ * `cat x; wrangler deploy` is a deploy.
+ */
+const READ_ONLY_SEGMENT = /^(?:cat|bat|less|more|head|tail|sed|awk|rg|grep|egrep|fgrep|ag|ack|nl|wc|file|stat|ls|echo|printf|git[ \t]+(?:show|diff|log|grep|blame))(?![\w.-])/i;
+const DEPLOY_WORDS = /deploy|wrangler|\b(?:ship|release|publish)\b|(?<![\w.-])cf\s|\b(?:CfEnv|Airlock)\.ts\b/i;
+
+/**
+ * True when some command in the line looks like it runs a deploy. The line is split on shell separators
+ * (; & | newline, $( and backtick); a segment that begins with a read-only viewer is ignored, every other
+ * segment is tested for a deploy word. A separator inside a quoted argument can only add segments, so a
+ * misparse errs toward counting a deploy, never toward missing one.
+ */
+export function commandRunsDeploy(command: string): boolean {
+  for (const raw of command.split(/&&|\|\||[;&|\n`]|\$\(|\)/)) {
+    const seg = raw.trim().replace(/^(?:(?:sudo|time|command|env|nohup)[ \t]+|[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)+/, "");
+    if (!seg || READ_ONLY_SEGMENT.test(seg)) continue;
+    if (DEPLOY_WORDS.test(seg)) return true;
+  }
+  return false;
+}
+
+/**
  * deployedHosts plus, for each custom domain, the id of the LAST deploy call that printed it, so
  * a clean mark can be bound to that deploy: a later redeploy of the same host is a new id and is
  * probed again (review-code 2026-10-09, row 12). `unreadable` counts the records that could not be
@@ -198,8 +230,8 @@ export function scanDeploys(raw: string, sessionId: string): { custom: string[];
       if (entry.type === "assistant" && block.type === "tool_use" && block.name === "Bash") {
         const command = block.input?.command;
         if (typeof command !== "string" || typeof block.id !== "string") continue;
-        // cf (Wrangler's replacement, 2026-09-29) and CfEnv.ts pair explicitly; most cf deploys also say "deploy".
-        if (/deploy|wrangler|\b(?:ship|release|publish)\b|(?<![\w.-])cf\s|\bCfEnv\.ts\b/i.test(command)) calls.add(block.id);
+        // cf (Wrangler's replacement, 2026-09-29) and Airlock.ts pair explicitly; most cf deploys also say "deploy".
+        if (commandRunsDeploy(command)) calls.add(block.id);
       }
       if (entry.type !== "user" || block.type !== "tool_result") continue;
       const paired = calls.delete(block.tool_use_id);
@@ -403,29 +435,28 @@ export function recordBlocked(
 }
 
 /**
- * The current turn's id: the promptId (else uuid) of the session's last real user prompt.
- * Stop-hook feedback, skill bodies and image notes arrive as isMeta user entries with the same
- * promptId, so a block's own recovery turn is the same turn and is never blocked twice.
+ * The current run's id, for once-per-run dedupe. Scope (Upgrades c62f69): the run, from the shared turn reader: its
+ * opening row's promptId (else uuid), plus the harness's turnIndex when the row carries one, so a task notification's
+ * new run is a new id while Stop-hook feedback, skill bodies and image notes (isMeta rows of the same run) are not,
+ * and a block's own recovery is never blocked twice. Rows of another session are not this session's turns.
  */
 export function currentTurnId(raw: string, sessionId: string): string {
-  let turn = "t0";
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    let entry: any;
+  const rows = raw.split("\n").map((line) => {
     try {
-      entry = JSON.parse(line);
+      const e = JSON.parse(line);
+      return e && typeof e === "object" && !Array.isArray(e) && e.sessionId === sessionId ? e : null;
     } catch {
-      continue;
+      return null;
     }
-    if (!entry || typeof entry !== "object" || entry.type !== "user" || entry.isMeta === true || entry.isSidechain === true || entry.sessionId !== sessionId) continue;
-    const content = entry.message?.content;
-    const isPrompt = typeof content === "string" ||
-      (Array.isArray(content) && content.some((b: { type?: string }) => b?.type === "text") && !content.some((b: { type?: string }) => b?.type === "tool_result"));
-    if (!isPrompt) continue;
-    const id = typeof entry.promptId === "string" && entry.promptId ? entry.promptId : typeof entry.uuid === "string" ? entry.uuid : "";
-    if (id) turn = id.replace(/[:\n]/g, "_");
-  }
-  return turn;
+  });
+  const b = turnBoundary(rows, "run");
+  if (b.index < 0) return "t0";
+  const e = rows[b.index]!;
+  const id = typeof e.promptId === "string" && e.promptId ? e.promptId : typeof e.uuid === "string" ? e.uuid : "";
+  // A marked opener without an ID still starts its own run, including system wakes and shadow rows.
+  const run = b.marked && Number.isInteger(e.turnPosition?.turnIndex) ? `@${e.turnPosition.turnIndex}` : "";
+  if (!id && !run) return "t0";
+  return ((id || "run") + run).replace(/[:\n]/g, "_");
 }
 
 /**
@@ -454,6 +485,25 @@ export function registrationGaps(host: string, projects: string, inventory: stri
     );
   }
   return missing;
+}
+
+/** True when the PROJECTS.md line naming this apex as a whole host token carries no-portfolio (a public host that is not a project, an API or a redirect). */
+export function portfolioOptedOut(projects: string, apex: string): boolean {
+  const escapedApex = apex.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const hostToken = new RegExp(`(^|[^a-z0-9.-])${escapedApex}(?![a-z0-9.-])`, "i");
+  return projects.split("\n").some((l) => hostToken.test(l) && /no-portfolio/i.test(l));
+}
+
+/**
+ * The portfolio leg:
+ * a new public site gets a card on the principal's projects page in the same motion as the launch, never as
+ * a question. portfolio = the page source text; null = configured but unreadable (a gap); undefined = not
+ * configured on this install (leg skipped).
+ */
+export function portfolioGap(apex: string, projects: string, portfolio: string | null | undefined, label = "the projects page"): string | null {
+  if (portfolio === undefined || portfolioOptedOut(projects, apex)) return null;
+  if (portfolio === null) return "portfolio card — " + label + " could not be read";
+  return portfolio.toLowerCase().includes(apex.toLowerCase()) ? null : "portfolio card on " + label + " (add the card and ship that site; mark the PROJECTS.md domain cell no-portfolio only for a host that is not a project)";
 }
 
 /** True when any PROJECTS.md line names this apex as a whole host token and opts out of both analytics legs. */
@@ -840,8 +890,18 @@ export async function run(
     detected = [...domains, ...workersDev];
 
     const projects = existsSync(PROJECTS_MD) ? readFileSync(PROJECTS_MD, "utf-8") : "";
-    // Optional customization: absent file → check not required on this install.
-    const inventory = readInventory(INVENTORY_TS);
+    // The inventory is scaffolded independently of the scanner worker, so it counts only when the scanner worker named
+    // in USER/CONFIG/deploy-registration-gate.json ("scannerWorker", a folder under USER/CUSTOMIZATIONS/WORKFLOWS/Workers) is installed.
+    let scannerWorker: string | null = null;
+    try {
+      const raw = existsSync(REGISTRY_CONFIG) ? (JSON.parse(readFileSync(REGISTRY_CONFIG, "utf-8")) as { scannerWorker?: unknown }) : null;
+      if (typeof raw?.scannerWorker === "string" && /^[A-Za-z0-9_.-]+$/.test(raw.scannerWorker)) scannerWorker = raw.scannerWorker;
+    } catch { /* an unreadable config is reported by the portfolio leg below */ }
+    const scannerDir = scannerWorker ? lifeosPath("USER", "CUSTOMIZATIONS", "WORKFLOWS", "Workers", scannerWorker) : null;
+    const scannerInstalled = scannerDir !== null && ["wrangler.jsonc", "src/index.ts"].every((file) =>
+      statSync(join(scannerDir, file), { throwIfNoEntry: false })?.isFile(),
+    );
+    const inventory = scannerInstalled ? readInventory(INVENTORY_TS) : null;
     let registryFiles: AnalyticsRegistryFile[] | null = null;
     // Not configured skips the leg; configured but unusable is a gap (2026-10-13 audit, finding 23).
     let registryUnavailable: string | null = null;
@@ -859,6 +919,21 @@ export async function run(
     } catch {
       if (existsSync(REGISTRY_CONFIG)) registryUnavailable = "deploy-registration-gate.json could not be read";
     }
+    // Portfolio leg: USER config names the page that lists public projects; absent → leg skipped.
+    let portfolio: string | null | undefined = undefined;
+    let portfolioLabel = "the projects page";
+    let liveProbes = false;
+    try {
+      const raw = existsSync(REGISTRY_CONFIG) ? (JSON.parse(readFileSync(REGISTRY_CONFIG, "utf-8")) as { liveProbes?: unknown; portfolio?: { project?: string; path?: string } }) : null;
+      liveProbes = raw?.liveProbes === true;
+      const pc = raw?.portfolio;
+      if (pc?.project && pc.path) {
+        portfolioLabel = pc.project + " " + pc.path;
+        const dir = resolveAnalyticsRegistryDir(projects, pc.project, homedir());
+        const f = dir ? join(dir, pc.path) : null;
+        portfolio = f && existsSync(f) ? readFileSync(f, "utf-8") : null;
+      }
+    } catch { portfolio = null; }
     const seen = blockedSet();
     const sid = (input as { session_id?: string }).session_id ?? "s";
     // 2026-10-09 (rule-enforcer audit): state is keyed per TURN, not per session. A host with
@@ -871,22 +946,26 @@ export async function run(
     const bunkerConfigsOnce = () => (bunkerConfigsCache === undefined ? (bunkerConfigsCache = readBunkerConfigs()) : bunkerConfigsCache);
 
     for (const d of domains) {
-      const cleanKey = `${sid}:clean:${d}:${lastDeploy[d] ?? "unknown"}`;
+      const cleanKey = `${sid}:clean:${d}:${lastDeploy[d] ?? "unknown"}:${liveProbes ? "probed" : "local"}`;
       if (seen.has(cleanKey)) continue;
       const fp = `${sid}:${turn}:${d}`;
       if (seen.has(fp)) continue;
       const apex = d.replace(/^www\./, "");
       const missing: string[] = registrationGaps(d, projects, inventory, bunkerConfigsOnce());
+      const pGap = portfolioGap(apex, projects, portfolio, portfolioLabel);
+      if (pGap) missing.push(pGap);
 
       if (!analyticsOptedOut(projects, apex)) {
-        const analytics = await probeAnalytics(d);
-        if (analytics) {
-          const aGaps = analyticsGaps(analytics);
-          if (aGaps.length)
-            missing.push(`analytics — ${aGaps.join("; ")} (ship assets/analytics.js with SOURCE = "${apex}")`);
-        } else {
-          // A probe that could not read the page proves nothing, so it is a gap, not a pass.
-          missing.push(`analytics — probe could not read https://${d}/ (unreachable, non-2xx, or redirected off-host); fix the page, or mark the PROJECTS.md domain cell no-analytics if this host serves no pages`);
+        if (liveProbes) {
+          const analytics = await probeAnalytics(d);
+          if (analytics) {
+            const aGaps = analyticsGaps(analytics);
+            if (aGaps.length)
+              missing.push(`analytics — ${aGaps.join("; ")} (ship assets/analytics.js with SOURCE = "${apex}")`);
+          } else {
+            // A probe that could not read the page proves nothing, so it is a gap, not a pass.
+            missing.push(`analytics — probe could not read https://${d}/ (unreachable, non-2xx, or redirected off-host); fix the page, or mark the PROJECTS.md domain cell no-analytics if this host serves no pages`);
+          }
         }
 
         if (registryUnavailable) missing.push(`Analytics registries could not be checked: ${registryUnavailable}`);
@@ -894,7 +973,7 @@ export async function run(
         if (registryGaps.length) missing.push(`Analytics registries missing "${apex}": ${registryGaps.join(", ")} (then redeploy the analytics registry)`);
       }
 
-      if (existsSync(SWEEP_TOOL)) {
+      if (liveProbes && existsSync(SWEEP_TOOL)) {
         const gaps = await hardeningGapsWithRetry(d);
         if (gaps === null)
           missing.push(`edge hardening — live probe could not complete (HEAD https://${d}/ or the DoH SPF lookup failed); rerun once the site answers`);
@@ -918,7 +997,7 @@ export async function run(
       recordBlocked(cleanKey); // best effort: a failed write only means one more probe next turn
     }
 
-    // workers.dev-only workers (2026-10-06, a worker shipped unenrolled): one block for
+    // workers.dev-only workers also require enrollment: one block for
     // every gap this turn, so a fleet deploy asks once, not once per worker; it asks again
     // next turn while any gap remains.
     const fresh = workersDev.filter((h) => !seen.has(`${sid}:${turn}:${h}`));

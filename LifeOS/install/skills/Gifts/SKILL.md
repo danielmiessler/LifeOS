@@ -2,7 +2,7 @@
 name: Gifts
 metadata:
   short-description: "Research uncommon, high-quality, current gift ideas for people in the principal's life from a recipient registry; keeps history so ideas never repeat."
-version: 1.0.2
+version: 1.0.0.2
 evals:
   manual:
     reason: "gift quality is a taste call on uncommon, age-right, currently buyable items that only the principal can make"

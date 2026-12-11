@@ -20,7 +20,7 @@ export interface PrivateExtension {
   paymentSection(i: {
     env: Record<string, string | undefined>; home: string; sessionId?: string;
     live: { five: number | null; week: number | null; fable: number | null }; fiveResetAt: number | null;
-    codex: unknown; muse: unknown; now: number; cols: number;
+    codex: unknown; local?: unknown; fleet?: unknown; antigravity?: unknown; fleetMine?: string[]; now: number; cols: number;
   }): { label: "POOL" | "API" | "DIRECT"; rows: string };
   saveStdin(s: { label: string; transcript: string; env: Record<string, string | undefined>; cacheRoot: string; rawInput: string }): void;
   moneyAccounts(env: Record<string, string | undefined>, home: string): { pay: string; accounts: Array<{ slug?: unknown; email?: unknown; extra?: unknown }>; served: unknown; login: unknown };

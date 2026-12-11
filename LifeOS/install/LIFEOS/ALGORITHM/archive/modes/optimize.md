@@ -19,7 +19,7 @@ Algorithm OBSERVE detects the trigger phrase `optimize [target]`. The target can
 ## Pulse surface
 
 - Tab: **Optimize**
-- Dashboard: `OptimizeDashboard` (`LIFEOS/PULSE/Observability/src/components/activity/OptimizeDashboard.tsx` (not in the public release))
+- Dashboard: `OptimizeDashboard`
 - Filter: `algorithmStates.filter(s => s.mode === "optimize")`
 
 ## Two Evaluation Modes

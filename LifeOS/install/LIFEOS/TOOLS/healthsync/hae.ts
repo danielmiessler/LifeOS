@@ -54,14 +54,14 @@ function convert(key: string, qty: number, units: string): number {
   return qty;
 }
 
-/** HAE metric name → our canonical key + how multiple same-day entries combine. */
+/** Normalized HAE metric name → our canonical key + how multiple same-day entries combine. */
 const METRIC_MAP: Record<string, { key: string; combine: "sum" | "last" }> = {
-  "Step Count": { key: "steps", combine: "sum" },
-  "Active Energy": { key: "active_energy_kcal", combine: "sum" },
-  "Apple Exercise Time": { key: "exercise_minutes", combine: "sum" },
-  "Resting Heart Rate": { key: "resting_hr", combine: "last" },
-  "Heart Rate Variability": { key: "hrv_ms", combine: "last" },
-  "Weight & Body Mass": { key: "weight_kg", combine: "last" },
+  step_count: { key: "steps", combine: "sum" },
+  active_energy: { key: "active_energy_kcal", combine: "sum" },
+  apple_exercise_time: { key: "exercise_minutes", combine: "sum" },
+  resting_heart_rate: { key: "resting_hr", combine: "last" },
+  heart_rate_variability: { key: "hrv_ms", combine: "last" },
+  weight_body_mass: { key: "weight_kg", combine: "last" },
 };
 
 const SLEEP_HOUR_FIELDS: Array<[haeField: string, ourKey: string]> = [
@@ -108,8 +108,9 @@ export function normalizeHae(envelope: unknown): HaeDay[] {
       continue;
     }
     const units = typeof metric.units === "string" ? metric.units : "";
-    const mapped = METRIC_MAP[metric.name];
-    const isSleep = metric.name === "Sleep Analysis";
+    const name = metric.name.trim().toLowerCase().replace(/[\s&]+/g, "_");
+    const mapped = Object.hasOwn(METRIC_MAP, name) ? METRIC_MAP[name] : undefined;
+    const isSleep = name === "sleep_analysis";
     if (mapped === undefined && !isSleep) {
       continue;
     }

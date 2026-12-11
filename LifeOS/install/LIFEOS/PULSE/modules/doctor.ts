@@ -21,6 +21,8 @@ const STATE_DIR = join(LIFEOS_DIR, "MEMORY", "STATE");
 const MANIFEST_PATH = join(STATE_DIR, "capabilities.json");
 const HEARTBEAT_PATH = join(STATE_DIR, "doctor-heartbeat.json");
 const DOCTOR_TS = join(LIFEOS_DIR, "TOOLS", "Doctor.ts");
+/** What a hint tells the reader to run: the path from the install root, so it holds on any machine. */
+const DOCTOR_REL = "LIFEOS/TOOLS/Doctor.ts";
 const SEVEN_DAYS_MS = 7 * 24 * 3_600_000;
 const RECONCILE_TIMEOUT_MS = 10_000;
 const RECONCILE_CACHE_MS = 30_000;
@@ -54,7 +56,7 @@ function readManifest() {
   if (!existsSync(MANIFEST_PATH)) {
     return {
       present: false as const,
-      hint: `no doctor run yet — bun ${DOCTOR_TS}`,
+      hint: `no doctor run yet — bun ${DOCTOR_REL}`,
       capabilities: [] as unknown[],
     };
   }
@@ -85,7 +87,7 @@ function readManifest() {
   } catch {
     return {
       present: false as const,
-      hint: `capabilities manifest unreadable — re-run: bun ${DOCTOR_TS}`,
+      hint: `capabilities manifest unreadable — re-run: bun ${DOCTOR_REL}`,
       capabilities: [] as unknown[],
     };
   }
@@ -93,7 +95,7 @@ function readManifest() {
 
 function readHeartbeat() {
   if (!existsSync(HEARTBEAT_PATH)) {
-    return { present: false as const, hint: `no doctor run yet — bun ${DOCTOR_TS}` };
+    return { present: false as const, hint: `no doctor run yet — bun ${DOCTOR_REL}` };
   }
   try {
     const raw = JSON.parse(readFileSync(HEARTBEAT_PATH, "utf8")) as {
@@ -111,7 +113,7 @@ function readHeartbeat() {
       stale7d: ageMs != null && ageMs > SEVEN_DAYS_MS,
     };
   } catch {
-    return { present: false as const, hint: `heartbeat unreadable — re-run: bun ${DOCTOR_TS}` };
+    return { present: false as const, hint: `heartbeat unreadable — re-run: bun ${DOCTOR_REL}` };
   }
 }
 
@@ -147,9 +149,15 @@ function readReconcile(): Reconcile {
 }
 
 function read() {
+  const manifest = readManifest();
+  const heartbeat = readHeartbeat();
+  // Before the first doctor run there is nothing to report: say so in plain words, as a state, not a fault.
+  const configured = manifest.present || heartbeat.present;
   return {
-    manifest: readManifest(),
-    heartbeat: readHeartbeat(),
+    configured,
+    ...(configured ? {} : { reason: "No health check has run on this install yet. Run the doctor once and this page fills in." }),
+    manifest,
+    heartbeat,
     reconcile: readReconcile(),
   };
 }

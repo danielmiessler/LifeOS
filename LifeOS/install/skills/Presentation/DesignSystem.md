@@ -97,6 +97,6 @@ The content picks the archetype, never the reverse:
 ## Rendering gotchas
 
 - **Never use `data-background-color`**: grounds are section CSS (`.reveal .slides .slide-*`), bounded to the canvas. Reveal backgrounds paint the whole window and break the Keynote canvas model.
-- **Scope every ground/band rule to `.reveal .slides`**: reveal mirrors section classes onto its viewport-spanning `.slide-background` divs, so an unscoped `.slide-banded::before` paints a stray band across the window top (2026-07-14 bug, found by pixel audit).
+- **Scope every ground and band rule to `.reveal .slides`.** Reveal mirrors section classes onto the viewport-spanning `.slide-background` elements, where an unscoped `.slide-banded::before` paints across the top of the window.
 - The band is drawn by `::before` on `.slide-banded`; band title/subtitle are absolutely positioned; don't wrap them in other containers.
 - The footer is `#footer-bar` + reveal's slide-number, glued to the slide rect by `fitFooter()` in deck.html; it survives any window shape, so don't convert it to static viewport units.

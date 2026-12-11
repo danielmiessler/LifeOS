@@ -22,6 +22,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { platform } from "node:os";
+import { ACTIVE_IDLE_MIN, localIdleMinutes } from "../../../LOCATION/Location.ts";
 import type { ConduitConfig } from "../config.ts";
 import type { ConduitEvent } from "../types.ts";
 
@@ -38,7 +39,18 @@ function warnOnce(reason: string): void {
   );
 }
 
-export function capture(config: ConduitConfig): ConduitEvent[] {
+/**
+ * The frontmost app is attention only while someone is at the keyboard. A desktop Mac
+ * stays awake with a browser or mail client in front all night, and every poll used to count
+ * it, so an idle night read as nearly all consumption. No event is written once
+ * input has been idle ACTIVE_IDLE_MIN minutes. An unreadable idle time (null) keeps capturing.
+ */
+export function isIdle(idleMin: number | null): boolean {
+  return idleMin !== null && idleMin >= ACTIVE_IDLE_MIN;
+}
+
+export function capture(config: ConduitConfig, idleMin: number | null = localIdleMinutes()): ConduitEvent[] {
+  if (isIdle(idleMin)) return [];
   if (platform() !== "darwin") {
     warnOnce(`app-focus requires macOS \`osascript\`, host is ${platform()}`);
     return [];

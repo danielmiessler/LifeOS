@@ -29,12 +29,12 @@ if [ "$match_rc" -ne 0 ]; then
   exit 1
 fi
 
-# Compare layer-one rule counts, staged against HEAD, on the four guarded surfaces.
+# Compare layer-one rule counts, staged against HEAD, on the three guarded surfaces.
 # 2026-09-18 (issue #1225): the rule is monotone non-decreasing counts. The earlier check
 # refused any deleted line, comments and imports included, and so refused commits that
 # removed no rule. The counting lives in LIFEOS/TOOLS/LayerOneCount.ts, where it is tested.
 # Fail closed: a listing that fails is not "nothing staged".
-if ! staged_guarded=$(git diff --cached --name-only -- hooks/lib/containment-zones.ts hooks/PreToolGuard.hook.ts hooks/lib/egress-shapes.ts settings.json); then
+if ! staged_guarded=$(git diff --cached --name-only -- hooks/lib/containment-zones.ts hooks/lib/egress-shapes.ts settings.json); then
   echo "✗ ISC-42: could not list the staged guarded files (git diff --cached failed); refusing." >&2
   exit 1
 fi

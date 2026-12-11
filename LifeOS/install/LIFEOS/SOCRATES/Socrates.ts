@@ -6,7 +6,7 @@
  *   bun Socrates.ts route [--dry-run]    run only the router (Achilles entry + work ticket + close leg)
  *   bun Socrates.ts sync <adapter>       run one adapter now (ignores cadence)
  *   bun Socrates.ts list [--status S]    questions in the registry
- *   bun Socrates.ts show <SOC-id>        question + latest answers + history
+ *   bun Socrates.ts show <SOC-id|ref>    question + latest answers + history (a ref matching one answerer.ref also resolves)
  *   bun Socrates.ts board                terminal board: per-domain pass/fail/unknown
  *   bun Socrates.ts findings             open findings
  *   bun Socrates.ts validate             load registry, run all invariants, exit 0/1
@@ -17,9 +17,7 @@
  * Separation: engine here (publishable-clean) · questions in LIFEOS/USER/SOCRATES
  * · answers as JSONL in ~/.local/state/lifeos/socrates (outside both repos)
  * · findings journal in LIFEOS/USER/SOCRATES/findings.jsonl · Pulse reads only
- * the redacted snapshot. Store layout: Store.ts header. Design of record: the
- * maintainer's private design notes (2026-08-26); the shipped doc is
- * LIFEOS/DOCUMENTATION/Socrates/SocratesSystem.md.
+ * the redacted snapshot. Store layout: Store.ts header. Design: LIFEOS/DOCUMENTATION/Socrates/SocratesSystem.md.
  */
 
 import { writeFileSync, renameSync } from "node:fs";
@@ -45,10 +43,12 @@ import { ulwork } from "./adapters/ulwork";
 import { threatmodel } from "./adapters/threatmodel";
 import { telosRisks } from "./adapters/telos-risks";
 import { usage } from "./adapters/usage";
-import { router } from "./adapters/router";
 import { evals } from "./adapters/evals";
+import { plans } from "./adapters/plans";
+import { promises } from "./adapters/promises";
+import { checks } from "./adapters/checks";
 
-const ADAPTERS: Adapter[] = [workflowsScanner, atlas, achilles, services, launchdPath, backups, ownership, finance, bunker, secrets, state, ulwork, threatmodel, telosRisks, usage, evals, router, vigil];
+const ADAPTERS: Adapter[] = [workflowsScanner, atlas, achilles, services, launchdPath, backups, ownership, finance, bunker, secrets, state, ulwork, threatmodel, telosRisks, usage, evals, vigil, plans, promises, checks];
 
 const CADENCE_MS: Record<Question["cadence"], number> = {
   hourly: 3600_000,
@@ -221,7 +221,8 @@ if (import.meta.main) {
       break;
     }
     case "show": {
-      const q = loadQuestions().find((x) => x.id === args[0]);
+      const all = loadQuestions(), byRef = all.filter((x) => x.answerer?.ref === args[0]);
+      const q = all.find((x) => x.id === args[0]) ?? (byRef.length === 1 ? byRef[0] : undefined);
       if (!q) { console.error(`no question ${args[0]}`); process.exit(1); }
       const store = new Store(undefined, { readonly: true });
       console.log(JSON.stringify({ question: q, history: store.history(q.id) }, null, 2));

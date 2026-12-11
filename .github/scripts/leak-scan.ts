@@ -47,15 +47,17 @@ const REPO_ROOT = join(HERE, '..', '..');
 const ALLOWLIST_PATH = join(HERE, 'leak-scan.allowlist.txt');
 
 // ── Structural rules (name-free, committed-safe) ────────────────────────────
-const RULES: Rule[] = [
+export const RULES: Rule[] = [
   {
     id: 'home-path',
     severity: 'error',
     desc: 'Private user home path',
     // Case-SENSITIVE: macOS `/Users/` and Linux `/home/` only — not lowercase
-    // `/users/` REST path segments. Username placeholders are allowed.
+    // `/users/` REST path segments. Username placeholders are allowed, and so is
+    // exactly `/Users/Shared`: macOS's system-wide shared folder, owned by no user.
     re: /\/(?:Users|home)\/[A-Za-z][A-Za-z0-9._-]{1,31}(?=[/"'`\s]|$)/g,
     keep: (_l, m) =>
+      m !== '/Users/Shared' &&
       !/\/(?:Users|home)\/(?:runner|example|username|user|test|you|me|USER_ID|FUZZ|\$)/i.test(m),
   },
   {

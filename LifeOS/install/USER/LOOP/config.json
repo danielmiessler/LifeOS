@@ -1,0 +1,4 @@
+{
+  "_note": "The Loop's hours speed (LIFEOS/DOCUMENTATION/Loop/LoopSystem.md). mode: shadow records every nudge it would send and texts nothing; enforce hands texts to Vigil. calendar: an argv that prints { items: [...] } in Google Calendar event shape for the window, with {from}, {to} and {claude} filled in; leave it out and the Loop runs with no calendar. kinds and not: optional title keywords that mark an event as a talk. sensors: optional names of the signals something measures (for example meal); a condition whose signal is not listed asks instead of claiming, and the weekly arc names the missing sensor.",
+  "mode": "shadow"
+}

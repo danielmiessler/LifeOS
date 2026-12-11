@@ -59,7 +59,6 @@ Three optional files under `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Upgrade/` in your 
 | Key | Meaning | Default without the file |
 |---|---|---|
 | `story_items` | Number of items in the story explanation the combined digest adds on request | `12` |
-| `link_separator` | Text placed between several inline `[LABEL](url)` links after one sentence in "with links" mode | `, ` |
 
 The skill also keeps its monitoring state in this directory, under `State/` (`last-check.json` from `Tools/Anthropic.ts`, plus the YouTube and trending seen-lists). Nothing to fill in: each file is created on the first run that needs it.
 

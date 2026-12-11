@@ -1,5 +1,5 @@
 /**
- * @version 1.0.0
+ * @version 1.0.0.0
  * Store.ts — the Errata ledger on disk.
  *
  *   LIFEOS/USER/ERRATA/errata-YYYY-MM.jsonl        current months (USER git repo)
@@ -11,9 +11,9 @@
  * writers never interleave inside a line; a torn trailing line is skipped on
  * read. Nothing is rewritten in place and no entry is ever deleted.
  *
- * STATVS dual-write (STATVS ISA F16, Errata ISA F-STATVS, step 1 of the five-step migration): every erratum this store
+ * Replay dual-write (Replay ISA F16, Errata ISA F-Replay, step 1 of the five-step migration): every erratum this store
  * appends, and every patch that sets a status or an enrichment, is also one row on the record's `errata` stream
- * (LIFEOS/STATVS/lib/quality.ts recordErratum): id, kind, system, the status after the change, session and output ids.
+ * (LIFEOS/REPLAY/lib/quality.ts recordErratum): id, kind, system, the status after the change, session and output ids.
  * Never the complaint, the context text or the enrichment prose. The ledger keeps writing exactly as before and stays the
  * store every Errata reader uses. Only the real ledger mirrors to the live record; a fixture or scratch ledger mirrors
  * only while the record itself is a scratch one (bun test, STATVS_DIR). A record fault is logged, never thrown.
@@ -26,8 +26,9 @@ import { gzipSync, gunzipSync } from "zlib";
 import { invariant } from "../TOOLS/Invariant";
 import { getClaudeDir } from "../TOOLS/Paths";
 import { redactSecrets } from "../TOOLS/FailureCapture";
+import { stripPrivateContent } from "../TOOLS/CaptureEnvelope";
 import {
-  SCHEMA_VERSION, SYSTEMS, validateErratum, validatePatch, isPatch, MACHINE_SOURCES,
+  SCHEMA_VERSION, SYSTEMS, validateErratum, validatePatch, isPatch, MACHINE_SOURCES, incidentMirrorOf,
   type Erratum, type NewErratum, type Patch, type LedgerLine, type Status,
 } from "./Schema";
 
@@ -92,12 +93,11 @@ export function instanceId(): string {
   return createHash("sha256").update(String(host)).digest("hex").slice(0, 12);
 }
 
-/** LifeOS version from the CLAUDE.md banner; null when unreadable. */
+/** LifeOS version from LIFEOS/VERSION, its one source (CLAUDE.md, which echoed it, is gone since 2026-11-06); null when unreadable. */
 export function lifeosVersion(): string | null {
   try {
-    const head = readFileSync(join(getClaudeDir(), "CLAUDE.md"), "utf8").slice(0, 400);
-    const m = head.match(/LifeOS\s+(\d+\.\d+\.\d+)/);
-    return m ? m[1] : null;
+    const v = readFileSync(join(getClaudeDir(), "LIFEOS", "VERSION"), "utf8").trim();
+    return /^\d+\.\d+\.\d+(?:\.\d+)?$/.test(v) ? v : null;
   } catch { return null; }
 }
 
@@ -110,8 +110,9 @@ function clip(s: unknown, max: number): string | null {
 /** Structural fields never carry free text; redacting them would corrupt ids and hashes. */
 const UNREDACTED_KEYS = new Set(["id", "ts", "schema", "response_hash", "session_id", "dedupe_key", "instance"]);
 
+// <private> spans go before the secret and PII passes, on append and patch alike (public issue #2656, @drpaulobernardy).
 function redactDeep<T>(v: T, principal = true): T {
-  if (typeof v === "string") return redactPii(redactSecrets(v.toWellFormed()), principal) as T; // lone surrogates from truncated emoji break strict JSON readers (jq)
+  if (typeof v === "string") return redactPii(redactSecrets(stripPrivateContent(v.toWellFormed())), principal) as T; // lone surrogates from truncated emoji break strict JSON readers (jq)
   if (Array.isArray(v)) return v.map((x) => redactDeep(x, principal)) as T;
   if (v && typeof v === "object") {
     const out: Record<string, unknown> = {};
@@ -197,7 +198,13 @@ export class ErrataStore {
       tags: input.tags ?? [],
       ...(input.dedupe_key ? { dedupe_key: input.dedupe_key } : {}),
     };
-    return redactDeep(e, !TENANT_SOURCES.has(e.source));
+    // A system-filed incident row links the incident record it mirrors, so a reader goes to Aegis for what happened.
+    const inc = incidentMirrorOf(e);
+    if (inc && !e.links.incident) e.links = { ...e.links, incident: inc };
+    const out = redactDeep(e, !TENANT_SOURCES.has(e.source));
+    // A complaint that was all <private> keeps its row (a rating still counts) with a marker, never the span (#2656).
+    if (!out.complaint.trim() && e.complaint.trim()) out.complaint = "(private)";
+    return out;
   }
 
   /** Text + day of every erratum on disk, with the doors (sources) it came through: the same words the same day through a second door is a copy. */
@@ -218,8 +225,7 @@ export class ErrataStore {
   /**
    * Append one erratum. Returns null when it is not a human's words (machine text the transcript carries in a
    * user-role turn), when its dedupe_key exists, or when the same words were already filed the same day through
-   * by the other side of the live/backfill split (the prompt hook and the transcript backfill both filing one message) (2026-10-07: 291 skill
-   * bodies and relay dumps sat in the ledger as complaints, 1,211 extra copies). Repeats through one door are kept.
+   * the other side of the live/backfill split (the prompt hook and transcript backfill can both file one message). Repeats through one door are kept.
    */
   append(input: NewErratum): Erratum | null {
     if (isMachineText(input.complaint)) return null;
@@ -274,7 +280,7 @@ export class ErrataStore {
       const ids = Array.isArray(e.context?.output_ids) ? e.context.output_ids.filter((x): x is string => typeof x === "string" && /^[^\s\u0000-\u001f]{1,160}$/.test(x)).slice(0, 100) : [];
       q.recordErratum({ id: e.id, kind: e.kind, system: e.system, status, ...(session ? { session_id: session } : {}), ...(ids.length ? { output_ids: ids } : {}) });
     } catch (err) {
-      console.error(`[Errata] STATVS errata row not written: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`[Errata] Replay errata row not written: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -333,9 +339,18 @@ export class ErrataStore {
     for (const l of lines) {
       if (isPatch(l)) {
         const e = map.get(l.id); if (!e) continue;
-        Object.assign(e, l.patch);
+        // A links patch adds to the links already there, key by key, so two writers that each add one link (a session
+        // commit, an Upgrades record) can never drop the other's (Review ISA F22, audit 2026-12-04).
+        const { links, ...rest } = l.patch;
+        Object.assign(e, rest);
+        if (links) e.links = { ...e.links, ...links };
         if (l.patch.enrichment && e.status === "new") e.status = "enriched";
       } else map.set(l.id, { ...l });
+    }
+    // Incident mirrors filed before the link was written at capture read with it too; the ledger lines stay as they are.
+    for (const e of map.values()) {
+      const inc = incidentMirrorOf(e);
+      if (inc && !e.links?.incident) e.links = { ...e.links, incident: inc };
     }
     return [...map.values()].sort((a, b) => a.ts.localeCompare(b.ts));
   }
@@ -407,13 +422,13 @@ export class ErrataStore {
   }
 }
 
-type QualityModule = typeof import("../STATVS/lib/quality.ts");
+type QualityModule = typeof import("../REPLAY/lib/quality.ts");
 let quality: QualityModule | null | undefined;
 /** The record's quality writers, loaded on first use so a reader of the ledger never pays for the engine; null (logged) when unavailable. */
 function errataQuality(): QualityModule | null {
   if (quality === undefined) {
-    try { quality = require("../STATVS/lib/quality.ts") as QualityModule; }
-    catch (e) { quality = null; console.error(`[Errata] STATVS quality writer unavailable: ${e instanceof Error ? e.message : String(e)}`); }
+    try { quality = require("../REPLAY/lib/quality.ts") as QualityModule; }
+    catch (e) { quality = null; console.error(`[Errata] Replay quality writer unavailable: ${e instanceof Error ? e.message : String(e)}`); }
   }
   return quality;
 }

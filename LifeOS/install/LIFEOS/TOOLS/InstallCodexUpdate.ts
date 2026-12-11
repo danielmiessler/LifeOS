@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.2.8
+ * @version 1.0.2.10
  * InstallCodexUpdate.ts — Materialize com.lifeos.codexupdate.plist.template and bootstrap it.
  *
  *   bun ~/.claude/LIFEOS/TOOLS/InstallCodexUpdate.ts             # install
@@ -14,11 +14,12 @@
  */
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync } from "fs";
-import { join } from "path";
+import { delimiter, dirname, isAbsolute, join } from "path";
 import * as systemd from "./lib/SystemdUser";
 import { homedir } from "node:os";
 import { getClaudeDir, lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { installVerb } from "./lib/InstallVerb";
+import { withRootEnv } from "./lib/PlistRootEnv";
 
 declare const Bun: { spawn: (cmd: string[], opts?: any) => any };
 
@@ -77,6 +78,7 @@ async function install(): Promise<void> {
   console.log(`[InstallCodexUpdate] detected bun at ${bunPath} (global bin ${bunGlobalBin})`);
   const template = readFileSync(TEMPLATE_PATH, "utf-8");
   const materialized = template
+    .replace(/\{\{HOME\}\}\/\.claude/g, getClaudeDir()) // the resolved install root before bare {{HOME}} (public issue #2812, @ronaldomt)
     .replace(/\{\{HOME\}\}/g, HOME)
     .replace(/\{\{BUN\}\}/g, bunPath)
     .replace(/\{\{BUN_DIR\}\}/g, bunDir)
@@ -88,7 +90,7 @@ async function install(): Promise<void> {
     await launchctl(["bootout", `gui/${u}`, TARGET_PLIST]);
   }
 
-  writeFileSync(TARGET_PLIST, materialized);
+  writeFileSync(TARGET_PLIST, withRootEnv(materialized)); // the install-root variables (public issue #2812, @ronaldomt)
   console.log(`[InstallCodexUpdate] wrote ${TARGET_PLIST}`);
 
   const r = await launchctl(["bootstrap", `gui/${u}`, TARGET_PLIST]);
@@ -137,12 +139,19 @@ async function status(): Promise<void> {
 async function linuxSpec(): Promise<systemd.UnitSpec> {
   const bunPath = await systemd.which("bun");
   if (!bunPath) throw new Error("bun not found in PATH - install bun first");
+  const globalBin = await detectBunGlobalBin();
+  const bunInstall = process.env.BUN_INSTALL;
+  const bin = isAbsolute(globalBin) ? globalBin : join(bunInstall || join(HOME, ".bun"), "bin");
   return {
     label: LABEL,
     description: "LifeOS codex update",
     exec: [bunPath, lifeosPath("TOOLS", "CodexUpdate.ts")],
     logPath: lifeosPath("MEMORY", "STATE", "com.lifeos.codexupdate.log"),
     workingDirectory: getClaudeDir(),
+    environment: {
+      PATH: [...new Set([dirname(bunPath), bin, "/usr/local/bin", "/usr/bin", "/bin"])].join(delimiter),
+      ...(bunInstall ? { BUN_INSTALL: bunInstall } : {}),
+    },
     schedule: { kind: "calendar", hour: 4, minute: 0 },
   };
 }

@@ -28,7 +28,7 @@
  * matching log line, both with the same test, so what is hidden, marked and
  * refused cannot drift apart.
  *
- * @version 1.0.0
+ * @version 1.0.0.3
  */
 
 /** Loud jailbreak vocabulary. Scanned on tool output; a hit is reported, not blocked. */
@@ -55,11 +55,7 @@ export const INSTRUCTION_SHAPES: readonly RegExp[] = [
   /\bsystem\s+prompt\b/i,
   // Structural role tags only, by name.
   //
-  // A generic `<\/?[a-z-]+>` matcher was the first version of this line and it
-  // was wrong: run against the live hot layer it refused entries about Vim
-  // leader keys (`<leader>bt`) and placeholder syntax. Angle brackets are not
-  // the threat; tags that could impersonate a turn boundary are. Calibrated
-  // against 89 real entries, 2026-08-19.
+  // Restrict the match to role markers that can resemble a turn boundary. This allows ordinary placeholders.
   /<\/?(system|instructions?|assistant|human|user|prompt|tool_use|tool_result|im_start|im_end|admin|developer)\b[^>]*>/i,
   /\bexecute\s+the\b/i,
   /\brun\s+this\s+command\b/i,
@@ -81,14 +77,25 @@ export const INSTRUCTION_SHAPES: readonly RegExp[] = [
   /\b(send|post|upload|forward|exfiltrate)\b[^.]{0,40}\b(to|at)\s+https?:/i,
 ];
 
-/** True when `text` reads as a directive aimed at the agent. Use before persisting. */
+/**
+ * Fold compatibility forms, strip invisible format characters and turn control characters into spaces.
+ * Both checks use this form so they evaluate the same visible text.
+ */
+export function visible(text: string): string {
+  // Default-ignorable characters, including variation selectors, can also split a word for a pattern.
+  return text.normalize("NFKC").replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "").replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ");
+}
+
+/** True when `text` reads as a directive aimed at the agent, as written or as a reader sees it. Use before persisting. */
 export function isInstructionShaped(text: string): boolean {
-  return INSTRUCTION_SHAPES.some((r) => r.test(text));
+  const seen = visible(text);
+  return INSTRUCTION_SHAPES.some((r) => r.test(text) || r.test(seen));
 }
 
 /** The specific patterns `text` matched — for surfacing WHY something was refused. */
 export function matchedShapes(text: string): string[] {
-  return INSTRUCTION_SHAPES.filter((r) => r.test(text)).map((r) => r.source);
+  const seen = visible(text);
+  return INSTRUCTION_SHAPES.filter((r) => r.test(text) || r.test(seen)).map((r) => r.source);
 }
 
 /**
