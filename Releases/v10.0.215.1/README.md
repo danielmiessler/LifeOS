@@ -1,21 +1,22 @@
-<img src="art/release-art.png" width="820">
+<img src="art/release-art.png" width="100%">
 
 # LifeOS 10.0.215.1: Built for Your First Hour
 
-This is the first public release since 8.761.0, and it is built for someone installing LifeOS for the first time. Setup asks for one consent and three answers, a fresh install places the 22 Core skills and the skills they depend on, and uninstall removes the jobs, hooks and shell alias it added. Underneath, the Algorithm moved inside one Constitution, and a fix now reads verified only with a recorded proof. Since 8.761.0, 694 public issues and pull requests have been closed.
+This is the first public release since 8.761.0. The Algorithm now lives inside one Constitution, and a fix reads verified only with a recorded proof. Work runs on every machine you own, a hung turn texts you its cause, and one security design covers every door. Pulse is redrawn, your DA answers texts over iMessage, and the Loop gives each TELOS gap one move. Starting is easier too: one consent, three questions, Core skills by default. 694 public issues and pull requests closed since 8.761.0.
 
-## Your first hour
+## What's new at a glance
 
-A new user used to meet a wall of consent screens, a launcher tuned to the maintainer's habits, Pulse pages full of someone else's data, and an uninstall that left jobs running. A product review read the install the way a stranger would and called it safe to publish but unproven for a stranger. Each item below answers that review.
-
-- One consent, three questions, then your first reply. Setup asks what to call you, what to call your assistant and what you want help with. Everything else waits until the first time you need it. The consent lists the hosts LifeOS contacts, what hooks send to your model login and what runs on a schedule, and its terms are standard no-warranty wording.
-- Core by default. A fresh install places the 22 Core skills and the skills they depend on. `lifeos add --list` prints every other skill with its one-line description, and `lifeos add <skill>` places one from the local payload. Upgrades keep every skill you already placed.
-- A launcher that shows only what ships. `lifeos` starts in the folder you ran it from and keeps your `ANTHROPIC_API_KEY` unless you choose subscription-only billing. Its help reads the version from your install and lists only the parts you have. `lifeos update` updates LifeOS, and `lifeos update claude` updates Claude Code.
-- The installer installs its own release. A tester watched an earlier installer fetch the newest published release, which was older than the one it came with. An installer now installs the release it belongs to and says which version and why. Under `curl | bash` it asks on your terminal to install bun, and it needs no compilers. On a Mac without the Xcode Command Line Tools it skips the menu-bar app and says how to add it later.
-- Pulse starts clean. It ships sample data in place of anyone's personal content, and a page you haven't set up shows the samples with a Sample mark and one action naming the step that makes it yours. A module whose backend isn't installed stays off.
-- Background work is opt-in. Front-app polling, the hourly model calls and Helm, the terminal layer, start only when you turn them on.
-- Uninstall cleans up after itself. It removes every `com.lifeos` job, the setup state, skill backups, the LifeOS hooks in your settings and the shell alias.
-- The path is checked after every publish. A canary on hosted macOS and Ubuntu runs the documented one-line install, the first run with three answers, a browser render of Pulse and the uninstall residue check.
+- One Constitution holds the Algorithm and every system rule; your Preferences hold yours.
+- A fix reads verified only when a recorded proof shows it failing before and passing after.
+- Agents rewritten around outcomes, and Council puts one question to Anthropic, OpenAI and Google.
+- Fleet sends work to your other machines, and a skiff runs a job in a throwaway VM.
+- Hung turns, dead workflow runs and cut-off sessions are named, texted and restored.
+- One security design for every door, with Claude Code's sandbox on by default.
+- Pulse redrawn: six page groups, phone width, 26 themes, absent data shown as absent.
+- Text your DA over iMessage with the same skills and memory as the terminal.
+- The Loop turns each TELOS gap into one move, daily and weekly.
+- Linux and Windows fixes from your reports, and plugins that actually load.
+- An install built for your first hour: one consent, three questions, and an uninstall that removes what it added.
 
 ## The Algorithm and the Constitution
 
@@ -86,6 +87,19 @@ Pulse pages had grown into long tables and developer text, and a failed feed cou
 - Windows. @JuckZ sent the ports in PRs #2572 to #2578. The install guide stops claiming full Windows support, and the work is tracked under the `windows` label.
 - Plugins that load. LifeOSHooks and RichFormat now ship with their plugin manifests. In 8.761.0 neither one loaded (#2448, @DolphusCY; #2620, @drpaulobernardy; #2739, @gjaworski86).
 - Hooks and workflows. Defining one hook in `settings.user.json` no longer drops every installed hook (#2466, @mj-deving), and every `workflow` command loads again (#2463, @jackmaninov).
+
+## Easier to start: your first hour
+
+A new user used to meet a wall of consent screens, Pulse pages full of someone else's data, and an uninstall that left jobs running.
+
+- One consent, three questions, then your first reply. Setup asks what to call you, what to call your assistant and what you want help with. Everything else waits until the first time you need it. The consent lists the hosts LifeOS contacts, what hooks send to your model login and what runs on a schedule, and its terms are standard no-warranty wording.
+- Core by default. A fresh install places the 22 Core skills and the skills they depend on. `lifeos add --list` prints every other skill with its one-line description, and `lifeos add <skill>` places one from the local payload. Upgrades keep every skill you already placed.
+- A launcher that shows only what ships. `lifeos` starts in the folder you ran it from and keeps your `ANTHROPIC_API_KEY` unless you choose subscription-only billing. Its help reads the version from your install and lists only the parts you have. `lifeos update` updates LifeOS, and `lifeos update claude` updates Claude Code.
+- The installer installs its own release. A tester watched an earlier installer fetch the newest published release, which was older than the one it came with. An installer now installs the release it belongs to and says which version and why. Under `curl | bash` it asks on your terminal to install bun, and it needs no compilers. On a Mac without the Xcode Command Line Tools it skips the menu-bar app and says how to add it later.
+- Pulse starts clean. It ships sample data in place of anyone's personal content, and a page you haven't set up shows the samples with a Sample mark and one action naming the step that makes it yours. A module whose backend isn't installed stays off.
+- Background work is opt-in. Front-app polling, the hourly model calls and Helm, the terminal layer, start only when you turn them on.
+- Uninstall cleans up after itself. It removes every `com.lifeos` job, the setup state, skill backups, the LifeOS hooks in your settings and the shell alias.
+- The path is checked after every publish. A canary on hosted macOS and Ubuntu runs the documented one-line install, the first run with three answers, a browser render of Pulse and the uninstall residue check.
 
 ## Upgrading from 8.761.0
 
