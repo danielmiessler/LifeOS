@@ -117,7 +117,7 @@ From this candidate's install check, priced on claude-opus-5-5: a fresh install 
 
 ## Security credits
 
-Thank you to everyone who reported these privately.
+LifeOS has access to your files, shell and accounts, so we publish every privately reported weakness once its fix ships, with the reporter's own write-up and credit. This release closes 15 reports from 11 researchers. Thank you to all of them.
 
 Fixed in this release:
 
