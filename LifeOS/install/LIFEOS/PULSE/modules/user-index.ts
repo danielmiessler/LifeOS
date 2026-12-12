@@ -457,7 +457,8 @@ function buildIndex(): UserIndex {
     domain: [] as UserIndexEntry[],
     unknown: [] as UserIndexEntry[],
   }
-  for (const f of files) by_category[f.category].push(f)
+  // A user's own category value (`category: travel`, LifeOsSchema.md § 4) gets its own section.
+  for (const f of files) (by_category[f.category] ??= []).push(f)
 
   // Domains — group by top-level directory
   const domainMap = new Map<string, UserIndexEntry[]>()
