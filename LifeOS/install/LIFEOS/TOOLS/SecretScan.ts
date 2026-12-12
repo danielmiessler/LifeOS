@@ -36,7 +36,7 @@
 ## Options
 - --verbose: Show detailed information about each finding
 - --json: Output results in JSON format
-- --verify: Attempt to verify if credentials are active
+- --verify: Attempt to verify if credentials are active (TruffleHog v3 does this by default)
 
 ## What it detects
 - API keys (OpenAI, AWS, GitHub, Stripe, etc.)
@@ -276,7 +276,6 @@ async function main() {
   const targetDir = process.argv[2] || process.cwd();
   const verbose = process.argv.includes('--verbose');
   const jsonOutput = process.argv.includes('--json');
-  const verify = process.argv.includes('--verify');
 
   if (!existsSync(targetDir)) {
     console.error(`❌ Directory not found: ${targetDir}`);
@@ -292,10 +291,9 @@ async function main() {
   }
 
   try {
-    const options = [];
-    if (verify) {
-      options.push('--verify');
-    }
+    // TruffleHog v3 verifies found credentials by default and has no `--verify` flag (passing one stops the
+    // scan with "unknown long flag"), so --verify needs no extra argument.
+    const options: string[] = [];
 
     // Unbounded by design: a full-tree scan's duration scales with the tree, and the caller owns the clock.
     const output = await runTruffleHog(targetDir, options, jsonOutput);
