@@ -1,15 +1,16 @@
 /**
- * Workflows inventory source for Linux: LifeOS's own systemd --user units in ~/.config/systemd/user, read the way
+ * Workflows inventory source for Linux: LifeOS's own systemd --user units, read the way
  * launchd.ts reads com.lifeos.* plists on macOS. Off macOS a registry service keeps its systemd units (Services.ts
- * movedToWorkflow), named `<label>.timer`, `.path` or `.service` by TOOLS/lib/SystemdUser.ts. Only com.lifeos.* unit
- * files are read, so no other user timer, and no unit Description, enters the inventory; declared comes from the
- * registry. Read-only: `systemctl --user show` is the one call, with argv arrays and `--` before the unit names.
+ * movedToWorkflow), named `<label>.timer`, `.path` or `.service` by TOOLS/lib/SystemdUser.ts. Only com.lifeos.* labels
+ * enter the inventory. Unit files supply details for installations on disk, the user manager reports units from
+ * other locations, and the registry says which services are declared.
  *
  * public PR #2870, @MatiasBarboza (reference, rewritten here); public issue #2845, @selinium
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { allServices, type Svc } from "../../TOOLS/Services.ts";
+import type { LabelView } from "../../TOOLS/lib/SystemdUnits.ts";
 import { card, cronTrigger, emptyEvidence, everySeconds, record, scriptName, step } from "./shared.ts";
 import type { Evidence, Trigger, WorkflowRecord } from "../types.ts";
 
@@ -108,7 +109,7 @@ export function timerTrigger(text: string): Trigger {
 }
 
 type Kind = "timer" | "path" | "service";
-export function collectSystemd(dir: string, showText: string, shown: (path: string) => string, error: (source: string, message: string) => void, registry: Svc[] = allServices(), declined = new Set<string>()): WorkflowRecord[] {
+export function collectSystemd(dir: string, showText: string, shown: (path: string) => string, error: (source: string, message: string) => void, registry: Svc[] = allServices(), declined = new Set<string>(), systemdView: readonly LabelView[] = []): WorkflowRecord[] {
   const units = new Map<string, Partial<Record<Kind, string>>>();
   for (const file of unitFiles(dir)) {
     const m = UNIT_RE.exec(file)!;
@@ -120,10 +121,11 @@ export function collectSystemd(dir: string, showText: string, shown: (path: stri
     try { return readFileSync(path, "utf8"); } catch (e) { error(shown(path), String(e)); return ""; }
   };
   const show = parseShow(showText);
+  const live = new Map(systemdView.filter(unit => unit.label.startsWith("com.lifeos.")).map(unit => [unit.label, unit]));
   const rows = new Map(registry.filter(s => s.label.startsWith("com.lifeos.")).map(s => [s.label, s]));
   const records: WorkflowRecord[] = [];
-  for (const label of new Set([...rows.keys(), ...units.keys()])) {
-    const svc = rows.get(label), files = units.get(label) ?? {};
+  for (const label of new Set([...rows.keys(), ...units.keys(), ...live.keys()])) {
+    const svc = rows.get(label), files = units.get(label) ?? {}, unit = live.get(label);
     // The unit that gets enabled, as SystemdUser primaryUnit picks it: the timer or path when there is one, else the service.
     const kind: Kind | undefined = files.timer ? "timer" : files.path ? "path" : files.service ? "service" : undefined;
     const primary = kind ? files[kind] : undefined;
@@ -132,15 +134,20 @@ export function collectSystemd(dir: string, showText: string, shown: (path: stri
     if (kind === "timer") trigger = timerTrigger(read(primary));
     else if (kind === "path") trigger = { kind: "on-demand", expr: null, display: "when a watched path changes", periodMinutes: null };
     else if (/^Restart=always$/m.test(service)) trigger = { kind: "daemon", expr: null, display: "always on", periodMinutes: null };
+    else if (!primary && unit) trigger = { kind: unit.kind, expr: unit.expr, display: unit.display, periodMinutes: unit.periodMinutes };
     const state = kind ? show.get(`${label}.${kind}`) : undefined, ran = show.get(`${label}.service`);
-    const installed = primary ? state?.ActiveState === "active" ? "loaded" : "on-disk" : "absent";
-    const lastStatus: Evidence["lastStatus"] = !ran?.Result ? "unknown" : ran.Result === "success" ? "ok" : "error";
+    const loaded = state ? state.ActiveState === "active" : !!unit;
+    const installed = loaded ? "loaded" : primary ? "on-disk" : "absent";
+    let lastStatus: Evidence["lastStatus"] = "unknown";
+    if (ran?.Result) lastStatus = ran.Result === "success" ? "ok" : "error";
+    else if (unit) lastStatus = unit.healthy ? "ok" : "error";
     const exec = section(service, "Service"), out = /^append:(.+)$/.exec(exec.StandardOutput ?? "")?.[1];
+    const source = primary ? shown(primary) : null;
     records.push(record("systemd", label, svc?.title ?? label.replace(/^com\.lifeos\./, ""), svc?.category ?? "unregistered", trigger,
-      shown(primary ?? dir), { declared: !!svc, installed,
+      source ?? (unit ? "systemd --user" : shown(dir)), { declared: !!svc, installed,
         // A disabled unit does not fire, so it is not held to its schedule.
         enabled: (!declined.has(label) || installed !== "absent") && state?.UnitFileState !== "disabled",
-        evidence: { ...emptyEvidence(), kind: "systemd-result", lastRunAt: kind === "timer" ? lastTriggerIso(state?.LastTriggerUSec) : null, lastStatus, source: primary ? shown(primary) : null },
+        evidence: { ...emptyEvidence(), kind: "systemd-result", lastRunAt: kind === "timer" ? lastTriggerIso(state?.LastTriggerUSec) : null, lastStatus, source },
         card: card({ purpose: svc?.purpose, steps: exec.ExecStart ? [step(scriptName(exec.ExecStart))] : [], destination: out ? shown(out) : null }) }));
   }
   return records;

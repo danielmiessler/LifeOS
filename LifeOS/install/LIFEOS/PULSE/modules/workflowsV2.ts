@@ -3,7 +3,7 @@
  *
  *   Run Now guard   which records may be started from the page, and the exact
  *                   `launchctl kickstart` argv for one (ISC-10, A-2).
- *   Live state      which com.lifeos.* labels launchd has running right now.
+ *   Live state      which com.lifeos.* services are running right now.
  *   Activity        one row per real run, read from the per-run logs the
  *                   sources already keep, falling back to each record's last
  *                   evidence; nothing is ever invented (ISC-9, A-4).
@@ -126,9 +126,9 @@ export interface LiveState {
   /** Eligibility per non-skill record id. Records not listed are refused with `defaultReason`. */
   runnable: Record<string, RunEligibility>;
   defaultReason: string;
-  /** Records whose launchd label has a live process right now. */
+  /** Records whose service manager reports a live process. */
   running: Array<{ id: string; label: string; pid: number }>;
-  /** False when `launchctl list` could not be read, so `running` is not evidence of anything. */
+  /** Whether the service manager's live listing was read. */
   launchctlRead: boolean;
 }
 
@@ -139,7 +139,7 @@ export function buildLiveState(inv: Inventory, launchctl: string | null, now: Da
   for (const r of inv.records) {
     if (r.runtime === "skill") continue;
     runnable[r.id] = runEligibility(r);
-    const label = launchdLabel(r);
+    const label = r.runtime === "systemd" ? r.name : launchdLabel(r);
     const pid = label ? pids.get(label) : undefined;
     if (label && typeof pid === "number") running.push({ id: r.id, label, pid });
   }

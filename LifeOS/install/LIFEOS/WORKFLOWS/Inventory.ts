@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { allServices, type Svc } from "../TOOLS/Services.ts";
+import { viewByLabel, type LabelView } from "../TOOLS/lib/SystemdUnits.ts";
 import { collectLaunchd } from "./sources/launchd.ts";
 import { collectSystemd, systemctlShow, unitFiles } from "./sources/systemd.ts";
 import { collectAgents, launchdHomeOf } from "./sources/agents.ts";
@@ -31,6 +32,7 @@ export interface Sources {
   workflowDefs: string; workflowLedger: string;
   /** Linux only: the systemd --user unit directory and `systemctl --user show` for the LifeOS units in it. */
   systemdUnits?: string; systemctlShow?: string;
+  systemdView?: LabelView[];
 }
 /**
  * Every skill customization's SOP directory (`<customizations>/<skill>/SOPs`), sorted. Discovered, never named:
@@ -51,8 +53,13 @@ export function defaultSources(platform: NodeJS.Platform = process.platform): So
     } catch { /* A failed live-state probe leaves an empty listing. */ }
   }
   // public PR #2870, @MatiasBarboza: on Linux the registry's services are systemd --user units (SystemdUser UNIT_DIR).
-  const systemdUnits = join(home, ".config", "systemd", "user");
-  const linux = platform === "linux" ? { systemdUnits, systemctlShow: systemctlShow(unitFiles(systemdUnits)) } : {};
+  const linux: Pick<Sources, "systemdUnits" | "systemctlShow" | "systemdView"> = {};
+  if (platform === "linux") {
+    const systemdUnits = join(home, ".config", "systemd", "user");
+    linux.systemdUnits = systemdUnits;
+    linux.systemctlShow = systemctlShow(unitFiles(systemdUnits));
+    try { linux.systemdView = viewByLabel(); } catch { /* Keep the on-disk view when the user manager is unavailable. */ }
+  }
   return { ...linux, home, platform, launchAgents: join(home, "Library/LaunchAgents"), launchctlList, registry: allServices(), servicesConfig: join(root, "LIFEOS/USER/CONFIG/services.json"),
     agentJobs: join(root, "LIFEOS/USER/CONFIG/agent-jobs.json"), agentRuns: join(root, "LIFEOS/USER/MEMORY/STATE/agent-jobs/runs.json"),
     pulseSystem: join(root, "LIFEOS/PULSE/PULSE.toml"), pulseUser: join(root, "LIFEOS/USER/CONFIG/PULSE.user.toml"), pulseState: join(root, "LIFEOS/PULSE/state/state.json"),
@@ -98,7 +105,8 @@ export function buildInventory(opts: Partial<Sources> = {}): Inventory {
   const shown = (path: string): string => path.replace(s.home, "~");
   const errors: Inventory["errors"] = [];
   const error = (source: string, message: string): void => { errors.push({ source: shown(source), message: message.slice(0, 200) }); };
-  if (s.platform !== "darwin") error("launchd", "Live launchd state is macOS-only.");
+  const linux = s.platform === "linux";
+  if (s.platform !== "darwin" && !linux) error("launchd", "Live launchd state is macOS-only.");
   const config = readJson(s.servicesConfig, error);
   const inventoryConfig = readJson(s.overlay, error) ?? {};
   const customRoots: unknown = inventoryConfig.projectRoots;
@@ -113,9 +121,8 @@ export function buildInventory(opts: Partial<Sources> = {}): Inventory {
   const declined = new Set<string>(declaredDeclines.filter((label: unknown): label is string => typeof label === "string"));
   // public PR #2870, @MatiasBarboza; issue #2845, @selinium: on Linux a registry service is its systemd unit, so the
   // systemd source owns the registry rows there and launchd lists none, and each service appears once. macOS is unchanged.
-  const linux = s.platform === "linux";
-  const launch = collectLaunchd(s.launchAgents, s.platform === "darwin" ? s.launchctlList : "", shown, error, linux ? [] : s.registry, declined);
-  const systemd = linux ? collectSystemd(s.systemdUnits ?? "", s.systemctlShow ?? "", shown, error, s.registry, declined) : [];
+  const launch = collectLaunchd(s.launchAgents, s.platform === "darwin" ? s.launchctlList : "", shown, error, linux ? [] : s.registry, declined, !linux);
+  const systemd = linux ? collectSystemd(s.systemdUnits ?? "", s.systemctlShow ?? "", shown, error, s.registry, declined, s.systemdView) : [];
   const byLaunch = new Map(launch.records.map(r => [r.id, r]));
   const agents = collectAgents(s.agentJobs, s.agentRuns, byLaunch, shown, error);
   const connections = { checked: 0, runtime: 0, mismatch: 0 };
