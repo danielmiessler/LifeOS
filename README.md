@@ -31,6 +31,8 @@
 ---
 
 
+<a href="https://github.com/danielmiessler/LifeOS/releases/tag/v10.0.311.1"><img src="https://raw.githubusercontent.com/danielmiessler/LifeOS/main/Releases/v10.0.311.1/art/release-art.png" width="100%"></a>
+
 LifeOS 10.0.311.1, Pulse Fixes for Every Install, is out. The [release notes](./Releases/v10.0.311.1/README.md) cover everything that changed since 10.0.215.1.
 
 **LifeOS** is the AI harness that moves you from your current state to your ideal state. Models are already extraordinary at executing; what they almost never get is clear direction on what to do. LifeOS is an **intent engineering platform**: it captures who you are, what you care about, and what you're ultimately trying to achieve, then conveys that intent to your AI on every task—and verifies the output against it.

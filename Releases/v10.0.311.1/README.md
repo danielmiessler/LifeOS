@@ -1,3 +1,5 @@
+<img src="art/release-art.png" width="820">
+
 # LifeOS 10.0.311.1: Pulse Fixes for Every Install
 
 Some of you upgraded to 10.0.215.1 and found Pulse broken. This release fixes the causes we found: Pulse now serves its dashboard from wherever you installed LifeOS, and its health check fails when the page can't load. The rest is the Windows, Linux and hook fixes you reported since the last release.
