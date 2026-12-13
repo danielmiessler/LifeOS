@@ -208,6 +208,11 @@ const realIO: SwitchIO = {
  * it as absent would let the caller add a second item beside it (losi-p1 tools-1#7).
  */
 export async function defaultAccountName(run: typeof exec = exec): Promise<string | null> {
+  // The service can also hold a legacy acct="claude-code-user" stub beside the live item; a bare lookup returns whichever
+  // is listed first, so the item a switch writes (acct=$USER) is looked for by name before any other.
+  const own = process.env.USER || "claude";
+  try { await run("security", ["find-generic-password", "-s", DEFAULT_SERVICE, "-a", own], { timeout: 20_000 }); return own; }
+  catch { /* no item under that account: read whichever item exists */ }
   let stdout: string;
   try {
     const result = await run("security", ["find-generic-password", "-s", DEFAULT_SERVICE], { timeout: 20_000 });

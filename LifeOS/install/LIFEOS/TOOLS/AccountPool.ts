@@ -196,11 +196,20 @@ export async function listServices(): Promise<string[]> {
 /** Every Keychain read is bounded: a `security` call that hangs (seen 2026-11-20) would otherwise hold the pool lock and
  *  Claude Code's refresh lock with it. A read that times out reads as null, which every caller treats as unreadable. */
 export const KEYCHAIN_TIMEOUT_MS = 20_000;
+/** The account attribute Claude Code files its live default login under, and the one a switch writes (AccountSwitch). */
+export const defaultAccount = (): string => process.env.USER || "claude";
+/** The default service can hold two items: a legacy acct="claude-code-user" stub whose tokens are empty strings, and the
+ *  live acct=$USER item Claude Code refreshes. A bare `-s` read returns whichever macOS lists first, so the live item is
+ *  asked for by account first, and the bare read is only the fallback (the status line's UsageRefresh does the same). */
 export async function readCreds(service: string, run: typeof execFileP = execFileP): Promise<KeychainCreds | null> {
-  try {
-    const { stdout } = await run("security", ["find-generic-password", "-s", service, "-w"], { timeout: KEYCHAIN_TIMEOUT_MS });
+  const read = async (args: string[]): Promise<KeychainCreds> => {
+    const { stdout } = await run("security", ["find-generic-password", "-s", service, ...args, "-w"], { timeout: KEYCHAIN_TIMEOUT_MS });
     return JSON.parse(String(stdout).trim()) as KeychainCreds;
-  } catch { return null; }
+  };
+  if (service === DEFAULT_SERVICE) {
+    try { const own = await read(["-a", defaultAccount()]); if (own?.claudeAiOauth?.accessToken) return own; } catch { /* fall back to the bare read */ }
+  }
+  try { return await read([]); } catch { return null; }
 }
 
 export type SecuritySpawn = typeof spawn;
@@ -644,7 +653,9 @@ export async function pollInsideLock(opts: { force?: boolean; verbose?: boolean 
         const owner = await refreshAuthority({ ...io, held }, services, email, orgUuid, o.refreshToken, service);
         // A config-dir copy of a full default login is a mirror: Claude Code owns its refresh.
         if (owner === "default") { log(service + ": mirror"); continue; }
-        if (owner === "suspended") { status = "expired"; error = held(service) ? "refresh suspended: a newer login is held for it" : "refresh suspended: the default login did not read"; log(`${service}: refresh suspended`); }
+        // A default login that did not read says nothing about this account's sign-in, so the row is unverified ("error",
+        // drawn grey with its last amounts), never "expired", which the status line draws as "login ✗".
+        if (owner === "suspended") { const h = held(service); status = h ? "expired" : "error"; error = h ? "refresh suspended: a newer login is held for it" : "refresh suspended: the default login did not read"; log(`${service}: refresh suspended`); }
         else {
           let refreshed: KeychainCreds | null = null;
           try { refreshed = await io.refresh(creds!); }
