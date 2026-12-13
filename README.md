@@ -30,7 +30,6 @@
 
 ---
 
-<a href="https://github.com/danielmiessler/LifeOS/releases/tag/v10.0.311.1"><img src="https://raw.githubusercontent.com/danielmiessler/LifeOS/main/Releases/v10.0.311.1/art/release-art.png" width="100%"></a>
 
 LifeOS 10.0.311.1, Pulse Fixes for Every Install, is out. The [release notes](./Releases/v10.0.311.1/README.md) cover everything that changed since 10.0.215.1.
 
